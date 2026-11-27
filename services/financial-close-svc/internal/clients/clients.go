@@ -292,9 +292,16 @@ func (c *Clients) checkAllowedLive(ctx context.Context, principalID, legalEntity
 // ---------------------------------------------------------------------------
 
 type glJournal struct {
-	JournalID    string `json:"journal_id"`
-	Status       string `json:"status"`
-	FiscalPeriod string `json:"fiscal_period"`
+	JournalID      string `json:"journal_id"`
+	Status         string `json:"status"`
+	FiscalPeriod   string `json:"fiscal_period"`
+	ApprovalStatus string `json:"approval_status"`
+}
+
+// neverPosts reports a journal whose approval lifecycle has ended without posting. GL leaves its
+// status PENDING, so counting by status alone made a withdrawn or rejected draft block the close for good.
+func (j glJournal) neverPosts() bool {
+	return j.ApprovalStatus == "CANCELLED" || j.ApprovalStatus == "REJECTED"
 }
 
 type glJournalLine struct {
@@ -329,7 +336,11 @@ func (c *Clients) GetUnpostedJournalsCount(ctx context.Context, tenantID, legalE
 		if err != nil {
 			return 0, err
 		}
-		unposted += len(journals)
+		for _, j := range journals {
+			if !j.neverPosts() {
+				unposted++
+			}
+		}
 	}
 	return unposted, nil
 }
