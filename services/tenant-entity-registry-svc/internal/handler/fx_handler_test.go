@@ -82,6 +82,10 @@ func (p *partySvc) GetFXRate(_ context.Context, q registry.FXRateQuery) (*domain
 	p.x().gotQuery, p.x().method = q, "get"
 	return &domain.FXRate{}, p.x().err
 }
+func (p *partySvc) GetLatestFXRate(_ context.Context, q registry.FXRateQuery, maxAge int) (*domain.FXRate, error) {
+	p.x().gotQuery, p.x().method, p.x().gotLimit = q, "latest", maxAge
+	return &domain.FXRate{}, p.x().err
+}
 func (p *partySvc) GetFXHistoricalRate(_ context.Context, q registry.FXRateQuery) (*domain.FXRate, error) {
 	p.x().gotQuery, p.x().method = q, "history"
 	return &domain.FXRate{}, p.x().err
@@ -146,6 +150,15 @@ func TestFXRoutes_RateQueries(t *testing.T) {
 	assert.Equal(t, time.Date(2026, 6, 13, 8, 0, 0, 0, time.UTC), p.x().gotQuery.KnownAt)
 	require.Equal(t, http.StatusOK, do(r, http.MethodGet, "/v1/fx/rates:explain"+q, "").Code)
 	assert.Equal(t, "explain", p.x().method)
+
+	require.Equal(t, http.StatusOK, do(r, http.MethodGet, "/v1/fx/rates:latest"+q+"&max_age_days=3", "").Code)
+	assert.Equal(t, "latest", p.x().method)
+	assert.Equal(t, 3, p.x().gotLimit, "the window is passed through")
+	assert.Equal(t, "EUR", p.x().gotQuery.Base)
+	// The window is the caller's stated policy: required, never defaulted.
+	for _, bad := range []string{"", "&max_age_days=", "&max_age_days=-1", "&max_age_days=367", "&max_age_days=3d"} {
+		assert.Equal(t, http.StatusBadRequest, do(r, http.MethodGet, "/v1/fx/rates:latest"+q+bad, "").Code, bad)
+	}
 
 	assert.Equal(t, http.StatusBadRequest, do(r, http.MethodGet, "/v1/fx/rates?market_date=junk", "").Code)
 	assert.Equal(t, http.StatusBadRequest, do(r, http.MethodGet, "/v1/fx/rates:history"+q+"&known_at=junk", "").Code)
