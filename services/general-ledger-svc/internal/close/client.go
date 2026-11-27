@@ -81,9 +81,7 @@ func (c *HTTPClient) CheckPeriodOpen(ctx context.Context, tenantID, legalEntityI
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotFound {
-		return nil // If period not registered, default to open
-	}
+	// No 404 case: close-svc answers an unregistered period 200 OPEN, so a 404 means the call was misrouted.
 	if resp.StatusCode != http.StatusOK {
 		c.log.Error("unexpected status from financial-close-svc — failing closed", zap.Int("status", resp.StatusCode))
 		return domain.ErrCloseServiceUnavailable
