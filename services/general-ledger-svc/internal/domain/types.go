@@ -1283,6 +1283,12 @@ var (
 	ErrInvalidCloseJournalDesignation = errorString("close_journal_designation must name a recognised close workflow for this journal type")
 	ErrCloseServiceUnavailable        = errorString("financial-close-svc unavailable")
 
+	// REF-05 enforcement (PERIOD_GATE_MODE=enforce): accounting-period-svc decides whether a date may be posted to.
+	ErrPeriodNotRegistered        = errorString("no accounting period is registered for this legal entity and posting date; posting is not allowed")
+	ErrPeriodAmbiguous            = errorString("more than one accounting period covers this posting date with different outcomes; posting is not allowed")
+	ErrPeriodAuthorityUnavailable = errorString("accounting-period-svc could not confirm the period state; posting is not allowed")
+	ErrPostingDateRequired        = errorString("the period check needs the posting date; posting is not allowed")
+
 	// ErrInvalidIdentifier is returned when an id cannot be a UUID at all.
 	// journal_id, tenant_id and legal_entity_id are uuid columns, so Postgres
 	// raises SQLSTATE 22P02 from inside the driver before any row is examined.

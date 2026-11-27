@@ -5,8 +5,10 @@ AUTHORITATIVE for period state and adds (a) the provenance endpoint REF-05 calls
 back and (b) a best-effort dual-write mirror of soft close / hard close / reopen
 into accounting-period-svc (REF-05). Phase 3 (`PERIOD_SERVICE_MIRROR=authoritative`)
 makes REF-05 the authority: see "Phase 3" below. Nothing here changes live
-behaviour with the defaults. `GetPeriodStatus` still fails OPEN for an
-unregistered period (phase 4 changes that).
+behaviour with the defaults. `GetPeriodStatus` still answers OPEN for an
+unregistered period; phase 4 (general-ledger-svc `PERIOD_GATE_MODE=enforce`)
+closes that gap on the posting side, by refusing any date accounting-period-svc
+has no period for. See `services/general-ledger-svc/SPEC_DEVIATIONS_REF05.md`.
 
 ## Flags (all default to the safe state)
 

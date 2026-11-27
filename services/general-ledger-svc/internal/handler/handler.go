@@ -3321,7 +3321,15 @@ func (h *Handler) postReplayedEvent(w http.ResponseWriter, r *http.Request, tena
 		}
 		return "", false
 	}
-	if err := h.closeClient.CheckPeriodOpen(ctx, tenantID, req.LegalEntityID, req.FiscalPeriod); err != nil {
+	// Dated, like the first attempt (PostAccountingEvent): an undated check cannot be resolved by the
+	// REF-05 gate, so under PERIOD_GATE_MODE=enforce it would refuse every replay.
+	replayPostingDate := req.PostingDate
+	if replayPostingDate.IsZero() {
+		replayPostingDate = req.DocumentDate
+	}
+	if err := h.closeClient.CheckPeriodOpenAt(ctx, tenantID, close.PeriodRef{
+		LegalEntityID: req.LegalEntityID, PeriodName: req.FiscalPeriod, PostingDate: replayPostingDate,
+	}); err != nil {
 		if errors.Is(err, domain.ErrSoftCloseOverrideRequired) {
 			if !h.checkSoftCloseOverride(w, r, req.OverrideSoftClose, req.SoftCloseOverrideReason, principalID, req.LegalEntityID) {
 				h.failExecution(ctx, tenantID, exec.ExecutionID, err)
@@ -3394,7 +3402,7 @@ func (h *Handler) adoptExistingJournal(w http.ResponseWriter, r *http.Request, t
 		if header.SoftCloseOverrideReason != nil {
 			softCloseOverrideReason = *header.SoftCloseOverrideReason
 		}
-		if err := h.closeClient.CheckPeriodOpen(ctx, header.TenantID, header.LegalEntityID, header.FiscalPeriod); err != nil {
+		if err := h.closeClient.CheckPeriodOpenAt(ctx, header.TenantID, periodRefOf(header)); err != nil {
 			switch {
 			case errors.Is(err, domain.ErrSoftCloseOverrideRequired) && softCloseOverrideReason != "":
 				if !h.checkSoftCloseOverride(w, r, true, softCloseOverrideReason, principalID, header.LegalEntityID) {
@@ -3459,6 +3467,23 @@ func (h *Handler) writePeriodErr(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, domain.ErrInvalidCloseJournalDesignation) {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_close_journal_designation", err.Error())
+		return
+	}
+	// REF-05 enforcement: definitive refusals are 412/409 (do not retry); "could not confirm" is 503.
+	if errors.Is(err, domain.ErrPeriodNotRegistered) {
+		writeError(w, http.StatusPreconditionFailed, "period_not_registered", err.Error())
+		return
+	}
+	if errors.Is(err, domain.ErrPeriodAmbiguous) {
+		writeError(w, http.StatusConflict, "period_ambiguous", err.Error())
+		return
+	}
+	if errors.Is(err, domain.ErrPostingDateRequired) {
+		writeError(w, http.StatusInternalServerError, "period_check_undated", err.Error())
+		return
+	}
+	if errors.Is(err, domain.ErrPeriodAuthorityUnavailable) {
+		writeError(w, http.StatusServiceUnavailable, "period_authority_unavailable", err.Error())
 		return
 	}
 	if errors.Is(err, domain.ErrAuthorizationDenied) || errors.Is(err, domain.ErrAuthorizationServiceUnavailable) {

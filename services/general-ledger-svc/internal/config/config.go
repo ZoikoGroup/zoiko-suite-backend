@@ -54,9 +54,9 @@ type Config struct {
 	// traces (03-microservices.md §3.8's Observability Baseline).
 	OTELExporterEndpoint string
 
-	// PeriodGateMode is the REF-05 posting-gate mode: "off" (default) or
-	// "shadow" (consult + compare only; never changes any outcome). "enforce"
-	// is NOT implemented in this phase and is rejected at startup.
+	// PeriodGateMode is the REF-05 posting-gate mode: "off" (default),
+	// "shadow" (consult + compare only; never changes any outcome, phase 2) or
+	// "enforce" (accounting-period-svc's answer is binding, phase 4).
 	PeriodGateMode string
 	// AccountingPeriodURL is accounting-period-svc (REF-05).
 	AccountingPeriodURL string
@@ -75,6 +75,9 @@ type Config struct {
 	SnapshotSigningKeyID string
 	// PeriodGateShadowTimeout bounds each shadow resolve call.
 	PeriodGateShadowTimeout time.Duration
+	// PeriodGateEnforceTimeout (PERIOD_GATE_ENFORCE_TIMEOUT, default 2s) bounds each binding resolve call
+	// in enforce mode; a call that runs out refuses the posting (503).
+	PeriodGateEnforceTimeout time.Duration
 }
 
 // DBConfig holds PostgreSQL connection parameters.
@@ -117,6 +120,14 @@ func Load() (*Config, error) {
 		}
 		timeout = d
 	}
+	enforceTimeout := 2 * time.Second
+	if v := strings.TrimSpace(os.Getenv("PERIOD_GATE_ENFORCE_TIMEOUT")); v != "" {
+		d, perr := time.ParseDuration(v)
+		if perr != nil || d <= 0 {
+			return nil, fmt.Errorf("PERIOD_GATE_ENFORCE_TIMEOUT %q must be a positive duration such as 2s", v)
+		}
+		enforceTimeout = d
+	}
 	region := os.Getenv("EVENT_RESIDENCY_REGION")
 	if region == "" {
 		return nil, errors.New("EVENT_RESIDENCY_REGION is required (e.g. uk, eu-west): every emitted event must carry its residency region")
@@ -156,6 +167,7 @@ func Load() (*Config, error) {
 		SnapshotSigningKey:             env("SNAPSHOT_SIGNING_KEY", ""),
 		SnapshotSigningKeyID:           env("SNAPSHOT_SIGNING_KEY_ID", "k1"),
 		PeriodGateShadowTimeout:        timeout,
+		PeriodGateEnforceTimeout:       enforceTimeout,
 	}, nil
 }
 
@@ -178,19 +190,16 @@ func envInt(key string, def int) int {
 	return n
 }
 
-// ParsePeriodGateMode validates PERIOD_GATE_MODE. Only "off" (also when unset)
-// and "shadow" are accepted; "enforce" gets a specific error because it is the
-// obvious next value and silently accepting it would make operators believe
-// the gate is enforcing when it is not.
+// ParsePeriodGateMode validates PERIOD_GATE_MODE: "off" (also when unset),
+// "shadow" or "enforce". Anything else fails startup: silently treating a typo
+// as "off" would make operators believe a gate is running when it is not.
 func ParsePeriodGateMode(raw string) (string, error) {
 	switch m := strings.ToLower(strings.TrimSpace(raw)); m {
 	case "", "off":
 		return "off", nil
-	case "shadow":
-		return "shadow", nil
-	case "enforce":
-		return "", fmt.Errorf("PERIOD_GATE_MODE=enforce is not implemented in this phase: enforcement is phase 4 and requires separate sign-off; allowed values are off or shadow")
+	case "shadow", "enforce":
+		return m, nil
 	default:
-		return "", fmt.Errorf("invalid PERIOD_GATE_MODE %q: allowed values are off or shadow (enforce is not implemented in this phase)", raw)
+		return "", fmt.Errorf("invalid PERIOD_GATE_MODE %q: allowed values are off, shadow or enforce", raw)
 	}
 }

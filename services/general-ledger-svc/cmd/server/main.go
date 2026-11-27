@@ -197,14 +197,19 @@ func main() {
 	}
 
 	legacyClose := close.NewHTTPClient(cfg.CloseServiceURL, log)
-	// REF-05 shadow gate (phase 2): off => closeClient IS legacyClose (no gate
-	// client, no outbound request, no metrics); shadow => compare-only wrapper
-	// that always returns the legacy result. "enforce" never reaches here:
-	// config.Load rejects it.
+	// REF-05 period gate: off => closeClient IS legacyClose (no gate client, no
+	// outbound request, no metrics); shadow (phase 2) => compare-only wrapper that
+	// always returns the legacy result; enforce (phase 4) => accounting-period-svc's
+	// answer is binding and the stricter of the two answers wins.
 	closeClient := periodgate.Wrap(periodgate.Settings{
-		Mode: cfg.PeriodGateMode, URL: cfg.AccountingPeriodURL, Timeout: cfg.PeriodGateShadowTimeout,
+		Mode: cfg.PeriodGateMode, URL: cfg.AccountingPeriodURL,
+		Timeout: cfg.PeriodGateShadowTimeout, EnforceTimeout: cfg.PeriodGateEnforceTimeout,
 	}, legacyClose, prometheus.DefaultRegisterer, log)
-	log.Info("period gate configured", zap.String("mode", cfg.PeriodGateMode))
+	log.Info("period gate configured", zap.String("mode", cfg.PeriodGateMode), zap.String("accounting_period_url", cfg.AccountingPeriodURL))
+	if cfg.PeriodGateMode == "enforce" {
+		log.Warn("PERIOD_GATE_MODE=enforce: every posting needs accounting-period-svc to allow its date; a date with no materialized period is refused",
+			zap.Duration("timeout", cfg.PeriodGateEnforceTimeout))
+	}
 
 	// ── 5. Router + handler ───────────────────────────────────────────────────
 	r := chi.NewRouter()
