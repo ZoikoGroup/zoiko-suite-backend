@@ -10,7 +10,7 @@ cutover moves GL onto REF-03 in four steps:
 |---|---|---|
 | 3a | Shadow: compare every rate GL resolves with REF-03 | done |
 | 3b | Rate-type mapping for the GL types REF-03 has no type of that name for | done (`internal/ref03`, below) |
-| 3c | Data migration of GL's own rates into REF-03 | open |
+| 3c | Data migration of GL's own rates into REF-03 | done (`cmd/fx-rate-migration`, below) |
 | 3d | GL (and treasury) read REF-03; GL's `POST /v1/fx-rates` retired | open |
 
 ## Flags
@@ -121,7 +121,56 @@ Deviation: neither GL's APPROVED_EXTENSION nor REF-03's OTHER_GOVERNED names
 *which* extension a rate is. Two different approved extensions for the same
 pair and date would collide in both stores alike.
 
-## Reading the shadow (input to 3c-3d)
+## Step 3c: migrating GL's rates into REF-03
+
+`cmd/fx-rate-migration` (built from this module, so it reads the 3b table
+itself rather than a copy). It talks to GL and the registry only over their
+HTTP APIs, is a dry run unless `--apply`, and never forces.
+
+```sh
+go run ./cmd/fx-rate-migration --tenant <uuid> --entity <uuid>   --maker <uuid> --checker <different-uuid>   --source ECB=CENTRAL_BANK --source BANK=PROVIDER --from 2020-01-01   [--gl-url ...] [--registry-url ...] [--apply --evidence-ref CHG-1234]   [--supersede SPOT:2026-09-15=<set-id>] [--report report.json] [--strict]
+```
+
+What it does:
+
+1. Reads every GL rate with `effective_at` in `[--from, --to]`. GL's list has
+   no cursor and caps a page at 1,000, so a window that comes back full is
+   split until none is: a full page is never taken as "everything".
+2. Keeps, per pair, GL rate type and rate date, the row GL resolves to (latest
+   `effective_at`, then `ingested_at`); earlier rows are reported
+   (`gl_superseded_version`).
+3. Maps the type through `internal/ref03` and applies the 3b collision rule:
+   GL types that land on one REF-03 rate with different values are
+   `conflict_gl_types` and none of them is migrated.
+4. Asks REF-03 for each rate: the same value is `already_present`; a different
+   one is `conflict_registry` (REF-03's value stands); a registry error stops
+   the run before any write.
+5. With `--apply`: finds or registers one REF-03 source per GL source, by name,
+   with the class declared in `--source` (an existing source of another class,
+   or withdrawn, stops the run); the **maker** ingests each rate
+   (`provider_observation_id = gl:<fx_rate_id>`,
+   `payload_ref = general-ledger-svc:fx_rates/<id>`, `payload_hash` = SHA-256
+   of the GL row); the **checker** approves them into the live set of their type
+   and date, superseding a live set with its members kept. The tool refuses
+   `--checker` equal to `--maker`.
+
+Every command has a deterministic `Idempotency-Key`; a re-run after success
+writes nothing. Not migrated, and reported for a person to decide:
+`conflict_gl_types`, `conflict_registry`, `gl_override_excluded` (a hand-keyed GL
+override: re-ingest it in REF-03 as a MANUAL_EXCEPTION with its evidence),
+`gl_source_unmapped`, `registry_flagged` (REF-03 flagged it as manual or an
+outlier: an approver adds it with an override reason), `live_set_unknown` (a
+live set for that type and date holds none of the migrated pairs: re-run with
+`--supersede`). `--strict` exits 2 while any of these remain.
+
+Grants: the maker needs `GL_FX_RATE_READ`, `FX_SOURCE_MANAGE`,
+`FX_OBSERVATION_INGEST`; the checker `FX_RATE_SET_APPROVE`.
+
+Run order per environment: shadow on (3a) -> dry run -> resolve the reported
+conflicts -> `--apply` -> shadow shows no `registry="missing"` for rates GL
+holds -> 3d.
+
+## Reading the shadow (input to 3d)
 
 - `agree="false"` with `gl="found*", registry="found"`: the two stores hold
   different values for the same rate. Each one must be resolved before 3d.
