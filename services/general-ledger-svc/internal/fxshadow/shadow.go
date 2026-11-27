@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/general-ledger-svc/internal/kernel"
+	"zoiko.io/general-ledger-svc/internal/ref03"
 )
 
 // GL-side classification of the kernel's answer.
@@ -32,24 +33,14 @@ const (
 
 // Skip reasons.
 const (
-	SkipUnmappedType = "rate_type_unmapped" // GL type with no agreed REF-03 equivalent yet (FX step 3b)
+	SkipUnmappedType = "rate_type_unmapped" // GL type with no decided REF-03 mapping (internal/ref03); a guard, every kernel type is mapped
 	SkipGLError      = "gl_error"           // the kernel failed for a reason that is not about a rate (unknown policy, store down)
 	SkipOverload     = "overload"
 	SkipCircuitOpen  = "circuit_open"
 )
 
-// registryTypes maps a GL rate type to the REF-03 rate type it is compared against. Only types with the same meaning
-// in both are mapped here. TRANSACTION, HISTORICAL and APPROVED_EXTENSION have no REF-03 type of their own name; REF-03
-// forbids conflating rate types, so their mapping is decided explicitly in FX step 3b, not assumed by the shadow.
-var registryTypes = map[string]string{
-	"SPOT":        "SPOT",
-	"CLOSING":     "CLOSING",
-	"AVERAGE":     "AVERAGE",
-	"CONTRACTUAL": "CONTRACTUAL",
-}
-
-// Metrics are the FX shadow collectors. Label values come from the closed enums above:
-// 4 gl x 3 registry x 3 agree = 36 series max, plus 4 skip reasons.
+// Metrics are the FX shadow collectors. Label values come from closed enums: 4 gl x 3 registry x 3 agree x
+// 3 mapping (internal/ref03 equivalence) = 108 series max, plus 4 skip reasons.
 type Metrics struct {
 	Comparisons *prometheus.CounterVec
 	Skipped     *prometheus.CounterVec
@@ -62,7 +53,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		Comparisons: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gl_fx_rate_shadow_comparisons_total", ConstLabels: cl,
 			Help: "Exchange rates resolved by the kernel compared with tenant-entity-registry-svc (REF-03).",
-		}, []string{"gl", "registry", "agree"}),
+		}, []string{"gl", "registry", "agree", "mapping"}),
 		Skipped: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gl_fx_rate_shadow_skipped_total", ConstLabels: cl,
 			Help: "Exchange-rate shadow comparisons not performed, by reason.",
@@ -123,6 +114,7 @@ func (src source) Basis(ctx context.Context, policyID, from, to string, asOf tim
 // question is what one comparison asks the registry, decided synchronously so nothing shared is read later.
 type question struct {
 	tenant, from, to, regType, policy, date string
+	glType, mapping                         string
 	gl                                      string
 	glRate, glRateID, glAsOf                string
 	asOf                                    string
@@ -139,13 +131,16 @@ func (s *Shadow) observe(ctx context.Context, tenant, policyID, from, to string,
 		s.m.Skipped.WithLabelValues(SkipGLError).Inc()
 		return
 	}
-	regType, mapped := registryTypes[pol.RateType]
+	// TRANSACTION and HISTORICAL are the SPOT rate of a date (IAS 21.21); the date rule is the policy's, which is
+	// why the registry is asked for SPOT on the date the kernel used (FX step 3b, internal/ref03).
+	mp, mapped := ref03.RateType(pol.RateType)
 	if !mapped {
 		s.m.Skipped.WithLabelValues(SkipUnmappedType).Inc()
 		return
 	}
 	day := asOf.UTC().Format("2006-01-02")
-	q := question{tenant: tenant, from: from, to: to, regType: regType, policy: pol.ID, asOf: day}
+	q := question{tenant: tenant, from: from, to: to, regType: mp.RegistryType, policy: pol.ID, asOf: day,
+		glType: pol.RateType, mapping: string(mp.Equivalence)}
 	switch {
 	case err == nil && b != nil:
 		q.gl, q.date = GLFound, b.AsOf
@@ -198,12 +193,14 @@ func (s *Shadow) run(ctx context.Context, q question) {
 		regRate = Fixed12(reg.Rate)
 	}
 	agree := Compare(q.gl, q.glRate, reg.Outcome, regRate)
-	s.m.Comparisons.WithLabelValues(q.gl, string(reg.Outcome), agree).Inc()
+	s.m.Comparisons.WithLabelValues(q.gl, string(reg.Outcome), agree, q.mapping).Inc()
 	if agree == AgreeNo {
 		s.log.Warn("fx rate shadow disagreement",
 			zap.String("pair", q.from+"/"+q.to),
 			zap.String("policy_id", q.policy),
+			zap.String("gl_rate_type", q.glType),
 			zap.String("registry_rate_type", q.regType),
+			zap.String("mapping", q.mapping),
 			zap.String("conversion_date", q.asOf),
 			zap.String("compared_market_date", q.date),
 			zap.String("gl", q.gl),

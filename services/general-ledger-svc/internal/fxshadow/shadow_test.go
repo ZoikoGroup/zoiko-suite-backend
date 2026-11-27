@@ -258,13 +258,41 @@ func TestShadow_RegistryFailuresAreShadowErrors(t *testing.T) {
 	}
 }
 
-// TRANSACTION has no REF-03 type of its own; the mapping is FX step 3b's decision, not the shadow's.
-func TestShadow_UnmappedRateTypeIsSkipped(t *testing.T) {
-	g := newRegistry(t, map[string]string{})
+// FX step 3b: TRANSACTION is the SPOT rate of the transaction date (IAS 21.21), so it is compared with REF-03's SPOT
+// rate for that date and labelled mapping="spot_on_date". A different value is a conflict between two GL types that
+// share one REF-03 type, and is reported, never merged.
+func TestShadow_TransactionComparedAsSpotOnDate(t *testing.T) {
+	for _, c := range []struct {
+		name, glRate, agree string
+	}{{"same value", "1.1", "true"}, {"conflicting value", "1.12", "false"}} {
+		t.Run(c.name, func(t *testing.T) {
+			g := newRegistry(t, map[string]string{"EUR/USD/SPOT/2026-09-15": "1.1"})
+			e := newEnv(t, g.URL, time.Second)
+			b := basis(c.glRate, "2026-09-15")
+			b.RateType = "TRANSACTION"
+			_, _ = resolve(t, e, glSource{basis: b}, "TRANSACTION_ON_DATE", "EUR", "USD")
+			qs := g.queries()
+			if len(qs) != 1 || qs[0].Get("rate_type") != "SPOT" || qs[0].Get("market_date") != "2026-09-15" {
+				t.Fatalf("asked %v", qs)
+			}
+			if v := e.count("gl_fx_rate_shadow_comparisons_total", map[string]string{"gl": "found", "registry": "found", "agree": c.agree, "mapping": "spot_on_date"}); v != 1 {
+				t.Fatalf("comparison{agree=%s,mapping=spot_on_date} = %v", c.agree, v)
+			}
+			if e.skipped("rate_type_unmapped") != 0 {
+				t.Error("TRANSACTION is mapped since 3b")
+			}
+		})
+	}
+}
+
+func TestShadow_IdentityMappingLabelled(t *testing.T) {
+	g := newRegistry(t, map[string]string{"EUR/USD/CLOSING/2026-09-15": "1.1"})
 	e := newEnv(t, g.URL, time.Second)
-	_, _ = resolve(t, e, glSource{basis: basis("1.1", "2026-09-15")}, "TRANSACTION_ON_DATE", "EUR", "USD")
-	if e.skipped("rate_type_unmapped") != 1 || len(g.queries()) != 0 {
-		t.Fatalf("skipped=%v calls=%d", e.skipped("rate_type_unmapped"), len(g.queries()))
+	b := basis("1.1", "2026-09-15")
+	b.RateType = "CLOSING"
+	_, _ = resolve(t, e, glSource{basis: b}, "CLOSING_ON_DATE", "EUR", "USD")
+	if v := e.count("gl_fx_rate_shadow_comparisons_total", map[string]string{"agree": "true", "mapping": "identity"}); v != 1 {
+		t.Fatalf("identity comparison = %v", v)
 	}
 }
 

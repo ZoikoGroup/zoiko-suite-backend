@@ -8,8 +8,8 @@ cutover moves GL onto REF-03 in four steps:
 
 | Step | What | State |
 |---|---|---|
-| 3a | Shadow: compare every rate GL resolves with REF-03 | **this change** |
-| 3b | Rate-type mapping for the GL types REF-03 has no type of that name for | open |
+| 3a | Shadow: compare every rate GL resolves with REF-03 | done |
+| 3b | Rate-type mapping for the GL types REF-03 has no type of that name for | done (`internal/ref03`, below) |
 | 3c | Data migration of GL's own rates into REF-03 | open |
 | 3d | GL (and treasury) read REF-03; GL's `POST /v1/fx-rates` retired | open |
 
@@ -52,6 +52,8 @@ Bounded like the period-gate shadow: 64 comparisons in flight (excess skipped,
   a misroute), `error`.
 - `agree`: `true`, `false`, `shadow_error` (registry failed; never counted as
   agreement or disagreement).
+- `mapping`: how the GL rate type was found in REF-03 (step 3b): `identity`,
+  `spot_on_date`, `governed_extension`.
 - `gl_fx_rate_shadow_skipped_total{reason}`: `rate_type_unmapped`, `gl_error`
   (the kernel failed for a reason that is not about a rate), `overload`,
   `circuit_open`.
@@ -66,11 +68,10 @@ Bounded like the period-gate shadow: 64 comparisons in flight (excess skipped,
    date. `found_aged` shows how often conversions rely on an aged rate. Under
    REF-03 ("missing approved rate blocks authoritative calculation ... no silent
    fallback") that needs an explicit, approved policy before 3d.
-2. **Rate types.** Compared only where the name and meaning match:
-   SPOT, CLOSING, AVERAGE, CONTRACTUAL. GL's TRANSACTION, HISTORICAL and
-   APPROVED_EXTENSION have no REF-03 type of that name, and REF-03 forbids
-   conflating types. Their mapping is step 3b's explicit decision, so the shadow
-   counts them as `rate_type_unmapped` rather than guess.
+2. **Rate types.** Every GL rate type is compared under the mapping decided in
+   step 3b (next section). `rate_type_unmapped` remains only as a guard for a
+   type added to the kernel without a decided mapping, which a unit test also
+   refuses.
 3. **Rate set.** The registry's default set (`DEFAULT`) is asked; GL has no
    notion of named sets yet.
 4. **Identity.** Rates are tenant data in the registry (row-level security), so
@@ -83,7 +84,44 @@ Bounded like the period-gate shadow: 64 comparisons in flight (excess skipped,
 5. **No writes, no effect.** The shadow never writes anywhere and cannot change
    a conversion, a posting or its recorded `fx_basis`.
 
-## Reading the shadow (input to 3b-3d)
+## Step 3b: rate-type mapping
+
+`internal/ref03` is the single table; the shadow, the migration (3c) and the
+switch (3d) all read it. Changing it is an accounting decision, and
+`TestDecidedMappings` pins it.
+
+The kernel standard (§23.1) has seven rate types: spot, transaction, closing,
+average, historical, contractual, approved extension. REF-03 has six: SPOT,
+AVERAGE, CLOSING, TAX, CONTRACTUAL, OTHER_GOVERNED, and "cannot be conflated".
+
+| GL type | REF-03 type | Equivalence | Grounds |
+|---|---|---|---|
+| SPOT, CLOSING, AVERAGE, CONTRACTUAL | same name | `identity` | Same rate type. |
+| TRANSACTION | SPOT | `spot_on_date` | IAS 21.21: a foreign-currency transaction is recorded at "the spot exchange rate ... at the date of the transaction". A transaction rate is a spot rate on a particular date, not a different kind of rate. The date rule stays in the kernel policy (`TRANSACTION_ON_DATE`: exactly that date, no aged rate). |
+| HISTORICAL | SPOT | `spot_on_date` | The historical rate is the spot rate of the original date (IAS 21.23(b)). The kernel already resolves it this way: consolidation translates equity at "the spot rate of that date" (`SPOT_ON_DATE`). No kernel policy reads HISTORICAL-typed rates. |
+| APPROVED_EXTENSION | OTHER_GOVERNED | `governed_extension` | Both are a governed rate type outside the standard list. |
+| (none) | TAX | — | GL never converts at a tax rate; tax services read REF-03 directly. |
+
+Why this is not conflation. REF-03's rule is that rates of different kinds
+must not be confused. TRANSACTION and HISTORICAL are not different kinds of
+rate but the spot rate on a chosen date, so the *date* is what distinguishes
+them, and the kernel policy keeps the date. What could go wrong is a GL
+TRANSACTION (or HISTORICAL) rate and a GL SPOT rate for the same pair and day
+with different values. One is then not a spot rate at all (e.g. a dealt bank
+rate, which REF-03 calls CONTRACTUAL). So:
+
+- the shadow reports these under `mapping="spot_on_date"`, and each
+  disagreement there needs its source checked before 3d;
+- the 3c migration must refuse, never merge, a pair and date whose GL SPOT,
+  TRANSACTION and HISTORICAL values differ (`ref03.Sharing()` lists the types
+  that can collide), and route such a rate to CONTRACTUAL or OTHER_GOVERNED by
+  an explicit, approved decision.
+
+Deviation: neither GL's APPROVED_EXTENSION nor REF-03's OTHER_GOVERNED names
+*which* extension a rate is. Two different approved extensions for the same
+pair and date would collide in both stores alike.
+
+## Reading the shadow (input to 3c-3d)
 
 - `agree="false"` with `gl="found*", registry="found"`: the two stores hold
   different values for the same rate. Each one must be resolved before 3d.
@@ -91,4 +129,5 @@ Bounded like the period-gate shadow: 64 comparisons in flight (excess skipped,
   them, or the source feeding GL must feed REF-03.
 - `gl="missing|stale", registry="found"`: REF-03 already has rates GL lacks.
 - `gl="found_aged"`: conversions relying on an aged rate (decision 1).
-- `skipped{reason="rate_type_unmapped"}`: volume waiting on 3b.
+- `agree="false", mapping="spot_on_date"`: a GL TRANSACTION or HISTORICAL rate
+  that is not REF-03's SPOT rate for that date (see step 3b). Check its source.
