@@ -11,13 +11,14 @@ cutover moves GL onto REF-03 in four steps:
 | 3a | Shadow: compare every rate GL resolves with REF-03 | done |
 | 3b | Rate-type mapping for the GL types REF-03 has no type of that name for | done (`internal/ref03`, below) |
 | 3c | Data migration of GL's own rates into REF-03 | done (`cmd/fx-rate-migration`, below) |
-| 3d | GL (and treasury) read REF-03; GL's `POST /v1/fx-rates` retired | open |
+| 3d | GL reads REF-03 (`FX_RATE_SOURCE_MODE=registry`, below); GL's rate store takes no new rates. Treasury: separate change | GL done |
 
 ## Flags
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FX_RATE_SOURCE_MODE` | `off` | `off`: kernel rate store only. `shadow`: also compare with REF-03. Any other value fails startup. |
+| `FX_RATE_SOURCE_MODE` | `off` | `off`: kernel rate store only. `shadow`: also compare with REF-03. `registry`: REF-03 is the only rate source. Any other value fails startup. |
+| `FX_RATE_REGISTRY_TIMEOUT` | `2s` | Budget of one REF-03 read in `registry` mode; running out refuses the conversion. |
 | `TENANT_REGISTRY_URL` | `http://tenant-entity-registry-svc:8081` | Registry base URL. |
 | `TENANT_REGISTRY_MTLS_URL` | unset | Registry mTLS listener. Used with GL's mTLS identity (`AUTHZ_MTLS_ENABLED`) when both are set. |
 | `FX_RATE_SHADOW_TIMEOUT` | `300ms` | Budget of one comparison (direct and inverse lookups together). |
@@ -169,6 +170,54 @@ Grants: the maker needs `GL_FX_RATE_READ`, `FX_SOURCE_MANAGE`,
 Run order per environment: shadow on (3a) -> dry run -> resolve the reported
 conflicts -> `--apply` -> shadow shows no `registry="missing"` for rates GL
 holds -> 3d.
+
+## Step 3d: `FX_RATE_SOURCE_MODE=registry`
+
+REF-03 is the only exchange-rate source. `internal/ref03.Source` answers every
+kernel rate question (posting, dry-run, allocation, consolidation,
+revaluation, migration, `GET /v1/fx-rate-resolutions`) the way the kernel's own
+resolver did:
+
+- the policy names the GL rate type and its age limit; the 3b table gives the
+  REF-03 type (TRANSACTION -> SPOT on that date, max age 0);
+- one read, `GET /v1/fx/rates:latest?base=&quote=&rate_type=&market_date=&max_age_days=`
+  (added to tenant-entity-registry-svc for this step): the approved direct rate
+  whose market date is the latest in the policy's window;
+- the direct pair first, the opposite pair inverted only when there is no direct
+  rate; 12-decimal rounding as before;
+- the posting records `rate_ref = ref03:<observation>@<set>.v<version>[:inverse]`
+  (`journal_lines.rate_ref`), so the exact approved rate stays reproducible after
+  any later correction, and `source = REF-03`.
+
+Fail closed: no approved rate in the window is `RATE_MISSING`; REF-03
+unreachable, slow, 5xx or a breaker-open state is `RATE_SOURCE_UNAVAILABLE`. GL's
+own table is never consulted again in this mode (REF-03: "no silent fallback").
+
+GL's own store is retired for writes: `POST /v1/fx-rates`, `POST
+/v1/fx-rate-overrides` and their approve/reject answer 409
+`fx_rates_owned_by_ref03`, pointing to REF-03 (`POST /v1/fx/observations`; a
+hand-keyed rate is a MANUAL_EXCEPTION observation with reason and evidence and
+an independent approver). `GET /v1/fx-rates` and the override list stay
+readable: past postings reference those rows.
+
+Deviations:
+
+1. **The latest-rate read is new in REF-03.** The spec's read surfaces are
+   GetRate (exact date), GetHistoricalRate and ExplainDerivedCrossRate. A policy
+   that accepts a rate up to N days old would otherwise need up to 2 x (N+1)
+   reads per conversion (64 for AVERAGE). `:latest` is GetRate over the caller's
+   *stated* window: required, never defaulted, direct only, live sets only.
+2. **Treasury is not switched here.** treasury-svc (BNK-10) keeps its own
+   untyped, unsourced rates (`POST /fx/rates`); moving it onto REF-03 is a
+   separate change in that service.
+3. **No caching.** Every conversion reads REF-03, so a corrected rate set is
+   used from the moment it is approved. A slow REF-03 is bounded by the timeout
+   and the breaker, never by serving stale rates.
+
+Switch per environment: shadow clean (`agree="false"` resolved,
+`registry="missing"` zero for rates GL uses) -> 3c migration applied ->
+`FX_RATE_SOURCE_MODE=registry`. Rollback is `shadow` (or `off`): GL's table was
+never changed, but rates approved in REF-03 since the switch are not in it.
 
 ## Reading the shadow (input to 3d)
 

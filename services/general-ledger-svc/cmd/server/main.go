@@ -48,6 +48,7 @@ import (
 	svcmiddleware "zoiko.io/general-ledger-svc/internal/middleware"
 	"zoiko.io/general-ledger-svc/internal/mtls"
 	"zoiko.io/general-ledger-svc/internal/periodgate"
+	"zoiko.io/general-ledger-svc/internal/ref03"
 	"zoiko.io/general-ledger-svc/internal/store"
 	"zoiko.io/general-ledger-svc/internal/telemetry"
 )
@@ -260,17 +261,31 @@ func main() {
 	} else {
 		log.Warn("SNAPSHOT_SIGNING_KEY is not set: balance snapshots cannot be signed until it is")
 	}
-	// REF-03 exchange-rate shadow (FX step 3a): compare every rate the kernel resolves with
-	// tenant-entity-registry-svc. Never changes a conversion.
-	if cfg.FXRateSourceMode == "shadow" {
+	// REF-03 exchange rates. shadow (FX step 3a): compare every rate the kernel resolves with
+	// tenant-entity-registry-svc, never changing a conversion. registry (step 3d): REF-03 is the only rate source.
+	if cfg.FXRateSourceMode != "off" {
 		registryURL, registryHTTP := cfg.TenantRegistryURL, (*http.Client)(nil)
 		if cfg.TenantRegistryMTLSURL != "" && mtlsHTTPClient != nil {
 			registryURL, registryHTTP = cfg.TenantRegistryMTLSURL, mtlsHTTPClient
 		} else {
-			log.Warn("FX rate shadow calls tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one, every comparison is counted as shadow_error (set AUTHZ_MTLS_ENABLED and TENANT_REGISTRY_MTLS_URL)")
+			log.Warn("exchange rates are read from tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one every read is refused (set AUTHZ_MTLS_ENABLED and TENANT_REGISTRY_MTLS_URL)",
+				zap.String("mode", cfg.FXRateSourceMode))
 		}
-		kernelH.WithFXShadow(fxshadow.New(fxshadow.NewClient(strings.TrimRight(registryURL, "/"), registryHTTP),
-			fxshadow.NewMetrics(prometheus.DefaultRegisterer), log, cfg.FXRateShadowTimeout))
+		registryURL = strings.TrimRight(registryURL, "/")
+		switch cfg.FXRateSourceMode {
+		case "shadow":
+			kernelH.WithFXShadow(fxshadow.New(fxshadow.NewClient(registryURL, registryHTTP),
+				fxshadow.NewMetrics(prometheus.DefaultRegisterer), log, cfg.FXRateShadowTimeout))
+		case "registry":
+			hc := &http.Client{Timeout: cfg.FXRateRegistryTimeout}
+			if registryHTTP != nil {
+				clone := *registryHTTP
+				clone.Timeout = cfg.FXRateRegistryTimeout
+				hc = &clone
+			}
+			kernelH.WithFXRegistry(ref03.NewClient(registryURL, hc))
+			log.Warn("FX_RATE_SOURCE_MODE=registry: every conversion takes its rate from REF-03; a rate it does not hold refuses the conversion, and GL's own rate store takes no new rates")
+		}
 	}
 	log.Info("FX rate source configured", zap.String("mode", cfg.FXRateSourceMode))
 	handler.RegisterKernelRoutes(r, kernelH)

@@ -98,12 +98,14 @@ func TestLoad_FXRateSourceMode(t *testing.T) {
 		c.TenantRegistryURL != "http://tenant-entity-registry-svc:8081" {
 		t.Fatalf("defaults: %+v %v", c, err)
 	}
-	t.Setenv("FX_RATE_SOURCE_MODE", " Shadow ")
-	if c, err := config.Load(); err != nil || c.FXRateSourceMode != "shadow" {
-		t.Fatalf("shadow: %v %v", c, err)
+	for raw, want := range map[string]string{" Shadow ": "shadow", "REGISTRY": "registry"} {
+		t.Setenv("FX_RATE_SOURCE_MODE", raw)
+		if c, err := config.Load(); err != nil || c.FXRateSourceMode != want {
+			t.Fatalf("%q: %v %v", raw, c, err)
+		}
 	}
-	// Using the registry's rates is a later step; until then the value is refused, not treated as off.
-	for _, m := range []string{"registry", "enforce", "on", "garbage"} {
+	// A typo is refused, never treated as off.
+	for _, m := range []string{"enforce", "on", "registery", "garbage"} {
 		t.Setenv("FX_RATE_SOURCE_MODE", m)
 		if c, err := config.Load(); err == nil || c != nil {
 			t.Fatalf("FX_RATE_SOURCE_MODE=%q must fail startup", m)
@@ -115,5 +117,16 @@ func TestLoad_FXRateSourceMode(t *testing.T) {
 		if _, err := config.Load(); err == nil {
 			t.Errorf("timeout %q should be rejected", v)
 		}
+	}
+	t.Setenv("FX_RATE_SHADOW_TIMEOUT", "")
+	for _, v := range []string{"abc", "0", "2"} {
+		t.Setenv("FX_RATE_REGISTRY_TIMEOUT", v)
+		if _, err := config.Load(); err == nil {
+			t.Errorf("registry timeout %q should be rejected", v)
+		}
+	}
+	t.Setenv("FX_RATE_REGISTRY_TIMEOUT", "")
+	if c, err := config.Load(); err != nil || c.FXRateRegistryTimeout != 2*time.Second {
+		t.Fatalf("registry timeout default: %v %v", c, err)
 	}
 }

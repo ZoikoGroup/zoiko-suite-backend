@@ -2182,9 +2182,11 @@ services:
       # services/general-ledger-svc/SPEC_DEVIATIONS_REF05.md before enforce.
       PERIOD_GATE_MODE: "off"
       ACCOUNTING_PERIOD_URL: "http://accounting-period-svc:8174"
-      # REF-03 exchange rates (FX step 3a). off = kernel rate store only. shadow
+      # REF-03 exchange rates. off = kernel rate store only. shadow (FX step 3a)
       # = also look each resolved rate up in tenant-entity-registry-svc and
-      # COMPARE (never changes a conversion). See SPEC_DEVIATIONS_REF03.md.
+      # COMPARE (never changes a conversion). registry (3d) = REF-03 is the only
+      # rate source and GL's store takes no new rates; migrate first (3c). See
+      # services/general-ledger-svc/SPEC_DEVIATIONS_REF03.md.
       FX_RATE_SOURCE_MODE: "off"
       TENANT_REGISTRY_URL: "http://tenant-entity-registry-svc:8081"
       DB_HOST: postgres

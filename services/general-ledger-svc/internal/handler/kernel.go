@@ -14,6 +14,7 @@ import (
 	"zoiko.io/general-ledger-svc/internal/fxshadow"
 	"zoiko.io/general-ledger-svc/internal/kernel"
 	svcmiddleware "zoiko.io/general-ledger-svc/internal/middleware"
+	"zoiko.io/general-ledger-svc/internal/ref03"
 )
 
 // Authorization actions of the accounting kernel API. Posting-rule activation is its own action so build, test,
@@ -42,11 +43,14 @@ type KernelHandler struct {
 	fx    kernel.FXSource
 	// fxShadow (FX_RATE_SOURCE_MODE=shadow) compares every resolved rate with REF-03; it never changes the answer.
 	fxShadow *fxshadow.Shadow
-	authz    AuthZClient
-	gate     kernel.PeriodGate
-	signer   kernel.Signer
-	obs      kernel.Observer
-	log      *zap.Logger
+	// fxRegistry (FX_RATE_SOURCE_MODE=registry) makes REF-03 the only rate source; GL's own rate store is not read
+	// and does not accept new rates.
+	fxRegistry ref03.Registry
+	authz      AuthZClient
+	gate       kernel.PeriodGate
+	signer     kernel.Signer
+	obs        kernel.Observer
+	log        *zap.Logger
 }
 
 // NewKernel builds the handler. fx may be nil, in which case a foreign-currency evaluation must carry its fx_basis.
@@ -57,6 +61,12 @@ func NewKernel(svc *kernel.Service, repo kernel.Repo, ref kernel.RefData, units 
 // WithFXShadow wires the REF-03 exchange-rate shadow (FX step 3a). nil (the default) compares nothing.
 func (h *KernelHandler) WithFXShadow(s *fxshadow.Shadow) *KernelHandler {
 	h.fxShadow = s
+	return h
+}
+
+// WithFXRegistry makes REF-03 every conversion's rate source (FX step 3d). It replaces any shadow.
+func (h *KernelHandler) WithFXRegistry(r ref03.Registry) *KernelHandler {
+	h.fxRegistry, h.fxShadow = r, nil
 	return h
 }
 
