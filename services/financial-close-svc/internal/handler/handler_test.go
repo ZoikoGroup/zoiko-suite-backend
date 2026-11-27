@@ -2035,6 +2035,25 @@ func TestLockPeriod_TrialBalanceCompileFails_FailsClosed(t *testing.T) {
 	}
 }
 
+func TestLockPeriod_LedgerDeniesTrialBalance_Returns403(t *testing.T) {
+	s := newStubStore()
+	s.periods["fp-open"] = &domain.FiscalPeriod{
+		FiscalPeriodID: "fp-open",
+		TenantID:       "tenant-abc",
+		LegalEntityID:  "le-1",
+		PeriodName:     "2024-Q1",
+		CloseStatus:    "CLOSE_REVIEW",
+	}
+	r := newRouter(s, &stubAuthZ{}, &stubClients{trialBalErr: domain.ErrGLAccessDenied})
+	rr := doReq(r, http.MethodPost, "/v1/close/periods/fp-open/lock", nil, "principal-1")
+	if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "ledger_access_denied") {
+		t.Fatalf("expected 403 ledger_access_denied, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if s.periods["fp-open"].CloseStatus != "CLOSE_REVIEW" {
+		t.Fatalf("a refused close must not move the period, got %s", s.periods["fp-open"].CloseStatus)
+	}
+}
+
 func TestLockPeriod_EvidenceUploadFails_FailsClosed(t *testing.T) {
 	s := newStubStore()
 	s.periods["fp-open"] = &domain.FiscalPeriod{

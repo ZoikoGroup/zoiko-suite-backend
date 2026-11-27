@@ -164,6 +164,19 @@ func TestCompileTrialBalance_ServerError_ReturnsErrGLServiceUnavailable(t *testi
 	}
 }
 
+// A refusal is not an outage: it must not be reported as "general-ledger-svc unavailable".
+func TestCompileTrialBalance_Forbidden_ReturnsErrGLAccessDenied(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	_, err := newClients(t, srv.URL).CompileTrialBalance(t.Context(), "tenant-1", "le-1", "2026-01", "principal-1")
+	if !errors.Is(err, domain.ErrGLAccessDenied) {
+		t.Fatalf("expected ErrGLAccessDenied, got %v", err)
+	}
+}
+
 // The unposted count is what decides whether a period is blocked, so
 // under-counting it reads as "ready to close".
 func TestGetUnpostedJournalsCount_CountsBothDraftStates(t *testing.T) {

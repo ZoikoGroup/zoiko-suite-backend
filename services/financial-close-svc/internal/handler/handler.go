@@ -1170,6 +1170,10 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 
 	// Step 2: Compile Trial Balance & Generate Evidence (FAIL CLOSED on error)
 	balances, err := h.clients.CompileTrialBalance(r.Context(), tenantID, fp.LegalEntityID, fp.PeriodName, principalID)
+	if errors.Is(err, domain.ErrGLAccessDenied) {
+		writeError(w, http.StatusForbidden, "ledger_access_denied", "cannot compile trial balance: "+err.Error())
+		return
+	}
 	if err != nil {
 		h.log.Error("failed to compile trial balance", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "close_failed", "cannot compile trial balance: "+err.Error())

@@ -1024,6 +1024,7 @@ var (
 	ErrIdentityMissing             = errorString("caller identity missing")
 	ErrReadinessChecksFailed       = errorString("period close blocked: unresolved balance sheet or ledger discrepancies")
 	ErrGLServiceUnavailable        = errorString("general-ledger-svc unavailable")
+	ErrGLAccessDenied              = errorString("general-ledger-svc refused the request: the caller lacks the ledger permission for this step")
 	ErrAPServiceUnavailable        = errorString("accounts-payable-svc unavailable")
 	ErrARServiceUnavailable        = errorString("accounts-receivable-svc unavailable")
 	ErrVaultServiceUnavailable     = errorString("document-vault-svc unavailable")

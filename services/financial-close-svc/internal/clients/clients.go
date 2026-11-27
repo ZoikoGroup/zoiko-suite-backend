@@ -588,6 +588,11 @@ func (c *Clients) compileTrialBalance(ctx context.Context, tenantID, legalEntity
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusForbidden {
+		c.log.Warn("general-ledger-svc denied the trial balance compile to this principal",
+			zap.String("fiscal_period", fiscalPeriod), zap.String("principal_id", principalID))
+		return nil, domain.ErrGLAccessDenied
+	}
 	if resp.StatusCode != http.StatusCreated {
 		c.log.Error("general-ledger-svc refused to compile trial balance",
 			zap.Int("status", resp.StatusCode), zap.String("fiscal_period", fiscalPeriod))
