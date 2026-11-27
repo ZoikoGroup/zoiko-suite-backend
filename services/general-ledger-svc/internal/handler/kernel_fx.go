@@ -11,7 +11,12 @@ import (
 )
 
 // fxSource is where this tenant's exchange rates come from: a configured source, else the kernel's own rate store.
+// With the REF-03 shadow on, every answer is also compared with tenant-entity-registry-svc, never changed by it.
 func (h *KernelHandler) fxSource(tenant string) kernel.FXSource {
+	return h.fxShadow.Wrap(tenant, h.ownFXSource(tenant))
+}
+
+func (h *KernelHandler) ownFXSource(tenant string) kernel.FXSource {
 	if h.fx != nil {
 		return h.fx
 	}

@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -40,6 +41,7 @@ import (
 	svcenvelope "zoiko.io/general-ledger-svc/internal/envelope"
 	"zoiko.io/general-ledger-svc/internal/events"
 	"zoiko.io/general-ledger-svc/internal/evidencereq"
+	"zoiko.io/general-ledger-svc/internal/fxshadow"
 	"zoiko.io/general-ledger-svc/internal/handler"
 	"zoiko.io/general-ledger-svc/internal/health"
 	"zoiko.io/general-ledger-svc/internal/kernel"
@@ -185,8 +187,10 @@ func main() {
 	registerOutboxMetrics(relay, log)
 
 	var authzClient *authz.HTTPClient
+	var mtlsHTTPClient *http.Client // GL's mTLS identity, when provisioned; reused for the REF-03 shadow
 	if cfg.AuthzMTLSEnabled {
-		mtlsHTTPClient, err := mtls.NewClientHTTPClient(context.Background(), cfg.MTLSManagementServiceURL, "general-ledger-svc", platformScopeID)
+		var err error
+		mtlsHTTPClient, err = mtls.NewClientHTTPClient(context.Background(), cfg.MTLSManagementServiceURL, "general-ledger-svc", platformScopeID)
 		if err != nil {
 			log.Fatal("mtls: failed to provision client identity", zap.Error(err))
 		}
@@ -256,6 +260,19 @@ func main() {
 	} else {
 		log.Warn("SNAPSHOT_SIGNING_KEY is not set: balance snapshots cannot be signed until it is")
 	}
+	// REF-03 exchange-rate shadow (FX step 3a): compare every rate the kernel resolves with
+	// tenant-entity-registry-svc. Never changes a conversion.
+	if cfg.FXRateSourceMode == "shadow" {
+		registryURL, registryHTTP := cfg.TenantRegistryURL, (*http.Client)(nil)
+		if cfg.TenantRegistryMTLSURL != "" && mtlsHTTPClient != nil {
+			registryURL, registryHTTP = cfg.TenantRegistryMTLSURL, mtlsHTTPClient
+		} else {
+			log.Warn("FX rate shadow calls tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one, every comparison is counted as shadow_error (set AUTHZ_MTLS_ENABLED and TENANT_REGISTRY_MTLS_URL)")
+		}
+		kernelH.WithFXShadow(fxshadow.New(fxshadow.NewClient(strings.TrimRight(registryURL, "/"), registryHTTP),
+			fxshadow.NewMetrics(prometheus.DefaultRegisterer), log, cfg.FXRateShadowTimeout))
+	}
+	log.Info("FX rate source configured", zap.String("mode", cfg.FXRateSourceMode))
 	handler.RegisterKernelRoutes(r, kernelH)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────

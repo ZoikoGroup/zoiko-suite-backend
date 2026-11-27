@@ -87,3 +87,33 @@ func TestLoad_BadShadowTimeoutRejected(t *testing.T) {
 		t.Fatalf("got %v %v", c, err)
 	}
 }
+
+func TestLoad_FXRateSourceMode(t *testing.T) {
+	t.Setenv("EVENT_RESIDENCY_REGION", "uk")
+	t.Setenv("FX_RATE_SOURCE_MODE", "")
+	t.Setenv("FX_RATE_SHADOW_TIMEOUT", "")
+	t.Setenv("TENANT_REGISTRY_URL", "")
+	c, err := config.Load()
+	if err != nil || c.FXRateSourceMode != "off" || c.FXRateShadowTimeout != 300*time.Millisecond ||
+		c.TenantRegistryURL != "http://tenant-entity-registry-svc:8081" {
+		t.Fatalf("defaults: %+v %v", c, err)
+	}
+	t.Setenv("FX_RATE_SOURCE_MODE", " Shadow ")
+	if c, err := config.Load(); err != nil || c.FXRateSourceMode != "shadow" {
+		t.Fatalf("shadow: %v %v", c, err)
+	}
+	// Using the registry's rates is a later step; until then the value is refused, not treated as off.
+	for _, m := range []string{"registry", "enforce", "on", "garbage"} {
+		t.Setenv("FX_RATE_SOURCE_MODE", m)
+		if c, err := config.Load(); err == nil || c != nil {
+			t.Fatalf("FX_RATE_SOURCE_MODE=%q must fail startup", m)
+		}
+	}
+	t.Setenv("FX_RATE_SOURCE_MODE", "shadow")
+	for _, v := range []string{"abc", "0", "-1ms", "300"} {
+		t.Setenv("FX_RATE_SHADOW_TIMEOUT", v)
+		if _, err := config.Load(); err == nil {
+			t.Errorf("timeout %q should be rejected", v)
+		}
+	}
+}

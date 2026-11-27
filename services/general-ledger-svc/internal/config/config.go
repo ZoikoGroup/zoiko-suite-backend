@@ -78,6 +78,18 @@ type Config struct {
 	// PeriodGateEnforceTimeout (PERIOD_GATE_ENFORCE_TIMEOUT, default 2s) bounds each binding resolve call
 	// in enforce mode; a call that runs out refuses the posting (503).
 	PeriodGateEnforceTimeout time.Duration
+
+	// FXRateSourceMode (FX_RATE_SOURCE_MODE) is the REF-03 exchange-rate cutover mode: "off" (default: the
+	// kernel's own rate store only) or "shadow" (each resolved rate is also looked up in tenant-entity-registry-svc
+	// and compared; never changes a conversion). Anything else fails startup.
+	FXRateSourceMode string
+	// TenantRegistryURL is tenant-entity-registry-svc, owner of REF-03 exchange rates. TenantRegistryMTLSURL
+	// (TENANT_REGISTRY_MTLS_URL) is its mTLS listener: used, when set, with GL's mTLS identity (AUTHZ_MTLS_ENABLED),
+	// because the registry's identity gate refuses unverified callers outside local.
+	TenantRegistryURL     string
+	TenantRegistryMTLSURL string
+	// FXRateShadowTimeout (FX_RATE_SHADOW_TIMEOUT, default 300ms) bounds one shadow comparison.
+	FXRateShadowTimeout time.Duration
 }
 
 // DBConfig holds PostgreSQL connection parameters.
@@ -119,6 +131,18 @@ func Load() (*Config, error) {
 			return nil, fmt.Errorf("PERIOD_GATE_SHADOW_TIMEOUT %q must be a positive duration such as 300ms", v)
 		}
 		timeout = d
+	}
+	fxMode, err := ParseFXRateSourceMode(os.Getenv("FX_RATE_SOURCE_MODE"))
+	if err != nil {
+		return nil, err
+	}
+	fxTimeout := 300 * time.Millisecond
+	if v := strings.TrimSpace(os.Getenv("FX_RATE_SHADOW_TIMEOUT")); v != "" {
+		d, perr := time.ParseDuration(v)
+		if perr != nil || d <= 0 {
+			return nil, fmt.Errorf("FX_RATE_SHADOW_TIMEOUT %q must be a positive duration such as 300ms", v)
+		}
+		fxTimeout = d
 	}
 	enforceTimeout := 2 * time.Second
 	if v := strings.TrimSpace(os.Getenv("PERIOD_GATE_ENFORCE_TIMEOUT")); v != "" {
@@ -168,6 +192,10 @@ func Load() (*Config, error) {
 		SnapshotSigningKeyID:           env("SNAPSHOT_SIGNING_KEY_ID", "k1"),
 		PeriodGateShadowTimeout:        timeout,
 		PeriodGateEnforceTimeout:       enforceTimeout,
+		FXRateSourceMode:               fxMode,
+		TenantRegistryURL:              env("TENANT_REGISTRY_URL", "http://tenant-entity-registry-svc:8081"),
+		TenantRegistryMTLSURL:          os.Getenv("TENANT_REGISTRY_MTLS_URL"),
+		FXRateShadowTimeout:            fxTimeout,
 	}, nil
 }
 
@@ -188,6 +216,19 @@ func envInt(key string, def int) int {
 		return def
 	}
 	return n
+}
+
+// ParseFXRateSourceMode validates FX_RATE_SOURCE_MODE: "off" (also when unset) or "shadow". Using the registry's
+// rates for conversions is a later step (FX 3d) and is not accepted yet, rather than silently treated as off.
+func ParseFXRateSourceMode(raw string) (string, error) {
+	switch m := strings.ToLower(strings.TrimSpace(raw)); m {
+	case "", "off":
+		return "off", nil
+	case "shadow":
+		return m, nil
+	default:
+		return "", fmt.Errorf("invalid FX_RATE_SOURCE_MODE %q: allowed values are off or shadow", raw)
+	}
 }
 
 // ParsePeriodGateMode validates PERIOD_GATE_MODE: "off" (also when unset),
