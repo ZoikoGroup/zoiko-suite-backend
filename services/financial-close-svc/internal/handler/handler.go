@@ -1210,6 +1210,17 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 
 	now := time.Now().UTC()
 
+	// REF-05 phase 3: the period authority decides first. A refusal returns before anything is written
+	// here, and the deferred block lifts any kernel seal this request took. A local failure after REF-05
+	// accepted is repaired by retrying the same command: REF-05 then reports the step already in place.
+	if h.periodAuthority() {
+		if err := h.authorityLock(r.Context(), tenantID, correlationID, principalID, fp, docID, blockingIssues); err != nil {
+			h.log.Warn("period authority did not accept the close", zap.String("period_id", id), zap.Error(err))
+			writeAuthorityErr(w, err)
+			return
+		}
+	}
+
 	// Update DB record lock state. The transition re-checks the state under a
 	// row lock, so a concurrent transition between the check above and here
 	// is refused rather than overwritten.

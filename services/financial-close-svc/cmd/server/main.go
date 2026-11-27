@@ -234,15 +234,21 @@ func main() {
 	if cfg.PeriodMirrorReopenWindowAdjusted {
 		log.Warn("PERIOD_MIRROR_REOPEN_WINDOW unusable or above the REF-05 maximum; using", zap.Duration("window", cfg.PeriodMirrorReopenWindow))
 	}
+	if cfg.PeriodAuthoritative {
+		log.Warn("REF-05 is the period authority: every soft close, hard close, reclose and reopen is refused unless accounting-period-svc accepts it first")
+	}
 	log.Info("REF-05 period mirror",
 		zap.Bool("enabled", cfg.PeriodMirrorEnabled),
+		zap.Bool("authoritative", cfg.PeriodAuthoritative),
 		zap.String("accounting_period_url", cfg.AccountingPeriodURL),
 		zap.Duration("reopen_window", cfg.PeriodMirrorReopenWindow),
 		zap.Strings("workflow_ref_callers", cfg.WorkflowRefCallers))
 	periodMirror := periodmirror.New(periodmirror.Config{
-		Enabled:      cfg.PeriodMirrorEnabled,
-		BaseURL:      strings.TrimRight(cfg.AccountingPeriodURL, "/"),
-		ReopenWindow: cfg.PeriodMirrorReopenWindow,
+		Enabled:         cfg.PeriodMirrorEnabled,
+		Authoritative:   cfg.PeriodAuthoritative,
+		BaseURL:         strings.TrimRight(cfg.AccountingPeriodURL, "/"),
+		ReopenWindow:    cfg.PeriodMirrorReopenWindow,
+		MaxReopenWindow: config.MaxPeriodMirrorReopenWindow,
 	}, pgStore, nil, periodmirror.NewMetrics(prometheus.DefaultRegisterer), log)
 
 	h := handler.New(pgStore, clientsWrapper, clientsWrapper, []byte(cfg.CloseSigningKey), log).

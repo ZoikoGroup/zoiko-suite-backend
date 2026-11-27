@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -29,6 +30,8 @@ type WorkflowRefReader interface {
 // caller's operation; failures are logged and counted inside.
 type PeriodMirror interface {
 	Enabled() bool
+	Authoritative() bool
+	ReopenLimit() time.Duration
 	MirrorLock(ctx context.Context, req periodmirror.Request) []domain.MirrorActionResult
 	MirrorSoftClose(ctx context.Context, req periodmirror.Request) []domain.MirrorActionResult
 	MirrorReopen(ctx context.Context, req periodmirror.Request) []domain.MirrorActionResult
@@ -101,9 +104,68 @@ func (h *Handler) GetWorkflowRef(w http.ResponseWriter, r *http.Request) {
 
 // ── mirror hooks ────────────────────────────────────────────────────────────────
 
+// periodAuthority reports REF-05 phase 3: REF-05 decides, and the local transition follows it.
+func (h *Handler) periodAuthority() bool { return h.mirror != nil && h.mirror.Authoritative() }
+
+// commandAuthority runs one REF-05 operation in authoritative mode and returns its verdict. A panic
+// is a refusal to decide, never an acceptance.
+func (h *Handler) commandAuthority(op func() []domain.MirrorActionResult) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			h.log.Error("REF-05 period authority call panicked; the period command is refused", zap.Any("panic", rec))
+			err = &periodmirror.AuthorityError{Command: "period command", Reason: "internal_error", Unavailable: true}
+		}
+	}()
+	return periodmirror.Verdict(op())
+}
+
+// writeAuthorityErr answers 409 when REF-05 refused the command and 503 when it could not be asked.
+func writeAuthorityErr(w http.ResponseWriter, err error) {
+	var ae *periodmirror.AuthorityError
+	if errors.As(err, &ae) && !ae.Unavailable {
+		writeError(w, http.StatusConflict, "period_authority_refused", ae.Error())
+		return
+	}
+	writeError(w, http.StatusServiceUnavailable, "period_authority_unavailable", err.Error())
+}
+
+// authoritySoftClose commands REF-05's SOFT_CLOSE before the local soft close, as the soft-closer.
+func (h *Handler) authoritySoftClose(ctx context.Context, tenantID, correlationID, principalID string, fp *domain.FiscalPeriod) error {
+	return h.commandAuthority(func() []domain.MirrorActionResult {
+		return h.mirror.MirrorSoftClose(ctx, periodmirror.Request{
+			TenantID: tenantID, CorrelationID: correlationID, Principal: principalID, Period: *fp,
+			SoftClosePrincipal: principalID, EvidenceDocumentID: derefString(fp.EvidenceDocumentID),
+		})
+	})
+}
+
+// authorityLock commands REF-05's HARD_CLOSE (or RECLOSE) before the local close. Any SOFT_CLOSE still
+// missing there is sent as the recorded soft-closer.
+func (h *Handler) authorityLock(ctx context.Context, tenantID, correlationID, principalID string, fp *domain.FiscalPeriod, evidenceDocID string, blockingIssues []string) error {
+	return h.commandAuthority(func() []domain.MirrorActionResult {
+		return h.mirror.MirrorLock(ctx, periodmirror.Request{
+			TenantID: tenantID, CorrelationID: correlationID, Principal: principalID, Period: *fp,
+			SoftClosePrincipal: h.recordedPrincipal(ctx, fp.FiscalPeriodID, domain.PeriodSoftClose),
+			EvidenceDocumentID: evidenceDocID,
+			Readiness:          &periodmirror.ReadinessSnapshot{IsReady: len(blockingIssues) == 0, BlockingIssues: blockingIssues},
+		})
+	})
+}
+
+// authorityReopen commands REF-05's AUTHORIZE_REOPEN before the local approval, expiring when the
+// approved local reopen does.
+func (h *Handler) authorityReopen(ctx context.Context, tenantID, correlationID, principalID string, fp domain.FiscalPeriod, reason string, until time.Time) error {
+	return h.commandAuthority(func() []domain.MirrorActionResult {
+		return h.mirror.MirrorReopen(ctx, periodmirror.Request{
+			TenantID: tenantID, CorrelationID: correlationID, Principal: principalID, Period: fp,
+			EvidenceDocumentID: derefString(fp.EvidenceDocumentID), Reason: reason, ReopenUntil: &until,
+		})
+	})
+}
+
 // mirrorLock runs after a successful local lock. It cannot fail the lock.
 func (h *Handler) mirrorLock(ctx context.Context, tenantID, correlationID, principalID string, fp *domain.FiscalPeriod, evidenceDocID string, blockingIssues []string) {
-	if !h.mirrorOn() {
+	if !h.mirrorOn() || h.periodAuthority() {
 		return
 	}
 	defer h.recoverMirror()
@@ -118,7 +180,7 @@ func (h *Handler) mirrorLock(ctx context.Context, tenantID, correlationID, princ
 // mirrorSoftClose runs after a successful local soft close, as the human who soft-closed.
 // It cannot fail the soft close.
 func (h *Handler) mirrorSoftClose(ctx context.Context, tenantID, correlationID, principalID string, fp *domain.FiscalPeriod) {
-	if !h.mirrorOn() || fp == nil {
+	if !h.mirrorOn() || h.periodAuthority() || fp == nil {
 		return
 	}
 	defer h.recoverMirror()
@@ -139,16 +201,25 @@ func (h *Handler) recordedPrincipal(ctx context.Context, fiscalPeriodID, toState
 	return p
 }
 
-// mirrorReopen runs after a successful local reopen. It cannot fail the reopen.
-func (h *Handler) mirrorReopen(ctx context.Context, tenantID, correlationID, principalID string, fp domain.FiscalPeriod, evidenceDocID, reason string) {
-	if !h.mirrorOn() {
+// mirrorReopen runs after a successful local reopen approval, expiring with the approved window.
+// It cannot fail the reopen.
+func (h *Handler) mirrorReopen(ctx context.Context, tenantID, correlationID, principalID string, fp domain.FiscalPeriod, evidenceDocID, reason string, until time.Time) {
+	if !h.mirrorOn() || h.periodAuthority() {
 		return
 	}
 	defer h.recoverMirror()
 	h.mirror.MirrorReopen(ctx, periodmirror.Request{
 		TenantID: tenantID, CorrelationID: correlationID, Principal: principalID, Period: fp,
-		EvidenceDocumentID: evidenceDocID, Reason: reason,
+		EvidenceDocumentID: evidenceDocID, Reason: reason, ReopenUntil: &until,
 	})
+}
+
+// authorityReopenLimit is the longest reopen the period authority will grant, or 0 when this service decides.
+func (h *Handler) authorityReopenLimit() time.Duration {
+	if !h.periodAuthority() {
+		return 0
+	}
+	return h.mirror.ReopenLimit()
 }
 
 // recoverMirror is the last line of the "never fails the local operation" rule.

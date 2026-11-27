@@ -125,6 +125,9 @@ type Config struct {
 	// outbound write path; PeriodMirrorModeInvalid records that it happened.
 	PeriodMirrorEnabled     bool
 	PeriodMirrorModeInvalid bool
+	// PeriodAuthoritative is PERIOD_SERVICE_MIRROR=authoritative: REF-05 decides period state and
+	// every close step is refused unless accounting-period-svc accepts it first.
+	PeriodAuthoritative bool
 	// AccountingPeriodURL is accounting-period-svc (REF-05).
 	AccountingPeriodURL string
 	// PeriodMirrorReopenWindow is how long a mirrored AUTHORIZE_REOPEN stays
@@ -201,7 +204,7 @@ func Load() (*Config, error) {
 			kernelRequired = append(kernelRequired, t)
 		}
 	}
-	mirrorOn, mirrorInvalid := normalizeMirrorMode(os.Getenv("PERIOD_SERVICE_MIRROR"))
+	mirrorOn, mirrorAuthoritative, mirrorInvalid := normalizeMirrorMode(os.Getenv("PERIOD_SERVICE_MIRROR"))
 	reopenWindow, reopenAdjusted := normalizeReopenWindow(os.Getenv("PERIOD_MIRROR_REOPEN_WINDOW"))
 	subledgerMode, subledgerModeInvalid := normalizeSubledgerControlGateMode(os.Getenv("SUBLEDGER_CONTROL_GATE_MODE"))
 	bankReconMode, bankReconModeInvalid := normalizeSubledgerControlGateMode(os.Getenv("BANK_RECON_GATE_MODE"))
@@ -261,6 +264,7 @@ func Load() (*Config, error) {
 		KernelRequiredReconciliations: kernelRequired,
 
 		PeriodMirrorEnabled:              mirrorOn,
+		PeriodAuthoritative:              mirrorAuthoritative,
 		PeriodMirrorModeInvalid:          mirrorInvalid,
 		AccountingPeriodURL:              env("ACCOUNTING_PERIOD_URL", "http://accounting-period-svc:8174"),
 		PeriodMirrorReopenWindow:         reopenWindow,
@@ -294,16 +298,19 @@ func normalizeCloseGateMode(raw string) (mode string, invalid bool) {
 	}
 }
 
-// normalizeMirrorMode maps PERIOD_SERVICE_MIRROR to on/off. Only "on" turns the
-// mirror on; unset/"off" is off; anything else is off AND reported invalid.
-func normalizeMirrorMode(raw string) (on bool, invalid bool) {
+// normalizeMirrorMode maps PERIOD_SERVICE_MIRROR. "on" is the best-effort mirror (phase 1);
+// "authoritative" makes REF-05 decide period state (phase 3) and implies on. Unset/"off" is off;
+// anything else is off AND reported invalid, so a typo never switches on a write path.
+func normalizeMirrorMode(raw string) (on, authoritative, invalid bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "off":
-		return false, false
+		return false, false, false
 	case "on":
-		return true, false
+		return true, false, false
+	case "authoritative":
+		return true, true, false
 	default:
-		return false, true
+		return false, false, true
 	}
 }
 

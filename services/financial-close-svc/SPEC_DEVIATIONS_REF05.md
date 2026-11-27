@@ -1,18 +1,20 @@
-# REF-05 cutover, phase 1 - financial-close-svc notes
+# REF-05 cutover, phases 1 and 3 - financial-close-svc notes
 
-Scope: financial-close-svc (ACC-14) stays AUTHORITATIVE for period state. Phase 1
-adds (a) the provenance endpoint REF-05 calls back and (b) a best-effort
-dual-write mirror of lock/reopen into accounting-period-svc (REF-05). Nothing here
-changes live behaviour with the defaults. `GetPeriodStatus` still fails OPEN for an
-unregistered period (phase 4 changes that, with separate sign-off).
+Scope: phase 1 (`PERIOD_SERVICE_MIRROR=on`) keeps financial-close-svc (ACC-14)
+AUTHORITATIVE for period state and adds (a) the provenance endpoint REF-05 calls
+back and (b) a best-effort dual-write mirror of soft close / hard close / reopen
+into accounting-period-svc (REF-05). Phase 3 (`PERIOD_SERVICE_MIRROR=authoritative`)
+makes REF-05 the authority: see "Phase 3" below. Nothing here changes live
+behaviour with the defaults. `GetPeriodStatus` still fails OPEN for an
+unregistered period (phase 4 changes that).
 
 ## Flags (all default to the safe state)
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PERIOD_SERVICE_MIRROR` | `off` | `on` enables the mirror and the replay endpoint. Any other value is treated as `off` (and logged). |
+| `PERIOD_SERVICE_MIRROR` | `off` | `on` enables the mirror and the replay endpoint (phase 1). `authoritative` additionally makes REF-05 decide every close step (phase 3). Any other value is treated as `off` (and logged). |
 | `ACCOUNTING_PERIOD_URL` | `http://accounting-period-svc:8174` | REF-05 base URL. |
-| `PERIOD_MIRROR_REOPEN_WINDOW` | `24h` | `expires_at` of a mirrored AUTHORIZE_REOPEN = now + this. Clamped to 72h (REF-05 `REOPEN_MAX_WINDOW` default); unparseable or <= 0 -> 24h. Logged at startup when adjusted. |
+| `PERIOD_MIRROR_REOPEN_WINDOW` | `24h` | Fallback `expires_at` (now + this) for an AUTHORIZE_REOPEN with no approved window. ACC-14 reopens always carry `reopen_until`, which is used instead. Clamped to 72h (REF-05 `REOPEN_MAX_WINDOW` default); unparseable or <= 0 -> 24h. Logged at startup when adjusted. |
 | `WORKFLOW_REF_CALLERS` | `accounting-period-svc` | Comma list of `X-Workload-Id` values allowed to call `GET /v1/close/workflow-refs/{ref}`. Empty list refuses everyone. |
 
 ## Decisions and deviations
@@ -30,10 +32,19 @@ unregistered period (phase 4 changes that, with separate sign-off).
    the same rule. Each human who performs a step needs REF-05's
    `PERIOD_STATE_COMMAND` (the "REF-04/05 Period Maker/Checker" roles).
 2. **Prerequisite grants.** REF-05 authorizes `PERIOD_STATE_COMMAND` on the actor
-   of every command: both the workload `financial-close-svc` and every human who
-   locks/reopens/replays need that grant in authorization-svc, or each mirrored
-   step fails closed (counted as `forbidden`).
-3. **Reopen scope.** The reopen is mirrored with `reopen_scope: {}` = the entire
+   of every command: every human who soft-closes, hard-closes, approves a reopen
+   or replays needs that grant in authorization-svc, or the step fails closed
+   (counted as `forbidden`; in phase 3 the command itself is refused). The
+   workload `financial-close-svc` needs it only for pre-state-machine periods
+   with no recorded soft-closer.
+3. **Reopen window.** The AUTHORIZE_REOPEN `expires_at` is the approved
+   `reopen_until` of the ACC-14 reopen request, so both authorities close the
+   window at the same instant. ACC-14 allows up to 30 days; REF-05 refuses past
+   its `REOPEN_MAX_WINDOW` (72h). In phase 1 the mirrored window is clamped to
+   72h (logged; the shadow gate then reports the remainder as a disagreement).
+   In phase 3 a reopen request past 72h is refused up front with 400
+   `invalid_reopen_window`, since REF-05 could never authorize it.
+3a. **Reopen scope.** The reopen is mirrored with `reopen_scope: {}` = the entire
    period (REF-05 requires book/module scope to equal the period's own; an empty
    scope only matches entity-wide periods - a scoped period fails with
    `context_invalid`/`rejected`). ACC-14 has no scoped reopen, so none is invented.
@@ -91,6 +102,34 @@ unregistered period (phase 4 changes that, with separate sign-off).
     nothing creates REJECTED rows yet. REF-05 treats any non-APPROVED as
     `SOURCE_UNVERIFIED`.
 
+## Phase 3: `PERIOD_SERVICE_MIRROR=authoritative`
+
+REF-05 decides; ACC-14 follows. Each step is commanded in REF-05 *before* the
+local transition, and the local transition happens only if REF-05 accepted it:
+
+| ACC-14 command | REF-05 first | On refusal / no answer |
+|---|---|---|
+| `POST .../soft-close` | SOFT_CLOSE as the soft-closer | period stays OPEN |
+| `POST .../hard-close` (`/lock`) | any missing SOFT_CLOSE (as the recorded soft-closer), then HARD_CLOSE (or RECLOSE) as the certifier | period stays in CLOSE_REVIEW; no close evidence; the kernel seal is lifted again |
+| `POST /v1/close/reopen-requests/{id}/approve` | AUTHORIZE_REOPEN as the approver, `expires_at` = `reopen_until` | request stays pending; period stays closed; the kernel seal is untouched |
+
+- **Verdict.** A command is accepted only when every REF-05 step reports
+  `applied` or `skipped` (already in place). A refusal (forbidden, SoD,
+  invalid transition, version conflict, source unverified, period not found,
+  ...) answers **409 `period_authority_refused`**. Failing to reach a decision
+  (unreachable, timeout, 5xx, bad response, ref store, readiness unavailable)
+  answers **503 `period_authority_unavailable`**. No results, or a panic in the
+  call, is treated as unavailable, never as acceptance.
+- **Retries converge.** If REF-05 accepted but the local commit then failed, the
+  retry finds the step already in place in REF-05 (`skipped`) and completes the
+  local transition. The reverse (local ahead of REF-05) cannot happen in this mode.
+- **Close review** and **reject reopen** have no REF-05 counterpart and are not
+  sent there.
+- The post-hoc mirror hooks do nothing in this mode (no double commands).
+- **Rollback** to `on` is a flag change: the local transition again happens first
+  and REF-05 is mirrored best-effort. Periods closed while authoritative are
+  already in step in both services.
+
 ## Known risks
 
 - The workflow-ref endpoint is a GET. Under the default `write-strict` envelope
@@ -101,5 +140,9 @@ unregistered period (phase 4 changes that, with separate sign-off).
   was not changed here.
 - The callback is authenticated only by the `X-Workload-Id` header (no mTLS in this
   path), the same trust model as the rest of the internal estate.
-- REF-05 itself is not yet end-to-end tested against a real instance: the mirror
-  was tested against an `httptest` stub written from REF-05's code and openapi.
+- Unit tests run against an `httptest` stub written from REF-05's code and
+  openapi. Phase 1 was also run end to end against real accounting-period-svc,
+  fiscal-calendar-svc, authorization-svc and general-ledger-svc instances
+  (soft close and hard close attributed to different humans, GL shadow gate in
+  agreement). In phase 3, REF-05 availability becomes a hard dependency of
+  closing and reopening a period.

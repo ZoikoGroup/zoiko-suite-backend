@@ -234,11 +234,12 @@ type mirrorEnv struct {
 }
 
 type mirrorOpts struct {
-	enabled    bool
-	window     time.Duration
-	perRequest time.Duration
-	total      time.Duration
-	ref05State string
+	enabled       bool
+	authoritative bool
+	window        time.Duration
+	perRequest    time.Duration
+	total         time.Duration
+	ref05State    string
 }
 
 func newMirrorEnv(t *testing.T, o mirrorOpts) *mirrorEnv {
@@ -266,7 +267,7 @@ func newMirrorEnv(t *testing.T, o mirrorOpts) *mirrorEnv {
 
 	stub := newRef05Stub(t, fcs.URL, o.ref05State)
 	mirror = periodmirror.New(periodmirror.Config{
-		Enabled: o.enabled, BaseURL: stub.srv.URL, ReopenWindow: o.window,
+		Enabled: o.enabled || o.authoritative, Authoritative: o.authoritative, BaseURL: stub.srv.URL, ReopenWindow: o.window,
 		Timeout: o.total, PerRequestTimeout: o.perRequest,
 	}, store, nil, periodmirror.NewMetrics(reg), zap.NewNop())
 	h.SetPeriodMirror(mirror)
@@ -477,12 +478,14 @@ func TestWorkflowRef_ReadOnlyNoSideEffects(t *testing.T) {
 	}
 }
 
-// ── lock: mirror off ─────────────────────────────────────────────────────────
+// ── hard close: mirror off ───────────────────────────────────────────────────
+//
+// These tests drive the six-state close: a period in CLOSE_REVIEW, soft-closed and reviewed
+// by preparer-1 (reviewPeriod), hard-closed (/lock is its alias) by principal-1.
 
 func TestLock_MirrorOff_NoOutboundCalls(t *testing.T) {
-	skipREF05MirrorRebase(t)
 	e := newMirrorEnv(t, mirrorOpts{enabled: false})
-	e.addPeriod("fp-open", "OPEN")
+	e.reviewPeriod("fp-open")
 	rr := lockPeriodReq(e, "fp-open")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 got %d: %s", rr.Code, rr.Body.String())
@@ -493,28 +496,52 @@ func TestLock_MirrorOff_NoOutboundCalls(t *testing.T) {
 	if len(e.store.all()) != 0 {
 		t.Fatal("mirror off must not write workflow refs")
 	}
-	if e.store.periods["fp-open"].CloseStatus != "LOCKED" {
-		t.Fatal("local lock must still happen")
+	if e.store.periods["fp-open"].CloseStatus != domain.PeriodHardClosed {
+		t.Fatal("local hard close must still happen")
 	}
 }
 
 func TestLock_NoMirrorWired_Works(t *testing.T) {
-	skipREF05MirrorRebase(t)
 	s := newStubStore()
-	s.periods["fp"] = &domain.FiscalPeriod{FiscalPeriodID: "fp", TenantID: testTenantID, LegalEntityID: "le-1", PeriodName: "p", CloseStatus: "OPEN"}
-	r := newRouter(s, &stubAuthZ{}, &stubClients{})
+	s.periods["fp"] = &domain.FiscalPeriod{FiscalPeriodID: "fp", TenantID: testTenantID, LegalEntityID: "le-1",
+		PeriodName: "2026-10", PeriodStart: octStart, PeriodEnd: octEnd, CloseStatus: domain.PeriodCloseReview}
+	s.transitions = append(s.transitions, domain.PeriodTransition{FiscalPeriodID: "fp", ToState: domain.PeriodSoftClose, PrincipalID: "preparer-1"})
+	bothMatched(s)
+	r := newRouter(s, &stubAuthZ{}, closeClients())
 	if rr := doReq(r, http.MethodPost, "/v1/close/periods/fp/lock", nil, "p1"); rr.Code != http.StatusOK {
-		t.Fatalf("got %d", rr.Code)
+		t.Fatalf("got %d: %s", rr.Code, rr.Body.String())
 	}
 }
 
+// requestReopen files a reopen request for id as requester-1 and returns its id.
+func requestReopen(t *testing.T, e *mirrorEnv, id string, until time.Time) string {
+	t.Helper()
+	rr := doReqAs(e.router, http.MethodPost, "/v1/close/periods/"+id+"/reopen-requests",
+		domain.RequestReopenRequest{Reason: "AP accrual misstatement", ReopenUntil: until}, "requester-1", testTenantID)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("reopen request: %d %s", rr.Code, rr.Body.String())
+	}
+	var created domain.ReopenRequest
+	decodeInto(t, rr.Body.Bytes(), &created)
+	return created.RequestID
+}
+
+func approveReopen(e *mirrorEnv, requestID, approver string) *httptest.ResponseRecorder {
+	return doReqAs(e.router, http.MethodPost, "/v1/close/reopen-requests/"+requestID+"/approve", nil, approver, testTenantID)
+}
+
+// hardClosedPeriod is a HARD_CLOSED period whose close evidence is doc-1.
+func (e *mirrorEnv) hardClosedPeriod(id string) {
+	fp := e.addPeriod(id, domain.PeriodHardClosed)
+	fp.EvidenceDocumentID = strPtr("doc-1")
+}
+
 func TestMirrorOff_ReopenAndReplay(t *testing.T) {
-	skipREF05MirrorRebase(t)
 	e := newMirrorEnv(t, mirrorOpts{enabled: false})
-	e.addPeriod("fp-locked", "LOCKED")
-	rr := doReq(e.router, http.MethodPost, "/v1/close/periods/fp-locked/reopen", domain.ReopenPeriodRequest{Reason: "fix"}, "principal-1")
+	e.hardClosedPeriod("fp-locked")
+	rr := approveReopen(e, requestReopen(t, e, "fp-locked", time.Now().Add(6*time.Hour)), "principal-9")
 	if rr.Code != http.StatusOK {
-		t.Fatalf("reopen: %d %s", rr.Code, rr.Body.String())
+		t.Fatalf("approve: %d %s", rr.Code, rr.Body.String())
 	}
 	if len(e.stub.snapshot()) != 0 {
 		t.Fatal("no outbound calls expected with mirror off")
@@ -525,20 +552,19 @@ func TestMirrorOff_ReopenAndReplay(t *testing.T) {
 	}
 }
 
-// ── lock: mirror on ──────────────────────────────────────────────────────────
+// ── hard close: mirror on ────────────────────────────────────────────────────
 
 func TestLock_MirrorOn_FullSequence(t *testing.T) {
-	skipREF05MirrorRebase(t)
 	e := newMirrorEnv(t, mirrorOpts{enabled: true})
-	e.addPeriod("fp-open", "OPEN")
+	e.reviewPeriod("fp-open")
 
-	rr := doReqAs(e.router, http.MethodPost, "/v1/close/periods/fp-open/lock", nil, "principal-1", testTenantID)
+	rr := lockPeriodReq(e, "fp-open")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 got %d: %s", rr.Code, rr.Body.String())
 	}
 	var resp domain.PeriodLockResponse
 	_ = json.Unmarshal(rr.Body.Bytes(), &resp)
-	if resp.CloseStatus != "LOCKED" {
+	if resp.CloseStatus != domain.PeriodHardClosed {
 		t.Fatalf("local result must be unchanged, got %+v", resp)
 	}
 
@@ -547,6 +573,8 @@ func TestLock_MirrorOn_FullSequence(t *testing.T) {
 	for _, c := range calls {
 		seq = append(seq, c.Method+" "+c.Path)
 	}
+	// REF-05 never saw this period's soft close (the fixture skipped the API), so the hard close
+	// catches it up first: soft, then hard.
 	wantSeq := []string{
 		"GET /v1/accounting-periods:resolve",
 		"POST /v1/accounting-periods/" + e.stub.periodID + ":request-soft-close",
@@ -560,7 +588,7 @@ func TestLock_MirrorOn_FullSequence(t *testing.T) {
 	// resolve: entity, the period START date, purpose=read, tenant + workload only.
 	for _, i := range []int{0, 2} {
 		q := calls[i].Query
-		if q.Get("legal_entity_id") != "le-1" || q.Get("date") != "2026-07-01" || q.Get("purpose") != "read" {
+		if q.Get("legal_entity_id") != "le-1" || q.Get("date") != octStart.Format("2006-01-02") || q.Get("purpose") != "read" {
 			t.Errorf("resolve query wrong: %v", q)
 		}
 		if calls[i].Header.Get("X-Tenant-Id") != testTenantID || calls[i].Header.Get("X-Workload-Id") != "financial-close-svc" {
@@ -574,13 +602,13 @@ func TestLock_MirrorOn_FullSequence(t *testing.T) {
 	}
 	soft, hard := calls[1], calls[3]
 
-	// Soft close: attributed to the WORKLOAD (no human principal header).
-	if soft.Header.Get("X-Principal-Id") != "" {
-		t.Errorf("soft close must not carry the human principal, got %q", soft.Header.Get("X-Principal-Id"))
+	// Each step is requested by the human who performed it in ACC-14: REF-05 refuses a hard close
+	// requested by the soft-closer, so the two must differ.
+	if soft.Header.Get("X-Principal-Id") != "preparer-1" {
+		t.Errorf("soft close must carry the recorded soft-closer, got %q", soft.Header.Get("X-Principal-Id"))
 	}
-	// Hard close: the human principal.
 	if hard.Header.Get("X-Principal-Id") != "principal-1" {
-		t.Errorf("hard close must carry the human principal, got %q", hard.Header.Get("X-Principal-Id"))
+		t.Errorf("hard close must carry the certifier, got %q", hard.Header.Get("X-Principal-Id"))
 	}
 	for i, c := range []ref05Call{soft, hard} {
 		h := c.Header
@@ -616,7 +644,7 @@ func TestLock_MirrorOn_FullSequence(t *testing.T) {
 		t.Errorf("expected_version soft=%v hard=%v, want 1 then 2", soft.Body["expected_version"], hard.Body["expected_version"])
 	}
 
-	if refs[0].Command != "SOFT_CLOSE" || refs[0].RequestedBy != "financial-close-svc" ||
+	if refs[0].Command != "SOFT_CLOSE" || refs[0].RequestedBy != "preparer-1" ||
 		refs[1].Command != "HARD_CLOSE" || refs[1].RequestedBy != "principal-1" {
 		t.Errorf("refs wrong: %+v %+v", refs[0], refs[1])
 	}
@@ -639,10 +667,9 @@ func TestLock_MirrorOn_FullSequence(t *testing.T) {
 	}
 }
 
-// ── lock: REF-05 failures never affect the local lock ────────────────────────
+// ── hard close: REF-05 failures never affect the local close (mirror mode) ───
 
 func TestLock_MirrorFailures_LocalLockStillSucceeds(t *testing.T) {
-	skipREF05MirrorRebase(t)
 	cases := []struct {
 		name    string
 		setup   func(e *mirrorEnv)
@@ -662,15 +689,15 @@ func TestLock_MirrorFailures_LocalLockStillSucceeds(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			e := newMirrorEnv(t, mirrorOpts{enabled: true})
-			e.addPeriod("fp-open", "OPEN")
+			e.reviewPeriod("fp-open")
 			c.setup(e)
 			rr := lockPeriodReq(e, "fp-open")
 			if rr.Code != http.StatusOK {
-				t.Fatalf("local lock must succeed, got %d: %s", rr.Code, rr.Body.String())
+				t.Fatalf("local close must succeed, got %d: %s", rr.Code, rr.Body.String())
 			}
 			var resp domain.PeriodLockResponse
 			_ = json.Unmarshal(rr.Body.Bytes(), &resp)
-			if resp.CloseStatus != "LOCKED" || resp.VerificationHash == "" || e.store.periods["fp-open"].CloseStatus != "LOCKED" {
+			if resp.CloseStatus != domain.PeriodHardClosed || resp.VerificationHash == "" || e.store.periods["fp-open"].CloseStatus != domain.PeriodHardClosed {
 				t.Fatalf("local result changed: %+v", resp)
 			}
 			if got := e.failures(c.command, c.reason); got != 1 {
@@ -684,9 +711,8 @@ func TestLock_MirrorFailures_LocalLockStillSucceeds(t *testing.T) {
 }
 
 func TestLock_HardCloseStepFails_SoftStaysApplied(t *testing.T) {
-	skipREF05MirrorRebase(t)
 	e := newMirrorEnv(t, mirrorOpts{enabled: true})
-	e.addPeriod("fp-open", "OPEN")
+	e.reviewPeriod("fp-open")
 	// Fail only the second command.
 	e.stub.cmdStatus, e.stub.cmdCode, e.stub.cmdOnly = http.StatusConflict, "VERSION_CONFLICT", "hard-close"
 	if rr := lockPeriodReq(e, "fp-open"); rr.Code != http.StatusOK {
@@ -698,9 +724,8 @@ func TestLock_HardCloseStepFails_SoftStaysApplied(t *testing.T) {
 }
 
 func TestLock_RefStoreFailure_NoCallToREF05_LocalLockStillSucceeds(t *testing.T) {
-	skipREF05MirrorRebase(t)
 	e := newMirrorEnv(t, mirrorOpts{enabled: true})
-	e.addPeriod("fp-open", "OPEN")
+	e.reviewPeriod("fp-open")
 	e.store.createErr = fmt.Errorf("db down")
 	if rr := lockPeriodReq(e, "fp-open"); rr.Code != http.StatusOK {
 		t.Fatalf("got %d", rr.Code)
@@ -714,9 +739,8 @@ func TestLock_RefStoreFailure_NoCallToREF05_LocalLockStillSucceeds(t *testing.T)
 }
 
 func TestLock_SlowREF05_IsBoundedByTimeout(t *testing.T) {
-	skipREF05MirrorRebase(t)
 	e := newMirrorEnv(t, mirrorOpts{enabled: true, perRequest: 150 * time.Millisecond, total: 400 * time.Millisecond})
-	e.addPeriod("fp-open", "OPEN")
+	e.reviewPeriod("fp-open")
 	e.stub.delay = 3 * time.Second
 	start := time.Now()
 	rr := lockPeriodReq(e, "fp-open")
@@ -725,7 +749,7 @@ func TestLock_SlowREF05_IsBoundedByTimeout(t *testing.T) {
 		t.Fatalf("got %d", rr.Code)
 	}
 	if elapsed > 2*time.Second {
-		t.Fatalf("lock was delayed %v by a hung REF-05; the mirror must be bounded", elapsed)
+		t.Fatalf("close was delayed %v by a hung REF-05; the mirror must be bounded", elapsed)
 	}
 	if e.failures("SOFT_CLOSE", "timeout") != 1 {
 		t.Error("timeout failure not counted")
@@ -733,10 +757,9 @@ func TestLock_SlowREF05_IsBoundedByTimeout(t *testing.T) {
 }
 
 func TestLock_RefAlreadyHardClosed_NoDuplicateCommands(t *testing.T) {
-	skipREF05MirrorRebase(t)
 	for _, st := range []string{"HARD_CLOSED", "RECLOSED"} {
 		e := newMirrorEnv(t, mirrorOpts{enabled: true, ref05State: st})
-		e.addPeriod("fp-open", "OPEN")
+		e.reviewPeriod("fp-open")
 		if rr := lockPeriodReq(e, "fp-open"); rr.Code != http.StatusOK {
 			t.Fatalf("got %d", rr.Code)
 		}
@@ -749,10 +772,10 @@ func TestLock_RefAlreadyHardClosed_NoDuplicateCommands(t *testing.T) {
 	}
 }
 
+// The usual case once soft close is mirrored as it happens: only the hard close is left to send.
 func TestLock_RefAlreadySoftClosed_OnlyHardClose(t *testing.T) {
-	skipREF05MirrorRebase(t)
 	e := newMirrorEnv(t, mirrorOpts{enabled: true, ref05State: "SOFT_CLOSED"})
-	e.addPeriod("fp-open", "OPEN")
+	e.reviewPeriod("fp-open")
 	if rr := lockPeriodReq(e, "fp-open"); rr.Code != http.StatusOK {
 		t.Fatalf("got %d", rr.Code)
 	}
@@ -761,7 +784,7 @@ func TestLock_RefAlreadySoftClosed_OnlyHardClose(t *testing.T) {
 		t.Fatalf("expected exactly one hard-close, got %v", posts)
 	}
 	if posts[0].Header.Get("X-Principal-Id") != "principal-1" {
-		t.Error("hard close must carry the human principal")
+		t.Error("hard close must carry the certifier")
 	}
 	if e.stub.state != "HARD_CLOSED" {
 		t.Errorf("state %s", e.stub.state)
@@ -769,9 +792,8 @@ func TestLock_RefAlreadySoftClosed_OnlyHardClose(t *testing.T) {
 }
 
 func TestLock_RefReopenAuthorized_MapsToReclose(t *testing.T) {
-	skipREF05MirrorRebase(t)
 	e := newMirrorEnv(t, mirrorOpts{enabled: true, ref05State: "REOPEN_AUTHORIZED"})
-	e.addPeriod("fp-open", "OPEN")
+	e.reviewPeriod("fp-open")
 	if rr := lockPeriodReq(e, "fp-open"); rr.Code != http.StatusOK {
 		t.Fatalf("got %d", rr.Code)
 	}
@@ -784,27 +806,25 @@ func TestLock_RefReopenAuthorized_MapsToReclose(t *testing.T) {
 	}
 }
 
-func TestLock_AlreadyLockedReplay_DoesNotMirror(t *testing.T) {
-	skipREF05MirrorRebase(t)
+func TestLock_AlreadyHardClosed_RefusedAndNotMirrored(t *testing.T) {
 	e := newMirrorEnv(t, mirrorOpts{enabled: true, ref05State: "HARD_CLOSED"})
-	e.addPeriod("fp-l", "LOCKED")
-	rr := lockPeriodReq(e, "fp-l") // legacy refuses: already locked
-	if rr.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("got %d", rr.Code)
+	e.hardClosedPeriod("fp-l")
+	rr := lockPeriodReq(e, "fp-l")
+	if rr.Code == http.StatusOK {
+		t.Fatalf("hard-closing a hard-closed period must be refused, got %d", rr.Code)
 	}
 	if len(e.stub.snapshot()) != 0 {
-		t.Fatal("a refused lock must not mirror")
+		t.Fatal("a refused close must not mirror")
 	}
 }
 
-// ── reopen ────────────────────────────────────────────────────────────────────
+// ── reopen: request + independent approval ───────────────────────────────────
 
 func TestReopen_MirrorOn_AuthorizeReopenMapping(t *testing.T) {
-	skipREF05MirrorRebase(t)
-	e := newMirrorEnv(t, mirrorOpts{enabled: true, ref05State: "HARD_CLOSED", window: 6 * time.Hour})
-	e.addPeriod("fp-locked", "LOCKED")
-	before := time.Now().UTC()
-	rr := doReq(e.router, http.MethodPost, "/v1/close/periods/fp-locked/reopen", domain.ReopenPeriodRequest{Reason: "AP accrual misstatement"}, "principal-9")
+	e := newMirrorEnv(t, mirrorOpts{enabled: true, ref05State: "HARD_CLOSED"})
+	e.hardClosedPeriod("fp-locked")
+	until := time.Now().UTC().Add(6 * time.Hour).Truncate(time.Second)
+	rr := approveReopen(e, requestReopen(t, e, "fp-locked", until), "principal-9")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -813,6 +833,7 @@ func TestReopen_MirrorOn_AuthorizeReopenMapping(t *testing.T) {
 		t.Fatalf("expected one authorize-reopen, got %+v", posts)
 	}
 	p := posts[0]
+	// The approver authorizes the reopen in REF-05, as in ACC-14.
 	if p.Header.Get("X-Principal-Id") != "principal-9" || p.Header.Get("X-Workload-Id") != "financial-close-svc" {
 		t.Errorf("headers %v", p.Header)
 	}
@@ -824,8 +845,8 @@ func TestReopen_MirrorOn_AuthorizeReopenMapping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expires_at: %v", err)
 	}
-	if d := exp.Sub(before); d < 6*time.Hour-time.Second || d > 6*time.Hour+5*time.Second {
-		t.Errorf("expires_at should be now+6h, got +%v", d)
+	if !exp.Equal(until) {
+		t.Errorf("expires_at %s, want the approved reopen_until %s", exp, until)
 	}
 	if !strings.Contains(p.Body["reason"].(string), "AP accrual misstatement") {
 		t.Errorf("reason should carry the reopen reason: %v", p.Body["reason"])
@@ -844,31 +865,37 @@ func TestReopen_MirrorOn_AuthorizeReopenMapping(t *testing.T) {
 	if e.stub.state != "REOPEN_AUTHORIZED" || e.total("AUTHORIZE_REOPEN", "applied") != 1 {
 		t.Errorf("state %s", e.stub.state)
 	}
-	if e.store.periods["fp-locked"].CloseStatus != "OPEN" {
+	if e.store.periods["fp-locked"].CloseStatus != domain.PeriodAuthorizedReopen {
 		t.Error("local reopen must still happen")
 	}
 }
 
-func TestReopen_DefaultWindowIs24h(t *testing.T) {
-	skipREF05MirrorRebase(t)
+// ACC-14 allows a reopen of up to 30 days; REF-05 refuses one past its maximum (72h). In mirror
+// mode REF-05's window is clamped to that maximum rather than the command failing outright.
+func TestReopen_MirrorOn_WindowBeyondREF05Max_IsClamped(t *testing.T) {
 	e := newMirrorEnv(t, mirrorOpts{enabled: true, ref05State: "HARD_CLOSED"})
-	e.addPeriod("fp-locked", "LOCKED")
-	doReq(e.router, http.MethodPost, "/v1/close/periods/fp-locked/reopen", domain.ReopenPeriodRequest{Reason: "x"}, "p")
+	e.hardClosedPeriod("fp-locked")
+	if rr := approveReopen(e, requestReopen(t, e, "fp-locked", time.Now().Add(5*24*time.Hour)), "principal-9"); rr.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", rr.Code, rr.Body.String())
+	}
 	exp, _ := time.Parse(time.RFC3339Nano, e.stub.posts()[0].Body["expires_at"].(string))
-	if d := time.Until(exp); d < 23*time.Hour || d > 24*time.Hour+time.Minute {
-		t.Errorf("default window should be 24h, got %v", d)
+	if d := time.Until(exp); d < 71*time.Hour || d > 72*time.Hour+time.Minute {
+		t.Errorf("expires_at should be clamped to now+72h, got +%v", d)
+	}
+	if e.stub.state != "REOPEN_AUTHORIZED" {
+		t.Errorf("state %s", e.stub.state)
 	}
 }
 
 func TestReopen_MirrorFailureAndNoOps(t *testing.T) {
-	skipREF05MirrorRebase(t)
+	until := time.Now().Add(6 * time.Hour)
 	// REF-05 failure: local reopen unaffected.
 	e := newMirrorEnv(t, mirrorOpts{enabled: true, ref05State: "HARD_CLOSED"})
-	e.addPeriod("fp-locked", "LOCKED")
+	e.hardClosedPeriod("fp-locked")
 	e.stub.cmdStatus, e.stub.cmdCode = 500, "DEPENDENCY_UNAVAILABLE"
-	rr := doReq(e.router, http.MethodPost, "/v1/close/periods/fp-locked/reopen", domain.ReopenPeriodRequest{Reason: "x"}, "p")
-	if rr.Code != http.StatusOK || e.store.periods["fp-locked"].CloseStatus != "OPEN" {
-		t.Fatalf("local reopen must succeed: %d", rr.Code)
+	rr := approveReopen(e, requestReopen(t, e, "fp-locked", until), "principal-9")
+	if rr.Code != http.StatusOK || e.store.periods["fp-locked"].CloseStatus != domain.PeriodAuthorizedReopen {
+		t.Fatalf("local reopen must succeed: %d %s", rr.Code, rr.Body.String())
 	}
 	if e.failures("AUTHORIZE_REOPEN", "http_5xx") != 1 {
 		t.Error("failure not counted")
@@ -876,28 +903,44 @@ func TestReopen_MirrorFailureAndNoOps(t *testing.T) {
 
 	// Already REOPEN_AUTHORIZED: nothing to do.
 	e = newMirrorEnv(t, mirrorOpts{enabled: true, ref05State: "REOPEN_AUTHORIZED"})
-	e.addPeriod("fp-locked", "LOCKED")
-	doReq(e.router, http.MethodPost, "/v1/close/periods/fp-locked/reopen", domain.ReopenPeriodRequest{Reason: "x"}, "p")
+	e.hardClosedPeriod("fp-locked")
+	approveReopen(e, requestReopen(t, e, "fp-locked", until), "principal-9")
 	if len(e.stub.posts()) != 0 || e.total("AUTHORIZE_REOPEN", "skipped") != 1 {
 		t.Error("already-authorized reopen must be a no-op")
 	}
 
 	// REF-05 never closed this period: cannot reopen it; recorded as a failure.
 	e = newMirrorEnv(t, mirrorOpts{enabled: true, ref05State: "OPEN"})
-	e.addPeriod("fp-locked", "LOCKED")
-	rr = doReq(e.router, http.MethodPost, "/v1/close/periods/fp-locked/reopen", domain.ReopenPeriodRequest{Reason: "x"}, "p")
+	e.hardClosedPeriod("fp-locked")
+	rr = approveReopen(e, requestReopen(t, e, "fp-locked", until), "principal-9")
 	if rr.Code != http.StatusOK || len(e.stub.posts()) != 0 || e.failures("AUTHORIZE_REOPEN", "state_mismatch") != 1 {
 		t.Errorf("OPEN in REF-05 => state_mismatch failure, no command (%d)", rr.Code)
 	}
 }
 
-func TestReopen_FailedLocalReopen_DoesNotMirror(t *testing.T) {
-	skipREF05MirrorRebase(t)
+func TestReopen_RefusedLocally_DoesNotMirror(t *testing.T) {
+	// An open period cannot be asked to reopen.
 	e := newMirrorEnv(t, mirrorOpts{enabled: true, ref05State: "HARD_CLOSED"})
-	e.addPeriod("fp-open", "OPEN")
-	rr := doReq(e.router, http.MethodPost, "/v1/close/periods/fp-open/reopen", domain.ReopenPeriodRequest{Reason: "x"}, "p")
-	if rr.Code != http.StatusUnprocessableEntity || len(e.stub.snapshot()) != 0 {
+	e.addPeriod("fp-open", domain.PeriodOpen)
+	rr := doReqAs(e.router, http.MethodPost, "/v1/close/periods/fp-open/reopen-requests",
+		domain.RequestReopenRequest{Reason: "x", ReopenUntil: time.Now().Add(time.Hour)}, "requester-1", testTenantID)
+	if rr.Code != http.StatusConflict || len(e.stub.snapshot()) != 0 {
 		t.Fatalf("got %d with %d outbound calls", rr.Code, len(e.stub.snapshot()))
+	}
+	// The requester cannot approve their own reopen.
+	e.hardClosedPeriod("fp-locked")
+	if rr := approveReopen(e, requestReopen(t, e, "fp-locked", time.Now().Add(time.Hour)), "requester-1"); rr.Code != http.StatusForbidden {
+		t.Fatalf("self-approval: got %d", rr.Code)
+	}
+	if len(e.stub.snapshot()) != 0 || e.store.periods["fp-locked"].CloseStatus != domain.PeriodHardClosed {
+		t.Fatal("a refused approval must neither mirror nor reopen")
+	}
+	// The retired one-step reopen is gone, with or without the mirror.
+	if rr := doReq(e.router, http.MethodPost, "/v1/close/periods/fp-locked/reopen", domain.ReopenPeriodRequest{Reason: "x"}, "p"); rr.Code != http.StatusGone {
+		t.Fatalf("retired /reopen: got %d", rr.Code)
+	}
+	if len(e.stub.snapshot()) != 0 {
+		t.Fatal("the retired route must not mirror")
 	}
 }
 
@@ -962,9 +1005,12 @@ func TestReplay_Closed_SoftCloseOnly(t *testing.T) {
 }
 
 func TestReplay_Locked_SoftThenHard_CallerIsHardClosePrincipal(t *testing.T) {
-	skipREF05MirrorRebase(t)
 	e := newMirrorEnv(t, mirrorOpts{enabled: true})
-	e.addPeriod("fp-l", "LOCKED")
+	// A pre-state-machine LOCKED row: no recorded transitions, readiness met as of the replay.
+	e.reviewPeriod("fp-l")
+	e.store.transitions = nil
+	e.store.periods["fp-l"].CloseStatus = "LOCKED"
+	e.store.periods["fp-l"].EvidenceDocumentID = strPtr("doc-1")
 	out := decodeReplay(t, replay(e, "fp-l", "k"))
 	if out.LegacyState != "LOCKED" || len(out.Actions) != 2 ||
 		out.Actions[0].Command != "SOFT_CLOSE" || out.Actions[0].Outcome != "applied" ||
@@ -1093,19 +1139,6 @@ func TestWorkflowRef_ThroughEnvelope_WriteStrictAdmitsREF05Callback(t *testing.T
 	if rr := getRef(build(envelope.ModeStrict), wr.RefID, testTenantID, "accounting-period-svc"); rr.Code == http.StatusOK {
 		t.Fatal("expected strict mode to refuse the minimal callback (documented risk)")
 	}
-}
-
-// skipREF05MirrorRebase marks a test that drives the RETIRED close flow: /lock straight
-// from OPEN, or the one-step /reopen. After merging main's six-state close machine
-// (OPEN -> SOFT_CLOSE -> CLOSE_REVIEW -> HARD_CLOSED, reopen by request + independent
-// approval) those routes mean something different, and the REF-05 mirror's replay still
-// keys on the legacy OPEN/CLOSED/LOCKED names. The mirror is OFF by default.
-//
-// TODO(REF-05 owners): rebase the mirror and these tests onto the six-state model. This
-// skip is deliberate and visible; it must not be read as "the mirror is verified".
-func skipREF05MirrorRebase(t *testing.T) {
-	t.Helper()
-	t.Skip("REF-05 mirror rebase pending: this test drives the legacy close flow retired by the six-state close machine (see skipREF05MirrorRebase)")
 }
 
 // A soft close is mirrored when it happens, requested by the human who soft-closed.

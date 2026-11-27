@@ -24,14 +24,18 @@ import (
 // SOFT_CLOSE. Ordinary posting stops; close journals continue.
 // PERIOD_CLOSE_INITIATE.
 func (h *Handler) StartSoftClose(w http.ResponseWriter, r *http.Request) {
-	h.simpleTransition(w, r, domain.PeriodOpen, "soft-closed", "period.soft_closed", h.store.StartSoftCloseTransition, h.mirrorSoftClose)
+	if h.periodAuthority() {
+		h.simpleTransition(w, r, domain.PeriodOpen, "soft-closed", "period.soft_closed", h.store.StartSoftCloseTransition, h.authoritySoftClose, nil)
+		return
+	}
+	h.simpleTransition(w, r, domain.PeriodOpen, "soft-closed", "period.soft_closed", h.store.StartSoftCloseTransition, nil, h.mirrorSoftClose)
 }
 
 // EnterCloseReview — POST /v1/close/periods/{id}/close-review: SOFT_CLOSE →
 // CLOSE_REVIEW. Only designated close journals from here; next is hard
 // close. PERIOD_CLOSE_INITIATE.
 func (h *Handler) EnterCloseReview(w http.ResponseWriter, r *http.Request) {
-	h.simpleTransition(w, r, domain.PeriodSoftClose, "close-review-started", "period.close_review_started", h.store.EnterCloseReviewTransition, nil)
+	h.simpleTransition(w, r, domain.PeriodSoftClose, "close-review-started", "period.close_review_started", h.store.EnterCloseReviewTransition, nil, nil)
 }
 
 // simpleTransition claims the caller's Idempotency-Key (SPEC_DEVIATIONS
@@ -41,6 +45,7 @@ func (h *Handler) EnterCloseReview(w http.ResponseWriter, r *http.Request) {
 // each already knows its own target state and allowed-from set.
 func (h *Handler) simpleTransition(w http.ResponseWriter, r *http.Request, from, fact, legacyType string,
 	apply func(ctx context.Context, id string, u domain.PeriodUpdate, fact, legacyType, correlationID, actorID, idempotencyKey, requestHash string) (*domain.FiscalPeriod, bool, error),
+	pre func(ctx context.Context, tenantID, correlationID, principalID string, fp *domain.FiscalPeriod) error,
 	after func(ctx context.Context, tenantID, correlationID, principalID string, fp *domain.FiscalPeriod)) {
 	id := chi.URLParam(r, "id")
 	idempotencyKey, ok := requireIdempotencyKey(w, r)
@@ -69,6 +74,14 @@ func (h *Handler) simpleTransition(w http.ResponseWriter, r *http.Request, from,
 		return
 	}
 	correlationID := correlationIDOf(r)
+	// Only a transition that can happen asks the authority first; anything else falls through to
+	// apply, which refuses it (or replays it) without touching REF-05.
+	if pre != nil && fp.CloseStatus == from {
+		if err := pre(r.Context(), tenantID, correlationID, principalID, fp); err != nil {
+			writeAuthorityErr(w, err)
+			return
+		}
+	}
 	requestHash := requestFingerprint(struct {
 		PeriodID string
 		Req      domain.PeriodTransitionRequest
@@ -103,6 +116,13 @@ func (h *Handler) RequestReopen(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	if !req.ReopenUntil.After(now) || req.ReopenUntil.Sub(now) > domain.MaxReopenWindow {
 		writeError(w, http.StatusBadRequest, "invalid_reopen_window", string(domain.ErrReopenWindowInvalid))
+		return
+	}
+	// While accounting-period-svc is the period authority it must also grant the reopen, and it will not
+	// grant one past its own maximum window. Refusing here beats an approval that can never succeed.
+	if limit := h.authorityReopenLimit(); limit > 0 && req.ReopenUntil.Sub(now) > limit {
+		writeError(w, http.StatusBadRequest, "invalid_reopen_window",
+			fmt.Sprintf("reopen_until must be no more than %s away while accounting-period-svc is the period authority", limit))
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -212,6 +232,18 @@ func (h *Handler) decideReopen(w http.ResponseWriter, r *http.Request, approve b
 		writeJSON(w, http.StatusOK, decided)
 		return
 	}
+	// REF-05 phase 3: the period authority authorizes the reopen before anything changes here or in the kernel.
+	if h.periodAuthority() {
+		why := req.Reason
+		if why == "" {
+			why = rr.Reason
+		}
+		if err := h.authorityReopen(r.Context(), tenantID, correlationID, principalID, periodBeforeReopen, why, rr.ReopenUntil); err != nil {
+			h.log.Warn("period authority did not accept the reopen", zap.String("request_id", requestID), zap.Error(err))
+			writeAuthorityErr(w, err)
+			return
+		}
+	}
 	// The kernel's seal is lifted first, under this request's own authority. If it cannot be, the approval does not happen: a period
 	// that is reopened here but still sealed there would refuse every posting it was reopened for. If the approval then fails, the
 	// seal stays lifted, which is safe: this service's own gate still refuses postings while the period is locked.
@@ -237,7 +269,7 @@ func (h *Handler) decideReopen(w http.ResponseWriter, r *http.Request, approve b
 	//
 	// REF-05 phase 1: best-effort mirror (AUTHORIZE_REOPEN); off unless PERIOD_SERVICE_MIRROR=on.
 	// It can never fail the approval. See period_mirror.go.
-	h.mirrorReopen(r.Context(), tenantID, correlationIDOf(r), principalID, periodBeforeReopen, derefString(fp.EvidenceDocumentID), decided.Reason)
+	h.mirrorReopen(r.Context(), tenantID, correlationIDOf(r), principalID, periodBeforeReopen, derefString(fp.EvidenceDocumentID), decided.Reason, rr.ReopenUntil)
 	writeJSON(w, http.StatusOK, map[string]any{"reopen_request": decided, "period": reopened})
 }
 
