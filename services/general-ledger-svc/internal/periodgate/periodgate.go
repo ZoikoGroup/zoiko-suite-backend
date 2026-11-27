@@ -52,7 +52,9 @@ func ClassifyLegacy(err error) LegacyOutcome {
 	switch {
 	case err == nil:
 		return LegacyAllowed
-	case errors.Is(err, domain.ErrPeriodLocked):
+	case errors.Is(err, domain.ErrPeriodLocked), errors.Is(err, domain.ErrPeriodHardClosed),
+		errors.Is(err, domain.ErrCloseJournalsOnly), errors.Is(err, domain.ErrSoftCloseOverrideRequired):
+		// Every refusal of an ordinary posting is "locked"; only a failed check is "unavailable".
 		return LegacyLocked
 	default:
 		return LegacyUnavailable
