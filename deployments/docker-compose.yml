@@ -3297,6 +3297,11 @@ services:
       DB_SSLMODE: disable
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.treasury.events"
+      # BNK-10 exchange rates: off = treasury's own fx_rates; registry = REF-03's
+      # approved SPOT rate (tenant-entity-registry-svc), and treasury's own
+      # fx_rates take no new rates. See treasury-svc SPEC_DEVIATIONS.md A34.
+      FX_RATE_SOURCE_MODE: "off"
+      TENANT_REGISTRY_URL: "http://tenant-entity-registry-svc:8081"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       LEDGER_SERVICE_URL: "http://general-ledger-svc:8098"
       AP_SERVICE_URL: "http://accounts-payable-svc:8099"

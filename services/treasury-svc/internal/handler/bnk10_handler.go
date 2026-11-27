@@ -34,6 +34,27 @@ func fxCurrencyPair(exposureCurrency, functionalCurrency string) string {
 	return exposureCurrency + "/" + functionalCurrency
 }
 
+// FXRates is where exposure translation takes its rate from when it is not treasury's own fx_rates table: REF-03
+// (internal/ref03), with FX_RATE_SOURCE_MODE=registry. domain.ErrFXRateNotFound when there is no rate; any other
+// error means the source could not be asked.
+type FXRates interface {
+	Latest(ctx context.Context, tenantID, base, quote string) (*domain.FXRate, error)
+}
+
+// WithFXRates makes REF-03 the rate source for exposure translation; treasury's own fx_rates then take no new rates.
+func (h *Handler) WithFXRates(r FXRates) *Handler {
+	h.fxRates = r
+	return h
+}
+
+// latestRate is the rate exposure is translated at: REF-03's in registry mode, else the latest recorded here.
+func (h *Handler) latestRate(ctx context.Context, tenantID, exposureCurrency, functionalCurrency string) (*domain.FXRate, error) {
+	if h.fxRates != nil {
+		return h.fxRates.Latest(ctx, tenantID, exposureCurrency, functionalCurrency)
+	}
+	return h.store.GetLatestFXRate(ctx, tenantID, fxCurrencyPair(exposureCurrency, functionalCurrency))
+}
+
 // ── POST /v1/treasury/fx/rates ────────────────────────────────────────────
 
 type recordFXRateRequest struct {
@@ -74,6 +95,12 @@ func (h *Handler) RecordFXRate(w http.ResponseWriter, r *http.Request) {
 	// 503 authz_unavailable.
 	if err := h.authz.CheckAllowed(r.Context(), principalID, platformScope, actionRecordFXRate); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	// Registry mode: a rate recorded here would never be used. REF-03 owns exchange rates.
+	if h.fxRates != nil {
+		writeError(w, http.StatusConflict, "fx_rates_owned_by_ref03",
+			"exchange rates are kept in REF-03 (tenant-entity-registry-svc): ingest them with POST /v1/fx/observations and approve them into a rate set there")
 		return
 	}
 
@@ -210,13 +237,16 @@ func (h *Handler) GetFXExposure(w http.ResponseWriter, r *http.Request) {
 	var rateAsOf time.Time
 	var rateIsStale bool
 	if exposureCurrency != functionalCurrency {
-		fxRate, err := h.store.GetLatestFXRate(r.Context(), tenantID, fxCurrencyPair(exposureCurrency, functionalCurrency))
+		fxRate, err := h.latestRate(r.Context(), tenantID, exposureCurrency, functionalCurrency)
 		if err != nil {
-			if errors.Is(err, domain.ErrFXRateNotFound) {
+			switch {
+			case errors.Is(err, domain.ErrFXRateNotFound):
 				writeError(w, http.StatusUnprocessableEntity, "fx_rate_not_recorded", err.Error())
-				return
+			case h.fxRates != nil:
+				writeError(w, http.StatusServiceUnavailable, "fx_rate_source_unavailable", err.Error())
+			default:
+				writeError(w, http.StatusServiceUnavailable, "store_error", err.Error())
 			}
-			writeError(w, http.StatusServiceUnavailable, "store_error", err.Error())
 			return
 		}
 		rate = fxRate.Rate
@@ -334,7 +364,7 @@ func (h *Handler) resolveExposureRate(r *http.Request, tenantID, exposureCurrenc
 	if exposureCurrency == functionalCurrency {
 		return "1", time.Now().UTC(), "", false, false, nil
 	}
-	fxRate, ferr := h.store.GetLatestFXRate(r.Context(), tenantID, fxCurrencyPair(exposureCurrency, functionalCurrency))
+	fxRate, ferr := h.latestRate(r.Context(), tenantID, exposureCurrency, functionalCurrency)
 	if ferr != nil {
 		if errors.Is(ferr, domain.ErrFXRateNotFound) {
 			return "", time.Time{}, "", false, true, nil

@@ -521,13 +521,45 @@ trigger.
   - Buckets are hard-coded.
   - Rates are manually recorded with no source/type field: only pair, rate
     and effective time. The rate's ID stands in as `rate_version`.
+    *Addressed by A34 with `FX_RATE_SOURCE_MODE=registry`.*
   - The snapshot keeps no source-population hash ("Source population
     hashes").
   - Bucket order follows Go map iteration, so the stored JSON is not
     byte-reproducible.
 
-  *Why not fixed:* each source is a new integration, and the REF FX source
-  is a pre-production decision (§16).
+  *Why not fixed:* each source is a new integration. The REF FX source is
+  now built (A34); the others remain.
+- **A34. Exchange rates from REF-03 (`FX_RATE_SOURCE_MODE=registry`).**
+  BNK-10 resolves "approved spot/forward/reference rates" as server-resolved
+  context and depends on "REF FX"; REF-03 (tenant-entity-registry-svc) owns
+  exchange rates. In registry mode exposure is translated at REF-03's approved
+  **SPOT** rate (`internal/ref03`), read with
+  `GET /v1/fx/rates:latest?rate_type=SPOT&market_date=<today>&max_age_days=N`:
+  the direct pair, else the opposite pair inverted (as general-ledger-svc
+  does). `FX_RATE_MAX_AGE_DAYS` (default 31, 0-366) bounds how old a rate may
+  be used at all; a rate older than a day is still shown and flagged stale
+  (`FXRateStalenessThreshold`, now measured from REF-03's market date), as
+  BNK-10 requires ("stale FX rate used without warning" is the failure, not a
+  disclosed one).
+  - `rate_version` records `ref03:<observation_id>[:inverse]`. An observation
+    never changes, so this names the exact rate used. (The set is not in the
+    version: the column is VARCHAR(64).)
+  - `rate_used` is REF-03's rate rounded half away from zero to 8 decimals,
+    the column's precision (NUMERIC(20,8)); the unrounded rate is recoverable
+    from the observation. A rate that rounds to zero is not used.
+  - No rate in the window: 422 `fx_rate_not_recorded`, as before. REF-03 not
+    answering: 503 `fx_rate_source_unavailable`; never a fallback to
+    treasury's own `fx_rates`.
+  - `POST /v1/treasury/fx/rates` answers 409 `fx_rates_owned_by_ref03`: a rate
+    recorded here would never be used. Existing rows stay for the snapshots
+    that name them.
+  - Treasury has no rate types; SPOT is the type for a position's current
+    value. Forward rates are still not supported (A31).
+  - The REF-03 call carries the tenant and `X-Workload-Id: treasury-svc`, and
+    goes over treasury's mTLS identity when `AUTHZ_MTLS_ENABLED` and
+    `TENANT_REGISTRY_MTLS_URL` are set; outside local the registry's identity
+    gate refuses unverified callers. No caching: a corrected REF-03 rate set
+    applies from approval.
 - **A32. Staleness frozen at calculation; refresh not atomic or scoped;
   lineage read unauthenticated — closed in this pass (aaaab68c).** These are
   the same defects as A10/A13. Staleness is now derived on every read from
