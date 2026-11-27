@@ -109,9 +109,34 @@ func (h *Handler) mirrorLock(ctx context.Context, tenantID, correlationID, princ
 	defer h.recoverMirror()
 	h.mirror.MirrorLock(ctx, periodmirror.Request{
 		TenantID: tenantID, CorrelationID: correlationID, Principal: principalID, Period: *fp,
+		SoftClosePrincipal: h.recordedPrincipal(ctx, fp.FiscalPeriodID, domain.PeriodSoftClose),
 		EvidenceDocumentID: evidenceDocID,
 		Readiness:          &periodmirror.ReadinessSnapshot{IsReady: len(blockingIssues) == 0, BlockingIssues: blockingIssues},
 	})
+}
+
+// mirrorSoftClose runs after a successful local soft close, as the human who soft-closed.
+// It cannot fail the soft close.
+func (h *Handler) mirrorSoftClose(ctx context.Context, tenantID, correlationID, principalID string, fp *domain.FiscalPeriod) {
+	if !h.mirrorOn() || fp == nil {
+		return
+	}
+	defer h.recoverMirror()
+	h.mirror.MirrorSoftClose(ctx, periodmirror.Request{
+		TenantID: tenantID, CorrelationID: correlationID, Principal: principalID, Period: *fp,
+		SoftClosePrincipal: principalID, EvidenceDocumentID: derefString(fp.EvidenceDocumentID),
+		Readiness: nil, // soft close evaluates no readiness; the snapshot records null rather than a claim
+	})
+}
+
+// recordedPrincipal is who last moved the period into toState, or "" when unknown.
+func (h *Handler) recordedPrincipal(ctx context.Context, fiscalPeriodID, toState string) string {
+	p, err := h.store.GetLatestTransitionPrincipal(ctx, fiscalPeriodID, toState)
+	if err != nil {
+		h.log.Warn("REF-05 mirror: could not read the recorded transition principal", zap.String("to_state", toState), zap.Error(err))
+		return ""
+	}
+	return p
 }
 
 // mirrorReopen runs after a successful local reopen. It cannot fail the reopen.
@@ -176,13 +201,21 @@ func (h *Handler) MirrorPeriodToPeriodService(w http.ResponseWriter, r *http.Req
 	}
 
 	resp := domain.MirrorReplayResponse{FiscalPeriodID: fp.FiscalPeriodID, LegacyState: fp.CloseStatus, Actions: []domain.MirrorActionResult{}}
+	// close_status holds the ACC-14 state; CLOSED/LOCKED are rows written before the state machine.
+	hard := false
 	switch fp.CloseStatus {
-	case "OPEN":
+	case domain.PeriodOpen:
 		writeJSON(w, http.StatusOK, resp)
 		return
-	case "CLOSED", "LOCKED":
+	case domain.PeriodSoftClose, domain.PeriodCloseReview, "CLOSED": // legacy CLOSED was a soft close
+	case domain.PeriodHardClosed, domain.PeriodReclosed, "LOCKED":
+		hard = true
+	case domain.PeriodAuthorizedReopen:
+		writeError(w, http.StatusUnprocessableEntity, "replay_unsupported_state",
+			"an authorized reopen is not replayed; reclose the period, then replay")
+		return
 	default:
-		writeError(w, http.StatusUnprocessableEntity, "unknown_legacy_state", fp.CloseStatus)
+		writeError(w, http.StatusUnprocessableEntity, "unknown_period_state", fp.CloseStatus)
 		return
 	}
 
@@ -194,12 +227,22 @@ func (h *Handler) MirrorPeriodToPeriodService(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
+	// Each step is attributed to whoever performed it in ACC-14, not to the operator replaying it;
+	// the replaying principal stands in only for pre-state-machine rows with no recorded certifier.
+	certifier := h.recordedPrincipal(r.Context(), fp.FiscalPeriodID, domain.PeriodHardClosed)
+	if fp.CloseStatus == domain.PeriodReclosed {
+		certifier = h.recordedPrincipal(r.Context(), fp.FiscalPeriodID, domain.PeriodReclosed)
+	}
+	if certifier == "" {
+		certifier = principalID
+	}
 	req := periodmirror.Request{
-		TenantID: tenantID, CorrelationID: correlationID, Principal: principalID, Period: *fp,
+		TenantID: tenantID, CorrelationID: correlationID, Principal: certifier, Period: *fp,
+		SoftClosePrincipal: h.recordedPrincipal(r.Context(), fp.FiscalPeriodID, domain.PeriodSoftClose),
 		EvidenceDocumentID: derefString(fp.EvidenceDocumentID), Replay: true,
 		Readiness: &periodmirror.ReadinessSnapshot{IsReady: len(issues) == 0, BlockingIssues: issues},
 	}
-	if fp.CloseStatus == "LOCKED" {
+	if hard {
 		resp.Actions = h.mirror.MirrorLock(r.Context(), req)
 	} else {
 		resp.Actions = h.mirror.MirrorSoftClose(r.Context(), req)

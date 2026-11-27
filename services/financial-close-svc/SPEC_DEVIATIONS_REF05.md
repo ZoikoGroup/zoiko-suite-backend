@@ -19,16 +19,16 @@ unregistered period (phase 4 changes that, with separate sign-off).
 
 1. **Who "requests" which step (SoD).** REF-05 refuses a HARD_CLOSE or
    AUTHORIZE_REOPEN requested by the same actor that requested the soft close.
-   ACC-14 has one human action (Lock), so the mirror splits it: the SOFT_CLOSE step
-   is attributed to the *workload* `financial-close-svc` (REF-05 actor = the
-   `X-Workload-Id`, because no `X-Principal-Id` is sent on that call;
-   `close_workflow_refs.requested_by = 'financial-close-svc'`), and the
-   HARD_CLOSE / RECLOSE / AUTHORIZE_REOPEN step to the *human principal* who
-   performed the local lock/reopen (`X-Principal-Id`, `requested_by = principal`).
-   This satisfies REF-05's check mechanically; it is NOT an independent approval -
-   one person's single Lock click produces both steps. The real independence
-   control in phase 1 remains ACC-14's own authorization. Revisit before REF-05
-   becomes authoritative.
+   *Revised:* ACC-14 now has separate soft-close, close-review and hard-close
+   steps, so each REF-05 step is requested by the human who performed it. The
+   soft close is mirrored when it happens (`X-Principal-Id` = the soft-closer);
+   the HARD_CLOSE is the certifier's. A hard close whose REF-05 period is still
+   OPEN (an earlier mirror failed) sends the SOFT_CLOSE as the *recorded*
+   soft-closer from `period_state_transitions`; only a pre-state-machine period
+   with no recorded soft-closer falls back to the workload. ACC-14's hard close
+   now also refuses a certifier who soft-closed, so the two authorities enforce
+   the same rule. Each human who performs a step needs REF-05's
+   `PERIOD_STATE_COMMAND` (the "REF-04/05 Period Maker/Checker" roles).
 2. **Prerequisite grants.** REF-05 authorizes `PERIOD_STATE_COMMAND` on the actor
    of every command: both the workload `financial-close-svc` and every human who
    locks/reopens/replays need that grant in authorization-svc, or each mirrored
@@ -78,7 +78,15 @@ unregistered period (phase 4 changes that, with separate sign-off).
     `actions: []`. 409 `period_mirror_disabled` when the mirror is off. It authorizes
     as `PERIOD_CLOSE_INITIATE` (same as lock). `Idempotency-Key` is required but not
     stored: idempotence comes from REF-05 state (a second run reports `skipped`).
-    The response field is spelled `legacy_state`.
+    The response field is spelled `legacy_state` and carries the ACC-14 state.
+    Replay reads the ACC-14 state: SOFT_CLOSE / CLOSE_REVIEW (and legacy CLOSED)
+    mirror a soft close; HARD_CLOSED / RECLOSED (and legacy LOCKED) soft + hard
+    close. Every step is requested by the principal recorded for it in
+    `period_state_transitions`, not by the operator replaying; the replaying
+    principal stands in only when no certifier was recorded. AUTHORIZED_REOPEN is
+    refused 422 `replay_unsupported_state` (reclose, then replay). It previously
+    matched only the legacy values, so every ACC-14 period failed with
+    `unknown_legacy_state`.
 11. **A REJECTED ref** is served as 200 with `"status":"REJECTED"` (never APPROVED);
     nothing creates REJECTED rows yet. REF-05 treats any non-APPROVED as
     `SOURCE_UNVERIFIED`.

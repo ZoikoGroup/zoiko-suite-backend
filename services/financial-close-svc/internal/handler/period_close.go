@@ -24,14 +24,14 @@ import (
 // SOFT_CLOSE. Ordinary posting stops; close journals continue.
 // PERIOD_CLOSE_INITIATE.
 func (h *Handler) StartSoftClose(w http.ResponseWriter, r *http.Request) {
-	h.simpleTransition(w, r, domain.PeriodOpen, "soft-closed", "period.soft_closed", h.store.StartSoftCloseTransition)
+	h.simpleTransition(w, r, domain.PeriodOpen, "soft-closed", "period.soft_closed", h.store.StartSoftCloseTransition, h.mirrorSoftClose)
 }
 
 // EnterCloseReview — POST /v1/close/periods/{id}/close-review: SOFT_CLOSE →
 // CLOSE_REVIEW. Only designated close journals from here; next is hard
 // close. PERIOD_CLOSE_INITIATE.
 func (h *Handler) EnterCloseReview(w http.ResponseWriter, r *http.Request) {
-	h.simpleTransition(w, r, domain.PeriodSoftClose, "close-review-started", "period.close_review_started", h.store.EnterCloseReviewTransition)
+	h.simpleTransition(w, r, domain.PeriodSoftClose, "close-review-started", "period.close_review_started", h.store.EnterCloseReviewTransition, nil)
 }
 
 // simpleTransition claims the caller's Idempotency-Key (SPEC_DEVIATIONS
@@ -40,7 +40,8 @@ func (h *Handler) EnterCloseReview(w http.ResponseWriter, r *http.Request) {
 // already moved. apply is one of the two claimed store transitions above —
 // each already knows its own target state and allowed-from set.
 func (h *Handler) simpleTransition(w http.ResponseWriter, r *http.Request, from, fact, legacyType string,
-	apply func(ctx context.Context, id string, u domain.PeriodUpdate, fact, legacyType, correlationID, actorID, idempotencyKey, requestHash string) (*domain.FiscalPeriod, bool, error)) {
+	apply func(ctx context.Context, id string, u domain.PeriodUpdate, fact, legacyType, correlationID, actorID, idempotencyKey, requestHash string) (*domain.FiscalPeriod, bool, error),
+	after func(ctx context.Context, tenantID, correlationID, principalID string, fp *domain.FiscalPeriod)) {
 	id := chi.URLParam(r, "id")
 	idempotencyKey, ok := requireIdempotencyKey(w, r)
 	if !ok {
@@ -54,7 +55,8 @@ func (h *Handler) simpleTransition(w http.ResponseWriter, r *http.Request, from,
 	if !ok {
 		return
 	}
-	if _, ok := h.requireTenant(w, r); !ok {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
 		return
 	}
 	fp, err := h.store.GetFiscalPeriod(r.Context(), id)
@@ -77,6 +79,9 @@ func (h *Handler) simpleTransition(w http.ResponseWriter, r *http.Request, from,
 	if err != nil {
 		h.writeTransitionErr(w, err, updated, from)
 		return
+	}
+	if after != nil {
+		after(r.Context(), tenantID, correlationID, principalID, updated)
 	}
 	writeJSON(w, http.StatusOK, updated)
 }

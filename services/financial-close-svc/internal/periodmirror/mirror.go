@@ -97,8 +97,11 @@ type Request struct {
 	TenantID      string
 	CorrelationID string
 	// Principal is the HUMAN principal: the requester of the HARD_CLOSE /
-	// RECLOSE / AUTHORIZE_REOPEN step (the SOFT_CLOSE step is the workload's).
+	// RECLOSE / AUTHORIZE_REOPEN step.
 	Principal string
+	// SoftClosePrincipal is the human who soft-closed the period in ACC-14; it requests the
+	// SOFT_CLOSE step. Empty (a period closed before transitions were recorded) falls back to the workload.
+	SoftClosePrincipal string
 	// Period is the legacy fiscal period (its start date resolves the REF-05 period).
 	Period domain.FiscalPeriod
 	// EvidenceDocumentID is the close evidence document (for a reopen: the one
@@ -217,7 +220,11 @@ func (m *Mirror) closeFlow(ctx context.Context, req Request, hard bool) []domain
 
 	switch res.State {
 	case "OPEN":
-		ref, ferr := fl.command(ctx, res, domain.WorkflowCmdSoftClose, "request-soft-close", WorkloadID, "",
+		softBy, softHeader := WorkloadID, ""
+		if req.SoftClosePrincipal != "" {
+			softBy, softHeader = req.SoftClosePrincipal, req.SoftClosePrincipal
+		}
+		ref, ferr := fl.command(ctx, res, domain.WorkflowCmdSoftClose, "request-soft-close", softBy, softHeader,
 			fl.reason(reasonSoftCloseFmt, name, doc), req.Readiness)
 		if ferr != nil {
 			return append(out, fl.fail(domain.WorkflowCmdSoftClose, ref, ferr))

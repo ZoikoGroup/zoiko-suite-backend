@@ -1107,3 +1107,62 @@ func skipREF05MirrorRebase(t *testing.T) {
 	t.Helper()
 	t.Skip("REF-05 mirror rebase pending: this test drives the legacy close flow retired by the six-state close machine (see skipREF05MirrorRebase)")
 }
+
+// A soft close is mirrored when it happens, requested by the human who soft-closed.
+func TestSoftClose_MirroredAsTheSoftCloser(t *testing.T) {
+	e := newMirrorEnv(t, mirrorOpts{enabled: true})
+	e.addPeriod("fp-o", domain.PeriodOpen)
+	req := httptest.NewRequest(http.MethodPost, "/v1/close/periods/fp-o/soft-close", strings.NewReader("{}"))
+	req.Header.Set("X-Tenant-Id", testTenantID)
+	req.Header.Set("X-Principal-Id", "alice")
+	req.Header.Set("Idempotency-Key", "soft-1")
+	rr := httptest.NewRecorder()
+	e.router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("soft close: %d %s", rr.Code, rr.Body.String())
+	}
+	posts := e.stub.posts()
+	if e.stub.state != "SOFT_CLOSED" || len(posts) != 1 {
+		t.Fatalf("REF-05 state %s after %d commands, want SOFT_CLOSED after 1", e.stub.state, len(posts))
+	}
+	if got := posts[0].Header.Get("X-Principal-Id"); got != "alice" {
+		t.Errorf("SOFT_CLOSE requested by %q, want the soft-closer alice", got)
+	}
+}
+
+// Replaying an ACC-14 HARD_CLOSED period mirrors both steps as the people who performed them,
+// never as the operator who runs the replay.
+func TestReplay_HardClosed_AttributesRecordedActors(t *testing.T) {
+	e := newMirrorEnv(t, mirrorOpts{enabled: true})
+	e.addPeriod("fp-h", domain.PeriodHardClosed)
+	e.store.transitions = append(e.store.transitions,
+		domain.PeriodTransition{FiscalPeriodID: "fp-h", ToState: domain.PeriodSoftClose, PrincipalID: "alice"},
+		domain.PeriodTransition{FiscalPeriodID: "fp-h", ToState: domain.PeriodHardClosed, PrincipalID: "bob"})
+	out := decodeReplay(t, replay(e, "fp-h", "k"))
+	if len(out.Actions) != 2 || out.Actions[0].Command != "SOFT_CLOSE" || out.Actions[1].Command != "HARD_CLOSE" ||
+		out.Actions[0].Outcome != "applied" || out.Actions[1].Outcome != "applied" {
+		t.Fatalf("%+v", out)
+	}
+	posts := e.stub.posts()
+	if e.stub.state != "HARD_CLOSED" || len(posts) != 2 {
+		t.Fatalf("REF-05 state %s after %d commands", e.stub.state, len(posts))
+	}
+	if got := posts[0].Header.Get("X-Principal-Id"); got != "alice" {
+		t.Errorf("SOFT_CLOSE requested by %q, want recorded soft-closer alice", got)
+	}
+	if got := posts[1].Header.Get("X-Principal-Id"); got != "bob" {
+		t.Errorf("HARD_CLOSE requested by %q, want recorded certifier bob (not the replaying backfill-admin)", got)
+	}
+}
+
+func TestReplay_AuthorizedReopen_RefusedWithReason(t *testing.T) {
+	e := newMirrorEnv(t, mirrorOpts{enabled: true})
+	e.addPeriod("fp-r", domain.PeriodAuthorizedReopen)
+	rr := replay(e, "fp-r", "k")
+	if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), "replay_unsupported_state") {
+		t.Fatalf("want 422 replay_unsupported_state, got %d %s", rr.Code, rr.Body.String())
+	}
+	if len(e.stub.posts()) != 0 {
+		t.Error("a refused replay must send nothing to REF-05")
+	}
+}

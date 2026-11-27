@@ -1105,6 +1105,19 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 		writeError(w, http.StatusForbidden, "certifier_not_independent", string(domain.ErrCertifierNotIndependent))
 		return
 	}
+	// A hard close must also be independent of whoever soft-closed: REF-05 refuses a HARD_CLOSE
+	// requested by the soft-close requester, so ACC-14 enforces the same rule rather than diverging.
+	if !mode.reperform {
+		softCloserID, err := h.store.GetLatestTransitionPrincipal(r.Context(), fp.FiscalPeriodID, domain.PeriodSoftClose)
+		if err != nil {
+			h.writeStoreErr(w, err, "period_not_found")
+			return
+		}
+		if softCloserID == principalID {
+			writeError(w, http.StatusForbidden, "certifier_not_independent", string(domain.ErrCertifierNotIndependent))
+			return
+		}
+	}
 
 	var notBefore *time.Time
 	if mode.reperform {
