@@ -3343,7 +3343,7 @@ services:
     environment:
       # Accounting kernel gates (all off until a tenant is ready: see tools/gak-rollout). off | enforce.
       KERNEL_CLOSE_GATE_MODE: "${KERNEL_CLOSE_GATE_MODE:-off}"
-      KERNEL_PERIOD_SEAL_MODE: "${KERNEL_PERIOD_SEAL_MODE:-off}"
+      KERNEL_PERIOD_SEAL_MODE: "${KERNEL_PERIOD_SEAL_MODE:-enforce}"
       KERNEL_REQUIRED_RECONCILIATIONS: "${KERNEL_REQUIRED_RECONCILIATIONS:-}"
       PORT: "8104"
       # REF-05 cutover phase 1. The mirror is best-effort dual-write of lock and

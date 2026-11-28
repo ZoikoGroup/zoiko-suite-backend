@@ -58,8 +58,11 @@ type Config struct {
 	CloseGateModeInvalid bool
 
 	// KernelCloseGateMode (KERNEL_CLOSE_GATE_MODE, "off" by default) makes the accounting kernel's close evidence a readiness input;
-	// KernelPeriodSealMode (KERNEL_PERIOD_SEAL_MODE, "off" by default) makes a close seal the period in the kernel and a reopen lift
-	// the seal. An unrecognised value is read as "enforce" (fail closed) and recorded, as for the other gates. KernelRequiredReconciliations
+	// KernelPeriodSealMode (KERNEL_PERIOD_SEAL_MODE, "enforce" by default) makes a close seal the period in the kernel and a reopen
+	// lift the seal. The seal is the only fence between a hard close and a posting already in flight (ACC-15 negative path "posting
+	// races close transition"): GL's posting transaction holds the period lock shared, the seal takes it exclusively, so a posting
+	// either commits before the close's watermark or is refused. "off" is an explicit opt-out that reopens the race; it is refused
+	// when REF-05 is authoritative (PERIOD_SERVICE_MIRROR=authoritative). An unrecognised value is read as "enforce" (fail closed) and recorded, as for the other gates. KernelRequiredReconciliations
 	// (KERNEL_REQUIRED_RECONCILIATIONS, e.g. "AR_GL,AP_GL,BANK_GL,EVENT_POSTING") names the reconciliations that must have been run.
 	KernelCloseGateMode           string
 	KernelPeriodSealMode          string
@@ -197,7 +200,7 @@ func Load() (*Config, error) {
 
 	gateMode, gateModeInvalid := normalizeCloseGateMode(os.Getenv("FINCTRL_CLOSE_GATE_MODE"))
 	kernelGate, kernelGateInvalid := normalizeCloseGateMode(os.Getenv("KERNEL_CLOSE_GATE_MODE"))
-	kernelSeal, kernelSealInvalid := normalizeCloseGateMode(os.Getenv("KERNEL_PERIOD_SEAL_MODE"))
+	kernelSeal, kernelSealInvalid := normalizeSealMode(os.Getenv("KERNEL_PERIOD_SEAL_MODE"))
 	var kernelRequired []string
 	for _, t := range strings.Split(os.Getenv("KERNEL_REQUIRED_RECONCILIATIONS"), ",") {
 		if t = strings.ToUpper(strings.TrimSpace(t)); t != "" {
@@ -205,6 +208,10 @@ func Load() (*Config, error) {
 		}
 	}
 	mirrorOn, mirrorAuthoritative, mirrorInvalid := normalizeMirrorMode(os.Getenv("PERIOD_SERVICE_MIRROR"))
+	if mirrorAuthoritative && kernelSeal == "off" {
+		return nil, fmt.Errorf("PERIOD_SERVICE_MIRROR=authoritative requires KERNEL_PERIOD_SEAL_MODE=enforce: without the kernel seal a posting " +
+			"already in flight can land in a period REF-05 has hard-closed")
+	}
 	reopenWindow, reopenAdjusted := normalizeReopenWindow(os.Getenv("PERIOD_MIRROR_REOPEN_WINDOW"))
 	subledgerMode, subledgerModeInvalid := normalizeSubledgerControlGateMode(os.Getenv("SUBLEDGER_CONTROL_GATE_MODE"))
 	bankReconMode, bankReconModeInvalid := normalizeSubledgerControlGateMode(os.Getenv("BANK_RECON_GATE_MODE"))
@@ -293,6 +300,19 @@ func normalizeCloseGateMode(raw string) (mode string, invalid bool) {
 		return "off", false
 	case "enforce":
 		return "enforce", false
+	default:
+		return "enforce", true
+	}
+}
+
+// normalizeSealMode maps KERNEL_PERIOD_SEAL_MODE. Unset is "enforce": the seal fences a hard close against in-flight
+// postings, so it is on unless switched off by name. "off" is off; anything else is enforce and reported invalid.
+func normalizeSealMode(raw string) (mode string, invalid bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "enforce":
+		return "enforce", false
+	case "off":
+		return "off", false
 	default:
 		return "enforce", true
 	}

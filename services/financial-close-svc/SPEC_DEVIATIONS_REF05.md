@@ -132,6 +132,38 @@ local transition, and the local transition happens only if REF-05 accepted it:
   and REF-05 is mirrored best-effort. Periods closed while authoritative are
   already in step in both services.
 
+## Hard close fences in-flight postings (audit #9, 2026-11-28)
+
+ACC-15 negative path 2, "posting races close transition", and ACC-04 #4,
+"closed period race during commit", must be blocked. GL's period checks
+(legacy close status, REF-05 in `PERIOD_GATE_MODE=enforce`) are remote reads
+made before the posting transaction, so on their own a period can close between
+the read and the commit. The fence is the kernel period seal: every GL ledger
+writer (journal finalize, reversal, kernel posting, system journal) calls
+`assertPeriodOpen` inside its transaction, taking the period's advisory lock
+shared, and `POST /v1/period-seals` takes it exclusively. A close therefore
+waits for postings in flight, and every later posting sees the seal and is
+refused (`period_locked`).
+
+The close seals the period before it compiles the trial balance, but only with
+`KERNEL_PERIOD_SEAL_MODE=enforce`, which defaulted to `off`. Now:
+
+- `KERNEL_PERIOD_SEAL_MODE` defaults to **`enforce`**; `off` is an explicit
+  opt-out, logged at startup as reopening the race.
+- `PERIOD_SERVICE_MIRROR=authoritative` with `KERNEL_PERIOD_SEAL_MODE=off`
+  refuses to start (`config.Load` error).
+- docker-compose, `.env.example` and `tools/gak-rollout/README.md` follow.
+
+A close now needs GL's `POST /v1/period-seals` to succeed (`GL_PERIOD_SEAL`
+for the closing principal; `GL_PERIOD_REOPEN` for reopen); if it cannot, the
+close fails closed (503 `close_failed`). A period hard-closed directly in
+accounting-period-svc, bypassing this service, is not sealed in GL; closes go
+through financial-close-svc.
+
+Tests: `internal/config/config_kernel_test.go`
+(`TestKernelCloseFlags`, `TestAuthoritativePeriodsRequireTheKernelSeal`); the
+seal/posting serialization itself is covered by GL's store suite.
+
 ## Known risks
 
 - The workflow-ref endpoint is a GET. Under the default `write-strict` envelope

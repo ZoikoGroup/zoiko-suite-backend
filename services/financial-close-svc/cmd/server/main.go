@@ -262,6 +262,10 @@ func main() {
 	if cfg.KernelModeInvalid {
 		log.Warn("unrecognised KERNEL_CLOSE_GATE_MODE or KERNEL_PERIOD_SEAL_MODE; treating as enforce (fail closed)")
 	}
+	if cfg.KernelPeriodSealMode == "off" {
+		log.Warn("KERNEL_PERIOD_SEAL_MODE=off: a hard close does not seal the period in the accounting kernel, so a posting already in " +
+			"flight when the period closes can still commit into it (ACC-15 'posting races close transition'). Use only where the kernel is not deployed.")
+	}
 	log.Info("accounting kernel close integration", zap.String("close_gate", cfg.KernelCloseGateMode), zap.String("period_seal", cfg.KernelPeriodSealMode), zap.Strings("required_reconciliations", cfg.KernelRequiredReconciliations))
 	handler.RegisterRoutes(r, h)
 
