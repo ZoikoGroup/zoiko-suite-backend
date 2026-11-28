@@ -301,6 +301,43 @@ decisions a reviewer may want to reverse are B1–B19.
       round-trips through `QueryLedger` as the exact same string);
       reconciliation-intelligence-svc's `internal/ledger/client_test.go`
       (`TestListCashAccountEntries_AcceptsQuotedDecimalStringAmount`).
+- **A16. Journal amounts went through float64 — closed 2026-11-28.**
+  ZS-DATA-001 D06: "authoritative money and rates use exact decimal types;
+  binary floating point is prohibited." A15 left `JournalLine`,
+  `CreateJournalLineInput`, `PostingEventLineInput`, recurring-template lines
+  and `appendLedgerEntries`' copy into `ledger_entries` on float64. Now:
+  - `domain.Amount` (`internal/domain/amount.go`) holds the canonical exact
+    decimal. JSON in: a number or a numeric string, parsed exactly (never
+    through float64). JSON out: a JSON number, so the create-journal wire
+    format is unchanged for every caller. Zero has one representation.
+  - Every journal_lines/ledger_entries read is `::text` scanned into Amount
+    (its `sql.Scanner` canonicalises "100.00" to 100); every write sends the
+    exact text with `::numeric`. `appendLedgerEntries` no longer hops through
+    float64, so the ledger holds exactly what the journal line held.
+  - `SumLines` returns exact totals; it used `SUM(...) * 100 ::bigint`, which
+    truncates past two decimals. The recurring-template balance check and the
+    manual-journal evidence threshold (`MANUAL_JOURNAL_EVIDENCE_THRESHOLD`) are
+    compared exactly; both rounded each line to cents, wrong for every
+    currency without two decimals.
+  - The approval fingerprint renders amounts with `Amount.Fixed(2)`: byte-
+    identical to the old `%.2f` for every 2-decimal amount, so stored
+    fingerprints still match; it used to round a third decimal into a
+    collision.
+  - An amount the ledger cannot hold exactly is refused (400), never rounded:
+    more than `domain.AmountScale` (2) decimals, more than
+    `domain.AmountIntegerDigits` (16) integer digits, negative, NaN/Inf, a
+    fraction, text over 64 characters, or an exponent beyond +/-40 (big.Rat
+    expands exponents exactly, so "1e100000000" was a cheap allocation bomb).
+  - *Open:* the columns are NUMERIC(18,2), where ZS-DATA-001 §18 says money
+    is NUMERIC(38,12); currencies with three decimals (KWD, BHD) cannot be
+    held exactly yet, and the kernel's postings into journal_lines are rounded
+    by Postgres on insert. Widening the columns (and raising AmountScale with
+    them) is the next change.
+  - *Tests:* `internal/domain/amount_test.go`;
+    `internal/handler/journal_amounts_test.go` (JSON numbers and strings,
+    2^53+1 kept exactly, over-precision refused);
+    `internal/handler/journal_controls_test.go` (exact threshold). The store's
+    Postgres-backed tests were converted but need `TEST_DATABASE_URL`.
 
 ## B. Interpretations and additions (decisions a reviewer may want to reverse)
 

@@ -58,7 +58,7 @@ func TestPeriodCheckCallSites_CarryAPostingDate(t *testing.T) {
 				Status:      domain.JournalStatusFinalized,
 				PostingDate: domain.NewDate(2026, time.July, 15), TransactionDate: domain.NewDate(2026, time.July, 14),
 			}
-			s.lines[id] = []domain.JournalLine{{AccountCode: "1000", DebitAmount: 100}, {AccountCode: "4000", CreditAmount: 100}}
+			s.lines[id] = []domain.JournalLine{{AccountCode: "1000", DebitAmount: domain.MustAmount("100")}, {AccountCode: "4000", CreditAmount: domain.MustAmount("100")}}
 		}
 	}
 	cases := []tc{

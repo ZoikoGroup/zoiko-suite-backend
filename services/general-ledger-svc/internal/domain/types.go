@@ -292,13 +292,13 @@ type JournalHeader struct {
 // established pattern of application-layer validation over DB constraints
 // for anything beyond basic type/NOT NULL safety).
 type JournalLine struct {
-	JournalLineID string  `json:"journal_line_id"`
-	JournalID     string  `json:"journal_id"`
-	LineNumber    int     `json:"line_number"`
-	AccountCode   string  `json:"account_code"`
-	DebitAmount   float64 `json:"debit_amount"`
-	CreditAmount  float64 `json:"credit_amount"`
-	Description   string  `json:"description,omitempty"`
+	JournalLineID string `json:"journal_line_id"`
+	JournalID     string `json:"journal_id"`
+	LineNumber    int    `json:"line_number"`
+	AccountCode   string `json:"account_code"`
+	DebitAmount   Amount `json:"debit_amount"`
+	CreditAmount  Amount `json:"credit_amount"`
+	Description   string `json:"description,omitempty"`
 
 	// TaxCode and TaxLogicSnapshotID are nil unless this line has a tax
 	// component. No TaxLogicSnapshot-producing service exists yet anywhere
@@ -897,8 +897,8 @@ type PostingExecution struct {
 // ACC-02's mapping version/resolution evidence.
 type PostingEventLineInput struct {
 	MappingKey   *string `json:"mapping_key,omitempty"`
-	DebitAmount  float64 `json:"debit_amount,omitempty"`
-	CreditAmount float64 `json:"credit_amount,omitempty"`
+	DebitAmount  Amount  `json:"debit_amount,omitempty"`
+	CreditAmount Amount  `json:"credit_amount,omitempty"`
 	Description  string  `json:"description,omitempty"`
 }
 
@@ -1084,10 +1084,10 @@ type CompileTrialBalanceRequest struct {
 // ── wire types (request bodies) ─────────────────────────────────────────────
 
 type CreateJournalLineInput struct {
-	AccountCode  string  `json:"account_code"`
-	DebitAmount  float64 `json:"debit_amount,omitempty"`
-	CreditAmount float64 `json:"credit_amount,omitempty"`
-	Description  string  `json:"description,omitempty"`
+	AccountCode  string `json:"account_code"`
+	DebitAmount  Amount `json:"debit_amount,omitempty"`
+	CreditAmount Amount `json:"credit_amount,omitempty"`
+	Description  string `json:"description,omitempty"`
 
 	TaxCode            *string `json:"tax_code,omitempty"`
 	TaxLogicSnapshotID *string `json:"tax_logic_snapshot_id,omitempty"`

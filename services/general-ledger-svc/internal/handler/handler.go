@@ -42,9 +42,9 @@ type Store interface {
 	// these cannot be two calls.
 	ReverseJournal(ctx context.Context, tenantID, originalJournalID string, reversing *domain.JournalHeader, reversingLines []domain.JournalLine, actorPrincipalID string) (resultLines []domain.JournalLine, created bool, err error)
 
-	// SumLines returns exact minor units (cents), not float64 — the balance
+	// SumLines returns the exact debit and credit totals (never float64, never cents) — the balance
 	// invariant below is decided by exact equality.
-	SumLines(ctx context.Context, tenantID, journalID string) (debitTotal, creditTotal int64, err error)
+	SumLines(ctx context.Context, tenantID, journalID string) (debitTotal, creditTotal domain.Amount, err error)
 
 	// CompileTrialBalance is ACC-15's real, durable trial-balance capability
 	// — see migration 000006's doc comment.
@@ -2138,7 +2138,7 @@ func (h *Handler) ValidateJournal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
 		return
 	}
-	if debitTotal != creditTotal {
+	if debitTotal.Rat().Cmp(creditTotal.Rat()) != 0 {
 		writeError(w, http.StatusUnprocessableEntity, "unbalanced_journal", domain.ErrUnbalancedJournal.Error())
 		return
 	}
@@ -2569,7 +2569,7 @@ func (h *Handler) SubmitJournal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
 		return
 	}
-	if debitTotal != creditTotal {
+	if debitTotal.Rat().Cmp(creditTotal.Rat()) != 0 {
 		writeError(w, http.StatusUnprocessableEntity, "unbalanced_journal", domain.ErrJournalUnbalancedAtSubmit.Error())
 		return
 	}
@@ -2660,7 +2660,9 @@ func computeApprovalFingerprint(h domain.JournalHeader, lines []domain.JournalLi
 	fmt.Fprintf(&b, "%s|%s|%s|%s|%s|%s|%s\n", h.LegalEntityID, h.FiscalPeriod, h.Description,
 		h.JournalType, h.TransactionDate.String(), h.PostingDate.String(), h.CurrencyCode)
 	for _, l := range lines {
-		fmt.Fprintf(&b, "%d:%s:%.2f:%.2f\n", l.LineNumber, l.AccountCode, l.DebitAmount, l.CreditAmount)
+		// Fixed(2) is byte-identical to the "%.2f" this used for every 2-decimal amount, so fingerprints already
+		// stored still match; an amount with more decimals keeps them instead of being rounded into a collision.
+		fmt.Fprintf(&b, "%d:%s:%s:%s\n", l.LineNumber, l.AccountCode, l.DebitAmount.Fixed(2), l.CreditAmount.Fixed(2))
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
@@ -3004,7 +3006,7 @@ func (h *Handler) commitJournal(ctx context.Context, header *domain.JournalHeade
 	if err != nil {
 		return err
 	}
-	if debitTotal != creditTotal {
+	if debitTotal.Rat().Cmp(creditTotal.Rat()) != 0 {
 		return domain.ErrUnbalancedJournal
 	}
 	if err := h.store.TransitionJournal(ctx, header.TenantID, header.JournalID,
@@ -4292,8 +4294,8 @@ func invalidJournalInput(req domain.CreateJournalRequest) (code, detail string) 
 	return "", ""
 }
 
-func exactlyOneNonZero(debit, credit float64) bool {
-	return (debit > 0 && credit == 0) || (credit > 0 && debit == 0)
+func exactlyOneNonZero(debit, credit domain.Amount) bool {
+	return (debit.Sign() > 0 && credit.IsZero()) || (credit.Sign() > 0 && debit.IsZero())
 }
 
 // mergeEvidenceRefs unions the body's evidence_refs with the §4 envelope's
