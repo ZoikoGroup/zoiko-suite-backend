@@ -45,6 +45,7 @@ import (
 	"zoiko.io/general-ledger-svc/internal/handler"
 	"zoiko.io/general-ledger-svc/internal/health"
 	"zoiko.io/general-ledger-svc/internal/kernel"
+	"zoiko.io/general-ledger-svc/internal/signing"
 	svcmiddleware "zoiko.io/general-ledger-svc/internal/middleware"
 	"zoiko.io/general-ledger-svc/internal/mtls"
 	"zoiko.io/general-ledger-svc/internal/periodgate"
@@ -256,13 +257,17 @@ func main() {
 	kernelH := handler.NewKernel(kernelSvc, kernelRepo, kernelRepo, currencyUnits, nil, authzClient, log).
 		WithPeriodGate(handler.ClosePeriodGate{Close: closeClient, Authz: authzClient}).
 		WithObserver(telemetry.NewKernelMetrics("general-ledger-svc"))
-	if cfg.SnapshotSigningKey != "" {
-		if len(cfg.SnapshotSigningKey) < 32 {
-			log.Fatal("SNAPSHOT_SIGNING_KEY must be at least 32 characters")
-		}
-		kernelH.WithSigner(kernel.HMACSigner{Key: []byte(cfg.SnapshotSigningKey), KeyID: cfg.SnapshotSigningKeyID})
+	if ring, err := loadSnapshotSigner(context.Background(), cfg); err != nil && !errors.Is(err, signing.ErrNoSigningKey) {
+		log.Fatal("snapshot signing keys", zap.Error(err))
 	} else {
-		log.Warn("SNAPSHOT_SIGNING_KEY is not set: balance snapshots cannot be signed until it is")
+		if errors.Is(err, signing.ErrNoSigningKey) {
+			log.Warn("no snapshot signing key: balance snapshots are refused until SNAPSHOT_SIGNING_KEYS is set (an HMAC SNAPSHOT_SIGNING_KEY signs only with ENV=local); existing snapshots still verify",
+				zap.Strings("verify_kids", ring.Kids()))
+			kernelH.WithSigner(verifyOnlySigner{ring})
+		} else {
+			log.Info("balance snapshots are signed", zap.String("active_kid", ring.ActiveKid()), zap.String("algorithm", ring.Algorithm()), zap.Strings("verify_kids", ring.Kids()))
+			kernelH.WithSigner(ring)
+		}
 	}
 	// REF-03 exchange rates. shadow (FX step 3a): compare every rate the kernel resolves with
 	// tenant-entity-registry-svc, never changing a conversion. registry (step 3d): REF-03 is the only rate source.

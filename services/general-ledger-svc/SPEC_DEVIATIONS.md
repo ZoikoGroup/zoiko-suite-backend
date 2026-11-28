@@ -482,6 +482,34 @@ decisions a reviewer may want to reverse are B1–B19.
     (`TestTrialBalanceLifecycleRoutes`); financial-close-svc
     `internal/clients/trial_balance_validate_test.go` and the
     `TrialBalanceMismatch` handler tests.
+- **A19. Balance snapshots were signed with an HMAC secret from the environment — closed 2026-11-28.**
+  ACC-16 signed snapshots are evidence; a symmetric key held in configuration
+  lets anyone with the configuration forge one, nobody outside the service can
+  verify one, and `HMACSigner.Verify` knew a single key id, so rotating the
+  key would have orphaned every earlier snapshot. Now (`internal/signing`):
+  - ECDSA P-256 over SHA-256 of the content hash, signature as hex DER. Keys
+    are PEM files from the secret store or Cloud KMS key versions
+    (`gcpkms://`, EC_SIGN_P256_SHA256, HSM in production) whose private half
+    never leaves KMS; the service holds only the public half and asks KMS to
+    sign (the client identity-context-svc already uses: workload identity via
+    the metadata server). A signature that does not verify under the key's
+    public half is never stored.
+  - A key ring: `SNAPSHOT_SIGNING_KEYS` (kid=source), `SNAPSHOT_SIGNING_ACTIVE_KID`,
+    `SNAPSHOT_VERIFY_KEYS` (retired public keys). Every key id ever used keeps
+    verifying.
+  - `kernel.Signer.Sign` takes a context and can fail: an unreachable KMS
+    refuses the snapshot (`AK-EXT/SIGNING_UNAVAILABLE`), it is never stored
+    unsigned.
+  - Legacy `SNAPSHOT_SIGNING_KEY` (HMAC) verifies the snapshots it signed; it
+    signs only with `ENV=local` and no asymmetric key. Without a signing key the
+    service starts, verifies existing snapshots and refuses new ones.
+  - *Not done.* The public keys are not yet published on an endpoint for
+    external verifiers (`Ring.PublicKeyPEM` exists); financial-close-svc's
+    close evidence still uses its own HMAC `CLOSE_SIGNING_KEY` (audit #6:
+    ACC-16 is implemented twice). No environment has keys configured yet; a
+    rollout provisions the KMS key and sets `SNAPSHOT_SIGNING_KEYS`.
+  - *Tests:* `internal/signing/signing_test.go` (file and KMS keys, rotation,
+    verify-only keys, legacy HMAC, local-only HMAC signing, KMS outage).
 
 ## B. Interpretations and additions (decisions a reviewer may want to reverse)
 

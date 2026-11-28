@@ -68,9 +68,17 @@ type Config struct {
 	// (MANUAL_JOURNAL_EVIDENCE_TYPES, e.g. "OPENING,CLOSING") are the journal types that always need evidence.
 	ManualJournalEvidenceThreshold string
 	ManualJournalEvidenceTypes     string
-	// SnapshotSigningKey (SNAPSHOT_SIGNING_KEY, at least 32 characters) signs retained balance snapshots; SnapshotSigningKeyID
-	// (SNAPSHOT_SIGNING_KEY_ID, default "k1") names it so a later rotation can still verify older snapshots. Without a key the
-	// snapshot command refuses.
+	// Balance snapshot signing (ACC-16; internal/signing). SnapshotSigningKeys (SNAPSHOT_SIGNING_KEYS,
+	// "kid=source,...") are ECDSA P-256 private keys: a PEM file path mounted from the secret store, or
+	// gcpkms://<key version name> (HSM in production). SnapshotSigningActiveKid (SNAPSHOT_SIGNING_ACTIVE_KID) picks the
+	// one that signs (default the first); the others, and SnapshotVerifyKeys (SNAPSHOT_VERIFY_KEYS, "kid=public PEM
+	// path"), still verify what they signed, so rotation never orphans a snapshot.
+	SnapshotSigningKeys      string
+	SnapshotSigningActiveKid string
+	SnapshotVerifyKeys       string
+	// SnapshotSigningKey (SNAPSHOT_SIGNING_KEY, at least 32 characters) is the legacy HMAC secret, named by
+	// SnapshotSigningKeyID (SNAPSHOT_SIGNING_KEY_ID, default "k1"). It verifies snapshots signed before the asymmetric
+	// keys; it signs only with ENV=local and no asymmetric key. Without any signing key the snapshot command refuses.
 	SnapshotSigningKey   string
 	SnapshotSigningKeyID string
 	// PeriodGateShadowTimeout bounds each shadow resolve call.
@@ -200,6 +208,9 @@ func Load() (*Config, error) {
 		CurrencyRegistryURL:            env("CURRENCY_REGISTRY_URL", "http://currency-registry-svc:8172"),
 		ManualJournalEvidenceThreshold: env("MANUAL_JOURNAL_EVIDENCE_THRESHOLD", ""),
 		ManualJournalEvidenceTypes:     env("MANUAL_JOURNAL_EVIDENCE_TYPES", ""),
+		SnapshotSigningKeys:            env("SNAPSHOT_SIGNING_KEYS", ""),
+		SnapshotSigningActiveKid:       env("SNAPSHOT_SIGNING_ACTIVE_KID", ""),
+		SnapshotVerifyKeys:             env("SNAPSHOT_VERIFY_KEYS", ""),
 		SnapshotSigningKey:             env("SNAPSHOT_SIGNING_KEY", ""),
 		SnapshotSigningKeyID:           env("SNAPSHOT_SIGNING_KEY_ID", "k1"),
 		PeriodGateShadowTimeout:        timeout,
