@@ -242,15 +242,18 @@ func main() {
 	if err != nil {
 		log.Fatal("manual journal policy", zap.Error(err))
 	}
+	// REF-02 currency precision, shared by the journal API (amount precision per currency) and the kernel.
+	currencyUnits := currency.New(cfg.CurrencyRegistryURL)
 	h := handler.New(pgStore, publisher, authzClient, closeClient, log).
 		WithEvidenceGate(evidencereq.NewClient(cfg.EvidenceRequirementsURL).WithLogger(log)).
-		WithJournalControls(pgStore, manualPolicy)
+		WithJournalControls(pgStore, manualPolicy).
+		WithCurrencyUnits(currencyUnits)
 	handler.RegisterRoutes(r, h)
 
 	// Global Accounting Kernel (Wave 0): books, accounting events, posting rule sets, dry-run evaluation, dimensions.
 	kernelRepo := store.NewKernelRepo(pool, cfg.EventResidencyRegion)
 	kernelSvc := &kernel.Service{Repo: kernelRepo}
-	kernelH := handler.NewKernel(kernelSvc, kernelRepo, kernelRepo, currency.New(cfg.CurrencyRegistryURL), nil, authzClient, log).
+	kernelH := handler.NewKernel(kernelSvc, kernelRepo, kernelRepo, currencyUnits, nil, authzClient, log).
 		WithPeriodGate(handler.ClosePeriodGate{Close: closeClient, Authz: authzClient}).
 		WithObserver(telemetry.NewKernelMetrics("general-ledger-svc"))
 	if cfg.SnapshotSigningKey != "" {

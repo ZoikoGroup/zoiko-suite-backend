@@ -15,7 +15,7 @@ func TestParseManualJournalPolicy(t *testing.T) {
 		t.Fatalf("an empty configuration requires nothing: %+v %v", p, err)
 	}
 	// a typo must stop the service, not quietly switch the control off
-	for _, bad := range [][2]string{{"ten thousand", ""}, {"-5", ""}, {"", "ADJUSTMENTS"}, {"10000.005", ""}} {
+	for _, bad := range [][2]string{{"ten thousand", ""}, {"-5", ""}, {"", "ADJUSTMENTS"}, {"10000.0000000000005", ""}} {
 		if _, err := ParseManualJournalPolicy(bad[0], bad[1]); err == nil {
 			t.Fatalf("%v must be refused", bad)
 		}

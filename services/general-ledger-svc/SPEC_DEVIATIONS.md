@@ -328,16 +328,55 @@ decisions a reviewer may want to reverse are B1–B19.
     `domain.AmountIntegerDigits` (16) integer digits, negative, NaN/Inf, a
     fraction, text over 64 characters, or an exponent beyond +/-40 (big.Rat
     expands exponents exactly, so "1e100000000" was a cheap allocation bomb).
-  - *Open:* the columns are NUMERIC(18,2), where ZS-DATA-001 §18 says money
-    is NUMERIC(38,12); currencies with three decimals (KWD, BHD) cannot be
-    held exactly yet, and the kernel's postings into journal_lines are rounded
-    by Postgres on insert. Widening the columns (and raising AmountScale with
-    them) is the next change.
+  - *Money columns widened — closed 2026-11-28 (migration 000037).* They were
+    NUMERIC(18,2) (or (24,2)/(20,2)), where ZS-DATA-001 §18 recommends
+    NUMERIC(38,12). Postgres does not refuse a third decimal there, it rounds
+    it on insert, so three-decimal currencies (KWD, BHD) — including the
+    accounting kernel's own postings into journal_lines — were silently
+    changed. 000037 gives journal_lines, ledger_entries, ledger_balances,
+    trial_balance_lines, balance_snapshots, consolidation_groups.ic_tolerance,
+    allocation_runs.pool_amount, migration_batches and migration_batch_lines
+    the canonical capacity (12 decimals, 26 integer digits); `domain.AmountScale`
+    is 12 and `AmountIntegerDigits` 26 to match. Columns already at six or more
+    decimals are unchanged.
+    - *Deviation: unconstrained NUMERIC + CHECK, not the typmod NUMERIC(38,12).*
+      A typmod pads every value on output (100.00 reads back as
+      "100.000000000000"). Signed balance snapshots, content hashes,
+      reconciliations and the API are computed over that text, so every
+      existing signature would stop verifying and every consumer would see a
+      different value (the store suite failed 29 tests that way). The columns
+      are plain NUMERIC with a CHECK `scale(x) <= 12 AND abs(x) < 1e26`
+      (identical capacity), and a BEFORE INSERT/UPDATE trigger per table pads a
+      value with fewer than two decimals to two (`gl_money_min_scale`), which
+      is what NUMERIC(18,2) did for every writer. So a two-decimal amount keeps
+      exactly the text it had, and a KWD 1234.125 reads back as 1234.125.
+    - *Operations.* Relaxing NUMERIC(p,s) to NUMERIC is catalog-only: no table
+      rewrite (verified: the relation file node is unchanged). The CHECKs are
+      added NOT VALID and validated afterwards under SHARE UPDATE EXCLUSIVE,
+      which does not block reads or writes; `lock_timeout = 10s` keeps the
+      brief catalog lock from queueing behind a long transaction. The down
+      migration refuses while any amount has more than two decimals
+      (narrowing would round it), then restores the original types.
+    - *Per-currency precision.* With 12 decimals of storage, the column no
+      longer stops a USD 100.005. Every journal entry point (create/copy,
+      draft amendment, correction, accounting event, recurring template) now
+      refuses an amount with more decimals than its currency's REF-02 minor
+      units as of the posting date (400 `amount_precision_exceeded`); REF-02
+      not answering refuses the journal (503 `currency_registry_unavailable`),
+      as the kernel does. Reversals copy existing amounts and need no check.
+    - *Migration tie-out.* The control-population tie-out casts sums to text
+      for comparison and digest. A two-decimal sum still renders exactly as
+      before ("100.00"); a wider one is shown in full instead of being rounded
+      into agreement.
   - *Tests:* `internal/domain/amount_test.go`;
     `internal/handler/journal_amounts_test.go` (JSON numbers and strings,
     2^53+1 kept exactly, over-precision refused);
-    `internal/handler/journal_controls_test.go` (exact threshold). The store's
-    Postgres-backed tests were converted but need `TEST_DATABASE_URL`.
+    `internal/handler/journal_controls_test.go` (exact threshold);
+    `internal/handler/journal_amounts_test.go` (GBP 100.005 and JPY 1500.5
+    refused, KWD 100.125 accepted, registry down fails closed);
+    `internal/store/money_scale_pg_smoke_test.go` (real Postgres: KWD 1234.125
+    exact through journal line, SumLines, posting and the ledger; fails
+    without 000037). The full store suite passes on real Postgres.
 
 ## B. Interpretations and additions (decisions a reviewer may want to reverse)
 

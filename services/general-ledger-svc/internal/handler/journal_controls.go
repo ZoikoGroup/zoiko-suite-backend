@@ -298,6 +298,13 @@ func (h *Handler) CreateRecurringTemplate(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusUnprocessableEntity, "unbalanced_journal", domain.ErrUnbalancedJournal.Error())
 		return
 	}
+	tplAmounts := make([]domain.Amount, 0, 2*len(req.Lines))
+	for _, l := range req.Lines {
+		tplAmounts = append(tplAmounts, l.DebitAmount, l.CreditAmount)
+	}
+	if !h.amountsFitCurrency(w, r, req.CurrencyCode, req.FirstRunDate.Time, tplAmounts...) {
+		return
+	}
 	if !h.controls(w) {
 		return
 	}

@@ -11,7 +11,7 @@ func TestAmount_ExactFromJSONNumbersAndStrings(t *testing.T) {
 	for in, want := range map[string]Amount{
 		`100`: "100", `100.00`: "100", `"100.50"`: "100.5", `0.1`: "0.1", `1e2`: "100", `"0"`: "", `0`: "", `null`: "",
 		// Past float64's exact range: 2^53 + 1 survives exactly.
-		`9007199254740993`: "9007199254740993", `"9999999999999999.99"`: "9999999999999999.99",
+		`9007199254740993`: "9007199254740993", `"99999999999999999999999999.999999999999"`: "99999999999999999999999999.999999999999", `"100.125"`: "100.125",
 	} {
 		var a Amount
 		if err := json.Unmarshal([]byte(in), &a); err != nil {
@@ -25,8 +25,8 @@ func TestAmount_ExactFromJSONNumbersAndStrings(t *testing.T) {
 }
 
 func TestAmount_Refused(t *testing.T) {
-	for _, in := range []string{`-1`, `"abc"`, `"1/3"`, `"NaN"`, `"Inf"`, `1.005`, `"0.001"`, `true`, `{}`,
-		`1e400`, `1e100000000`, `"10000000000000000"`, `"` + strings.Repeat("9", 70) + `"`} {
+	for _, in := range []string{`-1`, `"abc"`, `"1/3"`, `"NaN"`, `"Inf"`, `"0.0000000000001"`, `true`, `{}`,
+		`1e400`, `1e100000000`, `"100000000000000000000000000"`, `"` + strings.Repeat("9", 70) + `"`} {
 		var a Amount
 		err := json.Unmarshal([]byte(in), &a)
 		if err == nil {
@@ -79,5 +79,13 @@ func TestAmount_ScanCanonicalises(t *testing.T) {
 	var a Amount
 	if err := a.Scan(12.5); err == nil {
 		t.Error("a float source must be refused, never converted")
+	}
+}
+
+func TestAmount_Scale(t *testing.T) {
+	for in, want := range map[string]int{"100": 0, "100.5": 1, "100.25": 2, "0": 0} {
+		if got := MustAmount(in).Scale(); got != want {
+			t.Errorf("%s -> %d, want %d", in, got, want)
+		}
 	}
 }

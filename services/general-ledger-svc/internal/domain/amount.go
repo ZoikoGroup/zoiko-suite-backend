@@ -9,14 +9,15 @@ import (
 	"strings"
 )
 
-// AmountScale is the most decimal places a journal amount may carry: the scale of journal_lines.debit_amount /
-// credit_amount and ledger_entries. An amount with more is refused, never rounded: Postgres would round it silently on
-// insert. Raised together with the column scale (ZS-DATA-001 §18: money is NUMERIC(38,12)).
-const AmountScale = 2
+// AmountScale is the most decimal places a journal amount may carry: the capacity of the money columns
+// (journal_lines, ledger_entries and the rest; ZS-DATA-001 §18's NUMERIC(38,12), held since migration 000037 as
+// NUMERIC bounded by a CHECK so values keep their own scale). An amount with more is refused, never rounded. How many
+// decimals a given amount may have is its currency's rule (REF-02 minor units), checked where the currency is known.
+const AmountScale = 12
 
-// AmountIntegerDigits is the most digits an amount may have before the decimal point: NUMERIC(18,2) leaves 16. A larger
-// amount would fail the insert with a numeric overflow; it is refused as invalid input instead.
-const AmountIntegerDigits = 16
+// AmountIntegerDigits is the most digits an amount may have before the decimal point: 38 - 12 = 26, the columns'
+// CHECK bound (abs < 1e26). A larger amount would fail that CHECK; it is refused as invalid input instead.
+const AmountIntegerDigits = 26
 
 // maxAmountText bounds the text parsed at all, and maxAmountExponent the exponent of a JSON number: big.Rat expands an
 // exponent exactly, so "1e100000000" would otherwise allocate a hundred-million-digit number.
@@ -184,4 +185,12 @@ func (a *Amount) Scan(src any) error {
 	default:
 		return fmt.Errorf("%w: cannot scan %T into an Amount", ErrAmountInvalid, src)
 	}
+}
+
+// Scale is the number of decimal places the amount actually has (0 for a whole amount or zero).
+func (a Amount) Scale() int {
+	if i := strings.IndexByte(string(a), '.'); i >= 0 {
+		return len(a) - i - 1
+	}
+	return 0
 }

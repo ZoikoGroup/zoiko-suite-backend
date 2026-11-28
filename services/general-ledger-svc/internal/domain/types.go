@@ -378,7 +378,7 @@ type TrialBalanceSnapshot struct {
 //
 // NetBalance is an exact decimal string, never float64 — ZS-DATA-001 D06,
 // the same rule SumLines's own doc comment explains for this package. The
-// underlying trial_balance_lines.net_balance column is NUMERIC(18,2); a
+// underlying trial_balance_lines.net_balance column is an exact NUMERIC; a
 // float64 field here would silently reintroduce the exactness this
 // snapshot otherwise guarantees, for every consumer that reads it back
 // (e.g. REP-01's ACC-16 ingestion), not just for GL's own code.

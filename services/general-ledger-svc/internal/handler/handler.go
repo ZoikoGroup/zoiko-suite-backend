@@ -278,6 +278,62 @@ type Handler struct {
 	// a reversal landing in the wrong period is exactly the bug worth a test.
 	// Nil means time.Now — see Handler.now.
 	clock func() time.Time
+
+	// currency is REF-02 (currency-registry-svc): an amount may carry at most its currency's minor units. See
+	// WithCurrencyUnits and amountsFitCurrency.
+	currency CurrencyUnits
+}
+
+// CurrencyUnits is the REF-02 read the journal API needs: a currency's minor units in force at a date. Implemented by
+// *currency.Client.
+type CurrencyUnits interface {
+	MinorUnits(ctx context.Context, code string, asOf time.Time) (int, error)
+}
+
+// WithCurrencyUnits wires REF-02 for the journal-amount precision rule (ZS-DATA-001 §18: money is stored as
+// NUMERIC(38,12); "currency/business rules determine posting/display rounding"). Without it only the storage scale
+// (domain.AmountScale) bounds an amount.
+func (h *Handler) WithCurrencyUnits(c CurrencyUnits) *Handler {
+	h.currency = c
+	return h
+}
+
+// amountsFitCurrency refuses an amount with more decimals than its currency's minor units as of asOf (USD 2, JPY 0,
+// KWD 3): a USD 100.005 is not a USD amount, and the ledger no longer rounds it away. REF-02 not answering refuses
+// the journal (503), as the accounting kernel does: an amount is never accepted on an unconfirmed precision.
+func (h *Handler) amountsFitCurrency(w http.ResponseWriter, r *http.Request, currency string, asOf time.Time, amounts ...domain.Amount) bool {
+	if h.currency == nil {
+		return true
+	}
+	max := 0
+	for _, a := range amounts {
+		if s := a.Scale(); s > max {
+			max = s
+		}
+	}
+	if max == 0 {
+		return true // a whole amount fits every currency
+	}
+	units, err := h.currency.MinorUnits(r.Context(), currency, asOf)
+	if err != nil {
+		h.log.Error("currency registry unavailable — refusing the journal rather than guessing its precision", zap.String("currency", currency), zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "currency_registry_unavailable", "the currency's precision could not be confirmed")
+		return false
+	}
+	if max > units {
+		writeError(w, http.StatusBadRequest, "amount_precision_exceeded",
+			fmt.Sprintf("%s amounts have at most %d decimal place(s); an amount here has %d", currency, units, max))
+		return false
+	}
+	return true
+}
+
+func journalLineAmounts(lines []domain.CreateJournalLineInput) []domain.Amount {
+	out := make([]domain.Amount, 0, 2*len(lines))
+	for _, l := range lines {
+		out = append(out, l.DebitAmount, l.CreditAmount)
+	}
+	return out
 }
 
 func New(store Store, publisher Publisher, authz AuthZClient, closeClient close.Client, log *zap.Logger) *Handler {
@@ -472,6 +528,9 @@ func (h *Handler) createJournal(w http.ResponseWriter, r *http.Request, req doma
 			writeError(w, http.StatusBadRequest, "invalid_line", domain.ErrInvalidLine.Error())
 			return
 		}
+	}
+	if !h.amountsFitCurrency(w, r, req.CurrencyCode, req.PostingDate.Time, journalLineAmounts(req.Lines)...) {
+		return
 	}
 
 	principalID, ok := h.requirePrincipal(w, r)
@@ -2128,10 +2187,11 @@ func (h *Handler) ValidateJournal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Exact equality on exact minor units. Postgres sums the NUMERIC(18,2)
-	// columns and returns cents as bigint, so this compares integers — the
+	// Exact equality on exact decimals. Postgres sums the NUMERIC columns and
+	// SumLines returns the exact totals, so this compares values exactly — the
 	// same test written over two float64 sums would reject journals that
-	// balance perfectly well in decimal.
+	// balance perfectly well in decimal, and one over cents would accept
+	// journals that differ past the second decimal.
 	debitTotal, creditTotal, err := h.store.SumLines(r.Context(), header.TenantID, journalID)
 	if err != nil {
 		h.log.Error("ValidateJournal: failed to sum lines", zap.Error(err))
@@ -2477,6 +2537,9 @@ func (h *Handler) AmendDraftJournal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_posting_date", domain.ErrPostingBeforeTransaction.Error())
 		return
 	}
+	if !h.amountsFitCurrency(w, r, req.CurrencyCode, req.PostingDate.Time, journalLineAmounts(req.Lines)...) {
+		return
+	}
 
 	header, _, err := h.store.GetJournal(r.Context(), journalID)
 	if err != nil {
@@ -2808,6 +2871,9 @@ func (h *Handler) RequestCorrection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "correction_source_not_posted", domain.ErrCorrectionSourceNotPosted.Error())
 		return
 	}
+	if !h.amountsFitCurrency(w, r, original.CurrencyCode, original.PostingDate.Time, journalLineAmounts(req.Lines)...) {
+		return
+	}
 
 	correctionOf := originalID
 	newHeader := &domain.JournalHeader{
@@ -3073,6 +3139,13 @@ func (h *Handler) PostAccountingEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.PostingDate.Before(req.DocumentDate.Time) {
 		writeError(w, http.StatusBadRequest, "invalid_posting_date", domain.ErrPostingBeforeTransaction.Error())
+		return
+	}
+	eventAmounts := make([]domain.Amount, 0, 2*len(req.Lines))
+	for _, l := range req.Lines {
+		eventAmounts = append(eventAmounts, l.DebitAmount, l.CreditAmount)
+	}
+	if !h.amountsFitCurrency(w, r, req.TransactionCurrency, req.PostingDate.Time, eventAmounts...) {
 		return
 	}
 	if len(req.Lines) == 0 {
