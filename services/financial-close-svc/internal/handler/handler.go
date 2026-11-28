@@ -4754,8 +4754,17 @@ func (h *Handler) VerifySnapshotIntegrity(w http.ResponseWriter, r *http.Request
 		Verified:   hashMatched && signatureMatched,
 		SnapshotID: snap.SnapshotID,
 		CheckedAt:  time.Now().UTC(),
+		SigningKey: kid,
 	}
 	if result.Verified {
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	// ACC-16 negative path "signing key invalid/revoked": the signature cannot be trusted, but the content was not
+	// shown to be altered, so this is not recorded as an integrity failure.
+	if rv, ok := h.signer.(interface{ Revoked(string) bool }); ok && rv.Revoked(kid) && hashMatched {
+		result.KeyRevoked = true
+		h.log.Warn("financial snapshot signed by a revoked key", zap.String("snapshot_id", snap.SnapshotID), zap.String("signing_key_id", kid))
 		writeJSON(w, http.StatusOK, result)
 		return
 	}

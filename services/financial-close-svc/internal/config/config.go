@@ -123,6 +123,9 @@ type Config struct {
 	CloseSigningKeys      string
 	CloseSigningActiveKid string
 	CloseVerifyKeys       string
+	// CloseRevokedKeys (CLOSE_REVOKED_KEYS, "kid,kid"): compromised or withdrawn keys; what they signed no longer
+	// verifies and none of them signs.
+	CloseRevokedKeys string
 
 	// EventResidencyRegion is the residency region (e.g. "eu-west", "uk")
 	// stamped on every outbox event for data-residency compliance (ZS-EVENT-001 §4).
@@ -283,6 +286,7 @@ func Load() (*Config, error) {
 		CloseSigningKeys:        signingKeys,
 		CloseSigningActiveKid:   env("CLOSE_SIGNING_ACTIVE_KID", ""),
 		CloseVerifyKeys:         env("CLOSE_VERIFY_KEYS", ""),
+		CloseRevokedKeys:        env("CLOSE_REVOKED_KEYS", ""),
 
 		FinancialControlServiceURL: env("FINCTRL_SERVICE_URL", "http://financial-control-svc:8171"),
 		CloseGateMode:              gateMode,

@@ -20,7 +20,8 @@ func loadSnapshotSigner(ctx context.Context, cfg *config.Config) (*signing.Ring,
 	if err != nil {
 		return nil, err
 	}
-	opts := signing.Options{Signing: signers, ActiveKid: cfg.SnapshotSigningActiveKid, VerifyOnly: verify}
+	opts := signing.Options{Signing: signers, ActiveKid: cfg.SnapshotSigningActiveKid, VerifyOnly: verify,
+		Revoked: strings.Split(cfg.SnapshotRevokedKeys, ",")}
 	if cfg.SnapshotSigningKey != "" {
 		opts.LegacyHMAC = map[string][]byte{cfg.SnapshotSigningKeyID: []byte(cfg.SnapshotSigningKey)}
 		// An HMAC secret in configuration is a development convenience: it signs only locally, and only when no
@@ -46,3 +47,5 @@ func (v verifyOnlySigner) Sign(context.Context, string) (string, string, error) 
 func (v verifyOnlySigner) Verify(hash, signature, keyID string) (bool, bool) {
 	return v.ring.Verify(hash, signature, keyID)
 }
+
+func (v verifyOnlySigner) Revoked(keyID string) bool { return v.ring.Revoked(keyID) }

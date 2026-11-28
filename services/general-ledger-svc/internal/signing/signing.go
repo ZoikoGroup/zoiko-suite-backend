@@ -115,6 +115,7 @@ type Ring struct {
 	active    signer
 	keys      map[string]key
 	alg       string
+	revoked   map[string]bool
 }
 
 var _ kernel.Signer = (*Ring)(nil)
@@ -135,8 +136,14 @@ func (r *Ring) Verify(hash, signature, keyID string) (bool, bool) {
 	if !ok {
 		return false, false
 	}
+	if r.revoked[keyID] {
+		return false, true // a revoked key's signatures are not trusted, whatever they say
+	}
 	return k.verify(hash, signature), true
 }
+
+// Revoked reports whether keyID has been revoked: what it signed no longer verifies, and it never signs.
+func (r *Ring) Revoked(keyID string) bool { return r.revoked[keyID] }
 
 // ActiveKid is the key id new snapshots are signed with.
 func (r *Ring) ActiveKid() string { return r.activeKid }
@@ -193,6 +200,9 @@ type Options struct {
 	LocalHMACSigning bool
 	LocalHMACKid     string
 	KMS              KMSClient
+	// Revoked: key ids that are compromised or withdrawn. Their signatures no longer verify, and a revoked key
+	// cannot be the active signer (Load refuses). A revoked key id need not still be configured.
+	Revoked []string
 }
 
 // ErrNoSigningKey: nothing in the configuration can sign; snapshots are refused until a key is configured.
@@ -200,7 +210,12 @@ var ErrNoSigningKey = errors.New("no snapshot signing key is configured")
 
 // Load builds the ring.
 func Load(ctx context.Context, o Options) (*Ring, error) {
-	r := &Ring{keys: map[string]key{}}
+	r := &Ring{keys: map[string]key{}, revoked: map[string]bool{}}
+	for _, kid := range o.Revoked {
+		if kid = strings.TrimSpace(kid); kid != "" {
+			r.revoked[kid] = true
+		}
+	}
 	add := func(kid string, k key) error {
 		if _, dup := r.keys[kid]; dup {
 			return fmt.Errorf("signing key id %q is configured twice", kid)
@@ -241,7 +256,24 @@ func Load(ctx context.Context, o Options) (*Ring, error) {
 		}
 	}
 
+	if len(signers) > 0 && o.ActiveKid == "" {
+		// the default signer is the first signing key that is not revoked
+		for _, kid := range signers {
+			if !r.revoked[kid] {
+				o.ActiveKid = kid
+				break
+			}
+		}
+	}
+	if o.ActiveKid != "" && r.revoked[o.ActiveKid] {
+		return nil, fmt.Errorf("active signing key %q is revoked", o.ActiveKid)
+	}
+	if o.LocalHMACSigning && len(signers) == 0 && r.revoked[o.LocalHMACKid] {
+		return nil, fmt.Errorf("local HMAC key %q is revoked", o.LocalHMACKid)
+	}
 	switch {
+	case len(signers) > 0 && o.ActiveKid == "":
+		return nil, errors.New("every configured signing key is revoked")
 	case len(signers) > 0:
 		r.activeKid = signers[0]
 		if o.ActiveKid != "" {

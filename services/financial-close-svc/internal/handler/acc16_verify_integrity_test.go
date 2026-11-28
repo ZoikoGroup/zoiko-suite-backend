@@ -208,6 +208,15 @@ func TestSnapshotSigning_KeyIDsAndRotation(t *testing.T) {
 		t.Fatalf("a missing key is not tampering: %+v", s.integrityFailures)
 	}
 
+	// k1 revoked: its signature is not trusted and says so; the content is not reported as tampered
+	revoked := routerWith(s, signing.Options{Signing: []signing.Spec{{Kid: "k1", Source: k1}, {Kid: "k2", Source: k2}}, Revoked: []string{"k1"}})
+	if resp, res := verifySnapshot(t, revoked, http.MethodGet, id); resp.StatusCode != http.StatusOK || res.Verified || !res.KeyRevoked || res.SigningKey != "k1" {
+		t.Fatalf("a revoked key's snapshot is not verified, and the reason is given: %d %+v", resp.StatusCode, res)
+	}
+	if len(s.integrityFailures) != 0 {
+		t.Fatalf("a revoked key is not tampering: %+v", s.integrityFailures)
+	}
+
 	// the legacy HMAC key signs as "legacy"
 	legacy := newStubStore()
 	lid := createSealedSnapshot(t, newRouter(legacy, &stubAuthZ{}, &stubClients{}), false)

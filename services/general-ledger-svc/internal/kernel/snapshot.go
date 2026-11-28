@@ -245,6 +245,10 @@ func (s *SnapshotService) Verify(ctx context.Context, tenant, id string) (map[st
 	} else {
 		valid, known := s.Signer.Verify(snap.ContentHash, snap.Signature, snap.KeyID)
 		res["signature_valid"], res["key_known"], res["key_id"] = valid, known, snap.KeyID
+		// ACC-16 negative path "signing key revoked": a revoked key's signature is not trusted, and says why.
+		if rv, ok := s.Signer.(interface{ Revoked(string) bool }); ok && rv.Revoked(snap.KeyID) {
+			res["key_revoked"] = true
+		}
 	}
 	res["verified"] = reproducible && storedOK && res["signature_valid"] == true
 	return res, nil

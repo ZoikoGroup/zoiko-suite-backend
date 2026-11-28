@@ -696,6 +696,10 @@ type SnapshotIntegrityResult struct {
 	Verified   bool      `json:"verified"`
 	SnapshotID string    `json:"snapshot_id"`
 	CheckedAt  time.Time `json:"checked_at"`
+	// KeyRevoked: the key that signed the snapshot has been revoked, so its signature is not trusted (ACC-16
+	// negative path "signing key invalid/revoked"). The content is not reported as tampered.
+	KeyRevoked bool   `json:"key_revoked,omitempty"`
+	SigningKey string `json:"signing_key_id,omitempty"`
 }
 
 // SnapshotIntegrityFailure is what a failed VerifySnapshotIntegrity

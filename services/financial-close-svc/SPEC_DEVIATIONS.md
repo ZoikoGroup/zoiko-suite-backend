@@ -1277,7 +1277,11 @@ currency, and the platform has nothing to backfill it from.
     What was genuinely duplicated was the signing scheme; both now use the
     same key ring design. Not done: a financial snapshot does not yet carry
     the id of a kernel balance snapshot as its ledger attestation.
+  - *Revocation (ACC-16 negative path "signing key invalid/revoked").*
+    `CLOSE_REVOKED_KEYS` names compromised key ids: they never sign, and a
+    snapshot they sealed verifies as not verified with `key_revoked: true`,
+    without being recorded as tampered (its content still matches its hash).
   - *Tests:* `internal/signing/signing_test.go`,
     `internal/handler/acc16_verify_integrity_test.go`
-    (`TestSnapshotSigning_KeyIDsAndRotation`),
+    (`TestSnapshotSigning_KeyIDsAndRotation`, including revocation),
     `internal/store/snapshot_signing_key_pg_test.go`.

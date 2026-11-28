@@ -512,6 +512,21 @@ decisions a reviewer may want to reverse are B1–B19.
     second ACC-16.
   - *Tests:* `internal/signing/signing_test.go` (file and KMS keys, rotation,
     verify-only keys, legacy HMAC, local-only HMAC signing, KMS outage).
+- **A20. Five spec negative paths had no test — closed 2026-11-28 (audit #13).**
+  - ACC-04 "posting rule ambiguity": two active rule sets for one event and
+    date are refused with AK-RULE/AMBIGUOUS_RULE naming both
+    (`internal/kernel/ambiguity_test.go`).
+  - ACC-05 "cross-book query leakage": a ledger query scoped to one book of an
+    entity returns no entry of its other books or of another entity
+    (`internal/store/ledger_cross_book_pg_test.go`, real Postgres).
+  - ACC-16 "signing key invalid/revoked": a revocation list was added to the
+    key ring (`SNAPSHOT_REVOKED_KEYS`): a revoked key never signs (startup
+    refuses it as the active key; the default signer skips it) and its
+    signatures no longer verify; snapshot verify reports `key_revoked`
+    (`internal/signing/signing_test.go` TestRevokedKey).
+  - ACC-15 "unauthorized sensitive account export" and "snapshot built from
+    unvalidated TB": see A18 (`TestTrialBalanceLifecycleRoutes` export grant;
+    financial-close-svc mismatch tests).
 
 ## B. Interpretations and additions (decisions a reviewer may want to reverse)
 

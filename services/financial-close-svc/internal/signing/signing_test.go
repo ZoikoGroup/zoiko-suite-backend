@@ -196,3 +196,30 @@ func TestParseSpecs(t *testing.T) {
 		}
 	}
 }
+
+// ACC-16 negative path "signing key invalid/revoked": a revoked key never signs, and what it signed no longer verifies.
+func TestRevokedKey(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	k1, _, _ := writeKey(t, dir, "k1")
+	k2, _, _ := writeKey(t, dir, "k2")
+	before, _ := Load(ctx, Options{Signing: []Spec{{"k1", k1}}})
+	sig, _, _ := before.Sign(ctx, []byte("h"))
+
+	ring, err := Load(ctx, Options{Signing: []Spec{{"k1", k1}, {"k2", k2}}, Revoked: []string{"k1"}})
+	if err != nil || ring.ActiveKid() != "k2" {
+		t.Fatalf("the default signer skips a revoked key: %v %s", err, ring.ActiveKid())
+	}
+	if ok, known := ring.Verify([]byte("h"), sig, "k1"); ok || !known || !ring.Revoked("k1") {
+		t.Fatal("a revoked key's signature does not verify, and is reported as revoked")
+	}
+	if _, err := Load(ctx, Options{Signing: []Spec{{"k1", k1}, {"k2", k2}}, ActiveKid: "k1", Revoked: []string{"k1"}}); err == nil {
+		t.Fatal("a revoked key cannot be the active signer")
+	}
+	if _, err := Load(ctx, Options{Signing: []Spec{{"k1", k1}}, Revoked: []string{"k1"}}); err == nil {
+		t.Fatal("with every signing key revoked nothing signs")
+	}
+	if _, err := Load(ctx, Options{LegacyHMAC: map[string][]byte{"h1": []byte("0123456789abcdef0123456789abcdef")}, LocalHMACSigning: true, LocalHMACKid: "h1", Revoked: []string{"h1"}}); err == nil {
+		t.Fatal("a revoked HMAC key does not sign either")
+	}
+}

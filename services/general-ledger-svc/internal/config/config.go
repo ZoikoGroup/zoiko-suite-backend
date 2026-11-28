@@ -76,6 +76,9 @@ type Config struct {
 	SnapshotSigningKeys      string
 	SnapshotSigningActiveKid string
 	SnapshotVerifyKeys       string
+	// SnapshotRevokedKeys (SNAPSHOT_REVOKED_KEYS, "kid,kid") are compromised or withdrawn keys: what they signed no
+	// longer verifies, and none of them signs.
+	SnapshotRevokedKeys string
 	// SnapshotSigningKey (SNAPSHOT_SIGNING_KEY, at least 32 characters) is the legacy HMAC secret, named by
 	// SnapshotSigningKeyID (SNAPSHOT_SIGNING_KEY_ID, default "k1"). It verifies snapshots signed before the asymmetric
 	// keys; it signs only with ENV=local and no asymmetric key. Without any signing key the snapshot command refuses.
@@ -211,6 +214,7 @@ func Load() (*Config, error) {
 		SnapshotSigningKeys:            env("SNAPSHOT_SIGNING_KEYS", ""),
 		SnapshotSigningActiveKid:       env("SNAPSHOT_SIGNING_ACTIVE_KID", ""),
 		SnapshotVerifyKeys:             env("SNAPSHOT_VERIFY_KEYS", ""),
+		SnapshotRevokedKeys:            env("SNAPSHOT_REVOKED_KEYS", ""),
 		SnapshotSigningKey:             env("SNAPSHOT_SIGNING_KEY", ""),
 		SnapshotSigningKeyID:           env("SNAPSHOT_SIGNING_KEY_ID", "k1"),
 		PeriodGateShadowTimeout:        timeout,

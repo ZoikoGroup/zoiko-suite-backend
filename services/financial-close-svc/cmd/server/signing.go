@@ -20,7 +20,8 @@ func loadEvidenceSigner(ctx context.Context, cfg *config.Config) (*signing.Ring,
 	if err != nil {
 		return nil, err
 	}
-	opts := signing.Options{Signing: signers, ActiveKid: cfg.CloseSigningActiveKid, VerifyOnly: verify}
+	opts := signing.Options{Signing: signers, ActiveKid: cfg.CloseSigningActiveKid, VerifyOnly: verify,
+		Revoked: strings.Split(cfg.CloseRevokedKeys, ",")}
 	if cfg.CloseSigningKey != "" {
 		opts.LegacyHMAC = map[string][]byte{cfg.CloseSigningKeyID: []byte(cfg.CloseSigningKey)}
 		// An HMAC secret in configuration signs only locally and only without an asymmetric key; everywhere else it
@@ -46,3 +47,5 @@ func (v verifyOnlySigner) Sign(context.Context, []byte) (string, string, error) 
 func (v verifyOnlySigner) Verify(hash []byte, signature, keyID string) (bool, bool) {
 	return v.ring.Verify(hash, signature, keyID)
 }
+
+func (v verifyOnlySigner) Revoked(keyID string) bool { return v.ring.Revoked(keyID) }
