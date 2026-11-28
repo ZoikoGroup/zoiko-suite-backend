@@ -1222,3 +1222,17 @@ currency, and the platform has nothing to backfill it from.
     against a real, disposable Postgres container per the verification note
     above. Migration `000024`'s down/up round-trip was also checked by hand
     against the same running instance.
+- **B16. The bank reconciliation blocker cannot be switched off outside
+  ENV=local (audit #14, 2026-11-28).** ACC-14 negative path 1, "hard close
+  with unresolved bank break", must be blocked. `BANK_RECON_GATE_MODE=off`
+  removed that blocker for every tenant and entity with a single environment
+  variable, recorded only as a log line and the `bank_reconciliation_gate:
+  off` field of the close reliance. It is now accepted only with `ENV=local`
+  (same posture as `MTLS_REVOCATION_CHECK=off`); anywhere else `config.Load`
+  refuses to start. The governed alternative already exists: an operational
+  bank account without a feed is excluded on the entity's close checklist,
+  a per-entity, attributed decision that the close reliance lists
+  (`excluded_bank_accounts`). The default stays `enforce`.
+  `SUBLEDGER_CONTROL_GATE_MODE=off` has the same shape and is left as it is
+  (its documented use is until control-account mappings exist).
+  Test: `internal/config/config_bankrecon_test.go`.

@@ -174,7 +174,7 @@ func main() {
 		log.Warn("unrecognised BANK_RECON_GATE_MODE; treating as enforce (fail closed)")
 	}
 	if cfg.BankReconGateMode == "off" {
-		log.Warn("bank reconciliation close gate is OFF: periods can close without reconciled cash. Use only where no bank feed exists yet.")
+		log.Warn("bank reconciliation close gate is OFF (ENV=local only): periods can close without reconciled cash.")
 	} else {
 		log.Info("bank reconciliation close gate", zap.String("mode", cfg.BankReconGateMode), zap.Int("cutoff_days", cfg.BankReconCutoffDays))
 	}

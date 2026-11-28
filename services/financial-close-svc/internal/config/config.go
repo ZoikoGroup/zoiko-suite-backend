@@ -215,6 +215,13 @@ func Load() (*Config, error) {
 	reopenWindow, reopenAdjusted := normalizeReopenWindow(os.Getenv("PERIOD_MIRROR_REOPEN_WINDOW"))
 	subledgerMode, subledgerModeInvalid := normalizeSubledgerControlGateMode(os.Getenv("SUBLEDGER_CONTROL_GATE_MODE"))
 	bankReconMode, bankReconModeInvalid := normalizeSubledgerControlGateMode(os.Getenv("BANK_RECON_GATE_MODE"))
+	// ACC-14 negative path 1, "hard close with unresolved bank break", is blocked. Switching the whole blocker off is a
+	// local-development convenience; anywhere else an account without a bank feed is excluded on the close checklist, a
+	// governed, per-entity, evidenced decision recorded in the close reliance. Same posture as MTLS_REVOCATION_CHECK=off.
+	if bankReconMode == "off" && env("ENV", "local") != "local" {
+		return nil, fmt.Errorf("BANK_RECON_GATE_MODE=off is accepted only with ENV=local: a hard close must not pass an unresolved bank " +
+			"break (ACC-14); exclude an account without a bank feed on the close checklist instead")
+	}
 	cutoffDays := 4
 	if raw := strings.TrimSpace(os.Getenv("BANK_RECON_CUTOFF_DAYS")); raw != "" {
 		n, err := strconv.Atoi(raw)
