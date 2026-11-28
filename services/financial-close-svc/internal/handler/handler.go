@@ -169,7 +169,7 @@ type Store interface {
 	// doc comment for the authority boundary these implement.
 	CreateFinancialSnapshot(ctx context.Context, snap *domain.FinancialSnapshot) error
 	GetFinancialSnapshot(ctx context.Context, snapshotID string) (*domain.FinancialSnapshot, error)
-	SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature string, at time.Time) error
+	SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID string, at time.Time) error
 	CertifyFinancialSnapshot(ctx context.Context, snapshotID, principalID, reason string, at time.Time) error
 	SupersedeFinancialSnapshot(ctx context.Context, snapshotID, fromStatus, newSnapshotID string, at time.Time) error
 	ListSnapshotSupersession(ctx context.Context, legalEntityID, purpose string) ([]domain.FinancialSnapshot, error)
@@ -391,9 +391,11 @@ type Handler struct {
 	authz    AuthZClient
 	clients  Clients
 	evidence EvidenceChecker
-	// signingKey is the HMAC secret for close evidence. See signEvidence.
-	signingKey []byte
-	log        *zap.Logger
+	// signer signs close evidence and ACC-16 snapshots (see signEvidence); nil refuses to sign. legacyKid names the key
+	// that signed evidence recorded without a key id (before migration 000026).
+	signer    EvidenceSigner
+	legacyKid string
+	log       *zap.Logger
 	// enforceCloseGate makes period close depend on financial-control-svc's
 	// close gate. Off by default; see SetCloseGateEnforced.
 	enforceCloseGate bool
@@ -470,7 +472,8 @@ func New(store Store, authz AuthZClient, clients Clients, signingKey []byte, log
 		store:               store,
 		authz:               authz,
 		clients:             clients,
-		signingKey:          signingKey,
+		signer:              legacyHMACSigner(signingKey),
+		legacyKid:           LegacySigningKid,
 		log:                 log,
 		bankReconCutoffDays: defaultBankReconCutoffDays,
 	}
@@ -1213,7 +1216,12 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 
 	hashBytes := sha256.Sum256(buf.Bytes())
 	trialBalanceHash := hex.EncodeToString(hashBytes[:])
-	signature := h.signEvidence(hashBytes[:])
+	signature, signingKid, err := h.signEvidence(r.Context(), hashBytes[:])
+	if err != nil {
+		h.log.Error("the close evidence could not be signed; the period is not closed", zap.String("period_id", id), zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", "the close evidence could not be signed: "+err.Error())
+		return
+	}
 
 	now := time.Now().UTC()
 
@@ -1282,6 +1290,7 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 		FiscalPeriodID:   id,
 		TrialBalanceHash: trialBalanceHash,
 		Signature:        signature,
+		SigningKeyID:     signingKid,
 		GeneratedAt:      now,
 	}
 	// What the close relied on, pinned to it and signed (ZS-CONTROL-001 §22).
@@ -1295,7 +1304,15 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 	manifestHash := sha256.Sum256(manifest)
 	evidence.RelianceManifest = string(manifest)
 	evidence.RelianceHash = hex.EncodeToString(manifestHash[:])
-	evidence.RelianceSignature = h.signEvidence(manifestHash[:])
+	relianceSig, relianceKid, err := h.signEvidence(r.Context(), manifestHash[:])
+	if err != nil || relianceKid != signingKid {
+		h.log.Error("period locked but the reliance manifest could not be signed", zap.String("period_id", id), zap.Error(err),
+			zap.String("evidence_kid", signingKid), zap.String("reliance_kid", relianceKid))
+		writeError(w, http.StatusInternalServerError, "evidence_not_recorded",
+			string(domain.ErrEvidenceNotRecorded)+" — the period IS locked, but what it relied on could not be signed. Do not treat this close as evidenced.")
+		return
+	}
+	evidence.RelianceSignature = relianceSig
 	if err := h.store.CreateCloseEvidence(r.Context(), evidence, correlationID, principalID, fp.PeriodName, fp.LegalEntityID); err != nil {
 		h.log.Error("period locked but close evidence could not be recorded",
 			zap.String("period_id", id), zap.Error(err))
@@ -4523,7 +4540,7 @@ func (h *Handler) SealSnapshot(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
-	if len(h.signingKey) == 0 {
+	if h.signer == nil {
 		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", string(domain.ErrSigningKeyUnavailable))
 		return
 	}
@@ -4531,14 +4548,20 @@ func (h *Handler) SealSnapshot(w http.ResponseWriter, r *http.Request) {
 	manifest := snap.Purpose + "|" + snap.Content + "|" + snap.SourceReferences
 	hashBytes := sha256.Sum256([]byte(manifest))
 	contentHash := hex.EncodeToString(hashBytes[:])
-	signature := h.signEvidence(hashBytes[:])
+	signature, signingKid, err := h.signEvidence(r.Context(), hashBytes[:])
+	if err != nil {
+		h.log.Error("the snapshot could not be signed; it stays a draft", zap.String("snapshot_id", id), zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", "the snapshot could not be signed: "+err.Error())
+		return
+	}
 
 	now := time.Now().UTC()
-	if err := h.store.SealFinancialSnapshot(r.Context(), id, contentHash, signature, now); err != nil {
+	if err := h.store.SealFinancialSnapshot(r.Context(), id, contentHash, signature, signingKid, now); err != nil {
 		h.writeSnapshotErr(w, err)
 		return
 	}
 	snap.Status, snap.ContentHash, snap.Signature, snap.SealedAt = domain.SnapshotStatusSealed, &contentHash, &signature, &now
+	snap.SigningKeyID = &signingKid
 	writeJSON(w, http.StatusOK, snap)
 }
 
@@ -4706,18 +4729,27 @@ func (h *Handler) VerifySnapshotIntegrity(w http.ResponseWriter, r *http.Request
 	}
 	// Without the real key every signature would "mismatch" — refuse
 	// rather than raise a false integrity failure.
-	if len(h.signingKey) == 0 {
+	if h.signer == nil {
 		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", "no signing key is available to verify this snapshot")
 		return
+	}
+	kid := h.legacyKid
+	if snap.SigningKeyID != nil && *snap.SigningKeyID != "" {
+		kid = *snap.SigningKeyID
 	}
 
 	manifest := snap.Purpose + "|" + snap.Content + "|" + snap.SourceReferences
 	hashBytes := sha256.Sum256([]byte(manifest))
 	recomputedHash := hex.EncodeToString(hashBytes[:])
-	recomputedSignature := h.signEvidence(hashBytes[:])
-
+	// The signature is checked against the hash recomputed from the content: a content edit fails it even if the
+	// stored hash was edited too.
+	signatureMatched, keyKnown := h.signer.Verify(hashBytes[:], *snap.Signature, kid)
+	if !keyKnown {
+		// Without the key that signed it, a mismatch would be a false integrity failure: refuse instead.
+		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", "the key that signed this snapshot ("+kid+") is not configured")
+		return
+	}
 	hashMatched := hmac.Equal([]byte(recomputedHash), []byte(*snap.ContentHash))
-	signatureMatched := hmac.Equal([]byte(recomputedSignature), []byte(*snap.Signature))
 	result := domain.SnapshotIntegrityResult{
 		Verified:   hashMatched && signatureMatched,
 		SnapshotID: snap.SnapshotID,
@@ -5739,10 +5771,54 @@ func plural(n int, one, many string) string {
 // The key now comes from CLOSE_SIGNING_KEY and the service refuses to start
 // without one (see cmd/server), so this can never silently fall back to
 // something guessable.
-func (h *Handler) signEvidence(hash []byte) string {
-	mac := hmac.New(sha256.New, h.signingKey)
+func (h *Handler) signEvidence(ctx context.Context, hash []byte) (signature, keyID string, err error) {
+	if h.signer == nil {
+		return "", "", errors.New(string(domain.ErrSigningKeyUnavailable))
+	}
+	return h.signer.Sign(ctx, hash)
+}
+
+// EvidenceSigner signs evidence hashes and verifies them by key id (internal/signing.Ring).
+type EvidenceSigner interface {
+	Sign(ctx context.Context, hash []byte) (signature, keyID string, err error)
+	Verify(hash []byte, signature, keyID string) (valid, keyKnown bool)
+}
+
+// LegacySigningKid is the key id of evidence signed before key ids were recorded, unless WithSigner names another.
+const LegacySigningKid = "legacy"
+
+// WithSigner installs the evidence key ring. legacyKid is the id under which the ring holds the HMAC key that signed
+// evidence recorded without a key id; empty keeps LegacySigningKid. A nil signer refuses to sign.
+func (h *Handler) WithSigner(s EvidenceSigner, legacyKid string) *Handler {
+	h.signer = s
+	if legacyKid != "" {
+		h.legacyKid = legacyKid
+	}
+	return h
+}
+
+// hmacSigner is the HMAC-only signer New builds from a key (tests, and callers that have not moved to WithSigner).
+type hmacSigner struct{ key []byte }
+
+func legacyHMACSigner(key []byte) EvidenceSigner {
+	if len(key) == 0 {
+		return nil
+	}
+	return hmacSigner{key: key}
+}
+
+func (s hmacSigner) Sign(_ context.Context, hash []byte) (string, string, error) {
+	mac := hmac.New(sha256.New, s.key)
 	mac.Write(hash)
-	return hex.EncodeToString(mac.Sum(nil))
+	return hex.EncodeToString(mac.Sum(nil)), LegacySigningKid, nil
+}
+
+func (s hmacSigner) Verify(hash []byte, signature, keyID string) (bool, bool) {
+	if keyID != LegacySigningKid {
+		return false, false
+	}
+	want, _, _ := s.Sign(context.Background(), hash)
+	return hmac.Equal([]byte(want), []byte(signature)), true
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────────

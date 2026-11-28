@@ -1317,12 +1317,15 @@ func (s *stubStore) transitionSnapshot(snapshotID, fromStatus, toStatus string) 
 	return nil
 }
 
-func (s *stubStore) SealFinancialSnapshot(_ context.Context, snapshotID, contentHash, signature string, at time.Time) error {
+func (s *stubStore) SealFinancialSnapshot(_ context.Context, snapshotID, contentHash, signature, signingKeyID string, at time.Time) error {
 	if err := s.transitionSnapshot(snapshotID, domain.SnapshotStatusDraft, domain.SnapshotStatusSealed); err != nil {
 		return err
 	}
 	snap := s.snapshots[snapshotID]
 	snap.ContentHash, snap.Signature, snap.SealedAt = &contentHash, &signature, &at
+	if signingKeyID != "" {
+		snap.SigningKeyID = &signingKeyID
+	}
 	return nil
 }
 

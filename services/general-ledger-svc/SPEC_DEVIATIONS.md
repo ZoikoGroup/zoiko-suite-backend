@@ -504,10 +504,12 @@ decisions a reviewer may want to reverse are B1–B19.
     signs only with `ENV=local` and no asymmetric key. Without a signing key the
     service starts, verifies existing snapshots and refuses new ones.
   - *Not done.* The public keys are not yet published on an endpoint for
-    external verifiers (`Ring.PublicKeyPEM` exists); financial-close-svc's
-    close evidence still uses its own HMAC `CLOSE_SIGNING_KEY` (audit #6:
-    ACC-16 is implemented twice). No environment has keys configured yet; a
-    rollout provisions the KMS key and sets `SNAPSHOT_SIGNING_KEYS`.
+    external verifiers (`Ring.PublicKeyPEM` exists). No environment has keys
+    configured yet; a rollout provisions the KMS key and sets
+    `SNAPSHOT_SIGNING_KEYS`. financial-close-svc signs its evidence with the
+    same key ring design (its B18), which also records why
+    `/v1/balance-snapshots` here is the kernel's ledger attestation and not a
+    second ACC-16.
   - *Tests:* `internal/signing/signing_test.go` (file and KMS keys, rotation,
     verify-only keys, legacy HMAC, local-only HMAC signing, KMS outage).
 

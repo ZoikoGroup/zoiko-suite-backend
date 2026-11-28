@@ -34,6 +34,7 @@ import (
 	svcmiddleware "zoiko.io/financial-close-svc/internal/middleware"
 	"zoiko.io/financial-close-svc/internal/mtls"
 	"zoiko.io/financial-close-svc/internal/periodmirror"
+	"zoiko.io/financial-close-svc/internal/signing"
 	"zoiko.io/financial-close-svc/internal/store"
 	"zoiko.io/financial-close-svc/internal/telemetry"
 )
@@ -251,7 +252,22 @@ func main() {
 		MaxReopenWindow: config.MaxPeriodMirrorReopenWindow,
 	}, pgStore, nil, periodmirror.NewMetrics(prometheus.DefaultRegisterer), log)
 
-	h := handler.New(pgStore, clientsWrapper, clientsWrapper, []byte(cfg.CloseSigningKey), log).
+	ring, ringErr := loadEvidenceSigner(context.Background(), cfg)
+	switch {
+	case ringErr == nil:
+		log.Info("close evidence is signed", zap.String("active_kid", ring.ActiveKid()), zap.String("algorithm", ring.Algorithm()), zap.Strings("verify_kids", ring.Kids()))
+	case errors.Is(ringErr, signing.ErrNoSigningKey):
+		log.Error("no evidence signing key: closes and snapshot seals are refused until CLOSE_SIGNING_KEYS is set (CLOSE_SIGNING_KEY, HMAC, signs only with ENV=local); existing evidence still verifies",
+			zap.String("env", cfg.Env), zap.Strings("verify_kids", ring.Kids()))
+	default:
+		log.Fatal("evidence signing keys", zap.Error(ringErr))
+	}
+	var signer handler.EvidenceSigner = ring
+	if errors.Is(ringErr, signing.ErrNoSigningKey) {
+		signer = verifyOnlySigner{ring}
+	}
+	h := handler.New(pgStore, clientsWrapper, clientsWrapper, nil, log).
+		WithSigner(signer, cfg.CloseSigningKeyID).
 		WithEvidenceGate(evidencereq.NewClient(cfg.EvidenceRequirementsURL).WithLogger(log)).
 		SetCloseGateEnforced(cfg.CloseGateMode == "enforce").
 		SetWorkflowRefs(pgStore, cfg.WorkflowRefCallers).

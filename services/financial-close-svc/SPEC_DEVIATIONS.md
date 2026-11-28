@@ -1250,3 +1250,34 @@ currency, and the platform has nothing to backfill it from.
   `internal/clients/trial_balance_validate_test.go`,
   `TestLockPeriod_TrialBalanceMismatch_Returns422AndDoesNotClose`,
   `TestCreateFinancialSnapshotFromTrialBalance_UnvalidatedTrialBalance_Returns422`.
+- **B18. Evidence is signed by a rotatable ECDSA key ring, and ACC-16's
+  ownership is stated (audits #5, #6; 2026-11-28).**
+  - *Signing.* Close evidence (trial-balance hash, reliance manifest) and
+    ACC-16 snapshots were signed with one HMAC secret (`CLOSE_SIGNING_KEY`),
+    with no record of the key: a symmetric key in configuration lets anyone
+    who has it forge evidence, and rotating it would have made every earlier
+    signature unverifiable. They are now signed by `internal/signing` (the
+    same key ring as general-ledger-svc A19): ECDSA P-256 under a PEM or
+    Cloud KMS key (`CLOSE_SIGNING_KEYS`, `CLOSE_SIGNING_ACTIVE_KID`,
+    `CLOSE_VERIFY_KEYS`), and migration 000026 stores `signing_key_id` with
+    each signature. Verification uses the key that signed; a key that is no
+    longer configured answers 503, never a false integrity failure. A signing
+    failure (KMS down) refuses the close or the seal before anything is
+    written. `CLOSE_SIGNING_KEY` keeps verifying what it signed (key id
+    `CLOSE_SIGNING_KEY_ID`, default "legacy", also for rows with no key id)
+    and signs only with `ENV=local` and no asymmetric key; the service starts
+    with either `CLOSE_SIGNING_KEYS` or `CLOSE_SIGNING_KEY`.
+  - *ACC-16 ownership (audit #6, "implemented twice").* The ACC-16 contract
+    (FinancialSnapshot: create, seal, certify, supersede, verify, supersession;
+    Draft -> Sealed -> Certified -> Superseded) is this service's
+    `/v1/financial-snapshots`. general-ledger-svc's `/v1/balance-snapshots`
+    is not a second ACC-16: it is the accounting kernel's signed ledger
+    attestation at a watermark, an input that consolidation certification
+    and the kernel's reconciliations consume, with no lifecycle of its own.
+    What was genuinely duplicated was the signing scheme; both now use the
+    same key ring design. Not done: a financial snapshot does not yet carry
+    the id of a kernel balance snapshot as its ledger attestation.
+  - *Tests:* `internal/signing/signing_test.go`,
+    `internal/handler/acc16_verify_integrity_test.go`
+    (`TestSnapshotSigning_KeyIDsAndRotation`),
+    `internal/store/snapshot_signing_key_pg_test.go`.

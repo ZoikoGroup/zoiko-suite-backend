@@ -668,14 +668,16 @@ const (
 // endpoint at any stage, sealed or not (see migration 000010's doc
 // comment).
 type FinancialSnapshot struct {
-	SnapshotID              string     `json:"snapshot_id"`
-	TenantID                string     `json:"tenant_id"`
-	LegalEntityID           string     `json:"legal_entity_id"`
-	Purpose                 string     `json:"purpose"`
-	Content                 string     `json:"content"`
-	SourceReferences        string     `json:"source_references"`
-	ContentHash             *string    `json:"content_hash,omitempty"`
-	Signature               *string    `json:"signature,omitempty"`
+	SnapshotID       string  `json:"snapshot_id"`
+	TenantID         string  `json:"tenant_id"`
+	LegalEntityID    string  `json:"legal_entity_id"`
+	Purpose          string  `json:"purpose"`
+	Content          string  `json:"content"`
+	SourceReferences string  `json:"source_references"`
+	ContentHash      *string `json:"content_hash,omitempty"`
+	Signature        *string `json:"signature,omitempty"`
+	// SigningKeyID is the key that signed Signature (migration 000026); nil is the legacy HMAC key.
+	SigningKeyID            *string    `json:"signing_key_id,omitempty"`
 	HasUnresolvedExceptions bool       `json:"has_unresolved_exceptions"`
 	Status                  string     `json:"status"`
 	SupersededBySnapshotID  *string    `json:"superseded_by_snapshot_id,omitempty"`
@@ -919,6 +921,10 @@ type CloseEvidence struct {
 	RelianceManifest  string `json:"-"`
 	RelianceHash      string `json:"reliance_hash,omitempty"`
 	RelianceSignature string `json:"reliance_signature,omitempty"`
+
+	// SigningKeyID is the key that signed Signature and RelianceSignature (migration 000026); empty is the legacy HMAC
+	// key.
+	SigningKeyID string `json:"signing_key_id,omitempty"`
 }
 
 // CloseEvidenceView is a close's evidence as the API returns it: the stored

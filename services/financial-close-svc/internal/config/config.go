@@ -112,6 +112,17 @@ type Config struct {
 	// signature that looks like a guarantee and is not — so an unset key is a
 	// startup failure instead.
 	CloseSigningKey string
+	// CloseSigningKeyID (CLOSE_SIGNING_KEY_ID, default "legacy") names CloseSigningKey in the key ring: evidence
+	// recorded before signing key ids were stored verifies under it.
+	CloseSigningKeyID string
+
+	// Evidence signing key ring (internal/signing). CloseSigningKeys (CLOSE_SIGNING_KEYS, "kid=source,...") are ECDSA
+	// P-256 private keys, a PEM file path or gcpkms://<key version>; CloseSigningActiveKid (CLOSE_SIGNING_ACTIVE_KID)
+	// picks the signer; CloseVerifyKeys (CLOSE_VERIFY_KEYS, "kid=public PEM path") are retired keys that still verify.
+	// With an asymmetric key configured, CloseSigningKey only verifies; without one it signs only with ENV=local.
+	CloseSigningKeys      string
+	CloseSigningActiveKid string
+	CloseVerifyKeys       string
 
 	// EventResidencyRegion is the residency region (e.g. "eu-west", "uk")
 	// stamped on every outbox event for data-residency compliance (ZS-EVENT-001 §4).
@@ -152,7 +163,7 @@ const MaxPeriodMirrorReopenWindow = 72 * time.Hour
 // DefaultPeriodMirrorReopenWindow is PERIOD_MIRROR_REOPEN_WINDOW's default.
 const DefaultPeriodMirrorReopenWindow = 24 * time.Hour
 
-// ErrSigningKeyMissing is returned by Load when CLOSE_SIGNING_KEY is unset.
+// ErrSigningKeyMissing is returned by Load when neither CLOSE_SIGNING_KEYS nor CLOSE_SIGNING_KEY is set.
 type ErrSigningKeyMissing struct{}
 
 func (ErrSigningKeyMissing) Error() string {
@@ -194,7 +205,8 @@ type KafkaConfig struct {
 
 func Load() (*Config, error) {
 	signingKey := env("CLOSE_SIGNING_KEY", "")
-	if signingKey == "" {
+	signingKeys := env("CLOSE_SIGNING_KEYS", "")
+	if signingKey == "" && signingKeys == "" {
 		return nil, ErrSigningKeyMissing{}
 	}
 
@@ -267,6 +279,10 @@ func Load() (*Config, error) {
 		InventoryEventsTopic:    env("INVENTORY_EVENTS_TOPIC", "zoiko.inventory.events"),
 		ProjectEventsTopic:      env("PROJECT_EVENTS_TOPIC", "zoiko.project.events"),
 		CloseSigningKey:         signingKey,
+		CloseSigningKeyID:       env("CLOSE_SIGNING_KEY_ID", "legacy"),
+		CloseSigningKeys:        signingKeys,
+		CloseSigningActiveKid:   env("CLOSE_SIGNING_ACTIVE_KID", ""),
+		CloseVerifyKeys:         env("CLOSE_VERIFY_KEYS", ""),
 
 		FinancialControlServiceURL: env("FINCTRL_SERVICE_URL", "http://financial-control-svc:8171"),
 		CloseGateMode:              gateMode,
