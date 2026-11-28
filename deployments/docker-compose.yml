@@ -340,7 +340,7 @@ services:
     command:
       - |
         set -e
-        for svc in identity-context-svc gateway-auth-svc tenant-entity-registry-svc authorization-svc ai-governance-svc governance-decision-log-svc policy-svc workflow-svc contract-lifecycle-svc decision-support-svc evidence-manifest-svc; do
+        for svc in identity-context-svc gateway-auth-svc tenant-entity-registry-svc authorization-svc ai-governance-svc governance-decision-log-svc policy-svc workflow-svc contract-lifecycle-svc decision-support-svc evidence-manifest-svc general-ledger-svc treasury-svc; do
           mkdir -p "/bootstrap/$$svc"
           if [ ! -f "/bootstrap/$$svc/token" ]; then
             head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "/bootstrap/$$svc/token"
@@ -954,7 +954,8 @@ services:
       MTLS_PORT: "8449"
       MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
       MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
-      MTLS_ALLOWED_CLIENTS: "gateway-auth-svc,authorization-svc"
+      # general-ledger-svc and treasury-svc read REF-03 exchange rates here over mTLS.
+      MTLS_ALLOWED_CLIENTS: "gateway-auth-svc,authorization-svc,general-ledger-svc,treasury-svc"
     volumes:
       # Only this service's own bootstrap token (register M-01): the
       # sub-directory tenant-entity-registry-svc/ of the keygen volume, so /bootstrap/token
@@ -2189,6 +2190,12 @@ services:
       # services/general-ledger-svc/SPEC_DEVIATIONS_REF03.md.
       FX_RATE_SOURCE_MODE: "off"
       TENANT_REGISTRY_URL: "http://tenant-entity-registry-svc:8081"
+      # REF-03 reads go to the registry's mTLS listener with this service's own
+      # client identity (bootstrap token below). The identity is provisioned only
+      # when FX_RATE_SOURCE_MODE is not off, so with rates off nothing changes.
+      TENANT_REGISTRY_MTLS_URL: "https://tenant-entity-registry-svc:8449"
+      MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
+      MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
       DB_HOST: postgres
       DB_PORT: "5432"
       DB_NAME: general_ledger
@@ -2201,7 +2208,16 @@ services:
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       EVIDENCE_REQUIREMENTS_URL: "http://evidence-requirements-svc:8130"
+    volumes:
+      - type: volume
+        source: mtls_bootstrap_token
+        target: /bootstrap
+        read_only: true
+        volume:
+          subpath: general-ledger-svc
     depends_on:
+      mtls-bootstrap-keygen:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       kafka:
@@ -3302,12 +3318,27 @@ services:
       # fx_rates take no new rates. See treasury-svc SPEC_DEVIATIONS.md A37.
       FX_RATE_SOURCE_MODE: "off"
       TENANT_REGISTRY_URL: "http://tenant-entity-registry-svc:8081"
+      # REF-03 reads go to the registry's mTLS listener with this service's own
+      # client identity (bootstrap token below). The identity is provisioned only
+      # when FX_RATE_SOURCE_MODE is not off, so with rates off nothing changes.
+      TENANT_REGISTRY_MTLS_URL: "https://tenant-entity-registry-svc:8449"
+      MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
+      MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       LEDGER_SERVICE_URL: "http://general-ledger-svc:8098"
       AP_SERVICE_URL: "http://accounts-payable-svc:8099"
       AR_SERVICE_URL: "http://accounts-receivable-svc:8101"
       OBLIGATIONS_SERVICE_URL: "http://obligations-svc:8088"
+    volumes:
+      - type: volume
+        source: mtls_bootstrap_token
+        target: /bootstrap
+        read_only: true
+        volume:
+          subpath: treasury-svc
     depends_on:
+      mtls-bootstrap-keygen:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       kafka:

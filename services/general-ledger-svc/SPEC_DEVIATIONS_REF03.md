@@ -230,3 +230,16 @@ never changed, but rates approved in REF-03 since the switch are not in it.
 - `gl="found_aged"`: conversions relying on an aged rate (decision 1).
 - `agree="false", mapping="spot_on_date"`: a GL TRANSACTION or HISTORICAL rate
   that is not REF-03's SPOT rate for that date (see step 3b). Check its source.
+
+## mTLS to tenant-entity-registry-svc (2026-11-28)
+
+REF-03 rate reads can go to the registry's mTLS listener with this service's own
+client identity. The identity is provisioned from mtls-management-svc with the
+service's bootstrap token (`MTLS_BOOTSTRAP_TOKEN_PATH`, header
+`X-Mtls-Bootstrap-Token`, register M-01): the earlier client sent no token and
+would have been refused. It is provisioned when `AUTHZ_MTLS_ENABLED` is on, or
+when `TENANT_REGISTRY_MTLS_URL` is set and `FX_RATE_SOURCE_MODE` is not `off`;
+failing to provision then stops the service. docker-compose sets the mTLS URL,
+the token volume (`mtls-bootstrap-keygen` issues the token) and adds the
+service to the registry's `MTLS_ALLOWED_CLIENTS`; with rates `off` nothing
+changes at boot. Test: `internal/mtls/bootstrap_test.go`.

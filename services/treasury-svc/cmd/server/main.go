@@ -156,12 +156,18 @@ func main() {
 
 	var authzClient authz.Client
 	var mtlsHTTPClient *http.Client // treasury's mTLS identity, when provisioned; reused for REF-03
-	if cfg.AuthzMTLSEnabled {
+	// treasury's mTLS identity is provisioned when any peer is reached over mTLS: authorization-svc
+	// (AUTHZ_MTLS_ENABLED) or tenant-entity-registry-svc (TENANT_REGISTRY_MTLS_URL, used for REF-03 rates when
+	// FX_RATE_SOURCE_MODE is not off). Asked for and not obtained, the service does not start.
+	if cfg.AuthzMTLSEnabled || (cfg.TenantRegistryMTLSURL != "" && cfg.FXRateSourceMode != "off") {
 		var err error
-		mtlsHTTPClient, err = mtls.NewClientHTTPClient(context.Background(), cfg.MTLSManagementServiceURL, "treasury-svc", platformScopeID)
+		mtlsHTTPClient, err = mtls.NewClientHTTPClient(context.Background(), cfg.MTLSManagementServiceURL, "treasury-svc", platformScopeID,
+			loadMTLSBootstrapToken(cfg.MTLSBootstrapTokenPath, log))
 		if err != nil {
 			log.Fatal("mtls: failed to provision client identity", zap.Error(err))
 		}
+	}
+	if cfg.AuthzMTLSEnabled {
 		log.Info("mTLS enabled for authorization-svc calls", zap.String("authz_mtls_url", cfg.AuthzMTLSURL))
 		authzClient = authz.NewHTTPClientWithClient(cfg.AuthzMTLSURL, log, mtlsHTTPClient)
 	} else {
@@ -220,7 +226,7 @@ func main() {
 			clone.Timeout = cfg.FXRateRegistryTimeout
 			registryURL, hc = cfg.TenantRegistryMTLSURL, &clone
 		} else {
-			log.Warn("exchange rates are read from tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one every read is refused (set AUTHZ_MTLS_ENABLED and TENANT_REGISTRY_MTLS_URL)")
+			log.Warn("exchange rates are read from tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one every read is refused (set TENANT_REGISTRY_MTLS_URL and MTLS_BOOTSTRAP_TOKEN_PATH)")
 		}
 		h.WithFXRates(ref03.New(registryURL, hc, cfg.FXRateMaxAgeDays))
 		log.Warn("FX_RATE_SOURCE_MODE=registry: FX exposure is translated at REF-03's approved SPOT rate; treasury's own fx_rates take no new rates",

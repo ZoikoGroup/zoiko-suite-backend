@@ -190,12 +190,17 @@ func main() {
 
 	var authzClient *authz.HTTPClient
 	var mtlsHTTPClient *http.Client // GL's mTLS identity, when provisioned; reused for the REF-03 shadow
-	if cfg.AuthzMTLSEnabled {
+	// GL's mTLS identity is provisioned when any peer is reached over mTLS: authorization-svc (AUTHZ_MTLS_ENABLED) or
+	// tenant-entity-registry-svc (TENANT_REGISTRY_MTLS_URL). Asked for and not obtained, the service does not start.
+	if cfg.AuthzMTLSEnabled || (cfg.TenantRegistryMTLSURL != "" && cfg.FXRateSourceMode != "off") {
 		var err error
-		mtlsHTTPClient, err = mtls.NewClientHTTPClient(context.Background(), cfg.MTLSManagementServiceURL, "general-ledger-svc", platformScopeID)
+		mtlsHTTPClient, err = mtls.NewClientHTTPClient(context.Background(), cfg.MTLSManagementServiceURL, "general-ledger-svc", platformScopeID,
+			loadMTLSBootstrapToken(cfg.MTLSBootstrapTokenPath, log))
 		if err != nil {
 			log.Fatal("mtls: failed to provision client identity", zap.Error(err))
 		}
+	}
+	if cfg.AuthzMTLSEnabled {
 		log.Info("mTLS enabled for authorization-svc calls", zap.String("authz_mtls_url", cfg.AuthzMTLSURL))
 		authzClient = authz.NewClientWithHTTPClient(cfg.AuthzMTLSURL, log, mtlsHTTPClient)
 	} else {
@@ -277,7 +282,7 @@ func main() {
 		if cfg.TenantRegistryMTLSURL != "" && mtlsHTTPClient != nil {
 			registryURL, registryHTTP = cfg.TenantRegistryMTLSURL, mtlsHTTPClient
 		} else {
-			log.Warn("exchange rates are read from tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one every read is refused (set AUTHZ_MTLS_ENABLED and TENANT_REGISTRY_MTLS_URL)",
+			log.Warn("exchange rates are read from tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one every read is refused (set TENANT_REGISTRY_MTLS_URL and MTLS_BOOTSTRAP_TOKEN_PATH)",
 				zap.String("mode", cfg.FXRateSourceMode))
 		}
 		registryURL = strings.TrimRight(registryURL, "/")

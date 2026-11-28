@@ -795,3 +795,16 @@ These BNK-10 rules are met and verified in the code:
   - 8c90c0be (BNK-01: A1, A4)
   - 29baaaaf (BNK-08: A10–A13, A35)
   - aaaab68c (BNK-10: A29, A30, A32)
+
+## mTLS to tenant-entity-registry-svc (2026-11-28)
+
+REF-03 rate reads can go to the registry's mTLS listener with this service's own
+client identity. The identity is provisioned from mtls-management-svc with the
+service's bootstrap token (`MTLS_BOOTSTRAP_TOKEN_PATH`, header
+`X-Mtls-Bootstrap-Token`, register M-01): the earlier client sent no token and
+would have been refused. It is provisioned when `AUTHZ_MTLS_ENABLED` is on, or
+when `TENANT_REGISTRY_MTLS_URL` is set and `FX_RATE_SOURCE_MODE` is not `off`;
+failing to provision then stops the service. docker-compose sets the mTLS URL,
+the token volume (`mtls-bootstrap-keygen` issues the token) and adds the
+service to the registry's `MTLS_ALLOWED_CLIENTS`; with rates `off` nothing
+changes at boot. Test: `internal/mtls/bootstrap_test.go`.

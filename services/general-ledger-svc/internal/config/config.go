@@ -42,6 +42,9 @@ type Config struct {
 	// MTLSManagementServiceURL is where this service provisions its own
 	// client-side mTLS identity, used only when AuthzMTLSEnabled is true.
 	MTLSManagementServiceURL string
+	// MTLSBootstrapTokenPath (MTLS_BOOTSTRAP_TOKEN_PATH) is the file holding this service's mTLS self-provisioning
+	// token (a mounted secret, never an environment value).
+	MTLSBootstrapTokenPath string
 
 	// CloseServiceURL is the base URL of financial-close-svc.
 	CloseServiceURL string
@@ -99,7 +102,7 @@ type Config struct {
 	// out refuses the conversion (RATE_SOURCE_UNAVAILABLE).
 	FXRateRegistryTimeout time.Duration
 	// TenantRegistryURL is tenant-entity-registry-svc, owner of REF-03 exchange rates. TenantRegistryMTLSURL
-	// (TENANT_REGISTRY_MTLS_URL) is its mTLS listener: used, when set, with GL's mTLS identity (AUTHZ_MTLS_ENABLED),
+	// (TENANT_REGISTRY_MTLS_URL) is its mTLS listener: used, when set, with GL's own mTLS identity (provisioned with MTLS_BOOTSTRAP_TOKEN_PATH),
 	// because the registry's identity gate refuses unverified callers outside local.
 	TenantRegistryURL     string
 	TenantRegistryMTLSURL string
@@ -203,6 +206,7 @@ func Load() (*Config, error) {
 		AuthzMTLSEnabled:               os.Getenv("AUTHZ_MTLS_ENABLED") == "true",
 		AuthzMTLSURL:                   env("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
 		MTLSManagementServiceURL:       env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
+		MTLSBootstrapTokenPath:         env("MTLS_BOOTSTRAP_TOKEN_PATH", ""),
 		CloseServiceURL:                env("CLOSE_SERVICE_URL", "http://financial-close-svc:8104"),
 		EvidenceRequirementsURL:        env("EVIDENCE_REQUIREMENTS_URL", "http://evidence-requirements-svc:8130"),
 		OTELExporterEndpoint:           env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),

@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"time"
 	"strings"
+	"time"
 )
 
 // Config holds all runtime configuration for treasury-svc.
@@ -37,6 +37,9 @@ type Config struct {
 	// to provision this service's client certificate when AuthzMTLSEnabled
 	// is true.
 	MTLSManagementServiceURL string
+	// MTLSBootstrapTokenPath (MTLS_BOOTSTRAP_TOKEN_PATH) is the file holding this service's mTLS self-provisioning
+	// token (a mounted secret, never an environment value).
+	MTLSBootstrapTokenPath string
 
 	// FXRateSourceMode (FX_RATE_SOURCE_MODE) is where BNK-10 exposure takes its exchange rate: "off" (default:
 	// treasury's own fx_rates) or "registry" (REF-03, tenant-entity-registry-svc: the approved SPOT rate; treasury's
@@ -225,6 +228,7 @@ func Load() (*Config, error) {
 		AuthzMTLSEnabled:           env("AUTHZ_MTLS_ENABLED", "false") == "true",
 		AuthzMTLSURL:               env("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
 		MTLSManagementServiceURL:   env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
+		MTLSBootstrapTokenPath:     env("MTLS_BOOTSTRAP_TOKEN_PATH", ""),
 		LedgerServiceURL:           env("LEDGER_SERVICE_URL", "http://general-ledger-svc:8098"),
 		APServiceURL:               env("AP_SERVICE_URL", "http://accounts-payable-svc:8099"),
 		ARServiceURL:               env("AR_SERVICE_URL", "http://accounts-receivable-svc:8101"),
