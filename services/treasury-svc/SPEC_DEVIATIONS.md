@@ -521,15 +521,15 @@ trigger.
   - Buckets are hard-coded.
   - Rates are manually recorded with no source/type field: only pair, rate
     and effective time. The rate's ID stands in as `rate_version`.
-    *Addressed by A34 with `FX_RATE_SOURCE_MODE=registry`.*
+    *Addressed by A37 with `FX_RATE_SOURCE_MODE=registry`.*
   - The snapshot keeps no source-population hash ("Source population
     hashes").
   - Bucket order follows Go map iteration, so the stored JSON is not
     byte-reproducible.
 
   *Why not fixed:* each source is a new integration. The REF FX source is
-  now built (A34); the others remain.
-- **A34. Exchange rates from REF-03 (`FX_RATE_SOURCE_MODE=registry`).**
+  now built (A37); the others remain.
+- **A37. Exchange rates from REF-03 (`FX_RATE_SOURCE_MODE=registry`).**
   BNK-10 resolves "approved spot/forward/reference rates" as server-resolved
   context and depends on "REF FX"; REF-03 (tenant-entity-registry-svc) owns
   exchange rates. In registry mode exposure is translated at REF-03's approved
@@ -560,6 +560,37 @@ trigger.
     `TENANT_REGISTRY_MTLS_URL` are set; outside local the registry's identity
     gate refuses unverified callers. No caching: a corrected REF-03 rate set
     applies from approval.
+- **A38. An unavailable AR, AP or obligations source read as an empty one —
+  closed 2026-11-28.** `GetLiquidityForecastData`, which FX exposure (view,
+  scenario, calculate, refresh) and the liquidity forecast are composed from,
+  skipped a source that was unreachable, answered anything but 200, or sent a
+  body that did not decode, and returned no error. So an AR outage read as
+  "no receivables": exposure was computed, and could be calculated into a
+  snapshot and published, with a falsely low figure. The failure lines forbid
+  exactly that — BNK-08 "if a critical source is stale/unavailable, view must
+  show stale/partial confidence and may block treasury decisions", BNK-10
+  "missing/stale material source ... reduces confidence/blocks publication" —
+  and the engineering contract's §24 allows a fallback "only if semantically
+  safe". It is the same rule A11 applied to bank balances, left unapplied on
+  this path. The callers already answered 503 (`upstream_dependency_unavailable`,
+  `forecast_failed`) on an error; they never received one.
+  - Each source now fails closed: unreachable, non-200 (including a misrouted
+    404) or an undecodable body is `ErrARServiceUnavailable` /
+    `ErrAPServiceUnavailable` / `ErrObligationsUnavailable`, and no partial
+    population is returned. A 200 with an empty list is a real empty
+    population and is kept.
+  - The response body is now always closed; it was left open on every
+    non-200, holding a connection per failed call.
+  - *Blocking, not labelled partial confidence.* Showing a partial result
+    with a confidence marker would need new snapshot fields and a policy for
+    what may be published; refusing satisfies "may block treasury decisions"
+    without either. Partial-confidence snapshots remain open.
+  - *Not changed:* `GetOutstandingObligations` (effective cash) still treats a
+    404 from obligations-svc as "no obligations".
+  - *Tests:* `internal/clients/liquidity_test.go` (each source down, 404,
+    undecodable, unreachable; empty lists valid; all fail against the old
+    client); `internal/handler/liquidity_outage_test.go` (exposure, scenario
+    and snapshot calculation refused with nothing stored; forecast refused).
 - **A32. Staleness frozen at calculation; refresh not atomic or scoped;
   lineage read unauthenticated — closed in this pass (aaaab68c).** These are
   the same defects as A10/A13. Staleness is now derived on every read from

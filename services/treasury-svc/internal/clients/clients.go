@@ -204,108 +204,100 @@ func (c *Clients) GetForecastedInflows(ctx context.Context, tenantID, legalEntit
 	return domain.Decimal(domain.CanonicalAmount(sum)), nil
 }
 
-// GetLiquidityForecastData queries AP, AR, and Obligations services and builds list of expected inflows and outflows
+// GetLiquidityForecastData queries AR, AP and obligations-svc and builds the expected inflows and outflows that FX
+// exposure (BNK-10) and the liquidity forecast are composed from.
+//
+// Every source must answer. A source that is unreachable, answers anything but 200, or sends a body that does not
+// decode is an error (domain.ErrARServiceUnavailable / ErrAPServiceUnavailable / ErrObligationsUnavailable), never an
+// empty list: BNK-08 "if a critical source is stale/unavailable, view must show stale/partial confidence and may block
+// treasury decisions", BNK-10 "missing/stale material source ... reduces confidence/blocks publication". These used to
+// be skipped silently, so an AR outage read as "no receivables" and an exposure snapshot computed during one could be
+// published with a falsely low figure (SPEC_DEVIATIONS A38; the bank-balance half of the same rule is A11). A source
+// answering 200 with an empty list is a real empty population and is kept.
 func (c *Clients) GetLiquidityForecastData(ctx context.Context, tenantID, legalEntityID, currencyCode string) ([]domain.ExpectedCashFlow, []domain.ExpectedCashFlow, error) {
-	var inflows []domain.ExpectedCashFlow
-	var outflows []domain.ExpectedCashFlow
-	var amountErr error
+	var inflows, outflows []domain.ExpectedCashFlow
 
-	// 1. Get AR invoices
-	uAR, err := url.Parse(c.arURL + "/v1/invoices")
-	if err == nil {
-		q := uAR.Query()
+	// 1. AR invoices: receivables still to be collected.
+	var ar []arInvoice
+	if err := c.fetchList(ctx, c.arURL+"/v1/invoices", tenantID, legalEntityID, true, "accounts-receivable-svc", domain.ErrARServiceUnavailable, &ar); err != nil {
+		return nil, nil, err
+	}
+	for _, inv := range ar {
+		if inv.CurrencyCode == currencyCode && (inv.Status == "ISSUED" || inv.Status == "SENT" || inv.Status == "OVERDUE") {
+			if _, verr := domain.ValidateMoney(inv.Amount); verr != nil {
+				return nil, nil, fmt.Errorf("accounts-receivable-svc invoice %s: %w", inv.InvoiceID, verr)
+			}
+			inflows = append(inflows, domain.ExpectedCashFlow{Amount: inv.Amount, DueDate: inv.DueDate, Category: "RECEIVABLE"})
+		}
+	}
+
+	// 2. AP invoices: payables still to be paid.
+	var ap []apInvoice
+	if err := c.fetchList(ctx, c.apURL+"/v1/invoices", tenantID, legalEntityID, true, "accounts-payable-svc", domain.ErrAPServiceUnavailable, &ap); err != nil {
+		return nil, nil, err
+	}
+	for _, inv := range ap {
+		if inv.CurrencyCode == currencyCode && (inv.Status == "VALIDATED" || inv.Status == "APPROVED" || inv.Status == "PAYMENT_REQUESTED") {
+			if _, verr := domain.ValidateMoney(inv.Amount); verr != nil {
+				return nil, nil, fmt.Errorf("accounts-payable-svc invoice %s: %w", inv.InvoiceID, verr)
+			}
+			outflows = append(outflows, domain.ExpectedCashFlow{Amount: inv.Amount, DueDate: inv.DueDate, Category: "PAYABLE"})
+		}
+	}
+
+	// 3. Obligations.
+	var obs []obligation
+	if err := c.fetchList(ctx, c.obligationsURL+"/v1/obligations", tenantID, legalEntityID, false, "obligations-svc", domain.ErrObligationsUnavailable, &obs); err != nil {
+		return nil, nil, err
+	}
+	// V1 DOCUMENTED GAP: no monetary field on Obligation — use due_date
+	// for schedule forecasting only; amount is excluded until the field exists.
+	for _, o := range obs {
+		if o.ObligationStatus == "CLOSED" {
+			continue
+		}
+		outflows = append(outflows, domain.ExpectedCashFlow{
+			Amount:   "0", // No monetary field available in obligations-svc v1
+			DueDate:  o.DueDate,
+			Category: "OBLIGATION",
+		})
+	}
+
+	return inflows, outflows, nil
+}
+
+// fetchList GETs one source population into out. Anything but a decodable 200 is unavailable (wrapping unavailable,
+// with the source and the reason), and the response body is always closed: it used to be left open on every non-200,
+// holding a connection per failed call.
+func (c *Clients) fetchList(ctx context.Context, base, tenantID, legalEntityID string, withTenantParam bool, source string, unavailable error, out any) error {
+	u, err := url.Parse(base)
+	if err != nil {
+		return fmt.Errorf("%w: bad %s URL: %v", unavailable, source, err)
+	}
+	q := u.Query()
+	if withTenantParam {
 		q.Set("tenant_id", tenantID)
-		q.Set("legal_entity_id", legalEntityID)
-		uAR.RawQuery = q.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uAR.String(), nil)
-		if err == nil {
-			req.Header.Set("X-Tenant-Id", tenantID)
-			resp, err := c.http.Do(req)
-			if err == nil && resp.StatusCode == http.StatusOK {
-				var list []arInvoice
-				if json.NewDecoder(resp.Body).Decode(&list) == nil {
-					for _, inv := range list {
-						if inv.CurrencyCode == currencyCode && (inv.Status == "ISSUED" || inv.Status == "SENT" || inv.Status == "OVERDUE") {
-							if _, verr := domain.ValidateMoney(inv.Amount); verr != nil {
-								amountErr = fmt.Errorf("accounts-receivable-svc invoice %s: %w", inv.InvoiceID, verr)
-								break
-							}
-							inflows = append(inflows, domain.ExpectedCashFlow{
-								Amount:   inv.Amount,
-								DueDate:  inv.DueDate,
-								Category: "RECEIVABLE",
-							})
-						}
-					}
-				}
-				resp.Body.Close()
-			}
-		}
 	}
-
-	// 2. Get AP invoices
-	uAP, err := url.Parse(c.apURL + "/v1/invoices")
-	if err == nil {
-		q := uAP.Query()
-		q.Set("tenant_id", tenantID)
-		q.Set("legal_entity_id", legalEntityID)
-		uAP.RawQuery = q.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uAP.String(), nil)
-		if err == nil {
-			req.Header.Set("X-Tenant-Id", tenantID)
-			resp, err := c.http.Do(req)
-			if err == nil && resp.StatusCode == http.StatusOK {
-				var list []apInvoice
-				if json.NewDecoder(resp.Body).Decode(&list) == nil {
-					for _, inv := range list {
-						if inv.CurrencyCode == currencyCode && (inv.Status == "VALIDATED" || inv.Status == "APPROVED" || inv.Status == "PAYMENT_REQUESTED") {
-							if _, verr := domain.ValidateMoney(inv.Amount); verr != nil {
-								amountErr = fmt.Errorf("accounts-payable-svc invoice %s: %w", inv.InvoiceID, verr)
-								break
-							}
-							outflows = append(outflows, domain.ExpectedCashFlow{
-								Amount:   inv.Amount,
-								DueDate:  inv.DueDate,
-								Category: "PAYABLE",
-							})
-						}
-					}
-				}
-				resp.Body.Close()
-			}
-		}
+	q.Set("legal_entity_id", legalEntityID)
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return fmt.Errorf("%w: %v", unavailable, err)
 	}
-
-	// 3. Get Obligations
-	uOB, err := url.Parse(c.obligationsURL + "/v1/obligations")
-	if err == nil {
-		q := uOB.Query()
-		q.Set("legal_entity_id", legalEntityID)
-		uOB.RawQuery = q.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uOB.String(), nil)
-		if err == nil {
-			req.Header.Set("X-Tenant-Id", tenantID)
-			resp, err := c.http.Do(req)
-			if err == nil && resp.StatusCode == http.StatusOK {
-				var list []obligation
-				if json.NewDecoder(resp.Body).Decode(&list) == nil {
-					// V1 DOCUMENTED GAP: no monetary field on Obligation — use due_date
-					// for schedule forecasting only; amount is excluded until the field exists.
-					for _, o := range list {
-						if o.ObligationStatus == "CLOSED" {
-							continue
-						}
-						outflows = append(outflows, domain.ExpectedCashFlow{
-							Amount:   "0", // No monetary field available in obligations-svc v1
-							DueDate:  o.DueDate,
-							Category: "OBLIGATION",
-						})
-					}
-				}
-				resp.Body.Close()
-			}
-		}
+	req.Header.Set("X-Tenant-Id", tenantID)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		c.log.Error("liquidity source unreachable", zap.String("source", source), zap.Error(err))
+		return fmt.Errorf("%w: %v", unavailable, err)
 	}
-
-	return inflows, outflows, amountErr
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		c.log.Error("liquidity source answered non-200", zap.String("source", source), zap.Int("status", resp.StatusCode))
+		return fmt.Errorf("%w: answered %d", unavailable, resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		c.log.Error("liquidity source sent an undecodable body", zap.String("source", source), zap.Error(err))
+		return fmt.Errorf("%w: undecodable response: %v", unavailable, err)
+	}
+	return nil
 }

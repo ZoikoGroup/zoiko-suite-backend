@@ -11,7 +11,7 @@ cutover moves GL onto REF-03 in four steps:
 | 3a | Shadow: compare every rate GL resolves with REF-03 | done |
 | 3b | Rate-type mapping for the GL types REF-03 has no type of that name for | done (`internal/ref03`, below) |
 | 3c | Data migration of GL's own rates into REF-03 | done (`cmd/fx-rate-migration`, below) |
-| 3d | GL reads REF-03 (`FX_RATE_SOURCE_MODE=registry`, below); GL's rate store takes no new rates. Treasury likewise (treasury-svc SPEC_DEVIATIONS.md A34) | done |
+| 3d | GL reads REF-03 (`FX_RATE_SOURCE_MODE=registry`, below); GL's rate store takes no new rates. Treasury likewise (treasury-svc SPEC_DEVIATIONS.md A37) | done |
 
 ## Flags
 
@@ -210,7 +210,7 @@ Deviations:
 2. **Treasury** (BNK-10) has the same switch in its own service:
    `FX_RATE_SOURCE_MODE=registry` translates exposure at REF-03's approved SPOT
    rate through the same `:latest` read and refuses its own `POST /fx/rates`
-   (treasury-svc SPEC_DEVIATIONS.md A34).
+   (treasury-svc SPEC_DEVIATIONS.md A37).
 3. **No caching.** Every conversion reads REF-03, so a corrected rate set is
    used from the moment it is approved. A slow REF-03 is bounded by the timeout
    and the breaker, never by serving stale rates.
