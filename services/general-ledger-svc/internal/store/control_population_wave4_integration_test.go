@@ -37,10 +37,10 @@ func newW4Fixture(t *testing.T) *w4Fixture {
 }
 
 func dr(acct string, amt float64) domain.JournalLine {
-	return domain.JournalLine{AccountCode: acct, DebitAmount: amt}
+	return domain.JournalLine{AccountCode: acct, DebitAmount: floatAmount(amt)}
 }
 func cr(acct string, amt float64) domain.JournalLine {
-	return domain.JournalLine{AccountCode: acct, CreditAmount: amt}
+	return domain.JournalLine{AccountCode: acct, CreditAmount: floatAmount(amt)}
 }
 
 // journal creates and FINALIZES a journal (lines must balance) in the fixture's
@@ -231,7 +231,7 @@ func TestJournalAccountTotals_TwoCurrencyJournal_YieldsTwoRecordsSameReference(t
 		INSERT INTO ledger_entries (ledger_entry_id, tenant_id, legal_entity_id, book_id, fiscal_period,
 			journal_id, journal_line_id, line_number, account_code, debit_amount, credit_amount, currency_code,
 			transaction_date, posting_date, correlation_id, created_at)
-		VALUES ($1,$2,$3,'','2026-09',$4,$5,99,'1200',4.00,0,'EUR',$6,$6,'corr-x', now())`,
+		VALUES ($1,$2,$3,'','2026-09',$4,$5,99,'1200',4.00,0.00,'EUR',$6,$6,'corr-x', now())`,
 		uuid.New().String(), f.tenant, f.entity, j, uuid.New().String(), "2026-09-02")
 	if err != nil {
 		t.Fatalf("seeding the second-currency entry: %v", err)

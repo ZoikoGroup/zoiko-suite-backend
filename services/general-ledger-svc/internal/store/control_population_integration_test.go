@@ -53,8 +53,8 @@ func (f *cpFixture) postAs(t *testing.T, tenant, entity string, srcEvent *string
 		ApprovalStatus: domain.ApprovalStatusPosted, SourceEventID: srcEvent,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: debitAcct, DebitAmount: amount},
-		{AccountCode: creditAcct, CreditAmount: amount},
+		{AccountCode: debitAcct, DebitAmount: floatAmount(amount)},
+		{AccountCode: creditAcct, CreditAmount: floatAmount(amount)},
 	}
 	if _, _, err := f.s.CreateJournal(ctx, h, lines); err != nil {
 		t.Fatalf("CreateJournal: %v", err)

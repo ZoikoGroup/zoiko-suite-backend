@@ -170,7 +170,7 @@ func TestJournalBalances_PerJournalCurrency_ExactSums_ImbalanceVisible(t *testin
 		INSERT INTO ledger_entries (ledger_entry_id, tenant_id, legal_entity_id, book_id, fiscal_period,
 			journal_id, journal_line_id, line_number, account_code, debit_amount, credit_amount, currency_code,
 			transaction_date, posting_date, correlation_id, created_at)
-		VALUES ($1,$2,$3,'','2026-09',$4,$5,99,'1200',4.00,0,'USD','2026-09-03','2026-09-03','corr-x', now())`,
+		VALUES ($1,$2,$3,'','2026-09',$4,$5,99,'1200',4.00,0.00,'USD','2026-09-03','2026-09-03','corr-x', now())`,
 		uuid.New().String(), f.tenant, f.entity, skewed, uuid.New().String()); err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestJournalBalances_TwoCurrencyJournal_TwoRecords_SameReference(t *testing.
 		INSERT INTO ledger_entries (ledger_entry_id, tenant_id, legal_entity_id, book_id, fiscal_period,
 			journal_id, journal_line_id, line_number, account_code, debit_amount, credit_amount, currency_code,
 			transaction_date, posting_date, correlation_id, created_at)
-		VALUES ($1,$2,$3,'','2026-09',$4,$5,99,'1200',4.00,0,'EUR','2026-09-02','2026-09-02','corr-x', now())`,
+		VALUES ($1,$2,$3,'','2026-09',$4,$5,99,'1200',4.00,0.00,'EUR','2026-09-02','2026-09-02','corr-x', now())`,
 		uuid.New().String(), f.tenant, f.entity, j, uuid.New().String()); err != nil {
 		t.Fatal(err)
 	}
