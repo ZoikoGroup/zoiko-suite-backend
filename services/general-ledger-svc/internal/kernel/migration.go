@@ -240,16 +240,40 @@ type StageRequest struct {
 // ControlNormal is the normal side of the control areas a subledger can supply a total for (true: debit).
 var ControlNormal = map[string]bool{"AR": true, "BANK": true, "ASSET": true, "INVENTORY": true, "AP": false, "PAYROLL": false, "TAX": false}
 
-// amount2 parses a non-negative amount with at most the two decimals the ledger stores.
-func amount2(s string) (*big.Rat, bool) {
-	r, ok := new(big.Rat).SetString(strings.TrimSpace(s))
-	if !ok || r.Sign() < 0 {
-		return nil, false
+// migAmount parses a non-negative plain decimal the ledger can hold (parseLedgerAmount). Whether it fits the book's
+// currency is checked once the book is known (migAmountsFitCurrency).
+func migAmount(s string) (*big.Rat, bool) {
+	return parseLedgerAmount(s, false)
+}
+
+// migAmountsFitCurrency refuses a batch whose amounts carry more decimals than the book's functional currency allows.
+// The figures of a migration are the opening balances of the book: a KWD book takes three decimals, a JPY book none,
+// and nothing is rounded on the way in.
+func migAmountsFitCurrency(req StageRequest, ccy string, units int) error {
+	var issues []MigrationIssue
+	check := func(field, v string) {
+		if r, ok := migAmount(orZero(v)); ok && !fitsUnits(r, units) {
+			issues = append(issues, MigrationIssue{Code: "AMOUNT_PRECISION", Detail: fmt.Sprintf("%s %s has more than the %d decimal place(s) of %s", field, v, units, ccy)})
+		}
 	}
-	if x := new(big.Rat).Mul(r, big.NewRat(100, 1)); !x.IsInt() {
-		return nil, false
+	check("source_totals.debit", req.SourceTotals.Debit)
+	check("source_totals.credit", req.SourceTotals.Credit)
+	keys := make([]string, 0, len(req.ControlTotals))
+	for k := range req.ControlTotals {
+		keys = append(keys, k)
 	}
-	return r, true
+	sort.Strings(keys)
+	for _, k := range keys {
+		check("control_totals."+k, req.ControlTotals[k].Total)
+	}
+	for i, l := range req.Lines {
+		check(fmt.Sprintf("line %d debit", i+1), l.Debit)
+		check(fmt.Sprintf("line %d credit", i+1), l.Credit)
+	}
+	if len(issues) > 0 {
+		return exc(FamData, "MIGRATION_INVALID", "the extract has %d problem(s) and nothing was staged", len(issues)).with("issues", issues)
+	}
+	return nil
 }
 
 // linesHash is the content hash of the staged lines, in order: the extract the batch holds itself to.
@@ -268,8 +292,8 @@ func linesHash(lines []MigrationLine) string {
 }
 
 func normAmount(s string) string {
-	if r, ok := amount2(s); ok {
-		return r.FloatString(2)
+	if r, ok := migAmount(s); ok {
+		return money(r)
 	}
 	return s
 }
@@ -304,11 +328,11 @@ func shapeIssues(req StageRequest) []MigrationIssue {
 		if strings.TrimSpace(l.AccountCode) == "" || strings.TrimSpace(l.SourceAccount) == "" {
 			add(n, ref, "ACCOUNT_REQUIRED", "a line carries the source account and the target account it maps to")
 		}
-		dr, dok := amount2(orZero(l.Debit))
-		cr, cok := amount2(orZero(l.Credit))
+		dr, dok := migAmount(orZero(l.Debit))
+		cr, cok := migAmount(orZero(l.Credit))
 		switch {
 		case !dok || !cok:
-			add(n, ref, "AMOUNT_INVALID", "debit and credit are non-negative amounts with at most two decimals")
+			add(n, ref, "AMOUNT_INVALID", "debit and credit are non-negative plain decimal amounts")
 		case (dr.Sign() > 0) == (cr.Sign() > 0):
 			add(n, ref, "ONE_SIDE_REQUIRED", "exactly one of debit and credit is positive")
 		}
@@ -365,17 +389,17 @@ func (s *MigrationService) Stage(ctx context.Context, tenant string, a Actor, re
 	if !sha256RE.MatchString(req.SourceExtractHash) {
 		return nil, migBad("source_extract_hash", "the SHA-256 of the source extract, as 64 lower-case hex digits")
 	}
-	sd, sdok := amount2(req.SourceTotals.Debit)
-	sc, scok := amount2(req.SourceTotals.Credit)
+	sd, sdok := migAmount(req.SourceTotals.Debit)
+	sc, scok := migAmount(req.SourceTotals.Credit)
 	if !sdok || !scok {
-		return nil, migBad("source_totals", "the debit and credit totals of the source trial balance, with at most two decimals")
+		return nil, migBad("source_totals", "the debit and credit totals of the source trial balance, as non-negative plain decimals")
 	}
 	for k, c := range req.ControlTotals {
 		if _, ok := ControlNormal[k]; !ok {
 			return nil, migBad("control_totals", fmt.Sprintf("%s is not a control area a subledger total can be supplied for", k))
 		}
-		if _, ok := amount2(c.Total); !ok || strings.TrimSpace(c.Ref) == "" {
-			return nil, migBad("control_totals", fmt.Sprintf("%s needs a non-negative total with at most two decimals and the reference of the subledger report", k))
+		if _, ok := migAmount(c.Total); !ok || strings.TrimSpace(c.Ref) == "" {
+			return nil, migBad("control_totals", fmt.Sprintf("%s needs a non-negative plain decimal total and the reference of the subledger report", k))
 		}
 	}
 	if issues := shapeIssues(req); len(issues) > 0 {
@@ -393,6 +417,13 @@ func (s *MigrationService) Stage(ctx context.Context, tenant string, a Actor, re
 	case bk.Status != BookActive:
 		return nil, exc(FamRule, "MIGRATION_BOOK_INVALID", "book %s is %s", bk.BookCode, strings.ToLower(bk.Status))
 	}
+	units, err := s.Dir.MinorUnits(ctx, bk.FunctionalCurrency, cut)
+	if err != nil {
+		return nil, exc(FamExt, "CURRENCY_UNAVAILABLE", "the precision of %s could not be read: %v", bk.FunctionalCurrency, err)
+	}
+	if err := migAmountsFitCurrency(req, bk.FunctionalCurrency, units); err != nil {
+		return nil, err
+	}
 	if kind == MigCorrection {
 		prior, perr := s.Repo.GetMigrationBatch(ctx, tenant, req.CorrectsBatchID)
 		if perr != nil {
@@ -409,8 +440,8 @@ func (s *MigrationService) Stage(ctx context.Context, tenant string, a Actor, re
 		l.SourceRef, l.AccountCode, l.SourceAccount = strings.TrimSpace(l.SourceRef), strings.TrimSpace(l.AccountCode), strings.TrimSpace(l.SourceAccount)
 		l.Debit, l.Credit = normAmount(orZero(l.Debit)), normAmount(orZero(l.Credit))
 		lines[i] = MigrationLine{LineNo: i + 1, MigrationLineInput: l}
-		d, _ := amount2(l.Debit)
-		c, _ := amount2(l.Credit)
+		d, _ := migAmount(l.Debit)
+		c, _ := migAmount(l.Credit)
 		totalDr.Add(totalDr, d)
 		totalCr.Add(totalCr, c)
 	}
@@ -418,8 +449,8 @@ func (s *MigrationService) Stage(ctx context.Context, tenant string, a Actor, re
 		BatchID: uuid.NewString(), LegalEntityID: bk.LegalEntityID, BookID: bk.BookID, BatchCode: req.BatchCode, Kind: kind, CorrectsBatchID: req.CorrectsBatchID,
 		CutoverDate: cut.Format("2006-01-02"), Currency: bk.FunctionalCurrency, SourceSystem: strings.TrimSpace(req.SourceSystem), SourceExtractRef: strings.TrimSpace(req.SourceExtractRef),
 		SourceExtractHash: req.SourceExtractHash, MappingRef: strings.TrimSpace(req.MappingRef),
-		SourceTotals: MigrationTotals{Debit: sd.FloatString(2), Credit: sc.FloatString(2)}, ControlTotals: req.ControlTotals, LineCount: len(lines),
-		TotalDebit: totalDr.FloatString(2), TotalCredit: totalCr.FloatString(2), LinesHash: linesHash(lines), Status: MigStaged, CreatedBy: a.PrincipalID, CreatedAt: s.now(),
+		SourceTotals: MigrationTotals{Debit: money(sd), Credit: money(sc)}, ControlTotals: req.ControlTotals, LineCount: len(lines),
+		TotalDebit: money(totalDr), TotalCredit: money(totalCr), LinesHash: linesHash(lines), Status: MigStaged, CreatedBy: a.PrincipalID, CreatedAt: s.now(),
 	}
 	if b.ControlTotals == nil {
 		b.ControlTotals = map[string]ControlTotal{}
@@ -507,8 +538,8 @@ func (s *MigrationService) analyze(ctx context.Context, bk *Book, b *MigrationBa
 			a = acct{info, rerr}
 			cache[l.AccountCode] = a
 		}
-		dr, _ := amount2(l.Debit)
-		cr, _ := amount2(l.Credit)
+		dr, _ := migAmount(l.Debit)
+		cr, _ := migAmount(l.Credit)
 		totalDr.Add(totalDr, dr)
 		totalCr.Add(totalCr, cr)
 		ro := byAccount[l.AccountCode]
@@ -585,7 +616,7 @@ func (s *MigrationService) analyze(ctx context.Context, bk *Book, b *MigrationBa
 		}
 	}
 
-	an.TotalDebit, an.TotalCredit = totalDr.FloatString(2), totalCr.FloatString(2)
+	an.TotalDebit, an.TotalCredit = money(totalDr), money(totalCr)
 	if totalDr.Cmp(totalCr) != 0 {
 		an.Issues = append(an.Issues, MigrationIssue{Code: "BATCH_UNBALANCED", Detail: fmt.Sprintf("the lines debit %s and credit %s: an opening trial balance balances exactly", an.TotalDebit, an.TotalCredit)})
 	}
@@ -604,8 +635,8 @@ func (s *MigrationService) analyze(ctx context.Context, bk *Book, b *MigrationBa
 	sort.Strings(codes)
 	for _, c := range codes {
 		ro := byAccount[c]
-		an.Accounts = append(an.Accounts, MigrationAccountRow{Account: c, ControlType: ro.control, Lines: ro.lines, Debit: ro.debit.FloatString(2), Credit: ro.credit.FloatString(2),
-			Net: new(big.Rat).Sub(ro.debit, ro.credit).FloatString(2)})
+		an.Accounts = append(an.Accounts, MigrationAccountRow{Account: c, ControlType: ro.control, Lines: ro.lines, Debit: money(ro.debit), Credit: money(ro.credit),
+			Net: money(new(big.Rat).Sub(ro.debit, ro.credit))})
 	}
 	areas := map[string]bool{}
 	for k := range byControl {
@@ -624,10 +655,10 @@ func (s *MigrationService) analyze(ctx context.Context, bk *Book, b *MigrationBa
 		if v := byControl[k]; v != nil {
 			staged = v
 		}
-		row := MigrationControlRow{ControlType: k, Staged: staged.FloatString(2)}
+		row := MigrationControlRow{ControlType: k, Staged: money(staged)}
 		if sup, ok := b.ControlTotals[k]; ok {
-			want, _ := amount2(sup.Total)
-			row.Supplied, row.Reference = want.FloatString(2), sup.Ref
+			want, _ := migAmount(sup.Total)
+			row.Supplied, row.Reference = money(want), sup.Ref
 			row.Match = want != nil && want.Cmp(staged) == 0
 			if !row.Match {
 				an.Issues = append(an.Issues, MigrationIssue{Code: "CONTROL_TOTAL_MISMATCH", Detail: fmt.Sprintf("the %s subledger reports %s and the staged lines hold %s on %s accounts (reference %s)",
@@ -822,8 +853,8 @@ func (s *MigrationService) Reconcile(ctx context.Context, tenant string, a Actor
 		if !ControlNormal[k] {
 			net.Neg(net)
 		}
-		want, _ := amount2(b.ControlTotals[k].Total)
-		cmp(k+" control total: subledger to ledger", want.FloatString(2), net.FloatString(2))
+		want, _ := migAmount(b.ControlTotals[k].Total)
+		cmp(k+" control total: subledger to ledger", money(want), money(net))
 	}
 	rec.Status = "MATCHED"
 	if len(rec.Differences) > 0 {

@@ -197,10 +197,10 @@ func (s *SnapshotService) Create(ctx context.Context, tenant string, a Actor, re
 	}
 	dr, cr := totals(lines)
 	if dr.Cmp(cr) != 0 {
-		return nil, exc(FamBal, "LEDGER_UNBALANCED", "the ledger of book %s does not balance at watermark %d: debits %s, credits %s", bk.BookCode, wm, dr.FloatString(2), cr.FloatString(2))
+		return nil, exc(FamBal, "LEDGER_UNBALANCED", "the ledger of book %s does not balance at watermark %d: debits %s, credits %s", bk.BookCode, wm, money(dr), money(cr))
 	}
 	snap := &BalanceSnapshot{SnapshotID: uuid.NewString(), TenantID: tenant, LegalEntityID: bk.LegalEntityID, BookID: bk.BookID, FiscalPeriod: req.FiscalPeriod, AsOf: asOf.Format("2006-01-02"),
-		Purpose: purpose, LedgerWatermark: wm, Lines: lines, AccountCount: len(lines), TotalDebit: dr.FloatString(2), TotalCredit: cr.FloatString(2), SignedBy: a.PrincipalID, CreatedAt: s.now()}
+		Purpose: purpose, LedgerWatermark: wm, Lines: lines, AccountCount: len(lines), TotalDebit: money(dr), TotalCredit: money(cr), SignedBy: a.PrincipalID, CreatedAt: s.now()}
 	snap.ContentHash = contentHash(snap)
 	snap.Signature, snap.KeyID = s.Signer.Sign(snap.ContentHash)
 	if err := s.Repo.InsertSnapshot(ctx, snap, OutEvent{Fact: "balance-snapshot.signed", AggregateType: "balance-snapshot", AggregateID: snap.SnapshotID, Actor: a.PrincipalID, CorrelationID: a.CorrelationID,

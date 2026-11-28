@@ -331,9 +331,10 @@ decisions a reviewer may want to reverse are B1–B19.
   - *Money columns widened — closed 2026-11-28 (migration 000037).* They were
     NUMERIC(18,2) (or (24,2)/(20,2)), where ZS-DATA-001 §18 recommends
     NUMERIC(38,12). Postgres does not refuse a third decimal there, it rounds
-    it on insert, so three-decimal currencies (KWD, BHD) — including the
-    accounting kernel's own postings into journal_lines — were silently
-    changed. 000037 gives journal_lines, ledger_entries, ledger_balances,
+    it on insert, so a three-decimal currency (KWD, BHD) entered through the
+    journal API was silently changed. (The accounting kernel was not rounded:
+    its own 2-decimal guards refused such postings with `LEDGER_PRECISION`,
+    which is equally wrong for a KWD book; see *Kernel* below.) 000037 gives journal_lines, ledger_entries, ledger_balances,
     trial_balance_lines, balance_snapshots, consolidation_groups.ic_tolerance,
     allocation_runs.pool_amount, migration_batches and migration_batch_lines
     the canonical capacity (12 decimals, 26 integer digits); `domain.AmountScale`
@@ -364,6 +365,28 @@ decisions a reviewer may want to reverse are B1–B19.
       units as of the posting date (400 `amount_precision_exceeded`); REF-02
       not answering refuses the journal (503 `currency_registry_unavailable`),
       as the kernel does. Reversals copy existing amounts and need no check.
+    - *Kernel — closed 2026-11-28.* The accounting kernel (`internal/kernel`)
+      kept the old 2-decimal bound in five places: `checkLedgerPrecision` on
+      every posting, the allocation, revaluation and consolidation runs
+      (refusing any currency with more than two minor units), and the
+      opening-balance migration (`amount2`, which refused a third decimal
+      outright). A KWD book could not post, allocate, revalue, consolidate or
+      migrate. Now `kernel.LedgerScale` (12, held equal to
+      `domain.AmountScale` by a test) is the storage bound; the currency's
+      REF-02 minor units are the business rule, as the engine already applied
+      them when it rounds. The migration refuses figures with more decimals
+      than the book's functional currency (`MIGRATION_INVALID` /
+      `AMOUNT_PRECISION`, REF-02 down → `CURRENCY_UNAVAILABLE`), and a
+      consolidation adjustment refuses an amount past the presentation
+      currency's minor units; it used to round it to two decimals *after* the
+      zero-sum check, so the stored lines could stop summing to zero. Kernel
+      amounts are rendered by `money()`: two decimals or fewer exactly as
+      before ("100.00", so signed snapshot totals, migration line hashes and
+      stored totals do not move), more decimals in full, never rounded into a
+      match (the migration reconciliation compared the rounded strings). The
+      kernel's parsers also refuse exponents and fractions, which `big.Rat`
+      accepts ("1e100000000", "1/3"). Tests: `internal/kernel/money_test.go`,
+      `posting_test.go`, `migration_test.go`.
     - *Migration tie-out.* The control-population tie-out casts sums to text
       for comparison and digest. A two-decimal sum still renders exactly as
       before ("100.00"); a wider one is shown in full instead of being rounded

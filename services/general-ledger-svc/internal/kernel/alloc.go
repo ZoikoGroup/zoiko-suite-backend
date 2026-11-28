@@ -418,14 +418,14 @@ func (s *AllocService) Run(ctx context.Context, tenant string, a Actor, req Allo
 		poolTotal.Add(poolTotal, dec(l.Net))
 	}
 	if poolTotal.Sign() <= 0 {
-		return nil, exc(FamData, "ALLOCATION_NO_POOL", "the source accounts carry %s in %s: there is no cost to allocate", poolTotal.FloatString(2), req.FiscalPeriod)
+		return nil, exc(FamData, "ALLOCATION_NO_POOL", "the source accounts carry %s in %s: there is no cost to allocate", money(poolTotal), req.FiscalPeriod)
 	}
 	scale, err := s.Dir.MinorUnits(ctx, bk.FunctionalCurrency, asOf)
 	if err != nil {
 		return nil, exc(FamExt, "CURRENCY_UNAVAILABLE", "the precision of %s could not be read: %v", bk.FunctionalCurrency, err)
 	}
-	if scale > 2 {
-		return nil, exc(FamData, "LEDGER_PRECISION", "the ledger stores two decimals and %s has %d", bk.FunctionalCurrency, scale)
+	if scale > LedgerScale {
+		return nil, exc(FamData, "LEDGER_PRECISION", "the ledger stores %d decimals and %s has %d", LedgerScale, bk.FunctionalCurrency, scale)
 	}
 
 	// the driver snapshot: fixed percentages, or values the owning system supplies with a reference
