@@ -1988,3 +1988,28 @@ that suspends the PRINCIPAL is enforced; one that only terminates the EMPLOYEE
 record is not. Closing this needs either a `principal_id` on the employee master
 record, or offboarding-severance-svc to drive identity-context-svc's status
 change as part of its own flow — a cross-service decision, not a change here.
+
+## Open: the kind cluster provisions only the base platform, not the finance services
+
+`deployments/kubernetes/deploy-local.ps1` applies manifests 05–17 and creates
+migration ConfigMaps (and so databases) for those services only. Every finance
+manifest from 19 up — general-ledger-svc, AP, AR, bank reconciliation, and the
+accounting services added on 2026-11-28 (40 currency-registry, 41
+fiscal-calendar, 42 accounting-period, 43 treasury, 44 financial-close) — is
+applied by hand, and its database is not created in the kind Postgres, so those
+pods cannot start there yet.
+
+The 2026-11-28 manifests (and GL's updated 19) carry what each service needs:
+in-cluster DNS for every peer (the config defaults are compose short names that
+NXDOMAIN in k8s), the cutover flags at their safe defaults (`PERIOD_GATE_MODE`,
+`FX_RATE_SOURCE_MODE` off; `KERNEL_PERIOD_SEAL_MODE`, `BANK_RECON_GATE_MODE`
+enforce), `/readyz` readiness, and financial-close's legacy signing key from a
+Secret. Peers not deployed in the cluster (document-vault, asset, inventory,
+project, financial-control) are addressed but absent: calls to them fail closed.
+Not yet in the manifests: snapshot/evidence ECDSA keys (`SNAPSHOT_SIGNING_KEYS`,
+`CLOSE_SIGNING_KEYS`) and mTLS bootstrap tokens, which need the secret store.
+
+Closing it: add the finance services' migration ConfigMaps, Postgres mounts and
+`kubectl apply` lines to deploy-local.ps1 (platform owners), then run the kind
+flow. The manifests were checked by parsing (yaml.v3); `kubectl --dry-run=client`
+needs a cluster and was not run.

@@ -1,0 +1,110 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: treasury-svc
+  namespace: zoiko-finance
+  labels:
+    app: treasury-svc
+spec:
+  ports:
+  - port: 8103
+    targetPort: 8103
+    name: http
+  selector:
+    app: treasury-svc
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: treasury-svc
+  namespace: zoiko-finance
+  labels:
+    app: treasury-svc
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: treasury-svc
+  template:
+    metadata:
+      labels:
+        app: treasury-svc
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+      - name: treasury-svc
+        image: treasury-svc:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8103
+          name: http
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        env:
+        - name: PORT
+          value: "8103"
+        - name: DB_HOST
+          value: "postgres.zoiko-infra.svc.cluster.local"
+        - name: DB_PORT
+          value: "5432"
+        - name: DB_NAME
+          value: "treasury"
+        - name: DB_USER
+          value: "postgres"
+        - name: DB_PASSWORD
+          value: "postgres"
+        - name: DB_SSLMODE
+          value: "disable"
+        - name: KAFKA_BROKERS
+          value: "kafka.zoiko-infra.svc.cluster.local:9092"
+        - name: KAFKA_EVENTS_TOPIC
+          value: "zoiko.treasury.events"
+        # BNK-10 exchange rates: off = treasury's own rates; registry = REF-03 (treasury SPEC_DEVIATIONS A37).
+        - name: FX_RATE_SOURCE_MODE
+          value: "off"
+        - name: TENANT_REGISTRY_URL
+          value: "http://tenant-svc.zoiko-identity.svc.cluster.local:8081"
+        - name: AUTHZ_SERVICE_URL
+          value: "http://authorization-svc.zoiko-governance.svc.cluster.local:8089"
+        - name: LEDGER_SERVICE_URL
+          value: "http://general-ledger-svc.zoiko-finance.svc.cluster.local:8098"
+        - name: AP_SERVICE_URL
+          value: "http://accounts-payable-svc.zoiko-finance.svc.cluster.local:8099"
+        - name: AR_SERVICE_URL
+          value: "http://accounts-receivable-svc.zoiko-finance.svc.cluster.local:8101"
+        - name: OBLIGATIONS_SERVICE_URL
+          value: "http://obligations-svc.zoiko-governance.svc.cluster.local:8088"
+        - name: CURRENCY_REGISTRY_URL
+          value: "http://currency-registry-svc.zoiko-finance.svc.cluster.local:8172"
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: "http://otel-collector.zoiko-infra.svc.cluster.local:4318"
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8103
+          initialDelaySeconds: 15
+          periodSeconds: 10
+        # readyz, not healthz: liveness answers whenever the process is up; readiness checks the database.
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8103
+          initialDelaySeconds: 15
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: "500m"
+            memory: "256Mi"
+          requests:
+            cpu: "100m"
+            memory: "128Mi"
