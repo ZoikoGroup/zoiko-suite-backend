@@ -71,6 +71,9 @@ channels:
           - $ref: '#/components/messages/RevaluationCompleted'
           - $ref: '#/components/messages/BalanceSnapshotSigned'
           - $ref: '#/components/messages/PeriodSealed'
+          - $ref: '#/components/messages/TrialBalanceGenerated'
+          - $ref: '#/components/messages/TrialBalanceValidated'
+          - $ref: '#/components/messages/TrialBalanceMismatchDetected'
           - $ref: '#/components/messages/PeriodReopened'
           - $ref: '#/components/messages/PeriodResealed'
           - $ref: '#/components/messages/ReconciliationBreakRaised'
@@ -600,6 +603,70 @@ components:
                   total_debit: {type: string, description: A decimal amount, as a string.}
                   content_hash: {type: string}
                   key_id: {type: string}
+    TrialBalanceGenerated:
+      name: TrialBalanceGenerated
+      title: com.zoikosuite.accounting.kernel.trial-balance.generated
+      summary: 'A trial balance dataset was generated at an explicit ledger watermark.'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              type: {const: com.zoikosuite.accounting.kernel.trial-balance.generated}
+              data:
+                type: object
+                properties:
+                  trial_balance_snapshot_id: {type: string}
+                  legal_entity_id: {type: string}
+                  fiscal_period: {type: string}
+                  book_id: {type: string}
+                  ledger_watermark: {type: integer}
+                  ledger_entry_watermark: {type: integer}
+                  total_debit: {type: string, description: A decimal amount, as a string.}
+                  total_credit: {type: string, description: A decimal amount, as a string.}
+                  line_count: {type: integer}
+    TrialBalanceValidated:
+      name: TrialBalanceValidated
+      title: com.zoikosuite.accounting.kernel.trial-balance.validated
+      summary: 'A trial balance dataset reconciled to the ledger at its watermark; earlier validated datasets of its scope are superseded.'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              type: {const: com.zoikosuite.accounting.kernel.trial-balance.validated}
+              data:
+                type: object
+                properties:
+                  trial_balance_snapshot_id: {type: string}
+                  legal_entity_id: {type: string}
+                  fiscal_period: {type: string}
+                  book_id: {type: string}
+                  ledger_watermark: {type: integer}
+                  ledger_entry_watermark: {type: integer}
+                  total_debit: {type: string, description: A decimal amount, as a string.}
+                  total_credit: {type: string, description: A decimal amount, as a string.}
+                  superseded: {type: array, items: {type: string}}
+    TrialBalanceMismatchDetected:
+      name: TrialBalanceMismatchDetected
+      title: com.zoikosuite.accounting.kernel.trial-balance.mismatch-detected
+      summary: 'A trial balance dataset did not reconcile to the ledger at its watermark. It stays unvalidated and cannot be certified.'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              type: {const: com.zoikosuite.accounting.kernel.trial-balance.mismatch-detected}
+              data:
+                type: object
+                properties:
+                  trial_balance_snapshot_id: {type: string}
+                  legal_entity_id: {type: string}
+                  fiscal_period: {type: string}
+                  ledger_entry_watermark: {type: integer}
+                  difference_count: {type: integer}
+                  ledger_total_debit: {type: string, description: A decimal amount, as a string.}
+                  ledger_total_credit: {type: string, description: A decimal amount, as a string.}
     PeriodSealed:
       name: PeriodSealed
       title: com.zoikosuite.accounting.kernel.period.sealed

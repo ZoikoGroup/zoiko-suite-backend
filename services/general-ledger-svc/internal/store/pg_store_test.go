@@ -52,7 +52,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 		recurring_journal_templates, event_posting_links, journal_number_counters,
 		dimension_values, dimension_definitions, posting_rule_set_events, posting_rule_sets, accounting_events, accounting_books,
 		journal_lines, journal_headers,
-		trial_balance_lines, trial_balance_snapshots,
+		trial_balance_events, trial_balance_lines, trial_balance_snapshots,
 		account_change_approvals, account_versions, account_mappings, chart_of_accounts,
 		posting_executions,
 		ledger_entries, ledger_balances,

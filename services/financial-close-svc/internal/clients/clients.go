@@ -464,6 +464,7 @@ type tbLine struct {
 
 type tbSnapshot struct {
 	TrialBalanceSnapshotID string   `json:"trial_balance_snapshot_id"`
+	Status                 string   `json:"status"`
 	LedgerWatermark        int64    `json:"ledger_watermark"`
 	Lines                  []tbLine `json:"lines"`
 }
@@ -485,6 +486,26 @@ func (c *Clients) CompileTrialBalance(ctx context.Context, tenantID, legalEntity
 	if err != nil {
 		return nil, err
 	}
+	return floatBalances(snap)
+}
+
+// CompileValidatedTrialBalance is CompileTrialBalance for a certification: the dataset general-ledger-svc compiled is
+// also validated there against the ledger at its watermark (ACC-15 ValidateTrialBalance) before a balance is returned.
+// A dataset that does not reconcile returns domain.ErrTrialBalanceMismatch: nothing is certified or signed from an
+// unvalidated trial balance (ACC-15 negative path 4). The hard close uses this; working calculations (allocation,
+// subledger control, revaluation) keep CompileTrialBalance.
+func (c *Clients) CompileValidatedTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (map[string]float64, error) {
+	snap, err := c.compileTrialBalance(ctx, tenantID, legalEntityID, fiscalPeriod, principalID)
+	if err != nil {
+		return nil, err
+	}
+	if snap, err = c.validateTrialBalance(ctx, tenantID, legalEntityID, snap, principalID); err != nil {
+		return nil, err
+	}
+	return floatBalances(snap)
+}
+
+func floatBalances(snap *tbSnapshot) (map[string]float64, error) {
 	balances := make(map[string]float64, len(snap.Lines))
 	for _, l := range snap.Lines {
 		bal, err := strconv.ParseFloat(l.NetBalance, 64)
@@ -514,9 +535,15 @@ type TrialBalanceForSnapshot struct {
 // a separate method rather than changing CompileTrialBalance's own return
 // type, so the three existing float64 callers (subledger control matching,
 // allocation runs) are untouched.
+//
+// The dataset is validated in general-ledger-svc before it is returned: an ACC-16 snapshot is never built from an
+// unvalidated trial balance (ACC-15 negative path 4); a mismatch returns domain.ErrTrialBalanceMismatch.
 func (c *Clients) CompileTrialBalanceDecimal(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (*TrialBalanceForSnapshot, error) {
 	snap, err := c.compileTrialBalance(ctx, tenantID, legalEntityID, fiscalPeriod, principalID)
 	if err != nil {
+		return nil, err
+	}
+	if snap, err = c.validateTrialBalance(ctx, tenantID, legalEntityID, snap, principalID); err != nil {
 		return nil, err
 	}
 	lines := make(map[string]string, len(snap.Lines))
@@ -615,6 +642,45 @@ func (c *Clients) compileTrialBalance(ctx context.Context, tenantID, legalEntity
 		return nil, err
 	}
 	return &snap, nil
+}
+
+// validateTrialBalance asks general-ledger-svc to validate a compiled dataset against the ledger at its watermark
+// (POST /v1/trial-balance/{id}/validate) and returns the validated dataset. 422 is a mismatch
+// (domain.ErrTrialBalanceMismatch), 403 a missing GL_TRIAL_BALANCE_VALIDATE, anything else unavailable. A 200 whose
+// status is not VALIDATED is not accepted.
+func (c *Clients) validateTrialBalance(ctx context.Context, tenantID, legalEntityID string, snap *tbSnapshot, principalID string) (*tbSnapshot, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.ledgerURL+"/v1/trial-balance/"+url.PathEscape(snap.TrialBalanceSnapshotID)+"/validate", nil)
+	if err != nil {
+		return nil, err
+	}
+	requestID := setLedgerEnvelope(ctx, req, tenantID, principalID, legalEntityID)
+	req.Header.Set("Idempotency-Key", requestID+":validate-trial-balance:"+snap.TrialBalanceSnapshotID)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		c.log.Error("failed to validate trial balance via general-ledger-svc", zap.Error(err))
+		return nil, domain.ErrGLServiceUnavailable
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnprocessableEntity:
+		c.log.Warn("the trial balance does not reconcile to the ledger", zap.String("trial_balance_snapshot_id", snap.TrialBalanceSnapshotID))
+		return nil, domain.ErrTrialBalanceMismatch
+	case http.StatusForbidden:
+		return nil, domain.ErrGLAccessDenied
+	default:
+		c.log.Error("general-ledger-svc refused to validate the trial balance", zap.Int("status", resp.StatusCode))
+		return nil, domain.ErrGLServiceUnavailable
+	}
+	var out tbSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, domain.ErrGLServiceUnavailable
+	}
+	if out.Status != "VALIDATED" || out.TrialBalanceSnapshotID != snap.TrialBalanceSnapshotID {
+		c.log.Error("general-ledger-svc answered validate without a validated dataset", zap.String("status", out.Status))
+		return nil, domain.ErrGLServiceUnavailable
+	}
+	return &out, nil
 }
 
 // glAccountMapping mirrors general-ledger-svc's ACC-02

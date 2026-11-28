@@ -213,6 +213,8 @@ type Clients interface {
 	GetUnpostedJournalsCount(ctx context.Context, tenantID, legalEntityID, fiscalPeriod string) (int, error)
 	CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (map[string]float64, error)
 	CompileTrialBalanceDecimal(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (*clients.TrialBalanceForSnapshot, error)
+	// CompileValidatedTrialBalance compiles and validates (ACC-15) the trial balance a close certifies.
+	CompileValidatedTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (map[string]float64, error)
 	ListChartOfAccounts(ctx context.Context, tenantID, principalID string) ([]clients.ChartOfAccountsEntry, error)
 	// The AP/AR counts take the period bounds: an unsettled invoice only blocks
 	// the period it belongs to. Without them a single outstanding invoice
@@ -1169,9 +1171,14 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 	}()
 
 	// Step 2: Compile Trial Balance & Generate Evidence (FAIL CLOSED on error)
-	balances, err := h.clients.CompileTrialBalance(r.Context(), tenantID, fp.LegalEntityID, fp.PeriodName, principalID)
+	// The trial balance a close certifies is validated against the ledger first (ACC-15 negative path 4).
+	balances, err := h.clients.CompileValidatedTrialBalance(r.Context(), tenantID, fp.LegalEntityID, fp.PeriodName, principalID)
 	if errors.Is(err, domain.ErrGLAccessDenied) {
 		writeError(w, http.StatusForbidden, "ledger_access_denied", "cannot compile trial balance: "+err.Error())
+		return
+	}
+	if errors.Is(err, domain.ErrTrialBalanceMismatch) {
+		writeError(w, http.StatusUnprocessableEntity, "trial_balance_mismatch", err.Error())
 		return
 	}
 	if err != nil {
@@ -4416,6 +4423,14 @@ func (h *Handler) CreateFinancialSnapshotFromTrialBalance(w http.ResponseWriter,
 	}
 
 	tb, err := h.clients.CompileTrialBalanceDecimal(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, principalID)
+	if errors.Is(err, domain.ErrTrialBalanceMismatch) {
+		writeError(w, http.StatusUnprocessableEntity, "trial_balance_mismatch", err.Error())
+		return
+	}
+	if errors.Is(err, domain.ErrGLAccessDenied) {
+		writeError(w, http.StatusForbidden, "ledger_access_denied", err.Error())
+		return
+	}
 	if err != nil {
 		h.log.Error("CreateFinancialSnapshotFromTrialBalance: failed to compile trial balance", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "dependency_unavailable", err.Error())

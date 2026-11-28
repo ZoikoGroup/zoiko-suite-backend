@@ -1016,15 +1016,18 @@ type errorString string
 func (e errorString) Error() string { return string(e) }
 
 var (
-	ErrFiscalPeriodNotFound        = errorString("fiscal period not found")
-	ErrPeriodAlreadyLocked         = errorString("fiscal period is already locked")
-	ErrStoreUnavailable            = errorString("financial close store unavailable")
-	ErrAuthorizationDenied         = errorString("authorization denied for financial close action")
-	ErrAuthzServiceUnavailable     = errorString("authorization-svc unavailable")
-	ErrIdentityMissing             = errorString("caller identity missing")
-	ErrReadinessChecksFailed       = errorString("period close blocked: unresolved balance sheet or ledger discrepancies")
-	ErrGLServiceUnavailable        = errorString("general-ledger-svc unavailable")
-	ErrGLAccessDenied              = errorString("general-ledger-svc refused the request: the caller lacks the ledger permission for this step")
+	ErrFiscalPeriodNotFound    = errorString("fiscal period not found")
+	ErrPeriodAlreadyLocked     = errorString("fiscal period is already locked")
+	ErrStoreUnavailable        = errorString("financial close store unavailable")
+	ErrAuthorizationDenied     = errorString("authorization denied for financial close action")
+	ErrAuthzServiceUnavailable = errorString("authorization-svc unavailable")
+	ErrIdentityMissing         = errorString("caller identity missing")
+	ErrReadinessChecksFailed   = errorString("period close blocked: unresolved balance sheet or ledger discrepancies")
+	ErrGLServiceUnavailable    = errorString("general-ledger-svc unavailable")
+	ErrGLAccessDenied          = errorString("general-ledger-svc refused the request: the caller lacks the ledger permission for this step")
+	// ErrTrialBalanceMismatch: general-ledger-svc compiled the trial balance but it does not reconcile to the ledger at
+	// its watermark (ACC-15). Nothing is certified or signed from it (ACC-15 negative path 4).
+	ErrTrialBalanceMismatch        = errorString("the trial balance does not reconcile to the ledger at its watermark; nothing is certified from it")
 	ErrAPServiceUnavailable        = errorString("accounts-payable-svc unavailable")
 	ErrARServiceUnavailable        = errorString("accounts-receivable-svc unavailable")
 	ErrVaultServiceUnavailable     = errorString("document-vault-svc unavailable")

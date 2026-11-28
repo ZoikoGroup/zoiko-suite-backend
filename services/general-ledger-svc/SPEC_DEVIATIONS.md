@@ -435,6 +435,53 @@ decisions a reviewer may want to reverse are B1–B19.
     two-sided, negative and post-check additions refused; nothing of a refused
     journal persists). Up → down → up verified on a database holding a legacy
     one-line journal (warning, deploy succeeds).
+- **A18. The trial balance had no lifecycle — closed 2026-11-28 (migration 000039).**
+  ACC-15: "Generated → Validated → Superseded/Expired when newer watermark
+  selected; immutable generation metadata"; "dataset must reconcile to ledger
+  watermark; projection mismatch blocks snapshot certification"; commands
+  Generate/Validate, queries Get/Export/GetGenerationMetadata. GL had only
+  compile and get. Now:
+  - *Generation metadata* on each new dataset: book scope (`book_id`, optional
+    on compile; null is every book), `ledger_entry_watermark` (MAX ledger
+    `entry_seq` of the scope, read in the same REPEATABLE READ snapshot as the
+    lines), totals, line count, and per-line debit/credit totals.
+    `trial_balance_snapshots` stays append-only.
+  - *Lifecycle* in the append-only `trial_balance_events` (VALIDATED,
+    MISMATCH_DETECTED, SUPERSEDED; at most one VALIDATED and one SUPERSEDED per
+    dataset); `status` is derived. `POST /v1/trial-balance/{id}/validate`
+    (`GL_TRIAL_BALANCE_VALIDATE`) recomputes each account's net balance from
+    `ledger_entries` up to the watermark and compares exactly. Match: VALIDATED,
+    and every older validated dataset of the scope is SUPERSEDED by it (a scope
+    advisory lock serializes this). Mismatch: recorded with the differences,
+    `trial-balance.mismatch-detected` raised, 422 `trial_balance_mismatch`; the
+    dataset stays GENERATED. 409 for a superseded dataset, an older one when a
+    newer of the scope is validated, or one compiled before 000039.
+  - `GET /v1/trial-balance/{id}/metadata` (GetGenerationMetadata) and
+    `GET /v1/trial-balance/{id}/export` (CSV, identity/status/watermarks in
+    headers; `GL_TRIAL_BALANCE_EXPORT`, not implied by view). Events
+    `trial-balance.generated/validated/mismatch-detected` (asyncapi,
+    contracts/events). access-control-svc 000060 registers the two actions;
+    the demo seed grants them.
+  - financial-close-svc certifies only a validated dataset: the hard close and
+    the ACC-16 snapshot-from-trial-balance validate after compiling and refuse
+    on a mismatch (422 `trial_balance_mismatch`). Working calculations
+    (allocation, subledger control, revaluation) do not validate.
+  - *Not done / deviations.* No `Expired` state: datasets are superseded, not
+    timed out. `RebuildTrialBalanceProjection` and `DrillAccountBalance` are
+    not added (the dataset is compiled from source, not kept as a projection;
+    drill-down is `GET /v1/ledger`). The canonical model defines no
+    sensitive-account classification, so "unauthorized sensitive account
+    export" is held by the export permission on the whole dataset, not per
+    account. A posting into the period while a dataset is compiled can, rarely,
+    commit with an `entry_seq` below the captured watermark and make validation
+    report a mismatch: it fails safe (nothing is certified) and a recompile
+    clears it. These routes are on the journal router, which openapi.yaml
+    (kernel routes only) does not document.
+  - *Tests:* `internal/store/trial_balance_lifecycle_pg_test.go` (real
+    Postgres, `-tags integration`), `internal/handler/handler_test.go`
+    (`TestTrialBalanceLifecycleRoutes`); financial-close-svc
+    `internal/clients/trial_balance_validate_test.go` and the
+    `TrialBalanceMismatch` handler tests.
 
 ## B. Interpretations and additions (decisions a reviewer may want to reverse)
 

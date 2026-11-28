@@ -52,6 +52,7 @@ type stubStore struct {
 	trialBalances map[string]*domain.TrialBalanceSnapshot // by snapshot id
 	compileErr    error
 	getTBErr      error
+	validateTBErr error
 	// lastCompileArgs records what CompileTrialBalance was actually asked
 	// for, so a test can assert the handler passed the right scope down.
 	lastCompileLegalEntityID, lastCompileFiscalPeriod string
@@ -251,7 +252,7 @@ func (s *stubStore) SumLines(_ context.Context, _, _ string) (domain.Amount, dom
 // credit per account) against the stub's own journals/lines, rather than
 // returning a canned result — a stub that faked this would let a handler
 // regression that passes the wrong scope down go uncaught.
-func (s *stubStore) CompileTrialBalance(_ context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (*domain.TrialBalanceSnapshot, error) {
+func (s *stubStore) CompileTrialBalance(_ context.Context, tenantID, legalEntityID, fiscalPeriod, _, principalID string) (*domain.TrialBalanceSnapshot, error) {
 	s.lastCompileLegalEntityID, s.lastCompileFiscalPeriod = legalEntityID, fiscalPeriod
 	if s.compileErr != nil {
 		return nil, s.compileErr
@@ -284,6 +285,32 @@ func (s *stubStore) CompileTrialBalance(_ context.Context, tenantID, legalEntity
 	}
 	s.trialBalances[snap.TrialBalanceSnapshotID] = snap
 	return snap, nil
+}
+
+// ValidateTrialBalance: validateTBErr, when set, is returned (a mismatch returns the dataset with a validation).
+func (s *stubStore) ValidateTrialBalance(_ context.Context, tenantID, snapshotID, principalID string) (*domain.TrialBalanceSnapshot, error) {
+	snap, ok := s.trialBalances[snapshotID]
+	if !ok || snap.TenantID != tenantID {
+		return nil, domain.ErrTrialBalanceNotFound
+	}
+	if s.validateTBErr != nil {
+		if s.validateTBErr == domain.ErrTrialBalanceMismatch {
+			snap.Validation = &domain.TrialBalanceValidation{Differences: []domain.TrialBalanceDifference{{AccountCode: "1000", DatasetNet: "100.00", LedgerNet: "90.00", DifferenceNet: "10.00"}}, ValidatedBy: principalID}
+			return snap, s.validateTBErr
+		}
+		return nil, s.validateTBErr
+	}
+	snap.Status = domain.TrialBalanceValidated
+	snap.Validation = &domain.TrialBalanceValidation{Matched: true, Differences: []domain.TrialBalanceDifference{}, ValidatedBy: principalID}
+	return snap, nil
+}
+
+func (s *stubStore) GetTrialBalanceMetadata(ctx context.Context, tenantID, snapshotID string) (*domain.TrialBalanceMetadata, error) {
+	snap, err := s.GetTrialBalance(ctx, tenantID, snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	return &domain.TrialBalanceMetadata{Snapshot: snap, History: []domain.TrialBalanceLifecycleRow{}}, nil
 }
 
 func (s *stubStore) GetTrialBalance(_ context.Context, tenantID, snapshotID string) (*domain.TrialBalanceSnapshot, error) {
@@ -1815,6 +1842,91 @@ func TestGetTrialBalance_RoundTrip(t *testing.T) {
 	if fetched.TrialBalanceSnapshotID != snap.TrialBalanceSnapshotID || len(fetched.Lines) != len(snap.Lines) {
 		t.Errorf("expected the fetched snapshot to match what was compiled, got %+v", fetched)
 	}
+}
+
+// ACC-15 ValidateTrialBalance, GetGenerationMetadata and ExportTrialBalance over HTTP.
+func TestTrialBalanceLifecycleRoutes(t *testing.T) {
+	compile := func(t *testing.T, s *stubStore, a *stubAuthZ) (chi.Router, string) {
+		t.Helper()
+		r := newRouter(s, &stubPublisher{}, a)
+		createFinalizedJournal(t, r, validCreateReq())
+		rec := doRequest(r, http.MethodPost, "/v1/trial-balance/compile",
+			domain.CompileTrialBalanceRequest{LegalEntityID: "e1", FiscalPeriod: "2026-07"}, "principal-1")
+		var snap domain.TrialBalanceSnapshot
+		_ = json.Unmarshal(rec.Body.Bytes(), &snap)
+		return r, snap.TrialBalanceSnapshotID
+	}
+
+	t.Run("validate", func(t *testing.T) {
+		a := &stubAuthZ{}
+		r, id := compile(t, newStubStore(), a)
+		rec := doRequest(r, http.MethodPost, "/v1/trial-balance/"+id+"/validate", nil, "principal-2")
+		var snap domain.TrialBalanceSnapshot
+		_ = json.Unmarshal(rec.Body.Bytes(), &snap)
+		if rec.Code != http.StatusOK || snap.Status != domain.TrialBalanceValidated || snap.Validation == nil || !snap.Validation.Matched {
+			t.Fatalf("%d %s", rec.Code, rec.Body.String())
+		}
+		if a.actions[len(a.actions)-1] != "GL_TRIAL_BALANCE_VALIDATE" {
+			t.Fatalf("validate needs its own action: %v", a.actions)
+		}
+	})
+	t.Run("mismatch is 422 with the reconciliation", func(t *testing.T) {
+		s := newStubStore()
+		r, id := compile(t, s, &stubAuthZ{})
+		s.validateTBErr = domain.ErrTrialBalanceMismatch
+		rec := doRequest(r, http.MethodPost, "/v1/trial-balance/"+id+"/validate", nil, "principal-2")
+		if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "trial_balance_mismatch") || !strings.Contains(rec.Body.String(), `"difference_net":"10.00"`) {
+			t.Fatalf("%d %s", rec.Code, rec.Body.String())
+		}
+	})
+	for _, c := range []struct {
+		err  error
+		code string
+	}{{domain.ErrTrialBalanceSuperseded, "trial_balance_superseded"}, {domain.ErrTrialBalanceNewerValidated, "trial_balance_newer_validated"}, {domain.ErrTrialBalanceNotValidatable, "trial_balance_not_validatable"}} {
+		t.Run(c.code, func(t *testing.T) {
+			s := newStubStore()
+			r, id := compile(t, s, &stubAuthZ{})
+			s.validateTBErr = c.err
+			rec := doRequest(r, http.MethodPost, "/v1/trial-balance/"+id+"/validate", nil, "principal-2")
+			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), c.code) {
+				t.Fatalf("%d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+	t.Run("validate unknown is 404", func(t *testing.T) {
+		r := newRouter(newStubStore(), &stubPublisher{}, &stubAuthZ{})
+		if rec := doRequest(r, http.MethodPost, "/v1/trial-balance/nope/validate", nil, "principal-1"); rec.Code != http.StatusNotFound {
+			t.Fatalf("%d", rec.Code)
+		}
+	})
+	t.Run("metadata", func(t *testing.T) {
+		r, id := compile(t, newStubStore(), &stubAuthZ{})
+		rec := doRequest(r, http.MethodGet, "/v1/trial-balance/"+id+"/metadata", nil, "principal-1")
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"history":[]`) {
+			t.Fatalf("%d %s", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("export is CSV with its identity", func(t *testing.T) {
+		r, id := compile(t, newStubStore(), &stubAuthZ{})
+		rec := doRequest(r, http.MethodGet, "/v1/trial-balance/"+id+"/export", nil, "principal-1")
+		if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/csv") ||
+			rec.Header().Get("X-Trial-Balance-Id") != id || !strings.HasPrefix(rec.Body.String(), "account_code,debit_total,credit_total,net_balance") ||
+			!strings.Contains(rec.Body.String(), "1000,,,100.00") {
+			t.Fatalf("%d %v %q", rec.Code, rec.Header(), rec.Body.String())
+		}
+	})
+	// ACC-15 negative path 3: viewing does not imply exporting.
+	t.Run("export needs its own grant", func(t *testing.T) {
+		a := &stubAuthZ{}
+		r, id := compile(t, newStubStore(), a)
+		a.err, a.denyAction = domain.ErrAuthorizationDenied, "GL_TRIAL_BALANCE_EXPORT"
+		if rec := doRequest(r, http.MethodGet, "/v1/trial-balance/"+id, nil, "principal-1"); rec.Code != http.StatusOK {
+			t.Fatalf("view: %d", rec.Code)
+		}
+		if rec := doRequest(r, http.MethodGet, "/v1/trial-balance/"+id+"/export", nil, "principal-1"); rec.Code != http.StatusForbidden {
+			t.Fatalf("export without the grant: %d", rec.Code)
+		}
+	})
 }
 
 func TestGetTrialBalance_NotFound_Returns404(t *testing.T) {

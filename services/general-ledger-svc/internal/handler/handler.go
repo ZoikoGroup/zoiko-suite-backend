@@ -4,6 +4,7 @@ package handler
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -48,8 +49,12 @@ type Store interface {
 
 	// CompileTrialBalance is ACC-15's real, durable trial-balance capability
 	// — see migration 000006's doc comment.
-	CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (*domain.TrialBalanceSnapshot, error)
+	CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, bookID, principalID string) (*domain.TrialBalanceSnapshot, error)
 	GetTrialBalance(ctx context.Context, tenantID, snapshotID string) (*domain.TrialBalanceSnapshot, error)
+	// ValidateTrialBalance reconciles a dataset to the ledger at its watermark (ACC-15); on a mismatch it returns the
+	// dataset with its recorded validation and domain.ErrTrialBalanceMismatch.
+	ValidateTrialBalance(ctx context.Context, tenantID, snapshotID, principalID string) (*domain.TrialBalanceSnapshot, error)
+	GetTrialBalanceMetadata(ctx context.Context, tenantID, snapshotID string) (*domain.TrialBalanceMetadata, error)
 
 	// ACC-01 Chart of Accounts — see migration 000007's doc comment.
 	CreateAccount(ctx context.Context, a *domain.Account) error
@@ -159,6 +164,11 @@ const (
 	// in consequence to a write than to GL_JOURNAL's own read actions.
 	actionCompileTrialBalance = "GL_TRIAL_BALANCE_COMPILE"
 	actionViewTrialBalance    = "GL_TRIAL_BALANCE_VIEW"
+	// ACC-15 ValidateTrialBalance: records a reconciliation and can supersede the scope's earlier validated dataset.
+	actionValidateTrialBalance = "GL_TRIAL_BALANCE_VALIDATE"
+	// ACC-15 trialbalance.export: taking the whole dataset out of the system is its own permission, not implied by
+	// viewing it (negative path 3, unauthorized export).
+	actionExportTrialBalance = "GL_TRIAL_BALANCE_EXPORT"
 
 	// ACC-01 Chart of Accounts actions — deliberately their own action
 	// namespace (COA_*, not GL_*), since this is a separate authority per
@@ -441,6 +451,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/trial-balance", func(r chi.Router) {
 		r.Post("/compile", h.CompileTrialBalance)
 		r.Get("/{snapshot_id}", h.GetTrialBalance)
+		r.Post("/{snapshot_id}/validate", h.ValidateTrialBalance)
+		r.Get("/{snapshot_id}/metadata", h.GetTrialBalanceMetadata)
+		r.Get("/{snapshot_id}/export", h.ExportTrialBalance)
 	})
 	r.Route("/v1/chart-of-accounts", func(r chi.Router) {
 		r.Post("/", h.CreateAccount)
@@ -985,7 +998,7 @@ func (h *Handler) CompileTrialBalance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snap, err := h.store.CompileTrialBalance(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, principalID)
+	snap, err := h.store.CompileTrialBalance(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, strings.TrimSpace(req.BookID), principalID)
 	if err != nil {
 		h.log.Error("CompileTrialBalance: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
@@ -995,6 +1008,139 @@ func (h *Handler) CompileTrialBalance(w http.ResponseWriter, r *http.Request) {
 		snap.Lines = []domain.TrialBalanceLine{}
 	}
 	writeJSON(w, http.StatusCreated, snap)
+}
+
+// ── POST /v1/trial-balance/{snapshot_id}/validate ───────────────────────────
+
+// ValidateTrialBalance is ACC-15 ValidateTrialBalance. 200 with the VALIDATED dataset; 422 trial_balance_mismatch with
+// the recorded reconciliation when it does not agree with the ledger; 409 when it is superseded, a newer dataset of
+// the scope is already validated, or it predates the generation metadata.
+func (h *Handler) ValidateTrialBalance(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	snapshotID := chi.URLParam(r, "snapshot_id")
+	cur, err := h.store.GetTrialBalance(r.Context(), tenantID, snapshotID)
+	if !h.trialBalanceFound(w, err) {
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, cur.LegalEntityID, actionValidateTrialBalance); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	snap, err := h.store.ValidateTrialBalance(r.Context(), tenantID, snapshotID, principalID)
+	switch {
+	case errors.Is(err, domain.ErrTrialBalanceMismatch):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			"error": "trial_balance_mismatch", "message": domain.ErrTrialBalanceMismatch.Error(), "validation": snap.Validation,
+		})
+		return
+	case errors.Is(err, domain.ErrTrialBalanceSuperseded):
+		writeError(w, http.StatusConflict, "trial_balance_superseded", err.Error())
+		return
+	case errors.Is(err, domain.ErrTrialBalanceNewerValidated):
+		writeError(w, http.StatusConflict, "trial_balance_newer_validated", err.Error())
+		return
+	case errors.Is(err, domain.ErrTrialBalanceNotValidatable):
+		writeError(w, http.StatusConflict, "trial_balance_not_validatable", err.Error())
+		return
+	case !h.trialBalanceFound(w, err):
+		return
+	}
+	if snap.Lines == nil {
+		snap.Lines = []domain.TrialBalanceLine{}
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+// trialBalanceFound writes the not-found / unavailable answer for err and reports whether there was none.
+func (h *Handler) trialBalanceFound(w http.ResponseWriter, err error) bool {
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, domain.ErrTrialBalanceNotFound):
+		writeError(w, http.StatusNotFound, "trial_balance_not_found", "")
+	default:
+		h.log.Error("trial balance: store unavailable", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
+	}
+	return false
+}
+
+// ── GET /v1/trial-balance/{snapshot_id}/metadata ────────────────────────────
+
+// GetTrialBalanceMetadata is ACC-15 GetGenerationMetadata: scope, watermarks, totals, creator and lifecycle.
+func (h *Handler) GetTrialBalanceMetadata(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	md, err := h.store.GetTrialBalanceMetadata(r.Context(), tenantID, chi.URLParam(r, "snapshot_id"))
+	if !h.trialBalanceFound(w, err) {
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, md.Snapshot.LegalEntityID, actionViewTrialBalance); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, md)
+}
+
+// ── GET /v1/trial-balance/{snapshot_id}/export ──────────────────────────────
+
+// ExportTrialBalance is ACC-15 ExportTrialBalance: the dataset as CSV (account_code, debit_total, credit_total,
+// net_balance), with its identity, state and watermarks in response headers so a file is never separated from what it
+// is. It needs GL_TRIAL_BALANCE_EXPORT on the entity; viewing does not imply it.
+func (h *Handler) ExportTrialBalance(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	snap, err := h.store.GetTrialBalance(r.Context(), tenantID, chi.URLParam(r, "snapshot_id"))
+	if !h.trialBalanceFound(w, err) {
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, snap.LegalEntityID, actionExportTrialBalance); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	var b strings.Builder
+	cw := csv.NewWriter(&b)
+	_ = cw.Write([]string{"account_code", "debit_total", "credit_total", "net_balance"})
+	for _, l := range snap.Lines {
+		dr, cr := "", ""
+		if l.DebitTotal != nil {
+			dr = *l.DebitTotal
+		}
+		if l.CreditTotal != nil {
+			cr = *l.CreditTotal
+		}
+		_ = cw.Write([]string{l.AccountCode, dr, cr, l.NetBalance})
+	}
+	cw.Flush()
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"trial-balance-%s.csv\"", snap.TrialBalanceSnapshotID))
+	w.Header().Set("X-Trial-Balance-Id", snap.TrialBalanceSnapshotID)
+	w.Header().Set("X-Trial-Balance-Status", snap.Status)
+	w.Header().Set("X-Ledger-Watermark", strconv.FormatInt(snap.LedgerWatermark, 10))
+	if snap.LedgerEntryWatermark != nil {
+		w.Header().Set("X-Ledger-Entry-Watermark", strconv.FormatInt(*snap.LedgerEntryWatermark, 10))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
 }
 
 // ── GET /v1/trial-balance/{snapshot_id} ─────────────────────────────────────

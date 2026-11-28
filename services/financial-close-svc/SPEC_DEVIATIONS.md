@@ -1236,3 +1236,17 @@ currency, and the platform has nothing to backfill it from.
   `SUBLEDGER_CONTROL_GATE_MODE=off` has the same shape and is left as it is
   (its documented use is until control-account mappings exist).
   Test: `internal/config/config_bankrecon_test.go`.
+- **B17. A close and an ACC-16 snapshot certify only a validated trial
+  balance (2026-11-28).** ACC-15 negative path 4, "snapshot built from
+  unvalidated TB". After compiling, the hard close
+  (`CompileValidatedTrialBalance`) and the snapshot-from-trial-balance command
+  (`CompileTrialBalanceDecimal`) call general-ledger-svc's
+  `POST /v1/trial-balance/{id}/validate`; a dataset that does not reconcile to
+  the ledger refuses the request with 422 `trial_balance_mismatch` and nothing
+  is closed or signed. The closing principal needs `GL_TRIAL_BALANCE_VALIDATE`
+  in general-ledger-svc. Allocation, subledger control and revaluation keep
+  the unvalidated compile (working figures, not certifications). See
+  general-ledger-svc SPEC_DEVIATIONS A18. Tests:
+  `internal/clients/trial_balance_validate_test.go`,
+  `TestLockPeriod_TrialBalanceMismatch_Returns422AndDoesNotClose`,
+  `TestCreateFinancialSnapshotFromTrialBalance_UnvalidatedTrialBalance_Returns422`.
