@@ -45,11 +45,11 @@ import (
 	"zoiko.io/general-ledger-svc/internal/handler"
 	"zoiko.io/general-ledger-svc/internal/health"
 	"zoiko.io/general-ledger-svc/internal/kernel"
-	"zoiko.io/general-ledger-svc/internal/signing"
 	svcmiddleware "zoiko.io/general-ledger-svc/internal/middleware"
 	"zoiko.io/general-ledger-svc/internal/mtls"
 	"zoiko.io/general-ledger-svc/internal/periodgate"
 	"zoiko.io/general-ledger-svc/internal/ref03"
+	"zoiko.io/general-ledger-svc/internal/signing"
 	"zoiko.io/general-ledger-svc/internal/store"
 	"zoiko.io/general-ledger-svc/internal/telemetry"
 )
@@ -248,7 +248,8 @@ func main() {
 	h := handler.New(pgStore, publisher, authzClient, closeClient, log).
 		WithEvidenceGate(evidencereq.NewClient(cfg.EvidenceRequirementsURL).WithLogger(log)).
 		WithJournalControls(pgStore, manualPolicy).
-		WithCurrencyUnits(currencyUnits)
+		WithCurrencyUnits(currencyUnits).
+		WithLegacyPostingObserver(telemetry.LegacyPostings("general-ledger-svc"))
 	handler.RegisterRoutes(r, h)
 
 	// Global Accounting Kernel (Wave 0): books, accounting events, posting rule sets, dry-run evaluation, dimensions.

@@ -527,6 +527,22 @@ decisions a reviewer may want to reverse are B1–B19.
   - ACC-15 "unauthorized sensitive account export" and "snapshot built from
     unvalidated TB": see A18 (`TestTrialBalanceLifecycleRoutes` export grant;
     financial-close-svc mismatch tests).
+- **A21. Two posting paths (audit #11) — guarantees converged, legacy path deprecated, 2026-11-28.**
+  The legacy `/v1/postings` (events, journals, reversals) and the accounting
+  kernel (`/v1/accounting-events`, `/v1/accounting-postings`) both post. 14
+  services still call the legacy path, so it is not removed here; moving them
+  is the per-domain switch of `tools/gak-rollout`. What made two paths
+  dangerous was two places holding the accounting rules, and those now meet
+  in one place: every ledger write goes through `appendLedgerEntries` inside a
+  transaction that takes the period fence (`assertPeriodOpen`, sealed by the
+  close: REF05 deviations), the ledger refuses an unbalanced or one-line
+  journal at commit (A17), and amounts are checked against the currency's
+  minor units on both (A16). The legacy write routes now answer
+  `Deprecation: true` with a `Link: </v1/accounting-events>;
+  rel="successor-version"`, and `gl_legacy_posting_requests_total{route,
+  source_channel}` counts them per caller, which is the list of callers left
+  to move. No sunset date is set: that is the owning teams' commitment.
+  Test: `internal/handler/legacy_posting_test.go`.
 
 ## B. Interpretations and additions (decisions a reviewer may want to reverse)
 

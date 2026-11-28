@@ -292,6 +292,9 @@ type Handler struct {
 	// currency is REF-02 (currency-registry-svc): an amount may carry at most its currency's minor units. See
 	// WithCurrencyUnits and amountsFitCurrency.
 	currency CurrencyUnits
+
+	// legacyPostings counts calls to the deprecated /v1/postings write routes; nil counts nothing.
+	legacyPostings LegacyPostingObserver
 }
 
 // CurrencyUnits is the REF-02 read the journal API needs: a currency's minor units in force at a date. Implemented by
@@ -492,9 +495,10 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/by-id/{mapping_id}/supersede", h.SupersedeMapping)
 	})
 	r.Route("/v1/postings", func(r chi.Router) {
-		r.Post("/events", h.PostAccountingEvent)
-		r.Post("/journals", h.PostApprovedJournal)
-		r.Post("/reversals", h.CreateReversalPosting)
+		// The legacy posting path: deprecated in favour of the accounting kernel, counted per caller (legacy_posting.go).
+		r.With(h.legacyPosting("events")).Post("/events", h.PostAccountingEvent)
+		r.With(h.legacyPosting("journals")).Post("/journals", h.PostApprovedJournal)
+		r.With(h.legacyPosting("reversals")).Post("/reversals", h.CreateReversalPosting)
 		r.Get("/by-source", h.GetPostingBySource)
 		r.Get("/verify-uniqueness", h.VerifyPostingUniqueness)
 		r.Get("/{execution_id}", h.GetPostingExecution)
