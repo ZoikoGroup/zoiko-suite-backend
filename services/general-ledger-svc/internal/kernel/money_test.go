@@ -62,18 +62,14 @@ func TestMigrationAmountsFitTheBookCurrency(t *testing.T) {
 		ControlTotals: map[string]ControlTotal{"AR": {Total: "10.005", Ref: "ar-report"}},
 		Lines:         []MigrationLineInput{migLine("a", "1100", "10.005", ""), migLine("b", "3000", "", "10.005")},
 	}
-	if err := migAmountsFitCurrency(req, "KWD", 3); err != nil {
-		t.Fatalf("KWD: %v", err)
+	if issues := migPrecisionIssues(req, "KWD", 3); len(issues) != 0 {
+		t.Fatalf("KWD: %v", issues)
 	}
-	err := migAmountsFitCurrency(req, "USD", 2)
-	e, ok := AsException(err)
-	if !ok || e.Code != "MIGRATION_INVALID" {
-		t.Fatalf("USD: %v", err)
+	issues := migPrecisionIssues(req, "USD", 2)
+	if len(issues) != 5 || issues[0].Code != "AMOUNT_PRECISION" {
+		t.Fatalf("every over-precise figure is named: %v", issues)
 	}
-	if issues, _ := e.Facts["issues"].([]MigrationIssue); len(issues) != 5 {
-		t.Fatalf("every over-precise figure is named: %v", e.Facts["issues"])
-	}
-	if err := migAmountsFitCurrency(req, "JPY", 0); err == nil {
+	if len(migPrecisionIssues(req, "JPY", 0)) == 0 {
 		t.Fatal("JPY refuses decimals")
 	}
 }

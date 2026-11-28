@@ -246,10 +246,10 @@ func migAmount(s string) (*big.Rat, bool) {
 	return parseLedgerAmount(s, false)
 }
 
-// migAmountsFitCurrency refuses a batch whose amounts carry more decimals than the book's functional currency allows.
+// migPrecisionIssues names every figure of a batch with more decimals than the book's functional currency allows.
 // The figures of a migration are the opening balances of the book: a KWD book takes three decimals, a JPY book none,
-// and nothing is rounded on the way in.
-func migAmountsFitCurrency(req StageRequest, ccy string, units int) error {
+// and nothing is rounded on the way in. They are reported with the extract's other problems, in one refusal.
+func migPrecisionIssues(req StageRequest, ccy string, units int) []MigrationIssue {
 	var issues []MigrationIssue
 	check := func(field, v string) {
 		if r, ok := migAmount(orZero(v)); ok && !fitsUnits(r, units) {
@@ -270,10 +270,11 @@ func migAmountsFitCurrency(req StageRequest, ccy string, units int) error {
 		check(fmt.Sprintf("line %d debit", i+1), l.Debit)
 		check(fmt.Sprintf("line %d credit", i+1), l.Credit)
 	}
-	if len(issues) > 0 {
-		return exc(FamData, "MIGRATION_INVALID", "the extract has %d problem(s) and nothing was staged", len(issues)).with("issues", issues)
-	}
-	return nil
+	return issues
+}
+
+func migInvalid(issues []MigrationIssue) error {
+	return exc(FamData, "MIGRATION_INVALID", "the extract has %d problem(s) and nothing was staged", len(issues)).with("issues", issues)
 }
 
 // linesHash is the content hash of the staged lines, in order: the extract the batch holds itself to.
@@ -402,26 +403,33 @@ func (s *MigrationService) Stage(ctx context.Context, tenant string, a Actor, re
 			return nil, migBad("control_totals", fmt.Sprintf("%s needs a non-negative plain decimal total and the reference of the subledger report", k))
 		}
 	}
-	if issues := shapeIssues(req); len(issues) > 0 {
-		return nil, exc(FamData, "MIGRATION_INVALID", "the extract has %d problem(s) and nothing was staged", len(issues)).with("issues", issues)
-	}
+	// Every problem of the extract is reported in one refusal: its shape, and the figures its book's currency cannot hold.
+	// The precision needs the book; when the book or the currency registry cannot answer, the shape problems found so
+	// far are still reported first.
+	issues := shapeIssues(req)
 	bk, err := s.Books.GetBook(ctx, tenant, req.BookID)
+	if err == nil {
+		switch {
+		case bk.LegalEntityID != req.LegalEntityID:
+			err = exc(FamRule, "MIGRATION_BOOK_INVALID", "book %s does not belong to entity %s", bk.BookCode, req.LegalEntityID)
+		case bk.BookType == BookGroup:
+			err = exc(FamRule, "MIGRATION_BOOK_INVALID", "opening balances are not migrated into a group book: it is built by consolidation")
+		case bk.Status != BookActive:
+			err = exc(FamRule, "MIGRATION_BOOK_INVALID", "book %s is %s", bk.BookCode, strings.ToLower(bk.Status))
+		}
+	}
+	if err == nil {
+		units, uerr := s.Dir.MinorUnits(ctx, bk.FunctionalCurrency, cut)
+		if uerr != nil {
+			err = exc(FamExt, "CURRENCY_UNAVAILABLE", "the precision of %s could not be read: %v", bk.FunctionalCurrency, uerr)
+		} else {
+			issues = append(issues, migPrecisionIssues(req, bk.FunctionalCurrency, units)...)
+		}
+	}
+	if len(issues) > 0 {
+		return nil, migInvalid(issues)
+	}
 	if err != nil {
-		return nil, err
-	}
-	switch {
-	case bk.LegalEntityID != req.LegalEntityID:
-		return nil, exc(FamRule, "MIGRATION_BOOK_INVALID", "book %s does not belong to entity %s", bk.BookCode, req.LegalEntityID)
-	case bk.BookType == BookGroup:
-		return nil, exc(FamRule, "MIGRATION_BOOK_INVALID", "opening balances are not migrated into a group book: it is built by consolidation")
-	case bk.Status != BookActive:
-		return nil, exc(FamRule, "MIGRATION_BOOK_INVALID", "book %s is %s", bk.BookCode, strings.ToLower(bk.Status))
-	}
-	units, err := s.Dir.MinorUnits(ctx, bk.FunctionalCurrency, cut)
-	if err != nil {
-		return nil, exc(FamExt, "CURRENCY_UNAVAILABLE", "the precision of %s could not be read: %v", bk.FunctionalCurrency, err)
-	}
-	if err := migAmountsFitCurrency(req, bk.FunctionalCurrency, units); err != nil {
 		return nil, err
 	}
 	if kind == MigCorrection {
