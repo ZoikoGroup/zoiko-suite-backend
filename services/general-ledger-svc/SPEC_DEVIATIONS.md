@@ -400,6 +400,41 @@ decisions a reviewer may want to reverse are B1–B19.
     `internal/store/money_scale_pg_smoke_test.go` (real Postgres: KWD 1234.125
     exact through journal line, SumLines, posting and the ledger; fails
     without 000037). The full store suite passes on real Postgres.
+- **A17. Journal balance was held only by application code — closed 2026-11-28 (migration 000038).**
+  ZS-DATA-001 §11 "Ledger integrity constraint": a posted journal has at least
+  two non-zero lines and balances on the ledger currency basis; "the database
+  may enforce local structural constraints". Only the journal API's balance
+  check and the kernel's `checkBalanced` held it, so any other writer (a
+  future path, a direct SQL feed, a bug in either path) could leave an
+  unbalanced journal in the ledger. Both posting paths end in
+  `ledger_entries` (`appendLedgerEntries`, in the posting transaction), so
+  000038 holds it there:
+  - `ledger_entries_line_shape` CHECK: amounts non-negative, at most one side.
+  - `ledger_journal_balanced` constraint trigger, DEFERRABLE INITIALLY
+    DEFERRED: at commit, every journal the transaction wrote has at least two
+    lines with an amount and balances exactly per currency. A transaction-local
+    marker of the highest `entry_seq` checked makes an n-line journal one
+    check, not n; a line written after an immediate check re-checks.
+  - A violation rolls the posting back and surfaces as a store error (fail
+    closed); it is a backstop that application checks should always pre-empt,
+    so it is not mapped to a 4xx.
+  - *Existing rows* are not rescanned (CHECK NOT VALID; the trigger fires on
+    insert only). The migration counts pre-existing malformed lines and
+    unbalanced or one-line journals and reports them as a WARNING instead of
+    failing the deploy. To list them:
+    `SELECT tenant_id, journal_id, currency_code, sum(debit_amount), sum(credit_amount) FROM ledger_entries GROUP BY 1,2,3 HAVING sum(debit_amount) <> sum(credit_amount);`
+    Each is corrected with a new balancing journal, never by editing the
+    append-only ledger; then `ALTER TABLE ledger_entries VALIDATE CONSTRAINT
+    ledger_entries_line_shape;`.
+  - Store fixtures that wrote ledger rows one autocommit statement at a time
+    now write each journal in one transaction (`execInTx`), as the service
+    does; the three tests that model a pre-000038 legacy feed write it with
+    `execLegacyLedger` (superuser, `session_replication_role = replica`).
+  - *Tests:* `internal/store/ledger_balance_constraint_pg_test.go` (balanced
+    and per-currency journals accepted; unbalanced, one-line, cross-currency,
+    two-sided, negative and post-check additions refused; nothing of a refused
+    journal persists). Up → down → up verified on a database holding a legacy
+    one-line journal (warning, deploy succeeds).
 
 ## B. Interpretations and additions (decisions a reviewer may want to reverse)
 

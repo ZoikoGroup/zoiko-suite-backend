@@ -227,7 +227,7 @@ func TestJournalAccountTotals_TwoCurrencyJournal_YieldsTwoRecordsSameReference(t
 	// currency's entry for the SAME journal directly (ledger_entries is
 	// append-only but INSERT is permitted), as a legacy/foreign feed would.
 	j := f.journal(t, "2026-09", "USD", d, dr("1200", 10), cr("4000", 10))
-	_, err := f.pool.Exec(context.Background(), `
+	err := execLegacyLedger(context.Background(), f.pool, `
 		INSERT INTO ledger_entries (ledger_entry_id, tenant_id, legal_entity_id, book_id, fiscal_period,
 			journal_id, journal_line_id, line_number, account_code, debit_amount, credit_amount, currency_code,
 			transaction_date, posting_date, correlation_id, created_at)

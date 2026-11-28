@@ -166,7 +166,7 @@ func TestJournalBalances_PerJournalCurrency_ExactSums_ImbalanceVisible(t *testin
 	multi := f.manual(t, "2026-09", domain.NewDate(2026, 9, 7), dr("1200", 0.10), dr("1210", 0.20), cr("4000", 0.30))
 	skewed := f.manual(t, "2026-09", d, dr("1200", 10), cr("4000", 10))
 	// A debit-only stray entry (legacy feed) makes 'skewed' unbalanced in the ledger.
-	if _, err := f.pool.Exec(context.Background(), `
+	if err := execLegacyLedger(context.Background(), f.pool, `
 		INSERT INTO ledger_entries (ledger_entry_id, tenant_id, legal_entity_id, book_id, fiscal_period,
 			journal_id, journal_line_id, line_number, account_code, debit_amount, credit_amount, currency_code,
 			transaction_date, posting_date, correlation_id, created_at)
@@ -210,7 +210,7 @@ func TestJournalBalances_PerJournalCurrency_ExactSums_ImbalanceVisible(t *testin
 func TestJournalBalances_TwoCurrencyJournal_TwoRecords_SameReference(t *testing.T) {
 	f := newW4Fixture(t)
 	j := f.manual(t, "2026-09", domain.NewDate(2026, 9, 1), dr("1200", 10), cr("4000", 10))
-	if _, err := f.pool.Exec(context.Background(), `
+	if err := execLegacyLedger(context.Background(), f.pool, `
 		INSERT INTO ledger_entries (ledger_entry_id, tenant_id, legal_entity_id, book_id, fiscal_period,
 			journal_id, journal_line_id, line_number, account_code, debit_amount, credit_amount, currency_code,
 			transaction_date, posting_date, correlation_id, created_at)

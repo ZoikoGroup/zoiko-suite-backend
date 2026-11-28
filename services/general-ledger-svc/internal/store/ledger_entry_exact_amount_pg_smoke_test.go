@@ -54,12 +54,23 @@ func TestPgStore_QueryLedger_AmountBeyond2to53Cents_RoundTripsExact_RealDB(t *te
 	`, uuid.New().String(), tenantID, entity, journalID, lineID, exactDebit, exactCredit, uuid.New().String(), time.Now().UTC()); err != nil {
 		t.Fatalf("direct insert of the boundary-magnitude entry failed: %v", err)
 	}
+	// The balancing line: the ledger refuses a one-line or unbalanced journal at commit (migration 000038).
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO ledger_entries (
+			ledger_entry_id, tenant_id, legal_entity_id, book_id, fiscal_period,
+			journal_id, journal_line_id, line_number, account_code,
+			debit_amount, credit_amount, currency_code,
+			transaction_date, posting_date, correlation_id, created_at
+		) VALUES ($1,$2,$3,'','2026-07',$4,$5,2,'2000',0,$6::numeric,'GBP','2026-07-10','2026-07-10',$7,$8)
+	`, uuid.New().String(), tenantID, entity, journalID, uuid.New().String(), exactDebit, uuid.New().String(), time.Now().UTC()); err != nil {
+		t.Fatalf("direct insert of the balancing entry failed: %v", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit insert tx: %v", err)
 	}
 
 	tenantCtx := svcmiddleware.WithTenant(ctx, tenantID)
-	entries, _, err := s.QueryLedger(tenantCtx, tenantID, domain.QueryLedgerFilter{LegalEntityID: entity}, 10)
+	entries, _, err := s.QueryLedger(tenantCtx, tenantID, domain.QueryLedgerFilter{LegalEntityID: entity, AccountCode: "1000"}, 10)
 	if err != nil {
 		t.Fatalf("QueryLedger: %v", err)
 	}
