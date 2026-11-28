@@ -987,21 +987,17 @@ func (h *Handler) GetPeriodStatus(w http.ResponseWriter, r *http.Request) {
 
 	fp, err := h.store.GetFiscalPeriodByName(r.Context(), legalEntityID, periodName)
 	if errors.Is(err, domain.ErrFiscalPeriodNotFound) {
-		// A period nobody registered is open. That is the intended default —
-		// this service does not own the calendar, and refusing to post to any
-		// period until someone had registered it would make the ledger
-		// unusable rather than safe.
+		// A period nobody registered is not open. It used to be answered OPEN, the one place in the estate that
+		// failed open on a security-relevant question: a typo'd period, an old year or the wrong entity posted
+		// freely. REF-05: posting reads authoritative state with no silent fallback; accounting-period-svc answers
+		// an unknown period 404 PERIOD_NOT_FOUND. Here it is a distinct, explicit answer (200, so callers that
+		// read it are not confused with a misrouted call): UNREGISTERED in every field. general-ledger-svc
+		// refuses it as period_not_registered, and every caller that does not know the value fails closed.
 		//
-		// It is also why the tenant scope above is mandatory. This is the ONE
-		// place in the estate that answers a security-relevant question by
-		// failing OPEN, and general-ledger-svc fails CLOSED on everything else
-		// specifically so that a locked period cannot be posted into. A missing
-		// or wrong tenant scope makes any period look unregistered, so without
-		// that check the whole period lock could be stepped around by omitting
-		// a header — the caller would be told OPEN and the ledger would believe
-		// it.
+		// The tenant scope above stays mandatory: a missing or wrong scope makes any period look unregistered.
 		writeJSON(w, http.StatusOK, domain.PeriodStatusView{
-			PeriodName: periodName, CloseStatus: "OPEN", PeriodState: domain.PeriodOpen, PostingPolicy: domain.PostingOpen,
+			PeriodName: periodName, CloseStatus: domain.PeriodUnregistered, PeriodState: domain.PeriodUnregistered,
+			PostingPolicy: domain.PostingUnregistered,
 		})
 		return
 	}

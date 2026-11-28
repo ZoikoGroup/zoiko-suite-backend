@@ -101,3 +101,24 @@ switched on only when the shadow says it is safe:
 Alerts after the switch: `gl_period_gate_enforced_total{outcome="refused",by="gate"}`
 rising (REF-05 refusing what ACC-14 allows), and any
 `period_not_registered` / `period_authority_unavailable` responses.
+
+## An unregistered period is not open (2026-11-28)
+
+financial-close-svc's `GET /v1/close/periods/status` answered a period it had no
+record of `200 OPEN` — the one fail-open answer to a security question in the
+estate (audit #1: a typo'd period, an old year or the wrong entity posted
+freely; REF-05: no silent fallback). It now answers `UNREGISTERED` in
+`close_status`, `period_state` and `posting_policy`. Callers:
+
+- general-ledger-svc maps it to `period_not_registered` (412), as its REF-05
+  enforce mode already did; this brings that behaviour to the legacy gate.
+- bank-reconciliation-svc, asset-management-svc, inventory-management-svc and
+  project-accounting-svc refuse it as a locked period (`ErrPeriodNotRegistered`,
+  matched by `errors.Is` as `ErrPeriodLocked`, own message). They also treated a
+  404 as "open" (the bug audit #1 fixed only in GL) and anything other than
+  LOCKED/CLOSED as open; now a 404 is a misrouted call and any status other than
+  OPEN, LOCKED/CLOSED or UNREGISTERED fails closed.
+
+**Behaviour change:** posting requires the fiscal period to be registered in
+financial-close-svc (or REF-05 once authoritative). An environment that posted
+into periods nobody registered now gets `period_not_registered` until they are.

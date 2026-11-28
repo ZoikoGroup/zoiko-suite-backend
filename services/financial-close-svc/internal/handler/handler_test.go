@@ -1966,7 +1966,9 @@ func TestGetPeriodStatus_MissingParams(t *testing.T) {
 	}
 }
 
-func TestGetPeriodStatus_NotFound_DefaultsOpen(t *testing.T) {
+// A period nobody registered is not open (REF-05: no silent fallback): every field says UNREGISTERED, and callers
+// refuse it (general-ledger-svc as period_not_registered).
+func TestGetPeriodStatus_NotFound_IsUnregisteredNotOpen(t *testing.T) {
 	r := newRouter(newStubStore(), &stubAuthZ{}, &stubClients{})
 	rr := doReq(r, http.MethodGet, "/v1/close/periods/status?legal_entity_id=le-1&period_name=2024-Q1", nil, "")
 	if rr.Code != http.StatusOK {
@@ -1974,8 +1976,8 @@ func TestGetPeriodStatus_NotFound_DefaultsOpen(t *testing.T) {
 	}
 	var resp map[string]string
 	_ = json.NewDecoder(rr.Body).Decode(&resp)
-	if resp["close_status"] != "OPEN" {
-		t.Errorf("expected OPEN default got %q", resp["close_status"])
+	if resp["close_status"] != "UNREGISTERED" || resp["period_state"] != "UNREGISTERED" || resp["posting_policy"] != "UNREGISTERED" {
+		t.Errorf("an unregistered period must say so in every field, got %v", resp)
 	}
 }
 

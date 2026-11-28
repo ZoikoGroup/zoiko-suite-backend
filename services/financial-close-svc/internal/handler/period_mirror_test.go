@@ -1107,13 +1107,13 @@ func TestReplay_ReadinessUnavailable_ReportedAsFailed(t *testing.T) {
 	}
 }
 
-// ── GetPeriodStatus fail-open is untouched in phase 1 ────────────────────────
+// ── GetPeriodStatus: an unregistered period is UNREGISTERED, read locally ────
 
-func TestGetPeriodStatus_FailOpenUnchanged(t *testing.T) {
+func TestGetPeriodStatus_UnregisteredIsNotOpen_ReadLocally(t *testing.T) {
 	e := newMirrorEnv(t, mirrorOpts{enabled: true})
 	rr := doReq(e.router, http.MethodGet, "/v1/close/periods/status?legal_entity_id=le-1&period_name=unregistered", nil, "")
-	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"close_status":"OPEN"`) {
-		t.Fatalf("unregistered period must still report OPEN (phase 4 changes this): %d %s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"close_status":"UNREGISTERED"`) {
+		t.Fatalf("an unregistered period is not reported OPEN: %d %s", rr.Code, rr.Body.String())
 	}
 	if len(e.stub.snapshot()) != 0 {
 		t.Error("status read must not call REF-05 in phase 1")

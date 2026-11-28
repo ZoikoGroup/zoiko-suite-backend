@@ -76,8 +76,11 @@ func (c *HTTPClient) CheckPeriodOpen(ctx context.Context, tenantID, legalEntityI
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	// financial-close-svc answers an unregistered period 200 UNREGISTERED, so a 404 means the call was misrouted:
+	// fail closed, never "assume open".
 	if resp.StatusCode == http.StatusNotFound {
-		return nil
+		c.log.Error("financial-close-svc answered 404 for the period status — misrouted; failing closed")
+		return domain.ErrCloseServiceUnavailable
 	}
 	if resp.StatusCode != http.StatusOK {
 		c.log.Error("unexpected status from financial-close-svc — failing closed", zap.Int("status", resp.StatusCode))
@@ -92,7 +95,9 @@ func (c *HTTPClient) CheckPeriodOpen(ctx context.Context, tenantID, legalEntityI
 	switch statusResp.CloseStatus {
 	case "LOCKED", "CLOSED":
 		return domain.ErrPeriodLocked
-	case "", "OPEN":
+	case "UNREGISTERED":
+		return domain.ErrPeriodNotRegistered
+	case "OPEN":
 		return nil
 	default:
 		// An unrecognized close_status is exactly the ambiguous case that
