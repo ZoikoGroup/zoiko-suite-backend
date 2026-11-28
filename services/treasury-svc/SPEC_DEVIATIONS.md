@@ -585,12 +585,28 @@ trigger.
     with a confidence marker would need new snapshot fields and a policy for
     what may be published; refusing satisfies "may block treasury decisions"
     without either. Partial-confidence snapshots remain open.
-  - *Not changed:* `GetOutstandingObligations` (effective cash) still treats a
-    404 from obligations-svc as "no obligations".
+  - `GetOutstandingObligations` (effective cash, cash position) had the same
+    shape; closed in A39.
   - *Tests:* `internal/clients/liquidity_test.go` (each source down, 404,
     undecodable, unreachable; empty lists valid; all fail against the old
     client); `internal/handler/liquidity_outage_test.go` (exposure, scenario
     and snapshot calculation refused with nothing stored; forecast refused).
+- **A39. A 404 from obligations-svc read as "no obligations" — closed
+  2026-11-28.** `GetOutstandingObligations`, read by effective cash and the
+  cash-position calculation (BNK-08), answered a 404 with 0/0 and returned an
+  undecodable body as an untyped error. It returns 0/0 in any case today
+  (obligations-svc has no amount field: the V1 gap noted in the code), so no
+  figure changed. But a misrouted or missing obligations-svc let both views
+  proceed as if obligations had been checked, which BNK-08's failure line
+  forbids. It now uses the same fail-closed fetch as A38: unreachable, any
+  non-200 (404 included) or an undecodable body is
+  `ErrObligationsUnavailable`, and both callers already answer 503
+  `upstream_dependency_unavailable` on it, storing no snapshot. A 200 with an
+  empty list is a real "none".
+  - *Tests:* `internal/clients/liquidity_test.go`
+    (`TestOutstandingObligations_FailsClosed`: 404 and undecodable fail against
+    the old client); `internal/handler/liquidity_outage_test.go` (effective
+    cash and cash position refused, no snapshot stored).
 - **A32. Staleness frozen at calculation; refresh not atomic or scoped;
   lineage read unauthenticated — closed in this pass (aaaab68c).** These are
   the same defects as A10/A13. Staleness is now derived on every read from

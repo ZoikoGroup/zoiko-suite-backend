@@ -105,40 +105,17 @@ func (c *Clients) GetPendingAPCommitments(ctx context.Context, tenantID, legalEn
 	return domain.Decimal(domain.CanonicalAmount(sum)), nil
 }
 
-// GetOutstandingObligations queries obligations service and parses numeric values from SourceReference
+// GetOutstandingObligations reads the open obligations of a legal entity for effective cash and the cash position.
+//
+// obligations-svc must answer: unreachable, any non-200 (a 404 included) or an undecodable body is
+// domain.ErrObligationsUnavailable, and both callers fail closed on it. A 404 used to read as "no obligations", so a
+// misrouted or missing obligations-svc let effective cash and the cash position proceed as if obligations had been
+// checked (BNK-08: "if a critical source is stale/unavailable, view must show stale/partial confidence and may block
+// treasury decisions"; SPEC_DEVIATIONS A39). A 200 with an empty list is a real "none".
 func (c *Clients) GetOutstandingObligations(ctx context.Context, tenantID, legalEntityID, currencyCode string) (domain.Decimal, domain.Decimal, error) {
-	u, err := url.Parse(c.obligationsURL + "/v1/obligations")
-	if err != nil {
-		return "", "", err
-	}
-	q := u.Query()
-	q.Set("legal_entity_id", legalEntityID)
-	q.Set("status", "OPEN") // or IN_PROGRESS/OVERDUE
-	u.RawQuery = q.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return "", "", err
-	}
-	req.Header.Set("X-Tenant-Id", tenantID)
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		c.log.Error("failed to query Obligations service", zap.Error(err))
-		return "", "", domain.ErrObligationsUnavailable
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return "0", "0", nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		c.log.Error("Obligations service returned non-200 status", zap.Int("status", resp.StatusCode))
-		return "", "", domain.ErrObligationsUnavailable
-	}
-
 	var list []obligation
-	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+	params := url.Values{"legal_entity_id": {legalEntityID}, "status": {"OPEN"}}
+	if err := c.fetchList(ctx, c.obligationsURL+"/v1/obligations", tenantID, params, "obligations-svc", domain.ErrObligationsUnavailable, &list); err != nil {
 		return "", "", err
 	}
 
@@ -219,7 +196,7 @@ func (c *Clients) GetLiquidityForecastData(ctx context.Context, tenantID, legalE
 
 	// 1. AR invoices: receivables still to be collected.
 	var ar []arInvoice
-	if err := c.fetchList(ctx, c.arURL+"/v1/invoices", tenantID, legalEntityID, true, "accounts-receivable-svc", domain.ErrARServiceUnavailable, &ar); err != nil {
+	if err := c.fetchList(ctx, c.arURL+"/v1/invoices", tenantID, url.Values{"tenant_id": {tenantID}, "legal_entity_id": {legalEntityID}}, "accounts-receivable-svc", domain.ErrARServiceUnavailable, &ar); err != nil {
 		return nil, nil, err
 	}
 	for _, inv := range ar {
@@ -233,7 +210,7 @@ func (c *Clients) GetLiquidityForecastData(ctx context.Context, tenantID, legalE
 
 	// 2. AP invoices: payables still to be paid.
 	var ap []apInvoice
-	if err := c.fetchList(ctx, c.apURL+"/v1/invoices", tenantID, legalEntityID, true, "accounts-payable-svc", domain.ErrAPServiceUnavailable, &ap); err != nil {
+	if err := c.fetchList(ctx, c.apURL+"/v1/invoices", tenantID, url.Values{"tenant_id": {tenantID}, "legal_entity_id": {legalEntityID}}, "accounts-payable-svc", domain.ErrAPServiceUnavailable, &ap); err != nil {
 		return nil, nil, err
 	}
 	for _, inv := range ap {
@@ -247,7 +224,7 @@ func (c *Clients) GetLiquidityForecastData(ctx context.Context, tenantID, legalE
 
 	// 3. Obligations.
 	var obs []obligation
-	if err := c.fetchList(ctx, c.obligationsURL+"/v1/obligations", tenantID, legalEntityID, false, "obligations-svc", domain.ErrObligationsUnavailable, &obs); err != nil {
+	if err := c.fetchList(ctx, c.obligationsURL+"/v1/obligations", tenantID, url.Values{"legal_entity_id": {legalEntityID}}, "obligations-svc", domain.ErrObligationsUnavailable, &obs); err != nil {
 		return nil, nil, err
 	}
 	// V1 DOCUMENTED GAP: no monetary field on Obligation — use due_date
@@ -269,17 +246,12 @@ func (c *Clients) GetLiquidityForecastData(ctx context.Context, tenantID, legalE
 // fetchList GETs one source population into out. Anything but a decodable 200 is unavailable (wrapping unavailable,
 // with the source and the reason), and the response body is always closed: it used to be left open on every non-200,
 // holding a connection per failed call.
-func (c *Clients) fetchList(ctx context.Context, base, tenantID, legalEntityID string, withTenantParam bool, source string, unavailable error, out any) error {
+func (c *Clients) fetchList(ctx context.Context, base, tenantID string, params url.Values, source string, unavailable error, out any) error {
 	u, err := url.Parse(base)
 	if err != nil {
 		return fmt.Errorf("%w: bad %s URL: %v", unavailable, source, err)
 	}
-	q := u.Query()
-	if withTenantParam {
-		q.Set("tenant_id", tenantID)
-	}
-	q.Set("legal_entity_id", legalEntityID)
-	u.RawQuery = q.Encode()
+	u.RawQuery = params.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return fmt.Errorf("%w: %v", unavailable, err)

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"go.uber.org/zap"
@@ -113,5 +114,57 @@ func TestLiquidity_InvalidAmountIsRefused(t *testing.T) {
 	c := liquidityServers(t, source{body: bad}, source{body: `[]`}, source{body: `[]`})
 	if _, _, err := c.GetLiquidityForecastData(context.Background(), "t", "le", "EUR"); err == nil {
 		t.Fatal("an invalid amount must refuse the composition")
+	}
+}
+
+// GetOutstandingObligations (effective cash, cash position): obligations-svc must answer; a 404 is not "none"
+// (SPEC_DEVIATIONS A39). A 200 with an empty list is.
+func TestOutstandingObligations_FailsClosed(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		src    source
+		wantOK bool
+	}{
+		{"list", source{body: obBody}, true},
+		{"empty list", source{body: `[]`}, true},
+		{"404 (misrouted)", source{status: 404}, false},
+		{"503", source{status: 503}, false},
+		{"undecodable", source{body: `{"oops"`}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var got url.Values
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = r.URL.Query()
+				if r.Header.Get("X-Tenant-Id") != "t" {
+					w.WriteHeader(400)
+					return
+				}
+				if c.src.status != 0 {
+					w.WriteHeader(c.src.status)
+					return
+				}
+				_, _ = w.Write([]byte(c.src.body))
+			}))
+			t.Cleanup(srv.Close)
+			payroll, tax, err := New("", "", srv.URL, zap.NewNop()).GetOutstandingObligations(context.Background(), "t", "le", "EUR")
+			if c.wantOK {
+				if err != nil || payroll != "0" || tax != "0" {
+					t.Fatalf("%q %q %v", payroll, tax, err)
+				}
+				if got.Get("legal_entity_id") != "le" || got.Get("status") != "OPEN" {
+					t.Fatalf("query %v", got)
+				}
+				return
+			}
+			if !errors.Is(err, domain.ErrObligationsUnavailable) {
+				t.Fatalf("want ErrObligationsUnavailable, got %q %q %v", payroll, tax, err)
+			}
+		})
+	}
+	down := httptest.NewServer(http.NotFoundHandler())
+	u := down.URL
+	down.Close()
+	if _, _, err := New("", "", u, zap.NewNop()).GetOutstandingObligations(context.Background(), "t", "le", "EUR"); !errors.Is(err, domain.ErrObligationsUnavailable) {
+		t.Fatalf("unreachable: %v", err)
 	}
 }

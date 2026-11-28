@@ -66,3 +66,25 @@ func TestLiquidityOutage_ForecastRefused(t *testing.T) {
 		t.Fatalf("want 503 forecast_failed, got %d %s", rr.Code, rr.Body.String())
 	}
 }
+
+// Effective cash and the cash position fail closed when obligations-svc cannot answer (SPEC_DEVIATIONS A39); no
+// cash-position snapshot is stored.
+func TestObligationsOutage_EffectiveCashAndCashPositionRefused(t *testing.T) {
+	s := newMockStore()
+	c := &mockClients{obErr: domain.ErrObligationsUnavailable}
+	h := handler.New(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	r := chi.NewRouter()
+	handler.RegisterRoutes(r, h)
+
+	rr := outageReq(r, http.MethodGet, "/v1/treasury/effective-cash?legal_entity_id=ent-1&currency_code=EUR", "")
+	if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), "upstream_dependency_unavailable") {
+		t.Errorf("effective cash: want 503 upstream_dependency_unavailable, got %d %s", rr.Code, rr.Body.String())
+	}
+	rr = outageReq(r, http.MethodPost, "/v1/treasury/cash-position/calculate", `{"legal_entity_id":"ent-1","reporting_currency":"EUR","correlation_id":"c-1"}`)
+	if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), "upstream_dependency_unavailable") {
+		t.Errorf("cash position: want 503 upstream_dependency_unavailable, got %d %s", rr.Code, rr.Body.String())
+	}
+	if len(s.cashPositions) != 0 {
+		t.Fatalf("no cash-position snapshot may be stored without obligations, got %d", len(s.cashPositions))
+	}
+}
