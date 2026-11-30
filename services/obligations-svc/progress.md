@@ -71,8 +71,8 @@ case and emits `obligation.*` events their owners can consume.
 ## Open
 
 - OB-S16 identity `require`: callers still send headers in compose (`warn`).
-- OB-S18/S19 live: image rebuild, `migrate.py up --db obligations` (000015, 000016), rewritten
-  `e2e-obligations-deps.py`, `scripts/audit.sh`.
+- OB-S18/S19: image rebuilt and dev DB migrated 30 Nov 2026 (19/19, see below); still open:
+  rewritten `e2e-obligations-deps.py`, `scripts/audit.sh`.
 - The escalation case relay needs workflow-svc's `POST /v1/cases` with `source_type` /
   `source_id` / `milestone` idempotency (WF-S2, WF-S7) and its mTLS peer listener (WF-S16).
 - NOTIFY needs a notification-svc template and trigger for `obligation.escalated` (D1-7).
@@ -93,3 +93,37 @@ Built before the 23 Nov D2-4 step table is ✅ (the assignment's order asked for
 25 Nov 2026 for the whole assignment.
 
 The record is written to `decision_log_outbox` in the transaction of the decision it records and delivered by `identity-envelope/decisionledger`'s relay (lease-based claim, backoff to 10 minutes, a 409 parks the row for an operator, delivered rows purged after `LEDGER_RETENTION_HOURS`, default 168) to `GOVERNANCE_DECISION_LOG_MTLS_URL` with this service's own workload certificate (`mtlsclient`, bootstrap token `MTLS_BOOTSTRAP_TOKEN_PATH`). Deliveries are capped at `LEDGER_RELAY_MAX_PER_SECOND` (default 20): a ledger outage or a burst delays the evidence, it never fails or slows the decision. Status: 🔵 built, not verified (tracker "Assignment 25 Nov 2026").
+
+## Console surface (30 Nov 2026) — migration 000018, verified live in session
+
+The Obligations console (user's mock, `/admin/obligations`) needs what is owed in words, who owns it and
+which controls evidence it. Added, all optional so earlier callers and rows are unchanged:
+
+| Concern | Where | Tests |
+|---|---|---|
+| `title`, `description`, `owner_principal_id` on obligations (create, PATCH under If-Match, `?owner_principal_id=` filter); a replay naming a different title is 409, one omitting it still matches | 000018; `pg_store.go`, `completion_store.go`, `handler.go`, `completion_handler.go` | `TestPgStore_000018_TitleDescriptionOwner`, `TestConsole_CreateObligation_CarriesTitleDescriptionOwner`, `TestConsole_PatchObligation_TitleAndOwner` |
+| Control links: `GET/POST /v1/obligations/{id}/controls`, `POST …/controls/{link_id}/end` (Idempotency-Key, `OBLIGATION_UPDATE` on the entity). The control is confirmed in policy-svc (`GET /v1/control-test-definitions?filter[control_ref]=`, caller's envelope forwarded): unknown 404, policy-svc down 503, refused 403. One live link per control; ended once with a reason; never deleted or edited (trigger); FORCE RLS; `obligation.updated` with `changed_fields: ["control_links"]` | 000018 `obligation_control_links`; `internal/policyctl`; `control_link_store.go`; `console_handler.go` | `TestPgStore_000018_ControlLinks`, `TestHTTPChecker_ResolvesOnlyAnExactControlAndFailsClosed`, `TestConsole_LinkControl_*`, `TestConsole_ControlLink_DuplicateAndEnd`, `TestConsole_ControlLinks_UnwiredIs503` |
+| `GET /v1/obligation-clocks?legal_entity_id=` (OBLIGATION_READ on the entity; each clock resolved at now) | `console_handler.go`, `ListClocksFilter.LegalEntityID` | `TestPgStore_000018_ListClocksByEntity`, `TestConsole_ListEntityClocks` |
+| Summary `obligations_by_entity` (so the console reads only entities that hold obligations) | `clock_store.go` Summary | `TestPgStore_Summary_CountsPerEntity` |
+| Fix: `ExtendedTransitionEvidence` had no json tags, so `POST …/transition` refused every documented snake_case body as `invalid_json` | `domain/types.go` | `TestConsole_TransitionExtended_AcceptsTheDocumentedSnakeCaseBody` |
+| Migration up/down/up keeps rows and leaves 000016's shared delete guard | 000018 down | `TestMigration000018_UpDownUp` |
+
+Suite (30 Nov 2026, scratch DB `obligations_test_ob`, NOBYPASSRLS store role): `go test -count=1 -p 1 ./...`
+**158 pass, 0 fail, 0 skip** (top-level tests); `go build`, `go vet` clean; openapi parity and asyncapi contract tests pass.
+
+Live (30 Nov 2026): image from host binaries over `deployments-obligations-svc:latest` (old `:pre-30nov`);
+`migrate.py up --db obligations` → 19/19 (000013_extended_lifecycle, 000015 with its three tables empty,
+000016, 000017, 000018); compose sets `POLICY_SERVICE_URL`; live probe 17/17; logs show the decision-log
+relay started and the workload certificate installed. `OBLIGATION_UPDATE` and
+`FILING_REQUIREMENT_STATUS_UPDATE` added to the console demo role's `OBLIGATION_FULL` bundle through
+`seed-demo-rbac.ps1`. Demo register: `deployments/scripts/seed-demo-obligations.py` (idempotent; GB/US/IN/SG
+added through jurisdiction-rules' maker-checker import; 30 obligations; 3 review approvals in workflow-svc).
+
+### 30 Nov 2026 — authorization fixes found by My Work → Assigned Actions
+
+| Change | Where | Proof |
+|---|---|---|
+| Fix: the authorization-svc circuit breaker counted every DENIED decision as a failure, so 5 refusals from any caller opened it and every obligation read answered 503 for 30 s. A denial is now carried out of the breaker; only unreachable / non-200 / unusable answers count. | `internal/authz/client.go` | `TestCheckAllowed_DenialsDoNotOpenBreaker` (fails on the old code at call 5) |
+| Owner-scoped reads (ZS-MW-AA-002 §6, "Assigned contributor: own scoped actions"; same pattern as workflow-svc `/v1/workflows/mine`): `GET /v1/obligations?owner_principal_id=<caller>`, `GET /v1/obligations/{id}` and the obligation's sub-reads (clocks, control links, available-actions) are answered for the obligation's own owner without entity-wide OBLIGATION_READ. Only a DENIED decision is overridden, only for the caller's own rows; an unavailable authorization-svc still fails closed; no write is opened. Approved by the user on 30 Nov 2026. | `handler.go` `authorizeRead`, `clock_handler.go` `authorizeObligationRead` | `TestListObligations_OwnerSeesOwnRowsWithoutReadGrant`, `TestListObligations_OwnerReadStillFailsClosed`, `TestGetObligation_OwnerWithoutReadGrant` |
+
+Suite: `go test ./internal/...` all pass; live image rebuilt from host binaries (old `:pre-30nov-aa`); hr.director@ (no OBLIGATION_READ) now sees their 4 open obligations in the console, and 10 refusals in a row leave the breaker closed.

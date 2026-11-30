@@ -489,7 +489,7 @@ func (h *Handler) authorizeObligationRead(w http.ResponseWriter, r *http.Request
 		h.writeStoreErr(w, r, "obligation lookup failed", err)
 		return nil, false
 	}
-	if !h.authorize(w, r, principalID, o.LegalEntityID, authz.ActionObligationRead) {
+	if !h.authorizeRead(w, r, principalID, o.LegalEntityID, o.OwnerPrincipalID) {
 		return nil, false
 	}
 	return o, true

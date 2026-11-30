@@ -76,6 +76,7 @@ paths:
         - {name: status, in: query, schema: {$ref: '#/components/schemas/ObligationStatus'}}
         - {name: due_before, in: query, schema: {type: string, format: date-time}}
         - {name: due_after, in: query, schema: {type: string, format: date-time}}
+        - {name: owner_principal_id, in: query, description: 'The accountable person (000018)', schema: {type: string}}
         - {$ref: '#/components/parameters/Limit'}
         - {$ref: '#/components/parameters/Cursor'}
         - {name: offset, in: query, deprecated: true, schema: {type: integer, minimum: 0}}
@@ -112,7 +113,7 @@ paths:
     patch:
       tags: [obligations]
       operationId: updateObligation
-      summary: Change due date, severity or responsible function (If-Match required)
+      summary: Change due date, severity, responsible function, title, description or owner (If-Match required)
       parameters: [{$ref: '#/components/parameters/IfMatch'}]
       requestBody:
         required: true
@@ -831,6 +832,72 @@ paths:
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/IfMatch'}]
       requestBody: {required: true, content: {application/json: {schema: {type: object, required: [clock_state], properties: {clock_state: {$ref: '#/components/schemas/ClockState'}, expected_version: {type: integer}}}}}}
       responses: *clockCommandResponses
+  /v1/obligations/{obligation_id}/controls:
+    parameters: [{$ref: '#/components/parameters/ObligationID'}]
+    get:
+      tags: [obligations]
+      operationId: listControlLinks
+      summary: The policy-svc controls that evidence the obligation, ended links included (OBLIGATION_READ)
+      parameters:
+        - {name: live, in: query, description: 'true leaves out ended links', schema: {type: boolean}}
+      responses:
+        '200': {description: Links oldest first, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/ControlLink'}}}}}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+    post:
+      tags: [obligations]
+      operationId: linkControl
+      summary: Link a policy-svc control to the obligation (OBLIGATION_UPDATE; the control must exist in policy-svc, fail closed)
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/LinkControl'}}}}
+      responses:
+        '201': {description: Linked, content: {application/json: {schema: {$ref: '#/components/schemas/ControlLink'}}}}
+        '200': {description: Idempotent replay, content: {application/json: {schema: {$ref: '#/components/schemas/ControlLink'}}}}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/obligations/{obligation_id}/controls/{link_id}/end:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+      - {name: link_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      tags: [obligations]
+      operationId: endControlLink
+      summary: End a live control link once, with a reason (OBLIGATION_UPDATE). Links are never deleted
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/EndControlLink'}}}}
+      responses:
+        '200': {description: Ended, content: {application/json: {schema: {$ref: '#/components/schemas/ControlLink'}}}}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/obligation-clocks:
+    get:
+      tags: [clocks]
+      operationId: listEntityClocks
+      summary: Every clock of one legal entity, each resolved at now, oldest first (OBLIGATION_READ on the entity)
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string, format: uuid}}
+        - {name: stored_state, in: query, schema: {$ref: '#/components/schemas/ClockState'}}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: One page; a full page carries the next cursor
+          headers:
+            X-Next-Cursor: {description: Opaque cursor for the next page, schema: {type: string}}
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Clock'}}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
   /v1/escalation-policies:
     post:
       tags: [clocks]
@@ -998,6 +1065,38 @@ components:
         version: {type: integer}
         obligation_definition_id: {type: string}
         definition_version: {type: integer}
+        lifecycle_model: {type: string, enum: [LEGACY, EXTENDED]}
+        clock_class: {type: string}
+        extracted_by_ai: {type: boolean}
+        title: {type: [string, 'null'], maxLength: 200, description: 'What is owed, in words (000018)'}
+        description: {type: [string, 'null']}
+        owner_principal_id: {type: [string, 'null'], description: 'The person accountable for discharging it (000018)'}
+    ControlLink:
+      type: object
+      required: [link_id, obligation_id, control_ref, linked_by, linked_at]
+      properties:
+        link_id: {type: string, format: uuid}
+        obligation_id: {type: string, format: uuid}
+        control_ref: {type: string, description: policy-svc control_ref}
+        control_title: {type: [string, 'null'], description: The control's title in policy-svc when it was linked}
+        linked_by: {type: string}
+        linked_at: {type: string, format: date-time}
+        correlation_id: {type: string}
+        ended_at: {type: [string, 'null'], format: date-time}
+        ended_by: {type: [string, 'null']}
+        end_reason: {type: [string, 'null']}
+    LinkControl:
+      type: object
+      required: [control_ref]
+      additionalProperties: false
+      properties:
+        control_ref: {type: string, maxLength: 128}
+    EndControlLink:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason: {type: string, maxLength: 1000}
     CreateObligation:
       type: object
       required: [legal_entity_id, obligation_code, due_date, created_by_principal_id]
@@ -1023,6 +1122,17 @@ components:
         workflow_id: {type: string}
         obligation_definition_id: {type: string}
         definition_version: {type: integer}
+        lifecycle_model: {type: string, enum: [LEGACY, EXTENDED]}
+        clock_class: {type: string, enum: [HARD_LEGAL, REGULATORY, CONTRACTUAL, INTERNAL_SLA, ADVISORY]}
+        extracted_by_ai: {type: boolean}
+        source_clause_id: {type: string}
+        trigger_description: {type: string}
+        calculation_method: {type: string}
+        effective_from: {type: string, format: date-time}
+        effective_to: {type: string, format: date-time}
+        title: {type: string, maxLength: 200}
+        description: {type: string, maxLength: 4000}
+        owner_principal_id: {type: string, maxLength: 128}
     UpdateObligation:
       type: object
       additionalProperties: false
@@ -1032,6 +1142,9 @@ components:
         severity_level: {type: string}
         responsible_function: {type: string}
         expected_version: {type: integer}
+        title: {type: string, minLength: 1, maxLength: 200}
+        description: {type: string, maxLength: 4000, description: '"" clears it'}
+        owner_principal_id: {type: string, minLength: 1, maxLength: 128}
     FilingRequirement:
       type: object
       properties:
@@ -1339,6 +1452,7 @@ components:
         as_of: {type: string, format: date-time}
         obligations_by_status: {type: object, additionalProperties: {type: integer}}
         obligations_by_source: {type: object, additionalProperties: {type: integer}}
+        obligations_by_entity: {type: object, additionalProperties: {type: integer}, description: 'Count per legal_entity_id (30 Nov 2026), so a console reads only the entities that hold obligations'}
         applicable_obligations: {type: integer}
         due_within_30_days: {type: integer}
         overdue_clocks: {type: integer}

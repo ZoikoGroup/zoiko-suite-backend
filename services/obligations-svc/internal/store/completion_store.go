@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -64,6 +65,27 @@ func (s *PgStore) UpdateObligation(ctx context.Context, p domain.UpdateObligatio
 			function = *p.ResponsibleFunction
 			fields = append(fields, "responsible_function")
 		}
+		// 000018 attributes. Description may be cleared (""), title and owner
+		// may be changed but never blanked (the handler refuses "").
+		title, description, owner := current.Title, current.Description, current.OwnerPrincipalID
+		optional := func(next *string, cur **string, name string) {
+			if next == nil {
+				return
+			}
+			v := strings.TrimSpace(*next)
+			var want *string
+			if v != "" {
+				want = &v
+			}
+			if (want == nil) == (*cur == nil) && (want == nil || *want == **cur) {
+				return
+			}
+			*cur = want
+			fields = append(fields, name)
+		}
+		optional(p.Title, &title, "title")
+		optional(p.Description, &description, "description")
+		optional(p.OwnerPrincipalID, &owner, "owner_principal_id")
 		if len(fields) == 0 {
 			updated = current
 			return nil
@@ -72,10 +94,11 @@ func (s *PgStore) UpdateObligation(ctx context.Context, p domain.UpdateObligatio
 		updated, err = scanObligation(tx.QueryRow(ctx, `
 			UPDATE obligations
 			SET due_date = $1, severity_level = $2, responsible_function = $3,
+			    title = $4, description = $5, owner_principal_id = $6,
 			    updated_at = NOW(), version = version + 1
-			WHERE obligation_id = $4 AND tenant_id = $5
+			WHERE obligation_id = $7 AND tenant_id = $8
 			RETURNING `+obligationColumns+`;`,
-			dueDate, severity, function, p.ObligationID, tenantID))
+			dueDate, severity, function, title, description, owner, p.ObligationID, tenantID))
 		if err != nil {
 			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 		}
@@ -88,6 +111,8 @@ func (s *PgStore) UpdateObligation(ctx context.Context, p domain.UpdateObligatio
 				"due_date":             updated.DueDate,
 				"severity_level":       updated.SeverityLevel,
 				"responsible_function": updated.ResponsibleFunction,
+				"title":                updated.Title,
+				"owner_principal_id":   updated.OwnerPrincipalID,
 				"version":              updated.Version,
 				"updated_at":           updated.UpdatedAt,
 			})
