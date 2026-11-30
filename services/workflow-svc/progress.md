@@ -268,3 +268,35 @@ Approvals"; the notice reaches the topbar bell and the mailbox.
 - **Open** (tracker D1-7.F25 / F26 / F27, NT-9 / NT-10): ROLE-stage holders; a link on the bell item; notification-svc's
   retry worker resolves recipients without the legal entity, so an email whose first attempt failed never succeeds;
   under `IDENTITY_VERIFY=require` notification-svc needs an mTLS peer path for `svc-workflow`.
+
+## My Work → Tasks & Approvals (30 Nov 2026, ZS-MW-TA-001)
+
+The personal inbox at `/admin/my-work/tasks` (spec `docs/architecture/ZoikoSuite_01_Tasks_and_Approvals_Console_Wireframe_Engineering_Spec_V1.0.docx`).
+Until now an approver without platform-scope `WORKFLOW_READ` could not list the decisions waiting on them.
+
+- **`GET /v1/workflows/mine?view=decide|requested|decided`** (`internal/handler/my_work.go`, `internal/store/my_work_store.go`).
+  Rows are chosen by the caller's part in them, so no read grant is asked: decide = open, not started by the caller,
+  current stage waits on them (escalation owner when named, else named approver or quorum member who has not voted;
+  ROLE stages not listed); requested = started by the caller; decided = a decision transition by the caller on someone
+  else's workflow. Each row has its stages with quorum pools, `last_transition`, and `my_last_action` (decided view).
+  Runs under the caller's tenant (withRLS) with an explicit tenant predicate; `limit` ≤ 200, `truncated` when full.
+- **Read rule.** `authorizeRead` also admits the escalation owner and a past actor (`HasActedOn`: a transition or a
+  quorum vote), so Decision history opens the workflow and its evidence.
+- **Request changes.** The current stage's decider (named, quorum, escalation owner, or a ROLE stage that
+  authorization-svc admits) may send an open workflow back after `CheckApprovalAllowed` with the approval attributes;
+  everyone else still needs `WORKFLOW_ADMINISTER`. Rationale required (400 `rationale_required`); the initiator of an
+  open workflow is refused (403 `self_approval_not_allowed`); REJECTED reopen is unchanged. The store now accepts
+  PENDING (it accepted only REJECTED / ESCALATED, so the console's "Request Changes" button always answered 409):
+  stages reset, stage 1 again, review cycle + 1, transition PENDING → PENDING with no stage.
+- **Migration 000033** `my_work_indexes`: approver, quorum-pool member, transition actor, and initiator lookups.
+- **Evidence.** `go test ./...` green; store suite on a scratch DB as the NOBYPASSRLS role green twice (316 s), new
+  `TestPgStore_ListMyWork_*` (5) and `TestPgStore_RequestChanges_ApproverSendsPendingBack`; mutants dropping the
+  quorum-vote clause and its review-cycle match failed `..._QuorumVoterLeavesTheQueue` / `..._QuorumVoterReturnsAfterReopen`
+  (votes are kept per review cycle, so a reopened workflow waits on its voters again). Handler: `TestListMyWork_*` (3),
+  `TestAuthorizeRead_PastDeciderAndEscalationOwner`, `TestRequestChanges_*` (3), openapi parity. 000033 up/down/up
+  clean. Live (image from host binaries, old kept as `deployments-workflow-svc:pre-30nov-ta`):
+  `deployments/scripts/e2e-my-work.py` 29/29 (cfo@ requester, legal.counsel@ and admin@ approvers, hr.director@
+  outsider: views, 400/401, outsider 403 and nothing listed, approve moves the row, past-decider read, request-changes
+  400/403/403/200). Console: `tests/e2e/console/tasks-approvals.spec.ts` 5/5 against `next dev` :3000.
+- **Open** (tracker): ROLE-stage and delegate-only items are not listed in decide; due-soon skips weekends only (no
+  holiday calendar).
