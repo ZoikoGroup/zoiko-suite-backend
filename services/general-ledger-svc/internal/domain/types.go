@@ -1383,6 +1383,12 @@ var (
 	// ErrTrialBalanceNotValidatable: the dataset was compiled before its generation metadata was kept (000039).
 	ErrTrialBalanceNotValidatable = errorString("the trial balance was compiled without a ledger watermark; compile it again")
 
+	// ErrShadowTrialBalanceNotValidated: an Equivalence Report compares against a VALIDATED trial balance only (its
+	// figures reconcile to the ledger); a generated or superseded dataset is refused.
+	ErrShadowTrialBalanceNotValidated = errorString("an equivalence report compares a legacy trial balance with a VALIDATED trial balance dataset only")
+	// ErrShadowReportNotFound: no equivalence report with that id for the tenant.
+	ErrShadowReportNotFound = errorString("shadow equivalence report not found")
+
 	ErrAccountNotFound       = errorString("account not found")
 	ErrAccountAlreadyExists  = errorString("an account with this code already exists")
 	ErrInvalidAccountType    = errorString("account_type must be one of ASSET, LIABILITY, EQUITY, REVENUE, EXPENSE")

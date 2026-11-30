@@ -458,6 +458,11 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{snapshot_id}/metadata", h.GetTrialBalanceMetadata)
 		r.Get("/{snapshot_id}/export", h.ExportTrialBalance)
 	})
+	r.Route("/v1/shadow-ledger/equivalence-reports", func(r chi.Router) {
+		r.Post("/", h.CreateShadowEquivalenceReport)
+		r.Get("/", h.ListShadowEquivalenceReports)
+		r.Get("/{id}", h.GetShadowEquivalenceReport)
+	})
 	r.Route("/v1/chart-of-accounts", func(r chi.Router) {
 		r.Post("/", h.CreateAccount)
 		r.Get("/", h.ListAccounts)

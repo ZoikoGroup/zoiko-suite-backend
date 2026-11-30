@@ -21,6 +21,7 @@ import (
 	"zoiko.io/general-ledger-svc/internal/domain"
 	svcenvelope "zoiko.io/general-ledger-svc/internal/envelope"
 	"zoiko.io/general-ledger-svc/internal/handler"
+	"zoiko.io/general-ledger-svc/internal/shadowledger"
 	svcmiddleware "zoiko.io/general-ledger-svc/internal/middleware"
 	"zoiko.io/general-ledger-svc/internal/store"
 )
@@ -53,6 +54,8 @@ type stubStore struct {
 	compileErr    error
 	getTBErr      error
 	validateTBErr error
+	// shadowReports are the Shadow Ledger reports, by id (shadow_ledger_test.go).
+	shadowReports map[string]*shadowledger.Report
 	// lastCompileArgs records what CompileTrialBalance was actually asked
 	// for, so a test can assert the handler passed the right scope down.
 	lastCompileLegalEntityID, lastCompileFiscalPeriod string

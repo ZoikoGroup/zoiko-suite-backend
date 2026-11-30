@@ -74,6 +74,7 @@ channels:
           - $ref: '#/components/messages/TrialBalanceGenerated'
           - $ref: '#/components/messages/TrialBalanceValidated'
           - $ref: '#/components/messages/TrialBalanceMismatchDetected'
+          - $ref: '#/components/messages/ShadowEquivalenceReported'
           - $ref: '#/components/messages/PeriodReopened'
           - $ref: '#/components/messages/PeriodResealed'
           - $ref: '#/components/messages/ReconciliationBreakRaised'
@@ -667,6 +668,29 @@ components:
                   difference_count: {type: integer}
                   ledger_total_debit: {type: string, description: A decimal amount, as a string.}
                   ledger_total_credit: {type: string, description: A decimal amount, as a string.}
+    ShadowEquivalenceReported:
+      name: ShadowEquivalenceReported
+      title: com.zoikosuite.accounting.kernel.shadow-equivalence.reported
+      summary: 'A Shadow Ledger Equivalence Report compared a legacy trial balance with a validated ZoikoSuite trial balance.'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              type: {const: com.zoikosuite.accounting.kernel.shadow-equivalence.reported}
+              data:
+                type: object
+                properties:
+                  report_id: {type: string}
+                  trial_balance_snapshot_id: {type: string}
+                  legal_entity_id: {type: string}
+                  fiscal_period: {type: string}
+                  source_system: {type: string}
+                  source_extract_hash: {type: string}
+                  verdict: {type: string, enum: [EQUIVALENT, NOT_EQUIVALENT]}
+                  account_count: {type: integer}
+                  different_count: {type: integer}
+                  report_hash: {type: string}
     PeriodSealed:
       name: PeriodSealed
       title: com.zoikosuite.accounting.kernel.period.sealed

@@ -543,6 +543,44 @@ decisions a reviewer may want to reverse are B1–B19.
   source_channel}` counts them per caller, which is the list of callers left
   to move. No sunset date is set: that is the owning teams' commitment.
   Test: `internal/handler/legacy_posting_test.go`.
+- **A22. Shadow Ledger and Equivalence Reports did not exist — built 2026-11-30 (audit #4, migration 000040).**
+  Blueprint Phase 3: pilot customers run their existing finance system in
+  parallel, compare outputs and get Equivalence Reports; exit criterion
+  "shadow-mode finance equivalence reporting operational", gate "Shadow
+  Equivalence: parity against legacy-system outputs", metric
+  "shadow-equivalence success rate". No detailed service specification
+  exists; the design follows the blueprint, ZS-SVC-V-001 PDC-I-23 (shadow
+  evaluation never mutates production data) and the migration-batch
+  conventions (frozen extract, its hash, per-line account mapping).
+  - `POST /v1/shadow-ledger/equivalence-reports` (`GL_SHADOW_LEDGER_COMPARE`):
+    the legacy trial balance as a frozen extract (`source_system`,
+    `source_extract_ref`, `source_extract_hash`; lines of legacy account ->
+    ZoikoSuite account -> signed net balance) against a **VALIDATED** ACC-15
+    dataset (A18), so the ZoikoSuite side is already reconciled to the
+    ledger. An extract that is empty, malformed, maps a legacy account twice
+    or does not balance is refused (422 `invalid_legacy_extract`); a dataset
+    not validated is refused (422 `trial_balance_not_validated`).
+  - The report (`internal/shadowledger`): per ZoikoSuite account MATCHED,
+    DIFFERENT, ONLY_LEGACY or ONLY_ZOIKO, exact decimals, an explicit absolute
+    tolerance (zero unless stated); verdict EQUIVALENT only when every account
+    matches; debit/credit totals of both sides; a `report_hash` over inputs
+    and every row. Append-only; the same dataset, extract, lines and
+    tolerance return the report already made (200). Event
+    `shadow-equivalence.reported`.
+  - `GET .../equivalence-reports?legal_entity_id=` (`GL_SHADOW_LEDGER_READ`)
+    lists newest first with the success rate over the latest report of each
+    period and book; `GET .../{id}` returns one with its rows.
+  - Never writes to the ledger: the store test asserts the ledger row count
+    is unchanged. access-control-svc 000061 registers the actions; the demo
+    seed grants them.
+  - *Not done.* Comparison is at trial-balance level (account net balances);
+    journal-level or document-level equivalence, and a legacy-to-ZoikoSuite
+    chart mapping kept as reference data (rather than stated per extract),
+    are later steps. Shadow Payroll exists separately in payroll-run-svc (and
+    still uses float64 money).
+  - *Tests:* `internal/shadowledger/shadowledger_test.go`,
+    `internal/handler/shadow_ledger_test.go`,
+    `internal/store/shadow_ledger_pg_test.go` (real Postgres, `-tags integration`).
 
 ## B. Interpretations and additions (decisions a reviewer may want to reverse)
 
