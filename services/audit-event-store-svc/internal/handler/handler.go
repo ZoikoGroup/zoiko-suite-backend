@@ -143,6 +143,11 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Get("/v1/events", h.listEvents)
 	r.Post("/v1/events/verify", h.verifyEventsChain)
 
+	// Per-event read paths for the console. "summary" is a fixed segment, which
+	// chi matches ahead of the {event_id} parameter, so the two never collide.
+	r.Get("/v1/events/summary", h.eventsSummary)
+	r.Get("/v1/events/{event_id}", h.getEvent)
+
 	// AUD-10 archive/verify routes
 	r.Post("/v1/archives", h.createArchive)
 	r.Get("/v1/archives/{id}", h.getArchive)
@@ -252,6 +257,134 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// maxEventIDLen bounds the {event_id} path parameter. Event ids are assigned by
+// producers (the column is TEXT); a longer value can never match a stored row,
+// so it is a 400 rather than a pointless query.
+const maxEventIDLen = 255
+
+// getEvent returns one of the caller's tenant's events together with the result
+// of each integrity check behind it. An event that belongs to another tenant is
+// a 404, indistinguishable from one that does not exist.
+func (h *Handler) getEvent(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if !h.authorize(w, r, principalID, AuditEventRead) {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+
+	eventID := chi.URLParam(r, "event_id")
+	if eventID == "" || len(eventID) > maxEventIDLen {
+		writeError(w, http.StatusBadRequest, "invalid_event_id",
+			"event_id must be 1 to "+strconv.Itoa(maxEventIDLen)+" characters")
+		return
+	}
+
+	detail, err := h.store.GetEvent(r.Context(), tenantID, eventID)
+	if err != nil {
+		if !errors.Is(err, domain.ErrEventNotFound) && !errors.Is(err, domain.ErrTenantRequired) {
+			h.log.Error("failed to get audit event", zap.Error(err), zap.String("tenant_id", tenantID))
+		}
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+const (
+	// defaultSummaryWindow is the window a summary covers when the caller names
+	// no bounds: the last 14 days, which is what the console's chart shows.
+	defaultSummaryWindow = 14 * 24 * time.Hour
+	// maxSummaryWindow bounds a summary's span, so the per-day series and the
+	// integrity re-check stay predictable.
+	maxSummaryWindow = 366 * 24 * time.Hour
+)
+
+// buildSummaryParams parses GET /v1/events/summary. Accepted: from, to (RFC 3339),
+// entity|legal_entity_id. With neither bound the window is the last 14 days
+// ending now; with only `from` it runs to now; with only `to` it is the 14 days
+// before it. A malformed value is a 400, never a silently different window.
+func buildSummaryParams(tenantID string, q url.Values, now time.Time) (domain.EventsSummaryParams, *queryParamError) {
+	params := domain.EventsSummaryParams{
+		TenantID:      tenantID,
+		LegalEntityID: firstNonEmpty(q.Get("entity"), q.Get("legal_entity_id")),
+	}
+
+	var from, to *time.Time
+	if raw := q.Get("from"); raw != "" {
+		ts, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return params, &queryParamError{"invalid_from", "from must be an RFC 3339 timestamp, e.g. 2026-01-02T15:04:05Z"}
+		}
+		from = &ts
+	}
+	if raw := q.Get("to"); raw != "" {
+		ts, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return params, &queryParamError{"invalid_to", "to must be an RFC 3339 timestamp, e.g. 2026-01-02T15:04:05Z"}
+		}
+		to = &ts
+	}
+
+	switch {
+	case from != nil && to != nil:
+		params.From, params.To = *from, *to
+	case from != nil:
+		params.From, params.To = *from, now
+	case to != nil:
+		params.From, params.To = to.Add(-defaultSummaryWindow), *to
+	default:
+		params.From, params.To = now.Add(-defaultSummaryWindow), now
+	}
+	params.From, params.To = params.From.UTC(), params.To.UTC()
+
+	if params.From.After(params.To) {
+		return params, &queryParamError{"invalid_range", "from must not be after to"}
+	}
+	if params.To.Sub(params.From) > maxSummaryWindow {
+		return params, &queryParamError{"window_too_large", "the window must not exceed 366 days"}
+	}
+	return params, nil
+}
+
+// eventsSummary returns tenant-scoped aggregates over a stored_at window: events
+// per UTC day, the busiest producers and event types, and how many of the
+// window's newest events pass, partly pass or fail their integrity checks.
+func (h *Handler) eventsSummary(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if !h.authorize(w, r, principalID, AuditEventRead) {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+
+	params, perr := buildSummaryParams(tenantID, r.URL.Query(), time.Now().UTC())
+	if perr != nil {
+		writeError(w, http.StatusBadRequest, perr.code, perr.message)
+		return
+	}
+
+	summary, err := h.store.EventsSummary(r.Context(), params)
+	if err != nil {
+		if !errors.Is(err, domain.ErrTenantRequired) {
+			h.log.Error("failed to summarise audit events", zap.Error(err), zap.String("tenant_id", tenantID))
+		}
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
 }
 
 type verifyChainResponse struct {
@@ -433,6 +566,8 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnauthorized, "tenant_required", err.Error())
 	case errors.Is(err, domain.ErrArchiveNotFound):
 		writeError(w, http.StatusNotFound, "archive_not_found", err.Error())
+	case errors.Is(err, domain.ErrEventNotFound):
+		writeError(w, http.StatusNotFound, "event_not_found", err.Error())
 	case errors.Is(err, domain.ErrInvalidRange):
 		writeError(w, http.StatusBadRequest, "invalid_range", err.Error())
 	case errors.Is(err, domain.ErrEmptyRange):

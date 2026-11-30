@@ -195,9 +195,12 @@ var _ events.Publisher = (*stubPublisher)(nil)
 type stubAuthz struct {
 	err          error
 	principalErr map[string]error
+	// scopes records the scope each check was made against, in order.
+	scopes []string
 }
 
-func (a *stubAuthz) CheckAllowed(_ context.Context, principalID, _, _ string) error {
+func (a *stubAuthz) CheckAllowed(_ context.Context, principalID, scope, _ string) error {
+	a.scopes = append(a.scopes, scope)
 	if a.principalErr != nil {
 		if err, ok := a.principalErr[principalID]; ok {
 			return err
@@ -226,6 +229,8 @@ func newTestRouter(h *Handler) *chi.Mux {
 // tenantB exists only to prove that A cannot see or release B's holds.
 const (
 	tenantA = "11111111-1111-1111-1111-111111111111"
+	// testEntity is a legal entity of tenantA: the scope tenant-scoped actions authorize against.
+	testEntity = "44444444-4444-4444-4444-444444444444"
 	tenantB = "22222222-2222-2222-2222-222222222222"
 )
 
@@ -246,6 +251,9 @@ func buildRequestAs(method, path string, body interface{}, tenantID string) *htt
 	if tenantID != "" {
 		req.Header.Set("X-Tenant-Id", tenantID)
 	}
+	// The console names the legal entity it acts for; tenant-scoped actions are
+	// authorized against it (see authorizePrincipal).
+	req.Header.Set("X-Legal-Entity-Id", testEntity)
 	req.Header.Set("Content-Type", "application/json")
 	return req
 }
