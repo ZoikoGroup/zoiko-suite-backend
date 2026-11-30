@@ -162,6 +162,16 @@ $BUNDLES = @(
                     "PO_HOLD", "PO_CANCEL", "PO_SUPPLIER_EXCEPTION", "PO_PROGRESS_RECORD")
     },
     @{
+        # audit-event-store-svc: GET /v1/events and POST /v1/events/verify both
+        # check AUDIT_EVENT_READ (handler.AuditEventRead). The console's Audit
+        # Events page and the Executive Dashboard's Recent activity read it; with
+        # no bundle granting it, every console read answered 403 (30 Nov 2026).
+        # Read only: AUDIT_ARCHIVE_MANAGE (archives) is deliberately not granted.
+        Code    = "AUDIT_EVENT_READ_ONLY"
+        Service = "audit-event-store-svc"
+        Actions = @("AUDIT_EVENT_READ")
+    },
+    @{
         # goods-service-receipt-svc (AP-04): the spec's receipt.read/create/confirm/
         # reverse and service.accept, plus the "approved exception" a confirmer
         # needs to pass PO tolerance. Copied from the constants in
@@ -670,8 +680,11 @@ $BUNDLES = @(
         # OBLIGATION_CREATE.
         Code    = "OBLIGATION_FULL"
         Service = "obligations-svc"
+        # OBLIGATION_UPDATE (30 Nov 2026): attribute edits (title, owner,
+        # due date...) and control links (000018) from the Obligations console.
         Actions = @("OBLIGATION_CREATE", "OBLIGATION_STATUS_UPDATE", "FILING_REQUIREMENT_CREATE",
-                    "APPLICABILITY_DECISION_RECORD")
+                    "APPLICABILITY_DECISION_RECORD", "OBLIGATION_READ", "FILING_REQUIREMENT_READ",
+                    "APPLICABILITY_DECISION_READ", "OBLIGATION_UPDATE", "FILING_REQUIREMENT_STATUS_UPDATE")
     },
     @{
         # delegated-authority-svc had NO bundle at all, so every one of its

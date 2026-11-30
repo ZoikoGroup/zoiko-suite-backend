@@ -1584,6 +1584,9 @@ services:
       # and the calendar consumer act as svc-obligations (authorization 000044).
       EVIDENCE_REQUIREMENTS_URL: "http://evidence-requirements-svc:8130"
       WORKFLOW_SERVICE_URL: "http://workflow-svc:8090"
+      # 000018: a control is confirmed in policy-svc before an obligation is
+      # linked to it (fail closed: unset refuses every link).
+      POLICY_SERVICE_URL: "${OBLIGATIONS_POLICY_SERVICE_URL:-http://policy-svc:8085}"
       KAFKA_CALENDAR_TOPIC: "zoiko.jurisdiction.events"
       CLOCK_SWEEP_INTERVAL_SECONDS: "${OBLIGATIONS_CLOCK_SWEEP_INTERVAL_SECONDS:-60}"
       SERVICE_PRINCIPAL_ID: "svc-obligations"
