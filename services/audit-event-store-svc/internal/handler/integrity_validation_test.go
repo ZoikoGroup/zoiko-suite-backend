@@ -196,6 +196,8 @@ func TestRBAC_EachRouteRequestsItsDocumentedAction(t *testing.T) {
 	}{
 		{http.MethodGet, "/v1/events", "", "AUDIT_EVENT_READ"},
 		{http.MethodPost, "/v1/events/verify", "", "AUDIT_EVENT_READ"},
+		{http.MethodGet, "/v1/events/evt-1", "", "AUDIT_EVENT_READ"},
+		{http.MethodGet, "/v1/events/summary", "", "AUDIT_EVENT_READ"},
 		{http.MethodPost, "/v1/archives", `{"from_sequence":1,"to_sequence":1}`, "AUDIT_ARCHIVE_MANAGE"},
 		{http.MethodGet, "/v1/archives/arch-1", "", "AUDIT_ARCHIVE_MANAGE"},
 		{http.MethodPost, "/v1/archives/arch-1/verify", "", "AUDIT_ARCHIVE_MANAGE"},
