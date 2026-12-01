@@ -150,6 +150,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 
 	// AUD-10 archive/verify routes
 	r.Post("/v1/archives", h.createArchive)
+	r.Get("/v1/archives", h.listArchives)
 	r.Get("/v1/archives/{id}", h.getArchive)
 	r.Post("/v1/archives/{id}/verify", h.verifyArchive)
 	r.Get("/v1/archives/{id}/verifications", h.listVerifications)
@@ -489,6 +490,51 @@ func (h *Handler) createArchive(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Idempotent-Replay", "true")
 	}
 	writeJSON(w, http.StatusCreated, a)
+}
+
+// listArchives handles GET /v1/archives: the caller's tenant's archives, newest
+// first. Query: limit (default 50, at most maxQueryLimit), offset (default 0).
+// Same gate and tenant boundary as getArchive.
+func (h *Handler) listArchives(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if !h.authorize(w, r, principalID, AuditArchiveManage) {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+
+	limit, offset := 50, 0
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be an integer >= 1")
+			return
+		}
+		if n > maxQueryLimit {
+			n = maxQueryLimit
+		}
+		limit = n
+	}
+	if raw := r.URL.Query().Get("offset"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_offset", "offset must be an integer >= 0")
+			return
+		}
+		offset = n
+	}
+
+	list, err := h.store.ListArchives(r.Context(), tenantID, limit, offset)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
 }
 
 func (h *Handler) getArchive(w http.ResponseWriter, r *http.Request) {
