@@ -23,6 +23,7 @@ import (
 	"zoiko.io/obligations-svc/internal/evidencereq"
 	"zoiko.io/obligations-svc/internal/jurisdiction"
 	"zoiko.io/obligations-svc/internal/middleware"
+	"zoiko.io/obligations-svc/internal/policyctl"
 	"zoiko.io/obligations-svc/internal/registry"
 	"zoiko.io/obligations-svc/internal/store"
 )
@@ -77,6 +78,8 @@ type Handler struct {
 	authz                 authz.Client
 	evidenceReq           evidencereq.Client
 	registry              registry.Checker
+	policy                policyctl.Checker
+	links                 ControlLinkStore
 	log                   *zap.Logger
 	clocks                *clockDeps
 }
@@ -90,8 +93,16 @@ func New(store ObligationStore, jurisdictionValidator jurisdiction.Validator, au
 		authz:                 authzClient,
 		evidenceReq:           evidencereq.Unconfigured{},
 		registry:              registry.Noop{},
+		policy:                policyctl.Unconfigured{},
 		log:                   log,
 	}
+}
+
+// WithPolicyControls sets the policy-svc client that confirms a control
+// before an obligation is linked to it. Without it every link is refused.
+func (h *Handler) WithPolicyControls(c policyctl.Checker) *Handler {
+	h.policy = c
+	return h
 }
 
 // WithEvidenceRequirementsClient sets the evidence-requirements-svc client.
@@ -163,6 +174,33 @@ func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, principalID,
 	}
 	h.log.Error("authorization check failed — failing closed",
 		zap.String("action_type", action), zap.Error(err))
+	writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "authorization_unavailable"})
+	return false
+}
+
+// authorizeRead gates a READ of obligations on one entity: OBLIGATION_READ
+// there, or, for the obligation's own owner, ownership itself. An assigned
+// person sees their own work without an entity-wide read grant (ZS-MW-AA-002
+// §6: "Assigned contributor: own scoped actions"), the way workflow-svc's
+// /v1/workflows/mine shows a person their own approvals. Only a DENIED
+// decision is overridden, and only for that person's own rows; an unavailable
+// authorization-svc still fails closed, and no write is ever opened by this.
+func (h *Handler) authorizeRead(w http.ResponseWriter, r *http.Request, principalID, legalEntityID string, owner *string) bool {
+	err := h.authz.CheckAllowed(r.Context(), principalID, legalEntityID, r.Header.Get("X-Tenant-Id"), authz.ActionObligationRead, r.Header.Get("X-Correlation-ID"))
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, domain.ErrAuthorizationDenied) {
+		if owner != nil && *owner != "" && *owner == principalID {
+			h.log.Info("obligation read allowed by ownership",
+				zap.String("principal_id", principalID), zap.String("legal_entity_id", legalEntityID))
+			return true
+		}
+		writeJSON(w, r, http.StatusForbidden, map[string]string{"error": "forbidden", "action_type": authz.ActionObligationRead})
+		return false
+	}
+	h.log.Error("authorization check failed — failing closed",
+		zap.String("action_type", authz.ActionObligationRead), zap.Error(err))
 	writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "authorization_unavailable"})
 	return false
 }
@@ -266,6 +304,12 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, r *http.Request, what str
 		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "entity_mapping_exists", "detail": err.Error()})
 	case errors.Is(err, domain.ErrEntityNotMapped):
 		writeJSON(w, r, http.StatusUnprocessableEntity, map[string]string{"error": "entity_not_mapped", "detail": err.Error()})
+	case errors.Is(err, domain.ErrControlLinkNotFound):
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "control_link_not_found"})
+	case errors.Is(err, domain.ErrControlLinkExists):
+		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "control_already_linked", "detail": err.Error()})
+	case errors.Is(err, domain.ErrControlLinkEnded):
+		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "control_link_ended", "detail": err.Error()})
 	default:
 		h.log.Error(what, zap.Error(err))
 		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": string(svcerrors.ErrCodeStoreUnavailable)})
@@ -319,6 +363,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Get("/v1/obligations/{obligation_id}/filing-requirements", h.ListFilingRequirements)
 	registerCompletionRoutes(r, h)
 	registerClockRoutes(r, h)
+	registerConsoleRoutes(r, h)
 }
 
 func correlationIDMiddleware(next http.Handler) http.Handler {
@@ -367,6 +412,32 @@ type createObligationRequest struct {
 	CalculationMethod  string     `json:"calculation_method,omitempty"`
 	EffectiveFrom      *time.Time `json:"effective_from,omitempty"`
 	EffectiveTo        *time.Time `json:"effective_to,omitempty"`
+
+	// Console attributes (000018). Optional.
+	Title            string `json:"title,omitempty"`
+	Description      string `json:"description,omitempty"`
+	OwnerPrincipalID string `json:"owner_principal_id,omitempty"`
+}
+
+// Bounds of the 000018 attributes (title is VARCHAR(200) in the table).
+const (
+	maxTitleLen       = 200
+	maxDescriptionLen = 4000
+	maxOwnerLen       = 128
+)
+
+// attributeProblem names the first 000018 attribute that is out of bounds.
+func attributeProblem(title, description, owner *string) (field, detail string) {
+	if title != nil && len([]rune(strings.TrimSpace(*title))) > maxTitleLen {
+		return "title", "title is at most 200 characters"
+	}
+	if description != nil && len([]rune(*description)) > maxDescriptionLen {
+		return "description", "description is at most 4000 characters"
+	}
+	if owner != nil && len(strings.TrimSpace(*owner)) > maxOwnerLen {
+		return "owner_principal_id", "owner_principal_id is at most 128 characters"
+	}
+	return "", ""
 }
 
 // applyDefinition fills the definition-held fields from version v, and names
@@ -595,6 +666,10 @@ func (h *Handler) CreateObligation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if field, detail := attributeProblem(&req.Title, &req.Description, &req.OwnerPrincipalID); field != "" {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_field", "field": field, "detail": detail})
+		return
+	}
 	if req.LifecycleModel != "" && req.LifecycleModel != domain.LifecycleModelLegacy && req.LifecycleModel != domain.LifecycleModelExtended {
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{
 			"error": "invalid_field", "field": "lifecycle_model",
@@ -642,6 +717,10 @@ func (h *Handler) CreateObligation(w http.ResponseWriter, r *http.Request) {
 		CalculationMethod:  req.CalculationMethod,
 		EffectiveFrom:      req.EffectiveFrom,
 		EffectiveTo:        req.EffectiveTo,
+
+		Title:            req.Title,
+		Description:      req.Description,
+		OwnerPrincipalID: req.OwnerPrincipalID,
 	}
 
 	o, created, err := h.store.CreateObligation(r.Context(), params)
@@ -724,7 +803,7 @@ func (h *Handler) GetObligation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !h.authorize(w, r, principalID, o.LegalEntityID, authz.ActionObligationRead) {
+	if !h.authorizeRead(w, r, principalID, o.LegalEntityID, o.OwnerPrincipalID) {
 		return
 	}
 
@@ -749,7 +828,9 @@ func (h *Handler) GetObligation(w http.ResponseWriter, r *http.Request) {
 //
 //	200 → JSON array of Obligation (may be empty)
 //	400 → legal_entity_id filter required for authorization, or due_before/due_after not valid RFC3339
-//	403 → principal holds no OBLIGATION_READ grant on the entity
+//	403 → principal holds no OBLIGATION_READ grant on the entity (a caller
+//	      who asks only for their own rows, owner_principal_id = themselves,
+//	      is answered without one: see authorizeRead)
 //	503 → store unavailable
 func (h *Handler) ListObligations(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -775,7 +856,14 @@ func (h *Handler) ListObligations(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if !h.authorize(w, r, principalID, legalEntityID, authz.ActionObligationRead) {
+	// Asking for one's own rows only: ownership may stand in for the grant,
+	// because the filter below keeps every other person's row out.
+	ownerQ := strings.TrimSpace(q.Get("owner_principal_id"))
+	var own *string
+	if ownerQ == principalID {
+		own = &ownerQ
+	}
+	if !h.authorizeRead(w, r, principalID, legalEntityID, own) {
 		return
 	}
 
@@ -786,6 +874,8 @@ func (h *Handler) ListObligations(w http.ResponseWriter, r *http.Request) {
 		JurisdictionID: q.Get("jurisdiction_id"),
 		ObligationType: q.Get("obligation_type"),
 		Status:         q.Get("status"),
+
+		OwnerPrincipalID: ownerQ,
 	}
 
 	if v := q.Get("due_before"); v != "" {

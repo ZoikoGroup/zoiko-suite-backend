@@ -69,7 +69,7 @@ operations:
 components:
   messages:
     ObligationCreated: {name: obligation.created, title: An obligation was raised, payload: {$ref: '#/components/schemas/ObligationEnvelope'}}
-    ObligationUpdated: {name: obligation.updated, title: 'Status, attributes, workflow link or filing changed (changed_fields)', payload: {$ref: '#/components/schemas/ObligationEnvelope'}}
+    ObligationUpdated: {name: obligation.updated, title: 'Status, attributes (incl. title, description, owner_principal_id), workflow link, control links (changed_fields control_links, payload control_link) or filing changed (changed_fields)', payload: {$ref: '#/components/schemas/ObligationEnvelope'}}
     ObligationOverdue: {name: obligation.overdue, title: The obligation's due_date passed while OPEN or IN_PROGRESS, payload: {$ref: '#/components/schemas/ObligationEnvelope'}}
     ObligationClosed: {name: obligation.closed, title: The obligation was closed, payload: {$ref: '#/components/schemas/ObligationEnvelope'}}
     ObligationValidated: {name: obligation.validated, title: 'An AI-extracted obligation was validated into PLANNED (WFC-05)', payload: {$ref: '#/components/schemas/ObligationEnvelope'}}

@@ -37,6 +37,11 @@ type WorkflowStore interface {
 	FindStagesByWorkflowID(ctx context.Context, workflowInstanceID string) ([]*domain.WorkflowStage, error)
 	FindCurrentStage(ctx context.Context, workflowInstanceID string) (*domain.WorkflowStage, error)
 	IsCurrentStageApprover(ctx context.Context, workflowInstanceID, principalID string) (bool, error)
+	// HasActedOn: the principal recorded a transition or a quorum vote on the
+	// workflow (a past decider reads what they decided).
+	HasActedOn(ctx context.Context, workflowInstanceID, principalID string) (bool, error)
+	// ListMyWork: the caller's own workflows for one view (GET /v1/workflows/mine).
+	ListMyWork(ctx context.Context, params domain.ListMyWorkParams) ([]*domain.MyWorkItem, error)
 	SubmitAction(ctx context.Context, params domain.SubmitActionParams) (*domain.WorkflowInstance, *domain.WorkflowStage, bool, error)
 	SubmitQuorumVote(ctx context.Context, params domain.SubmitQuorumVoteParams) (*domain.WorkflowInstance, *domain.WorkflowStage, bool, error)
 	FindCommandReplay(ctx context.Context, workflowInstanceID string, meta domain.CommandMeta) (*domain.CommandReplay, error)
@@ -284,6 +289,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	// List endpoints
 	r.Get("/v1/workflows", h.ListWorkflows)
 	r.Get("/v1/workflows/pending", h.ListPendingApprovals)
+	// The caller's own work (ZS-MW-TA-001 Tasks & Approvals): rows chosen by
+	// the caller's part in them, so no tenant-wide read grant is needed.
+	r.Get("/v1/workflows/mine", h.ListMyWork)
 	r.Get("/v1/workflows/{workflow_instance_id}/summary", h.GetInstanceSummary)
 	r.Get("/v1/workflows/{workflow_instance_id}/evidence", h.GetApprovalEvidence)
 	r.Post("/v1/workflows/{workflow_instance_id}/request-changes", h.RequestChanges)
@@ -454,15 +462,9 @@ func (h *Handler) requirePrincipal(w http.ResponseWriter, r *http.Request) (stri
 // (svc-policy, svc-workflow, system:workflow-svc).
 var servicePrincipalPrefixes = []string{"svc-", "system:"}
 
-// refuseNonHumanApprover writes 403 approver_not_human and returns true when
-// the caller is a service account or workload rather than a person (R-INV-08,
-// decision Q-5, 21 Oct 2026). A verified envelope says so in
-// principal.principal_type; the platform's service principals are also known
-// by their prefix, which covers a caller whose envelope was not verified. A
-// workload calling over mTLS (basis mtls_peer) may still carry a decision for
-// the person it authenticated: the principal it names is checked, not the
-// workload.
-func (h *Handler) refuseNonHumanApprover(w http.ResponseWriter, r *http.Request, principalID string) bool {
+// nonHumanReason says why the caller is not a person ("" when they are): the
+// envelope's principal_type, or a service/system principal id.
+func nonHumanReason(r *http.Request, principalID string) string {
 	reason := ""
 	if id, ok := idenv.FromContext(r.Context()); ok && id.Claims != nil {
 		if pt := strings.TrimSpace(id.Claims.Principal.PrincipalType); pt != "" && !strings.EqualFold(pt, "HUMAN") {
@@ -474,6 +476,23 @@ func (h *Handler) refuseNonHumanApprover(w http.ResponseWriter, r *http.Request,
 			reason = "service principal"
 		}
 	}
+	return reason
+}
+
+func isNonHumanPrincipal(r *http.Request, principalID string) bool {
+	return nonHumanReason(r, principalID) != ""
+}
+
+// refuseNonHumanApprover writes 403 approver_not_human and returns true when
+// the caller is a service account or workload rather than a person (R-INV-08,
+// decision Q-5, 21 Oct 2026). A verified envelope says so in
+// principal.principal_type; the platform's service principals are also known
+// by their prefix, which covers a caller whose envelope was not verified. A
+// workload calling over mTLS (basis mtls_peer) may still carry a decision for
+// the person it authenticated: the principal it names is checked, not the
+// workload.
+func (h *Handler) refuseNonHumanApprover(w http.ResponseWriter, r *http.Request, principalID string) bool {
+	reason := nonHumanReason(r, principalID)
 	if reason == "" {
 		return false
 	}
@@ -1524,10 +1543,10 @@ func (h *Handler) WithReadAuthz(mode string) *Handler {
 
 // authorizeRead decides a read. instance nil means a tenant-wide read (the
 // pending list, definitions), authorized at the platform scope. A participant
-// — the initiator or an approver of the current stage — reads its own
-// instance without the grant; anyone else needs WORKFLOW_READ on the
-// instance's legal entity. Writes the 403/503 and returns false when the
-// caller must stop.
+// — the initiator, an approver of the current stage, the escalation owner, or
+// someone who already decided on it — reads its own instance without the
+// grant; anyone else needs WORKFLOW_READ on the instance's legal entity.
+// Writes the 403/503 and returns false when the caller must stop.
 func (h *Handler) authorizeRead(w http.ResponseWriter, r *http.Request, instance *domain.WorkflowInstance, principalID, correlationID, op string) bool {
 	if h.readAuthz == ReadAuthzOff {
 		return true
@@ -1537,8 +1556,17 @@ func (h *Handler) authorizeRead(w http.ResponseWriter, r *http.Request, instance
 		if principalID == instance.InitiatedBy {
 			return true
 		}
+		if instance.EscalationTarget != nil && *instance.EscalationTarget != "" && *instance.EscalationTarget == principalID {
+			return true
+		}
 		onStage, err := h.store.IsCurrentStageApprover(r.Context(), instance.WorkflowInstanceID, principalID)
 		if err == nil && onStage {
+			return true
+		}
+		// Decision history (ZS-MW-TA-001): a past decider opens what they
+		// decided, after the route has moved past them.
+		acted, err := h.store.HasActedOn(r.Context(), instance.WorkflowInstanceID, principalID)
+		if err == nil && acted {
 			return true
 		}
 		entity, owner = instance.LegalEntityID, instance.InitiatedBy
@@ -3071,6 +3099,51 @@ func (h *Handler) GetApprovalEvidence(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, transitions)
 }
 
+// authorizeRequestChanges lets the decider the current stage waits on send it
+// back for changes: the escalation owner, the stage's named approver or a
+// quorum member, or anyone authorization-svc admits to a role-routed stage.
+// They pass the same approval check SubmitAction asks (WORKFLOW_APPROVE with
+// the stage's attributes). Anyone else — or a decider whose approval check is
+// denied — needs WORKFLOW_ADMINISTER, as before. Fails closed: an unreachable
+// authorization-svc is 503, never a pass.
+func (h *Handler) authorizeRequestChanges(w http.ResponseWriter, r *http.Request, instance *domain.WorkflowInstance, principalID, correlationID string) (domain.ActionAuthority, bool) {
+	open := instance.WorkflowStatus == domain.WorkflowStatusPending || instance.WorkflowStatus == domain.WorkflowStatusEscalated
+	if open && !isNonHumanPrincipal(r, principalID) {
+		stage, err := h.store.FindCurrentStage(r.Context(), instance.WorkflowInstanceID)
+		if err == nil && stage != nil {
+			decider := instance.EscalationTarget != nil && *instance.EscalationTarget != "" && *instance.EscalationTarget == principalID
+			if !decider && stage.StageType == domain.StageTypeRole {
+				decider = true
+			}
+			if !decider {
+				onStage, err := h.store.IsCurrentStageApprover(r.Context(), instance.WorkflowInstanceID, principalID)
+				decider = err == nil && onStage
+			}
+			if decider {
+				attrs := map[string]string{
+					authz.AttrWorkflowType: instance.WorkflowType,
+					authz.AttrStageOrder:   strconv.Itoa(stage.StageOrder),
+				}
+				if stage.ApproverRole != nil && *stage.ApproverRole != "" {
+					attrs[authz.AttrApproverRole] = *stage.ApproverRole
+				}
+				authority, err := h.authz.CheckApprovalAllowed(r.Context(), principalID, instance.LegalEntityID, instance.InitiatedBy, attrs)
+				if err == nil {
+					return authority, true
+				}
+				if !errors.Is(err, domain.ErrAuthorizationDenied) {
+					h.log.Error("RequestChanges: authorization-svc unavailable — failing closed",
+						zap.String("correlation_id", correlationID), zap.Error(err))
+					writeError(w, r, http.StatusServiceUnavailable, "authorization_service_unavailable", "authorization service unavailable", correlationID,
+						map[string]any{"retryable": true})
+					return domain.ActionAuthority{}, false
+				}
+			}
+		}
+	}
+	return h.authorizeLifecycleCommand(w, r, instance, principalID, actionWorkflowAdminister, correlationID, "RequestChanges")
+}
+
 // RequestChanges handles POST /v1/workflows/{workflow_instance_id}/request-changes.
 func (h *Handler) RequestChanges(w http.ResponseWriter, r *http.Request) {
 	principalID, ok := h.requirePrincipal(w, r)
@@ -3100,11 +3173,6 @@ func (h *Handler) RequestChanges(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	authority, ok := h.authorizeLifecycleCommand(w, r, instance, principalID, actionWorkflowAdminister, correlationID, "RequestChanges")
-	if !ok {
-		return
-	}
-
 	var req struct {
 		Rationale   *string `json:"rationale,omitempty"`
 		CausationID *string `json:"causation_id,omitempty"`
@@ -3113,10 +3181,28 @@ func (h *Handler) RequestChanges(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_json", "message": err.Error()})
 		return
 	}
+	// The initiator is told what to change; they never send their own open
+	// request back (the same separation SubmitAction holds). Reopening a
+	// REJECTED one keeps its WORKFLOW_ADMINISTER rule below.
+	open := instance.WorkflowStatus == domain.WorkflowStatusPending || instance.WorkflowStatus == domain.WorkflowStatusEscalated
+	if open && principalID == instance.InitiatedBy {
+		writeJSON(w, r, http.StatusForbidden, map[string]string{"error": "self_approval_not_allowed", "message": domain.ErrSelfApprovalNotAllowed.Error()})
+		return
+	}
+	// ZS-MW-TA-001 §4.3 / AC-17: a request for changes says what must change.
+	rationale := strings.TrimSpace(derefString(req.Rationale))
+	if rationale == "" {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{
+			"error":   "rationale_required",
+			"field":   "rationale",
+			"message": "a request for changes needs a rationale saying what must change",
+		})
+		return
+	}
 
-	rationale := ""
-	if req.Rationale != nil {
-		rationale = *req.Rationale
+	authority, ok := h.authorizeRequestChanges(w, r, instance, principalID, correlationID)
+	if !ok {
+		return
 	}
 
 	if err := h.store.RequestChanges(r.Context(), workflowInstanceID, principalID, rationale, req.CausationID,

@@ -48,3 +48,33 @@ func TestCheckAllowed_Denied(t *testing.T) {
 		t.Fatalf("expected ErrAuthorizationDenied, got %v", err)
 	}
 }
+
+// Refusals must not open the breaker: before 30 Nov 2026 five DENIED answers
+// in a row (one person without a grant reloading a page) opened it, and every
+// caller's obligation reads then failed closed with 503 for 30 seconds.
+func TestCheckAllowed_DenialsDoNotOpenBreaker(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		outcome := "DENIED"
+		if r.Header.Get("X-Principal-Id") == "granted" {
+			outcome = "GRANTED"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"decision_outcome": outcome})
+	}))
+	defer srv.Close()
+
+	c := NewHTTPClient(srv.URL, zap.NewNop())
+	for i := 0; i < 10; i++ {
+		if err := c.CheckAllowed(context.Background(), "denied", "le-1", "", "SOME_ACTION", ""); err != domain.ErrAuthorizationDenied {
+			t.Fatalf("call %d: expected ErrAuthorizationDenied, got %v", i, err)
+		}
+	}
+	if err := c.CheckAllowed(context.Background(), "granted", "le-1", "", "SOME_ACTION", ""); err != nil {
+		t.Fatalf("a granted caller after ten refusals: expected nil, got %v (breaker opened by denials)", err)
+	}
+	if calls != 11 {
+		t.Fatalf("expected every call to reach authorization-svc, got %d of 11", calls)
+	}
+}

@@ -468,7 +468,9 @@ type ClockCommandParams struct {
 
 // ListClocksFilter filters a clock list (API-4 keyset cursor).
 type ListClocksFilter struct {
-	ObligationID   string
+	ObligationID string
+	// LegalEntityID lists every clock of one entity (GET /v1/obligation-clocks).
+	LegalEntityID  string
 	ClockClass     ClockClass
 	StoredState    ClockState
 	Limit          int
@@ -481,6 +483,9 @@ type ObligationSummary struct {
 	AsOf                  time.Time      `json:"as_of"`
 	ObligationsByStatus   map[string]int `json:"obligations_by_status"`
 	ObligationsBySource   map[string]int `json:"obligations_by_source"`
+	// ObligationsByEntity counts per legal_entity_id, so a console reads only
+	// the entities that hold obligations (each read is authorized per entity).
+	ObligationsByEntity map[string]int `json:"obligations_by_entity"`
 	ApplicableObligations int            `json:"applicable_obligations"`
 	DueWithin30Days       int            `json:"due_within_30_days"`
 	OverdueClocks         int            `json:"overdue_clocks"`

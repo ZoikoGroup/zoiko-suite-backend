@@ -72,6 +72,14 @@ type stubStore struct {
 	currentStageApprover    bool
 	currentStageApproverErr error
 
+	// hasActed: HasActedOn answers it (a past decider); myWork is what
+	// ListMyWork returns, myWorkParams what the handler asked it for.
+	hasActed     bool
+	hasActedErr  error
+	myWork       []*domain.MyWorkItem
+	myWorkErr    error
+	myWorkParams domain.ListMyWorkParams
+
 	verifyReleaseResult *domain.ReleaseVerificationResult
 	verifyReleaseErr    error
 
@@ -507,6 +515,13 @@ func (s *stubStore) FindCurrentStage(_ context.Context, _ string) (*domain.Workf
 func (s *stubStore) IsCurrentStageApprover(_ context.Context, _, _ string) (bool, error) {
 	return s.currentStageApprover, s.currentStageApproverErr
 }
+func (s *stubStore) HasActedOn(_ context.Context, _, _ string) (bool, error) {
+	return s.hasActed, s.hasActedErr
+}
+func (s *stubStore) ListMyWork(_ context.Context, p domain.ListMyWorkParams) ([]*domain.MyWorkItem, error) {
+	s.myWorkParams = p
+	return s.myWork, s.myWorkErr
+}
 func (s *stubStore) IsQuorumApprover(_ context.Context, _, _ string) (bool, error) {
 	return s.currentStageApprover, s.currentStageApproverErr
 }
@@ -744,10 +759,13 @@ type stubAuthz struct {
 	// entities records the legal_entity_id every check was asked at, so a
 	// test can pin platform-scope ops to the PLATFORM sentinel.
 	entities []string
+	// approvals counts CheckApprovalAllowed calls (WORKFLOW_APPROVE).
+	approvals int
 }
 
 func (a *stubAuthz) CheckApprovalAllowed(_ context.Context, _, legalEntityID, _ string, _ map[string]string) (domain.ActionAuthority, error) {
 	a.entities = append(a.entities, legalEntityID)
+	a.approvals++
 	return domain.ActionAuthority{AccessDecisionID: "ad-1", Basis: "role"}, a.err
 }
 func (a *stubAuthz) CheckAllowed(_ context.Context, _, legalEntityID, action, owner string) error {

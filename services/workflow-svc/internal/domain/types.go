@@ -388,6 +388,34 @@ type ListPendingApprovalsParams struct {
 	Cursor   *PaginationCursor
 }
 
+// The views of GET /v1/workflows/mine (ZS-MW-TA-001, My Work → Tasks &
+// Approvals): what waits on the caller, what the caller asked for, and what
+// the caller decided.
+const (
+	MyWorkDecide    = "decide"
+	MyWorkRequested = "requested"
+	MyWorkDecided   = "decided"
+)
+
+// ListMyWorkParams selects one caller's own workflows. The rows are chosen by
+// the caller's part in them, so the list needs no tenant-wide read grant.
+type ListMyWorkParams struct {
+	TenantID    string
+	PrincipalID string
+	View        string
+	Limit       int
+}
+
+// MyWorkItem is one row of the caller's work: the instance, its stages (with
+// quorum pools), the latest transition, and — in the decided view — the
+// caller's own latest decision on it.
+type MyWorkItem struct {
+	*WorkflowInstance
+	Stages         []*WorkflowStage    `json:"stages"`
+	LastTransition *WorkflowTransition `json:"last_transition,omitempty"`
+	MyLastAction   *WorkflowTransition `json:"my_last_action,omitempty"`
+}
+
 // ListPendingSubmissionsParams holds input for listing pending submissions with cursor paging (API-4).
 type ListPendingSubmissionsParams struct {
 	TenantID string

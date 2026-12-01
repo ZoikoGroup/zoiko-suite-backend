@@ -537,11 +537,20 @@ func TestPgStore_RequestChanges_ReopensRejectedAndAttributesActor(t *testing.T) 
 		t.Fatalf("create: %v", err)
 	}
 
-	// A PENDING instance is not eligible for request-changes — that is a
-	// conflict (409), NOT a missing workflow (404).
-	err = s.RequestChanges(ctx, instance.WorkflowInstanceID, "requester-1", "too early", nil)
+	// A finished instance is not eligible for request-changes — that is a
+	// conflict (409), NOT a missing workflow (404). (A PENDING one is: its
+	// approver may send it back, ZS-MW-TA-001 §4.3 — see
+	// TestPgStore_RequestChanges_ApproverSendsPendingBack.)
+	done, _, _, err := s.CreateWorkflow(ctx, twoStageParams())
+	if err != nil {
+		t.Fatalf("create finished: %v", err)
+	}
+	if _, _, err := s.CancelWorkflow(ctx, done.WorkflowInstanceID, "requester-1"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	err = s.RequestChanges(ctx, done.WorkflowInstanceID, "requester-1", "too late", nil)
 	if !errors.Is(err, domain.ErrInvalidTransition) {
-		t.Fatalf("expected ErrInvalidTransition for PENDING workflow, got %v", err)
+		t.Fatalf("expected ErrInvalidTransition for a CANCELLED workflow, got %v", err)
 	}
 
 	if _, _, _, err := s.SubmitAction(ctx, domain.SubmitActionParams{
