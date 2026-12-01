@@ -52,7 +52,7 @@ func (p *policyAuthz) CheckAllowed(_ context.Context, tenantID, principalID, leg
 // ids containing "baddigest" return a non-hex digest, others a real digest.
 type fakeArchives struct{}
 
-func (fakeArchives) GetArchive(_ context.Context, archiveID, _, _ string) (*archivestore.Archive, error) {
+func (fakeArchives) GetArchive(_ context.Context, archiveID, _, _, _ string) (*archivestore.Archive, error) {
 	switch {
 	case strings.Contains(archiveID, "missing"):
 		return nil, archivestore.ErrArchiveServiceUnavailable
