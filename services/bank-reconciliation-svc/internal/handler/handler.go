@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"zoiko.io/bank-reconciliation-svc/internal/accountregistry"
 	"zoiko.io/bank-reconciliation-svc/internal/banking"
 	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
 	"zoiko.io/bank-reconciliation-svc/internal/close"
@@ -55,6 +56,10 @@ type Store interface {
 	PeriodReconciliationStatus(ctx context.Context, tenantID, legalEntityID, periodStart, periodEnd string) ([]domain.AccountReconciliationStatus, error)
 	FreezePopulation(ctx context.Context, tenantID, runID, principalID, correlationID string, book *domain.BookPopulation) (*domain.ReconciliationPopulation, bool, error)
 	ResolveRunCashAccount(ctx context.Context, tenantID, runID string) (string, error)
+
+	// BR-11a bank-account-to-entity registry.
+	GetBankAccountScope(ctx context.Context, tenantID, bankAccountID string) (*domain.BankAccountScope, error)
+	VerifyBankAccountScope(ctx context.Context, tenantID, bankAccountID, legalEntityID string) error
 
 	// BR-02c reconciling items.
 	DeclareReconcilingItem(ctx context.Context, tenantID, runID, principalID string, req domain.DeclareReconcilingItemRequest) (*domain.ReconcilingItem, bool, error)
@@ -113,11 +118,20 @@ type Handler struct {
 	// account) at freeze, BR-02a. Unset, freezing fails closed: a population
 	// with no book side can't prove nothing exists only in the books.
 	book bookpop.Source
-	log  *zap.Logger
+	// accounts asks BNK-01 (treasury-svc) which entity owns a bank account
+	// (BR-11a). Unset, an account that isn't already verified fails closed.
+	accounts accountregistry.Registry
+	log      *zap.Logger
 }
 
 func New(store Store, authz AuthZClient, ledgerClient ledger.Client, bankingClient banking.Client, closeClient close.Client, log *zap.Logger) *Handler {
 	return &Handler{store: store, authz: authz, ledger: ledgerClient, banking: bankingClient, closeClient: closeClient, log: log}
+}
+
+// WithAccountRegistry sets the BNK-01 bank account registry (BR-11a).
+func (h *Handler) WithAccountRegistry(r accountregistry.Registry) *Handler {
+	h.accounts = r
+	return h
 }
 
 // WithBookSource sets where the BOOK side is read from (BR-02a). Without it,
@@ -226,6 +240,9 @@ func (h *Handler) CreateStatementLine(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionIngestStatementLine); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	if !h.ensureAccountScope(w, r, tenantID, principalID, req.BankAccountID, req.LegalEntityID) {
 		return
 	}
 
@@ -820,10 +837,70 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, op string, err error) {
 		writeError(w, http.StatusUnauthorized, "tenant_scope_missing", domain.ErrTenantScopeMissing.Error())
 	case errors.Is(err, domain.ErrInvalidIdentifier):
 		writeError(w, http.StatusBadRequest, "invalid_identifier", domain.ErrInvalidIdentifier.Error())
+	// BR-11a: the account-to-entity guard, wherever it fires (the store's own
+	// checks or migration 000021's trigger as the backstop).
+	case errors.Is(err, domain.ErrEntityScopeMismatch):
+		writeError(w, http.StatusForbidden, "entity_scope_mismatch", err.Error())
+	case errors.Is(err, domain.ErrBankAccountScopeConflict):
+		writeError(w, http.StatusConflict, "bank_account_scope_conflict", err.Error())
 	default:
 		h.log.Error(op+": store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
 	}
+}
+
+// ensureAccountScope makes sure the bank account belongs to legalEntityID
+// before a line or run is created for it (BR-11a). An account already verified
+// against BNK-01 is checked locally; otherwise treasury-svc is asked, as the
+// caller, and the answer recorded. Fails closed on every path: an unknown
+// account, a refusal, an outage, a disagreement with an existing binding and
+// an account in conflict all stop the request.
+func (h *Handler) ensureAccountScope(w http.ResponseWriter, r *http.Request, tenantID, principalID, bankAccountID, legalEntityID string) bool {
+	scope, err := h.store.GetBankAccountScope(r.Context(), tenantID, bankAccountID)
+	if err != nil {
+		h.writeStoreErr(w, "ensureAccountScope", err)
+		return false
+	}
+	if scope != nil {
+		if scope.Conflict {
+			h.writeStoreErr(w, "ensureAccountScope", domain.ErrBankAccountScopeConflict)
+			return false
+		}
+		if scope.Verified() {
+			if *scope.LegalEntityID != legalEntityID {
+				h.writeStoreErr(w, "ensureAccountScope", domain.ErrEntityScopeMismatch)
+				return false
+			}
+			return true
+		}
+	}
+	if h.accounts == nil {
+		h.log.Error("ensureAccountScope: BNK-01 account registry not configured; failing closed")
+		writeError(w, http.StatusServiceUnavailable, "account_registry_unavailable", "")
+		return false
+	}
+	acct, err := h.accounts.GetBankAccount(r.Context(), tenantID, principalID, bankAccountID, r.Header.Get("X-Correlation-ID"))
+	switch {
+	case errors.Is(err, domain.ErrBankAccountUnknown):
+		writeError(w, http.StatusUnprocessableEntity, "bank_account_unknown", err.Error())
+		return false
+	case errors.Is(err, domain.ErrAccountRegistryForbidden):
+		writeError(w, http.StatusForbidden, "account_registry_forbidden", err.Error())
+		return false
+	case err != nil:
+		h.log.Error("ensureAccountScope: BNK-01 unavailable; failing closed", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "account_registry_unavailable", "")
+		return false
+	}
+	if !strings.EqualFold(acct.LegalEntityID, legalEntityID) {
+		h.writeStoreErr(w, "ensureAccountScope", domain.ErrEntityScopeMismatch)
+		return false
+	}
+	if err := h.store.VerifyBankAccountScope(r.Context(), tenantID, bankAccountID, legalEntityID); err != nil {
+		h.writeStoreErr(w, "ensureAccountScope", err)
+		return false
+	}
+	return true
 }
 
 // parseLimit reads ?limit. A non-numeric value is refused rather than

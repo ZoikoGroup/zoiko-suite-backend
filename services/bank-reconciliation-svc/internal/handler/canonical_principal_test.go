@@ -57,7 +57,7 @@ func newRouterWithBanking(s *stubStore, bankingClient banking.Client) chi.Router
 	r := chi.NewRouter()
 	r.Use(svcmiddleware.TenantContext())
 	r.Use(envelope.MiddlewareWithMode(envelope.ServicePolicy(), envelope.ModeObserve, nil))
-	h := handler.New(s, &stubAuthZ{}, &stubLedger{}, bankingClient, &stubClose{}, zap.NewNop())
+	h := handler.New(s, &stubAuthZ{}, &stubLedger{}, bankingClient, &stubClose{}, zap.NewNop()).WithAccountRegistry(&stubRegistry{})
 	handler.RegisterRoutes(r, h)
 	return r
 }

@@ -127,6 +127,14 @@ func mapPgError(err error) error {
 		switch pgErr.Code {
 		case "22P02", "22007", "22008", "22001":
 			return domain.ErrInvalidIdentifier
+		case "23514":
+			// BR-11a: migration 000021's account-to-entity guard.
+			switch pgErr.ConstraintName {
+			case "bank_account_entity_scope":
+				return domain.ErrEntityScopeMismatch
+			case "bank_account_scope_conflict":
+				return domain.ErrBankAccountScopeConflict
+			}
 		}
 	}
 	return err

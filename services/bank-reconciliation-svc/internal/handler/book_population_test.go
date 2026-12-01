@@ -43,7 +43,7 @@ var _ bookpop.Source = (*stubBook)(nil)
 func routerWithBook(s *stubStore, book bookpop.Source) chi.Router {
 	r := chi.NewRouter()
 	r.Use(svcmiddleware.TenantContext())
-	h := handler.New(s, &stubAuthZ{}, &stubLedger{}, nil, &stubClose{}, zap.NewNop())
+	h := handler.New(s, &stubAuthZ{}, &stubLedger{}, nil, &stubClose{}, zap.NewNop()).WithAccountRegistry(&stubRegistry{})
 	if book != nil {
 		h = h.WithBookSource(book)
 	}

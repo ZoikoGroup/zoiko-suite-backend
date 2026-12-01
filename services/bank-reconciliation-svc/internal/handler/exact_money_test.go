@@ -67,7 +67,7 @@ func exactMoneyRouter(s *stubStore, glURL, bankURL string) chi.Router {
 	if bankURL != "" {
 		bank = banking.NewHTTPClient(bankURL)
 	}
-	h := handler.New(s, &stubAuthZ{}, ledger.NewHTTPClient(glURL), bank, &stubClose{}, zap.NewNop())
+	h := handler.New(s, &stubAuthZ{}, ledger.NewHTTPClient(glURL), bank, &stubClose{}, zap.NewNop()).WithAccountRegistry(&stubRegistry{})
 	handler.RegisterRoutes(r, h)
 	return r
 }

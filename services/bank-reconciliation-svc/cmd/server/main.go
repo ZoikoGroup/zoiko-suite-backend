@@ -32,6 +32,7 @@ import (
 	"github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
+	"zoiko.io/bank-reconciliation-svc/internal/accountregistry"
 	"zoiko.io/bank-reconciliation-svc/internal/authz"
 	"zoiko.io/bank-reconciliation-svc/internal/banking"
 	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
@@ -234,7 +235,9 @@ func main() {
 	// general-ledger-svc the journal checks use, through its control
 	// population contract (account-postings).
 	h := handler.New(pgStore, authzClient, ledgerClient, bankingClient, closeClient, log).
-		WithBookSource(bookpop.NewHTTPSource(cfg.LedgerServiceURL))
+		WithBookSource(bookpop.NewHTTPSource(cfg.LedgerServiceURL)).
+		// BR-11a: BNK-01 (treasury-svc) says which entity owns a bank account.
+		WithAccountRegistry(accountregistry.NewHTTPRegistry(cfg.TreasuryServiceURL))
 	handler.RegisterRoutes(r, h)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────

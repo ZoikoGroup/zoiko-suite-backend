@@ -36,6 +36,8 @@ type Config struct {
 	// there — status, legal entity, and net amount are all cross-checked —
 	// before a statement line is allowed to transition to MATCHED.
 	LedgerServiceURL string
+	// TreasuryServiceURL is BNK-01 (treasury-svc), asked which legal entity owns a bank account (BR-11a).
+	TreasuryServiceURL string
 
 	// BankingConnectorURL is the base URL of banking-connector-svc.
 	// When a caller provides a transaction_id instead of a journal_id the
@@ -128,6 +130,7 @@ func Load() (*Config, error) {
 		AuthzMTLSURL:             env("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
 		MTLSManagementServiceURL: env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
 		LedgerServiceURL:         env("LEDGER_SERVICE_URL", "http://general-ledger-svc:8098"),
+		TreasuryServiceURL:       env("TREASURY_SERVICE_URL", "http://treasury-svc:8103"),
 		BankingConnectorURL:      env("BANKING_CONNECTOR_URL", "http://banking-connector-svc:8145"),
 		CloseServiceURL:          env("CLOSE_SERVICE_URL", "http://financial-close-svc:8104"),
 		OTELExporterEndpoint:     env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),

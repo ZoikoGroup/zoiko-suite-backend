@@ -111,7 +111,12 @@ func (s *PgStore) StartRun(ctx context.Context, tenantID string, req domain.Star
 			return err
 		}
 		if err == nil {
-			// Active run exists.
+			// Active run exists. BR-11a: never hand one entity's run to a
+			// caller who asked (and was authorized) for another entity, even
+			// on an otherwise-identical idempotent retry.
+			if existing.LegalEntityID != req.LegalEntityID {
+				return domain.ErrEntityScopeMismatch
+			}
 			if existing.CorrelationID == req.CorrelationID && req.CorrelationID != "" {
 				// Idempotent retry: same correlation_id → return original.
 				run = existing
@@ -228,6 +233,20 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 		}
 		if book == nil || book.CashAccountCode == "" {
 			return domain.ErrRunCashAccountUnknown
+		}
+		// BR-11a, defence in depth: migration 000021 stops new mis-scoped
+		// lines, but a line stored for another entity before it must never be
+		// frozen into this run (and certified under this run's entity).
+		var foreignLines bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM statement_lines
+			               WHERE tenant_id = $1 AND bank_account_id = $2 AND statement_date = $3
+			                 AND legal_entity_id <> $4::uuid)
+		`, tenantID, run.BankAccountID, run.StatementDate, run.LegalEntityID).Scan(&foreignLines); err != nil {
+			return err
+		}
+		if foreignLines {
+			return domain.ErrEntityScopeMismatch
 		}
 		if run.GLCashAccountCode != nil && *run.GLCashAccountCode != book.CashAccountCode {
 			return domain.ErrCashAccountConflict
@@ -693,18 +712,30 @@ func (s *PgStore) BindPolicy(ctx context.Context, tenantID, runID, policyID stri
 		var polVersion int
 		var maxCount int
 		var maxPct, maxAmount exact.Decimal
-		var currency string
+		var currency, policyEntity string
 		polRow := tx.QueryRow(ctx, `
 			SELECT policy_version, max_unmatched_count, max_unmatched_pct,
-			       max_unresolved_amount, currency
+			       max_unresolved_amount, currency, legal_entity_id::text
 			FROM reconciliation_policies
 			WHERE policy_id = $1 AND tenant_id = $2
 		`, policyID, tenantID)
-		if err := polRow.Scan(&polVersion, &maxCount, &maxPct, &maxAmount, &currency); err != nil {
+		if err := polRow.Scan(&polVersion, &maxCount, &maxPct, &maxAmount, &currency, &policyEntity); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.ErrPolicyNotFound
 			}
 			return err
+		}
+		// BR-11a: a run is governed only by its own entity's policy.
+		var runEntity string
+		if err := tx.QueryRow(ctx, `SELECT legal_entity_id::text FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2`,
+			runID, tenantID).Scan(&runEntity); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrRunNotFound
+			}
+			return err
+		}
+		if runEntity != policyEntity {
+			return domain.ErrEntityScopeMismatch
 		}
 
 		tag, err := tx.Exec(ctx, `

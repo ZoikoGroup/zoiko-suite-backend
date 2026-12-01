@@ -44,6 +44,9 @@ func (h *Handler) StartRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_field", "gl_cash_account_code must be 1-64 non-blank characters when given")
 		return
 	}
+	if !h.ensureAccountScope(w, r, tenantID, principalID, req.BankAccountID, req.LegalEntityID) {
+		return
+	}
 
 	run, created, err := h.store.StartRun(r.Context(), tenantID, req, principalID)
 	if err != nil {

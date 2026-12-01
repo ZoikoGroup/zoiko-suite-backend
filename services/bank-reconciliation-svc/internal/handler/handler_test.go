@@ -84,8 +84,14 @@ type stubStore struct {
 	recLastPrincipal string
 	recLastReason    string
 	recLastFilter    domain.ReconcilingItemFilter
-	freezeCalls      int
-	resolveCalls     int
+
+	// BR-11a: the account scope the stub registry reports, and verifications.
+	scope         *domain.BankAccountScope
+	scopeErr      error
+	verifyErr     error
+	scopeVerified []string
+	freezeCalls   int
+	resolveCalls  int
 
 	// lastListFilter records what ListStatementLines was actually asked for,
 	// so a test can assert the tenant came from the verified header rather
@@ -542,7 +548,7 @@ func newRouterWithClose(s *stubStore, _ *stubPublisher, a *stubAuthZ, l *stubLed
 	// Pass nil for banking client — existing tests all use journal_id path.
 	// BR-02a: every freeze reads a BOOK side; the default test router serves an
 	// empty one so tests about other behaviour keep testing just that.
-	h := handler.New(s, a, l, nil, closeClient, zap.NewNop()).WithBookSource(&stubBook{})
+	h := handler.New(s, a, l, nil, closeClient, zap.NewNop()).WithBookSource(&stubBook{}).WithAccountRegistry(&stubRegistry{})
 	handler.RegisterRoutes(r, h)
 	return r
 }

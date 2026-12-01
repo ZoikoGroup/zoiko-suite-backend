@@ -430,7 +430,25 @@ unchanged by this fix.
   would invalidate existing test fixtures; it needs a deliberate migration of
   policy values.
 
-- **A12. Entity and source scope are not enforced consistently.** The
+- **A12. Entity and source scope are not enforced consistently. — Entity
+  scope closed 2026-12-01 (BR-11a); source scope still open (BR-11b).** Now:
+  a bank account belongs to one legal entity per tenant, enforced by migration
+  000021 (`bank_account_scopes` + a trigger on every statement-line and run
+  insert/update, refusing another entity's row or an account in conflict),
+  and confirmed against BNK-01 (treasury-svc) before an account's first use
+  (`internal/accountregistry`, `ensureAccountScope` on `CreateStatementLine`
+  and `StartRun`); `StartRun`'s idempotent retry refuses a different entity;
+  `BindPolicy` refuses another entity's policy; `FreezePopulation` refuses if
+  a mis-scoped line from before the constraint exists for the account/date.
+  Existing rows were backfilled; an account they tie to two entities is a
+  conflict, refused until resolved (B21). Tests:
+  `internal/store/entity_scope_pg_test.go` (red first: every leak was
+  reproduced, including entity B receiving entity A's run),
+  `internal/handler/entity_scope_handler_test.go`,
+  `internal/accountregistry/client_test.go`; mutation checks on the retry check
+  and the BNK-01 owner comparison. `TestPeriodReconciliationStatus` no longer
+  seeds another entity's run on the same account (now impossible by design).
+  Original finding, as surveyed: The
   statement `source_watermark` is this service's `max(created_at)`, not
   BNK-03's import watermark, and `statement_lines` is this service's own
   register: it stores no BNK-03 statement id, raw source hash/version,
@@ -718,6 +736,29 @@ unchanged by this fix.
   and using open items in the balance proof are BR-02b. New actions
   `BANKREC_RECONCILING_ITEM_DECLARE` / `BANKREC_RECONCILING_ITEM_APPROVE` are
   not yet seeded in authorization-svc (like XC-03).
+
+- **B20. The database keeps accounts to one entity; BNK-01 says which.**
+  A12 asked for "a fail-closed check plus a data constraint". The trigger
+  guarantees consistency on every insert path (a first insert that reaches the
+  database unchecked binds the account as `first-use`); the service guarantees
+  correctness by asking BNK-01, the owner of "Bank-account identity, ownership
+  evidence" (Banking spec authority table), before first use, as the caller,
+  and recording `BNK-01` as the source. A `first-use` or `legacy-backfill`
+  binding is re-confirmed with BNK-01 on its next use and upgraded if it
+  agrees. Every failure stops the request: unknown account 422, another
+  entity 403, BNK-01 refusing the caller 403, BNK-01 down 503, no registry
+  configured 503. Callers need `TREASURY_POSITIONS_VIEW` on the account's
+  entity for that first-use read. Account status (ACTIVE/CLOSED) is not
+  checked: a closed account still needs its final reconciliations.
+
+- **B21. Disagreements and conflicts are refused, never resolved silently.**
+  If BNK-01 and an unverified binding disagree, or existing rows tie an
+  account to two entities (`conflict = true`), the account is refused until a
+  person resolves it: the registry is never re-pointed automatically ("No
+  Silent State Change"). Find them with
+  `SELECT * FROM bank_account_scopes WHERE conflict OR scope_source <> 'BNK-01'`
+  (migration role). There is no governed resolve command yet (tracker
+  BR-11c); until then, resolution is an operations change with evidence.
 
 ## C. Duplication vs. genuine difference
 
