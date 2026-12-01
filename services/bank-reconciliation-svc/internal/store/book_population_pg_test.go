@@ -62,7 +62,7 @@ func (sc *scenario) freezeAndMatch(t *testing.T, b *domain.BookPopulation) *doma
 	t.Helper()
 	receipt := seedLineInCurrency(t, sc.tenantID, sc.leID, sc.acctID, sc.date, "EUR", exact.Must("5000"))
 	payment := seedLineInCurrency(t, sc.tenantID, sc.leID, sc.acctID, sc.date, "EUR", exact.Must("-1200"))
-	pop, _, err := testStore.FreezePopulation(context.Background(), sc.tenantID, sc.run.RunID, "freezer-1", newCorr(), b)
+	pop, _, err := testStore.FreezePopulation(context.Background(), sc.tenantID, sc.run.RunID, "freezer-1", newCorr(), b, nil)
 	require.NoError(t, err)
 	require.NoError(t, testStore.MatchStatementLine(sc.ctx, sc.tenantID, receipt.StatementLineID, sc.j1, "matcher-1"))
 	require.NoError(t, testStore.MatchStatementLine(sc.ctx, sc.tenantID, payment.StatementLineID, sc.j2, "matcher-1"))
@@ -206,7 +206,7 @@ func TestBookSide_ResolveRunCashAccount(t *testing.T) {
 		require.Equal(t, "1000", got)
 
 		// A books-only posting on an empty bank day still blocks.
-		_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), book(bookItem(uuid.New().String(), "-1200")))
+		_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), book(bookItem(uuid.New().String(), "-1200")), nil)
 		require.NoError(t, err)
 		_, _, err = testStore.CertifyRun(ctx, tenantID, run.RunID, "certifier-1", newCorr())
 		require.ErrorIs(t, err, domain.ErrMaterialResidualBlocked)
@@ -232,7 +232,7 @@ func TestBookSide_ResolveRunCashAccount(t *testing.T) {
 		tenantID, leID, acctID, date := newTenant(), newLE(), newAcct(), "2026-11-25"
 		seedLineOnCashAccount(t, tenantID, leID, acctID, date, "2000")
 		run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
-		_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook()) // read for 1000
+		_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook(), nil) // read for 1000
 		require.ErrorIs(t, err, domain.ErrCashAccountConflict)
 	})
 }

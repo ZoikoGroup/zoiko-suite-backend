@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -11,15 +12,19 @@ import (
 	"zoiko.io/banking-connector-svc/internal/middleware"
 )
 
-// Shared WHERE tail for both populations. $1 tenant, $2 legal entity,
-// $3 period-end cut-off (” = none), $4 bank account filter (” = none).
+// Shared WHERE tail for every population. $1 tenant, $2 legal entity,
+// $3 period-end cut-off (” = none), $4 bank account filter (” = none),
+// $5 / $6 inclusive date_from / date_to window (” = none, BR-11b). %[1]s is the
+// population's own date expression.
 // The tenant predicate is explicit on every table in the join chain — RLS
 // (set via app.tenant_id below) is defence in depth, not the only guard.
 const controlScopeWhere = `
 	c.tenant_id = $1 AND s.tenant_id = $1
 	AND c.legal_entity_id = $2
-	AND ($3::text = '' OR %s <= $3::date)
-	AND ($4::text = '' OR COALESCE(NULLIF(c.bank_account_id, ''), c.connection_id) = $4::text)`
+	AND ($3::text = '' OR %[1]s <= $3::date)
+	AND ($4::text = '' OR COALESCE(NULLIF(c.bank_account_id, ''), c.connection_id) = $4::text)
+	AND ($5::text = '' OR %[1]s >= $5::date)
+	AND ($6::text = '' OR %[1]s <= $6::date)`
 
 // bank-transactions: one row per canonical transaction (every status,
 // including SUPERSEDED / QUARANTINED — marked in attributes, never dropped).
@@ -47,7 +52,8 @@ var controlTransactionsScope = `
 	       s.statement_id AS statement_id,
 	       t.status AS status,
 	       s.status AS statement_status,
-	       t.status || '/' || s.status AS wm_status
+	       t.status || '/' || s.status AS wm_status,
+	       NULL::text AS extra
 	FROM bank_transactions_canonical t
 	JOIN bank_statement_lines l ON l.line_id = t.statement_line_id AND l.tenant_id = t.tenant_id
 	JOIN bank_statements s ON s.statement_id = l.statement_id
@@ -71,10 +77,51 @@ var controlStatementsScope = `
 	       s.statement_id AS statement_id,
 	       s.status AS status,
 	       s.status AS statement_status,
-	       s.status AS wm_status
+	       s.status AS wm_status,
+	       NULL::text AS extra
 	FROM bank_statements s
 	JOIN bank_connections c ON c.connection_id = s.connection_id
 	WHERE ` + fmt.Sprintf(controlScopeWhere, `(s.statement_date AT TIME ZONE 'UTC')::date`)
+
+// bank-statement-lines (BR-11b): one row per BNK-03 statement line, every
+// statement status (marked, never pre-filtered: the consumer decides which
+// statements are usable). This is the BANK side bank-reconciliation-svc
+// freezes: lines, not canonical transactions, so a line whose code mapping
+// failed is still counted (completeness).
+//
+//	reference = the bank's own raw_reference; 'line:<line_id>' when none
+//	amount    = the line amount, signed (credits to the account positive)
+//	date      = the STATEMENT date (UTC day): a run reconciles one statement
+//	extra     = line_seq, posted_date, bank_code and the line's active
+//	            (NORMALIZED) canonical transaction id, '' when there is none
+//	wm_status = the statement status, so a quarantine of a statement in scope
+//	            moves the watermark; a later normalization does not, since it
+//	            changes no bank fact
+var controlStatementLinesScope = `
+	SELECT l.line_id AS id,
+	       COALESCE(NULLIF(l.raw_reference, ''), 'line:' || l.line_id) AS reference,
+	       l.amount AS amount,
+	       l.currency AS currency,
+	       (s.statement_date AT TIME ZONE 'UTC')::date AS bdate,
+	       COALESCE(NULLIF(c.bank_account_id, ''), c.connection_id) AS acct,
+	       s.statement_id AS statement_id,
+	       s.status AS status,
+	       s.status AS statement_status,
+	       s.status AS wm_status,
+	       json_build_object(
+	           'line_seq', l.line_seq::text,
+	           'posted_date', to_char((l.posted_date AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'),
+	           'bank_code', COALESCE(l.bank_code, ''),
+	           'canonical_transaction_id', COALESCE(ct.transaction_id, ''))::text AS extra
+	FROM bank_statement_lines l
+	JOIN bank_statements s ON s.statement_id = l.statement_id AND s.tenant_id = l.tenant_id
+	JOIN bank_connections c ON c.connection_id = s.connection_id
+	LEFT JOIN LATERAL (
+	    SELECT transaction_id FROM bank_transactions_canonical
+	    WHERE statement_line_id = l.line_id AND tenant_id = $1 AND status = 'NORMALIZED'
+	    ORDER BY mapping_version DESC LIMIT 1
+	) ct ON true
+	WHERE l.tenant_id = $1 AND ` + fmt.Sprintf(controlScopeWhere, `(s.statement_date AT TIME ZONE 'UTC')::date`)
 
 // amountDirection names the direction of a SIGNED statement amount, read from its exact decimal text (never through a
 // float): DEBIT for money out (negative), CREDIT for money in (positive), ZERO for an amount of exactly zero. It lets a
@@ -111,6 +158,8 @@ func (p *PgStore) ControlPopulation(ctx context.Context, q domain.ControlPopulat
 		scope = controlTransactionsScope
 	case domain.PopulationBankStatements:
 		scope = controlStatementsScope
+	case domain.PopulationBankStatementLines:
+		scope = controlStatementLinesScope
 	default:
 		return nil, fmt.Errorf("unknown control population %q", q.Population)
 	}
@@ -133,7 +182,7 @@ func (p *PgStore) ControlPopulation(ctx context.Context, q domain.ControlPopulat
 		return nil, err
 	}
 
-	args := []any{q.TenantID, q.LegalEntityID, q.PeriodEnd, q.BankAccountID}
+	args := []any{q.TenantID, q.LegalEntityID, q.PeriodEnd, q.BankAccountID, q.DateFrom, q.DateTo}
 	out := &domain.ControlPopulationPage{
 		Records:        []domain.ControlRecord{},
 		DeclaredTotals: domain.ControlDeclaredTotals{Totals: map[string]string{}},
@@ -174,22 +223,33 @@ func (p *PgStore) ControlPopulation(ctx context.Context, q domain.ControlPopulat
 	// Fetch limit+1 to learn whether another page exists without OFFSET.
 	pageArgs := append(append([]any{}, args...), q.AfterRecordID, q.Limit+1)
 	rows, err := tx.Query(ctx, `WITH scope AS (`+scope+`)
-		SELECT id, reference, amount::text, currency, to_char(bdate, 'YYYY-MM-DD'), acct, statement_id, status, statement_status
+		SELECT id, reference, amount::text, currency, to_char(bdate, 'YYYY-MM-DD'), acct, statement_id, status, statement_status,
+		       COALESCE(extra, '')
 		FROM scope
-		WHERE ($5::text = '' OR id COLLATE "C" > $5::text COLLATE "C")
+		WHERE ($7::text = '' OR id COLLATE "C" > $7::text COLLATE "C")
 		ORDER BY id COLLATE "C"
-		LIMIT $6`, pageArgs...)
+		LIMIT $8`, pageArgs...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var r domain.ControlRecord
-		var acct, stmtID, status, stmtStatus string
-		if err := rows.Scan(&r.RecordID, &r.Reference, &r.Amount, &r.Currency, &r.Date, &acct, &stmtID, &status, &stmtStatus); err != nil {
+		var acct, stmtID, status, stmtStatus, extra string
+		if err := rows.Scan(&r.RecordID, &r.Reference, &r.Amount, &r.Currency, &r.Date, &acct, &stmtID, &status, &stmtStatus, &extra); err != nil {
 			return nil, err
 		}
-		if q.Population == domain.PopulationBankTransactions {
+		if q.Population == domain.PopulationBankStatementLines {
+			var x map[string]string
+			if err := json.Unmarshal([]byte(extra), &x); err != nil {
+				return nil, fmt.Errorf("bank-statement-lines attributes: %w", err)
+			}
+			x["bank_account_id"] = acct
+			x["statement_id"] = stmtID
+			x["statement_status"] = stmtStatus
+			x["direction"] = amountDirection(r.Amount)
+			r.Attributes = x
+		} else if q.Population == domain.PopulationBankTransactions {
 			r.Attributes = map[string]string{
 				"bank_account_id":  acct,
 				"statement_id":     stmtID,

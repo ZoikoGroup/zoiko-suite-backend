@@ -158,7 +158,7 @@ func TestFreezePopulation_CreatesImmutableSnapshot(t *testing.T) {
 	run, _, err := testStore.StartRun(ctx, tenantID, req, "actor-1")
 	require.NoError(t, err)
 
-	pop, created, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook())
+	pop, created, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NotEmpty(t, pop.PopulationID)
@@ -180,11 +180,11 @@ func TestFreezePopulation_Idempotent(t *testing.T) {
 	run, _, err := testStore.StartRun(ctx, tenantID, req, "actor-1")
 	require.NoError(t, err)
 
-	pop1, created1, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook())
+	pop1, created1, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 	require.True(t, created1)
 
-	pop2, created2, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook())
+	pop2, created2, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 	require.False(t, created2, "re-freezing should be idempotent")
 	require.Equal(t, pop1.PopulationID, pop2.PopulationID)
@@ -264,7 +264,7 @@ func TestCreatePolicy_WideningBlockedWhenRunActive(t *testing.T) {
 
 	// Seed a line and freeze the population (this advances the run to RUNNING).
 	seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook())
+	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 
 	// Now try to create a wider policy while the run is active.
@@ -371,7 +371,7 @@ func TestCertifyRun_EvaluatesFrozenPopulationNotLateData(t *testing.T) {
 
 	// 3. Seed line 1 and freeze population (snapshot contains line 1).
 	line1 := seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook())
+	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 
 	// 4. Match line 1. Now within the frozen population: unmatched = 0, matched = 1.
@@ -433,7 +433,7 @@ func TestCertifyRun_ExceedsThreshold_Blocked(t *testing.T) {
 
 	// Seed line and freeze into population without matching it.
 	seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook())
+	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 
 	// Line in population is still UNMATCHED -> exceeds MaxUnmatchedCount (0) -> blocked.
@@ -466,7 +466,7 @@ func TestCertifyRun_RejectsSelfCertification(t *testing.T) {
 	require.NoError(t, err)
 
 	line1 := seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook())
+	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 
 	err = testStore.MatchStatementLine(ctx, tenantID, line1.StatementLineID, uuid.New().String(), "matcher-1")
@@ -505,7 +505,7 @@ func TestListUnmatchedLinesInPopulation_OnlyReturnsFrozenUnmatchedLines(t *testi
 	unmatchedLine := seedLine(t, ctx, tenantID, leID, acctID, date)
 	matchedLine := seedLine(t, ctx, tenantID, leID, acctID, date)
 
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook())
+	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 
 	err = testStore.MatchStatementLine(ctx, tenantID, matchedLine.StatementLineID, uuid.New().String(), "matcher-1")

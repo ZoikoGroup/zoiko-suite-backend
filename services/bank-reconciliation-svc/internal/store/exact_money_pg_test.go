@@ -127,7 +127,7 @@ func TestExactMoney_FrozenPopulationTotalEqualsExactSumOfLines(t *testing.T) {
 	setLineAmount(t, line.StatementLineID, "98765432109876.53")
 
 	run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
-	pop, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook())
+	pop, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 
 	var recorded, exact string
@@ -161,7 +161,7 @@ func TestExactMoney_CertifyBlocksExposureOneCentOverLimit(t *testing.T) {
 
 	line := seedLineInCurrency(t, tenantID, leID, acctID, date, "IDR", exact.Must("1"))
 	setLineAmount(t, line.StatementLineID, "98765432109876.54")
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook())
+	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 
 	_, _, err = testStore.CertifyRun(ctx, tenantID, run.RunID, "certifier-1", newCorr())
@@ -181,7 +181,7 @@ func TestExactMoney_ThreeDecimalPopulationEvidenceIsExactAndReproducible(t *test
 		setLineAmount(t, line.StatementLineID, amount)
 	}
 	run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
-	pop, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook())
+	pop, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 
 	// What the API returns.
@@ -259,7 +259,7 @@ func TestExactMoney_EvidenceDownMigrationsRefuseToDropExactAmounts(t *testing.T)
 	line := seedLineInCurrency(t, tenantID, leID, acctID, date, "BHD", exact.Must("1"))
 	setLineAmount(t, line.StatementLineID, "1.234")
 	run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
-	_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook())
+	_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 
 	f := setupIsolationFixture(t, "exact-allocation-down")

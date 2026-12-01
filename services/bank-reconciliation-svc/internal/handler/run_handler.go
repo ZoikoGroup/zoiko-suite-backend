@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"zoiko.io/bank-reconciliation-svc/internal/bankpop"
 	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
 )
@@ -124,18 +125,47 @@ func (h *Handler) FreezePopulation(w http.ResponseWriter, r *http.Request) {
 	// side is read from general-ledger-svc first (an HTTP call is never made
 	// inside a database transaction) for the cash account the run resolves
 	// to, then frozen with the bank side; the store re-checks that account.
+	//
+	// BR-11b: in bnk03 mode the BANK side is read from BNK-03 too, and the run
+	// must name its cash account (no register lines exist to derive it from).
 	var book *domain.BookPopulation
+	var bank *domain.BankPopulation
 	if run.PopulationID == nil {
 		if h.book == nil {
 			h.log.Error("FreezePopulation: book source not configured; failing closed")
 			writeError(w, http.StatusServiceUnavailable, "book_source_unavailable", "the book side cannot be read")
 			return
 		}
-		account, err := h.store.ResolveRunCashAccount(r.Context(), tenantID, runID)
-		if err != nil {
-			h.writeFreezeErr(w, err)
-			return
+		var account string
+		if h.bankSideMode == domain.BankSourceBNK03 {
+			if run.GLCashAccountCode == nil || *run.GLCashAccountCode == "" {
+				h.writeFreezeErr(w, domain.ErrRunCashAccountUnknown)
+				return
+			}
+			account = *run.GLCashAccountCode
+			if h.bank == nil {
+				h.log.Error("FreezePopulation: bnk03 mode but no bank source configured; failing closed")
+				writeError(w, http.StatusServiceUnavailable, "bank_source_unavailable", "the bank side cannot be read")
+				return
+			}
+			b, err := h.bank.Fetch(r.Context(), bankpop.Query{
+				TenantID: tenantID, PrincipalID: principalID, LegalEntityID: run.LegalEntityID,
+				BankAccountID: run.BankAccountID, StatementDate: run.StatementDate, CorrelationID: correlationID,
+			})
+			if err != nil {
+				h.writeFreezeErr(w, err)
+				return
+			}
+			bank = b
+		} else {
+			a, err := h.store.ResolveRunCashAccount(r.Context(), tenantID, runID)
+			if err != nil {
+				h.writeFreezeErr(w, err)
+				return
+			}
+			account = a
 		}
+		var err error
 		book, err = h.book.Fetch(r.Context(), bookpop.Query{
 			TenantID:        tenantID,
 			PrincipalID:     principalID,
@@ -150,7 +180,7 @@ func (h *Handler) FreezePopulation(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	pop, created, err := h.store.FreezePopulation(r.Context(), tenantID, runID, principalID, correlationID, book)
+	pop, created, err := h.store.FreezePopulation(r.Context(), tenantID, runID, principalID, correlationID, book, bank)
 	if err != nil {
 		h.writeFreezeErr(w, err)
 		return
@@ -176,6 +206,24 @@ func (h *Handler) writeFreezeErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "cash_account_unknown", err.Error())
 	case errors.Is(err, domain.ErrCashAccountConflict):
 		writeError(w, http.StatusConflict, "cash_account_conflict", err.Error())
+	// BR-11b: the BANK side (BNK-03 statement rules, then the source itself).
+	case errors.Is(err, domain.ErrStatementMissing):
+		writeError(w, http.StatusUnprocessableEntity, "statement_missing", err.Error())
+	case errors.Is(err, domain.ErrStatementNotAccepted):
+		writeError(w, http.StatusConflict, "statement_not_accepted", err.Error())
+	case errors.Is(err, domain.ErrStatementAmbiguous):
+		writeError(w, http.StatusConflict, "statement_ambiguous", err.Error())
+	case errors.Is(err, domain.ErrBankProjectionConflict):
+		h.log.Error("FreezePopulation: projected line differs from BNK-03", zap.Error(err))
+		writeError(w, http.StatusConflict, "bank_projection_conflict", err.Error())
+	case errors.Is(err, domain.ErrBankSourceForbidden):
+		writeError(w, http.StatusForbidden, "bank_source_forbidden", err.Error())
+	case errors.Is(err, domain.ErrBankSourceInconsistent):
+		h.log.Error("FreezePopulation: bank population inconsistent; failing closed", zap.Error(err))
+		writeError(w, http.StatusBadGateway, "bank_source_inconsistent", err.Error())
+	case errors.Is(err, domain.ErrBankSourceUnavailable):
+		h.log.Error("FreezePopulation: bank population unavailable; failing closed", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "bank_source_unavailable", "")
 	case errors.Is(err, domain.ErrBookSourceForbidden):
 		writeError(w, http.StatusForbidden, "book_source_forbidden", err.Error())
 	case errors.Is(err, domain.ErrBookSourceInconsistent):

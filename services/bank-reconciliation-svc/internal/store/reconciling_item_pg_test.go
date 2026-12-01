@@ -181,7 +181,7 @@ func TestReconcilingItem_ClearsWhenALaterRunCertifiesItsMatch(t *testing.T) {
 	next := &scenario{tenantID: sc.tenantID, leID: sc.leID, acctID: sc.acctID, date: "2026-12-02", ctx: sc.ctx}
 	next.run = mustRun(t, next.tenantID, next.leID, next.acctID, next.date, "creator-1")
 	presented := seedLineInCurrency(t, next.tenantID, next.leID, next.acctID, next.date, "EUR", exact.Must("-300"))
-	_, _, err = testStore.FreezePopulation(context.Background(), next.tenantID, next.run.RunID, "freezer-1", newCorr(), book())
+	_, _, err = testStore.FreezePopulation(context.Background(), next.tenantID, next.run.RunID, "freezer-1", newCorr(), book(), nil)
 	require.NoError(t, err)
 	require.NoError(t, testStore.MatchStatementLine(next.ctx, next.tenantID, presented.StatementLineID, cheque.JournalID, "matcher-1"))
 

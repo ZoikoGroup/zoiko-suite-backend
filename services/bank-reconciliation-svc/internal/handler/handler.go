@@ -17,6 +17,7 @@ import (
 
 	"zoiko.io/bank-reconciliation-svc/internal/accountregistry"
 	"zoiko.io/bank-reconciliation-svc/internal/banking"
+	"zoiko.io/bank-reconciliation-svc/internal/bankpop"
 	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
 	"zoiko.io/bank-reconciliation-svc/internal/close"
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
@@ -54,7 +55,7 @@ type Store interface {
 	StartRun(ctx context.Context, tenantID string, req domain.StartRunRequest, principalID string) (*domain.ReconciliationRun, bool, error)
 	GetRun(ctx context.Context, tenantID, runID string) (*domain.ReconciliationRun, error)
 	PeriodReconciliationStatus(ctx context.Context, tenantID, legalEntityID, periodStart, periodEnd string) ([]domain.AccountReconciliationStatus, error)
-	FreezePopulation(ctx context.Context, tenantID, runID, principalID, correlationID string, book *domain.BookPopulation) (*domain.ReconciliationPopulation, bool, error)
+	FreezePopulation(ctx context.Context, tenantID, runID, principalID, correlationID string, book *domain.BookPopulation, bank *domain.BankPopulation) (*domain.ReconciliationPopulation, bool, error)
 	ResolveRunCashAccount(ctx context.Context, tenantID, runID string) (string, error)
 
 	// BR-11a bank-account-to-entity registry.
@@ -121,11 +122,23 @@ type Handler struct {
 	// accounts asks BNK-01 (treasury-svc) which entity owns a bank account
 	// (BR-11a). Unset, an account that isn't already verified fails closed.
 	accounts accountregistry.Registry
-	log      *zap.Logger
+	// bankSideMode is BANK_SIDE_SOURCE (BR-11b): "legacy" (the register,
+	// default) or "bnk03" (BNK-03's accepted statement, read through bank).
+	bankSideMode string
+	bank         bankpop.Source
+	log          *zap.Logger
 }
 
 func New(store Store, authz AuthZClient, ledgerClient ledger.Client, bankingClient banking.Client, closeClient close.Client, log *zap.Logger) *Handler {
 	return &Handler{store: store, authz: authz, ledger: ledgerClient, banking: bankingClient, closeClient: closeClient, log: log}
+}
+
+// WithBankSide sets where the BANK side comes from (BR-11b): mode is
+// domain.BankSourceLegacy or domain.BankSourceBNK03; source is used in bnk03
+// mode (unset there, freezing fails closed).
+func (h *Handler) WithBankSide(mode string, source bankpop.Source) *Handler {
+	h.bankSideMode, h.bank = mode, source
+	return h
 }
 
 // WithAccountRegistry sets the BNK-01 bank account registry (BR-11a).
@@ -199,6 +212,13 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 // ── POST /v1/statement-lines ─────────────────────────────────────────────────
 
 func (h *Handler) CreateStatementLine(w http.ResponseWriter, r *http.Request) {
+	// BR-11b: in bnk03 mode BNK-03 owns statement lines (Microservices §18 "No
+	// service may claim ownership of an object already owned elsewhere"); this
+	// register route is retired, refused before anything is read or written.
+	if h.bankSideMode == domain.BankSourceBNK03 {
+		writeError(w, http.StatusGone, "statement_lines_owned_by_bnk03", domain.ErrStatementLinesOwnedByBNK03.Error())
+		return
+	}
 	var req domain.CreateStatementLineRequest
 	if !decodeBody(w, r, &req) {
 		return

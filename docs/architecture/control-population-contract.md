@@ -119,7 +119,7 @@ business reference (`invoice_number`) in `source_event_id`. Several ledger lines
 one reference (invoice, credit note, cash application); the control's group matching nets
 them per reference.
 
-### banking-connector-svc — `bank-transactions`, `bank-statements`
+### banking-connector-svc — `bank-transactions`, `bank-statements`, `bank-statement-lines`
 
 `bank-transactions`: one record per canonical bank transaction of the entity (optional param
 `bank_account_id`), dated on/before the cut-off. `record_id` = canonical transaction id,
@@ -128,7 +128,22 @@ booking date, `attributes` = `bank_account_id`, `statement_id`.
 
 `bank-statements`: one record per ingested statement. `record_id` = statement id,
 `reference` = `<bank_account_id>|<statement_date>`, `amount` = closing balance,
-`date` = statement date, `attributes` = `bank_account_id`. Used for statement-day coverage.
+`date` = statement date, `attributes` = `bank_account_id`, `status` (every status is returned,
+never pre-filtered). Used for statement-day coverage, and by BNK-05 to tell an empty accepted
+statement from a missing one.
+
+`bank-statement-lines` (BR-11b; requires `bank_account_id`): one record per BNK-03 statement line,
+every statement status. `record_id` = line id, `reference` = the bank's raw reference
+(`line:<line_id>` when the bank gave none), `amount` signed (credits positive), `date` = the
+STATEMENT date (a run reconciles one statement), `attributes` = `bank_account_id`, `statement_id`,
+`statement_status`, `direction`, `line_seq`, `posted_date`, `bank_code` and
+`canonical_transaction_id` (the line's active NORMALIZED transaction, `""` when there is none).
+Lines, not canonical transactions, so a line whose code mapping failed is still counted. The
+watermark moves when a statement in scope changes status (a quarantine), not on a later
+normalization, which changes no bank fact.
+
+All three banking populations accept optional `date_from` / `date_to` (`YYYY-MM-DD`, inclusive,
+on the record `date`; `date_from` after `date_to`, or `date_to` after `period_end`, is a 400).
 
 ## What is stored
 
@@ -174,7 +189,17 @@ statement date) as the BOOK side of every reconciliation run it freezes (BNK-05,
 principal who froze the run, and applies the same caller rules: watermark and `declared_totals`
 required and stable across pages, totals tied to the records received, fail closed otherwise. That
 principal therefore also needs `GL_CONTROL_POPULATION_READ` for the entity.
-| banking-connector-svc | `bank-transactions`, `bank-statements` | `BANKING_CONTROL_POPULATION_READ` | 1000 / 5000 |
+| banking-connector-svc | `bank-transactions`, `bank-statements`, `bank-statement-lines` | `BANKING_CONTROL_POPULATION_READ` | 1000 / 5000 |
+
+**bank-reconciliation-svc reads the BANK side from BNK-03 (BR-11b)** when `BANK_SIDE_SOURCE=bnk03`:
+`bank-statements` and `bank-statement-lines` with `legal_entity_id`, `bank_account_id` and
+`date_from` = `date_to` = the run's statement date, as the freezing principal (who then also needs
+`BANKING_CONTROL_POPULATION_READ`), with the same caller rules. It uses the one ACCEPTED statement
+for that day; none is 422, one still RECEIVED/VALIDATING or two ACCEPTED is 409, and QUARANTINED /
+REJECTED statements are recorded as exclusions with their line counts. A line of an unseen
+statement, a status that differs between the two reads, an out-of-scope record or a non-ISO-4217
+currency is an inconsistent source (502). The population records both watermarks
+(`statements=<wm>;lines=<wm>`).
 
 **The source authorizes the human caller, not the control service.** `financial-control-svc`
 forwards the verified `X-Principal-Id` of whoever executed the run, so that principal needs the

@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -38,6 +39,13 @@ type Config struct {
 	LedgerServiceURL string
 	// TreasuryServiceURL is BNK-01 (treasury-svc), asked which legal entity owns a bank account (BR-11a).
 	TreasuryServiceURL string
+
+	// BankSideSource is BANK_SIDE_SOURCE (BR-11b): "legacy" (default, this
+	// service's own statement-line register) or "bnk03" (BNK-03's accepted
+	// statements, read from banking-connector-svc at BankingConnectorURL).
+	// Anything else is a startup error: an unknown mode never silently picks a
+	// source.
+	BankSideSource string
 
 	// BankingConnectorURL is the base URL of banking-connector-svc.
 	// When a caller provides a transaction_id instead of a journal_id the
@@ -105,6 +113,10 @@ func Load() (*Config, error) {
 	if region == "" {
 		return nil, errors.New("EVENT_RESIDENCY_REGION is required (e.g. uk, eu-west): every emitted event must carry its residency region")
 	}
+	bankSide := env("BANK_SIDE_SOURCE", "legacy")
+	if bankSide != "legacy" && bankSide != "bnk03" {
+		return nil, fmt.Errorf("BANK_SIDE_SOURCE must be \"legacy\" or \"bnk03\", got %q", bankSide)
+	}
 	return &Config{
 		Env: env("ENV", "local"),
 		// 8102: 8080-8099 are already taken by every other service built so
@@ -131,6 +143,7 @@ func Load() (*Config, error) {
 		MTLSManagementServiceURL: env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
 		LedgerServiceURL:         env("LEDGER_SERVICE_URL", "http://general-ledger-svc:8098"),
 		TreasuryServiceURL:       env("TREASURY_SERVICE_URL", "http://treasury-svc:8103"),
+		BankSideSource:           bankSide,
 		BankingConnectorURL:      env("BANKING_CONNECTOR_URL", "http://banking-connector-svc:8145"),
 		CloseServiceURL:          env("CLOSE_SERVICE_URL", "http://financial-close-svc:8104"),
 		OTELExporterEndpoint:     env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),

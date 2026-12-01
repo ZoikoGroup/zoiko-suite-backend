@@ -431,7 +431,26 @@ unchanged by this fix.
   policy values.
 
 - **A12. Entity and source scope are not enforced consistently. — Entity
-  scope closed 2026-12-01 (BR-11a); source scope still open (BR-11b).** Now:
+  scope closed 2026-12-01 (BR-11a); source scope closed 2026-12-01 (BR-11b),
+  behind `BANK_SIDE_SOURCE=bnk03` (default `legacy` until cutover, see
+  `docs/runbooks/br11b-bank-side-cutover.md`).** Source scope, now: in bnk03
+  mode `FreezePopulation` reads the BANK side from BNK-03 (banking-connector-svc
+  `bank-statements` + `bank-statement-lines` populations, as the freezer,
+  `internal/bankpop` on the shared `internal/popclient` contract reader), uses
+  the one ACCEPTED statement for the run's account and date, and projects its
+  lines into `statement_lines` keyed by the BNK-03 line id (migration 000022,
+  `source_system` / `source_statement_id`) only to carry match state. The
+  population records `bank_source = 'BNK-03'`, the statement id, both
+  watermarks, the exact reads and any QUARANTINED/REJECTED statements
+  excluded with their line counts. The register route `POST
+  /v1/statement-lines` is 410 in that mode, so a line cannot enter twice
+  under a new correlation id. Tests: `internal/bankpop/client_test.go`,
+  `internal/store/bank_source_pg_test.go`,
+  `internal/handler/bank_side_handler_test.go`, `internal/config/config_test.go`
+  and banking-connector `statement_lines_population_test.go` +
+  `TestControlPopulation_StatementLinesAndDateWindow`; mutation checks on the
+  410 guard, the bnk03 cash-account requirement and the source filter that
+  keeps register and projected lines apart. Entity scope, now:
   a bank account belongs to one legal entity per tenant, enforced by migration
   000021 (`bank_account_scopes` + a trigger on every statement-line and run
   insert/update, refusing another entity's row or an account in conflict),
@@ -630,7 +649,10 @@ unchanged by this fix.
   included statement lines. It records when this service ingested the rows,
   not when the source last changed. Any late-data sweep built on it would
   compare the wrong clock. This is documented as a decision so a future
-  integration does not mistake it for a source watermark.
+  integration does not mistake it for a source watermark. Since BR-11b, a
+  population frozen in bnk03 mode also records BNK-03's own watermarks
+  (`bank_source_watermark`, `statements=<wm>;lines=<wm>`), the clock a
+  late-data sweep (A8, still open) should compare against.
 
 - **B8. Certificate immutability and supersession.** A certificate is
   append-only and never updated or deleted (trigger
@@ -759,6 +781,61 @@ unchanged by this fix.
   `SELECT * FROM bank_account_scopes WHERE conflict OR scope_source <> 'BNK-01'`
   (migration role). There is no governed resolve command yet (tracker
   BR-11c); until then, resolution is an operations change with evidence.
+
+- **B22. BNK-03 owns the bank side; bank-rec keeps a projection (BR-11b).**
+  Banking spec authority table: BNK-03 owns "Statement/source evidence,
+  balances, source IDs and import watermark", and BNK-05 consumes it;
+  Microservices §18: no service claims an object owned elsewhere. So bank-rec
+  never stores its own copy as authority: a projected line has the BNK-03
+  line id as its `statement_line_id`, `source_system =
+  'banking-connector-svc'` and the statement id, and exists only so the
+  existing MATCH / exception / reconciling-item machinery has a row to act
+  on. Re-freezing reprojects idempotently (`ON CONFLICT DO NOTHING`, then a
+  verification that every projected row still equals BNK-03's line); a
+  difference is `bank_projection_conflict` (409), never an overwrite, so
+  match state is kept and a changed bank fact is surfaced. The bank side is
+  read from lines, not canonical transactions, so a line whose code mapping
+  failed still counts (completeness, ZS-CONTROL-001 §9).
+
+- **B23. One statement per run, chosen by status, never guessed.** A run
+  reconciles the statement for its account and date: none is
+  `statement_missing` (422); one still RECEIVED/VALIDATING is
+  `statement_not_accepted` (409, try again once BNK-03 decides); two ACCEPTED
+  is `statement_ambiguous` (409); QUARANTINED/REJECTED statements are not
+  used and are recorded on the population as exclusions with their line
+  counts (§9: exclusions carry count impact). An ACCEPTED statement with no
+  lines is a valid, empty bank side. A record of another entity or account,
+  a line of a statement the statements read did not return, a status that
+  differs between the two reads, or a non-ISO-4217 currency means the source
+  is inconsistent (502). BNK-03 refusing the freezer is 403, BNK-03 down
+  503. The freezer needs `BANKING_CONTROL_POPULATION_READ` (not yet seeded,
+  like the other population actions). BNK-03 is asked for the run's own
+  `legal_entity_id` / `bank_account_id` (UUIDs here, free-form ids there); a
+  connection registered under other identifiers yields `statement_missing`,
+  never a guessed mapping. The cutover runbook makes matching ids a
+  precondition.
+
+- **B24. The two sources never mix, and cutover is a flag.**
+  `BANK_SIDE_SOURCE` is `legacy` (default) or `bnk03`; any other value stops
+  startup. A population is built from one source only: legacy mode ignores
+  projected lines, bnk03 mode ignores register lines (`lineSourceFilter`),
+  and the population says which (`bank_source`, a CHECK requires the
+  statement id, watermark and query for BNK-03). A run already frozen keeps
+  its population whichever mode is active (the freeze is idempotent), so
+  cutover does not rewrite evidence. In bnk03 mode a run must carry
+  `gl_cash_account_code` (422 otherwise): with no register lines there is
+  nothing to derive it from. Rolling the flag back is safe (projected lines
+  are ignored by legacy freezes); rolling migration 000022 back is refused
+  while BNK-03-sourced data exists.
+
+- **B25. The register route is retired, not deleted (BR-11b).** In bnk03 mode
+  `POST /v1/statement-lines` answers 410 `statement_lines_owned_by_bnk03`
+  before reading or writing anything; reads and match actions on lines stay.
+  The route remains for legacy mode until every tenant has cut over; removing
+  it is a later, separate change. BNK-03's ingest route refuses a statement
+  with no lines (banking-connector B12), so an empty ACCEPTED statement can
+  only come from its legacy header-only route (tracker XC-05); bnk03 mode
+  treats one as an empty bank side, not as missing.
 
 ## C. Duplication vs. genuine difference
 

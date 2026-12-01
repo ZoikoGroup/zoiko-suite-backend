@@ -3511,6 +3511,10 @@ services:
       KAFKA_EVENTS_TOPIC: "zoiko.bank-reconciliation.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       LEDGER_SERVICE_URL: "http://general-ledger-svc:8098"
+      # BR-11b: "legacy" = this service's own statement-line register; "bnk03" =
+      # BNK-03's accepted statements from banking-connector-svc. Switch per
+      # docs/runbooks/br11b-bank-side-cutover.md.
+      BANK_SIDE_SOURCE: "legacy"
     depends_on:
       postgres:
         condition: service_healthy

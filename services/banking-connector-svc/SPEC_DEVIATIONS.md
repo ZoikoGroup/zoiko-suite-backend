@@ -673,6 +673,25 @@ listed gap remains; **Missing** = no route or no callable path.
   BNK-03 ingest route refuses a statement with no lines, so a no-activity
   day can only arrive through that legacy route.
 
+- **B13. `bank-statement-lines` population and a date window (BR-11b).**
+  BNK-05 (bank-reconciliation-svc) consumes BNK-03's statement evidence
+  rather than re-owning it (Banking spec authority table), so the control
+  population contract gains `bank-statement-lines`: one record per statement
+  line, every statement status (marked in `statement_status`, never
+  pre-filtered), dated on the statement date, with the line's active
+  NORMALIZED canonical transaction id as an attribute. Lines, not canonical
+  transactions, so a line whose code mapping failed still counts. It requires
+  `bank_account_id`. All three banking populations take optional
+  `date_from` / `date_to` (inclusive, validated, `date_to` <= `period_end`),
+  so a consumer reads one statement day instead of the whole history. Tests:
+  `internal/store/statement_lines_population_test.go` (every status returned
+  and marked, two statements on one day, exact declared totals, inclusive
+  window, a statement status change moving the watermark, lines with no
+  canonical transaction, empty day) and
+  `TestControlPopulation_StatementLinesAndDateWindow` (param validation,
+  `bank_account_id` required). Paging uses the existing shared cursor code,
+  unchanged.
+
 ## C. Cross-service contradictions
 
 ### C1. BNK-05 assumes a BNK-03 import watermark and source identity that do not exist

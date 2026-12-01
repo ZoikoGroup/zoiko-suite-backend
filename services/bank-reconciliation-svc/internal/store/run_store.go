@@ -3,11 +3,14 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 
@@ -190,7 +193,13 @@ func (s *PgStore) GetRun(ctx context.Context, tenantID, runID string) (*domain.R
 // ingested in between with another account would otherwise leave the two
 // sides describing different accounts. book may be nil only when the run is
 // already frozen (the idempotent return).
-func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, principalID, correlationID string, book *domain.BookPopulation) (*domain.ReconciliationPopulation, bool, error) {
+//
+// BR-11b: bank is the BANK side read from BNK-03 (bnk03 mode), or nil for
+// this service's own register (legacy mode). In bnk03 mode the statement's
+// lines are projected into statement_lines first (one row per BNK-03 line id,
+// never overwritten) and only those lines are frozen; in legacy mode only
+// register lines are. The two sources never mix in one population.
+func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, principalID, correlationID string, book *domain.BookPopulation, bank *domain.BankPopulation) (*domain.ReconciliationPopulation, bool, error) {
 	var pop domain.ReconciliationPopulation
 	var created bool
 
@@ -217,7 +226,8 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 				       bank_population_hash, frozen_at, frozen_by_principal_id,
 				       source_watermark, policy_id, correlation_id, total_amount, hash_version,
 			       population_sides, book_cash_account_code, book_line_count, book_total_amount,
-			       book_population_hash, book_watermark, book_source
+			       book_population_hash, book_watermark, book_source,
+			       bank_source, bank_statement_id, bank_source_watermark, bank_source_query, bank_excluded_statements::text
 				FROM reconciliation_populations
 				WHERE population_id = $1 AND tenant_id = $2
 			`, *run.PopulationID, tenantID)
@@ -234,6 +244,18 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 		if book == nil || book.CashAccountCode == "" {
 			return domain.ErrRunCashAccountUnknown
 		}
+		// BR-11b: in bnk03 mode, project the statement's lines first. The
+		// source filter below then selects exactly them (or, in legacy mode,
+		// exactly the register's lines): $N is NULL for legacy, else the BNK-03
+		// statement id.
+		var bnk03Statement any
+		if bank != nil {
+			if err := projectBankLines(ctx, tx, tenantID, &run, book.CashAccountCode, bank); err != nil {
+				return err
+			}
+			bnk03Statement = bank.StatementID
+		}
+
 		// BR-11a, defence in depth: migration 000021 stops new mis-scoped
 		// lines, but a line stored for another entity before it must never be
 		// frozen into this run (and certified under this run's entity).
@@ -241,8 +263,9 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 		if err := tx.QueryRow(ctx, `
 			SELECT EXISTS (SELECT 1 FROM statement_lines
 			               WHERE tenant_id = $1 AND bank_account_id = $2 AND statement_date = $3
-			                 AND legal_entity_id <> $4::uuid)
-		`, tenantID, run.BankAccountID, run.StatementDate, run.LegalEntityID).Scan(&foreignLines); err != nil {
+			                 AND legal_entity_id <> $4::uuid
+			                 AND `+lineSourceFilter("$5")+`)
+		`, tenantID, run.BankAccountID, run.StatementDate, run.LegalEntityID, bnk03Statement).Scan(&foreignLines); err != nil {
 			return err
 		}
 		if foreignLines {
@@ -260,7 +283,8 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 			WHERE tenant_id = $1
 			  AND bank_account_id = $2
 			  AND statement_date = $3
-		`, tenantID, run.BankAccountID, run.StatementDate)
+			  AND `+lineSourceFilter("$4")+`
+		`, tenantID, run.BankAccountID, run.StatementDate, bnk03Statement)
 		if err != nil {
 			return err
 		}
@@ -338,7 +362,11 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 		}
 		bookHash := domain.HashBookItems(book.Items)
 
-		// 5. Write population row.
+		// 5. Write population row (BR-11b: with where its bank side came from).
+		bankSrc, err := bankSourceColumns(bank)
+		if err != nil {
+			return err
+		}
 		popRow := tx.QueryRow(ctx, `
 			INSERT INTO reconciliation_populations (
 				run_id, tenant_id, legal_entity_id, bank_account_id, statement_date,
@@ -346,14 +374,16 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 				frozen_by_principal_id, source_watermark, policy_id, correlation_id,
 				total_amount, hash_version,
 				population_sides, book_cash_account_code, book_line_count, book_total_amount,
-				book_population_hash, book_watermark, book_source
-			) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$10,$11,$12,$13,$14,2,$15,$16,$17,$18,$19,$20)
+				book_population_hash, book_watermark, book_source,
+				bank_source, bank_statement_id, bank_source_watermark, bank_source_query, bank_excluded_statements
+			) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$10,$11,$12,$13,$14,2,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25::jsonb)
 			RETURNING population_id, run_id, tenant_id, legal_entity_id, bank_account_id,
 			          statement_date::text, snapshot_version, line_count, total_amount_cents,
 			          bank_population_hash, frozen_at, frozen_by_principal_id,
 			          source_watermark, policy_id, correlation_id, total_amount, hash_version,
 			       population_sides, book_cash_account_code, book_line_count, book_total_amount,
-			       book_population_hash, book_watermark, book_source
+			       book_population_hash, book_watermark, book_source,
+			       bank_source, bank_statement_id, bank_source_watermark, bank_source_query, bank_excluded_statements::text
 		`,
 			runID, tenantID, run.LegalEntityID, run.BankAccountID, run.StatementDate,
 			lineCount, exactCents(totalAmount), popHash,
@@ -361,6 +391,7 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 			totalAmount, domain.PopulationHashVersion,
 			book.CashAccountCode, len(book.Items), bookTotalAmount,
 			bookHash, book.Watermark, book.Source,
+			bankSrc.label, bankSrc.statementID, bankSrc.watermark, bankSrc.query, bankSrc.excluded,
 		)
 		if err := scanPopulation(popRow, &pop); err != nil {
 			return err
@@ -465,6 +496,7 @@ func (s *PgStore) ResolveRunCashAccount(ctx context.Context, tenantID, runID str
 			SELECT DISTINCT gl_cash_account_code
 			FROM statement_lines
 			WHERE tenant_id = $1 AND bank_account_id = $2 AND statement_date = $3::date
+			  AND source_system = 'bank-reconciliation-svc' -- BR-11b: the register only; bnk03 runs name their account
 			  AND gl_cash_account_code IS NOT NULL AND btrim(gl_cash_account_code) <> ''
 		`, tenantID, bankAccountID, statementDate)
 		if err != nil {
@@ -511,7 +543,88 @@ func scanPopulation(row interface{ Scan(...any) error }, p *domain.Reconciliatio
 		&p.TotalAmount, &p.HashVersion,
 		&p.PopulationSides, &p.BookCashAccountCode, &p.BookLineCount, &p.BookTotalAmount,
 		&p.BookPopulationHash, &p.BookWatermark, &p.BookSource,
+		&p.BankSource, &p.BankStatementID, &p.BankSourceWatermark, &p.BankSourceQuery, &p.BankExcludedStatements,
 	)
+}
+
+// lineSourceFilter is the statement_lines predicate that keeps the two bank
+// sources apart (BR-11b): with param NULL (legacy mode) only this service's
+// register rows, else only the projected lines of that BNK-03 statement.
+func lineSourceFilter(param string) string {
+	return `((` + param + `::text IS NULL AND source_system = 'bank-reconciliation-svc') OR source_statement_id = ` + param + `::text)`
+}
+
+type bankSourceRow struct {
+	label                         string
+	statementID, watermark, query any
+	excluded                      string
+}
+
+// bankSourceColumns is what a population records about its bank side.
+func bankSourceColumns(bank *domain.BankPopulation) (bankSourceRow, error) {
+	if bank == nil {
+		return bankSourceRow{label: domain.BankSourceLegacyLabel, excluded: "[]"}, nil
+	}
+	ex := bank.Excluded
+	if ex == nil {
+		ex = []domain.ExcludedStatement{}
+	}
+	b, err := json.Marshal(ex)
+	if err != nil {
+		return bankSourceRow{}, err
+	}
+	return bankSourceRow{label: domain.BankSourceBNK03Label, statementID: bank.StatementID,
+		watermark: bank.Watermark, query: bank.Source, excluded: string(b)}, nil
+}
+
+// projectBankLines writes the BNK-03 statement's lines into statement_lines
+// (one row per BNK-03 line id) and proves every row matches its line. A row
+// that already exists is never overwritten: it must still say exactly what
+// BNK-03 says (BNK-03 lines are immutable), else ErrBankProjectionConflict.
+// Projected rows carry no ingested event: ingestion is BNK-03's, and
+// banking-connector-svc already emitted it.
+func projectBankLines(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun, cashAccount string, bank *domain.BankPopulation) error {
+	n := len(bank.Lines)
+	if n == 0 {
+		return nil // a no-activity day: an accepted statement with no lines
+	}
+	ids, amounts, currencies, refs := make([]string, n), make([]string, n), make([]string, n), make([]string, n)
+	for i, l := range bank.Lines {
+		if _, err := uuid.Parse(l.LineID); err != nil {
+			return fmt.Errorf("%w: BNK-03 line id %q is not a UUID", domain.ErrBankSourceInconsistent, l.LineID)
+		}
+		ids[i], amounts[i], currencies[i], refs[i] = strings.ToLower(l.LineID), l.Amount.String(), l.Currency, l.Reference
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO statement_lines (
+			statement_line_id, tenant_id, legal_entity_id, bank_account_id, statement_date,
+			amount, currency_code, bank_reference, status, gl_cash_account_code, correlation_id,
+			source_system, source_statement_id
+		)
+		SELECT u.id::uuid, $1, $2, $3, $4::date, u.amount::numeric, u.currency, u.ref, 'UNMATCHED', $5,
+		       'bnk03:' || u.id, 'banking-connector-svc', $6
+		FROM unnest($7::text[], $8::text[], $9::text[], $10::text[]) AS u(id, amount, currency, ref)
+		ON CONFLICT (statement_line_id) DO NOTHING
+	`, tenantID, run.LegalEntityID, run.BankAccountID, run.StatementDate, cashAccount, bank.StatementID,
+		ids, amounts, currencies, refs); err != nil {
+		return err
+	}
+	var agree int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*) FILTER (WHERE sl.statement_line_id IS NOT NULL
+		         AND sl.legal_entity_id = $2 AND sl.bank_account_id = $3 AND sl.statement_date = $4::date
+		         AND sl.amount = u.amount::numeric AND sl.currency_code = u.currency AND sl.bank_reference = u.ref
+		         AND sl.source_system = 'banking-connector-svc' AND sl.source_statement_id = $5)
+		FROM unnest($6::text[], $7::text[], $8::text[], $9::text[]) AS u(id, amount, currency, ref)
+		LEFT JOIN statement_lines sl ON sl.statement_line_id = u.id::uuid AND sl.tenant_id = $1
+	`, tenantID, run.LegalEntityID, run.BankAccountID, run.StatementDate, bank.StatementID,
+		ids, amounts, currencies, refs).Scan(&agree); err != nil {
+		return err
+	}
+	if agree != n {
+		return fmt.Errorf("%w: %d of %d projected lines differ from BNK-03", domain.ErrBankProjectionConflict, n-agree, n)
+	}
+	return nil
 }
 
 // exactCents is the legacy *_cents value of d: exact, or nil when d has no
@@ -535,7 +648,8 @@ func (s *PgStore) GetPopulation(ctx context.Context, tenantID, populationID stri
 			       bank_population_hash, frozen_at, frozen_by_principal_id,
 			       source_watermark, policy_id, correlation_id, total_amount, hash_version,
 			       population_sides, book_cash_account_code, book_line_count, book_total_amount,
-			       book_population_hash, book_watermark, book_source
+			       book_population_hash, book_watermark, book_source,
+			       bank_source, bank_statement_id, bank_source_watermark, bank_source_query, bank_excluded_statements::text
 			FROM reconciliation_populations
 			WHERE population_id = $1 AND tenant_id = $2
 		`, populationID, tenantID)

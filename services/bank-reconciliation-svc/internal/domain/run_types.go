@@ -121,11 +121,21 @@ type ReconciliationPopulation struct {
 	BookPopulationHash  *string        `json:"book_population_hash,omitempty"`
 	BookWatermark       *string        `json:"book_watermark,omitempty"`
 	BookSource          *string        `json:"book_source,omitempty"`
-	FrozenAt            time.Time      `json:"frozen_at"`
-	FrozenByPrincipalID string         `json:"frozen_by_principal_id"`
-	SourceWatermark     *time.Time     `json:"source_watermark,omitempty"`
-	PolicyID            *string        `json:"policy_id,omitempty"`
-	CorrelationID       string         `json:"correlation_id"`
+
+	// BR-11b: where the BANK side came from. BankSource is "legacy" (this
+	// service's own register) or "BNK-03" (banking-connector-svc's accepted
+	// statement, with its id, watermark, the exact reads and any statement in
+	// the window deliberately excluded).
+	BankSource             string             `json:"bank_source"`
+	BankStatementID        *string            `json:"bank_statement_id,omitempty"`
+	BankSourceWatermark    *string            `json:"bank_source_watermark,omitempty"`
+	BankSourceQuery        *string            `json:"bank_source_query,omitempty"`
+	BankExcludedStatements ExcludedStatements `json:"bank_excluded_statements"`
+	FrozenAt               time.Time          `json:"frozen_at"`
+	FrozenByPrincipalID    string             `json:"frozen_by_principal_id"`
+	SourceWatermark        *time.Time         `json:"source_watermark,omitempty"`
+	PolicyID               *string            `json:"policy_id,omitempty"`
+	CorrelationID          string             `json:"correlation_id"`
 }
 
 type PopulationLineItem struct {

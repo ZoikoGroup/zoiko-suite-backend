@@ -271,7 +271,7 @@ func TestBookSide_ManyToOneMatchAccountsForEachJournal(t *testing.T) {
 	ja, jb := uuid.New().String(), uuid.New().String()
 	line := seedLineInCurrency(t, sc.tenantID, sc.leID, sc.acctID, sc.date, "EUR", exact.Must("1000"))
 	_, _, err := testStore.FreezePopulation(context.Background(), sc.tenantID, sc.run.RunID, "freezer-1", newCorr(),
-		book(bookItem(ja, "400"), bookItem(jb, "600")))
+		book(bookItem(ja, "400"), bookItem(jb, "600")), nil)
 	require.NoError(t, err)
 	require.NoError(t, testStore.ProposeMultiMatch(sc.ctx, sc.tenantID, line.StatementLineID, []domain.JournalAllocation{
 		{JournalID: ja, NetAmount: exact.Must("400")}, {JournalID: jb, NetAmount: exact.Must("600")}}, "maker-1"))

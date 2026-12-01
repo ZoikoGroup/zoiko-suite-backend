@@ -35,6 +35,7 @@ import (
 	"zoiko.io/bank-reconciliation-svc/internal/accountregistry"
 	"zoiko.io/bank-reconciliation-svc/internal/authz"
 	"zoiko.io/bank-reconciliation-svc/internal/banking"
+	"zoiko.io/bank-reconciliation-svc/internal/bankpop"
 	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
 	"zoiko.io/bank-reconciliation-svc/internal/close"
 	"zoiko.io/bank-reconciliation-svc/internal/config"
@@ -237,7 +238,10 @@ func main() {
 	h := handler.New(pgStore, authzClient, ledgerClient, bankingClient, closeClient, log).
 		WithBookSource(bookpop.NewHTTPSource(cfg.LedgerServiceURL)).
 		// BR-11a: BNK-01 (treasury-svc) says which entity owns a bank account.
-		WithAccountRegistry(accountregistry.NewHTTPRegistry(cfg.TreasuryServiceURL))
+		WithAccountRegistry(accountregistry.NewHTTPRegistry(cfg.TreasuryServiceURL)).
+		// BR-11b: the BANK side, from this service's register (legacy) or from
+		// BNK-03's accepted statements (bnk03), per BANK_SIDE_SOURCE.
+		WithBankSide(cfg.BankSideSource, bankpop.NewHTTPSource(cfg.BankingConnectorURL))
 	handler.RegisterRoutes(r, h)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────

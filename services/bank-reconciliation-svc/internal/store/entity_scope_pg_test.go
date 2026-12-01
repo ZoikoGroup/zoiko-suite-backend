@@ -105,7 +105,7 @@ func TestEntityScope_FreezeRefusesAMisScopedLegacyLine(t *testing.T) {
 	_, _ = conn.Exec(context.Background(), `RESET session_replication_role`)
 	require.NoError(t, err)
 
-	_, _, err = testStore.FreezePopulation(context.Background(), tenantID, run.RunID, "freezer-1", newCorr(), emptyBook())
+	_, _, err = testStore.FreezePopulation(context.Background(), tenantID, run.RunID, "freezer-1", newCorr(), emptyBook(), nil)
 	require.ErrorIs(t, err, domain.ErrEntityScopeMismatch)
 }
 

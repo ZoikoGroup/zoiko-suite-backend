@@ -74,6 +74,11 @@ type stubStore struct {
 	cashAccount string
 	resolveErr  error
 	frozenBook  *domain.BookPopulation
+	// BR-11b: the BANK side FreezePopulation was handed (nil in legacy mode),
+	// and the gl_cash_account_code / bank account GetRun's run reports.
+	frozenBank     *domain.BankPopulation
+	runCashAccount *string
+	runBankAccount string
 
 	// BR-02c: reconciling-item stub controls and recordings.
 	recErr           error
@@ -347,11 +352,13 @@ func (s *stubStore) GetRun(_ context.Context, _, _ string) (*domain.Reconciliati
 	if s.getRunErr != nil {
 		return nil, s.getRunErr
 	}
-	return &domain.ReconciliationRun{RunID: "run-1", Status: domain.RunStatusDraft, LegalEntityID: "e1", StatementDate: "2024-08-15", PopulationID: s.runPopulationID}, nil
+	return &domain.ReconciliationRun{RunID: "run-1", Status: domain.RunStatusDraft, LegalEntityID: "e1", StatementDate: "2024-08-15", PopulationID: s.runPopulationID,
+		BankAccountID: s.runBankAccount, GLCashAccountCode: s.runCashAccount}, nil
 }
-func (s *stubStore) FreezePopulation(_ context.Context, _, _, _, _ string, book *domain.BookPopulation) (*domain.ReconciliationPopulation, bool, error) {
+func (s *stubStore) FreezePopulation(_ context.Context, _, _, _, _ string, book *domain.BookPopulation, bank *domain.BankPopulation) (*domain.ReconciliationPopulation, bool, error) {
 	s.freezeCalls++
 	s.frozenBook = book
+	s.frozenBank = bank
 	if s.freezeErr != nil {
 		return nil, false, s.freezeErr
 	}
