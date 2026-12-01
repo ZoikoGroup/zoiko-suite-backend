@@ -17,6 +17,16 @@ func contentCount(o interface {
 	return o.countAs(cTenantA, `SELECT count(*) FROM eventing_outbox WHERE `+where)
 }
 
+// dataCarries counts integration events whose DATA member contains s. Payload values (an amount such as
+// "10.5") are checked over data only: every envelope carries a wall-clock `time` with nine fractional digits, so
+// a run that lands on ":10.5xx" would otherwise match "10.5" inside the timestamp and fail with no leak at all.
+// Secrets and identifiers stay checked over the whole envelope, where no timestamp can contain them.
+func dataCarries(o interface {
+	countAs(string, string, ...any) int
+}, s string) int {
+	return contentCount(o, `event_type LIKE '%integration%' AND (convert_from(payload, 'UTF8')::jsonb->'data')::text LIKE '%`+s+`%'`)
+}
+
 func TestEvents_OutboundAndCallbackEventsHoldNoSecretsOrPayloadValues(t *testing.T) {
 	o := newObEnv(t)
 	c := o.cbReady(t)
@@ -37,10 +47,18 @@ func TestEvents_OutboundAndCallbackEventsHoldNoSecretsOrPayloadValues(t *testing
 		}
 	}
 	// and what they must never carry
-	for _, never := range []string{obKey, pgCBSecret, "10.00", "evt-secret-id", "evt-bad", "wrong-secret", "GBP"} {
+	for _, never := range []string{obKey, pgCBSecret, "evt-secret-id", "evt-bad", "wrong-secret", "GBP"} {
 		if n := contentCount(o, `event_type LIKE '%integration%' AND convert_from(payload, 'UTF8') LIKE '%`+never+`%'`); n != 0 {
 			t.Errorf("%d events carry %q", n, never)
 		}
+	}
+	// the amount is a payload value: data member only (see dataCarries). Positive control first, so a data check
+	// that cannot see the data member fails loudly instead of passing for the wrong reason.
+	if dataCarries(o, `attempt_id`) == 0 && dataCarries(o, `connection_id`) == 0 {
+		t.Fatal("the data check cannot see any event's data member: it would pass for the wrong reason")
+	}
+	if n := dataCarries(o, "10.00"); n != 0 {
+		t.Errorf("%d events carry %q in their data", n, "10.00")
 	}
 	// the evidence rows too
 	for _, never := range []string{obKey, pgCBSecret, "10.00", "evt-secret-id"} {
@@ -70,9 +88,18 @@ func TestEvents_InboundEventsHoldNoSecretsOrPayloadValues(t *testing.T) {
 			t.Fatalf("the check cannot see %s in any event: it would pass for the wrong reason", must)
 		}
 	}
-	for _, never := range []string{pgHMAC, "10.5", "10.50", "77.7", "evt-1", "evt-2", "acc-a"} {
+	for _, never := range []string{pgHMAC, "evt-1", "evt-2", "acc-a"} {
 		if n := contentCount(g, `event_type LIKE '%integration%' AND convert_from(payload, 'UTF8') LIKE '%`+never+`%'`); n != 0 {
 			t.Errorf("%d events carry %q", n, never)
+		}
+	}
+	// the amounts are payload values: data member only (see dataCarries), with a positive control as above
+	if dataCarries(g, `exchange_id`) == 0 && dataCarries(g, `connection_id`) == 0 {
+		t.Fatal("the data check cannot see any event's data member: it would pass for the wrong reason")
+	}
+	for _, never := range []string{"10.5", "10.50", "77.7"} {
+		if n := dataCarries(g, never); n != 0 {
+			t.Errorf("%d events carry %q in their data", n, never)
 		}
 	}
 }
