@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"zoiko.io/banking-connector-svc/internal/domain"
+	"zoiko.io/banking-connector-svc/internal/exact"
 )
 
 const statementColumns = `
@@ -61,7 +62,10 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 			tenantIDs := make([]string, len(req.Lines))
 			seqs := make([]int32, len(req.Lines))
 			postedDates := make([]time.Time, len(req.Lines))
-			amounts := make([]float64, len(req.Lines))
+			// Exact decimal text (XC-04): this went through float8[], and
+			// Postgres converts float8 to numeric with 15 significant digits,
+			// so the bank's own figures were altered on arrival.
+			amounts := make([]string, len(req.Lines))
 			currencies := make([]string, len(req.Lines))
 			descriptions := make([]string, len(req.Lines))
 			rawReferences := make([]string, len(req.Lines))
@@ -72,7 +76,7 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 				tenantIDs[i] = tenantID
 				seqs[i] = int32(i + 1)
 				postedDates[i] = line.PostedDate
-				amounts[i] = line.Amount
+				amounts[i] = line.Amount.String()
 				currencies[i] = line.Currency
 				descriptions[i] = line.Description
 				rawReferences[i] = line.RawReference
@@ -83,11 +87,11 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 					SELECT *
 					FROM unnest(
 						$1::text[], $2::text[], $3::text[], $4::int4[], $5::timestamptz[],
-						$6::float8[], $7::text[], $8::text[], $9::text[], $10::text[]
+						$6::text[], $7::text[], $8::text[], $9::text[], $10::text[]
 					) AS t(line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code)
 				), inserted AS (
 					INSERT INTO bank_statement_lines (line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code)
-					SELECT line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code
+					SELECT line_id, statement_id, tenant_id, line_seq, posted_date, amount::numeric, currency, description, raw_reference, bank_code
 					FROM input
 					RETURNING line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code, created_at
 				)
@@ -109,6 +113,13 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 				return err
 			}
 			result.Statement = s
+			if result.Lines == nil {
+				// A statement with no lines (a day with no activity) is valid
+				// evidence; its event must still carry "lines": [] as the
+				// published contract requires, never null (found by XC-04's
+				// empty-statement edge case).
+				result.Lines = []domain.StatementLine{}
+			}
 			return p.enqueueEvent(ctx, tx, "com.zoikosuite.banking.bank-statement.ingested", "banking.statement.ingested",
 				"bank-statement", s.StatementID, tenantID, "", actorPrincipalID, correlationID, result)
 		}
@@ -134,6 +145,9 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 			result.Lines = append(result.Lines, l)
 		}
 		result.Statement = s
+		if result.Lines == nil {
+			result.Lines = []domain.StatementLine{} // a replayed empty statement: [] not null, as on first ingest
+		}
 		return rows.Err()
 	})
 	if err != nil {
@@ -162,11 +176,11 @@ func loadStatementLine(ctx context.Context, tx pgx.Tx, tenantID, lineID string) 
 // assertRawEvidence refuses a caller-supplied date/amount/currency that
 // contradicts the raw line. The parameters are optional assertions; the
 // canonical insert always uses the raw values returned by loadStatementLine.
-func assertRawEvidence(line *domain.StatementLine, date *time.Time, amount *float64, currency string) error {
+func assertRawEvidence(line *domain.StatementLine, date *time.Time, amount *exact.Decimal, currency string) error {
 	if date != nil && !date.Equal(line.PostedDate) {
 		return domain.ErrTransactionEvidenceMismatch
 	}
-	if amount != nil && *amount != line.Amount {
+	if amount != nil && amount.Cmp(line.Amount) != 0 { // exact (XC-04): no float equality
 		return domain.ErrTransactionEvidenceMismatch
 	}
 	if currency != "" && !strings.EqualFold(strings.TrimSpace(currency), line.Currency) {
@@ -201,9 +215,27 @@ func (p *PgStore) notFoundOrInvalidStatement(ctx context.Context, tenantID, stat
 func (p *PgStore) ValidateStatement(ctx context.Context, tenantID, statementID, actorPrincipalID, correlationID string) error {
 	var mismatchReason string
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
-		var opening, closing float64
-		var status string
-		if err := tx.QueryRow(ctx, `SELECT opening_balance, closing_balance, status FROM bank_statements WHERE statement_id=$1 AND tenant_id=$2`, statementID, tenantID).Scan(&opening, &closing, &status); err != nil {
+		// XC-04: the guard is an exact identity, decided in SQL over the
+		// stored NUMERIC values, with no tolerance. The previous float64 sum
+		// with a 0.005 epsilon accepted real sub-cent differences (a 4-fils
+		// BHD gap) and quarantined ~3% of exactly balanced statements near
+		// 1e13-1e14. BNK-03: "balance inconsistency ... quarantines";
+		// ZS-CONTROL-001: a tolerance "never converts missing ... records
+		// into valid records". The figures are read as text for the reason.
+		var opening, closing, lineSum, expected, status string
+		var balanced bool
+		if err := tx.QueryRow(ctx, `
+			SELECT s.opening_balance::text, s.closing_balance::text, s.status,
+			       COALESCE(l.total, 0)::text,
+			       (s.opening_balance + COALESCE(l.total, 0))::text,
+			       s.opening_balance + COALESCE(l.total, 0) = s.closing_balance
+			FROM bank_statements s
+			LEFT JOIN LATERAL (
+				SELECT SUM(amount) AS total FROM bank_statement_lines
+				WHERE statement_id = s.statement_id AND tenant_id = s.tenant_id
+			) l ON true
+			WHERE s.statement_id = $1 AND s.tenant_id = $2`, statementID, tenantID).Scan(
+			&opening, &closing, &status, &lineSum, &expected, &balanced); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.ErrStatementNotFound
 			}
@@ -212,13 +244,8 @@ func (p *PgStore) ValidateStatement(ctx context.Context, tenantID, statementID, 
 		if !domain.CanValidateStatement(status) {
 			return domain.ErrInvalidStatementTransition
 		}
-		var lineSum float64
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount), 0) FROM bank_statement_lines WHERE statement_id=$1 AND tenant_id=$2`, statementID, tenantID).Scan(&lineSum); err != nil {
-			return err
-		}
-		const epsilon = 0.005 // half a cent — floating-point tolerance, not a business allowance
-		if diff := opening + lineSum - closing; diff > epsilon || diff < -epsilon {
-			mismatchReason = fmt.Sprintf("opening_balance (%.2f) + sum(lines) (%.2f) = %.2f does not equal closing_balance (%.2f)", opening, lineSum, opening+lineSum, closing)
+		if !balanced {
+			mismatchReason = fmt.Sprintf("opening_balance (%s) + sum(lines) (%s) = %s does not equal closing_balance (%s)", opening, lineSum, expected, closing)
 			tag, err := tx.Exec(ctx, `UPDATE bank_statements SET status='QUARANTINED', quarantine_reason=$3 WHERE statement_id=$1 AND tenant_id=$2 AND status='RECEIVED'`, statementID, tenantID, mismatchReason)
 			if err != nil {
 				return err

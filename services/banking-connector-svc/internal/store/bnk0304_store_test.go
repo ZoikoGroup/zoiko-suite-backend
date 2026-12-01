@@ -2,10 +2,12 @@ package store_test
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
 	"zoiko.io/banking-connector-svc/internal/domain"
+	"zoiko.io/banking-connector-svc/internal/exact"
 	"zoiko.io/banking-connector-svc/internal/middleware"
 	"zoiko.io/banking-connector-svc/internal/store"
 )
@@ -37,8 +39,8 @@ func TestBNK03_IngestStatement_IdempotentOnContentHash(t *testing.T) {
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(),
 		ContentHash: "hash-abc", SourceID: "src-1", ImportBatchID: "batch-1",
 		Lines: []domain.StatementLineIn{
-			{PostedDate: time.Now(), Amount: 100.50, Currency: "USD", Description: "deposit"},
-			{PostedDate: time.Now(), Amount: -20.00, Currency: "USD", Description: "fee"},
+			{PostedDate: time.Now(), Amount: exact.Must("100.50"), Currency: "USD", Description: "deposit"},
+			{PostedDate: time.Now(), Amount: exact.Must("-20.00"), Currency: "USD", Description: "fee"},
 		},
 	}
 
@@ -75,8 +77,8 @@ func TestBNK03_StatementLifecycle_CAS_Transitions(t *testing.T) {
 
 	result, err := s.IngestStatement(ctx, "tenant-bnk03-b", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-lifecycle",
-		OpeningBalance: 0, ClosingBalance: 10,
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 10, Currency: "USD"}},
+		OpeningBalance: exact.Must("0"), ClosingBalance: exact.Must("10"),
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("10"), Currency: "USD"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)
@@ -137,10 +139,10 @@ func TestBNK03_ValidateStatement_MatchingBalance_ValidatesCleanly(t *testing.T) 
 
 	result, err := s.IngestStatement(ctx, "tenant-bnk03-balance-ok", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-balance-ok",
-		OpeningBalance: 1000.00, ClosingBalance: 1080.50,
+		OpeningBalance: exact.Must("1000.00"), ClosingBalance: exact.Must("1080.50"),
 		Lines: []domain.StatementLineIn{
-			{PostedDate: time.Now(), Amount: 100.50, Currency: "USD", Description: "deposit"},
-			{PostedDate: time.Now(), Amount: -20.00, Currency: "USD", Description: "fee"},
+			{PostedDate: time.Now(), Amount: exact.Must("100.50"), Currency: "USD", Description: "deposit"},
+			{PostedDate: time.Now(), Amount: exact.Must("-20.00"), Currency: "USD", Description: "fee"},
 		},
 	}, "auditor-1", "")
 	if err != nil {
@@ -174,9 +176,9 @@ func TestBNK03_ValidateStatement_BrokenBalance_AutoQuarantines(t *testing.T) {
 
 	result, err := s.IngestStatement(ctx, "tenant-bnk03-balance-bad", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-balance-bad",
-		OpeningBalance: 1000.00, ClosingBalance: 5000.00, // deliberately wrong — lines don't reconcile to this
+		OpeningBalance: exact.Must("1000.00"), ClosingBalance: exact.Must("5000.00"), // deliberately wrong — lines don't reconcile to this
 		Lines: []domain.StatementLineIn{
-			{PostedDate: time.Now(), Amount: 100.50, Currency: "USD", Description: "deposit"},
+			{PostedDate: time.Now(), Amount: exact.Must("100.50"), Currency: "USD", Description: "deposit"},
 		},
 	}, "auditor-1", "")
 	if err != nil {
@@ -216,7 +218,7 @@ func TestBNK03_StatementLines_AreAppendOnly(t *testing.T) {
 	connID := seedConnection(t, ctx, s, "tenant-bnk03-c")
 	result, err := s.IngestStatement(ctx, "tenant-bnk03-c", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-lines",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 5, Currency: "USD", Description: "orig"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("5"), Currency: "USD", Description: "orig"}},
 	}, "auditor-1", "")
 	if err != nil || len(result.Lines) != 1 {
 		t.Fatalf("ingest: lines=%d err=%v", len(result.Lines), err)
@@ -250,7 +252,7 @@ func TestBNK04_NormalizeTransaction_ActiveLineUniqueness(t *testing.T) {
 
 	result, err := s.IngestStatement(ctx, "tenant-bnk04-a", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-normalize",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 250, Currency: "USD", Description: "wire in", BankCode: "WIRE-IN-CODE"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("250"), Currency: "USD", Description: "wire in", BankCode: "WIRE-IN-CODE"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)
@@ -324,7 +326,7 @@ func TestBNK04_CanonicalTransaction_SupersededIsImmutable(t *testing.T) {
 
 	result, err := s.IngestStatement(ctx, "tenant-bnk04-b", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-immutable",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 75, Currency: "USD", BankCode: "MISC-CODE"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("75"), Currency: "USD", BankCode: "MISC-CODE"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)
@@ -380,7 +382,7 @@ func TestBNK04_ApproveMappingException_RejectsSelfApproval(t *testing.T) {
 	connID := seedConnection(t, ctx, s, "tenant-bnk04-c")
 	result, err := s.IngestStatement(ctx, "tenant-bnk04-c", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-exception",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 42, Currency: "USD", Description: "unknown code"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("42"), Currency: "USD", Description: "unknown code"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)
@@ -442,7 +444,7 @@ func TestBNK04_NormalizeTransaction_KnownCode_NormalizesAutomatically(t *testing
 
 	result, err := s.IngestStatement(ctx, "tenant-bnk04-map-known", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-map-known",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 500, Currency: "USD", Description: "payroll", BankCode: "ACH-CREDIT"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("500"), Currency: "USD", Description: "payroll", BankCode: "ACH-CREDIT"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)
@@ -479,7 +481,7 @@ func TestBNK04_NormalizeTransaction_UnknownCode_AutoQuarantines(t *testing.T) {
 
 	result, err := s.IngestStatement(ctx, "tenant-bnk04-map-unknown", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-map-unknown",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 999, Currency: "USD", Description: "mystery", BankCode: "XYZ-UNKNOWN"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("999"), Currency: "USD", Description: "mystery", BankCode: "XYZ-UNKNOWN"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)
@@ -547,8 +549,8 @@ func TestBNK03_ReprocessQuarantinedStatement_AllowsOnlyNarrowReset(t *testing.T)
 	connID := seedConnection(t, ctx, s, "tenant-bnk03-reprocess")
 	result, err := s.IngestStatement(ctx, "tenant-bnk03-reprocess", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-reprocess",
-		OpeningBalance: 100, ClosingBalance: 999,
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 10, Currency: "USD"}},
+		OpeningBalance: exact.Must("100"), ClosingBalance: exact.Must("999"),
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("10"), Currency: "USD"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)
@@ -594,7 +596,7 @@ func TestBNK03_ListStatements_ReturnsIngestionEvidence(t *testing.T) {
 	result, err := s.IngestStatement(ctx, "tenant-bnk03-evidence", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(),
 		ContentHash: "hash-evidence", SourceID: "src-42", ImportBatchID: "batch-42",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 1, Currency: "USD"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("1"), Currency: "USD"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)
@@ -633,7 +635,7 @@ func TestBNK03_IngestStatement_BatchPersistsEveryLine(t *testing.T) {
 	for i := range lines {
 		lines[i] = domain.StatementLineIn{
 			PostedDate:  time.Now().UTC().Add(time.Duration(i) * time.Minute),
-			Amount:      float64(i + 1),
+			Amount:      exact.Must(strconv.Itoa(i + 1)),
 			Currency:    "USD",
 			Description: "line",
 		}
@@ -650,7 +652,7 @@ func TestBNK03_IngestStatement_BatchPersistsEveryLine(t *testing.T) {
 		t.Fatalf("expected %d created lines, got created=%v count=%d", lineCount, first.Created, len(first.Lines))
 	}
 	for i, line := range first.Lines {
-		if line.LineSeq != i+1 || line.Amount != float64(i+1) {
+		if line.LineSeq != i+1 || line.Amount.Cmp(exact.Must(strconv.Itoa(i+1))) != 0 {
 			t.Fatalf("line %d persisted out of order or with the wrong amount: %+v", i, line)
 		}
 	}
@@ -664,7 +666,7 @@ func TestBNK03_IngestStatement_BatchPersistsEveryLine(t *testing.T) {
 	}
 }
 
-func floatPtr(v float64) *float64    { return &v }
+func decPtr(v string) *exact.Decimal { d := exact.Must(v); return &d }
 func timePtr(v time.Time) *time.Time { return &v }
 
 // TestBNK04_NormalizeTransaction_UsesRawEvidenceAndRejectsMismatch proves a
@@ -686,7 +688,7 @@ func TestBNK04_NormalizeTransaction_UsesRawEvidenceAndRejectsMismatch(t *testing
 	posted := time.Date(2026, 10, 1, 12, 30, 0, 0, time.UTC)
 	result, err := s.IngestStatement(ctx, "tenant-bnk04-raw", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: posted, ContentHash: "hash-raw",
-		Lines: []domain.StatementLineIn{{PostedDate: posted, Amount: 123.45, Currency: "EUR", BankCode: "RAW-CODE"}},
+		Lines: []domain.StatementLineIn{{PostedDate: posted, Amount: exact.Must("123.45"), Currency: "EUR", BankCode: "RAW-CODE"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)
@@ -700,7 +702,7 @@ func TestBNK04_NormalizeTransaction_UsesRawEvidenceAndRejectsMismatch(t *testing
 		t.Fatalf("expected date mismatch, got %v", err)
 	}
 	if _, err := s.NormalizeTransaction(ctx, domain.NormalizeTransactionParams{
-		TenantID: "tenant-bnk04-raw", StatementLineID: lineID, Amount: floatPtr(999.99), ActorPrincipalID: "ops-1",
+		TenantID: "tenant-bnk04-raw", StatementLineID: lineID, Amount: decPtr("999.99"), ActorPrincipalID: "ops-1",
 	}); err != domain.ErrTransactionEvidenceMismatch {
 		t.Fatalf("expected amount mismatch, got %v", err)
 	}
@@ -710,7 +712,7 @@ func TestBNK04_NormalizeTransaction_UsesRawEvidenceAndRejectsMismatch(t *testing
 		t.Fatalf("expected currency mismatch, got %v", err)
 	}
 
-	sameDate, sameAmount := posted, 123.45
+	sameDate, sameAmount := posted, exact.Must("123.45")
 	norm, err := s.NormalizeTransaction(ctx, domain.NormalizeTransactionParams{
 		TenantID: "tenant-bnk04-raw", StatementLineID: lineID, TransactionDate: &sameDate, Amount: &sameAmount,
 		Currency: "eur", Counterparty: "Acme", ActorPrincipalID: "ops-1",
@@ -719,13 +721,13 @@ func TestBNK04_NormalizeTransaction_UsesRawEvidenceAndRejectsMismatch(t *testing
 		t.Fatalf("normalize with exact evidence: %+v err=%v", norm, err)
 	}
 	txn := norm.Transaction
-	if !txn.TransactionDate.Equal(posted) || txn.Amount != 123.45 || txn.Currency != "EUR" {
+	if !txn.TransactionDate.Equal(posted) || txn.Amount.Cmp(exact.Must("123.45")) != 0 || txn.Currency != "EUR" {
 		t.Fatalf("canonical transaction did not use raw line evidence: %+v", txn)
 	}
 
 	if _, err := s.ReNormalizeTransaction(ctx, domain.ReNormalizeTransactionParams{
 		TenantID: "tenant-bnk04-raw", PriorTransactionID: txn.TransactionID, Category: "CORRECTED",
-		Amount: floatPtr(1), ActorPrincipalID: "ops-2",
+		Amount: decPtr("1"), ActorPrincipalID: "ops-2",
 	}); err != domain.ErrTransactionEvidenceMismatch {
 		t.Fatalf("expected re-normalize amount mismatch, got %v", err)
 	}
@@ -735,7 +737,7 @@ func TestBNK04_NormalizeTransaction_UsesRawEvidenceAndRejectsMismatch(t *testing
 	if err != nil {
 		t.Fatalf("re-normalize: %v", err)
 	}
-	if !corrected.TransactionDate.Equal(posted) || corrected.Amount != 123.45 || corrected.Currency != "EUR" {
+	if !corrected.TransactionDate.Equal(posted) || corrected.Amount.Cmp(exact.Must("123.45")) != 0 || corrected.Currency != "EUR" {
 		t.Fatalf("re-normalization changed raw evidence: %+v", corrected)
 	}
 }
@@ -752,7 +754,7 @@ func TestBNK04_ApproveMappingException_UsesRawEvidence(t *testing.T) {
 	posted := time.Date(2026, 9, 15, 8, 0, 0, 0, time.UTC)
 	result, err := s.IngestStatement(ctx, "tenant-bnk04-approve-raw", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: posted, ContentHash: "hash-approve-raw",
-		Lines: []domain.StatementLineIn{{PostedDate: posted, Amount: 77.77, Currency: "GBP", BankCode: "UNMAPPED-RAW"}},
+		Lines: []domain.StatementLineIn{{PostedDate: posted, Amount: exact.Must("77.77"), Currency: "GBP", BankCode: "UNMAPPED-RAW"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)
@@ -767,7 +769,7 @@ func TestBNK04_ApproveMappingException_UsesRawEvidence(t *testing.T) {
 
 	if _, err := s.ApproveMappingException(ctx, domain.ApproveMappingExceptionParams{
 		TenantID: "tenant-bnk04-approve-raw", ExceptionID: exc.ExceptionID, Category: "MISC",
-		Amount: floatPtr(1), ApproverPrincipalID: "ops-2",
+		Amount: decPtr("1"), ApproverPrincipalID: "ops-2",
 	}); err != domain.ErrTransactionEvidenceMismatch {
 		t.Fatalf("expected approval amount mismatch, got %v", err)
 	}
@@ -779,7 +781,7 @@ func TestBNK04_ApproveMappingException_UsesRawEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	if !txn.TransactionDate.Equal(posted) || txn.Amount != 77.77 || txn.Currency != "GBP" {
+	if !txn.TransactionDate.Equal(posted) || txn.Amount.Cmp(exact.Must("77.77")) != 0 || txn.Currency != "GBP" {
 		t.Fatalf("approved canonical transaction did not use raw evidence: %+v", txn)
 	}
 }

@@ -560,14 +560,29 @@ listed gap remains; **Missing** = no route or no callable path.
   reconciliation match used the prior canonical version. A correction can
   leave a certified BNK-05 match pointing at the old fact with no signal to
   re-run.
-- **A26. Money is `float64` in the domain/API.** The database stores
-  `NUMERIC(18,4)`, but `StatementLine`, `CanonicalTransaction`,
-  `BankStatement`, the request types and BNK-05's client all use `float64`.
-  The balance check uses a half-cent epsilon. This is deterministic enough
-  for the current tests, but it is not exact decimal arithmetic, and the
-  spec's “control totals”/“deterministic/replayable” NFRs (table 21/25) are
-  better served by integer minor units or a decimal type. This is a
-  cross-cutting decision, not a one-file patch.
+- **A26. Money was `float64` in the domain/API. — Closed 2026-12-01 (XC-04,
+  `docs/architecture/phase3-financial-engine-tracker.md`).** Was: every
+  BNK-03/04 money field was `float64`; ingestion cast line amounts through
+  `float8[]` (Postgres keeps 15 significant digits: 98,765,432,109,876.53 was
+  stored as …876.50); `NUMERIC(18,4)` rounded a fifth decimal (0.00001 stored
+  as 0.0000; 12345678901234.5678 and .56781 both as .5680); and the balance
+  guard summed floats within a 0.005 epsilon, which ACCEPTED real sub-cent
+  differences (4 fils on a BHD statement, 0.0049 on a 4-dp feed) and
+  QUARANTINED about 3% of exactly balanced statements near 1e13-1e14 (6,068
+  of 200,000 simulated). Now: `internal/exact.Decimal` on every statement,
+  line, canonical-transaction and assertion type; ingestion sends exact text;
+  `ValidateStatement` decides `opening + SUM(lines) = closing` in SQL, exactly,
+  with no tolerance, and quarantines with the exact figures; migration 013
+  widens the four money columns to `NUMERIC` bounded by a CHECK (<= 12 dp,
+  < 1e26) with a minimum-scale-4 trigger (B10); the accepted/ingested events
+  carry every digit; three `bank-statement.ingested` balance fields inferred as
+  `integer` are corrected to `number`. Also fixed: an empty statement's
+  ingest result and event had `"lines": null`, violating the event contract.
+  Tests: `internal/store/exact_statement_test.go` (red first for the
+  predicted reasons; edge cases: empty, overdrawn, 2,000 tiny lines,
+  malformed numbers, replay, event digits, exact assertion, rollback; the
+  review report SQL); mutation check (a 0.005 tolerance put back fails three
+  tests). Existing rows: report only (B12).
 
 ## B. Bounded decisions and what this pass changed
 
@@ -628,6 +643,35 @@ listed gap remains; **Missing** = no route or no callable path.
   implementation names (`banking.transaction.normalized`) rather than the
   spec's CamelCase facts. Changing either is a cross-service contract
   change, not a local fix.
+
+- **B10. `NUMERIC` + CHECK with a minimum scale of four (XC-04).** The same
+  choice as general-ledger-svc 000037 / bank-reconciliation-svc 000016, except
+  the trigger pads to FOUR decimals, not two, because `NUMERIC(18,4)` printed
+  four and the list/population endpoints and the population watermark digest
+  are built from `amount::text`: every amount with <= 4 decimals reads back
+  byte-identically, and only values the old column destroyed change. The
+  down migration refuses while a value exists that `NUMERIC(18,4)` would round
+  or can't hold.
+
+- **B11. The statement guard has no tolerance (XC-04).** Opening + activity
+  = closing is an arithmetic identity for a complete statement (Banking spec
+  §9 "Statement opening + activity = closing"); any difference is a missing,
+  extra or altered line. BNK-03: "balance inconsistency ... quarantines";
+  ZS-CONTROL-001: a tolerance "never converts missing ... records into valid
+  records". So the 0.005 epsilon is gone, not narrowed.
+
+- **B12. Existing statements: report only (XC-04, user decision
+  2026-12-01).** Rows stored before migration 013 are never rewritten or
+  re-quarantined automatically ("No Silent State Change"; BNK-03
+  "Reprocessing never changes original source evidence").
+  `deployments/reports/xc04_statement_balance_identity.sql` (tested) lists
+  live statements whose stored figures fail the identity, and
+  `docs/runbooks/xc04-statement-balance-review.md` takes a person through
+  comparing each with the raw file and acting through the BNK-03 commands.
+  Also noted, not changed here: the legacy header-only route accepts a
+  statement without checking opening = closing (tracker XC-05), and the
+  BNK-03 ingest route refuses a statement with no lines, so a no-activity
+  day can only arrive through that legacy route.
 
 ## C. Cross-service contradictions
 
