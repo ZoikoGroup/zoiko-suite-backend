@@ -18,6 +18,15 @@
     },
     "tenant_id": {
       "type": "string"
+    },
+    "approved_reconciling_item_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "BR-02c: how many approved reconciling items (timing differences) this certificate relied on. Absent on events emitted before BR-02c."
+    },
+    "approved_reconciling_item_amount": {
+      "type": "number",
+      "description": "BR-02c: the exact signed total of those approved reconciling items. Absent on events emitted before BR-02c."
     }
   },
   "required": [

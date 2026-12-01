@@ -71,11 +71,21 @@ type stubStore struct {
 	// BR-02a: the cash account ResolveRunCashAccount reports ("1000" when
 	// empty), an error to return instead, and the BOOK side FreezePopulation
 	// was handed.
-	cashAccount  string
-	resolveErr   error
-	frozenBook   *domain.BookPopulation
-	freezeCalls  int
-	resolveCalls int
+	cashAccount string
+	resolveErr  error
+	frozenBook  *domain.BookPopulation
+
+	// BR-02c: reconciling-item stub controls and recordings.
+	recErr           error
+	recGetErr        error
+	recReplay        bool
+	recCalls         int
+	recLastDeclare   domain.DeclareReconcilingItemRequest
+	recLastPrincipal string
+	recLastReason    string
+	recLastFilter    domain.ReconcilingItemFilter
+	freezeCalls      int
+	resolveCalls     int
 
 	// lastListFilter records what ListStatementLines was actually asked for,
 	// so a test can assert the tenant came from the verified header rather

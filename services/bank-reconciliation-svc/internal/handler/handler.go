@@ -55,6 +55,12 @@ type Store interface {
 	PeriodReconciliationStatus(ctx context.Context, tenantID, legalEntityID, periodStart, periodEnd string) ([]domain.AccountReconciliationStatus, error)
 	FreezePopulation(ctx context.Context, tenantID, runID, principalID, correlationID string, book *domain.BookPopulation) (*domain.ReconciliationPopulation, bool, error)
 	ResolveRunCashAccount(ctx context.Context, tenantID, runID string) (string, error)
+
+	// BR-02c reconciling items.
+	DeclareReconcilingItem(ctx context.Context, tenantID, runID, principalID string, req domain.DeclareReconcilingItemRequest) (*domain.ReconcilingItem, bool, error)
+	DecideReconcilingItem(ctx context.Context, tenantID, itemID, principalID string, approve bool, reason string) (*domain.ReconcilingItem, error)
+	GetReconcilingItem(ctx context.Context, tenantID, itemID string) (*domain.ReconcilingItem, error)
+	ListReconcilingItems(ctx context.Context, tenantID string, f domain.ReconcilingItemFilter) ([]domain.ReconcilingItem, error)
 	GetPopulation(ctx context.Context, tenantID, populationID string) (*domain.ReconciliationPopulation, error)
 	AdvanceRunStatus(ctx context.Context, tenantID, runID string, from, to domain.ReconciliationRunStatus) error
 	BindPolicy(ctx context.Context, tenantID, runID, policyID string) (*domain.ReconciliationRun, error)
@@ -149,6 +155,16 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{run_id}/reperform", h.ReperformRun)
 		r.Post("/{run_id}/auto-match", h.RunAutomaticMatching)
 		r.Post("/{run_id}/bind-policy", h.BindPolicy)
+		r.Post("/{run_id}/reconciling-items", h.DeclareReconcilingItem)
+		r.Get("/{run_id}/reconciling-items", h.ListRunReconcilingItems)
+	})
+
+	// BR-02c: reconciling items (timing differences on frozen book items).
+	r.Route("/v1/reconciling-items", func(r chi.Router) {
+		r.Get("/", h.ListBankAccountReconcilingItems)
+		r.Get("/{id}", h.GetReconcilingItem)
+		r.Post("/{id}/approve", h.ApproveReconcilingItem)
+		r.Post("/{id}/reject", h.RejectReconcilingItem)
 	})
 
 	// Tolerance/materiality policies.

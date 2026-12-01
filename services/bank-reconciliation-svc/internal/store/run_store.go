@@ -758,7 +758,8 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			certRow := tx.QueryRow(ctx, `
 				SELECT certificate_id, tenant_id, legal_entity_id, bank_account_id,
 				       statement_date::text, matched_line_count, certified_by_principal_id,
-				       certified_at, correlation_id, run_id, population_id, population_version
+				       certified_at, correlation_id, run_id, population_id, population_version,
+				       approved_reconciling_item_count, approved_reconciling_item_amount
 				FROM reconciliation_certificates
 				WHERE run_id = $1 AND tenant_id = $2
 			`, runID, tenantID)
@@ -767,6 +768,7 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				&cert.StatementDate, &cert.MatchedLineCount, &cert.CertifiedByPrincipalID,
 				&cert.CertifiedAt, &cert.CorrelationID,
 				&cert.RunID, &cert.PopulationID, &cert.PopulationVersion,
+				&cert.ApprovedReconcilingItemCount, &cert.ApprovedReconcilingItemAmount,
 			); err != nil {
 				return err
 			}
@@ -833,6 +835,12 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
 				WHERE pl.population_id = $3 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
 				  AND sl.proposed_by_principal_id IS NOT NULL
+				UNION
+				-- BR-02c: declaring a reconciling item explains part of the
+				-- population, so the declarer prepared it.
+				SELECT declared_by_principal_id
+				FROM reconciling_items
+				WHERE population_id = $3 AND tenant_id = $2::uuid AND status <> 'REJECTED'
 			) p
 			WHERE principal_id IS NOT NULL AND principal_id <> ''
 		`, runID, tenantID, *run.PopulationID)
@@ -878,17 +886,34 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 		// line in this population (single-journal or many-to-one). Anything
 		// else exists only in the books (a duplicate posting, an uncleared
 		// cheque) and is unresolved exactly like an unmatched bank line.
-		var bookUnresolvedCount, bookMatchedCount int
-		if err := tx.QueryRow(ctx, matchedJournalsCTE+`
-			SELECT COUNT(*) FILTER (WHERE mj.journal_id IS NULL),
-			       COUNT(*) FILTER (WHERE mj.journal_id IS NOT NULL)
+		//
+		// BR-02c: an unmatched book item with an APPROVED (or since CLEARED)
+		// reconciling item is an explained timing difference, not an
+		// unresolved one; the certificate records how many it relied on and
+		// their total ("Pass with Approved Exceptions", ZS-CONTROL-001 §7).
+		var bookUnresolvedCount, bookMatchedCount, approvedItemCount int
+		var approvedItemText string
+		if err := tx.QueryRow(ctx, matchedJournalsCTE+`,
+			approved AS (
+				SELECT book_record_id FROM reconciling_items
+				WHERE population_id = $1 AND tenant_id = $2::uuid AND status IN ('APPROVED', 'CLEARED')
+			)
+			SELECT COUNT(*) FILTER (WHERE mj.journal_id IS NULL AND a.book_record_id IS NULL),
+			       COUNT(*) FILTER (WHERE mj.journal_id IS NOT NULL),
+			       COUNT(*) FILTER (WHERE mj.journal_id IS NULL AND a.book_record_id IS NOT NULL),
+			       COALESCE(SUM(b.amount) FILTER (WHERE mj.journal_id IS NULL AND a.book_record_id IS NOT NULL), 0)::text
 			FROM reconciliation_book_population_lines b
 			LEFT JOIN matched_journals mj ON mj.journal_id = b.journal_id
+			LEFT JOIN approved a ON a.book_record_id = b.record_id
 			WHERE b.population_id = $1 AND b.tenant_id = $2::uuid
-		`, *run.PopulationID, tenantID).Scan(&bookUnresolvedCount, &bookMatchedCount); err != nil {
+		`, *run.PopulationID, tenantID).Scan(&bookUnresolvedCount, &bookMatchedCount, &approvedItemCount, &approvedItemText); err != nil {
 			return err
 		}
 		unresolvedCount += bookUnresolvedCount
+		approvedItemAmount, err := exact.Parse(approvedItemText)
+		if err != nil {
+			return fmt.Errorf("certify run: approved reconciling item total: %w", err)
+		}
 
 		// 6. Count matched lines within the frozen population.
 		var matchedCount int
@@ -902,12 +927,16 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 		if err := mRow.Scan(&matchedCount); err != nil {
 			return err
 		}
-		matchedCount += bookMatchedCount
+		// matchedCount stays the bank lines matched: it is the certificate's
+		// matched_line_count. (BR-02a added the book side's matched items to
+		// it, which over-reported the certificate; fixed in BR-02c.) The
+		// tolerance ratio is over the whole two-sided population.
+		populationSize := unresolvedCount + matchedCount + bookMatchedCount + approvedItemCount
 
 		// 7. Policy check.
 		if run.MaxUnmatchedCount >= 0 && unresolvedCount > run.MaxUnmatchedCount {
 			// Check pct tolerance only if count check fails.
-			totalLines := unresolvedCount + matchedCount
+			totalLines := populationSize
 			if totalLines > 0 {
 				// Exact ratio (BR-01): unresolved/total as a fraction, never a
 				// float64 that 1/3 or 0.3333 can't be held in exactly.
@@ -947,6 +976,10 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				FROM reconciliation_book_population_lines b
 				LEFT JOIN matched_journals mj ON mj.journal_id = b.journal_id
 				WHERE b.population_id = $1 AND b.tenant_id = $2::uuid AND mj.journal_id IS NULL
+				  AND NOT EXISTS (
+					SELECT 1 FROM reconciling_items ri
+					WHERE ri.population_id = b.population_id AND ri.book_record_id = b.record_id
+					  AND ri.status IN ('APPROVED', 'CLEARED'))
 			)
 			SELECT COALESCE(SUM(ABS(amount)), 0)::text,
 			       COUNT(*) FILTER (WHERE currency <> $3)::int
@@ -974,22 +1007,33 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			INSERT INTO reconciliation_certificates (
 				certificate_id, tenant_id, legal_entity_id, bank_account_id, statement_date,
 				matched_line_count, certified_by_principal_id, certified_at,
-				correlation_id, run_id, population_id, population_version
-			) VALUES (gen_random_uuid(), $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+				correlation_id, run_id, population_id, population_version,
+				approved_reconciling_item_count, approved_reconciling_item_amount
+			) VALUES (gen_random_uuid(), $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 			RETURNING certificate_id, tenant_id, legal_entity_id, bank_account_id,
 			          statement_date::text, matched_line_count, certified_by_principal_id,
-			          certified_at, correlation_id, run_id, population_id, population_version
+			          certified_at, correlation_id, run_id, population_id, population_version,
+			          approved_reconciling_item_count, approved_reconciling_item_amount
 		`,
 			tenantID, run.LegalEntityID, run.BankAccountID, run.StatementDate,
 			matchedCount, certifierPrincipalID, now,
 			correlationID, runID, run.PopulationID, run.PopulationVersion,
+			approvedItemCount, approvedItemAmount,
 		)
 		if err := certRow.Scan(
 			&cert.CertificateID, &cert.TenantID, &cert.LegalEntityID, &cert.BankAccountID,
 			&cert.StatementDate, &cert.MatchedLineCount, &cert.CertifiedByPrincipalID,
 			&cert.CertifiedAt, &cert.CorrelationID,
 			&cert.RunID, &cert.PopulationID, &cert.PopulationVersion,
+			&cert.ApprovedReconcilingItemCount, &cert.ApprovedReconcilingItemAmount,
 		); err != nil {
+			return err
+		}
+
+		// 8b. BR-02c: this run's certified matches clear earlier outstanding
+		// items for the same bank account whose journal they match. Clearing
+		// is the authoritative event (§20), never a status command.
+		if err := s.clearReconcilingItems(ctx, tx, tenantID, &run, *run.PopulationID, certifierPrincipalID, correlationID); err != nil {
 			return err
 		}
 
@@ -1013,6 +1057,9 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				"bank_account_id":    run.BankAccountID,
 				"statement_date":     run.StatementDate,
 				"matched_line_count": cert.MatchedLineCount,
+				// BR-02c: the approved timing differences this certificate relied on.
+				"approved_reconciling_item_count":  cert.ApprovedReconcilingItemCount,
+				"approved_reconciling_item_amount": cert.ApprovedReconcilingItemAmount,
 			})
 	})
 	if err != nil {

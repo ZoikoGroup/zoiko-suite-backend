@@ -261,3 +261,14 @@ func TestBookSide_DownMigrationRefusesWhileTwoSidedPopulationsExist(t *testing.T
 	_, _ = conn.Exec(context.Background(), "ROLLBACK")
 	require.ErrorContains(t, err, "refusing to drop the frozen book side")
 }
+
+// matched_line_count is the bank lines matched. BR-02a added the book side's
+// matched items to it (2 bank lines + 2 book items reported 4); BR-02c fixed it.
+func TestBookSide_CertificateCountsMatchedBankLinesOnly(t *testing.T) {
+	sc := newScenario(t, 0, "0", "0")
+	sc.freezeAndMatch(t, book(bookItem(sc.j1, "5000"), bookItem(sc.j2, "-1200")))
+	cert, _, err := testStore.CertifyRun(context.Background(), sc.tenantID, sc.run.RunID, "certifier-1", newCorr())
+	require.NoError(t, err)
+	require.Equal(t, 2, cert.MatchedLineCount)
+	require.Equal(t, 0, cert.ApprovedReconcilingItemCount)
+}

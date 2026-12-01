@@ -182,7 +182,17 @@ unchanged by this fix.
   and the balance proof (BR-02b); declaring an outstanding item (deposit/cheque
   in transit) with an expected clearing date instead of absorbing it in the
   tolerance (BR-02c); payment/receipt populations (AR/AP cash facts) as further
-  sides. Original finding, as surveyed: `FreezePopulation` reads only `statement_lines`
+  sides. **Reconciling items: closed 2026-12-01 (BR-02c).** An unmatched book
+  item can be declared a timing difference (`DEPOSIT_IN_TRANSIT` /
+  `OUTSTANDING_PAYMENT`, sign-checked) with an expected clearing date, reason
+  and evidence; another principal approves or rejects it; an approved item
+  explains its book item at certification, which records the count and exact
+  total relied on; a later run's certified match of the journal clears it
+  (migration 000020, `internal/store/reconciling_item_pg_test.go`; mutation
+  check done). Also fixed in BR-02c: BR-02a had added matched book items to
+  the certificate's `matched_line_count`, over-reporting it
+  (`TestBookSide_CertificateCountsMatchedBankLinesOnly`). Original finding, as
+  surveyed: `FreezePopulation` reads only `statement_lines`
   for the run's bank account and date. `verifyJournalMatches` verifies one
   caller-supplied journal at a time and only when a match is attempted; there
   is no ledger cash population, no payment/receipt population, no opening or
@@ -674,6 +684,40 @@ unchanged by this fix.
   carries the account to the new run. The freezing principal needs
   `GL_CONTROL_POPULATION_READ` on the entity (403 `book_source_forbidden`
   otherwise); that action is not yet seeded in authorization-svc.
+
+- **B16. Reconciling items are BOOK-side only.** A timing difference is
+  something already in the ledger the bank hasn't processed: a deposit in
+  transit or an outstanding cheque/transfer. A bank-only item (a fee or
+  interest not yet booked) is not a timing item; it needs a correcting
+  posting (ZS-CONTROL-001 §20: "Clearance requires authoritative correction
+  ... not manual status-only closure"), so it stays an exception.
+
+- **B17. Clearing is authoritative, never a command.** There is no "clear"
+  endpoint. An APPROVED item becomes CLEARED only when a later run for the
+  same bank account certifies a match of its journal to a bank line (§20).
+  A match alone doesn't clear it; certification does, so an unmatched line
+  can't leave a cleared item behind.
+
+- **B18. Amounts come from evidence; the category must agree with the
+  sign.** The declaration has no amount field (an extra field is refused):
+  amount, currency, journal and date are copied from the frozen book item
+  (§10: a manual action "cannot hide amount difference"). A deposit in
+  transit must be positive, an outstanding payment negative, enforced in Go
+  and by a CHECK. The declared facts are immutable (trigger), the lifecycle
+  only moves PENDING_APPROVAL -> APPROVED | REJECTED -> (APPROVED) CLEARED,
+  nothing is deleted, and every transition is in the append-only
+  `reconciling_item_transitions`.
+
+- **B19. Maker-checker, aging derived, overdue doesn't un-approve.** The
+  declarer can't approve or reject (also a CHECK) and counts as a preparer,
+  so can't certify the run. `days_outstanding` and `overdue` are computed on
+  read, never stored over the status (§7: derived signals "never overwrite
+  authoritative states"). An approved item past its expected clearing date
+  still explains its own run's book item; acting on overdue items
+  (escalation, carry-forward "under authority" with a next review date, §20)
+  and using open items in the balance proof are BR-02b. New actions
+  `BANKREC_RECONCILING_ITEM_DECLARE` / `BANKREC_RECONCILING_ITEM_APPROVE` are
+  not yet seeded in authorization-svc (like XC-03).
 
 ## C. Duplication vs. genuine difference
 

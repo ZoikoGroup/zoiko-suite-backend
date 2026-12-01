@@ -118,6 +118,10 @@ type ReconciliationCertificate struct {
 	RunID             *string `json:"run_id,omitempty"`
 	PopulationID      *string `json:"population_id,omitempty"`
 	PopulationVersion int     `json:"population_version,omitempty"`
+	// BR-02c: the approved reconciling items (timing differences) this
+	// certificate relied on, and their exact total. Zero on older certificates.
+	ApprovedReconcilingItemCount  int           `json:"approved_reconciling_item_count"`
+	ApprovedReconcilingItemAmount exact.Decimal `json:"approved_reconciling_item_amount"`
 }
 
 // EvidenceConflict records a discrepancy between bank-reconciliation-svc's
