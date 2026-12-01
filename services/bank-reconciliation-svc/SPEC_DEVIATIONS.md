@@ -474,14 +474,33 @@ unchanged by this fix.
   insert loop is the clearest candidate for `CopyFrom`/batch insert; the
   certification aggregates are the clearest candidate for one query.
 
-- **A16. Amounts are `float64`, not exact.** `statement_lines.amount` is
-  `NUMERIC(18,2)`, but the domain uses `float64` and `FreezePopulation`
-  computes cents with `math.Round(amount * 100)`. Policy thresholds are
-  `float64` too, and certification converts `max_unresolved_amount` to cents
-  the same way. Values above the exact integer range (or repeated arithmetic)
-  can lose a cent; the `financial-control-svc` and `reconciliation-engine-svc`
-  patterns use exact decimal/rational arithmetic. The NFR asks for
-  deterministic population reproduction and exact control totals.
+- **A16. Amounts were `float64`, not exact. — Closed 2026-12-01 (BR-01,
+  `docs/architecture/phase3-financial-engine-tracker.md`).** Was: the domain,
+  the GL and banking clients and the policy thresholds were `float64`;
+  matching compared `math.Round(x*100)` cents; `statement_lines.amount` was
+  `NUMERIC(18,2)`, which ROUNDED a 3-decimal amount on write; the frozen
+  population total and row hashes were built from float cents; certification
+  compared `ROUND(amount*100)` with `MaxUnresolvedAmount*100`. Proven defects
+  (tests named below failed on the old code): 1.234 vs 1.231 BHD reconciled;
+  98,765,432,109,876.53 vs .54 reconciled; 1.234 BHD stored as 1.23; a frozen
+  total one cent off the rows it froze; a run certified one cent over its
+  limit. Now:
+  - `internal/exact.Decimal` (exact, signed, <= 12 dp, < 1e26, JSON number in
+    and out, never through float64) everywhere money or a policy ratio is held
+    (B9).
+  - Matching (journal, multi-journal, canonical) compares exact values; the
+    unmatched ratio is an exact fraction; the exposure is an exact `NUMERIC`
+    sum compared with the run's pinned exact limit.
+  - Migration 000016: `statement_lines.amount` is `NUMERIC` bounded by a CHECK
+    (<= 12 dp, < 1e26), keeping each value's own scale (B10).
+  - Migrations 000017/000018: exact evidence columns beside the legacy cents,
+    plus `hash_version` (B11).
+  Tests: `internal/handler/exact_money_test.go`,
+  `internal/store/exact_money_pg_test.go` (integration),
+  `internal/domain/population_hash_test.go`, `internal/exact/decimal_test.go`,
+  `internal/ledger/cash_movement_test.go`. Still open and tracked separately:
+  a statement line's decimals aren't checked against its currency's minor
+  units (BR-01b).
 
 ## B. Interpretations and decisions a reviewer may want to reverse
 
@@ -571,6 +590,33 @@ unchanged by this fix.
   certificate read (A4/A13) would show an apparently current certificate for a
   superseded run. A reviewer may want an explicit `SUPERSEDED` certificate
   state or a `superseded_by_certificate_id` reference.
+
+- **B9. A service-local exact decimal type, not `_contract`'s
+  `MoneyDecimal`.** `internal/exact.Decimal` is general-ledger-svc's
+  `domain.Amount` (the platform's proven exact money type) made signed, since
+  a statement line is negative for money out. `_contract/types.MoneyDecimal`
+  was rejected: its `Value()` writes `FloatString(12)`, so 100.50 would be
+  stored as `100.500000000000` (breaking 000016's byte-identical read-back);
+  its JSON form is a string, which would change the API and the `ingested`
+  event from a number to a string; and its parser accepts fractions such as
+  "1/3". A reviewer may prefer fixing `MoneyDecimal` and adopting it platform
+  wide.
+
+- **B10. `NUMERIC` bounded by a CHECK, not `NUMERIC(38,12)`.** Same choice as
+  general-ledger-svc 000037: a typmod pads every value to 12 places on output,
+  changing the text of every existing amount the API, events and evidence are
+  built from. A trigger keeps the old two-decimal minimum (80 -> 80.00).
+
+- **B11. Legacy cents kept beside exact evidence, never backfilled.** Frozen
+  evidence is append-only, so 000017/000018 add `total_amount`, `amount` and
+  `net_amount` rather than rewriting the `*_cents` columns. Rows recorded
+  before BR-01 keep only their cents (backfilling cents/100 would present a
+  float-derived figure as exact). New rows still get cents, but only when
+  exact; a 3-decimal amount gets NULL, and the API's `*_cents` field is then
+  null. `hash_version` records which recipe produced each population and row
+  hash: 1 = cents (`HashPopulationLinesV1`, kept so old evidence can still
+  be verified), 2 = exact canonical text. Nothing re-verifies a stored hash
+  yet (A8/A13).
 
 ## C. Duplication vs. genuine difference
 

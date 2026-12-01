@@ -1,0 +1,200 @@
+# Phase 3 — Financial / Revenue Engine: Fix Tracker
+
+The worklist for bringing the Phase 3 domain (Blueprint §07, "PHASE 3 — THE FINANCIAL
+ENGINE / REVENUE ENGINE") up to its exit criteria. Work it top to bottom, one row at a time.
+
+**Created:** 2026-11-30, branch `satyaprakash-changes`.
+**Spec basis (`docs/architecture/original_doc/`):**
+- ZoikoSuite Blueprint §07 Phase 3 (services and exit criteria)
+- Accounting Record-to-Report spec (ACC-01…ACC-18)
+- Banking, Cash & Treasury spec (BNK-01…BNK-10)
+- Procurement, Expenses & Accounts Payable spec (AP-01…AP-12)
+- Revenue, Billing & Accounts Receivable spec (AR-01…AR-10)
+
+**Code basis:** where each service's `SPEC_DEVIATIONS.md` "A." section listed a gap as
+open on 2026-11-30, it appears here. The source ref is `<service>#A<n>`.
+
+> ⚠️ SPEC_DEVIATIONS files record each service's own view of its gaps, and they can be
+> out of date. **Step 1 of every row is to reconfirm the gap against the real code.**
+> If the gap is already closed, mark the row `Done (already closed)` with the commit
+> that closed it. Don't redo the work.
+
+## Working rule
+
+For each row:
+1. Set the row to `In Progress`.
+2. **Reconfirm.** Read the handler, store and migration code. Write down what is
+   actually there.
+3. **Spec check.** Re-read the governing original_doc section. The fix must not
+   contradict it.
+4. Implement the fix for that row only.
+5. Prove it. `gofmt -w .`, `go build ./...`, `go vet ./...`, `go test ./... -count=1` in
+   every service touched, plus a test that fails before the fix and passes after.
+6. Ship the docs in the same change: update the service's `SPEC_DEVIATIONS.md` (mark the
+   A-entry closed), `asyncapi.yaml` or openapi if the contract changed, and the README row
+   if behaviour changed.
+7. Commit to `satyaprakash-changes`. Mark the row `Done` with the commit hash and a
+   one-line note on what was verified.
+
+Never start a second row before the current one is `Done`. One row per commit.
+
+**Status values:** `Not Started` · `In Progress` · `Done` · `Reconfirm` (probably already
+fixed, verify only) · `Blocked` (needs a decision; name the owner) · `Won't fix` (reason
+given)
+
+---
+
+## Exit-criteria scoreboard (Blueprint Phase 3)
+
+| # | Exit criterion | Today | Rows that close it |
+|---|---|---|---|
+| E1 | Journal integrity proven | Mostly met | P4 |
+| E2 | AP / AR workflows governed | Partial: AP never audited | P7 |
+| E3 | No duplicate financial action on retry | **Not met** | P2 |
+| E4 | Treasury view available at entity level | **Not met:** balances are 0.00 placeholders | P3 |
+| E5 | Reconciliation event model stable | **Not met:** bank rec is one-sided | P1 |
+| E6 | Period-close controls functional | Mostly met | P4 |
+| E7 | Shadow-mode finance equivalence reporting operational | Built 2026-11-30, not verified | P8 |
+
+---
+
+## P1 — Reconciliation event model (E5): `bank-reconciliation-svc` (BNK-05)
+
+All 16 A-entries were open on 2026-11-30. Exact money (BR-01) comes first because BR-02
+compares bank amounts with GL's exact 12-decimal ledger amounts. Building that on `float64`
+would bake the error into the new code.
+
+| ID | Source | Issue | Status | Commit / note |
+|---|---|---|---|---|
+| BR-01 | bank-reconciliation-svc#A16 | Amounts are `float64` in the domain. Cents are computed with `math.Round(amount*100)`, and policy thresholds are float. `statement_lines.amount` is `NUMERIC(18,2)`, so 3-decimal currencies are rounded at insert. Money must be exact decimal end to end. | Done | This commit (2026-12-01). Exact `internal/exact.Decimal` end to end (types, GL/banking clients, matching, policy ratio and limit); migrations 000016 (statement amount), 000017 (population evidence + `hash_version`), 000018 (allocation evidence), all with refusing down migrations; hash recipe v2, v1 kept and verified. Proof: the 6 tests that failed on the old code now pass, plus guards; full unit + integration suites green; `-race` not runnable locally (32-bit cc), runs in CI. Docs: SPEC_DEVIATIONS A16 closed, B9–B11 added; `ingested` event schema `amount` corrected `integer` → `number`. Spun out XC-01, XC-02 |
+| BR-01b | split from BR-01 | Statement-line amounts aren't checked against their currency's minor units (e.g. a USD line with 3 decimals is accepted). Validate the scale against currency-registry-svc, fail-closed, as GL does. | Not Started | Split out 2026-11-30 so BR-01 stays exact-arithmetic only; adds a runtime dependency |
+| BR-02 | bank-reconciliation-svc#A1 | Reconciliation is one-sided. There is no book/ledger population and no opening/closing balance reconciliation. Only `statement_lines` are frozen. | Not Started | |
+| BR-03 | bank-reconciliation-svc#A2 | No `BankMatchGroup`. Exact, partial, many-to-one and manual match state can't be represented. | Not Started | |
+| BR-04 | bank-reconciliation-svc#A3 | `RunAutomaticMatching` is caller-sourced: the caller supplies the candidates. There is no matching engine under a versioned rule set. | Not Started | |
+| BR-05 | bank-reconciliation-svc#A5 | Four spec lifecycle states can't be reached, and result and certification state are not separate. | Not Started | |
+| BR-06 | bank-reconciliation-svc#A7 | `CompleteStatement` is a second, weaker certification path that bypasses the run's certification. | Not Started | |
+| BR-07 | bank-reconciliation-svc#A8 | Late data that arrives after freeze or certification isn't detected. | Not Started | |
+| BR-08 | bank-reconciliation-svc#A9 | Open `evidence_conflicts` don't block certification. | Not Started | |
+| BR-09 | bank-reconciliation-svc#A10 | Read endpoints don't check `BANKREC_READ`. | Not Started | |
+| BR-10 | bank-reconciliation-svc#A11 | Policy governance is self-service, and policy inputs are not validated. | Not Started | |
+| BR-11 | bank-reconciliation-svc#A12 | Entity and source scope are not enforced consistently. | Not Started | |
+| BR-12 | bank-reconciliation-svc#A13 | The reconciliation certificate and its events are thin. | Not Started | |
+| BR-13 | bank-reconciliation-svc#A14 | Concurrency and idempotency gaps outside certification. | Not Started | |
+| BR-14 | bank-reconciliation-svc#A4 | Half of the spec's query surface is missing. | Not Started | |
+| BR-15 | bank-reconciliation-svc#A6 | Manual-match evidence and approval are incomplete. | Not Started | |
+| BR-16 | bank-reconciliation-svc#A15 | N+1 query shape in `FreezePopulation`. | Not Started | |
+
+## P2 — No duplicate financial action on retry (E3)
+
+| ID | Source | Issue | Status | Commit / note |
+|---|---|---|---|---|
+| ID-01 | financial-close-svc#A11 | `Idempotency-Key` and `expected_version` coverage on ACC-06…18 commands is partial. | Not Started | |
+| ID-02 | consolidation-svc#A14 | `Idempotency-Key` is done. `expected_version` (optimistic concurrency) is still missing. | Not Started | |
+| ID-03 | intercompany-accounting-svc#A10 | `Idempotency-Key` is done. `expected_version` on lifecycle commands is still missing. | Not Started | |
+| ID-04 | — | Sweep every Phase 3 service for state-changing routes with no idempotency handling. List them here as new rows. | Not Started | |
+
+## P3 — Treasury view at entity level (E4): `treasury-svc` (BNK-01/08/09/10)
+
+| ID | Source | Issue | Status | Commit / note |
+|---|---|---|---|---|
+| TR-01 | treasury-svc#A9 | No real bank-balance source. The only writer of `cash_balances` is a 0.00 placeholder written at account registration, so every cash position sums zeros. Must consume BNK-03 statement balances. | Not Started | |
+| TR-02 | treasury-svc#A27 | Transfer liquidity is checked against that placeholder balance. | Not Started | Depends on TR-01 |
+| TR-03 | treasury-svc#A17 | Stale cash positions don't block treasury decisions. | Not Started | |
+| TR-04 | treasury-svc#A16 | `CashPositionBecameStale` fires only at calculation time, not when a position ages. | Not Started | |
+| TR-05 | treasury-svc#A23 | Transfer "Completed" means BNK-06 accepted the attempt, not that the money settled (BNK-07 finality). | Not Started | |
+| TR-06 | treasury-svc#A24 | A returned transfer that is resubmitted reuses its original payment attempt. | Not Started | |
+| TR-07 | treasury-svc#A36 | BNK-09 accepts 4 decimal places, while BNK-06 accepts 2. Precision must follow the currency. | Not Started | |
+| TR-08 | treasury-svc#A15 | Only accounts in the reporting currency are counted. There is no FX translation of other-currency balances. | Not Started | |
+| TR-09 | treasury-svc#A14 | Restricted cash is supplied by the caller, and the `restricted.cash.read` permission doesn't exist. | Not Started | |
+| TR-10 | treasury-svc#A33 | `RunFXScenario` checks the view permission, not `fx.scenario.run`. | Not Started | |
+| TR-11 | treasury-svc#A2 | Bank account `DRAFT → PENDING_VERIFICATION → ACTIVE` can't be reached. | Not Started | |
+| TR-12 | treasury-svc#A7 | Maker-checker on ownership verification has a legacy hole. | Not Started | |
+| TR-13 | treasury-svc#A3 | Account-number masking is trusted from the caller, not enforced. | Not Started | |
+| TR-14 | treasury-svc#A5 | No sensitive-read path (`bank.account.sensitive.read`, purpose, step-up or JIT). | Not Started | |
+| TR-15 | treasury-svc#A26 | The transfer subject used for approval is incomplete. | Not Started | |
+| TR-16 | treasury-svc#A28 | Transfer events and evidence are thin. | Not Started | |
+| TR-17 | treasury-svc#A31 | FX exposure population and lineage are thin. | Not Started | |
+| TR-18 | treasury-svc#A8 | Other BNK-01 contract gaps (see the entry). | Not Started | |
+| TR-19 | treasury-svc#A35 | Efficiency and transactionality items. | Not Started | |
+
+## P4 — Journal integrity and period close (E1, E6)
+
+| ID | Source | Issue | Status | Commit / note |
+|---|---|---|---|---|
+| PC-01 | general-ledger-svc#A14, financial-close-svc#A5 | The period guard is API-layer only, so a posting can race the close. | Reconfirm | Probably closed by the kernel period seal on 2026-11-28 (`KERNEL_PERIOD_SEAL_MODE=enforce` default; see financial-close-svc/SPEC_DEVIATIONS_REF05.md). Residual: a period hard-closed directly in accounting-period-svc is not sealed in GL. |
+| PC-02 | financial-close-svc#A6 | ACC-14: the close certifier is not fully separated from the preparers (partially closed). | Not Started | |
+| PC-03 | financial-close-svc#A12 | Most ACC-06…18 domain events are not emitted (partially closed). | Not Started | |
+| PC-04 | financial-close-svc#A1 | ACC-06 control run has no full lifecycle, certification or maker-checker (partially closed). | Not Started | |
+| PC-05 | financial-close-svc#A2 | ACC-06 compares live subledger totals to a period balance with no population assertion. | Not Started | |
+| PC-06 | financial-close-svc#A3 | ACC-07/08 amendments are mis-spread after recognition and bypass approval. | Not Started | |
+| PC-07 | financial-close-svc#A7 | ACC-09 allocations post on execution with no review, and drivers are static percentages (partially closed). | Not Started | |
+| PC-08 | financial-close-svc#A8 | ACC-10 FX revaluation rates and classification are asserted by the caller. | Not Started | |
+| PC-09 | financial-close-svc#A9 | ACC-17 migration accounting: remaining gaps. | Not Started | |
+| PC-10 | financial-close-svc#A10 | ACC-18 lineage is one hop and has no report-fact trace. | Not Started | |
+| PC-11 | general-ledger-svc#A3 | ACC-01 accounts have no Draft → Approved state and no approver on the record. | Not Started | |
+| PC-12 | general-ledger-svc#A7 | The backdated-hierarchy guard is an approximation with no period linkage. | Not Started | |
+| PC-13 | general-ledger-svc#A9 | Unregistered account codes are still postable (observable only). | Blocked | Cross-service enforcement decision is open |
+| PC-14 | general-ledger-svc#A12 | Parent-level balance aggregation is not defined. | Not Started | |
+
+## P5 — Consolidation baseline: `consolidation-svc` (ACC-12/13)
+
+| ID | Source | Issue | Status | Commit / note |
+|---|---|---|---|---|
+| CN-01 | consolidation-svc#A3 | No currency translation. Child balances in different currencies are summed raw and labelled `target_currency`. | Not Started | |
+| CN-02 | consolidation-svc#A6 | Run state model is RUNNING → COMPLETED inside one request. There's no Draft → … → Review → Certified/Superseded and no maker-checker. | Not Started | |
+| CN-03 | consolidation-svc#A8 | `ApplyAdjustments` isn't implemented. POSTED adjustments are never applied to a run. | Not Started | |
+| CN-04 | consolidation-svc#A4 | Inputs are live journals, not certified snapshots, and are never locked. | Not Started | |
+| CN-05 | consolidation-svc#A15 | No `Draft` adjustment state. | Not Started | |
+| CN-06 | consolidation-svc#A7 | No ownership %, NCI or effective-dated group structure. | Not Started | |
+| CN-07 | consolidation-svc#A11 | `GetGroupBalance` and `DrillEntityContribution` are partial. | Not Started | |
+| CN-08 | consolidation-svc#A12 | The snapshot signature is keyed with the tenant id. It should use the ECDSA key ring like GL and close. | Not Started | |
+
+## P6 — Intercompany: `intercompany-accounting-svc` (ACC-11)
+
+| ID | Source | Issue | Status | Commit / note |
+|---|---|---|---|---|
+| IC-01 | intercompany-accounting-svc#A2 | No `ListUnmatchedIntercompany` query as the spec names it (the unscoped-read part is closed). | Not Started | |
+
+## P7 — AP / procure-to-pay governance (E2): never audited
+
+These services have no `SPEC_DEVIATIONS.md`, so their gaps against the spec are unknown.
+Each row is an audit: produce the file, then add the gaps it finds as new rows.
+
+| ID | Scope | Issue | Status | Commit / note |
+|---|---|---|---|---|
+| AP-AUD-01 | accounts-payable-svc (AP-05/06) | No spec-deviation audit. Last touched 2026-10-09. | Not Started | |
+| AP-AUD-02 | invoice-approval-svc | Thin: create, list, get and decide only; 1 migration; untouched since 2026-09-02. Audit against the Blueprint "Invoice Approval Service" and AP-05/AP-10. | Not Started | |
+| AP-AUD-03 | purchase-request-svc (AP-02) | No spec-deviation audit. | Not Started | |
+| AP-AUD-04 | purchase-order, goods-service-receipt, supplier-financial-profile (AP-01/03/04) | No spec-deviation audit. | Not Started | |
+| AP-AUD-05 | expense-claim, payable-open-item (AP-07/08) | No spec-deviation audit. | Not Started | |
+| AP-AUD-06 | payment-proposal, payment-authorization, payment-run, supplier-recovery (AP-09…12) | No spec-deviation audit. | Not Started | |
+| AR-AUD-01 | accounts-receivable-svc (AR-01…10) | Code for all 10 specs exists in `internal/ar01…ar10`, but there's no `SPEC_DEVIATIONS.md`. | Not Started | |
+
+## P8 — Shadow Ledger (E7)
+
+| ID | Source | Issue | Status | Commit / note |
+|---|---|---|---|---|
+| SL-01 | general-ledger-svc#A22 | Shadow Ledger and Equivalence Reports were built 2026-11-30 (migration 000040) with no independent verification. Verify against Blueprint §07 Phase 3 "Shadow Ledger". | Not Started | |
+
+---
+
+## X — Cross-cutting findings raised while working rows
+
+| ID | Found in | Issue | Status | Commit / note |
+|---|---|---|---|---|
+| XC-01 | BR-01 | bank-reconciliation-svc's Docker image can't build: `go.mod` has `replace zoiko.io/eventing => ../eventing`, but docker-compose builds with the service folder as context, so `../eventing` is outside it and `go mod download` fails. Probably every service using a `../` replace has the same problem. Needs a repo-root build context or vendoring. | Not Started | Pre-existing; not caused by BR-01 |
+| XC-02 | BR-01 | `_contract/types.MoneyDecimal` (the shared ZS-DATA-001 money type, unused by any service so far) has three problems: `Value()` pads to 12 dp, JSON is a string, and the parser accepts "1/3". Every service has built its own exact type instead (GL `Amount`, bank-rec `exact.Decimal`). Decide: fix and adopt platform-wide, or retire it. | Not Started | Needs an owner decision; see bank-reconciliation-svc SPEC_DEVIATIONS B9 |
+
+## Explicitly not on this tracker
+
+- general-ledger-svc#A10, #A11: spec negative paths that have no counterpart because
+  there is no delete and no activate route. Nothing to fix.
+- general-ledger-svc#A13: routes follow house style. That's a style decision, not a gap.
+- treasury-svc#A37: a note on the REF-03 registry mode, already rolled out.
+
+## Change log
+
+| Date | Change |
+|---|---|
+| 2026-11-30 | Tracker created from Blueprint Phase 3, the four detailed specs, and open A-entries in the services' SPEC_DEVIATIONS files. |
+| 2026-12-01 | BR-01 Done. BR-01b split out. XC-01 and XC-02 added. |

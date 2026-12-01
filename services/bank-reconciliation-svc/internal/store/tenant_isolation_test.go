@@ -45,6 +45,7 @@ import (
 	"zoiko.io/eventing/contracttest"
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
 	"zoiko.io/bank-reconciliation-svc/internal/store"
 )
@@ -207,7 +208,7 @@ func setupIsolationFixture(t *testing.T, tenantLabel string) lineFixture {
 		LegalEntityID:   f.entityID,
 		BankAccountID:   f.bankAccountID,
 		StatementDate:   time.Now().UTC().Truncate(24 * time.Hour),
-		Amount:          1000,
+		Amount:          exact.Must("1000"),
 		CurrencyCode:    "USD",
 		BankReference:   "ACH-" + tenantLabel,
 		Status:          domain.StatementLineStatusUnmatched,
@@ -232,7 +233,7 @@ func TestPgStore_CreateStatementLine_RetriedCorrelationID_IsIdempotent(t *testin
 		LegalEntityID:   uuid.New().String(),
 		BankAccountID:   uuid.New().String(),
 		StatementDate:   time.Now().UTC().Truncate(24 * time.Hour),
-		Amount:          1000,
+		Amount:          exact.Must("1000"),
 		CurrencyCode:    "USD",
 		BankReference:   "ACH-retry",
 		Status:          domain.StatementLineStatusUnmatched,
@@ -248,7 +249,7 @@ func TestPgStore_CreateStatementLine_RetriedCorrelationID_IsIdempotent(t *testin
 		LegalEntityID:   uuid.New().String(),
 		BankAccountID:   uuid.New().String(),
 		StatementDate:   time.Now().UTC().Truncate(24 * time.Hour),
-		Amount:          1000,
+		Amount:          exact.Must("1000"),
 		CurrencyCode:    "USD",
 		BankReference:   "ACH-retry",
 		Status:          domain.StatementLineStatusUnmatched,
@@ -295,7 +296,7 @@ func TestPgStore_CreateStatementLine_WritesContextTenantNotStructTenant(t *testi
 		LegalEntityID:   uuid.New().String(),
 		BankAccountID:   uuid.New().String(),
 		StatementDate:   time.Now().UTC().Truncate(24 * time.Hour),
-		Amount:          1000,
+		Amount:          exact.Must("1000"),
 		CurrencyCode:    "USD",
 		BankReference:   "ACH-crosstenant",
 		Status:          domain.StatementLineStatusUnmatched,
@@ -368,7 +369,7 @@ func TestPgStore_ListStatementLines_IsBounded(t *testing.T) {
 			LegalEntityID:   entityID,
 			BankAccountID:   bankAccountID,
 			StatementDate:   time.Now().UTC().Truncate(24 * time.Hour),
-			Amount:          float64(100 + i),
+			Amount:          exact.Must(fmt.Sprint(100 + i)),
 			CurrencyCode:    "USD",
 			BankReference:   "ACH-bounded",
 			Status:          domain.StatementLineStatusUnmatched,

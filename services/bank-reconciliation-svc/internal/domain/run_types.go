@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"time"
+
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 )
 
 // ReconciliationRunStatus is the lifecycle of a reconciliation run.
@@ -32,8 +34,8 @@ type ReconciliationRun struct {
 	PolicyID               *string                 `json:"policy_id,omitempty"`
 	PolicyVersion          *int                    `json:"policy_version,omitempty"`
 	MaxUnmatchedCount      int                     `json:"max_unmatched_count"`
-	MaxUnmatchedPct        float64                 `json:"max_unmatched_pct"`
-	MaxUnresolvedAmount    float64                 `json:"max_unresolved_amount"`
+	MaxUnmatchedPct        exact.Decimal           `json:"max_unmatched_pct"`
+	MaxUnresolvedAmount    exact.Decimal           `json:"max_unresolved_amount"`
 	PolicyCurrency         string                  `json:"policy_currency,omitempty"`
 	PopulationID           *string                 `json:"population_id,omitempty"`
 	PopulationVersion      int                     `json:"population_version"`
@@ -56,44 +58,52 @@ type StartRunRequest struct {
 }
 
 type ReconciliationPolicy struct {
-	PolicyID             string    `json:"policy_id"`
-	TenantID             string    `json:"tenant_id"`
-	LegalEntityID        string    `json:"legal_entity_id"`
-	PolicyVersion        int       `json:"policy_version"`
-	MaxUnmatchedCount    int       `json:"max_unmatched_count"`
-	MaxUnmatchedPct      float64   `json:"max_unmatched_pct"`
-	MaxUnresolvedAmount  float64   `json:"max_unresolved_amount"`
-	Currency             string    `json:"currency"`
-	Rationale            string    `json:"rationale"`
-	EffectiveFrom        string    `json:"effective_from"`
-	EffectiveTo          *string   `json:"effective_to,omitempty"`
-	CreatedByPrincipalID string    `json:"created_by_principal_id"`
-	CreatedAt            time.Time `json:"created_at"`
+	PolicyID             string        `json:"policy_id"`
+	TenantID             string        `json:"tenant_id"`
+	LegalEntityID        string        `json:"legal_entity_id"`
+	PolicyVersion        int           `json:"policy_version"`
+	MaxUnmatchedCount    int           `json:"max_unmatched_count"`
+	MaxUnmatchedPct      exact.Decimal `json:"max_unmatched_pct"`
+	MaxUnresolvedAmount  exact.Decimal `json:"max_unresolved_amount"`
+	Currency             string        `json:"currency"`
+	Rationale            string        `json:"rationale"`
+	EffectiveFrom        string        `json:"effective_from"`
+	EffectiveTo          *string       `json:"effective_to,omitempty"`
+	CreatedByPrincipalID string        `json:"created_by_principal_id"`
+	CreatedAt            time.Time     `json:"created_at"`
 }
 
 type CreatePolicyRequest struct {
-	TenantID            string  `json:"tenant_id"`
-	LegalEntityID       string  `json:"legal_entity_id"`
-	MaxUnmatchedCount   int     `json:"max_unmatched_count"`
-	MaxUnmatchedPct     float64 `json:"max_unmatched_pct"`
-	MaxUnresolvedAmount float64 `json:"max_unresolved_amount"`
-	Currency            string  `json:"currency"`
-	Rationale           string  `json:"rationale"`
-	EffectiveFrom       string  `json:"effective_from"`
-	CorrelationID       string  `json:"correlation_id"`
+	TenantID            string        `json:"tenant_id"`
+	LegalEntityID       string        `json:"legal_entity_id"`
+	MaxUnmatchedCount   int           `json:"max_unmatched_count"`
+	MaxUnmatchedPct     exact.Decimal `json:"max_unmatched_pct"`
+	MaxUnresolvedAmount exact.Decimal `json:"max_unresolved_amount"`
+	Currency            string        `json:"currency"`
+	Rationale           string        `json:"rationale"`
+	EffectiveFrom       string        `json:"effective_from"`
+	CorrelationID       string        `json:"correlation_id"`
 }
 
 type ReconciliationPopulation struct {
-	PopulationID        string     `json:"population_id"`
-	RunID               string     `json:"run_id"`
-	TenantID            string     `json:"tenant_id"`
-	LegalEntityID       string     `json:"legal_entity_id"`
-	BankAccountID       string     `json:"bank_account_id"`
-	StatementDate       string     `json:"statement_date"`
-	SnapshotVersion     int        `json:"snapshot_version"`
-	LineCount           int        `json:"line_count"`
-	TotalAmountCents    int64      `json:"total_amount_cents"`
-	BankPopulationHash  string     `json:"bank_population_hash"`
+	PopulationID    string `json:"population_id"`
+	RunID           string `json:"run_id"`
+	TenantID        string `json:"tenant_id"`
+	LegalEntityID   string `json:"legal_entity_id"`
+	BankAccountID   string `json:"bank_account_id"`
+	StatementDate   string `json:"statement_date"`
+	SnapshotVersion int    `json:"snapshot_version"`
+	LineCount       int    `json:"line_count"`
+	// TotalAmount is the exact sum of the frozen lines (BR-01). TotalAmountCents
+	// is the legacy field: exact (never rounded) when every line has at most two
+	// decimal places, null otherwise. Populations frozen before BR-01 have only
+	// TotalAmountCents.
+	TotalAmount        *exact.Decimal `json:"total_amount,omitempty"`
+	TotalAmountCents   *int64         `json:"total_amount_cents"`
+	BankPopulationHash string         `json:"bank_population_hash"`
+	// HashVersion names the recipe BankPopulationHash was computed with, so it
+	// can be reproduced: 1 = HashPopulationLinesV1 (cents), 2 = HashPopulationLines.
+	HashVersion         int        `json:"hash_version"`
 	FrozenAt            time.Time  `json:"frozen_at"`
 	FrozenByPrincipalID string     `json:"frozen_by_principal_id"`
 	SourceWatermark     *time.Time `json:"source_watermark,omitempty"`
@@ -102,35 +112,64 @@ type ReconciliationPopulation struct {
 }
 
 type PopulationLineItem struct {
-	PopulationID    string     `json:"population_id"`
-	TenantID        string     `json:"tenant_id"`
-	StatementLineID string     `json:"statement_line_id"`
-	SourceSystem    string     `json:"source_system"`
-	SourceRecordID  string     `json:"source_record_id"`
-	TransactionDate time.Time  `json:"transaction_date"`
-	AmountCents     int64      `json:"amount_cents"`
-	Currency        string     `json:"currency"`
-	BankReference   string     `json:"bank_reference"`
-	LineStatus      string     `json:"line_status"`
-	Included        bool       `json:"included"`
-	RowHash         string     `json:"row_hash"`
-	SourceWatermark *time.Time `json:"source_watermark,omitempty"`
+	PopulationID    string    `json:"population_id"`
+	TenantID        string    `json:"tenant_id"`
+	StatementLineID string    `json:"statement_line_id"`
+	SourceSystem    string    `json:"source_system"`
+	SourceRecordID  string    `json:"source_record_id"`
+	TransactionDate time.Time `json:"transaction_date"`
+	// Amount is exact (BR-01); nil only on lines frozen before BR-01.
+	// AmountCents is legacy: exact when Amount has at most two decimals, else null.
+	Amount          *exact.Decimal `json:"amount,omitempty"`
+	AmountCents     *int64         `json:"amount_cents"`
+	Currency        string         `json:"currency"`
+	BankReference   string         `json:"bank_reference"`
+	LineStatus      string         `json:"line_status"`
+	Included        bool           `json:"included"`
+	RowHash         string         `json:"row_hash"`
+	SourceWatermark *time.Time     `json:"source_watermark,omitempty"`
 }
 
-// HashPopulationLines computes a deterministic SHA-256 hash over the population.
-// Items are sorted by statement_line_id before hashing to ensure
-// canonical order regardless of insertion order.
+// PopulationHashVersion is the recipe HashPopulationLines implements, recorded
+// on every population frozen with it.
+const PopulationHashVersion = 2
+
+// HashPopulationLines computes a deterministic SHA-256 hash over the
+// population (recipe version 2). Each line contributes its exact canonical
+// amount (exact.Decimal.String()), so a 3-decimal amount is hashed with every
+// digit and nothing passes through float64. Items are sorted by
+// statement_line_id so insertion order doesn't matter.
 func HashPopulationLines(items []PopulationLineItem) string {
+	return hashPopulation(items, func(item PopulationLineItem) string {
+		amount := "0"
+		if item.Amount != nil {
+			amount = item.Amount.String()
+		}
+		return fmt.Sprintf("%s|%s|%s|%s|%v", item.SourceRecordID, amount, item.Currency, item.LineStatus, item.Included)
+	})
+}
+
+// HashPopulationLinesV1 is the recipe used before BR-01 (hash_version 1),
+// kept so a population frozen then can still be reproduced from its stored
+// amount_cents. Never use it for a new population.
+func HashPopulationLinesV1(items []PopulationLineItem) string {
+	return hashPopulation(items, func(item PopulationLineItem) string {
+		var cents int64
+		if item.AmountCents != nil {
+			cents = *item.AmountCents
+		}
+		return fmt.Sprintf("%s|%d|%s|%s|%v", item.SourceRecordID, cents, item.Currency, item.LineStatus, item.Included)
+	})
+}
+
+func hashPopulation(items []PopulationLineItem, fields func(PopulationLineItem) string) string {
 	type hashItem struct {
 		id     string
 		fields string
 	}
 	hs := make([]hashItem, len(items))
 	for i, item := range items {
-		hs[i] = hashItem{
-			id:     item.StatementLineID,
-			fields: fmt.Sprintf("%s|%d|%s|%s|%v", item.SourceRecordID, item.AmountCents, item.Currency, item.LineStatus, item.Included),
-		}
+		hs[i] = hashItem{id: item.StatementLineID, fields: fields(item)}
 	}
 	sort.Slice(hs, func(i, j int) bool { return hs[i].id < hs[j].id })
 	h := sha256.New()

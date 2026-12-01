@@ -5,13 +5,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"math"
+	"math/big"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 )
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -199,7 +200,7 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 				SELECT population_id, run_id, tenant_id, legal_entity_id, bank_account_id,
 				       statement_date::text, snapshot_version, line_count, total_amount_cents,
 				       bank_population_hash, frozen_at, frozen_by_principal_id,
-				       source_watermark, policy_id, correlation_id
+				       source_watermark, policy_id, correlation_id, total_amount, hash_version
 				FROM reconciliation_populations
 				WHERE population_id = $1 AND tenant_id = $2
 			`, *run.PopulationID, tenantID)
@@ -229,23 +230,25 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 		defer rows.Close()
 
 		var lineItems []domain.PopulationLineItem
-		var totalAmountCents int64
+		total := new(big.Rat)
 		var latestWatermark *time.Time
 
 		for rows.Next() {
 			var lineID, currencyCode, bankRef, status string
-			var amount float64
+			var amount exact.Decimal
 			var createdAt time.Time
 			var stmtDate time.Time
 			if err := rows.Scan(&lineID, &amount, &currencyCode, &bankRef, &status, &createdAt, &stmtDate); err != nil {
 				return err
 			}
-			cents := int64(math.Round(amount * 100))
-			totalAmountCents += cents
+			total.Add(total, amount.Rat())
 
-			// Row hash: deterministic canonical serialization.
-			h := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%s|%s", lineID, cents, currencyCode, bankRef, status)))
+			// Row hash: deterministic canonical serialization, recipe
+			// domain.PopulationHashVersion (2): the exact canonical amount, never
+			// cents through float64 (BR-01). Recipe 1 hashed "%d" cents here.
+			h := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%s|%s", lineID, amount.String(), currencyCode, bankRef, status)))
 			rowHash := fmt.Sprintf("%x", h)
+			lineAmount := amount
 
 			if latestWatermark == nil || createdAt.After(*latestWatermark) {
 				t := createdAt
@@ -258,7 +261,8 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 				SourceSystem:    "bank-reconciliation-svc",
 				SourceRecordID:  lineID,
 				TransactionDate: stmtDate,
-				AmountCents:     cents,
+				Amount:          &lineAmount,
+				AmountCents:     exactCents(amount),
 				Currency:        currencyCode,
 				BankReference:   bankRef,
 				LineStatus:      status,
@@ -271,25 +275,33 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 			return err
 		}
 
-		// 4. Compute population hash.
+		// 4. Compute population hash and the exact control total. A total
+		// beyond the money columns' capacity can't be recorded exactly, so the
+		// freeze fails rather than storing a rounded figure.
 		popHash := domain.HashPopulationLines(lineItems)
 		lineCount := len(lineItems)
+		totalAmount, err := exact.FromRat(total)
+		if err != nil {
+			return fmt.Errorf("freeze population: control total: %w", err)
+		}
 
 		// 5. Write population row.
 		popRow := tx.QueryRow(ctx, `
 			INSERT INTO reconciliation_populations (
 				run_id, tenant_id, legal_entity_id, bank_account_id, statement_date,
 				snapshot_version, line_count, total_amount_cents, bank_population_hash,
-				frozen_by_principal_id, source_watermark, policy_id, correlation_id
-			) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$10,$11,$12)
+				frozen_by_principal_id, source_watermark, policy_id, correlation_id,
+				total_amount, hash_version
+			) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 			RETURNING population_id, run_id, tenant_id, legal_entity_id, bank_account_id,
 			          statement_date::text, snapshot_version, line_count, total_amount_cents,
 			          bank_population_hash, frozen_at, frozen_by_principal_id,
-			          source_watermark, policy_id, correlation_id
+			          source_watermark, policy_id, correlation_id, total_amount, hash_version
 		`,
 			runID, tenantID, run.LegalEntityID, run.BankAccountID, run.StatementDate,
-			lineCount, totalAmountCents, popHash,
+			lineCount, exactCents(totalAmount), popHash,
 			principalID, latestWatermark, run.PolicyID, correlationID,
+			totalAmount, domain.PopulationHashVersion,
 		)
 		if err := scanPopulation(popRow, &pop); err != nil {
 			return err
@@ -301,12 +313,14 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 				INSERT INTO reconciliation_population_lines (
 					population_id, tenant_id, statement_line_id, source_system,
 					source_record_id, transaction_date, amount_cents, currency,
-					bank_reference, line_status, included, row_hash, source_watermark
-				) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+					bank_reference, line_status, included, row_hash, source_watermark,
+					amount
+				) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 			`,
 				pop.PopulationID, tenantID, item.StatementLineID, item.SourceSystem,
 				item.SourceRecordID, item.TransactionDate, item.AmountCents, item.Currency,
 				item.BankReference, item.LineStatus, item.Included, item.RowHash, item.SourceWatermark,
+				item.Amount,
 			); err != nil {
 				return err
 			}
@@ -337,7 +351,18 @@ func scanPopulation(row interface{ Scan(...any) error }, p *domain.Reconciliatio
 		&p.StatementDate, &p.SnapshotVersion, &p.LineCount, &p.TotalAmountCents,
 		&p.BankPopulationHash, &p.FrozenAt, &p.FrozenByPrincipalID,
 		&p.SourceWatermark, &p.PolicyID, &p.CorrelationID,
+		&p.TotalAmount, &p.HashVersion,
 	)
+}
+
+// exactCents is the legacy *_cents value of d: exact, or nil when d has no
+// exact cents value (more than two decimal places) — never rounded (BR-01).
+func exactCents(d exact.Decimal) *int64 {
+	c, ok := d.Cents()
+	if !ok {
+		return nil
+	}
+	return &c
 }
 
 // ── GetPopulation ─────────────────────────────────────────────────────────────
@@ -349,7 +374,7 @@ func (s *PgStore) GetPopulation(ctx context.Context, tenantID, populationID stri
 			SELECT population_id, run_id, tenant_id, legal_entity_id, bank_account_id,
 			       statement_date::text, snapshot_version, line_count, total_amount_cents,
 			       bank_population_hash, frozen_at, frozen_by_principal_id,
-			       source_watermark, policy_id, correlation_id
+			       source_watermark, policy_id, correlation_id, total_amount, hash_version
 			FROM reconciliation_populations
 			WHERE population_id = $1 AND tenant_id = $2
 		`, populationID, tenantID)
@@ -411,13 +436,13 @@ func (s *PgStore) CreatePolicy(ctx context.Context, tenantID string, req domain.
 		}
 		for rows.Next() {
 			var boundCount int
-			var boundPct, boundAmount float64
+			var boundPct, boundAmount exact.Decimal
 			var boundCurrency string
 			if err := rows.Scan(&boundCount, &boundPct, &boundAmount, &boundCurrency); err != nil {
 				rows.Close()
 				return err
 			}
-			if req.MaxUnmatchedCount > boundCount || req.MaxUnmatchedPct > boundPct {
+			if req.MaxUnmatchedCount > boundCount || req.MaxUnmatchedPct.Cmp(boundPct) > 0 {
 				rows.Close()
 				return domain.ErrPolicyWouldWidenActiveRun
 			}
@@ -428,7 +453,7 @@ func (s *PgStore) CreatePolicy(ctx context.Context, tenantID string, req domain.
 				rows.Close()
 				return domain.ErrPolicyWouldWidenActiveRun
 			}
-			if req.MaxUnresolvedAmount > boundAmount {
+			if req.MaxUnresolvedAmount.Cmp(boundAmount) > 0 {
 				rows.Close()
 				return domain.ErrPolicyWouldWidenActiveRun
 			}
@@ -525,7 +550,7 @@ func (s *PgStore) BindPolicy(ctx context.Context, tenantID, runID, policyID stri
 		// Verify policy belongs to tenant.
 		var polVersion int
 		var maxCount int
-		var maxPct, maxAmount float64
+		var maxPct, maxAmount exact.Decimal
 		var currency string
 		polRow := tx.QueryRow(ctx, `
 			SELECT policy_version, max_unmatched_count, max_unmatched_pct,
@@ -711,8 +736,10 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			// Check pct tolerance only if count check fails.
 			totalLines := unresolvedCount + matchedCount
 			if totalLines > 0 {
-				unmatchedPct := float64(unresolvedCount) / float64(totalLines)
-				if unmatchedPct > run.MaxUnmatchedPct {
+				// Exact ratio (BR-01): unresolved/total as a fraction, never a
+				// float64 that 1/3 or 0.3333 can't be held in exactly.
+				unmatchedPct := big.NewRat(int64(unresolvedCount), int64(totalLines))
+				if unmatchedPct.Cmp(run.MaxUnmatchedPct.Rat()) > 0 {
 					return domain.ErrMaterialResidualBlocked
 				}
 			} else {
@@ -727,23 +754,31 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 		// without an FX basis, so that is refused rather than assumed within
 		// tolerance.
 		if run.PolicyID != nil {
-			var exposureCents int64
+			// Exact (BR-01): the unresolved exposure is summed as NUMERIC in
+			// SQL and read as text, and the limit is the run's pinned exact
+			// decimal. Neither side is rounded to cents or passed through
+			// float64, which let a run one cent over its limit certify.
+			var exposureText string
 			var foreignCurrencyCount int
 			exRow := tx.QueryRow(ctx, `
-				SELECT COALESCE(SUM(ABS(ROUND(sl.amount * 100))), 0)::bigint,
+				SELECT COALESCE(SUM(ABS(sl.amount)), 0)::text,
 				       COUNT(*) FILTER (WHERE sl.currency_code <> $3)::int
 				FROM statement_lines sl
 				JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
 				WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
 				  AND sl.status <> 'MATCHED'
 			`, *run.PopulationID, tenantID, run.PolicyCurrency)
-			if err := exRow.Scan(&exposureCents, &foreignCurrencyCount); err != nil {
+			if err := exRow.Scan(&exposureText, &foreignCurrencyCount); err != nil {
 				return err
 			}
 			if foreignCurrencyCount > 0 {
 				return domain.ErrUnresolvedExposureUnassessable
 			}
-			if exposureCents > int64(math.Round(run.MaxUnresolvedAmount*100)) {
+			exposure, ok := new(big.Rat).SetString(exposureText)
+			if !ok {
+				return fmt.Errorf("certify run: unreadable unresolved exposure %q", exposureText)
+			}
+			if exposure.Cmp(run.MaxUnresolvedAmount.Rat()) > 0 {
 				return domain.ErrMaterialResidualBlocked
 			}
 		}

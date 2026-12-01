@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,6 +20,8 @@ import (
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
 	"zoiko.io/bank-reconciliation-svc/internal/ledger"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
+
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 )
 
 // Store is the persistence contract the handler depends on.
@@ -161,7 +164,7 @@ func (h *Handler) CreateStatementLine(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_field", missing)
 		return
 	}
-	if req.Amount == 0 {
+	if req.Amount.IsZero() {
 		// A bank statement line of zero has no direction and reconciles
 		// against nothing.
 		writeError(w, http.StatusBadRequest, "invalid_field", "amount must not be zero")
@@ -431,9 +434,10 @@ func (h *Handler) MatchStatementLine(w http.ResponseWriter, r *http.Request) {
 // the journal the cash line falls on: a net debit to the bank's own account
 // is money in, a net credit is money out.
 //
-// Compared in exact cents. Both ends store NUMERIC(18,2); they are only
-// float64 in transit because that is what JSON gives us, and the previous
-// code papered over that with a 0.005 tolerance rather than removing it.
+// Compared exactly (BR-01): both amounts are exact decimals end to end, with
+// no rounding to cents. Rounding hid a 3-decimal discrepancy (1.234 vs 1.231
+// BHD) and could not tell one cent apart near 1e14; before that, a 0.005
+// tolerance papered over float64 instead of removing it.
 func (h *Handler) verifyJournalMatches(ctx context.Context, l domain.StatementLine, journalID string) error {
 	if l.GLCashAccountCode == nil || *l.GLCashAccountCode == "" {
 		// Refused, not weakened. Falling back to the magnitude comparison
@@ -456,13 +460,13 @@ func (h *Handler) verifyJournalMatches(ctx context.Context, l domain.StatementLi
 		return domain.ErrLedgerVerificationFailed
 	}
 
-	movedCents, touched := j.CashMovementCents(*l.GLCashAccountCode)
+	moved, touched := j.CashMovement(*l.GLCashAccountCode)
 	if !touched {
 		// The journal is real and FINALIZED but posts nothing at all to this
 		// bank account, so it cannot be what this line represents.
 		return domain.ErrLedgerVerificationFailed
 	}
-	if movedCents != ledger.ToCents(l.Amount) {
+	if moved.Cmp(l.Amount.Rat()) != 0 {
 		return domain.ErrLedgerVerificationFailed
 	}
 	return nil
@@ -474,8 +478,8 @@ func (h *Handler) verifyJournalMatches(ctx context.Context, l domain.StatementLi
 // account) as a single-journal match, and their combined net movement —
 // not any one of them alone — must equal the line's amount exactly. A
 // journal named twice is refused rather than silently double-counted.
-// Returns the per-journal allocation (each journal's own verified net, in
-// cents) so the caller can record it as evidence.
+// Returns the per-journal allocation (each journal's own verified net,
+// exact) so the caller can record it as evidence.
 func (h *Handler) verifyMultiJournalMatch(ctx context.Context, l domain.StatementLine, journalIDs []string) ([]domain.JournalAllocation, error) {
 	if l.GLCashAccountCode == nil || *l.GLCashAccountCode == "" {
 		return nil, domain.ErrCashAccountUnknown
@@ -485,7 +489,7 @@ func (h *Handler) verifyMultiJournalMatch(ctx context.Context, l domain.Statemen
 	}
 	seen := make(map[string]bool, len(journalIDs))
 	allocations := make([]domain.JournalAllocation, 0, len(journalIDs))
-	var total int64
+	total := new(big.Rat)
 	for _, journalID := range journalIDs {
 		if journalID == "" || seen[journalID] {
 			return nil, domain.ErrInvalidJournalIDs
@@ -505,14 +509,20 @@ func (h *Handler) verifyMultiJournalMatch(ctx context.Context, l domain.Statemen
 		if j.LegalEntityID != l.LegalEntityID {
 			return nil, domain.ErrLedgerVerificationFailed
 		}
-		movedCents, touched := j.CashMovementCents(*l.GLCashAccountCode)
+		moved, touched := j.CashMovement(*l.GLCashAccountCode)
 		if !touched {
 			return nil, domain.ErrLedgerVerificationFailed
 		}
-		allocations = append(allocations, domain.JournalAllocation{JournalID: journalID, NetCents: movedCents})
-		total += movedCents
+		net, err := exact.FromRat(moved)
+		if err != nil {
+			// A net movement outside the money columns' capacity can't be the
+			// counterpart of a statement line that fits in them.
+			return nil, domain.ErrLedgerVerificationFailed
+		}
+		allocations = append(allocations, domain.JournalAllocation{JournalID: journalID, NetAmount: net})
+		total.Add(total, moved)
 	}
-	if total != ledger.ToCents(l.Amount) {
+	if total.Cmp(l.Amount.Rat()) != 0 {
 		return nil, domain.ErrLedgerVerificationFailed
 	}
 	return allocations, nil
@@ -535,7 +545,7 @@ func (h *Handler) verifyCanonicalMatch(ctx context.Context, l domain.StatementLi
 	if t.Currency != l.CurrencyCode {
 		return domain.ErrCanonicalVerificationFailed
 	}
-	if ledger.ToCents(t.Amount) != ledger.ToCents(l.Amount) {
+	if t.Amount.Cmp(l.Amount) != 0 {
 		return domain.ErrCanonicalVerificationFailed
 	}
 	return nil

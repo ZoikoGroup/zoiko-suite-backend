@@ -15,9 +15,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 )
 
-func mustPolicy(t *testing.T, tenantID, legalEntityID string, maxCount int, maxPct, maxAmount float64, currency string) *domain.ReconciliationPolicy {
+func mustPolicy(t *testing.T, tenantID, legalEntityID string, maxCount int, maxPct, maxAmount exact.Decimal, currency string) *domain.ReconciliationPolicy {
 	t.Helper()
 	pol, err := testStore.CreatePolicy(context.Background(), tenantID, domain.CreatePolicyRequest{
 		TenantID:            tenantID,
@@ -47,7 +48,7 @@ func mustRun(t *testing.T, tenantID, legalEntityID, bankAccountID, statementDate
 	return run
 }
 
-func seedLineInCurrency(t *testing.T, tenantID, legalEntityID, bankAccountID, statementDate, currency string, amount float64) *domain.StatementLine {
+func seedLineInCurrency(t *testing.T, tenantID, legalEntityID, bankAccountID, statementDate, currency string, amount exact.Decimal) *domain.StatementLine {
 	t.Helper()
 	parsed, err := time.Parse("2006-01-02", statementDate)
 	require.NoError(t, err)
@@ -142,7 +143,7 @@ func TestCertifyRun_CountsExceptionAndPendingAsUnresolved(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tenantID, leID, acctID, date := newTenant(), newLE(), newAcct(), "2025-03-31"
-			pol := mustPolicy(t, tenantID, leID, 0, 0.5, 1000, "USD")
+			pol := mustPolicy(t, tenantID, leID, 0, exact.Must("0.5"), exact.Must("1000"), "USD")
 			run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
 			_, err := testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 			require.NoError(t, err)
@@ -166,11 +167,11 @@ func TestCertifyRun_EnforcesMaxUnresolvedAmount(t *testing.T) {
 
 	t.Run("blocked", func(t *testing.T) {
 		tenantID, leID, acctID, date := newTenant(), newLE(), newAcct(), "2025-04-30"
-		pol := mustPolicy(t, tenantID, leID, 10, 1.0, 50, "USD")
+		pol := mustPolicy(t, tenantID, leID, 10, exact.Must("1.0"), exact.Must("50"), "USD")
 		run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
 		_, err := testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 		require.NoError(t, err)
-		seedLineInCurrency(t, tenantID, leID, acctID, date, "USD", 100)
+		seedLineInCurrency(t, tenantID, leID, acctID, date, "USD", exact.Must("100"))
 		_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr())
 		require.NoError(t, err)
 
@@ -180,11 +181,11 @@ func TestCertifyRun_EnforcesMaxUnresolvedAmount(t *testing.T) {
 
 	t.Run("within", func(t *testing.T) {
 		tenantID, leID, acctID, date := newTenant(), newLE(), newAcct(), "2025-05-31"
-		pol := mustPolicy(t, tenantID, leID, 10, 1.0, 150, "USD")
+		pol := mustPolicy(t, tenantID, leID, 10, exact.Must("1.0"), exact.Must("150"), "USD")
 		run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
 		_, err := testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 		require.NoError(t, err)
-		seedLineInCurrency(t, tenantID, leID, acctID, date, "USD", 100)
+		seedLineInCurrency(t, tenantID, leID, acctID, date, "USD", exact.Must("100"))
 		_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr())
 		require.NoError(t, err)
 
@@ -196,11 +197,11 @@ func TestCertifyRun_EnforcesMaxUnresolvedAmount(t *testing.T) {
 
 	t.Run("other_currency", func(t *testing.T) {
 		tenantID, leID, acctID, date := newTenant(), newLE(), newAcct(), "2025-06-30"
-		pol := mustPolicy(t, tenantID, leID, 10, 1.0, 150, "USD")
+		pol := mustPolicy(t, tenantID, leID, 10, exact.Must("1.0"), exact.Must("150"), "USD")
 		run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
 		_, err := testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 		require.NoError(t, err)
-		seedLineInCurrency(t, tenantID, leID, acctID, date, "EUR", 100)
+		seedLineInCurrency(t, tenantID, leID, acctID, date, "EUR", exact.Must("100"))
 		_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr())
 		require.NoError(t, err)
 
@@ -217,8 +218,8 @@ func TestCreatePolicy_WideningCheckedAgainstEveryActiveRun(t *testing.T) {
 	ctx := context.Background()
 	tenantID, leID := newTenant(), newLE()
 
-	strict := mustPolicy(t, tenantID, leID, 5, 0.5, 500, "USD")
-	loose := mustPolicy(t, tenantID, leID, 100, 5.0, 10000, "USD")
+	strict := mustPolicy(t, tenantID, leID, 5, exact.Must("0.5"), exact.Must("500"), "USD")
+	loose := mustPolicy(t, tenantID, leID, 100, exact.Must("5.0"), exact.Must("10000"), "USD")
 
 	run1 := mustRun(t, tenantID, leID, newAcct(), "2025-07-31", "actor-1")
 	_, err := testStore.BindPolicy(ctx, tenantID, run1.RunID, strict.PolicyID)
@@ -241,8 +242,8 @@ func TestCreatePolicy_WideningCheckedAgainstEveryActiveRun(t *testing.T) {
 		LegalEntityID:       leID,
 		EffectiveFrom:       "2025-08-01",
 		MaxUnmatchedCount:   50,
-		MaxUnmatchedPct:     3.0,
-		MaxUnresolvedAmount: 5000,
+		MaxUnmatchedPct:     exact.Must("3.0"),
+		MaxUnresolvedAmount: exact.Must("5000"),
 		Currency:            "USD",
 		Rationale:           "must be refused because run1 is still bound to the strict policy",
 		CorrelationID:       newCorr(),
@@ -255,8 +256,8 @@ func TestCreatePolicy_WideningCheckedAgainstEveryActiveRun(t *testing.T) {
 		LegalEntityID:       leID,
 		EffectiveFrom:       "2025-08-01",
 		MaxUnmatchedCount:   5,
-		MaxUnmatchedPct:     0.5,
-		MaxUnresolvedAmount: 500,
+		MaxUnmatchedPct:     exact.Must("0.5"),
+		MaxUnresolvedAmount: exact.Must("500"),
 		Currency:            "USD",
 		Rationale:           "equal to the strictest bound policy",
 		CorrelationID:       newCorr(),
@@ -270,7 +271,7 @@ func TestCreatePolicy_WideningChecksUnresolvedAmount(t *testing.T) {
 	ctx := context.Background()
 	tenantID, leID := newTenant(), newLE()
 
-	pol := mustPolicy(t, tenantID, leID, 10, 1.0, 500, "USD")
+	pol := mustPolicy(t, tenantID, leID, 10, exact.Must("1.0"), exact.Must("500"), "USD")
 	run := mustRun(t, tenantID, leID, newAcct(), "2025-08-31", "actor-1")
 	_, err := testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 	require.NoError(t, err)
@@ -283,8 +284,8 @@ func TestCreatePolicy_WideningChecksUnresolvedAmount(t *testing.T) {
 		LegalEntityID:       leID,
 		EffectiveFrom:       "2025-09-01",
 		MaxUnmatchedCount:   10,
-		MaxUnmatchedPct:     1.0,
-		MaxUnresolvedAmount: 501,
+		MaxUnmatchedPct:     exact.Must("1.0"),
+		MaxUnresolvedAmount: exact.Must("501"),
 		Currency:            "USD",
 		Rationale:           "amount-only widening",
 		CorrelationID:       newCorr(),
@@ -296,8 +297,8 @@ func TestCreatePolicy_WideningChecksUnresolvedAmount(t *testing.T) {
 		LegalEntityID:       leID,
 		EffectiveFrom:       "2025-09-01",
 		MaxUnmatchedCount:   10,
-		MaxUnmatchedPct:     1.0,
-		MaxUnresolvedAmount: 100,
+		MaxUnmatchedPct:     exact.Must("1.0"),
+		MaxUnresolvedAmount: exact.Must("100"),
 		Currency:            "USD",
 		Rationale:           "amount-only narrowing",
 		CorrelationID:       newCorr(),

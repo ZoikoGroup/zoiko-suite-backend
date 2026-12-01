@@ -616,9 +616,9 @@ func (s *PgStore) ProposeMultiMatch(ctx context.Context, tenantID, statementLine
 		}
 		for _, a := range allocations {
 			if _, err := tx.Exec(ctx, `
-				INSERT INTO statement_line_matched_journals (tenant_id, statement_line_id, journal_id, net_amount_cents)
-				VALUES ($1, $2, $3, $4)
-			`, tenantID, statementLineID, a.JournalID, a.NetCents); err != nil {
+				INSERT INTO statement_line_matched_journals (tenant_id, statement_line_id, journal_id, net_amount, net_amount_cents)
+				VALUES ($1, $2, $3, $4, $5)
+			`, tenantID, statementLineID, a.JournalID, a.NetAmount, exactCents(a.NetAmount)); err != nil {
 				return err
 			}
 		}
