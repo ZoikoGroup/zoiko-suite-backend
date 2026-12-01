@@ -160,7 +160,29 @@ unchanged by this fix.
 ## A. Not implemented / weaker than the spec
 
 - **A1. Reconciliation is one-sided: there is no book/ledger population and no
-  balance reconciliation.** `FreezePopulation` reads only `statement_lines`
+  balance reconciliation. — Partially closed 2026-12-01 (BR-02a): the BOOK
+  population exists; balance reconciliation is still open (BR-02b).** Now:
+  `FreezePopulation` also freezes the BOOK side, every general-ledger posting on
+  the run's GL cash account dated the statement date, read through
+  general-ledger-svc's `account-postings` control population (new
+  `date_from`/`date_to` window) with the contract's caller rules enforced
+  (`internal/bookpop`): watermark and declared totals required and stable,
+  totals tied to the records, every record in the requested account and date,
+  fail closed otherwise. It is stored with count, exact total, hash, the GL
+  watermark and the source query (migration 000019, `population_sides` = 2,
+  `reconciliation_book_population_lines` append-only). Certification counts a
+  book item whose journal is not the counterpart of a MATCHED bank line as
+  unresolved, in the count and in the exposure, so an entry that exists only in
+  the books (a duplicate posting, an uncleared cheque) blocks like an unmatched
+  bank line. A bank-only population (frozen before this) can't be certified
+  (`book_population_required`, reperform the run). Tests:
+  `internal/store/book_population_pg_test.go`, `internal/bookpop/client_test.go`,
+  `internal/handler/book_population_test.go`; a mutation check (removing the
+  book rule) made the scenario tests fail. Still open: opening/closing balances
+  and the balance proof (BR-02b); declaring an outstanding item (deposit/cheque
+  in transit) with an expected clearing date instead of absorbing it in the
+  tolerance (BR-02c); payment/receipt populations (AR/AP cash facts) as further
+  sides. Original finding, as surveyed: `FreezePopulation` reads only `statement_lines`
   for the run's bank account and date. `verifyJournalMatches` verifies one
   caller-supplied journal at a time and only when a match is attempted; there
   is no ledger cash population, no payment/receipt population, no opening or
@@ -617,6 +639,41 @@ unchanged by this fix.
   hash: 1 = cents (`HashPopulationLinesV1`, kept so old evidence can still
   be verified), 2 = exact canonical text. Nothing re-verifies a stored hash
   yet (A8/A13).
+
+- **B12. The BOOK side is owned here; FIN-CTRL-003 stays independent.**
+  financial-control-svc's FIN-CTRL-003 "Bank statement to cash GL" tests the
+  same two populations (banking-connector `bank-transactions` against GL
+  `account-postings`). BNK-05 still owns the operational reconciliation, its
+  match state and the certificate financial-close-svc's gate reads, so the
+  book side is built here and FIN-CTRL-003 remains the second-line control over
+  the same data. Both read the same contract, so they can't silently read
+  different ledgers. Decided by the user 2026-12-01.
+
+- **B13. The BOOK window is the statement date, one day.** The run is per bank
+  account and statement date, so the book side is that date's postings
+  (`date_from` = `date_to`). A posting booked a day before its bank line
+  appears unmatched on its own day's run; until BR-02c adds declared
+  outstanding items with an expected clearing date, it is absorbed by the
+  policy tolerance or blocks. A period (month) window belongs with BR-02b's
+  balance proof.
+
+- **B14. A canonical-transaction match doesn't account for the books.**
+  Matching a line by `transaction_id` verifies it against the bank's own
+  normalised record (BNK-04), not against a ledger journal, so it says nothing
+  about the BOOK side. A book item behind such a line stays unmatched and is
+  unresolved at certification. This is deliberate: certifying it would be the
+  one-sided check BR-02a removes. A reviewer may want the canonical path to
+  name its journal too.
+
+- **B15. The cash account comes from the run or the lines, never guessed.**
+  `gl_cash_account_code` is optional on `StartRun`; without it the freeze
+  derives it from the statement lines, which must all agree (409
+  `cash_account_conflict`), and a run with neither can't freeze (422
+  `cash_account_unknown`). The freeze re-checks the lines inside its
+  transaction against the account the book side was read for. Reperform
+  carries the account to the new run. The freezing principal needs
+  `GL_CONTROL_POPULATION_READ` on the entity (403 `book_source_forbidden`
+  otherwise); that action is not yet seeded in authorization-svc.
 
 ## C. Duplication vs. genuine difference
 

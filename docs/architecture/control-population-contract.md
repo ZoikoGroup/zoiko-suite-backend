@@ -98,6 +98,13 @@ Required param `account_codes` (comma list, 1–20 codes). Required param `norma
 = `DEBIT` or `CREDIT`: `amount = debit − credit` for `DEBIT`, `credit − debit` for `CREDIT`
 (so a receivable and a payable both report a positive open balance).
 
+Optional params `date_from` / `date_to` (`YYYY-MM-DD`, inclusive) narrow the population to a
+transaction-date window, together with `period_id`'s cut-off (`date_to` may not be after it, and
+`date_from` may not be after `date_to`; either is a 400). Absent, the population is unchanged: every
+posting up to the cut-off. Added 2026-12-01 for bank-reconciliation-svc's BOOK side (BR-02a), which
+needs one statement date's cash postings rather than the account's whole history; a different window
+is a different population, with its own watermark and declared totals.
+
 | Field | Value |
 |---|---|
 | `record_id` | `journal_line_id` |
@@ -160,6 +167,13 @@ change.
 | accounts-receivable-svc | `open-invoices` | `AR_CONTROL_POPULATION_READ` | 1000 / 5000 |
 | accounts-payable-svc | `open-invoices` | `AP_CONTROL_POPULATION_READ` | 1000 / 10000 |
 | general-ledger-svc | `account-postings` | `GL_CONTROL_POPULATION_READ` | 1000 / 5000 |
+
+**Consumers other than financial-control-svc.** bank-reconciliation-svc reads `account-postings`
+(`account_codes=<the run's GL cash account>`, `normal_balance=DEBIT`, `date_from` = `date_to` = the
+statement date) as the BOOK side of every reconciliation run it freezes (BNK-05, BR-02a), as the
+principal who froze the run, and applies the same caller rules: watermark and `declared_totals`
+required and stable across pages, totals tied to the records received, fail closed otherwise. That
+principal therefore also needs `GL_CONTROL_POPULATION_READ` for the entity.
 | banking-connector-svc | `bank-transactions`, `bank-statements` | `BANKING_CONTROL_POPULATION_READ` | 1000 / 5000 |
 
 **The source authorizes the human caller, not the control service.** `financial-control-svc`

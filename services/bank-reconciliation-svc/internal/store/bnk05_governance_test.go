@@ -80,7 +80,7 @@ func TestCertifyRun_RunCreatorCannotCertify(t *testing.T) {
 
 	run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
 	line := seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr())
+	_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook())
 	require.NoError(t, err)
 	require.NoError(t, testStore.MatchStatementLine(ctx, tenantID, line.StatementLineID, uuid.New().String(), "matcher-1"))
 
@@ -101,7 +101,7 @@ func TestCertifyRun_MatchProposerCannotCertify(t *testing.T) {
 
 	run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
 	line := seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr())
+	_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook())
 	require.NoError(t, err)
 
 	require.NoError(t, testStore.ProposeMatch(ctx, tenantID, line.StatementLineID, uuid.New().String(), "maker-1"))
@@ -149,7 +149,7 @@ func TestCertifyRun_CountsExceptionAndPendingAsUnresolved(t *testing.T) {
 			require.NoError(t, err)
 
 			line := seedLine(t, ctx, tenantID, leID, acctID, date)
-			_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr())
+			_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook())
 			require.NoError(t, err)
 			tc.setup(t, tenantID, leID, acctID, date, line.StatementLineID)
 
@@ -172,7 +172,7 @@ func TestCertifyRun_EnforcesMaxUnresolvedAmount(t *testing.T) {
 		_, err := testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 		require.NoError(t, err)
 		seedLineInCurrency(t, tenantID, leID, acctID, date, "USD", exact.Must("100"))
-		_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr())
+		_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook())
 		require.NoError(t, err)
 
 		_, _, err = testStore.CertifyRun(ctx, tenantID, run.RunID, "certifier-1", newCorr())
@@ -186,7 +186,7 @@ func TestCertifyRun_EnforcesMaxUnresolvedAmount(t *testing.T) {
 		_, err := testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 		require.NoError(t, err)
 		seedLineInCurrency(t, tenantID, leID, acctID, date, "USD", exact.Must("100"))
-		_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr())
+		_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook())
 		require.NoError(t, err)
 
 		cert, created, err := testStore.CertifyRun(ctx, tenantID, run.RunID, "certifier-1", newCorr())
@@ -202,7 +202,7 @@ func TestCertifyRun_EnforcesMaxUnresolvedAmount(t *testing.T) {
 		_, err := testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 		require.NoError(t, err)
 		seedLineInCurrency(t, tenantID, leID, acctID, date, "EUR", exact.Must("100"))
-		_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr())
+		_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook())
 		require.NoError(t, err)
 
 		_, _, err = testStore.CertifyRun(ctx, tenantID, run.RunID, "certifier-1", newCorr())
@@ -225,14 +225,14 @@ func TestCreatePolicy_WideningCheckedAgainstEveryActiveRun(t *testing.T) {
 	_, err := testStore.BindPolicy(ctx, tenantID, run1.RunID, strict.PolicyID)
 	require.NoError(t, err)
 	seedLine(t, ctx, tenantID, leID, run1.BankAccountID, run1.StatementDate)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run1.RunID, "actor-1", newCorr())
+	_, _, err = testStore.FreezePopulation(ctx, tenantID, run1.RunID, "actor-1", newCorr(), emptyBook())
 	require.NoError(t, err)
 
 	run2 := mustRun(t, tenantID, leID, newAcct(), "2025-07-31", "actor-1")
 	_, err = testStore.BindPolicy(ctx, tenantID, run2.RunID, loose.PolicyID)
 	require.NoError(t, err)
 	seedLine(t, ctx, tenantID, leID, run2.BankAccountID, run2.StatementDate)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run2.RunID, "actor-1", newCorr())
+	_, _, err = testStore.FreezePopulation(ctx, tenantID, run2.RunID, "actor-1", newCorr(), emptyBook())
 	require.NoError(t, err)
 
 	// 50 / 3.0 / 5000 is tighter than the newest bound policy (100 / 5.0 /
@@ -276,7 +276,7 @@ func TestCreatePolicy_WideningChecksUnresolvedAmount(t *testing.T) {
 	_, err := testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 	require.NoError(t, err)
 	seedLine(t, ctx, tenantID, leID, run.BankAccountID, run.StatementDate)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr())
+	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook())
 	require.NoError(t, err)
 
 	_, err = testStore.CreatePolicy(ctx, tenantID, domain.CreatePolicyRequest{
@@ -315,7 +315,7 @@ func TestCertifyRun_ConcurrentCallsProduceOneCertificate(t *testing.T) {
 
 	run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
 	line := seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr())
+	_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook())
 	require.NoError(t, err)
 	require.NoError(t, testStore.MatchStatementLine(ctx, tenantID, line.StatementLineID, uuid.New().String(), "matcher-1"))
 

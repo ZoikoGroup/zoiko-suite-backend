@@ -34,6 +34,7 @@ import (
 
 	"zoiko.io/bank-reconciliation-svc/internal/authz"
 	"zoiko.io/bank-reconciliation-svc/internal/banking"
+	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
 	"zoiko.io/bank-reconciliation-svc/internal/close"
 	"zoiko.io/bank-reconciliation-svc/internal/config"
 	svcenvelope "zoiko.io/bank-reconciliation-svc/internal/envelope"
@@ -229,7 +230,11 @@ func main() {
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
 	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
 
-	h := handler.New(pgStore, authzClient, ledgerClient, bankingClient, closeClient, log)
+	// BR-02a: the BOOK side of every reconciliation is read from the same
+	// general-ledger-svc the journal checks use, through its control
+	// population contract (account-postings).
+	h := handler.New(pgStore, authzClient, ledgerClient, bankingClient, closeClient, log).
+		WithBookSource(bookpop.NewHTTPSource(cfg.LedgerServiceURL))
 	handler.RegisterRoutes(r, h)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────

@@ -16,6 +16,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/bank-reconciliation-svc/internal/banking"
+	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
 	"zoiko.io/bank-reconciliation-svc/internal/close"
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
 	"zoiko.io/bank-reconciliation-svc/internal/ledger"
@@ -52,7 +53,8 @@ type Store interface {
 	StartRun(ctx context.Context, tenantID string, req domain.StartRunRequest, principalID string) (*domain.ReconciliationRun, bool, error)
 	GetRun(ctx context.Context, tenantID, runID string) (*domain.ReconciliationRun, error)
 	PeriodReconciliationStatus(ctx context.Context, tenantID, legalEntityID, periodStart, periodEnd string) ([]domain.AccountReconciliationStatus, error)
-	FreezePopulation(ctx context.Context, tenantID, runID, principalID, correlationID string) (*domain.ReconciliationPopulation, bool, error)
+	FreezePopulation(ctx context.Context, tenantID, runID, principalID, correlationID string, book *domain.BookPopulation) (*domain.ReconciliationPopulation, bool, error)
+	ResolveRunCashAccount(ctx context.Context, tenantID, runID string) (string, error)
 	GetPopulation(ctx context.Context, tenantID, populationID string) (*domain.ReconciliationPopulation, error)
 	AdvanceRunStatus(ctx context.Context, tenantID, runID string, from, to domain.ReconciliationRunStatus) error
 	BindPolicy(ctx context.Context, tenantID, runID, policyID string) (*domain.ReconciliationRun, error)
@@ -101,11 +103,22 @@ type Handler struct {
 	ledger      ledger.Client
 	banking     banking.Client
 	closeClient close.Client
-	log         *zap.Logger
+	// book reads the BOOK side (general-ledger postings on the run's cash
+	// account) at freeze, BR-02a. Unset, freezing fails closed: a population
+	// with no book side can't prove nothing exists only in the books.
+	book bookpop.Source
+	log  *zap.Logger
 }
 
 func New(store Store, authz AuthZClient, ledgerClient ledger.Client, bankingClient banking.Client, closeClient close.Client, log *zap.Logger) *Handler {
 	return &Handler{store: store, authz: authz, ledger: ledgerClient, banking: bankingClient, closeClient: closeClient, log: log}
+}
+
+// WithBookSource sets where the BOOK side is read from (BR-02a). Without it,
+// freezing fails closed with 503.
+func (h *Handler) WithBookSource(s bookpop.Source) *Handler {
+	h.book = s
+	return h
 }
 
 func RegisterRoutes(r chi.Router, h *Handler) {

@@ -282,3 +282,41 @@ func TestControlPopulation_NewPostingChangesWatermark_UnrelatedDoesNot(t *testin
 		t.Fatalf("row_count = %d, want 2", after.DeclaredTotals.RowCount)
 	}
 }
+
+// BR-02a: date_from/date_to select one inclusive window (a daily bank
+// reconciliation's statement date), alone or with period_id's cut-off.
+func TestControlPopulation_DateWindow(t *testing.T) {
+	f := newCPFixture(t)
+	f.post(t, sp("A"), domain.NewDate(2026, 11, 29), "1000", "4000", 1)
+	f.post(t, sp("B"), domain.NewDate(2026, 11, 30), "1000", "4000", 2)
+	f.post(t, sp("C"), domain.NewDate(2026, 11, 30), "1000", "4000", 4)
+	f.post(t, sp("D"), domain.NewDate(2026, 12, 1), "1000", "4000", 8)
+
+	q := func(from, to, periodEnd string) *domain.AccountPostingsPage {
+		p, err := f.s.QueryAccountPostings(f.ctx, f.tenant, domain.AccountPostingsQuery{
+			LegalEntityID: f.entity, AccountCodes: []string{"1000"}, NormalBalance: "DEBIT",
+			PeriodEnd: periodEnd, DateFrom: from, DateTo: to, Limit: 100,
+		})
+		if err != nil {
+			t.Fatalf("QueryAccountPostings: %v", err)
+		}
+		return p
+	}
+	day := q("2026-11-30", "2026-11-30", "")
+	if day.DeclaredTotals.RowCount != 2 || day.DeclaredTotals.Totals["USD"] != "6.00" || len(day.Records) != 2 {
+		t.Fatalf("one day: %+v (%d records), want 2 rows totalling 6.00", day.DeclaredTotals, len(day.Records))
+	}
+	if n := q("2026-11-30", "", "").DeclaredTotals.RowCount; n != 3 {
+		t.Fatalf("date_from only: %d rows, want 3", n)
+	}
+	if n := q("", "2026-11-29", "").DeclaredTotals.RowCount; n != 1 {
+		t.Fatalf("date_to only: %d rows, want 1", n)
+	}
+	if n := q("2026-11-30", "", "2026-11-30").DeclaredTotals.RowCount; n != 2 {
+		t.Fatalf("date_from with period cut-off: %d rows, want 2", n)
+	}
+	// A different window is a different population: its watermark differs.
+	if day.Watermark == q("2026-11-29", "2026-11-30", "").Watermark {
+		t.Fatal("two different windows reported the same watermark")
+	}
+}

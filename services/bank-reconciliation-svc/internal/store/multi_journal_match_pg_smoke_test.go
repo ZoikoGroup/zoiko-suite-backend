@@ -260,3 +260,22 @@ func TestStatementLineMatchedJournals_AppendOnlyOnceConfirmed(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "confirmed match")
 }
+
+// BR-02a: a many-to-one match accounts for every journal it names on the BOOK
+// side. It lives in this file, after TestMigration000015DownGuard, because it
+// CONFIRMS a multi-journal match, which that test's "succeeds" half must run
+// before (see the file comment). The scenario helpers are in
+// book_population_pg_test.go.
+func TestBookSide_ManyToOneMatchAccountsForEachJournal(t *testing.T) {
+	sc := newScenario(t, 0, "0", "0")
+	ja, jb := uuid.New().String(), uuid.New().String()
+	line := seedLineInCurrency(t, sc.tenantID, sc.leID, sc.acctID, sc.date, "EUR", exact.Must("1000"))
+	_, _, err := testStore.FreezePopulation(context.Background(), sc.tenantID, sc.run.RunID, "freezer-1", newCorr(),
+		book(bookItem(ja, "400"), bookItem(jb, "600")))
+	require.NoError(t, err)
+	require.NoError(t, testStore.ProposeMultiMatch(sc.ctx, sc.tenantID, line.StatementLineID, []domain.JournalAllocation{
+		{JournalID: ja, NetAmount: exact.Must("400")}, {JournalID: jb, NetAmount: exact.Must("600")}}, "maker-1"))
+	_, err = testStore.ConfirmMatch(sc.ctx, sc.tenantID, line.StatementLineID, "checker-1")
+	require.NoError(t, err)
+	require.NoError(t, sc.certify())
+}

@@ -38,6 +38,8 @@ var accountPostingsParams = map[string]bool{
 	"cursor":          true,
 	"account_codes":   true,
 	"normal_balance":  true,
+	"date_from":       true,
+	"date_to":         true,
 }
 
 type controlPopulationResponse struct {
@@ -123,6 +125,12 @@ func (h *Handler) GetControlPopulation(w http.ResponseWriter, r *http.Request) {
 		periodEnd = first.AddDate(0, 1, -1).Format("2006-01-02")
 	}
 
+	dateFrom, dateTo, msg := parseDateWindow(q.Get("date_from"), q.Get("date_to"), periodEnd)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, "invalid_field", msg)
+		return
+	}
+
 	codes, msg := parseAccountCodes(q.Get("account_codes"), q.Has("account_codes"))
 	if msg != "" {
 		writeError(w, http.StatusBadRequest, "invalid_field", msg)
@@ -165,6 +173,8 @@ func (h *Handler) GetControlPopulation(w http.ResponseWriter, r *http.Request) {
 	page, err := h.store.QueryAccountPostings(r.Context(), tenantID, domain.AccountPostingsQuery{
 		LegalEntityID: legalEntityID,
 		PeriodEnd:     periodEnd,
+		DateFrom:      dateFrom,
+		DateTo:        dateTo,
 		AccountCodes:  codes,
 		NormalBalance: normalBalance,
 		Limit:         limit,
@@ -195,6 +205,27 @@ func (h *Handler) GetControlPopulation(w http.ResponseWriter, r *http.Request) {
 		resp.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(page.NextRecordID))
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// parseDateWindow validates the optional inclusive date_from/date_to window:
+// each YYYY-MM-DD, from <= to, and date_to no later than period_id's cut-off
+// (a window reaching past the cut-off would silently be truncated by it).
+func parseDateWindow(from, to, periodEnd string) (string, string, string) {
+	for name, v := range map[string]string{"date_from": from, "date_to": to} {
+		if v == "" {
+			continue
+		}
+		if d, err := time.Parse("2006-01-02", v); err != nil || d.Format("2006-01-02") != v {
+			return "", "", name + " must be YYYY-MM-DD"
+		}
+	}
+	if from != "" && to != "" && from > to {
+		return "", "", "date_from must not be after date_to"
+	}
+	if to != "" && periodEnd != "" && to > periodEnd {
+		return "", "", "date_to must not be after period_id's last day"
+	}
+	return from, to, ""
 }
 
 // parseAccountCodes validates the comma list: 1-20 codes, each non-empty and at

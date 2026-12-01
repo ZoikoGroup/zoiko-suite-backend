@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
 )
 
@@ -37,6 +38,10 @@ func (h *Handler) StartRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.BankAccountID == "" || req.StatementDate == "" || req.LegalEntityID == "" {
 		writeError(w, http.StatusBadRequest, "missing_field", "legal_entity_id, bank_account_id, statement_date are required")
+		return
+	}
+	if len(req.GLCashAccountCode) > 64 || (req.GLCashAccountCode != "" && strings.TrimSpace(req.GLCashAccountCode) == "") {
+		writeError(w, http.StatusBadRequest, "invalid_field", "gl_cash_account_code must be 1-64 non-blank characters when given")
 		return
 	}
 
@@ -111,16 +116,40 @@ func (h *Handler) FreezePopulation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pop, created, err := h.store.FreezePopulation(r.Context(), tenantID, runID, principalID, correlationID)
-	if err != nil {
-		switch {
-		case errors.Is(err, domain.ErrRunNotFound):
-			writeError(w, http.StatusNotFound, "run_not_found", "")
-		case errors.Is(err, domain.ErrRunInvalidTransition):
-			writeError(w, http.StatusConflict, "run_invalid_transition", err.Error())
-		default:
-			h.writeStoreErr(w, "FreezePopulation", err)
+	// BR-02a: freeze BOTH sides. An already-frozen run returns its population
+	// unchanged (idempotent retry), with no ledger read. Otherwise the BOOK
+	// side is read from general-ledger-svc first (an HTTP call is never made
+	// inside a database transaction) for the cash account the run resolves
+	// to, then frozen with the bank side; the store re-checks that account.
+	var book *domain.BookPopulation
+	if run.PopulationID == nil {
+		if h.book == nil {
+			h.log.Error("FreezePopulation: book source not configured; failing closed")
+			writeError(w, http.StatusServiceUnavailable, "book_source_unavailable", "the book side cannot be read")
+			return
 		}
+		account, err := h.store.ResolveRunCashAccount(r.Context(), tenantID, runID)
+		if err != nil {
+			h.writeFreezeErr(w, err)
+			return
+		}
+		book, err = h.book.Fetch(r.Context(), bookpop.Query{
+			TenantID:        tenantID,
+			PrincipalID:     principalID,
+			LegalEntityID:   run.LegalEntityID,
+			CashAccountCode: account,
+			StatementDate:   run.StatementDate,
+			CorrelationID:   correlationID,
+		})
+		if err != nil {
+			h.writeFreezeErr(w, err)
+			return
+		}
+	}
+
+	pop, created, err := h.store.FreezePopulation(r.Context(), tenantID, runID, principalID, correlationID, book)
+	if err != nil {
+		h.writeFreezeErr(w, err)
 		return
 	}
 	status := http.StatusCreated
@@ -128,6 +157,33 @@ func (h *Handler) FreezePopulation(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusOK
 	}
 	writeJSON(w, status, pop)
+}
+
+// writeFreezeErr maps a freeze failure. The BOOK side fails closed: an
+// unreadable or untrustworthy ledger population is 503/502, a ledger refusal
+// of the freezing principal is 403, and a run whose cash account is unknown
+// or contested is 422/409.
+func (h *Handler) writeFreezeErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, domain.ErrRunNotFound):
+		writeError(w, http.StatusNotFound, "run_not_found", "")
+	case errors.Is(err, domain.ErrRunInvalidTransition):
+		writeError(w, http.StatusConflict, "run_invalid_transition", err.Error())
+	case errors.Is(err, domain.ErrRunCashAccountUnknown):
+		writeError(w, http.StatusUnprocessableEntity, "cash_account_unknown", err.Error())
+	case errors.Is(err, domain.ErrCashAccountConflict):
+		writeError(w, http.StatusConflict, "cash_account_conflict", err.Error())
+	case errors.Is(err, domain.ErrBookSourceForbidden):
+		writeError(w, http.StatusForbidden, "book_source_forbidden", err.Error())
+	case errors.Is(err, domain.ErrBookSourceInconsistent):
+		h.log.Error("FreezePopulation: book population inconsistent; failing closed", zap.Error(err))
+		writeError(w, http.StatusBadGateway, "book_source_inconsistent", err.Error())
+	case errors.Is(err, domain.ErrBookSourceUnavailable):
+		h.log.Error("FreezePopulation: book population unavailable; failing closed", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "book_source_unavailable", "")
+	default:
+		h.writeStoreErr(w, "FreezePopulation", err)
+	}
 }
 
 // ── GET /v1/reconciliation-runs/{run_id}/population ──────────────────────────
@@ -217,6 +273,8 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "run_superseded", err.Error())
 		case errors.Is(err, domain.ErrRunPopulationNotFrozen):
 			writeError(w, http.StatusConflict, "population_not_frozen", err.Error())
+		case errors.Is(err, domain.ErrBookPopulationRequired):
+			writeError(w, http.StatusConflict, "book_population_required", err.Error())
 		case errors.Is(err, domain.ErrRunInvalidTransition):
 			writeError(w, http.StatusConflict, "run_invalid_transition", err.Error())
 		case errors.Is(err, domain.ErrMaterialResidualBlocked):

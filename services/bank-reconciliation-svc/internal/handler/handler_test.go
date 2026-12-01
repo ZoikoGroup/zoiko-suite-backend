@@ -68,6 +68,15 @@ type stubStore struct {
 	listUnmatchedErr      error
 	runPopulationID       *string
 
+	// BR-02a: the cash account ResolveRunCashAccount reports ("1000" when
+	// empty), an error to return instead, and the BOOK side FreezePopulation
+	// was handed.
+	cashAccount  string
+	resolveErr   error
+	frozenBook   *domain.BookPopulation
+	freezeCalls  int
+	resolveCalls int
+
 	// lastListFilter records what ListStatementLines was actually asked for,
 	// so a test can assert the tenant came from the verified header rather
 	// than from ?tenant_id.
@@ -324,11 +333,23 @@ func (s *stubStore) GetRun(_ context.Context, _, _ string) (*domain.Reconciliati
 	}
 	return &domain.ReconciliationRun{RunID: "run-1", Status: domain.RunStatusDraft, LegalEntityID: "e1", StatementDate: "2024-08-15", PopulationID: s.runPopulationID}, nil
 }
-func (s *stubStore) FreezePopulation(_ context.Context, _, _, _, _ string) (*domain.ReconciliationPopulation, bool, error) {
+func (s *stubStore) FreezePopulation(_ context.Context, _, _, _, _ string, book *domain.BookPopulation) (*domain.ReconciliationPopulation, bool, error) {
+	s.freezeCalls++
+	s.frozenBook = book
 	if s.freezeErr != nil {
 		return nil, false, s.freezeErr
 	}
 	return &domain.ReconciliationPopulation{PopulationID: "pop-1"}, true, nil
+}
+func (s *stubStore) ResolveRunCashAccount(_ context.Context, _, _ string) (string, error) {
+	s.resolveCalls++
+	if s.resolveErr != nil {
+		return "", s.resolveErr
+	}
+	if s.cashAccount == "" {
+		return "1000", nil
+	}
+	return s.cashAccount, nil
 }
 func (s *stubStore) GetPopulation(_ context.Context, _, _ string) (*domain.ReconciliationPopulation, error) {
 	if s.getPopulationErr != nil {
@@ -509,7 +530,9 @@ func newRouterWithClose(s *stubStore, _ *stubPublisher, a *stubAuthZ, l *stubLed
 	r := chi.NewRouter()
 	r.Use(svcmiddleware.TenantContext())
 	// Pass nil for banking client — existing tests all use journal_id path.
-	h := handler.New(s, a, l, nil, closeClient, zap.NewNop())
+	// BR-02a: every freeze reads a BOOK side; the default test router serves an
+	// empty one so tests about other behaviour keep testing just that.
+	h := handler.New(s, a, l, nil, closeClient, zap.NewNop()).WithBookSource(&stubBook{})
 	handler.RegisterRoutes(r, h)
 	return r
 }
