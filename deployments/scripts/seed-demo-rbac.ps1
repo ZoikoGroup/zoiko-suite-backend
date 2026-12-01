@@ -1000,6 +1000,19 @@ $BUNDLES = @(
         Actions = @("WORKFLOW_HISTORY_READ")
     },
     @{
+        # reporting-orchestration-svc, AUD-10 audit-trail export. Every action
+        # authorizes against the caller's legal entity. The service itself refuses
+        # an approver who is also the requester (SELF_APPROVAL_FORBIDDEN, and a
+        # database CHECK), so one principal holding request AND approve cannot
+        # approve its own export -- the second demo principal does that. RECEIVE
+        # is checked for the person an export is delivered TO, not the deliverer.
+        Code    = "AUDIT_EXPORT_FULL"
+        Service = "reporting-orchestration-svc"
+        Actions = @("AUDIT_EXPORT_READ", "AUDIT_EXPORT_REQUEST", "AUDIT_EXPORT_APPROVE",
+                    "AUDIT_EXPORT_BUILD", "AUDIT_EXPORT_REDACT", "AUDIT_EXPORT_SEAL",
+                    "AUDIT_EXPORT_DELIVER", "AUDIT_EXPORT_RECEIVE", "AUDIT_EXPORT_REVOKE")
+    },
+    @{
         # search-indexer-svc (ZS-SVC-AB-001 ESR-01..ESR-05). Its CONTROL plane
         # -- registering a source, drafting and publishing a contract, building
         # and activating an index generation -- authorizes against the PLATFORM
