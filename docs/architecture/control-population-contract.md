@@ -129,7 +129,8 @@ booking date, `attributes` = `bank_account_id`, `statement_id`.
 `bank-statements`: one record per ingested statement. `record_id` = statement id,
 `reference` = `<bank_account_id>|<statement_date>`, `amount` = closing balance,
 `date` = statement date, `attributes` = `bank_account_id`, `status` (every status is returned,
-never pre-filtered). Used for statement-day coverage, and by BNK-05 to tell an empty accepted
+never pre-filtered) and, since BR-02b, `opening_balance` (exact text, as stored), so a consumer can
+re-check opening + lines = closing on what it froze. Used for statement-day coverage, and by BNK-05 to tell an empty accepted
 statement from a missing one.
 
 `bank-statement-lines` (BR-11b; requires `bank_account_id`): one record per BNK-03 statement line,
@@ -369,6 +370,28 @@ It includes **all** posted ledger entries of the period (originals of reversed j
 reversals both), because that is what the ledger holds. Watermark includes `max(entry_seq)`. It is a
 **read-only** query: it must never call the trial-balance *compile* route, which inserts a snapshot.
 
+### general-ledger-svc — `account-balances` (BR-02b)
+
+Required params `account_codes` (1–20), `normal_balance` (`DEBIT`|`CREDIT`) and `as_of`
+(`YYYY-MM-DD`, inclusive); no `period_id`, `date_from` or `fiscal_period` (a balance is cumulative to
+`as_of` by definition, so any of them is a 400). One record per requested account and currency:
+
+| Field | Value |
+|---|---|
+| `record_id` | `<account_code>:<currency_code>` |
+| `reference` | `account_code` |
+| `amount` | Σ(debit − credit) for `DEBIT`, Σ(credit − debit) for `CREDIT`, over **every** posted ledger entry on that account dated on or before `as_of`, across fiscal periods: the account's balance at the cut-off |
+| `currency` | `currency_code` |
+| `date` | the latest `transaction_date` in the group (≤ `as_of`) |
+| `attributes` | `account_code`, `as_of`, `entry_count`, `max_entry_seq` |
+
+An account with no postings is an empty population (read it as zero); two currencies on one account
+are two records, never netted. Watermark `gl13:n=<records>;entry_seq=<max>;md5=<digest>`, the digest
+covering each record's amount, entry count and max `entry_seq`: a back-dated posting moves it even
+when it nets to zero with its reversal; a posting after `as_of` does not. Read from `ledger_entries`,
+never the `ledger_balances` projection. Consumer: bank-reconciliation-svc's balance proof (book cash
+balance at the statement date).
+
 ### consolidation-svc — `balance-contributions`
 
 Required param `run_id` (uuid of a consolidation run of this tenant; unknown → 404).
@@ -390,6 +413,7 @@ Required param `run_id` (uuid of a consolidation run of this tenant; unknown →
 | intercompany-accounting-svc | `entry-legs` | `INTERCOMPANY_CONTROL_POPULATION_READ` | 1000 / 5000 |
 | consolidation-svc | `balance-contributions` | `CONSOLIDATION_CONTROL_POPULATION_READ` | 1000 / 5000 |
 | general-ledger-svc | `journal-account-totals`, `trial-balance` | `GL_CONTROL_POPULATION_READ` (existing) | 1000 / 5000 |
+| general-ledger-svc | `account-balances` (BR-02b) | `GL_CONTROL_POPULATION_READ` (existing) | 1000 / 5000 |
 | general-ledger-svc | `journal-balances`, `control-account-postings`, `unposted-events`, `manual-journals` | `GL_CONTROL_POPULATION_READ` (existing) | 1000 / 5000 |
 
 - Both new services validate `legal_entity_id` as `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}` (their columns are VARCHAR).

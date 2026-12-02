@@ -134,3 +134,32 @@ func TestStatementLinesPopulation_EmptyDay(t *testing.T) {
 		t.Fatalf("empty day: %+v, %v", page, err)
 	}
 }
+
+// BR-02b: a bank-statements record carries the statement's OPENING balance as
+// well as its closing balance (amount), exactly as stored, so a consumer can
+// re-check opening + lines = closing on what it froze. Every status carries
+// it; nothing is rounded.
+func TestStatementsPopulation_CarriesOpeningBalanceExactly(t *testing.T) {
+	const tenant = "tenant-br02b-opening"
+	ctx, s, connID, _, _ := newExact(t, tenant)
+	acc := ingestOn(t, ctx, s, tenant, connID, "o1", "2026-08-15", "10000", "14975", true, "5000", "-25")
+	pend := ingestOn(t, ctx, s, tenant, connID, "o2", "2026-08-16", "14975.00001", "14975.12346", false, "0.12345")
+
+	page, err := s.ControlPopulation(ctx, domain.ControlPopulationQuery{Population: domain.PopulationBankStatements, TenantID: tenant,
+		LegalEntityID: "le-x", BankAccountID: "acct-x", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]domain.ControlRecord{}
+	for _, r := range page.Records {
+		got[r.RecordID] = r
+	}
+	a := got[acc.Statement.StatementID]
+	if a.Attributes["opening_balance"] != "10000.0000" || a.Amount != "14975.0000" || a.Attributes["status"] != domain.StatementAccepted {
+		t.Fatalf("accepted statement: %+v", a)
+	}
+	p := got[pend.Statement.StatementID]
+	if p.Attributes["opening_balance"] != "14975.00001" || p.Amount != "14975.12346" || p.Attributes["status"] != domain.StatementReceived {
+		t.Fatalf("a 5-decimal opening balance must come back exactly, on every status: %+v", p)
+	}
+}

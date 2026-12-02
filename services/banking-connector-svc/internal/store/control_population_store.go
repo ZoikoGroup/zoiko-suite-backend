@@ -66,6 +66,8 @@ var controlTransactionsScope = `
 //	reference = '<bank_account_id>|<statement_date YYYY-MM-DD>'
 //	amount    = closing_balance (column exists, NOT NULL)
 //	currency  = bank_connections.currency (statements carry none)
+//	extra     = opening_balance, exact text (BR-02b: a consumer re-checks
+//	            opening + lines = closing on what it froze)
 var controlStatementsScope = `
 	SELECT s.statement_id AS id,
 	       COALESCE(NULLIF(c.bank_account_id, ''), c.connection_id) || '|' ||
@@ -78,7 +80,7 @@ var controlStatementsScope = `
 	       s.status AS status,
 	       s.status AS statement_status,
 	       s.status AS wm_status,
-	       NULL::text AS extra
+	       json_build_object('opening_balance', s.opening_balance::text)::text AS extra
 	FROM bank_statements s
 	JOIN bank_connections c ON c.connection_id = s.connection_id
 	WHERE ` + fmt.Sprintf(controlScopeWhere, `(s.statement_date AT TIME ZONE 'UTC')::date`)
@@ -263,6 +265,11 @@ func (p *PgStore) ControlPopulation(ctx context.Context, q domain.ControlPopulat
 				"status":                    status,
 				"closing_balance_available": "true",
 			}
+			var x map[string]string
+			if err := json.Unmarshal([]byte(extra), &x); err != nil || x["opening_balance"] == "" {
+				return nil, fmt.Errorf("bank-statements opening_balance: %v", err)
+			}
+			r.Attributes["opening_balance"] = x["opening_balance"]
 		}
 		out.Records = append(out.Records, r)
 	}

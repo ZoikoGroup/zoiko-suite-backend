@@ -892,3 +892,35 @@ decisions a reviewer may want to reverse are B1–B19.
     on real Postgres — an unregistered code still posts successfully and the
     event names it exactly once; an all-registered journal carries no such
     field at all.
+
+- **B20. `account-balances` control population: an account's balance at a
+  cut-off (BR-02b, 2026-12-02).** bank-reconciliation-svc's balance proof
+  needs "book cash balance" at the statement date (ZS-CONTROL-001 §14
+  "Statement closing balance = book cash balance +/- approved reconciling
+  items"). Nothing here answered that: `QueryAccountBalance` reads the
+  derived `ledger_balances` projection for ONE fiscal period's movement, with
+  no currency; `trial-balance` is one fiscal period; `account-postings` up to
+  the cut-off is the account's whole history, which a consumer must page
+  through to verify. So: `GET /v1/control-populations/account-balances`
+  (`legal_entity_id`, `account_codes` 1-20, `normal_balance`, `as_of`
+  required): one record per account and currency, the exact sum of EVERY
+  posted `ledger_entries` row dated on or before `as_of`, across fiscal
+  periods, read from the entries themselves, never the projection.
+  Reversed originals and their reversals are both included and net to zero.
+  An account nobody posted to is an empty population (the consumer reads
+  zero); an account with two currencies is two records, never netted.
+  Watermark `gl13:n=<records>;entry_seq=<max>;md5=<digest>` (digest over
+  amount, entry count and max entry_seq), so a back-dated posting moves it
+  even when it nets to zero; a posting after `as_of` does not. Same
+  `GL_CONTROL_POPULATION_READ` action, same REPEATABLE READ read-only
+  snapshot and paging as the other grouped populations (no new store
+  machinery). An unregistered account code (B19) is not an error here: with
+  no postings it is an empty population. Tests:
+  `internal/store/control_population_account_balances_integration_test.go`
+  (cumulative across periods, inclusive cut-off, exact 0.1 + 0.2, sign by
+  normal balance, empty account, currencies split, paging with a stable
+  watermark, back-dated pair moves the watermark, later posting doesn't,
+  entity and tenant isolation, nothing inserted) and
+  `internal/handler/control_population_account_balances_test.go` (every
+  parameter rule, authz action, fail-closed paths); mutation checks on the
+  inclusive cut-off and the entity filter.

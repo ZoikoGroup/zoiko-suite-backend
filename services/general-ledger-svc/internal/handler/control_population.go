@@ -85,6 +85,9 @@ func (h *Handler) GetControlPopulation(w http.ResponseWriter, r *http.Request) {
 	case populationTrialBalance:
 		h.getTrialBalancePopulation(w, r, principalID, tenantID)
 		return
+	case populationAccountBalances:
+		h.getAccountBalances(w, r, principalID, tenantID)
+		return
 	case populationMigrationBatchTieout:
 		h.getMigrationBatchTieout(w, r, principalID, tenantID)
 		return

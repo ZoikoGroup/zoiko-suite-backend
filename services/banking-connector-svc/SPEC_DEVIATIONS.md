@@ -692,6 +692,16 @@ listed gap remains; **Missing** = no route or no callable path.
   `bank_account_id` required). Paging uses the existing shared cursor code,
   unchanged.
 
+- **B14. `bank-statements` records carry `opening_balance` (BR-02b).** The
+  closing balance was already the record `amount`; the opening balance is
+  now an attribute, the exact stored text (no rounding: a 5-decimal value
+  comes back as stored). It lets bank-reconciliation-svc re-check opening +
+  lines = closing on the population it froze, and carry both balances into
+  its balance proof. Additive: no existing attribute or the watermark
+  changes (opening balances are immutable evidence). Test:
+  `TestStatementsPopulation_CarriesOpeningBalanceExactly` (accepted and
+  received statements); mutation check (rounding to 2 dp fails it).
+
 ## C. Cross-service contradictions
 
 ### C1. BNK-05 assumes a BNK-03 import watermark and source identity that do not exist

@@ -21,8 +21,8 @@ import (
 	"zoiko.io/general-ledger-svc/internal/domain"
 	svcenvelope "zoiko.io/general-ledger-svc/internal/envelope"
 	"zoiko.io/general-ledger-svc/internal/handler"
-	"zoiko.io/general-ledger-svc/internal/shadowledger"
 	svcmiddleware "zoiko.io/general-ledger-svc/internal/middleware"
+	"zoiko.io/general-ledger-svc/internal/shadowledger"
 	"zoiko.io/general-ledger-svc/internal/store"
 )
 
@@ -80,6 +80,7 @@ type stubStore struct {
 	postingsCalls      []postingsCall
 	wave4              wave4Stub
 	wave5              wave5Stub
+	acctBal            acctBalStub
 	ledgerBalance      *domain.LedgerBalance
 	rebuildCalled      bool
 	lastRebuildRequest domain.RebuildBalanceProjectionRequest
