@@ -390,7 +390,9 @@ are two records, never netted. Watermark `gl13:n=<records>;entry_seq=<max>;md5=<
 covering each record's amount, entry count and max `entry_seq`: a back-dated posting moves it even
 when it nets to zero with its reversal; a posting after `as_of` does not. Read from `ledger_entries`,
 never the `ledger_balances` projection. Consumer: bank-reconciliation-svc's balance proof (book cash
-balance at the statement date).
+balance at the statement date): `account_codes=<the run's GL cash account>`, `normal_balance=DEBIT`,
+`as_of=<statement date>`, read as the freezing principal with the same caller rules (and checked: every
+record is that account, that cut-off, one currency each).
 
 ### consolidation-svc — `balance-contributions`
 

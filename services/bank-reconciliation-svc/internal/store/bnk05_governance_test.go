@@ -79,12 +79,10 @@ func TestCertifyRun_RunCreatorCannotCertify(t *testing.T) {
 	tenantID, leID, acctID, date := newTenant(), newLE(), newAcct(), "2025-01-31"
 
 	run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
-	line := seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook(), nil)
-	require.NoError(t, err)
-	require.NoError(t, testStore.MatchStatementLine(ctx, tenantID, line.StatementLineID, uuid.New().String(), "matcher-1"))
+	line := freezeLines(t, tenantID, run, "USD", "100")[0]
+	require.NoError(t, testStore.MatchStatementLine(ctx, tenantID, line, uuid.New().String(), "matcher-1"))
 
-	_, _, err = testStore.CertifyRun(ctx, tenantID, run.RunID, "creator-1", newCorr())
+	_, _, err := testStore.CertifyRun(ctx, tenantID, run.RunID, "creator-1", newCorr())
 	require.ErrorIs(t, err, domain.ErrRunSelfCertificationForbidden)
 
 	cert, created, err := testStore.CertifyRun(ctx, tenantID, run.RunID, "certifier-1", newCorr())
@@ -100,12 +98,10 @@ func TestCertifyRun_MatchProposerCannotCertify(t *testing.T) {
 	tenantID, leID, acctID, date := newTenant(), newLE(), newAcct(), "2025-02-28"
 
 	run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
-	line := seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook(), nil)
-	require.NoError(t, err)
+	line := freezeLines(t, tenantID, run, "USD", "100")[0]
 
-	require.NoError(t, testStore.ProposeMatch(ctx, tenantID, line.StatementLineID, uuid.New().String(), "maker-1"))
-	_, err = testStore.ConfirmMatch(ctx, tenantID, line.StatementLineID, "checker-1")
+	require.NoError(t, testStore.ProposeMatch(ctx, tenantID, line, uuid.New().String(), "maker-1"))
+	_, err := testStore.ConfirmMatch(ctx, tenantID, line, "checker-1")
 	require.NoError(t, err)
 
 	_, _, err = testStore.CertifyRun(ctx, tenantID, run.RunID, "maker-1", newCorr())
@@ -185,9 +181,9 @@ func TestCertifyRun_EnforcesMaxUnresolvedAmount(t *testing.T) {
 		run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
 		_, err := testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 		require.NoError(t, err)
-		seedLineInCurrency(t, tenantID, leID, acctID, date, "USD", exact.Must("100"))
-		_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook(), nil)
-		require.NoError(t, err)
+		// BR-02b: booked but not matched, so the balances agree and only the
+		// matching tolerance is in play.
+		freezeLines(t, tenantID, run, "USD", "100")
 
 		cert, created, err := testStore.CertifyRun(ctx, tenantID, run.RunID, "certifier-1", newCorr())
 		require.NoError(t, err)
@@ -314,10 +310,8 @@ func TestCertifyRun_ConcurrentCallsProduceOneCertificate(t *testing.T) {
 	tenantID, leID, acctID, date := newTenant(), newLE(), newAcct(), "2025-10-31"
 
 	run := mustRun(t, tenantID, leID, acctID, date, "creator-1")
-	line := seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "freezer-1", newCorr(), emptyBook(), nil)
-	require.NoError(t, err)
-	require.NoError(t, testStore.MatchStatementLine(ctx, tenantID, line.StatementLineID, uuid.New().String(), "matcher-1"))
+	line := freezeLines(t, tenantID, run, "USD", "100")[0]
+	require.NoError(t, testStore.MatchStatementLine(ctx, tenantID, line, uuid.New().String(), "matcher-1"))
 
 	type outcome struct {
 		cert    *domain.ReconciliationCertificate

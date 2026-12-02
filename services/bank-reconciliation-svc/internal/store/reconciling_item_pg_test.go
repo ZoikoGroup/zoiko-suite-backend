@@ -18,7 +18,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
-	"zoiko.io/bank-reconciliation-svc/internal/exact"
 )
 
 // withCheque freezes the scenario with the cheque in the books and returns
@@ -178,12 +177,14 @@ func TestReconcilingItem_ClearsWhenALaterRunCertifiesItsMatch(t *testing.T) {
 	require.NoError(t, sc.certify())
 
 	// 2 Dec: the cheque is presented. The bank line is matched to its journal.
-	next := &scenario{tenantID: sc.tenantID, leID: sc.leID, acctID: sc.acctID, date: "2026-12-02", ctx: sc.ctx}
-	next.run = mustRun(t, next.tenantID, next.leID, next.acctID, next.date, "creator-1")
-	presented := seedLineInCurrency(t, next.tenantID, next.leID, next.acctID, next.date, "EUR", exact.Must("-300"))
-	_, _, err = testStore.FreezePopulation(context.Background(), next.tenantID, next.run.RunID, "freezer-1", newCorr(), book(), nil)
+	// BR-02b: the bank opens at 13,800 and closes at 13,500; the ledger has
+	// held 13,500 since 30 Nov.
+	next := sc.nextDay(t, "2026-12-02")
+	presented := lineIn("EUR", "-300")
+	_, _, err = testStore.FreezePopulation(context.Background(), next.tenantID, next.run.RunID, "freezer-1", newCorr(),
+		withGL(book(), next.date, "EUR", "13500"), bnk03Bank("EUR", "13800", presented))
 	require.NoError(t, err)
-	require.NoError(t, testStore.MatchStatementLine(next.ctx, next.tenantID, presented.StatementLineID, cheque.JournalID, "matcher-1"))
+	require.NoError(t, testStore.MatchStatementLine(next.ctx, next.tenantID, presented.LineID, cheque.JournalID, "matcher-1"))
 
 	got, err := testStore.GetReconcilingItem(context.Background(), sc.tenantID, item.ReconcilingItemID)
 	require.NoError(t, err)

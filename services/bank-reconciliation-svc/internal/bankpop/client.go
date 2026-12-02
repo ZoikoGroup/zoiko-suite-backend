@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 	"zoiko.io/bank-reconciliation-svc/internal/popclient"
 )
 
@@ -105,6 +106,7 @@ func (s *HTTPSource) Fetch(ctx context.Context, q Query) (*domain.BankPopulation
 
 	status := map[string]string{}
 	var accepted []string
+	byID := map[string]popclient.Record{}
 	excluded := map[string]*domain.ExcludedStatement{}
 	for _, r := range stmts.Records {
 		if err := inScope(r); err != nil {
@@ -112,6 +114,7 @@ func (s *HTTPSource) Fetch(ctx context.Context, q Query) (*domain.BankPopulation
 		}
 		st := r.Attributes["status"]
 		status[r.RecordID] = st
+		byID[r.RecordID] = r
 		switch st {
 		case "ACCEPTED":
 			accepted = append(accepted, r.RecordID)
@@ -135,10 +138,25 @@ func (s *HTTPSource) Fetch(ctx context.Context, q Query) (*domain.BankPopulation
 		return nil, fmt.Errorf("%w (%s)", domain.ErrStatementAmbiguous, strings.Join(accepted, ", "))
 	}
 
+	// BR-02b: the statement's balances. The closing balance is the record
+	// amount; the opening balance an attribute (exact text). A statement
+	// without one can't be proven, so the source is treated as inconsistent
+	// (e.g. an older connector), never as zero.
+	st := byID[accepted[0]]
+	opening, perr := exact.Parse(st.Attributes["opening_balance"])
+	if st.Attributes["opening_balance"] == "" || perr != nil {
+		return nil, inconsistent("statement %q has no usable opening_balance (%q)", st.RecordID, st.Attributes["opening_balance"])
+	}
+	if !iso4217.MatchString(st.Currency) {
+		return nil, inconsistent("statement %q has currency %q, not an ISO 4217 code", st.RecordID, st.Currency)
+	}
 	out := &domain.BankPopulation{
-		StatementID: accepted[0],
-		Watermark:   "statements=" + stmts.Watermark + ";lines=" + lines.Watermark,
-		Source:      stmts.Query + " + " + lines.Query,
+		StatementID:    accepted[0],
+		Currency:       st.Currency,
+		OpeningBalance: opening,
+		ClosingBalance: st.Amount,
+		Watermark:      "statements=" + stmts.Watermark + ";lines=" + lines.Watermark,
+		Source:         stmts.Query + " + " + lines.Query,
 	}
 	for _, r := range lines.Records {
 		if err := inScope(r); err != nil {
@@ -164,6 +182,20 @@ func (s *HTTPSource) Fetch(ctx context.Context, q Query) (*domain.BankPopulation
 			LineID: r.RecordID, StatementID: sid, Reference: r.Reference, Amount: r.Amount, Currency: r.Currency,
 			PostedDate: r.Attributes["posted_date"], CanonicalTxnID: r.Attributes["canonical_transaction_id"],
 		})
+	}
+	// BR-02b: opening + lines = closing, exactly (Banking spec §9). BNK-03
+	// checked this at acceptance (XC-04); this re-checks what was read, so a
+	// statement whose lines and balances disagree never becomes evidence.
+	activity := make([]exact.Decimal, 0, len(out.Lines)+1)
+	activity = append(activity, out.OpeningBalance)
+	for _, l := range out.Lines {
+		if l.Currency != out.Currency {
+			return nil, inconsistent("line %q is in %s, statement %q in %s", l.LineID, l.Currency, out.StatementID, out.Currency)
+		}
+		activity = append(activity, l.Amount)
+	}
+	if exact.Sum(activity...).Cmp(out.ClosingBalance.Rat()) != 0 {
+		return nil, inconsistent("statement %q: opening %s + lines does not equal closing %s", out.StatementID, out.OpeningBalance, out.ClosingBalance)
 	}
 	for _, ex := range excluded {
 		out.Excluded = append(out.Excluded, *ex)

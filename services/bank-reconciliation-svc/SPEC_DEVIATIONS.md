@@ -160,8 +160,29 @@ unchanged by this fix.
 ## A. Not implemented / weaker than the spec
 
 - **A1. Reconciliation is one-sided: there is no book/ledger population and no
-  balance reconciliation. — Partially closed 2026-12-01 (BR-02a): the BOOK
-  population exists; balance reconciliation is still open (BR-02b).** Now:
+  balance reconciliation. — Closed: BOOK population 2026-12-01 (BR-02a),
+  reconciling items 2026-12-01 (BR-02c), balance reconciliation 2026-12-02
+  (BR-02b).** Balance, now: a run frozen from BNK-03 also freezes the
+  statement's opening and closing balances (opening + frozen lines = closing
+  is checked first, exactly) and the GL cash account's balance at the
+  statement date (general-ledger-svc `account-balances`, as the freezer), on
+  the append-only population (migration 000023). Certification requires
+  "statement closing balance = book cash balance +/- approved reconciling
+  items" exactly (ZS-CONTROL-001 §14), checked last so earlier refusals keep
+  their reasons; the certificate and `run.certified` record the result
+  (`PASS` / `PASS_WITH_APPROVED_EXCEPTIONS`), both balances, the open items
+  and the zero difference. `GET /v1/reconciliation-runs/{run_id}/balance-proof`
+  shows the same computation before certifying. Tests:
+  `internal/store/balance_proof_pg_test.go` (the duplicate posting outside the
+  day's window that only the balance catches, exactness to 0.001, pending vs
+  approved items, carried-forward items, superseded runs' items, certifying an
+  older day after a newer one, legacy, other currencies, freeze without
+  evidence, refusing down migration), `internal/bankpop/client_test.go`
+  (statement identity), `internal/bookpop/balance_test.go`,
+  `internal/handler/balance_proof_handler_test.go`; mutation checks on the
+  gate, the approved-only rule, the superseded-run filter, the
+  cleared-by-this-run exclusion and the statement identity. BOOK population,
+  as of BR-02a:
   `FreezePopulation` also freezes the BOOK side, every general-ledger posting on
   the run's GL cash account dated the statement date, read through
   general-ledger-svc's `account-postings` control population (new
@@ -836,6 +857,57 @@ unchanged by this fix.
   with no lines (banking-connector B12), so an empty ACCEPTED statement can
   only come from its legacy header-only route (tracker XC-05); bnk03 mode
   treats one as an empty bank side, not as missing.
+
+- **B26. The balance proof is an identity, not a tolerance (BR-02b).**
+  ZS-CONTROL-001 §14: "Statement closing balance = book cash balance +/-
+  approved reconciling items"; invariant 5: "A tolerance never converts
+  missing or unauthorized records into valid records". So the unexplained
+  difference (closing - book + open approved items) must be exactly zero; the
+  run policy's count/per cent/amount tolerances stay line-matching
+  tolerances and never apply to it. A books-only item within the exposure
+  limit therefore no longer certifies on its own: it must be matched or
+  declared and approved as a reconciling item (BR-02c). Unmatched bank lines
+  explain nothing either: §14 routes unidentified bank transactions to
+  suspense/clearing through accounting, after which they are in the book
+  balance (a booked-but-unmatched line passes the proof; matching tolerance
+  still governs it). Result values follow §7 (`NOT_EVALUATED`, `PASS`,
+  `PASS_WITH_APPROVED_EXCEPTIONS`, `FAIL`, `INDETERMINATE`), kept separate
+  from the run's lifecycle status; only the two passes certify.
+
+- **B27. A proof that can't be evaluated is INDETERMINATE and blocks (BR-02b,
+  2026-12-02).** §1: a control is green "only when its defined assertion has
+  been tested"; negative path 09: "Indeterminate/Failed, never Pass".
+  INDETERMINATE when the population has no statement balances (every legacy
+  register population, and BNK-03 populations frozen before BR-02b), when the
+  GL cash account holds a non-zero balance in another currency, or when an
+  open reconciling item is in another currency (no FX basis, as with the
+  exposure check). Consequence: in `BANK_SIDE_SOURCE=legacy` no new run can be
+  certified (`balance_not_proven`, 422), and financial-close-svc's bank
+  reconciliation gate then blocks close in that environment. Switch to
+  `bnk03` before deploying (runbook `docs/runbooks/br11b-bank-side-cutover.md`).
+  Existing certificates are untouched (their balance fields are NULL).
+
+- **B28. Which reconciling items are open on a statement date (BR-02b).**
+  Every item on the run's bank account with a book date on or before the
+  statement date that is APPROVED, or CLEARED by a run for a later statement
+  date (it was open on this date; this lets an older day be certified after a
+  newer one), declared on a run that is not SUPERSEDED or FAILED (a
+  reperformed run re-declares its items; counting both would explain one
+  difference twice), excluding items whose journal this run's own matches
+  reach (they are in this closing balance, and certifying clears them).
+  PENDING and REJECTED items explain nothing. Items are read at
+  certification, not frozen: approving them is what explains a frozen
+  difference.
+
+- **B29. Balance evidence is frozen, never re-read (BR-02b).** Both balances
+  are written in the population's INSERT (the row is append-only), each with
+  its source's watermark and exact query; a BNK-03 freeze without them fails
+  (`ErrBalanceEvidenceRequired`), as does a book balance for another date or
+  another account. A back-dated GL posting after the freeze moves
+  general-ledger-svc's `account-balances` watermark, but the frozen run keeps
+  its evidence; detecting that late data and reperforming is A8 (still open).
+  `CompleteStatement` (A7) still writes certificates with no run and no
+  balance proof; it remains the weaker legacy path to retire.
 
 ## C. Duplication vs. genuine difference
 

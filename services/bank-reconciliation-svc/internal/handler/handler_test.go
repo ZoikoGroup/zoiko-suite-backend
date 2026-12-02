@@ -76,9 +76,12 @@ type stubStore struct {
 	frozenBook  *domain.BookPopulation
 	// BR-11b: the BANK side FreezePopulation was handed (nil in legacy mode),
 	// and the gl_cash_account_code / bank account GetRun's run reports.
-	frozenBank     *domain.BankPopulation
-	runCashAccount *string
-	runBankAccount string
+	frozenBank *domain.BankPopulation
+	// BR-02b: what GetBalanceProof returns.
+	balanceProof    *domain.BalanceProof
+	balanceProofErr error
+	runCashAccount  *string
+	runBankAccount  string
 
 	// BR-02c: reconciling-item stub controls and recordings.
 	recErr           error

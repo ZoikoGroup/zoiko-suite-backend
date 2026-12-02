@@ -178,6 +178,28 @@ func (h *Handler) FreezePopulation(w http.ResponseWriter, r *http.Request) {
 			h.writeFreezeErr(w, err)
 			return
 		}
+		// BR-02b: a BNK-03 bank side comes with the statement's balances, so
+		// the book side brings the cash account's balance at the statement
+		// date: the two figures the balance proof compares. Legacy mode has
+		// no statement balances, so nothing to compare and nothing is read.
+		if bank != nil {
+			if h.bookBal == nil {
+				h.log.Error("FreezePopulation: bnk03 mode but no book balance source configured; failing closed")
+				writeError(w, http.StatusServiceUnavailable, "book_source_unavailable", "the book balance cannot be read")
+				return
+			}
+			bal, err := h.bookBal.FetchBalance(r.Context(), bookpop.BalanceQuery{
+				TenantID: tenantID, PrincipalID: principalID, LegalEntityID: run.LegalEntityID,
+				CashAccountCode: account, AsOf: run.StatementDate, CorrelationID: correlationID,
+			})
+			if err != nil {
+				h.writeFreezeErr(w, err)
+				return
+			}
+			withBalance := *book
+			withBalance.Balance = bal
+			book = &withBalance
+		}
 	}
 
 	pop, created, err := h.store.FreezePopulation(r.Context(), tenantID, runID, principalID, correlationID, book, bank)
@@ -238,6 +260,27 @@ func (h *Handler) writeFreezeErr(w http.ResponseWriter, err error) {
 }
 
 // ── GET /v1/reconciliation-runs/{run_id}/population ──────────────────────────
+
+// GetRunBalanceProof is the run's balance proof as it stands now (BR-02b):
+// the statement closing balance, the book cash balance at the statement date,
+// the open approved reconciling items and the unexplained difference, with
+// the result CertifyRun would apply. NOT_EVALUATED before the freeze.
+func (h *Handler) GetRunBalanceProof(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	proof, err := h.store.GetBalanceProof(r.Context(), tenantID, chi.URLParam(r, "run_id"))
+	if err != nil {
+		if errors.Is(err, domain.ErrRunNotFound) {
+			writeError(w, http.StatusNotFound, "run_not_found", "")
+			return
+		}
+		h.writeStoreErr(w, "GetRunBalanceProof", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, proof)
+}
 
 func (h *Handler) GetRunPopulation(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := h.requireTenant(w, r)
@@ -334,6 +377,11 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, "unresolved_exposure_unassessable", err.Error())
 		case errors.Is(err, domain.ErrRunSelfCertificationForbidden):
 			writeError(w, http.StatusConflict, "self_certification_forbidden", err.Error())
+		// BR-02b: the balance proof (ZS-CONTROL-001 §14).
+		case errors.Is(err, domain.ErrBalanceUnexplainedDifference):
+			writeError(w, http.StatusUnprocessableEntity, "balance_unexplained_difference", err.Error())
+		case errors.Is(err, domain.ErrBalanceNotProven):
+			writeError(w, http.StatusUnprocessableEntity, "balance_not_proven", err.Error())
 		default:
 			h.writeStoreErr(w, "CertifyRun", err)
 		}

@@ -269,13 +269,16 @@ func TestStatementLineMatchedJournals_AppendOnlyOnceConfirmed(t *testing.T) {
 func TestBookSide_ManyToOneMatchAccountsForEachJournal(t *testing.T) {
 	sc := newScenario(t, 0, "0", "0")
 	ja, jb := uuid.New().String(), uuid.New().String()
-	line := seedLineInCurrency(t, sc.tenantID, sc.leID, sc.acctID, sc.date, "EUR", exact.Must("1000"))
+	// BR-02b: frozen from a BNK-03 statement (0 -> 1,000) with the ledger at
+	// 1,000, so certification can prove the balance.
+	line := lineIn("EUR", "1000")
+	b := book(bookItem(ja, "400"), bookItem(jb, "600"))
 	_, _, err := testStore.FreezePopulation(context.Background(), sc.tenantID, sc.run.RunID, "freezer-1", newCorr(),
-		book(bookItem(ja, "400"), bookItem(jb, "600")), nil)
+		withGL(b, sc.date, "EUR", "1000"), bnk03Bank("EUR", "0", line))
 	require.NoError(t, err)
-	require.NoError(t, testStore.ProposeMultiMatch(sc.ctx, sc.tenantID, line.StatementLineID, []domain.JournalAllocation{
+	require.NoError(t, testStore.ProposeMultiMatch(sc.ctx, sc.tenantID, line.LineID, []domain.JournalAllocation{
 		{JournalID: ja, NetAmount: exact.Must("400")}, {JournalID: jb, NetAmount: exact.Must("600")}}, "maker-1"))
-	_, err = testStore.ConfirmMatch(sc.ctx, sc.tenantID, line.StatementLineID, "checker-1")
+	_, err = testStore.ConfirmMatch(sc.ctx, sc.tenantID, line.LineID, "checker-1")
 	require.NoError(t, err)
 	require.NoError(t, sc.certify())
 }

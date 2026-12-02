@@ -235,8 +235,12 @@ func main() {
 	// BR-02a: the BOOK side of every reconciliation is read from the same
 	// general-ledger-svc the journal checks use, through its control
 	// population contract (account-postings).
+	ledgerPopulations := bookpop.NewHTTPSource(cfg.LedgerServiceURL)
 	h := handler.New(pgStore, authzClient, ledgerClient, bankingClient, closeClient, log).
-		WithBookSource(bookpop.NewHTTPSource(cfg.LedgerServiceURL)).
+		WithBookSource(ledgerPopulations).
+		// BR-02b: the cash account's balance at the statement date, for the
+		// balance proof (same ledger, account-balances population).
+		WithBookBalanceSource(ledgerPopulations).
 		// BR-11a: BNK-01 (treasury-svc) says which entity owns a bank account.
 		WithAccountRegistry(accountregistry.NewHTTPRegistry(cfg.TreasuryServiceURL)).
 		// BR-11b: the BANK side, from this service's register (legacy) or from

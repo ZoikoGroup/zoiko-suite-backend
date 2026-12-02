@@ -178,6 +178,10 @@ type BookPopulation struct {
 	Source          string
 	Watermark       string
 	Items           []BookItem
+	// Balance is the cash account's balance at the statement date (BR-02b),
+	// required when the bank side comes from BNK-03 (the balance proof's book
+	// figure); nil in legacy mode, where there are no statement balances.
+	Balance *BookBalance
 }
 
 // BookItemRowHash is one item's evidence hash: every field that identifies

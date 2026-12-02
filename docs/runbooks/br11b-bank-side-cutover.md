@@ -13,11 +13,19 @@ Before BR-11b, BNK-05 reconciled against lines posted to its own `POST /v1/state
 BNK-03 statement id, and the same bank line could be posted twice under new correlation ids. In `bnk03` mode a
 freeze reads the one ACCEPTED BNK-03 statement for the run's account and date, and the register route returns 410.
 
+> **BR-02b (balance proof):** once a release containing BR-02b is deployed, a run frozen in `legacy` mode can no
+> longer be certified (`balance_not_proven`, 422): the register has no statement balances, so the balance proof
+> can't be evaluated, and ZS-CONTROL-001 never treats an untested assertion as a pass. financial-close-svc's bank
+> reconciliation gate then blocks period close. Switch the environment to `bnk03` **before** deploying BR-02b.
+> Certificates issued earlier are unaffected.
+
 ## Before switching
 
 1. **banking-connector-svc** is deployed with the `bank-statement-lines` population and the `date_from` / `date_to`
    params (BR-11b). Check with a read as a test principal:
    `GET /v1/control-populations/bank-statement-lines?legal_entity_id=…&bank_account_id=…&period_end=…`.
+   Freezing in `bnk03` mode also reads the cash account's balance at the statement date from general-ledger-svc
+   (`account-balances`), as the freezer.
    **The ids must be the same on both sides.** bank-reconciliation-svc keys runs by `legal_entity_id` and
    `bank_account_id` as UUIDs and asks BNK-03 for exactly those values. banking-connector-svc accepts any
    `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}` id. If BNK-03's connections carry other identifiers (for example `le-101`),
@@ -68,8 +76,21 @@ freeze reads the one ACCEPTED BNK-03 statement for the run's account and date, a
 | 403 `bank_source_forbidden` | the freezer lacks `BANKING_CONTROL_POPULATION_READ` | grant it, or have someone who holds it freeze |
 | 502 `bank_source_inconsistent` | BNK-03's two reads disagree, or a record is out of scope or malformed | retry; if it persists, raise with banking-connector owners |
 | 503 `bank_source_unavailable` | banking-connector-svc is unreachable | retry when it is back |
+| 502 `bank_source_inconsistent` (opening + lines ≠ closing) | the statement BNK-03 accepted doesn't add up | raise with banking-connector owners (XC-04 guard should have stopped it) |
+| 503/502/403 `book_source_*` on freeze | general-ledger-svc can't give the cash balance at the statement date | as for the book population (BR-02a) |
 
 Nothing is frozen in any of these cases.
+
+## Certification: the balance proof (BR-02b)
+
+`GET /v1/reconciliation-runs/{run_id}/balance-proof` shows closing balance, book balance, the open approved
+reconciling items and the unexplained difference before you certify.
+
+| Response at certify | Meaning | Action |
+|---|---|---|
+| 422 `balance_unexplained_difference` | closing ≠ book balance after approved open items (the message gives the figures) | find the missing or duplicate posting (often dated outside the statement day), correct it in the ledger, or declare and approve the timing difference as a reconciling item; then reperform if the books changed |
+| 422 `balance_not_proven` (`no_statement_balances`) | the run was frozen in legacy mode or before BR-02b | reperform the run in `bnk03` mode |
+| 422 `balance_not_proven` (`book_balance_in_other_currency` / `reconciling_item_in_other_currency`) | amounts in another currency on the cash account | correct the postings; there is no FX basis to compare them |
 
 ## Rolling back
 

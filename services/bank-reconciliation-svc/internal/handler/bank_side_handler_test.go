@@ -49,6 +49,7 @@ func routerWithBankSide(s *stubStore, book *stubBook, mode string, bank bankpop.
 	h := handler.New(s, &stubAuthZ{}, &stubLedger{}, nil, &stubClose{}, zap.NewNop()).
 		WithAccountRegistry(&stubRegistry{}).
 		WithBookSource(book).
+		WithBookBalanceSource(&stubBalance{}).
 		WithBankSide(mode, bank)
 	handler.RegisterRoutes(r, h)
 	return r

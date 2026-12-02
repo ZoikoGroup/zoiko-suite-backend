@@ -367,6 +367,12 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 		if err != nil {
 			return err
 		}
+		// BR-02b: a BNK-03 bank side freezes the balance proof's evidence with
+		// it (the row is append-only, so it is written now or never).
+		bal, err := balanceEvidenceColumns(&run, book, bank)
+		if err != nil {
+			return err
+		}
 		popRow := tx.QueryRow(ctx, `
 			INSERT INTO reconciliation_populations (
 				run_id, tenant_id, legal_entity_id, bank_account_id, statement_date,
@@ -375,8 +381,11 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 				total_amount, hash_version,
 				population_sides, book_cash_account_code, book_line_count, book_total_amount,
 				book_population_hash, book_watermark, book_source,
-				bank_source, bank_statement_id, bank_source_watermark, bank_source_query, bank_excluded_statements
-			) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$10,$11,$12,$13,$14,2,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25::jsonb)
+				bank_source, bank_statement_id, bank_source_watermark, bank_source_query, bank_excluded_statements,
+				statement_currency, statement_opening_balance, statement_closing_balance,
+				book_balances, book_balance_watermark, book_balance_query
+			) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$10,$11,$12,$13,$14,2,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25::jsonb,
+			          $26,$27::numeric,$28::numeric,$29::jsonb,$30,$31)
 			RETURNING population_id, run_id, tenant_id, legal_entity_id, bank_account_id,
 			          statement_date::text, snapshot_version, line_count, total_amount_cents,
 			          bank_population_hash, frozen_at, frozen_by_principal_id,
@@ -392,6 +401,7 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 			book.CashAccountCode, len(book.Items), bookTotalAmount,
 			bookHash, book.Watermark, book.Source,
 			bankSrc.label, bankSrc.statementID, bankSrc.watermark, bankSrc.query, bankSrc.excluded,
+			bal.currency, bal.opening, bal.closing, bal.bookBalances, bal.watermark, bal.query,
 		)
 		if err := scanPopulation(popRow, &pop); err != nil {
 			return err
@@ -558,6 +568,46 @@ type bankSourceRow struct {
 	label                         string
 	statementID, watermark, query any
 	excluded                      string
+}
+
+// balanceEvidence is what a BNK-03 population records for the balance proof
+// (BR-02b); every field nil for a legacy population.
+type balanceEvidence struct {
+	currency, opening, closing, bookBalances, watermark, query any
+}
+
+// balanceEvidenceColumns checks and serialises the balance proof's evidence. A
+// BNK-03 bank side must come with the statement's balances and the book
+// balance at the statement date on the run's cash account: anything else is a
+// wiring fault and the freeze fails (it can't be added later: populations are
+// append-only).
+func balanceEvidenceColumns(run *domain.ReconciliationRun, book *domain.BookPopulation, bank *domain.BankPopulation) (balanceEvidence, error) {
+	if bank == nil {
+		return balanceEvidence{}, nil
+	}
+	b := book.Balance
+	// Zero is a valid balance (exact.Decimal's zero is ""), so the
+	// statement's currency, which bankpop always sets with its balances, is
+	// what shows they were read.
+	if b == nil || bank.Currency == "" {
+		return balanceEvidence{}, domain.ErrBalanceEvidenceRequired
+	}
+	if b.AccountCode != book.CashAccountCode {
+		return balanceEvidence{}, domain.ErrCashAccountConflict
+	}
+	if b.AsOf != run.StatementDate || b.Watermark == "" || b.Source == "" {
+		return balanceEvidence{}, domain.ErrBalanceEvidenceRequired
+	}
+	m := make(map[string]string, len(b.Balances))
+	for cur, amt := range b.Balances {
+		m[cur] = amt.String()
+	}
+	js, err := json.Marshal(m)
+	if err != nil {
+		return balanceEvidence{}, err
+	}
+	return balanceEvidence{currency: bank.Currency, opening: bank.OpeningBalance.String(), closing: bank.ClosingBalance.String(),
+		bookBalances: string(js), watermark: b.Watermark, query: b.Source}, nil
 }
 
 // bankSourceColumns is what a population records about its bank side.
@@ -904,17 +954,18 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				SELECT certificate_id, tenant_id, legal_entity_id, bank_account_id,
 				       statement_date::text, matched_line_count, certified_by_principal_id,
 				       certified_at, correlation_id, run_id, population_id, population_version,
-				       approved_reconciling_item_count, approved_reconciling_item_amount
+				       approved_reconciling_item_count, approved_reconciling_item_amount,
+				       `+certBalanceColumns+`
 				FROM reconciliation_certificates
 				WHERE run_id = $1 AND tenant_id = $2
 			`, runID, tenantID)
-			if err := certRow.Scan(
+			if err := certRow.Scan(append([]any{
 				&cert.CertificateID, &cert.TenantID, &cert.LegalEntityID, &cert.BankAccountID,
 				&cert.StatementDate, &cert.MatchedLineCount, &cert.CertifiedByPrincipalID,
 				&cert.CertifiedAt, &cert.CorrelationID,
 				&cert.RunID, &cert.PopulationID, &cert.PopulationVersion,
 				&cert.ApprovedReconcilingItemCount, &cert.ApprovedReconcilingItemAmount,
-			); err != nil {
+			}, certBalanceTargets(&cert)...)...); err != nil {
 				return err
 			}
 			created = false
@@ -1145,6 +1196,20 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			}
 		}
 
+		// 7c. BR-02b: the balance proof, last, so every earlier refusal keeps
+		// its own reason. "Statement closing balance = book cash balance +/-
+		// approved reconciling items" (ZS-CONTROL-001 §14), exactly: no
+		// tolerance converts a missing or duplicate record into a valid one
+		// (invariant 5), and a proof that can't be evaluated is never a pass
+		// (§1, negative path 09).
+		proof, err := computeBalanceProof(ctx, tx, tenantID, &run)
+		if err != nil {
+			return err
+		}
+		if !proof.Result.Certifiable() {
+			return balanceProofError(proof)
+		}
+
 		now := time.Now().UTC()
 
 		// 8. Write certificate.
@@ -1153,25 +1218,31 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				certificate_id, tenant_id, legal_entity_id, bank_account_id, statement_date,
 				matched_line_count, certified_by_principal_id, certified_at,
 				correlation_id, run_id, population_id, population_version,
-				approved_reconciling_item_count, approved_reconciling_item_amount
-			) VALUES (gen_random_uuid(), $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+				approved_reconciling_item_count, approved_reconciling_item_amount,
+				balance_result, balance_currency, statement_closing_balance, book_balance,
+				open_reconciling_item_count, open_reconciling_item_amount, unexplained_difference
+			) VALUES (gen_random_uuid(), $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+			          $14,$15,$16::numeric,$17::numeric,$18,$19::numeric,$20::numeric)
 			RETURNING certificate_id, tenant_id, legal_entity_id, bank_account_id,
 			          statement_date::text, matched_line_count, certified_by_principal_id,
 			          certified_at, correlation_id, run_id, population_id, population_version,
-			          approved_reconciling_item_count, approved_reconciling_item_amount
+			          approved_reconciling_item_count, approved_reconciling_item_amount,
+			          `+certBalanceColumns+`
 		`,
 			tenantID, run.LegalEntityID, run.BankAccountID, run.StatementDate,
 			matchedCount, certifierPrincipalID, now,
 			correlationID, runID, run.PopulationID, run.PopulationVersion,
 			approvedItemCount, approvedItemAmount,
+			string(proof.Result), proof.Currency, proof.StatementClosingBalance.String(), proof.BookBalance.String(),
+			proof.OpenReconcilingItemCount, proof.OpenReconcilingItemAmount.String(), proof.UnexplainedDifference.String(),
 		)
-		if err := certRow.Scan(
+		if err := certRow.Scan(append([]any{
 			&cert.CertificateID, &cert.TenantID, &cert.LegalEntityID, &cert.BankAccountID,
 			&cert.StatementDate, &cert.MatchedLineCount, &cert.CertifiedByPrincipalID,
 			&cert.CertifiedAt, &cert.CorrelationID,
 			&cert.RunID, &cert.PopulationID, &cert.PopulationVersion,
 			&cert.ApprovedReconcilingItemCount, &cert.ApprovedReconcilingItemAmount,
-		); err != nil {
+		}, certBalanceTargets(&cert)...)...); err != nil {
 			return err
 		}
 
@@ -1205,6 +1276,14 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				// BR-02c: the approved timing differences this certificate relied on.
 				"approved_reconciling_item_count":  cert.ApprovedReconcilingItemCount,
 				"approved_reconciling_item_amount": cert.ApprovedReconcilingItemAmount,
+				// BR-02b: the balance proof it relied on.
+				"balance_result":               proof.Result,
+				"balance_currency":             proof.Currency,
+				"statement_closing_balance":    proof.StatementClosingBalance,
+				"book_balance":                 proof.BookBalance,
+				"open_reconciling_item_count":  proof.OpenReconcilingItemCount,
+				"open_reconciling_item_amount": proof.OpenReconcilingItemAmount,
+				"unexplained_difference":       proof.UnexplainedDifference,
 			})
 	})
 	if err != nil {

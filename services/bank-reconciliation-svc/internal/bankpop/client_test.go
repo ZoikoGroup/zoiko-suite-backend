@@ -24,9 +24,14 @@ type rec struct {
 	Attributes map[string]string `json:"attributes"`
 }
 
-func stmt(id, status string) rec {
-	return rec{RecordID: id, Reference: "a1|" + day, Amount: "100", Currency: "EUR", Date: day,
-		Attributes: map[string]string{"bank_account_id": "a1", "status": status}}
+// stmt is a statement with no activity (opening = closing = 100).
+func stmt(id, status string) rec { return stmtBal(id, status, "100", "100") }
+
+// stmtBal is a statement with the given opening and closing balance (the
+// closing balance is the record amount, the opening an attribute).
+func stmtBal(id, status, opening, closing string) rec {
+	return rec{RecordID: id, Reference: "a1|" + day, Amount: closing, Currency: "EUR", Date: day,
+		Attributes: map[string]string{"bank_account_id": "a1", "status": status, "opening_balance": opening}}
 }
 
 func line(id, stmtID, status, amount string) rec {
@@ -68,7 +73,7 @@ var q = bankpop.Query{TenantID: "t1", PrincipalID: "freezer-1", LegalEntityID: "
 
 func TestFetch_AcceptedStatementLines(t *testing.T) {
 	srv, paths := connector(t,
-		[]rec{stmt("s-ok", "ACCEPTED"), stmt("s-bad", "QUARANTINED")},
+		[]rec{stmtBal("s-ok", "ACCEPTED", "10000", "13800"), stmt("s-bad", "QUARANTINED")},
 		[]rec{line("l1", "s-ok", "ACCEPTED", "5000"), line("l2", "s-ok", "ACCEPTED", "-1200"), line("l3", "s-bad", "QUARANTINED", "7")})
 	pop, err := bankpop.NewHTTPSource(srv.URL).Fetch(context.Background(), q)
 	if err != nil {
@@ -76,6 +81,11 @@ func TestFetch_AcceptedStatementLines(t *testing.T) {
 	}
 	if pop.StatementID != "s-ok" || len(pop.Lines) != 2 || pop.Lines[1].Amount.String() != "-1200" {
 		t.Fatalf("got %+v", pop)
+	}
+	// BR-02b: the statement's own balances travel with its lines (the
+	// quarantined statement's line is not part of the identity).
+	if pop.Currency != "EUR" || pop.OpeningBalance.String() != "10000" || pop.ClosingBalance.String() != "13800" {
+		t.Fatalf("statement balances: %q %q %q", pop.Currency, pop.OpeningBalance, pop.ClosingBalance)
 	}
 	if len(pop.Excluded) != 1 || pop.Excluded[0].StatementID != "s-bad" || pop.Excluded[0].LineCount != 1 {
 		t.Fatalf("the quarantined statement must be recorded as excluded with its line count: %+v", pop.Excluded)
@@ -137,5 +147,43 @@ func TestFetch_SourceFailuresFailClosed(t *testing.T) {
 		if !errors.Is(err, want) {
 			t.Fatalf("HTTP %d: err = %v, want %v", status, err, want)
 		}
+	}
+}
+
+// BR-02b: the frozen bank side must satisfy opening + lines = closing exactly
+// (Banking spec §9; ZS-CONTROL-001 §14). BNK-03 already guards this at
+// acceptance (XC-04); re-checking what was actually read means a statement
+// whose lines and balances disagree can never become a balance proof's
+// evidence. Anything that prevents the check is inconsistent too.
+func TestFetch_StatementBalanceIdentity(t *testing.T) {
+	ok := func(stmts, lines []rec) {
+		t.Helper()
+		srv, _ := connector(t, stmts, lines)
+		if _, err := bankpop.NewHTTPSource(srv.URL).Fetch(context.Background(), q); err != nil {
+			t.Fatalf("a consistent statement must be accepted: %v", err)
+		}
+	}
+	ok([]rec{stmtBal("s1", "ACCEPTED", "0.001", "0.004")}, []rec{line("l1", "s1", "ACCEPTED", "0.001"), line("l2", "s1", "ACCEPTED", "0.002")})
+	ok([]rec{stmtBal("s1", "ACCEPTED", "-50", "-50")}, nil) // overdrawn, no activity
+
+	cases := map[string]struct{ stmts, lines []rec }{
+		"one cent out": {[]rec{stmtBal("s1", "ACCEPTED", "10000", "13800.01")},
+			[]rec{line("l1", "s1", "ACCEPTED", "5000"), line("l2", "s1", "ACCEPTED", "-1200")}},
+		"one thousandth out": {[]rec{stmtBal("s1", "ACCEPTED", "0.001", "0.003")},
+			[]rec{line("l1", "s1", "ACCEPTED", "0.001"), line("l2", "s1", "ACCEPTED", "0.002")}},
+		"empty statement whose balances moved": {[]rec{stmtBal("s1", "ACCEPTED", "100", "100.5")}, nil},
+		"no opening balance (older connector)": {[]rec{func() rec { r := stmt("s1", "ACCEPTED"); delete(r.Attributes, "opening_balance"); return r }()}, nil},
+		"malformed opening balance":            {[]rec{stmtBal("s1", "ACCEPTED", "1,000.00", "1000")}, nil},
+		"line in another currency": {[]rec{stmtBal("s1", "ACCEPTED", "0", "5")},
+			[]rec{func() rec { r := line("l1", "s1", "ACCEPTED", "5"); r.Currency = "USD"; return r }()}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv, _ := connector(t, c.stmts, c.lines)
+			_, err := bankpop.NewHTTPSource(srv.URL).Fetch(context.Background(), q)
+			if !errors.Is(err, domain.ErrBankSourceInconsistent) {
+				t.Fatalf("err = %v, want ErrBankSourceInconsistent", err)
+			}
+		})
 	}
 }

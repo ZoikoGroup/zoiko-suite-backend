@@ -68,6 +68,8 @@ type Store interface {
 	GetReconcilingItem(ctx context.Context, tenantID, itemID string) (*domain.ReconcilingItem, error)
 	ListReconcilingItems(ctx context.Context, tenantID string, f domain.ReconcilingItemFilter) ([]domain.ReconcilingItem, error)
 	GetPopulation(ctx context.Context, tenantID, populationID string) (*domain.ReconciliationPopulation, error)
+	// BR-02b: the run's balance proof as it stands now.
+	GetBalanceProof(ctx context.Context, tenantID, runID string) (*domain.BalanceProof, error)
 	AdvanceRunStatus(ctx context.Context, tenantID, runID string, from, to domain.ReconciliationRunStatus) error
 	BindPolicy(ctx context.Context, tenantID, runID, policyID string) (*domain.ReconciliationRun, error)
 	CertifyRun(ctx context.Context, tenantID, runID, certifierPrincipalID, correlationID string) (*domain.ReconciliationCertificate, bool, error)
@@ -125,8 +127,11 @@ type Handler struct {
 	// bankSideMode is BANK_SIDE_SOURCE (BR-11b): "legacy" (the register,
 	// default) or "bnk03" (BNK-03's accepted statement, read through bank).
 	bankSideMode string
-	bank         bankpop.Source
-	log          *zap.Logger
+	// bookBal reads the cash account's balance at the statement date (BR-02b);
+	// required in bnk03 mode.
+	bookBal bookpop.BalanceSource
+	bank    bankpop.Source
+	log     *zap.Logger
 }
 
 func New(store Store, authz AuthZClient, ledgerClient ledger.Client, bankingClient banking.Client, closeClient close.Client, log *zap.Logger) *Handler {
@@ -136,6 +141,14 @@ func New(store Store, authz AuthZClient, ledgerClient ledger.Client, bankingClie
 // WithBankSide sets where the BANK side comes from (BR-11b): mode is
 // domain.BankSourceLegacy or domain.BankSourceBNK03; source is used in bnk03
 // mode (unset there, freezing fails closed).
+// WithBookBalanceSource sets the GL cash balance reader (BR-02b), used by a
+// bnk03 freeze for the balance proof's book figure (unset there, the freeze
+// fails closed).
+func (h *Handler) WithBookBalanceSource(src bookpop.BalanceSource) *Handler {
+	h.bookBal = src
+	return h
+}
+
 func (h *Handler) WithBankSide(mode string, source bankpop.Source) *Handler {
 	h.bankSideMode, h.bank = mode, source
 	return h
@@ -178,6 +191,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{run_id}", h.GetRun)
 		r.Post("/{run_id}/freeze", h.FreezePopulation)
 		r.Get("/{run_id}/population", h.GetRunPopulation)
+		r.Get("/{run_id}/balance-proof", h.GetRunBalanceProof)
 		r.Post("/{run_id}/certify", h.CertifyRun)
 		r.Post("/{run_id}/reperform", h.ReperformRun)
 		r.Post("/{run_id}/auto-match", h.RunAutomaticMatching)

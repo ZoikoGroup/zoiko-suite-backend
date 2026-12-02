@@ -369,13 +369,12 @@ func TestCertifyRun_EvaluatesFrozenPopulationNotLateData(t *testing.T) {
 	_, err = testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 	require.NoError(t, err)
 
-	// 3. Seed line 1 and freeze population (snapshot contains line 1).
-	line1 := seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
-	require.NoError(t, err)
+	// 3. Freeze from a BNK-03 statement with line 1 (BR-02b: a run must be
+	// frozen with statement balances to certify).
+	line1 := freezeLines(t, tenantID, run, "USD", "100")[0]
 
 	// 4. Match line 1. Now within the frozen population: unmatched = 0, matched = 1.
-	err = testStore.MatchStatementLine(ctx, tenantID, line1.StatementLineID, uuid.New().String(), "matcher-1")
+	err = testStore.MatchStatementLine(ctx, tenantID, line1, uuid.New().String(), "matcher-1")
 	require.NoError(t, err)
 
 	// 5. Late data arrives: seed line 2 (UNMATCHED) for the same account + date AFTER freeze.
@@ -465,11 +464,9 @@ func TestCertifyRun_RejectsSelfCertification(t *testing.T) {
 	_, err = testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 	require.NoError(t, err)
 
-	line1 := seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
-	require.NoError(t, err)
+	line1 := freezeLines(t, tenantID, run, "USD", "100")[0]
 
-	err = testStore.MatchStatementLine(ctx, tenantID, line1.StatementLineID, uuid.New().String(), "matcher-1")
+	err = testStore.MatchStatementLine(ctx, tenantID, line1, uuid.New().String(), "matcher-1")
 	require.NoError(t, err)
 
 	// The matcher tries to certify their own work — must be refused.

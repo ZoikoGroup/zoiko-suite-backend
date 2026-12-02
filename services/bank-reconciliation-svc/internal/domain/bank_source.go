@@ -47,8 +47,14 @@ type ExcludedStatement struct {
 // statement date: exactly one ACCEPTED statement and its lines.
 type BankPopulation struct {
 	StatementID string
-	Lines       []BankLine
-	Excluded    []ExcludedStatement
+	// BR-02b: the statement's own currency and balances, exactly as BNK-03
+	// holds them. Fetch guarantees OpeningBalance + Σ Lines = ClosingBalance
+	// and that every line is in Currency.
+	Currency       string
+	OpeningBalance exact.Decimal
+	ClosingBalance exact.Decimal
+	Lines          []BankLine
+	Excluded       []ExcludedStatement
 	// Watermark joins the statements and lines populations' watermarks, so a
 	// change to either is a different source state.
 	Watermark string

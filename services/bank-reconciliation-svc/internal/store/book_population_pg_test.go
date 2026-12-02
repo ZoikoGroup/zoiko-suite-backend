@@ -56,17 +56,33 @@ func newScenario(t *testing.T, maxCount int, maxPct, maxAmount string) *scenario
 	return sc
 }
 
-// freezeAndMatch seeds the two bank lines, freezes with b, and matches each
-// line to its journal.
+// freezeAndMatch freezes the day from a BNK-03 statement (opening 10,000, the
+// two lines, closing 13,800) and b, with a GL cash balance of 10,000 plus b's
+// items (BR-02b: what the ledger holds when everything booked on the day is in
+// the book population), and matches each line to its journal.
 func (sc *scenario) freezeAndMatch(t *testing.T, b *domain.BookPopulation) *domain.ReconciliationPopulation {
 	t.Helper()
-	receipt := seedLineInCurrency(t, sc.tenantID, sc.leID, sc.acctID, sc.date, "EUR", exact.Must("5000"))
-	payment := seedLineInCurrency(t, sc.tenantID, sc.leID, sc.acctID, sc.date, "EUR", exact.Must("-1200"))
-	pop, _, err := testStore.FreezePopulation(context.Background(), sc.tenantID, sc.run.RunID, "freezer-1", newCorr(), b, nil)
+	return sc.freezeAndMatchWith(t, withGL(b, sc.date, "EUR", glOf("10000", b)))
+}
+
+// freezeAndMatchWith is freezeAndMatch with b's GL balance already set.
+func (sc *scenario) freezeAndMatchWith(t *testing.T, b *domain.BookPopulation) *domain.ReconciliationPopulation {
+	t.Helper()
+	receipt, payment := lineIn("EUR", "5000"), lineIn("EUR", "-1200")
+	pop, _, err := testStore.FreezePopulation(context.Background(), sc.tenantID, sc.run.RunID, "freezer-1", newCorr(), b,
+		bnk03Bank("EUR", "10000", receipt, payment))
 	require.NoError(t, err)
-	require.NoError(t, testStore.MatchStatementLine(sc.ctx, sc.tenantID, receipt.StatementLineID, sc.j1, "matcher-1"))
-	require.NoError(t, testStore.MatchStatementLine(sc.ctx, sc.tenantID, payment.StatementLineID, sc.j2, "matcher-1"))
+	require.NoError(t, testStore.MatchStatementLine(sc.ctx, sc.tenantID, receipt.LineID, sc.j1, "matcher-1"))
+	require.NoError(t, testStore.MatchStatementLine(sc.ctx, sc.tenantID, payment.LineID, sc.j2, "matcher-1"))
 	return pop
+}
+
+// nextDay is a run for the same account on a later statement date.
+func (sc *scenario) nextDay(t *testing.T, date string) *scenario {
+	t.Helper()
+	next := &scenario{tenantID: sc.tenantID, leID: sc.leID, acctID: sc.acctID, date: date, ctx: sc.ctx}
+	next.run = mustRun(t, next.tenantID, next.leID, next.acctID, next.date, "creator-1")
+	return next
 }
 
 func (sc *scenario) certify() error {
@@ -102,9 +118,13 @@ func TestBookSide_BooksOnlyAmountCountsTowardExposure(t *testing.T) {
 	sc.freezeAndMatch(t, book(bookItem(sc.j1, "5000"), bookItem(sc.j2, "-1200"), bookItem(uuid.New().String(), "-1200")))
 	require.ErrorIs(t, sc.certify(), domain.ErrMaterialResidualBlocked)
 
+	// Within the exposure limit, but BR-02b: a 300 books-only item nobody has
+	// explained leaves the closing balance 300 away from the book balance, and
+	// no tolerance turns that into a pass (ZS-CONTROL-001 invariant 5). It must
+	// be declared and approved as a reconciling item (BR-02c) to certify.
 	within := newScenario(t, 10, "1", "1000")
 	within.freezeAndMatch(t, book(bookItem(within.j1, "5000"), bookItem(within.j2, "-1200"), bookItem(uuid.New().String(), "-300")))
-	require.NoError(t, within.certify(), "a 300 books-only item is within a 1,000 limit")
+	require.ErrorIs(t, within.certify(), domain.ErrBalanceUnexplainedDifference, "a 300 books-only item is within a 1,000 limit, but unexplained")
 }
 
 // A books-only item in another currency can't be assessed without FX.

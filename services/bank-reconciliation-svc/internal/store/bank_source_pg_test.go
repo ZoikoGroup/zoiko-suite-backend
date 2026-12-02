@@ -45,7 +45,23 @@ func bnk03Run(t *testing.T, tenantID, leID, acctID, date string) *domain.Reconci
 
 func freezeBNK03(t *testing.T, tenantID string, run *domain.ReconciliationRun, bank *domain.BankPopulation) (*domain.ReconciliationPopulation, error) {
 	t.Helper()
-	pop, _, err := testStore.FreezePopulation(context.Background(), tenantID, run.RunID, "freezer-1", newCorr(), emptyBook(), bank)
+	// BR-02b: these tests are about projection, not balances; give the
+	// statement balances its lines add up to, and the ledger the same.
+	if bank == nil { // legacy mode: no bank side, no balances
+		pop, _, err := testStore.FreezePopulation(context.Background(), tenantID, run.RunID, "freezer-1", newCorr(), emptyBook(), nil)
+		return pop, err
+	}
+	if bank.Currency == "" {
+		withBal := bnk03Bank("EUR", "0", bank.Lines...)
+		withBal.StatementID, withBal.Excluded = bank.StatementID, bank.Excluded
+		withBal.Watermark, withBal.Source = bank.Watermark, bank.Source
+		for i := range withBal.Lines {
+			withBal.Lines[i].StatementID = bank.StatementID
+		}
+		bank = withBal
+	}
+	pop, _, err := testStore.FreezePopulation(context.Background(), tenantID, run.RunID, "freezer-1", newCorr(),
+		withGL(emptyBook(), run.StatementDate, "EUR", bank.ClosingBalance.String()), bank)
 	return pop, err
 }
 

@@ -122,6 +122,16 @@ type ReconciliationCertificate struct {
 	// certificate relied on, and their exact total. Zero on older certificates.
 	ApprovedReconcilingItemCount  int           `json:"approved_reconciling_item_count"`
 	ApprovedReconcilingItemAmount exact.Decimal `json:"approved_reconciling_item_amount"`
+	// BR-02b: the balance proof the certificate relied on (closing balance =
+	// book balance +/- open approved reconciling items, exactly). Nil on
+	// certificates issued before the proof existed.
+	BalanceResult             *BalanceResult `json:"balance_result,omitempty"`
+	BalanceCurrency           *string        `json:"balance_currency,omitempty"`
+	StatementClosingBalance   *exact.Decimal `json:"statement_closing_balance,omitempty"`
+	BookBalance               *exact.Decimal `json:"book_balance,omitempty"`
+	OpenReconcilingItemCount  *int           `json:"open_reconciling_item_count,omitempty"`
+	OpenReconcilingItemAmount *exact.Decimal `json:"open_reconciling_item_amount,omitempty"`
+	UnexplainedDifference     *exact.Decimal `json:"unexplained_difference,omitempty"`
 }
 
 // EvidenceConflict records a discrepancy between bank-reconciliation-svc's
