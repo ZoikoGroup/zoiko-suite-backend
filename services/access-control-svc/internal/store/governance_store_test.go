@@ -39,6 +39,33 @@ func TestTaxonomyLookupIsExactAndRated(t *testing.T) {
 	require.True(t, got["ROLE_MANAGE"].Protected, "legacy protected names are flagged")
 }
 
+// List reads the same columns as Lookup (permissionColumns, which ends with
+// alias_for). It once scanned one destination fewer, and every
+// GET /v1/permission-definitions answered 503 taxonomy_unavailable: "number of
+// field descriptions must equal number of destinations, got 6 and 5".
+func TestTaxonomyListReadsEveryColumn(t *testing.T) {
+	cat := store.NewPermissionCatalogue(store.New(appPool))
+	ctx := svcmiddleware.WithTenant(context.Background(), tenantGov)
+
+	all, err := cat.List(ctx, "", "")
+	require.NoError(t, err)
+	require.NotEmpty(t, all)
+	byName := map[string]domain.PermissionDefinition{}
+	for _, d := range all {
+		byName[d.ActionName] = d
+	}
+	require.Equal(t, domain.RiskCritical, byName["payment.release"].RiskTier)
+	require.True(t, byName["ROLE_MANAGE"].Protected, "protected flag survives the list")
+
+	taxonomy, err := cat.List(ctx, "TAXONOMY", "payment.")
+	require.NoError(t, err)
+	require.NotEmpty(t, taxonomy)
+	for _, d := range taxonomy {
+		require.Equal(t, "TAXONOMY", d.Naming)
+		require.Contains(t, d.ActionName, "payment.")
+	}
+}
+
 func TestPlatformCataloguesAreNotWritableByTheApp(t *testing.T) {
 	ctx := context.Background()
 	for _, stmt := range []string{
