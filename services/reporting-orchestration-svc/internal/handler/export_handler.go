@@ -225,7 +225,7 @@ func (h *Handler) BuildExport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 2: fetch the real archive record.
-	archive, err := h.archives.GetArchive(r.Context(), existing.ArchiveID, caller.PrincipalID, caller.CorrelationID)
+	archive, err := h.archives.GetArchive(r.Context(), existing.ArchiveID, caller.TenantID, caller.PrincipalID, caller.CorrelationID)
 	if err != nil {
 		h.failBuild(w, r, caller, existing, "archive fetch failed: "+err.Error(), domain.ErrArchiveFetchFailed)
 		return

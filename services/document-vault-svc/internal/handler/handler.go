@@ -55,6 +55,8 @@ type Store interface {
 	FindVersion(ctx context.Context, documentID string, version int) (*domain.DocumentVersion, error)
 	ListVersions(ctx context.Context, documentID string) ([]domain.DocumentVersion, error)
 	ListDocuments(ctx context.Context, legalEntityID string, limit, offset int) ([]domain.Document, error)
+	// DocumentsSummary counts one legal entity's documents for the console's figures.
+	DocumentsSummary(ctx context.Context, legalEntityID string) (*domain.DocumentsSummary, error)
 	RecordAccess(ctx context.Context, log *domain.DocumentAccessLog) error
 	ListAccessLog(ctx context.Context, documentID string, limit, offset int) ([]domain.DocumentAccessLog, error)
 	RecordQuarantinedVersionUpload(ctx context.Context, documentID, attemptedByPrincipalID, reason, correlationID string) error
@@ -99,6 +101,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		// routes below needed a document_id the caller already had — the vault
 		// could be written to and read from, but never browsed.
 		r.Get("/", h.ListDocuments)
+		// Static segment: chi matches it before /{documentID}, so "summary" is never
+		// read as a document id.
+		r.Get("/summary", h.DocumentsSummary)
 		r.Get("/{documentID}", h.GetDocument)
 		r.Get("/{documentID}/content", h.GetContent)
 		r.Post("/{documentID}/versions", h.AddVersion)
@@ -1296,6 +1301,37 @@ func (h *Handler) ListDocuments(w http.ResponseWriter, r *http.Request) {
 		docs = []domain.Document{}
 	}
 	writeJSON(w, http.StatusOK, docs)
+}
+
+// ── GET /v1/documents/summary?legal_entity_id= ─────────────────────────────
+
+// DocumentsSummary returns the counts behind the console's figures for one legal
+// entity. It is an aggregate, so it appends no access-log row: no single
+// document's content or metadata is disclosed by it. It needs the same grant as
+// the register (DOCUMENT_READ on the legal entity).
+func (h *Handler) DocumentsSummary(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireTenant(w, r); !ok {
+		return
+	}
+	actor, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	legalEntityID := r.URL.Query().Get("legal_entity_id")
+	if legalEntityID == "" {
+		writeError(w, http.StatusBadRequest, "missing_field",
+			"legal_entity_id is required — documents are authorized per legal entity")
+		return
+	}
+	if !h.authorize(w, r, actor, legalEntityID, authz.ActionDocumentRead) {
+		return
+	}
+	summary, err := h.store.DocumentsSummary(r.Context(), legalEntityID)
+	if err != nil {
+		h.handleStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
 }
 
 // ── GET /v1/documents/{documentID}/content?version=N ────────────────────────

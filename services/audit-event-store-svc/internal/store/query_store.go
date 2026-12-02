@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -512,6 +513,35 @@ func (f *FakeStore) GetArchive(_ context.Context, archiveID, tenantID string) (*
 		return nil, domain.ErrArchiveNotFound
 	}
 	return &a, nil
+}
+
+func (f *FakeStore) ListArchives(_ context.Context, tenantID string, limit, offset int) ([]domain.Archive, error) {
+	if tenantID == "" {
+		return nil, domain.ErrTenantRequired
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	all := []domain.Archive{}
+	for _, a := range f.archives {
+		if a.TenantID == tenantID {
+			all = append(all, a)
+		}
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].CreatedAt.Equal(all[j].CreatedAt) {
+			return all[i].CreatedAt.After(all[j].CreatedAt)
+		}
+		return all[i].ArchiveID > all[j].ArchiveID
+	})
+	if offset >= len(all) {
+		return []domain.Archive{}, nil
+	}
+	all = all[offset:]
+	if limit < len(all) {
+		all = all[:limit]
+	}
+	return all, nil
 }
 
 func (f *FakeStore) VerifyArchive(_ context.Context, p domain.VerifyArchiveParams) (*domain.ArchiveVerification, error) {

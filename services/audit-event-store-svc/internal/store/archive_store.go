@@ -26,6 +26,8 @@ import (
 type ArchiveStore interface {
 	CreateArchive(ctx context.Context, p domain.CreateArchiveParams) (*domain.Archive, error)
 	GetArchive(ctx context.Context, archiveID, tenantID string) (*domain.Archive, error)
+	// ListArchives returns the tenant's archives, newest first.
+	ListArchives(ctx context.Context, tenantID string, limit, offset int) ([]domain.Archive, error)
 	VerifyArchive(ctx context.Context, p domain.VerifyArchiveParams) (*domain.ArchiveVerification, error)
 	ListVerifications(ctx context.Context, archiveID, tenantID string) ([]domain.ArchiveVerification, error)
 }
@@ -232,6 +234,45 @@ func (s *PgStore) GetArchive(ctx context.Context, archiveID, tenantID string) (*
 		return nil, err
 	}
 	return a, nil
+}
+
+// ListArchives returns the tenant's archives, newest first. Like GetArchive it
+// installs app.tenant_id for the RLS policy and also carries an explicit tenant
+// predicate. An archive is an immutable record, so a list is only a read of
+// those records; it discloses no event.
+func (s *PgStore) ListArchives(ctx context.Context, tenantID string, limit, offset int) ([]domain.Archive, error) {
+	if tenantID == "" {
+		return nil, domain.ErrTenantRequired
+	}
+	out := []domain.Archive{}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := setTenantScope(ctx, tx, tenantID); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT archive_id, tenant_id, from_sequence, to_sequence, event_count, archive_digest,
+				first_event_hash, last_event_hash, created_by_principal_id, created_at
+			FROM audit_archives WHERE tenant_id=$1
+			ORDER BY created_at DESC, archive_id DESC
+			LIMIT $2 OFFSET $3`, tenantID, limit, offset)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var a domain.Archive
+			if err := rows.Scan(&a.ArchiveID, &a.TenantID, &a.FromSequence, &a.ToSequence, &a.EventCount, &a.ArchiveDigest,
+				&a.FirstEventHash, &a.LastEventHash, &a.CreatedByPrincipalID, &a.CreatedAt); err != nil {
+				return err
+			}
+			out = append(out, a)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // VerifyArchive independently re-derives today's truth about the archived

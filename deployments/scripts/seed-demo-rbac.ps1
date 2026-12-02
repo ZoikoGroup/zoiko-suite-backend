@@ -976,7 +976,54 @@ $BUNDLES = @(
         # that as a checkbox, so both paths are reachable from the UI.
         Code    = "RETENTION_FULL"
         Service = "retention-registry-svc"
-        Actions = @("RETENTION_POLICY_CREATE", "LEGAL_HOLD_CREATE", "LEGAL_HOLD_RELEASE")
+        Actions = @("RETENTION_POLICY_CREATE", "LEGAL_HOLD_CREATE", "LEGAL_HOLD_RELEASE", "LEGAL_HOLD_READ")
+    },
+    @{
+        # audit-event-store-svc. The store is one global hash chain shared by every
+        # tenant, so every route -- the read, the verify and all four archive
+        # routes -- authorizes against the PLATFORM scope (platformScopeID in its
+        # handler.go), which is why this bundle is listed in
+        # $PLATFORM_SCOPED_ACTION_CODES. Without it the console's Audit Events page
+        # reaches the service and is refused 403 "not authorized to perform this
+        # action": the grant simply never existed on a fresh volume.
+        #
+        # ARCHIVE_MANAGE is separate from EVENT_READ on purpose. Reading the chain
+        # and sealing a range of it into an archive are different powers; the pair
+        # is held together here only because this seeds a DEVELOPMENT stack.
+        Code    = "AUDIT_FULL"
+        Service = "audit-event-store-svc"
+        Actions = @("AUDIT_EVENT_READ", "AUDIT_ARCHIVE_MANAGE")
+    },
+    @{
+        # evidence-manifest-svc. These authorize against the manifest's own legal
+        # entity, so a legal-entity assignment covers them. EVIDENCE_MANIFEST_READ
+        # was granted nowhere, so listing and downloading a manifest was refused
+        # even for the principal who had just generated it. AUDIT_POPULATION_* and
+        # sampling share the service (AUD-03/AUD-04).
+        Code    = "EVIDENCE_MANIFEST_FULL"
+        Service = "evidence-manifest-svc"
+        Actions = @("EVIDENCE_MANIFEST_GENERATE", "EVIDENCE_MANIFEST_READ",
+                    "AUDIT_POPULATION_WRITE", "AUDIT_POPULATION_READ")
+    },
+    @{
+        # workflow-history-svc is a read-only consumer of workflow events; its two
+        # read routes check one action against the legal entity.
+        Code    = "WORKFLOW_HISTORY_FULL"
+        Service = "workflow-history-svc"
+        Actions = @("WORKFLOW_HISTORY_READ")
+    },
+    @{
+        # reporting-orchestration-svc, AUD-10 audit-trail export. Every action
+        # authorizes against the caller's legal entity. The service itself refuses
+        # an approver who is also the requester (SELF_APPROVAL_FORBIDDEN, and a
+        # database CHECK), so one principal holding request AND approve cannot
+        # approve its own export -- the second demo principal does that. RECEIVE
+        # is checked for the person an export is delivered TO, not the deliverer.
+        Code    = "AUDIT_EXPORT_FULL"
+        Service = "reporting-orchestration-svc"
+        Actions = @("AUDIT_EXPORT_READ", "AUDIT_EXPORT_REQUEST", "AUDIT_EXPORT_APPROVE",
+                    "AUDIT_EXPORT_BUILD", "AUDIT_EXPORT_REDACT", "AUDIT_EXPORT_SEAL",
+                    "AUDIT_EXPORT_DELIVER", "AUDIT_EXPORT_RECEIVE", "AUDIT_EXPORT_REVOKE")
     },
     @{
         # search-indexer-svc (ZS-SVC-AB-001 ESR-01..ESR-05). Its CONTROL plane
@@ -1091,6 +1138,9 @@ $PLATFORM_SCOPED_ACTION_CODES = @(
     # policy names no tenant -- the console offers that as a "platform-wide"
     # checkbox, so the grant has to exist on that scope too.
     "RETENTION_FULL",
+    # audit-event-store-svc authorizes every route against the platform scope
+    # because its hash chain is shared by all tenants.
+    "AUDIT_FULL",
     # search-indexer-svc's whole control plane authorizes against the platform
     # scope. A grant made only on the legal entity would be invisible to every
     # one of its checks -- silently, and fail-closed, so it would read as
