@@ -22,7 +22,7 @@ func ingestOn(t *testing.T, ctx context.Context, s *store.PgStore, tenant, connI
 	t.Helper()
 	var ls []string
 	for _, a := range lines {
-		ls = append(ls, `{"posted_date":"`+day+`T09:00:00Z","amount":`+a+`,"currency":"EUR","description":"d","raw_reference":"ref-`+hash+a+`","bank_code":"TRF"}`)
+		ls = append(ls, `{"posted_date":"`+day+`T09:00:00Z","amount":`+a+`,"currency":"BHD","description":"d","raw_reference":"ref-`+hash+a+`","bank_code":"TRF"}`)
 	}
 	body := `{"connection_id":"` + connID + `","statement_format":"BAI2","statement_date":"` + day + `T00:00:00Z","content_hash":"` + hash +
 		`","opening_balance":` + opening + `,"closing_balance":` + closing + `,"lines":[` + strings.Join(ls, ",") + `]}`
@@ -35,7 +35,7 @@ func ingestOn(t *testing.T, ctx context.Context, s *store.PgStore, tenant, connI
 		t.Fatalf("ingest %s: %v", hash, err)
 	}
 	if accept {
-		if err := s.ValidateStatement(ctx, tenant, res.Statement.StatementID, "v-1", "c"); err != nil {
+		if err := s.ValidateStatement(ctx, tenant, res.Statement.StatementID, "v-1", "c", bhd); err != nil {
 			t.Fatalf("validate %s: %v", hash, err)
 		}
 		if err := s.AcceptStatement(ctx, tenant, res.Statement.StatementID, "a-1", "c"); err != nil {
@@ -66,8 +66,8 @@ func TestStatementLinesPopulation(t *testing.T) {
 		t.Fatalf("30 Nov: %d declared, %d records; want the 3 accepted lines + 1 pending line (every status, never pre-filtered)",
 			page.DeclaredTotals.RowCount, len(page.Records))
 	}
-	if page.DeclaredTotals.Totals["EUR"] != "3782.0000" {
-		t.Fatalf("declared EUR total %q, want 3782.0000 exactly", page.DeclaredTotals.Totals["EUR"])
+	if page.DeclaredTotals.Totals["BHD"] != "3782.0000" {
+		t.Fatalf("declared BHD total %q, want 3782.0000 exactly", page.DeclaredTotals.Totals["BHD"])
 	}
 	byStatement := map[string][]domain.ControlRecord{}
 	for _, r := range page.Records {
@@ -105,7 +105,7 @@ func TestStatementLinesPopulation(t *testing.T) {
 
 	// A status change of a statement in scope moves the watermark.
 	before := page.Watermark
-	if err := s.ValidateStatement(ctx, tenant, pending.Statement.StatementID, "v-1", "c"); err != nil {
+	if err := s.ValidateStatement(ctx, tenant, pending.Statement.StatementID, "v-1", "c", bhd); err != nil {
 		t.Fatal(err)
 	}
 	after, err := s.ControlPopulation(ctx, linesQuery(tenant, "2026-11-30", "2026-11-30"))

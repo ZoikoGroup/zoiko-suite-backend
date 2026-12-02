@@ -52,7 +52,7 @@ func newExact(t *testing.T, tenant string) (context.Context, *store.PgStore, str
 	admin := openAdminPool(t)
 	s := store.NewPgStore(appRolePool(t, admin), store.WithEventRegion("uk"))
 	ctx := middleware.WithTenant(context.Background(), tenant)
-	connID := seedConnection(t, ctx, s, tenant)
+	connID := seedConnectionIn(t, ctx, s, tenant, "BHD") // BR-01b: the account currency of its lines
 	text := func(q string, args ...any) string {
 		t.Helper()
 		var out string
@@ -78,7 +78,7 @@ func TestXC04_RealSubCentDiscrepancyIsQuarantined(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ingest: %v", err)
 			}
-			err = s.ValidateStatement(ctx, tenant, res.Statement.StatementID, "validator-1", "corr")
+			err = s.ValidateStatement(ctx, tenant, res.Statement.StatementID, "validator-1", "corr", identityOnly)
 			if !errors.Is(err, domain.ErrStatementBalanceMismatch) {
 				t.Fatalf("a statement off by %s must be quarantined, got err=%v", c[1], err)
 			}
@@ -99,7 +99,7 @@ func TestXC04_ExactLargeStatementValidates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ingest: %v", err)
 	}
-	if err := s.ValidateStatement(ctx, tenant, res.Statement.StatementID, "validator-1", "corr"); err != nil {
+	if err := s.ValidateStatement(ctx, tenant, res.Statement.StatementID, "validator-1", "corr", identityOnly); err != nil {
 		t.Fatalf("an exactly balanced statement must validate, got %v", err)
 	}
 }
@@ -127,7 +127,7 @@ func TestXC04_IngestionStoresBankFiguresExactly(t *testing.T) {
 			text(`SELECT closing_balance::text FROM bank_statements WHERE statement_id = $1`, id))
 	}
 	// And the exact identity holds, so the statement validates.
-	if err := s.ValidateStatement(ctx, tenant, id, "validator-1", "corr"); err != nil {
+	if err := s.ValidateStatement(ctx, tenant, id, "validator-1", "corr", identityOnly); err != nil {
 		t.Fatalf("exact statement must validate: %v", err)
 	}
 }
@@ -168,7 +168,7 @@ func TestXC04_EdgeCases(t *testing.T) {
 	ctx, s, connID, text, admin := newExact(t, tenant)
 	validate := func(t *testing.T, id string) error {
 		t.Helper()
-		return s.ValidateStatement(ctx, tenant, id, "validator-1", "corr")
+		return s.ValidateStatement(ctx, tenant, id, "validator-1", "corr", identityOnly)
 	}
 
 	t.Run("empty statement: opening must equal closing exactly", func(t *testing.T) {
@@ -335,7 +335,7 @@ func TestXC04_ReviewReportFindsUnbalancedLiveStatements(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ValidateStatement(ctx, tenant, broken.Statement.StatementID, "v-1", "c"); !errors.Is(err, domain.ErrStatementBalanceMismatch) {
+	if err := s.ValidateStatement(ctx, tenant, broken.Statement.StatementID, "v-1", "c", identityOnly); !errors.Is(err, domain.ErrStatementBalanceMismatch) {
 		t.Fatalf("setup: %v", err)
 	}
 	before := text(`SELECT md5(string_agg(statement_id || status || opening_balance::text || closing_balance::text, ',' ORDER BY statement_id)) FROM bank_statements`)

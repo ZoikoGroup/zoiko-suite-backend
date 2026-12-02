@@ -590,7 +590,12 @@ unchanged by this fix.
   `internal/domain/population_hash_test.go`, `internal/exact/decimal_test.go`,
   `internal/ledger/cash_movement_test.go`. Still open and tracked separately:
   a statement line's decimals aren't checked against its currency's minor
-  units (BR-01b).
+  units (BR-01b). Closed 2026-12-02 where the lines now come from: BNK-03
+  (banking-connector-svc B15) validates every line and balance against the
+  account currency's minor units before a statement can be accepted, so the
+  bank side frozen in `bnk03` mode always fits. The legacy register route
+  (`POST /v1/statement-lines`, retired in `bnk03` mode, its runs no longer
+  certifiable since BR-02b) is deliberately not given a registry dependency.
 
 ## B. Interpretations and decisions a reviewer may want to reverse
 

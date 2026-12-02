@@ -702,6 +702,44 @@ listed gap remains; **Missing** = no route or no callable path.
   `TestStatementsPopulation_CarriesOpeningBalanceExactly` (accepted and
   received statements); mutation check (rounding to 2 dp fails it).
 
+- **B15. Statement amounts must fit the account currency (BR-01b,
+  2026-12-02).** A statement records cash that actually moved, so every line
+  amount and both balances may carry at most the account currency's ISO 4217
+  minor units, and every line must be in the account currency. (ZS-DATA-001
+  §18 lets a MoneyDecimal hold amounts *before* currency rounding; settled
+  bank figures are after it.) `ValidateStatement` asks currency-registry-svc
+  (REF-02, `GET /v1/currencies/{code}?as_of=<statement date>`, the units in
+  force on that date, `internal/currency`) and quarantines a statement that
+  fails, with one reason naming every problem (first five lines, then "and N
+  more"; XC-04's identity mismatch included when it also fails), never
+  rounding (BNK-03: "Reprocessing never changes original source evidence";
+  anti-pattern "Guess unknown bank transaction semantics": ambiguous data
+  quarantines). Significant decimals are counted with `min_scale` (stored
+  text keeps at least four: `250.0000` is valid USD). A currency the registry
+  doesn't know, or with no minor unit in force on the statement date, is a
+  data problem: quarantined with that reason. A registry that can't answer
+  (down, timeout, unexpected status, garbled or out-of-range answer, or no
+  registry configured) is not: 503, the statement stays RECEIVED for a retry;
+  an outage never quarantines a good statement. The state is checked before
+  the registry is asked (unknown 404, not RECEIVED 409); the rule is resolved
+  outside the validating transaction (currency and date are immutable
+  evidence) and must name the account's currency (`ErrCurrencyRuleMismatch`
+  otherwise). New config `CURRENCY_REGISTRY_URL` (k8s: the zoiko-finance FQDN;
+  the short default does not resolve from zoiko-extensions). Existing
+  statements: report only (user decision, as XC-04):
+  `deployments/reports/br01b_statement_minor_units.sql` + runbook
+  `docs/runbooks/br01b-statement-minor-units-review.md`. Tests:
+  `internal/currency/client_test.go`, `internal/store/statement_precision_test.go`
+  (JPY 0 / USD 2 / BHD 3 / CLF 4 both ways, balance-only problem, line in
+  another currency, unknown currency, combined reason, bounded reason, wrong
+  rule, report), `internal/handler/bnk0304_validate_test.go`; mutation checks
+  on stored-vs-significant decimals, the currency check, the precision check,
+  outage handling and the report. Test fixtures whose lines were not in their
+  connection's currency (EUR/BHD lines on the USD fallback) now use a
+  connection in that currency; the XC-04 identity tests pass a rule at the
+  registry's maximum (6) so they keep testing the identity alone. Not
+  covered: the legacy header-only route (XC-05) never validates.
+
 ## C. Cross-service contradictions
 
 ### C1. BNK-05 assumes a BNK-03 import watermark and source identity that do not exist

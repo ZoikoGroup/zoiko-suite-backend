@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/banking-connector-svc/internal/authz"
+	"zoiko.io/banking-connector-svc/internal/currency"
 	"zoiko.io/banking-connector-svc/internal/domain"
 	"zoiko.io/banking-connector-svc/internal/middleware"
 	"zoiko.io/banking-connector-svc/internal/store"
@@ -28,9 +29,11 @@ const (
 )
 
 type Handler struct {
-	store  store.Store
-	authz  *authz.Client
-	logger *zap.Logger
+	// currency resolves statement currencies' minor units (BR-01b).
+	currency currency.Resolver
+	store    store.Store
+	authz    *authz.Client
+	logger   *zap.Logger
 
 	// tokenizer detokenizes a tokenized connection's account number for the
 	// privileged read. Needed whenever ANY connection is tokenized — which
@@ -46,6 +49,13 @@ func New(st store.Store, az *authz.Client, logger *zap.Logger) *Handler {
 
 // WithTokenizer sets the client the privileged account-number read
 // detokenizes through.
+// WithCurrencyRegistry sets the ISO 4217 minor-unit source BNK-03 statement
+// validation needs (BR-01b). Unset, validation fails closed (503).
+func (h *Handler) WithCurrencyRegistry(c currency.Resolver) *Handler {
+	h.currency = c
+	return h
+}
+
 func (h *Handler) WithTokenizer(t tokenization.Tokenizer) *Handler {
 	h.tokenizer = t
 	return h
