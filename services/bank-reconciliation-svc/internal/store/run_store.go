@@ -467,18 +467,16 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 // never disagree about what "matched" means.
 const matchedJournalsCTE = `
 			WITH matched_journals AS (
-				SELECT sl.matched_journal_id::text AS journal_id
-				FROM statement_lines sl
-				JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
+				-- BR-03a: the journals of confirmed match groups holding a line
+				-- of this population (single, many-to-one and back-filled
+				-- matches alike).
+				SELECT DISTINCT bk.ref_id AS journal_id
+				FROM bank_match_group_bank_items bi
+				JOIN bank_match_groups g ON g.match_group_id = bi.match_group_id AND g.status = 'CONFIRMED'
+				JOIN bank_match_group_book_items bk ON bk.match_group_id = g.match_group_id AND bk.ref_type = 'JOURNAL'
+				JOIN reconciliation_population_lines pl ON pl.statement_line_id = bi.statement_line_id
 				WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
-				  AND sl.status = 'MATCHED' AND sl.matched_journal_id IS NOT NULL
-				UNION
-				SELECT mj.journal_id::text
-				FROM statement_line_matched_journals mj
-				JOIN statement_lines sl ON sl.statement_line_id = mj.statement_line_id
-				JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
-				WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
-				  AND sl.status = 'MATCHED'
+				  AND bi.tenant_id = $2::uuid AND bi.active
 			)`
 
 // ResolveRunCashAccount names the GL cash account whose postings form the

@@ -307,6 +307,41 @@ unchanged by this fix.
   the service has `UNMATCHED`, `PENDING_CONFIRMATION`, `MATCHED` and
   `EXCEPTION`, but no exact/partial distinction.
 
+  **Partially closed 2026-12-02 (BR-03a): the match group exists.** Every
+  match is now a `BankMatchGroup` (migration 000024): its bank side
+  (statement lines) and book side (journals or BNK-04 transactions) each with
+  an explicit amount (exact: the sides must agree), how it was made (DIRECT,
+  MAKER_CHECKER, LEGACY), who proposed and decided it, and its lifecycle
+  PROPOSED -> CONFIRMED | REJECTED, CONFIRMED -> REVERSED (an unmatch). Groups
+  are never edited or deleted (triggers), so a rematch no longer overwrites the
+  first match: both groups stay, the first REVERSED with who and why. Every
+  match path writes groups in the same transaction as the line (direct,
+  canonical, propose, many-to-one propose, confirm, reject, unmatch, automatic
+  matching through the direct path); the line columns stay as a projection for
+  existing readers. A journal or transaction is in at most one live group
+  (database index plus a service check that also covers back-filled double
+  claims), so one book entry can no longer explain two bank lines: the second
+  claim is 409 `counterpart_already_matched`, a skipped candidate in
+  automatic matching. Certification, the balance proof and reconciling-item
+  clearing read matched journals from confirmed groups. `GET
+  /v1/match-groups/{id}` (GetMatch, A4 in part) and `GET
+  /v1/match-groups?statement_line_id|journal_id|transaction_id=` (a line's or
+  counterpart's whole history). Events `match-group.created / confirmed /
+  rejected / reversed` (schemas in contracts/events). Existing matches are
+  back-filled, report only for what the old data got wrong (B30). Tests:
+  `internal/store/match_group_pg_test.go` (direct match, double claims on every
+  path incl. upper-case ids and canonical transactions, a proposal reserving
+  its journal until rejected, concurrent claims, the database refusing a
+  second live claim, unmatch history and release, maker-checker incl. the
+  database check, many-to-one, immutability, tenant isolation, a missing group
+  refused, back-fill of every old shape with idempotence and the legacy
+  double-claim rules, the report, a proposed match not counted at
+  certification, refusing down migration),
+  `internal/handler/match_group_handler_test.go`; 7 mutation checks. Still
+  open: one-to-many and many-to-many allocation (BR-03b), partial matches with
+  an approved tolerance (BR-03c, after BR-10), match rule/version and
+  confidence from a matching engine (BR-04).
+
 - **A3. `RunAutomaticMatching` is caller-sourced, and there is no matching
   tolerance.** The command requires the caller to supply each
   `(statement_line, journal|transaction)` candidate. The service verifies the
@@ -913,6 +948,46 @@ unchanged by this fix.
   its evidence; detecting that late data and reperforming is A8 (still open).
   `CompleteStatement` (A7) still writes certificates with no run and no
   balance proof; it remains the weaker legacy path to retire.
+
+- **B30. Existing matches: back-filled, report only (BR-03a, user decision
+  2026-12-02).** `backfill_bank_match_groups()` (run by migration 000024,
+  idempotent, `row_security = off` so a role subject to RLS fails loudly
+  instead of back-filling nothing) turns MATCHED lines into CONFIRMED groups,
+  PENDING_CONFIRMATION lines into PROPOSED groups and lines unmatched earlier
+  (EXCEPTION with the old match columns, or a many-to-one allocation, still
+  set) into REVERSED groups, keeping that history. Book side: the many-to-one
+  allocation rows, else the scalar journal, else the canonical transaction.
+  A counterpart two live matches use keeps its first holder (confirmed, then
+  earliest); the others are flagged `legacy_issue = 'double_claim'` and stay
+  live (never re-opened here: "No Silent State Change"), their book item
+  excluded from the uniqueness index; while any of them is live, no new match
+  can claim the counterpart. A matched line with no counterpart recorded is
+  flagged `no_counterpart_recorded`. Both are listed by
+  `deployments/reports/br03a_match_group_legacy_issues.sql`, reviewed per
+  `docs/runbooks/br03a-match-group-review.md`, and corrected through the
+  service's own commands (unmatch with a reason, then rematch).
+
+- **B31. A pending proposal reserves its counterpart (BR-03a).** A PROPOSED
+  group is live: its journals can't be proposed or matched for another line
+  until it is confirmed, rejected or (after confirmation) reversed. Otherwise
+  two checkers could each confirm one line against the same journal.
+
+- **B32. Unmatch releases the many-to-one projection rows (BR-03a).**
+  `statement_line_matched_journals` is now only the projection of a line's
+  live many-to-one match (the group holds the history), so `UnmatchWithReason`
+  deletes them as `RejectProposedMatch` already did. Before, they stayed and
+  re-proposing the same journals for that line failed on their unique index;
+  `GetStatementLine` no longer shows a reversed many-to-one match's journals
+  (`GET /v1/match-groups?statement_line_id=` does).
+
+- **B33. Store-level exactness of allocations (BR-03a).** A group's book
+  amounts must equal its bank amount exactly (a CHECK on the group's totals;
+  the store sums the items and refuses before inserting); the handlers already verified this against
+  general-ledger-svc, so this only stops a caller that bypasses them. The
+  `reconciliation.matched` event schema no longer requires
+  `matched_journal_id`: a canonical-transaction match carries
+  `matched_transaction_id` instead (the inferred schema had only ever seen the
+  journal path).
 
 ## C. Duplication vs. genuine difference
 

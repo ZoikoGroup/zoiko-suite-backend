@@ -66,6 +66,9 @@ type Store interface {
 	DeclareReconcilingItem(ctx context.Context, tenantID, runID, principalID string, req domain.DeclareReconcilingItemRequest) (*domain.ReconcilingItem, bool, error)
 	DecideReconcilingItem(ctx context.Context, tenantID, itemID, principalID string, approve bool, reason string) (*domain.ReconcilingItem, error)
 	GetReconcilingItem(ctx context.Context, tenantID, itemID string) (*domain.ReconcilingItem, error)
+	// BR-03a: BankMatchGroup reads (GetMatch).
+	GetMatchGroup(ctx context.Context, tenantID, matchGroupID string) (*domain.MatchGroup, error)
+	ListMatchGroups(ctx context.Context, tenantID string, f domain.MatchGroupFilter) ([]domain.MatchGroup, error)
 	ListReconcilingItems(ctx context.Context, tenantID string, f domain.ReconcilingItemFilter) ([]domain.ReconcilingItem, error)
 	GetPopulation(ctx context.Context, tenantID, populationID string) (*domain.ReconciliationPopulation, error)
 	// BR-02b: the run's balance proof as it stands now.
@@ -183,6 +186,12 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{statement_line_id}/reject-match", h.RejectProposedMatch)
 	})
 	r.Post("/v1/bank-accounts/{bank_account_id}/statements/{statement_date}/complete", h.CompleteStatement)
+
+	// BR-03a: BankMatchGroups (GetMatch), and a line's or counterpart's match history.
+	r.Route("/v1/match-groups", func(r chi.Router) {
+		r.Get("/", h.ListMatchGroups)
+		r.Get("/{match_group_id}", h.GetMatchGroup)
+	})
 
 	// Reconciliation run lifecycle.
 	r.Route("/v1/reconciliation-runs", func(r chi.Router) {
@@ -979,6 +988,12 @@ func (h *Handler) handleTransitionErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, domain.ErrInvalidTransition):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_transition", domain.ErrInvalidTransition.Error())
+	// BR-03a: one journal or transaction can't explain two bank lines.
+	case errors.Is(err, domain.ErrCounterpartAlreadyMatched):
+		writeError(w, http.StatusConflict, "counterpart_already_matched", err.Error())
+	case errors.Is(err, domain.ErrMatchGroupMissing):
+		h.log.Error("transition: match state inconsistent", zap.Error(err))
+		writeError(w, http.StatusConflict, "match_state_inconsistent", err.Error())
 	default:
 		h.log.Error("transition: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")

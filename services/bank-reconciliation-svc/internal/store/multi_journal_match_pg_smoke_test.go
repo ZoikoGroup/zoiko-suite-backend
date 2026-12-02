@@ -45,7 +45,7 @@ func readMigrationFile(t *testing.T, name string) string {
 }
 
 // laterMigrationsTouching lists, in order, every *.up.sql after the one
-// numbered after that mentions table: found by scanning the files, never a
+// numbered after that changes table: found by scanning the files, never a
 // named list, so a future migration on the table is picked up without anyone
 // remembering to edit this test. Such a migration must touch only that table
 // (see 000018's header), since the whole file is re-applied.
@@ -61,22 +61,28 @@ func laterMigrationsTouching(t *testing.T, after, table string) []string {
 		}
 		b, err := os.ReadFile(p)
 		require.NoError(t, err)
-		if sqlMentions(string(b), table) {
+		if sqlChanges(string(b), table) {
 			out = append(out, name)
 		}
 	}
 	return out
 }
 
-// sqlMentions reports whether table appears in sql outside "--" comments, so
-// a migration that only names the table in its explanation isn't re-applied.
-func sqlMentions(sql, table string) bool {
+// sqlChanges reports whether sql, outside "--" comments, changes table: an
+// ALTER TABLE or CREATE TABLE of it, or an index, trigger or policy ON it. A
+// migration that only names the table in its explanation, or only reads it
+// (000024's back-fill function), isn't re-applied.
+func sqlChanges(sql, table string) bool {
+	t := strings.ToUpper(table)
 	for _, line := range strings.Split(sql, "\n") {
 		if i := strings.Index(line, "--"); i >= 0 {
 			line = line[:i]
 		}
-		if strings.Contains(line, table) {
-			return true
+		l := strings.ToUpper(line)
+		for _, form := range []string{"ALTER TABLE " + t, "CREATE TABLE " + t, " ON " + t} {
+			if strings.Contains(l, form+" ") || strings.Contains(l, form+"(") || strings.HasSuffix(strings.TrimSpace(l), form) {
+				return true
+			}
 		}
 	}
 	return false

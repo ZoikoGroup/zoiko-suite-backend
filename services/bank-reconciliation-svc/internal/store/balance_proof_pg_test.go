@@ -224,7 +224,12 @@ func TestBalanceProof_SupersededRunsItemsDoNotCount(t *testing.T) {
 	re := &scenario{tenantID: sc.tenantID, leID: sc.leID, acctID: sc.acctID, date: sc.date, ctx: sc.ctx, run: newRun,
 		j1: sc.j1, j2: sc.j2}
 	cheque2 := bookItem(cheque.JournalID, "-300")
-	re.freezeAndMatch(t, book(bookItem(sc.j1, "5000"), bookItem(sc.j2, "-1200"), cheque2))
+	// The reperformed run freezes the SAME BNK-03 statement: its lines (and
+	// their matches, BR-03a) carry over; nothing is re-matched.
+	b2 := book(bookItem(sc.j1, "5000"), bookItem(sc.j2, "-1200"), cheque2)
+	_, _, err = testStore.FreezePopulation(context.Background(), re.tenantID, re.run.RunID, "freezer-1", newCorr(),
+		withGL(b2, re.date, "EUR", glOf("10000", b2)), sc.bank)
+	require.NoError(t, err)
 	p := proofOf(t, re)
 	require.Equal(t, domain.BalanceFail, p.Result, "the replaced run's approval must not explain the new run")
 	require.Empty(t, p.OpenReconcilingItemIDs)

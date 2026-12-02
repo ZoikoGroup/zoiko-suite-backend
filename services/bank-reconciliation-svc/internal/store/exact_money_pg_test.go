@@ -234,11 +234,12 @@ func TestExactMoney_ThreeDecimalAllocationIsStoredExactly(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), f.tenantID)
 	j1, j2 := uuid.New().String(), uuid.New().String()
 	require.NoError(t, testStore.ProposeMultiMatch(ctx, f.tenantID, f.statementLineID, []domain.JournalAllocation{
-		{JournalID: j1, NetAmount: exact.Must("1.234")},
+		// BR-03a: allocations must add up to the line (1000) exactly.
+		{JournalID: j1, NetAmount: exact.Must("999.999")},
 		{JournalID: j2, NetAmount: exact.Must("0.001")},
 	}, "maker-1"))
 
-	for journalID, want := range map[string]string{j1: "1.234", j2: "0.001"} {
+	for journalID, want := range map[string]string{j1: "999.999", j2: "0.001"} {
 		var got string
 		var cents *int64
 		require.NoError(t, testPool.QueryRow(context.Background(),
@@ -264,7 +265,8 @@ func TestExactMoney_EvidenceDownMigrationsRefuseToDropExactAmounts(t *testing.T)
 
 	f := setupIsolationFixture(t, "exact-allocation-down")
 	require.NoError(t, testStore.ProposeMultiMatch(svcmiddleware.WithTenant(ctx, f.tenantID), f.tenantID, f.statementLineID,
-		[]domain.JournalAllocation{{JournalID: uuid.New().String(), NetAmount: exact.Must("1.234")}, {JournalID: uuid.New().String(), NetAmount: exact.Must("1")}},
+		// BR-03a: allocations must add up to the line (1000) exactly.
+		[]domain.JournalAllocation{{JournalID: uuid.New().String(), NetAmount: exact.Must("1.234")}, {JournalID: uuid.New().String(), NetAmount: exact.Must("998.766")}},
 		"maker-1"))
 
 	for file, want := range map[string]string{

@@ -42,6 +42,9 @@ type scenario struct {
 	ctx                          context.Context
 	run                          *domain.ReconciliationRun
 	j1, j2                       string // the receipt's and the payment's journals
+	// bank is the BNK-03 statement frozen for the day (BR-03a: a reperformed
+	// run re-freezes this same statement, whose lines are already matched).
+	bank *domain.BankPopulation
 }
 
 func newScenario(t *testing.T, maxCount int, maxPct, maxAmount string) *scenario {
@@ -69,8 +72,8 @@ func (sc *scenario) freezeAndMatch(t *testing.T, b *domain.BookPopulation) *doma
 func (sc *scenario) freezeAndMatchWith(t *testing.T, b *domain.BookPopulation) *domain.ReconciliationPopulation {
 	t.Helper()
 	receipt, payment := lineIn("EUR", "5000"), lineIn("EUR", "-1200")
-	pop, _, err := testStore.FreezePopulation(context.Background(), sc.tenantID, sc.run.RunID, "freezer-1", newCorr(), b,
-		bnk03Bank("EUR", "10000", receipt, payment))
+	sc.bank = bnk03Bank("EUR", "10000", receipt, payment)
+	pop, _, err := testStore.FreezePopulation(context.Background(), sc.tenantID, sc.run.RunID, "freezer-1", newCorr(), b, sc.bank)
 	require.NoError(t, err)
 	require.NoError(t, testStore.MatchStatementLine(sc.ctx, sc.tenantID, receipt.LineID, sc.j1, "matcher-1"))
 	require.NoError(t, testStore.MatchStatementLine(sc.ctx, sc.tenantID, payment.LineID, sc.j2, "matcher-1"))

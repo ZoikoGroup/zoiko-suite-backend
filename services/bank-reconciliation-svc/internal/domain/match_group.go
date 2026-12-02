@@ -1,0 +1,102 @@
+package domain
+
+import (
+	"time"
+
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
+)
+
+// MatchGroupStatus is a BankMatchGroup's lifecycle (BR-03a): PROPOSED ->
+// CONFIRMED | REJECTED; CONFIRMED -> REVERSED (an unmatch). A group is never
+// edited or deleted; a correction is a reversal and a new group.
+type MatchGroupStatus string
+
+const (
+	MatchGroupProposed  MatchGroupStatus = "PROPOSED"
+	MatchGroupConfirmed MatchGroupStatus = "CONFIRMED"
+	MatchGroupRejected  MatchGroupStatus = "REJECTED"
+	MatchGroupReversed  MatchGroupStatus = "REVERSED"
+)
+
+// How a group was made.
+const (
+	MatchMethodDirect       = "DIRECT"        // matched in one step (direct route, automatic matching)
+	MatchMethodMakerChecker = "MAKER_CHECKER" // proposed by one principal, decided by another
+	MatchMethodLegacy       = "LEGACY"        // back-filled from the line columns
+)
+
+// Book-side reference types.
+const (
+	MatchRefJournal      = "JOURNAL"       // a general-ledger-svc journal
+	MatchRefCanonicalTxn = "CANONICAL_TXN" // a BNK-04 canonical transaction (banking-connector-svc)
+)
+
+// MatchGroupBankItem is one statement line in a group, with its amount.
+type MatchGroupBankItem struct {
+	StatementLineID string        `json:"statement_line_id"`
+	Amount          exact.Decimal `json:"amount"`
+	Active          bool          `json:"active"`
+}
+
+// MatchGroupBookItem is one counterpart in a group, with the amount allocated
+// to the group ("explicit allocation", ZS-CONTROL-001 §10).
+type MatchGroupBookItem struct {
+	RefType           string        `json:"ref_type"`
+	RefID             string        `json:"ref_id"`
+	Amount            exact.Decimal `json:"amount"`
+	Active            bool          `json:"active"`
+	LegacyDoubleClaim bool          `json:"legacy_double_claim,omitempty"`
+}
+
+// MatchGroup is a BankMatchGroup (Banking spec §5, BNK-05: "exact/partial/
+// manual match and evidence"; ZS-CONTROL-001 MatchResult: match id, side-A
+// refs, side-B refs, rule, differences, result).
+type MatchGroup struct {
+	MatchGroupID          string               `json:"match_group_id"`
+	TenantID              string               `json:"tenant_id"`
+	LegalEntityID         string               `json:"legal_entity_id"`
+	BankAccountID         string               `json:"bank_account_id"`
+	Status                MatchGroupStatus     `json:"status"`
+	Method                string               `json:"method"`
+	BookRefType           string               `json:"book_ref_type"`
+	Currency              string               `json:"currency"`
+	BankTotal             exact.Decimal        `json:"bank_total"`
+	BookTotal             exact.Decimal        `json:"book_total"`
+	Difference            exact.Decimal        `json:"difference"`
+	ProposedByPrincipalID string               `json:"proposed_by_principal_id"`
+	ProposedAt            time.Time            `json:"proposed_at"`
+	DecidedByPrincipalID  *string              `json:"decided_by_principal_id,omitempty"`
+	DecidedAt             *time.Time           `json:"decided_at,omitempty"`
+	DecisionReason        *string              `json:"decision_reason,omitempty"`
+	ReversedByPrincipalID *string              `json:"reversed_by_principal_id,omitempty"`
+	ReversedAt            *time.Time           `json:"reversed_at,omitempty"`
+	ReversalReason        *string              `json:"reversal_reason,omitempty"`
+	Source                string               `json:"source"`
+	LegacyIssue           *string              `json:"legacy_issue,omitempty"`
+	CorrelationID         *string              `json:"correlation_id,omitempty"`
+	CreatedAt             time.Time            `json:"created_at"`
+	BankItems             []MatchGroupBankItem `json:"bank_items"`
+	BookItems             []MatchGroupBookItem `json:"book_items"`
+}
+
+// MatchGroupFilter selects groups for ListMatchGroups: exactly one of a
+// statement line, a journal or a canonical transaction.
+type MatchGroupFilter struct {
+	StatementLineID string
+	JournalID       string
+	TransactionID   string
+}
+
+var (
+	// ErrCounterpartAlreadyMatched: the journal or canonical transaction is
+	// already in an active (proposed or confirmed) match group: a second claim
+	// would let one book entry explain two bank lines.
+	ErrCounterpartAlreadyMatched = errorString("the journal or transaction is already matched (or proposed) to another statement line; reverse that match first")
+	// ErrMatchGroupNotFound: no such group for this tenant.
+	ErrMatchGroupNotFound = errorString("match group not found")
+	// ErrMatchGroupMissing: a line is in a matched/proposed state but has no
+	// live group (inconsistent data; never guessed around).
+	ErrMatchGroupMissing = errorString("the statement line has no live match group; the match state is inconsistent")
+	// ErrInvalidMatchGroupFilter: ListMatchGroups needs exactly one filter.
+	ErrInvalidMatchGroupFilter = errorString("give exactly one of statement_line_id, journal_id or transaction_id")
+)

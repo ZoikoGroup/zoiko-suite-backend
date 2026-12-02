@@ -80,8 +80,12 @@ type stubStore struct {
 	// BR-02b: what GetBalanceProof returns.
 	balanceProof    *domain.BalanceProof
 	balanceProofErr error
-	runCashAccount  *string
-	runBankAccount  string
+	// BR-03a: match groups.
+	matchGroup        *domain.MatchGroup
+	matchGroupErr     error
+	matchGroupFilters []domain.MatchGroupFilter
+	runCashAccount    *string
+	runBankAccount    string
 
 	// BR-02c: reconciling-item stub controls and recordings.
 	recErr           error

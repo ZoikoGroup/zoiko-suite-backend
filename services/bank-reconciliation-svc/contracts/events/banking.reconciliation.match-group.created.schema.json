@@ -1,0 +1,84 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.reconciliation.match-group.created (bank-reconciliation-svc, schema 1.0.0). A BankMatchGroup was made (Banking spec BNK-05 BankMatchCreated): PROPOSED for maker-checker, CONFIRMED for a direct or automatic match. DESIGNED contract (BR-03a, 2026-12-02), not inferred from samples.",
+  "type": "object",
+  "properties": {
+    "match_group_id": {
+      "type": "string",
+      "description": "The BankMatchGroup (GET /v1/match-groups/{id})."
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "bank_account_id": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "PROPOSED",
+        "CONFIRMED"
+      ]
+    },
+    "method": {
+      "type": "string",
+      "enum": [
+        "DIRECT",
+        "MAKER_CHECKER"
+      ]
+    },
+    "statement_line_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
+    "book_items": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "ref_type": {
+            "type": "string",
+            "enum": [
+              "JOURNAL",
+              "CANONICAL_TXN"
+            ]
+          },
+          "ref_id": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number",
+            "description": "Exact amount allocated to the group."
+          }
+        },
+        "required": [
+          "ref_type",
+          "ref_id",
+          "amount"
+        ]
+      }
+    },
+    "currency": {
+      "type": "string",
+      "pattern": "^[A-Z]{3}$"
+    },
+    "bank_total": {
+      "type": "number",
+      "description": "Exact; equals the book items' total (BR-03a matches are exact)."
+    }
+  },
+  "required": [
+    "match_group_id",
+    "tenant_id",
+    "bank_account_id",
+    "status",
+    "method",
+    "statement_line_ids",
+    "book_items",
+    "currency",
+    "bank_total"
+  ]
+}
