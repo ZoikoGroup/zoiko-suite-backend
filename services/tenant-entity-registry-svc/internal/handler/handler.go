@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -802,7 +803,13 @@ func parseEndDate(w http.ResponseWriter, r *http.Request) (time.Time, bool) {
 // GetRegistrySummary returns KPIs for the console header.
 // TER-FE-1: Summary route for the Tenants & Entities console page.
 func (h *Handler) GetRegistrySummary(w http.ResponseWriter, r *http.Request) {
+	// GET /v1/registry/summary carries no {tenantID}: the summary is the
+	// caller's own tenant. Reading the absent URL parameter passed "" and the
+	// scope check answered 404 to everyone.
 	tenantID := chi.URLParam(r, "tenantID")
+	if tenantID == "" {
+		tenantID = domain.TenantFromContext(r.Context())
+	}
 	summary, err := h.svc.GetRegistrySummary(r.Context(), tenantID)
 	if err != nil {
 		h.writeErr(w, r, err)
@@ -830,8 +837,13 @@ func parseLimitCursor(r *http.Request) (int, string) {
 
 // writePaginated writes a paginated list response with items and next_cursor.
 func writePaginated(w http.ResponseWriter, items any, nextCursor string) {
+	// A nil slice encodes as null; an empty page is an empty array, so a
+	// client reading `items` as a list never mistakes "none" for a failure.
+	if v := reflect.ValueOf(items); v.Kind() == reflect.Slice && v.IsNil() {
+		items = []any{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"items":        items,
-		"next_cursor":  nextCursor,
+		"items":       items,
+		"next_cursor": nextCursor,
 	})
 }
