@@ -96,16 +96,18 @@ func (s *PgStore) CreatePayrollRun(ctx context.Context, r *domain.PayrollRun) (c
 				total_net_pay, total_tax_deductions, total_other_deductions, employee_count,
 				correlation_id, created_at, updated_at,
 				total_employer_contributions, total_employee_contributions, total_tds,
-				total_pf, total_esi, total_pt, batch_id, processed_by
+				total_pf, total_esi, total_pt, batch_id, processed_by,
+				jurisdiction_code, payment_currency, country_pack_version, country_pack_effective_date, payer_account_ref
 			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-				$18, $19, $20, $21, $22, $23, $24, $25)
+				$18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
 			ON CONFLICT (tenant_id, correlation_id) WHERE correlation_id != '' DO NOTHING
 		`, r.RunID, tenantID, r.LegalEntityID, r.RunNumber, r.PayPeriodStart,
 			r.PayPeriodEnd, r.PayDate, r.Status, r.IsShadowRun, r.TotalGrossPay,
 			r.TotalNetPay, r.TotalTaxDeductions, r.TotalOtherDeductions, r.EmployeeCount,
 			r.CorrelationID, r.CreatedAt, r.UpdatedAt,
 			r.TotalEmployerContributions, r.TotalEmployeeContributions, r.TotalTDS,
-			r.TotalPF, r.TotalESI, r.TotalPT, r.BatchID, r.ProcessedBy)
+			r.TotalPF, r.TotalESI, r.TotalPT, r.BatchID, r.ProcessedBy,
+				r.JurisdictionCode, r.PaymentCurrency, r.CountryPackVersion, r.CountryPackEffectiveDate, r.PayerAccountRef)
 		if err != nil {
 			return err
 		}
@@ -117,7 +119,9 @@ func (s *PgStore) CreatePayrollRun(ctx context.Context, r *domain.PayrollRun) (c
 				       governance_decision_id, snapshot_hash,
 				       total_employer_contributions, total_employee_contributions, total_tds,
 				       total_pf, total_esi, total_pt, batch_id, processed_by,
-				       approved_by, approved_at
+				       approved_by, approved_at,
+				       jurisdiction_code, payment_currency, country_pack_version,
+				       country_pack_effective_date::text, payer_account_ref
 				FROM payroll_runs WHERE tenant_id = $1 AND correlation_id = $2
 			`, tenantID, r.CorrelationID)
 			if err := row.Scan(
@@ -128,6 +132,7 @@ func (s *PgStore) CreatePayrollRun(ctx context.Context, r *domain.PayrollRun) (c
 				&r.TotalEmployerContributions, &r.TotalEmployeeContributions, &r.TotalTDS,
 				&r.TotalPF, &r.TotalESI, &r.TotalPT, &r.BatchID, &r.ProcessedBy,
 				&r.ApprovedBy, &r.ApprovedAt,
+			&r.JurisdictionCode, &r.PaymentCurrency, &r.CountryPackVersion, &r.CountryPackEffectiveDate, &r.PayerAccountRef,
 			); err != nil {
 				return err
 			}
@@ -155,7 +160,9 @@ func (s *PgStore) GetPayrollRun(ctx context.Context, id string) (*domain.Payroll
 			       created_at, updated_at, finalized_at, governance_decision_id, snapshot_hash,
 			       total_employer_contributions, total_employee_contributions, total_tds,
 			       total_pf, total_esi, total_pt, batch_id, processed_by,
-			       approved_by, approved_at
+			       approved_by, approved_at,
+			       jurisdiction_code, payment_currency, country_pack_version,
+			       country_pack_effective_date::text, payer_account_ref
 			FROM payroll_runs
 			WHERE run_id = $1 AND tenant_id = $2
 		`, id, tenantID).Scan(
@@ -166,6 +173,7 @@ func (s *PgStore) GetPayrollRun(ctx context.Context, id string) (*domain.Payroll
 			&r.TotalEmployerContributions, &r.TotalEmployeeContributions, &r.TotalTDS,
 			&r.TotalPF, &r.TotalESI, &r.TotalPT, &r.BatchID, &r.ProcessedBy,
 			&r.ApprovedBy, &r.ApprovedAt,
+			&r.JurisdictionCode, &r.PaymentCurrency, &r.CountryPackVersion, &r.CountryPackEffectiveDate, &r.PayerAccountRef,
 		)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -192,7 +200,9 @@ func (s *PgStore) ListPayrollRuns(ctx context.Context, legalEntityID, status str
 			       created_at, updated_at, finalized_at, governance_decision_id, snapshot_hash,
 			       total_employer_contributions, total_employee_contributions, total_tds,
 			       total_pf, total_esi, total_pt, batch_id, processed_by,
-			       approved_by, approved_at
+			       approved_by, approved_at,
+			       jurisdiction_code, payment_currency, country_pack_version,
+			       country_pack_effective_date::text, payer_account_ref
 			FROM payroll_runs
 			WHERE tenant_id = $1
 		`
@@ -228,6 +238,7 @@ func (s *PgStore) ListPayrollRuns(ctx context.Context, legalEntityID, status str
 				&r.TotalEmployerContributions, &r.TotalEmployeeContributions, &r.TotalTDS,
 				&r.TotalPF, &r.TotalESI, &r.TotalPT, &r.BatchID, &r.ProcessedBy,
 				&r.ApprovedBy, &r.ApprovedAt,
+			&r.JurisdictionCode, &r.PaymentCurrency, &r.CountryPackVersion, &r.CountryPackEffectiveDate, &r.PayerAccountRef,
 			); err != nil {
 				return err
 			}

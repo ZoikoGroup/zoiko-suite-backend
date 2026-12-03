@@ -133,6 +133,11 @@ func (h *Handler) InitiateRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if msg := validateRunContext(&req); msg != "" {
+		writeError(w, http.StatusBadRequest, "invalid_run_context", msg)
+		return
+	}
+
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
 		return
@@ -163,6 +168,12 @@ func (h *Handler) InitiateRun(w http.ResponseWriter, r *http.Request) {
 		CorrelationID:  req.CorrelationID,
 		CreatedAt:      now,
 		UpdatedAt:      now,
+
+		JurisdictionCode:         optStr(req.JurisdictionCode),
+		PaymentCurrency:          optStr(req.PaymentCurrency),
+		CountryPackVersion:       optStr(req.CountryPackVersion),
+		CountryPackEffectiveDate: optStr(req.CountryPackEffectiveDate),
+		PayerAccountRef:          optStr(req.PayerAccountRef),
 	}
 
 	// The initiated event is written in the same transaction as the run (outbox).

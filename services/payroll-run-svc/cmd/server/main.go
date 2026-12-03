@@ -409,6 +409,7 @@ func main() {
 	refresher := bankingrefresh.New(pgStore, bankingClient, paymentLookup, cfg.BankingRefreshPrincipalID,
 		time.Duration(cfg.BankingRefreshIntervalSecs)*time.Second, 10, log)
 	handler.RegisterWFPReconRoutes(r, handler.NewWFPRecon(pgStore, authzClient, paymentLookup, refresher, log))
+	handler.RegisterReadinessRoutes(r, handler.NewReadiness(pgStore, authzClient, log))
 
 	// WFP events are written to wfp_outbox in the transaction that changes state
 	// and delivered here, so a broker outage delays them and never loses them.

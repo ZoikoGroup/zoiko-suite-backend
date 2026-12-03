@@ -64,23 +64,27 @@ func (s *PgStore) CreateException(ctx context.Context, e *domain.PayrollExceptio
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO payroll_exceptions (
 				exception_id, tenant_id, payroll_run_id, employee_id, exception_code,
-				severity, description, details_json, status, correlation_id, created_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+				severity, description, details_json, status, correlation_id, created_at,
+				assignee, due_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 			ON CONFLICT (tenant_id, correlation_id) WHERE correlation_id != '' DO NOTHING
 		`, e.ExceptionID, tenantID, e.PayrollRunID, e.EmployeeID, e.ExceptionCode,
-			e.Severity, e.Description, details, e.Status, e.CorrelationID, e.CreatedAt)
+			e.Severity, e.Description, details, e.Status, e.CorrelationID, e.CreatedAt,
+			e.Assignee, e.DueAt)
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() == 0 {
 			row := tx.QueryRow(ctx, `
 				SELECT exception_id, payroll_run_id, employee_id, exception_code, severity,
-				       description, details_json, status, resolution_notes, resolved_by, resolved_at, created_at
+				       description, details_json, status, resolution_notes, resolved_by, resolved_at, created_at,
+				       assignee, due_at, evidence_ref
 				FROM payroll_exceptions WHERE tenant_id = $1 AND correlation_id = $2
 			`, tenantID, e.CorrelationID)
 			if err := row.Scan(
 				&e.ExceptionID, &e.PayrollRunID, &e.EmployeeID, &e.ExceptionCode, &e.Severity,
 				&e.Description, &e.DetailsJSON, &e.Status, &e.ResolutionNotes, &e.ResolvedBy, &e.ResolvedAt, &e.CreatedAt,
+			&e.Assignee, &e.DueAt, &e.EvidenceRef,
 			); err != nil {
 				return err
 			}
@@ -104,13 +108,15 @@ func (s *PgStore) GetException(ctx context.Context, exceptionID string) (*domain
 		return tx.QueryRow(ctx, `
 			SELECT exception_id, tenant_id, payroll_run_id, employee_id, exception_code,
 			       severity, description, details_json, status, resolution_notes,
-			       resolved_by, resolved_at, created_at
+			       resolved_by, resolved_at, created_at,
+				       assignee, due_at, evidence_ref
 			FROM payroll_exceptions
 			WHERE tenant_id = $1 AND exception_id = $2
 		`, tenantID, exceptionID).Scan(
 			&e.ExceptionID, &e.TenantID, &e.PayrollRunID, &e.EmployeeID, &e.ExceptionCode,
 			&e.Severity, &e.Description, &e.DetailsJSON, &e.Status, &e.ResolutionNotes,
 			&e.ResolvedBy, &e.ResolvedAt, &e.CreatedAt,
+			&e.Assignee, &e.DueAt, &e.EvidenceRef,
 		)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -133,7 +139,8 @@ func (s *PgStore) ListExceptions(ctx context.Context, payrollRunID, employeeID, 
 		query := `
 			SELECT exception_id, tenant_id, payroll_run_id, employee_id, exception_code,
 			       severity, description, details_json, status, resolution_notes,
-			       resolved_by, resolved_at, created_at
+			       resolved_by, resolved_at, created_at,
+				       assignee, due_at, evidence_ref
 			FROM payroll_exceptions
 			WHERE tenant_id = $1
 		`
@@ -169,6 +176,7 @@ func (s *PgStore) ListExceptions(ctx context.Context, payrollRunID, employeeID, 
 				&e.ExceptionID, &e.TenantID, &e.PayrollRunID, &e.EmployeeID, &e.ExceptionCode,
 				&e.Severity, &e.Description, &e.DetailsJSON, &e.Status, &e.ResolutionNotes,
 				&e.ResolvedBy, &e.ResolvedAt, &e.CreatedAt,
+			&e.Assignee, &e.DueAt, &e.EvidenceRef,
 			); err != nil {
 				return err
 			}
@@ -182,7 +190,7 @@ func (s *PgStore) ListExceptions(ctx context.Context, payrollRunID, employeeID, 
 	return out, nil
 }
 
-func (s *PgStore) ResolveException(ctx context.Context, exceptionID, notes, resolvedBy, newStatus string) error {
+func (s *PgStore) ResolveException(ctx context.Context, exceptionID, notes, resolvedBy, newStatus string, evidenceRef *string) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
@@ -192,9 +200,33 @@ func (s *PgStore) ResolveException(ctx context.Context, exceptionID, notes, reso
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		res, err := tx.Exec(ctx, `
 			UPDATE payroll_exceptions
-			SET status = $1, resolution_notes = $2, resolved_by = $3, resolved_at = $4
+			SET status = $1, resolution_notes = $2, resolved_by = $3, resolved_at = $4,
+			    evidence_ref = $7
 			WHERE tenant_id = $5 AND exception_id = $6 AND status IN ('OPEN', 'IN_REVIEW')
-		`, newStatus, notes, resolvedBy, now, tenantID, exceptionID)
+		`, newStatus, notes, resolvedBy, now, tenantID, exceptionID, evidenceRef)
+		if err != nil {
+			return err
+		}
+		if res.RowsAffected() == 0 {
+			return domain.ErrAlreadyResolved
+		}
+		return nil
+	})
+}
+
+// AssignException sets the owner and deadline of an unresolved exception and moves
+// it to IN_REVIEW. A resolved or waived exception is closed and cannot be reassigned.
+func (s *PgStore) AssignException(ctx context.Context, exceptionID, assignee string, dueAt *time.Time) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return domain.ErrIdentityMissing
+	}
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		res, err := tx.Exec(ctx, `
+			UPDATE payroll_exceptions
+			SET assignee = $1, due_at = $2, status = 'IN_REVIEW'
+			WHERE tenant_id = $3 AND exception_id = $4 AND status IN ('OPEN', 'IN_REVIEW')
+		`, assignee, dueAt, tenantID, exceptionID)
 		if err != nil {
 			return err
 		}
