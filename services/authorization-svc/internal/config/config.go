@@ -140,6 +140,11 @@ type Config struct {
 	// no evaluation is scoped by an unverified tenant or run across tenants.
 	// Empty disables the check and keeps the projection-only behaviour.
 	EntityRegistryURL string
+	// EntityRegistryMTLSURL (https://tenant-entity-registry-svc:8449), when
+	// set, is where that check goes instead, with this service's own
+	// certificate from mtls-management-svc. The registry's plain listener
+	// refuses a call with no caller envelope, and the check never has one.
+	EntityRegistryMTLSURL string
 
 	// CommandContractEnforce refuses a privileged or destructive admin
 	// command without purpose / reason_code, and a delegation without an end
@@ -253,6 +258,9 @@ func (c *Config) Validate() error {
 	// those entities and the 12 Oct cross-tenant fix silently stops applying.
 	if c.Env != "" && !strings.EqualFold(c.Env, "local") && strings.TrimSpace(c.EntityRegistryURL) == "" {
 		return fmt.Errorf("AUTHZ_ENTITY_REGISTRY_URL is required outside ENV=local: without it the tenant of an unprojected entity is not verified")
+	}
+	if strings.TrimSpace(c.EntityRegistryMTLSURL) != "" && strings.TrimSpace(c.MTLSBootstrapTokenPath) == "" {
+		return fmt.Errorf("AUTHZ_ENTITY_REGISTRY_MTLS_URL needs MTLS_BOOTSTRAP_TOKEN_PATH: the client certificate comes from mtls-management-svc")
 	}
 	local := c.Env == "" || strings.EqualFold(c.Env, "local")
 	switch c.IdentityAssertion {
@@ -596,6 +604,7 @@ func Load() (*Config, error) {
 		EnforceTenantOnAuthorize: envBool("AUTHZ_ENFORCE_TENANT_ON_AUTHORIZE", false),
 		CommandContractEnforce:   !strings.EqualFold(env("AUTHZ_COMMAND_CONTRACT", "enforce"), "warn"),
 		EntityRegistryURL:        env("AUTHZ_ENTITY_REGISTRY_URL", ""),
+		EntityRegistryMTLSURL:    env("AUTHZ_ENTITY_REGISTRY_MTLS_URL", ""),
 		EvaluationMTLS:           strings.ToLower(env("AUTHZ_EVALUATION_MTLS", defaultEvaluationMTLS(envName))),
 		PEPAllowList:             splitTopics(env("AUTHZ_PEP_ALLOWLIST", "")),
 		StepUpActions:            splitTopics(env("AUTHZ_STEP_UP_ACTIONS", "")),

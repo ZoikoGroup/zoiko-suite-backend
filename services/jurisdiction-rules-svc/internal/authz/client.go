@@ -197,7 +197,17 @@ func ActionType(resource, action string) string {
 }
 
 func (c *HTTPAuthZClient) Authorize(ctx context.Context, principalID, scopeID, resource, action string, env *svcenvelope.Envelope) error {
-	key := principalID + "|" + scopeID + "|" + resource + "|" + action + "|" + ResourceIDFrom(ctx)
+	// The tenant is part of the question: the live call sends it as
+	// X-Tenant-Id and authorization-svc matches a role's tenant to it, so a
+	// decision cached without it answered another tenant's request for the
+	// cache TTL (found in governance-decision-log-svc, 3 Dec 2026).
+	tenantID := ""
+	if env != nil {
+		tenantID = env.TenantID
+	} else if ctxEnv, ok := svcenvelope.FromContext(ctx); ok {
+		tenantID = ctxEnv.TenantID
+	}
+	key := tenantID + "|" + principalID + "|" + scopeID + "|" + resource + "|" + action + "|" + ResourceIDFrom(ctx)
 
 	if decision, hit := c.lookupCache(key); hit {
 		return decision

@@ -56,6 +56,19 @@ func NewHTTPClient(baseURL string, log *zap.Logger) *HTTPClient {
 	}
 }
 
+// WithPeer sends every check to the registry's mTLS listener (peerURL,
+// https://tenant-entity-registry-svc:8449) through client, which presents this
+// service's own workload certificate. The check runs inside /v1/authorize and
+// never has a caller envelope to forward, so on the registry's plain listener
+// its strict identity gate answers 401 and every unprojected entity failed
+// closed as entity_registry_unavailable. The registry admits authorization-svc
+// as a peer (its MTLS_ALLOWED_CLIENTS).
+func (c *HTTPClient) WithPeer(peerURL string, client *http.Client) *HTTPClient {
+	c.baseURL = strings.TrimRight(peerURL, "/")
+	c.client = client
+	return c
+}
+
 type statusResponse struct {
 	EntityID     string `json:"entity_id"`
 	TenantID     string `json:"tenant_id"`

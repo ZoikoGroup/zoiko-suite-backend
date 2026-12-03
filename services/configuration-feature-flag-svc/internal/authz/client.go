@@ -122,7 +122,15 @@ type authorizeResponse struct {
 }
 
 func (c *HTTPClient) CheckAllowed(ctx context.Context, principalID, legalEntityID, actionType string) error {
-	key := principalID + "|" + legalEntityID + "|" + actionType
+	// The tenant is part of the question: the live call sends it as
+	// X-Tenant-Id and authorization-svc matches a role's tenant to it, so a
+	// decision cached without it answered another tenant's request for the
+	// cache TTL (found in governance-decision-log-svc, 3 Dec 2026).
+	tenantID := ""
+	if env, ok := svcenvelope.FromContext(ctx); ok {
+		tenantID = env.TenantID
+	}
+	key := tenantID + "|" + principalID + "|" + legalEntityID + "|" + actionType
 
 	if decision, hit := c.lookupCache(key); hit {
 		return decision
