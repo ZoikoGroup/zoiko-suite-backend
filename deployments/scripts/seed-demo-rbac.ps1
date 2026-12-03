@@ -600,11 +600,19 @@ $BUNDLES = @(
         # authzPlatformScopeID (its handler falls back to the platform scope
         # when a request carries no legal_entity_id, which is the console's
         # normal posture). Holds the policy, material, lease and rotate grants.
+        # The reads and the break-glass actions were added on 3 Dec 2026 (user
+        # approved): the service has gated them since September, and without
+        # them every vault read answered 403, so the Secret Vault console could
+        # list nothing. Emergency retrieval still needs an ACTIVE shared-secret
+        # exception approved by a different principal than the retriever.
         Code    = "VAULT_FULL"
         Service = "secret-vault-integration-svc"
         Actions = @(
             "SECRET_POLICY_CREATE", "SECRET_POLICY_VERSION_CREATE", "SECRET_POLICY_VERSION_ACTIVATE",
-            "SECRET_MATERIAL_WRITE", "SECRET_LEASE_REVOKE", "SECRET_ROTATE"
+            "SECRET_MATERIAL_WRITE", "SECRET_LEASE_REVOKE", "SECRET_ROTATE",
+            "SECRET_POLICY_LIST", "SECRET_POLICY_VERSION_LIST", "SECRET_LEASE_READ", "SECRET_AUDIT_READ",
+            "SECRET_EXCEPTION_CREATE", "SECRET_EXCEPTION_LIST", "SECRET_EXCEPTION_REVOKE",
+            "SECRET_EMERGENCY_RETRIEVAL"
         )
     },
     @{

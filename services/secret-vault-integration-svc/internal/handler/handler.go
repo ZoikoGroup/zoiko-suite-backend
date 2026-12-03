@@ -1316,10 +1316,11 @@ func (h *Handler) RevokeLease(w http.ResponseWriter, r *http.Request) {
 			h.log.Error("RevokeLease: failed to record REVOKED audit entry", zap.Error(err))
 		}
 	}
-	writeJSON(w, http.StatusOK, revokeLeaseResponse{
+	// API-3: answer the lease's new ETag, as activate and exception revoke do.
+	writeJSONWithETag(w, http.StatusOK, revokeLeaseResponse{
 		SecretLease:  lease,
 		Transitioned: transitioned,
-	})
+	}, lease.RecordVersion)
 }
 
 // revokeLeaseResponse is the lease plus whether this call is what revoked it.
@@ -1744,17 +1745,26 @@ func (h *Handler) EmergencyRetrieval(w http.ResponseWriter, r *http.Request) {
 	// whole reason to exist — it is the documented, evidence-backed override
 	// that lets a vault still fail safely (403) when an incident driver is
 	// asking for something no one has authorized.
+	//
+	// Read in the caller's tenant: a nil tenant made the store (RLS
+	// app.tenant_id "") return GLOBAL exceptions only, so one a tenant
+	// registered for itself never opened break-glass (found live 3 Dec 2026).
+	// A global exception still applies to every tenant; another tenant's never.
+	tenantScope, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
 	exceptions, err := h.store.ListSharedSecretExceptions(r.Context(), domain.ListSharedSecretExceptionsFilter{
 		SecretPath: policy.SecretPath,
 		Status:     "ACTIVE",
-		TenantID:   nil,
+		TenantID:   &tenantScope,
 	})
 	if err != nil {
 		h.log.Error("EmergencyRetrieval: exception lookup failed", zap.String("correlation_id", correlationID), zap.Error(err))
 		writeError(w, r, http.StatusServiceUnavailable, "store_unavailable", "")
 		return
 	}
-	activeException := activeExceptionFor(exceptions, policy.SecretPath, nil)
+	activeException := activeExceptionFor(exceptions, policy.SecretPath, &tenantScope)
 	if activeException == nil {
 		writeError(w, r, http.StatusForbidden, "no_active_exception", "")
 		return
@@ -1775,6 +1785,9 @@ func (h *Handler) EmergencyRetrieval(w http.ResponseWriter, r *http.Request) {
 		EventType:   "EMERGENCY_RETRIEVAL",
 		SecretClass: policy.SecretClass,
 		SecretPath:  policy.SecretPath,
+		// Bound to the retrieving tenant: the audit log is read per tenant, so
+		// a NULL tenant left the break-glass act in nobody's trail.
+		TenantID: &tenantScope,
 		// The emergency actor requests and retrieves in the same act.
 		RequestedByPrincipalID: principalID,
 		ActedByPrincipalID:     &principalID,
@@ -1872,6 +1885,16 @@ func (h *Handler) CreateSharedSecretException(w http.ResponseWriter, r *http.Req
 		writeError(w, r, http.StatusBadRequest, "invalid_field", "must be in the future")
 		return
 	}
+	// openapi.yaml: 403 tenant_scope_mismatch when tenant_id names another
+	// tenant. Without it a caller in one tenant could open a break-glass
+	// window for another (201, found live 3 Dec 2026). No tenant_id = global.
+	tenantScope, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	if h.refuseForeignTenant(w, r, req.TenantID, tenantScope) {
+		return
+	}
 
 	e, created, err := h.store.CreateSharedSecretException(r.Context(), domain.SharedSecretException{
 		ExceptionID:           uuid.NewString(),
@@ -1912,11 +1935,18 @@ func (h *Handler) ListSharedSecretExceptions(w http.ResponseWriter, r *http.Requ
 	if !h.authorize(w, r, principalID, "", ActionSecretExceptionList) {
 		return
 	}
+	// The register is global rows plus the caller's own tenant. With no tenant
+	// the store saw global rows only, so a tenant never saw its own exceptions.
+	tenantScope, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
 
 	q := r.URL.Query()
 	results, err := h.store.ListSharedSecretExceptions(r.Context(), domain.ListSharedSecretExceptionsFilter{
 		Status:     q.Get("status"),
 		SecretPath: q.Get("secret_path"),
+		TenantID:   &tenantScope,
 	})
 	if err != nil {
 		h.log.Error("ListSharedSecretExceptions: store unavailable", zap.String("correlation_id", correlationID), zap.Error(err))
