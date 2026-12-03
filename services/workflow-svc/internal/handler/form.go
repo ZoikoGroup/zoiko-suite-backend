@@ -879,6 +879,18 @@ func (h *Handler) ListCases(w http.ResponseWriter, r *http.Request) {
 		filter.WorkflowInstanceID = &wfID
 	}
 
+	// case_family narrows the list to one family (e.g. PAYROLL_HR). An unknown
+	// value is refused rather than ignored: ignoring it would return every
+	// family's cases to a caller who asked for one.
+	if fam := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("case_family"))); fam != "" {
+		if !caseFamilies[fam] {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_field", "field": "case_family",
+				"detail": "must be FINANCIAL, PAYROLL_HR, LEGAL_COMPLIANCE, SECURITY_PRIVACY or OPERATIONAL"})
+			return
+		}
+		filter.CaseFamily = domain.CaseFamily(fam)
+	}
+
 	results, err := h.store.ListCases(r.Context(), filter)
 	if err != nil {
 		writeStoreErr(w, r, h.log, err, r.Header.Get("X-Correlation-ID"), "ListCases")

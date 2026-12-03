@@ -2154,6 +2154,9 @@ func (s *PgStore) ListCases(ctx context.Context, filter domain.ListCasesFilter) 
 	if filter.CaseType != "" {
 		addFilter("case_type =", filter.CaseType)
 	}
+	if filter.CaseFamily != "" {
+		addFilter("case_family =", filter.CaseFamily)
+	}
 	if filter.CaseState != "" {
 		addFilter("case_state =", filter.CaseState)
 	}

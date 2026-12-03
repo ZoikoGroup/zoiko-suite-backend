@@ -191,6 +191,8 @@ type stubStore struct {
 	caseCreated       *domain.Case
 	caseFindErr       error
 	caseList          []*domain.Case
+	lastCaseFilter    domain.ListCasesFilter
+	listCasesCalls    int
 	caseTransitioned  *domain.Case
 	caseTransitionErr error
 
@@ -477,7 +479,9 @@ func (s *stubStore) CreateCase(_ context.Context, _ domain.CreateCaseParams) (*d
 func (s *stubStore) FindCaseByID(_ context.Context, _ string) (*domain.Case, error) {
 	return s.caseCreated, s.caseFindErr
 }
-func (s *stubStore) ListCases(_ context.Context, _ domain.ListCasesFilter) ([]*domain.Case, error) {
+func (s *stubStore) ListCases(_ context.Context, f domain.ListCasesFilter) ([]*domain.Case, error) {
+	s.lastCaseFilter = f
+	s.listCasesCalls++
 	return s.caseList, s.caseFindErr
 }
 func (s *stubStore) TransitionCase(_ context.Context, _ domain.TransitionCaseParams) (*domain.Case, bool, error) {
