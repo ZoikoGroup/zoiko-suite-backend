@@ -74,9 +74,17 @@ type VaultBackend interface {
 // EventPublisher is the narrow interface the handler depends on for
 // publishing domain events.
 type EventPublisher interface {
-	PublishAccessRequested(ctx context.Context, secretPath, requestedByPrincipalID, correlationID string) error
+	PublishAccessRequested(ctx context.Context, tenantID, legalEntityID, secretPath, requestedByPrincipalID, correlationID string) error
 	PublishAccessGranted(ctx context.Context, lease domain.SecretLease, correlationID string) error
-	PublishRotationCompleted(ctx context.Context, secretPolicyID, secretPath, rotatedByPrincipalID string, revokedLeaseCount int, correlationID string) error
+	PublishRotationCompleted(ctx context.Context, tenantID, secretPolicyID, secretPath, rotatedByPrincipalID string, revokedLeaseCount int, correlationID string) error
+}
+
+// valueOf returns the string a pointer holds, or "" for nil.
+func valueOf(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 // Handler holds all HTTP handler methods.
@@ -782,7 +790,7 @@ func (h *Handler) Broker(w http.ResponseWriter, r *http.Request) {
 		// whose SUBJECT is the claimed identity and whose ACTOR is the
 		// verified caller — deliberately two different names, so the audit is
 		// not wrong in exactly the case it must be right.
-		h.recordRequested(r.Context(), req, correlationID)
+		h.recordRequested(r.Context(), req, tenantScope, correlationID)
 		h.recordDenial(r.Context(), req, "", nil,
 			"requested_by_principal_id does not match the gateway-verified envelope identity (X-Principal-Id / X-Workload-Id)",
 			correlationID, env.Actor())
@@ -792,7 +800,7 @@ writeError(w, r, http.StatusForbidden, "workload_identity_mismatch", req.SecretP
 	}
 
 	// Step 1: REQUESTED is recorded regardless of outcome.
-	h.recordRequested(r.Context(), req, correlationID)
+	h.recordRequested(r.Context(), req, tenantScope, correlationID)
 
 	// Step 2: resolve the applicable policy version by secret_path.
 	applicable, err := h.store.FindApplicableVersionByPath(r.Context(), req.SecretPath, req.TenantID, req.LegalEntityID)
@@ -944,9 +952,10 @@ writeError(w, r, http.StatusForbidden, "workload_identity_mismatch", req.SecretP
 }
 
 // recordRequested records the REQUESTED fact every broker attempt produces,
-// before any decision is taken.
-func (h *Handler) recordRequested(ctx context.Context, req brokerRequest, correlationID string) {
-	if err := h.publisher.PublishAccessRequested(ctx, req.SecretPath, req.RequestedByPrincipalID, correlationID); err != nil {
+// before any decision is taken. callerTenant is the caller's verified tenant
+// (X-Tenant-Id): the event carries the tenant of whoever asked.
+func (h *Handler) recordRequested(ctx context.Context, req brokerRequest, callerTenant, correlationID string) {
+	if err := h.publisher.PublishAccessRequested(ctx, callerTenant, valueOf(req.LegalEntityID), req.SecretPath, req.RequestedByPrincipalID, correlationID); err != nil {
 		h.log.Error("Broker: failed to publish secret.access.requested", zap.String("correlation_id", correlationID), zap.Error(err))
 	}
 	if _, err := h.store.RecordAuditEntry(ctx, domain.RecordAuditEntryParams{
@@ -1528,7 +1537,8 @@ func (h *Handler) PerformRotation(ctx context.Context, secretPolicyID, rotatedBy
 		return "", 0, time.Time{}, err
 	}
 
-	if err := h.publisher.PublishRotationCompleted(ctx, secretPolicyID, policy.SecretPath, rotatedByPrincipalID, len(revokedLeases), correlationID); err != nil {
+	// Same tenant as the ROTATED row above: the tenant that caused the rotation.
+	if err := h.publisher.PublishRotationCompleted(ctx, valueOf(tenantScope), secretPolicyID, policy.SecretPath, rotatedByPrincipalID, len(revokedLeases), correlationID); err != nil {
 		h.log.Error("PerformRotation: failed to publish secret.rotation.completed", zap.Error(err))
 	}
 

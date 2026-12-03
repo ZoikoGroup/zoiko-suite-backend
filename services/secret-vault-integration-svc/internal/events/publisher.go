@@ -17,13 +17,17 @@ import (
 // envelope is this platform's event contract (Doc 03 §19): every published
 // event must carry event name, event version, timestamp, tenant ID, legal
 // entity ID, jurisdiction context, actor ID, correlation ID, source
-// service, and payload schema version. domain.SecretLease is
-// independently-nullable-scoped (nil TenantID/LegalEntityID for a
-// platform-wide secret) — nil is correctly omitted rather than
-// fabricated. secret.access.requested fires before any lease exists, so
-// it has no tenant/legal-entity scope to report yet. secret.rotation.
-// completed sources its actor from the caller-supplied
-// RotatedByPrincipalID.
+// service, and payload schema version.
+//
+// The tenant rule is one sentence: an event carries the tenant of whoever
+// caused it.
+//   - secret.access.requested: the caller's verified tenant (X-Tenant-Id).
+//   - secret.access.granted: the lease's own tenant.
+//   - secret.rotation.completed: the rotating caller's verified tenant, or,
+//     for an automatic rotation, the tenant of the version that was due.
+//
+// The tenant is left out only when no tenant exists at all (an automatic
+// rotation of a global secret). It is never made up.
 type envelope struct {
 	EventID       string          `json:"event_id"`
 	EventType     string          `json:"event_type"`
@@ -83,8 +87,9 @@ func deref(s *string) string {
 
 // PublishAccessRequested publishes secret.access.requested — fires on
 // every broker request regardless of outcome (context.md §7.2 step 1).
-func (p *Publisher) PublishAccessRequested(ctx context.Context, secretPath, requestedByPrincipalID, correlationID string) error {
-	return p.emit(ctx, "secret.access.requested", correlationID, "", "", requestedByPrincipalID, map[string]any{
+// tenantID is the caller's verified tenant; legalEntityID may be empty.
+func (p *Publisher) PublishAccessRequested(ctx context.Context, tenantID, legalEntityID, secretPath, requestedByPrincipalID, correlationID string) error {
+	return p.emit(ctx, "secret.access.requested", correlationID, tenantID, legalEntityID, requestedByPrincipalID, map[string]any{
 		"secret_path":               secretPath,
 		"requested_by_principal_id": requestedByPrincipalID,
 	})
@@ -107,8 +112,10 @@ func (p *Publisher) PublishAccessGranted(ctx context.Context, lease domain.Secre
 
 // PublishRotationCompleted publishes secret.rotation.completed for a
 // real rotation (not an idempotent replay of the same request_id).
-func (p *Publisher) PublishRotationCompleted(ctx context.Context, secretPolicyID, secretPath, rotatedByPrincipalID string, revokedLeaseCount int, correlationID string) error {
-	return p.emit(ctx, "secret.rotation.completed", correlationID, "", "", rotatedByPrincipalID, map[string]any{
+// tenantID is the tenant that caused the rotation (empty only for an
+// automatic rotation of a global secret).
+func (p *Publisher) PublishRotationCompleted(ctx context.Context, tenantID, secretPolicyID, secretPath, rotatedByPrincipalID string, revokedLeaseCount int, correlationID string) error {
+	return p.emit(ctx, "secret.rotation.completed", correlationID, tenantID, "", rotatedByPrincipalID, map[string]any{
 		"secret_policy_id":    secretPolicyID,
 		"secret_path":         secretPath,
 		"revoked_lease_count": revokedLeaseCount,

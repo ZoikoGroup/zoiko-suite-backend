@@ -1,11 +1,8 @@
 // Package events_test asserts the event envelope actually carries the
-// fields Doc 03 §19 requires that this service has real data for.
-// domain.SecretLease is independently-nullable-scoped (nil TenantID/
-// LegalEntityID for a platform-wide secret) — correctly omitted rather
-// than fabricated. secret.access.requested fires before any lease
-// exists, so it has no tenant/legal-entity scope yet — also correctly
-// omitted. secret.rotation.completed sources its actor from the
-// caller-supplied RotatedByPrincipalID.
+// fields Doc 03 §19 requires. The tenant rule: an event carries the tenant
+// of whoever caused it — the requester's verified tenant, the lease's
+// tenant, or the rotating tenant. It is omitted only when no tenant exists
+// (an automatic rotation of a global secret), never made up.
 package events_test
 
 import (
@@ -74,30 +71,48 @@ func TestPublishAccessGranted_EnvelopeCarriesTenantLegalEntityAndActor(t *testin
 	assert.NotEmpty(t, env.EventID)
 }
 
-func TestPublishAccessRequested_NoTenantOrLegalEntity_NoLeaseYet(t *testing.T) {
+func TestPublishAccessRequested_CarriesTheCallersTenant(t *testing.T) {
 	w := &fakeWriter{}
 	p := events.NewPublisherWithWriter(zap.NewNop(), "zoiko.secret-vault-integration.events", w)
 
-	err := p.PublishAccessRequested(context.Background(), "kv/db/creds", "requester-1", "corr-1")
+	err := p.PublishAccessRequested(context.Background(), "tenant-1", "entity-1", "kv/db/creds", "requester-1", "corr-1")
 	require.NoError(t, err)
 	require.Len(t, w.msgs, 1)
 
 	env := decode(t, w.msgs[0])
-	assert.Empty(t, env.TenantID)
-	assert.Empty(t, env.LegalEntityID)
+	assert.Equal(t, "secret.access.requested", env.EventType)
+	assert.Equal(t, "tenant-1", env.TenantID)
+	assert.Equal(t, "entity-1", env.LegalEntityID)
 	assert.Equal(t, "requester-1", env.ActorID)
 }
 
-func TestPublishRotationCompleted_ActorIsRotator(t *testing.T) {
+func TestPublishRotationCompleted_CarriesTheRotatingTenantAndActor(t *testing.T) {
 	w := &fakeWriter{}
 	p := events.NewPublisherWithWriter(zap.NewNop(), "zoiko.secret-vault-integration.events", w)
 
-	err := p.PublishRotationCompleted(context.Background(), "policy-1", "kv/db/creds", "rotator-1", 3, "corr-1")
+	err := p.PublishRotationCompleted(context.Background(), "tenant-1", "policy-1", "kv/db/creds", "rotator-1", 3, "corr-1")
 	require.NoError(t, err)
 	require.Len(t, w.msgs, 1)
 
 	env := decode(t, w.msgs[0])
+	assert.Equal(t, "secret.rotation.completed", env.EventType)
+	assert.Equal(t, "tenant-1", env.TenantID)
 	assert.Equal(t, "rotator-1", env.ActorID)
+}
+
+// An automatic rotation of a global secret has no tenant at all: the field
+// is left out, not filled with a made-up value.
+func TestPublishRotationCompleted_GlobalSecretOmitsTenant(t *testing.T) {
+	w := &fakeWriter{}
+	p := events.NewPublisherWithWriter(zap.NewNop(), "zoiko.secret-vault-integration.events", w)
+
+	require.NoError(t, p.PublishRotationCompleted(context.Background(), "", "policy-1", "kv/db/creds", "system:rotation-sweeper", 0, "rotation-sweeper"))
+	require.Len(t, w.msgs, 1)
+
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(w.msgs[0].Value, &raw))
+	_, present := raw["tenant_id"]
+	assert.False(t, present, "a global secret's rotation must not invent a tenant")
 }
 
 func TestPublishAccessGranted_RepeatEventsOnSameLease_GetDistinctEventIDs(t *testing.T) {

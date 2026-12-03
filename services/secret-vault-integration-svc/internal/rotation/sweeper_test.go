@@ -20,15 +20,17 @@ type stubCore struct {
 	lastPolicyID  string
 	lastRequestID string
 	lastActorID   string
+	lastTenant    *string
 	rotateOK      bool
 	expectedPath  string
 }
 
-func (c *stubCore) PerformRotation(_ context.Context, secretPolicyID, rotatedByPrincipalID string, _ *string, requestID, _ string) (string, int, time.Time, error) {
+func (c *stubCore) PerformRotation(_ context.Context, secretPolicyID, rotatedByPrincipalID string, tenantScope *string, requestID, _ string) (string, int, time.Time, error) {
 	c.calls.Add(1)
 	c.lastPolicyID = secretPolicyID
 	c.lastRequestID = requestID
 	c.lastActorID = rotatedByPrincipalID
+	c.lastTenant = tenantScope
 	if c.err != nil {
 		return "", 0, time.Time{}, c.err
 	}
@@ -90,6 +92,34 @@ func TestSweeper_RotatesDueAndReschedules(t *testing.T) {
 	delta := store.lastNext.Sub(time.Now())
 	if delta < 3590*time.Second || delta > 3700*time.Second {
 		t.Fatalf("reschedule delta = %v, want ~1h", delta)
+	}
+}
+
+// An automatic rotation is filed under the due version's own tenant, so the
+// ROTATED audit row and the secret.rotation.completed event both carry it.
+// A global version has no tenant, and none is invented.
+func TestSweeper_RotatesUnderTheDueVersionsTenant(t *testing.T) {
+	tenant := "11111111-1111-1111-1111-111111111111"
+	core := &stubCore{expectedPath: "kv/db"}
+	store := &stubStore{due: []*domain.DueRotation{
+		{SecretPolicyID: "p1", SecretPolicyVersionID: "v1", SecretPath: "kv/db", TenantID: &tenant, IntervalSeconds: 3600},
+	}}
+	if err := New(store, core, zap.NewNop(), time.Hour, "system:rotation-sweeper").Sweep(context.Background()); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if core.lastTenant == nil || *core.lastTenant != tenant {
+		t.Fatalf("rotation tenant = %v, want the due version's tenant %s", core.lastTenant, tenant)
+	}
+
+	global := &stubCore{expectedPath: "kv/global"}
+	store = &stubStore{due: []*domain.DueRotation{
+		{SecretPolicyID: "p2", SecretPolicyVersionID: "v2", SecretPath: "kv/global", IntervalSeconds: 3600},
+	}}
+	if err := New(store, global, zap.NewNop(), time.Hour, "system:rotation-sweeper").Sweep(context.Background()); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if global.lastTenant != nil {
+		t.Fatalf("a global secret's rotation must carry no tenant, got %q", *global.lastTenant)
 	}
 }
 

@@ -1346,7 +1346,7 @@ func (s *PgStore) UpsertRotationSchedule(ctx context.Context, secretPolicyVersio
 // Rotate), and the schedule table carries no tenant scope of its own.
 func (s *PgStore) ListDueRotations(ctx context.Context, now time.Time) ([]*domain.DueRotation, error) {
 	const query = `
-		SELECT v.secret_policy_id, s.secret_policy_version_id, sp.secret_path, sp.secret_class, s.interval_seconds, s.next_rotation_at
+		SELECT v.secret_policy_id, s.secret_policy_version_id, sp.secret_path, sp.secret_class, v.tenant_id, s.interval_seconds, s.next_rotation_at
 		FROM secret_rotation_schedules s
 		JOIN secret_policy_versions v ON v.secret_policy_version_id = s.secret_policy_version_id
 		JOIN secret_policies sp ON sp.secret_policy_id = v.secret_policy_id
@@ -1363,7 +1363,7 @@ func (s *PgStore) ListDueRotations(ctx context.Context, now time.Time) ([]*domai
 
 		for rows.Next() {
 			d := &domain.DueRotation{}
-			if err := rows.Scan(&d.SecretPolicyID, &d.SecretPolicyVersionID, &d.SecretPath, &d.SecretClass, &d.IntervalSeconds, &d.NextRotationAt); err != nil {
+			if err := rows.Scan(&d.SecretPolicyID, &d.SecretPolicyVersionID, &d.SecretPath, &d.SecretClass, &d.TenantID, &d.IntervalSeconds, &d.NextRotationAt); err != nil {
 				return err
 			}
 			results = append(results, d)

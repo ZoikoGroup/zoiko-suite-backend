@@ -86,3 +86,52 @@ func TestPgStore_ClaimDueRotation_OneClaimPerDueSlot(t *testing.T) {
 		t.Fatal("a claimed rotation must not be listed as due until its claim lapses")
 	}
 }
+
+// A due rotation carries its version's tenant, so the sweeper can file the
+// automatic rotation (audit row and event) under that tenant. A global
+// version lists no tenant.
+func TestPgStore_ListDueRotations_CarriesTheVersionsTenant(t *testing.T) {
+	ctx := context.Background()
+	s := store.New(openTestPool(t), zap.NewNop())
+	tenant := uuid.NewString()
+	due := time.Now().Add(-time.Minute).UTC()
+
+	scheduled := map[string]*string{}
+	for path, versionTenant := range map[string]*string{"kv/rot-tenant": &tenant, "kv/rot-global": nil} {
+		p := createTestPolicy(t, ctx, s, "DATABASE_CREDENTIAL", path)
+		v, _, err := s.CreateSecretPolicyVersion(ctx, domain.CreateSecretPolicyVersionParams{
+			SecretPolicyID: p.SecretPolicyID, TenantID: versionTenant, AllowedWorkloadIDs: []byte(`["svc-a"]`),
+			MaxLeaseDurationSeconds: 300, EffectiveFrom: time.Now().UTC(), CreatedByPrincipalID: "admin-1",
+			RotationIntervalSeconds: 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpsertRotationSchedule(ctx, v.SecretPolicyVersionID, 3600, due); err != nil {
+			t.Fatal(err)
+		}
+		scheduled[v.SecretPolicyVersionID] = versionTenant
+	}
+
+	list, err := s.ListDueRotations(ctx, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, d := range list {
+		want, ok := scheduled[d.SecretPolicyVersionID]
+		if !ok {
+			continue
+		}
+		seen++
+		switch {
+		case want == nil && d.TenantID != nil:
+			t.Fatalf("global version listed tenant %q, want none", *d.TenantID)
+		case want != nil && (d.TenantID == nil || *d.TenantID != *want):
+			t.Fatalf("tenant version listed tenant %v, want %s", d.TenantID, *want)
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("expected both scheduled versions listed as due, saw %d", seen)
+	}
+}

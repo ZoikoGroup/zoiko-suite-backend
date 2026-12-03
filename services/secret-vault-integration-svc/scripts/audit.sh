@@ -527,14 +527,14 @@ if [ -n "$SKIP_FE" ]; then
 elif [ ! -d "$FE/node_modules" ]; then
   echo "  SKIP  console not installed at $FE (run npm ci there)"
 else
-  # tests/e2e/console/secrets.spec.ts (11 tests, 3 Dec 2026) against the console
+  # tests/e2e/console/secrets.spec.ts (12 tests, 3 Dec 2026) against the console
   # on CONSOLE_URL (default the dev server on :3000); signs in as admin@ and
-  # hr.director@ and registers three SV-E2E secrets per run.
+  # hr.director@ and registers four SV-E2E secrets per run.
   FEOUT=$(cd "$FE" && npx playwright test -c playwright.secrets.config.ts --reporter=list 2>&1)
   FEPASS=$(echo "$FEOUT" | grep -cE "^\s+ok\s+[0-9]+")
   FEFAIL=$(echo "$FEOUT" | grep -cE "^\s+x\s+[0-9]+")
   chk "console e2e failures" "$FEFAIL" "0"
-  if [ "$FEPASS" -ge 11 ]; then ok "console e2e passing ($FEPASS)"; else bad "console e2e passing ($FEPASS, want >= 11)"; fi
+  if [ "$FEPASS" -ge 12 ]; then ok "console e2e passing ($FEPASS)"; else bad "console e2e passing ($FEPASS, want >= 12)"; fi
 fi
 
 docker exec "$PG" psql -U postgres -c "DROP DATABASE IF EXISTS svi_audit_scratch;" >/dev/null 2>&1
