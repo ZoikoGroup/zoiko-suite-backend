@@ -1,5 +1,5 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.reconciliation.match-group.created (bank-reconciliation-svc, schema 1.0.0). A BankMatchGroup was made (Banking spec BNK-05 BankMatchCreated): PROPOSED for maker-checker, CONFIRMED for a direct or automatic match. DESIGNED contract (BR-03a, 2026-12-02), not inferred from samples.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.reconciliation.match-group.created (bank-reconciliation-svc, schema 1.0.0). A BankMatchGroup was made (Banking spec BNK-05 BankMatchCreated): PROPOSED for maker-checker or for an automatic match whose pass needs a human, CONFIRMED for a direct match or one the rules confirmed themselves. DESIGNED contract (BR-03a, 2026-12-02; AUTOMATIC fields added by BR-04a, 2026-12-03), not inferred from samples.",
   "type": "object",
   "properties": {
     "match_group_id": {
@@ -23,7 +23,8 @@
       "type": "string",
       "enum": [
         "DIRECT",
-        "MAKER_CHECKER"
+        "MAKER_CHECKER",
+        "AUTOMATIC"
       ]
     },
     "statement_line_ids": {
@@ -68,7 +69,14 @@
     "bank_total": {
       "type": "number",
       "description": "Exact; equals the book items' total (BR-03a matches are exact)."
-    }
+    },
+    "prepared_by": { "type": "string", "description": "AUTOMATIC only (BR-04a): the human on whose behalf matching ran (the group's proposer)." },
+    "executed_by": { "type": "string", "description": "AUTOMATIC only: the matching engine's authenticated service identity, never supplied by a caller." },
+    "run_id": { "type": "string", "description": "AUTOMATIC only: the run whose pinned rules governed the match." },
+    "rule_version_id": { "type": "string", "description": "AUTOMATIC only: the pinned rule version." },
+    "rules_sha256": { "type": "string", "description": "AUTOMATIC only: the pinned rules digest." },
+    "pass_id": { "type": "string", "description": "AUTOMATIC only: the pass of the rule set that made the match." },
+    "confidence": { "type": "string", "enum": ["EXACT_KEY", "EXACT_AMOUNT_DATE", "WITHIN_TOLERANCE"], "description": "AUTOMATIC only: why the match exists (a class, never a probability)." }
   },
   "required": [
     "match_group_id",

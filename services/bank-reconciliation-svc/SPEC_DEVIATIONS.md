@@ -372,6 +372,10 @@ unchanged by this fix.
   met. *Why it was not fixed here:* candidate generation needs both
   populations (A1) and a rule/version model; the current exact per-candidate
   verification is a deliberate "never guess" posture, not the named command.
+  **Partly addressed by BR-04a (2026-12-03):** the rule model now exists (B37), a run is pinned to the rule
+  version and governed tolerance in force (B38), and an automatic match has an identity (B39). Still missing, by
+  design of the BR-04 split: candidate generation and every matching pass (BR-04b exact, BR-04c date tolerance,
+  BR-04d grouping). This command is unchanged and remains caller-sourced.
 
 - **A4. Half the named query surface is missing.** `GetReconciliation` exists
   as `GET /v1/reconciliation-runs/{run_id}`. `GetPopulationSnapshot` exists
@@ -1044,6 +1048,51 @@ unchanged by this fix.
   (BR-03c); a group spanning more than one day's statement; per-pair
   allocation between lines and counterparts (a group is all lines against all
   counterparts).
+
+- **B37. Matching rule sets and versions (BR-04a).** Per legal entity (user decision 2026-12-03). A rule set is a
+  name; its rules live in versions, appended and never edited. A version is born DRAFT, approved once by a principal
+  other than its author, then immutable (code, CHECK and trigger). The version in effect is the latest approved one
+  whose `effective_from` has arrived, by effective date then version number, and approval cannot back-date behind an
+  approved version. The rules are a closed vocabulary (DUPLICATES, EXACT_KEY, EXACT_AMOUNT_DATE, DATE_TOLERANCE; CONFIRM
+  or PROPOSE per pass; ambiguity always LEAVE_UNMATCHED; a tolerance pass can only PROPOSE, ZS-CONTROL-001 invariant
+  5) with a SHA-256 of their canonical form, re-verified on every load: a document that no longer hashes to its seal
+  is refused (`matching_rules_integrity`), never used. The pattern is DATA-07's governance; its algorithm is not
+  inherited. A tolerance is referenced by metric and context and holds no value.
+- **B38. A run is pinned once, before it is frozen, to what was in force (BR-04a).** `POST
+  /v1/reconciliation-runs/{id}/bind-matching-rules`: the pin records the exact version and digest, the pin date, and
+  (only when a pass references one) the governed tolerance copied with its provenance: policy id and version, metric,
+  context, values, basis, effective date, approver and the resolution digest. The tolerance comes from
+  financial-control-svc's resolve endpoint (its B11), which refuses unapproved, future-dated and not-permitted-for-the-
+  context policies; the digest is recomputed here and every echoed field checked, twice (client and store). The
+  resolution date is the pin date, not the statement date (user decision). Enforced by the database: one pin per run,
+  append-only, only on a DRAFT and not-superseded run, run/rule set/pin agree on tenant and legal entity, only an
+  approved version in effect, and a tolerance exactly when the rules reference one. Repeating a bind returns the sealed
+  pin; concurrent binds yield one. A reperformed run is a new run and is pinned afresh. An exact-only rule set needs no
+  financial-control call. `BUSINESS` basis is refused (no business-day calendar exists).
+- **B39. Three identities on an automatic match, and certification (BR-04a).** `method = AUTOMATIC` groups carry
+  `proposed_by` (the human the matching ran for), `executed_by` (the engine's own configured service identity, never
+  a request field) and `decided_by` (the human checker; NULL only for a match the rules confirmed themselves, i.e. a
+  CONFIRM pass). The run, rule version, digest, pass and confidence class are recorded and must agree with the run's
+  pin (foreign key). A human checker is never the preparer and never the engine (CHECK, and `confirm` refuses the
+  recorded and the configured engine identity). Manual routes cannot produce any of this: their bodies refuse unknown
+  fields, no route records an engine match, and the CHECK keeps the columns null for every other method. Certification
+  now also refuses every identity of every automatic match of the run in any state (including a rejected proposal,
+  whose group is the only record) and the configured engine identity on every run. A rule-confirmed line is projected
+  as matched by the engine and proposed by the human preparer.
+- **B40. What BR-04a deliberately does not do.** No candidate generation and no matching pass: `RecordEngineMatch` records
+  an already-determined match (it checks the pin, rule digest, pass and confidence class, that the lines are in the
+  run's frozen bank population and the journals in its frozen book population for exactly the frozen amount, then
+  writes group, lines and events atomically; a retry returns the existing group and writes nothing). A tolerance-pass
+  match is refused until BR-04c adds the date check. A pinned tolerance implies no tolerance matching. The engine does
+  not remember rejected proposals: BR-04b must not re-propose a rejected pair. Frozen-window expansion (the frozen
+  book population holds only statement-date postings; a date tolerance reaches other days) is to be decided before
+  BR-04c. Partial journal allocation (BR-03b2), differences (BR-03c) and certification thresholds are untouched. The
+  legacy `/auto-match` is unchanged. The new actions `BANKREC_MATCHING_RULES_MANAGE` and
+  `BANKREC_MATCHING_RULES_APPROVE` must be seeded in authorization-svc. Runbook:
+  `docs/runbooks/br04a-matching-rules-rollout.md`. Verification: red-first; migration `000025`; 26 database-layer tests
+  (constraints and triggers by raw SQL), 43 store tests including concurrency (concurrent binds, publishes, approvals,
+  identical and competing engine matches) and tamper tests, 9 handler tests, 4 tolerance-client tests (23 cases), 7 rule-model
+  tests; 39 mutation checks: 38 caught, 1 survived by design (the store's self-approval guard is redundant with the CHECK constraint, same refusal).
 
 ## C. Duplication vs. genuine difference
 

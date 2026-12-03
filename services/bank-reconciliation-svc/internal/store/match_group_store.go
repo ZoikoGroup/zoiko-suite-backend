@@ -75,6 +75,22 @@ func (s *PgStore) createMatchGroup(ctx context.Context, tx pgx.Tx, tenantID stri
 // and currency) and the counterparts form one group whose totals agree exactly.
 func (s *PgStore) createMatchGroupLines(ctx context.Context, tx pgx.Tx, tenantID string, lines []matchLine, status domain.MatchGroupStatus,
 	method string, refs []bookRef, actorID string) (string, error) {
+	return s.createMatchGroupLinesAs(ctx, tx, tenantID, lines, status, method, refs, actorID, nil)
+}
+
+// autoMeta is the identity of an automatic match (BR-04a): the engine's own
+// service identity and the pinned rules, pass and confidence that produced it.
+// Only RecordEngineMatch builds one; every manual route passes nil, so the
+// database's CHECK keeps those columns null for it.
+type autoMeta struct {
+	ExecutedBy, RunID, RuleVersionID, RulesSHA256, PassID, Confidence string
+}
+
+// createMatchGroupLinesAs is createMatchGroupLines with the optional automatic
+// identity. A rule-confirmed automatic group (CONFIRMED, meta set) has no human
+// decider: decided_by stays null and the rules are the authority.
+func (s *PgStore) createMatchGroupLinesAs(ctx context.Context, tx pgx.Tx, tenantID string, lines []matchLine, status domain.MatchGroupStatus,
+	method string, refs []bookRef, actorID string, meta *autoMeta) (string, error) {
 	if len(refs) == 0 || len(lines) == 0 {
 		return "", fmt.Errorf("match group: no counterpart or no line")
 	}
@@ -121,17 +137,27 @@ func (s *PgStore) createMatchGroupLines(ctx context.Context, tx pgx.Tx, tenantID
 	var decidedBy any
 	var decidedAt any
 	if status == domain.MatchGroupConfirmed {
-		decidedBy, decidedAt = actorID, now
+		decidedAt = now
+		if meta == nil {
+			decidedBy = actorID
+		}
+	}
+	var executedBy, runID, ruleVersionID, rulesSHA, passID, confidence any
+	if meta != nil {
+		executedBy, runID, ruleVersionID, rulesSHA, passID, confidence = meta.ExecutedBy, meta.RunID, meta.RuleVersionID, meta.RulesSHA256, meta.PassID, meta.Confidence
 	}
 	var groupID string
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO bank_match_groups (tenant_id, legal_entity_id, bank_account_id, status, method, book_ref_type,
 			currency, bank_total, book_total, difference, proposed_by_principal_id, proposed_at,
-			decided_by_principal_id, decided_at, correlation_id)
-		VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::numeric, $9::numeric, 0, $10, $11, $12, $13, NULLIF($14, ''))
+			decided_by_principal_id, decided_at, correlation_id,
+			executed_by_principal_id, run_id, rule_version_id, rules_sha256, pass_id, confidence)
+		VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::numeric, $9::numeric, 0, $10, $11, $12, $13, NULLIF($14, ''),
+			$15, $16::uuid, $17::uuid, $18, $19, $20)
 		RETURNING match_group_id::text`,
 		tenantID, l.LegalEntityID, l.BankAccountID, string(status), method, refType, l.Currency,
-		bankTotal.String(), bookTotal.String(), actorID, now, decidedBy, decidedAt, l.CorrelationID).Scan(&groupID); err != nil {
+		bankTotal.String(), bookTotal.String(), actorID, now, decidedBy, decidedAt, l.CorrelationID,
+		executedBy, runID, ruleVersionID, rulesSHA, passID, confidence).Scan(&groupID); err != nil {
 		return "", err
 	}
 	for _, x := range lines {
@@ -150,18 +176,32 @@ func (s *PgStore) createMatchGroupLines(ctx context.Context, tx pgx.Tx, tenantID
 		}
 		payloadRefs = append(payloadRefs, map[string]any{"ref_type": r.Type, "ref_id": r.ID, "amount": r.Amount})
 	}
+	payload := map[string]any{
+		"match_group_id":     groupID,
+		"tenant_id":          tenantID,
+		"bank_account_id":    l.BankAccountID,
+		"status":             string(status),
+		"method":             method,
+		"statement_line_ids": lineIDs,
+		"book_items":         payloadRefs,
+		"currency":           l.Currency,
+		"bank_total":         bankTotal,
+	}
+	eventActor := actorID
+	if meta != nil {
+		// An automatic match is performed by the engine's service identity;
+		// the human on whose behalf it ran is reported as the preparer.
+		eventActor = meta.ExecutedBy
+		payload["prepared_by"] = actorID
+		payload["executed_by"] = meta.ExecutedBy
+		payload["run_id"] = meta.RunID
+		payload["rule_version_id"] = meta.RuleVersionID
+		payload["rules_sha256"] = meta.RulesSHA256
+		payload["pass_id"] = meta.PassID
+		payload["confidence"] = meta.Confidence
+	}
 	return groupID, s.enqueueReconciliationEvent(ctx, tx, "match-group.created", "reconciliation.match-group.created",
-		tenantID, l.LegalEntityID, groupID, actorID, l.CorrelationID, map[string]any{
-			"match_group_id":     groupID,
-			"tenant_id":          tenantID,
-			"bank_account_id":    l.BankAccountID,
-			"status":             string(status),
-			"method":             method,
-			"statement_line_ids": lineIDs,
-			"book_items":         payloadRefs,
-			"currency":           l.Currency,
-			"bank_total":         bankTotal,
-		})
+		tenantID, l.LegalEntityID, groupID, eventActor, l.CorrelationID, payload)
 }
 
 // transitionLineGroup moves the line's live group from -> to inside the
@@ -223,14 +263,16 @@ func (s *PgStore) transitionLineGroup(ctx context.Context, tx pgx.Tx, tenantID, 
 const matchGroupColumns = `match_group_id::text, tenant_id::text, legal_entity_id::text, bank_account_id::text, status,
 	method, book_ref_type, currency, bank_total::text, book_total::text, difference::text, proposed_by_principal_id,
 	proposed_at, decided_by_principal_id, decided_at, decision_reason, reversed_by_principal_id, reversed_at,
-	reversal_reason, source, legacy_issue, correlation_id, created_at`
+	reversal_reason, source, legacy_issue, correlation_id, created_at,
+	executed_by_principal_id, run_id::text, rule_version_id::text, rules_sha256, pass_id, confidence`
 
 func scanMatchGroup(row pgx.Row, g *domain.MatchGroup) error {
 	var bank, book, diff string
 	if err := row.Scan(&g.MatchGroupID, &g.TenantID, &g.LegalEntityID, &g.BankAccountID, &g.Status, &g.Method,
 		&g.BookRefType, &g.Currency, &bank, &book, &diff, &g.ProposedByPrincipalID, &g.ProposedAt,
 		&g.DecidedByPrincipalID, &g.DecidedAt, &g.DecisionReason, &g.ReversedByPrincipalID, &g.ReversedAt,
-		&g.ReversalReason, &g.Source, &g.LegacyIssue, &g.CorrelationID, &g.CreatedAt); err != nil {
+		&g.ReversalReason, &g.Source, &g.LegacyIssue, &g.CorrelationID, &g.CreatedAt,
+		&g.ExecutedByPrincipalID, &g.RunID, &g.RuleVersionID, &g.RulesSHA256, &g.PassID, &g.Confidence); err != nil {
 		return err
 	}
 	for _, p := range []struct {

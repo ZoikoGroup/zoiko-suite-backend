@@ -23,6 +23,7 @@ const (
 	MatchMethodDirect       = "DIRECT"        // matched in one step (direct route, automatic matching)
 	MatchMethodMakerChecker = "MAKER_CHECKER" // proposed by one principal, decided by another
 	MatchMethodLegacy       = "LEGACY"        // back-filled from the line columns
+	MatchMethodAutomatic    = "AUTOMATIC"     // recorded by the matching engine under the run's pinned rules (BR-04a)
 )
 
 // Book-side reference types.
@@ -52,28 +53,37 @@ type MatchGroupBookItem struct {
 // manual match and evidence"; ZS-CONTROL-001 MatchResult: match id, side-A
 // refs, side-B refs, rule, differences, result).
 type MatchGroup struct {
-	MatchGroupID          string               `json:"match_group_id"`
-	TenantID              string               `json:"tenant_id"`
-	LegalEntityID         string               `json:"legal_entity_id"`
-	BankAccountID         string               `json:"bank_account_id"`
-	Status                MatchGroupStatus     `json:"status"`
-	Method                string               `json:"method"`
-	BookRefType           string               `json:"book_ref_type"`
-	Currency              string               `json:"currency"`
-	BankTotal             exact.Decimal        `json:"bank_total"`
-	BookTotal             exact.Decimal        `json:"book_total"`
-	Difference            exact.Decimal        `json:"difference"`
-	ProposedByPrincipalID string               `json:"proposed_by_principal_id"`
-	ProposedAt            time.Time            `json:"proposed_at"`
-	DecidedByPrincipalID  *string              `json:"decided_by_principal_id,omitempty"`
-	DecidedAt             *time.Time           `json:"decided_at,omitempty"`
-	DecisionReason        *string              `json:"decision_reason,omitempty"`
-	ReversedByPrincipalID *string              `json:"reversed_by_principal_id,omitempty"`
-	ReversedAt            *time.Time           `json:"reversed_at,omitempty"`
-	ReversalReason        *string              `json:"reversal_reason,omitempty"`
-	Source                string               `json:"source"`
-	LegacyIssue           *string              `json:"legacy_issue,omitempty"`
-	CorrelationID         *string              `json:"correlation_id,omitempty"`
+	MatchGroupID          string           `json:"match_group_id"`
+	TenantID              string           `json:"tenant_id"`
+	LegalEntityID         string           `json:"legal_entity_id"`
+	BankAccountID         string           `json:"bank_account_id"`
+	Status                MatchGroupStatus `json:"status"`
+	Method                string           `json:"method"`
+	BookRefType           string           `json:"book_ref_type"`
+	Currency              string           `json:"currency"`
+	BankTotal             exact.Decimal    `json:"bank_total"`
+	BookTotal             exact.Decimal    `json:"book_total"`
+	Difference            exact.Decimal    `json:"difference"`
+	ProposedByPrincipalID string           `json:"proposed_by_principal_id"`
+	ProposedAt            time.Time        `json:"proposed_at"`
+	DecidedByPrincipalID  *string          `json:"decided_by_principal_id,omitempty"`
+	DecidedAt             *time.Time       `json:"decided_at,omitempty"`
+	DecisionReason        *string          `json:"decision_reason,omitempty"`
+	ReversedByPrincipalID *string          `json:"reversed_by_principal_id,omitempty"`
+	ReversedAt            *time.Time       `json:"reversed_at,omitempty"`
+	ReversalReason        *string          `json:"reversal_reason,omitempty"`
+	Source                string           `json:"source"`
+	LegacyIssue           *string          `json:"legacy_issue,omitempty"`
+	CorrelationID         *string          `json:"correlation_id,omitempty"`
+	// BR-04a: the identity of an automatic match. ProposedBy is the human
+	// preparer, DecidedBy the human checker (nil for a match the rules
+	// confirmed themselves); ExecutedBy is the engine service identity.
+	ExecutedByPrincipalID *string              `json:"executed_by_principal_id,omitempty"`
+	RunID                 *string              `json:"run_id,omitempty"`
+	RuleVersionID         *string              `json:"rule_version_id,omitempty"`
+	RulesSHA256           *string              `json:"rules_sha256,omitempty"`
+	PassID                *string              `json:"pass_id,omitempty"`
+	Confidence            *string              `json:"confidence,omitempty"`
 	CreatedAt             time.Time            `json:"created_at"`
 	BankItems             []MatchGroupBankItem `json:"bank_items"`
 	BookItems             []MatchGroupBookItem `json:"book_items"`

@@ -139,6 +139,8 @@ type Handler struct {
 	// required in bnk03 mode.
 	bookBal bookpop.BalanceSource
 	bank    bankpop.Source
+	// rules is the BR-04a rule-set store (WithMatchingRules); unset, those routes answer 503.
+	rules MatchingRulesStore
 	log     *zap.Logger
 }
 
@@ -176,6 +178,7 @@ func (h *Handler) WithBookSource(s bookpop.Source) *Handler {
 }
 
 func RegisterRoutes(r chi.Router, h *Handler) {
+	registerMatchingRuleRoutes(r, h)
 	r.Route("/v1/statement-lines", func(r chi.Router) {
 		r.Post("/", h.CreateStatementLine)
 		r.Get("/", h.ListStatementLines)

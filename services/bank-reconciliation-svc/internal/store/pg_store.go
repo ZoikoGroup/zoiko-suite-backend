@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -26,6 +27,7 @@ import (
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
+	"zoiko.io/bank-reconciliation-svc/internal/tolerance"
 	"zoiko.io/eventing/envelope"
 	"zoiko.io/eventing/outbox"
 )
@@ -39,10 +41,29 @@ type PgStore struct {
 	// write then fails (envelope.New refuses it) rather than emitting an
 	// event with a guessed region.
 	eventRegion string
+
+	// BR-04a: the governed-tolerance source a rule set that references one is
+	// pinned against, and the service identity automatic matches are
+	// recorded under (never supplied by a caller). Empty/nil fail closed.
+	toleranceResolver tolerance.Resolver
+	engineIdentity    string
 }
 
 // Option configures a PgStore.
 type Option func(*PgStore)
+
+// WithToleranceResolver sets where a pinned rule set's governed tolerance is
+// resolved (financial-control-svc).
+func WithToleranceResolver(r tolerance.Resolver) Option {
+	return func(s *PgStore) { s.toleranceResolver = r }
+}
+
+// WithEngineIdentity sets the authenticated service identity the matching
+// engine acts as. It is the executed_by of every automatic match, and a
+// principal that may never certify a run.
+func WithEngineIdentity(id string) Option {
+	return func(s *PgStore) { s.engineIdentity = id }
+}
 
 // WithEventRegion sets the residency region carried by emitted events
 // (config EVENT_RESIDENCY_REGION).
@@ -135,8 +156,24 @@ func mapPgError(err error) error {
 				return domain.ErrCounterpartAlreadyMatched
 			case "uq_bank_match_line_active":
 				return domain.ErrInvalidTransition
+			// BR-04a: migration 000025.
+			case "uq_matching_rule_sets_name":
+				return domain.ErrMatchingRuleSetExists
+			case "uq_matching_rule_versions_number":
+				return domain.ErrMatchingRuleVersionConflict
+			case "reconciliation_run_matching_pins_pkey":
+				return domain.ErrRunMatchingRulesPinned
 			}
 		case "23514":
+			// BR-04a: migration 000025's triggers raise check_violation with a stable marker.
+			switch {
+			case strings.Contains(pgErr.Message, "matching_rule_backdated"):
+				return domain.ErrMatchingRuleBackdated
+			case pgErr.ConstraintName == "matching_rule_versions_maker_checker":
+				return domain.ErrMatchingRuleSelfApproval
+			case strings.Contains(pgErr.Message, "only be pinned to a DRAFT run"):
+				return domain.ErrRunNotPinnable
+			}
 			// BR-11a: migration 000021's account-to-entity guard.
 			switch pgErr.ConstraintName {
 			case "bank_account_entity_scope":

@@ -48,6 +48,7 @@ import (
 	"zoiko.io/bank-reconciliation-svc/internal/mtls"
 	"zoiko.io/bank-reconciliation-svc/internal/store"
 	"zoiko.io/bank-reconciliation-svc/internal/telemetry"
+	"zoiko.io/bank-reconciliation-svc/internal/tolerance"
 	"zoiko.io/eventing/inbox"
 	"zoiko.io/eventing/kafkaout"
 	"zoiko.io/eventing/outbox"
@@ -134,7 +135,11 @@ func main() {
 	}
 
 	// ── 4. Store, outbox relay, jurisdiction validator ───────────────────────
-	pgStore := store.New(pool, log, store.WithEventRegion(cfg.EventResidencyRegion))
+	pgStore := store.New(pool, log, store.WithEventRegion(cfg.EventResidencyRegion),
+		// BR-04a: where a rule set's governed tolerance is resolved, and the
+		// service identity automatic matches are recorded under.
+		store.WithToleranceResolver(tolerance.NewHTTPClient(cfg.FinancialControlURL)),
+		store.WithEngineIdentity(cfg.MatchingEnginePrincipalID))
 
 	// ── 4b. Transactional outbox relay (ZS-EVENT-001 §6) ─────────────────────
 	// Reconciliation lifecycle events are written to eventing_outbox in the
@@ -245,7 +250,9 @@ func main() {
 		WithAccountRegistry(accountregistry.NewHTTPRegistry(cfg.TreasuryServiceURL)).
 		// BR-11b: the BANK side, from this service's register (legacy) or from
 		// BNK-03's accepted statements (bnk03), per BANK_SIDE_SOURCE.
-		WithBankSide(cfg.BankSideSource, bankpop.NewHTTPSource(cfg.BankingConnectorURL))
+		WithBankSide(cfg.BankSideSource, bankpop.NewHTTPSource(cfg.BankingConnectorURL)).
+		// BR-04a: matching rule sets, versions, approval and run pins.
+		WithMatchingRules(pgStore)
 	handler.RegisterRoutes(r, h)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────

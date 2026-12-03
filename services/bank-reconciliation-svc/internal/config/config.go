@@ -61,6 +61,17 @@ type Config struct {
 	// allowed.
 	CloseServiceURL string
 
+	// FinancialControlURL is the base URL of financial-control-svc, the single
+	// authority for the governed tolerance a matching rule set references
+	// (BR-04a). Resolved at pin time as the pinning principal; an answer that
+	// fails verification, or an outage, refuses the pin (503/502), never a default.
+	FinancialControlURL string
+
+	// MatchingEnginePrincipalID is the service identity automatic matches are
+	// recorded under (executed_by). It is configuration, never request input;
+	// it can never certify a run and never confirm an automatic proposal.
+	MatchingEnginePrincipalID string
+
 	// OTELExporterEndpoint is where internal/telemetry sends OTLP/HTTP
 	// traces (03-microservices.md §3.8's Observability Baseline).
 	OTELExporterEndpoint string
@@ -137,17 +148,19 @@ func Load() (*Config, error) {
 			PaymentStatusEventsTopic: env("PAYMENT_STATUS_EVENTS_TOPIC", "zoiko.payment-status.events"),
 			ConflictConsumerGroupID:  env("CONFLICT_CONSUMER_GROUP_ID", "bank-reconciliation-svc-evidence-conflicts"),
 		},
-		AuthZServiceURL:          env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
-		AuthzMTLSEnabled:         env("AUTHZ_MTLS_ENABLED", "false") == "true",
-		AuthzMTLSURL:             env("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
-		MTLSManagementServiceURL: env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
-		LedgerServiceURL:         env("LEDGER_SERVICE_URL", "http://general-ledger-svc:8098"),
-		TreasuryServiceURL:       env("TREASURY_SERVICE_URL", "http://treasury-svc:8103"),
-		BankSideSource:           bankSide,
-		BankingConnectorURL:      env("BANKING_CONNECTOR_URL", "http://banking-connector-svc:8145"),
-		CloseServiceURL:          env("CLOSE_SERVICE_URL", "http://financial-close-svc:8104"),
-		OTELExporterEndpoint:     env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
-		EventResidencyRegion:     region,
+		AuthZServiceURL:           env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
+		AuthzMTLSEnabled:          env("AUTHZ_MTLS_ENABLED", "false") == "true",
+		AuthzMTLSURL:              env("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
+		MTLSManagementServiceURL:  env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
+		LedgerServiceURL:          env("LEDGER_SERVICE_URL", "http://general-ledger-svc:8098"),
+		TreasuryServiceURL:        env("TREASURY_SERVICE_URL", "http://treasury-svc:8103"),
+		BankSideSource:            bankSide,
+		BankingConnectorURL:       env("BANKING_CONNECTOR_URL", "http://banking-connector-svc:8145"),
+		CloseServiceURL:           env("CLOSE_SERVICE_URL", "http://financial-close-svc:8104"),
+		FinancialControlURL:       env("FINANCIAL_CONTROL_SERVICE_URL", "http://financial-control-svc:8171"),
+		MatchingEnginePrincipalID: env("MATCHING_ENGINE_PRINCIPAL_ID", "service:bank-reconciliation-svc:matching-engine"),
+		OTELExporterEndpoint:      env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
+		EventResidencyRegion:      region,
 	}, nil
 }
 

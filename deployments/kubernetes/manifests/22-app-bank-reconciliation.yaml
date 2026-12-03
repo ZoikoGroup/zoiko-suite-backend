@@ -86,6 +86,13 @@ spec:
         # docs/runbooks/br11b-bank-side-cutover.md.
         - name: BANK_SIDE_SOURCE
           value: "legacy"
+        # BR-04a: the single authority for the governed matching tolerance, and the
+        # engine's service identity (executed_by of automatic matches; may never
+        # certify). docs/runbooks/br04a-matching-rules-rollout.md.
+        - name: FINANCIAL_CONTROL_SERVICE_URL
+          value: "http://financial-control-svc:8171"
+        - name: MATCHING_ENGINE_PRINCIPAL_ID
+          value: "service:bank-reconciliation-svc:matching-engine"
         - name: OTEL_EXPORTER_OTLP_ENDPOINT
           value: "http://otel-collector.zoiko-infra.svc.cluster.local:4318"
         livenessProbe:

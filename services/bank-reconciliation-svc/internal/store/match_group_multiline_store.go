@@ -289,6 +289,14 @@ func (s *PgStore) decideGroup(ctx context.Context, tx pgx.Tx, tenantID, groupID,
 	if to == domain.MatchGroupConfirmed && g.ProposedByPrincipalID == actorID {
 		return nil, domain.ErrMatchSelfConfirmation
 	}
+	// BR-04a: the checker of an automatic proposal is a human other than its
+	// preparer; the engine's identity (the recorded one, and the configured
+	// one) can never be that checker.
+	if to == domain.MatchGroupConfirmed && g.Method == domain.MatchMethodAutomatic &&
+		((g.ExecutedByPrincipalID != nil && *g.ExecutedByPrincipalID == actorID) ||
+			(strings.TrimSpace(s.engineIdentity) != "" && strings.TrimSpace(s.engineIdentity) == actorID)) {
+		return nil, domain.ErrMatchSelfConfirmation
+	}
 	for _, st := range statuses {
 		if st != lineFrom {
 			return nil, fmt.Errorf("%w (group %s: a line is %s, expected %s)", domain.ErrMatchGroupMissing, groupID, st, lineFrom)

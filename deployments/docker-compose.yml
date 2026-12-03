@@ -3515,6 +3515,10 @@ services:
       # BNK-03's accepted statements from banking-connector-svc. Switch per
       # docs/runbooks/br11b-bank-side-cutover.md.
       BANK_SIDE_SOURCE: "legacy"
+      # BR-04a: the governed matching tolerance's authority (resolved at pin time,
+      # not a startup dependency) and the engine's service identity.
+      FINANCIAL_CONTROL_SERVICE_URL: "http://financial-control-svc:8171"
+      MATCHING_ENGINE_PRINCIPAL_ID: "service:bank-reconciliation-svc:matching-engine"
     depends_on:
       postgres:
         condition: service_healthy

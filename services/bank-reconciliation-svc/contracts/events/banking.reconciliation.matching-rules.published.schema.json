@@ -1,0 +1,15 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.reconciliation.matching-rules.published (bank-reconciliation-svc, schema 1.0.0). A version of a matching rule set was written, as a DRAFT: it governs nothing until approved by a principal other than its author. DESIGNED contract (BR-04a, 2026-12-03), not inferred from samples.",
+  "type": "object",
+  "properties": {
+    "rule_set_id": { "type": "string" },
+    "rule_version_id": { "type": "string" },
+    "tenant_id": { "type": "string" },
+    "legal_entity_id": { "type": "string" },
+    "version": { "type": "number", "description": "Version number within the rule set, from 1." },
+    "rules_sha256": { "type": "string", "description": "Lower-case hex SHA-256 of the canonical rules document; re-verified whenever the version is loaded." },
+    "effective_from": { "type": "string", "description": "YYYY-MM-DD" },
+    "uses_tolerance": { "type": "boolean", "description": "Whether a pass references a governed tolerance (resolved from financial-control-svc at pin time; never stored in the rules)." }
+  },
+  "required": ["rule_set_id", "rule_version_id", "tenant_id", "legal_entity_id", "version", "rules_sha256", "effective_from", "uses_tolerance"]
+}

@@ -1035,6 +1035,22 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				SELECT declared_by_principal_id
 				FROM reconciling_items
 				WHERE population_id = $3 AND tenant_id = $2::uuid AND status <> 'REJECTED'
+				UNION
+				-- BR-04a: every identity of an automatic match of this run, in
+				-- any state: the human preparer, the engine that executed it,
+				-- and the human checker of a proposal. Certification stays
+				-- attributable to someone who did none of it.
+				SELECT proposed_by_principal_id
+				FROM bank_match_groups
+				WHERE run_id = $1 AND tenant_id = $2::uuid AND method = 'AUTOMATIC'
+				UNION
+				SELECT executed_by_principal_id
+				FROM bank_match_groups
+				WHERE run_id = $1 AND tenant_id = $2::uuid AND method = 'AUTOMATIC'
+				UNION
+				SELECT decided_by_principal_id
+				FROM bank_match_groups
+				WHERE run_id = $1 AND tenant_id = $2::uuid AND method = 'AUTOMATIC'
 			) p
 			WHERE principal_id IS NOT NULL AND principal_id <> ''
 		`, runID, tenantID, *run.PopulationID)
@@ -1053,6 +1069,11 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 		prepRows.Close()
 		if err := prepRows.Err(); err != nil {
 			return err
+		}
+		// BR-04a: the matching engine's configured service identity never
+		// certifies, on any run (a service identity is not an authorized owner).
+		if id := strings.TrimSpace(s.engineIdentity); id != "" {
+			preparers = append(preparers, id)
 		}
 		if err := domain.CheckCertifierIndependence(certifierPrincipalID, preparers); err != nil {
 			return err
