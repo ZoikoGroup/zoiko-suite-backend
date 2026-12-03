@@ -69,6 +69,11 @@ type Store interface {
 	// BR-03a: BankMatchGroup reads (GetMatch).
 	GetMatchGroup(ctx context.Context, tenantID, matchGroupID string) (*domain.MatchGroup, error)
 	ListMatchGroups(ctx context.Context, tenantID string, f domain.MatchGroupFilter) ([]domain.MatchGroup, error)
+	// BR-03b1: multi-line groups, proposed, confirmed, rejected and reversed as a whole.
+	ProposeMatchGroup(ctx context.Context, tenantID string, lineIDs []string, refs []domain.MatchGroupRef, proposedBy string) (*domain.MatchGroup, error)
+	ConfirmMatchGroup(ctx context.Context, tenantID, groupID, actorID string) (*domain.MatchGroup, error)
+	RejectMatchGroup(ctx context.Context, tenantID, groupID, actorID, reason string) (*domain.MatchGroup, error)
+	ReverseMatchGroup(ctx context.Context, tenantID, groupID, actorID, reason string) (*domain.MatchGroup, error)
 	ListReconcilingItems(ctx context.Context, tenantID string, f domain.ReconcilingItemFilter) ([]domain.ReconcilingItem, error)
 	GetPopulation(ctx context.Context, tenantID, populationID string) (*domain.ReconciliationPopulation, error)
 	// BR-02b: the run's balance proof as it stands now.
@@ -190,7 +195,11 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	// BR-03a: BankMatchGroups (GetMatch), and a line's or counterpart's match history.
 	r.Route("/v1/match-groups", func(r chi.Router) {
 		r.Get("/", h.ListMatchGroups)
+		r.Post("/", h.ProposeMatchGroup)
 		r.Get("/{match_group_id}", h.GetMatchGroup)
+		r.Post("/{match_group_id}/confirm", h.ConfirmMatchGroup)
+		r.Post("/{match_group_id}/reject", h.RejectMatchGroup)
+		r.Post("/{match_group_id}/reverse", h.ReverseMatchGroup)
 	})
 
 	// Reconciliation run lifecycle.

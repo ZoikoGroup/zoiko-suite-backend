@@ -100,3 +100,51 @@ var (
 	// ErrInvalidMatchGroupFilter: ListMatchGroups needs exactly one filter.
 	ErrInvalidMatchGroupFilter = errorString("give exactly one of statement_line_id, journal_id or transaction_id")
 )
+
+// BR-03b1: multi-line groups (one-to-many and many-to-many within one day's
+// frozen population), proposed and decided as a whole.
+
+// MaxMatchGroupLines bounds a multi-line group's bank side.
+const MaxMatchGroupLines = 50
+
+// ProposeMatchGroupRequest is POST /v1/match-groups: at least two statement
+// lines and their counterparts (journals or canonical transactions, not both),
+// every line and counterpart used in full.
+type ProposeMatchGroupRequest struct {
+	StatementLineIDs []string `json:"statement_line_ids"`
+	JournalIDs       []string `json:"journal_ids,omitempty"`
+	TransactionIDs   []string `json:"transaction_ids,omitempty"`
+}
+
+// MatchGroupDecisionRequest is the body of reject and reverse.
+type MatchGroupDecisionRequest struct {
+	Reason string `json:"reason"`
+}
+
+// MatchGroupRef is one counterpart of a proposed group with the amount it
+// contributes (its verified net cash movement, or the transaction amount).
+type MatchGroupRef struct {
+	RefType string
+	RefID   string
+	Amount  exact.Decimal
+}
+
+var (
+	// ErrInvalidMatchGroupRequest: fewer than two lines, too many, duplicates,
+	// no counterpart, or journals and transactions mixed.
+	ErrInvalidMatchGroupRequest = errorString("a match group needs 2 to 50 distinct statement lines and 1 to 10 distinct journals or transactions (not both)")
+	// ErrMatchGroupLinesIncompatible: the lines are not one day's bank side of
+	// one account: different legal entity, bank account, currency, statement
+	// date, cash account, source statement, or frozen population.
+	ErrMatchGroupLinesIncompatible = errorString("the statement lines can't be matched together: they must share legal entity, bank account, currency, statement date, cash account, source and frozen population")
+	// ErrMatchGroupUseGroupEndpoint: a line of a multi-line group can't be
+	// confirmed on its own.
+	ErrMatchGroupUseGroupEndpoint = errorString("the statement line belongs to a multi-line match group; confirm it with POST /v1/match-groups/{id}/confirm")
+	// ErrMatchGroupTotalsDiffer: the lines' total is not exactly the
+	// counterparts' total (BR-03a/b matches are exact; a difference needs an
+	// approved tolerance, BR-03c).
+	ErrMatchGroupTotalsDiffer = errorString("the statement lines' total does not equal the counterparts' total exactly")
+	// ErrMatchGroupReasonInvalid: a reject or reverse needs a reason of 1 to
+	// 500 characters.
+	ErrMatchGroupReasonInvalid = errorString("a reason of 1 to 500 characters is required")
+)

@@ -12,8 +12,17 @@
     "bank_account_id": {
       "type": "string"
     },
+    "statement_line_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "description": "Every statement line of the group (BR-03b1: a group can hold several)."
+    },
     "statement_line_id": {
-      "type": "string"
+      "type": "string",
+      "description": "Present only when the group has exactly one line."
     },
     "status": {
       "type": "string",
@@ -30,7 +39,7 @@
     "match_group_id",
     "tenant_id",
     "bank_account_id",
-    "statement_line_id",
+    "statement_line_ids",
     "status",
     "reason"
   ]

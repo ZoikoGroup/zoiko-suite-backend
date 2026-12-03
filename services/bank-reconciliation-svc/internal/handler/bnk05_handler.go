@@ -279,6 +279,8 @@ func (h *Handler) writeConfirmMatchErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, "self_confirmation_forbidden", err.Error())
 	case errors.Is(err, domain.ErrInvalidTransition):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_transition", err.Error())
+	case errors.Is(err, domain.ErrMatchGroupUseGroupEndpoint):
+		writeError(w, http.StatusConflict, "use_group_endpoint", err.Error())
 	case errors.Is(err, domain.ErrMatchGroupMissing):
 		h.log.Error("ConfirmMatch: match state inconsistent", zap.Error(err))
 		writeError(w, http.StatusConflict, "match_state_inconsistent", err.Error())

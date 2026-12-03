@@ -82,6 +82,7 @@ type stubStore struct {
 	balanceProofErr error
 	// BR-03a: match groups.
 	matchGroup        *domain.MatchGroup
+	group             groupCalls // BR-03b1
 	matchGroupErr     error
 	matchGroupFilters []domain.MatchGroupFilter
 	runCashAccount    *string

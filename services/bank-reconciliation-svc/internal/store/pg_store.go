@@ -288,7 +288,19 @@ func (s *PgStore) GetStatementLine(ctx context.Context, statementLineID string) 
 // a single-journal or canonical match leaves the slice unset rather than an
 // empty non-nil one.
 func loadMatchedJournalIDs(ctx context.Context, tx pgx.Tx, statementLineID string) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT journal_id FROM statement_line_matched_journals WHERE statement_line_id = $1 ORDER BY journal_id`, statementLineID)
+	// The line's many-to-one allocation (A2b part 2), plus (BR-03b1) the
+	// journals of the live multi-line group it belongs to: every member line
+	// reports the journals its group claims. Single-line groups add nothing
+	// here, so existing responses are unchanged.
+	rows, err := tx.Query(ctx, `
+		SELECT journal_id::text AS jid FROM statement_line_matched_journals WHERE statement_line_id = $1
+		UNION
+		SELECT bk.ref_id
+		FROM bank_match_group_bank_items bi
+		JOIN bank_match_group_book_items bk ON bk.match_group_id = bi.match_group_id AND bk.active AND bk.ref_type = 'JOURNAL'
+		WHERE bi.statement_line_id = $1 AND bi.active
+		  AND (SELECT COUNT(*) FROM bank_match_group_bank_items x WHERE x.match_group_id = bi.match_group_id) > 1
+		ORDER BY 1`, statementLineID)
 	if err != nil {
 		return nil, err
 	}
@@ -370,6 +382,13 @@ func (s *PgStore) ListStatementLines(ctx context.Context, filter domain.ListStat
 			      SELECT 1 FROM statement_line_matched_journals smj
 			      WHERE smj.statement_line_id = statement_lines.statement_line_id
 			        AND smj.journal_id = ANY($6)
+			    )
+			    -- BR-03b1: every line of a live multi-line group claims the group's journals.
+			    OR EXISTS (
+			      SELECT 1 FROM bank_match_group_bank_items bi
+			      JOIN bank_match_group_book_items bk ON bk.match_group_id = bi.match_group_id
+			      WHERE bi.statement_line_id = statement_lines.statement_line_id AND bi.active AND bk.active
+			        AND bk.ref_type = 'JOURNAL' AND bk.ref_id = ANY($6::uuid[]::text[])
 			    )
 			  )
 			ORDER BY created_at DESC
@@ -487,6 +506,18 @@ func (s *PgStore) FlagException(ctx context.Context, tenantID, statementLineID, 
 // population will not update or invalidate that certificate.
 func (s *PgStore) UnmatchWithReason(ctx context.Context, tenantID, statementLineID, reason, actorPrincipalID string) error {
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		// BR-03b1: unmatching a line of a multi-line group reverses the whole
+		// group (one action, one reason, the history kept): a part of a group
+		// cannot stay matched.
+		if gid, err := multiLineGroupOf(ctx, tx, tenantID, statementLineID); err != nil {
+			return err
+		} else if gid != "" {
+			if err := validateReason(reason); err != nil {
+				return err
+			}
+			_, err := s.decideGroup(ctx, tx, tenantID, gid, actorPrincipalID, reason, domain.MatchGroupReversed)
+			return err
+		}
 		var legalEntityID, correlationID string
 		err := tx.QueryRow(ctx, `
 			UPDATE statement_lines
@@ -683,6 +714,12 @@ func (s *PgStore) ConfirmMatch(ctx context.Context, tenantID, statementLineID, c
 		if l.Status != domain.StatementLineStatusPendingConfirmation {
 			return domain.ErrInvalidTransition
 		}
+		// BR-03b1: a line of a multi-line group is confirmed with its group.
+		if gid, err := multiLineGroupOf(ctx, tx, tenantID, statementLineID); err != nil {
+			return err
+		} else if gid != "" {
+			return domain.ErrMatchGroupUseGroupEndpoint
+		}
 		if l.ProposedByPrincipalID != nil && *l.ProposedByPrincipalID == confirmingPrincipalID {
 			return domain.ErrMatchSelfConfirmation
 		}
@@ -753,6 +790,17 @@ func (s *PgStore) ConfirmMatch(ctx context.Context, tenantID, statementLineID, c
 // it becomes a normal queue item again.
 func (s *PgStore) RejectProposedMatch(ctx context.Context, tenantID, statementLineID, reason, actorPrincipalID string) error {
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		// BR-03b1: a line of a multi-line group is rejected with its group:
+		// a part of a group cannot be sent back on its own.
+		if gid, err := multiLineGroupOf(ctx, tx, tenantID, statementLineID); err != nil {
+			return err
+		} else if gid != "" {
+			if err := validateReason(reason); err != nil {
+				return err
+			}
+			_, err := s.decideGroup(ctx, tx, tenantID, gid, actorPrincipalID, reason, domain.MatchGroupRejected)
+			return err
+		}
 		var legalEntityID, correlationID string
 		err := tx.QueryRow(ctx, `
 			UPDATE statement_lines

@@ -67,8 +67,27 @@ func txnRef(id string, amount exact.Decimal) bookRef {
 // claim; two concurrent claims are serialised by that index.
 func (s *PgStore) createMatchGroup(ctx context.Context, tx pgx.Tx, tenantID string, l matchLine, status domain.MatchGroupStatus,
 	method string, refs []bookRef, actorID string) (string, error) {
-	if len(refs) == 0 {
-		return "", fmt.Errorf("match group for line %s: no counterpart", l.ID)
+	return s.createMatchGroupLines(ctx, tx, tenantID, []matchLine{l}, status, method, refs, actorID)
+}
+
+// createMatchGroupLines is createMatchGroup for one or more lines (BR-03b1):
+// the lines (already locked and checked by the caller to share entity, account
+// and currency) and the counterparts form one group whose totals agree exactly.
+func (s *PgStore) createMatchGroupLines(ctx context.Context, tx pgx.Tx, tenantID string, lines []matchLine, status domain.MatchGroupStatus,
+	method string, refs []bookRef, actorID string) (string, error) {
+	if len(refs) == 0 || len(lines) == 0 {
+		return "", fmt.Errorf("match group: no counterpart or no line")
+	}
+	l := lines[0]
+	lineIDs := make([]string, len(lines))
+	bankRat := new(big.Rat)
+	for i, x := range lines {
+		lineIDs[i] = x.ID
+		bankRat.Add(bankRat, x.Amount.Rat())
+	}
+	bankTotal, err := exact.FromRat(bankRat)
+	if err != nil {
+		return "", err
 	}
 	refType := refs[0].Type
 	book := new(big.Rat)
@@ -92,11 +111,11 @@ func (s *PgStore) createMatchGroup(ctx context.Context, tx pgx.Tx, tenantID stri
 	if err != nil {
 		return "", err
 	}
-	diff := new(big.Rat).Sub(l.Amount.Rat(), book)
+	diff := new(big.Rat).Sub(bankRat, book)
 	if diff.Sign() != 0 {
 		// The callers verify every counterpart's amount before matching; a
 		// difference here is a wiring fault, and BR-03a matches are exact.
-		return "", fmt.Errorf("match group for line %s: allocations %s do not equal the line amount %s", l.ID, bookTotal, l.Amount)
+		return "", fmt.Errorf("match group for line %s: allocations %s do not equal the lines' total %s", l.ID, bookTotal, bankTotal)
 	}
 	now := time.Now().UTC()
 	var decidedBy any
@@ -112,13 +131,15 @@ func (s *PgStore) createMatchGroup(ctx context.Context, tx pgx.Tx, tenantID stri
 		VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::numeric, $9::numeric, 0, $10, $11, $12, $13, NULLIF($14, ''))
 		RETURNING match_group_id::text`,
 		tenantID, l.LegalEntityID, l.BankAccountID, string(status), method, refType, l.Currency,
-		l.Amount.String(), bookTotal.String(), actorID, now, decidedBy, decidedAt, l.CorrelationID).Scan(&groupID); err != nil {
+		bankTotal.String(), bookTotal.String(), actorID, now, decidedBy, decidedAt, l.CorrelationID).Scan(&groupID); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO bank_match_group_bank_items (match_group_id, tenant_id, statement_line_id, amount, active)
-		VALUES ($1::uuid, $2, $3::uuid, $4::numeric, true)`, groupID, tenantID, l.ID, l.Amount.String()); err != nil {
-		return "", err
+	for _, x := range lines {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO bank_match_group_bank_items (match_group_id, tenant_id, statement_line_id, amount, active)
+			VALUES ($1::uuid, $2, $3::uuid, $4::numeric, true)`, groupID, tenantID, x.ID, x.Amount.String()); err != nil {
+			return "", err
+		}
 	}
 	payloadRefs := make([]map[string]any, 0, len(refs))
 	for _, r := range refs {
@@ -136,10 +157,10 @@ func (s *PgStore) createMatchGroup(ctx context.Context, tx pgx.Tx, tenantID stri
 			"bank_account_id":    l.BankAccountID,
 			"status":             string(status),
 			"method":             method,
-			"statement_line_ids": []string{l.ID},
+			"statement_line_ids": lineIDs,
 			"book_items":         payloadRefs,
 			"currency":           l.Currency,
-			"bank_total":         l.Amount,
+			"bank_total":         bankTotal,
 		})
 }
 
@@ -185,11 +206,12 @@ func (s *PgStore) transitionLineGroup(ctx context.Context, tx pgx.Tx, tenantID, 
 	fact := map[domain.MatchGroupStatus]string{domain.MatchGroupConfirmed: "confirmed",
 		domain.MatchGroupRejected: "rejected", domain.MatchGroupReversed: "reversed"}[to]
 	payload := map[string]any{
-		"match_group_id":    groupID,
-		"tenant_id":         tenantID,
-		"bank_account_id":   bankAccountID,
-		"statement_line_id": lineID,
-		"status":            string(to),
+		"match_group_id":     groupID,
+		"tenant_id":          tenantID,
+		"bank_account_id":    bankAccountID,
+		"statement_line_id":  lineID,
+		"statement_line_ids": []string{lineID},
+		"status":             string(to),
 	}
 	if reasonArg != nil {
 		payload["reason"] = reason

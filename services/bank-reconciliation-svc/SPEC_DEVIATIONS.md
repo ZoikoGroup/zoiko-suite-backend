@@ -338,9 +338,26 @@ unchanged by this fix.
   double-claim rules, the report, a proposed match not counted at
   certification, refusing down migration),
   `internal/handler/match_group_handler_test.go`; 7 mutation checks. Still
-  open: one-to-many and many-to-many allocation (BR-03b), partial matches with
-  an approved tolerance (BR-03c, after BR-10), match rule/version and
+  open: partial matches with an approved tolerance (BR-03c, after BR-10),
+  partial use of a journal across days (BR-03b2), match rule/version and
   confidence from a matching engine (BR-04).
+
+  **Multi-line groups: closed 2026-12-02 (BR-03b1).** One bank deposit
+  journal for two bank credits, or a settlement's gross and fee lines against
+  several journals, are now one group: `POST /v1/match-groups` with
+  `statement_line_ids` (2-50) and `journal_ids` or `transaction_ids` (1-10,
+  not both), every line and counterpart used in full, totals exactly equal.
+  Every counterpart is verified with its owner as a single-line match would be
+  (and re-verified, with the amounts the group recorded, when it is
+  confirmed); `POST /v1/match-groups/{id}/confirm` (another principal),
+  `/reject` and `/reverse` (a reason of 1-500 characters) act on the whole
+  group. No schema change: migration 000024's tables already hold several
+  lines. Tests: `internal/store/match_group_multiline_pg_test.go` and
+  `match_group_multiline_edge_pg_test.go` (see B34-B36 for the rules and what
+  is deliberately not covered), `internal/handler/match_group_command_handler_test.go`;
+  19 mutation checks (18 caught; the in-loop line-status guard is redundant
+  with the `UPDATE` predicate and the unique index on live lines, so removing
+  the first two changes nothing observable).
 
 - **A3. `RunAutomaticMatching` is caller-sourced, and there is no matching
   tolerance.** The command requires the caller to supply each
@@ -988,6 +1005,45 @@ unchanged by this fix.
   `matched_journal_id`: a canonical-transaction match carries
   `matched_transaction_id` instead (the inferred schema had only ever seen the
   journal path).
+
+- **B34. A multi-line group is decided as a whole (BR-03b1).** All of a
+  group's lines move together: PENDING_CONFIRMATION on proposal, MATCHED on
+  confirm, EXCEPTION on reject or reverse; there is no state in which part of
+  a group is matched. The existing per-line commands follow that on a member
+  line: `confirm-match` is refused (409 `use_group_endpoint`, nothing
+  changes); `reject-match` rejects the whole group; `unmatch` reverses the
+  whole group with the one reason (user decision 2026-12-02: one action, one
+  reason, the history kept). Single-line groups behave exactly as before.
+
+- **B35. What may be grouped (BR-03b1).** Lines must be UNMATCHED or
+  EXCEPTION and share legal entity, bank account, currency, statement date,
+  GL cash account, source (this service's register, or one BNK-03 statement)
+  and the same frozen population(s); a line that arrived after a freeze can't
+  join one that is frozen. Matching is on the exact total, not on every line
+  having one sign: an all-outflow group, and a netting group whose lines and
+  counterparts both total zero, are valid. A proposal locks its lines in id
+  order, so two proposals sharing a line can't deadlock: the loser sees the
+  line already pending (422). A decision locks the group row first, so a
+  decision queued behind another sees the final state and answers a clean
+  invalid transition.
+
+- **B36. Compatibility and what a group does not project (BR-03b1).** A
+  member line reports the journals its group claims in `matched_journal_ids`
+  / `proposed_journal_ids`, and `GET /v1/statement-lines?journal_ids=` finds
+  every member line (reconciliation-intelligence-svc's "already claimed"
+  lookup); a single-line group adds nothing, so existing responses are
+  unchanged. Per-line `reconciliation.matched` / `exception.raised` events
+  are still emitted for each member line, beside the group's own event, which
+  lists `statement_line_ids` (the single `statement_line_id` only when the
+  group has one line; the transition schemas were updated, nothing consumed
+  them yet). A group of canonical transactions leaves the lines'
+  `matched_transaction_id` unset (the column holds one): the group is the
+  record, readable at `/v1/match-groups`. Not covered, deliberately: a journal
+  used only in part, or across days (BR-03b2, which also changes
+  reconciling items and the balance proof); partial matches with a difference
+  (BR-03c); a group spanning more than one day's statement; per-pair
+  allocation between lines and counterparts (a group is all lines against all
+  counterparts).
 
 ## C. Duplication vs. genuine difference
 
