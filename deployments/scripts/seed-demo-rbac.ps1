@@ -505,9 +505,21 @@ $BUNDLES = @(
         # refuses the initiator approving their own instance.
         Code    = "WORKFLOW_FULL"
         Service = "workflow-svc"
+        # Forms, work items, case opening and the audit engagement / plan /
+        # review / workpaper routes (3 Dec 2026) are the rest of the action*
+        # constants in workflow-svc/internal/handler; with no grant each of
+        # those routes answered 403 to everyone. Sign-offs and plan approval
+        # keep their own SoD in the service (preparer != reviewer).
         Actions = @("WORKFLOW_APPROVE", "WORKFLOW_READ", "WORKFLOW_CANCEL", "WORKFLOW_ESCALATE",
                     "WORKFLOW_ESCALATE_TO", "WORKFLOW_INVALIDATE", "WORKFLOW_ADMINISTER", "WORKFLOW_DEFINE",
-                    "WORKFLOW_REQUEST_CHANGES")
+                    "WORKFLOW_REQUEST_CHANGES",
+                    "FORM_MANAGE", "FORM_APPROVE", "FORM_SUBMIT", "FORM_READ", "CASE_OPEN",
+                    "WORK_ITEM_MANAGE", "WORK_ITEM_COMPLETE", "WORK_ITEM_READ",
+                    "AUDIT_ENGAGEMENT_CREATE", "AUDIT_ENGAGEMENT_ACCEPTANCE_SUBMIT", "AUDIT_ENGAGEMENT_ACCEPTANCE_DECIDE",
+                    "AUDIT_ENGAGEMENT_MANAGE", "AUDIT_ENGAGEMENT_READ",
+                    "AUDIT_PLAN_MANAGE", "AUDIT_PLAN_APPROVE", "AUDIT_PLAN_READ",
+                    "AUDIT_REVIEW_MANAGE", "AUDIT_REVIEW_SIGNOFF", "AUDIT_REVIEW_READ",
+                    "AUDIT_WORKPAPER_MANAGE", "AUDIT_WORKPAPER_LOCK", "AUDIT_WORKPAPER_READ")
     },
     @{
         Code    = "POLICY_FULL"
@@ -690,9 +702,16 @@ $BUNDLES = @(
         Service = "obligations-svc"
         # OBLIGATION_UPDATE (30 Nov 2026): attribute edits (title, owner,
         # due date...) and control links (000018) from the Obligations console.
+        # The definitions, entity mappings, clocks and escalation policies
+        # (3 Dec 2026) are the rest of internal/authz's Action* constants:
+        # without them every clock create / satisfy answered 403 (24 refusals
+        # for legal.counsel@ on 30 Nov) and definitions could not be authored.
         Actions = @("OBLIGATION_CREATE", "OBLIGATION_STATUS_UPDATE", "FILING_REQUIREMENT_CREATE",
                     "APPLICABILITY_DECISION_RECORD", "OBLIGATION_READ", "FILING_REQUIREMENT_READ",
-                    "APPLICABILITY_DECISION_READ", "OBLIGATION_UPDATE", "FILING_REQUIREMENT_STATUS_UPDATE")
+                    "APPLICABILITY_DECISION_READ", "OBLIGATION_UPDATE", "FILING_REQUIREMENT_STATUS_UPDATE",
+                    "OBLIGATION_DEFINITION_MANAGE", "OBLIGATION_DEFINITION_READ", "OBLIGATION_ENTITY_MAPPING_MANAGE",
+                    "OBLIGATION_CLOCK_CREATE", "OBLIGATION_CLOCK_SATISFY", "OBLIGATION_CLOCK_RECALCULATE",
+                    "OBLIGATION_CLOCK_WAIVE", "OBLIGATION_CLOCK_NOT_APPLICABLE", "OBLIGATION_ESCALATION_POLICY_MANAGE")
     },
     @{
         # delegated-authority-svc had NO bundle at all, so every one of its
@@ -725,6 +744,62 @@ $BUNDLES = @(
         Code    = "DELEGATION_FULL"
         Service = "delegated-authority-svc"
         Actions = @("DELEGATION_CREATE", "DELEGATION_VIEW", "DELEGATION_REVOKE")
+    },
+    @{
+        # tenant-entity-registry-svc had NO bundle: the demo principals held only
+        # ENTITY_CREATE (from another bundle), so the Tenants & Entities console's
+        # change requests, registry duplicates, approvals, ownership, parties,
+        # addresses, registrations, workspaces and tenant lifecycle all answered
+        # 403 (3 Dec 2026 cross-domain test). The registry builds its action as
+        # RESOURCE_ACTION (internal/authz ActionType); this list is the
+        # registry's entries in access-control's permission taxonomy plus the
+        # code-only ones (addresses, books, dimensions, imports, contacts).
+        # Maker-checker is the registry's own: approval_service refuses a maker
+        # deciding their own request (ErrSelfApproval), so one development
+        # bundle can hold both halves, as IDENTITY_ADMIN_FULL does.
+        # Deliberately NOT granted: the sensitive-identifier reveals
+        # (ENTITY_SENSITIVE_IDENTIFIER_READ, ENTITY_OWNERSHIP_VIEW_SENSITIVE,
+        # PARTY_IDENTIFIER_REVEAL, REGISTRATION_NUMBER_REVEAL -- each a separate,
+        # purpose-bound disclosure; lists mask without them) and the CRITICAL
+        # catch-alls ENTITY_MANAGE, TENANT_ADMIN and PARTY_MERGE.
+        Code    = "TENANT_REGISTRY_FULL"
+        Service = "tenant-entity-registry-svc"
+        Actions = @(
+            "APPROVAL_REQUEST_READ",
+            "ENTITY_REGISTRY_CONFLICT_READ", "ENTITY_REGISTRY_CONFLICT_RESOLVE", "ENTITY_REGISTRY_CONFLICT_RESOLVE_APPROVE",
+            "ENTITY_CREATE", "ENTITY_UPDATE", "ENTITY_ACTIVATE", "ENTITY_STATUS_TRANSITION",
+            "ENTITY_VERIFY", "ENTITY_VERIFY_APPROVE", "ENTITY_PROFILE_AMEND", "ENTITY_PROFILE_AMEND_APPROVE",
+            "ENTITY_MERGE", "ENTITY_MERGE_APPROVE", "ENTITY_UNMERGE", "ENTITY_UNMERGE_APPROVE",
+            "ENTITY_HIERARCHY_CREATE", "ENTITY_HIERARCHY_END_DATE", "ENTITY_JURISDICTION_ASSIGN", "ENTITY_JURISDICTION_END_DATE",
+            "ENTITY_OWNERSHIP_VIEW", "ENTITY_OWNERSHIP_PROPOSE", "ENTITY_OWNERSHIP_APPROVE",
+            "ENTITY_OWNERSHIP_SUPERSEDE", "ENTITY_OWNERSHIP_END",
+            "TENANT_PROVISION", "TENANT_PROVISION_APPROVE", "TENANT_ACTIVATE", "TENANT_ACTIVATE_APPROVE",
+            "TENANT_SUSPEND", "TENANT_RESUME", "TENANT_LIFECYCLE_TRANSITION", "TENANT_DEFAULTS_CHANGE",
+            "TENANT_HOME_REGION_CHANGE", "TENANT_HOME_REGION_CHANGE_APPROVE", "TENANT_HOST_BINDING_CREATE",
+            "TENANT_INITIATE_TERMINATION", "TENANT_INITIATE_TERMINATION_APPROVE",
+            "TENANT_COMPLETE_TERMINATION", "TENANT_COMPLETE_TERMINATION_APPROVE",
+            "TENANT_PROVISIONING_RETRY", "TENANT_PROVISIONING_ABANDON", "TENANT_PROVISIONING_ABANDON_APPROVE",
+            "WORKSPACE_CREATE", "WORKSPACE_UPDATE", "WORKSPACE_STATUS_TRANSITION",
+            "ESTABLISHMENT_CREATE", "ADDRESS_CREATE", "ADDRESS_AMEND", "ADDRESS_LINK", "ADDRESS_VERIFY",
+            "REGISTRATION_CREATE", "REGISTRATION_IDENTIFIER_VALIDATE", "REGISTRATION_OBLIGATION_RESOLVE",
+            "RESIDENCY_POLICY_CREATE", "TAX_IDENTITY_BUNDLE_CREATE", "TAX_IDENTITY_BUNDLE_STATUS_TRANSITION",
+            "PARTY_CREATE", "PARTY_AMEND", "PARTY_IDENTIFIER_LINK", "PARTY_IDENTIFIER_VERIFY",
+            "PARTY_RESOLUTION_DECIDE", "PARTY_ROLE_MANAGE",
+            "PARTY_CONTACT_CREATE", "PARTY_CONTACT_READ", "PARTY_CONTACT_VERIFY", "PARTY_CONTACT_RETIRE",
+            "ACCOUNTING_BOOK_CREATE", "DIMENSION_TYPE_CREATE",
+            "MASTER_IMPORT_UPLOAD", "MASTER_IMPORT_APPROVE", "MASTER_IMPORT_CANCEL"
+        )
+    },
+    @{
+        # exception-escalation-svc had NO bundle: every case read and write
+        # answered 403 to every demo principal, so My Work > Exceptions could
+        # neither log an exception nor move a case (EXCEPTION_CREATE refused
+        # for legal.counsel@ on 30 Nov). Copied from the action* constants in
+        # exception-escalation-svc/internal/handler. The service itself refuses
+        # the raiser resolving or closing their own case.
+        Code    = "EXCEPTION_ESCALATION_FULL"
+        Service = "exception-escalation-svc"
+        Actions = @("EXCEPTION_CREATE", "EXCEPTION_UPDATE", "EXCEPTION_READ", "ESCALATION_CREATE", "ESCALATION_READ")
     },
     @{
         # SUPERSEDE is separate from CREATE on purpose, and the split is the
