@@ -252,7 +252,8 @@ func main() {
 		// BNK-03's accepted statements (bnk03), per BANK_SIDE_SOURCE.
 		WithBankSide(cfg.BankSideSource, bankpop.NewHTTPSource(cfg.BankingConnectorURL)).
 		// BR-04a: matching rule sets, versions, approval and run pins.
-		WithMatchingRules(pgStore)
+		WithMatchingRules(pgStore).
+		WithEngineIdentity(cfg.MatchingEnginePrincipalID)
 	handler.RegisterRoutes(r, h)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────

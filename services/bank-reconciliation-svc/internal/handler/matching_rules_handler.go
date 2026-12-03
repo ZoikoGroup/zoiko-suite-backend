@@ -293,3 +293,10 @@ func (h *Handler) GetRunMatchingPin(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, pin)
 }
+
+// WithEngineIdentity sets the matching engine service identity, which is
+// refused at the certification endpoint however it was authenticated.
+func (h *Handler) WithEngineIdentity(id string) *Handler {
+	h.engineIdentity = strings.TrimSpace(id)
+	return h
+}

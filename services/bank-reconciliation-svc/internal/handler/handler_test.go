@@ -52,6 +52,7 @@ type stubStore struct {
 	freezeErr           error
 	getPopulationErr    error
 	certifyRunErr       error
+	certifyCalls        int
 	reperformErr        error
 	bindPolicyErr       error
 	createPolicyErr     error
@@ -398,6 +399,7 @@ func (s *stubStore) BindPolicy(_ context.Context, _, _, _ string) (*domain.Recon
 	return &domain.ReconciliationRun{RunID: "run-1", Status: domain.RunStatusDraft, LegalEntityID: "e1"}, nil
 }
 func (s *stubStore) CertifyRun(_ context.Context, _, _, _, _ string) (*domain.ReconciliationCertificate, bool, error) {
+	s.certifyCalls++
 	if s.certifyRunErr != nil {
 		return nil, false, s.certifyRunErr
 	}

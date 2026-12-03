@@ -341,6 +341,13 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// BR-04a: the matching engine's service identity is not an authorized
+	// owner and never certifies, whatever it has been granted. Refused here
+	// before any other work, and again in the store.
+	if h.engineIdentity != "" && principalID == h.engineIdentity {
+		writeError(w, http.StatusForbidden, "engine_identity_cannot_certify", domain.ErrRunSelfCertificationForbidden.Error())
+		return
+	}
 
 	// Wave 13: the doc's own SoD rule — "closed-period/control exceptions
 	// need authorized remediation" — certification must fail closed on a
@@ -509,6 +516,21 @@ func (h *Handler) RunAutomaticMatching(w http.ResponseWriter, r *http.Request) {
 	if run.PopulationID == nil {
 		writeError(w, http.StatusConflict, "population_not_frozen", domain.ErrRunPopulationNotFrozen.Error())
 		return
+	}
+	// BR-04a: this endpoint takes caller-chosen candidates and records them as
+	// the caller's own direct matches, under no rule. A run pinned to matching
+	// rules is matched only by the pinned workflow, so it is refused here; an
+	// unpinned (legacy) run keeps the old behaviour. Fails closed if the pin
+	// cannot be read.
+	if h.rules != nil {
+		if _, err := h.rules.GetRunMatchingPin(r.Context(), tenantID, runID); err == nil {
+			writeError(w, http.StatusConflict, "run_pinned_to_matching_rules",
+				"this run is pinned to matching rules; caller-supplied candidates cannot bypass them")
+			return
+		} else if !errors.Is(err, domain.ErrRunMatchingRulesNotPinned) {
+			h.writeStoreErr(w, "RunAutomaticMatching/GetRunMatchingPin", err)
+			return
+		}
 	}
 
 	unmatched, err := h.store.ListUnmatchedLinesInPopulation(r.Context(), tenantID, *run.PopulationID)

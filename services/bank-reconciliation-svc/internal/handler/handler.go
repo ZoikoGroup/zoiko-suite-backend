@@ -141,6 +141,8 @@ type Handler struct {
 	bank    bankpop.Source
 	// rules is the BR-04a rule-set store (WithMatchingRules); unset, those routes answer 503.
 	rules MatchingRulesStore
+	// engineIdentity is the matching engine service identity (WithEngineIdentity); it may never certify.
+	engineIdentity string
 	log     *zap.Logger
 }
 

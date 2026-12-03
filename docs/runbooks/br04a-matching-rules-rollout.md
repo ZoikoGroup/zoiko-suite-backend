@@ -23,8 +23,9 @@ one).
 
 It does **not** generate candidates, match anything, or apply a tolerance. The matching passes arrive in BR-04b
 (exact), BR-04c (date tolerance) and BR-04d (grouping). The existing `POST /v1/reconciliation-runs/{id}/auto-match`
-is unchanged: it still takes caller-supplied candidates and records them as the calling principal's own (direct)
-matches. A pinned tolerance on a run is a record of what would govern a future pass, not matching by tolerance.
+still takes caller-supplied candidates and records them as the calling principal's own (direct)
+matches, on an unpinned run. On a run pinned to matching rules it answers 409 `run_pinned_to_matching_rules`: the pinned
+workflow is the only way to match such a run automatically. A pinned tolerance on a run is a record of what would govern a future pass, not matching by tolerance.
 
 ## 1. Configure
 

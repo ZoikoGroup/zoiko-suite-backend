@@ -1087,7 +1087,10 @@ unchanged by this fix.
   not remember rejected proposals: BR-04b must not re-propose a rejected pair. Frozen-window expansion (the frozen
   book population holds only statement-date postings; a date tolerance reaches other days) is to be decided before
   BR-04c. Partial journal allocation (BR-03b2), differences (BR-03c) and certification thresholds are untouched. The
-  legacy `/auto-match` is unchanged. The new actions `BANKREC_MATCHING_RULES_MANAGE` and
+  legacy `/auto-match` (caller-chosen candidates, recorded as the caller's own direct matches) is unchanged for an
+  unpinned run, and is refused on a run pinned to matching rules (409 `run_pinned_to_matching_rules`, fails closed if
+  the pin cannot be read), so it cannot bypass the pinned workflow. The engine identity is also refused at the
+  certify endpoint (403 `engine_identity_cannot_certify`) before the store is reached. The new actions `BANKREC_MATCHING_RULES_MANAGE` and
   `BANKREC_MATCHING_RULES_APPROVE` must be seeded in authorization-svc. Runbook:
   `docs/runbooks/br04a-matching-rules-rollout.md`. Verification: red-first; migration `000025`; 26 database-layer tests
   (constraints and triggers by raw SQL), 43 store tests including concurrency (concurrent binds, publishes, approvals,
