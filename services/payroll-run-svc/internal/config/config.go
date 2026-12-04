@@ -35,14 +35,20 @@ type Config struct {
 	PaymentStatusURL string
 
 	// WFP-07 payment instruction dependencies (all fail closed).
-	PayeeBankingURL      string
-	TreasuryURL          string
-	PolicyURL            string
-	PaymentAdapterURL    string
-	HighValueSignatures  int
+	PayeeBankingURL     string
+	TreasuryURL         string
+	PolicyURL           string
+	PaymentAdapterURL   string
+	HighValueSignatures int
 	// RequiredRunApprovals is how many independent signers approve a payroll run's calculation
 	// snapshot before it can be finalized (owner decision D04: 2).
 	RequiredRunApprovals int
+	// FilingTrackerURL is filing-tracker-svc, which owns statutory filings and the
+	// authority's answer. CloseRequiresFiling makes a payroll run with no registered
+	// filing block the close gate (default true: nothing here can say a run owes no
+	// return, spec decision D07); false reports it as a warning instead.
+	FilingTrackerURL     string
+	CloseRequiresFiling  bool
 	GLPostingPrincipalID string
 	AccountingBook       string
 	PostingIntervalSecs  int
@@ -200,6 +206,8 @@ func Load() (*Config, error) {
 		PaymentAdapterURL:             env("PAYMENT_INITIATION_ADAPTER_URL", "http://payment-initiation-adapter-svc:8162"),
 		HighValueSignatures:           envInt("PAYROLL_PAYMENT_HIGH_VALUE_SIGNATURES", 2),
 		RequiredRunApprovals:          envInt("PAYROLL_RUN_REQUIRED_APPROVALS", 2),
+		FilingTrackerURL:              env("FILING_TRACKER_URL", "http://filing-tracker-svc:8131"),
+		CloseRequiresFiling:           env("PAYROLL_CLOSE_REQUIRES_FILING", "true") != "false",
 		GLPostingPrincipalID:          env("GL_POSTING_PRINCIPAL_ID", "payroll-run-svc"),
 		AccountingBook:                env("PAYROLL_ACCOUNTING_BOOK", "PRIMARY"),
 		PostingIntervalSecs:           envInt("PAYROLL_POSTING_INTERVAL_SECONDS", 5),

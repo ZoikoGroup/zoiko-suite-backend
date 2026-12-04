@@ -25,9 +25,16 @@ type ReadinessStore interface {
 }
 
 type ReadinessHandler struct {
-	store ReadinessStore
-	authz AuthZClient
-	log   *zap.Logger
+	store   ReadinessStore
+	authz   AuthZClient
+	log     *zap.Logger
+	filings *FilingGate
+}
+
+// WithFilings adds statutory filings to the close gate this view reports.
+func (h *ReadinessHandler) WithFilings(fg *FilingGate) *ReadinessHandler {
+	h.filings = fg
+	return h
 }
 
 func NewReadiness(st ReadinessStore, authz AuthZClient, log *zap.Logger) *ReadinessHandler {
@@ -150,6 +157,7 @@ func (h *ReadinessHandler) Get(w http.ResponseWriter, r *http.Request) {
 		h.log.Error("readiness: close gate", zap.Error(gerr))
 		out.CloseGateNote = "The close gate could not be read."
 	} else {
+		h.filings.Apply(r.Context(), strings.TrimSpace(r.Header.Get("X-Tenant-Id")), g)
 		out.CloseGate = g
 	}
 	writeJSON(w, http.StatusOK, out)

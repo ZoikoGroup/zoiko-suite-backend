@@ -470,7 +470,20 @@ type CloseGate struct {
 	Blockers      []GateBlocker `json:"blockers"`
 	Warnings      []GateBlocker `json:"warnings"`
 	Control       string        `json:"control"`
+	// PayrollRuns are the accepted results the gate covers, with the payroll
+	// run each came from (empty when the result came from another source system).
+	PayrollRuns []GateRun `json:"payroll_runs"`
 }
+
+// GateRun ties an accepted result on the gate to its payroll run.
+type GateRun struct {
+	RunRefID     string `json:"run_ref_id"`
+	ResultID     string `json:"result_id"`
+	PayrollRunID string `json:"payroll_run_id,omitempty"`
+}
+
+// Reopen recomputes Open after findings were added outside the store.
+func (g *CloseGate) Reopen() { g.Open = len(g.Blockers) == 0 }
 
 const (
 	GateNoReconRun        = "RECONCILIATION_NOT_RUN"

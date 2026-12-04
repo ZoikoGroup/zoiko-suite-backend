@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -24,6 +26,8 @@ const (
 	ActionFilingSubmit            = "FILING_SUBMIT"
 	ActionFilingConfirm           = "FILING_CONFIRM"
 	ActionFilingMarkOverdue       = "FILING_MARK_OVERDUE"
+	// ActionFilingReject records that the authority rejected a submission.
+	ActionFilingReject = "FILING_REJECT"
 	// ActionFilingRequirementRead guards GET /requirements and
 	// GET /requirements/{id} (reads used to be served to any caller in the
 	// tenant without an authorization decision).
@@ -35,6 +39,7 @@ const (
 const (
 	codeActorMismatch       = "actor_mismatch"
 	codeSegregationOfDuties = "segregation_of_duties"
+	codeFilingTypeUnknown   = "filing_type_not_configured"
 )
 
 // AuthzClient is the authorization-svc contract this handler depends on.
@@ -51,10 +56,36 @@ type Handler struct {
 	store  store.Store
 	authz  AuthzClient
 	logger *zap.Logger
+	// filingTypes, when non-empty, is the configured set of filing types a
+	// requirement may name (FILING_TYPES). Which returns an authority expects
+	// is country configuration, never decided here; empty accepts any type.
+	filingTypes map[string]bool
+	today       func() string
 }
 
 func New(st store.Store, az AuthzClient, logger *zap.Logger) *Handler {
-	return &Handler{store: st, authz: az, logger: logger}
+	return &Handler{store: st, authz: az, logger: logger, today: func() string { return time.Now().UTC().Format("2006-01-02") }}
+}
+
+// WithFilingTypes restricts the filing types a requirement may name.
+func (h *Handler) WithFilingTypes(types []string) *Handler {
+	h.filingTypes = map[string]bool{}
+	for _, t := range types {
+		if t = strings.TrimSpace(t); t != "" {
+			h.filingTypes[t] = true
+		}
+	}
+	return h
+}
+
+var sourceTypePattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,39}$`)
+
+const maxRefLen = 200
+
+// flagged sets the derived overdue flag for today.
+func (h *Handler) flagged(f *domain.FilingRequirement) *domain.FilingRequirement {
+	f.FlagOverdue(h.today())
+	return f
 }
 
 // eventMeta is the identity recorded on the outbox event of a write.
@@ -119,6 +150,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Put("/{id}", h.Update)
 		r.Post("/{id}/submit", h.Submit)
 		r.Post("/{id}/confirm", h.Confirm)
+		r.Post("/{id}/reject", h.Reject)
 		r.Post("/{id}/mark-overdue", h.MarkOverdue)
 	})
 }
@@ -140,6 +172,31 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "legal_entity_id, jurisdiction_id, filing_authority, and due_date are required")
 		return
 	}
+	if _, err := time.Parse("2006-01-02", req.DueDate); err != nil {
+		writeError(w, http.StatusBadRequest, "due_date must be a date (YYYY-MM-DD)")
+		return
+	}
+	req.SourceType, req.SourceRef, req.FilingType = strings.TrimSpace(req.SourceType), strings.TrimSpace(req.SourceRef), strings.TrimSpace(req.FilingType)
+	if (req.SourceType == "") != (req.SourceRef == "") {
+		writeError(w, http.StatusBadRequest, "source_type and source_ref are given together or not at all")
+		return
+	}
+	if req.SourceType != "" {
+		if !sourceTypePattern.MatchString(req.SourceType) || len(req.SourceRef) > maxRefLen {
+			writeError(w, http.StatusBadRequest, "source_type must be an upper-case code and source_ref at most 200 characters")
+			return
+		}
+		// A filing that reports on a business object names its return type;
+		// the legacy VAT default applies only to unlinked requirements.
+		if req.FilingType == "" {
+			writeError(w, http.StatusBadRequest, "filing_type is required when a source is named")
+			return
+		}
+	}
+	if len(h.filingTypes) > 0 && req.FilingType != "" && !h.filingTypes[req.FilingType] {
+		writeCoded(w, http.StatusUnprocessableEntity, codeFilingTypeUnknown, "filing_type "+req.FilingType+" is not in this deployment's configured filing types")
+		return
+	}
 
 	if !h.checkAllowed(w, r, principalID, req.LegalEntityID, ActionFilingRequirementCreate) {
 		return
@@ -159,6 +216,8 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		DueDate:         req.DueDate,
 		Notes:           req.Notes,
 		CreatedBy:       createdBy,
+		SourceType:      nonEmpty(req.SourceType),
+		SourceRef:       nonEmpty(req.SourceRef),
 	}
 
 	if err := h.store.Create(r.Context(), f, eventMeta(r, principalID)); err != nil {
@@ -170,7 +229,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to create filing requirement")
 		return
 	}
-	writeJSON(w, http.StatusCreated, f)
+	writeJSON(w, http.StatusCreated, h.flagged(f))
 }
 
 func (h *Handler) GetByID(w http.ResponseWriter, r *http.Request) {
@@ -190,14 +249,20 @@ func (h *Handler) GetByID(w http.ResponseWriter, r *http.Request) {
 	if !h.authorizeRead(w, r, f.LegalEntityID) {
 		return
 	}
-	writeJSON(w, http.StatusOK, f)
+	writeJSON(w, http.StatusOK, h.flagged(f))
 }
 
 func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
-	legalEntityID := r.URL.Query().Get("legal_entity_id")
-	jurisdictionID := r.URL.Query().Get("jurisdiction_id")
-	filingAuthority := r.URL.Query().Get("filing_authority")
-	status := r.URL.Query().Get("status")
+	q := r.URL.Query()
+	filter := domain.ListFilter{
+		LegalEntityID:   q.Get("legal_entity_id"),
+		JurisdictionID:  q.Get("jurisdiction_id"),
+		FilingAuthority: q.Get("filing_authority"),
+		Status:          q.Get("status"),
+		SourceType:      q.Get("source_type"),
+		SourceRef:       q.Get("source_ref"),
+	}
+	legalEntityID := filter.LegalEntityID
 
 	// Authorized against the requested legal entity, or the tenant when the
 	// list spans entities (purchase-request-svc ListRequests).
@@ -209,13 +274,16 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	requirements, err := h.store.List(r.Context(), legalEntityID, jurisdictionID, filingAuthority, status)
+	requirements, err := h.store.List(r.Context(), filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list filing requirements")
 		return
 	}
 	if requirements == nil {
 		requirements = []domain.FilingRequirement{}
+	}
+	for i := range requirements {
+		h.flagged(&requirements[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"filing_requirements": requirements,
@@ -260,7 +328,7 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to update filing requirement")
 		return
 	}
-	writeJSON(w, http.StatusOK, existing)
+	writeJSON(w, http.StatusOK, h.flagged(existing))
 }
 
 func (h *Handler) Submit(w http.ResponseWriter, r *http.Request) {
@@ -288,8 +356,13 @@ func (h *Handler) Submit(w http.ResponseWriter, r *http.Request) {
 	}
 	// submitted_by is no longer required in the body: the submitter is the
 	// authenticated principal (a differing value is refused below).
+	req.SubmissionReference, req.EvidenceRef = strings.TrimSpace(req.SubmissionReference), strings.TrimSpace(req.EvidenceRef)
 	if req.SubmissionReference == "" {
 		writeError(w, http.StatusBadRequest, "submission_reference is required")
+		return
+	}
+	if len(req.SubmissionReference) > maxRefLen || len(req.EvidenceRef) > maxRefLen {
+		writeError(w, http.StatusBadRequest, "submission_reference and evidence_ref are at most 200 characters")
 		return
 	}
 
@@ -315,7 +388,7 @@ func (h *Handler) Submit(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, f)
+	writeJSON(w, http.StatusOK, h.flagged(f))
 }
 
 func (h *Handler) Confirm(w http.ResponseWriter, r *http.Request) {
@@ -341,8 +414,13 @@ func (h *Handler) Confirm(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	req.ConfirmationReference, req.EvidenceRef = strings.TrimSpace(req.ConfirmationReference), strings.TrimSpace(req.EvidenceRef)
 	if req.ConfirmationReference == "" {
 		writeError(w, http.StatusBadRequest, "confirmation_reference is required")
+		return
+	}
+	if len(req.ConfirmationReference) > maxRefLen || len(req.EvidenceRef) > maxRefLen {
+		writeError(w, http.StatusBadRequest, "confirmation_reference and evidence_ref are at most 200 characters")
 		return
 	}
 
@@ -373,7 +451,72 @@ func (h *Handler) Confirm(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, f)
+	writeJSON(w, http.StatusOK, h.flagged(f))
+}
+
+// Reject records that the authority rejected a submitted filing
+// (POST /{id}/reject). The filing can then be corrected and submitted again.
+// Like a confirmation, the authority's answer is recorded by someone other
+// than the submitter; the store re-checks that under the row lock.
+func (h *Handler) Reject(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	principalID, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	existing, err := h.store.GetByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, domain.ErrRequirementNotFound) {
+			writeError(w, http.StatusNotFound, "filing requirement not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to fetch filing requirement")
+		return
+	}
+	var req domain.RejectFilingRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	req.RejectionReason, req.EvidenceRef = strings.TrimSpace(req.RejectionReason), strings.TrimSpace(req.EvidenceRef)
+	if req.RejectionReason == "" {
+		writeError(w, http.StatusBadRequest, "rejection_reason is required")
+		return
+	}
+	if len(req.RejectionReason) > 2000 || len(req.EvidenceRef) > maxRefLen {
+		writeError(w, http.StatusBadRequest, "rejection_reason is at most 2000 characters and evidence_ref at most 200")
+		return
+	}
+	if !h.checkAllowed(w, r, principalID, existing.LegalEntityID, ActionFilingReject) {
+		return
+	}
+	if existing.SubmittedBy != nil && *existing.SubmittedBy == principalID {
+		writeCoded(w, http.StatusForbidden, codeSegregationOfDuties, domain.ErrSegregationOfDuties.Error())
+		return
+	}
+	f, err := h.store.Reject(r.Context(), id, &req, eventMeta(r, principalID))
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrRequirementNotFound):
+			writeError(w, http.StatusNotFound, "filing requirement not found")
+		case errors.Is(err, domain.ErrNotSubmittedForRejection):
+			writeError(w, http.StatusConflict, domain.ErrNotSubmittedForRejection.Error())
+		case errors.Is(err, domain.ErrSegregationOfDuties):
+			writeCoded(w, http.StatusForbidden, codeSegregationOfDuties, domain.ErrSegregationOfDuties.Error())
+		default:
+			h.logger.Error("reject filing requirement failed", zap.Error(err))
+			writeError(w, http.StatusInternalServerError, "failed to record the rejection")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, h.flagged(f))
+}
+
+func nonEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 func (h *Handler) MarkOverdue(w http.ResponseWriter, r *http.Request) {
@@ -413,7 +556,7 @@ func (h *Handler) MarkOverdue(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to mark filing requirement overdue")
 		return
 	}
-	writeJSON(w, http.StatusOK, f)
+	writeJSON(w, http.StatusOK, h.flagged(f))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {

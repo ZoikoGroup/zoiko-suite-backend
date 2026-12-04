@@ -14,7 +14,10 @@
 --     Neither holds the preparer bundles, so neither can approve their own work.
 --   * PAYROLL_RUN_SERVICE (the payroll-run-svc service identity) reads Banking attempts and
 --     payment status for the refresh loop, registers handed-off payments at payment-status,
---     and posts the payroll journal to the ledger.
+--     posts the payroll journal to the ledger, and reads a run's statutory filings for the
+--     close gate.
+--   * Statutory filings: the operator registers and submits; an approver records the
+--     authority's acknowledgement or rejection (filing-tracker refuses the submitter).
 --
 -- WFP_SOURCE_TRUST_MANAGE and WFP_RULE_MANIFEST_REGISTER are granted to the demo operator here
 -- so the demo can register a source and a rule manifest. In production, who may do that is an
@@ -46,7 +49,12 @@ INSERT INTO permission_bundles (role_id, bundle_code, permitted_actions, active_
  -- the platform scope, where the demo operator also holds this role.
  ('44444444-4444-4444-4444-444444444444', 'GL_PAYROLL_SETUP',
   '["COA_ACCOUNT_CREATE","COA_ACCOUNT_VIEW","COA_MAPPING_SET","COA_MAPPING_VIEW",
-    "COA_MAPPING_CREATE","COA_MAPPING_APPROVE","COA_MAPPING_ACTIVATE","GL_POSTING_VIEW"]', true)
+    "COA_MAPPING_CREATE","COA_MAPPING_APPROVE","COA_MAPPING_ACTIVATE","GL_POSTING_VIEW"]', true),
+ -- Statutory filings for a payroll run: register the requirement and record its submission.
+ -- Recording the authority's answer (confirm, reject) is left to the approver role below, so the
+ -- person who sent a filing never records its acknowledgement.
+ ('44444444-4444-4444-4444-444444444444', 'STATUTORY_FILING_CONSOLE',
+  '["FILING_REQUIREMENT_CREATE","FILING_REQUIREMENT_READ","FILING_REQUIREMENT_UPDATE","FILING_SUBMIT"]', true)
 ON CONFLICT (role_id, bundle_code) DO UPDATE
   SET permitted_actions = EXCLUDED.permitted_actions, active_flag = true;
 
@@ -62,7 +70,8 @@ INSERT INTO permission_bundles (role_id, bundle_code, permitted_actions, active_
   '["PAYROLL_RUN_VIEW","PAYROLL_RUN_APPROVE","WFP_VIEW","WFP_RESULT_VIEW","WFP_PAYMENT_VIEW","WFP_PAYMENT_APPROVE","WFP_PAYMENT_APPROVE_HIGHVALUE",
     "WFP_RECON_VIEW","WFP_RECON_CERTIFY","WFP_CLOSE_GATE_VIEW","WFP_LIABILITY_VIEW","WFP_LIABILITY_EXCEPTION_WAIVE",
     "WFP_BANKING_VIEW","EMPLOYEE_VIEW","WFP_FINANCIAL_PROFILE_VIEW","TREASURY_POSITIONS_VIEW",
-    "PAYMENT_STATUS_READ","PAYMENT_FINALITY_CONFIRM"]', true)
+    "PAYMENT_STATUS_READ","PAYMENT_FINALITY_CONFIRM",
+    "FILING_REQUIREMENT_READ","FILING_CONFIRM","FILING_REJECT"]', true)
 ON CONFLICT (role_id, bundle_code) DO UPDATE
   SET permitted_actions = EXCLUDED.permitted_actions, active_flag = true;
 
@@ -76,7 +85,7 @@ ON CONFLICT (role_id) DO NOTHING;
 INSERT INTO permission_bundles (role_id, bundle_code, permitted_actions, active_flag) VALUES
  ('7a000000-0000-4000-8000-000000000002', 'PAYROLL_RUN_SERVICE',
   '["PAYMENT_ATTEMPT_READ","PAYMENT_STATUS_READ","PAYMENT_STATUS_INGEST",
-    "GL_POSTING_EXECUTE","GL_POSTING_VIEW","GL_POSTING_REVERSE"]', true)
+    "GL_POSTING_EXECUTE","GL_POSTING_VIEW","GL_POSTING_REVERSE","FILING_REQUIREMENT_READ"]', true)
 ON CONFLICT (role_id, bundle_code) DO UPDATE
   SET permitted_actions = EXCLUDED.permitted_actions, active_flag = true;
 

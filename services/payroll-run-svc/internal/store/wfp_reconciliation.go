@@ -919,7 +919,7 @@ func (s *PgStore) CloseGateFor(ctx context.Context, legalEntityID, period string
 	if err != nil {
 		return nil, err
 	}
-	g := &domain.CloseGate{LegalEntityID: legalEntityID, Period: period, Blockers: []domain.GateBlocker{}, Warnings: []domain.GateBlocker{}, Control: domain.CtrlCloseGate}
+	g := &domain.CloseGate{LegalEntityID: legalEntityID, Period: period, Blockers: []domain.GateBlocker{}, Warnings: []domain.GateBlocker{}, Control: domain.CtrlCloseGate, PayrollRuns: []domain.GateRun{}}
 	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT r.run_ref_id::text FROM wfp_payroll_run_refs r
 			JOIN wfp_payroll_results res ON res.run_ref_id = r.run_ref_id AND res.outcome = 'ACCEPTED'
@@ -948,6 +948,11 @@ func (s *PgStore) CloseGateFor(ctx context.Context, legalEntityID, period string
 				return err
 			}
 			resultID := acc.Res.ResultID
+			gr := domain.GateRun{RunRefID: runRefID, ResultID: resultID}
+			if acc.Ref.PayrollRunID != nil {
+				gr.PayrollRunID = *acc.Ref.PayrollRunID
+			}
+			g.PayrollRuns = append(g.PayrollRuns, gr)
 			add := func(code, subject, detail string) {
 				g.Blockers = append(g.Blockers, domain.GateBlocker{Code: code, ResultID: resultID, RunRefID: runRefID, Subject: subject, Detail: detail})
 			}

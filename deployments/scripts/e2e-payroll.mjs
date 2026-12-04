@@ -43,6 +43,7 @@ const H = (p) => `http://127.0.0.1:${p}`;
 const URL_ = {
   identity: H(8080), jurisdiction: H(8082), employee: H(8108), contracts: H(8109), payroll: H(8110),
   counterparty: H(8124), payee: H(8166), treasury: H(8103), paymentStatus: H(8163),
+  filingTracker: H(8204),
 };
 // Ports that differ per checkout are overridable.
 for (const k of Object.keys(URL_)) {
@@ -422,6 +423,29 @@ step("settlement", async () => {
     as: D, body: { bank_reference: `DEMO-BANK-${state.run}`, reason: "Demo: no payment provider in the local stack", effective_date: PERIOD.pay, evidence_reference: `DEMO-STATEMENT-${state.run}` },
   });
   await call("POST", `${URL_.payroll}/v1/payroll/wfp/banking-outcomes/${state.instructionId}/refresh`, { as: B, body: {} , ok: [200, 201, 202] });
+});
+
+step("filings", async () => {
+  // A DEMO statutory filing linked to the run: the close gate stays shut until the authority's
+  // acknowledgement is recorded. The type, authority and due date are DEMO values, not a real
+  // return; which returns a country requires is configuration in filing-tracker-svc (spec D07).
+  const F = `${URL_.filingTracker}/v1/filing-tracker/requirements`;
+  const list = (await call("GET", `${F}?legal_entity_id=${ENTITY}&source_type=PAYROLL_RUN&source_ref=${state.runId}`)).data;
+  let filing = (list.filing_requirements ?? [])[0];
+  if (!filing) {
+    filing = (await call("POST", `${F}/`, {
+      as: A, body: { legal_entity_id: ENTITY, jurisdiction_id: COUNTRY, filing_authority: "DEMO-AUTHORITY", filing_type: "DEMO_PAYROLL_RETURN",
+        period_key: MONTH, due_date: `${MONTH}-28`, source_type: "PAYROLL_RUN", source_ref: state.runId, notes: "DEMO filing for the e2e run" },
+    })).data;
+  }
+  if (filing.status !== "SUBMITTED" && filing.status !== "CONFIRMED") {
+    filing = (await call("POST", `${F}/${filing.filing_id}/submit`, { as: A, body: { submission_reference: `DEMO-SUB-${state.run}`, evidence_ref: `DEMO-RECEIPT-${state.run}` } })).data;
+  }
+  if (filing.status === "SUBMITTED") {
+    // The authority's answer is recorded by someone other than the submitter.
+    filing = (await call("POST", `${F}/${filing.filing_id}/confirm`, { as: C, body: { confirmation_reference: `DEMO-ACK-${state.run}`, evidence_ref: `DEMO-ACK-EVIDENCE-${state.run}` } })).data;
+  }
+  state.filing = { id: filing.filing_id, status: filing.status };
 });
 
 step("reconciliation", async () => {

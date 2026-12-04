@@ -32,6 +32,7 @@ import (
 	"zoiko.io/payroll-run-svc/internal/domain"
 	"zoiko.io/payroll-run-svc/internal/employee"
 	svcenvelope "zoiko.io/payroll-run-svc/internal/envelope"
+	"zoiko.io/payroll-run-svc/internal/filings"
 	"zoiko.io/payroll-run-svc/internal/handler"
 	"zoiko.io/payroll-run-svc/internal/health"
 	"zoiko.io/payroll-run-svc/internal/inputpull"
@@ -462,8 +463,13 @@ func main() {
 	paymentLookup := paymentstatus.NewClient(cfg.PaymentStatusURL, wfpHTTP)
 	refresher := bankingrefresh.New(pgStore, bankingClient, paymentLookup, cfg.BankingRefreshPrincipalID,
 		time.Duration(cfg.BankingRefreshIntervalSecs)*time.Second, 10, log)
-	handler.RegisterWFPReconRoutes(r, handler.NewWFPRecon(pgStore, authzClient, paymentLookup, refresher, log))
-	handler.RegisterReadinessRoutes(r, handler.NewReadiness(pgStore, authzClient, log))
+	// Statutory filings (spec F09, AT-18/19): read from filing-tracker-svc, which owns them;
+	// every close gate includes them and fails closed when they cannot be read.
+	filingClient := filings.NewClient(cfg.FilingTrackerURL, wfpHTTP)
+	filingGate := &handler.FilingGate{Reader: filingClient, Require: cfg.CloseRequiresFiling, Log: log}
+	handler.RegisterWFPReconRoutes(r, handler.NewWFPRecon(pgStore, authzClient, paymentLookup, refresher, log).WithFilings(filingGate))
+	handler.RegisterReadinessRoutes(r, handler.NewReadiness(pgStore, authzClient, log).WithFilings(filingGate))
+	handler.RegisterRunFilingsRoutes(r, handler.NewRunFilings(pgStore, authzClient, filingClient, log))
 	handler.RegisterRunAuditRoutes(r, handler.NewRunAudit(pgStore, authzClient, log))
 	handler.RegisterRunApprovalRoutes(r, handler.NewRunApproval(pgStore, authzClient, authzClient, log))
 	handler.RegisterCoverageRoutes(r, handler.NewCoverage(pgStore, authzClient, log))

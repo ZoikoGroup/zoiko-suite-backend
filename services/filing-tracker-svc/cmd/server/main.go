@@ -79,7 +79,10 @@ func main() {
 		authzClient = authz.NewClient(cfg.AuthzServiceURL)
 	}
 
-	h := handler.New(pgStore, authzClient, logger)
+	h := handler.New(pgStore, authzClient, logger).WithFilingTypes(cfg.FilingTypes)
+	if len(cfg.FilingTypes) > 0 {
+		logger.Info("filing types restricted by configuration", zap.Strings("filing_types", cfg.FilingTypes))
+	}
 
 	// Transactional outbox relay: every write enqueues its event in the same
 	// transaction as the change; the relay delivers it with retry.
