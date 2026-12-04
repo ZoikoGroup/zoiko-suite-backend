@@ -1,0 +1,2 @@
+ALTER TABLE employees DROP COLUMN IF EXISTS ctc;
+ALTER TABLE employees DROP COLUMN IF EXISTS basic_salary;

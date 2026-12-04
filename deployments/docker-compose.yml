@@ -6021,6 +6021,8 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.payment-initiation.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # Required, no default: the outbox stamps every event with the residency region (ZS-EVENT-001 section 4).
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -6068,6 +6070,8 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.payment-status.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # Required, no default: the outbox stamps every event with the residency region (ZS-EVENT-001 section 4).
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       WEBHOOK_SHARED_SECRET: "${WEBHOOK_SHARED_SECRET:-}"
     depends_on:
       postgres:

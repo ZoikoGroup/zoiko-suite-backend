@@ -33,6 +33,9 @@ type stubWFPStore struct {
 	facts       domain.WorkerFacts
 	profile     *domain.WorkerFinancialProfile
 	err         error
+
+	verifyCalls      int
+	lastVerification domain.PayeeVerification
 }
 
 func (s *stubWFPStore) SyncWorkerFinancialProfile(_ context.Context, p *domain.WorkerFinancialProfile, pre string, mk store.EventBuilder) (*store.SyncResult, error) {
@@ -79,6 +82,39 @@ func (s *stubWFPStore) DeactivateWorkerFinancialProfile(_ context.Context, _ str
 		s.built = evs
 	}
 	return &p, nil
+}
+
+// VerifyPayee mimics the store's rules against s.profile so the handler's
+// status mapping is exercised end to end.
+func (s *stubWFPStore) VerifyPayee(_ context.Context, _ string, version int, v domain.PayeeVerification, mk store.EventBuilder) (*domain.WorkerFinancialProfile, bool, error) {
+	s.verifyCalls++
+	s.lastVerification = v
+	if s.err != nil {
+		return nil, false, s.err
+	}
+	p := *s.profile
+	switch {
+	case p.PayeeRefStatus == domain.PayeeVerified:
+		return &p, false, nil
+	case p.Version != version:
+		return nil, false, domain.ErrProfileVersionConflict
+	case p.State != domain.ProfileActive:
+		return nil, false, domain.ErrPayeeNotVerifiable
+	case p.PayeeRef == nil:
+		return nil, false, domain.ErrPayeeRefMissing
+	case v.VerifiedBy == p.CreatedBy:
+		return nil, false, domain.ErrSelfVerification
+	}
+	p.PayeeRefStatus, p.Version = domain.PayeeVerified, p.Version+1
+	p.PayeeVerifiedBy, p.PayeeVerificationMethod, p.PayeeVerificationEvidenceRef = &v.VerifiedBy, &v.Method, &v.EvidenceRef
+	if mk != nil {
+		evs, err := mk(&p, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		s.built = evs
+	}
+	return &p, true, nil
 }
 
 func (s *stubWFPStore) GetWorkerFinancialProfile(context.Context, string) (*domain.WorkerFinancialProfile, error) {
@@ -417,4 +453,156 @@ func TestWFP01_ValidateContextReportsEveryReason(t *testing.T) {
 	assert.Equal(t, []string{"GBP"}, out.PayCurrencies, "distinct pay currencies are reported")
 	assert.Equal(t, []string{"GB"}, out.Jurisdictions)
 	assert.NotContains(t, rr.Body.String(), "payee")
+}
+
+// ── payee verification (maker-checker) ───────────────────────────────────────
+
+type recordingAuthZ struct {
+	err            error
+	entity, action string
+}
+
+func (a *recordingAuthZ) CheckAllowed(_ context.Context, _, entity, action string) error {
+	a.entity, a.action = entity, action
+	return a.err
+}
+
+func verifiableProfile() *domain.WorkerFinancialProfile {
+	ref := "SECRET-PAYEE-REF-123"
+	return &domain.WorkerFinancialProfile{
+		ProfileID: "pr-1", WorkerID: uuid.NewString(), AssignmentID: "A1", LegalEntityID: "le-stored",
+		PayrollJurisdictionID: "GB", SourceSystemID: "hris", SourceVersion: 1, State: domain.ProfileActive,
+		PayeeRef: &ref, PayeeRefStatus: domain.PayeeUnverified, Version: 1, CreatedBy: "maker",
+	}
+}
+
+func verifyBody() map[string]any {
+	return map[string]any{"expected_version": 1, "evidence_ref": "TICKET-42", "verification_method": "CALLBACK_CONFIRMED"}
+}
+
+var checker = caller{principal: "checker", entity: "le-1"}
+
+func verifyRouter(st *stubWFPStore, az handler.AuthZClient) chi.Router {
+	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(w, req.WithContext(middleware.WithTenant(req.Context(), "tenant-abc")))
+		})
+	})
+	handler.RegisterWFPRoutes(r, handler.NewWFP(st, az, &stubTrust{}, &stubJur{exists: true}, zap.NewNop()))
+	return r
+}
+
+const verifyPath = base + "/pr-1/verify-payee"
+
+func TestWFP01_VerifyPayeeSuccess(t *testing.T) {
+	st := &stubWFPStore{profile: verifiableProfile()}
+	az := &recordingAuthZ{}
+	rr := wfpDo(verifyRouter(st, az), "POST", verifyPath, verifyBody(), checker)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	assert.Equal(t, "WFP_PAYEE_VERIFY", az.action)
+	assert.Equal(t, "le-stored", az.entity, "authorized against the stored profile's entity, not the header")
+	assert.Equal(t, domain.PayeeVerification{VerifiedBy: "checker", Method: "CALLBACK_CONFIRMED", EvidenceRef: "TICKET-42"}, st.lastVerification)
+
+	var got domain.WorkerFinancialProfile
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
+	assert.Equal(t, domain.PayeeVerified, got.PayeeRefStatus)
+	require.NotNil(t, got.PayeeVerifiedBy)
+	assert.Equal(t, "checker", *got.PayeeVerifiedBy)
+
+	require.Len(t, st.built, 1)
+	assert.Equal(t, domain.EventPayeeVerified, st.built[0].EventType)
+	assert.Equal(t, got.WorkerID, st.built[0].ObjectID)
+	assert.NotContains(t, string(st.built[0].Payload), "SECRET-PAYEE-REF-123", "payee_ref must not travel on the bus")
+	assert.NotContains(t, string(st.built[0].Payload), "TICKET-42", "the evidence reference stays in the record")
+
+	// If-Match is honoured like the sibling commands.
+	st = &stubWFPStore{profile: verifiableProfile()}
+	b := verifyBody()
+	delete(b, "expected_version")
+	viaHeader := checker
+	viaHeader.ifMatch = `"1"`
+	assert.Equal(t, http.StatusOK, wfpDo(verifyRouter(st, &stubAuthZ{}), "POST", verifyPath, b, viaHeader).Code)
+}
+
+func TestWFP01_VerifyPayeeAlreadyVerifiedIsIdempotent(t *testing.T) {
+	p := verifiableProfile()
+	by, m, e := "someone", "CALLBACK_CONFIRMED", "T-1"
+	p.PayeeRefStatus, p.PayeeVerifiedBy, p.PayeeVerificationMethod, p.PayeeVerificationEvidenceRef, p.Version = domain.PayeeVerified, &by, &m, &e, 2
+	st := &stubWFPStore{profile: p}
+	rr := wfpDo(verifyRouter(st, &stubAuthZ{}), "POST", verifyPath, verifyBody(), checker)
+	require.Equal(t, http.StatusOK, rr.Code, "already verified: 200 with the profile, even on an old expected_version")
+	var got domain.WorkerFinancialProfile
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
+	assert.Equal(t, 2, got.Version, "unchanged")
+	assert.Equal(t, "someone", *got.PayeeVerifiedBy)
+	assert.Empty(t, st.built, "no event for a no-op")
+}
+
+func TestWFP01_VerifyPayeeIdentityAndAuthorization(t *testing.T) {
+	st := &stubWFPStore{profile: verifiableProfile()}
+	rr := wfpDo(verifyRouter(st, &stubAuthZ{}), "POST", verifyPath, verifyBody(), caller{entity: "le-1"})
+	assert.Equal(t, http.StatusUnauthorized, rr.Code)
+	assert.Zero(t, st.verifyCalls)
+
+	rr = wfpDo(verifyRouter(st, &stubAuthZ{err: domain.ErrAuthorizationDenied}), "POST", verifyPath, verifyBody(), checker)
+	assert.Equal(t, http.StatusForbidden, rr.Code)
+	assert.Equal(t, "forbidden", code(t, rr))
+	assert.Zero(t, st.verifyCalls)
+
+	rr = wfpDo(verifyRouter(st, &stubAuthZ{err: domain.ErrAuthzServiceUnavailable}), "POST", verifyPath, verifyBody(), checker)
+	assert.Equal(t, http.StatusServiceUnavailable, rr.Code, "fail closed")
+}
+
+func TestWFP01_VerifyPayeeSelfVerificationForbidden(t *testing.T) {
+	st := &stubWFPStore{profile: verifiableProfile()}
+	rr := wfpDo(verifyRouter(st, &stubAuthZ{}), "POST", verifyPath, verifyBody(), caller{principal: "maker", entity: "le-1"})
+	assert.Equal(t, http.StatusForbidden, rr.Code)
+	assert.Equal(t, "SELF_VERIFICATION_FORBIDDEN", code(t, rr))
+	assert.Zero(t, st.verifyCalls, "refused before the write")
+
+	// The store's own (locked) check maps the same way.
+	st = &stubWFPStore{profile: verifiableProfile(), err: domain.ErrSelfVerification}
+	rr = wfpDo(verifyRouter(st, &stubAuthZ{}), "POST", verifyPath, verifyBody(), checker)
+	assert.Equal(t, http.StatusForbidden, rr.Code)
+	assert.Equal(t, "SELF_VERIFICATION_FORBIDDEN", code(t, rr))
+}
+
+func TestWFP01_VerifyPayeeNotFoundConflictsAndValidation(t *testing.T) {
+	rr := wfpDo(verifyRouter(&stubWFPStore{}, &stubAuthZ{}), "POST", verifyPath, verifyBody(), checker)
+	assert.Equal(t, http.StatusNotFound, rr.Code)
+
+	st := &stubWFPStore{profile: verifiableProfile()}
+	b := verifyBody()
+	b["expected_version"] = 7
+	rr = wfpDo(verifyRouter(st, &stubAuthZ{}), "POST", verifyPath, b, checker)
+	assert.Equal(t, http.StatusConflict, rr.Code)
+	assert.Equal(t, "VERSION_CONFLICT", code(t, rr))
+
+	p := verifiableProfile()
+	p.State = domain.ProfileSuperseded
+	rr = wfpDo(verifyRouter(&stubWFPStore{profile: p}, &stubAuthZ{}), "POST", verifyPath, verifyBody(), checker)
+	assert.Equal(t, http.StatusConflict, rr.Code)
+	assert.Equal(t, "INVALID_STATE", code(t, rr))
+
+	p = verifiableProfile()
+	p.PayeeRef, p.PayeeRefStatus = nil, domain.PayeeNone
+	rr = wfpDo(verifyRouter(&stubWFPStore{profile: p}, &stubAuthZ{}), "POST", verifyPath, verifyBody(), checker)
+	assert.Equal(t, http.StatusConflict, rr.Code)
+	assert.Equal(t, "PAYEE_REF_MISSING", code(t, rr))
+
+	for name, mut := range map[string]func(map[string]any){
+		"no version":      func(b map[string]any) { delete(b, "expected_version") },
+		"no evidence":     func(b map[string]any) { b["evidence_ref"] = " " },
+		"no method":       func(b map[string]any) { delete(b, "verification_method") },
+		"unknown field":   func(b map[string]any) { b["payee_ref_status"] = "VERIFIED" },
+		"forged verifier": func(b map[string]any) { b["verified_by"] = "someone-else" },
+	} {
+		st := &stubWFPStore{profile: verifiableProfile()}
+		b := verifyBody()
+		mut(b)
+		assert.Equal(t, http.StatusBadRequest, wfpDo(verifyRouter(st, &stubAuthZ{}), "POST", verifyPath, b, checker).Code, name)
+		assert.Zero(t, st.verifyCalls, name)
+	}
 }

@@ -27,6 +27,7 @@ type WFPStore interface {
 	SyncWorkerFinancialProfile(ctx context.Context, p *domain.WorkerFinancialProfile, preReason string, mk store.EventBuilder) (*store.SyncResult, error)
 	RevalidateWorkerFinancialProfile(ctx context.Context, id string, expectedVersion int, preReason string, mk store.EventBuilder) (*store.SyncResult, error)
 	DeactivateWorkerFinancialProfile(ctx context.Context, id string, expectedVersion int, mk store.EventBuilder) (*domain.WorkerFinancialProfile, error)
+	VerifyPayee(ctx context.Context, id string, expectedVersion int, v domain.PayeeVerification, mk store.EventBuilder) (*domain.WorkerFinancialProfile, bool, error)
 	GetWorkerFinancialProfile(ctx context.Context, id string) (*domain.WorkerFinancialProfile, error)
 	ListProfileVersions(ctx context.Context, workerID, assignmentID string) ([]domain.WorkerFinancialProfile, error)
 	GetAsOfProfiles(ctx context.Context, workerID, assignmentID, asOf string) ([]domain.WorkerFinancialProfile, error)
@@ -47,6 +48,8 @@ const (
 	actionWFPProfileSync   = "WFP_FINANCIAL_PROFILE_SYNC"
 	actionWFPProfileView   = "WFP_FINANCIAL_PROFILE_VIEW"
 	actionWFPProfileManage = "WFP_FINANCIAL_PROFILE_MANAGE"
+	// Separate from MANAGE so the checker (payee verifier) role is granted on its own.
+	actionWFPPayeeVerify = "WFP_PAYEE_VERIFY"
 )
 
 type WFPHandler struct {
@@ -70,6 +73,7 @@ func RegisterWFPRoutes(r chi.Router, h *WFPHandler) {
 		r.Get("/{id}", h.Get)
 		r.Post("/{id}/revalidate", h.Revalidate)
 		r.Post("/{id}/deactivate", h.Deactivate)
+		r.Post("/{id}/verify-payee", h.VerifyPayee)
 	})
 }
 
@@ -113,8 +117,13 @@ func (h *WFPHandler) writeWFPError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "VERSION_CONFLICT", err.Error())
 	case errors.Is(err, domain.ErrPartialOverlap):
 		writeError(w, http.StatusConflict, "PARTIAL_OVERLAP_UNSUPPORTED", err.Error())
-	case errors.Is(err, domain.ErrProfileNotQuarantined), errors.Is(err, domain.ErrProfileNotActive):
+	case errors.Is(err, domain.ErrProfileNotQuarantined), errors.Is(err, domain.ErrProfileNotActive),
+		errors.Is(err, domain.ErrPayeeNotVerifiable):
 		writeError(w, http.StatusConflict, "INVALID_STATE", err.Error())
+	case errors.Is(err, domain.ErrPayeeRefMissing):
+		writeError(w, http.StatusConflict, "PAYEE_REF_MISSING", err.Error())
+	case errors.Is(err, domain.ErrSelfVerification):
+		writeError(w, http.StatusForbidden, "SELF_VERIFICATION_FORBIDDEN", err.Error())
 	case errors.Is(err, domain.ErrSourceNotTrusted):
 		writeError(w, http.StatusUnprocessableEntity, "SOURCE_NOT_TRUSTED", err.Error())
 	case errors.Is(err, domain.ErrSourceTrustUnavailable):
@@ -345,6 +354,76 @@ func (h *WFPHandler) Deactivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, p)
+}
+
+// VerifyPayee is the checker step for a synced payee_ref: a principal other
+// than the one who synced the profile attests, with evidence, that the payee
+// was verified. Only then will payroll-run-svc pay to it. Authorization is
+// checked against the STORED profile's legal entity, not a caller-chosen header.
+func (h *WFPHandler) VerifyPayee(w http.ResponseWriter, r *http.Request) {
+	var req domain.VerifyPayeeRequest
+	if err := decodeStrict(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	version, ok := expectedVersion(r, req.ExpectedVersion)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "missing_fields", "expected_version (or If-Match) is required")
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	// Identity before any lookup, so an anonymous caller learns nothing.
+	if r.Header.Get("X-Principal-Id") == "" || svcmiddleware.TenantFromContext(r.Context()) == "" {
+		writeError(w, http.StatusUnauthorized, "identity_missing", string(domain.ErrIdentityMissing))
+		return
+	}
+	cur, err := h.store.GetWorkerFinancialProfile(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		h.writeWFPError(w, err)
+		return
+	}
+	principal, tenant, ok := h.actor(w, r, cur.LegalEntityID, actionWFPPayeeVerify)
+	if !ok {
+		return
+	}
+	// Early answer; the store re-checks under the row lock (and the database
+	// refuses verified_by = created_by outright).
+	if cur.PayeeRefStatus != domain.PayeeVerified && cur.CreatedBy == principal {
+		h.writeWFPError(w, domain.ErrSelfVerification)
+		return
+	}
+	p, _, err := h.store.VerifyPayee(r.Context(), cur.ProfileID, version, domain.PayeeVerification{
+		VerifiedBy: principal, Method: strings.TrimSpace(req.VerificationMethod), EvidenceRef: strings.TrimSpace(req.EvidenceRef),
+	}, h.payeeVerifiedEvents(r, principal, tenant))
+	if err != nil {
+		h.writeWFPError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+// payeeVerifiedEvents builds the event for a recorded verification. Neither the
+// payee_ref nor the evidence reference travels; the verifier is the envelope actor.
+func (h *WFPHandler) payeeVerifiedEvents(r *http.Request, actor, tenant string) store.EventBuilder {
+	return func(p *domain.WorkerFinancialProfile, _ []domain.WorkerFinancialProfile) ([]domain.OutboxEvent, error) {
+		method := ""
+		if p.PayeeVerificationMethod != nil {
+			method = *p.PayeeVerificationMethod
+		}
+		body, err := events.BuildWFPEnvelope(domain.EventPayeeVerified, getCorrelationID(r), r.Header.Get("X-Causation-Id"),
+			actor, tenant, p.LegalEntityID, p.PayrollJurisdictionID, map[string]any{
+				"profile_id": p.ProfileID, "worker_id": p.WorkerID, "assignment_id": p.AssignmentID,
+				"source_system_id": p.SourceSystemID, "source_version": p.SourceVersion, "version": p.Version,
+				"payee_ref_status": p.PayeeRefStatus, "verification_method": method,
+			})
+		if err != nil {
+			return nil, err
+		}
+		return []domain.OutboxEvent{{TenantID: tenant, ObjectID: p.WorkerID, EventType: domain.EventPayeeVerified, Payload: body}}, nil
+	}
 }
 
 // ── queries ──────────────────────────────────────────────────────────────────

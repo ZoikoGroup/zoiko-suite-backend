@@ -1101,6 +1101,47 @@ $BUNDLES = @(
         Code    = "KMS_TOKENIZE"
         Service = "key-management-svc"
         Actions = @("TOKEN_CREATE")
+    },
+    @{
+        # payroll-run-svc: the run lifecycle the Payroll Console drives. Copied
+        # from the action* constants in payroll-run-svc/internal/handler/handler.go.
+        Code    = "PAYROLL_RUN_CONSOLE"
+        Service = "payroll-run-svc"
+        Actions = @("PAYROLL_RUN_VIEW", "PAYROLL_RUN_CREATE", "PAYROLL_RUN_CALCULATE", "PAYROLL_RUN_FINALIZE")
+    },
+    @{
+        # The console's payroll reads (compensation, benefits, tax profile) and
+        # payroll-exceptions-svc's triage. Resolve and waive stay maker-checker in
+        # the service: the raiser cannot resolve their own exception.
+        Code    = "PAYROLL_READ_CONSOLE"
+        Service = "payroll-exceptions-svc"
+        Actions = @("COMPENSATION_VIEW", "BENEFITS_VIEW", "TAX_PROFILE_VIEW",
+                    "EXCEPTION_VIEW", "EXCEPTION_RAISE", "EXCEPTION_RESOLVE", "EXCEPTION_WAIVE")
+    },
+    @{
+        # payroll-run-svc WFP-04/07: promote a run to a result and take its payment
+        # instructions to Banking. The service still refuses the preparer, and the
+        # principal who received the result, approving an instruction.
+        # WFP_RULE_MANIFEST_REGISTER and WFP_SOURCE_TRUST_MANAGE are deliberately
+        # NOT here: who may register payroll rules is an owner decision.
+        Code    = "WFP_PAYMENT_CONSOLE"
+        Service = "payroll-run-svc"
+        Actions = @("WFP_VIEW", "WFP_RESULT_VIEW", "WFP_RESULT_SUBMIT", "WFP_RUN_REF_REGISTER",
+                    "WFP_PAYMENT_VIEW", "WFP_PAYMENT_CREATE", "WFP_PAYMENT_VALIDATE", "WFP_PAYMENT_APPROVE",
+                    "WFP_PAYMENT_APPROVE_HIGHVALUE", "WFP_PAYMENT_SUBMIT", "WFP_BANKING_VIEW", "WFP_CLOSE_GATE_VIEW")
+    },
+    @{
+        # payroll-run-svc WFP reconciliation. Certify stays a second person in the service.
+        Code    = "WFP_RECON_CONSOLE"
+        Service = "payroll-run-svc"
+        Actions = @("WFP_RECON_VIEW", "WFP_RECON_RUN", "WFP_RECON_ASSIGN", "WFP_RECON_CERTIFY", "WFP_RECON_WAIVE")
+    },
+    @{
+        # payment-status-svc: read where a payroll payment stands after hand-off
+        # (the console's Settlement column). Read only.
+        Code    = "PAYMENT_STATUS_CONSOLE"
+        Service = "payment-status-svc"
+        Actions = @("PAYMENT_STATUS_READ")
     }
 )
 

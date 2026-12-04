@@ -473,11 +473,14 @@ type CloseGate struct {
 }
 
 const (
-	GateNoReconRun          = "RECONCILIATION_NOT_RUN"
-	GateReconBreak          = "RECONCILIATION_BREAK"
-	GateNotCertified        = "RECONCILIATION_NOT_CERTIFIED"
-	GateOpenException       = "OPEN_RECONCILIATION_EXCEPTION"
-	GateOpenLiabException   = "OPEN_LIABILITY_EXCEPTION"
+	GateNoReconRun        = "RECONCILIATION_NOT_RUN"
+	GateReconBreak        = "RECONCILIATION_BREAK"
+	GateNotCertified      = "RECONCILIATION_NOT_CERTIFIED"
+	GateOpenException     = "OPEN_RECONCILIATION_EXCEPTION"
+	GateOpenLiabException = "OPEN_LIABILITY_EXCEPTION"
+	// GateWaivedLiabException is a WARNING, never a blocker: a liability exception closed by a
+	// governed waiver stays visible on the gate with who waived it and its evidence reference.
+	GateWaivedLiabException = "WAIVED_LIABILITY_EXCEPTION"
 	GateNotPosted           = "PAYROLL_NOT_POSTED"
 	GateUnresolvedPayment   = "UNRESOLVED_PAYMENT_OUTCOME"
 	GateStaleReconciliation = "RECONCILIATION_STALE"

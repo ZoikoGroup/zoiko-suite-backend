@@ -38,6 +38,13 @@ type stubLiabStore struct {
 	settleReply *store.SettleOutcome
 	scheduled   string
 	adjusted    bool
+
+	// governed waiver (methods in wfp_liability_waiver_test.go)
+	exception     *domain.LiabilityException
+	excRaisedBy   string
+	excReceivedBy string
+	waiveCalls    int
+	waiveEvents   []domain.OutboxEvent
 }
 
 func (s *stubLiabStore) GetPayrollRunRef(context.Context, string) (*domain.PayrollRunRef, error) {
@@ -130,7 +137,7 @@ type stubAuthorities struct {
 	args  [][3]string
 }
 
-func (a *stubAuthorities) ValidateAuthority(_ context.Context, tenant, entity, id string) error {
+func (a *stubAuthorities) ValidateAuthority(_ context.Context, tenant, _, entity, id string) error {
 	a.calls = append(a.calls, id)
 	a.args = append(a.args, [3]string{tenant, entity, id})
 	return a.byID[id]

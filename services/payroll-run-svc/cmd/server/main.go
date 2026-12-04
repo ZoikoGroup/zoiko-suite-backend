@@ -400,6 +400,7 @@ func main() {
 		Payees: paydeps.NewPayeeMaster(cfg.PayeeBankingURL, wfpHTTP), Workers: paydeps.NewWorkerPayee(cfg.EmployeeMasterURL, wfpHTTP),
 		Payers: paydeps.NewPayerAccounts(cfg.TreasuryURL, wfpHTTP), Policy: paydeps.NewApprovalPolicy(cfg.PolicyURL, wfpHTTP),
 		Banking: paydeps.NewBankingHandoff(cfg.PaymentAdapterURL, &http.Client{Timeout: 15 * time.Second}), HighValueSi: cfg.HighValueSignatures,
+		Status: paymentstatus.NewClient(cfg.PaymentStatusURL, wfpHTTP),
 	}, log))
 
 	// Wave 8: reconciliation, exceptions, the close gate, Banking outcome evidence and the correction
@@ -410,6 +411,8 @@ func main() {
 		time.Duration(cfg.BankingRefreshIntervalSecs)*time.Second, 10, log)
 	handler.RegisterWFPReconRoutes(r, handler.NewWFPRecon(pgStore, authzClient, paymentLookup, refresher, log))
 	handler.RegisterReadinessRoutes(r, handler.NewReadiness(pgStore, authzClient, log))
+	handler.RegisterRunAuditRoutes(r, handler.NewRunAudit(pgStore, authzClient, log))
+	handler.RegisterCoverageRoutes(r, handler.NewCoverage(pgStore, authzClient, log))
 
 	// WFP events are written to wfp_outbox in the transaction that changes state
 	// and delivered here, so a broker outage delays them and never loses them.

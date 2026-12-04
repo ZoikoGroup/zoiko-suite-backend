@@ -27,6 +27,24 @@ func BuildLiabilityEvents(kind string, l *domain.PayrollLiability, exc *domain.L
 		}
 		return []domain.OutboxEvent{{TenantID: exc.TenantID, ObjectID: exc.ResultID, EventType: domain.EventPayrollReconExceptionCreated, Payload: body}}, nil
 	}
+	if kind == "EXCEPTION_WAIVED" {
+		if exc == nil {
+			return nil, fmt.Errorf("exception waiver without an exception")
+		}
+		// No amount: the waiver is about the exception, and the free-text reason is read
+		// through the API (the recon waiver event does the same).
+		payload := map[string]any{
+			"exception_id": exc.ExceptionID, "result_id": exc.ResultID, "legal_entity_id": exc.LegalEntityID,
+			"liability_id": exc.LiabilityID, "code": exc.Code, "subject_key": exc.SubjectKey, "state": exc.State,
+			"resolution": exc.Resolution, "raised_by": exc.RaisedBy, "waived_by": exc.WaivedBy, "waived_at": exc.WaivedAt,
+			"waiver_evidence_ref": exc.WaiverEvidenceRef, "source": "WFP-06",
+		}
+		body, err := BuildWFPEnvelope(domain.EventPayrollLiabilityExceptionWaived, correlationID, causationID, actor, exc.TenantID, exc.LegalEntityID, "", payload)
+		if err != nil {
+			return nil, err
+		}
+		return []domain.OutboxEvent{{TenantID: exc.TenantID, ObjectID: exc.ResultID, EventType: domain.EventPayrollLiabilityExceptionWaived, Payload: body}}, nil
+	}
 	if l == nil {
 		return nil, fmt.Errorf("liability change %q without a liability", kind)
 	}

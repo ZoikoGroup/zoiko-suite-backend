@@ -804,6 +804,15 @@ func (s *PgStore) RefreshBankingOutcomes(ctx context.Context, limit int, observe
 				return fmt.Errorf("set tenant context: %w", err)
 			}
 			if o := observe(ctx, *in); o != nil {
+				// The refresh registered the payment at payment-status for an instruction that had
+				// none: link it now, once, in the same transaction as the observation.
+				if in.PaymentID == nil && o.PaymentID != nil && *o.PaymentID != "" {
+					linked, lerr := updateInstructionTx(ctx, tx, in.TenantID, in.InstructionID, `payment_id = $3`, *o.PaymentID)
+					if lerr != nil {
+						return fmt.Errorf("link registered payment: %w", lerr)
+					}
+					*in = *linked
+				}
 				rec, added, err := insertObservationTx(ctx, tx, in, o)
 				if err != nil {
 					return err
@@ -1001,6 +1010,25 @@ func (s *PgStore) CloseGateFor(ctx context.Context, legalEntityID, period string
 			}
 			lrows.Close()
 			if err := lrows.Err(); err != nil {
+				return err
+			}
+			// A liability exception closed by a governed waiver no longer blocks, but it is never
+			// silent: the gate lists it as a warning with the waiver and its evidence reference.
+			wrows, err := tx.Query(ctx, `SELECT exception_id::text, code, COALESCE(waived_by, ''), COALESCE(waiver_evidence_ref, ''), COALESCE(waiver_reason, '')
+				FROM wfp_liability_exceptions WHERE tenant_id = $1 AND result_id = $2::uuid AND state = 'WAIVED' ORDER BY created_at`, tenantID, resultID)
+			if err != nil {
+				return err
+			}
+			for wrows.Next() {
+				var id, code, by, ref, reason string
+				if err := wrows.Scan(&id, &code, &by, &ref, &reason); err != nil {
+					wrows.Close()
+					return err
+				}
+				warn(domain.GateWaivedLiabException, id, code+": waived by "+by+" (evidence "+ref+"): "+reason)
+			}
+			wrows.Close()
+			if err := wrows.Err(); err != nil {
 				return err
 			}
 			for _, in := range pop.Instructions {

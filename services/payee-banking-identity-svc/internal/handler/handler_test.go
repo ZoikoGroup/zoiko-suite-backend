@@ -68,7 +68,7 @@ func (p *stubParty) addWithStatus(id, legalEntityID, status, complianceStatus st
 	p.parties[id] = counterparty.Counterparty{CounterpartyID: id, LegalEntityID: legalEntityID, Status: status, ComplianceStatus: complianceStatus}
 }
 
-func (p *stubParty) GetParty(_ context.Context, _, legalEntityID, partyRef string) (*counterparty.Counterparty, error) {
+func (p *stubParty) GetParty(_ context.Context, _, _, legalEntityID, partyRef string) (*counterparty.Counterparty, error) {
 	cp, ok := p.parties[partyRef]
 	if !ok || cp.LegalEntityID != legalEntityID {
 		return nil, domain.ErrPartyNotFound
