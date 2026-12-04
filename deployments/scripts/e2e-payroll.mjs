@@ -17,7 +17,8 @@
 // Prerequisites: seed-demo-rbac.ps1, then seed-payroll-e2e-rbac.sql.
 // Credentials are never stored here. Two steps need a signed identity (policy-svc and the
 // jurisdiction admin API), so pass the demo operator's login through the environment:
-//   E2E_LOGIN_EMAIL, E2E_LOGIN_PASSWORD, E2E_CLIENT_ID, E2E_CLIENT_SECRET
+//   E2E_LOGIN_EMAIL, E2E_LOGIN_PASSWORD (the operator, 3333), E2E_CHECKER_EMAIL,
+//   E2E_CHECKER_PASSWORD (the second person, 6666), E2E_CLIENT_ID, E2E_CLIENT_SECRET
 //
 // Usage: node e2e-payroll.mjs [--fresh] [--until <step>]
 // State is kept in e2e-payroll.state.json beside this file, so a failed step can be re-run.
@@ -64,7 +65,8 @@ let state = !fresh && existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FIL
 const save = () => writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
 
 // ── HTTP ───────────────────────────────────────────────────────────────────────
-let bearer = null;
+// Signed identity envelopes per principal (only for steps that need one).
+const bearers = {};
 
 async function call(method, url, { as = A, body, headers = {}, ok = [200, 201], auth = false } = {}) {
   const h = {
@@ -85,8 +87,8 @@ async function call(method, url, { as = A, body, headers = {}, ok = [200, 201], 
     if (!h["Idempotency-Key"]) h["Idempotency-Key"] = randomUUID();
   }
   if (auth) {
-    if (!bearer) throw new Error("this step needs a signed identity: set E2E_LOGIN_EMAIL / E2E_LOGIN_PASSWORD");
-    h.Authorization = `Bearer ${bearer}`;
+    if (!bearers[as]) throw new Error(`this step needs a signed identity for ${as}: set E2E_LOGIN_* (operator) / E2E_CHECKER_* (second person)`);
+    h.Authorization = `Bearer ${bearers[as]}`;
   }
   const res = await fetch(url, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
   const text = await res.text();
@@ -101,9 +103,7 @@ async function call(method, url, { as = A, body, headers = {}, ok = [200, 201], 
   return { status: res.status, data };
 }
 
-async function login() {
-  const { E2E_LOGIN_EMAIL: email, E2E_LOGIN_PASSWORD: password } = process.env;
-  if (!email || !password) return;
+async function signIn(email, password, principal) {
   const client_id = process.env.E2E_CLIENT_ID ?? "zoiko-console";
   const client_secret = process.env.E2E_CLIENT_SECRET;
   const auth = await fetch(`${URL_.identity}/v1/authenticate`, {
@@ -111,22 +111,29 @@ async function login() {
     body: JSON.stringify({ tenant_id: TENANT, email, password, client_id, client_secret }),
   }).then((r) => r.json());
   const token = auth.access_token ?? auth.bearer_token ?? auth.token;
-  if (!token) throw new Error("login failed");
+  if (!token) throw new Error(`login failed for ${principal}`);
   // context/resolve is a write under identity-context's request envelope.
   const ctx = await fetch(`${URL_.identity}/v1/context/resolve`, {
     method: "POST",
     headers: {
-      "Content-Type": "application/json", "X-Tenant-Id": TENANT, "X-Principal-Id": A, "X-Legal-Entity-Id": ENTITY,
+      "Content-Type": "application/json", "X-Tenant-Id": TENANT, "X-Principal-Id": principal, "X-Legal-Entity-Id": ENTITY,
       "X-Request-Id": randomUUID(), "X-Correlation-ID": randomUUID(), "X-Source-Channel": "api",
       "X-Source-System": "e2e-payroll", "Idempotency-Key": randomUUID(), "X-Occurred-At": new Date().toISOString(),
     },
     body: JSON.stringify({ bearer_token: token, legal_entity_id: ENTITY }),
   }).then((r) => r.json());
-  bearer = ctx.envelope_jwt;
-  if (!bearer) throw new Error(`context resolve returned no envelope: ${JSON.stringify(ctx).slice(0, 300)}`);
-  // The signed principal must be the one the harness acts as for signed steps.
-  const sub = JSON.parse(Buffer.from(bearer.split(".")[1], "base64url").toString()).principal_id;
-  if (sub && sub !== A) throw new Error(`the login is principal ${sub}, but signed steps act as ${A}`);
+  const jwt = ctx.envelope_jwt;
+  if (!jwt) throw new Error(`context resolve returned no envelope: ${JSON.stringify(ctx).slice(0, 300)}`);
+  // The signed principal must be the one the harness acts as.
+  const sub = JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString()).principal_id;
+  if (sub && sub !== principal) throw new Error(`the login is principal ${sub}, expected ${principal}`);
+  bearers[principal] = jwt;
+}
+
+async function login() {
+  const env = process.env;
+  if (env.E2E_LOGIN_EMAIL && env.E2E_LOGIN_PASSWORD) await signIn(env.E2E_LOGIN_EMAIL, env.E2E_LOGIN_PASSWORD, A);
+  if (env.E2E_CHECKER_EMAIL && env.E2E_CHECKER_PASSWORD) await signIn(env.E2E_CHECKER_EMAIL, env.E2E_CHECKER_PASSWORD, B);
 }
 
 // ── Steps ──────────────────────────────────────────────────────────────────────
@@ -230,6 +237,26 @@ step("paying-account", async () => {
   }
 });
 
+step("signer-limits", async () => {
+  // DEMO signatory policy (D04 is the owner's): authority limits in authorization-svc for the two
+  // payroll approvers, 0 to 1,000,000 ${CURRENCY}, for payroll run approval on this entity.
+  // A limit is proposed by one person and approved by another (authorization-svc maker-checker).
+  const AZ = "http://127.0.0.1:8089/v1/admin/authority-limits";
+  const existing = (await call("GET", AZ, { auth: true, ok: [200] })).data;
+  const list = Array.isArray(existing) ? existing : existing.items ?? existing.data ?? existing.authority_limits ?? [];
+  for (const who of [C, D]) {
+    const live = list.find((l) => l.principal_id === who && l.authority_type === "PAYROLL_RUN_APPROVE" && ["ACTIVE", "APPROVED"].includes(l.status ?? l.state));
+    if (live) continue;
+    const made = await call("POST", AZ, {
+      as: A, auth: true,
+      body: { principal_id: who, authority_type: "PAYROLL_RUN_APPROVE", legal_entity_id: ENTITY, limit_kind: "MONETARY", currency: CURRENCY, lower_limit: "0", upper_limit: "1000000", reason_code: "DEMO_SIGNATORY_POLICY", purpose: "DEMO payroll run approval limit; replace with the owner's signatory policy (D04)" },
+      ok: [200, 201, 202],
+    });
+    const lim = made.data;
+    await call("POST", `${AZ}/${lim.authority_limit_id}/approve`, { as: B, auth: true, body: { expected_version: lim.version, reason_code: "DEMO_SIGNATORY_POLICY", purpose: "approve DEMO limit" }, headers: { "If-Match": String(lim.version) } });
+  }
+});
+
 step("run", async () => {
   const R = `${URL_.payroll}/v1/payroll/runs`;
   const run = await call("POST", R, {
@@ -237,6 +264,15 @@ step("run", async () => {
   });
   state.runId = run.data.run_id;
   await call("POST", `${R}/${state.runId}/calculate`, { body: {} });
+  // Two independent signers approve the exact calculation snapshot (neither created nor calculated it).
+  const snap = (await call("GET", `${R}/${state.runId}/approvals`)).data;
+  for (const who of [C, D]) {
+    await call("POST", `${R}/${state.runId}/approval`, {
+      as: who, headers: { "Idempotency-Key": `e2e-approve-${state.runId}-${who}` },
+      body: { decision: "APPROVE", expected_calculation_hash: snap.calculation_hash, reason: "Checked the register and totals (e2e demo)" },
+    });
+  }
+  state.approvals = (await call("GET", `${R}/${state.runId}/approvals`)).data;
   await call("POST", `${R}/${state.runId}/finalize`, { body: { confirmation_note: "e2e demo" } });
   const done = (await call("GET", `${R}/${state.runId}`)).data;
   state.runTotals = { status: done.status, gross: done.total_gross_pay, tax: done.total_tax_deductions, net: done.total_net_pay, employees: done.employee_count, currency: done.payment_currency };

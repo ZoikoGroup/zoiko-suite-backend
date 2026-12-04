@@ -40,6 +40,9 @@ type Config struct {
 	PolicyURL            string
 	PaymentAdapterURL    string
 	HighValueSignatures  int
+	// RequiredRunApprovals is how many independent signers approve a payroll run's calculation
+	// snapshot before it can be finalized (owner decision D04: 2).
+	RequiredRunApprovals int
 	GLPostingPrincipalID string
 	AccountingBook       string
 	PostingIntervalSecs  int
@@ -196,6 +199,7 @@ func Load() (*Config, error) {
 		RetentionRegistryURL:          env("RETENTION_REGISTRY_URL", "http://retention-registry-svc:8148"),
 		PaymentAdapterURL:             env("PAYMENT_INITIATION_ADAPTER_URL", "http://payment-initiation-adapter-svc:8162"),
 		HighValueSignatures:           envInt("PAYROLL_PAYMENT_HIGH_VALUE_SIGNATURES", 2),
+		RequiredRunApprovals:          envInt("PAYROLL_RUN_REQUIRED_APPROVALS", 2),
 		GLPostingPrincipalID:          env("GL_POSTING_PRINCIPAL_ID", "payroll-run-svc"),
 		AccountingBook:                env("PAYROLL_ACCOUNTING_BOOK", "PRIMARY"),
 		PostingIntervalSecs:           envInt("PAYROLL_POSTING_INTERVAL_SECONDS", 5),

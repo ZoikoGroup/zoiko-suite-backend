@@ -18,6 +18,11 @@ import (
 type PgStore struct {
 	pool *pgxpool.Pool
 
+	// requiredRunApprovals is how many independent signers a run's current calculation
+	// snapshot needs before it can be finalized (PAYROLL_RUN_REQUIRED_APPROVALS). Zero
+	// disables the check, which only tests that predate run approval use.
+	requiredRunApprovals int
+
 	// schema is applied as a transaction-local search_path on every withRLS
 	// transaction. Empty means the server default, which is what a
 	// database-per-service deployment wants.
@@ -140,6 +145,12 @@ func (s *PgStore) CreatePayrollRun(ctx context.Context, r *domain.PayrollRun) (c
 			return nil
 		}
 		created = true
+		if actor := ActorFromContext(ctx); actor != "" {
+			if _, err := tx.Exec(ctx, `UPDATE payroll_runs SET initiated_by = $1 WHERE run_id = $2 AND tenant_id = $3`,
+				actor, r.RunID, tenantID); err != nil {
+				return err
+			}
+		}
 		return enqueueRunEvent(ctx, tx, tenantID, r.RunID)
 	})
 	return created, err
@@ -261,7 +272,10 @@ func (s *PgStore) SaveCalculatedResults(ctx context.Context, runID string, total
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		// 1. Check run status (must not be COMPLETED)
 		var status string
-		err := tx.QueryRow(ctx, "SELECT status FROM payroll_runs WHERE run_id = $1 AND tenant_id = $2 FOR UPDATE", runID, tenantID).Scan(&status)
+		var calcVersion int
+		var currency *string
+		err := tx.QueryRow(ctx, "SELECT status, calculation_version, payment_currency FROM payroll_runs WHERE run_id = $1 AND tenant_id = $2 FOR UPDATE",
+			runID, tenantID).Scan(&status, &calcVersion, &currency)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.ErrPayrollRunNotFound
 		}
@@ -345,7 +359,24 @@ func (s *PgStore) SaveCalculatedResults(ctx context.Context, runID string, total
 			}
 		}
 
-		// 5. Update run summary totals
+		// 5. Update run summary totals and the calculation snapshot. Every calculation is a
+		// new snapshot (version + 1, hash of the totals and every slip), which voids any
+		// signature collected on the previous one.
+		digest := make([]domain.SlipDigestInput, 0, len(slips))
+		for _, sl := range slips {
+			digest = append(digest, domain.SlipDigestInput{EmployeeID: sl.EmployeeID, Gross: sl.GrossPay, Tax: sl.TaxWithheld,
+				Deductions: sl.BenefitsDeductions, Net: sl.NetPay, Currency: sl.Currency})
+		}
+		cur := ""
+		if currency != nil {
+			cur = *currency
+		}
+		nextVersion := calcVersion + 1
+		calcHash := domain.CalculationHash(runID, nextVersion, cur, totalGross, totalNet, totalTax, totalDeductions, len(slips), digest)
+		var calculatedBy *string
+		if actor := ActorFromContext(ctx); actor != "" {
+			calculatedBy = &actor
+		}
 		_, err = tx.Exec(ctx, `
 			UPDATE payroll_runs
 			SET status = 'CALCULATED',
@@ -354,9 +385,12 @@ func (s *PgStore) SaveCalculatedResults(ctx context.Context, runID string, total
 			    total_tax_deductions = $3,
 			    total_other_deductions = $4,
 			    employee_count = $5,
-			    updated_at = $6
+			    updated_at = $6,
+			    calculation_version = $9,
+			    calculation_hash = $10,
+			    processed_by = COALESCE($11, processed_by)
 			WHERE run_id = $7 AND tenant_id = $8
-		`, totalGross, totalNet, totalTax, totalDeductions, len(slips), time.Now().UTC(), runID, tenantID)
+		`, totalGross, totalNet, totalTax, totalDeductions, len(slips), time.Now().UTC(), runID, tenantID, nextVersion, calcHash, calculatedBy)
 		if err != nil {
 			return err
 		}
@@ -530,6 +564,11 @@ func (s *PgStore) FinalizePayrollRun(ctx context.Context, runID string, governan
 		}
 		if status != "CALCULATED" {
 			return domain.ErrRunNotCalculated
+		}
+		if s.requiredRunApprovals > 0 {
+			if err := requireRunApprovalsTx(ctx, tx, tenantID, runID, s.requiredRunApprovals); err != nil {
+				return err
+			}
 		}
 
 		now := time.Now().UTC()

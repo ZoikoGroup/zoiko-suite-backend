@@ -155,9 +155,42 @@ func (a *httpAuthzClient) checkAllowedLive(ctx context.Context, principalID, leg
 		"action_type":     actionType,
 	})
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/v1/authorize", bytes.NewReader(reqBody))
+	req, err := a.newAuthorizeRequest(ctx, principalID, legalEntityID, actionType, reqBody)
 	if err != nil {
 		return err
+	}
+
+	resp, err := a.client.Do(req)
+	if err != nil {
+		a.log.Error("failed to call authorization-svc", zap.Error(err))
+		return domain.ErrAuthzServiceUnavailable
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return domain.ErrAuthzServiceUnavailable
+	}
+
+	// authorization-svc's /v1/authorize always responds 200, and signals the
+	// actual decision via decision_outcome: "GRANTED" | "DENIED" — there is
+	// no "allowed" boolean field in its response.
+	var res struct {
+		DecisionOutcome string `json:"decision_outcome"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return err
+	}
+	if res.DecisionOutcome != "GRANTED" {
+		return domain.ErrAuthorizationDenied
+	}
+	return nil
+}
+
+// newAuthorizeRequest builds a POST /v1/authorize carrying the caller's request envelope.
+func (a *httpAuthzClient) newAuthorizeRequest(ctx context.Context, principalID, legalEntityID, actionType string, reqBody []byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/v1/authorize", bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
@@ -208,31 +241,50 @@ func (a *httpAuthzClient) checkAllowedLive(ctx context.Context, principalID, leg
 	// several actions, and each is a separate decision to record — a key of the
 	// request alone would make the second look like a replay of the first.
 	req.Header.Set("Idempotency-Key", requestID+":"+actionType)
+	return req, nil
+}
 
+// DecideSigner asks authorization-svc whether the principal may sign a payroll run for this
+// amount: its grant, delegated authority, authority limit for the amount and currency (a
+// missing limit is DENIED: authority_limit_required), and the own-object rule against the
+// run's preparer. Never cached: every signature is its own recorded decision.
+func (a *httpAuthzClient) DecideSigner(ctx context.Context, principalID, legalEntityID string, c handler.SignerCheck) (*handler.SignerDecision, error) {
+	attrs := map[string]string{
+		"amount": c.Amount, "currency": c.Currency, "authority_limit_required": "true",
+		"authority_type": c.AuthorityType, "preparer_id": c.PreparerID, "requestor_id": c.RequestorID,
+	}
+	body := map[string]any{
+		"principal_id": principalID, "legal_entity_id": legalEntityID, "action_type": c.Action, "attributes": attrs,
+	}
+	if c.ResourceOwner != "" {
+		body["resource_owner_principal_id"] = c.ResourceOwner
+	}
+	reqBody, _ := json.Marshal(body)
+	req, err := a.newAuthorizeRequest(ctx, principalID, legalEntityID, c.Action, reqBody)
+	if err != nil {
+		return nil, domain.ErrAuthzServiceUnavailable
+	}
 	resp, err := a.client.Do(req)
 	if err != nil {
 		a.log.Error("failed to call authorization-svc", zap.Error(err))
-		return domain.ErrAuthzServiceUnavailable
+		return nil, domain.ErrAuthzServiceUnavailable
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		return domain.ErrAuthzServiceUnavailable
+		return nil, domain.ErrAuthzServiceUnavailable
 	}
-
-	// authorization-svc's /v1/authorize always responds 200, and signals the
-	// actual decision via decision_outcome: "GRANTED" | "DENIED" — there is
-	// no "allowed" boolean field in its response.
 	var res struct {
-		DecisionOutcome string `json:"decision_outcome"`
+		DecisionOutcome  string   `json:"decision_outcome"`
+		DecisionBasis    string   `json:"decision_basis"`
+		AccessDecisionID string   `json:"access_decision_id"`
+		PolicySetVersion string   `json:"policy_set_version"`
+		ReasonCodes      []string `json:"reason_codes"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return err
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil || res.DecisionOutcome == "" {
+		return nil, domain.ErrAuthzServiceUnavailable
 	}
-	if res.DecisionOutcome != "GRANTED" {
-		return domain.ErrAuthorizationDenied
-	}
-	return nil
+	return &handler.SignerDecision{Outcome: res.DecisionOutcome, Basis: res.DecisionBasis, AccessDecisionID: res.AccessDecisionID,
+		PolicySetVersion: res.PolicySetVersion, ReasonCodes: res.ReasonCodes}, nil
 }
 
 func main() {
@@ -302,6 +354,7 @@ func main() {
 
 	// ── 4. Store, Kafka producer, clients ─────────────────────────────────────
 	pgStore := store.New(pool, cfg.DB.Schema)
+	pgStore.SetRequiredRunApprovals(cfg.RequiredRunApprovals)
 
 	// AllowAutoTopicCreation is required even though the broker itself has
 	// auto.create.topics.enable=true: segmentio/kafka-go's Writer defaults
@@ -412,6 +465,7 @@ func main() {
 	handler.RegisterWFPReconRoutes(r, handler.NewWFPRecon(pgStore, authzClient, paymentLookup, refresher, log))
 	handler.RegisterReadinessRoutes(r, handler.NewReadiness(pgStore, authzClient, log))
 	handler.RegisterRunAuditRoutes(r, handler.NewRunAudit(pgStore, authzClient, log))
+	handler.RegisterRunApprovalRoutes(r, handler.NewRunApproval(pgStore, authzClient, authzClient, log))
 	handler.RegisterCoverageRoutes(r, handler.NewCoverage(pgStore, authzClient, log))
 
 	// WFP events are written to wfp_outbox in the transaction that changes state
