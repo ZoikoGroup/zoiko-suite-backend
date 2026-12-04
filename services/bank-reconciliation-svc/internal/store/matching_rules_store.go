@@ -40,11 +40,11 @@ func scanRuleVersion(row pgx.Row) (*domain.MatchingRuleVersion, error) {
 		&v.EffectiveFrom, &v.Reason, &v.CreatedBy, &v.CreatedAt, &v.ApprovedBy, &v.ApprovedAt); err != nil {
 		return nil, err
 	}
-	rules, err := domain.ParseMatchingRules(raw)
+	rules, err := domain.ParseStoredMatchingRules(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%w (version %s: %v)", domain.ErrMatchingRulesIntegrity, v.RuleVersionID, err)
 	}
-	digest, err := rules.Digest()
+	digest, err := rules.StoredDigest()
 	if err != nil || digest != strings.TrimSpace(v.RulesSHA256) {
 		return nil, fmt.Errorf("%w (version %s)", domain.ErrMatchingRulesIntegrity, v.RuleVersionID)
 	}
@@ -209,6 +209,11 @@ func (s *PgStore) ApproveMatchingRuleVersion(ctx context.Context, tenantID, rule
 		}
 		if v.CreatedBy == principal {
 			return domain.ErrMatchingRuleSelfApproval
+		}
+		// A draft written under an older validator is held to the current
+		// rules before it can become approved (and then immutable).
+		if err := v.Rules.Validate(); err != nil {
+			return err
 		}
 		approved, err := scanRuleVersion(tx.QueryRow(ctx, `
 			UPDATE matching_rule_versions SET approved_by = $3, approved_at = now()

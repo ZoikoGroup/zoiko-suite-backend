@@ -1057,7 +1057,11 @@ unchanged by this fix.
   or PROPOSE per pass; ambiguity always LEAVE_UNMATCHED; a tolerance pass can only PROPOSE, ZS-CONTROL-001 invariant
   5) with a SHA-256 of their canonical form, re-verified on every load: a document that no longer hashes to its seal
   is refused (`matching_rules_integrity`), never used. The pattern is DATA-07's governance; its algorithm is not
-  inherited. A tolerance is referenced by metric and context and holds no value.
+  inherited. A tolerance is referenced by metric and context and holds no value. **An EXACT_AMOUNT_DATE pass can
+  only PROPOSE** (2026-12-04, ADR-BR04-03: amount and date are not an authoritative key). Validation refuses CONFIRM
+  on it, a draft that has it cannot be approved, and execution bounds the pass to PROPOSE
+  (`MatchingPass.EffectiveAction`) whatever an already-approved version says: approved versions are immutable and
+  digest-sealed, so such a version still loads and verifies (`ParseStoredMatchingRules`) but cannot confirm a match.
 - **B38. A run is pinned once, before it is frozen, to what was in force (BR-04a).** `POST
   /v1/reconciliation-runs/{id}/bind-matching-rules`: the pin records the exact version and digest, the pin date, and
   (only when a pass references one) the governed tolerance copied with its provenance: policy id and version, metric,

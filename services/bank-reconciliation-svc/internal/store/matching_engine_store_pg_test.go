@@ -43,10 +43,18 @@ type efx struct {
 }
 
 func newEFX(t *testing.T, rulesDoc string) *efx {
+	return newEFXFrom(t, func(x *rfx) (*domain.MatchingRuleSet, *domain.MatchingRuleVersion) {
+		return x.approvedSet("engine", rulesDoc)
+	})
+}
+
+// newEFXFrom is newEFX with the rule set made by mk (a test may need one the
+// service itself would no longer let it publish).
+func newEFXFrom(t *testing.T, mk func(x *rfx) (*domain.MatchingRuleSet, *domain.MatchingRuleVersion)) *efx {
 	sc := newScenario(t, 0, "0", "0")
 	res := &fakeResolver{}
 	x := &rfx{t: t, st: ruleStore(res), res: res, tenant: sc.tenantID, entity: sc.leID, ctx: sc.ctx}
-	set, v := x.approvedSet("engine", rulesDoc)
+	set, v := mk(x)
 	pin, _, err := x.bind(sc.run.RunID, set.RuleSetID)
 	require.NoError(t, err)
 

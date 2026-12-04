@@ -160,7 +160,9 @@ func (s *PgStore) recordEngineMatchTx(ctx context.Context, tx pgx.Tx, tenantID, 
 		return nil, false, domain.ErrEngineMatchInvalid
 	}
 	groupStatus := domain.MatchGroupConfirmed
-	if pass.Action == domain.PassActionPropose {
+	// The pass's EFFECTIVE action, not its text: a version approved before
+	// amount-and-date passes were restricted to PROPOSE still cannot confirm.
+	if pass.EffectiveAction() == domain.PassActionPropose {
 		groupStatus = domain.MatchGroupProposed
 	}
 

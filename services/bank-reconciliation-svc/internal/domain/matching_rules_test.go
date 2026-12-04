@@ -20,15 +20,15 @@ import (
 const validRules = `{"schema":1,"passes":[
   {"id":"DUPLICATES","kind":"DUPLICATES"},
   {"id":"EXACT_KEY","kind":"EXACT_KEY","action":"CONFIRM","key":["reference","amount","currency"]},
-  {"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"CONFIRM"},
+  {"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"PROPOSE"},
   {"id":"DATE_TOLERANCE","kind":"DATE_TOLERANCE","action":"PROPOSE",
    "tolerance":{"source":"financial-control-svc","metric":"RECONCILIATION_CANDIDATE_DATE_MATCH","context":"BANK_RECONCILIATION_MATCHING"}}
  ],"ambiguity":"LEAVE_UNMATCHED"}`
 
 // Computed independently of this code (SHA-256 of the canonical encoding
 // below, in Python): the recipe is a contract, not whatever the encoder emits.
-const validRulesCanonical = `{"schema":1,"passes":[{"id":"DUPLICATES","kind":"DUPLICATES"},{"id":"EXACT_KEY","kind":"EXACT_KEY","action":"CONFIRM","key":["amount","currency","reference"]},{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"CONFIRM"},{"id":"DATE_TOLERANCE","kind":"DATE_TOLERANCE","action":"PROPOSE","tolerance":{"source":"financial-control-svc","metric":"RECONCILIATION_CANDIDATE_DATE_MATCH","context":"BANK_RECONCILIATION_MATCHING"}}],"ambiguity":"LEAVE_UNMATCHED"}`
-const validRulesDigest = "d455b86767849697943b84724046b2698b9b3ef39a9c54ec5a40fd0f3fea0ce4"
+const validRulesCanonical = `{"schema":1,"passes":[{"id":"DUPLICATES","kind":"DUPLICATES"},{"id":"EXACT_KEY","kind":"EXACT_KEY","action":"CONFIRM","key":["amount","currency","reference"]},{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"PROPOSE"},{"id":"DATE_TOLERANCE","kind":"DATE_TOLERANCE","action":"PROPOSE","tolerance":{"source":"financial-control-svc","metric":"RECONCILIATION_CANDIDATE_DATE_MATCH","context":"BANK_RECONCILIATION_MATCHING"}}],"ambiguity":"LEAVE_UNMATCHED"}`
+const validRulesDigest = "d33a0903233af217cc317081a4903a49f53cc515bf0beff151c9b826586e7bfc"
 
 func mustParse(t *testing.T, doc string) domain.MatchingRules {
 	t.Helper()
@@ -57,7 +57,7 @@ func TestParseMatchingRules_ValidDocument(t *testing.T) {
 		t.Fatal("an unknown pass must not be found")
 	}
 
-	exactOnly := mustParse(t, `{"schema":1,"passes":[{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"CONFIRM"}],"ambiguity":"LEAVE_UNMATCHED"}`)
+	exactOnly := mustParse(t, `{"schema":1,"passes":[{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"PROPOSE"}],"ambiguity":"LEAVE_UNMATCHED"}`)
 	if exactOnly.UsesTolerance() {
 		t.Fatal("an exact-only rule set needs no tolerance (and so no financial-control)")
 	}
@@ -66,13 +66,13 @@ func TestParseMatchingRules_ValidDocument(t *testing.T) {
 // Each of these is refused, and refused as a matching-rules problem.
 func TestParseMatchingRules_RefusesInvalidDocuments(t *testing.T) {
 	tol := `"tolerance":{"source":"financial-control-svc","metric":"M_ONE","context":"BANK_RECONCILIATION_MATCHING"}`
-	ok := `{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"CONFIRM"}`
+	ok := `{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"PROPOSE"}`
 	wrap := func(passes string) string {
 		return `{"schema":1,"passes":[` + passes + `],"ambiguity":"LEAVE_UNMATCHED"}`
 	}
 	many := make([]string, 9)
 	for i := range many {
-		many[i] = `{"id":"P` + string(rune('A'+i)) + `","kind":"EXACT_AMOUNT_DATE","action":"CONFIRM"}`
+		many[i] = `{"id":"P` + string(rune('A'+i)) + `","kind":"EXACT_AMOUNT_DATE","action":"PROPOSE"}`
 	}
 	cases := map[string]string{
 		"empty":                              ``,
@@ -84,9 +84,9 @@ func TestParseMatchingRules_RefusesInvalidDocuments(t *testing.T) {
 		"too many passes":                    wrap(strings.Join(many, ",")),
 		"only duplicates":                    wrap(`{"id":"DUPLICATES","kind":"DUPLICATES"}`),
 		"duplicate pass id":                  wrap(ok + `,` + ok),
-		"lower-case pass id":                 wrap(`{"id":"exact","kind":"EXACT_AMOUNT_DATE","action":"CONFIRM"}`),
+		"lower-case pass id":                 wrap(`{"id":"exact","kind":"EXACT_AMOUNT_DATE","action":"PROPOSE"}`),
 		"unknown kind":                       wrap(`{"id":"FUZZY","kind":"FUZZY_MATCH","action":"CONFIRM"}`),
-		"unknown field":                      wrap(`{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"CONFIRM","score":0.9}`),
+		"unknown field":                      wrap(`{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"PROPOSE","score":0.9}`),
 		"missing ambiguity":                  `{"schema":1,"passes":[` + ok + `]}`,
 		"first-candidate pick":               `{"schema":1,"passes":[` + ok + `],"ambiguity":"FIRST_CANDIDATE"}`,
 		"duplicates with action":             wrap(`{"id":"DUPLICATES","kind":"DUPLICATES","action":"CONFIRM"},` + ok),
@@ -98,8 +98,8 @@ func TestParseMatchingRules_RefusesInvalidDocuments(t *testing.T) {
 		"key with unknown field":             wrap(`{"id":"K","kind":"EXACT_KEY","action":"CONFIRM","key":["reference","amount","currency","memo"]}`),
 		"key with duplicate":                 wrap(`{"id":"K","kind":"EXACT_KEY","action":"CONFIRM","key":["reference","amount","currency","amount"]}`),
 		"exact key missing key":              wrap(`{"id":"K","kind":"EXACT_KEY","action":"CONFIRM"}`),
-		"amount-date with key":               wrap(`{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"CONFIRM","key":["amount"]}`),
-		"exact with tolerance":               wrap(`{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"CONFIRM",` + tol + `}`),
+		"amount-date with key":               wrap(`{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"PROPOSE","key":["amount"]}`),
+		"exact with tolerance":               wrap(`{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"PROPOSE",` + tol + `}`),
 		"tolerance pass confirms":            wrap(`{"id":"D","kind":"DATE_TOLERANCE","action":"CONFIRM",` + tol + `}`),
 		"tolerance without action":           wrap(`{"id":"D","kind":"DATE_TOLERANCE",` + tol + `}`),
 		"tolerance pass without a reference": wrap(`{"id":"D","kind":"DATE_TOLERANCE","action":"PROPOSE"}`),
@@ -146,7 +146,7 @@ func TestMatchingRules_DigestIsAboutMeaningNotFormatting(t *testing.T) {
 	reordered := `{"ambiguity":"LEAVE_UNMATCHED","passes":[
 	  {"kind":"DUPLICATES","id":"DUPLICATES"},
 	  {"key":["currency","reference","amount"],"action":"CONFIRM","kind":"EXACT_KEY","id":"EXACT_KEY"},
-	  {"action":"CONFIRM","kind":"EXACT_AMOUNT_DATE","id":"EXACT_AMOUNT_DATE"},
+	  {"action":"PROPOSE","kind":"EXACT_AMOUNT_DATE","id":"EXACT_AMOUNT_DATE"},
 	  {"tolerance":{"context":"BANK_RECONCILIATION_MATCHING","metric":"RECONCILIATION_CANDIDATE_DATE_MATCH","source":"financial-control-svc"},
 	   "action":"PROPOSE","kind":"DATE_TOLERANCE","id":"DATE_TOLERANCE"}],"schema":1}`
 	if d, _ := mustParse(t, reordered).Digest(); d != base {
@@ -154,8 +154,8 @@ func TestMatchingRules_DigestIsAboutMeaningNotFormatting(t *testing.T) {
 	}
 
 	changed := map[string]string{
-		"pass order": strings.Replace(strings.Replace(validRules, `{"id":"EXACT_KEY"`, `{"id":"TMP"`, 1), `{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"CONFIRM"},`, ``, 1),
-		"action":     strings.Replace(validRules, `"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"CONFIRM"`, `"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"PROPOSE"`, 1),
+		"pass order": strings.Replace(strings.Replace(validRules, `{"id":"EXACT_KEY"`, `{"id":"TMP"`, 1), `{"id":"EXACT_AMOUNT_DATE","kind":"EXACT_AMOUNT_DATE","action":"PROPOSE"},`, ``, 1),
+		"action":     strings.Replace(validRules, `"id":"EXACT_KEY","kind":"EXACT_KEY","action":"CONFIRM"`, `"id":"EXACT_KEY","kind":"EXACT_KEY","action":"PROPOSE"`, 1),
 		"metric":     strings.Replace(validRules, `RECONCILIATION_CANDIDATE_DATE_MATCH`, `RECONCILIATION_OTHER_METRIC`, 1),
 		"pass id":    strings.Replace(validRules, `"id":"EXACT_AMOUNT_DATE"`, `"id":"EXACT_AMT_DATE"`, 1),
 		"key set":    strings.Replace(validRules, `["reference","amount","currency"]`, `["reference","amount","currency","date"]`, 1),

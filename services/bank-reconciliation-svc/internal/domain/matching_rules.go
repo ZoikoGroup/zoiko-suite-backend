@@ -81,6 +81,18 @@ func ConfidenceClassFor(kind PassKind) (string, bool) {
 	return "", false
 }
 
+// EffectiveAction is what a pass may actually do with a unique candidate,
+// whatever its text says: an EXACT_AMOUNT_DATE pass can only PROPOSE, and so
+// can a tolerance pass. It is applied at execution, so a version approved
+// before the validator forbade CONFIRM (immutable, digest-sealed) cannot
+// confirm a match. Nothing a caller supplies enters it.
+func (p MatchingPass) EffectiveAction() PassAction {
+	if p.Kind == PassExactAmountDate || p.Kind == PassDateTolerance {
+		return PassActionPropose
+	}
+	return p.Action
+}
+
 // ToleranceRef names the governed tolerance a pass depends on. No value.
 type ToleranceRef struct {
 	Source  string `json:"source"`
@@ -122,6 +134,35 @@ func invalidRules(format string, a ...any) error {
 // field (an inline tolerance value, a score, anything not in the schema) is
 // refused, as is anything after the document.
 func ParseMatchingRules(raw []byte) (MatchingRules, error) {
+	r, err := decodeRules(raw)
+	if err != nil {
+		return MatchingRules{}, err
+	}
+	if err := r.Validate(); err != nil {
+		return MatchingRules{}, err
+	}
+	return r, nil
+}
+
+// ParseStoredMatchingRules is ParseMatchingRules for a document already
+// stored: it checks the document's structure but not the policy rules added
+// after it may have been approved (today: an EXACT_AMOUNT_DATE pass cannot
+// CONFIRM). An approved version is immutable and digest-sealed, so a version
+// approved under an older validator must still load and verify; what it may
+// do is bounded at execution by MatchingPass.EffectiveAction, not by
+// rewriting it. New documents are never parsed with this.
+func ParseStoredMatchingRules(raw []byte) (MatchingRules, error) {
+	r, err := decodeRules(raw)
+	if err != nil {
+		return MatchingRules{}, err
+	}
+	if err := r.validate(false); err != nil {
+		return MatchingRules{}, err
+	}
+	return r, nil
+}
+
+func decodeRules(raw []byte) (MatchingRules, error) {
 	var r MatchingRules
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -131,14 +172,16 @@ func ParseMatchingRules(raw []byte) (MatchingRules, error) {
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return MatchingRules{}, invalidRules("unexpected content after the document")
 	}
-	if err := r.Validate(); err != nil {
-		return MatchingRules{}, err
-	}
 	return r, nil
 }
 
 // Validate checks every rule of the document. Errors wrap ErrInvalidMatchingRules.
-func (r MatchingRules) Validate() error {
+func (r MatchingRules) Validate() error { return r.validate(true) }
+
+// validate checks the document. current adds the policy rules that apply to
+// documents written now (see ParseStoredMatchingRules); the structural rules
+// apply always.
+func (r MatchingRules) validate(current bool) error {
 	if r.Schema != MatchingRulesSchema {
 		return invalidRules("schema must be %d", MatchingRulesSchema)
 	}
@@ -161,7 +204,7 @@ func (r MatchingRules) Validate() error {
 		if p.Kind != PassDuplicates {
 			matchingPasses++
 		}
-		if err := p.validate(); err != nil {
+		if err := p.validate(current); err != nil {
 			return err
 		}
 		if p.Kind == PassDateTolerance {
@@ -177,7 +220,7 @@ func (r MatchingRules) Validate() error {
 	return nil
 }
 
-func (p MatchingPass) validate() error {
+func (p MatchingPass) validate(current bool) error {
 	switch p.Kind {
 	case PassDuplicates:
 		if p.Action != "" || len(p.Key) != 0 || p.Tolerance != nil {
@@ -210,6 +253,12 @@ func (p MatchingPass) validate() error {
 	case PassExactAmountDate:
 		if err := validateAction(p); err != nil {
 			return err
+		}
+		// Amount and date alone is not an authoritative key: no stable
+		// reference is shared between a bank line and a ledger cash posting
+		// (ADR-BR04-02/03), so such a pass can only propose to a human.
+		if current && p.Action != PassActionPropose {
+			return invalidRules("pass %s: an %s pass can only %s (amount and date are not an authoritative key; a human confirms)", p.ID, PassExactAmountDate, PassActionPropose)
 		}
 		if len(p.Key) != 0 || p.Tolerance != nil {
 			return invalidRules("pass %s: %s takes no key or tolerance", p.ID, PassExactAmountDate)
@@ -300,8 +349,16 @@ func (r MatchingRules) canonical() MatchingRules {
 // run pins and what a match records, and it is re-verified whenever a rule
 // version is loaded: a stored document that no longer hashes to its sealed
 // digest is an integrity failure, never silently used.
-func (r MatchingRules) Digest() (string, error) {
-	if err := r.Validate(); err != nil {
+func (r MatchingRules) Digest() (string, error) { return r.digest(true) }
+
+// StoredDigest is Digest for a stored document (see ParseStoredMatchingRules):
+// the same canonical encoding and hash, without the policy rules added since it
+// was approved, so a historical approved version still verifies against its
+// sealed digest. Never used to seal a new version.
+func (r MatchingRules) StoredDigest() (string, error) { return r.digest(false) }
+
+func (r MatchingRules) digest(current bool) (string, error) {
+	if err := r.validate(current); err != nil {
 		return "", err
 	}
 	b, err := json.Marshal(r.canonical())
