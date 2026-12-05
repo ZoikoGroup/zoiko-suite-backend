@@ -410,6 +410,74 @@ $BUNDLES = @(
         Actions = @("PERIOD_CLOSE_CONFIG", "PERIOD_CLOSE_VIEW", "PERIOD_CLOSE_INITIATE")
     },
     @{
+        # general-ledger-svc's journal approval lifecycle and accounting kernel (ACC-01..ACC-16). The approval half of
+        # each pair (approve, reject, certify, sign, seal, override) is NOT here: it is on ACC_CHECKER below, held by
+        # the SoD approver only, so the maker/checker split is demonstrable. The service's own identity checks
+        # (approver != preparer, etc.) remain the real control.
+        Code    = "GL_KERNEL_OPERATOR"
+        Service = "general-ledger-svc"
+        Actions = @(
+            "GL_JOURNAL_AMEND", "GL_JOURNAL_SUBMIT", "GL_JOURNAL_CORRECT", "GL_JOURNAL_POST_REQUEST",
+            "GL_JOURNAL_WITHDRAW", "GL_RECURRING_MANAGE", "GL_RECURRING_GENERATE", "GL_TRIAL_BALANCE_COMPILE",
+            "GL_TRIAL_BALANCE_VIEW", "GL_TRIAL_BALANCE_VALIDATE", "GL_TRIAL_BALANCE_EXPORT", "GL_SHADOW_LEDGER_COMPARE",
+            "GL_SHADOW_LEDGER_READ", "GL_LEDGER_QUERY",
+            "GL_PERIOD_READ", "GL_CLOSE_EVIDENCE_READ", "GL_CLOSE_REVIEW_POSTING", "GL_BOOK_READ", "GL_BOOK_MANAGE", "GL_DIMENSION_READ", "GL_DIMENSION_MANAGE",
+            "GL_EVENT_READ", "GL_EVENT_REGISTER", "GL_RULE_READ", "GL_RULE_MANAGE", "GL_POSTING_VIEW",
+            "GL_POSTING_EVALUATE", "GL_POSTING_EXECUTE", "GL_POSTING_REPROCESS", "GL_POSTING_REVERSE",
+            "GL_FX_RATE_READ", "GL_FX_RATE_MANAGE", "GL_REVALUATION_READ", "GL_REVALUATION_RUN",
+            "GL_ALLOCATION_READ", "GL_ALLOCATION_MANAGE", "GL_ALLOCATION_RUN", "GL_CONSOLIDATION_READ",
+            "GL_CONSOLIDATION_MANAGE", "GL_CONSOLIDATION_RUN", "GL_RECON_READ", "GL_RECON_RUN", "GL_RECON_RESOLVE",
+            "GL_RECON_TOLERANCE_MANAGE", "GL_SNAPSHOT_READ", "GL_MIGRATION_READ", "GL_MIGRATION_STAGE",
+            "GL_MIGRATION_RECONCILE", "GL_LEDGER_REBUILD_BALANCES"
+        )
+    },
+    @{
+        # general-ledger-svc chart of accounts and account mapping (ACC-01/ACC-02), maker side.
+        Code    = "COA_OPERATOR"
+        Service = "general-ledger-svc"
+        Actions = @(
+            "COA_ACCOUNT_VIEW", "COA_ACCOUNT_CREATE", "COA_ACCOUNT_AMEND", "COA_ACCOUNT_ACTIVATE",
+            "COA_ACCOUNT_DEACTIVATE", "COA_ACCOUNT_REPARENT", "COA_MAPPING_VIEW", "COA_MAPPING_CREATE",
+            "COA_MAPPING_SET", "COA_MAPPING_SUPERSEDE"
+        )
+    },
+    @{
+        # financial-close-svc beyond the period register: reopen requests, accruals, prepayments, allocations, FX
+        # revaluation, lineage, snapshots and subledger controls (maker side; approvals are on ACC_CHECKER).
+        Code    = "CLOSE_OPERATIONS"
+        Service = "financial-close-svc"
+        Actions = @(
+            "PERIOD_REOPEN", "ACCRUAL_CREATE", "ACCRUAL_AMEND", "ACCRUAL_CANCEL", "ACCRUAL_RECOGNIZE",
+            "ACCRUAL_RECOGNITION_REVERSE", "ACCRUAL_VIEW", "PREPAYMENT_CREATE", "PREPAYMENT_MODIFY",
+            "PREPAYMENT_RECOGNIZE", "PREPAYMENT_TERMINATE", "PREPAYMENT_VIEW", "ALLOCATION_RULE_CREATE",
+            "ALLOCATION_RULE_SUPERSEDE", "ALLOCATION_EXECUTE", "ALLOCATION_VIEW", "FX_REVALUATION_START",
+            "FX_REVALUATION_VIEW", "FX_REVALUATION_POST", "LINEAGE_VIEW", "LINEAGE_VERIFY_PATH", "LINEAGE_REBUILD",
+            "LINEAGE_QUARANTINE", "SNAPSHOT_CREATE", "SNAPSHOT_VIEW", "SNAPSHOT_VERIFY", "SNAPSHOT_SEAL",
+            "SUBLEDGER_CONTROL_RUN", "SUBLEDGER_CONTROL_VIEW", "SUBLEDGER_CONTROL_RESOLVE"
+        )
+    },
+    @{
+        # treasury-svc BNK-01/08/09/10, maker side (publishing, verification and transfer approval are on
+        # ACC_CHECKER).
+        Code    = "TREASURY_OPERATIONS"
+        Service = "treasury-svc"
+        Actions = @(
+            "TREASURY_POSITIONS_VIEW", "TREASURY_ACCOUNT_REGISTER", "BANK_ACCOUNT_MANAGE",
+            "BANK_ACCOUNT_VIEW_MASKED", "TREASURY_CASH_POSITION_CALCULATE", "TREASURY_FX_EXPOSURE_CALCULATE",
+            "TREASURY_FX_RATE_RECORD", "TREASURY_THRESHOLD_SET", "TREASURY_TRANSFER_INITIATE",
+            "TREASURY_TRANSFER_MODIFY", "TREASURY_TRANSFER_RESOLVE"
+        )
+    },
+    @{
+        # tenant-entity-registry-svc REF-03 exchange rates: register sources and ingest observations. Approving a rate
+        # set is ACC_CHECKER's (REF-03: the rate source operator cannot approve an exceptional rate).
+        Code    = "REF03_FX_OPERATOR"
+        Service = "tenant-entity-registry-svc"
+        Actions = @(
+            "FX_SOURCE_MANAGE", "FX_OBSERVATION_INGEST", "FX_OBSERVATION_SUPERSEDE"
+        )
+    },
+    @{
         # financial-control-svc (ZS-CONTROL-001). DEFINE / APPROVE_RULE / EXECUTE / CERTIFY /
         # EXCEPTION_WAIVE / REPERFORM / REVOKE are deliberately separate actions: a real tenant
         # should grant them through separate roles. The service itself also refuses a certifier
@@ -1444,6 +1512,54 @@ function Invoke-Authz {
     }
 }
 
+# GET twin of Invoke-Authz, for the admin list endpoints.
+function Invoke-AuthzGet {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [string] $Actor = $PRINCIPAL_ID
+    )
+    $headers = New-AuthzEnvelope -Path $Path -Actor $Actor
+    try {
+        $response = Invoke-WebRequest -Uri "$AUTHZ$Path" -Method GET -Headers $headers -UseBasicParsing -TimeoutSec 10
+        return @{ status = [int] $response.StatusCode; body = $response.Content | ConvertFrom-Json }
+    } catch {
+        $status = if ($_.Exception.Response) { [int] $_.Exception.Response.StatusCode.value__ } else { 0 }
+        $detail = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+        throw "GET $Path failed ($status): $detail"
+    }
+}
+
+# A role carrying an iam.* action is privileged (IAM_ADMIN_FULL is on CONSOLE_DEMO_OPERATOR), and so is any
+# assignment on the platform scope: authorization-svc then records the assignment PENDING_APPROVAL (GOV-12) unless the
+# caller holds iam.assignment.approve_privileged AT THE ASSIGNMENT'S SCOPE. Nothing approved those rows, so on a fresh
+# volume the demo role's legal-entity assignments stayed pending and the console held 0 of its legal-entity actions.
+#
+# This approves every pending assignment of the given principals with an independent checker: the first of the seed
+# admin, the approver and the demo principal that is neither the maker (assigned_by) nor the target. Idempotent: an
+# approved row is skipped, and a re-run on an old volume clears the rows earlier runs left pending.
+function Approve-PendingAssignments {
+    param([string[]] $Principals)
+    foreach ($target in $Principals) {
+        $list = Invoke-AuthzGet -Actor $SEED_ADMIN_ID -Path "/v1/admin/role-assignments?principal_id=$target"
+        # Test for an array first: on an array, $list.body.items is member enumeration -- an array of $nulls, which is
+        # truthy -- so the old "if ($body.items)" form silently turned every row into $null.
+        $rows = if ($list.body -is [array]) { $list.body } elseif ($null -ne $list.body.items) { $list.body.items } else { @() }
+        foreach ($a in @($rows)) {
+            if ($a.approval_status -ne "PENDING_APPROVAL") { continue }
+            $checker = @($SEED_ADMIN_ID, $APPROVER_ID, $PRINCIPAL_ID) |
+                Where-Object { $_ -ne $a.assigned_by -and $_ -ne $a.principal_id } | Select-Object -First 1
+            Write-Host "approve pending assignment $($a.principal_role_assignment_id) ($($a.role_id) to $target on $($a.legal_entity_id)) as $checker" -NoNewline
+            $decided = Invoke-Authz -Actor $checker -Path "/v1/admin/role-assignments/$($a.principal_role_assignment_id)/approve" -Body @{
+                # A privileged command needs reason_code or purpose (ZS-IAM-001 s16), and the version it decides.
+                reason_code      = "DEMO_SEED_BOOTSTRAP"
+                purpose          = "independent approval of a development grant made by the demo seed"
+                expected_version = $a.version
+            }
+            Write-Host "  -> $($decided.status) $($decided.body.approval_status)"
+        }
+    }
+}
+
 function Get-Decision {
     param(
         [Parameter(Mandatory)] [string] $Action,
@@ -1551,7 +1667,8 @@ if ($missing.Count -eq 0) {
     if ((Get-Decision -Action "iam.role.manage" -Scope $TENANT_ID).decision_outcome -ne "GRANTED" -or
         (Get-Decision -Action "iam.assignment.grant" -Scope $TENANT_ID -Principal $APPROVER_ID).decision_outcome -ne "GRANTED" -or
         (Get-Decision -Action "iam.permission_bundle.manage" -Scope $TENANT_ID -Principal $SEED_ADMIN_ID).decision_outcome -ne "GRANTED" -or
-        (Get-Decision -Action "iam.assignment.grant" -Scope $PLATFORM_SCOPE -Principal $SEED_ADMIN_ID).decision_outcome -ne "GRANTED") {
+        (Get-Decision -Action "iam.assignment.grant" -Scope $PLATFORM_SCOPE -Principal $SEED_ADMIN_ID).decision_outcome -ne "GRANTED" -or
+        (Get-Decision -Action "iam.assignment.approve_privileged" -Scope $LEGAL_ENTITY -Principal $SEED_ADMIN_ID).decision_outcome -ne "GRANTED") {
         Write-Host "0  bootstrap the IAM admin grant directly (the admin API refuses everyone until one exists)" -NoNewline
         $iamActions = ($BUNDLES | Where-Object { $_.Code -eq "IAM_ADMIN_FULL" }).Actions | ConvertTo-Json -Compress
         $sql = @"
@@ -1579,6 +1696,12 @@ INSERT INTO principal_role_assignments (principal_id, role_id, legal_entity_id, 
 SELECT '$SEED_ADMIN_ID', '$SEED_ADMIN_ROLE_ID', '$TENANT_ID', now() - interval '1 minute', 'seed-bootstrap'
 WHERE NOT EXISTS (SELECT 1 FROM principal_role_assignments
                   WHERE principal_id = '$SEED_ADMIN_ID' AND role_id = '$SEED_ADMIN_ROLE_ID' AND legal_entity_id = '$TENANT_ID');
+-- The legal entity too: a privileged assignment there is decided by a holder of
+-- iam.assignment.approve_privileged AT the legal entity (see Approve-PendingAssignments).
+INSERT INTO principal_role_assignments (principal_id, role_id, legal_entity_id, effective_from, assigned_by)
+SELECT '$SEED_ADMIN_ID', '$SEED_ADMIN_ROLE_ID', '$LEGAL_ENTITY', now() - interval '1 minute', 'seed-bootstrap'
+WHERE NOT EXISTS (SELECT 1 FROM principal_role_assignments
+                  WHERE principal_id = '$SEED_ADMIN_ID' AND role_id = '$SEED_ADMIN_ROLE_ID' AND legal_entity_id = '$LEGAL_ENTITY');
 -- Platform scope too: an assignment on the platform-scope entity can only be
 -- made by a holder of iam.assignment.grant AT platform scope.
 INSERT INTO principal_role_assignments (principal_id, role_id, legal_entity_id, effective_from, assigned_by)
@@ -1912,6 +2035,8 @@ try {
     }
 }
 
+Approve-PendingAssignments -Principals @($PRINCIPAL_ID, $APPROVER_ID)
+
 # Confirm through the same path the services use, rather than trusting that a
 # pile of 201s adds up to a working grant.
 Write-Host ""
@@ -2113,6 +2238,109 @@ foreach ($pair in $REF01_SOD_PAIRS) {
         Write-Host ("     maker/checker split holds for {0}" -f $pair[1]) -ForegroundColor Green
     }
 }
+
+# -- Accounting checker: the approval half of GL, close, treasury and REF-03 ------
+#
+# One role, held by the SoD approver only. Every action here is the decision on
+# work someone else prepared (approve, reject, certify, sign, seal, override,
+# publish, authorize), and the services refuse it from the preparer anyway; the
+# role keeps the demo maker from holding them at all, so a run proves the split
+# with two distinct principals, as REF05/REP-01 do. The maker side of each is in
+# $BUNDLES (GL_KERNEL_OPERATOR, COA_OPERATOR, CLOSE_OPERATIONS,
+# TREASURY_OPERATIONS, REF03_FX_OPERATOR). Actions copied from the action
+# constants in those services -- re-grep them before editing.
+$ACCOUNTING_CHECKER_ROLES = @(
+    @{
+        RoleId     = "88888888-8888-8888-8888-888888888885"
+        Code       = "ACC_CHECKER"
+        Name       = "Accounting Checker"
+        Principal  = $APPROVER_ID
+        BundleCode = "ACC_CHECKER"
+        Actions    = @(
+            "GL_JOURNAL_APPROVE", "GL_JOURNAL_REJECT", "GL_RULE_APPROVE", "GL_RULE_ACTIVATE", "GL_FX_RATE_APPROVE",
+            "GL_ALLOCATION_APPROVE", "GL_CONSOLIDATION_CERTIFY", "GL_RECON_APPROVE", "GL_SNAPSHOT_SIGN",
+            "GL_MIGRATION_APPROVE", "GL_MIGRATION_POST", "GL_PERIOD_SEAL", "GL_PERIOD_REOPEN",
+            "GL_SOFT_CLOSE_POSTING_OVERRIDE", "COA_ACCOUNT_CHANGE_APPROVE", "COA_MAPPING_APPROVE",
+            "COA_MAPPING_ACTIVATE", "COA_CONTROL_ACCOUNT_POSTING_OVERRIDE", "PERIOD_CLOSE_APPROVE",
+            "PERIOD_REOPEN_APPROVE", "PERIOD_CLOSE_EXCLUSION_APPROVE", "ACCRUAL_APPROVE", "PREPAYMENT_APPROVE",
+            "ALLOCATION_RULE_APPROVE", "FX_REVALUATION_APPROVE", "SNAPSHOT_CERTIFY", "SNAPSHOT_SUPERSEDE",
+            "SUBLEDGER_CONTROL_CERTIFY", "BANK_ACCOUNT_VERIFY", "BANK_ACCOUNT_CLOSE",
+            "TREASURY_CASH_POSITION_PUBLISH", "TREASURY_FX_EXPOSURE_PUBLISH", "TREASURY_TRANSFER_APPROVE",
+            "TREASURY_TRANSFER_AUTHORIZE", "TREASURY_TRANSFER_EXECUTE", "FX_RATE_SET_APPROVE", "FX_RATE_SET_CLOSE"
+        )
+    }
+)
+
+# Grant-MakerCheckerRoles creates each role, its bundle and its assignments (legal entity and platform scope) where
+# a probe finds a grant missing, approves what that leaves pending, then verifies every grant and that the demo
+# maker holds none of the checker-only actions. Failures are added to $failed, like the sections above.
+function Grant-MakerCheckerRoles {
+    param([array] $Roles, [string] $Label, [string[]] $CheckerOnly)
+    foreach ($r in $Roles) {
+        $roleMissing = @()
+        foreach ($action in $r.Actions) {
+            foreach ($scope in @($LEGAL_ENTITY, $PLATFORM_SCOPE)) {
+                $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+                    principal_id = $r.Principal; legal_entity_id = $scope; action_type = $action
+                }
+                if ($probe.body.decision_outcome -ne "GRANTED") { $roleMissing += "$action@$scope" }
+            }
+        }
+        if ($roleMissing.Count -eq 0) {
+            Write-Host "$($r.Code): already granted to $($r.Principal)" -ForegroundColor Green
+            continue
+        }
+        Write-Host "$($r.Code): $($roleMissing.Count) grants missing" -ForegroundColor Yellow
+        Write-Host "role $($r.Code)" -NoNewline
+        try {
+            $role = Invoke-Authz -Path "/v1/admin/roles" -Body @{
+                role_id = $r.RoleId; tenant_id = $TENANT_ID; role_code = $r.Code; role_name = $r.Name
+                role_scope_type = "LEGAL_ENTITY"; created_by_principal_id = $PRINCIPAL_ID
+            }
+            Write-Host "  -> $($role.status)"
+        } catch {
+            Write-Host "  -> already exists, or could not be created; continuing to the bundle" -ForegroundColor DarkGray
+        }
+        $bundle = Invoke-Authz -Path "/v1/admin/roles/$($r.RoleId)/permission-bundles" -Body @{
+            bundle_code = $r.BundleCode; permitted_actions = $r.Actions
+        }
+        Write-Host "bundle $($r.BundleCode)  -> $($bundle.status) [$($r.Actions.Count) actions]"
+        Add-Ref05Assignment -PrincipalId $r.Principal -RoleId $r.RoleId -Scope $LEGAL_ENTITY -Label "legal entity"
+        Add-Ref05Assignment -PrincipalId $r.Principal -RoleId $r.RoleId -Scope $PLATFORM_SCOPE -Label "platform scope"
+    }
+    Approve-PendingAssignments -Principals @($Roles | ForEach-Object { $_.Principal } | Sort-Object -Unique)
+
+    Write-Host "Verifying $Label roles:" -ForegroundColor Cyan
+    $roleFailures = 0
+    foreach ($r in $Roles) {
+        foreach ($action in $r.Actions) {
+            foreach ($scope in @($LEGAL_ENTITY, $PLATFORM_SCOPE)) {
+                $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+                    principal_id = $r.Principal; legal_entity_id = $scope; action_type = $action
+                }
+                if ($probe.body.decision_outcome -ne "GRANTED") {
+                    $script:failed += "$action ($($r.Code) on $scope)"; $roleFailures++
+                }
+            }
+        }
+    }
+    $makerHolds = @()
+    foreach ($action in $CheckerOnly) {
+        $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+            principal_id = $PRINCIPAL_ID; legal_entity_id = $LEGAL_ENTITY; action_type = $action
+        }
+        if ($probe.body.decision_outcome -eq "GRANTED") { $makerHolds += $action }
+    }
+    if ($makerHolds.Count -gt 0) {
+        $script:failed += "$PRINCIPAL_ID (the maker) unexpectedly holds checker-only actions: $($makerHolds -join ', ')"
+        Write-Host "     maker unexpectedly holds $($makerHolds -join ', ')" -ForegroundColor Red
+    }
+    if ($roleFailures -eq 0 -and $makerHolds.Count -eq 0) {
+        Write-Host ("     {0}: every grant in place; the maker holds none of the {1} checker-only actions" -f $Label, $CheckerOnly.Count) -ForegroundColor Green
+    }
+}
+
+Grant-MakerCheckerRoles -Roles $ACCOUNTING_CHECKER_ROLES -Label "accounting checker" -CheckerOnly $ACCOUNTING_CHECKER_ROLES[0].Actions
 
 # --- Token vault: who may see raw bank details (TOKEN_DETOKENIZE) -----------
 #

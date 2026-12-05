@@ -20,7 +20,13 @@ type AccountPostingsQuery struct {
 	LegalEntityID string
 	// PeriodEnd is the "YYYY-MM-DD" last day of period_id's month; empty
 	// means no date cut-off.
-	PeriodEnd     string
+	PeriodEnd string
+	// DateFrom / DateTo are an optional inclusive transaction-date window
+	// ("YYYY-MM-DD"; empty = unbounded), applied together with PeriodEnd.
+	// Added for bank-reconciliation-svc's book-side population (BR-02a), which
+	// needs one statement date's postings, not the account's whole history.
+	DateFrom      string
+	DateTo        string
 	AccountCodes  []string
 	NormalBalance string // DEBIT or CREDIT
 	Limit         int

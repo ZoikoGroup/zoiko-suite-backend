@@ -668,14 +668,16 @@ const (
 // endpoint at any stage, sealed or not (see migration 000010's doc
 // comment).
 type FinancialSnapshot struct {
-	SnapshotID              string     `json:"snapshot_id"`
-	TenantID                string     `json:"tenant_id"`
-	LegalEntityID           string     `json:"legal_entity_id"`
-	Purpose                 string     `json:"purpose"`
-	Content                 string     `json:"content"`
-	SourceReferences        string     `json:"source_references"`
-	ContentHash             *string    `json:"content_hash,omitempty"`
-	Signature               *string    `json:"signature,omitempty"`
+	SnapshotID       string  `json:"snapshot_id"`
+	TenantID         string  `json:"tenant_id"`
+	LegalEntityID    string  `json:"legal_entity_id"`
+	Purpose          string  `json:"purpose"`
+	Content          string  `json:"content"`
+	SourceReferences string  `json:"source_references"`
+	ContentHash      *string `json:"content_hash,omitempty"`
+	Signature        *string `json:"signature,omitempty"`
+	// SigningKeyID is the key that signed Signature (migration 000026); nil is the legacy HMAC key.
+	SigningKeyID            *string    `json:"signing_key_id,omitempty"`
 	HasUnresolvedExceptions bool       `json:"has_unresolved_exceptions"`
 	Status                  string     `json:"status"`
 	SupersededBySnapshotID  *string    `json:"superseded_by_snapshot_id,omitempty"`
@@ -694,6 +696,10 @@ type SnapshotIntegrityResult struct {
 	Verified   bool      `json:"verified"`
 	SnapshotID string    `json:"snapshot_id"`
 	CheckedAt  time.Time `json:"checked_at"`
+	// KeyRevoked: the key that signed the snapshot has been revoked, so its signature is not trusted (ACC-16
+	// negative path "signing key invalid/revoked"). The content is not reported as tampered.
+	KeyRevoked bool   `json:"key_revoked,omitempty"`
+	SigningKey string `json:"signing_key_id,omitempty"`
 }
 
 // SnapshotIntegrityFailure is what a failed VerifySnapshotIntegrity
@@ -919,6 +925,10 @@ type CloseEvidence struct {
 	RelianceManifest  string `json:"-"`
 	RelianceHash      string `json:"reliance_hash,omitempty"`
 	RelianceSignature string `json:"reliance_signature,omitempty"`
+
+	// SigningKeyID is the key that signed Signature and RelianceSignature (migration 000026); empty is the legacy HMAC
+	// key.
+	SigningKeyID string `json:"signing_key_id,omitempty"`
 }
 
 // CloseEvidenceView is a close's evidence as the API returns it: the stored
@@ -1016,14 +1026,18 @@ type errorString string
 func (e errorString) Error() string { return string(e) }
 
 var (
-	ErrFiscalPeriodNotFound        = errorString("fiscal period not found")
-	ErrPeriodAlreadyLocked         = errorString("fiscal period is already locked")
-	ErrStoreUnavailable            = errorString("financial close store unavailable")
-	ErrAuthorizationDenied         = errorString("authorization denied for financial close action")
-	ErrAuthzServiceUnavailable     = errorString("authorization-svc unavailable")
-	ErrIdentityMissing             = errorString("caller identity missing")
-	ErrReadinessChecksFailed       = errorString("period close blocked: unresolved balance sheet or ledger discrepancies")
-	ErrGLServiceUnavailable        = errorString("general-ledger-svc unavailable")
+	ErrFiscalPeriodNotFound    = errorString("fiscal period not found")
+	ErrPeriodAlreadyLocked     = errorString("fiscal period is already locked")
+	ErrStoreUnavailable        = errorString("financial close store unavailable")
+	ErrAuthorizationDenied     = errorString("authorization denied for financial close action")
+	ErrAuthzServiceUnavailable = errorString("authorization-svc unavailable")
+	ErrIdentityMissing         = errorString("caller identity missing")
+	ErrReadinessChecksFailed   = errorString("period close blocked: unresolved balance sheet or ledger discrepancies")
+	ErrGLServiceUnavailable    = errorString("general-ledger-svc unavailable")
+	ErrGLAccessDenied          = errorString("general-ledger-svc refused the request: the caller lacks the ledger permission for this step")
+	// ErrTrialBalanceMismatch: general-ledger-svc compiled the trial balance but it does not reconcile to the ledger at
+	// its watermark (ACC-15). Nothing is certified or signed from it (ACC-15 negative path 4).
+	ErrTrialBalanceMismatch        = errorString("the trial balance does not reconcile to the ledger at its watermark; nothing is certified from it")
 	ErrAPServiceUnavailable        = errorString("accounts-payable-svc unavailable")
 	ErrARServiceUnavailable        = errorString("accounts-receivable-svc unavailable")
 	ErrVaultServiceUnavailable     = errorString("document-vault-svc unavailable")

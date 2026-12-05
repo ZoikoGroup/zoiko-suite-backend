@@ -35,6 +35,9 @@ type FXStore interface {
 	// from. knownAt zero means now; otherwise the rate set live at that instant (a later correction is not seen).
 	// (nil, nil) when there is none.
 	GetApprovedFXComponent(ctx context.Context, base, quote string, typ domain.FXRateType, marketDate time.Time, setName string, knownAt time.Time) (*domain.FXComponent, error)
+	// GetLatestApprovedFXComponent is GetApprovedFXComponent for the latest market date in [notBefore, onOrBefore],
+	// from the sets live now. (nil, nil) when there is none.
+	GetLatestApprovedFXComponent(ctx context.Context, base, quote string, typ domain.FXRateType, onOrBefore, notBefore time.Time, setName string) (*domain.FXComponent, error)
 	ListFXRatesBySource(ctx context.Context, sourceID string, from, to time.Time, limit int, after string) ([]domain.FXObservation, string, error)
 }
 

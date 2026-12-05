@@ -521,13 +521,92 @@ trigger.
   - Buckets are hard-coded.
   - Rates are manually recorded with no source/type field: only pair, rate
     and effective time. The rate's ID stands in as `rate_version`.
+    *Addressed by A37 with `FX_RATE_SOURCE_MODE=registry`.*
   - The snapshot keeps no source-population hash ("Source population
     hashes").
   - Bucket order follows Go map iteration, so the stored JSON is not
     byte-reproducible.
 
-  *Why not fixed:* each source is a new integration, and the REF FX source
-  is a pre-production decision (§16).
+  *Why not fixed:* each source is a new integration. The REF FX source is
+  now built (A37); the others remain.
+- **A37. Exchange rates from REF-03 (`FX_RATE_SOURCE_MODE=registry`).**
+  BNK-10 resolves "approved spot/forward/reference rates" as server-resolved
+  context and depends on "REF FX"; REF-03 (tenant-entity-registry-svc) owns
+  exchange rates. In registry mode exposure is translated at REF-03's approved
+  **SPOT** rate (`internal/ref03`), read with
+  `GET /v1/fx/rates:latest?rate_type=SPOT&market_date=<today>&max_age_days=N`:
+  the direct pair, else the opposite pair inverted (as general-ledger-svc
+  does). `FX_RATE_MAX_AGE_DAYS` (default 31, 0-366) bounds how old a rate may
+  be used at all; a rate older than a day is still shown and flagged stale
+  (`FXRateStalenessThreshold`, now measured from REF-03's market date), as
+  BNK-10 requires ("stale FX rate used without warning" is the failure, not a
+  disclosed one).
+  - `rate_version` records `ref03:<observation_id>[:inverse]`. An observation
+    never changes, so this names the exact rate used. (The set is not in the
+    version: the column is VARCHAR(64).)
+  - `rate_used` is REF-03's rate rounded half away from zero to 8 decimals,
+    the column's precision (NUMERIC(20,8)); the unrounded rate is recoverable
+    from the observation. A rate that rounds to zero is not used.
+  - No rate in the window: 422 `fx_rate_not_recorded`, as before. REF-03 not
+    answering: 503 `fx_rate_source_unavailable`; never a fallback to
+    treasury's own `fx_rates`.
+  - `POST /v1/treasury/fx/rates` answers 409 `fx_rates_owned_by_ref03`: a rate
+    recorded here would never be used. Existing rows stay for the snapshots
+    that name them.
+  - Treasury has no rate types; SPOT is the type for a position's current
+    value. Forward rates are still not supported (A31).
+  - The REF-03 call carries the tenant and `X-Workload-Id: treasury-svc`, and
+    goes over treasury's mTLS identity when `AUTHZ_MTLS_ENABLED` and
+    `TENANT_REGISTRY_MTLS_URL` are set; outside local the registry's identity
+    gate refuses unverified callers. No caching: a corrected REF-03 rate set
+    applies from approval.
+- **A38. An unavailable AR, AP or obligations source read as an empty one —
+  closed 2026-11-28.** `GetLiquidityForecastData`, which FX exposure (view,
+  scenario, calculate, refresh) and the liquidity forecast are composed from,
+  skipped a source that was unreachable, answered anything but 200, or sent a
+  body that did not decode, and returned no error. So an AR outage read as
+  "no receivables": exposure was computed, and could be calculated into a
+  snapshot and published, with a falsely low figure. The failure lines forbid
+  exactly that — BNK-08 "if a critical source is stale/unavailable, view must
+  show stale/partial confidence and may block treasury decisions", BNK-10
+  "missing/stale material source ... reduces confidence/blocks publication" —
+  and the engineering contract's §24 allows a fallback "only if semantically
+  safe". It is the same rule A11 applied to bank balances, left unapplied on
+  this path. The callers already answered 503 (`upstream_dependency_unavailable`,
+  `forecast_failed`) on an error; they never received one.
+  - Each source now fails closed: unreachable, non-200 (including a misrouted
+    404) or an undecodable body is `ErrARServiceUnavailable` /
+    `ErrAPServiceUnavailable` / `ErrObligationsUnavailable`, and no partial
+    population is returned. A 200 with an empty list is a real empty
+    population and is kept.
+  - The response body is now always closed; it was left open on every
+    non-200, holding a connection per failed call.
+  - *Blocking, not labelled partial confidence.* Showing a partial result
+    with a confidence marker would need new snapshot fields and a policy for
+    what may be published; refusing satisfies "may block treasury decisions"
+    without either. Partial-confidence snapshots remain open.
+  - `GetOutstandingObligations` (effective cash, cash position) had the same
+    shape; closed in A39.
+  - *Tests:* `internal/clients/liquidity_test.go` (each source down, 404,
+    undecodable, unreachable; empty lists valid; all fail against the old
+    client); `internal/handler/liquidity_outage_test.go` (exposure, scenario
+    and snapshot calculation refused with nothing stored; forecast refused).
+- **A39. A 404 from obligations-svc read as "no obligations" — closed
+  2026-11-28.** `GetOutstandingObligations`, read by effective cash and the
+  cash-position calculation (BNK-08), answered a 404 with 0/0 and returned an
+  undecodable body as an untyped error. It returns 0/0 in any case today
+  (obligations-svc has no amount field: the V1 gap noted in the code), so no
+  figure changed. But a misrouted or missing obligations-svc let both views
+  proceed as if obligations had been checked, which BNK-08's failure line
+  forbids. It now uses the same fail-closed fetch as A38: unreachable, any
+  non-200 (404 included) or an undecodable body is
+  `ErrObligationsUnavailable`, and both callers already answer 503
+  `upstream_dependency_unavailable` on it, storing no snapshot. A 200 with an
+  empty list is a real "none".
+  - *Tests:* `internal/clients/liquidity_test.go`
+    (`TestOutstandingObligations_FailsClosed`: 404 and undecodable fail against
+    the old client); `internal/handler/liquidity_outage_test.go` (effective
+    cash and cash position refused, no snapshot stored).
 - **A32. Staleness frozen at calculation; refresh not atomic or scoped;
   lineage read unauthenticated — closed in this pass (aaaab68c).** These are
   the same defects as A10/A13. Staleness is now derived on every read from
@@ -716,3 +795,16 @@ These BNK-10 rules are met and verified in the code:
   - 8c90c0be (BNK-01: A1, A4)
   - 29baaaaf (BNK-08: A10–A13, A35)
   - aaaab68c (BNK-10: A29, A30, A32)
+
+## mTLS to tenant-entity-registry-svc (2026-11-28)
+
+REF-03 rate reads can go to the registry's mTLS listener with this service's own
+client identity. The identity is provisioned from mtls-management-svc with the
+service's bootstrap token (`MTLS_BOOTSTRAP_TOKEN_PATH`, header
+`X-Mtls-Bootstrap-Token`, register M-01): the earlier client sent no token and
+would have been refused. It is provisioned when `AUTHZ_MTLS_ENABLED` is on, or
+when `TENANT_REGISTRY_MTLS_URL` is set and `FX_RATE_SOURCE_MODE` is not `off`;
+failing to provision then stops the service. docker-compose sets the mTLS URL,
+the token volume (`mtls-bootstrap-keygen` issues the token) and adds the
+service to the registry's `MTLS_ALLOWED_CLIENTS`; with rates `off` nothing
+changes at boot. Test: `internal/mtls/bootstrap_test.go`.

@@ -1,0 +1,38 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.accounting.kernel.trial-balance.mismatch-detected (general-ledger-svc, schema 1.0.0): a trial balance dataset did not reconcile to the ledger at its watermark; the reconciliation is recorded and the dataset cannot be certified (ACC-15 TrialBalanceMismatchDetected).",
+  "properties": {
+    "trial_balance_snapshot_id": {
+      "type": "string"
+    },
+    "legal_entity_id": {
+      "type": "string"
+    },
+    "fiscal_period": {
+      "type": "string"
+    },
+    "ledger_entry_watermark": {
+      "type": "integer"
+    },
+    "difference_count": {
+      "type": "integer"
+    },
+    "ledger_total_debit": {
+      "type": "string",
+      "description": "A decimal amount, as a string."
+    },
+    "ledger_total_credit": {
+      "type": "string",
+      "description": "A decimal amount, as a string."
+    }
+  },
+  "required": [
+    "difference_count",
+    "fiscal_period",
+    "ledger_entry_watermark",
+    "ledger_total_credit",
+    "ledger_total_debit",
+    "legal_entity_id",
+    "trial_balance_snapshot_id"
+  ],
+  "type": "object"
+}

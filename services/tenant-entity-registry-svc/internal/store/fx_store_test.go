@@ -217,3 +217,61 @@ func TestFX_ApprovingASetIsIndependentForExceptionalRates(t *testing.T) {
 	assert.Equal(t, 1, f.count(t, `SELECT count(*) FROM event_outbox WHERE event_type = 'fx.rate.approved' AND tenant_id = $1`, f.tenantID))
 
 }
+
+// GetLatestApprovedFXComponent: the latest approved market date inside the window, from live sets only.
+func TestFX_LatestApprovedRateWithinAWindow(t *testing.T) {
+	f := newORGFixture(t)
+	src := f.fxSource(t, "ECB", domain.FXSourceCentral)
+	base, _ := domain.ParseDate(fxDay)
+	day := func(offset int) string { return base.AddDate(0, 0, offset).Format("2006-01-02") }
+	approveOn := func(md, rate string, supersedes string) *domain.FXRateSet {
+		req := f.obsReq(src.SourceID, "EUR", "USD", domain.FXSpot, rate, 0)
+		d, _ := domain.ParseDate(md)
+		req.MarketDate, req.ObservedAt = md, d.Add(12*time.Hour)
+		if supersedes != "" {
+			req.ObservedAt = req.ObservedAt.Add(time.Hour) // a correction is a later observation
+		}
+		o := f.ingest(t, req)
+		set, err := f.s.ApproveFXRateSet(f.ctx, domain.ApproveFXRateSetRequest{RateType: domain.FXSpot, MarketDate: md,
+			ObservationIDs: []string{o.ObservationID}, EvidenceRef: "close-pack", SupersedesSetID: supersedes}, fxApprover)
+		require.NoError(t, err)
+		return set
+	}
+	latest := func(onOrBefore, maxAge int) *domain.FXComponent {
+		end, _ := domain.ParseDate(day(onOrBefore))
+		c, err := f.s.GetLatestApprovedFXComponent(f.ctx, "EUR", "USD", domain.FXSpot, end, end.AddDate(0, 0, -maxAge), "DEFAULT")
+		require.NoError(t, err)
+		return c
+	}
+
+	approveOn(day(-5), "1.08", "")
+	approveOn(day(-2), "1.09", "")
+
+	c := latest(0, 3)
+	require.NotNil(t, c)
+	assert.Equal(t, day(-2), c.MarketDate, "the latest market date inside the window")
+	assert.Equal(t, "1.09", c.Rate)
+
+	c = latest(-3, 3)
+	require.NotNil(t, c, "on or before is inclusive of older dates in the window")
+	assert.Equal(t, day(-5), c.MarketDate)
+
+	assert.Nil(t, latest(0, 1), "nothing inside a one-day window: missing, never an older rate")
+	assert.Nil(t, latest(-6, 10), "nothing on or before the asked date")
+
+	// A correction supersedes the set: only the live one is read.
+	old := approveOn(day(-1), "1.10", "")
+	approveOn(day(-1), "1.11", old.SetID)
+	c = latest(0, 3)
+	require.NotNil(t, c)
+	assert.Equal(t, "1.11", c.Rate, "the superseded set is never read")
+
+	// Pair direction and rate type are exact.
+	end, _ := domain.ParseDate(day(0))
+	inv, err := f.s.GetLatestApprovedFXComponent(f.ctx, "USD", "EUR", domain.FXSpot, end, end.AddDate(0, 0, -10), "DEFAULT")
+	require.NoError(t, err)
+	assert.Nil(t, inv, "no inversion in the store")
+	cl, err := f.s.GetLatestApprovedFXComponent(f.ctx, "EUR", "USD", domain.FXClosing, end, end.AddDate(0, 0, -10), "DEFAULT")
+	require.NoError(t, err)
+	assert.Nil(t, cl, "rate types are never conflated")
+}

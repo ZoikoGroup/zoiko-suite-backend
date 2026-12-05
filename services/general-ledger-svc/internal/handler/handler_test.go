@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	svcenvelope "zoiko.io/general-ledger-svc/internal/envelope"
 	"zoiko.io/general-ledger-svc/internal/handler"
 	svcmiddleware "zoiko.io/general-ledger-svc/internal/middleware"
+	"zoiko.io/general-ledger-svc/internal/shadowledger"
 	"zoiko.io/general-ledger-svc/internal/store"
 )
 
@@ -40,8 +42,8 @@ type stubStore struct {
 
 	// Minor units (cents), matching the real store — the balance invariant is
 	// decided by exact integer equality, not a float comparison.
-	debitTotal  int64
-	creditTotal int64
+	debitTotal  domain.Amount
+	creditTotal domain.Amount
 
 	// lastListFilter records what ListJournals was actually asked for, so a
 	// test can assert the tenant the handler passed down rather than only the
@@ -51,6 +53,9 @@ type stubStore struct {
 	trialBalances map[string]*domain.TrialBalanceSnapshot // by snapshot id
 	compileErr    error
 	getTBErr      error
+	validateTBErr error
+	// shadowReports are the Shadow Ledger reports, by id (shadow_ledger_test.go).
+	shadowReports map[string]*shadowledger.Report
 	// lastCompileArgs records what CompileTrialBalance was actually asked
 	// for, so a test can assert the handler passed the right scope down.
 	lastCompileLegalEntityID, lastCompileFiscalPeriod string
@@ -75,6 +80,7 @@ type stubStore struct {
 	postingsCalls      []postingsCall
 	wave4              wave4Stub
 	wave5              wave5Stub
+	acctBal            acctBalStub
 	ledgerBalance      *domain.LedgerBalance
 	rebuildCalled      bool
 	lastRebuildRequest domain.RebuildBalanceProjectionRequest
@@ -241,7 +247,7 @@ func (s *stubStore) ReverseJournal(
 	return reversingLines, true, nil
 }
 
-func (s *stubStore) SumLines(_ context.Context, _, _ string) (int64, int64, error) {
+func (s *stubStore) SumLines(_ context.Context, _, _ string) (domain.Amount, domain.Amount, error) {
 	return s.debitTotal, s.creditTotal, s.sumErr
 }
 
@@ -250,7 +256,7 @@ func (s *stubStore) SumLines(_ context.Context, _, _ string) (int64, int64, erro
 // credit per account) against the stub's own journals/lines, rather than
 // returning a canned result — a stub that faked this would let a handler
 // regression that passes the wrong scope down go uncaught.
-func (s *stubStore) CompileTrialBalance(_ context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (*domain.TrialBalanceSnapshot, error) {
+func (s *stubStore) CompileTrialBalance(_ context.Context, tenantID, legalEntityID, fiscalPeriod, _, principalID string) (*domain.TrialBalanceSnapshot, error) {
 	s.lastCompileLegalEntityID, s.lastCompileFiscalPeriod = legalEntityID, fiscalPeriod
 	if s.compileErr != nil {
 		return nil, s.compileErr
@@ -262,7 +268,7 @@ func (s *stubStore) CompileTrialBalance(_ context.Context, tenantID, legalEntity
 		FiscalPeriod:           fiscalPeriod,
 		CompiledByPrincipalID:  principalID,
 	}
-	balances := map[string]float64{}
+	balances := map[string]*big.Rat{}
 	for _, h := range s.journals {
 		if h.TenantID != tenantID || h.LegalEntityID != legalEntityID || h.FiscalPeriod != fiscalPeriod {
 			continue
@@ -272,14 +278,43 @@ func (s *stubStore) CompileTrialBalance(_ context.Context, tenantID, legalEntity
 		}
 		snap.LedgerWatermark++
 		for _, l := range s.lines[h.JournalID] {
-			balances[l.AccountCode] += l.DebitAmount - l.CreditAmount
+			if balances[l.AccountCode] == nil {
+				balances[l.AccountCode] = new(big.Rat)
+			}
+			balances[l.AccountCode].Add(balances[l.AccountCode], new(big.Rat).Sub(l.DebitAmount.Rat(), l.CreditAmount.Rat()))
 		}
 	}
 	for code, bal := range balances {
-		snap.Lines = append(snap.Lines, domain.TrialBalanceLine{AccountCode: code, NetBalance: fmt.Sprintf("%.2f", bal)})
+		snap.Lines = append(snap.Lines, domain.TrialBalanceLine{AccountCode: code, NetBalance: bal.FloatString(2)})
 	}
 	s.trialBalances[snap.TrialBalanceSnapshotID] = snap
 	return snap, nil
+}
+
+// ValidateTrialBalance: validateTBErr, when set, is returned (a mismatch returns the dataset with a validation).
+func (s *stubStore) ValidateTrialBalance(_ context.Context, tenantID, snapshotID, principalID string) (*domain.TrialBalanceSnapshot, error) {
+	snap, ok := s.trialBalances[snapshotID]
+	if !ok || snap.TenantID != tenantID {
+		return nil, domain.ErrTrialBalanceNotFound
+	}
+	if s.validateTBErr != nil {
+		if s.validateTBErr == domain.ErrTrialBalanceMismatch {
+			snap.Validation = &domain.TrialBalanceValidation{Differences: []domain.TrialBalanceDifference{{AccountCode: "1000", DatasetNet: "100.00", LedgerNet: "90.00", DifferenceNet: "10.00"}}, ValidatedBy: principalID}
+			return snap, s.validateTBErr
+		}
+		return nil, s.validateTBErr
+	}
+	snap.Status = domain.TrialBalanceValidated
+	snap.Validation = &domain.TrialBalanceValidation{Matched: true, Differences: []domain.TrialBalanceDifference{}, ValidatedBy: principalID}
+	return snap, nil
+}
+
+func (s *stubStore) GetTrialBalanceMetadata(ctx context.Context, tenantID, snapshotID string) (*domain.TrialBalanceMetadata, error) {
+	snap, err := s.GetTrialBalance(ctx, tenantID, snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	return &domain.TrialBalanceMetadata{Snapshot: snap, History: []domain.TrialBalanceLifecycleRow{}}, nil
 }
 
 func (s *stubStore) GetTrialBalance(_ context.Context, tenantID, snapshotID string) (*domain.TrialBalanceSnapshot, error) {
@@ -1191,8 +1226,8 @@ func validCreateReq() domain.CreateJournalRequest {
 		CurrencyCode:    "GBP",
 
 		Lines: []domain.CreateJournalLineInput{
-			{AccountCode: "1000", DebitAmount: 100},
-			{AccountCode: "4000", CreditAmount: 100},
+			{AccountCode: "1000", DebitAmount: domain.MustAmount("100")},
+			{AccountCode: "4000", CreditAmount: domain.MustAmount("100")},
 		},
 	}
 }
@@ -1242,7 +1277,7 @@ func TestCreateJournal_NoLines_Rejected(t *testing.T) {
 func TestCreateJournal_LineWithBothDebitAndCredit_Rejected(t *testing.T) {
 	r := newRouter(newStubStore(), &stubPublisher{}, &stubAuthZ{})
 	req := validCreateReq()
-	req.Lines[0].CreditAmount = 50 // now has both debit and credit set — invalid
+	req.Lines[0].CreditAmount = domain.MustAmount("50") // now has both debit and credit set — invalid
 	rec := doRequest(r, http.MethodPost, "/v1/journals/", req, "principal-1")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for a line with both debit and credit set, got %d", rec.Code)
@@ -1302,7 +1337,7 @@ func TestCreateJournal_RetriedCorrelationID_ReturnsOriginalNotDuplicate(t *testi
 func TestValidateJournal_Unbalanced_Rejected(t *testing.T) {
 	s := newStubStore()
 	s.journals["j1"] = &domain.JournalHeader{JournalID: "j1", TenantID: "t1", LegalEntityID: "e1", Status: domain.JournalStatusPending}
-	s.debitTotal, s.creditTotal = 100, 90 // deliberately unbalanced
+	s.debitTotal, s.creditTotal = domain.MustAmount("1.00"), domain.MustAmount("0.90") // deliberately unbalanced
 
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
 	rec := doRequest(r, http.MethodPost, "/v1/journals/j1/validate", nil, "principal-1")
@@ -1317,7 +1352,7 @@ func TestValidateJournal_Unbalanced_Rejected(t *testing.T) {
 func TestValidateJournal_Balanced_Succeeds(t *testing.T) {
 	s := newStubStore()
 	s.journals["j1"] = &domain.JournalHeader{JournalID: "j1", TenantID: "t1", LegalEntityID: "e1", Status: domain.JournalStatusPending}
-	s.debitTotal, s.creditTotal = 100, 100
+	s.debitTotal, s.creditTotal = domain.MustAmount("1.00"), domain.MustAmount("1.00")
 
 	pub := &stubPublisher{}
 	r := newRouter(s, pub, &stubAuthZ{})
@@ -1384,8 +1419,8 @@ func TestReverseJournal_Finalized_CreatesInvertedReversingJournal(t *testing.T) 
 	s := newStubStore()
 	s.journals["j1"] = &domain.JournalHeader{JournalID: "j1", TenantID: "t1", LegalEntityID: "e1", Status: domain.JournalStatusFinalized}
 	s.lines["j1"] = []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 100, CreditAmount: 0},
-		{AccountCode: "4000", DebitAmount: 0, CreditAmount: 100},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("100"), CreditAmount: domain.MustAmount("0")},
+		{AccountCode: "4000", DebitAmount: domain.MustAmount("0"), CreditAmount: domain.MustAmount("100")},
 	}
 
 	pub := &stubPublisher{}
@@ -1404,11 +1439,11 @@ func TestReverseJournal_Finalized_CreatesInvertedReversingJournal(t *testing.T) 
 		t.Fatalf("expected 2 lines on the reversing journal, got %d", len(result.Lines))
 	}
 	// Debit/credit must be inverted relative to the original.
-	if result.Lines[0].DebitAmount != 0 || result.Lines[0].CreditAmount != 100 {
+	if result.Lines[0].DebitAmount != domain.MustAmount("0") || result.Lines[0].CreditAmount != domain.MustAmount("100") {
 		t.Fatalf("expected line 0 inverted to credit=100/debit=0, got debit=%v credit=%v",
 			result.Lines[0].DebitAmount, result.Lines[0].CreditAmount)
 	}
-	if result.Lines[1].DebitAmount != 100 || result.Lines[1].CreditAmount != 0 {
+	if result.Lines[1].DebitAmount != domain.MustAmount("100") || result.Lines[1].CreditAmount != domain.MustAmount("0") {
 		t.Fatalf("expected line 1 inverted to debit=100/credit=0, got debit=%v credit=%v",
 			result.Lines[1].DebitAmount, result.Lines[1].CreditAmount)
 	}
@@ -1418,7 +1453,7 @@ func TestReverseJournal_Finalized_CreatesInvertedReversingJournal(t *testing.T) 
 	if s.journals["j1"].Status != domain.JournalStatusReversed {
 		t.Fatalf("expected original journal status REVERSED, got %s", s.journals["j1"].Status)
 	}
-	if s.lines["j1"][0].DebitAmount != 100 {
+	if s.lines["j1"][0].DebitAmount != domain.MustAmount("100") {
 		t.Fatalf("original journal's lines must never be mutated by a reversal")
 	}
 	if pub.reversed != 0 {
@@ -1452,9 +1487,9 @@ func TestGetJournal_ResolvesIntercompanyAccountPerLine(t *testing.T) {
 		Status: domain.JournalStatusFinalized,
 	}
 	s.lines["j1"] = []domain.JournalLine{
-		{JournalLineID: "l1", JournalID: "j1", LineNumber: 1, AccountCode: "1890", DebitAmount: 1000},
-		{JournalLineID: "l2", JournalID: "j1", LineNumber: 2, AccountCode: "2200-TAX", CreditAmount: 50},
-		{JournalLineID: "l3", JournalID: "j1", LineNumber: 3, AccountCode: "6000", CreditAmount: 950},
+		{JournalLineID: "l1", JournalID: "j1", LineNumber: 1, AccountCode: "1890", DebitAmount: domain.MustAmount("1000")},
+		{JournalLineID: "l2", JournalID: "j1", LineNumber: 2, AccountCode: "2200-TAX", CreditAmount: domain.MustAmount("50")},
+		{JournalLineID: "l3", JournalID: "j1", LineNumber: 3, AccountCode: "6000", CreditAmount: domain.MustAmount("950")},
 	}
 	s.accountsByCode[testTenantID+"|1890"] = &domain.Account{
 		AccountCode: "1890", IsIntercompanyAccount: true,
@@ -1616,7 +1651,7 @@ func TestReverseJournal_ReversingJournalCarriesLinkAndPostingStamps(t *testing.T
 	// tracing a correction — was generated, returned, and then dropped.
 	s := newStubStore()
 	s.journals["j1"] = &domain.JournalHeader{JournalID: "j1", TenantID: "t1", LegalEntityID: "e1", Status: domain.JournalStatusFinalized}
-	s.lines["j1"] = []domain.JournalLine{{AccountCode: "1000", DebitAmount: 100}}
+	s.lines["j1"] = []domain.JournalLine{{AccountCode: "1000", DebitAmount: domain.MustAmount("100")}}
 
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
 	rec := doRequest(r, http.MethodPost, "/v1/journals/j1/reverse",
@@ -1656,7 +1691,7 @@ func TestReverseJournal_TransitionRefused_LeavesNoOrphanReversal(t *testing.T) {
 	// failed, the books held a posting and its inverse, both live.
 	s := newStubStore()
 	s.journals["j1"] = &domain.JournalHeader{JournalID: "j1", TenantID: "t1", LegalEntityID: "e1", Status: domain.JournalStatusFinalized}
-	s.lines["j1"] = []domain.JournalLine{{AccountCode: "1000", DebitAmount: 100}}
+	s.lines["j1"] = []domain.JournalLine{{AccountCode: "1000", DebitAmount: domain.MustAmount("100")}}
 	s.reverseErr = domain.ErrInvalidTransition // the original stopped being FINALIZED
 
 	pub := &stubPublisher{}
@@ -1678,7 +1713,7 @@ func TestReverseJournal_TransitionRefused_LeavesNoOrphanReversal(t *testing.T) {
 func TestReverseJournal_RetriedCorrelationID_ReturnsStoredReversalNotAFreshID(t *testing.T) {
 	s := newStubStore()
 	s.journals["j1"] = &domain.JournalHeader{JournalID: "j1", TenantID: "t1", LegalEntityID: "e1", Status: domain.JournalStatusFinalized}
-	s.lines["j1"] = []domain.JournalLine{{AccountCode: "1000", DebitAmount: 100}}
+	s.lines["j1"] = []domain.JournalLine{{AccountCode: "1000", DebitAmount: domain.MustAmount("100")}}
 
 	pub := &stubPublisher{}
 	r := newRouter(s, pub, &stubAuthZ{})
@@ -1811,6 +1846,91 @@ func TestGetTrialBalance_RoundTrip(t *testing.T) {
 	if fetched.TrialBalanceSnapshotID != snap.TrialBalanceSnapshotID || len(fetched.Lines) != len(snap.Lines) {
 		t.Errorf("expected the fetched snapshot to match what was compiled, got %+v", fetched)
 	}
+}
+
+// ACC-15 ValidateTrialBalance, GetGenerationMetadata and ExportTrialBalance over HTTP.
+func TestTrialBalanceLifecycleRoutes(t *testing.T) {
+	compile := func(t *testing.T, s *stubStore, a *stubAuthZ) (chi.Router, string) {
+		t.Helper()
+		r := newRouter(s, &stubPublisher{}, a)
+		createFinalizedJournal(t, r, validCreateReq())
+		rec := doRequest(r, http.MethodPost, "/v1/trial-balance/compile",
+			domain.CompileTrialBalanceRequest{LegalEntityID: "e1", FiscalPeriod: "2026-07"}, "principal-1")
+		var snap domain.TrialBalanceSnapshot
+		_ = json.Unmarshal(rec.Body.Bytes(), &snap)
+		return r, snap.TrialBalanceSnapshotID
+	}
+
+	t.Run("validate", func(t *testing.T) {
+		a := &stubAuthZ{}
+		r, id := compile(t, newStubStore(), a)
+		rec := doRequest(r, http.MethodPost, "/v1/trial-balance/"+id+"/validate", nil, "principal-2")
+		var snap domain.TrialBalanceSnapshot
+		_ = json.Unmarshal(rec.Body.Bytes(), &snap)
+		if rec.Code != http.StatusOK || snap.Status != domain.TrialBalanceValidated || snap.Validation == nil || !snap.Validation.Matched {
+			t.Fatalf("%d %s", rec.Code, rec.Body.String())
+		}
+		if a.actions[len(a.actions)-1] != "GL_TRIAL_BALANCE_VALIDATE" {
+			t.Fatalf("validate needs its own action: %v", a.actions)
+		}
+	})
+	t.Run("mismatch is 422 with the reconciliation", func(t *testing.T) {
+		s := newStubStore()
+		r, id := compile(t, s, &stubAuthZ{})
+		s.validateTBErr = domain.ErrTrialBalanceMismatch
+		rec := doRequest(r, http.MethodPost, "/v1/trial-balance/"+id+"/validate", nil, "principal-2")
+		if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "trial_balance_mismatch") || !strings.Contains(rec.Body.String(), `"difference_net":"10.00"`) {
+			t.Fatalf("%d %s", rec.Code, rec.Body.String())
+		}
+	})
+	for _, c := range []struct {
+		err  error
+		code string
+	}{{domain.ErrTrialBalanceSuperseded, "trial_balance_superseded"}, {domain.ErrTrialBalanceNewerValidated, "trial_balance_newer_validated"}, {domain.ErrTrialBalanceNotValidatable, "trial_balance_not_validatable"}} {
+		t.Run(c.code, func(t *testing.T) {
+			s := newStubStore()
+			r, id := compile(t, s, &stubAuthZ{})
+			s.validateTBErr = c.err
+			rec := doRequest(r, http.MethodPost, "/v1/trial-balance/"+id+"/validate", nil, "principal-2")
+			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), c.code) {
+				t.Fatalf("%d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+	t.Run("validate unknown is 404", func(t *testing.T) {
+		r := newRouter(newStubStore(), &stubPublisher{}, &stubAuthZ{})
+		if rec := doRequest(r, http.MethodPost, "/v1/trial-balance/nope/validate", nil, "principal-1"); rec.Code != http.StatusNotFound {
+			t.Fatalf("%d", rec.Code)
+		}
+	})
+	t.Run("metadata", func(t *testing.T) {
+		r, id := compile(t, newStubStore(), &stubAuthZ{})
+		rec := doRequest(r, http.MethodGet, "/v1/trial-balance/"+id+"/metadata", nil, "principal-1")
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"history":[]`) {
+			t.Fatalf("%d %s", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("export is CSV with its identity", func(t *testing.T) {
+		r, id := compile(t, newStubStore(), &stubAuthZ{})
+		rec := doRequest(r, http.MethodGet, "/v1/trial-balance/"+id+"/export", nil, "principal-1")
+		if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/csv") ||
+			rec.Header().Get("X-Trial-Balance-Id") != id || !strings.HasPrefix(rec.Body.String(), "account_code,debit_total,credit_total,net_balance") ||
+			!strings.Contains(rec.Body.String(), "1000,,,100.00") {
+			t.Fatalf("%d %v %q", rec.Code, rec.Header(), rec.Body.String())
+		}
+	})
+	// ACC-15 negative path 3: viewing does not imply exporting.
+	t.Run("export needs its own grant", func(t *testing.T) {
+		a := &stubAuthZ{}
+		r, id := compile(t, newStubStore(), a)
+		a.err, a.denyAction = domain.ErrAuthorizationDenied, "GL_TRIAL_BALANCE_EXPORT"
+		if rec := doRequest(r, http.MethodGet, "/v1/trial-balance/"+id, nil, "principal-1"); rec.Code != http.StatusOK {
+			t.Fatalf("view: %d", rec.Code)
+		}
+		if rec := doRequest(r, http.MethodGet, "/v1/trial-balance/"+id+"/export", nil, "principal-1"); rec.Code != http.StatusForbidden {
+			t.Fatalf("export without the grant: %d", rec.Code)
+		}
+	})
 }
 
 func TestGetTrialBalance_NotFound_Returns404(t *testing.T) {

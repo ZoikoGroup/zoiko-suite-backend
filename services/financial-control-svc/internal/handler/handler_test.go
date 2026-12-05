@@ -32,6 +32,7 @@ type fakeStore struct {
 	w5             wave5State
 	w7             wave7State
 	rv             revokeState
+	res            resolveState // XC-10: tolerance resolution
 
 	// idemKey is the Idempotency-Key the last replayable command received;
 	// idemReplay makes the fake report that command as a replay.

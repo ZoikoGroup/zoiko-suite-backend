@@ -169,7 +169,7 @@ type Store interface {
 	// doc comment for the authority boundary these implement.
 	CreateFinancialSnapshot(ctx context.Context, snap *domain.FinancialSnapshot) error
 	GetFinancialSnapshot(ctx context.Context, snapshotID string) (*domain.FinancialSnapshot, error)
-	SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature string, at time.Time) error
+	SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID string, at time.Time) error
 	CertifyFinancialSnapshot(ctx context.Context, snapshotID, principalID, reason string, at time.Time) error
 	SupersedeFinancialSnapshot(ctx context.Context, snapshotID, fromStatus, newSnapshotID string, at time.Time) error
 	ListSnapshotSupersession(ctx context.Context, legalEntityID, purpose string) ([]domain.FinancialSnapshot, error)
@@ -213,6 +213,8 @@ type Clients interface {
 	GetUnpostedJournalsCount(ctx context.Context, tenantID, legalEntityID, fiscalPeriod string) (int, error)
 	CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (map[string]float64, error)
 	CompileTrialBalanceDecimal(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (*clients.TrialBalanceForSnapshot, error)
+	// CompileValidatedTrialBalance compiles and validates (ACC-15) the trial balance a close certifies.
+	CompileValidatedTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (map[string]float64, error)
 	ListChartOfAccounts(ctx context.Context, tenantID, principalID string) ([]clients.ChartOfAccountsEntry, error)
 	// The AP/AR counts take the period bounds: an unsettled invoice only blocks
 	// the period it belongs to. Without them a single outstanding invoice
@@ -389,9 +391,11 @@ type Handler struct {
 	authz    AuthZClient
 	clients  Clients
 	evidence EvidenceChecker
-	// signingKey is the HMAC secret for close evidence. See signEvidence.
-	signingKey []byte
-	log        *zap.Logger
+	// signer signs close evidence and ACC-16 snapshots (see signEvidence); nil refuses to sign. legacyKid names the key
+	// that signed evidence recorded without a key id (before migration 000026).
+	signer    EvidenceSigner
+	legacyKid string
+	log       *zap.Logger
 	// enforceCloseGate makes period close depend on financial-control-svc's
 	// close gate. Off by default; see SetCloseGateEnforced.
 	enforceCloseGate bool
@@ -468,7 +472,8 @@ func New(store Store, authz AuthZClient, clients Clients, signingKey []byte, log
 		store:               store,
 		authz:               authz,
 		clients:             clients,
-		signingKey:          signingKey,
+		signer:              legacyHMACSigner(signingKey),
+		legacyKid:           LegacySigningKid,
 		log:                 log,
 		bankReconCutoffDays: defaultBankReconCutoffDays,
 	}
@@ -982,21 +987,17 @@ func (h *Handler) GetPeriodStatus(w http.ResponseWriter, r *http.Request) {
 
 	fp, err := h.store.GetFiscalPeriodByName(r.Context(), legalEntityID, periodName)
 	if errors.Is(err, domain.ErrFiscalPeriodNotFound) {
-		// A period nobody registered is open. That is the intended default —
-		// this service does not own the calendar, and refusing to post to any
-		// period until someone had registered it would make the ledger
-		// unusable rather than safe.
+		// A period nobody registered is not open. It used to be answered OPEN, the one place in the estate that
+		// failed open on a security-relevant question: a typo'd period, an old year or the wrong entity posted
+		// freely. REF-05: posting reads authoritative state with no silent fallback; accounting-period-svc answers
+		// an unknown period 404 PERIOD_NOT_FOUND. Here it is a distinct, explicit answer (200, so callers that
+		// read it are not confused with a misrouted call): UNREGISTERED in every field. general-ledger-svc
+		// refuses it as period_not_registered, and every caller that does not know the value fails closed.
 		//
-		// It is also why the tenant scope above is mandatory. This is the ONE
-		// place in the estate that answers a security-relevant question by
-		// failing OPEN, and general-ledger-svc fails CLOSED on everything else
-		// specifically so that a locked period cannot be posted into. A missing
-		// or wrong tenant scope makes any period look unregistered, so without
-		// that check the whole period lock could be stepped around by omitting
-		// a header — the caller would be told OPEN and the ledger would believe
-		// it.
+		// The tenant scope above stays mandatory: a missing or wrong scope makes any period look unregistered.
 		writeJSON(w, http.StatusOK, domain.PeriodStatusView{
-			PeriodName: periodName, CloseStatus: "OPEN", PeriodState: domain.PeriodOpen, PostingPolicy: domain.PostingOpen,
+			PeriodName: periodName, CloseStatus: domain.PeriodUnregistered, PeriodState: domain.PeriodUnregistered,
+			PostingPolicy: domain.PostingUnregistered,
 		})
 		return
 	}
@@ -1105,6 +1106,19 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 		writeError(w, http.StatusForbidden, "certifier_not_independent", string(domain.ErrCertifierNotIndependent))
 		return
 	}
+	// A hard close must also be independent of whoever soft-closed: REF-05 refuses a HARD_CLOSE
+	// requested by the soft-close requester, so ACC-14 enforces the same rule rather than diverging.
+	if !mode.reperform {
+		softCloserID, err := h.store.GetLatestTransitionPrincipal(r.Context(), fp.FiscalPeriodID, domain.PeriodSoftClose)
+		if err != nil {
+			h.writeStoreErr(w, err, "period_not_found")
+			return
+		}
+		if softCloserID == principalID {
+			writeError(w, http.StatusForbidden, "certifier_not_independent", string(domain.ErrCertifierNotIndependent))
+			return
+		}
+	}
 
 	var notBefore *time.Time
 	if mode.reperform {
@@ -1156,7 +1170,16 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 	}()
 
 	// Step 2: Compile Trial Balance & Generate Evidence (FAIL CLOSED on error)
-	balances, err := h.clients.CompileTrialBalance(r.Context(), tenantID, fp.LegalEntityID, fp.PeriodName, principalID)
+	// The trial balance a close certifies is validated against the ledger first (ACC-15 negative path 4).
+	balances, err := h.clients.CompileValidatedTrialBalance(r.Context(), tenantID, fp.LegalEntityID, fp.PeriodName, principalID)
+	if errors.Is(err, domain.ErrGLAccessDenied) {
+		writeError(w, http.StatusForbidden, "ledger_access_denied", "cannot compile trial balance: "+err.Error())
+		return
+	}
+	if errors.Is(err, domain.ErrTrialBalanceMismatch) {
+		writeError(w, http.StatusUnprocessableEntity, "trial_balance_mismatch", err.Error())
+		return
+	}
 	if err != nil {
 		h.log.Error("failed to compile trial balance", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "close_failed", "cannot compile trial balance: "+err.Error())
@@ -1189,9 +1212,25 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 
 	hashBytes := sha256.Sum256(buf.Bytes())
 	trialBalanceHash := hex.EncodeToString(hashBytes[:])
-	signature := h.signEvidence(hashBytes[:])
+	signature, signingKid, err := h.signEvidence(r.Context(), hashBytes[:])
+	if err != nil {
+		h.log.Error("the close evidence could not be signed; the period is not closed", zap.String("period_id", id), zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", "the close evidence could not be signed: "+err.Error())
+		return
+	}
 
 	now := time.Now().UTC()
+
+	// REF-05 phase 3: the period authority decides first. A refusal returns before anything is written
+	// here, and the deferred block lifts any kernel seal this request took. A local failure after REF-05
+	// accepted is repaired by retrying the same command: REF-05 then reports the step already in place.
+	if h.periodAuthority() {
+		if err := h.authorityLock(r.Context(), tenantID, correlationID, principalID, fp, docID, blockingIssues); err != nil {
+			h.log.Warn("period authority did not accept the close", zap.String("period_id", id), zap.Error(err))
+			writeAuthorityErr(w, err)
+			return
+		}
+	}
 
 	// Update DB record lock state. The transition re-checks the state under a
 	// row lock, so a concurrent transition between the check above and here
@@ -1247,6 +1286,7 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 		FiscalPeriodID:   id,
 		TrialBalanceHash: trialBalanceHash,
 		Signature:        signature,
+		SigningKeyID:     signingKid,
 		GeneratedAt:      now,
 	}
 	// What the close relied on, pinned to it and signed (ZS-CONTROL-001 §22).
@@ -1260,7 +1300,15 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 	manifestHash := sha256.Sum256(manifest)
 	evidence.RelianceManifest = string(manifest)
 	evidence.RelianceHash = hex.EncodeToString(manifestHash[:])
-	evidence.RelianceSignature = h.signEvidence(manifestHash[:])
+	relianceSig, relianceKid, err := h.signEvidence(r.Context(), manifestHash[:])
+	if err != nil || relianceKid != signingKid {
+		h.log.Error("period locked but the reliance manifest could not be signed", zap.String("period_id", id), zap.Error(err),
+			zap.String("evidence_kid", signingKid), zap.String("reliance_kid", relianceKid))
+		writeError(w, http.StatusInternalServerError, "evidence_not_recorded",
+			string(domain.ErrEvidenceNotRecorded)+" — the period IS locked, but what it relied on could not be signed. Do not treat this close as evidenced.")
+		return
+	}
+	evidence.RelianceSignature = relianceSig
 	if err := h.store.CreateCloseEvidence(r.Context(), evidence, correlationID, principalID, fp.PeriodName, fp.LegalEntityID); err != nil {
 		h.log.Error("period locked but close evidence could not be recorded",
 			zap.String("period_id", id), zap.Error(err))
@@ -4388,6 +4436,14 @@ func (h *Handler) CreateFinancialSnapshotFromTrialBalance(w http.ResponseWriter,
 	}
 
 	tb, err := h.clients.CompileTrialBalanceDecimal(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, principalID)
+	if errors.Is(err, domain.ErrTrialBalanceMismatch) {
+		writeError(w, http.StatusUnprocessableEntity, "trial_balance_mismatch", err.Error())
+		return
+	}
+	if errors.Is(err, domain.ErrGLAccessDenied) {
+		writeError(w, http.StatusForbidden, "ledger_access_denied", err.Error())
+		return
+	}
 	if err != nil {
 		h.log.Error("CreateFinancialSnapshotFromTrialBalance: failed to compile trial balance", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "dependency_unavailable", err.Error())
@@ -4480,7 +4536,7 @@ func (h *Handler) SealSnapshot(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
-	if len(h.signingKey) == 0 {
+	if h.signer == nil {
 		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", string(domain.ErrSigningKeyUnavailable))
 		return
 	}
@@ -4488,14 +4544,20 @@ func (h *Handler) SealSnapshot(w http.ResponseWriter, r *http.Request) {
 	manifest := snap.Purpose + "|" + snap.Content + "|" + snap.SourceReferences
 	hashBytes := sha256.Sum256([]byte(manifest))
 	contentHash := hex.EncodeToString(hashBytes[:])
-	signature := h.signEvidence(hashBytes[:])
+	signature, signingKid, err := h.signEvidence(r.Context(), hashBytes[:])
+	if err != nil {
+		h.log.Error("the snapshot could not be signed; it stays a draft", zap.String("snapshot_id", id), zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", "the snapshot could not be signed: "+err.Error())
+		return
+	}
 
 	now := time.Now().UTC()
-	if err := h.store.SealFinancialSnapshot(r.Context(), id, contentHash, signature, now); err != nil {
+	if err := h.store.SealFinancialSnapshot(r.Context(), id, contentHash, signature, signingKid, now); err != nil {
 		h.writeSnapshotErr(w, err)
 		return
 	}
 	snap.Status, snap.ContentHash, snap.Signature, snap.SealedAt = domain.SnapshotStatusSealed, &contentHash, &signature, &now
+	snap.SigningKeyID = &signingKid
 	writeJSON(w, http.StatusOK, snap)
 }
 
@@ -4663,24 +4725,42 @@ func (h *Handler) VerifySnapshotIntegrity(w http.ResponseWriter, r *http.Request
 	}
 	// Without the real key every signature would "mismatch" — refuse
 	// rather than raise a false integrity failure.
-	if len(h.signingKey) == 0 {
+	if h.signer == nil {
 		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", "no signing key is available to verify this snapshot")
 		return
+	}
+	kid := h.legacyKid
+	if snap.SigningKeyID != nil && *snap.SigningKeyID != "" {
+		kid = *snap.SigningKeyID
 	}
 
 	manifest := snap.Purpose + "|" + snap.Content + "|" + snap.SourceReferences
 	hashBytes := sha256.Sum256([]byte(manifest))
 	recomputedHash := hex.EncodeToString(hashBytes[:])
-	recomputedSignature := h.signEvidence(hashBytes[:])
-
+	// The signature is checked against the hash recomputed from the content: a content edit fails it even if the
+	// stored hash was edited too.
+	signatureMatched, keyKnown := h.signer.Verify(hashBytes[:], *snap.Signature, kid)
+	if !keyKnown {
+		// Without the key that signed it, a mismatch would be a false integrity failure: refuse instead.
+		writeError(w, http.StatusServiceUnavailable, "signing_key_unavailable", "the key that signed this snapshot ("+kid+") is not configured")
+		return
+	}
 	hashMatched := hmac.Equal([]byte(recomputedHash), []byte(*snap.ContentHash))
-	signatureMatched := hmac.Equal([]byte(recomputedSignature), []byte(*snap.Signature))
 	result := domain.SnapshotIntegrityResult{
 		Verified:   hashMatched && signatureMatched,
 		SnapshotID: snap.SnapshotID,
 		CheckedAt:  time.Now().UTC(),
+		SigningKey: kid,
 	}
 	if result.Verified {
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	// ACC-16 negative path "signing key invalid/revoked": the signature cannot be trusted, but the content was not
+	// shown to be altered, so this is not recorded as an integrity failure.
+	if rv, ok := h.signer.(interface{ Revoked(string) bool }); ok && rv.Revoked(kid) && hashMatched {
+		result.KeyRevoked = true
+		h.log.Warn("financial snapshot signed by a revoked key", zap.String("snapshot_id", snap.SnapshotID), zap.String("signing_key_id", kid))
 		writeJSON(w, http.StatusOK, result)
 		return
 	}
@@ -5696,10 +5776,54 @@ func plural(n int, one, many string) string {
 // The key now comes from CLOSE_SIGNING_KEY and the service refuses to start
 // without one (see cmd/server), so this can never silently fall back to
 // something guessable.
-func (h *Handler) signEvidence(hash []byte) string {
-	mac := hmac.New(sha256.New, h.signingKey)
+func (h *Handler) signEvidence(ctx context.Context, hash []byte) (signature, keyID string, err error) {
+	if h.signer == nil {
+		return "", "", errors.New(string(domain.ErrSigningKeyUnavailable))
+	}
+	return h.signer.Sign(ctx, hash)
+}
+
+// EvidenceSigner signs evidence hashes and verifies them by key id (internal/signing.Ring).
+type EvidenceSigner interface {
+	Sign(ctx context.Context, hash []byte) (signature, keyID string, err error)
+	Verify(hash []byte, signature, keyID string) (valid, keyKnown bool)
+}
+
+// LegacySigningKid is the key id of evidence signed before key ids were recorded, unless WithSigner names another.
+const LegacySigningKid = "legacy"
+
+// WithSigner installs the evidence key ring. legacyKid is the id under which the ring holds the HMAC key that signed
+// evidence recorded without a key id; empty keeps LegacySigningKid. A nil signer refuses to sign.
+func (h *Handler) WithSigner(s EvidenceSigner, legacyKid string) *Handler {
+	h.signer = s
+	if legacyKid != "" {
+		h.legacyKid = legacyKid
+	}
+	return h
+}
+
+// hmacSigner is the HMAC-only signer New builds from a key (tests, and callers that have not moved to WithSigner).
+type hmacSigner struct{ key []byte }
+
+func legacyHMACSigner(key []byte) EvidenceSigner {
+	if len(key) == 0 {
+		return nil
+	}
+	return hmacSigner{key: key}
+}
+
+func (s hmacSigner) Sign(_ context.Context, hash []byte) (string, string, error) {
+	mac := hmac.New(sha256.New, s.key)
 	mac.Write(hash)
-	return hex.EncodeToString(mac.Sum(nil))
+	return hex.EncodeToString(mac.Sum(nil)), LegacySigningKid, nil
+}
+
+func (s hmacSigner) Verify(hash []byte, signature, keyID string) (bool, bool) {
+	if keyID != LegacySigningKid {
+		return false, false
+	}
+	want, _, _ := s.Sign(context.Background(), hash)
+	return hmac.Equal([]byte(want), []byte(signature)), true
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────────

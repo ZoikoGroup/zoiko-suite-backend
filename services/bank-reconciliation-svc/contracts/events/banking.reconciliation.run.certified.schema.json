@@ -18,6 +18,46 @@
     },
     "tenant_id": {
       "type": "string"
+    },
+    "approved_reconciling_item_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "BR-02c: how many approved reconciling items (timing differences) this certificate relied on. Absent on events emitted before BR-02c."
+    },
+    "approved_reconciling_item_amount": {
+      "type": "number",
+      "description": "BR-02c: the exact signed total of those approved reconciling items. Absent on events emitted before BR-02c."
+    },
+    "balance_result": {
+      "type": "string",
+      "enum": ["PASS", "PASS_WITH_APPROVED_EXCEPTIONS"],
+      "description": "BR-02b: the balance proof the certificate relied on (ZS-CONTROL-001 §14 'statement closing balance = book cash balance +/- approved reconciling items'). Only a passing proof certifies. Absent on events emitted before BR-02b."
+    },
+    "balance_currency": {
+      "type": "string",
+      "pattern": "^[A-Z]{3}$",
+      "description": "BR-02b: the statement's ISO 4217 currency, in which every balance below is stated."
+    },
+    "statement_closing_balance": {
+      "type": "number",
+      "description": "BR-02b: the BNK-03 statement's closing balance, exact."
+    },
+    "book_balance": {
+      "type": "number",
+      "description": "BR-02b: the GL cash account's balance at the statement date (every posting on or before it), exact."
+    },
+    "open_reconciling_item_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "BR-02b: approved reconciling items still open at the statement date (this run's and earlier runs' carried forward)."
+    },
+    "open_reconciling_item_amount": {
+      "type": "number",
+      "description": "BR-02b: their exact signed total."
+    },
+    "unexplained_difference": {
+      "type": "number",
+      "description": "BR-02b: closing - book + open items. Always exactly 0 on a certificate."
     }
   },
   "required": [

@@ -43,6 +43,12 @@ spec:
               value: "zoiko.banking.connector.events"
             - name: AUTHZ_SERVICE_URL
               value: "http://authorization-svc.zoiko-governance:8081"
+            # BR-01b: statement validation reads the account currency's ISO 4217
+            # minor units from currency-registry-svc, which runs in zoiko-finance
+            # (the config default's short name would not resolve from this
+            # namespace, and validation fails closed with 503 when it can't ask).
+            - name: CURRENCY_REGISTRY_URL
+              value: "http://currency-registry-svc.zoiko-finance.svc.cluster.local:8172"
           livenessProbe:
             httpGet:
               path: /healthz

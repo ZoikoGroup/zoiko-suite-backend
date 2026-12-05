@@ -59,7 +59,7 @@ func TestPostAccountingEvent_CapturesTheRequestForReplay(t *testing.T) {
 	if err := json.Unmarshal(exec.RequestPayload, &captured); err != nil {
 		t.Fatalf("captured request does not decode: %v", err)
 	}
-	if captured.SourceEventID != req.SourceEventID || len(captured.Lines) != 2 || captured.Lines[0].DebitAmount != 100 {
+	if captured.SourceEventID != req.SourceEventID || len(captured.Lines) != 2 || captured.Lines[0].DebitAmount != domain.MustAmount("100") {
 		t.Fatalf("captured %+v, want the accepted request", captured)
 	}
 	// The PostingDate default is applied before capture, so a replay posts

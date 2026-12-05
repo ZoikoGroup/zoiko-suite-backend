@@ -30,8 +30,8 @@ func finalizedJournal(t *testing.T, ctx context.Context, s *store.PgStore, tenan
 		ApprovalStatus: domain.ApprovalStatusPosted,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 100},
-		{AccountCode: "4000", CreditAmount: 100},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("100")},
 	}
 	if _, _, err := s.CreateJournal(ctx, h, lines); err != nil {
 		t.Fatalf("CreateJournal: %v", err)

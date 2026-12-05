@@ -37,6 +37,7 @@ var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`)
 
 var controlAllowedParams = map[string]bool{
 	"legal_entity_id": true, "period_id": true, "limit": true, "cursor": true, "bank_account_id": true,
+	"date_from": true, "date_to": true,
 }
 
 type ControlPopulationHandler struct {
@@ -62,7 +63,8 @@ func (h *ControlPopulationHandler) GetPopulation(w http.ResponseWriter, r *http.
 	}
 
 	population := chi.URLParam(r, "population")
-	if population != domain.PopulationBankTransactions && population != domain.PopulationBankStatements {
+	if population != domain.PopulationBankTransactions && population != domain.PopulationBankStatements &&
+		population != domain.PopulationBankStatementLines {
 		writeError(w, http.StatusNotFound, "unknown control population")
 		return
 	}
@@ -109,6 +111,34 @@ func (h *ControlPopulationHandler) GetPopulation(w http.ResponseWriter, r *http.
 		}
 	}
 
+	// BR-11b: optional inclusive date window, validated like
+	// general-ledger-svc's: YYYY-MM-DD, from <= to, to no later than the
+	// period cut-off (which would otherwise silently truncate it).
+	dateFrom, dateTo := query.Get("date_from"), query.Get("date_to")
+	for name, v := range map[string]string{"date_from": dateFrom, "date_to": dateTo} {
+		if v == "" {
+			continue
+		}
+		if d, err := time.Parse("2006-01-02", v); err != nil || d.Format("2006-01-02") != v {
+			writeError(w, http.StatusBadRequest, name+" must be YYYY-MM-DD")
+			return
+		}
+	}
+	if dateFrom != "" && dateTo != "" && dateFrom > dateTo {
+		writeError(w, http.StatusBadRequest, "date_from must not be after date_to")
+		return
+	}
+	if dateTo != "" && periodEnd != "" && dateTo > periodEnd {
+		writeError(w, http.StatusBadRequest, "date_to must not be after period_id's last day")
+		return
+	}
+	// A statement-lines population is always one bank account's: across
+	// accounts it would mix different statements' lines.
+	if population == domain.PopulationBankStatementLines && bankAccountID == "" {
+		writeError(w, http.StatusBadRequest, "bank_account_id is required for bank-statement-lines")
+		return
+	}
+
 	limit := controlDefaultLimit
 	if query.Has("limit") {
 		n, err := strconv.Atoi(query.Get("limit"))
@@ -139,7 +169,7 @@ func (h *ControlPopulationHandler) GetPopulation(w http.ResponseWriter, r *http.
 
 	page, err := h.cpStore.ControlPopulation(r.Context(), domain.ControlPopulationQuery{
 		Population: population, TenantID: tenantID, LegalEntityID: legalEntityID,
-		PeriodEnd: periodEnd, BankAccountID: bankAccountID, AfterRecordID: after, Limit: limit,
+		PeriodEnd: periodEnd, DateFrom: dateFrom, DateTo: dateTo, BankAccountID: bankAccountID, AfterRecordID: after, Limit: limit,
 	})
 	if err != nil {
 		if errors.Is(err, domain.ErrPopulationTooLarge) {

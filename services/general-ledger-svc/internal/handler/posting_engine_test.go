@@ -71,8 +71,8 @@ func validPostEventReq() domain.PostAccountingEventRequest {
 		TransactionCurrency: "USD",
 		DocumentDate:        domain.NewDate(2026, 7, 1),
 		Lines: []domain.PostingEventLineInput{
-			{MappingKey: &debitKey, DebitAmount: 100},
-			{MappingKey: &creditKey, CreditAmount: 100},
+			{MappingKey: &debitKey, DebitAmount: domain.MustAmount("100")},
+			{MappingKey: &creditKey, CreditAmount: domain.MustAmount("100")},
 		},
 	}
 }
@@ -332,7 +332,7 @@ func TestPostAccountingEvent_ClosedPeriodRaceDuringCommit_BlocksAndRecordsFailur
 
 func TestPostAccountingEvent_UnbalancedLines_QuarantinesRatherThanPosts(t *testing.T) {
 	s := newStubStore()
-	s.debitTotal, s.creditTotal = 10000, 9000 // the store's own exact-cents disagreement
+	s.debitTotal, s.creditTotal = domain.MustAmount("100.00"), domain.MustAmount("90.00") // the store's own exact disagreement
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
 
 	rec := doRequest(r, http.MethodPost, "/v1/postings/events", validPostEventReq(), "svc-ap")
@@ -430,8 +430,8 @@ func TestCreateReversalPosting_UsesItsOwnCorrectionAction(t *testing.T) {
 		FiscalPeriod: "2026-07", Status: domain.JournalStatusFinalized,
 	}
 	s.lines["j-final"] = []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 100},
-		{AccountCode: "4000", CreditAmount: 100},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("100")},
 	}
 	authz := &recordingAuthZ{}
 	r := newRouterWithRecordingAuthZ(s, &stubPublisher{}, authz)
@@ -448,7 +448,7 @@ func TestCreateReversalPosting_UsesItsOwnCorrectionAction(t *testing.T) {
 	var exec domain.PostingExecution
 	_ = json.Unmarshal(rec.Body.Bytes(), &exec)
 	reversingLines := s.lines[*exec.JournalID]
-	if len(reversingLines) != 2 || reversingLines[0].CreditAmount != 100 || reversingLines[1].DebitAmount != 100 {
+	if len(reversingLines) != 2 || reversingLines[0].CreditAmount != domain.MustAmount("100") || reversingLines[1].DebitAmount != domain.MustAmount("100") {
 		t.Fatalf("expected an exact inverse, got %+v", reversingLines)
 	}
 }

@@ -372,7 +372,7 @@ services:
     command:
       - |
         set -e
-        for svc in identity-context-svc gateway-auth-svc tenant-entity-registry-svc authorization-svc ai-governance-svc governance-decision-log-svc policy-svc workflow-svc contract-lifecycle-svc decision-support-svc evidence-manifest-svc access-control-svc jurisdiction-rules-svc obligations-svc evidence-requirements-svc; do
+
           mkdir -p "/bootstrap/$$svc"
           if [ ! -f "/bootstrap/$$svc/token" ]; then
             head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "/bootstrap/$$svc/token"
@@ -996,7 +996,7 @@ services:
       MTLS_PORT: "8449"
       MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
       MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
-      MTLS_ALLOWED_CLIENTS: "gateway-auth-svc,authorization-svc,identity-context-svc,workflow-svc"
+
     volumes:
       # Only this service's own bootstrap token (register M-01): the
       # sub-directory tenant-entity-registry-svc/ of the keygen volume, so /bootstrap/token
@@ -2358,13 +2358,26 @@ services:
       - "8098:8098"
     environment:
       PORT: "8098"
-      # REF-05 cutover phase 2. off = today's behavior exactly. shadow = also ask
-      # accounting-period-svc by posting date and COMPARE (never changes the
-      # outcome). "enforce" is rejected at startup: that is phase 4 and needs
-      # separate sign-off. Leave off until periods are backfilled, or every
-      # comparison reports not_found.
+      # REF-05 period gate. off = today's behavior exactly. shadow (phase 2) =
+      # also ask accounting-period-svc by posting date and COMPARE (never changes
+      # the outcome). enforce (phase 4) = its answer is binding; a date with no
+      # materialized period is refused. Follow the switch checklist in
+      # services/general-ledger-svc/SPEC_DEVIATIONS_REF05.md before enforce.
       PERIOD_GATE_MODE: "off"
       ACCOUNTING_PERIOD_URL: "http://accounting-period-svc:8174"
+      # REF-03 exchange rates. off = kernel rate store only. shadow (FX step 3a)
+      # = also look each resolved rate up in tenant-entity-registry-svc and
+      # COMPARE (never changes a conversion). registry (3d) = REF-03 is the only
+      # rate source and GL's store takes no new rates; migrate first (3c). See
+      # services/general-ledger-svc/SPEC_DEVIATIONS_REF03.md.
+      FX_RATE_SOURCE_MODE: "off"
+      TENANT_REGISTRY_URL: "http://tenant-entity-registry-svc:8081"
+      # REF-03 reads go to the registry's mTLS listener with this service's own
+      # client identity (bootstrap token below). The identity is provisioned only
+      # when FX_RATE_SOURCE_MODE is not off, so with rates off nothing changes.
+      TENANT_REGISTRY_MTLS_URL: "https://tenant-entity-registry-svc:8449"
+      MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
+      MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
       DB_HOST: postgres
       DB_PORT: "5432"
       DB_NAME: general_ledger
@@ -2377,18 +2390,10 @@ services:
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       EVIDENCE_REQUIREMENTS_URL: "http://evidence-requirements-svc:8130"
-      DATA_QUALITY_SERVICE_URL: "http://data-quality-svc:8178"
-      RECONCILIATION_SERVICE_URL: "http://reconciliation-engine-svc:8182"
-      # The scheduled certification sweep (flags journals and postings resting on a revoked certification) runs only when a principal is
-      # named. That principal must be GRANTED GL_CERTIFICATION_WATCH_SWEEP on the entities it sweeps, and read on the certifications
-      # (DATA_QUALITY_READ / RECONCILIATION_READ); there is deliberately no default identity. CERT_SWEEP_INTERVAL: 1m-24h, or "off".
-      # CERT_SWEEP_PRINCIPAL_ID: "<service principal id>"
-      CERT_SWEEP_INTERVAL: "15m"
-      # With a principal named, GL also listens for the issuing services' reliance-withdrawn events (CERT_WITHDRAWAL_CONSUMER=off to
-      # disable; CERT_WITHDRAWAL_TOPICS, CERT_WITHDRAWAL_GROUP_ID to override) and checks the certification the moment one arrives. An
-      # event is only a trigger: the issuing service is asked, so a lost or forged event cannot cause a false flag, and the schedule
-      # above remains the backstop.
+
     depends_on:
+      mtls-bootstrap-keygen:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       kafka:
@@ -3540,12 +3545,32 @@ services:
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.treasury.events"
+      # BNK-10 exchange rates: off = treasury's own fx_rates; registry = REF-03's
+      # approved SPOT rate (tenant-entity-registry-svc), and treasury's own
+      # fx_rates take no new rates. See treasury-svc SPEC_DEVIATIONS.md A37.
+      FX_RATE_SOURCE_MODE: "off"
+      TENANT_REGISTRY_URL: "http://tenant-entity-registry-svc:8081"
+      # REF-03 reads go to the registry's mTLS listener with this service's own
+      # client identity (bootstrap token below). The identity is provisioned only
+      # when FX_RATE_SOURCE_MODE is not off, so with rates off nothing changes.
+      TENANT_REGISTRY_MTLS_URL: "https://tenant-entity-registry-svc:8449"
+      MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
+      MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       LEDGER_SERVICE_URL: "http://general-ledger-svc:8098"
       AP_SERVICE_URL: "http://accounts-payable-svc:8099"
       AR_SERVICE_URL: "http://accounts-receivable-svc:8101"
       OBLIGATIONS_SERVICE_URL: "http://obligations-svc:8088"
+    volumes:
+      - type: volume
+        source: mtls_bootstrap_token
+        target: /bootstrap
+        read_only: true
+        volume:
+          subpath: treasury-svc
     depends_on:
+      mtls-bootstrap-keygen:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       kafka:
@@ -3581,7 +3606,7 @@ services:
     environment:
       # Accounting kernel gates (all off until a tenant is ready: see tools/gak-rollout). off | enforce.
       KERNEL_CLOSE_GATE_MODE: "${KERNEL_CLOSE_GATE_MODE:-off}"
-      KERNEL_PERIOD_SEAL_MODE: "${KERNEL_PERIOD_SEAL_MODE:-off}"
+      KERNEL_PERIOD_SEAL_MODE: "${KERNEL_PERIOD_SEAL_MODE:-enforce}"
       KERNEL_REQUIRED_RECONCILIATIONS: "${KERNEL_REQUIRED_RECONCILIATIONS:-}"
       PORT: "8104"
       # REF-05 cutover phase 1. The mirror is best-effort dual-write of lock and
@@ -3637,8 +3662,9 @@ services:
       SUBLEDGER_CONTROL_GATE_MODE: "enforce"
       # ACC-14 bank recon: every operational bank account (treasury) needs a
       # certified reconciliation (bank-reconciliation) for a statement dated in
-      # the period, within BANK_RECON_CUTOFF_DAYS of period end. "off" only
-      # where no bank feed exists yet.
+      # the period, within BANK_RECON_CUTOFF_DAYS of period end. "off" is
+      # accepted only with ENV=local; elsewhere an account without a bank
+      # feed is excluded on the close checklist.
       TREASURY_SERVICE_URL: "http://treasury-svc:8103"
       BANK_RECONCILIATION_SERVICE_URL: "http://bank-reconciliation-svc:8102"
       BANK_RECON_GATE_MODE: "enforce"
@@ -3724,6 +3750,14 @@ services:
       KAFKA_EVENTS_TOPIC: "zoiko.bank-reconciliation.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       LEDGER_SERVICE_URL: "http://general-ledger-svc:8098"
+      # BR-11b: "legacy" = this service's own statement-line register; "bnk03" =
+      # BNK-03's accepted statements from banking-connector-svc. Switch per
+      # docs/runbooks/br11b-bank-side-cutover.md.
+      BANK_SIDE_SOURCE: "legacy"
+      # BR-04a: the governed matching tolerance's authority (resolved at pin time,
+      # not a startup dependency) and the engine's service identity.
+      FINANCIAL_CONTROL_SERVICE_URL: "http://financial-control-svc:8171"
+      MATCHING_ENGINE_PRINCIPAL_ID: "service:bank-reconciliation-svc:matching-engine"
     depends_on:
       postgres:
         condition: service_healthy

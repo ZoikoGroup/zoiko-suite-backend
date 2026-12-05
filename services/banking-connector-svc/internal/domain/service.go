@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"zoiko.io/banking-connector-svc/internal/exact"
+
 	"errors"
 	"strings"
 	"time"
@@ -246,15 +248,15 @@ var (
 )
 
 type BankStatement struct {
-	StatementID      string    `json:"statement_id"`
-	ConnectionID     string    `json:"connection_id"`
-	TenantID         string    `json:"tenant_id"`
-	StatementFormat  string    `json:"statement_format"`
-	StatementDate    time.Time `json:"statement_date"`
-	OpeningBalance   float64   `json:"opening_balance"`
-	ClosingBalance   float64   `json:"closing_balance"`
-	TransactionCount int       `json:"transaction_count"`
-	IngestedAt       time.Time `json:"ingested_at"`
+	StatementID      string        `json:"statement_id"`
+	ConnectionID     string        `json:"connection_id"`
+	TenantID         string        `json:"tenant_id"`
+	StatementFormat  string        `json:"statement_format"`
+	StatementDate    time.Time     `json:"statement_date"`
+	OpeningBalance   exact.Decimal `json:"opening_balance"`
+	ClosingBalance   exact.Decimal `json:"closing_balance"`
+	TransactionCount int           `json:"transaction_count"`
+	IngestedAt       time.Time     `json:"ingested_at"`
 
 	// BNK-03 ingestion evidence. These are part of the statement's
 	// authoritative record, not handler-local bookkeeping: a caller that
@@ -293,10 +295,10 @@ type CreateConnectionRequest struct {
 }
 
 type IngestStatementRequest struct {
-	ConnectionID    string    `json:"connection_id"`
-	StatementFormat string    `json:"statement_format"`
-	StatementDate   time.Time `json:"statement_date"`
-	OpeningBalance  float64   `json:"opening_balance"`
-	ClosingBalance  float64   `json:"closing_balance"`
-	RawContent      string    `json:"raw_content"`
+	ConnectionID    string        `json:"connection_id"`
+	StatementFormat string        `json:"statement_format"`
+	StatementDate   time.Time     `json:"statement_date"`
+	OpeningBalance  exact.Decimal `json:"opening_balance"`
+	ClosingBalance  exact.Decimal `json:"closing_balance"`
+	RawContent      string        `json:"raw_content"`
 }

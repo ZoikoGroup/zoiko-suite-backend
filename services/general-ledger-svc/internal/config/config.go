@@ -43,6 +43,9 @@ type Config struct {
 	// MTLSManagementServiceURL is where this service provisions its own
 	// client-side mTLS identity, used only when AuthzMTLSEnabled is true.
 	MTLSManagementServiceURL string
+	// MTLSBootstrapTokenPath (MTLS_BOOTSTRAP_TOKEN_PATH) is the file holding this service's mTLS self-provisioning
+	// token (a mounted secret, never an environment value).
+	MTLSBootstrapTokenPath string
 
 	// CloseServiceURL is the base URL of financial-close-svc.
 	CloseServiceURL string
@@ -75,9 +78,9 @@ type Config struct {
 	// traces (03-microservices.md §3.8's Observability Baseline).
 	OTELExporterEndpoint string
 
-	// PeriodGateMode is the REF-05 posting-gate mode: "off" (default) or
-	// "shadow" (consult + compare only; never changes any outcome). "enforce"
-	// is NOT implemented in this phase and is rejected at startup.
+	// PeriodGateMode is the REF-05 posting-gate mode: "off" (default),
+	// "shadow" (consult + compare only; never changes any outcome, phase 2) or
+	// "enforce" (accounting-period-svc's answer is binding, phase 4).
 	PeriodGateMode string
 	// AccountingPeriodURL is accounting-period-svc (REF-05).
 	AccountingPeriodURL string
@@ -89,13 +92,43 @@ type Config struct {
 	// (MANUAL_JOURNAL_EVIDENCE_TYPES, e.g. "OPENING,CLOSING") are the journal types that always need evidence.
 	ManualJournalEvidenceThreshold string
 	ManualJournalEvidenceTypes     string
-	// SnapshotSigningKey (SNAPSHOT_SIGNING_KEY, at least 32 characters) signs retained balance snapshots; SnapshotSigningKeyID
-	// (SNAPSHOT_SIGNING_KEY_ID, default "k1") names it so a later rotation can still verify older snapshots. Without a key the
-	// snapshot command refuses.
+	// Balance snapshot signing (ACC-16; internal/signing). SnapshotSigningKeys (SNAPSHOT_SIGNING_KEYS,
+	// "kid=source,...") are ECDSA P-256 private keys: a PEM file path mounted from the secret store, or
+	// gcpkms://<key version name> (HSM in production). SnapshotSigningActiveKid (SNAPSHOT_SIGNING_ACTIVE_KID) picks the
+	// one that signs (default the first); the others, and SnapshotVerifyKeys (SNAPSHOT_VERIFY_KEYS, "kid=public PEM
+	// path"), still verify what they signed, so rotation never orphans a snapshot.
+	SnapshotSigningKeys      string
+	SnapshotSigningActiveKid string
+	SnapshotVerifyKeys       string
+	// SnapshotRevokedKeys (SNAPSHOT_REVOKED_KEYS, "kid,kid") are compromised or withdrawn keys: what they signed no
+	// longer verifies, and none of them signs.
+	SnapshotRevokedKeys string
+	// SnapshotSigningKey (SNAPSHOT_SIGNING_KEY, at least 32 characters) is the legacy HMAC secret, named by
+	// SnapshotSigningKeyID (SNAPSHOT_SIGNING_KEY_ID, default "k1"). It verifies snapshots signed before the asymmetric
+	// keys; it signs only with ENV=local and no asymmetric key. Without any signing key the snapshot command refuses.
 	SnapshotSigningKey   string
 	SnapshotSigningKeyID string
 	// PeriodGateShadowTimeout bounds each shadow resolve call.
 	PeriodGateShadowTimeout time.Duration
+	// PeriodGateEnforceTimeout (PERIOD_GATE_ENFORCE_TIMEOUT, default 2s) bounds each binding resolve call
+	// in enforce mode; a call that runs out refuses the posting (503).
+	PeriodGateEnforceTimeout time.Duration
+
+	// FXRateSourceMode (FX_RATE_SOURCE_MODE) is the REF-03 exchange-rate cutover mode: "off" (default: the
+	// kernel's own rate store only), "shadow" (each resolved rate is also looked up in tenant-entity-registry-svc
+	// and compared; never changes a conversion) or "registry" (REF-03 is the only rate source and GL's own store
+	// takes no new rates). Anything else fails startup.
+	FXRateSourceMode string
+	// FXRateRegistryTimeout (FX_RATE_REGISTRY_TIMEOUT, default 2s) bounds one REF-03 read in registry mode; running
+	// out refuses the conversion (RATE_SOURCE_UNAVAILABLE).
+	FXRateRegistryTimeout time.Duration
+	// TenantRegistryURL is tenant-entity-registry-svc, owner of REF-03 exchange rates. TenantRegistryMTLSURL
+	// (TENANT_REGISTRY_MTLS_URL) is its mTLS listener: used, when set, with GL's own mTLS identity (provisioned with MTLS_BOOTSTRAP_TOKEN_PATH),
+	// because the registry's identity gate refuses unverified callers outside local.
+	TenantRegistryURL     string
+	TenantRegistryMTLSURL string
+	// FXRateShadowTimeout (FX_RATE_SHADOW_TIMEOUT, default 300ms) bounds one shadow comparison.
+	FXRateShadowTimeout time.Duration
 }
 
 // DBConfig holds PostgreSQL connection parameters.
@@ -150,6 +183,34 @@ func Load() (*Config, error) {
 		}
 		timeout = d
 	}
+	fxMode, err := ParseFXRateSourceMode(os.Getenv("FX_RATE_SOURCE_MODE"))
+	if err != nil {
+		return nil, err
+	}
+	fxTimeout := 300 * time.Millisecond
+	if v := strings.TrimSpace(os.Getenv("FX_RATE_SHADOW_TIMEOUT")); v != "" {
+		d, perr := time.ParseDuration(v)
+		if perr != nil || d <= 0 {
+			return nil, fmt.Errorf("FX_RATE_SHADOW_TIMEOUT %q must be a positive duration such as 300ms", v)
+		}
+		fxTimeout = d
+	}
+	fxRegistryTimeout := 2 * time.Second
+	if v := strings.TrimSpace(os.Getenv("FX_RATE_REGISTRY_TIMEOUT")); v != "" {
+		d, perr := time.ParseDuration(v)
+		if perr != nil || d <= 0 {
+			return nil, fmt.Errorf("FX_RATE_REGISTRY_TIMEOUT %q must be a positive duration such as 2s", v)
+		}
+		fxRegistryTimeout = d
+	}
+	enforceTimeout := 2 * time.Second
+	if v := strings.TrimSpace(os.Getenv("PERIOD_GATE_ENFORCE_TIMEOUT")); v != "" {
+		d, perr := time.ParseDuration(v)
+		if perr != nil || d <= 0 {
+			return nil, fmt.Errorf("PERIOD_GATE_ENFORCE_TIMEOUT %q must be a positive duration such as 2s", v)
+		}
+		enforceTimeout = d
+	}
 	region := os.Getenv("EVENT_RESIDENCY_REGION")
 	if region == "" {
 		return nil, errors.New("EVENT_RESIDENCY_REGION is required (e.g. uk, eu-west): every emitted event must carry its residency region")
@@ -178,6 +239,7 @@ func Load() (*Config, error) {
 		AuthzMTLSEnabled:               os.Getenv("AUTHZ_MTLS_ENABLED") == "true",
 		AuthzMTLSURL:                   env("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
 		MTLSManagementServiceURL:       env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
+		MTLSBootstrapTokenPath:         env("MTLS_BOOTSTRAP_TOKEN_PATH", ""),
 		CloseServiceURL:                env("CLOSE_SERVICE_URL", "http://financial-close-svc:8104"),
 		EvidenceRequirementsURL:        env("EVIDENCE_REQUIREMENTS_URL", "http://evidence-requirements-svc:8130"),
 		DataQualityServiceURL:          env("DATA_QUALITY_SERVICE_URL", "http://data-quality-svc:8178"),
@@ -188,14 +250,14 @@ func Load() (*Config, error) {
 		CurrencyRegistryURL:            env("CURRENCY_REGISTRY_URL", "http://currency-registry-svc:8172"),
 		ManualJournalEvidenceThreshold: env("MANUAL_JOURNAL_EVIDENCE_THRESHOLD", ""),
 		ManualJournalEvidenceTypes:     env("MANUAL_JOURNAL_EVIDENCE_TYPES", ""),
+		SnapshotSigningKeys:            env("SNAPSHOT_SIGNING_KEYS", ""),
+		SnapshotSigningActiveKid:       env("SNAPSHOT_SIGNING_ACTIVE_KID", ""),
+		SnapshotVerifyKeys:             env("SNAPSHOT_VERIFY_KEYS", ""),
+		SnapshotRevokedKeys:            env("SNAPSHOT_REVOKED_KEYS", ""),
 		SnapshotSigningKey:             env("SNAPSHOT_SIGNING_KEY", ""),
 		SnapshotSigningKeyID:           env("SNAPSHOT_SIGNING_KEY_ID", "k1"),
 		PeriodGateShadowTimeout:        timeout,
-		CertSweepPrincipalID:           strings.TrimSpace(os.Getenv("CERT_SWEEP_PRINCIPAL_ID")),
-		CertSweepInterval:              sweepInterval,
-		CertWithdrawalConsumer:         withdrawalOn,
-		CertWithdrawalTopics:           withdrawalTopics,
-		CertWithdrawalGroupID:          env("CERT_WITHDRAWAL_GROUP_ID", "general-ledger-svc.certification-withdrawals"),
+
 	}, nil
 }
 
@@ -218,20 +280,30 @@ func envInt(key string, def int) int {
 	return n
 }
 
-// ParsePeriodGateMode validates PERIOD_GATE_MODE. Only "off" (also when unset)
-// and "shadow" are accepted; "enforce" gets a specific error because it is the
-// obvious next value and silently accepting it would make operators believe
-// the gate is enforcing when it is not.
+// ParseFXRateSourceMode validates FX_RATE_SOURCE_MODE: "off" (also when unset), "shadow" or "registry". A typo
+// fails startup rather than being treated as off.
+func ParseFXRateSourceMode(raw string) (string, error) {
+	switch m := strings.ToLower(strings.TrimSpace(raw)); m {
+	case "", "off":
+		return "off", nil
+	case "shadow", "registry":
+		return m, nil
+	default:
+		return "", fmt.Errorf("invalid FX_RATE_SOURCE_MODE %q: allowed values are off, shadow or registry", raw)
+	}
+}
+
+// ParsePeriodGateMode validates PERIOD_GATE_MODE: "off" (also when unset),
+// "shadow" or "enforce". Anything else fails startup: silently treating a typo
+// as "off" would make operators believe a gate is running when it is not.
 func ParsePeriodGateMode(raw string) (string, error) {
 	switch m := strings.ToLower(strings.TrimSpace(raw)); m {
 	case "", "off":
 		return "off", nil
-	case "shadow":
-		return "shadow", nil
-	case "enforce":
-		return "", fmt.Errorf("PERIOD_GATE_MODE=enforce is not implemented in this phase: enforcement is phase 4 and requires separate sign-off; allowed values are off or shadow")
+	case "shadow", "enforce":
+		return m, nil
 	default:
-		return "", fmt.Errorf("invalid PERIOD_GATE_MODE %q: allowed values are off or shadow (enforce is not implemented in this phase)", raw)
+		return "", fmt.Errorf("invalid PERIOD_GATE_MODE %q: allowed values are off, shadow or enforce", raw)
 	}
 }
 

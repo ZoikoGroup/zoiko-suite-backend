@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
 )
 
@@ -45,7 +46,7 @@ func seedLine(t *testing.T, ctx context.Context, tenantID, legalEntityID, bankAc
 		LegalEntityID:     legalEntityID,
 		BankAccountID:     bankAccountID,
 		StatementDate:     parsed,
-		Amount:            100.00,
+		Amount:            exact.Must("100.00"),
 		CurrencyCode:      "USD",
 		BankReference:     "REF-" + uuid.New().String()[:6],
 		GLCashAccountCode: strPtr("1000"),
@@ -157,7 +158,7 @@ func TestFreezePopulation_CreatesImmutableSnapshot(t *testing.T) {
 	run, _, err := testStore.StartRun(ctx, tenantID, req, "actor-1")
 	require.NoError(t, err)
 
-	pop, created, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr())
+	pop, created, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NotEmpty(t, pop.PopulationID)
@@ -179,11 +180,11 @@ func TestFreezePopulation_Idempotent(t *testing.T) {
 	run, _, err := testStore.StartRun(ctx, tenantID, req, "actor-1")
 	require.NoError(t, err)
 
-	pop1, created1, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr())
+	pop1, created1, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 	require.True(t, created1)
 
-	pop2, created2, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr())
+	pop2, created2, err := testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 	require.False(t, created2, "re-freezing should be idempotent")
 	require.Equal(t, pop1.PopulationID, pop2.PopulationID)
@@ -208,8 +209,8 @@ func TestCreatePolicy_VersionIncrement(t *testing.T) {
 		LegalEntityID:       leID,
 		EffectiveFrom:       "2024-01-01",
 		MaxUnmatchedCount:   10,
-		MaxUnmatchedPct:     0.5,
-		MaxUnresolvedAmount: 1000.00,
+		MaxUnmatchedPct:     exact.Must("0.5"),
+		MaxUnresolvedAmount: exact.Must("1000.00"),
 		Currency:            "USD",
 		Rationale:           "initial policy",
 		CorrelationID:       newCorr(),
@@ -240,8 +241,8 @@ func TestCreatePolicy_WideningBlockedWhenRunActive(t *testing.T) {
 		LegalEntityID:       leID,
 		EffectiveFrom:       "2024-01-01",
 		MaxUnmatchedCount:   5,
-		MaxUnmatchedPct:     0.5,
-		MaxUnresolvedAmount: 500.00,
+		MaxUnmatchedPct:     exact.Must("0.5"),
+		MaxUnresolvedAmount: exact.Must("500.00"),
 		Currency:            "USD",
 		Rationale:           "tight policy",
 		CorrelationID:       newCorr(),
@@ -263,7 +264,7 @@ func TestCreatePolicy_WideningBlockedWhenRunActive(t *testing.T) {
 
 	// Seed a line and freeze the population (this advances the run to RUNNING).
 	seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr())
+	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 
 	// Now try to create a wider policy while the run is active.
@@ -271,9 +272,9 @@ func TestCreatePolicy_WideningBlockedWhenRunActive(t *testing.T) {
 		TenantID:            tenantID,
 		LegalEntityID:       leID,
 		EffectiveFrom:       "2024-02-01",
-		MaxUnmatchedCount:   100,      // wider
-		MaxUnmatchedPct:     5.0,      // wider
-		MaxUnresolvedAmount: 10000.00, // wider
+		MaxUnmatchedCount:   100,                    // wider
+		MaxUnmatchedPct:     exact.Must("5.0"),      // wider
+		MaxUnresolvedAmount: exact.Must("10000.00"), // wider
 		Currency:            "USD",
 		Rationale:           "attempted widening",
 		CorrelationID:       newCorr(),
@@ -347,8 +348,8 @@ func TestCertifyRun_EvaluatesFrozenPopulationNotLateData(t *testing.T) {
 		LegalEntityID:       leID,
 		EffectiveFrom:       "2024-01-01",
 		MaxUnmatchedCount:   0,
-		MaxUnmatchedPct:     0.0,
-		MaxUnresolvedAmount: 0.0,
+		MaxUnmatchedPct:     exact.Must("0.0"),
+		MaxUnresolvedAmount: exact.Must("0.0"),
 		Currency:            "USD",
 		Rationale:           "zero tolerance",
 		CorrelationID:       newCorr(),
@@ -368,13 +369,12 @@ func TestCertifyRun_EvaluatesFrozenPopulationNotLateData(t *testing.T) {
 	_, err = testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 	require.NoError(t, err)
 
-	// 3. Seed line 1 and freeze population (snapshot contains line 1).
-	line1 := seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr())
-	require.NoError(t, err)
+	// 3. Freeze from a BNK-03 statement with line 1 (BR-02b: a run must be
+	// frozen with statement balances to certify).
+	line1 := freezeLines(t, tenantID, run, "USD", "100")[0]
 
 	// 4. Match line 1. Now within the frozen population: unmatched = 0, matched = 1.
-	err = testStore.MatchStatementLine(ctx, tenantID, line1.StatementLineID, uuid.New().String(), "matcher-1")
+	err = testStore.MatchStatementLine(ctx, tenantID, line1, uuid.New().String(), "matcher-1")
 	require.NoError(t, err)
 
 	// 5. Late data arrives: seed line 2 (UNMATCHED) for the same account + date AFTER freeze.
@@ -410,8 +410,8 @@ func TestCertifyRun_ExceedsThreshold_Blocked(t *testing.T) {
 		LegalEntityID:       leID,
 		EffectiveFrom:       "2024-01-01",
 		MaxUnmatchedCount:   0,
-		MaxUnmatchedPct:     0.0,
-		MaxUnresolvedAmount: 0.0,
+		MaxUnmatchedPct:     exact.Must("0.0"),
+		MaxUnresolvedAmount: exact.Must("0.0"),
 		Currency:            "USD",
 		Rationale:           "zero tolerance",
 		CorrelationID:       newCorr(),
@@ -432,7 +432,7 @@ func TestCertifyRun_ExceedsThreshold_Blocked(t *testing.T) {
 
 	// Seed line and freeze into population without matching it.
 	seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr())
+	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 
 	// Line in population is still UNMATCHED -> exceeds MaxUnmatchedCount (0) -> blocked.
@@ -452,7 +452,7 @@ func TestCertifyRun_RejectsSelfCertification(t *testing.T) {
 
 	pol, err := testStore.CreatePolicy(ctx, tenantID, domain.CreatePolicyRequest{
 		TenantID: tenantID, LegalEntityID: leID, EffectiveFrom: "2024-01-01",
-		MaxUnmatchedCount: 0, MaxUnmatchedPct: 0.0, MaxUnresolvedAmount: 0.0,
+		MaxUnmatchedCount: 0, MaxUnmatchedPct: exact.Must("0.0"), MaxUnresolvedAmount: exact.Must("0.0"),
 		Currency: "USD", Rationale: "zero tolerance", CorrelationID: newCorr(),
 	}, "actor-1")
 	require.NoError(t, err)
@@ -464,11 +464,9 @@ func TestCertifyRun_RejectsSelfCertification(t *testing.T) {
 	_, err = testStore.BindPolicy(ctx, tenantID, run.RunID, pol.PolicyID)
 	require.NoError(t, err)
 
-	line1 := seedLine(t, ctx, tenantID, leID, acctID, date)
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr())
-	require.NoError(t, err)
+	line1 := freezeLines(t, tenantID, run, "USD", "100")[0]
 
-	err = testStore.MatchStatementLine(ctx, tenantID, line1.StatementLineID, uuid.New().String(), "matcher-1")
+	err = testStore.MatchStatementLine(ctx, tenantID, line1, uuid.New().String(), "matcher-1")
 	require.NoError(t, err)
 
 	// The matcher tries to certify their own work — must be refused.
@@ -504,7 +502,7 @@ func TestListUnmatchedLinesInPopulation_OnlyReturnsFrozenUnmatchedLines(t *testi
 	unmatchedLine := seedLine(t, ctx, tenantID, leID, acctID, date)
 	matchedLine := seedLine(t, ctx, tenantID, leID, acctID, date)
 
-	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr())
+	_, _, err = testStore.FreezePopulation(ctx, tenantID, run.RunID, "actor-1", newCorr(), emptyBook(), nil)
 	require.NoError(t, err)
 
 	err = testStore.MatchStatementLine(ctx, tenantID, matchedLine.StatementLineID, uuid.New().String(), "matcher-1")
