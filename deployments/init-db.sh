@@ -54,7 +54,7 @@ apply_migrations() {
     # migrate.py, so a fresh volume is "tracked" from its first boot.
     psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$db" -q -c         "CREATE TABLE IF NOT EXISTS schema_migrations (filename TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT now(), method TEXT NOT NULL);"
 
-    for f in $(LC_ALL=C ls "$path"/*.up.sql 2>/dev/null | LC_ALL=C sort); do
+    for f in $(LC_ALL=C ls "$path"/*.sql 2>/dev/null | grep -v ".down.sql$" | LC_ALL=C sort); do
         echo "    $db <- $(basename "$f")"
         psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$db" -f "$f"
         sum=$(tr -d '\r' < "$f" | sha256sum | cut -d' ' -f1)
@@ -100,6 +100,11 @@ payment_initiation_adapter:payment-initiation-adapter
 payment_status:payment-status
 metric_registry:metric-registry
 source_authority:source-authority
+data_quality:data-quality
+data_lineage:data-lineage
+classification:classification
+data_ingestion:data-ingestion
+reconciliation_engine:reconciliation-engine
 jurisdiction_rules:jurisdiction-rules
 governance_decision_log:governance-decision-log
 policy:policy
@@ -162,6 +167,27 @@ tax_determination:tax-determination
 vat_gst:vat-gst
 corporate_tax:corporate-tax
 evidence_requirements:evidence-requirements
+anomaly_detection:anomaly-detection
+forecasting:forecasting
+compliance_risk_scoring:compliance-risk-scoring
+reconciliation_intelligence:reconciliation-intelligence
+reporting_orchestration:reporting-orchestration
+migration_integrity:migration-integrity
+siem_integration:siem-integration
+carta:carta
+key_management:key-management
+connectivity_api_bridge:connectivity-api-bridge
+banking_connector:banking-connector
+hris_connector:hris-connector
+tax_authority_interface:tax-authority-interface
+esignature_integration:esignature-integration
+external_data_feed:external-data-feed
+withholding_tax:withholding-tax
+filing_preparation:filing-preparation
+filing_tracker:filing-tracker
+compliance_status:compliance-status
+exception_escalation:exception-escalation
+mtls_management:mtls-management
 "
 
 echo "Creating databases..."
@@ -255,7 +281,7 @@ for db in \
     payable_open_item payee_banking_identity payment_authorization payment_initiation_adapter payment_proposal payment_run payment_status payroll_exceptions payroll_run payroll_tax performance_review policy privacy_consent \
     privacy_decision privacy_purpose_registry privacy_rights privacy_transfer procurement_workflow \
     purchase_order purchase_request retention_registry schema_registry search_indexer secret_vault_integration \
-    source_authority spend_controls supplier_financial_profile supplier_recovery tax_determination tax_rules tenant_entity_registry treasury \
+    data_quality data_lineage classification data_ingestion reconciliation_engine source_authority spend_controls supplier_financial_profile supplier_recovery tax_determination tax_rules tenant_entity_registry treasury \
     vat_gst vendor_due_diligence workflow workflow_history workforce_compliance; do
     if [ "$(psql -tAX --username "$POSTGRES_USER" --dbname postgres \
             -c "SELECT 1 FROM pg_roles WHERE rolname = 'app_${db}'")" = "1" ]; then

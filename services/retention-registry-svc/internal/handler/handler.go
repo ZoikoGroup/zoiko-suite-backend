@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -139,7 +140,20 @@ func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, principalID,
 func (h *Handler) authorizePrincipal(w http.ResponseWriter, r *http.Request, principalID, tenantID, actionType, deniedMsg string) bool {
 	scope := platformScopeID
 	if tenantID != "" {
-		scope = tenantID
+		// authorization-svc answers only for a real legal entity or the platform
+		// scope: a tenant id as the scope is refused 403 tenant_scope_mismatch,
+		// which this client reports as "unavailable", so no tenant-scoped hold or
+		// rule could ever be written. A tenant-scoped action is therefore
+		// authorized against the legal entity the caller acts for. authorization-svc
+		// itself checks that the entity belongs to the verified tenant and that
+		// the caller holds the grant there; this service only names the entity.
+		entity := strings.TrimSpace(r.Header.Get("X-Legal-Entity-Id"))
+		if _, err := uuid.Parse(entity); err != nil {
+			writeError(w, http.StatusBadRequest,
+				"X-Legal-Entity-Id is required for tenant-scoped retention actions: name the legal entity you act for")
+			return false
+		}
+		scope = entity
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, scope, actionType); err != nil {
 		if errors.Is(err, authzpkg.ErrAuthorizationDenied) {

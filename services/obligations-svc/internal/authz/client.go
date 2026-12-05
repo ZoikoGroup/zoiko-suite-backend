@@ -73,6 +73,14 @@ const (
 	ActionObligationDefinitionRead   = "OBLIGATION_DEFINITION_READ"
 	ActionObligationMappingManage    = "OBLIGATION_ENTITY_MAPPING_MANAGE"
 
+	// R-001 WFC-05 deadline clocks (registered by access-control 000062).
+	ActionClockCreate            = "OBLIGATION_CLOCK_CREATE"
+	ActionClockSatisfy           = "OBLIGATION_CLOCK_SATISFY"
+	ActionClockRecalculate       = "OBLIGATION_CLOCK_RECALCULATE"
+	ActionClockWaive             = "OBLIGATION_CLOCK_WAIVE"
+	ActionClockNotApplicable     = "OBLIGATION_CLOCK_NOT_APPLICABLE"
+	ActionEscalationPolicyManage = "OBLIGATION_ESCALATION_POLICY_MANAGE"
+
 	// PlatformScope is the legal-entity scope for tenant-wide actions (the
 	// definition catalogue has no entity); authorization-svc resolves it to
 	// the configured platform entity, within the caller's tenant.
@@ -204,7 +212,11 @@ func (c *HTTPClient) CheckAllowed(ctx context.Context, principalID, legalEntityI
 	svcenvelope.ForwardTo(ctx, req)
 	idenv.Forward(ctx, req)
 
-	// Execute with circuit breaker
+	// Execute with circuit breaker. A DENIED decision is a healthy answer, not
+	// a failure: it is carried out of the breaker in `denied`, so refusals
+	// (a person without a grant opening a page) can never open the breaker and
+	// fail every other caller's reads closed for its timeout.
+	denied := false
 	err = c.breaker.Execute(ctx, func() error {
 		resp, err := c.http.Do(req)
 		if err != nil {
@@ -229,7 +241,8 @@ func (c *HTTPClient) CheckAllowed(ctx context.Context, principalID, legalEntityI
 		case "GRANTED":
 			return nil
 		case "DENIED":
-			return domain.ErrAuthorizationDenied
+			denied = true
+			return nil
 		default:
 			// Includes the empty string — the zero value, which is what a renamed
 			// field or a changed envelope produces. Refused as an unusable answer
@@ -247,6 +260,9 @@ func (c *HTTPClient) CheckAllowed(ctx context.Context, principalID, legalEntityI
 			zap.String("breaker_state", c.breaker.GetState().String()),
 		)
 		return domain.ErrAuthorizationUnavailable
+	}
+	if err == nil && denied {
+		return domain.ErrAuthorizationDenied
 	}
 
 	return err

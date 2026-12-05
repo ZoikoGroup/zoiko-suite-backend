@@ -77,18 +77,21 @@ def envelope(jwt=None, principal=ADMIN, write=False, tenant=TENANT):
     return h
 
 
-def login(username="demo-admin", password="demo-admin-password"):
-    """Get a valid envelope JWT via identity-context-svc's confidential client."""
-    # Use the client credentials grant to get a token for the console client
-    data = {
-        "grant_type": "client_credentials",
-        "client_id": CONSOLE_CLIENT_ID,
-        "client_secret": CONSOLE_CLIENT_SECRET,
-    }
-    status, hdrs, body = call("POST", f"{IDENTITY}/oauth2/token", body=data)
+def login(email="admin@zoikosuite.com", password=os.environ.get("E2E_ADMIN_PASSWORD", "Zoiko@Governance1")):
+    """Get a valid envelope JWT: the demo admin signs in through the console's
+    confidential client (IDP_CLIENT_AUTH=required), then resolves the signed
+    envelope for the demo entity. identity-context-svc issues no
+    client_credentials token to the console client."""
+    status, hdrs, body = call("POST", f"{IDENTITY}/v1/authenticate", body={
+        "tenant_id": TENANT, "email": email, "password": password,
+        "client_id": CONSOLE_CLIENT_ID, "client_secret": CONSOLE_CLIENT_SECRET})
     if status != 200 or "access_token" not in body:
         return None
-    return body["access_token"]
+    status, hdrs, ctx = call("POST", f"{IDENTITY}/v1/context/resolve", envelope(write=True),
+                             {"bearer_token": body["access_token"], "legal_entity_id": ENTITY})
+    if status != 200 or not ctx.get("envelope_jwt"):
+        return None
+    return ctx["envelope_jwt"]
 
 
 def main():
@@ -139,8 +142,8 @@ def main():
         check("X-Source-Channel set", hdrs.get("X-Source-Channel") != "", f"got {hdrs.get('X-Source-Channel')}")
 
     # 5. Tenant hostname mismatch (forged X-Zoiko-Resolved-Tenant-Id)
-    status, hdrs, body = call("GET", f"{GATEWAY}/verify", envelope(jwt),
-        headers={"X-Zoiko-Resolved-Tenant-Id": "other-tenant"})
+    status, hdrs, body = call("GET", f"{GATEWAY}/verify",
+        {**envelope(jwt), "X-Zoiko-Resolved-Tenant-Id": "other-tenant"})
     check("Forged tenant header refused", status == 403,
           f"status {status}, denial={hdrs.get('X-Auth-Denial-Reason')}")
 
@@ -188,7 +191,7 @@ def main():
         "X-Commercial-Plan": "premium",  # should be stripped
         "X-Org-Unit-Id": "fake-org",  # should be stripped
     }
-    status, hdrs, body = call("GET", f"{TRAEFIK}/verify", envelope(jwt), headers=forged_headers)
+    status, hdrs, body = call("GET", f"{TRAEFIK}/verify", {**envelope(jwt), **forged_headers})
     if status == 200:
         check("X-Commercial-Plan stripped at edge", "X-Commercial-Plan" not in hdrs, "header not stripped")
         check("X-Org-Unit-Id stripped at edge", "X-Org-Unit-Id" not in hdrs, "header not stripped")
@@ -201,8 +204,7 @@ def main():
     limited = False
     for i in range(15):
         status, hdrs, body = call("POST", f"{GATEWAY}/verify",
-            envelope(jwt, write=True),
-            headers={"X-Forwarded-Uri": "/v1/authenticate"})
+            {**envelope(jwt, write=True), "X-Forwarded-Uri": "/v1/authenticate"})
         if status == 429:
             limited = True
             break

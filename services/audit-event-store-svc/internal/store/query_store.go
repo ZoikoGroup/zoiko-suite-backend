@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,6 +17,11 @@ import (
 type EventQueryStore interface {
 	QueryEvents(ctx context.Context, p domain.QueryEventsParams) (*domain.QueryEventsResult, error)
 	VerifyChain(ctx context.Context) (verified bool, checkedEvents int64, err error)
+	// GetEvent returns one event (tenant-scoped) with its per-event integrity
+	// result, or domain.ErrEventNotFound.
+	GetEvent(ctx context.Context, tenantID, eventID string) (*domain.EventDetail, error)
+	// EventsSummary returns tenant-scoped aggregates over a stored_at window.
+	EventsSummary(ctx context.Context, p domain.EventsSummaryParams) (*domain.EventsSummary, error)
 }
 
 // QueryEvents queries audit_events from PostgreSQL, strictly enforcing tenant
@@ -167,18 +173,29 @@ func (s *PgStore) QueryEvents(ctx context.Context, p domain.QueryEventsParams) (
 	}
 
 	// hash_chain_valid is computed, never assumed: the returned events are
-	// re-checked after the tenant-scoped read (see pageChainValid).
+	// re-checked after the tenant-scoped read (see pageIntegrity). Each event
+	// also carries its own verdict, so a reader can see WHICH event failed.
 	seqs := make([]int64, 0, len(res.Events))
 	for _, ev := range res.Events {
 		if ev.SequenceNumber > 0 {
 			seqs = append(seqs, ev.SequenceNumber)
 		}
 	}
-	valid, err := s.pageChainValid(ctx, seqs)
+	statuses, err := s.pageIntegrity(ctx, seqs)
 	if err != nil {
 		return nil, fmt.Errorf("verify returned events: %w", err)
 	}
-	res.HashChainValid = valid
+	res.HashChainValid = true
+	for i := range res.Events {
+		st, ok := statuses[res.Events[i].SequenceNumber]
+		if !ok {
+			continue
+		}
+		res.Events[i].IntegrityStatus = st
+		if st == domain.IntegrityFailed {
+			res.HashChainValid = false
+		}
+	}
 
 	return &res, nil
 }
@@ -227,44 +244,57 @@ func (s *PgStore) VerifyChain(ctx context.Context) (bool, int64, error) {
 	return verified, count, nil
 }
 
-// pageChainValid reports whether the events whose sequence numbers are seqs are
-// individually intact: each one's stored payload still hashes to its
-// payload_hash (when its scheme allows re-deriving it) and each one's
-// previous_event_hash equals its predecessor's payload_hash (or it is the
-// genesis row). It is the meaning of hash_chain_valid on GET /v1/events: a
-// verdict about the events returned, not about the whole chain (that is POST
+// pageIntegrity returns each listed event's verdict, keyed by sequence number:
+// FAILED when its stored payload no longer hashes to its payload_hash (for rows
+// whose scheme allows re-deriving it) or its previous_event_hash is not its
+// predecessor's payload_hash (the genesis row has none); VERIFIED when both hold;
+// LINKED_ONLY when the link holds but the payload cannot be re-derived (a row
+// that predates payload_hash_scheme).
+//
+// hash_chain_valid on GET /v1/events is "no event on the page FAILED": a verdict
+// about the events returned, not about the whole chain (that is POST
 // /v1/events/verify). The predecessor is read under app.platform_scope because
-// it may belong to another tenant, but only a boolean leaves this function —
-// no other tenant's data is exposed. An empty page is vacuously valid.
-func (s *PgStore) pageChainValid(ctx context.Context, seqs []int64) (bool, error) {
+// it may belong to another tenant, but only a verdict leaves this function — no
+// other tenant's data is exposed. An empty page yields an empty map.
+func (s *PgStore) pageIntegrity(ctx context.Context, seqs []int64) (map[int64]domain.EventIntegrityStatus, error) {
+	out := make(map[int64]domain.EventIntegrityStatus, len(seqs))
 	if len(seqs) == 0 {
-		return true, nil
+		return out, nil
 	}
-	valid := true
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT set_config('app.platform_scope', 'true', true)"); err != nil {
 			return fmt.Errorf("set platform scope: %w", err)
 		}
-		return tx.QueryRow(ctx, `
-			SELECT COALESCE(bool_and(ok), true) FROM (
-			  SELECT (
-			    (e.payload_hash_scheme IS DISTINCT FROM '`+PayloadHashSchemeJSONBTextV1+`'
-			       OR e.payload_hash = encode(sha256(convert_to(e.payload::text, 'UTF8')), 'hex'))
-			    AND (
-			      (e.sequence_number = 1 AND e.previous_event_hash IS NULL)
-			      OR EXISTS (SELECT 1 FROM audit_events p
-			                  WHERE p.sequence_number = e.sequence_number - 1
-			                    AND p.payload_hash = e.previous_event_hash)
-			    )
-			  ) AS ok
+		rows, err := tx.Query(ctx, `
+			SELECT e.sequence_number,
+			       CASE WHEN e.payload_hash_scheme = $2
+			            THEN e.payload_hash = encode(sha256(convert_to(e.payload::text, 'UTF8')), 'hex')
+			       END,
+			       ((e.sequence_number = 1 AND e.previous_event_hash IS NULL)
+			        OR EXISTS (SELECT 1 FROM audit_events p
+			                    WHERE p.sequence_number = e.sequence_number - 1
+			                      AND p.payload_hash = e.previous_event_hash))
 			  FROM audit_events e
-			  WHERE e.sequence_number = ANY($1)
-			) t`, seqs).Scan(&valid)
+			 WHERE e.sequence_number = ANY($1)`, seqs, PayloadHashSchemeJSONBTextV1)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var seq int64
+			var payloadOK *bool
+			var linkOK bool
+			if err := rows.Scan(&seq, &payloadOK, &linkOK); err != nil {
+				return err
+			}
+			out[seq] = classifyIntegrity(payloadOK, linkOK)
+		}
+		return rows.Err()
 	})
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return valid, nil
+	return out, nil
 }
 
 // QueryEvents implements EventQueryStore on FakeStore for unit tests.
@@ -359,6 +389,9 @@ func (f *FakeStore) QueryEvents(_ context.Context, p domain.QueryEventsParams) (
 	}
 
 	page := matched[start:end]
+	for i := range page {
+		page[i].IntegrityStatus = f.integrityLocked(page[i].EventID).Status
+	}
 	return &domain.QueryEventsResult{
 		Events:         page,
 		Total:          total,
@@ -480,6 +513,35 @@ func (f *FakeStore) GetArchive(_ context.Context, archiveID, tenantID string) (*
 		return nil, domain.ErrArchiveNotFound
 	}
 	return &a, nil
+}
+
+func (f *FakeStore) ListArchives(_ context.Context, tenantID string, limit, offset int) ([]domain.Archive, error) {
+	if tenantID == "" {
+		return nil, domain.ErrTenantRequired
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	all := []domain.Archive{}
+	for _, a := range f.archives {
+		if a.TenantID == tenantID {
+			all = append(all, a)
+		}
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].CreatedAt.Equal(all[j].CreatedAt) {
+			return all[i].CreatedAt.After(all[j].CreatedAt)
+		}
+		return all[i].ArchiveID > all[j].ArchiveID
+	})
+	if offset >= len(all) {
+		return []domain.Archive{}, nil
+	}
+	all = all[offset:]
+	if limit < len(all) {
+		all = all[:limit]
+	}
+	return all, nil
 }
 
 func (f *FakeStore) VerifyArchive(_ context.Context, p domain.VerifyArchiveParams) (*domain.ArchiveVerification, error) {

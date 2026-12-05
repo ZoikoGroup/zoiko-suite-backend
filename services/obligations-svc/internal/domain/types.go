@@ -158,6 +158,50 @@ type Obligation struct {
 
 	EffectiveFrom *time.Time `json:"effective_from,omitempty"`
 	EffectiveTo   *time.Time `json:"effective_to,omitempty"`
+
+	// ── Console attributes (migration 000018, 30 Nov 2026) ──────────────────
+	//
+	// Title and Description say in words what is owed; OwnerPrincipalID is the
+	// person accountable for discharging it (ResponsibleFunction stays the
+	// owning business function). All three are optional and null on rows
+	// recorded before 000018. An edit is a PATCH with If-Match.
+	Title            *string `json:"title"`
+	Description      *string `json:"description"`
+	OwnerPrincipalID *string `json:"owner_principal_id"`
+}
+
+// ControlLink records that a policy-svc control evidences an obligation
+// (migration 000018). The control stays policy-svc's object: only the link,
+// identified by control_ref, is owned here. A link is ended, never deleted.
+type ControlLink struct {
+	LinkID        string     `json:"link_id"`
+	ObligationID  string     `json:"obligation_id"`
+	ControlRef    string     `json:"control_ref"`
+	ControlTitle  *string    `json:"control_title"`
+	LinkedBy      string     `json:"linked_by"`
+	LinkedAt      time.Time  `json:"linked_at"`
+	CorrelationID *string    `json:"correlation_id,omitempty"`
+	EndedAt       *time.Time `json:"ended_at"`
+	EndedBy       *string    `json:"ended_by"`
+	EndReason     *string    `json:"end_reason"`
+}
+
+// LinkControlParams links a control to an obligation.
+type LinkControlParams struct {
+	ObligationID     string
+	ControlRef       string
+	ControlTitle     string
+	ActorPrincipalID string
+	CorrelationID    string
+}
+
+// EndControlLinkParams ends a live link.
+type EndControlLinkParams struct {
+	ObligationID     string
+	LinkID           string
+	Reason           string
+	ActorPrincipalID string
+	CorrelationID    string
 }
 
 // Lifecycle models.
@@ -205,17 +249,22 @@ const (
 // store.TransitionExtended — e.g. ExtendedStatusWaived requires
 // WaiverAuthorityReference and WaiverReasonCode both non-empty, per spec
 // §7.1 "Waiver ... cannot be a hidden admin toggle".
+//
+// The json tags are the documented wire names (openapi TransitionExtendedRequest).
+// Until 30 Nov 2026 the struct had none, so the handler's strict decoder
+// refused every documented snake_case body as invalid_json and only Go field
+// names were accepted.
 type ExtendedTransitionEvidence struct {
-	TriggerDescription       string
-	CalculationMethod        string
-	SourceClauseID           string
-	FulfillmentEvidenceRef   string
-	WaiverAuthorityReference string
-	WaiverReasonCode         string
-	NotApplicableReason      string
-	BreachNote               string
-	DisputeReason            string
-	SupersededByObligationID string
+	TriggerDescription       string `json:"trigger_description,omitempty"`
+	CalculationMethod        string `json:"calculation_method,omitempty"`
+	SourceClauseID           string `json:"source_clause_id,omitempty"`
+	FulfillmentEvidenceRef   string `json:"fulfillment_evidence_ref,omitempty"`
+	WaiverAuthorityReference string `json:"waiver_authority_reference,omitempty"`
+	WaiverReasonCode         string `json:"waiver_reason_code,omitempty"`
+	NotApplicableReason      string `json:"not_applicable_reason,omitempty"`
+	BreachNote               string `json:"breach_note,omitempty"`
+	DisputeReason            string `json:"dispute_reason,omitempty"`
+	SupersededByObligationID string `json:"superseded_by_obligation_id,omitempty"`
 }
 
 // FilingRequirement is a filing obligation scoped under a parent Obligation.
@@ -288,6 +337,11 @@ type CreateObligationParams struct {
 	CalculationMethod  string  `json:"calculation_method,omitempty"`
 	EffectiveFrom      *time.Time `json:"effective_from,omitempty"`
 	EffectiveTo        *time.Time `json:"effective_to,omitempty"`
+
+	// Title, Description, OwnerPrincipalID (000018): optional; empty = null.
+	Title            string `json:"title,omitempty"`
+	Description      string `json:"description,omitempty"`
+	OwnerPrincipalID string `json:"owner_principal_id,omitempty"`
 }
 
 // BackfillObligationParams reconstructs one historical obligation row exactly
@@ -330,6 +384,8 @@ type ListObligationsFilter struct {
 	Status         string
 	DueBefore      *time.Time
 	DueAfter       *time.Time
+	// OwnerPrincipalID narrows to one accountable person (000018).
+	OwnerPrincipalID string
 
 	// Limit and Offset bound the register read. It was unbounded — every
 	// obligation a tenant had ever recorded, in one response, forever.
@@ -500,6 +556,31 @@ var ErrWaiverEvidenceRequired = errorString("waiver_authority_reference and waiv
 // requested without a reason. Spec §7.1: "decision evidence mandatory."
 var ErrNotApplicableEvidenceRequired = errorString("not_applicable_reason is required")
 
+// ErrControlNotFound: policy-svc holds no control with that control_ref.
+var ErrControlNotFound = errorString("control not found in policy-svc")
+
+// ErrPolicyServiceUnavailable: policy-svc could not confirm the control. A
+// link is refused rather than recorded against an unverified control.
+var ErrPolicyServiceUnavailable = errorString("policy-svc unavailable")
+
+// ErrControlLinkNotFound: no such link under this obligation.
+var ErrControlLinkNotFound = errorString("control link not found")
+
+// ErrControlLinkExists: the control is already linked (live) to the obligation.
+var ErrControlLinkExists = errorString("control already linked to this obligation")
+
+// ErrControlLinkEnded: the link was already ended.
+var ErrControlLinkEnded = errorString("control link already ended")
+
 type errorString string
 
 func (e errorString) Error() string { return string(e) }
+
+// ListFilingRequirementsFilter holds optional filters for querying filing requirements.
+type ListFilingRequirementsFilter struct {
+	ObligationID   string
+	Limit          int
+	Offset         int
+	AfterCreatedAt *time.Time
+	AfterID        string
+}

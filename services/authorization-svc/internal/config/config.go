@@ -43,6 +43,22 @@ type Config struct {
 	// fail, since this service has no principal at startup) — MTLSEnabled
 	// should not be turned on without this also being set.
 	MTLSBootstrapTokenPath string
+
+	// Decision capture (DL-3, 25 Nov 2026; D-DL-1). Every DENY and
+	// REQUIRE_APPROVAL is queued in decision_log_outbox with its decision
+	// and relayed to governance-decision-log-svc's mTLS listener
+	// (GOVERNANCE_DECISION_LOG_MTLS_URL) as LedgerPrincipalID with this
+	// service's own workload certificate. An empty URL leaves the records
+	// waiting in the outbox (evidence fails safe, never lost); an empty
+	// LEDGER_PRINCIPAL_ID queues nothing.
+	DecisionLogMTLSURL  string
+	LedgerPrincipalID   string
+	LedgerRelayInterval time.Duration
+	// LedgerRelayMaxPerSecond caps deliveries (decisionledger.SetMaxPerSecond).
+	LedgerRelayMaxPerSecond int
+	// LedgerRetention: delivered outbox rows older than this are purged
+	// (the ledger holds them); 0 keeps them.
+	LedgerRetention time.Duration
 	// MTLSRevocationCheck is "require" (default) or "off": whether the mTLS
 	// listener refuses client certificates on mtls-management-svc's CRL, and
 	// refuses every client certificate while it holds no current CRL
@@ -124,6 +140,11 @@ type Config struct {
 	// no evaluation is scoped by an unverified tenant or run across tenants.
 	// Empty disables the check and keeps the projection-only behaviour.
 	EntityRegistryURL string
+	// EntityRegistryMTLSURL (https://tenant-entity-registry-svc:8449), when
+	// set, is where that check goes instead, with this service's own
+	// certificate from mtls-management-svc. The registry's plain listener
+	// refuses a call with no caller envelope, and the check never has one.
+	EntityRegistryMTLSURL string
 
 	// CommandContractEnforce refuses a privileged or destructive admin
 	// command without purpose / reason_code, and a delegation without an end
@@ -237,6 +258,9 @@ func (c *Config) Validate() error {
 	// those entities and the 12 Oct cross-tenant fix silently stops applying.
 	if c.Env != "" && !strings.EqualFold(c.Env, "local") && strings.TrimSpace(c.EntityRegistryURL) == "" {
 		return fmt.Errorf("AUTHZ_ENTITY_REGISTRY_URL is required outside ENV=local: without it the tenant of an unprojected entity is not verified")
+	}
+	if strings.TrimSpace(c.EntityRegistryMTLSURL) != "" && strings.TrimSpace(c.MTLSBootstrapTokenPath) == "" {
+		return fmt.Errorf("AUTHZ_ENTITY_REGISTRY_MTLS_URL needs MTLS_BOOTSTRAP_TOKEN_PATH: the client certificate comes from mtls-management-svc")
 	}
 	local := c.Env == "" || strings.EqualFold(c.Env, "local")
 	switch c.IdentityAssertion {
@@ -532,6 +556,11 @@ func Load() (*Config, error) {
 		MTLSPort:                 envInt("MTLS_PORT", 8449),
 		MTLSManagementServiceURL: env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
 		MTLSBootstrapTokenPath:   env("MTLS_BOOTSTRAP_TOKEN_PATH", ""),
+		DecisionLogMTLSURL:       env("GOVERNANCE_DECISION_LOG_MTLS_URL", ""),
+		LedgerPrincipalID:        env("LEDGER_PRINCIPAL_ID", "svc-authorization"),
+		LedgerRelayInterval:      time.Duration(envInt("LEDGER_RELAY_INTERVAL_MS", 2000)) * time.Millisecond,
+		LedgerRelayMaxPerSecond:  envInt("LEDGER_RELAY_MAX_PER_SECOND", 20),
+		LedgerRetention:          time.Duration(envInt("LEDGER_RETENTION_HOURS", 168)) * time.Hour,
 		MTLSRevocationCheck:      strings.ToLower(env("MTLS_REVOCATION_CHECK", "require")),
 		MTLSCRLURL:               env("MTLS_CRL_URL", strings.TrimRight(env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"), "/")+"/v1/mtls/crl"),
 		MTLSCRLRefreshSeconds:    envInt("MTLS_CRL_REFRESH_SECONDS", 30),
@@ -575,6 +604,7 @@ func Load() (*Config, error) {
 		EnforceTenantOnAuthorize: envBool("AUTHZ_ENFORCE_TENANT_ON_AUTHORIZE", false),
 		CommandContractEnforce:   !strings.EqualFold(env("AUTHZ_COMMAND_CONTRACT", "enforce"), "warn"),
 		EntityRegistryURL:        env("AUTHZ_ENTITY_REGISTRY_URL", ""),
+		EntityRegistryMTLSURL:    env("AUTHZ_ENTITY_REGISTRY_MTLS_URL", ""),
 		EvaluationMTLS:           strings.ToLower(env("AUTHZ_EVALUATION_MTLS", defaultEvaluationMTLS(envName))),
 		PEPAllowList:             splitTopics(env("AUTHZ_PEP_ALLOWLIST", "")),
 		StepUpActions:            splitTopics(env("AUTHZ_STEP_UP_ACTIONS", "")),

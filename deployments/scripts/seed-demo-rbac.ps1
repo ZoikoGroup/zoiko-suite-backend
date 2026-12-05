@@ -116,12 +116,28 @@ $WORKFLOW_SERVICE_ID      = "svc-workflow"
 $CONTRACT_LIFECYCLE_SERVICE_ID = "svc-contract-lifecycle"
 $DECISION_SUPPORT_SERVICE_ID   = "svc-decision-support"
 
+# identity-context-svc's own identity (IDENTITY_SERVICE_PRINCIPAL_ID).
+# Its federation provisioning pipeline (IC-15 / S1-B5) calls access-control-svc
+# to create assignments for mapped roles. It acts as svc-identity-context and
+# must hold ROLE_MANAGE on the legal entities its mappings name: an operator
+# grant, never something federation gives itself. The production grant is
+# provisioned by access-control-svc migration 000061 in every tenant; this script
+# only verifies it in the demo tenant.
+$IDENTITY_SERVICE_ID = "svc-identity-context"
+
 $ROLE_CODE = "CONSOLE_DEMO_OPERATOR"
 
 # Platform-scope records (decisions, config, flags, secret policies, policy
 # definitions) authorize against this id -- see the platform-scope assignment
 # below and the verification loop at the bottom.
 $PLATFORM_SCOPE = "00000000-0000-0000-0000-00000000f001"
+
+# Identity context service URL for getting envelopes.
+$IDENTITY_URL = "http://127.0.0.1:8080"
+
+# Cache for identity envelopes (actor -> @{ token; expires }). TTL ≤ 4 min.
+$EnvelopeCache = @{}
+$EnvelopeCacheTTL = 240  # seconds
 
 # One bundle per service, so a service's grants can be read off in one place and
 # a newly wired service is one entry rather than an edit in four places.
@@ -146,6 +162,16 @@ $BUNDLES = @(
                     "PO_HOLD", "PO_CANCEL", "PO_SUPPLIER_EXCEPTION", "PO_PROGRESS_RECORD")
     },
     @{
+        # audit-event-store-svc: GET /v1/events and POST /v1/events/verify both
+        # check AUDIT_EVENT_READ (handler.AuditEventRead). The console's Audit
+        # Events page and the Executive Dashboard's Recent activity read it; with
+        # no bundle granting it, every console read answered 403 (30 Nov 2026).
+        # Read only: AUDIT_ARCHIVE_MANAGE (archives) is deliberately not granted.
+        Code    = "AUDIT_EVENT_READ_ONLY"
+        Service = "audit-event-store-svc"
+        Actions = @("AUDIT_EVENT_READ")
+    },
+    @{
         # goods-service-receipt-svc (AP-04): the spec's receipt.read/create/confirm/
         # reverse and service.accept, plus the "approved exception" a confirmer
         # needs to pass PO tolerance. Copied from the constants in
@@ -168,7 +194,8 @@ $BUNDLES = @(
         Actions = @("EVIDENCE_EVALUATE", "EVIDENCE_REQUIREMENT_READ", "EVIDENCE_EVALUATION_READ",
                     "EVIDENCE_REQUIREMENT_CREATE", "EVIDENCE_REQUIREMENT_RETIRE",
                     "EVIDENCE_REQUEST_CREATE", "EVIDENCE_REQUEST_MANAGE",
-                    "EVIDENCE_REQUEST_SUBMIT_RESPONSE", "EVIDENCE_REQUEST_EVALUATE")
+                    "EVIDENCE_REQUEST_SUBMIT_RESPONSE", "EVIDENCE_REQUEST_EVALUATE",
+                    "EVIDENCE_MANIFEST_READ")
     },
     @{
         # accounts-payable-svc gates each lifecycle hop on its own action, so
@@ -513,16 +540,21 @@ $BUNDLES = @(
         Actions = @("VENDOR_DD_INITIATE", "VENDOR_DD_VIEW")
     },
     @{
-        # governance-decision-log-svc authorizes a write on the decision's legal
-        # entity, and a tenant-wide read (an unfiltered register, the summary,
-        # the evidence chain) and a seal on authzPlatformScopeID, so this grant
-        # is checked on the platform scope below. READ is the Governance Log
-        # console's register; REPLAY its replay command; GOVERNANCE_EVIDENCE_SEAL
-        # its "Seal package" (G-07).
+        # governance-decision-log-svc authorizes a tenant-wide read (an
+        # unfiltered register, the summary, the evidence chain) and a seal on
+        # authzPlatformScopeID, so this grant is checked on the platform scope
+        # below. READ is the Governance Log console's register; REPLAY is the
+        # auditors' API replay; GOVERNANCE_EVIDENCE_SEAL the API seal (the
+        # ledger also seals itself hourly).
+        #
+        # No GOVERNANCE_DECISION_RECORD (decision D-DL-2, 25 Nov 2026): people
+        # never write the ledger. Every governance engine records its own
+        # decisions as its service principal (authorization-svc 000043,
+        # 000046); this run REPLACES the bundle's actions, so it also takes
+        # RECORD back from every person who held it through this bundle.
         Code    = "GOVERNANCE_FULL"
         Service = "governance-decision-log-svc"
-        Actions = @("GOVERNANCE_DECISION_RECORD", "GOVERNANCE_DECISION_READ", "GOVERNANCE_DECISION_REPLAY",
-                    "GOVERNANCE_EVIDENCE_SEAL")
+        Actions = @("GOVERNANCE_DECISION_READ", "GOVERNANCE_DECISION_REPLAY", "GOVERNANCE_EVIDENCE_SEAL")
     },
     @{
         # policy-svc checks its actions against the legal entity when the
@@ -541,9 +573,21 @@ $BUNDLES = @(
         # refuses the initiator approving their own instance.
         Code    = "WORKFLOW_FULL"
         Service = "workflow-svc"
+        # Forms, work items, case opening and the audit engagement / plan /
+        # review / workpaper routes (3 Dec 2026) are the rest of the action*
+        # constants in workflow-svc/internal/handler; with no grant each of
+        # those routes answered 403 to everyone. Sign-offs and plan approval
+        # keep their own SoD in the service (preparer != reviewer).
         Actions = @("WORKFLOW_APPROVE", "WORKFLOW_READ", "WORKFLOW_CANCEL", "WORKFLOW_ESCALATE",
                     "WORKFLOW_ESCALATE_TO", "WORKFLOW_INVALIDATE", "WORKFLOW_ADMINISTER", "WORKFLOW_DEFINE",
-                    "WORKFLOW_REQUEST_CHANGES")
+                    "WORKFLOW_REQUEST_CHANGES",
+                    "FORM_MANAGE", "FORM_APPROVE", "FORM_SUBMIT", "FORM_READ", "CASE_OPEN",
+                    "WORK_ITEM_MANAGE", "WORK_ITEM_COMPLETE", "WORK_ITEM_READ",
+                    "AUDIT_ENGAGEMENT_CREATE", "AUDIT_ENGAGEMENT_ACCEPTANCE_SUBMIT", "AUDIT_ENGAGEMENT_ACCEPTANCE_DECIDE",
+                    "AUDIT_ENGAGEMENT_MANAGE", "AUDIT_ENGAGEMENT_READ",
+                    "AUDIT_PLAN_MANAGE", "AUDIT_PLAN_APPROVE", "AUDIT_PLAN_READ",
+                    "AUDIT_REVIEW_MANAGE", "AUDIT_REVIEW_SIGNOFF", "AUDIT_REVIEW_READ",
+                    "AUDIT_WORKPAPER_MANAGE", "AUDIT_WORKPAPER_LOCK", "AUDIT_WORKPAPER_READ")
     },
     @{
         Code    = "POLICY_FULL"
@@ -553,7 +597,18 @@ $BUNDLES = @(
                     "POLICY_VERSION_APPROVE", "POLICY_VERSION_APPROVE_GLOBAL",
                     "POLICY_VERSION_ACTIVATE", "POLICY_VERSION_ACTIVATE_GLOBAL",
                     "POLICY_VERSION_SUSPEND", "POLICY_VERSION_SUSPEND_GLOBAL",
-                    "POLICY_VERSION_RETIRE", "POLICY_VERSION_RETIRE_GLOBAL")
+                    "POLICY_VERSION_RETIRE", "POLICY_VERSION_RETIRE_GLOBAL",
+                    # V-001 PDC-05 certification (access-control 000058). This
+                    # script REPLACES a bundle's actions, so they belong here:
+                    # until 18 Nov only e2e-policy-deps.py added them, by psql,
+                    # and every seed run took them away again.
+                    "POLICY_TEST_MANAGE", "POLICY_TEST_RUN", "POLICY_WAIVER_REQUEST", "POLICY_WAIVER_APPROVE",
+                    "POLICY_SIMULATE", "POLICY_EVIDENCE_REDELIVER",
+                    # REF-07 accounting policies (access-control 000039/000040).
+                    # The emergency suspension is still honoured only under a live
+                    # break-glass session; holding the action alone suspends nothing.
+                    "ACCOUNTING_POLICY_DRAFT", "ACCOUNTING_POLICY_APPROVE", "ACCOUNTING_POLICY_ACTIVATE",
+                    "ACCOUNTING_POLICY_EMERGENCY_SUSPEND")
     },
     @{
         # policy-svc's control tests and attestations (doc7 E3/E6) authorize
@@ -625,11 +680,19 @@ $BUNDLES = @(
         # authzPlatformScopeID (its handler falls back to the platform scope
         # when a request carries no legal_entity_id, which is the console's
         # normal posture). Holds the policy, material, lease and rotate grants.
+        # The reads and the break-glass actions were added on 3 Dec 2026 (user
+        # approved): the service has gated them since September, and without
+        # them every vault read answered 403, so the Secret Vault console could
+        # list nothing. Emergency retrieval still needs an ACTIVE shared-secret
+        # exception approved by a different principal than the retriever.
         Code    = "VAULT_FULL"
         Service = "secret-vault-integration-svc"
         Actions = @(
             "SECRET_POLICY_CREATE", "SECRET_POLICY_VERSION_CREATE", "SECRET_POLICY_VERSION_ACTIVATE",
-            "SECRET_MATERIAL_WRITE", "SECRET_LEASE_REVOKE", "SECRET_ROTATE"
+            "SECRET_MATERIAL_WRITE", "SECRET_LEASE_REVOKE", "SECRET_ROTATE",
+            "SECRET_POLICY_LIST", "SECRET_POLICY_VERSION_LIST", "SECRET_LEASE_READ", "SECRET_AUDIT_READ",
+            "SECRET_EXCEPTION_CREATE", "SECRET_EXCEPTION_LIST", "SECRET_EXCEPTION_REVOKE",
+            "SECRET_EMERGENCY_RETRIEVAL"
         )
     },
     @{
@@ -705,8 +768,18 @@ $BUNDLES = @(
         # OBLIGATION_CREATE.
         Code    = "OBLIGATION_FULL"
         Service = "obligations-svc"
+        # OBLIGATION_UPDATE (30 Nov 2026): attribute edits (title, owner,
+        # due date...) and control links (000018) from the Obligations console.
+        # The definitions, entity mappings, clocks and escalation policies
+        # (3 Dec 2026) are the rest of internal/authz's Action* constants:
+        # without them every clock create / satisfy answered 403 (24 refusals
+        # for legal.counsel@ on 30 Nov) and definitions could not be authored.
         Actions = @("OBLIGATION_CREATE", "OBLIGATION_STATUS_UPDATE", "FILING_REQUIREMENT_CREATE",
-                    "APPLICABILITY_DECISION_RECORD")
+                    "APPLICABILITY_DECISION_RECORD", "OBLIGATION_READ", "FILING_REQUIREMENT_READ",
+                    "APPLICABILITY_DECISION_READ", "OBLIGATION_UPDATE", "FILING_REQUIREMENT_STATUS_UPDATE",
+                    "OBLIGATION_DEFINITION_MANAGE", "OBLIGATION_DEFINITION_READ", "OBLIGATION_ENTITY_MAPPING_MANAGE",
+                    "OBLIGATION_CLOCK_CREATE", "OBLIGATION_CLOCK_SATISFY", "OBLIGATION_CLOCK_RECALCULATE",
+                    "OBLIGATION_CLOCK_WAIVE", "OBLIGATION_CLOCK_NOT_APPLICABLE", "OBLIGATION_ESCALATION_POLICY_MANAGE")
     },
     @{
         # delegated-authority-svc had NO bundle at all, so every one of its
@@ -739,6 +812,62 @@ $BUNDLES = @(
         Code    = "DELEGATION_FULL"
         Service = "delegated-authority-svc"
         Actions = @("DELEGATION_CREATE", "DELEGATION_VIEW", "DELEGATION_REVOKE")
+    },
+    @{
+        # tenant-entity-registry-svc had NO bundle: the demo principals held only
+        # ENTITY_CREATE (from another bundle), so the Tenants & Entities console's
+        # change requests, registry duplicates, approvals, ownership, parties,
+        # addresses, registrations, workspaces and tenant lifecycle all answered
+        # 403 (3 Dec 2026 cross-domain test). The registry builds its action as
+        # RESOURCE_ACTION (internal/authz ActionType); this list is the
+        # registry's entries in access-control's permission taxonomy plus the
+        # code-only ones (addresses, books, dimensions, imports, contacts).
+        # Maker-checker is the registry's own: approval_service refuses a maker
+        # deciding their own request (ErrSelfApproval), so one development
+        # bundle can hold both halves, as IDENTITY_ADMIN_FULL does.
+        # Deliberately NOT granted: the sensitive-identifier reveals
+        # (ENTITY_SENSITIVE_IDENTIFIER_READ, ENTITY_OWNERSHIP_VIEW_SENSITIVE,
+        # PARTY_IDENTIFIER_REVEAL, REGISTRATION_NUMBER_REVEAL -- each a separate,
+        # purpose-bound disclosure; lists mask without them) and the CRITICAL
+        # catch-alls ENTITY_MANAGE, TENANT_ADMIN and PARTY_MERGE.
+        Code    = "TENANT_REGISTRY_FULL"
+        Service = "tenant-entity-registry-svc"
+        Actions = @(
+            "APPROVAL_REQUEST_READ",
+            "ENTITY_REGISTRY_CONFLICT_READ", "ENTITY_REGISTRY_CONFLICT_RESOLVE", "ENTITY_REGISTRY_CONFLICT_RESOLVE_APPROVE",
+            "ENTITY_CREATE", "ENTITY_UPDATE", "ENTITY_ACTIVATE", "ENTITY_STATUS_TRANSITION",
+            "ENTITY_VERIFY", "ENTITY_VERIFY_APPROVE", "ENTITY_PROFILE_AMEND", "ENTITY_PROFILE_AMEND_APPROVE",
+            "ENTITY_MERGE", "ENTITY_MERGE_APPROVE", "ENTITY_UNMERGE", "ENTITY_UNMERGE_APPROVE",
+            "ENTITY_HIERARCHY_CREATE", "ENTITY_HIERARCHY_END_DATE", "ENTITY_JURISDICTION_ASSIGN", "ENTITY_JURISDICTION_END_DATE",
+            "ENTITY_OWNERSHIP_VIEW", "ENTITY_OWNERSHIP_PROPOSE", "ENTITY_OWNERSHIP_APPROVE",
+            "ENTITY_OWNERSHIP_SUPERSEDE", "ENTITY_OWNERSHIP_END",
+            "TENANT_PROVISION", "TENANT_PROVISION_APPROVE", "TENANT_ACTIVATE", "TENANT_ACTIVATE_APPROVE",
+            "TENANT_SUSPEND", "TENANT_RESUME", "TENANT_LIFECYCLE_TRANSITION", "TENANT_DEFAULTS_CHANGE",
+            "TENANT_HOME_REGION_CHANGE", "TENANT_HOME_REGION_CHANGE_APPROVE", "TENANT_HOST_BINDING_CREATE",
+            "TENANT_INITIATE_TERMINATION", "TENANT_INITIATE_TERMINATION_APPROVE",
+            "TENANT_COMPLETE_TERMINATION", "TENANT_COMPLETE_TERMINATION_APPROVE",
+            "TENANT_PROVISIONING_RETRY", "TENANT_PROVISIONING_ABANDON", "TENANT_PROVISIONING_ABANDON_APPROVE",
+            "WORKSPACE_CREATE", "WORKSPACE_UPDATE", "WORKSPACE_STATUS_TRANSITION",
+            "ESTABLISHMENT_CREATE", "ADDRESS_CREATE", "ADDRESS_AMEND", "ADDRESS_LINK", "ADDRESS_VERIFY",
+            "REGISTRATION_CREATE", "REGISTRATION_IDENTIFIER_VALIDATE", "REGISTRATION_OBLIGATION_RESOLVE",
+            "RESIDENCY_POLICY_CREATE", "TAX_IDENTITY_BUNDLE_CREATE", "TAX_IDENTITY_BUNDLE_STATUS_TRANSITION",
+            "PARTY_CREATE", "PARTY_AMEND", "PARTY_IDENTIFIER_LINK", "PARTY_IDENTIFIER_VERIFY",
+            "PARTY_RESOLUTION_DECIDE", "PARTY_ROLE_MANAGE",
+            "PARTY_CONTACT_CREATE", "PARTY_CONTACT_READ", "PARTY_CONTACT_VERIFY", "PARTY_CONTACT_RETIRE",
+            "ACCOUNTING_BOOK_CREATE", "DIMENSION_TYPE_CREATE",
+            "MASTER_IMPORT_UPLOAD", "MASTER_IMPORT_APPROVE", "MASTER_IMPORT_CANCEL"
+        )
+    },
+    @{
+        # exception-escalation-svc had NO bundle: every case read and write
+        # answered 403 to every demo principal, so My Work > Exceptions could
+        # neither log an exception nor move a case (EXCEPTION_CREATE refused
+        # for legal.counsel@ on 30 Nov). Copied from the action* constants in
+        # exception-escalation-svc/internal/handler. The service itself refuses
+        # the raiser resolving or closing their own case.
+        Code    = "EXCEPTION_ESCALATION_FULL"
+        Service = "exception-escalation-svc"
+        Actions = @("EXCEPTION_CREATE", "EXCEPTION_UPDATE", "EXCEPTION_READ", "ESCALATION_CREATE", "ESCALATION_READ")
     },
     @{
         # SUPERSEDE is separate from CREATE on purpose, and the split is the
@@ -918,7 +1047,14 @@ $BUNDLES = @(
             "iam.authority_limit.approve",
             # Workload bindings (§16): the register read and its writes share
             # one action.
-            "iam.workload.manage"
+            "iam.workload.manage",
+            # ORG-06 SuspendAssignment (authorization-svc 000037, access-control
+            # 000036): the console's Role grants drawer suspends and resumes a
+            # grant. access-control creates no production template for these
+            # (a Security role-design decision), so only the demo operators
+            # hold them; the service still refuses a holder resuming their own.
+            "iam.assignment.suspend",
+            "iam.assignment.resume"
         )
     },
     @{
@@ -954,6 +1090,18 @@ $BUNDLES = @(
                     "FEDERATION_SUSPEND", "FEDERATION_LINK", "FEDERATION_PROVISIONING_MANAGE")
     },
     @{
+        # identity-context-svc's federation provisioning operator (IC-15 / S1-B5).
+        # The provisioning pipeline (internal/federation/provision.go) calls
+        # access-control-svc to create assignments for mapped roles. It acts as
+        # svc-identity-context and must hold ROLE_MANAGE on the legal entities its
+        # mappings name: an operator grant, never something federation gives itself.
+        # The production grant is provisioned by access-control-svc migration 000061
+        # in every tenant; this bundle is the demo tenant verification.
+        Code    = "IDENTITY_PROVISIONING_OPERATOR"
+        Service = "identity-context-svc"
+        Actions = @("ROLE_MANAGE")
+    },
+    @{
         # siem-integration-svc (access-control 000024): configuring where the
         # tenant's security telemetry goes, and reading the stream
         # authorization-svc and the auth plane send it.
@@ -979,7 +1127,54 @@ $BUNDLES = @(
         # that as a checkbox, so both paths are reachable from the UI.
         Code    = "RETENTION_FULL"
         Service = "retention-registry-svc"
-        Actions = @("RETENTION_POLICY_CREATE", "LEGAL_HOLD_CREATE", "LEGAL_HOLD_RELEASE")
+        Actions = @("RETENTION_POLICY_CREATE", "LEGAL_HOLD_CREATE", "LEGAL_HOLD_RELEASE", "LEGAL_HOLD_READ")
+    },
+    @{
+        # audit-event-store-svc. The store is one global hash chain shared by every
+        # tenant, so every route -- the read, the verify and all four archive
+        # routes -- authorizes against the PLATFORM scope (platformScopeID in its
+        # handler.go), which is why this bundle is listed in
+        # $PLATFORM_SCOPED_ACTION_CODES. Without it the console's Audit Events page
+        # reaches the service and is refused 403 "not authorized to perform this
+        # action": the grant simply never existed on a fresh volume.
+        #
+        # ARCHIVE_MANAGE is separate from EVENT_READ on purpose. Reading the chain
+        # and sealing a range of it into an archive are different powers; the pair
+        # is held together here only because this seeds a DEVELOPMENT stack.
+        Code    = "AUDIT_FULL"
+        Service = "audit-event-store-svc"
+        Actions = @("AUDIT_EVENT_READ", "AUDIT_ARCHIVE_MANAGE")
+    },
+    @{
+        # evidence-manifest-svc. These authorize against the manifest's own legal
+        # entity, so a legal-entity assignment covers them. EVIDENCE_MANIFEST_READ
+        # was granted nowhere, so listing and downloading a manifest was refused
+        # even for the principal who had just generated it. AUDIT_POPULATION_* and
+        # sampling share the service (AUD-03/AUD-04).
+        Code    = "EVIDENCE_MANIFEST_FULL"
+        Service = "evidence-manifest-svc"
+        Actions = @("EVIDENCE_MANIFEST_GENERATE", "EVIDENCE_MANIFEST_READ",
+                    "AUDIT_POPULATION_WRITE", "AUDIT_POPULATION_READ")
+    },
+    @{
+        # workflow-history-svc is a read-only consumer of workflow events; its two
+        # read routes check one action against the legal entity.
+        Code    = "WORKFLOW_HISTORY_FULL"
+        Service = "workflow-history-svc"
+        Actions = @("WORKFLOW_HISTORY_READ")
+    },
+    @{
+        # reporting-orchestration-svc, AUD-10 audit-trail export. Every action
+        # authorizes against the caller's legal entity. The service itself refuses
+        # an approver who is also the requester (SELF_APPROVAL_FORBIDDEN, and a
+        # database CHECK), so one principal holding request AND approve cannot
+        # approve its own export -- the second demo principal does that. RECEIVE
+        # is checked for the person an export is delivered TO, not the deliverer.
+        Code    = "AUDIT_EXPORT_FULL"
+        Service = "reporting-orchestration-svc"
+        Actions = @("AUDIT_EXPORT_READ", "AUDIT_EXPORT_REQUEST", "AUDIT_EXPORT_APPROVE",
+                    "AUDIT_EXPORT_BUILD", "AUDIT_EXPORT_REDACT", "AUDIT_EXPORT_SEAL",
+                    "AUDIT_EXPORT_DELIVER", "AUDIT_EXPORT_RECEIVE", "AUDIT_EXPORT_REVOKE")
     },
     @{
         # search-indexer-svc (ZS-SVC-AB-001 ESR-01..ESR-05). Its CONTROL plane
@@ -1094,6 +1289,9 @@ $PLATFORM_SCOPED_ACTION_CODES = @(
     # policy names no tenant -- the console offers that as a "platform-wide"
     # checkbox, so the grant has to exist on that scope too.
     "RETENTION_FULL",
+    # audit-event-store-svc authorizes every route against the platform scope
+    # because its hash chain is shared by all tenants.
+    "AUDIT_FULL",
     # search-indexer-svc's whole control plane authorizes against the platform
     # scope. A grant made only on the legal entity would be invisible to every
     # one of its checks -- silently, and fail-closed, so it would read as
@@ -1125,11 +1323,101 @@ if ($PSCmdlet.ParameterSetName -eq "Gateway") {
 # Non-writes (/v1/authorize probes) omit Idempotency-Key: the service classifies
 # that path as non-material, so it requires no idempotency key and the probe stays
 # representative of a real read-path call.
+function Get-Envelope {
+    param(
+        [Parameter(Mandatory)] [string] $Actor,
+        [Parameter(Mandatory)] [string] $Email,
+        [Parameter(Mandatory)] [string] $Password
+    )
+    # Check cache first.
+    if ($EnvelopeCache.ContainsKey($Actor)) {
+        $cached = $EnvelopeCache[$Actor]
+        if ((Get-Date) -lt $cached.expires) {
+            return $cached.token
+        }
+    }
+
+    # Authenticate with identity-context-svc.
+    # The console's confidential client (IDP_CLIENT_AUTH=required since 3 Nov
+    # 2026); without it every sign-in was refused and the run fell back to bare
+    # headers, which authorization-svc's identity gate now answers 401.
+    $authBody = @{
+        tenant_id     = "11111111-1111-1111-1111-111111111111"
+        email         = $Email
+        password      = $Password
+        client_id     = "zoiko-console"
+        client_secret = "local-dev-console-client-secret"
+    } | ConvertTo-Json -Compress
+
+    try {
+        $authResp = Invoke-WebRequest -Uri "$IDENTITY_URL/v1/authenticate" -Method POST `
+            -ContentType "application/json" -Body $authBody -UseBasicParsing -TimeoutSec 10
+        $authResult = $authResp.Content | ConvertFrom-Json
+        $accessToken = $authResult.access_token
+    } catch {
+        Write-Warning "Failed to authenticate $Email with identity-context-svc: $_"
+        Write-Warning "Falling back to headers-only mode (works under warn)"
+        # Remember the failure for the cache's lifetime: retrying on every call
+        # made ~600 sign-ins a run and tripped identity-context-svc's per-IP
+        # limit (AUTH_RATE_IP_PER_MINUTE, 429) for every later caller.
+        $EnvelopeCache[$Actor] = @{ token = $null; expires = (Get-Date).AddSeconds($EnvelopeCacheTTL) }
+        return $null
+    }
+
+    # Resolve context for the demo legal entity.
+    # /v1/context/resolve takes the bearer token in the body and answers the
+    # signed envelope as envelope_jwt (25 Nov 2026: this sent entity_id and read
+    # identity_token, which the service never answered).
+    $resolveBody = @{
+        bearer_token    = $accessToken
+        legal_entity_id = "22222222-2222-2222-2222-222222222222"
+    } | ConvertTo-Json -Compress
+
+    try {
+        $resolveResp = Invoke-WebRequest -Uri "$IDENTITY_URL/v1/context/resolve" -Method POST `
+            -ContentType "application/json" -Body $resolveBody `
+            -Headers @{
+                "X-Tenant-Id"       = "11111111-1111-1111-1111-111111111111"
+                "X-Legal-Entity-Id" = "22222222-2222-2222-2222-222222222222"
+                "X-Request-Id"      = [guid]::NewGuid().ToString()
+                "X-Correlation-ID"  = [guid]::NewGuid().ToString()
+                "Idempotency-Key"   = [guid]::NewGuid().ToString()
+                "X-Source-Channel"  = "api"
+            } `
+            -UseBasicParsing -TimeoutSec 10
+        $resolveResult = $resolveResp.Content | ConvertFrom-Json
+        $identityToken = $resolveResult.envelope_jwt
+    } catch {
+        Write-Warning "Failed to resolve context for ${Email}: $_"
+        Write-Warning "Falling back to headers-only mode (works under warn)"
+        $EnvelopeCache[$Actor] = @{ token = $null; expires = (Get-Date).AddSeconds($EnvelopeCacheTTL) }
+        return $null
+    }
+
+    # Cache the envelope.
+    $EnvelopeCache[$Actor] = @{
+        token   = $identityToken
+        expires = (Get-Date).AddSeconds($EnvelopeCacheTTL)
+    }
+
+    return $identityToken
+}
+
 function New-AuthzEnvelope {
     param(
         [Parameter(Mandatory)] [string] $Path,
         [string] $Actor = $PRINCIPAL_ID
     )
+
+    # Map actor to their credentials for envelope retrieval.
+    $envelope = $null
+    switch ($Actor) {
+        $PRINCIPAL_ID    { $envelope = Get-Envelope -Actor $Actor -Email "admin@zoikosuite.com"    -Password "Zoiko@Governance1" }
+        $APPROVER_ID     { $envelope = Get-Envelope -Actor $Actor -Email "legal.counsel@zoikosuite.com" -Password "Zoiko@Legal2026!" }
+        $SEED_ADMIN_ID   { $envelope = Get-Envelope -Actor $Actor -Email "seed.admin@zoiko.local"   -Password "Seed@Admin2026!" }
+        default          { $envelope = $null }
+    }
+
     $headers = @{
         "X-Tenant-Id"       = $TENANT_ID
         "X-Principal-Id"    = $Actor
@@ -1139,12 +1427,54 @@ function New-AuthzEnvelope {
         "X-Source-System"   = "console-seed"
         "X-Source-Channel"  = "api"
     }
+
+    if ($envelope) {
+        $headers["Authorization"] = "Bearer $envelope"
+    }
+
     if ($Path -ne "/v1/authorize") {
         $headers["Idempotency-Key"] = [guid]::NewGuid().ToString()
         $headers["X-Occurred-At"]   = [DateTime]::UtcNow.ToString("o")
         $headers["X-Operation"]     = "admin_seed"
     }
     return $headers
+}
+
+# authorization-svc stores the same grant twice when asked twice: nothing makes a
+# role assignment unique, and the "409|23505|duplicate" catches below never fire.
+# Every re-run of this script used to add another copy of each demo grant. On
+# 18 Nov 2026 the demo admin held CONSOLE_DEMO_OPERATOR 34 times, and the
+# identity envelope listing them all pushed the console's session cookie past
+# the browser's 4096-byte limit, so the admin could no longer sign in. So a
+# grant is made only when the principal does not already hold the role, live
+# and approved, on that scope.
+function Test-Assigned {
+    param(
+        [Parameter(Mandatory)] [string] $PrincipalId,
+        [Parameter(Mandatory)] [string] $RoleId,
+        [Parameter(Mandatory)] [string] $Scope
+    )
+    $path = "/v1/admin/role-assignments"
+    $headers = New-AuthzEnvelope -Path $path -Actor $SEED_ADMIN_ID
+    $headers.Remove("Idempotency-Key")
+    try {
+        $response = Invoke-WebRequest -Uri "$AUTHZ$path`?principal_id=$PrincipalId&role_id=$RoleId" -Method GET `
+            -Headers $headers -UseBasicParsing -TimeoutSec 10
+    } catch {
+        # Unreadable (the IAM bootstrap has not run yet): make the grant, as before.
+        return $false
+    }
+    # Windows PowerShell 5.1 emits a JSON array as ONE object down the pipeline,
+    # so assign it first; foreach then walks the elements.
+    $rows = ConvertFrom-Json $response.Content
+    foreach ($a in $rows) {
+        $approved = (-not $a.approval_status) -or ($a.approval_status -eq "APPROVED")
+        $live = (-not $a.effective_to) -or ([datetime] $a.effective_to -gt (Get-Date))
+        if ($a.role_id -eq $RoleId -and $a.legal_entity_id -eq $Scope -and $approved -and $live -and -not $a.suspended_at) {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Invoke-Authz {
@@ -1157,6 +1487,10 @@ function Invoke-Authz {
         # privilege").
         [string] $Actor = $PRINCIPAL_ID
     )
+    if ($Path -eq "/v1/admin/role-assignments" -and
+        (Test-Assigned -PrincipalId $Body.principal_id -RoleId $Body.role_id -Scope $Body.legal_entity_id)) {
+        return @{ status = 200; body = @{ principal_role_assignment_id = "(already held, not granted again)" } }
+    }
     $json = $Body | ConvertTo-Json -Compress -Depth 5
     $headers = New-AuthzEnvelope -Path $Path -Actor $Actor
     # The legal entity mirrors the body's own scope when the call carries one
@@ -1275,6 +1609,31 @@ try {
 # database, so a legal-entity-only probe found nothing missing, skipped the
 # bundles, and never granted the platform scope that schema-registry-svc
 # actually authorizes against for an entity-less registration.
+# -- D-DL-2 (25 Nov 2026): people never record governance decisions --------
+#
+# GOVERNANCE_FULL no longer carries GOVERNANCE_DECISION_RECORD. The probe below
+# only looks for MISSING actions, so on a volume seeded before 25 Nov it finds
+# nothing to do and the bundle would keep RECORD. When the demo principal still
+# holds it, the bundle is posted again here: a bundle post replaces the
+# bundle's actions, which takes RECORD back from every person holding the role.
+# Service identities keep it through their own roles (authorization-svc
+# 000043, 000046).
+$recordProbe = Get-Decision -Action "GOVERNANCE_DECISION_RECORD" -Scope $PLATFORM_SCOPE
+if ($recordProbe.decision_outcome -eq "GRANTED") {
+    $governanceFull = $BUNDLES | Where-Object { $_.Code -eq "GOVERNANCE_FULL" }
+    Write-Host "D-DL-2  bundle GOVERNANCE_FULL without GOVERNANCE_DECISION_RECORD" -NoNewline
+    $result = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$ROLE_ID/permission-bundles" -Body @{
+        bundle_code       = $governanceFull.Code
+        permitted_actions = $governanceFull.Actions
+    }
+    Write-Host "  -> $($result.status) [$($result.body.permitted_actions -join ', ')]"
+    # The grant cache holds the old answer until AUTHZ_CACHE_TTL_SECONDS (5).
+    Start-Sleep -Seconds 6
+    if ((Get-Decision -Action "GOVERNANCE_DECISION_RECORD" -Scope $PLATFORM_SCOPE).decision_outcome -eq "GRANTED") {
+        throw "D-DL-2: $PRINCIPAL_ID still holds GOVERNANCE_DECISION_RECORD after GOVERNANCE_FULL was replaced (another role grants it?)"
+    }
+}
+
 $missing = @()
 foreach ($action in $ALL_ACTIONS) {
     if ((Get-Decision -Action $action -Scope $LEGAL_ENTITY).decision_outcome -ne "GRANTED") {
@@ -2099,6 +2458,19 @@ foreach ($p in @($PRINCIPAL_ID, $APPROVER_ID)) {
             Write-Host "     $p does not hold TOKEN_DETOKENIZE on $scope ($outcome)" -ForegroundColor Green
         }
     }
+}
+
+# IC-15: identity-context-svc provisioning operator must hold ROLE_MANAGE on the
+# demo legal entity (migration 000061 provisions it in every tenant).
+Write-Host "Verifying identity-context-svc provisioning operator (IC-15):" -ForegroundColor Cyan
+$probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+    principal_id = $IDENTITY_SERVICE_ID; legal_entity_id = $LEGAL_ENTITY; action_type = "ROLE_MANAGE"
+}
+if ($probe.body.decision_outcome -ne "GRANTED") {
+    $failed += "ROLE_MANAGE ($IDENTITY_SERVICE_ID on $LEGAL_ENTITY)"
+    Write-Host ("     {0,-28} {1,-28} -> {2}" -f $IDENTITY_SERVICE_ID, "ROLE_MANAGE", $probe.body.decision_outcome) -ForegroundColor Red
+} else {
+    Write-Host ("     {0,-28} {1,-28} -> GRANTED" -f $IDENTITY_SERVICE_ID, "ROLE_MANAGE") -ForegroundColor Green
 }
 
 if ($failed.Count -gt 0) {

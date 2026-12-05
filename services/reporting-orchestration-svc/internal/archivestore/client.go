@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"time"
 
 	"go.uber.org/zap"
@@ -35,7 +36,7 @@ type Archive struct {
 type Client interface {
 	// GetArchive fetches archiveID's real record from audit-event-store-svc.
 	// Fails closed on any network/non-200/malformed response.
-	GetArchive(ctx context.Context, archiveID, actorID, correlationID string) (*Archive, error)
+	GetArchive(ctx context.Context, archiveID, tenantID, actorID, correlationID string) (*Archive, error)
 }
 
 type HTTPClient struct {
@@ -48,11 +49,14 @@ func NewHTTPClient(baseURL string, log *zap.Logger) *HTTPClient {
 	return &HTTPClient{baseURL: baseURL, log: log, http: &http.Client{Timeout: 3 * time.Second}}
 }
 
-func (c *HTTPClient) GetArchive(ctx context.Context, archiveID, actorID, correlationID string) (*Archive, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/archives/"+archiveID, nil)
+func (c *HTTPClient) GetArchive(ctx context.Context, archiveID, tenantID, actorID, correlationID string) (*Archive, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/archives/"+url.PathEscape(archiveID), nil)
 	if err != nil {
 		return nil, err
 	}
+	// Archives are tenant-owned: audit-event-store-svc refuses a lookup that
+	// names no tenant (401 tenant_required), so the caller's tenant travels too.
+	req.Header.Set("X-Tenant-Id", tenantID)
 	req.Header.Set("X-Principal-Id", actorID)
 	req.Header.Set("X-Correlation-ID", correlationID)
 

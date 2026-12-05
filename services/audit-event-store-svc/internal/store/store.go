@@ -322,6 +322,9 @@ type FakeStore struct {
 	// idem mirrors migration 000007: (tenant, endpoint, key) -> fingerprint and
 	// the archive first created under it.
 	idem map[string]fakeIdem
+	// storedAt holds an event's stored_at when a test set one with
+	// SetStoredAtForTest; an event without an entry reads as "now".
+	storedAt map[string]time.Time
 }
 
 type fakeIdem struct {

@@ -9,7 +9,10 @@ services:
   postgres:
     image: postgres:16-alpine
     container_name: zoiko-postgres
-    mem_limit: 1g
+    mem_limit: 2g
+    # ~110 services each hold a connection pool; the default max_connections=100 is
+    # exhausted by roughly 60 of them ("too many clients already").
+    command: ["postgres", "-c", "max_connections=600", "-c", "shared_buffers=256MB"]
     cpus: "1.0"
     ports:
       - "5432:5432"
@@ -51,6 +54,11 @@ services:
       - ../services/payment-status-svc/deployments/migrations:/migrations/payment-status:ro
       - ../services/metric-registry-svc/deployments/migrations:/migrations/metric-registry:ro
       - ../services/source-authority-svc/deployments/migrations:/migrations/source-authority:ro
+      - ../services/data-quality-svc/deployments/migrations:/migrations/data-quality:ro
+      - ../services/data-lineage-svc/deployments/migrations:/migrations/data-lineage:ro
+      - ../services/classification-svc/deployments/migrations:/migrations/classification:ro
+      - ../services/data-ingestion-svc/deployments/migrations:/migrations/data-ingestion:ro
+      - ../services/reconciliation-engine-svc/deployments/migrations:/migrations/reconciliation-engine:ro
       - ../services/jurisdiction-rules-svc/deployments/migrations:/migrations/jurisdiction-rules:ro
       - ../services/governance-decision-log-svc/deployments/migrations:/migrations/governance-decision-log:ro
       - ../services/policy-svc/deployments/migrations:/migrations/policy:ro
@@ -81,6 +89,27 @@ services:
       - ../services/financial-statements-svc/deployments/migrations:/migrations/financial-statements:ro
       - ../services/access-control-svc/deployments/migrations:/migrations/access-control:ro
       - ../services/decision-support-svc/deployments/migrations:/migrations/decision-support:ro
+      - ../services/anomaly-detection-svc/deployments/migrations:/migrations/anomaly-detection:ro
+      - ../services/forecasting-svc/deployments/migrations:/migrations/forecasting:ro
+      - ../services/compliance-risk-scoring-svc/deployments/migrations:/migrations/compliance-risk-scoring:ro
+      - ../services/reconciliation-intelligence-svc/deployments/migrations:/migrations/reconciliation-intelligence:ro
+      - ../services/reporting-orchestration-svc/deployments/migrations:/migrations/reporting-orchestration:ro
+      - ../services/migration-integrity-svc/deployments/migrations:/migrations/migration-integrity:ro
+      - ../services/siem-integration-svc/deployments/migrations:/migrations/siem-integration:ro
+      - ../services/carta-svc/deployments/migrations:/migrations/carta:ro
+      - ../services/key-management-svc/deployments/migrations:/migrations/key-management:ro
+      - ../services/connectivity-api-bridge-svc/deployments/migrations:/migrations/connectivity-api-bridge:ro
+      - ../services/banking-connector-svc/deployments/migrations:/migrations/banking-connector:ro
+      - ../services/hris-connector-svc/deployments/migrations:/migrations/hris-connector:ro
+      - ../services/tax-authority-interface-svc/deployments/migrations:/migrations/tax-authority-interface:ro
+      - ../services/esignature-integration-svc/deployments/migrations:/migrations/esignature-integration:ro
+      - ../services/external-data-feed-svc/deployments/migrations:/migrations/external-data-feed:ro
+      - ../services/withholding-tax-svc/deployments/migrations:/migrations/withholding-tax:ro
+      - ../services/filing-preparation-svc/deployments/migrations:/migrations/filing-preparation:ro
+      - ../services/filing-tracker-svc/deployments/migrations:/migrations/filing-tracker:ro
+      - ../services/compliance-status-svc/deployments/migrations:/migrations/compliance-status:ro
+      - ../services/exception-escalation-svc/deployments/migrations:/migrations/exception-escalation:ro
+      - ../services/mtls-management-svc/deployments/migrations:/migrations/mtls-management:ro
       - ../services/treasury-svc/deployments/migrations:/migrations/treasury:ro
       - ../services/financial-close-svc/deployments/migrations:/migrations/financial-close:ro
       - ../services/bank-reconciliation-svc/deployments/migrations:/migrations/bank-reconciliation:ro
@@ -182,25 +211,28 @@ services:
   # ── S3-Class Object Storage (MinIO — §10.3 Document & Evidence Store) ────────
   # Port 9000: S3 API consumed by services. Port 9001: MinIO Console UI.
   # http://localhost:9001 (minioadmin / miniosecret) — dev only.
-  # Bucket naming follows data-classification tiers defined in §10.3:
-  #   zoiko-restricted | zoiko-confidential | zoiko-internal | zoiko-public
+# Bucket naming follows data-classification tiers defined in §10.3:
+#   zoiko-restricted | zoiko-confidential | zoiko-internal | zoiko-public
   minio:
-    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+    image: localstack/localstack:3.0
     container_name: zoiko-minio
     mem_limit: 512m
     cpus: "0.5"
-    command: server /data --console-address ":9001"
+    command: ["localstack", "start", "--host"]
     ports:
       - "9000:9000"
       - "9001:9001"
+      - "4566:4566"
+      - "4510-4559:4510-4559"
     environment:
+      SERVICES: s3
+      DEBUG: 1
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: miniosecret
     volumes:
-      - minio_data:/data
+      - minio_data:/var/lib/localstack
     healthcheck:
-      # mc ready polls the S3 health endpoint — guaranteed by the image.
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -340,7 +372,7 @@ services:
     command:
       - |
         set -e
-        for svc in identity-context-svc gateway-auth-svc tenant-entity-registry-svc authorization-svc ai-governance-svc governance-decision-log-svc policy-svc workflow-svc contract-lifecycle-svc decision-support-svc evidence-manifest-svc general-ledger-svc treasury-svc; do
+
           mkdir -p "/bootstrap/$$svc"
           if [ ! -f "/bootstrap/$$svc/token" ]; then
             head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "/bootstrap/$$svc/token"
@@ -398,7 +430,7 @@ services:
       - "--entrypoints.websecure.address=:443"
       - "--entrypoints.websecure.http.tls=true"
       # Global rate limit: 1000 req/s burst 2000 (adjust for production)
-      - "--entrypoints.websecure.http.middlewares=ratelimit@file,buffering@file,security-headers@file,compress@file"
+      - "--entrypoints.websecure.http.middlewares=ratelimit@file,buffering@file,security-headers@file,compress@file,preserve-host@file"
       # TLS: self-signed cert for local dev (generated on first run, persisted in volume)
       - "--certificatesresolvers.local.acme.tlschallenge=true"
       - "--certificatesresolvers.local.acme.email=dev@zoiko.local"
@@ -600,6 +632,14 @@ services:
       AUTH_MAX_FAILED_ATTEMPTS: "5"
       AUTH_LOCK_DURATION_SECONDS: "900"
       TENANT_REGISTRY_URL: "http://tenant-svc:8081"
+      # tenant-svc's identity gate is strict (require): a caller with no
+      # envelope is admitted only as a registered mTLS peer. A context resolve
+      # has no envelope yet (it mints one), so on the plain URL every sign-in
+      # failed with 401 from the registry. This sends every registry call to
+      # its mTLS listener with this service's own certificate (same bootstrap
+      # token as the listener below); tenant-svc lists identity-context-svc in
+      # MTLS_ALLOWED_CLIENTS. Empty = plain HTTP to TENANT_REGISTRY_URL.
+      TENANT_REGISTRY_MTLS_URL: "${IDENTITY_TENANT_REGISTRY_MTLS_URL:-https://tenant-entity-registry-svc:8449}"
       DELEGATED_AUTHORITY_URL: "http://identity-svc:8080"
       # access-control-svc, NOT this service. internal/upstream calls
       # GET {ACCESS_CONTROL_URL}/v1/role-definitions/{id}/permission-bundles,
@@ -739,7 +779,7 @@ services:
       # SCIM provisioning, role requests to access-control-svc, and the deprovisioning worker. Requires
       # FEDERATION_ENABLED. IDENTITY_SERVICE_PRINCIPAL_ID needs ROLE_MANAGE on the entities its mappings name:
       # an operator grant, never something federation gives itself.
-      FEDERATION_PROVISIONING_ENABLED: "${FEDERATION_PROVISIONING_ENABLED:-false}"
+      FEDERATION_PROVISIONING_ENABLED: "${FEDERATION_PROVISIONING_ENABLED:-true}"
       FEDERATION_WORKER_INTERVAL_SECONDS: "15"
       FEDERATION_RETRY_BASE_SECONDS: "10"
       FEDERATION_REVOKE_RETRY_MAX_SECONDS: "60"
@@ -912,10 +952,8 @@ services:
     environment:
       # Identity gate (X-R3): a presented signed envelope is verified and its
       # session checked; its claims replace X-Principal-Id / X-Tenant-Id.
-      # warn here: the services outside Groups 1-2 that read entities forward
-      # the principal but not the envelope. The gateway's tenant-context calls
-      # come over mTLS as a peer. The code default outside local is require.
-      IDENTITY_VERIFY: "${TENANT_REGISTRY_IDENTITY_VERIFY:-warn}"
+      # strict: enforce envelope verification; reject requests without valid envelope
+      IDENTITY_VERIFY: "${TENANT_REGISTRY_IDENTITY_VERIFY:-strict}"
       IDENTITY_JWKS_URL: "http://identity-context-svc:8080/.well-known/jwks.json"
       IDENTITY_INTROSPECT_URL: "http://identity-context-svc:8080/v1/context/session/introspect"
       IDENTITY_ISSUER: "identity-context-svc"
@@ -950,12 +988,15 @@ services:
       # Provisioning retries in the background: mtls-management-svc being down
       # never stops the plaintext listener. Only the listed client CNs are
       # admitted, and X-Workload-Id is set to the verified one.
+      # identity-context-svc reads tenants and entities here while it resolves
+      # a sign-in, before any envelope exists, so it must be a peer.
+      # workflow-svc checks the legal entity of a case opened by a service
+      # relay (obligations-svc's escalations), which carries no envelope.
       MTLS_ENABLED: "true"
       MTLS_PORT: "8449"
       MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
       MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
-      # general-ledger-svc and treasury-svc read REF-03 exchange rates here over mTLS.
-      MTLS_ALLOWED_CLIENTS: "gateway-auth-svc,authorization-svc,general-ledger-svc,treasury-svc"
+
     volumes:
       # Only this service's own bootstrap token (register M-01): the
       # sub-directory tenant-entity-registry-svc/ of the keygen volume, so /bootstrap/token
@@ -1056,9 +1097,28 @@ services:
       KAFKA_GROUP_ID: "jurisdiction-rules-svc"
       KAFKA_EVENTS_TOPIC: "zoiko.jurisdiction.events"
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
+      # Decision capture (DL-1, 25 Nov 2026): this engine relays its verdicts to
+      # governance-decision-log-svc from its outbox over the :8450 mTLS listener,
+      # with its own workload certificate, as svc-jurisdiction-rules (authorization 000046).
+      # Unset URL: records wait in the outbox (evidence fails safe).
+      GOVERNANCE_DECISION_LOG_MTLS_URL: "${JURISDICTION_DECISION_LOG_MTLS_URL:-https://governance-decision-log-svc:8450}"
+      LEDGER_PRINCIPAL_ID: "${JURISDICTION_LEDGER_PRINCIPAL_ID:-svc-jurisdiction-rules}"
+      # Deliveries per second; a burst waits in the outbox instead of competing with decisions.
+      LEDGER_RELAY_MAX_PER_SECOND: "${JURISDICTION_LEDGER_RELAY_MAX_PER_SECOND:-20}"
+      MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
+      MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
     volumes:
       - ./jurisdiction/dev-keys:/keys:ro
+      # Only this service's own bootstrap token (register M-01).
+      - type: volume
+        source: mtls_bootstrap_token
+        target: /bootstrap
+        read_only: true
+        volume:
+          subpath: jurisdiction-rules-svc
     depends_on:
+      mtls-bootstrap-keygen:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       kafka:
@@ -1173,7 +1233,7 @@ services:
       MTLS_PORT: "8450"
       MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
       MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
-      IDENTITY_PEERS: "${DECISION_LOG_IDENTITY_PEERS:-policy-svc,workflow-svc,contract-lifecycle-svc,decision-support-svc,evidence-manifest-svc}"
+      IDENTITY_PEERS: "${DECISION_LOG_IDENTITY_PEERS:-policy-svc,workflow-svc,contract-lifecycle-svc,decision-support-svc,evidence-manifest-svc,authorization-svc,jurisdiction-rules-svc,obligations-svc,evidence-requirements-svc}"
       # Production hardening (11 Nov): the workload certificate is renewed at
       # two thirds of its lifetime, and :8450 refuses a client certificate on
       # mtls-management-svc's CRL (and every one while no current CRL is
@@ -1240,7 +1300,8 @@ services:
       # already stores any canonical-envelope event generically; this list was
       # the missing half: without a Reader subscribed to a topic, no event on
       # it is ever received regardless of how generic the handler is.
-      KAFKA_TOPICS: "zoiko.access-control.events,zoiko.accounts-payable.events,zoiko.accounts-receivable.events,zoiko.ai-governance.events,zoiko.asset.events,zoiko.authorization.events,zoiko.bank-reconciliation.events,zoiko.benefits.events,zoiko.board-resolutions.events,zoiko.capability-registry.events,zoiko.clause.events,zoiko.close.events,zoiko.comments-collaboration.events,zoiko.commercial-account.events,zoiko.compensation.events,zoiko.compliance.events,zoiko.configuration.events,zoiko.consolidation.events,zoiko.contract.events,zoiko.corporate-actions.events,zoiko.corporate-tax.events,zoiko.counterparty.events,zoiko.decision-support.events,zoiko.delegated-authority.events,zoiko.employee.events,zoiko.entity.events,zoiko.evidence-requirements.events,zoiko.evidence.events,zoiko.expense-claim.events,zoiko.financial-control.events,zoiko.general-ledger.events,zoiko.goods-service-receipt.events,zoiko.governance.events,zoiko.identity.events,zoiko.intercompany.events,zoiko.inventory.events,zoiko.invoice-approval.events,zoiko.jurisdiction.events,zoiko.kill-switch-registry.events,zoiko.leaveabsence.events,zoiko.metric-registry.events,zoiko.notification.events,zoiko.obligation-tracking.events,zoiko.obligations.events,zoiko.offboarding.events,zoiko.orgstructure.events,zoiko.payable-open-item.events,zoiko.payee-banking-identity.events,zoiko.payment-authorization.events,zoiko.payment-initiation.events,zoiko.payment-proposal.events,zoiko.payment-run.events,zoiko.payment-status.events,zoiko.payroll.events,zoiko.payrollexceptions.events,zoiko.payrolltax.events,zoiko.performance-review.events,zoiko.policy.events,zoiko.privacy-consent.events,zoiko.privacy-decision.events,zoiko.privacy-purpose-registry.events,zoiko.privacy-rights.events,zoiko.privacy-transfer.events,zoiko.procurement-workflow.events,zoiko.project.events,zoiko.purchase-order.events,zoiko.purchase-request.events,zoiko.retention-registry.events,zoiko.secretvault.events,zoiko.source-authority.events,zoiko.spend-controls.events,zoiko.supplier-financial-profile.events,zoiko.supplier-recovery.events,zoiko.tax-determination.events,zoiko.tax-rules.events,zoiko.treasury.events,zoiko.vat-gst.events,zoiko.vendor-due-diligence.events,zoiko.workflow.events"
+      # Blocks 6-10 topics added 2026-11-02: 20 services' events never reached the audit store.
+      KAFKA_TOPICS: "zoiko.access-control.events,zoiko.accounts-payable.events,zoiko.accounts-receivable.events,zoiko.ai-governance.events,zoiko.anomaly-detection.events,zoiko.asset.events,zoiko.authorization.events,zoiko.bank-reconciliation.events,zoiko.banking.connector.events,zoiko.benefits.events,zoiko.board-resolutions.events,zoiko.capability-registry.events,zoiko.clause.events,zoiko.close.events,zoiko.comments-collaboration.events,zoiko.commercial-account.events,zoiko.compensation.events,zoiko.compliance-risk-scoring.events,zoiko.compliance-status.events,zoiko.compliance.events,zoiko.configuration.events,zoiko.connectivity.api.bridge.events,zoiko.consolidation.events,zoiko.contract.events,zoiko.corporate-actions.events,zoiko.corporate-tax.events,zoiko.counterparty.events,zoiko.decision-support.events,zoiko.delegated-authority.events,zoiko.employee.events,zoiko.entity.events,zoiko.esignature.integration.events,zoiko.evidence-requirements.events,zoiko.evidence.events,zoiko.exception-escalation.events,zoiko.expense-claim.events,zoiko.external.data.feed.events,zoiko.filing-prep.events,zoiko.filing-tracker.events,zoiko.financial-control.events,zoiko.forecasting.events,zoiko.general-ledger.events,zoiko.goods-service-receipt.events,zoiko.governance.events,zoiko.hris.connector.events,zoiko.identity.events,zoiko.intercompany.events,zoiko.inventory.events,zoiko.invoice-approval.events,zoiko.jurisdiction.events,zoiko.kill-switch-registry.events,zoiko.leaveabsence.events,zoiko.metric-registry.events,zoiko.migration-integrity.events,zoiko.notification.events,zoiko.obligation-tracking.events,zoiko.obligations.events,zoiko.offboarding.events,zoiko.orgstructure.events,zoiko.payable-open-item.events,zoiko.payee-banking-identity.events,zoiko.payment-authorization.events,zoiko.payment-initiation.events,zoiko.payment-proposal.events,zoiko.payment-run.events,zoiko.payment-status.events,zoiko.payroll.events,zoiko.payrollexceptions.events,zoiko.payrolltax.events,zoiko.performance-review.events,zoiko.policy.events,zoiko.privacy-consent.events,zoiko.privacy-decision.events,zoiko.privacy-purpose-registry.events,zoiko.privacy-rights.events,zoiko.privacy-transfer.events,zoiko.procurement-workflow.events,zoiko.project.events,zoiko.purchase-order.events,zoiko.purchase-request.events,zoiko.reconciliation-intelligence.events,zoiko.reporting-orchestration.events,zoiko.retention-registry.events,zoiko.secretvault.events,zoiko.source-authority.events,zoiko.spend-controls.events,zoiko.supplier-financial-profile.events,zoiko.supplier-recovery.events,zoiko.tax-determination.events,zoiko.tax-rules.events,zoiko.tax.authority.interface.events,zoiko.treasury.events,zoiko.vat-gst.events,zoiko.vendor-due-diligence.events,zoiko.withholding-tax.events,zoiko.workflow.events"
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
     depends_on:
       postgres:
@@ -1307,11 +1368,13 @@ services:
       # identity-context-svc's signed envelope (verified against its JWKS, its
       # session checked at introspection, AU-01) replaces X-Tenant-Id /
       # X-Principal-Id, or a peer certificate on the :8449 mTLS listener vouches
-      # for them. governance-decision-log-svc's replay forwards the envelope
-      # since 21 Oct; warn remains for the out-of-domain evaluate callers
-      # (expense-claim-svc, payment-authorization-svc), which forward the
-      # principal but not the envelope. The code default is enforce.
-      POLICY_IDENTITY_VERIFY: "${POLICY_IDENTITY_VERIFY:-warn}"
+      # for them. Enforced since 18 Nov 2026 (POL-3): e2e-policy-deps.py passes
+      # 112/112 under enforce (console envelope; governance-decision-log-svc
+      # replay and workflow-svc over :8449), and expense-claim-svc,
+      # payment-authorization-svc and payroll-run-svc forward the caller's
+      # envelope, so a forwarded request is accepted and an envelope-less one
+      # is refused 401, which each caller turns into a fail-closed 403.
+      POLICY_IDENTITY_VERIFY: "${POLICY_IDENTITY_VERIFY:-enforce}"
       IDENTITY_JWKS_URL: "http://identity-svc:8080/.well-known/jwks.json"
       IDENTITY_INTROSPECT_URL: "http://identity-svc:8080/v1/context/session/introspect"
       EXPECTED_ISSUER: "identity-context-svc"
@@ -1321,6 +1384,24 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_GROUP_ID: "policy-svc"
       KAFKA_EVENTS_TOPIC: "zoiko.policy.events"
+      # Peer listener (:8449): system callers with no person's envelope
+      # present their workload certificate instead of bare headers
+      # (governance-decision-log-svc's replay, notification-svc's legal-basis
+      # reads, workflow-svc's signatory-decision reads). Only these CNs are
+      # admitted.
+      MTLS_ENABLED: "true"
+      MTLS_PORT: "8449"
+      MTLS_ALLOWED_CLIENTS: "governance-decision-log-svc,notification-svc,workflow-svc"
+      # PDC-05 activation gate: an evaluable version goes live only when
+      # certified against its family's test suite (or waived).
+      POLICY_CERTIFICATION_GATE: "${POLICY_CERTIFICATION_GATE:-enforce}"
+      # ZS-GOV-INT-002 decision signing key (Ed25519 seed, 64 hex). Empty is
+      # accepted only with ENV=local: a per-process key, published at
+      # /v1/policy-decision-keys. Every other tier must set it.
+      POLICY_DECISION_SIGNING_KEY_HEX: "${POLICY_DECISION_SIGNING_KEY_HEX:-}"
+      POLICY_DECISION_SIGNING_KEY_ID: "${POLICY_DECISION_SIGNING_KEY_ID:-}"
+      # API-4 cursors; local only, any 32+ byte hex key in other tiers.
+      CURSOR_SIGNING_KEY_HEX: "${POLICY_CURSOR_SIGNING_KEY_HEX:-}"
     volumes:
       # Only this service's own bootstrap token (register M-01).
       - type: volume
@@ -1501,6 +1582,19 @@ services:
       KAFKA_EVENTS_TOPIC: "zoiko.obligations.events"
       # Every legal entity a write names must exist in the caller's tenant.
       TENANT_REGISTRY_URL: "http://tenant-entity-registry-svc:8081"
+      # WFC-05 deadline clocks (R-001 s7): closing an obligation and fulfilling
+      # a clock need an evidence evaluation (fail closed without it); waivers
+      # are verified and escalation cases opened in workflow-svc; a published
+      # calendar correction recalculates live clocks (OB-S8). The clock worker
+      # and the calendar consumer act as svc-obligations (authorization 000044).
+      EVIDENCE_REQUIREMENTS_URL: "http://evidence-requirements-svc:8130"
+      WORKFLOW_SERVICE_URL: "http://workflow-svc:8090"
+      # 000018: a control is confirmed in policy-svc before an obligation is
+      # linked to it (fail closed: unset refuses every link).
+      POLICY_SERVICE_URL: "${OBLIGATIONS_POLICY_SERVICE_URL:-http://policy-svc:8085}"
+      KAFKA_CALENDAR_TOPIC: "zoiko.jurisdiction.events"
+      CLOCK_SWEEP_INTERVAL_SECONDS: "${OBLIGATIONS_CLOCK_SWEEP_INTERVAL_SECONDS:-60}"
+      SERVICE_PRINCIPAL_ID: "svc-obligations"
       # Identity gate (X5 / X-R3): the signed envelope is verified when sent
       # and a refused envelope is 401 in every mode; warn admits a request
       # that carries none until every caller forwards it. Code default
@@ -1509,7 +1603,27 @@ services:
       IDENTITY_JWKS_URL: "http://identity-context-svc:8080/.well-known/jwks.json"
       IDENTITY_INTROSPECT_URL: "http://identity-context-svc:8080/v1/context/session/introspect"
       IDENTITY_ISSUER: "identity-context-svc"
+      # Decision capture (DL-1, 25 Nov 2026): this engine relays its verdicts to
+      # governance-decision-log-svc from its outbox over the :8450 mTLS listener,
+      # with its own workload certificate, as svc-obligations (authorization 000046).
+      # Unset URL: records wait in the outbox (evidence fails safe).
+      GOVERNANCE_DECISION_LOG_MTLS_URL: "${OBLIGATIONS_DECISION_LOG_MTLS_URL:-https://governance-decision-log-svc:8450}"
+      LEDGER_PRINCIPAL_ID: "${OBLIGATIONS_LEDGER_PRINCIPAL_ID:-svc-obligations}"
+      # Deliveries per second; a burst waits in the outbox instead of competing with decisions.
+      LEDGER_RELAY_MAX_PER_SECOND: "${OBLIGATIONS_LEDGER_RELAY_MAX_PER_SECOND:-20}"
+      MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
+      MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
+    volumes:
+      # Only this service's own bootstrap token (register M-01).
+      - type: volume
+        source: mtls_bootstrap_token
+        target: /bootstrap
+        read_only: true
+        volume:
+          subpath: obligations-svc
     depends_on:
+      mtls-bootstrap-keygen:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       kafka:
@@ -1645,6 +1759,12 @@ services:
       # on the caller's word or evaluated across tenants. No depends_on on
       # purpose — the registry being down refuses only those entities (503).
       AUTHZ_ENTITY_REGISTRY_URL: "http://tenant-entity-registry-svc:8081"
+      # The check carries no caller envelope, so the registry's plain listener
+      # refuses it (401 since its identity gate went strict on 20 Nov 2026) and
+      # every unprojected entity was refused 503. It goes to the registry's
+      # mTLS listener instead, with this service's own certificate; the
+      # registry lists authorization-svc in MTLS_ALLOWED_CLIENTS.
+      AUTHZ_ENTITY_REGISTRY_MTLS_URL: "https://tenant-entity-registry-svc:8449"
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
       # siem-integration-svc lives in docker-compose.phase6.yml — reachable
       # only when that file is up alongside this one. Streaming degrades to
@@ -1686,7 +1806,7 @@ services:
       # service's mTLS off; production points at
       # https://identity-context-svc:8449/.well-known/jwks.json, which
       # allow-lists authorization-svc and is fetched with its own certificate.
-      AUTHZ_IDENTITY_ASSERTION: "warn"
+      AUTHZ_IDENTITY_ASSERTION: "${AUTHZ_IDENTITY_ASSERTION:-require}"
       AUTHZ_IDENTITY_JWKS_URL: "http://identity-svc:8080/.well-known/jwks.json"
       # AU-01: every verified envelope's session is checked here (live answers
       # reused for 5 s), so a logout stops the admin routes at once instead of
@@ -1703,6 +1823,14 @@ services:
       AUTHZ_MAX_JIT_SECONDS: "28800"
       AUTHZ_MAX_BREAK_GLASS_SECONDS: "7200"
       AUTHZ_MAX_SUPPORT_SECONDS: "14400"
+      # Decision capture (DL-1, 25 Nov 2026): this engine relays its verdicts to
+      # governance-decision-log-svc from its outbox over the :8450 mTLS listener,
+      # with its own workload certificate, as svc-authorization (authorization 000046).
+      # Unset URL: records wait in the outbox (evidence fails safe).
+      GOVERNANCE_DECISION_LOG_MTLS_URL: "${AUTHZ_DECISION_LOG_MTLS_URL:-https://governance-decision-log-svc:8450}"
+      LEDGER_PRINCIPAL_ID: "${AUTHZ_LEDGER_PRINCIPAL_ID:-svc-authorization}"
+      # Deliveries per second; a burst waits in the outbox instead of competing with decisions.
+      LEDGER_RELAY_MAX_PER_SECOND: "${AUTHZ_LEDGER_RELAY_MAX_PER_SECOND:-20}"
     volumes:
       # Only this service's own bootstrap token (register M-01): the
       # sub-directory authorization-svc/ of the keygen volume, so /bootstrap/token
@@ -1770,6 +1898,21 @@ services:
       # Without the grant every decision still commits, and its ledger record
       # waits durably in the outbox.
       WORKFLOW_LEDGER_PRINCIPAL_ID: "${WORKFLOW_LEDGER_PRINCIPAL_ID:-svc-workflow}"
+      # Approver and requester notices (26 Nov 2026): every transition writes
+      # them to the outbox in its own transaction, and a relay sends them to
+      # notification-svc's POST /v1/notifications (bell + email) as
+      # svc-workflow, which holds NOTIFICATION_SEND (WORKFLOW_NOTIFIER in
+      # deployments/supabase/seed-rbac.sql). Unset NOTIFICATION_SERVICE_URL
+      # turns notices off. CONSOLE_BASE_URL prefixes the link in each notice.
+      NOTIFICATION_SERVICE_URL: "${WORKFLOW_NOTIFICATION_SERVICE_URL:-http://notification-svc:8133}"
+      WORKFLOW_NOTIFY_PRINCIPAL_ID: "${WORKFLOW_NOTIFY_PRINCIPAL_ID:-svc-workflow}"
+      CONSOLE_BASE_URL: "${CONSOLE_BASE_URL:-http://localhost:3000}"
+      # Signature workflows (ZS-GOV-INT-002 §4.2) are created only from a
+      # policy-svc SIGNATORY_MATRIX decision, read from policy-svc's :8449 peer
+      # listener with this service's certificate and verified against
+      # policy-svc's published decision keys.
+      POLICY_SERVICE_URL: "http://policy-svc:8085"
+      POLICY_SERVICE_MTLS_URL: "${WORKFLOW_POLICY_MTLS_URL:-https://policy-svc:8449}"
       # Reads need WORKFLOW_READ unless the caller is a participant (the
       # WORKFLOW_APPROVER / WORKFLOW_ADMINISTRATOR templates, access-control 000021).
       WORKFLOW_READ_AUTHZ: "${WORKFLOW_READ_AUTHZ:-enforce}"
@@ -1778,6 +1921,10 @@ services:
       # CreateWorkflow validates the legal entity against the registry
       # (cross-domain fact) rather than trusting a caller-supplied UUID.
       TENANT_ENTITY_REGISTRY_SERVICE_URL: "http://tenant-entity-registry-svc:8081"
+      # A check with no caller envelope to forward (a case opened by
+      # obligations-svc's escalation relay) goes to the registry's mTLS peer
+      # listener with this service's certificate.
+      TENANT_REGISTRY_MTLS_URL: "${WORKFLOW_TENANT_REGISTRY_MTLS_URL:-https://tenant-entity-registry-svc:8449}"
       # Identity gate (X5 / X-R3): verify a presented signed envelope against
       # identity-context-svc and derive the trusted principal/tenant from it.
       # Warn locally while the console does not forward the envelope on every
@@ -1806,6 +1953,12 @@ services:
         condition: service_healthy
       document-vault-svc:
         condition: service_healthy
+      clamav:
+        condition: service_healthy
+        # clamav runs only under the "scan" profile; without it the
+        # dependant starts and refuses uploads (fail closed), and
+        # `docker compose config` stays valid.
+        required: false
       tenant-svc:
         condition: service_healthy
       # The compose service key is governance-svc (container
@@ -1878,6 +2031,27 @@ services:
     entrypoint: ["/bin/sh", "-c", "chown -R 65532:65532 /data/documents"]
     restart: "no"
 
+  # ── ClamAV for document-vault-svc virus scanning ──────────────────────────────
+  # Runs under "scan" profile; document-vault-svc refuses uploads without it.
+  clamav:
+    # Pinned (ER-S2): a floating tag changed the scanner under every rebuild
+    # (1.4.1, named in the plan, is not a published tag; 1.5.4 is).
+    image: clamav/clamav:1.5.4
+    container_name: zoiko-clamav
+    mem_limit: 1g
+    cpus: "1.0"
+    command: ["sh", "-c", "freshclam -d --checks=1 & clamd --foreground=true"]
+    profiles: ["scan"]
+    volumes:
+      - clamav_db:/var/lib/clamav
+    healthcheck:
+      test: ["CMD-SHELL", "clamdscan --ping=3 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    restart: on-failure
+
   # ── Phase 2: Document Vault Service (Port: 8094) ─────────────────────────────
   # Stores critical documents with version lineage, access lineage, integrity
   # controls (SHA-256, verified on every read), retention, and jurisdiction-
@@ -1920,6 +2094,8 @@ services:
       # Message both carrying a Topic), the transactional outbox had never
       # actually delivered a single event to Kafka.
       KAFKA_BROKERS: "kafka:9094"
+      # ClamAV for virus scanning — required for uploads (fails closed if unavailable)
+      CLAMAV_URL: "clamav:3310"
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
     volumes:
       - document_vault_storage:/data/documents
@@ -1930,6 +2106,12 @@ services:
         condition: service_healthy
       document-vault-storage-init:
         condition: service_completed_successfully
+      clamav:
+        condition: service_healthy
+        # clamav runs only under the "scan" profile; without it the
+        # dependant starts and refuses uploads (fail closed), and
+        # `docker compose config` stays valid.
+        required: false
     healthcheck:
       # readyz, not healthz: liveness answers 200 whenever the process is up, so a
       # dead database pool reads as healthy while every read returns 500.
@@ -2208,13 +2390,7 @@ services:
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       EVIDENCE_REQUIREMENTS_URL: "http://evidence-requirements-svc:8130"
-    volumes:
-      - type: volume
-        source: mtls_bootstrap_token
-        target: /bootstrap
-        read_only: true
-        volume:
-          subpath: general-ledger-svc
+
     depends_on:
       mtls-bootstrap-keygen:
         condition: service_completed_successfully
@@ -2303,8 +2479,11 @@ services:
       DB_HOST: postgres
       DB_PORT: "5432"
       DB_NAME: purchase_request
+      # create-app-roles.sh gives purchase_request its own NOSUPERUSER role and
+      # revokes CONNECT from PUBLIC, so the shared zoiko_app cannot connect on a
+      # fresh volume (found by the 2026-11-02 real-container run).
       DB_USER: "${DB_USER_PURCHASE_REQUEST:-app_purchase_request}"
-      DB_PASSWORD: "${DB_PASSWORD:-postgres}"
+      DB_PASSWORD: "${APP_DB_PASSWORD:-postgres}"
       DB_SSLMODE: disable
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.purchase-request.events"
@@ -3014,12 +3193,33 @@ services:
       # EVENT_TRIGGERED review of the linked subject, reviewed by their manager
       # when linked, else by this principal. Unset turns the consumer off.
       ACS_EVENT_REVIEW_DEFAULT_REVIEWER: "5eed0000-0000-4000-8000-00000000a001"
+      # mTLS for authorization-svc calls (CT-3): present this service's
+      # certificate as a registered delegate (AUTHZ_ADMIN_DELEGATES in
+      # authorization-svc already includes access-control-svc).
+      AUTHZ_MTLS_ENABLED: "true"
+      AUTHZ_MTLS_URL: "https://authorization-svc:8449"
+      MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
+      MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
+    volumes:
+      # Only this service's own bootstrap token (register M-01): the
+      # sub-directory access-control-svc/ of the keygen volume, so /bootstrap/token
+      # here is a token mtls-management-svc binds to access-control-svc alone.
+      - type: volume
+        source: mtls_bootstrap_token
+        target: /bootstrap
+        read_only: true
+        volume:
+          subpath: access-control-svc
     depends_on:
       postgres:
         condition: service_healthy
       kafka:
         condition: service_healthy
       authorization-svc:
+        condition: service_healthy
+      mtls-bootstrap-keygen:
+        condition: service_completed_successfully
+      mtls-management-svc:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "/healthcheck", "http://localhost:8137/healthz"]
@@ -3114,6 +3314,9 @@ services:
     environment:
       PORT: "8140"
       CA_DATA_DIR: "/data/ca"
+      # Certificate records (identity, serials, validity, status) live in
+      # Postgres; the CA key and the CRL ledger stay on the CA volume.
+      DATABASE_URL: "postgres://${DB_USER_MTLS_MANAGEMENT:-app_mtls_management}:${APP_DB_PASSWORD:-postgres}@postgres:5432/mtls_management?sslmode=disable"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       # Authorization decisions over mTLS, presenting a client certificate
       # this service issues itself (it is the CA, so it needs no bootstrap
@@ -3133,6 +3336,8 @@ services:
     depends_on:
       mtls-bootstrap-keygen:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "/app/healthcheck"]
       interval: 10s
@@ -3216,7 +3421,27 @@ services:
       IDENTITY_JWKS_URL: "http://identity-context-svc:8080/.well-known/jwks.json"
       IDENTITY_INTROSPECT_URL: "http://identity-context-svc:8080/v1/context/session/introspect"
       IDENTITY_ISSUER: "identity-context-svc"
+      # Decision capture (DL-1, 25 Nov 2026): this engine relays its verdicts to
+      # governance-decision-log-svc from its outbox over the :8450 mTLS listener,
+      # with its own workload certificate, as svc-evidence-requirements (authorization 000046).
+      # Unset URL: records wait in the outbox (evidence fails safe).
+      GOVERNANCE_DECISION_LOG_MTLS_URL: "${EVIDENCE_DECISION_LOG_MTLS_URL:-https://governance-decision-log-svc:8450}"
+      LEDGER_PRINCIPAL_ID: "${EVIDENCE_LEDGER_PRINCIPAL_ID:-svc-evidence-requirements}"
+      # Deliveries per second; a burst waits in the outbox instead of competing with decisions.
+      LEDGER_RELAY_MAX_PER_SECOND: "${EVIDENCE_LEDGER_RELAY_MAX_PER_SECOND:-20}"
+      MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
+      MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
+    volumes:
+      # Only this service's own bootstrap token (register M-01).
+      - type: volume
+        source: mtls_bootstrap_token
+        target: /bootstrap
+        read_only: true
+        volume:
+          subpath: evidence-requirements-svc
     depends_on:
+      mtls-bootstrap-keygen:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       kafka:
@@ -3225,6 +3450,12 @@ services:
         condition: service_healthy
       document-vault-svc:
         condition: service_healthy
+      clamav:
+        condition: service_healthy
+        # clamav runs only under the "scan" profile; without it the
+        # dependant starts and refuses uploads (fail closed), and
+        # `docker compose config` stays valid.
+        required: false
       tenant-svc:
         condition: service_healthy
     healthcheck:
@@ -3296,8 +3527,8 @@ services:
 
   treasury-svc:
     build:
-      context: ../services/treasury-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: treasury-svc/Dockerfile
     container_name: treasury-svc
     mem_limit: 256m
     cpus: "0.5"
@@ -3311,6 +3542,7 @@ services:
       DB_USER: zoiko_app
       DB_PASSWORD: zoiko_app_password
       DB_SSLMODE: disable
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.treasury.events"
       # BNK-10 exchange rates: off = treasury's own fx_rates; registry = REF-03's
@@ -3468,6 +3700,12 @@ services:
         condition: service_healthy
       document-vault-svc:
         condition: service_healthy
+      clamav:
+        condition: service_healthy
+        # clamav runs only under the "scan" profile; without it the
+        # dependant starts and refuses uploads (fail closed), and
+        # `docker compose config` stays valid.
+        required: false
       asset-management-svc:
         condition: service_healthy
       inventory-management-svc:
@@ -3492,8 +3730,8 @@ services:
   # tenant_id filters in every query from day one.
   bank-reconciliation-svc:
     build:
-      context: ../services/bank-reconciliation-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: bank-reconciliation-svc/Dockerfile
     container_name: bank-reconciliation-svc
     mem_limit: 256m
     cpus: "0.5"
@@ -3507,6 +3745,7 @@ services:
       DB_USER: "${DB_USER_BANK_RECONCILIATION:-app_bank_reconciliation}"
       DB_PASSWORD: "${DB_PASSWORD:-postgres}"
       DB_SSLMODE: disable
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.bank-reconciliation.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
@@ -4312,7 +4551,7 @@ services:
       - "8119:8119"
     environment:
       PORT: "8119"
-      DATABASE_URL: "postgres://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/contract_lifecycle?sslmode=disable"
+      DATABASE_URL: "postgres://${DB_USER_CONTRACT_LIFECYCLE:-app_contract_lifecycle}:${DB_PASSWORD:-postgres}@postgres:5432/contract_lifecycle?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.contract.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
@@ -4360,7 +4599,7 @@ services:
       - "8120:8120"
     environment:
       PORT: "8120"
-      DATABASE_URL: "postgres://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/clause_template?sslmode=disable"
+      DATABASE_URL: "postgres://${DB_USER_CLAUSE_TEMPLATE:-app_clause_template}:${DB_PASSWORD:-postgres}@postgres:5432/clause_template?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.clause.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
@@ -4391,7 +4630,7 @@ services:
       - "8121:8121"
     environment:
       PORT: "8121"
-      DATABASE_URL: "postgres://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/obligation_tracking?sslmode=disable"
+      DATABASE_URL: "postgres://${DB_USER_OBLIGATION_TRACKING:-app_obligation_tracking}:${DB_PASSWORD:-postgres}@postgres:5432/obligation_tracking?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.obligation-tracking.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
@@ -4458,7 +4697,7 @@ services:
       - "8123:8123"
     environment:
       PORT: "8123"
-      DATABASE_URL: "postgres://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/corporate_actions?sslmode=disable"
+      DATABASE_URL: "postgres://${DB_USER_CORPORATE_ACTIONS:-app_corporate_actions}:${DB_PASSWORD:-postgres}@postgres:5432/corporate_actions?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.corporate-actions.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
@@ -4493,7 +4732,7 @@ services:
       - "8124:8124"
     environment:
       PORT: "8124"
-      DATABASE_URL: "postgres://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/counterparty_management?sslmode=disable"
+      DATABASE_URL: "postgres://${DB_USER_COUNTERPARTY_MANAGEMENT:-app_counterparty_management}:${DB_PASSWORD:-postgres}@postgres:5432/counterparty_management?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.counterparty.events"
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
@@ -4617,7 +4856,7 @@ services:
       - "8125:8125"
     environment:
       PORT: "8125"
-      DATABASE_URL: "postgres://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/tax_rules?sslmode=disable"
+      DATABASE_URL: "postgres://${DB_USER_TAX_RULES:-app_tax_rules}:${DB_PASSWORD:-postgres}@postgres:5432/tax_rules?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.tax-rules.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
@@ -4648,7 +4887,7 @@ services:
       - "8126:8126"
     environment:
       PORT: "8126"
-      DATABASE_URL: "postgres://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/tax_determination?sslmode=disable"
+      DATABASE_URL: "postgres://${DB_USER_TAX_DETERMINATION:-app_tax_determination}:${DB_PASSWORD:-postgres}@postgres:5432/tax_determination?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.tax-determination.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
@@ -4682,7 +4921,7 @@ services:
       - "8127:8127"
     environment:
       PORT: "8127"
-      DATABASE_URL: "postgres://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/vat_gst?sslmode=disable"
+      DATABASE_URL: "postgres://${DB_USER_VAT_GST:-app_vat_gst}:${DB_PASSWORD:-postgres}@postgres:5432/vat_gst?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.vat-gst.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
@@ -4717,13 +4956,13 @@ services:
       - "8128:8128"
     environment:
       PORT: "8128"
-      DATABASE_URL: "postgres://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/corporate_tax?sslmode=disable"
+      DATABASE_URL: "postgres://${DB_USER_CORPORATE_TAX:-app_corporate_tax}:${DB_PASSWORD:-postgres}@postgres:5432/corporate_tax?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.corporate-tax.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       TAX_RULES_SERVICE_URL: "http://tax-rules-svc:8125"
       JURISDICTION_RULES_URL: "http://jurisdiction-rules-svc:8082"
-      GENERAL_LEDGER_URL: "http://general-ledger-svc:8091"
+      GENERAL_LEDGER_URL: "http://general-ledger-svc:8098"
       EVIDENCE_REQUIREMENTS_URL: "http://evidence-requirements-svc:8130"
     depends_on:
       postgres:
@@ -5566,6 +5805,12 @@ services:
         condition: service_healthy
       document-vault-svc:
         condition: service_healthy
+      clamav:
+        condition: service_healthy
+        # clamav runs only under the "scan" profile; without it the
+        # dependant starts and refuses uploads (fail closed), and
+        # `docker compose config` stays valid.
+        required: false
       tax-determination-svc:
         condition: service_healthy
       policy-svc:
@@ -5968,6 +6213,835 @@ services:
       start_period: 60s
     restart: on-failure
 
+
+  # ── Blocks 8-10: services previously defined only in the standalone
+  # phase6/phase7 stacks; added so the gateway generator routes them. ──
+  anomaly-detection-svc:
+    build:
+      context: ../services/anomaly-detection-svc
+      dockerfile: Dockerfile
+    container_name: anomaly-detection-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8190 -> container 8134: 8134 is published by another main-stack
+    # service. In-network callers still use anomaly-detection-svc:8134; gateway prefix /anomaly-detection-svc.
+    ports:
+      - "8190:8134"
+    environment:
+      # config default is localhost:8125
+      JURISDICTION_RULES_URL: "http://jurisdiction-rules-svc:8082"
+      PORT: "8134"
+      DATABASE_URL: "postgres://${DB_USER_ANOMALY_DETECTION:-app_anomaly_detection}:${APP_DB_PASSWORD:-postgres}@postgres:5432/anomaly_detection?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_TOPIC: "zoiko.anomaly-detection.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  forecasting-svc:
+    build:
+      context: ../services/forecasting-svc
+      dockerfile: Dockerfile
+    container_name: forecasting-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8191 -> container 8135: 8135 is published by another main-stack
+    # service. In-network callers still use forecasting-svc:8135; gateway prefix /forecasting-svc.
+    ports:
+      - "8191:8135"
+    environment:
+      PORT: "8135"
+      DATABASE_URL: "postgres://${DB_USER_FORECASTING:-app_forecasting}:${APP_DB_PASSWORD:-postgres}@postgres:5432/forecasting?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_TOPIC: "zoiko.forecasting.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  compliance-risk-scoring-svc:
+    build:
+      context: ../services/compliance-risk-scoring-svc
+      dockerfile: Dockerfile
+    container_name: compliance-risk-scoring-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    ports:
+      - "8177:8177"
+    environment:
+      PORT: "8177"
+      DATABASE_URL: "postgres://${DB_USER_COMPLIANCE_RISK_SCORING:-app_compliance_risk_scoring}:${APP_DB_PASSWORD:-postgres}@postgres:5432/compliance_risk_scoring?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_TOPIC: "zoiko.compliance-risk-scoring.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  reconciliation-intelligence-svc:
+    build:
+      # Context is services/: go.mod replaces zoiko.io/eventing => ../eventing.
+      context: ../services
+      dockerfile: reconciliation-intelligence-svc/Dockerfile
+    container_name: reconciliation-intelligence-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8193 -> container 8137: 8137 is published by another main-stack
+    # service. In-network callers still use reconciliation-intelligence-svc:8137; gateway prefix /reconciliation-intelligence-svc.
+    ports:
+      - "8193:8137"
+    environment:
+      FINANCIAL_CONTROL_SERVICE_URL: "http://financial-control-svc:8171"
+      BANK_RECONCILIATION_SERVICE_URL: "http://bank-reconciliation-svc:8102"
+      GENERAL_LEDGER_SERVICE_URL: "http://general-ledger-svc:8098"
+      # Required at startup: every emitted event carries its residency region.
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
+      PORT: "8137"
+      DATABASE_URL: "postgres://${DB_USER_RECONCILIATION_INTELLIGENCE:-app_reconciliation_intelligence}:${APP_DB_PASSWORD:-postgres}@postgres:5432/reconciliation_intelligence?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_TOPIC: "zoiko.reconciliation-intelligence.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  reporting-orchestration-svc:
+    build:
+      context: ../services/reporting-orchestration-svc
+      dockerfile: Dockerfile
+    container_name: reporting-orchestration-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8194 -> container 8138: 8138 is published by another main-stack
+    # service. In-network callers still use reporting-orchestration-svc:8138; gateway prefix /reporting-orchestration-svc.
+    ports:
+      - "8194:8138"
+    environment:
+      # config default is :8080; audit-event-store listens on 8084
+      AUDIT_EVENT_STORE_SERVICE_URL: "http://audit-event-store-svc:8084"
+      RETENTION_REGISTRY_SERVICE_URL: "http://retention-registry-svc:8148"
+      PORT: "8138"
+      DATABASE_URL: "postgres://${DB_USER_REPORTING_ORCHESTRATION:-app_reporting_orchestration}:${APP_DB_PASSWORD:-postgres}@postgres:5432/reporting_orchestration?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_TOPIC: "zoiko.reporting-orchestration.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  migration-integrity-svc:
+    build:
+      # Context is services/: go.mod replaces zoiko.io/eventing => ../eventing.
+      context: ../services
+      dockerfile: migration-integrity-svc/Dockerfile
+    container_name: migration-integrity-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8195 -> container 8139: 8139 is published by another main-stack
+    # service. In-network callers still use migration-integrity-svc:8139; gateway prefix /migration-integrity-svc.
+    ports:
+      - "8195:8139"
+    environment:
+      PORT: "8139"
+      DATABASE_URL: "postgres://${DB_USER_MIGRATION_INTEGRITY:-app_migration_integrity}:${APP_DB_PASSWORD:-postgres}@postgres:5432/migration_integrity?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_TOPIC: "zoiko.migration-integrity.events"
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  siem-integration-svc:
+    build:
+      context: ..
+      dockerfile: services/siem-integration-svc/Dockerfile
+    container_name: siem-integration-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    ports:
+      - "8141:8141"
+    environment:
+      # AES-256-GCM key (base64, 32 bytes) sealing exporter auth tokens at rest.
+      # Supply from the secret store; unset = token-bearing exporters are refused (503).
+      SIEM_CREDENTIAL_KEY: "${SIEM_CREDENTIAL_KEY:-}"
+      SIEM_CREDENTIAL_KEY_ID: "${SIEM_CREDENTIAL_KEY_ID:-k1}"
+      PORT: "8141"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      DATABASE_URL: "postgres://${DB_USER_SIEM_INTEGRATION:-app_siem_integration}:${APP_DB_PASSWORD:-postgres}@postgres:5432/siem_integration?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  carta-svc:
+    build:
+      context: ..
+      dockerfile: services/carta-svc/Dockerfile
+    container_name: carta-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    ports:
+      - "8142:8142"
+    environment:
+      PORT: "8142"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      DATABASE_URL: "postgres://${DB_USER_CARTA:-app_carta}:${APP_DB_PASSWORD:-postgres}@postgres:5432/carta?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  key-management-svc:
+    build:
+      context: ..
+      dockerfile: services/key-management-svc/Dockerfile
+    container_name: key-management-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    ports:
+      - "8143:8143"
+    environment:
+      PORT: "8143"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      SIEM_SERVICE_URL: "http://siem-integration-svc:8141"
+      DATABASE_URL: "postgres://${DB_USER_KEY_MANAGEMENT:-app_key_management}:${APP_DB_PASSWORD:-postgres}@postgres:5432/key_management?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  connectivity-api-bridge-svc:
+    build:
+      context: ../services
+      dockerfile: connectivity-api-bridge-svc/Dockerfile
+    container_name: connectivity-api-bridge-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8196 -> container 8144: 8144 is published by another main-stack
+    # service. In-network callers still use connectivity-api-bridge-svc:8144; gateway prefix /connectivity-api-bridge-svc.
+    ports:
+      - "8196:8144"
+    environment:
+      PORT: "8144"
+      DATABASE_URL: "postgres://${DB_USER_CONNECTIVITY_API_BRIDGE:-app_connectivity_api_bridge}:${APP_DB_PASSWORD:-postgres}@postgres:5432/connectivity_api_bridge?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_EVENTS_TOPIC: "zoiko.connectivity.api.bridge.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      EVENT_RESIDENCY_REGION: "uk"
+      EGRESS_ALLOWED_REGIONS: "uk"
+      SECRET_VAULT_URL: "http://secret-vault-integration-svc:8087"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  banking-connector-svc:
+    build:
+      # Context is services/: go.mod replaces zoiko.io/eventing => ../eventing.
+      context: ../services
+      dockerfile: banking-connector-svc/Dockerfile
+    container_name: banking-connector-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8197 -> container 8145: 8145 is published by another main-stack
+    # service. In-network callers still use banking-connector-svc:8145; gateway prefix /banking-connector-svc.
+    ports:
+      - "8197:8145"
+    environment:
+      # every emitted event carries its residency region; unset made every create a 500
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
+      PORT: "8145"
+      DATABASE_URL: "postgres://${DB_USER_BANKING_CONNECTOR:-app_banking_connector}:${APP_DB_PASSWORD:-postgres}@postgres:5432/banking_connector?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_EVENTS_TOPIC: "zoiko.banking.connector.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  hris-connector-svc:
+    build:
+      context: ../services/hris-connector-svc
+      dockerfile: Dockerfile
+    container_name: hris-connector-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8198 -> container 8146: 8146 is published by another main-stack
+    # service. In-network callers still use hris-connector-svc:8146; gateway prefix /hris-connector-svc.
+    ports:
+      - "8198:8146"
+    environment:
+      PORT: "8146"
+      DATABASE_URL: "postgres://${DB_USER_HRIS_CONNECTOR:-app_hris_connector}:${APP_DB_PASSWORD:-postgres}@postgres:5432/hris_connector?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_EVENTS_TOPIC: "zoiko.hris.connector.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  tax-authority-interface-svc:
+    build:
+      context: ../services
+      dockerfile: tax-authority-interface-svc/Dockerfile
+    container_name: tax-authority-interface-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8199 -> container 8147: 8147 is published by another main-stack
+    # service. In-network callers still use tax-authority-interface-svc:8147; gateway prefix /tax-authority-interface-svc.
+    ports:
+      - "8199:8147"
+    environment:
+      # every emitted event carries its residency region
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
+      PORT: "8147"
+      DATABASE_URL: "postgres://${DB_USER_TAX_AUTHORITY_INTERFACE:-app_tax_authority_interface}:${APP_DB_PASSWORD:-postgres}@postgres:5432/tax_authority_interface?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_EVENTS_TOPIC: "zoiko.tax.authority.interface.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  esignature-integration-svc:
+    build:
+      context: ../services/esignature-integration-svc
+      dockerfile: Dockerfile
+    container_name: esignature-integration-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8200 -> container 8148: 8148 is published by another main-stack
+    # service. In-network callers still use esignature-integration-svc:8148; gateway prefix /esignature-integration-svc.
+    ports:
+      - "8200:8148"
+    environment:
+      PORT: "8148"
+      DATABASE_URL: "postgres://${DB_USER_ESIGNATURE_INTEGRATION:-app_esignature_integration}:${APP_DB_PASSWORD:-postgres}@postgres:5432/esignature_integration?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_EVENTS_TOPIC: "zoiko.esignature.integration.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  external-data-feed-svc:
+    build:
+      context: ../services/external-data-feed-svc
+      dockerfile: Dockerfile
+    container_name: external-data-feed-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8201 -> container 8149: 8149 is published by another main-stack
+    # service. In-network callers still use external-data-feed-svc:8149; gateway prefix /external-data-feed-svc.
+    ports:
+      - "8201:8149"
+    environment:
+      PORT: "8149"
+      DATABASE_URL: "postgres://${DB_USER_EXTERNAL_DATA_FEED:-app_external_data_feed}:${APP_DB_PASSWORD:-postgres}@postgres:5432/external_data_feed?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_EVENTS_TOPIC: "zoiko.external.data.feed.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  withholding-tax-svc:
+    build:
+      context: ../services/withholding-tax-svc
+      dockerfile: Dockerfile
+    container_name: withholding-tax-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8202 -> container 8129: 8129 is published by another main-stack
+    # service. In-network callers still use withholding-tax-svc:8129; gateway prefix /withholding-tax-svc.
+    ports:
+      - "8202:8129"
+    environment:
+      PORT: "8129"
+      DATABASE_URL: "postgres://${DB_USER_WITHHOLDING_TAX:-app_withholding_tax}:${APP_DB_PASSWORD:-postgres}@postgres:5432/withholding_tax?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_EVENTS_TOPIC: "zoiko.withholding-tax.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      TAX_RULES_SERVICE_URL: "http://tax-rules-svc:8125"
+      JURISDICTION_RULES_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  filing-preparation-svc:
+    build:
+      context: ../services/filing-preparation-svc
+      dockerfile: Dockerfile
+    container_name: filing-preparation-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    ports:
+      - "8176:8176"
+    environment:
+      PORT: "8176"
+      DATABASE_URL: "postgres://${DB_USER_FILING_PREPARATION:-app_filing_preparation}:${APP_DB_PASSWORD:-postgres}@postgres:5432/filing_preparation?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_EVENTS_TOPIC: "zoiko.filing-prep.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      EVIDENCE_MANIFEST_URL: "http://authorization-svc:8089"
+      JURISDICTION_RULES_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  filing-tracker-svc:
+    build:
+      context: ../services/filing-tracker-svc
+      dockerfile: Dockerfile
+    container_name: filing-tracker-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8204 -> container 8131: 8131 is published by another main-stack
+    # service. In-network callers still use filing-tracker-svc:8131; gateway prefix /filing-tracker-svc.
+    ports:
+      - "8204:8131"
+    environment:
+      PORT: "8131"
+      DATABASE_URL: "postgres://${DB_USER_FILING_TRACKER:-app_filing_tracker}:${APP_DB_PASSWORD:-postgres}@postgres:5432/filing_tracker?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_EVENTS_TOPIC: "zoiko.filing-tracker.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      JURISDICTION_RULES_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  compliance-status-svc:
+    build:
+      context: ../services/compliance-status-svc
+      dockerfile: Dockerfile
+    container_name: compliance-status-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    ports:
+      - "8132:8132"
+    environment:
+      PORT: "8132"
+      DATABASE_URL: "postgres://${DB_USER_COMPLIANCE_STATUS:-app_compliance_status}:${APP_DB_PASSWORD:-postgres}@postgres:5432/compliance_status?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_EVENTS_TOPIC: "zoiko.compliance-status.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      JURISDICTION_RULES_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  exception-escalation-svc:
+    build:
+      context: ../services/exception-escalation-svc
+      dockerfile: Dockerfile
+    container_name: exception-escalation-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    # Host 8205 -> container 8133: 8133 is published by another main-stack
+    # service. In-network callers still use exception-escalation-svc:8133; gateway prefix /exception-escalation-svc.
+    ports:
+      - "8205:8133"
+    environment:
+      PORT: "8133"
+      DATABASE_URL: "postgres://${DB_USER_EXCEPTION_ESCALATION:-app_exception_escalation}:${APP_DB_PASSWORD:-postgres}@postgres:5432/exception_escalation?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_EVENTS_TOPIC: "zoiko.exception-escalation.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      JURISDICTION_RULES_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  # ── Domain 3 data-control services (ZS-SVC-N-001 DATA-02 / lineage / DATA-classification) ──
+  # Same shape as source-authority-svc: the pre-provisioned NOSUPERUSER/NOBYPASSRLS
+  # zoiko_app role, so the FORCE RLS policies in each 000001 migration actually bind
+  # the connection instead of being skipped by the superuser default.
+  data-quality-svc:
+    build:
+      context: ../services/data-quality-svc
+      dockerfile: Dockerfile
+    container_name: data-quality-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    ports:
+      - "8178:8178"
+    environment:
+      PORT: "8178"
+      DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres:5432/data_quality?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_TOPIC: "zoiko.data.quality.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: on-failure
+
+  data-lineage-svc:
+    build:
+      context: ../services/data-lineage-svc
+      dockerfile: Dockerfile
+    container_name: data-lineage-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    ports:
+      - "8179:8179"
+    environment:
+      PORT: "8179"
+      DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres:5432/data_lineage?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_TOPIC: "zoiko.data.lineage.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: on-failure
+
+  classification-svc:
+    build:
+      context: ../services/classification-svc
+      dockerfile: Dockerfile
+    container_name: classification-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    ports:
+      - "8180:8180"
+    environment:
+      PORT: "8180"
+      DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres:5432/classification?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_TOPIC: "zoiko.data.classification.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: on-failure
+
+  data-ingestion-svc:
+    build:
+      # The build context is services/ (not the service directory): go.mod replaces zoiko.io/eventing with ../eventing.
+      context: ../services
+      dockerfile: data-ingestion-svc/Dockerfile
+    container_name: data-ingestion-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    ports:
+      - "8181:8181"
+    environment:
+      PORT: "8181"
+      DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres:5432/data_ingestion?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_TOPIC: "zoiko.data.ingestion.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # Controlled imports (INT-06) are OFF unless a deployment turns them on, because enabling them needs the
+      # owning domains' base URLs (name=url, comma separated) and a malware scanner:
+      #   DATA_IMPORT_ENABLED=true DATA_IMPORT_TARGETS=ap=http://accounts-payable-svc:8099 DATA_IMPORT_CLAMAV_ADDR=clamav:3310
+      # IMPORT_ALLOW_BUILTIN_SCAN_ONLY is for development only (type, size and signature checks, not a malware engine).
+      IMPORT_ENABLED: "${DATA_IMPORT_ENABLED:-false}"
+      IMPORT_TARGETS: "${DATA_IMPORT_TARGETS:-}"
+      IMPORT_CLAMAV_ADDR: "${DATA_IMPORT_CLAMAV_ADDR:-}"
+      IMPORT_ALLOW_BUILTIN_SCAN_ONLY: "${DATA_IMPORT_ALLOW_BUILTIN_SCAN_ONLY:-false}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: on-failure
+
+  reconciliation-engine-svc:
+    build:
+      # The build context is services/ (not the service directory): go.mod replaces zoiko.io/eventing with ../eventing.
+      context: ../services
+      dockerfile: reconciliation-engine-svc/Dockerfile
+    container_name: reconciliation-engine-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    ports:
+      - "8182:8182"
+    environment:
+      PORT: "8182"
+      DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres:5432/reconciliation_engine?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_TOPIC: "zoiko.data.reconciliation_engine.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # Required, no default in the service: the event envelope refuses an empty residency region.
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
+      # Registered population sources (name=base-url). A definition can select one by name and can never supply a URL.
+      # Empty means every StartRun is refused, which is the safe default until sources are registered, e.g.
+      #   RECONCILIATION_SOURCE_ENDPOINTS=accounts-receivable=http://accounts-receivable-svc:8101,general-ledger=http://general-ledger-svc:8098
+      SOURCE_ENDPOINTS: "${RECONCILIATION_SOURCE_ENDPOINTS:-}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: on-failure
+
+
 volumes:
   postgres_data:
   identity_jwt_keys:
@@ -5978,3 +7052,4 @@ volumes:
   mtls_bootstrap_token:
   gateway_admin_token:
   traefik-certs:
+  clamav_db:

@@ -13,6 +13,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"os"
@@ -40,6 +41,8 @@ import (
 	"zoiko.io/general-ledger-svc/internal/currency"
 	svcenvelope "zoiko.io/general-ledger-svc/internal/envelope"
 	"zoiko.io/general-ledger-svc/internal/events"
+	"zoiko.io/general-ledger-svc/internal/certreliance"
+	"zoiko.io/general-ledger-svc/internal/certwatch"
 	"zoiko.io/general-ledger-svc/internal/evidencereq"
 	"zoiko.io/general-ledger-svc/internal/fxshadow"
 	"zoiko.io/general-ledger-svc/internal/handler"
@@ -248,19 +251,12 @@ func main() {
 	if err != nil {
 		log.Fatal("manual journal policy", zap.Error(err))
 	}
-	// REF-02 currency precision, shared by the journal API (amount precision per currency) and the kernel.
-	currencyUnits := currency.New(cfg.CurrencyRegistryURL)
-	h := handler.New(pgStore, publisher, authzClient, closeClient, log).
-		WithEvidenceGate(evidencereq.NewClient(cfg.EvidenceRequirementsURL).WithLogger(log)).
-		WithJournalControls(pgStore, manualPolicy).
-		WithCurrencyUnits(currencyUnits).
-		WithLegacyPostingObserver(telemetry.LegacyPostings("general-ledger-svc"))
+
 	handler.RegisterRoutes(r, h)
 
 	// Global Accounting Kernel (Wave 0): books, accounting events, posting rule sets, dry-run evaluation, dimensions.
 	kernelRepo := store.NewKernelRepo(pool, cfg.EventResidencyRegion)
-	kernelSvc := &kernel.Service{Repo: kernelRepo}
-	kernelH := handler.NewKernel(kernelSvc, kernelRepo, kernelRepo, currencyUnits, nil, authzClient, log).
+
 		WithPeriodGate(handler.ClosePeriodGate{Close: closeClient, Authz: authzClient}).
 		WithObserver(telemetry.NewKernelMetrics("general-ledger-svc"))
 	if ring, err := loadSnapshotSigner(context.Background(), cfg); err != nil && !errors.Is(err, signing.ErrNoSigningKey) {

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -210,9 +211,9 @@ type Store interface {
 	CreateFilingRequirement(ctx context.Context, params domain.CreateFilingRequirementParams) (*domain.FilingRequirement, error)
 
 	// ListFilingRequirements returns an obligation's filing requirements,
-	// newest first, at most limit. Fails with domain.ErrObligationNotFound if
+	// newest first, matching the filter. Fails with domain.ErrObligationNotFound if
 	// obligation_id does not exist.
-	ListFilingRequirements(ctx context.Context, obligationID string, limit int) ([]*domain.FilingRequirement, error)
+	ListFilingRequirements(ctx context.Context, filter domain.ListFilingRequirementsFilter) ([]*domain.FilingRequirement, error)
 
 	// FindOverdueObligations returns obligations that are OPEN or IN_PROGRESS
 	// and whose due_date has passed. Used by the overdue scheduler.
@@ -244,6 +245,9 @@ type Store interface {
 type PgStore struct {
 	pool *pgxpool.Pool
 	log  *zap.Logger
+	// ledgerOn queues governance-ledger records with evaluate and waive
+	// decisions (DL-5, SetDecisionLedger).
+	ledgerOn bool
 }
 
 // New returns an open PgStore. Caller must call pool.Close() when done.
@@ -313,7 +317,10 @@ const obligationColumns = `
 	dispute_reason,
 	superseded_by_obligation_id,
 	effective_from,
-	effective_to`
+	effective_to,
+	title,
+	description,
+	owner_principal_id`
 
 // scanObligation scans one row produced by an obligationColumns SELECT.
 func scanObligation(row pgx.Row) (*domain.Obligation, error) {
@@ -373,6 +380,9 @@ func scanObligation(row pgx.Row) (*domain.Obligation, error) {
 		&o.SupersededByObligationID,
 		&o.EffectiveFrom,
 		&o.EffectiveTo,
+		&o.Title,
+		&o.Description,
+		&o.OwnerPrincipalID,
 	)
 	return o, err
 }
@@ -440,7 +450,7 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 			obligation_definition_id, definition_version,
 			lifecycle_model, clock_class, extracted_by_ai, source_clause_id,
 			trigger_description, calculation_method, effective_from, effective_to,
-			obligation_status
+			obligation_status, title, description, owner_principal_id
 		)
 		VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
@@ -451,7 +461,8 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 				WHEN COALESCE(NULLIF($17, ''), 'LEGACY') <> 'EXTENDED' THEN 'OPEN'
 				WHEN $19 THEN 'CANDIDATE'
 				ELSE 'PLANNED'
-			END
+			END,
+			NULLIF(btrim($25), ''), NULLIF(btrim($26), ''), NULLIF(btrim($27), '')
 		)
 		ON CONFLICT (tenant_id, obligation_code)
 		DO NOTHING
@@ -501,6 +512,7 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 			definitionID, definitionVersion,
 			params.LifecycleModel, params.ClockClass, params.ExtractedByAI, params.SourceClauseID,
 			params.TriggerDescription, params.CalculationMethod, params.EffectiveFrom, params.EffectiveTo,
+			params.Title, params.Description, params.OwnerPrincipalID,
 		))
 		if scanErr == nil {
 			created = true
@@ -518,6 +530,8 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 					"created_at":               o.CreatedAt,
 					"obligation_definition_id": o.ObligationDefinitionID,
 					"definition_version":       o.DefinitionVersion,
+					"title":                    o.Title,
+					"owner_principal_id":       o.OwnerPrincipalID,
 				})
 		}
 		if !errors.Is(scanErr, pgx.ErrNoRows) {
@@ -557,7 +571,14 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 		o.SourceReference != params.SourceReference ||
 		o.ResponsibleFunction != params.ResponsibleFunction ||
 		(o.ObligationDefinitionID == nil) != (params.ObligationDefinitionID == "") ||
-		(o.ObligationDefinitionID != nil && *o.ObligationDefinitionID != params.ObligationDefinitionID) {
+		(o.ObligationDefinitionID != nil && *o.ObligationDefinitionID != params.ObligationDefinitionID) ||
+		// A repeat that names a title or owner must name the stored one: a
+		// replay never silently discards an attribute it was asked to record.
+		// A repeat that omits them (callers written before 000018) still
+		// matches.
+		differsWhenSet(o.Title, params.Title) ||
+		differsWhenSet(o.Description, params.Description) ||
+		differsWhenSet(o.OwnerPrincipalID, params.OwnerPrincipalID) {
 		s.log.Warn("obligation dedup match but attribute mismatch (409 conflict)",
 			zap.String("existing_id", o.ObligationID),
 			zap.String("req_id", params.ObligationID),
@@ -566,6 +587,16 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 	}
 
 	return o, false, nil
+}
+
+// differsWhenSet reports whether a requested optional attribute (non-blank)
+// differs from the stored one.
+func differsWhenSet(stored *string, requested string) bool {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return false
+	}
+	return stored == nil || *stored != requested
 }
 
 // ListObligations returns obligations matching the given filter, newest
@@ -605,6 +636,9 @@ func (s *PgStore) ListObligations(ctx context.Context, filter domain.ListObligat
 	}
 	if filter.DueAfter != nil {
 		addFilter("due_date >=", *filter.DueAfter)
+	}
+	if filter.OwnerPrincipalID != "" {
+		addFilter("owner_principal_id =", filter.OwnerPrincipalID)
 	}
 	// Keyset continuation: rows strictly after the previous page's last row in
 	// (created_at DESC, obligation_id DESC) order. Unlike OFFSET it neither
@@ -669,15 +703,8 @@ func (s *PgStore) ListObligations(ctx context.Context, filter domain.ListObligat
 	return results, nil
 }
 
-// legalTransitions enumerates the obligation_status state machine.
-// CLOSED is terminal — never a key in this map. Enforced here in
-// application code (like policy-svc's version_status transitions), not a
-// DB CHECK constraint.
-var legalTransitions = map[string][]string{
-	"OPEN":        {"IN_PROGRESS", "OVERDUE", "CLOSED"},
-	"IN_PROGRESS": {"OVERDUE", "CLOSED"},
-	"OVERDUE":     {"CLOSED"},
-}
+// legalTransitions is the obligation_status state machine (domain.ObligationTransitions).
+var legalTransitions = domain.ObligationTransitions
 
 // UpdateObligationStatus transitions an obligation's status. Idempotent:
 // requesting the status the obligation is already in returns the unchanged
@@ -1198,24 +1225,42 @@ func (s *PgStore) CreateFilingRequirement(ctx context.Context, params domain.Cre
 }
 
 // ListFilingRequirements returns all filing requirements for an obligation.
-func (s *PgStore) ListFilingRequirements(ctx context.Context, obligationID string, limit int) ([]*domain.FilingRequirement, error) {
+func (s *PgStore) ListFilingRequirements(ctx context.Context, filter domain.ListFilingRequirementsFilter) ([]*domain.FilingRequirement, error) {
+	obligationID := filter.ObligationID
 	if _, err := s.FindObligationByID(ctx, obligationID); err != nil {
 		return nil, err
 	}
+	limit := filter.Limit
 	if limit <= 0 {
 		limit = defaultListLimit
 	}
+	offset := filter.Offset
 
-	const query = `
+	var queryBuilder strings.Builder
+	queryBuilder.WriteString(`
 		SELECT ` + filingRequirementColumns + `
 		FROM filing_requirements
-		WHERE obligation_id = $1 AND tenant_id = $2
-		ORDER BY created_at DESC, filing_requirement_id DESC
-		LIMIT $3;`
+		WHERE obligation_id = $1 AND tenant_id = $2`)
+
+	args := []any{obligationID, nil} // $2 is the tenant, bound inside the transaction
+	argIdx := 3
+
+	// Keyset continuation on the (created_at, id) pair the list is ordered by:
+	// two separate "<" predicates skipped every row that was newer on one
+	// column and older on the other.
+	if filter.AfterCreatedAt != nil {
+		queryBuilder.WriteString(fmt.Sprintf(" AND (created_at, filing_requirement_id) < ($%d, $%d::uuid)", argIdx, argIdx+1))
+		args = append(args, *filter.AfterCreatedAt, filter.AfterID)
+		argIdx += 2
+	}
+
+	queryBuilder.WriteString(fmt.Sprintf(" ORDER BY created_at DESC, filing_requirement_id DESC LIMIT $%d OFFSET $%d;", argIdx, argIdx+1))
+	args = append(args, limit, offset)
 
 	var results []*domain.FilingRequirement
 	err := s.withTenantTx(ctx, func(tx pgx.Tx, tenantID string) error {
-		rows, qErr := tx.Query(ctx, query, obligationID, tenantID, limit)
+		args[1] = tenantID
+		rows, qErr := tx.Query(ctx, queryBuilder.String(), args...)
 		if qErr != nil {
 			s.log.Error("pg ListFilingRequirements failed", zap.String("obligation_id", obligationID), zap.Error(qErr))
 			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, qErr)
@@ -1358,6 +1403,12 @@ const OutboxMaxAttempts = 200
 // publish and the commit). A failed publish is retried with exponential
 // backoff; only OutboxMaxAttempts consecutive failures park it.
 func (s *PgStore) RelayOutbox(ctx context.Context, limit int, publish func(ctx context.Context, e OutboxEvent) error) (published, failed int, err error) {
+	return s.relay(ctx, DestinationKafka, limit, publish)
+}
+
+// relay claims due rows of one outbox destination (000016: KAFKA for events,
+// WORKFLOW_CASE for escalation case requests) and records each outcome.
+func (s *PgStore) relay(ctx context.Context, destination string, limit int, publish func(ctx context.Context, e OutboxEvent) error) (published, failed int, err error) {
 	if limit <= 0 {
 		limit = 100
 	}
@@ -1365,11 +1416,11 @@ func (s *PgStore) RelayOutbox(ctx context.Context, limit int, publish func(ctx c
 		const claim = `
 			SELECT outbox_id, tenant_id, event_type, event_payload, correlation_id, status, attempts, created_at
 			FROM event_outbox
-			WHERE status = 'PENDING' AND next_attempt_at <= NOW()
+			WHERE status = 'PENDING' AND next_attempt_at <= NOW() AND destination = $2
 			ORDER BY created_at ASC
 			LIMIT $1
 			FOR UPDATE SKIP LOCKED;`
-		rows, qErr := tx.Query(ctx, claim, limit)
+		rows, qErr := tx.Query(ctx, claim, limit, destination)
 		if qErr != nil {
 			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, qErr)
 		}

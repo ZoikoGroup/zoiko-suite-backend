@@ -161,7 +161,10 @@ type DueRotation struct {
 	SecretPolicyVersionID string `json:"secret_policy_version_id"`
 	SecretPath            string `json:"secret_path"`
 	SecretClass           string `json:"secret_class"`
-	IntervalSeconds       int    `json:"interval_seconds"`
+	// TenantID is the due version's own tenant (nil for a global version).
+	// The automatic rotation is filed under it: audit row and event alike.
+	TenantID        *string `json:"tenant_id,omitempty"`
+	IntervalSeconds int     `json:"interval_seconds"`
 	// NextRotationAt is the due time as listed; the sweeper claims the row
 	// against it (compare-and-swap) and derives its request id from it.
 	NextRotationAt time.Time `json:"next_rotation_at"`

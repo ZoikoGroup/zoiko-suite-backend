@@ -585,11 +585,14 @@ func TestStoreUpdateCannotCrossTenants(t *testing.T) {
 // does.
 func TestOutboxPolicyAdmitsTheRelayAndNobodyElse(t *testing.T) {
 	ctx := context.Background()
-	seedOutbox(t, tenantA, "role.updated")
-	seedOutbox(t, tenantB, "role.updated")
+	// Fresh tenants: tenantA / tenantB collect outbox rows from every other
+	// test, so on a reused database "exactly one row" counted them too.
+	tA, tB := uuid.NewString(), uuid.NewString()
+	seedOutbox(t, tA, "role.updated")
+	seedOutbox(t, tB, "role.updated")
 
 	// Scoped to tenant A: only tenant A's row is visible.
-	scoped := countOutbox(t, "SELECT set_config('app.tenant_id', '"+tenantA+"', true)")
+	scoped := countOutbox(t, "SELECT set_config('app.tenant_id', '"+tA+"', true)")
 	require.Equal(t, 1, scoped, "a tenant-scoped reader saw another tenant's outbox rows")
 
 	// Unscoped: nothing at all. Fail-closed by SQL semantics.
@@ -773,6 +776,41 @@ func TestDuplicateRoleCodeIsAConflictNotAnOutage(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, created, "a replay should resolve to the original, not create")
 	require.Equal(t, first.RoleDefinitionID, replay.RoleDefinitionID)
+}
+
+// TestChangesAdvanceTheRecordVersion: If-Match (API-3) compares against
+// record_version, so every change must move it. The updates once left it at 1,
+// and a change made on a stale screen matched and silently overwrote the one
+// made in between (found by the Roles & Access console test, 2 Dec 2026).
+func TestChangesAdvanceTheRecordVersion(t *testing.T) {
+	ctx := svcmiddleware.WithTenant(context.Background(), tenantA)
+	roleID := seedRole(t, tenantA, "VERSION_"+uuid.NewString()[:8])
+
+	r1, err := testStore.UpdateRole(ctx, roleID, "Renamed once", "", "admin-seed", 1)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), r1.RecordVersion)
+	_, err = testStore.UpdateRole(ctx, roleID, "Renamed on a stale screen", "", "admin-seed", 1)
+	require.ErrorIs(t, err, domain.ErrVersionConflict, "a change based on version 1 must not overwrite version 2")
+	r2, err := testStore.UpdateRole(ctx, roleID, "", "RETIRED", "admin-seed", 2)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), r2.RecordVersion)
+
+	b := &domain.PermissionBundleDef{
+		BundleID: uuid.NewString(), TenantID: tenantA, RoleDefinitionID: roleID,
+		BundleCode: "CORE", PermittedActions: []string{"PO_ISSUE"}, ActiveFlag: true,
+		CorrelationID: uuid.NewString(), CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	_, err = testStore.CreateBundle(ctx, b, "admin-seed")
+	require.NoError(t, err)
+	b1, err := testStore.UpdateBundle(ctx, roleID, b.BundleID, []string{"PO_ISSUE", "PO_CLOSE"}, nil, "admin-seed", 1)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), b1.RecordVersion)
+	off := false
+	_, err = testStore.UpdateBundle(ctx, roleID, b.BundleID, nil, &off, "admin-seed", 1)
+	require.ErrorIs(t, err, domain.ErrVersionConflict)
+	b2, err := testStore.UpdateBundle(ctx, roleID, b.BundleID, nil, &off, "admin-seed", 2)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), b2.RecordVersion)
 }
 
 // TestOneBundleCodePerRole -- authorization-svc identifies a bundle by

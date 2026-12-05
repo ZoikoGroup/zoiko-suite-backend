@@ -101,8 +101,13 @@ type UpdateObligationParams struct {
 	DueDate             *time.Time
 	SeverityLevel       *string
 	ResponsibleFunction *string
-	ActorPrincipalID    string
-	CorrelationID       string
+	// Title, Description, OwnerPrincipalID (000018). A pointer to "" clears
+	// Description; Title and OwnerPrincipalID cannot be blanked once set.
+	Title            *string
+	Description      *string
+	OwnerPrincipalID *string
+	ActorPrincipalID string
+	CorrelationID    string
 }
 
 // FilingStatuses is the FilingRequirement lifecycle (Doc 04 §13.1
@@ -150,6 +155,14 @@ type FilingTransition struct {
 // ObligationStatuses are the values obligation_status may take on a LEGACY
 // obligation (lifecycle_model = LEGACY).
 var ObligationStatuses = map[string]bool{"OPEN": true, "IN_PROGRESS": true, "OVERDUE": true, "CLOSED": true}
+
+// ObligationTransitions enumerates the obligation_status state machine.
+// CLOSED is terminal: never a key. Enforced in the store under a row lock.
+var ObligationTransitions = map[string][]string{
+	"OPEN":        {"IN_PROGRESS", "OVERDUE", "CLOSED"},
+	"IN_PROGRESS": {"OVERDUE", "CLOSED"},
+	"OVERDUE":     {"CLOSED"},
+}
 
 // ExtendedObligationStatuses are the values obligation_status may take on an
 // EXTENDED (WFC-05) obligation. IN_PROGRESS is shared with the LEGACY set by

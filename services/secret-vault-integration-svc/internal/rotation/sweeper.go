@@ -127,7 +127,9 @@ func (s *Sweeper) rotateOne(ctx context.Context, d *domain.DueRotation) error {
 	// the evidence of a rotation names the schedule slot it fulfilled.
 	requestID := fmt.Sprintf("sweep:%s:%d", d.SecretPolicyVersionID, d.NextRotationAt.Unix())
 
-	path, _, _, err := s.rotate.PerformRotation(ctx, d.SecretPolicyID, s.actorID, nil, requestID, "rotation-sweeper")
+	// The due version's own tenant (nil for a global secret): the ROTATED
+	// audit row and the secret.rotation.completed event are filed under it.
+	path, _, _, err := s.rotate.PerformRotation(ctx, d.SecretPolicyID, s.actorID, d.TenantID, requestID, "rotation-sweeper")
 	if err != nil {
 		if errors.Is(err, domain.ErrSecretPolicyNotFound) {
 			// The version was already superseded/retired — nothing to rotate.

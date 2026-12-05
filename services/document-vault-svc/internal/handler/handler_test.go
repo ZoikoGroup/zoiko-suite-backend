@@ -1786,3 +1786,38 @@ func TestExplainPolicyMapping_NotFound_Returns404(t *testing.T) {
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/documents/classifications/nope/policy-mapping", nil))
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
+
+// DocumentsSummary mirrors the real store's counting rules over the stub's rows.
+func (s *stubStore) DocumentsSummary(_ context.Context, legalEntityID string) (*domain.DocumentsSummary, error) {
+	out := &domain.DocumentsSummary{ByClassification: []domain.CountBy{}, ByStatus: []domain.CountBy{}}
+	byClass := map[string]int{}
+	byStatus := map[string]int{}
+	for id, d := range s.docs {
+		if d.LegalEntityID != legalEntityID {
+			continue
+		}
+		out.Total++
+		if d.DeclaredAt != nil {
+			out.Declared++
+		}
+		out.VersionsTotal += len(s.versions[id])
+		confirmed := false
+		for _, c := range s.classifications {
+			if c.DocumentID == id && (c.Status == "CONFIRMED" || c.Status == "RESTRICTED") {
+				confirmed = true
+			}
+		}
+		if !confirmed {
+			out.Unclassified++
+		}
+		byClass[string(d.Classification)]++
+		byStatus[string(d.Status)]++
+	}
+	for k, v := range byClass {
+		out.ByClassification = append(out.ByClassification, domain.CountBy{Key: k, Count: v})
+	}
+	for k, v := range byStatus {
+		out.ByStatus = append(out.ByStatus, domain.CountBy{Key: k, Count: v})
+	}
+	return out, nil
+}
