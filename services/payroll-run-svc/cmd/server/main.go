@@ -33,6 +33,7 @@ import (
 	"zoiko.io/payroll-run-svc/internal/employee"
 	svcenvelope "zoiko.io/payroll-run-svc/internal/envelope"
 	"zoiko.io/payroll-run-svc/internal/filings"
+	"zoiko.io/payroll-run-svc/internal/fxrates"
 	"zoiko.io/payroll-run-svc/internal/handler"
 	"zoiko.io/payroll-run-svc/internal/health"
 	"zoiko.io/payroll-run-svc/internal/inputpull"
@@ -470,6 +471,10 @@ func main() {
 	handler.RegisterWFPReconRoutes(r, handler.NewWFPRecon(pgStore, authzClient, paymentLookup, refresher, log).WithFilings(filingGate))
 	handler.RegisterReadinessRoutes(r, handler.NewReadiness(pgStore, authzClient, log).WithFilings(filingGate))
 	handler.RegisterRunFilingsRoutes(r, handler.NewRunFilings(pgStore, authzClient, filingClient, log))
+	// Reporting-currency translation (spec F10, D06): rates come from the tenant registry; the
+	// policy is configuration only and is empty until the owner decides it.
+	handler.RegisterRunTranslationRoutes(r, handler.NewRunTranslation(pgStore, authzClient, fxrates.NewClient(cfg.TenantRegistryURL, wfpHTTP),
+		domain.FXPolicy{ReportingCurrency: cfg.ReportingCurrency, RateType: cfg.FXRateType, DateBasis: cfg.FXDateBasis, SetName: cfg.FXSetName, Via: cfg.FXVia}, log))
 	handler.RegisterRunAuditRoutes(r, handler.NewRunAudit(pgStore, authzClient, log))
 	handler.RegisterRunApprovalRoutes(r, handler.NewRunApproval(pgStore, authzClient, authzClient, log))
 	handler.RegisterCoverageRoutes(r, handler.NewCoverage(pgStore, authzClient, log))

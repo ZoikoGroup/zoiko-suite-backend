@@ -47,8 +47,17 @@ type Config struct {
 	// authority's answer. CloseRequiresFiling makes a payroll run with no registered
 	// filing block the close gate (default true: nothing here can say a run owes no
 	// return, spec decision D07); false reports it as a warning instead.
-	FilingTrackerURL     string
-	CloseRequiresFiling  bool
+	FilingTrackerURL    string
+	CloseRequiresFiling bool
+	// Reporting-currency translation (spec F10, owner decision D06). None of these has a default:
+	// until the owner sets the reporting currency, rate type and date basis, the run's
+	// translation reports NOT_CONFIGURED. Rates are read from the tenant registry (REF-03).
+	TenantRegistryURL    string
+	ReportingCurrency    string
+	FXRateType           string
+	FXDateBasis          string
+	FXSetName            string
+	FXVia                string
 	GLPostingPrincipalID string
 	AccountingBook       string
 	PostingIntervalSecs  int
@@ -208,6 +217,12 @@ func Load() (*Config, error) {
 		RequiredRunApprovals:          envInt("PAYROLL_RUN_REQUIRED_APPROVALS", 2),
 		FilingTrackerURL:              env("FILING_TRACKER_URL", "http://filing-tracker-svc:8131"),
 		CloseRequiresFiling:           env("PAYROLL_CLOSE_REQUIRES_FILING", "true") != "false",
+		TenantRegistryURL:             env("TENANT_REGISTRY_URL", "http://tenant-entity-registry-svc:8081"),
+		ReportingCurrency:             strings.ToUpper(strings.TrimSpace(env("PAYROLL_REPORTING_CURRENCY", ""))),
+		FXRateType:                    strings.ToUpper(strings.TrimSpace(env("PAYROLL_FX_RATE_TYPE", ""))),
+		FXDateBasis:                   strings.ToUpper(strings.TrimSpace(env("PAYROLL_FX_DATE_BASIS", ""))),
+		FXSetName:                     strings.TrimSpace(env("PAYROLL_FX_SET_NAME", "")),
+		FXVia:                         strings.ToUpper(strings.TrimSpace(env("PAYROLL_FX_VIA", ""))),
 		GLPostingPrincipalID:          env("GL_POSTING_PRINCIPAL_ID", "payroll-run-svc"),
 		AccountingBook:                env("PAYROLL_ACCOUNTING_BOOK", "PRIMARY"),
 		PostingIntervalSecs:           envInt("PAYROLL_POSTING_INTERVAL_SECONDS", 5),
