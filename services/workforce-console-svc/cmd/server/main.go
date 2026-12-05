@@ -284,7 +284,7 @@ func main() {
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
 	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
 
-	h := handler.New(pgStore, authzClient, log)
+	h := handler.New(pgStore, authzClient, log).WithHandoffs(pgStore)
 	handler.RegisterRoutes(r, h)
 
 	// Events are written to the outbox in the same transaction as each change;

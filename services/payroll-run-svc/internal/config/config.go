@@ -77,6 +77,14 @@ type Config struct {
 	BankingRefreshPrincipalID     string
 	LiabilityDueSweepIntervalSecs int
 
+	// Workforce handoff (HR to Payroll, owner decision D01): Payroll consumes handoff requests from
+	// workforce-console-svc's event topic and answers them over HTTP as its own service identity.
+	WorkforceConsoleURL         string
+	WorkforceHandoffEnabled     bool
+	WorkforceHandoffTopic       string
+	WorkforceHandoffGroupID     string
+	WorkforceHandoffPrincipalID string
+
 	// DefaultTaxRate is applied to a payslip's taxable amount when no
 	// jurisdiction rule is available. A placeholder until payroll-tax-svc
 	// is wired in; 0.20 preserves the rate this service used before the
@@ -233,6 +241,11 @@ func Load() (*Config, error) {
 		BankingRefreshIntervalSecs:    envInt("BANKING_REFRESH_INTERVAL_SECONDS", 30),
 		BankingRefreshPrincipalID:     env("BANKING_REFRESH_PRINCIPAL_ID", "payroll-run-svc"),
 		LiabilityDueSweepIntervalSecs: envInt("LIABILITY_DUE_SWEEP_INTERVAL_SECONDS", 3600),
+		WorkforceConsoleURL:           env("WORKFORCE_CONSOLE_URL", "http://workforce-console-svc:8193"),
+		WorkforceHandoffEnabled:       env("WORKFORCE_HANDOFF_ENABLED", "true") != "false",
+		WorkforceHandoffTopic:         env("WORKFORCE_HANDOFF_TOPIC", "zoiko.workforce-console.events"),
+		WorkforceHandoffGroupID:       env("WORKFORCE_HANDOFF_GROUP_ID", "payroll-run-svc-workforce-handoff"),
+		WorkforceHandoffPrincipalID:   env("WORKFORCE_HANDOFF_PRINCIPAL_ID", "payroll-run-svc"),
 		DefaultTaxRate:                envFloat("PAYROLL_DEFAULT_TAX_RATE", 0.20),
 		AuthZServiceURL:               env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
 

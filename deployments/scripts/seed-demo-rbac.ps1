@@ -1161,6 +1161,15 @@ $BUNDLES = @(
         Code    = "WORKFORCE_CONSOLE_VERIFIER"
         Service = "workforce-console-svc"
         Actions = @("WORKFORCE_ACTION_VERIFY", "WORKFORCE_ACTION_CANCEL")
+    },
+    @{
+        # HR to Payroll handoff (J06, owner decision D01): asking for a handoff of a
+        # completed action, seeing it, and retrying a rejected one. Answering it
+        # (WORKFORCE_HANDOFF_ACKNOWLEDGE) is deliberately NOT here: it belongs to the
+        # consumer's service identity, see $SERVICE_PRINCIPAL_ROLES below.
+        Code    = "WORKFORCE_HANDOFF_OPERATOR"
+        Service = "workforce-console-svc"
+        Actions = @("WORKFORCE_HANDOFF_VIEW", "WORKFORCE_HANDOFF_CREATE")
     }
 )
 
@@ -2124,7 +2133,27 @@ $TOKENIZATION_ROLES = @(
     }
 )
 
-foreach ($r in $TOKENIZATION_ROLES) {
+# Service identities that answer another service's request. Same shape as the token
+# roles above: one narrow role per service principal, on the demo legal entity only.
+#
+#   WORKFORCE_HANDOFF_CONSUMER -> payroll-run-svc
+#       WORKFORCE_HANDOFF_ACKNOWLEDGE answers an HR to Payroll handoff (J06, AT-14) as
+#       Payroll's own identity; HR staff who request a handoff cannot. And
+#       WFP_FINANCIAL_PROFILE_VIEW, which the worker-context check the answer rests on
+#       needs at employee-master-svc. Read only: Payroll changes no HR record.
+$HANDOFF_CONSUMER_ID = "payroll-run-svc"
+$SERVICE_PRINCIPAL_ROLES = $TOKENIZATION_ROLES + @(
+    @{
+        RoleId     = "5eed0000-0000-4000-8000-00000000a021"
+        Code       = "WORKFORCE_HANDOFF_CONSUMER"
+        Name       = "Payroll answer to HR workforce handoffs"
+        Principal  = $HANDOFF_CONSUMER_ID
+        BundleCode = "WORKFORCE_HANDOFF_ACK"
+        Actions    = @("WORKFORCE_HANDOFF_ACKNOWLEDGE", "WFP_FINANCIAL_PROFILE_VIEW")
+    }
+)
+
+foreach ($r in $SERVICE_PRINCIPAL_ROLES) {
     $roleMissing = @()
     foreach ($action in $r.Actions) {
         $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
@@ -2161,8 +2190,8 @@ foreach ($r in $TOKENIZATION_ROLES) {
     Add-Ref05Assignment -PrincipalId $r.Principal -RoleId $r.RoleId -Scope $LEGAL_ENTITY -Label "legal entity"
 }
 
-Write-Host "Verifying token-vault grants:" -ForegroundColor Cyan
-foreach ($r in $TOKENIZATION_ROLES) {
+Write-Host "Verifying service-principal grants (token vault, workforce handoff):" -ForegroundColor Cyan
+foreach ($r in $SERVICE_PRINCIPAL_ROLES) {
     foreach ($action in $r.Actions) {
         $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
             principal_id = $r.Principal; legal_entity_id = $LEGAL_ENTITY; action_type = $action
@@ -2193,6 +2222,19 @@ foreach ($p in @($PRINCIPAL_ID, $APPROVER_ID)) {
         } else {
             Write-Host "     $p does not hold TOKEN_DETOKENIZE on $scope ($outcome)" -ForegroundColor Green
         }
+    }
+}
+
+# Separate powers: the people who ask for a handoff must not be able to answer it.
+foreach ($p in @($PRINCIPAL_ID, $APPROVER_ID)) {
+    $outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{
+        principal_id = $p; legal_entity_id = $LEGAL_ENTITY; action_type = "WORKFORCE_HANDOFF_ACKNOWLEDGE"
+    }).body.decision_outcome
+    if ($outcome -eq "GRANTED") {
+        $failed += "$p unexpectedly holds WORKFORCE_HANDOFF_ACKNOWLEDGE on $LEGAL_ENTITY"
+        Write-Host "     $p holds WORKFORCE_HANDOFF_ACKNOWLEDGE -- HR must not answer its own handoff" -ForegroundColor Red
+    } else {
+        Write-Host "     $p does not hold WORKFORCE_HANDOFF_ACKNOWLEDGE ($outcome)" -ForegroundColor Green
     }
 }
 

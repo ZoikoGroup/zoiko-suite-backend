@@ -49,6 +49,7 @@ import (
 	"zoiko.io/payroll-run-svc/internal/sweeps"
 	"zoiko.io/payroll-run-svc/internal/telemetry"
 	"zoiko.io/payroll-run-svc/internal/workerctx"
+	"zoiko.io/payroll-run-svc/internal/workforcehandoff"
 )
 
 // platformScopeID mirrors authorization-svc's own constant of the same
@@ -506,6 +507,19 @@ func main() {
 	}
 	if cfg.LiabilityDueSweepIntervalSecs > 0 {
 		go sweeps.NewDueSweeper(pgStore, time.Duration(cfg.LiabilityDueSweepIntervalSecs)*time.Second, log).Start(relayCtx)
+	}
+
+	// HR to Payroll handoff (spec J06, AT-14; owner decision D01): consume workforce-console-svc's
+	// handoff requests, check the worker, and answer. Stops with the relay.
+	if cfg.WorkforceHandoffEnabled {
+		go workforcehandoff.Run(relayCtx,
+			workforcehandoff.NewKafkaSource(cfg.Kafka.Brokers, cfg.WorkforceHandoffTopic, cfg.WorkforceHandoffGroupID),
+			&workforcehandoff.Processor{
+				Workers:   workerctx.NewClient(cfg.EmployeeMasterURL, wfpHTTP),
+				Acker:     workforcehandoff.NewAckClient(cfg.WorkforceConsoleURL, cfg.WorkforceHandoffPrincipalID, nil),
+				Principal: cfg.WorkforceHandoffPrincipalID,
+				Log:       log,
+			}, 2*time.Second, time.Minute)
 	}
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────

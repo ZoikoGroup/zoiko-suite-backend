@@ -30,9 +30,26 @@ The register of workforce actions and their decision receipts. Source records st
 4. **Due dates for HR cases are a console policy**, not a service SLA (workflow-svc cases carry no due date). The console labels this.
 5. **`LIFECYCLE` action type** is accepted and stored but nothing registers it yet.
 
+## HR to Payroll handoff (built 5 Dec 2026; spec J06, AT-14; owner decision D01)
+
+employee-master-svc stays the HR system of record. A completed action is published to Payroll as an event; Payroll answers. HR completion and Payroll's answer are **separate facts**: the action stays COMPLETED whatever Payroll says, and the handoff has its own state.
+
+| Spec | What | Evidence |
+|---|---|---|
+| 08 `POST /v1/workforce/handoffs` | Hands off a COMPLETED onboarding, leave or lifecycle action that names an employee. Bound to the completion receipt (`source_event_id`), so Payroll is never sent something HR did not decide. `version` is the action's version (stale = 409). One handoff per action and destination (second = 409 `handoff_exists`). | store, e2e |
+| AT-14 | States PENDING, ACKNOWLEDGED, REJECTED. PENDING until Payroll answers (nothing implied complete). A rejection carries a fixed reason code (never free text) and is retried with `POST .../retry` (attempt + 1, announced afresh). ACKNOWLEDGED is final. | store, e2e, live |
+| AT-13, AT-22 | Idempotent on the request key (replay returns the original receipt; a key reused for another command is 422). Append-only handoff receipts (trigger), written in the change's transaction. | store |
+| 06 | Separate grants: `WORKFORCE_HANDOFF_CREATE` (ask, retry), `WORKFORCE_HANDOFF_VIEW`, `WORKFORCE_HANDOFF_ACKNOWLEDGE` (answer). The requester cannot answer their own handoff, whatever they hold. The demo HR principals do not hold ACKNOWLEDGE (the seed checks it). | handler, e2e, seed |
+| 09 | Events (`workforce.handoff.requested/acknowledged/rejected`) carry identifiers and states only; the employee is a UUID. A PRIVILEGED handoff hides the employee link unless the caller holds `WORKFORCE_ACTION_VIEW_PRIVILEGED`. | store, handler |
+
+Payroll side, in `payroll-run-svc/internal/workforcehandoff`: a Kafka consumer group reads `zoiko.workforce-console.events`, runs payroll's existing WFP-01 worker-context check (employee-master-svc) for the worker, entity and date, and answers over HTTP as the service identity `payroll-run-svc` (ACCEPTED with a fixed reference, or REJECTED with the check's reason code if it is already a code, else `WORKER_CONTEXT_INVALID`). It commits a message only after the answer is recorded or is provably stale, and retries with backoff when the check or the grant is unavailable, so a handoff is never answered from a guess and never dropped. Acknowledging changes no payroll data and no HR record.
+
+Verified through the real stack: Kafka, payroll's check against employee-master-svc, the real authorization-svc, in the browser (a click on "Hand off to Payroll", Payroll's answer appearing without a reload) and by `WF_LIVE=1 npx vitest run lib/api/workforce.handoff.live.test.ts`.
+
+Handoff deviations: **only PAYROLL is accepted as a destination.** The spec also names time consumers; no ZoikoTime service exists in this stack, so any other destination is refused (400) rather than silently dropped. Acknowledging means "received, and this worker is payable here"; it is not a payroll change.
+
 ## Not built (needs an owner decision or another service)
 
-- **HR to Payroll handoff** (`POST /v1/workforce/handoffs`, AT-14, journey J06): needs D01 (system of record and HR to Payroll ownership boundary) and a payroll-side consumer acknowledgement.
 - **Onboarding checklist items** (AT-10): the console reads "Not read here" for contract documents, policy acknowledgement and payroll handoff. Needs D02 and D04 (what counts as mandatory per entity or country).
 - **Delegation and separation-of-duties preview for leave decisions** (AT-06, AT-07): the decision itself stays in leave-absence-svc; needs D04 (delegation matrix) and D05 (leave balance source).
 - **Entity switcher** (AT-03): the demo session has one legal entity; the service already scopes everything by entity.
@@ -50,8 +67,9 @@ The register of workforce actions and their decision receipts. Source records st
 
 Built into an image and running in the compose stack (`docker compose up -d --no-deps workforce-console-svc`), healthy on `:8193`.
 
-- **Database on an existing volume.** `init-db.sh` only runs on a fresh volume, so on a volume created before this service the database must be added by hand: create `workforce_console`, apply `deployments/migrations/000001_initial_schema.up.sql`, then grant `zoiko_app` the same privileges as the `init-db.sh` loop.
+- **Database on an existing volume.** `init-db.sh` only runs on a fresh volume, so on a volume created before this service the database must be added by hand: create `workforce_console`, apply `deployments/migrations/000001_initial_schema.up.sql`, then grant `zoiko_app` the same privileges as the `init-db.sh` loop. Later migrations (000002, the handoff) are applied the same way, by hand, on such a volume; a fresh volume gets all of them from `init-db.sh`.
 - **Authz seed.** `deployments/scripts/seed-demo-rbac.ps1` grants all six `WORKFORCE_ACTION_*` actions to the demo principal (GRANTED in its own verification). `WORKFORCE_ACTION_VIEW_PRIVILEGED` is still not seeded. The script's last check, `ROLE_MANAGE` for `svc-identity-context`, fails independently of this service (it verifies a grant that access-control-svc migration 000061 provisions).
+- **Handoff grants.** The seed gives the demo principals `WORKFORCE_HANDOFF_VIEW` and `_CREATE` and gives the service identity `payroll-run-svc` `WORKFORCE_HANDOFF_ACKNOWLEDGE` plus the read-only `WFP_FINANCIAL_PROFILE_VIEW` its worker check needs. It verifies the demo principals do NOT hold ACKNOWLEDGE.
 - **Contract.** `WF_LIVE=1 npx vitest run lib/api/workforce.live.test.ts` (frontend) passes against the container with the real authorization-svc.
 - **Sync.** `WF_LIVE=1 npx vitest run lib/api/workforce.sync.live.test.ts` reads the real employee-master, leave-absence, workforce-compliance and workflow services, registers what is open, and a second pass registers nothing. Only work-eligibility alerts become actions; other alert categories are ignored by design.
 - **Page.** `/admin/hr` on the running console, signed in, renders the register rows with `incomplete: false`.

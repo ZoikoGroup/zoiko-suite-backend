@@ -36,10 +36,11 @@ type AuthZClient interface {
 }
 
 type Handler struct {
-	store Store
-	authz AuthZClient
-	log   *zap.Logger
-	now   func() time.Time
+	store    Store
+	handoffs HandoffStore
+	authz    AuthZClient
+	log      *zap.Logger
+	now      func() time.Time
 }
 
 func New(s Store, a AuthZClient, log *zap.Logger) *Handler {
@@ -55,6 +56,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/actions/{id}/assign", h.AssignAction)
 		r.Post("/actions/{id}/transition", h.TransitionAction)
 		r.Get("/actions/{id}/audit", h.ListAudit)
+		registerHandoffRoutes(r, h)
 	})
 }
 
@@ -625,6 +627,26 @@ func (h *Handler) domainErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "idempotency_key_reuse", err.Error())
 	case errors.Is(err, domain.ErrIdentityMissing):
 		writeError(w, http.StatusUnauthorized, "identity_missing", err.Error())
+	case errors.Is(err, domain.ErrHandoffNotFound):
+		writeError(w, http.StatusNotFound, "handoff_not_found", err.Error())
+	case errors.Is(err, domain.ErrActionNotCompleted):
+		writeError(w, http.StatusConflict, "action_not_completed", err.Error())
+	case errors.Is(err, domain.ErrHandoffExists):
+		writeError(w, http.StatusConflict, "handoff_exists", err.Error())
+	case errors.Is(err, domain.ErrHandoffTransition):
+		writeError(w, http.StatusConflict, "handoff_invalid_transition", err.Error())
+	case errors.Is(err, domain.ErrSelfAcknowledge):
+		writeError(w, http.StatusForbidden, "separation_of_duties", err.Error())
+	case errors.Is(err, domain.ErrNotHandoffType):
+		writeError(w, http.StatusUnprocessableEntity, "not_handoff_type", err.Error())
+	case errors.Is(err, domain.ErrNoEmployeeLink):
+		writeError(w, http.StatusUnprocessableEntity, "no_employee_link", err.Error())
+	case errors.Is(err, domain.ErrNoCompletionRecord):
+		writeError(w, http.StatusUnprocessableEntity, "no_completion_record", err.Error())
+	case errors.Is(err, domain.ErrSourceEventMismatch):
+		writeError(w, http.StatusUnprocessableEntity, "source_event_mismatch", err.Error())
+	case errors.Is(err, domain.ErrInvalidAcknowledge):
+		writeError(w, http.StatusBadRequest, "invalid_acknowledgement", err.Error())
 	default:
 		h.storeErr(w, err)
 	}

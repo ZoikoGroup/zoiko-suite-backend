@@ -4164,6 +4164,10 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.payroll.events"
       EMPLOYEE_MASTER_URL: "http://employee-master-svc:8108"
+      # HR to Payroll handoff (J06): consumes handoff requests from the register's event topic and answers
+      # them over HTTP as this service's own identity (WORKFORCE_HANDOFF_ACKNOWLEDGE, see seed-demo-rbac.ps1).
+      WORKFORCE_CONSOLE_URL: "http://workforce-console-svc:8193"
+      WORKFORCE_HANDOFF_TOPIC: "zoiko.workforce-console.events"
       EMPLOYMENT_CONTRACTS_URL: "http://employment-contracts-svc:8109"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
     depends_on:

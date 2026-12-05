@@ -72,7 +72,8 @@ func boot(t *testing.T, az authz) *httptest.Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(admin.Close)
-	_, _ = admin.Exec(ctx, `DROP TABLE IF EXISTS workforce_console_outbox, workforce_decision_receipts, workforce_actions CASCADE`)
+	_, _ = admin.Exec(ctx, `DROP TABLE IF EXISTS workforce_console_outbox, workforce_handoff_receipts, workforce_handoffs, workforce_decision_receipts, workforce_actions CASCADE`)
+	_, _ = admin.Exec(ctx, `DROP FUNCTION IF EXISTS workforce_handoff_receipts_immutable() CASCADE`)
 	_, _ = admin.Exec(ctx, `DROP FUNCTION IF EXISTS workforce_receipts_immutable() CASCADE`)
 	files, _ := filepath.Glob("../../deployments/migrations/*.up.sql")
 	sort.Strings(files)
@@ -96,7 +97,8 @@ func boot(t *testing.T, az authz) *httptest.Server {
 	r.Use(middleware.RequestID)
 	r.Use(svcmiddleware.TenantContext())
 	r.Use(svcenvelope.MiddlewareWithMode(svcenvelope.ServicePolicy(), svcenvelope.ModeStrict, nil))
-	handler.RegisterRoutes(r, handler.New(store.New(app), az, zap.NewNop()))
+	ps := store.New(app)
+	handler.RegisterRoutes(r, handler.New(ps, az, zap.NewNop()).WithHandoffs(ps))
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
 	return srv
