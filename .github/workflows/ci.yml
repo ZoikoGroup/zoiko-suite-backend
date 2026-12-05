@@ -112,6 +112,7 @@ jobs:
           - benefits-svc
           - payroll-tax-svc
           - payroll-exceptions-svc
+          - workforce-console-svc
           - leave-absence-svc
           - org-structure-svc
           - offboarding-severance-svc

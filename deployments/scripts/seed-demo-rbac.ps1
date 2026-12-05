@@ -1142,6 +1142,25 @@ $BUNDLES = @(
         Code    = "PAYMENT_STATUS_CONSOLE"
         Service = "payment-status-svc"
         Actions = @("PAYMENT_STATUS_READ")
+    },
+    @{
+        # workforce-console-svc (HR & Workforce register, ZS-PP-HR-020-R). Working an
+        # action: read, register, assign and move it through IN_PROGRESS, WAITING_REVIEW
+        # and BLOCKED. The service refuses a verifier who is the actor that submitted
+        # the action for review, whatever either principal holds.
+        Code    = "WORKFORCE_CONSOLE_OPERATOR"
+        Service = "workforce-console-svc"
+        Actions = @("WORKFORCE_ACTION_VIEW", "WORKFORCE_ACTION_REGISTER", "WORKFORCE_ACTION_ASSIGN",
+                    "WORKFORCE_ACTION_TRANSITION")
+    },
+    @{
+        # Closing an action is a separate grant from working it: independent completion
+        # and cancellation. WORKFORCE_ACTION_VIEW_PRIVILEGED (unredacted PRIVILEGED
+        # records) is deliberately NOT here: who may read privileged HR content is an
+        # owner decision, so those fields stay redacted until it is granted.
+        Code    = "WORKFORCE_CONSOLE_VERIFIER"
+        Service = "workforce-console-svc"
+        Actions = @("WORKFORCE_ACTION_VERIFY", "WORKFORCE_ACTION_CANCEL")
     }
 )
 
