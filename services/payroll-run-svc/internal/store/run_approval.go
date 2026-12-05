@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -33,6 +34,9 @@ func (s *PgStore) SetRequiredRunApprovals(n int) {
 	}
 	s.requiredRunApprovals = n
 }
+
+// SetReconTolerance sets the approved reconciliation tolerance; nil or zero is exact.
+func (s *PgStore) SetReconTolerance(t *big.Rat) { s.reconTolerance = t }
 
 // RequiredRunApprovals reports the configured signer count.
 func (s *PgStore) RequiredRunApprovals() int { return s.requiredRunApprovals }

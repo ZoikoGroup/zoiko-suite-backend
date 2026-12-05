@@ -52,7 +52,10 @@ type Config struct {
 	// Reporting-currency translation (spec F10, owner decision D06). None of these has a default:
 	// until the owner sets the reporting currency, rate type and date basis, the run's
 	// translation reports NOT_CONFIGURED. Rates are read from the tenant registry (REF-03).
-	TenantRegistryURL    string
+	TenantRegistryURL string
+	// ReconTolerance is the approved absolute reconciliation tolerance (owner decision D03).
+	// Empty is an exact comparison.
+	ReconTolerance       string
 	ReportingCurrency    string
 	FXRateType           string
 	FXDateBasis          string
@@ -217,6 +220,7 @@ func Load() (*Config, error) {
 		RequiredRunApprovals:          envInt("PAYROLL_RUN_REQUIRED_APPROVALS", 2),
 		FilingTrackerURL:              env("FILING_TRACKER_URL", "http://filing-tracker-svc:8131"),
 		CloseRequiresFiling:           env("PAYROLL_CLOSE_REQUIRES_FILING", "true") != "false",
+		ReconTolerance:                strings.TrimSpace(env("PAYROLL_RECON_TOLERANCE", "")),
 		TenantRegistryURL:             env("TENANT_REGISTRY_URL", "http://tenant-entity-registry-svc:8081"),
 		ReportingCurrency:             strings.ToUpper(strings.TrimSpace(env("PAYROLL_REPORTING_CURRENCY", ""))),
 		FXRateType:                    strings.ToUpper(strings.TrimSpace(env("PAYROLL_FX_RATE_TYPE", ""))),

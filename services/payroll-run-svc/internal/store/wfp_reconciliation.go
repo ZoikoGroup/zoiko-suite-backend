@@ -155,7 +155,7 @@ func loadAcceptedTx(ctx context.Context, tx pgx.Tx, tenantID, runRefID string) (
 // gatherRecon reads everything one reconciliation compares and runs the four assertions.
 // Liabilities and instructions of the result are locked FOR SHARE while it reads, so a
 // concurrent command cannot change them mid-comparison.
-func gatherRecon(ctx context.Context, tx pgx.Tx, tenantID string, a *acceptedResult) (*domain.ReconPopulation, []domain.Assertion, error) {
+func (s *PgStore) gatherRecon(ctx context.Context, tx pgx.Tx, tenantID string, a *acceptedResult) (*domain.ReconPopulation, []domain.Assertion, error) {
 	res := a.Res
 	pop := &domain.ReconPopulation{
 		ResultID: res.ResultID, ResultFingerprint: res.ResultFingerprint, TotalGross: res.TotalGross, TotalNetPay: res.TotalNetPay,
@@ -306,9 +306,9 @@ func gatherRecon(ctx context.Context, tx pgx.Tx, tenantID string, a *acceptedRes
 	}
 
 	assertions := []domain.Assertion{
-		domain.ReconcileResultToGL(expected, posted),
-		domain.ReconcileResultToLiabilities(expected, recognized),
-		domain.ReconcileNetPay(workerNet, pop.Instructions),
+		domain.ReconcileResultToGL(expected, posted, domain.ReconTolerance(s.reconTolerance)),
+		domain.ReconcileResultToLiabilities(expected, recognized, domain.ReconTolerance(s.reconTolerance)),
+		domain.ReconcileNetPay(workerNet, pop.Instructions, domain.ReconTolerance(s.reconTolerance)),
 		domain.ReconcileBankingOutcomes(pop.Instructions),
 	}
 	return pop, assertions, nil
@@ -352,7 +352,7 @@ func (s *PgStore) ExecuteReconciliation(ctx context.Context, runRefID, actor, co
 		if err != nil {
 			return err
 		}
-		pop, assertions, err := gatherRecon(ctx, tx, tenantID, acc)
+		pop, assertions, err := s.gatherRecon(ctx, tx, tenantID, acc)
 		if err != nil {
 			return err
 		}
@@ -488,7 +488,7 @@ func (s *PgStore) CertifyReconRun(ctx context.Context, id, actor string, mk Reco
 		if err != nil {
 			return err
 		}
-		pop, _, err := gatherRecon(ctx, tx, tenantID, acc)
+		pop, _, err := s.gatherRecon(ctx, tx, tenantID, acc)
 		if err != nil {
 			return err
 		}
@@ -959,7 +959,7 @@ func (s *PgStore) CloseGateFor(ctx context.Context, legalEntityID, period string
 			warn := func(code, subject, detail string) {
 				g.Warnings = append(g.Warnings, domain.GateBlocker{Code: code, ResultID: resultID, RunRefID: runRefID, Subject: subject, Detail: detail})
 			}
-			pop, _, err := gatherRecon(ctx, tx, tenantID, acc)
+			pop, _, err := s.gatherRecon(ctx, tx, tenantID, acc)
 			if err != nil {
 				return err
 			}

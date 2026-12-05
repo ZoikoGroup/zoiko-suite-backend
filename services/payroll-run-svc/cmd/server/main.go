@@ -357,6 +357,12 @@ func main() {
 	// ── 4. Store, Kafka producer, clients ─────────────────────────────────────
 	pgStore := store.New(pool, cfg.DB.Schema)
 	pgStore.SetRequiredRunApprovals(cfg.RequiredRunApprovals)
+	// Reconciliation tolerance (owner decision D03): exact unless the owner approves one.
+	reconTol, err := domain.ParseReconTolerance(cfg.ReconTolerance)
+	if err != nil {
+		log.Fatal("PAYROLL_RECON_TOLERANCE refused", zap.Error(err))
+	}
+	pgStore.SetReconTolerance(reconTol)
 
 	// AllowAutoTopicCreation is required even though the broker itself has
 	// auto.create.topics.enable=true: segmentio/kafka-go's Writer defaults
@@ -475,6 +481,8 @@ func main() {
 	// policy is configuration only and is empty until the owner decides it.
 	handler.RegisterRunTranslationRoutes(r, handler.NewRunTranslation(pgStore, authzClient, fxrates.NewClient(cfg.TenantRegistryURL, wfpHTTP),
 		domain.FXPolicy{ReportingCurrency: cfg.ReportingCurrency, RateType: cfg.FXRateType, DateBasis: cfg.FXDateBasis, SetName: cfg.FXSetName, Via: cfg.FXVia}, log))
+	handler.RegisterEngineBoundaryRoutes(r, handler.NewEngineBoundary(handler.EngineBoundary{TaxMode: cfg.PayrollTaxMode, TaxCertified: cfg.PayrollTaxEngineCertified,
+		ReconTolerance: cfg.ReconTolerance, RequiredApprovals: cfg.RequiredRunApprovals}, authzClient, log))
 	handler.RegisterRunAuditRoutes(r, handler.NewRunAudit(pgStore, authzClient, log))
 	handler.RegisterRunApprovalRoutes(r, handler.NewRunApproval(pgStore, authzClient, authzClient, log))
 	handler.RegisterCoverageRoutes(r, handler.NewCoverage(pgStore, authzClient, log))

@@ -137,6 +137,10 @@ type AssertionLine struct {
 	Expected string `json:"expected"`
 	Actual   string `json:"actual"`
 	Matches  bool   `json:"matches"`
+	// WithinTolerance marks a line that differs but by no more than the approved tolerance
+	// (owner decision D03). The difference is always shown; a tolerance never hides it.
+	WithinTolerance bool   `json:"within_tolerance,omitempty"`
+	Difference      string `json:"difference,omitempty"`
 }
 
 type Assertion struct {
@@ -145,6 +149,47 @@ type Assertion struct {
 	Matched    bool                  `json:"matched"`
 	Lines      []AssertionLine       `json:"lines"`
 	Exceptions []ReconExceptionDraft `json:"exceptions"`
+	// Tolerance is the absolute amount a line may differ by and still match, as applied. "0.0000"
+	// is an exact comparison, which is what applies until the owner approves a tolerance.
+	Tolerance string `json:"tolerance,omitempty"`
+}
+
+// ReconOption adjusts how a reconciliation compares amounts.
+type ReconOption func(*reconSettings)
+
+type reconSettings struct{ tolerance *big.Rat }
+
+// ReconTolerance lets a keyed amount differ by up to t (absolute, in the run currency) and still
+// match. A nil or negative t is ignored, so the comparison stays exact.
+func ReconTolerance(t *big.Rat) ReconOption {
+	return func(s *reconSettings) {
+		if t != nil && t.Sign() > 0 {
+			s.tolerance = t
+		}
+	}
+}
+
+func settingsOf(opts []ReconOption) reconSettings {
+	var s reconSettings
+	for _, o := range opts {
+		o(&s)
+	}
+	return s
+}
+
+// ParseReconTolerance reads the configured tolerance: empty means exact (zero).
+func ParseReconTolerance(s string) (*big.Rat, error) {
+	if strings.TrimSpace(s) == "" {
+		return new(big.Rat), nil
+	}
+	r, err := ParseDecimal(strings.TrimSpace(s))
+	if err != nil {
+		return nil, err
+	}
+	if r.Sign() < 0 {
+		return nil, fmt.Errorf("a reconciliation tolerance cannot be negative")
+	}
+	return r, nil
 }
 
 type ReconRun struct {
@@ -211,7 +256,7 @@ func sortedKeys[V any](m map[string]V) []string {
 // compareKeyed compares two keyed exact populations. Keys on either side are compared, so
 // a key present on one side only is a difference. Each difference becomes one exception
 // with the key as its subject.
-func compareKeyed(name, control, code string, expected, actual map[string]*big.Rat, what string) Assertion {
+func compareKeyed(name, control, code string, expected, actual map[string]*big.Rat, what string, cfg reconSettings) Assertion {
 	set := map[string]bool{}
 	for k := range expected {
 		set[k] = true
@@ -219,10 +264,16 @@ func compareKeyed(name, control, code string, expected, actual map[string]*big.R
 	for k := range actual {
 		set[k] = true
 	}
-	a := Assertion{Name: name, Control: control, Matched: true, Lines: []AssertionLine{}, Exceptions: []ReconExceptionDraft{}}
+	a := Assertion{Name: name, Control: control, Matched: true, Lines: []AssertionLine{}, Exceptions: []ReconExceptionDraft{}, Tolerance: FormatDecimal(ratOrZero(cfg.tolerance))}
 	for _, k := range sortedKeys(set) {
 		e, ac := ratOrZero(expected[k]), ratOrZero(actual[k])
 		ln := AssertionLine{Key: k, Expected: FormatDecimal(e), Actual: FormatDecimal(ac), Matches: e.Cmp(ac) == 0}
+		if !ln.Matches && cfg.tolerance != nil {
+			diff := new(big.Rat).Sub(ac, e)
+			if new(big.Rat).Abs(diff).Cmp(cfg.tolerance) <= 0 {
+				ln.Matches, ln.WithinTolerance, ln.Difference = true, true, FormatDecimal(diff)
+			}
+		}
 		a.Lines = append(a.Lines, ln)
 		if !ln.Matches {
 			a.Matched = false
@@ -240,7 +291,7 @@ func compareKeyed(name, control, code string, expected, actual map[string]*big.R
 // ReconcileResultToGL compares the posting the accepted result implies (rebuilt from the
 // stored result, not read from the subject) with the lines of its POSTED payroll journal
 // subject (WFP-CTRL-013). No posted subject is an exception, not a pass.
-func ReconcileResultToGL(expected []PostingLine, posted *AccountingBridge) Assertion {
+func ReconcileResultToGL(expected []PostingLine, posted *AccountingBridge, opts ...ReconOption) Assertion {
 	if posted == nil {
 		return Assertion{Name: "RESULT_TO_GL", Control: CtrlPayrollToGL, Matched: false, Lines: []AssertionLine{},
 			Exceptions: []ReconExceptionDraft{{Code: ReconResultNotPosted, SubjectKey: "result", Severity: SeverityBlocking,
@@ -263,12 +314,12 @@ func ReconcileResultToGL(expected []PostingLine, posted *AccountingBridge) Asser
 		}
 		return m
 	}
-	return compareKeyed("RESULT_TO_GL", CtrlPayrollToGL, ReconGLMismatch, sum(expected), sum(posted.Lines), "posted journal line")
+	return compareKeyed("RESULT_TO_GL", CtrlPayrollToGL, ReconGLMismatch, sum(expected), sum(posted.Lines), "posted journal line", settingsOf(opts))
 }
 
 // ReconcileResultToLiabilities compares the payable credits the accepted result implies
 // (everything except net pay) with the liabilities recognized from it (WFP-CTRL-023).
-func ReconcileResultToLiabilities(expected []PostingLine, recognized map[string]*big.Rat) Assertion {
+func ReconcileResultToLiabilities(expected []PostingLine, recognized map[string]*big.Rat, opts ...ReconOption) Assertion {
 	exp := map[string]*big.Rat{}
 	for _, ln := range expected {
 		if !strings.HasSuffix(ln.MappingKey, "_PAYABLE") || ln.MappingKey == KeyNetPayable {
@@ -283,7 +334,7 @@ func ReconcileResultToLiabilities(expected []PostingLine, recognized map[string]
 		}
 		exp[ln.MappingKey].Add(exp[ln.MappingKey], r)
 	}
-	return compareKeyed("RESULT_TO_LIABILITIES", CtrlLiabilityToGL, ReconLiabilityMismatch, exp, recognized, "recognized liability for")
+	return compareKeyed("RESULT_TO_LIABILITIES", CtrlLiabilityToGL, ReconLiabilityMismatch, exp, recognized, "recognized liability for", settingsOf(opts))
 }
 
 // InstructionFact is the part of a payment instruction the reconciliation reads.
@@ -311,7 +362,7 @@ func InstructionIsLive(state string) bool {
 // ReconcileNetPay compares each worker's accepted net pay with their live NET_PAY
 // instructions (the first half of WFP-CTRL-022). A worker with net pay and no live
 // instruction, or one whose instructions do not sum to net pay, is an exception.
-func ReconcileNetPay(workerNet map[string]*big.Rat, instructions []InstructionFact) Assertion {
+func ReconcileNetPay(workerNet map[string]*big.Rat, instructions []InstructionFact, opts ...ReconOption) Assertion {
 	instr := map[string]*big.Rat{}
 	for _, i := range instructions {
 		if i.Type != PayTypeNetPay || i.WorkerID == nil || !InstructionIsLive(i.State) {
@@ -332,7 +383,7 @@ func ReconcileNetPay(workerNet map[string]*big.Rat, instructions []InstructionFa
 			expected[w] = n
 		}
 	}
-	a := compareKeyed("NET_PAY_TO_INSTRUCTIONS", CtrlNetPayToSettle, ReconNetPayAmountMismatch, expected, instr, "net pay instructed for worker")
+	a := compareKeyed("NET_PAY_TO_INSTRUCTIONS", CtrlNetPayToSettle, ReconNetPayAmountMismatch, expected, instr, "net pay instructed for worker", settingsOf(opts))
 	for i := range a.Exceptions {
 		if instr[a.Exceptions[i].SubjectKey] == nil {
 			a.Exceptions[i].Code = ReconNetPayNotInstructed

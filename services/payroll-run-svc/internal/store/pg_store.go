@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -22,6 +23,10 @@ type PgStore struct {
 	// snapshot needs before it can be finalized (PAYROLL_RUN_REQUIRED_APPROVALS). Zero
 	// disables the check, which only tests that predate run approval use.
 	requiredRunApprovals int
+
+	// reconTolerance is the approved absolute tolerance for reconciliation amounts (owner
+	// decision D03). Nil is an exact comparison.
+	reconTolerance *big.Rat
 
 	// schema is applied as a transaction-local search_path on every withRLS
 	// transaction. Empty means the server default, which is what a
@@ -112,7 +117,7 @@ func (s *PgStore) CreatePayrollRun(ctx context.Context, r *domain.PayrollRun) (c
 			r.CorrelationID, r.CreatedAt, r.UpdatedAt,
 			r.TotalEmployerContributions, r.TotalEmployeeContributions, r.TotalTDS,
 			r.TotalPF, r.TotalESI, r.TotalPT, r.BatchID, r.ProcessedBy,
-				r.JurisdictionCode, r.PaymentCurrency, r.CountryPackVersion, r.CountryPackEffectiveDate, r.PayerAccountRef)
+			r.JurisdictionCode, r.PaymentCurrency, r.CountryPackVersion, r.CountryPackEffectiveDate, r.PayerAccountRef)
 		if err != nil {
 			return err
 		}
@@ -137,7 +142,7 @@ func (s *PgStore) CreatePayrollRun(ctx context.Context, r *domain.PayrollRun) (c
 				&r.TotalEmployerContributions, &r.TotalEmployeeContributions, &r.TotalTDS,
 				&r.TotalPF, &r.TotalESI, &r.TotalPT, &r.BatchID, &r.ProcessedBy,
 				&r.ApprovedBy, &r.ApprovedAt,
-			&r.JurisdictionCode, &r.PaymentCurrency, &r.CountryPackVersion, &r.CountryPackEffectiveDate, &r.PayerAccountRef,
+				&r.JurisdictionCode, &r.PaymentCurrency, &r.CountryPackVersion, &r.CountryPackEffectiveDate, &r.PayerAccountRef,
 			); err != nil {
 				return err
 			}
@@ -249,7 +254,7 @@ func (s *PgStore) ListPayrollRuns(ctx context.Context, legalEntityID, status str
 				&r.TotalEmployerContributions, &r.TotalEmployeeContributions, &r.TotalTDS,
 				&r.TotalPF, &r.TotalESI, &r.TotalPT, &r.BatchID, &r.ProcessedBy,
 				&r.ApprovedBy, &r.ApprovedAt,
-			&r.JurisdictionCode, &r.PaymentCurrency, &r.CountryPackVersion, &r.CountryPackEffectiveDate, &r.PayerAccountRef,
+				&r.JurisdictionCode, &r.PaymentCurrency, &r.CountryPackVersion, &r.CountryPackEffectiveDate, &r.PayerAccountRef,
 			); err != nil {
 				return err
 			}
