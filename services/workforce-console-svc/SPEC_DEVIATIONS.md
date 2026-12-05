@@ -46,6 +46,15 @@ The register of workforce actions and their decision receipts. Source records st
 - Serve the real register on `:8193` for the console without the stack: `WF_SERVE=1 go test -tags=integration -count=1 -run TestServeForConsole -timeout=0 ./internal/e2e/` (every authorization granted); then in the frontend `WF_LIVE=1 npx vitest run lib/api/workforce.live.test.ts`.
 - Port **8193**, database `workforce_console`, topic `zoiko.workforce-console.events`. Authorization actions are seeded in `deployments/scripts/seed-demo-rbac.ps1` (`WORKFORCE_CONSOLE_OPERATOR`, `WORKFORCE_CONSOLE_VERIFIER`).
 
-## Not yet done for deployment
+## Deployment status (verified 5 Dec 2026)
 
-Compose entry, `init-db.sh` database creation, migration mount, gateway route and the authz seed are written and `docker compose config` validates, but **the service has not been built into an image or started in the stack**, and the seed has not been run. The migration has been applied only to an embedded Postgres 16.
+Built into an image and running in the compose stack (`docker compose up -d --no-deps workforce-console-svc`), healthy on `:8193`.
+
+- **Database on an existing volume.** `init-db.sh` only runs on a fresh volume, so on a volume created before this service the database must be added by hand: create `workforce_console`, apply `deployments/migrations/000001_initial_schema.up.sql`, then grant `zoiko_app` the same privileges as the `init-db.sh` loop.
+- **Authz seed.** `deployments/scripts/seed-demo-rbac.ps1` grants all six `WORKFORCE_ACTION_*` actions to the demo principal (GRANTED in its own verification). `WORKFORCE_ACTION_VIEW_PRIVILEGED` is still not seeded. The script's last check, `ROLE_MANAGE` for `svc-identity-context`, fails independently of this service (it verifies a grant that access-control-svc migration 000061 provisions).
+- **Contract.** `WF_LIVE=1 npx vitest run lib/api/workforce.live.test.ts` (frontend) passes against the container with the real authorization-svc.
+- **Sync.** `WF_LIVE=1 npx vitest run lib/api/workforce.sync.live.test.ts` reads the real employee-master, leave-absence, workforce-compliance and workflow services, registers what is open, and a second pass registers nothing. Only work-eligibility alerts become actions; other alert categories are ignored by design.
+- **Page.** `/admin/hr` on the running console, signed in, renders the register rows with `incomplete: false`.
+- **Events.** Registration and transition events reach `zoiko.workforce-console.events` (checked on the broker); they carry identifiers and states only.
+- **Docker Desktop caveat.** After Docker Desktop restarts, containers can come up with their host ports configured but not published (symptom: a service "unreachable" from the console while healthy in `docker ps`). `docker restart <service>` republishes the port.
+- **Not exercised:** clicking the controls in a browser as a second signed-in person. The same commands are covered at the client and HTTP level (two principals, separation of duties, stale version, replay).
