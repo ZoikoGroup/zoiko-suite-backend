@@ -145,12 +145,19 @@ if [ -n "$VID" ]; then ok "CreateSecretPolicyVersion  POST .../versions (DRAFT)"
 chk "  ... DRAFT is not brokerable yet" \
   "$(postcode /v1/secrets/broker "{\"secret_path\":\"$SPATH\",\"requested_by_principal_id\":\"$WL\",\"tenant_id\":\"$TEN\",\"request_id\":\"au-$STAMP-draft\"}" "au-$STAMP-draft" "${WH[@]}")" "404"
 
-AR=$(post "/v1/secret-policies/$PID/versions/$VID/activate" "{\"activated_by_principal_id\":\"$PRIN\"}" "au-$STAMP-3" "${H[@]}")
+# API-3 (migration 000007): activation mutates an existing aggregate, so it
+# needs If-Match with the version's ETag. A fresh DRAFT is record_version 1.
+chk "  ... activate without If-Match is 428" \
+  "$(postcode "/v1/secret-policies/$PID/versions/$VID/activate" "{\"activated_by_principal_id\":\"$PRIN\"}" "au-$STAMP-3n" "${H[@]}")" "428"
+chk "  ... activate with a stale If-Match is 412" \
+  "$(postcode "/v1/secret-policies/$PID/versions/$VID/activate" "{\"activated_by_principal_id\":\"$PRIN\"}" "au-$STAMP-3s" "${H[@]}" -H 'If-Match: "v9"')" "412"
+AR=$(post "/v1/secret-policies/$PID/versions/$VID/activate" "{\"activated_by_principal_id\":\"$PRIN\"}" "au-$STAMP-3" "${H[@]}" -H 'If-Match: "v1"')
 chk "ActivateVersion            POST .../activate" "$(echo "$AR" | json version_status)" "ACTIVE"
 chk "  ... reports it transitioned" "$(echo "$AR" | json transitioned)" "True"
 # A repeat is a no-op, and must say so rather than looking like a second write.
+# Activation bumped record_version once, so the current ETag is "v2".
 chk "  ... replay reports no transition" \
-  "$(post "/v1/secret-policies/$PID/versions/$VID/activate" "{\"activated_by_principal_id\":\"$PRIN\"}" "au-$STAMP-3b" "${H[@]}" | json transitioned)" "False"
+  "$(post "/v1/secret-policies/$PID/versions/$VID/activate" "{\"activated_by_principal_id\":\"$PRIN\"}" "au-$STAMP-3b" "${H[@]}" -H 'If-Match: "v2"' | json transitioned)" "False"
 
 chk "PutSecretMaterial          POST .../material" \
   "$(postcode "/v1/secret-policies/$PID/material" "{\"material_base64\":\"$(printf 'audit-secret-%s' "$STAMP" | base64)\",\"written_by_principal_id\":\"$PRIN\"}" "au-$STAMP-4" "${H[@]}")" "200"
@@ -188,10 +195,17 @@ chk "ListLeases                 GET  /v1/secrets/leases" "$(getcode "/v1/secrets
 
 echo
 echo "-- 8. Tenant isolation ----------------------------------------------"
-# An id-addressed route must answer 404, not 403: 403 confirms the row exists,
-# which is enough to enumerate another tenant's leases one guess at a time.
-chk "another tenant's lease reads as 404" \
-  "$(getcode "/v1/secrets/leases/$LID" "au-$STAMP-12" -H "X-Tenant-Id: $OTHER_TEN" -H "X-Principal-Id: $PRIN" -H "X-Source-Channel: api")" "404"
+# An id-addressed route must not confirm that another tenant's row exists:
+# that is enough to enumerate leases one guess at a time. Since the read gate
+# (SECRET_LEASE_READ) a principal with no role in the target tenant is refused
+# 403 before any lookup, and one with a role there gets 404. Either is fine as
+# long as a real foreign lease and a never-issued id answer the same.
+XGET=$(getcode "/v1/secrets/leases/$LID" "au-$STAMP-12" -H "X-Tenant-Id: $OTHER_TEN" -H "X-Principal-Id: $PRIN" -H "X-Source-Channel: api")
+GGET=$(getcode "/v1/secrets/leases/44444444-0000-4000-8000-00000000dead" "au-$STAMP-12g" -H "X-Tenant-Id: $OTHER_TEN" -H "X-Principal-Id: $PRIN" -H "X-Source-Channel: api")
+case "$XGET" in
+  2*) bad "another tenant read the lease ($XGET)" ;;
+  *)  chk "another tenant's lease reads like a nonexistent one" "$XGET" "$GGET" ;;
+esac
 # Refused, and -- the part that matters -- NOT revoked. The status code is not
 # pinned to one value here because two different correct refusals are reachable
 # depending on how the caller is provisioned: 403 when the principal holds no
@@ -239,7 +253,8 @@ for spec in \
   "GET:/v1/secret-policies/not-a-uuid/versions:secret_policy_id"; do
   M=${spec%%:*}; rest=${spec#*:}; P=${rest%:*}; F=${rest##*:}
   chk "$M $P" "$(getcode "$P" "au-$STAMP-badid" "${H[@]}")" "400"
-  FIELD=$(get "$P" "au-$STAMP-badid2" "${H[@]}" | json field)
+  # API-2 problem details name it as a JSON pointer in errors[].
+  FIELD=$(get "$P" "au-$STAMP-badid2" "${H[@]}" | python -c "import sys,json;e=json.load(sys.stdin).get('errors') or [{}];print(e[0].get('pointer','').removeprefix('#/'))" 2>/dev/null)
   chk "  ... names the parameter" "$FIELD" "$F"
 done
 chk "POST .../{bad}/rotate" \
@@ -279,7 +294,10 @@ chk "ROTATED entry is bound to the rotating tenant" "$ROT_TEN" "$TEN"
 # tenant enumerate everyone else's.
 LEAK=$(get "/v1/secrets/audit?secret_path=$SPATH&event_type=ROTATED&limit=50" "au-$STAMP-20" \
   -H "X-Tenant-Id: $OTHER_TEN" -H "X-Principal-Id: $PRIN" -H "X-Source-Channel: api" \
-  | python -c "import sys,json;print(len(json.load(sys.stdin)))" 2>/dev/null)
+  | python -c "import sys,json;d=json.load(sys.stdin);print(len(d) if isinstance(d,list) else 0)" 2>/dev/null)
+# A principal with no role in that tenant is refused (SECRET_AUDIT_READ, 403)
+# and one with a role there gets an empty list; either way no row leaks. A
+# refusal body is a JSON object, so only a list counts as rows.
 chk "  ... and invisible to an unrelated tenant" "$LEAK" "0"
 
 # WHO did it, not only whose access it was. requested_by_principal_id names the
@@ -350,6 +368,18 @@ chk "no secret material in the lease table" "${LEASE_HITS:-1}" "0"
 # into it, this is where it would show.
 case "$TOK" in
   local-lease:*) ok "lease_token is an opaque handle, not the material" ;;
+  # Signed handle: ltk:v3:<base64url JSON>.<HMAC>. The payload may name the
+  # path, request and expiry, never the material.
+  ltk:v3:*)
+    PAY=$(echo "$TOK" | python -c "
+import sys,json,base64
+b=sys.stdin.read().strip()[7:].split('.')[0]
+print(base64.urlsafe_b64decode(b+'='*(-len(b)%4)).decode())" 2>/dev/null)
+    case "$PAY" in
+      *audit-secret-*) bad "lease_token payload carries the material" ;;
+      *secret_path*)   ok "lease_token is a signed handle, not the material" ;;
+      *)               bad "lease_token payload unreadable: $PAY" ;;
+    esac ;;
   *)             bad "lease_token has an unexpected shape: $TOK" ;;
 esac
 
@@ -497,11 +527,14 @@ if [ -n "$SKIP_FE" ]; then
 elif [ ! -d "$FE/node_modules" ]; then
   echo "  SKIP  console not installed at $FE (run npm ci there)"
 else
-  FEOUT=$(cd "$FE" && npx playwright test e2e/secrets.spec.ts --reporter=list 2>&1)
-  FEPASS=$(echo "$FEOUT" | grep -cE "^\s+ok [0-9]+")
-  FEFAIL=$(echo "$FEOUT" | grep -cE "^\s+x  [0-9]+")
+  # tests/e2e/console/secrets.spec.ts (12 tests, 3 Dec 2026) against the console
+  # on CONSOLE_URL (default the dev server on :3000); signs in as admin@ and
+  # hr.director@ and registers four SV-E2E secrets per run.
+  FEOUT=$(cd "$FE" && npx playwright test -c playwright.secrets.config.ts --reporter=list 2>&1)
+  FEPASS=$(echo "$FEOUT" | grep -cE "^\s+ok\s+[0-9]+")
+  FEFAIL=$(echo "$FEOUT" | grep -cE "^\s+x\s+[0-9]+")
   chk "console e2e failures" "$FEFAIL" "0"
-  if [ "$FEPASS" -ge 9 ]; then ok "console e2e passing ($FEPASS)"; else bad "console e2e passing ($FEPASS, want >= 9)"; fi
+  if [ "$FEPASS" -ge 12 ]; then ok "console e2e passing ($FEPASS)"; else bad "console e2e passing ($FEPASS, want >= 12)"; fi
 fi
 
 docker exec "$PG" psql -U postgres -c "DROP DATABASE IF EXISTS svi_audit_scratch;" >/dev/null 2>&1

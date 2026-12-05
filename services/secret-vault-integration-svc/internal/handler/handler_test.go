@@ -209,18 +209,24 @@ type stubPublisher struct {
 	requestedCalls int
 	grantedCalls   int
 	rotationCalls  int
+
+	// The tenant each event was published with — the last call wins.
+	requestedTenant string
+	rotationTenant  string
 }
 
-func (p *stubPublisher) PublishAccessRequested(_ context.Context, _, _, _ string) error {
+func (p *stubPublisher) PublishAccessRequested(_ context.Context, tenantID, _, _, _, _ string) error {
 	p.requestedCalls++
+	p.requestedTenant = tenantID
 	return nil
 }
 func (p *stubPublisher) PublishAccessGranted(_ context.Context, _ domain.SecretLease, _ string) error {
 	p.grantedCalls++
 	return nil
 }
-func (p *stubPublisher) PublishRotationCompleted(_ context.Context, _, _, _ string, _ int, _ string) error {
+func (p *stubPublisher) PublishRotationCompleted(_ context.Context, tenantID, _, _, _ string, _ int, _ string) error {
 	p.rotationCalls++
+	p.rotationTenant = tenantID
 	return nil
 }
 
@@ -509,6 +515,11 @@ func TestBroker_Granted(t *testing.T) {
 	}
 	if pub.requestedCalls != 1 {
 		t.Errorf("expected secret.access.requested published once, got %d", pub.requestedCalls)
+	}
+	// The body named no tenant (global scope); the event still carries the
+	// caller's verified tenant, because that is who asked.
+	if pub.requestedTenant != testTenant {
+		t.Errorf("secret.access.requested tenant = %q, want the caller's X-Tenant-Id %q", pub.requestedTenant, testTenant)
 	}
 	var got map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
@@ -940,6 +951,9 @@ func TestRotate_Success(t *testing.T) {
 	}
 	if pub.rotationCalls != 1 {
 		t.Errorf("expected secret.rotation.completed published once, got %d", pub.rotationCalls)
+	}
+	if pub.rotationTenant != testTenant {
+		t.Errorf("secret.rotation.completed tenant = %q, want the rotating caller's tenant %q", pub.rotationTenant, testTenant)
 	}
 	// One REVOKED entry for the affected lease + one ROTATED entry.
 	if len(s.auditEntries) != 2 {

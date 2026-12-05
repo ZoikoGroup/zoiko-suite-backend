@@ -368,7 +368,8 @@ func (s *PgStore) UpdateRole(ctx context.Context, roleDefinitionID, roleName, st
 		}
 
 		if _, err := tx.Exec(ctx, `
-			UPDATE role_definitions SET role_name = $1, status = $2, updated_by_principal_id = $3, updated_at = now()
+			UPDATE role_definitions SET role_name = $1, status = $2, updated_by_principal_id = $3, updated_at = now(),
+			       record_version = record_version + 1
 			WHERE tenant_id = $4 AND role_definition_id = $5
 		`, roleName, status, updatedByPrincipalID, tenantID, roleDefinitionID); err != nil {
 			return err
@@ -597,6 +598,9 @@ func (s *PgStore) UpdateBundle(ctx context.Context, roleDefinitionID, bundleID s
 		args = append(args, updatedByPrincipalID)
 		sets = append(sets, fmt.Sprintf("updated_by_principal_id = $%d", len(args)))
 		sets = append(sets, "updated_at = now()")
+		// Every change advances the version If-Match is checked against; without
+		// it a change made on a stale screen matched and silently overwrote.
+		sets = append(sets, "record_version = record_version + 1")
 		query := fmt.Sprintf("UPDATE permission_bundle_defs SET %s WHERE tenant_id = $%d AND role_definition_id = $%d AND bundle_id = $%d",
 			strings.Join(sets, ", "), len(args)+1, len(args)+2, len(args)+3)
 		if _, err := tx.Exec(ctx, query, append(args, tenantID, roleDefinitionID, bundleID)...); err != nil {

@@ -54,3 +54,33 @@ func TestEntityInTenant_Unreachable(t *testing.T) {
 		t.Errorf("unreachable: %v", err)
 	}
 }
+
+// The registry's plain listener refuses a call that carries no caller
+// envelope (401), and this check never has one: it runs inside /v1/authorize.
+// WithPeer sends it to the registry's mTLS listener through the client that
+// presents this service's own certificate, and the plain URL is not used.
+func TestEntityInTenant_WithPeerUsesTheMTLSListener(t *testing.T) {
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("plain listener called: %s", r.URL.Path)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(plain.Close)
+	var peerCalls int
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerCalls++
+		if r.URL.Path != "/v1/entities/e-1/status" || r.Header.Get("X-Tenant-Id") != tenant {
+			t.Errorf("peer request %s tenant=%q", r.URL.Path, r.Header.Get("X-Tenant-Id"))
+		}
+		_, _ = w.Write([]byte(`{"entity_id":"e-1","tenant_id":"` + tenant + `","entity_status":"ACTIVE"}`))
+	}))
+	t.Cleanup(peer.Close)
+
+	c := registry.NewHTTPClient(plain.URL, zap.NewNop()).WithPeer(peer.URL+"/", peer.Client())
+	m, err := c.EntityInTenant(context.Background(), "e-1", tenant)
+	if err != nil || !m.Found || m.Status != "ACTIVE" {
+		t.Fatalf("over the peer: %+v %v", m, err)
+	}
+	if peerCalls != 1 {
+		t.Errorf("peer calls = %d, want 1", peerCalls)
+	}
+}

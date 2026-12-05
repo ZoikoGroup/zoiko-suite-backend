@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"strings"
 	"testing"
 
 	"zoiko.io/authorization-svc/internal/config"
@@ -33,5 +34,32 @@ func TestEntityRegistryURL_FromEnv(t *testing.T) {
 	}
 	if cfg.EntityRegistryURL != "http://tenant-entity-registry-svc:8081" {
 		t.Errorf("EntityRegistryURL = %q", cfg.EntityRegistryURL)
+	}
+}
+
+func TestEntityRegistryMTLSURL_NeedsABootstrapToken(t *testing.T) {
+	t.Setenv("AUTHZ_ENTITY_REGISTRY_URL", "http://tenant-entity-registry-svc:8081")
+	t.Setenv("AUTHZ_ENTITY_REGISTRY_MTLS_URL", "https://tenant-entity-registry-svc:8449")
+	t.Setenv("MTLS_BOOTSTRAP_TOKEN_PATH", "")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Validate has other requirements too (JWKS URL, …); only the registry's
+	// own refusal is asserted here.
+	const refusal = "AUTHZ_ENTITY_REGISTRY_MTLS_URL needs MTLS_BOOTSTRAP_TOKEN_PATH"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), refusal) {
+		t.Fatalf("without a bootstrap token: Validate() = %v, want %q", err, refusal)
+	}
+	t.Setenv("MTLS_BOOTSTRAP_TOKEN_PATH", "/bootstrap/token")
+	cfg, err = config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil && strings.Contains(err.Error(), refusal) {
+		t.Fatalf("with a bootstrap token: %v", err)
+	}
+	if cfg.EntityRegistryMTLSURL != "https://tenant-entity-registry-svc:8449" {
+		t.Errorf("EntityRegistryMTLSURL = %q", cfg.EntityRegistryMTLSURL)
 	}
 }
