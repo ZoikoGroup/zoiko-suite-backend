@@ -99,6 +99,12 @@ type Processor struct {
 	Acker     Acker
 	Principal string
 	Log       *zap.Logger
+	// Metrics is optional; nil records nothing.
+	Metrics *Metrics
+
+	// current is the handoff id of the message being processed, for the stuck
+	// report. Process runs on one goroutine, so it needs no lock.
+	current string
 }
 
 var reasonPattern = regexp.MustCompile(`^[A-Z0-9_]{1,64}$`)
@@ -120,17 +126,21 @@ func (p *Processor) Process(ctx context.Context, value []byte) Disposition {
 	var e event
 	if err := json.Unmarshal(value, &e); err != nil {
 		p.Log.Warn("handoff consumer: unreadable message skipped", zap.Error(err))
+		p.Metrics.count(OutcomeSkipped)
 		return Commit
 	}
 	if e.EventType != EventHandoffRequested || !strings.EqualFold(e.Payload.Destination, DestinationPayroll) {
+		p.Metrics.count(OutcomeSkipped)
 		return Commit // not for Payroll
 	}
 	h := e.Payload
 	if e.TenantID == "" || e.LegalEntityID == "" || h.HandoffID == "" || h.EmployeeID == "" || h.ResultingVersion < 1 {
 		p.Log.Error("handoff consumer: request is missing identifiers and cannot be answered; skipped",
 			zap.String("handoff_id", h.HandoffID))
+		p.Metrics.count(OutcomeSkipped)
 		return Commit
 	}
+	p.current = h.HandoffID
 	corr := e.CorrelationID
 	if corr == "" {
 		corr = h.HandoffID
@@ -143,6 +153,7 @@ func (p *Processor) Process(ctx context.Context, value []byte) Disposition {
 		// "Cannot answer" is never "valid" and never "invalid": wait.
 		p.Log.Warn("handoff consumer: worker context unavailable; will retry",
 			zap.String("handoff_id", h.HandoffID), zap.Error(err))
+		p.Metrics.count(OutcomeRetryCheck)
 		return Again
 	}
 	ans := Answer{
@@ -161,17 +172,25 @@ func (p *Processor) Process(ctx context.Context, value []byte) Disposition {
 	case Recorded:
 		p.Log.Info("handoff answered", zap.String("handoff_id", h.HandoffID),
 			zap.Bool("accepted", ans.Accepted), zap.Int("attempt", h.Attempt))
+		if ans.Accepted {
+			p.Metrics.count(OutcomeAccepted)
+		} else {
+			p.Metrics.count(OutcomeRejected)
+		}
 		return Commit
 	case Stale:
 		p.Log.Info("handoff request is stale; skipped", zap.String("handoff_id", h.HandoffID))
+		p.Metrics.count(OutcomeStale)
 		return Commit
 	case Refused:
 		p.Log.Error("handoff consumer: the register refused the answer; skipped, handoff stays pending",
 			zap.String("handoff_id", h.HandoffID), zap.Error(err))
+		p.Metrics.count(OutcomeRefused)
 		return Commit
 	default:
 		p.Log.Warn("handoff consumer: could not record the answer; will retry",
 			zap.String("handoff_id", h.HandoffID), zap.Error(err))
+		p.Metrics.count(OutcomeRetryAnswer)
 		return Again
 	}
 }
@@ -212,7 +231,18 @@ func Run(ctx context.Context, src Source, p *Processor, minBackoff, maxBackoff t
 			continue
 		}
 		delay := minBackoff
+		var stuckSince time.Time
 		for p.Process(ctx, m.Value) == Again {
+			now := time.Now()
+			if stuckSince.IsZero() {
+				stuckSince = now
+			}
+			p.Metrics.setStuck(stuckSince, now)
+			if now.Sub(stuckSince) >= StuckAfter {
+				// One line per retry at the longest delay: enough to alert on, not a flood.
+				p.Log.Error("handoff consumer: a handoff request has been stuck and needs attention; it blocks the ones behind it",
+					zap.String("handoff_id", p.current), zap.Duration("stuck_for", now.Sub(stuckSince)))
+			}
 			if !sleep(ctx, delay) {
 				p.Log.Info("workforce handoff consumer stopped")
 				return
@@ -221,6 +251,7 @@ func Run(ctx context.Context, src Source, p *Processor, minBackoff, maxBackoff t
 				delay = maxBackoff
 			}
 		}
+		p.Metrics.setStuck(time.Time{}, time.Time{})
 		if err := src.Commit(ctx, m); err != nil && ctx.Err() == nil {
 			// An uncommitted message is redelivered; the answer is idempotent.
 			p.Log.Warn("handoff consumer: commit failed; the message will be redelivered", zap.Error(err))

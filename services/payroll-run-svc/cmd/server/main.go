@@ -17,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/riandyrn/otelchi"
 	"github.com/segmentio/kafka-go"
@@ -519,6 +520,8 @@ func main() {
 				Acker:     workforcehandoff.NewAckClient(cfg.WorkforceConsoleURL, cfg.WorkforceHandoffPrincipalID, nil),
 				Principal: cfg.WorkforceHandoffPrincipalID,
 				Log:       log,
+				// Served on /metrics with the service's other metrics.
+				Metrics: workforcehandoff.NewMetrics(prometheus.DefaultRegisterer),
 			}, 2*time.Second, time.Minute)
 	}
 

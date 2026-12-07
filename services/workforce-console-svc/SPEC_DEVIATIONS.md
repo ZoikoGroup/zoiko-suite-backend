@@ -48,6 +48,20 @@ Verified through the real stack: Kafka, payroll's check against employee-master-
 
 Handoff deviations: **only PAYROLL is accepted as a destination.** The spec also names time consumers; no ZoikoTime service exists in this stack, so any other destination is refused (400) rather than silently dropped. Acknowledging means "received, and this worker is payable here"; it is not a payroll change.
 
+### Operating the Payroll consumer (added 7 Dec 2026)
+
+payroll-run-svc serves these on its `/metrics` (Prometheus):
+
+| Metric | Meaning |
+|---|---|
+| `workforce_handoff_messages_total{outcome}` | Messages handled, by fixed outcome: `accepted`, `rejected` (answer recorded), `stale`, `refused` (register refused the answer; skipped, handoff stays PENDING), `retry_check` (worker check unavailable), `retry_answer` (answer could not be recorded), `skipped` (other event types on the shared topic, unreadable or incomplete). Every outcome exists from start, so "none yet" is 0. Labels never carry a handoff id, worker or entity. |
+| `workforce_handoff_stuck` | 1 while the consumer is retrying one request it cannot answer, else 0. |
+| `workforce_handoff_stuck_seconds` | How long that request has been retried; 0 when none is. |
+
+**Why a stuck request matters:** the consumer answers in order and never drops a handoff, so one request that cannot be answered blocks the ones behind it. After `StuckAfter` (5 minutes) each retry logs at error level: `a handoff request has been stuck and needs attention`, with the `handoff_id` and `stuck_for`. That is the "stuck message view": find the handoff id in that log line, then read it in the console (Payroll handoff panel) or `GET /v1/workforce/handoffs/{id}`. Typical causes: employee-master-svc down (`retry_check`), or the `WORKFORCE_HANDOFF_ACKNOWLEDGE` grant missing for `payroll-run-svc` (`retry_answer`). A suggested alert: `workforce_handoff_stuck_seconds > 300`. No alert rule is shipped; there is no alerting config for this service in the repo.
+
+Verified live on 7 Dec 2026: after one real handoff the counters read accepted 1, rejected 2 (a rejection and its retry), and the stuck gauges read 0.
+
 ## Not built (needs an owner decision or another service)
 
 - **Onboarding checklist items** (AT-10): the console reads "Not read here" for contract documents, policy acknowledgement and payroll handoff. Needs D02 and D04 (what counts as mandatory per entity or country).
