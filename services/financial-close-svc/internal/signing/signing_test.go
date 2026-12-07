@@ -107,7 +107,7 @@ func legacyHMAC(secret, hash string) string {
 
 func TestLegacyHMACVerifiesAndSignsOnlyLocally(t *testing.T) {
 	ctx := context.Background()
-	secret := "0123456789abcdef0123456789abcdef"
+	secret := "0123456789abcdef0123456789abcdef" // gitleaks:allow
 	old := legacyHMAC(secret, "h")
 
 	// not local, no asymmetric key: nothing signs, legacy snapshots still verify

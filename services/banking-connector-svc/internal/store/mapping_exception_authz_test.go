@@ -15,6 +15,7 @@ import (
 
 	"zoiko.io/banking-connector-svc/internal/authz"
 	"zoiko.io/banking-connector-svc/internal/domain"
+	"zoiko.io/banking-connector-svc/internal/exact"
 	"zoiko.io/banking-connector-svc/internal/handler"
 	"zoiko.io/banking-connector-svc/internal/middleware"
 	"zoiko.io/banking-connector-svc/internal/store"
@@ -68,7 +69,7 @@ func TestApproveMappingException_AuthorizedForTheOwningLegalEntity(t *testing.T)
 	connID := seedConnection(t, ctx, s, tenant)
 	ingested, err := s.IngestStatement(ctx, tenant, domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-authz",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 9, Currency: "USD", Description: "unknown"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("9"), Currency: "USD", Description: "unknown"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)

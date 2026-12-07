@@ -112,7 +112,9 @@ func newKEnv(t *testing.T) *kenv {
 		WithObserver(e.obs).
 		WithSigner(kernel.HMACSigner{Key: []byte("test-signing-key-test-signing-key!!"), KeyID: "test-k1"}))
 	handler.RegisterRoutes(r, handler.New(e.pg, nopPublisher{}, fakeAuthz{e}, e.periods, kenvLogger()).
-
+		WithJournalControls(e.pg, handler.ManualJournalPolicy{EvidenceThreshold: domain.MustAmount("10000")}).
+		WithCertificationReliance(e.recorder).
+		WithCertificationWatch(&certwatch.Sweeper{Store: e.watch, Status: e.status}, e.watch))
 	e.ts = httptest.NewServer(r)
 	t.Cleanup(e.ts.Close)
 	return e

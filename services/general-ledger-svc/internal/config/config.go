@@ -257,7 +257,17 @@ func Load() (*Config, error) {
 		SnapshotSigningKey:             env("SNAPSHOT_SIGNING_KEY", ""),
 		SnapshotSigningKeyID:           env("SNAPSHOT_SIGNING_KEY_ID", "k1"),
 		PeriodGateShadowTimeout:        timeout,
-
+		PeriodGateEnforceTimeout:       enforceTimeout,
+		FXRateSourceMode:               fxMode,
+		FXRateShadowTimeout:            fxTimeout,
+		FXRateRegistryTimeout:          fxRegistryTimeout,
+		TenantRegistryURL:              env("TENANT_REGISTRY_URL", "http://tenant-entity-registry-svc:8081"),
+		TenantRegistryMTLSURL:          os.Getenv("TENANT_REGISTRY_MTLS_URL"),
+		CertSweepInterval:              sweepInterval,
+		CertSweepPrincipalID:           strings.TrimSpace(os.Getenv("CERT_SWEEP_PRINCIPAL_ID")),
+		CertWithdrawalConsumer:         withdrawalOn,
+		CertWithdrawalGroupID:          env("CERT_WITHDRAWAL_GROUP_ID", "general-ledger-svc.certification-withdrawals"),
+		CertWithdrawalTopics:           withdrawalTopics,
 	}, nil
 }
 
