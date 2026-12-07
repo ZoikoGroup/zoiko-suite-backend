@@ -894,6 +894,10 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, op string, err error) {
 		writeError(w, http.StatusUnauthorized, "tenant_scope_missing", domain.ErrTenantScopeMissing.Error())
 	case errors.Is(err, domain.ErrInvalidIdentifier):
 		writeError(w, http.StatusBadRequest, "invalid_identifier", domain.ErrInvalidIdentifier.Error())
+	// BR-17a: the database refused a write to certified evidence (migration 000026). A conflict with
+	// the run's state, not an outage: retrying can't succeed, superseding the run is the way.
+	case errors.Is(err, domain.ErrCertifiedEvidenceImmutable):
+		writeError(w, http.StatusConflict, "certified_evidence_immutable", err.Error())
 	// BR-11a: the account-to-entity guard, wherever it fires (the store's own
 	// checks or migration 000021's trigger as the backstop).
 	case errors.Is(err, domain.ErrEntityScopeMismatch):
@@ -1005,6 +1009,10 @@ func (h *Handler) handleTransitionErr(w http.ResponseWriter, err error) {
 	// BR-03a: one journal or transaction can't explain two bank lines.
 	case errors.Is(err, domain.ErrCounterpartAlreadyMatched):
 		writeError(w, http.StatusConflict, "counterpart_already_matched", err.Error())
+	// BR-17a: the database refused a write to certified evidence (migration 000026). A conflict with
+	// the run's state, not an outage: retrying can't succeed, superseding the run is the way.
+	case errors.Is(err, domain.ErrCertifiedEvidenceImmutable):
+		writeError(w, http.StatusConflict, "certified_evidence_immutable", err.Error())
 	case errors.Is(err, domain.ErrMatchGroupMissing):
 		h.log.Error("transition: match state inconsistent", zap.Error(err))
 		writeError(w, http.StatusConflict, "match_state_inconsistent", err.Error())

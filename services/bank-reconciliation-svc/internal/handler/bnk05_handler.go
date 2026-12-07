@@ -281,6 +281,10 @@ func (h *Handler) writeConfirmMatchErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_transition", err.Error())
 	case errors.Is(err, domain.ErrMatchGroupUseGroupEndpoint):
 		writeError(w, http.StatusConflict, "use_group_endpoint", err.Error())
+	// BR-17a: the database refused a write to certified evidence (migration 000026). A conflict with
+	// the run's state, not an outage: retrying can't succeed, superseding the run is the way.
+	case errors.Is(err, domain.ErrCertifiedEvidenceImmutable):
+		writeError(w, http.StatusConflict, "certified_evidence_immutable", err.Error())
 	case errors.Is(err, domain.ErrMatchGroupMissing):
 		h.log.Error("ConfirmMatch: match state inconsistent", zap.Error(err))
 		writeError(w, http.StatusConflict, "match_state_inconsistent", err.Error())

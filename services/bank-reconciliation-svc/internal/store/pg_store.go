@@ -165,6 +165,10 @@ func mapPgError(err error) error {
 				return domain.ErrRunMatchingRulesPinned
 			}
 		case "23514":
+			// BR-17a: migration 000026's certified-evidence guard (any writer, including raw SQL).
+			if pgErr.ConstraintName == "certified_evidence_immutable" {
+				return domain.ErrCertifiedEvidenceImmutable
+			}
 			// BR-04a: migration 000025's triggers raise check_violation with a stable marker.
 			switch {
 			case strings.Contains(pgErr.Message, "matching_rule_backdated"):

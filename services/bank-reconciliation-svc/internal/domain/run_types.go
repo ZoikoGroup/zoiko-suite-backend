@@ -308,6 +308,11 @@ func CheckCertifierIndependence(actor string, preparers []string) error {
 	return nil
 }
 
+// ErrCertifiedEvidenceImmutable: BR-17a (migration 000026). The write would change a statement
+// line, match group, allocation or item that belongs to a CERTIFIED run. The database raises it,
+// so it fires for any writer; the fix is to supersede the run, never to retry.
+var ErrCertifiedEvidenceImmutable = errorString("the record belongs to a certified reconciliation run and can't be changed; supersede the run to correct it")
+
 // Sentinel errors for the run model.
 var (
 	ErrRunNotFound                 = errorString("reconciliation run not found")

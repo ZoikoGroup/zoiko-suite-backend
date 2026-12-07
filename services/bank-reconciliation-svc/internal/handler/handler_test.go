@@ -934,6 +934,23 @@ func TestUnmatchWithReason_UnmatchedLine_Rejected(t *testing.T) {
 	}
 }
 
+// BR-17a: the database refuses a write to certified evidence (migration 000026). The caller gets a
+// 409 with a stable code, never a 503 that invites a retry that can't succeed.
+func TestUnmatchWithReason_CertifiedEvidence_Returns409(t *testing.T) {
+	s := newStubStore()
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Status: domain.StatementLineStatusMatched, GLCashAccountCode: cashAcct()}
+	s.transitionErr = domain.ErrCertifiedEvidenceImmutable
+
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
+	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/unmatch", domain.FlagExceptionRequest{Reason: "wrong journal"}, "principal-1")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for a write to certified evidence, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "certified_evidence_immutable") {
+		t.Fatalf("expected the stable error code certified_evidence_immutable, got %s", rec.Body.String())
+	}
+}
+
 // ── GetStatementLine / ListStatementLines ────────────────────────────────────
 
 func TestGetStatementLine_NotFound(t *testing.T) {

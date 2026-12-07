@@ -1101,6 +1101,33 @@ unchanged by this fix.
   identical and competing engine matches) and tamper tests, 9 handler tests, 4 tolerance-client tests (23 cases), 7 rule-model
   tests; 39 mutation checks: 38 caught, 1 survived by design (the store's self-approval guard is redundant with the CHECK constraint, same refusal).
 
+- **B41. Certified evidence is protected by the database (BR-17a, migration `000026`).** A statement line that belongs to
+  the included population of a CERTIFIED run cannot be updated (any column) or deleted, cannot join a new match group or
+  allocation, and a CERTIFIED run cannot take a new reconciling item. Confirming or reversing a group whose lines are
+  certified is refused; rejecting a proposal that was still PROPOSED at certification is allowed (it changes nothing a
+  certificate counts). A new line for a certified day stays insertable (late data), and a line the population excluded
+  stays mutable. A CERTIFIED run only moves to SUPERSEDED (its certifier and population reference are fixed), a
+  SUPERSEDED run is terminal, and runs are never deleted: the membership test hangs on `status`, so `status` is guarded
+  too. Superseding is the one way to correct a certified day, and it releases the original lines to the successor.
+  Raised as check_violation with the stable constraint `certified_evidence_immutable`; the service maps it to
+  `ErrCertifiedEvidenceImmutable` and HTTP 409 `certified_evidence_immutable` (never 503: retrying can't succeed).
+  Why statement-level AFTER triggers over transition tables: one set-based membership query per statement instead of one
+  per row. Measured on embedded Postgres 16 as the runtime role, bulk UPDATE of N lines with nothing certified:
+  1,000 rows 26.4 to 33.4 ms, 5,000 rows 111.1 to 125.7 ms, 20,000 rows 634.2 to 713.9 ms (median of 5, about +12 to
+  +13%); the row-level variant measured +55% on 5,000 rows in an earlier scratch test. An exception aborts the statement
+  and the transaction, so "after" is as safe as "before". **Not closed by this change:** the guard reads committed
+  state, so it doesn't serialise a writer against a certification in flight (BR-17c); INSERTs into the population and
+  certificate tables are unguarded (BR-17d); a legacy certificate with no run (`CertifyStatement`) has no population to
+  protect (BR-11d, BR-06); deciding an item that was PENDING when the run was certified is a policy question (BR-17f);
+  and the runtime role still holds DELETE on every table (the new triggers cover lines, runs and the rows above; the
+  rest rely on their existing never-delete triggers). Migration: transactional, `lock_timeout` 10 s, re-runnable
+  (each trigger dropped first, because `TestMigration000015DownGuard` re-applies every later migration that mentions a
+  table it recreates), validates no existing row so it can't fail on history; the down migration drops the triggers and
+  functions and touches no data. Runbook: `docs/runbooks/br17a-certified-evidence-guard.md`. Verification: as the runtime role, 14 refused and 4 allowed
+  statements by raw SQL, supersede release, tenant scope, the real `CertifyRun` reproducing the original defect, a
+  mutation check that drops each of the 8 triggers in turn and shows the statements it refuses then succeed (13 cases),
+  rollback and re-apply, bulk cost; 1 handler test; one existing BR-04a test reordered because it flipped a run CERTIFIED to SUPERSEDED to FAILED.
+
 ## C. Duplication vs. genuine difference
 
 ### C1. Where this service duplicates a pattern another service solved better
