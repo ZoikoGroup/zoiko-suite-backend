@@ -1553,7 +1553,7 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
-          description: Malformed body, or link invalid / expired / already used
+          description: Malformed body; link invalid / expired / already used (error_code link_invalid); or the password fails policy (error_code password_policy, detail names the rule)
         "429":
           content:
             application/problem+json:
@@ -1724,7 +1724,7 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
-          description: Malformed body, or link invalid / expired / already used
+          description: Malformed body; link invalid / expired / already used (error_code link_invalid); or the password fails policy (error_code password_policy, detail names the rule)
         "429":
           content:
             application/problem+json:
@@ -2225,6 +2225,59 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
           description: Reset requests are not configured in this deployment
+
+  /v1/dev/credential-links/{principalID}:
+    get:
+      summary: Read the last activation or reset link held for a principal (local/development only)
+      operationId: getDevCredentialLink
+      description: |
+        Mounted only when DEPLOY_ENVIRONMENT is local or development, links go to the
+        in-memory development store (no notification delivery), and
+        DEV_CREDENTIAL_LINKS_READABLE=true. Configuration refuses the flag in staging and
+        production. It lets a local end-to-end run follow the link a person would have
+        been emailed. Absent everywhere else (404).
+      parameters:
+        - name: principalID
+          in: path
+          required: true
+          schema: { type: string }
+        - name: purpose
+          in: query
+          required: true
+          schema: { type: string, enum: [activation, reset] }
+        - name: X-Tenant-Id
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The last link sent for that purpose
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  link: { type: string }
+                  expires_at: { type: string, format: date-time }
+                  purpose: { type: string, enum: [ACTIVATION, RESET] }
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: purpose is not activation or reset
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: X-Tenant-Id missing
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: No link held for that principal and purpose, or the route is not mounted
 
   /v1/password-resets:
     get:

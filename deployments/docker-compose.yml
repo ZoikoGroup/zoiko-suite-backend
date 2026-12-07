@@ -764,6 +764,16 @@ services:
       AUTH_RATE_IP_PER_MINUTE: "30"
       AUTH_FAIL_IP_LIMIT: "10"
       AUTH_FAIL_TENANT_LIMIT: "100"
+      # ── Activation and reset links (AU-09) ──────────────────────────────────
+      # A link opens the console's /activate or /reset-password page, which
+      # redeems it at /v1/account/activate or /v1/account/password/reset. The
+      # default is the issuer (:8080), which serves no such page.
+      PUBLIC_APP_URL: "${IDENTITY_PUBLIC_APP_URL:-http://localhost:3000}"
+      # The local stack emails nothing: links go to the in-memory development
+      # store (DEPLOY_ENVIRONMENT local). This makes that store readable at
+      # GET /v1/dev/credential-links/{principalID}?purpose=activation|reset so
+      # the console e2e can follow a link. Refused outside local/development.
+      DEV_CREDENTIAL_LINKS_READABLE: "${DEV_CREDENTIAL_LINKS_READABLE:-true}"
 
       # ── INT-10 identity federation (OFF unless enabled) ───────────────────────
       #

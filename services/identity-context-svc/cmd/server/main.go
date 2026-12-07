@@ -536,7 +536,7 @@ func main() {
 		zap.Int("clients", oidcClients.Count()),
 		zap.String("authenticate_endpoint", cfg.AuthPlane.PasswordEndpoint))
 
-	lifecycleSvc, err := newLifecycle(cfg, principalRepo, hasher,
+	lifecycleSvc, devLinks, err := newLifecycle(cfg, principalRepo, hasher,
 		principalSessionEnder(principalRepo, provider, sessionCache, publisher, log), loginLimiter, log)
 	if err != nil {
 		log.Fatal("failed to build the subject lifecycle", zap.Error(err))
@@ -724,6 +724,17 @@ func main() {
 		WithIdentityReader(principalRepo).
 		WithIdentityMerger(identityMerger{svc: lifecycleSvc}).
 		WithMetrics(ic8Metrics)
+	// Local/development only (config refuses the flag elsewhere): the links a
+	// local stack would have emailed, readable so an end-to-end run can follow
+	// them. Mounted only over the development link store.
+	if devLinks != nil && cfg.AuthPlane.DevCredentialLinksReadable {
+		h.WithDevCredentialLinks(func(tenantID, principalID, purpose string) (string, time.Time, bool) {
+			n, ok := devLinks.Last(tenantID, principalID, lifecycleSvc.IntentFor(purpose))
+			return n.Link, n.ExpiresAt, ok
+		})
+		log.Warn("development credential links are readable at GET /v1/dev/credential-links/{principalID}",
+			zap.String("environment", cfg.Environment))
+	}
 	provider.RegisterRoutes(r)
 	identityctx.RegisterRoutes(r, h)
 	rootHandler, stopFederation := mountFederation(r, config.LoadFederation(), config.LoadProvisioning(), cfg, principalRepo, idpIssuer, authzClient, siemClient, sessionEvictor{cache: sessionCache}, log)

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/assert"
@@ -91,7 +92,10 @@ func routerPaths(t *testing.T) map[string]bool {
 	f := defaultFixture()
 	sessions := newMockSessionCache()
 	f.sessions = sessions
-	h := identityctx.NewHandler(f.build(), nil, sessions, f.principals, &permittingAuthz{}, zap.NewNop())
+	h := identityctx.NewHandler(f.build(), nil, sessions, f.principals, &permittingAuthz{}, zap.NewNop()).
+		// Mounted only on a local/development stack, but published, so the
+		// walk includes it and both directions stay checked.
+		WithDevCredentialLinks(func(string, string, string) (string, time.Time, bool) { return "", time.Time{}, false })
 
 	r := chi.NewRouter()
 	identityctx.RegisterRoutes(r, h)

@@ -165,14 +165,18 @@ func principalSessionEnder(st *store.PgStore, provider *oidc.Provider, sessions 
 // newLifecycle builds the subject lifecycle service. Only its status command
 // is reachable today (PUT /v1/principals/{id}/status); the invite, activation
 // and password-reset commands have no HTTP surface yet.
-func newLifecycle(cfg *config.Config, st *store.PgStore, hasher *credential.Hasher, end lifecycle.SessionEnder, limiter *ratelimit.Limiter, log *zap.Logger) (*lifecycle.Service, error) {
+//
+// The development link store (local/development, no NOTIFICATION_SERVICE_URL)
+// is returned too, so main can mount its read route when
+// DEV_CREDENTIAL_LINKS_READABLE asks for it; it is nil otherwise.
+func newLifecycle(cfg *config.Config, st *store.PgStore, hasher *credential.Hasher, end lifecycle.SessionEnder, limiter *ratelimit.Limiter, log *zap.Logger) (*lifecycle.Service, *lifecycle.DevNotifier, error) {
 	ap := cfg.AuthPlane
 	var breach lifecycle.BreachChecker
 	switch ap.BreachCheck {
 	case "local", "hibp":
 		local, err := lifecycle.NewLocalBreach(ap.BreachListFile)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		breach = local
 		if ap.BreachCheck == "hibp" {
@@ -180,10 +184,11 @@ func newLifecycle(cfg *config.Config, st *store.PgStore, hasher *credential.Hash
 		}
 	}
 	var notifier lifecycle.Notifier
+	var dev *lifecycle.DevNotifier
 	if cfg.Environment == "local" || cfg.Environment == "development" {
-		dev, err := lifecycle.NewDevNotifier(cfg.Environment)
-		if err != nil {
-			return nil, err
+		var err error
+		if dev, err = lifecycle.NewDevNotifier(cfg.Environment); err != nil {
+			return nil, nil, err
 		}
 		notifier = dev
 	}
@@ -196,7 +201,7 @@ func newLifecycle(cfg *config.Config, st *store.PgStore, hasher *credential.Hash
 			ResetApprovals: ap.ResetApprovals, PublicAppURL: ap.PublicAppURL,
 			ActivationPath: ap.ActivationLinkPath, ResetPath: ap.PasswordResetPath,
 			ForgotPerIPPerHr: ap.ResetRequestPerIPH,
-		}, budget, log), nil
+		}, budget, log), dev, nil
 }
 
 // statusChanger adapts lifecycle.Service to the handler's StatusChanger.

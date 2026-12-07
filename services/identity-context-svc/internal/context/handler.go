@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
@@ -114,6 +115,24 @@ type Handler struct {
 
 	// metrics holds the IC-8 instruments; nil disables IAM-8 revocation lag recording.
 	metrics *metrics.IC8
+
+	// devLinks reads the development link store (local/development only,
+	// DEV_CREDENTIAL_LINKS_READABLE). Nil: the route is not mounted at all.
+	devLinks DevLinkReader
+}
+
+// DevLinkReader returns the last activation or reset link the development
+// link store holds for a principal (lifecycle.DevNotifier). purpose is
+// domain.CredentialTokenActivation or domain.CredentialTokenReset.
+type DevLinkReader func(tenantID, principalID, purpose string) (link string, expiresAt time.Time, ok bool)
+
+// WithDevCredentialLinks mounts GET /v1/dev/credential-links/{principalID}.
+// cmd/server passes it only when the development store is in use and
+// DEV_CREDENTIAL_LINKS_READABLE is set, which config refuses outside
+// local/development.
+func (h *Handler) WithDevCredentialLinks(read DevLinkReader) *Handler {
+	h.devLinks = read
+	return h
 }
 
 // StatusChanger changes a principal's status as one governed command: the
@@ -469,6 +488,10 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/password-resets/{resetID}", h.GetReset)
 		// The Password resets register (console read model).
 		r.Get("/password-resets", h.ListPasswordResets)
+		// Local/development only: the link a local stack would have emailed.
+		if h.devLinks != nil {
+			r.Get("/dev/credential-links/{principalID}", h.GetDevCredentialLink)
+		}
 
 		// ── ORG-01 identity surface (handler_identity.go) ────────────────────
 		// The same spec operations as /subjects above, over the
