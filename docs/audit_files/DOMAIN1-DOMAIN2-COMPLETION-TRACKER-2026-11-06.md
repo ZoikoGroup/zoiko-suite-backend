@@ -370,6 +370,7 @@ The page exists. What is missing:
   - a federation connection version approved by a second admin;
   - SCIM token shown once;
   - one empty state and one "unavailable" state.
+  - 7 Dec 2026: spec is 11/11 live. Covered: invite → activate on the new public `/activate` page (policy refusal, single use) → sign-in; password reset maker-checker (requester never sees Approve; second admin rejects one, approves another) → `/reset-password` page (history refusal) → old password refused, new accepted; merge of a duplicate into an active survivor (step-up); second-factor reset; ending a session (Account Security now says "session has ended" instead of "Unavailable"); support access approve + revoke. Local links are read from identity's development store (`GET /v1/dev/credential-links/{id}`, local/development only). Still open: forgot-password identical answers, federation connection version, SCIM token shown once, and the production delivery path (`NOTIFICATION_SERVICE_URL` is read but no NCD notifier is wired; so in staging/production an approved reset answers 501 and a new person gets no invitation until it is).
 
 **Blocked and decisions:** S1-C1 (commercial-account-svc), S1-D1 (SAML), S1-D2 / S1-D3 (Security sign-offs).
 
@@ -496,6 +497,7 @@ The page exists. What is missing:
   - a party created with the match shown first;
   - a tax-bundle read without a purpose refused;
   - empty and unavailable states.
+  - 7 Dec 2026: spec 5/5 live (register reads, workspace add/rename, tenant time zone round trip, trading name + legal-name request, second-person approval). Tests 4–5 target one fixed E2E entity (`01a1d3c1-…`, `TENANTS_E2E_ENTITY`). The registry authorizes an entity change and its approval at the entity itself, so `seed-demo-rbac.ps1` grants two narrow, non-privileged roles there (user-approved 7 Dec): TENANTS_E2E_ENTITY_MAKER to admin@ and TENANTS_E2E_ENTITY_CHECKER to legal.counsel@. Console Demo Operator could not be used: it carries iam.* actions, so its grant waits for an approver holding `iam.assignment.approve_privileged` at that entity, and nobody does. Test 1 needs jurisdiction-rules-svc up. Still open from the list above: DRAFT → VERIFIED → ACTIVE, ownership, parties, tax-bundle purpose refusal.
 
 **Blocked and decisions:** address/LEI external provider (local verifiers done); envelope strict (config); NP3 Host header (Traefik config); consumers persisting object versions (cross-team); Console TER-FE-2,3 (frontend team).
 
