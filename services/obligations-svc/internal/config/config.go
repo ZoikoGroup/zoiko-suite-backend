@@ -48,6 +48,10 @@ type Config struct {
 	// Empty disables the check, which only ENV local/dev/test allows.
 	EvidenceRequirementsURL string
 
+	// PolicyServiceURL is policy-svc's base URL. A control is confirmed there
+	// before an obligation is linked to it (000018). Empty refuses every link.
+	PolicyServiceURL string
+
 	// OTELExporterEndpoint is where internal/telemetry sends OTLP/HTTP
 	// traces (03-microservices.md §3.8's Observability Baseline).
 	OTELExporterEndpoint string
@@ -141,6 +145,7 @@ func Load() (*Config, error) {
 		AuthZServiceURL:           env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
 		TenantRegistryURL:         os.Getenv("TENANT_REGISTRY_URL"),
 		EvidenceRequirementsURL:   os.Getenv("EVIDENCE_REQUIREMENTS_URL"),
+		PolicyServiceURL:          os.Getenv("POLICY_SERVICE_URL"),
 		OTELExporterEndpoint:      env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
 		WorkflowURL:               os.Getenv("WORKFLOW_SERVICE_URL"),
 		CalendarTopic:             os.Getenv("KAFKA_CALENDAR_TOPIC"),

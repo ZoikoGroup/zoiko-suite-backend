@@ -101,8 +101,13 @@ type UpdateObligationParams struct {
 	DueDate             *time.Time
 	SeverityLevel       *string
 	ResponsibleFunction *string
-	ActorPrincipalID    string
-	CorrelationID       string
+	// Title, Description, OwnerPrincipalID (000018). A pointer to "" clears
+	// Description; Title and OwnerPrincipalID cannot be blanked once set.
+	Title            *string
+	Description      *string
+	OwnerPrincipalID *string
+	ActorPrincipalID string
+	CorrelationID    string
 }
 
 // FilingStatuses is the FilingRequirement lifecycle (Doc 04 §13.1

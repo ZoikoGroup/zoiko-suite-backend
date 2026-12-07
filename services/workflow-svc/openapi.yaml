@@ -96,6 +96,49 @@ paths:
         '401': {$ref: '#/components/responses/Problem'}
         '403': {$ref: '#/components/responses/Problem'}
         '503': {$ref: '#/components/responses/Problem'}
+  /v1/workflows/mine:
+    get:
+      tags: [instances]
+      operationId: listMyWork
+      description: |
+        The caller's own work (ZS-MW-TA-001 My Work → Tasks & Approvals, added 30 Nov 2026).
+        Rows are chosen by the caller's part in them, so no WORKFLOW_READ grant is needed.
+        decide: open workflows the caller did not start whose current stage waits on them (the escalation
+        owner of an escalated workflow that has one, else the named approver or a quorum member who has not
+        voted; role-routed stages are not listed). requested: workflows the caller started. decided: workflows
+        the caller made a decision on and did not start. Newest first.
+      parameters:
+        - {name: view, in: query, schema: {type: string, enum: [decide, requested, decided], default: decide}}
+        - {name: limit, in: query, schema: {type: integer, default: 100, maximum: 200}}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      responses:
+        '200':
+          description: The caller's workflows for the view
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  view: {type: string, enum: [decide, requested, decided]}
+                  as_of: {type: string, format: date-time}
+                  truncated: {type: boolean, description: The list reached the limit; older rows exist.}
+                  records:
+                    type: array
+                    items:
+                      allOf:
+                        - {$ref: '#/components/schemas/WorkflowInstance'}
+                        - type: object
+                          properties:
+                            stages:
+                              type: array
+                              items: {$ref: '#/components/schemas/WorkflowStage'}
+                            last_transition: {$ref: '#/components/schemas/WorkflowTransition'}
+                            my_last_action:
+                              allOf: [{$ref: '#/components/schemas/WorkflowTransition'}]
+                              description: decided view only — the caller's latest decision on the workflow.
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
   /v1/workflows/{workflow_instance_id}:
     get:
       tags: [instances]
@@ -213,7 +256,14 @@ paths:
     post:
       tags: [lifecycle]
       operationId: requestChanges
-      description: Reopens a REJECTED or PENDING instance for a new review cycle (workflow.reopened). WORKFLOW_ADMINISTER.
+      description: |
+        Reopens a REJECTED or PENDING instance for a new review cycle (workflow.reopened).
+        A PENDING instance is sent back: the route restarts at stage 1 in a new review cycle and the
+        transition is PENDING -> PENDING with no stage. The rationale is required (400 rationale_required);
+        on an open instance the initiator is refused (403 self_approval_not_allowed) and the decider the current stage waits on
+        (escalation owner, named approver, quorum member, or a role-routed stage's approver) may send
+        it back after the same WORKFLOW_APPROVE check an approval asks; anyone else needs
+        WORKFLOW_ADMINISTER (added 30 Nov 2026, ZS-MW-TA-001 §4.3).
       parameters:
         - {$ref: '#/components/parameters/WorkflowInstanceID'}
         - {$ref: '#/components/parameters/IdempotencyKey'}

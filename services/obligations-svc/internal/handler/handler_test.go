@@ -22,6 +22,8 @@ import (
 // stubStore implements handler.ObligationStore for unit testing.
 // No DB, no network — purely in-memory.
 type stubStore struct {
+	listFilter domain.ListObligationsFilter
+
 	obligation        *domain.Obligation
 	obligationCreated bool
 	createErr         error
@@ -117,7 +119,8 @@ func (s *stubStore) FindObligationByID(_ context.Context, _ string) (*domain.Obl
 	return &domain.Obligation{ObligationID: "o-stub", LegalEntityID: "le-1"}, nil
 }
 
-func (s *stubStore) ListObligations(_ context.Context, _ domain.ListObligationsFilter) ([]*domain.Obligation, error) {
+func (s *stubStore) ListObligations(_ context.Context, f domain.ListObligationsFilter) ([]*domain.Obligation, error) {
+	s.listFilter = f
 	return s.list, s.listErr
 }
 
@@ -736,5 +739,62 @@ func TestListFilingRequirements_ObligationNotFound(t *testing.T) {
 
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d", w.Code)
+	}
+}
+
+// ── Owner reads (ZS-MW-AA-002 §6) ────────────────────────────────────────────
+//
+// A person without OBLIGATION_READ on the entity still sees the obligations
+// they own — and only those. Anything else stays 403, and an unavailable
+// authorization-svc still fails closed.
+
+func TestListObligations_OwnerSeesOwnRowsWithoutReadGrant(t *testing.T) {
+	store := &stubStore{list: []*domain.Obligation{}}
+	r := newTestRouterAuthz(store, &stubValidator{}, &stubAuthz{err: domain.ErrAuthorizationDenied})
+
+	req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=le-1&owner_principal_id="+testPrincipal, nil))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("own rows: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if store.listFilter.OwnerPrincipalID != testPrincipal {
+		t.Fatalf("the list must be filtered to the caller, got owner filter %q", store.listFilter.OwnerPrincipalID)
+	}
+
+	for _, q := range []string{"", "&owner_principal_id=someone-else"} {
+		req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=le-1"+q, nil))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("query %q without a grant: expected 403, got %d", q, w.Code)
+		}
+	}
+}
+
+func TestListObligations_OwnerReadStillFailsClosed(t *testing.T) {
+	r := newTestRouterAuthz(&stubStore{}, &stubValidator{}, &stubAuthz{err: domain.ErrAuthorizationUnavailable})
+	req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=le-1&owner_principal_id="+testPrincipal, nil))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("authorization unavailable: expected 503, got %d", w.Code)
+	}
+}
+
+func TestGetObligation_OwnerWithoutReadGrant(t *testing.T) {
+	me, other := testPrincipal, "someone-else"
+	for _, tc := range []struct {
+		owner *string
+		want  int
+	}{{&me, http.StatusOK}, {&other, http.StatusForbidden}, {nil, http.StatusForbidden}} {
+		store := &stubStore{findObligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "le-1", OwnerPrincipalID: tc.owner}}
+		r := newTestRouterAuthz(store, &stubValidator{}, &stubAuthz{err: domain.ErrAuthorizationDenied})
+		req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations/o-1", nil))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != tc.want {
+			t.Fatalf("owner %v: expected %d, got %d", tc.owner, tc.want, w.Code)
+		}
 	}
 }

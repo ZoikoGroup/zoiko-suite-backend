@@ -341,9 +341,12 @@ def merge(sess, created, password):
     s, _, b = call("POST", f"{IDENTITY}/v1/subjects/{created['survivor']}/merge",
                    hdrs(mfa_jwt, write=True, if_match='"v2"'), {"duplicate_id": created["duplicate"], "reason": "again"})
     check("a retired id is never merged twice", s in (409, 412), f"HTTP {s} {b.get('code')}")
-    out = psql("SELECT string_agg(event_type || ':' || CASE WHEN published_at IS NULL THEN 'pending' ELSE 'published' END, ',') "
-               f"FROM event_outbox WHERE partition_key = '{created['duplicate']}' "
-               "AND event_type IN ('identity.subject.merged','identity.subject.disabled')")
+    # identity-context-svc writes CloudEvents to the shared eventing outbox
+    # (eventing_outbox, type com.zoikosuite.identity.*, keyed by aggregate_id);
+    # the older event_outbox table no longer receives rows.
+    out = psql("SELECT string_agg(event_type || ':' || publish_state, ',') "
+               f"FROM eventing_outbox WHERE aggregate_id = '{created['duplicate']}' "
+               "AND event_type IN ('com.zoikosuite.identity.subject.merged','com.zoikosuite.identity.subject.disabled')")
     check("outbox: identity.subject.merged + .disabled written", "identity.subject.merged" in out and "identity.subject.disabled" in out, out)
     # authorization-svc consumes the merge from Kafka (IC-3 consumer).
     t0, seen = time.time(), False
@@ -402,10 +405,10 @@ def passkeys(sess):
     check("sign-in events: the passkey step-up recorded at PASSKEY",
           any(e.get("event_type") == "STEP_UP" and e.get("assurance_level") == "PASSKEY" for e in ev.get("items", [])),
           f"HTTP {s} {len(ev.get('items', []))} events")
-    out = psql("SELECT string_agg(DISTINCT event_type, ',') FROM event_outbox "
-               f"WHERE partition_key = '{ADMIN}' AND payload::text LIKE '%{b64u(pk.cred_id)}%'")
+    out = psql("SELECT string_agg(DISTINCT event_type, ',') FROM eventing_outbox "
+               f"WHERE aggregate_id = '{ADMIN}' AND convert_from(payload, 'UTF8') LIKE '%{b64u(pk.cred_id)}%'")
     check("outbox: passkey enrolled + step-up events written with their rows",
-          "identity.mfa_factor.enrolled" in out and "identity.step_up.succeeded" in out, out)
+          "identity.mfa-factor.enrolled" in out and "identity.step-up.succeeded" in out, out)
     s, _, lst = call("GET", f"{IDENTITY}/v1/mfa/factors", hdrs(sess["jwt"]))
     check("factor list shows the passkey", any(f.get("type") == "WEBAUTHN" for f in lst.get("factors", [])), f"HTTP {s}")
     return pk

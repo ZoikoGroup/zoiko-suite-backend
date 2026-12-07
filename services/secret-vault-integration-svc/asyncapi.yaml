@@ -74,10 +74,11 @@ components:
         Emitted at the START of every brokerage attempt, before the outcome is
         known - so it fires for grants and denials alike.
       description: |
-        Deliberately carries no tenant or legal entity: at this point no policy
-        has been resolved, so there is no verified scope to report and stamping
-        the caller's claimed one would assert something the service has not yet
-        checked.
+        Carries the tenant of whoever asked: the caller's verified tenant
+        (`X-Tenant-Id`, checked before this event fires), plus the legal
+        entity the request named, if any. (3 Dec 2026: this event used to carry
+        no tenant, so audit-svc filed every request under `platform` and no
+        tenant could see its own requests.)
 
         A `secret.access.requested` with no following `secret.access.granted`
         means one of: the request was denied (`403`/`404`), the vault backend
@@ -94,7 +95,8 @@ components:
                 const: secret.access.requested
               tenant_id:
                 type: string
-                description: Always absent - no scope has been verified yet.
+                format: uuid
+                description: The caller's verified tenant. Always present.
               payload:
                 type: object
                 required: [secret_path, requested_by_principal_id]
@@ -174,10 +176,13 @@ components:
         use a lease obtained before the rotation will fail at the vault, not
         here.
 
-        Carries no tenant: a `secret_path` is a platform-wide address and its
-        leases may span tenants, so the rotation is not one tenant's fact.
-        Per-tenant evidence is in each holder's own `REVOKED` audit row, which
-        carries `revoked as a side effect of secret rotation`.
+        Carries the tenant that caused the rotation: the rotating caller's
+        verified tenant, or, for an automatic (scheduled) rotation, the tenant
+        of the version that was due. Only an automatic rotation of a global
+        secret has no tenant, and then `tenant_id` is left out rather than
+        made up. Other tenants whose leases died get their own evidence: each
+        holder's `REVOKED` audit row, which carries `revoked as a side effect
+        of secret rotation`. (3 Dec 2026: this event used to carry no tenant.)
 
         `revoked_lease_count` of 0 is normal - it means nothing held live access
         at rotation time, not that the rotation failed.
@@ -190,6 +195,12 @@ components:
               event_type:
                 type: string
                 const: secret.rotation.completed
+              tenant_id:
+                type: string
+                format: uuid
+                description: |
+                  The tenant that caused the rotation. Absent only for an
+                  automatic rotation of a global secret.
               actor_id:
                 type: string
                 description: The rotating operator (`rotated_by_principal_id`).
@@ -250,9 +261,9 @@ components:
           type: string
           format: uuid
           description: |
-            Omitted when the event has no verified tenant scope - which is the
-            normal case for `secret.access.requested` and
-            `secret.rotation.completed`.
+            The tenant of whoever caused the event. Omitted only when no tenant
+            exists at all: a grant on a platform-wide secret, or an automatic
+            rotation of a global secret. Never made up.
         legal_entity_id:
           type: string
           format: uuid

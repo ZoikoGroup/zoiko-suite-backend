@@ -552,6 +552,9 @@ func (s *PgStore) ListClocks(ctx context.Context, f domain.ListClocksFilter) ([]
 		if f.ObligationID != "" {
 			add("obligation_id = $%d", f.ObligationID)
 		}
+		if f.LegalEntityID != "" {
+			add("legal_entity_id = $%d", f.LegalEntityID)
+		}
 		if f.ClockClass != "" {
 			add("clock_class = $%d", string(f.ClockClass))
 		}
@@ -1313,21 +1316,22 @@ func (s *PgStore) RetireEscalationPolicy(ctx context.Context, id string, expecte
 // Summary computes the obligations console KPIs at now, in the caller's tenant.
 func (s *PgStore) Summary(ctx context.Context, now time.Time) (*domain.ObligationSummary, error) {
 	out := &domain.ObligationSummary{AsOf: now, ObligationsByStatus: map[string]int{}, ObligationsBySource: map[string]int{},
-		ClocksByState: map[string]int{}, ClocksByClass: map[string]int{}}
+		ObligationsByEntity: map[string]int{}, ClocksByState: map[string]int{}, ClocksByClass: map[string]int{}}
 	err := s.withTenantTx(ctx, func(tx pgx.Tx, _ string) error {
-		rows, err := tx.Query(ctx, `SELECT obligation_status, obligation_source_type, COUNT(*) FROM obligations GROUP BY 1, 2`)
+		rows, err := tx.Query(ctx, `SELECT obligation_status, obligation_source_type, legal_entity_id::text, COUNT(*) FROM obligations GROUP BY 1, 2, 3`)
 		if err != nil {
 			return storeErr(err)
 		}
 		for rows.Next() {
-			var st, src string
+			var st, src, entity string
 			var n int
-			if err := rows.Scan(&st, &src, &n); err != nil {
+			if err := rows.Scan(&st, &src, &entity, &n); err != nil {
 				rows.Close()
 				return storeErr(err)
 			}
 			out.ObligationsByStatus[st] += n
 			out.ObligationsBySource[src] += n
+			out.ObligationsByEntity[entity] += n
 			if st != "CLOSED" {
 				out.ApplicableObligations += n
 			}

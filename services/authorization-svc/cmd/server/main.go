@@ -310,8 +310,21 @@ func main() {
 		log.Warn("AUTHZ_SESSION_STEP_UP=off — privileged and break-glass sessions are issued without a second factor (ENV=local only)")
 	}
 	if cfg.EntityRegistryURL != "" {
-		h.SetEntityRegistry(registry.NewHTTPClient(cfg.EntityRegistryURL, log))
-		log.Info("entity registry check wired", zap.String("url", cfg.EntityRegistryURL))
+		registryClient := registry.NewHTTPClient(cfg.EntityRegistryURL, log)
+		registryURL := cfg.EntityRegistryURL
+		if cfg.EntityRegistryMTLSURL != "" {
+			// The registry's plain listener refuses a call with no caller
+			// envelope; this check has none, so it asks as this service.
+			registryIdentity := mtlsclient.Start(context.Background(), mtlsclient.Options{
+				ServiceName:        "authorization-svc",
+				ManagementURL:      cfg.MTLSManagementServiceURL,
+				BootstrapTokenPath: cfg.MTLSBootstrapTokenPath,
+			}, log)
+			registryClient.WithPeer(cfg.EntityRegistryMTLSURL, registryIdentity.HTTPClient(2*time.Second))
+			registryURL = cfg.EntityRegistryMTLSURL
+		}
+		h.SetEntityRegistry(registryClient)
+		log.Info("entity registry check wired", zap.String("url", registryURL))
 	} else {
 		log.Warn("AUTHZ_ENTITY_REGISTRY_URL unset — tenants of unprojected entities are not verified; tenantless questions about them are evaluated across tenants")
 	}

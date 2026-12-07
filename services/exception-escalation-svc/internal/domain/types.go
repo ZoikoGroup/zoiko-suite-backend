@@ -11,6 +11,9 @@ var (
 	ErrTenantMissing           = errors.New("tenant scope missing")
 	ErrVersionMismatch         = errors.New("version mismatch")
 	ErrCaseAlreadyClosed       = errors.New("exception case is already closed")
+	// ErrInvalidTransition: the case cannot move to that status from the one
+	// it is in (see CanTransition).
+	ErrInvalidTransition = errors.New("the case cannot move to that status from its current status")
 
 	// ErrSelfApprovalNotAllowed enforces Segregation of Duties
 	ErrSelfApprovalNotAllowed = errors.New("principal may not approve or decide on their own submission")
@@ -190,6 +193,33 @@ func IsValidCaseStatus(s CaseStatus) bool {
 	default:
 		return false
 	}
+}
+
+// caseTransitions is the case lifecycle (Doc 04 §13.1): work starts Open,
+// may be investigated and escalated (and taken back from escalation), is
+// resolved, and only a resolved case is closed. Closed is final.
+var caseTransitions = map[CaseStatus][]CaseStatus{
+	CaseStatusOpen:          {CaseStatusInvestigating, CaseStatusEscalated, CaseStatusResolved},
+	CaseStatusInvestigating: {CaseStatusEscalated, CaseStatusResolved},
+	CaseStatusEscalated:     {CaseStatusInvestigating, CaseStatusResolved},
+	CaseStatusResolved:      {CaseStatusClosed},
+}
+
+// CanTransition reports whether a case may move from one status to another.
+func CanTransition(from, to CaseStatus) bool {
+	for _, next := range caseTransitions[from] {
+		if next == to {
+			return true
+		}
+	}
+	return false
+}
+
+// DecidedBySomeoneElse reports whether moving a case to status is a decision
+// its raiser may not take (separation of duties): resolving or closing it.
+// Investigating and escalating stay with whoever works the case.
+func DecidedBySomeoneElse(status CaseStatus) bool {
+	return status == CaseStatusResolved || status == CaseStatusClosed
 }
 
 // IsValidEscalationStatus checks if the escalation status is valid

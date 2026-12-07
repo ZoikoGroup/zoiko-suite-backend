@@ -69,6 +69,12 @@ type updateObligationRequest struct {
 	SeverityLevel       *string    `json:"severity_level,omitempty"`
 	ResponsibleFunction *string    `json:"responsible_function,omitempty"`
 	ExpectedVersion     int        `json:"expected_version,omitempty"`
+
+	// 000018 attributes. description may be cleared with ""; title and
+	// owner_principal_id may be changed but not blanked.
+	Title            *string `json:"title,omitempty"`
+	Description      *string `json:"description,omitempty"`
+	OwnerPrincipalID *string `json:"owner_principal_id,omitempty"`
 }
 
 // UpdateObligation changes due date, severity or responsible function. It is
@@ -96,11 +102,18 @@ func (h *Handler) UpdateObligation(w http.ResponseWriter, r *http.Request) {
 		preconditionRequired(w, r)
 		return
 	}
-	if req.DueDate == nil && req.SeverityLevel == nil && req.ResponsibleFunction == nil {
-		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "missing_field", "field": "due_date, severity_level or responsible_function"})
+	if req.DueDate == nil && req.SeverityLevel == nil && req.ResponsibleFunction == nil &&
+		req.Title == nil && req.Description == nil && req.OwnerPrincipalID == nil {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "missing_field",
+			"field": "due_date, severity_level, responsible_function, title, description or owner_principal_id"})
 		return
 	}
-	for name, v := range map[string]*string{"severity_level": req.SeverityLevel, "responsible_function": req.ResponsibleFunction} {
+	if field, detail := attributeProblem(req.Title, req.Description, req.OwnerPrincipalID); field != "" {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_field", "field": field, "detail": detail})
+		return
+	}
+	for name, v := range map[string]*string{"severity_level": req.SeverityLevel, "responsible_function": req.ResponsibleFunction,
+		"title": req.Title, "owner_principal_id": req.OwnerPrincipalID} {
 		if v != nil && strings.TrimSpace(*v) == "" {
 			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_field", "field": name})
 			return
@@ -122,6 +135,7 @@ func (h *Handler) UpdateObligation(w http.ResponseWriter, r *http.Request) {
 	updated, changed, err := h.store.UpdateObligation(r.Context(), domain.UpdateObligationParams{
 		ObligationID: obligationID, ExpectedVersion: version, DueDate: req.DueDate,
 		SeverityLevel: req.SeverityLevel, ResponsibleFunction: req.ResponsibleFunction,
+		Title: req.Title, Description: req.Description, OwnerPrincipalID: req.OwnerPrincipalID,
 		ActorPrincipalID: principalID, CorrelationID: correlationOf(r),
 	})
 	if err != nil {

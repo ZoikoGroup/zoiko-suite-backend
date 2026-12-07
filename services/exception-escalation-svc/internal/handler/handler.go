@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -282,6 +283,21 @@ func (h *Handler) UpdateExceptionCaseStatus(w http.ResponseWriter, r *http.Reque
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// The lifecycle and separation of duties are checked here for a clear
+	// answer, and again in the store under the row lock (authoritative).
+	if req.ExpectedVersion > 0 && existing.Version != req.ExpectedVersion {
+		writeError(w, http.StatusConflict, "version mismatch: the case changed since it was read; read it again")
+		return
+	}
+	to := domain.CaseStatus(req.CaseStatus)
+	if !domain.CanTransition(existing.CaseStatus, to) {
+		writeError(w, http.StatusConflict, fmt.Sprintf("a %s case cannot move to %s", existing.CaseStatus, to))
+		return
+	}
+	if domain.DecidedBySomeoneElse(to) && existing.CreatedByPrincipalID == principalID {
+		writeError(w, http.StatusForbidden, "separation of duties: the person who raised the case cannot resolve or close it")
+		return
+	}
 
 	ec, err := h.store.UpdateExceptionCaseStatus(r.Context(), exceptionCaseID, domain.UpdateExceptionCaseStatusParams{
 		CaseStatus:      domain.CaseStatus(req.CaseStatus),
@@ -290,6 +306,14 @@ func (h *Handler) UpdateExceptionCaseStatus(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		if errors.Is(err, domain.ErrExceptionCaseNotFound) {
 			writeError(w, http.StatusNotFound, "exception case not found")
+			return
+		}
+		if errors.Is(err, domain.ErrVersionMismatch) || errors.Is(err, domain.ErrInvalidTransition) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, domain.ErrSelfApprovalNotAllowed) {
+			writeError(w, http.StatusForbidden, err.Error())
 			return
 		}
 		h.logger.Error("update exception case status failed", zap.Error(err))

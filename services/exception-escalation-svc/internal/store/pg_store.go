@@ -127,7 +127,9 @@ func (s *PgStore) FindExceptionCaseByID(ctx context.Context, exceptionCaseID str
 		return nil, err
 	}
 
-	var ec *domain.ExceptionCase
+	// Allocated: a nil *ExceptionCase here made Scan dereference nil, so
+	// every create (which reads the case back) and every read panicked (500).
+	ec := &domain.ExceptionCase{}
 	err = tx.QueryRow(ctx, `
 		SELECT `+exceptionCaseColumns+`
 		FROM exception_cases WHERE exception_case_id = $1 AND tenant_id = $2`,
@@ -238,11 +240,13 @@ func (s *PgStore) UpdateExceptionCaseStatus(ctx context.Context, exceptionCaseID
 
 	var currentVersion int
 	var escalatedAt *time.Time
+	var currentStatus domain.CaseStatus
+	var raisedBy string
 	err = tx.QueryRow(ctx, `
-		SELECT version, escalated_at FROM exception_cases
+		SELECT version, escalated_at, case_status, created_by_principal_id FROM exception_cases
 		WHERE exception_case_id = $1 AND tenant_id = $2 FOR UPDATE`,
 		exceptionCaseID, middleware.GetTenantID(ctx),
-	).Scan(&currentVersion, &escalatedAt)
+	).Scan(&currentVersion, &escalatedAt, &currentStatus, &raisedBy)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, domain.ErrExceptionCaseNotFound
@@ -252,6 +256,12 @@ func (s *PgStore) UpdateExceptionCaseStatus(ctx context.Context, exceptionCaseID
 
 	if params.ExpectedVersion > 0 && currentVersion != params.ExpectedVersion {
 		return nil, domain.ErrVersionMismatch
+	}
+	if !domain.CanTransition(currentStatus, params.CaseStatus) {
+		return nil, domain.ErrInvalidTransition
+	}
+	if domain.DecidedBySomeoneElse(params.CaseStatus) && actorID != "" && actorID == raisedBy {
+		return nil, domain.ErrSelfApprovalNotAllowed
 	}
 
 	newEscalatedAt := escalatedAt
@@ -311,16 +321,30 @@ func (s *PgStore) CreateEscalationRecord(ctx context.Context, params domain.Crea
 		escalationRecordID = uuid.New().String()
 	}
 
-	_, err := s.pool.Exec(ctx, `
+	// In the caller's tenant, under RLS, like every other write here. It was
+	// a bare pool.Exec with no tenant_id, so the NOT NULL column refused every
+	// escalation (500) and the row could never have passed the tenant policy.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.setRLS(ctx, tx); err != nil {
+		return nil, err
+	}
+	_, err = tx.Exec(ctx, `
 		INSERT INTO escalation_records (
-			escalation_record_id, exception_case_id, escalated_to_role, escalation_reason,
+			escalation_record_id, tenant_id, exception_case_id, escalated_to_role, escalation_reason,
 			escalation_status, escalated_at, created_by_principal_id
-		) VALUES ($1, $2, $3, $4, 'PENDING', NOW(), $5)`,
-		escalationRecordID, params.ExceptionCaseID, params.EscalatedToRole,
+		) VALUES ($1, $2, $3, $4, $5, 'PENDING', NOW(), $6)`,
+		escalationRecordID, middleware.GetTenantID(ctx), params.ExceptionCaseID, params.EscalatedToRole,
 		params.EscalationReason, params.CreatedByPrincipalID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert escalation record: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 
 	return s.FindEscalationRecordByID(ctx, escalationRecordID)
@@ -337,7 +361,7 @@ func (s *PgStore) FindEscalationRecordByID(ctx context.Context, escalationRecord
 		return nil, err
 	}
 
-	var er *domain.EscalationRecord
+	er := &domain.EscalationRecord{} // allocated: a nil pointer here panicked in Scan
 	err = tx.QueryRow(ctx, `
 		SELECT `+escalationRecordColumns+`
 		FROM escalation_records WHERE escalation_record_id = $1 AND tenant_id = $2`,

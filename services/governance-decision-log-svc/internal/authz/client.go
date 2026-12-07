@@ -137,7 +137,12 @@ type authorizeResponse struct {
 }
 
 func (c *HTTPClient) CheckAllowed(ctx context.Context, principalID, legalEntityID, actionType string) error {
-	key := principalID + "|" + legalEntityID + "|" + actionType
+	// The tenant is part of the question: checkAllowedLive forwards the
+	// envelope's X-Tenant-Id and authorization-svc matches a role's tenant to
+	// it. Keyed without it, a decision for one tenant answered another for
+	// the cache TTL — a DENY for a relay's record in tenant B refused tenant
+	// A's records (3 Dec 2026), and a GRANT could admit the reverse.
+	key := tenantOf(ctx) + "|" + principalID + "|" + legalEntityID + "|" + actionType
 
 	if decision, hit := c.lookupCache(key); hit {
 		return decision
@@ -152,6 +157,15 @@ func (c *HTTPClient) CheckAllowed(ctx context.Context, principalID, legalEntityI
 	}
 
 	return err
+}
+
+// tenantOf is the X-Tenant-Id checkAllowedLive sends: the caller's envelope
+// tenant, or none.
+func tenantOf(ctx context.Context) string {
+	if env, ok := svcenvelope.FromContext(ctx); ok {
+		return env.TenantID
+	}
+	return ""
 }
 
 // lookupCache returns the cached decision for key and whether it is still

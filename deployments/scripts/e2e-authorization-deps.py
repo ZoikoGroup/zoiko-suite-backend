@@ -76,7 +76,8 @@ def get_envelope(principal):
     auth_body = json.dumps({
         "client_id": "zoiko-console",
         "client_secret": "local-dev-console-client-secret",
-        "username": email,
+        "tenant_id": TENANT,
+        "email": email,
         "password": password
     }).encode()
 
@@ -91,14 +92,23 @@ def get_envelope(principal):
         print("WARN: Falling back to headers-only mode (works under warn)", flush=True)
         return None
 
-    # Resolve context for the demo legal entity.
-    resolve_body = json.dumps({"entity_id": ENTITY}).encode()
+    # Resolve context for the demo legal entity: the access token goes in the
+    # body, the request carries the GOV-01 context headers, and the signed
+    # envelope comes back as envelope_jwt.
+    resolve_body = json.dumps({"bearer_token": access_token, "legal_entity_id": ENTITY}).encode()
+    rid = str(uuid.uuid4())
     try:
         req = urllib.request.Request(f"{IDENTITY}/v1/context/resolve", data=resolve_body, method="POST",
-                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {access_token}"})
+                                     headers={"Content-Type": "application/json",
+                                              "X-Tenant-Id": TENANT, "X-Principal-Id": principal,
+                                              "X-Legal-Entity-Id": ENTITY, "X-Correlation-ID": "e2e-authz-" + rid[:8],
+                                              "X-Request-Id": rid, "X-Source-Channel": "api",
+                                              "X-Source-System": "e2e-authorization-deps",
+                                              "Idempotency-Key": str(uuid.uuid4()),
+                                              "X-Occurred-At": datetime.now(timezone.utc).isoformat()})
         with urllib.request.urlopen(req, timeout=10) as r:
             resolve_result = json.loads(r.read())
-        identity_token = resolve_result["identity_token"]
+        identity_token = resolve_result["envelope_jwt"]
     except Exception as e:
         print(f"WARN: Failed to resolve context for {email}: {e}", flush=True)
         print("WARN: Falling back to headers-only mode (works under warn)", flush=True)

@@ -46,6 +46,7 @@ import (
 	"zoiko.io/obligations-svc/internal/ledgermetrics"
 	svcmiddleware "zoiko.io/obligations-svc/internal/middleware"
 	"zoiko.io/obligations-svc/internal/outbox"
+	"zoiko.io/obligations-svc/internal/policyctl"
 	"zoiko.io/obligations-svc/internal/registry"
 	"zoiko.io/obligations-svc/internal/store"
 	"zoiko.io/obligations-svc/internal/telemetry"
@@ -281,10 +282,19 @@ func main() {
 	r.Use(apicontract.EnvelopeRefusals)
 	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
 
+	var policyControls policyctl.Checker = policyctl.Unconfigured{}
+	if cfg.PolicyServiceURL != "" {
+		policyControls = policyctl.NewHTTPChecker(cfg.PolicyServiceURL)
+	} else {
+		log.Warn("POLICY_SERVICE_URL unset — every control link is refused (no control can be confirmed)")
+	}
+
 	h := handler.New(pgStore, jurisdictionValidator, authzClient, log).
 		WithRegistry(entityChecker).
 		WithEvidenceRequirementsClient(evidenceReqClient).
-		WithClocks(pgStore, calculator, workflow)
+		WithClocks(pgStore, calculator, workflow).
+		WithControlLinks(pgStore).
+		WithPolicyControls(policyControls)
 	handler.RegisterRoutes(r, h)
 	handler.RegisterApplicabilityRoutes(r, h)
 

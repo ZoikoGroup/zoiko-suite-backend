@@ -505,3 +505,18 @@ against it rather than against its own notes.
   both directions, and every `RUNBOOK section N.N` annotation in the
   alert rules resolved to a heading that exists.
 - §17 new — the console e2e suite, skippable with `SKIP_FE=1`.
+
+## 2026-12-03 - every event carries a tenant
+
+Rule: an event carries the tenant of whoever caused it.
+
+- `secret.access.requested`: the caller's verified tenant (`X-Tenant-Id`)
+  and the legal entity the request named. It used to carry none, so
+  audit-svc filed every request under `platform`.
+- `secret.rotation.completed`: the rotating caller's tenant; for an
+  automatic rotation, the due version's tenant (`ListDueRotations` now
+  returns `v.tenant_id`, and the sweeper passes it, so the ROTATED audit
+  row lands in that tenant too). Only an automatic rotation of a global
+  secret has no tenant, and the field is then left out, never made up.
+- Additive: `tenant_id` was already an optional field of the envelope.
+  Event version stays 1.0. The only consumer (audit-svc) reads it as-is.

@@ -1590,6 +1590,9 @@ services:
       # and the calendar consumer act as svc-obligations (authorization 000044).
       EVIDENCE_REQUIREMENTS_URL: "http://evidence-requirements-svc:8130"
       WORKFLOW_SERVICE_URL: "http://workflow-svc:8090"
+      # 000018: a control is confirmed in policy-svc before an obligation is
+      # linked to it (fail closed: unset refuses every link).
+      POLICY_SERVICE_URL: "${OBLIGATIONS_POLICY_SERVICE_URL:-http://policy-svc:8085}"
       KAFKA_CALENDAR_TOPIC: "zoiko.jurisdiction.events"
       CLOCK_SWEEP_INTERVAL_SECONDS: "${OBLIGATIONS_CLOCK_SWEEP_INTERVAL_SECONDS:-60}"
       SERVICE_PRINCIPAL_ID: "svc-obligations"
@@ -1757,6 +1760,12 @@ services:
       # on the caller's word or evaluated across tenants. No depends_on on
       # purpose — the registry being down refuses only those entities (503).
       AUTHZ_ENTITY_REGISTRY_URL: "http://tenant-entity-registry-svc:8081"
+      # The check carries no caller envelope, so the registry's plain listener
+      # refuses it (401 since its identity gate went strict on 20 Nov 2026) and
+      # every unprojected entity was refused 503. It goes to the registry's
+      # mTLS listener instead, with this service's own certificate; the
+      # registry lists authorization-svc in MTLS_ALLOWED_CLIENTS.
+      AUTHZ_ENTITY_REGISTRY_MTLS_URL: "https://tenant-entity-registry-svc:8449"
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
       # siem-integration-svc lives in docker-compose.phase6.yml — reachable
       # only when that file is up alongside this one. Streaming degrades to

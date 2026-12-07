@@ -480,13 +480,17 @@ paths:
            vault is never consulted (and never can be) without a registered
            exception, so break-glass is evidence-backed, time-boxed, and
            revocable: revoking the exception closes the door until the next
-           authorized record restores it.
+           authorized record restores it. A global exception (no `tenant_id`)
+           counts for every tenant; a tenant's own exception only for callers
+           in that tenant (3 Dec 2026: before, tenant exceptions were never
+           found, so break-glass could not open for them).
 
         3. The caller must not be the principal who approved that exception
            (`403 exception_self_approval`): break-glass takes two people.
 
         Every retrieval writes an `EMERGENCY_RETRIEVAL` audit entry naming the
-        actor and the exception that authorized it. The entry is written
+        actor and the exception that authorized it, bound to the caller's
+        tenant so it appears in that tenant's audit log. The entry is written
         BEFORE the material is read; if it cannot be written the request
         answers `503 evidence_unavailable` and no material leaves the vault.
 
@@ -1130,7 +1134,9 @@ paths:
       summary: List the exception register
       operationId: listSharedSecretExceptions
       description: |
-        The full register, optionally filtered by `status` and `secret_path`.
+        Global exceptions plus the caller's own tenant's (X-Tenant-Id),
+        optionally filtered by `status` and `secret_path`. A `tenant_id` on
+        create must be the caller's tenant (`403 tenant_scope_mismatch`).
         Requires the `SECRET_EXCEPTION_LIST` action.
       parameters:
         - $ref: "#/components/parameters/TenantId"

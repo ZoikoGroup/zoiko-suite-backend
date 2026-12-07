@@ -154,7 +154,12 @@ func (c *PermissionCatalogue) List(ctx context.Context, naming, query string) ([
 		defer rows.Close()
 		for rows.Next() {
 			var d domain.PermissionDefinition
-			if err := rows.Scan(&d.ActionName, &d.Naming, &d.RiskTier, &d.Description, &d.Protected); err != nil {
+			// permissionColumns ends with alias_for (S9-D1), which the list
+			// does not expose. It must still be scanned: pgx refuses a row
+			// with more columns than destinations, and before this every
+			// GET /v1/permission-definitions answered 503 taxonomy_unavailable.
+			var aliasFor *string
+			if err := rows.Scan(&d.ActionName, &d.Naming, &d.RiskTier, &d.Description, &d.Protected, &aliasFor); err != nil {
 				return err
 			}
 			out = append(out, d)
@@ -386,13 +391,15 @@ func (s *PgStore) UpgradeTemplateRole(ctx context.Context, roleDefinitionID stri
 		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE permission_bundle_defs
-			   SET permitted_actions = $1, template_version = $2, updated_by_principal_id = $3, updated_at = now()
+			   SET permitted_actions = $1, template_version = $2, updated_by_principal_id = $3, updated_at = now(),
+			       record_version = record_version + 1
 			 WHERE tenant_id = $4 AND role_definition_id = $5 AND template_code IS NOT NULL`,
 			actions, version, actorID, tenantID, roleDefinitionID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
-			UPDATE role_definitions SET template_version = $1, updated_by_principal_id = $2, updated_at = now()
+			UPDATE role_definitions SET template_version = $1, updated_by_principal_id = $2, updated_at = now(),
+			       record_version = record_version + 1
 			 WHERE tenant_id = $3 AND role_definition_id = $4`,
 			version, actorID, tenantID, roleDefinitionID); err != nil {
 			return err

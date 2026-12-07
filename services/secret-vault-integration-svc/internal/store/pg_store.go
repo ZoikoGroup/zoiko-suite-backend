@@ -1271,28 +1271,53 @@ func (s *PgStore) ListSharedSecretExceptions(ctx context.Context, filter domain.
 // acting operator. Idempotent: already-REVOKED rows return created=false
 // (no error); any other status (EXPIRED) is an invalid transition.
 func (s *PgStore) RevokeSharedSecretException(ctx context.Context, exceptionID, tenantID, actorID string) (*domain.SharedSecretException, bool, error) {
-	const query = `
+	// Only an ACTIVE row transitions. The UPDATE used to match REVOKED rows as
+	// well, so a repeat rewrote revoked_at, revoked_by and record_version (who
+	// closed the window, and when, overwritten by whoever repeated the call),
+	// and the changed flag was read off the row AFTER the update, so a real
+	// transition reported changed=false (found live 3 Dec 2026).
+	const update = `
 		UPDATE shared_secret_exceptions
 		SET status = 'REVOKED', revoked_at = NOW(), revoked_by_principal_id = $3, record_version = record_version + 1
 		WHERE exception_id = $1
 		  AND (tenant_id IS NULL OR tenant_id = NULLIF($2, '')::uuid)
-		  AND status IN ('ACTIVE', 'REVOKED')
+		  AND status = 'ACTIVE'
 		RETURNING ` + sharedSecretExceptionColumns + `;`
+	const current = `
+		SELECT ` + sharedSecretExceptionColumns + `
+		FROM shared_secret_exceptions
+		WHERE exception_id = $1
+		  AND (tenant_id IS NULL OR tenant_id = NULLIF($2, '')::uuid);`
 
 	var result *domain.SharedSecretException
+	var changed bool
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		var scanErr error
-		result, scanErr = scanSharedSecretException(tx.QueryRow(ctx, query, exceptionID, tenantID, actorID))
-		return scanErr
+		e, err := scanSharedSecretException(tx.QueryRow(ctx, update, exceptionID, tenantID, actorID))
+		if err == nil {
+			result, changed = e, true
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		e, err = scanSharedSecretException(tx.QueryRow(ctx, current, exceptionID, tenantID))
+		if err != nil {
+			return err
+		}
+		if e.Status != "REVOKED" {
+			return domain.ErrInvalidTransition
+		}
+		result = e
+		return nil
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, domain.ErrInvalidTransition) {
 			return nil, false, domain.ErrInvalidTransition
 		}
 		s.log.Error("pg RevokeSharedSecretException failed", zap.String("exception_id", exceptionID), zap.Error(err))
 		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
-	return result, result.Status != "REVOKED" || result.RevokedAt == nil, nil
+	return result, changed, nil
 }
 
 // ── secret_rotation_schedules ────────────────────────────────────────────────
@@ -1321,7 +1346,7 @@ func (s *PgStore) UpsertRotationSchedule(ctx context.Context, secretPolicyVersio
 // Rotate), and the schedule table carries no tenant scope of its own.
 func (s *PgStore) ListDueRotations(ctx context.Context, now time.Time) ([]*domain.DueRotation, error) {
 	const query = `
-		SELECT v.secret_policy_id, s.secret_policy_version_id, sp.secret_path, sp.secret_class, s.interval_seconds, s.next_rotation_at
+		SELECT v.secret_policy_id, s.secret_policy_version_id, sp.secret_path, sp.secret_class, v.tenant_id, s.interval_seconds, s.next_rotation_at
 		FROM secret_rotation_schedules s
 		JOIN secret_policy_versions v ON v.secret_policy_version_id = s.secret_policy_version_id
 		JOIN secret_policies sp ON sp.secret_policy_id = v.secret_policy_id
@@ -1338,7 +1363,7 @@ func (s *PgStore) ListDueRotations(ctx context.Context, now time.Time) ([]*domai
 
 		for rows.Next() {
 			d := &domain.DueRotation{}
-			if err := rows.Scan(&d.SecretPolicyID, &d.SecretPolicyVersionID, &d.SecretPath, &d.SecretClass, &d.IntervalSeconds, &d.NextRotationAt); err != nil {
+			if err := rows.Scan(&d.SecretPolicyID, &d.SecretPolicyVersionID, &d.SecretPath, &d.SecretClass, &d.TenantID, &d.IntervalSeconds, &d.NextRotationAt); err != nil {
 				return err
 			}
 			results = append(results, d)

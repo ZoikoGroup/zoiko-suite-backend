@@ -327,7 +327,13 @@ func (s *PgStore) RequestChanges(ctx context.Context, workflowInstanceID, actorP
 	if replay, err := replayedCommand(ctx, tx, workflowInstanceID, c.Meta); err != nil || replay {
 		return err
 	}
-	if cur.WorkflowStatus != domain.WorkflowStatusRejected && cur.WorkflowStatus != domain.WorkflowStatusEscalated {
+	// REJECTED and ESCALATED are reopened; a PENDING one is sent back by the
+	// approver its current stage waits on (ZS-MW-TA-001 §4.3, 30 Nov 2026):
+	// the route restarts at stage 1 in a new review cycle and the requester is
+	// told what must change. Finished workflows (approved, cancelled, expired,
+	// invalidated) are never reopened.
+	if cur.WorkflowStatus != domain.WorkflowStatusRejected && cur.WorkflowStatus != domain.WorkflowStatusEscalated &&
+		cur.WorkflowStatus != domain.WorkflowStatusPending {
 		return domain.ErrInvalidTransition
 	}
 	var firstHours *int

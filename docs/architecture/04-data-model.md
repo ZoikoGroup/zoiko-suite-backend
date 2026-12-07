@@ -1961,6 +1961,9 @@ This is the governed accountability model.
 
 - source_reference
 
+
+*Recorded 30 Nov 2026 (obligations-svc 000018): Obligation also carries optional `title` (≤200), `description` and `owner_principal_id`, null on earlier rows. ObligationControlLink — link_id, tenant_id, obligation_id, control_ref (policy-svc), control_title (as policy-svc named it at link time), linked_by, linked_at, correlation_id, ended_at, ended_by, end_reason — one live link per (obligation, control_ref); ended once, never deleted or edited (trigger); FORCE RLS on tenant_id.*
+
 ### **FilingRequirement**
 
 - filing_requirement_id

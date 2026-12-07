@@ -317,7 +317,10 @@ const obligationColumns = `
 	dispute_reason,
 	superseded_by_obligation_id,
 	effective_from,
-	effective_to`
+	effective_to,
+	title,
+	description,
+	owner_principal_id`
 
 // scanObligation scans one row produced by an obligationColumns SELECT.
 func scanObligation(row pgx.Row) (*domain.Obligation, error) {
@@ -377,6 +380,9 @@ func scanObligation(row pgx.Row) (*domain.Obligation, error) {
 		&o.SupersededByObligationID,
 		&o.EffectiveFrom,
 		&o.EffectiveTo,
+		&o.Title,
+		&o.Description,
+		&o.OwnerPrincipalID,
 	)
 	return o, err
 }
@@ -444,7 +450,7 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 			obligation_definition_id, definition_version,
 			lifecycle_model, clock_class, extracted_by_ai, source_clause_id,
 			trigger_description, calculation_method, effective_from, effective_to,
-			obligation_status
+			obligation_status, title, description, owner_principal_id
 		)
 		VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
@@ -455,7 +461,8 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 				WHEN COALESCE(NULLIF($17, ''), 'LEGACY') <> 'EXTENDED' THEN 'OPEN'
 				WHEN $19 THEN 'CANDIDATE'
 				ELSE 'PLANNED'
-			END
+			END,
+			NULLIF(btrim($25), ''), NULLIF(btrim($26), ''), NULLIF(btrim($27), '')
 		)
 		ON CONFLICT (tenant_id, obligation_code)
 		DO NOTHING
@@ -505,6 +512,7 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 			definitionID, definitionVersion,
 			params.LifecycleModel, params.ClockClass, params.ExtractedByAI, params.SourceClauseID,
 			params.TriggerDescription, params.CalculationMethod, params.EffectiveFrom, params.EffectiveTo,
+			params.Title, params.Description, params.OwnerPrincipalID,
 		))
 		if scanErr == nil {
 			created = true
@@ -522,6 +530,8 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 					"created_at":               o.CreatedAt,
 					"obligation_definition_id": o.ObligationDefinitionID,
 					"definition_version":       o.DefinitionVersion,
+					"title":                    o.Title,
+					"owner_principal_id":       o.OwnerPrincipalID,
 				})
 		}
 		if !errors.Is(scanErr, pgx.ErrNoRows) {
@@ -561,7 +571,14 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 		o.SourceReference != params.SourceReference ||
 		o.ResponsibleFunction != params.ResponsibleFunction ||
 		(o.ObligationDefinitionID == nil) != (params.ObligationDefinitionID == "") ||
-		(o.ObligationDefinitionID != nil && *o.ObligationDefinitionID != params.ObligationDefinitionID) {
+		(o.ObligationDefinitionID != nil && *o.ObligationDefinitionID != params.ObligationDefinitionID) ||
+		// A repeat that names a title or owner must name the stored one: a
+		// replay never silently discards an attribute it was asked to record.
+		// A repeat that omits them (callers written before 000018) still
+		// matches.
+		differsWhenSet(o.Title, params.Title) ||
+		differsWhenSet(o.Description, params.Description) ||
+		differsWhenSet(o.OwnerPrincipalID, params.OwnerPrincipalID) {
 		s.log.Warn("obligation dedup match but attribute mismatch (409 conflict)",
 			zap.String("existing_id", o.ObligationID),
 			zap.String("req_id", params.ObligationID),
@@ -570,6 +587,16 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 	}
 
 	return o, false, nil
+}
+
+// differsWhenSet reports whether a requested optional attribute (non-blank)
+// differs from the stored one.
+func differsWhenSet(stored *string, requested string) bool {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return false
+	}
+	return stored == nil || *stored != requested
 }
 
 // ListObligations returns obligations matching the given filter, newest
@@ -609,6 +636,9 @@ func (s *PgStore) ListObligations(ctx context.Context, filter domain.ListObligat
 	}
 	if filter.DueAfter != nil {
 		addFilter("due_date >=", *filter.DueAfter)
+	}
+	if filter.OwnerPrincipalID != "" {
+		addFilter("owner_principal_id =", filter.OwnerPrincipalID)
 	}
 	// Keyset continuation: rows strictly after the previous page's last row in
 	// (created_at DESC, obligation_id DESC) order. Unlike OFFSET it neither
