@@ -2150,6 +2150,17 @@ $SERVICE_PRINCIPAL_ROLES = $TOKENIZATION_ROLES + @(
         Principal  = $HANDOFF_CONSUMER_ID
         BundleCode = "WORKFORCE_HANDOFF_ACK"
         Actions    = @("WORKFORCE_HANDOFF_ACKNOWLEDGE", "WFP_FINANCIAL_PROFILE_VIEW")
+    },
+    @{
+        # workforce-console-svc's own identity sends the register's in-app notices
+        # (a rejected handoff tells whoever requested it; an undecided leave request
+        # tells the configured HR contact). It may send, and nothing else.
+        RoleId     = "5eed0000-0000-4000-8000-00000000a022"
+        Code       = "WORKFORCE_NOTIFIER"
+        Name       = "HR register in-app notifications"
+        Principal  = "workforce-console-svc"
+        BundleCode = "WORKFORCE_NOTIFY"
+        Actions    = @("NOTIFICATION_SEND")
     }
 )
 

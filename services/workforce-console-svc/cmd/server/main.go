@@ -27,10 +27,13 @@ import (
 	"zoiko.io/workforce-console-svc/internal/domain"
 	"zoiko.io/workforce-console-svc/internal/eligibility"
 	svcenvelope "zoiko.io/workforce-console-svc/internal/envelope"
+	"zoiko.io/workforce-console-svc/internal/escalation"
 	"zoiko.io/workforce-console-svc/internal/handler"
 	"zoiko.io/workforce-console-svc/internal/health"
+	"zoiko.io/workforce-console-svc/internal/leavesource"
 	svcmiddleware "zoiko.io/workforce-console-svc/internal/middleware"
 	"zoiko.io/workforce-console-svc/internal/mtls"
+	"zoiko.io/workforce-console-svc/internal/notifier"
 	"zoiko.io/workforce-console-svc/internal/outbox"
 	"zoiko.io/workforce-console-svc/internal/store"
 	"zoiko.io/workforce-console-svc/internal/telemetry"
@@ -294,6 +297,25 @@ func main() {
 	relayCtx, stopRelay := context.WithCancel(context.Background())
 	defer stopRelay()
 	go outbox.NewRelay(pgStore, kafkaWriter, log).Run(relayCtx)
+
+	// In-app notices (F11): owed notices are written with the change that causes
+	// them and delivered here, so a notification outage delays one and never fails
+	// the HR change. Escalation of undecided leave runs only when its tenant and
+	// recipient are configured; otherwise it says so rather than staying silent.
+	if cfg.NotificationsEnabled {
+		go (&notifier.Relay{Store: pgStore, Sender: notifier.New(cfg.NotificationServiceURL, cfg.NotifierPrincipalID, nil), Log: log}).Run(relayCtx)
+		if cfg.EscalationTenantID != "" && cfg.EscalationPrincipalID != "" {
+			go (&escalation.Sweeper{
+				Store: pgStore, Leave: leavesource.New(cfg.LeaveServiceURL, cfg.NotifierPrincipalID, nil),
+				TenantID: cfg.EscalationTenantID, Recipient: cfg.EscalationPrincipalID,
+				WorkingDays: cfg.EscalationWorkingDays, Log: log,
+			}).Run(relayCtx, time.Duration(cfg.EscalationIntervalSecs)*time.Second)
+		} else {
+			log.Warn("leave escalation is OFF: set ESCALATION_TENANT_ID and ESCALATION_PRINCIPAL_ID to enable it")
+		}
+	} else {
+		log.Warn("notifications are OFF (NOTIFICATIONS_ENABLED is not true): no notice will be delivered")
+	}
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────
 	healthH := health.New(pool, log)

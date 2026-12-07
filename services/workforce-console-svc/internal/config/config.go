@@ -30,6 +30,18 @@ type Config struct {
 	ComplianceServiceURL   string
 	EligibilityPrincipalID string
 
+	// In-app notifications (F11) and the leave escalation (owner decisions, 7 Dec 2026).
+	// The escalation goes to ONE configured HR contact, so it is tied to one tenant:
+	// it runs only when both EscalationTenantID and EscalationPrincipalID are set.
+	NotificationsEnabled   bool
+	NotificationServiceURL string
+	NotifierPrincipalID    string
+	LeaveServiceURL        string
+	EscalationTenantID     string
+	EscalationPrincipalID  string
+	EscalationWorkingDays  int
+	EscalationIntervalSecs int
+
 	OTELExporterEndpoint string
 }
 
@@ -80,6 +92,14 @@ func Load() (*Config, error) {
 		AuthZServiceURL:        env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
 		ComplianceServiceURL:   env("COMPLIANCE_SERVICE_URL", "http://workforce-compliance-svc:8118"),
 		EligibilityPrincipalID: env("ELIGIBILITY_PRINCIPAL_ID", "workforce-console-svc"),
+		NotificationsEnabled:   env("NOTIFICATIONS_ENABLED", "true") == "true",
+		NotificationServiceURL: env("NOTIFICATION_SERVICE_URL", "http://notification-svc:8133"),
+		NotifierPrincipalID:    env("NOTIFIER_PRINCIPAL_ID", "workforce-console-svc"),
+		LeaveServiceURL:        env("LEAVE_SERVICE_URL", "http://leave-absence-svc:8115"),
+		EscalationTenantID:     env("ESCALATION_TENANT_ID", ""),
+		EscalationPrincipalID:  env("ESCALATION_PRINCIPAL_ID", ""),
+		EscalationWorkingDays:  envInt("ESCALATION_WORKING_DAYS", 2),
+		EscalationIntervalSecs: envInt("ESCALATION_INTERVAL_SECS", 600),
 		OTELExporterEndpoint:   env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
 
 		AuthzMTLSEnabled:         env("AUTHZ_MTLS_ENABLED", "false") == "true",

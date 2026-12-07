@@ -62,7 +62,7 @@ func setup(t *testing.T) (*store.PgStore, *pgxpool.Pool) {
 	}
 	t.Cleanup(admin.Close)
 	for _, stmt := range []string{
-		`DROP TABLE IF EXISTS workforce_console_outbox, workforce_handoff_receipts, workforce_handoffs, workforce_decision_receipts, workforce_actions CASCADE`,
+		`DROP TABLE IF EXISTS workforce_notifications, workforce_console_outbox, workforce_handoff_receipts, workforce_handoffs, workforce_decision_receipts, workforce_actions CASCADE`,
 		`DROP FUNCTION IF EXISTS workforce_handoff_receipts_immutable() CASCADE`,
 		`DROP FUNCTION IF EXISTS workforce_receipts_immutable() CASCADE`,
 	} {

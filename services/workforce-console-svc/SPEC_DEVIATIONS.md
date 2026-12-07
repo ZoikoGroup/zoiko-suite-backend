@@ -98,6 +98,25 @@ Decision D04 is "manager/delegate decision matrix, escalation deadlines and exce
 - **Escalation needs the number of working days before the start**, and who it escalates to.
 - **"Line manager" cannot be resolved to a person.** employee-master-svc records `manager_employee_id`, but nothing links an employee to a signed-in principal, so "this approver is the employee's line manager" cannot be computed (same gap as the separation-of-duties line).
 
+## In-app notifications and escalation of undecided leave (built 7 Dec 2026; spec F11, decision D04)
+
+Owner decisions (Yash, 7 Dec 2026): escalate **2 working days before the leave starts**, to **one configured HR contact**; notify on **a rejected handoff** (to whoever requested the handoff) and on **a leave escalation** (to the escalation contact). Not chosen, so not built: "action overdue" to the assignee and "review requested".
+
+How it works
+- Notices go through a transactional outbox, `workforce_notifications` (migration 000003), written in the same transaction as the change that causes them. A relay sends them to notification-svc (`POST /v1/notifications`, IN_APP) with an idempotency key, retries with back-off and gives up after 20 attempts (the row keeps the last error). Delivery is judged by the notice's `status`, not the HTTP code, because notification-svc answers 201 even when delivery failed.
+- A rejected handoff enqueues one notice for `requested_by` when Payroll's rejection is recorded. A retry that is rejected again notices again (the key includes the attempt).
+- A sweeper (every 10 min, `ESCALATION_INTERVAL_SECS`) finds register LEAVE actions that are not finished, have a due date and an employee, and start within the horizon. For each it reads the leave request from leave-absence-svc; only a request still SUBMITTED is escalated. One escalation per action, ever (key `leave-escalation:<action>`), so restarts and repeated sweeps do not repeat it.
+- Notice text is fixed wording with ids, codes and dates only. No names, reasons or other personal data are put in a notice.
+
+Verified live on 7 Dec 2026 (local stack): a SUBMITTED request starting 9 Dec was escalated once and reached the HR contact's IN_APP inbox; a re-sent handoff that Payroll rejected (WORKER_NOT_FOUND, attempt 3) reached the requester and showed as "1 unread" in the console bell; a restart did not escalate again.
+
+Limits to know
+- **Working days ignore public holidays.** The count skips Saturday and Sunday only; there is no holiday calendar source yet. The candidate query is deliberately generous and the caller applies the rule.
+- **One tenant, one recipient.** The sweeper runs only when `ESCALATION_TENANT_ID` and `ESCALATION_PRINCIPAL_ID` are both set; otherwise the service logs that it is off. The compose file sets the demo tenant and the demo HR director; set your own per environment. Several tenants or per-entity contacts need a recipient table (a follow-up decision).
+- **Grant per legal entity.** `workforce-console-svc` needs `NOTIFICATION_SEND` on each legal entity it notifies for. The seed grants it through role WORKFORCE_NOTIFIER on the demo entity; a new entity needs the same grant.
+- **The leave read** uses the escalation contact's tenant and the service identity; a request leave-absence-svc cannot read is counted as "unreadable" in the sweep log and tried again next sweep.
+- The recipient is a principal id. A handoff requested by a service principal gets a notice nobody reads.
+
 ## Not built (needs an owner decision or another service)
 
 - **Onboarding checklist items** (AT-10): the console reads "Not read here" for contract documents, policy acknowledgement and payroll handoff. Needs D02 and D04 (what counts as mandatory per entity or country).

@@ -72,7 +72,7 @@ func boot(t *testing.T, az authz) *httptest.Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(admin.Close)
-	_, _ = admin.Exec(ctx, `DROP TABLE IF EXISTS workforce_console_outbox, workforce_handoff_receipts, workforce_handoffs, workforce_decision_receipts, workforce_actions CASCADE`)
+	_, _ = admin.Exec(ctx, `DROP TABLE IF EXISTS workforce_notifications, workforce_console_outbox, workforce_handoff_receipts, workforce_handoffs, workforce_decision_receipts, workforce_actions CASCADE`)
 	_, _ = admin.Exec(ctx, `DROP FUNCTION IF EXISTS workforce_handoff_receipts_immutable() CASCADE`)
 	_, _ = admin.Exec(ctx, `DROP FUNCTION IF EXISTS workforce_receipts_immutable() CASCADE`)
 	files, _ := filepath.Glob("../../deployments/migrations/*.up.sql")

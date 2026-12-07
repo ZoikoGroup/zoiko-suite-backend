@@ -334,6 +334,13 @@ func (s *PgStore) Acknowledge(ctx context.Context, id string, req domain.Acknowl
 		if err != nil {
 			return err
 		}
+		// Tell whoever asked for the handoff that Payroll rejected it. Written in
+		// this transaction, so the notice exists exactly when the rejection does.
+		if next == domain.HandoffRejected {
+			if _, err := enqueueNotificationTx(ctx, tx, domain.HandoffRejectedNotice(h, m.CorrelationID)); err != nil {
+				return err
+			}
+		}
 		res = &domain.HandoffResult{Handoff: h, Receipt: rc}
 		return nil
 	})
