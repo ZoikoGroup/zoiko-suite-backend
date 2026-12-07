@@ -65,9 +65,12 @@ Verified live on 7 Dec 2026: after one real handoff the counters read accepted 1
 ## Not built (needs an owner decision or another service)
 
 - **Onboarding checklist items** (AT-10): the console reads "Not read here" for contract documents, policy acknowledgement and payroll handoff. Needs D02 and D04 (what counts as mandatory per entity or country).
-- **Delegation and separation-of-duties preview for leave decisions** (AT-06, AT-07): the decision itself stays in leave-absence-svc; needs D04 (delegation matrix) and D05 (leave balance source).
-- **Entity switcher** (AT-03): the demo session has one legal entity; the service already scopes everything by entity.
-- **Notifications** (F11), **step-up assurance**, **export approvals** (AT-09).
+- **Leave decision preview** (F07, AT-06, AT-07): a read-only "Decision preview" in the console's action drawer (built 7 Dec 2026) shows the leave request's status and the held hours and balance from leave-absence-svc (decision D05). The decision itself stays in leave-absence-svc. Two lines are shown as **not read, deliberately**, never as passed:
+  - *Requester is not the approver* (AT-06). Nothing links a signed-in person (principal) to an employee (employee-master-svc has no principal field) and a leave request records no submitter, so the check cannot be computed. leave-absence-svc does not enforce it either: it checks only the approve grant, and authorization-svc applies own-object separation of duties only when the caller names the object's owner, which leave-absence-svc does not. **This is a gap in the owning service, not in the console.** Closing it needs an employee-to-principal link and a recorded submitter.
+  - *Delegation* (AT-07): the delegation matrix is open decision D04.
+  The balance read needs `LEAVE_BALANCE_VIEW`, which the demo seed does not grant, so locally the line reads "You may not read this balance" (the 403 is shown for what it is, not as a zero).
+- **Entity switcher** (AT-03): **not built, and not just a missing second entity.** The session carries one legal entity bound into its signed envelope, and nothing in the stack lists the entities a person may use. A switcher is a platform session change (a re-signed envelope for the chosen entity, validated server-side against the person's assignments), not an HR console feature. This console already scopes every read and the register to `identity.legalEntityId`.
+- **Notifications** (F11): notification-svc exists (IN_APP is real delivery; EMAIL means a provider accepted it) but nothing in the HR console sends through it, and a producer would send to real people, so it needs a decision on recipients, channel and which events (due date, escalation, handoff, review). **Step-up assurance:** no HR action in the spec's flows requires it yet. **Export approvals** (AT-09): the HR console has no export; the only export flow is audit events in reporting-orchestration-svc, so there is nothing here to gate yet.
 - **`WORKFORCE_ACTION_VIEW_PRIVILEGED` is deliberately not seeded**: who may read privileged HR content is the owner's decision. Until it is granted those fields stay redacted.
 
 ## Running it
