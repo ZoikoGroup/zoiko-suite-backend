@@ -157,6 +157,9 @@ func mapPgError(err error) error {
 			case "uq_bank_match_line_active":
 				return domain.ErrInvalidTransition
 			// BR-04a: migration 000025.
+			// BR-17b: migration 000027's one-live-run index.
+			case "uq_reconciliation_runs_live":
+				return domain.ErrRunAlreadyExists
 			case "uq_matching_rule_sets_name":
 				return domain.ErrMatchingRuleSetExists
 			case "uq_matching_rule_versions_number":

@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
@@ -95,15 +96,44 @@ func (s *PgStore) StartRun(ctx context.Context, tenantID string, req domain.Star
 	var run domain.ReconciliationRun
 	var created bool
 
+	// BR-17b: migration 000027's partial unique index is the serialisation point. Two concurrent
+	// StartRun calls can both pass the check below; the loser's INSERT raises a unique violation. It
+	// is retried once so that it reads the winner's run: an idempotent retry then gets that run back
+	// (same correlation id) instead of a spurious conflict, and a genuine duplicate gets a clear 409.
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		err = s.startRunOnce(ctx, tenantID, req, principalID, &run, &created)
+		if !isLiveRunConflict(err) {
+			break
+		}
+	}
+	if err != nil {
+		return nil, false, mapPgError(err)
+	}
+	return &run, created, nil
+}
+
+// isLiveRunConflict: err is the one-live-run index refusing a second live run for an account-day.
+func isLiveRunConflict(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "uq_reconciliation_runs_live"
+}
+
+func (s *PgStore) startRunOnce(ctx context.Context, tenantID string, req domain.StartRunRequest, principalID string, runOut *domain.ReconciliationRun, createdOut *bool) error {
+	var run domain.ReconciliationRun
+	var created bool
+
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		// 1. Check for existing active run for same account+date.
+		// 1. Check for a live run for the same account+date. BR-17b: a CERTIFIED run is live too
+		// (the day already has its certificate); a day is corrected by superseding that run, not by
+		// starting another one beside it.
 		row := tx.QueryRow(ctx, `
 			SELECT `+runSelectColumns+`
 			FROM reconciliation_runs
 			WHERE tenant_id = $1
 			  AND bank_account_id = $2
 			  AND statement_date = $3
-			  AND status NOT IN ('CERTIFIED','FAILED','SUPERSEDED')
+			  AND status NOT IN ('FAILED','SUPERSEDED')
 			ORDER BY created_at DESC
 			LIMIT 1
 		`, tenantID, req.BankAccountID, req.StatementDate)
@@ -126,7 +156,12 @@ func (s *PgStore) StartRun(ctx context.Context, tenantID string, req domain.Star
 				created = false
 				return nil
 			}
-			return domain.ErrRunAlreadyExists
+			if existing.Status == domain.RunStatusCertified {
+				return fmt.Errorf("%w: run %s is already CERTIFIED for this account and date; supersede it to reperform",
+					domain.ErrRunAlreadyExists, existing.RunID)
+			}
+			return fmt.Errorf("%w: run %s (%s) is already live for this account and date",
+				domain.ErrRunAlreadyExists, existing.RunID, existing.Status)
 		}
 
 		// 2. No active run — insert a new DRAFT.
@@ -154,9 +189,10 @@ func (s *PgStore) StartRun(ctx context.Context, tenantID string, req domain.Star
 			})
 	})
 	if err != nil {
-		return nil, false, mapPgError(err)
+		return err
 	}
-	return &run, created, nil
+	*runOut, *createdOut = run, created
+	return nil
 }
 
 // ── GetRun ───────────────────────────────────────────────────────────────────
@@ -1320,8 +1356,9 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 func (s *PgStore) SupersedeRun(ctx context.Context, tenantID, existingRunID, principalID, correlationID string) (*domain.ReconciliationRun, error) {
 	var newRun domain.ReconciliationRun
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		// 1. Load existing run.
-		runRow := tx.QueryRow(ctx, `SELECT `+runSelectColumns+` FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2`, existingRunID, tenantID)
+		// 1. Load and LOCK the existing run (BR-17b): two concurrent supersedes of one run, or a
+		// supersede racing a certification, serialise here, and the loser re-reads the new state.
+		runRow := tx.QueryRow(ctx, `SELECT `+runSelectColumns+` FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2 FOR UPDATE`, existingRunID, tenantID)
 		var existing domain.ReconciliationRun
 		if err := scanRun(runRow, &existing); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -1329,11 +1366,36 @@ func (s *PgStore) SupersedeRun(ctx context.Context, tenantID, existingRunID, pri
 			}
 			return err
 		}
-		if existing.Status == domain.RunStatusSuperseded {
+		switch existing.Status {
+		case domain.RunStatusSuperseded:
+			// Idempotent retry: the same correlation id that superseded this run gets its successor back.
+			if existing.SupersededByRunID != nil && correlationID != "" {
+				var prior domain.ReconciliationRun
+				row := tx.QueryRow(ctx, `SELECT `+runSelectColumns+` FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2`, *existing.SupersededByRunID, tenantID)
+				if err := scanRun(row, &prior); err == nil && prior.CorrelationID == correlationID {
+					newRun = prior
+					return nil
+				}
+			}
 			return domain.ErrRunSuperseded
+		case domain.RunStatusFailed:
+			// A FAILED run is not live: there is nothing to supersede, and a successor would start a day
+			// that StartRun can already start.
+			return domain.ErrRunInvalidTransition
 		}
 
-		// 2. Mark existing run as SUPERSEDED.
+		// 2. Retire the existing run FIRST (BR-17b): the one-live-run index forbids the successor while
+		// the old run is live. superseded_by_run_id is set once the successor exists (step 4).
+		if tag, err := tx.Exec(ctx, `
+			UPDATE reconciliation_runs SET status = 'SUPERSEDED', updated_at = now()
+			WHERE run_id = $1 AND tenant_id = $2 AND status NOT IN ('SUPERSEDED','FAILED')
+		`, existingRunID, tenantID); err != nil {
+			return err
+		} else if tag.RowsAffected() != 1 {
+			return domain.ErrRunInvalidTransition
+		}
+
+		// 3. Create the successor.
 		newRunRow := tx.QueryRow(ctx, `
 			INSERT INTO reconciliation_runs (
 				tenant_id, legal_entity_id, bank_account_id, statement_date,
@@ -1354,10 +1416,10 @@ func (s *PgStore) SupersedeRun(ctx context.Context, tenantID, existingRunID, pri
 			return err
 		}
 
-		// 3. Point the existing run's superseded_by_run_id at the new run.
+		// 4. Point the retired run's superseded_by_run_id at the successor.
 		if _, err := tx.Exec(ctx, `
 			UPDATE reconciliation_runs
-			SET status = 'SUPERSEDED', superseded_by_run_id = $1, updated_at = now()
+			SET superseded_by_run_id = $1, updated_at = now()
 			WHERE run_id = $2 AND tenant_id = $3
 		`, newRun.RunID, existingRunID, tenantID); err != nil {
 			return err

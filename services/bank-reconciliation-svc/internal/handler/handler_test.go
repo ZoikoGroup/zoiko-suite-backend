@@ -1237,6 +1237,26 @@ func TestReperformRun_AlreadySuperseded_Returns409(t *testing.T) {
 	}
 }
 
+// BR-17b: a FAILED run has nothing to supersede, and a lost race for the day's live run is a conflict, not an
+// outage that invites a retry.
+func TestReperformRun_BR17bConflicts_Return409(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{domain.ErrRunInvalidTransition, "run_invalid_transition"},
+		{domain.ErrRunAlreadyExists, "run_already_exists"},
+	} {
+		s := newStubStore()
+		s.reperformErr = tc.err
+		r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
+		rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/reperform", nil, "principal-1")
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), tc.code) {
+			t.Fatalf("%v: expected 409 %s, got %d: %s", tc.err, tc.code, rec.Code, rec.Body.String())
+		}
+	}
+}
+
 // TestRunAutomaticMatching_VerifiedCandidate_Matches proves the real
 // batch-matching path: a candidate whose statement line is genuinely
 // UNMATCHED in the run's frozen population and whose journal

@@ -1128,6 +1128,27 @@ unchanged by this fix.
   mutation check that drops each of the 8 triggers in turn and shows the statements it refuses then succeed (13 cases),
   rollback and re-apply, bulk cost; 1 handler test; one existing BR-04a test reordered because it flipped a run CERTIFIED to SUPERSEDED to FAILED.
 
+- **B42. One live run per account-day (BR-17b, migration `000027`).** A run is live unless SUPERSEDED or FAILED. A
+  partial unique index on (tenant, bank account, statement date) allows at most one. `StartRun` now treats a CERTIFIED
+  run as live: a certified day answers 409 `run_already_exists` (detail: the run and its status, and that superseding
+  is the way) instead of starting a second run beside the certificate. Concurrent starts serialise on the index; the
+  loser is retried once so an idempotent retry (same correlation id) gets the winner's run back and a genuine duplicate
+  gets the 409. `SupersedeRun` locks the old run (`FOR UPDATE`), retires it first, inserts the successor, then links
+  `superseded_by_run_id` (the index forbids the successor while the old run is live); a retry with the same correlation
+  id returns the same successor and writes no second event; a FAILED run answers 409 `run_invalid_transition`.
+  **Deliberate deviation from the tracker row:** supersede still accepts any live status, not only CERTIFIED. The
+  tests and the in-flight "restart this run" path use it that way, and restricting it removes an operator path with no
+  replacement; the restriction belongs with the governed supersede (BR-17h: approval, period check, audit record).
+  Migration: pre-flight counts account-days that already hold more than one live run, names the first 10 and stops
+  with a pointer to the runbook, changing no data (a person decides which run is authoritative); transactional,
+  `lock_timeout` 10 s, `CREATE UNIQUE INDEX IF NOT EXISTS` (not `CONCURRENTLY`: golang-migrate runs files in a
+  transaction), down drops the index only. Runbook with the read-only pre-flight query and the retire-the-extra-run
+  steps: `docs/runbooks/br17b-one-live-run.md`. Verification: raw SQL as the runtime role (6 refused, 4 allowed
+  cases), a mutation check that drops the index, 20 concurrent starts (different correlations: 1 run and 19
+  conflicts; one correlation: every caller gets the same run), 12 concurrent supersedes (1 successor), a mixed
+  start/supersede storm (one live run, no other error), idempotent supersede replay, the migration pre-flight, rollback
+  and re-apply; 1 handler test.
+
 ## C. Duplication vs. genuine difference
 
 ### C1. Where this service duplicates a pattern another service solved better
