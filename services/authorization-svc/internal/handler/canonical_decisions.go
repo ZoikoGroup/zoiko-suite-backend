@@ -295,7 +295,15 @@ func (h *Handler) evaluateDecisionLayers(ctx context.Context, in evalContext, ev
 	// ── Layer 3.1: Break-Glass Emergency Session ──────────────────────────────
 	if bg := sess.breakGlass; bg != nil {
 		allHeldActions = append(allHeldActions, bg.RequestedActions...)
-		if !granted && contains(bg.RequestedActions, in.ActionType) {
+		if contains(bg.RequestedActions, in.ActionType) {
+			// The caller named a live session that covers this action, so the
+			// decision is made under it (§14: commands in a break-glass session
+			// are tagged BREAK_GLASS with the session and incident), even when a
+			// standing grant would also allow it. Emergency acts (policy-svc's
+			// emergency suspension) accept only a decision whose basis is the
+			// named session; reporting the standing grant instead meant anyone
+			// who also held the permission could never act in an emergency.
+			// The standing grant stays in MatchedGrants.
 			granted = true
 			basis = fmt.Sprintf("break_glass:session=%s:incident=%s", bg.SessionID, bg.IncidentID)
 			res.MatchedGrants = append(res.MatchedGrants, basis)
