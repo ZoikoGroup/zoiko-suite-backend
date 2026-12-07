@@ -4361,6 +4361,9 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.workforce-console.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # Mandatory onboarding prerequisite (AT-10, D04): identity and eligibility is read here.
+      COMPLIANCE_SERVICE_URL: "http://workforce-compliance-svc:8118"
+      ELIGIBILITY_PRINCIPAL_ID: "workforce-console-svc"
     depends_on:
       postgres:
         condition: service_healthy

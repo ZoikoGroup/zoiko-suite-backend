@@ -24,6 +24,12 @@ type Config struct {
 	AuthzMTLSURL             string
 	MTLSManagementServiceURL string
 
+	// ComplianceServiceURL is where the mandatory "identity and eligibility"
+	// onboarding prerequisite (AT-10) is read. EligibilityPrincipalID is the
+	// service identity the read is made as.
+	ComplianceServiceURL   string
+	EligibilityPrincipalID string
+
 	OTELExporterEndpoint string
 }
 
@@ -71,8 +77,10 @@ func Load() (*Config, error) {
 			GroupID: env("KAFKA_GROUP_ID", "workforce-console-svc"),
 			Topic:   env("KAFKA_EVENTS_TOPIC", "zoiko.workforcecon.events"),
 		},
-		AuthZServiceURL:      env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
-		OTELExporterEndpoint: env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
+		AuthZServiceURL:        env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
+		ComplianceServiceURL:   env("COMPLIANCE_SERVICE_URL", "http://workforce-compliance-svc:8118"),
+		EligibilityPrincipalID: env("ELIGIBILITY_PRINCIPAL_ID", "workforce-console-svc"),
+		OTELExporterEndpoint:   env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
 
 		AuthzMTLSEnabled:         env("AUTHZ_MTLS_ENABLED", "false") == "true",
 		AuthzMTLSURL:             env("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),

@@ -25,6 +25,7 @@ import (
 
 	"zoiko.io/workforce-console-svc/internal/config"
 	"zoiko.io/workforce-console-svc/internal/domain"
+	"zoiko.io/workforce-console-svc/internal/eligibility"
 	svcenvelope "zoiko.io/workforce-console-svc/internal/envelope"
 	"zoiko.io/workforce-console-svc/internal/handler"
 	"zoiko.io/workforce-console-svc/internal/health"
@@ -284,7 +285,8 @@ func main() {
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
 	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
 
-	h := handler.New(pgStore, authzClient, log).WithHandoffs(pgStore)
+	h := handler.New(pgStore, authzClient, log).WithHandoffs(pgStore).
+		WithEligibility(eligibility.New(cfg.ComplianceServiceURL, cfg.EligibilityPrincipalID, nil))
 	handler.RegisterRoutes(r, h)
 
 	// Events are written to the outbox in the same transaction as each change;

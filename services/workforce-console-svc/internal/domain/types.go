@@ -249,6 +249,11 @@ var (
 	ErrTerminal           = errorString("the action is in a final state")
 	ErrIdempotencyReuse   = errorString("idempotency key was already used for a different command")
 
+	// Mandatory onboarding prerequisite (AT-10, decision D04): identity and
+	// eligibility. The texts are fixed: they never carry an alert, a name or a finding.
+	ErrPrerequisitesUnmet       = errorString("a mandatory onboarding prerequisite is not met: the worker has an open work-eligibility alert")
+	ErrPrerequisitesUnavailable = errorString("the onboarding prerequisites could not be checked, so nothing was changed")
+
 	ErrAuthorizationDenied     = errorString("authorization denied for workforce action")
 	ErrAuthzServiceUnavailable = errorString("authorization-svc unavailable")
 	ErrIdentityMissing         = errorString("caller identity missing")
@@ -292,4 +297,17 @@ func Guard(a Action, actor string, req TransitionRequest) ([]string, error) {
 // IsConflict reports the errors that map to HTTP 409.
 func IsConflict(err error) bool {
 	return errors.Is(err, ErrVersionConflict) || errors.Is(err, ErrInvalidTransition) || errors.Is(err, ErrTerminal)
+}
+
+// NeedsEligibilityCheck says whether moving a to next is guarded by the
+// mandatory "identity and eligibility" prerequisite (spec AT-10, owner decision
+// D04, 7 Dec 2026): an onboarding action that names an employee may not be
+// submitted for review or completed while that worker has an open
+// work-eligibility alert. Both moves are guarded: an alert can be raised
+// between submission and verification, and completion must not pass it.
+// Cancelling, blocking and reopening are never held by it.
+func NeedsEligibilityCheck(a Action, next State) bool {
+	return a.ActionType == TypeOnboarding &&
+		a.EmployeeID != nil && *a.EmployeeID != "" &&
+		(next == StateWaitingReview || next == StateCompleted)
 }

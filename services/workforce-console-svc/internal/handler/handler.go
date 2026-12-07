@@ -36,11 +36,12 @@ type AuthZClient interface {
 }
 
 type Handler struct {
-	store    Store
-	handoffs HandoffStore
-	authz    AuthZClient
-	log      *zap.Logger
-	now      func() time.Time
+	store       Store
+	handoffs    HandoffStore
+	eligibility EligibilityChecker
+	authz       AuthZClient
+	log         *zap.Logger
+	now         func() time.Time
 }
 
 func New(s Store, a AuthZClient, log *zap.Logger) *Handler {
@@ -442,6 +443,11 @@ func (h *Handler) TransitionAction(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principal, a.LegalEntityID, domain.RequiredAction(a.State, req.NextState)); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	// Mandatory onboarding prerequisite (AT-10, D04), after authorization and
+	// before anything is recorded.
+	if !h.checkEligibility(w, r, a, req.NextState, meta.CorrelationID) {
 		return
 	}
 	res, err := h.store.Transition(r.Context(), a.ActionID, req, meta)

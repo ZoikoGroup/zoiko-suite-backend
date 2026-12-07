@@ -62,6 +62,42 @@ payroll-run-svc serves these on its `/metrics` (Prometheus):
 
 Verified live on 7 Dec 2026: after one real handoff the counters read accepted 1, rejected 2 (a rejection and its retry), and the stuck gauges read 0.
 
+## Mandatory onboarding prerequisite: identity and eligibility (built 7 Dec 2026; AT-10, decision D04)
+
+Of the four onboarding items D04 made mandatory, this is the one the stack can read, so it is the one enforced.
+
+| Spec | What | Evidence |
+|---|---|---|
+| AT-10 | An ONBOARDING action that names an employee cannot be submitted for review (IN_PROGRESS to WAITING_REVIEW) or completed (to COMPLETED) while that worker has an open work-eligibility alert. Refused `422 prerequisites_unmet`; nothing is recorded. Starting, blocking, reopening and cancelling are never held. Both guarded moves are checked because an alert can be raised between submission and verification. | domain, handler, live |
+| Fail closed | If workforce-compliance-svc cannot be read the move is refused `503 prerequisites_unavailable`. Unknown is never "met". | handler, client tests; live run refused the move with the service stopped |
+| 09 privacy | The refusal bodies are fixed text. The compliance read returns a count to the handler; no alert, category, message or name is passed on or logged. | handler test |
+
+Implementation: `internal/eligibility` (HTTP read of `GET /v1/compliance/alerts?legal_entity_id=`, made as the service identity `workforce-console-svc`, filtered to the worker, unresolved, category matching WORK_AUTH|VISA|RIGHT_TO_WORK|I9|ELIGIB), `handler/eligibility.go` (the guard, after authorization and before the store), `domain.NeedsEligibilityCheck`. Config: `COMPLIANCE_SERVICE_URL`, `ELIGIBILITY_PRINCIPAL_ID` (set in compose). Verified: `WF_LIVE=1 npx vitest run lib/api/workforce.prereq.live.test.ts` (frontend; plants and resolves a real alert via `docker exec`).
+
+Limits, stated plainly:
+- **The check is not in the locking transaction.** It runs just before the move, so an alert raised in that gap is missed for that one move. The second check at completion narrows it; it does not close it.
+- **The category rule exists twice** (this service and the console's checklist). The server is the authority; the console only labels.
+- **workforce-compliance-svc's `GET /v1/compliance/alerts` makes no authorization check at all** (it only filters by entity). That predates this work and I did not change it; it is why this read needs no grant. It is worth fixing in that service.
+- Only registered onboarding actions are guarded. A derived row that is not in the register has no transition to guard.
+- The other three mandatory items are not enforced (see the list below).
+
+## D04 decisions (Yash, 7 Dec 2026) and what they leave open
+
+Decision D04 is "manager/delegate decision matrix, escalation deadlines and exceptions" (HR/Policy). Answered:
+
+| Question | Decision |
+|---|---|
+| Who may decide a pending leave request | The line manager **or** an HR specialist (manager for direct reports; HR within their entity). |
+| Source of a delegate's authority (AT-07) | authorization-svc delegated authorities (scoped by entity, period and action type). No second HR-held list. |
+| Escalation of an undecided leave request | **Before the leave starts**: escalate when the start date is near. The number of working days before the start was **not** given. |
+| Mandatory onboarding items (AT-10) | All four: identity & eligibility clear, contract documents, policy acknowledgement, payroll handoff acknowledged. |
+
+**Not yet buildable, found while applying them (only the identity and eligibility item above is built):**
+- **"Payroll handoff acknowledged" cannot be a pre-completion block.** The handoff is only offered once the action is COMPLETED, so requiring it before completion is circular. It is either a post-completion item ("onboarding fully closed") or the handoff rule has to change.
+- **Contract documents and policy acknowledgement have no source the console reads.** The decision says they are mandatory, not which service holds them.
+- **Escalation needs the number of working days before the start**, and who it escalates to.
+- **"Line manager" cannot be resolved to a person.** employee-master-svc records `manager_employee_id`, but nothing links an employee to a signed-in principal, so "this approver is the employee's line manager" cannot be computed (same gap as the separation-of-duties line).
+
 ## Not built (needs an owner decision or another service)
 
 - **Onboarding checklist items** (AT-10): the console reads "Not read here" for contract documents, policy acknowledgement and payroll handoff. Needs D02 and D04 (what counts as mandatory per entity or country).
