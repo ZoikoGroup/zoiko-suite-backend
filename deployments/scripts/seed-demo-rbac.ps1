@@ -2232,6 +2232,97 @@ foreach ($p in @($PRINCIPAL_ID, $APPROVER_ID)) {
     }
 }
 
+# Tenants & Entities console e2e (tests/e2e/console/tenants.spec.ts, tests 4-5).
+# tenant-entity-registry-svc authorizes an entity change AT the entity it changes,
+# and the approval of a legal-name change there too (profile.amend.approve), so
+# the demo grants on the demo entity do not reach the spec's E2E entity. Console
+# Demo Operator cannot be granted there: it carries iam.* actions, so the grant
+# waits for an approver holding iam.assignment.approve_privileged AT that entity,
+# and nobody does. These two roles carry no iam.* action (no approver needed) and
+# only what the two steps use, split maker / checker. The user approved them on
+# 7 Dec 2026. Scoped to that one entity.
+$TENANTS_E2E_ENTITY = "01a1d3c1-c448-7cea-a5fd-c0d38da43dc2"   # E2E Jurisdiction Holdings f671dc70 (tenant 1111...)
+$TENANTS_E2E_ROLES = @(
+    @{
+        RoleId     = "5eed0000-0000-4000-8000-00000000a021"
+        Code       = "TENANTS_E2E_ENTITY_MAKER"
+        Name       = "Tenants e2e entity maker (one E2E entity)"
+        Principal  = $PRINCIPAL_ID
+        BundleCode = "TENANTS_E2E_ENTITY_MAKER"
+        Actions    = @("ENTITY_UPDATE", "ENTITY_PROFILE_AMEND", "APPROVAL_REQUEST_READ")
+    },
+    @{
+        RoleId     = "5eed0000-0000-4000-8000-00000000a022"
+        Code       = "TENANTS_E2E_ENTITY_CHECKER"
+        Name       = "Tenants e2e entity checker (one E2E entity)"
+        Principal  = $APPROVER_ID
+        BundleCode = "TENANTS_E2E_ENTITY_CHECKER"
+        Actions    = @("ENTITY_PROFILE_AMEND_APPROVE", "APPROVAL_REQUEST_READ")
+    }
+)
+
+foreach ($r in $TENANTS_E2E_ROLES) {
+    $roleMissing = @()
+    foreach ($action in $r.Actions) {
+        $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+            principal_id = $r.Principal; legal_entity_id = $TENANTS_E2E_ENTITY; action_type = $action
+        }
+        if ($probe.body.decision_outcome -ne "GRANTED") { $roleMissing += $action }
+    }
+    if ($roleMissing.Count -eq 0) {
+        Write-Host "$($r.Code): already granted to $($r.Principal)" -ForegroundColor Green
+        continue
+    }
+    Write-Host "$($r.Code): $($roleMissing.Count) grants missing" -ForegroundColor Yellow
+    Write-Host "role $($r.Code)" -NoNewline
+    try {
+        $role = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles" -Body @{
+            role_id                 = $r.RoleId
+            tenant_id               = $TENANT_ID
+            role_code               = $r.Code
+            role_name               = $r.Name
+            role_scope_type         = "LEGAL_ENTITY"
+            created_by_principal_id = $SEED_ADMIN_ID
+        }
+        Write-Host "  -> $($role.status)"
+    } catch {
+        Write-Host "  -> already exists, or could not be created; continuing to the bundle" -ForegroundColor DarkGray
+    }
+    $bundle = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$($r.RoleId)/permission-bundles" -Body @{
+        bundle_code       = $r.BundleCode
+        permitted_actions = $r.Actions
+    }
+    Write-Host "bundle $($r.BundleCode)  -> $($bundle.status) [$($bundle.body.permitted_actions -join ', ')]"
+    Add-Ref05Assignment -PrincipalId $r.Principal -RoleId $r.RoleId -Scope $TENANTS_E2E_ENTITY -Label "tenants e2e entity"
+}
+
+Write-Host "Verifying tenants e2e entity grants:" -ForegroundColor Cyan
+foreach ($r in $TENANTS_E2E_ROLES) {
+    foreach ($action in $r.Actions) {
+        $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+            principal_id = $r.Principal; legal_entity_id = $TENANTS_E2E_ENTITY; action_type = $action
+        }
+        if ($probe.body.decision_outcome -ne "GRANTED") {
+            $failed += "$action ($($r.Code) for $($r.Principal) on $TENANTS_E2E_ENTITY)"
+            Write-Host ("     {0,-38} {1,-30} -> {2}" -f $r.Principal, $action, $probe.body.decision_outcome) -ForegroundColor Red
+        } else {
+            Write-Host ("     {0,-38} {1,-30} -> GRANTED" -f $r.Principal, $action) -ForegroundColor Green
+        }
+    }
+}
+# Maker-checker stays split: the maker may not approve, the checker may not propose.
+foreach ($pair in @(@($PRINCIPAL_ID, "ENTITY_PROFILE_AMEND_APPROVE"), @($APPROVER_ID, "ENTITY_PROFILE_AMEND"))) {
+    $outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{
+        principal_id = $pair[0]; legal_entity_id = $TENANTS_E2E_ENTITY; action_type = $pair[1]
+    }).body.decision_outcome
+    if ($outcome -eq "GRANTED") {
+        $failed += "$($pair[0]) unexpectedly holds $($pair[1]) on $TENANTS_E2E_ENTITY"
+        Write-Host "     $($pair[0]) holds $($pair[1]) on the e2e entity -- too broad" -ForegroundColor Red
+    } else {
+        Write-Host "     $($pair[0]) does not hold $($pair[1]) on the e2e entity ($outcome)" -ForegroundColor Green
+    }
+}
+
 # IC-15: identity-context-svc provisioning operator must hold ROLE_MANAGE on the
 # demo legal entity (migration 000061 provisions it in every tenant).
 Write-Host "Verifying identity-context-svc provisioning operator (IC-15):" -ForegroundColor Cyan
