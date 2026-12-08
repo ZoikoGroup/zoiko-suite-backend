@@ -6,12 +6,43 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
 	"zoiko.io/contract-lifecycle-svc/internal/authz"
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/esign"
+	"zoiko.io/contract-lifecycle-svc/internal/middleware"
 )
+
+// SignatureEvidenceClient reads the signing state of a contract from the
+// e-signature service.
+type SignatureEvidenceClient interface {
+	ContractSignatureStatus(ctx context.Context, tenantID, principalID, legalEntityID, contractID string) (*esign.Status, error)
+}
+
+// gateInput is what the caller supplies to the gate besides the contract.
+type gateInput struct {
+	// Signatory is the platform principal signing for the entity.
+	Signatory string
+	// DocumentHash, when given, must equal the hash sealed in the completion
+	// evidence of the envelope that completed the contract.
+	DocumentHash string
+	// Principal is the authenticated caller, used to read the e-signature service.
+	Principal string
+}
+
+// WithSignatureEvidence wires the completed-signature check. When required is
+// true a contract with no completed envelope cannot be executed; when false the
+// check is reported as advisory and never blocks. It is advisory by default
+// because no e-signature provider adapter exists yet, so no envelope can reach
+// SIGNED and a blocking check would refuse every execution.
+func (h *Handler) WithSignatureEvidence(c SignatureEvidenceClient, required bool) *Handler {
+	h.esign = c
+	h.esignRequired = required
+	return h
+}
 
 // SignerAuthorityClient asks whether a named principal may sign a contract of
 // a given value for a legal entity. Implementations fail closed: any error that
@@ -49,9 +80,11 @@ func (h *Handler) WithSignerAuthority(c SignerAuthorityClient, requireLimit bool
 //	signatory_authority  the named signatory holds CONTRACT_SIGN and is within
 //	                     their authority limit for the contract value
 //
-// It does not yet confirm that a completed e-signature envelope exists for the
-// contract: esignature-integration-svc has no contract link and no provider.
-func (h *Handler) evaluateGate(ctx context.Context, c *domain.Contract, signatoryID string) *domain.ExecutionReadiness {
+//	signature_completed  an e-signature envelope bound to the contract is SIGNED
+//	                     with sealed completion evidence. Advisory (reported, not
+//	                     blocking) unless CONTRACT_REQUIRE_COMPLETED_SIGNATURE is on.
+func (h *Handler) evaluateGate(ctx context.Context, c *domain.Contract, in gateInput) *domain.ExecutionReadiness {
+	signatoryID := in.Signatory
 	out := &domain.ExecutionReadiness{ContractID: c.ContractID, SignatoryPrincipalID: signatoryID}
 
 	// 1. Approval.
@@ -80,13 +113,46 @@ func (h *Handler) evaluateGate(ctx context.Context, c *domain.Contract, signator
 	// 4. Signatory authority.
 	out.Checks = append(out.Checks, h.signatoryCheck(ctx, c, signatoryID))
 
+	// 5. Completed e-signature (advisory unless enforcement is configured).
+	out.Checks = append(out.Checks, h.signatureCheck(ctx, c, in))
+
 	out.Ready = true
 	for _, ck := range out.Checks {
-		if ck.Status != domain.CheckPass {
+		if ck.Status != domain.CheckPass && !ck.Advisory {
 			out.Ready = false
 		}
 	}
 	return out
+}
+
+// signatureCheck reads whether a completed signing envelope is bound to the
+// contract. It is advisory unless h.esignRequired. The check passes only on
+// SIGNED plus sealed completion evidence; a document hash supplied by the
+// caller must match the hash sealed in that evidence.
+func (h *Handler) signatureCheck(ctx context.Context, c *domain.Contract, in gateInput) domain.ExecutionCheck {
+	ck := domain.ExecutionCheck{Code: domain.CheckSignatureCompleted, Advisory: !h.esignRequired}
+	if h.esign == nil {
+		ck.Status, ck.Detail = domain.CheckUnavailable, "no e-signature service is configured"
+		return ck
+	}
+	st, err := h.esign.ContractSignatureStatus(ctx, middleware.GetTenantID(ctx), in.Principal, c.LegalEntityID, c.ContractID)
+	if err != nil {
+		ck.Status, ck.Detail = domain.CheckUnavailable, "the e-signature service could not be reached, so completion could not be confirmed"
+		return ck
+	}
+	done := st.CompletedEnvelope()
+	if done == nil {
+		ck.Status = domain.CheckBlocked
+		ck.Detail = fmt.Sprintf("no completed e-signature envelope is bound to this contract (%d envelope(s) found)", len(st.Envelopes))
+		return ck
+	}
+	if in.DocumentHash != "" && !strings.EqualFold(in.DocumentHash, done.CompletedArtifactHash) {
+		ck.Status = domain.CheckBlocked
+		ck.Detail = "document_hash does not match the hash sealed in the completion evidence"
+		return ck
+	}
+	ck.Status = domain.CheckPass
+	return ck
 }
 
 func (h *Handler) deviationCheck(ctx context.Context, contractID string) domain.ExecutionCheck {
@@ -167,7 +233,16 @@ func (h *Handler) ExecutionReadiness(w http.ResponseWriter, r *http.Request) {
 		h.writeLifecycleErr(w, "failed to get contract", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, h.evaluateGate(r.Context(), c, r.URL.Query().Get("signatory_principal_id")))
+	hash, err := domain.NormalizeDocumentHash(r.URL.Query().Get("document_hash"))
+	if err != nil {
+		writeCoded(w, http.StatusBadRequest, "invalid_document_hash", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, h.evaluateGate(r.Context(), c, gateInput{
+		Signatory:    r.URL.Query().Get("signatory_principal_id"),
+		DocumentHash: hash,
+		Principal:    r.Header.Get("X-Principal-Id"),
+	}))
 }
 
 // RaiseDeviation records a departure from standard clause language against a

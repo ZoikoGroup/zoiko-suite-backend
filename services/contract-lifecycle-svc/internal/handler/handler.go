@@ -54,6 +54,10 @@ type Handler struct {
 	// WithSignerAuthority. Nil means the gate cannot pass.
 	signer             SignerAuthorityClient
 	signerRequireLimit bool
+	// esign reads whether a signing envelope bound to the contract completed;
+	// esignRequired makes that check block execution rather than only report.
+	esign         SignatureEvidenceClient
+	esignRequired bool
 }
 
 // New creates a new Handler. Events are not published from here: each store
@@ -411,7 +415,9 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 		h.writeLifecycleErr(w, "failed to record contract execution", domain.ErrSignatureNotSent)
 		return
 	}
-	if gate := h.evaluateGate(r.Context(), existing, req.SignatoryPrincipalID); !gate.Ready {
+	if gate := h.evaluateGate(r.Context(), existing, gateInput{
+		Signatory: req.SignatoryPrincipalID, DocumentHash: req.DocumentHash, Principal: principalID,
+	}); !gate.Ready {
 		writeGateRefusal(w, gate)
 		return
 	}

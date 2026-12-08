@@ -38,6 +38,15 @@ type Config struct {
 	// absence of a limit. Set CONTRACT_SIGNER_REQUIRE_AUTHORITY_LIMIT=false only
 	// where authority limits are not yet configured.
 	SignerRequireAuthorityLimit bool
+
+	// ESignatureServiceURL is esignature-integration-svc, read for the
+	// signature_completed gate check.
+	ESignatureServiceURL string
+	// RequireCompletedSignature makes that check block execution. OFF by default:
+	// no e-signature provider adapter exists yet, so no envelope can reach SIGNED
+	// and turning it on would refuse every execution. Set
+	// CONTRACT_REQUIRE_COMPLETED_SIGNATURE=true once a provider is live.
+	RequireCompletedSignature bool
 }
 
 func Load() (*Config, error) {
@@ -67,6 +76,9 @@ func Load() (*Config, error) {
 		MTLSBootstrapTokenPath:   os.Getenv("MTLS_BOOTSTRAP_TOKEN_PATH"),
 
 		SignerRequireAuthorityLimit: getEnvOrDefault("CONTRACT_SIGNER_REQUIRE_AUTHORITY_LIMIT", "true") != "false",
+
+		ESignatureServiceURL:      getEnvOrDefault("ESIGNATURE_SERVICE_URL", "http://esignature-integration-svc:8148"),
+		RequireCompletedSignature: getEnvOrDefault("CONTRACT_REQUIRE_COMPLETED_SIGNATURE", "false") == "true",
 	}, nil
 }
 

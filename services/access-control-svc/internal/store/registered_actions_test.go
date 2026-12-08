@@ -212,6 +212,9 @@ var registeredActionMigrations = []struct {
 		"CONTRACT_DEVIATION_RAISE": "STANDARD",
 		"CONTRACT_DEVIATION_CLEAR": "STANDARD",
 	}},
+	{"000068_register_completion_evidence_read", "esignature-integration-svc", map[string]string{
+		"COMPLETION_EVIDENCE_READ": "STANDARD",
+	}},
 	{"000060_register_signatory_office_actions", "workflow-svc", map[string]string{
 		"SIGNATORY_SIGN_AS_DIRECTOR":          "HIGH",
 		"SIGNATORY_SIGN_AS_CFO":               "HIGH",

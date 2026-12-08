@@ -20,6 +20,7 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/config"
 	svcenvelope "zoiko.io/contract-lifecycle-svc/internal/envelope"
 	"zoiko.io/contract-lifecycle-svc/internal/events"
+	"zoiko.io/contract-lifecycle-svc/internal/esign"
 	"zoiko.io/contract-lifecycle-svc/internal/governancelog"
 	"zoiko.io/contract-lifecycle-svc/internal/handler"
 	"zoiko.io/contract-lifecycle-svc/internal/health"
@@ -98,7 +99,8 @@ func main() {
 	}
 
 	h := handler.New(pgStore, authzClient, governanceLogClient, logger).
-		WithSignerAuthority(authzClient, cfg.SignerRequireAuthorityLimit)
+		WithSignerAuthority(authzClient, cfg.SignerRequireAuthorityLimit).
+		WithSignatureEvidence(esign.NewClient(cfg.ESignatureServiceURL), cfg.RequireCompletedSignature)
 
 	// Transactional outbox relay: delivers the events each store write
 	// committed into outbox_events, retrying until Kafka accepts them.
