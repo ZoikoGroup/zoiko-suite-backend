@@ -213,11 +213,14 @@ func (s *PgStore) CreateContract(ctx context.Context, c *domain.Contract, a Audi
 		INSERT INTO contracts
 			(contract_id, tenant_id, legal_entity_id, contract_type, title, description,
 			 counterparty_id, counterparty_name, status, signature_status, version, effective_from, effective_to,
-			 currency, total_value, created_by, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+			 currency, total_value, created_by, created_at, updated_at,
+			 jurisdiction, template_id, auto_renew, renewal_notice_days)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
+		        NULLIF($19,''), NULLIF($20,''), $21, $22)`,
 		c.ContractID, c.TenantID, c.LegalEntityID, string(c.ContractType), c.Title, c.Description,
 		c.CounterpartyID, c.CounterpartyName, string(c.Status), string(c.SignatureStatus), c.Version, c.EffectiveFrom, c.EffectiveTo,
 		c.Currency, c.TotalValue, c.CreatedBy, c.CreatedAt, c.UpdatedAt,
+		c.Jurisdiction, c.TemplateID, c.AutoRenew, c.RenewalNoticeDays,
 	)
 	if err != nil {
 		return fmt.Errorf("insert contract: %w", err)
@@ -254,7 +257,8 @@ func (s *PgStore) GetContract(ctx context.Context, id string) (*domain.Contract,
 		       effective_at, amended_at, amended_by, renewed_at, renewed_by,
 		       terminated_at, terminated_by, termination_note,
 		       currency, total_value, document_vault_id, governance_decision_id, created_by, created_at, updated_at,
-		       execution_recorded_by
+		       execution_recorded_by,
+		       COALESCE(jurisdiction,''), COALESCE(template_id,''), document_hash, auto_renew, renewal_notice_days
 		FROM contracts WHERE contract_id = $1 AND tenant_id = $2`,
 		id, middleware.GetTenantID(ctx),
 	).Scan(
@@ -266,6 +270,7 @@ func (s *PgStore) GetContract(ctx context.Context, id string) (*domain.Contract,
 		&c.TerminatedAt, &c.TerminatedBy, &c.TerminationNote,
 		&c.Currency, &c.TotalValue, &c.DocumentVaultID, &c.GovernanceDecisionID, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
 		&c.ExecutionRecordedBy,
+		&c.Jurisdiction, &c.TemplateID, &c.DocumentHash, &c.AutoRenew, &c.RenewalNoticeDays,
 	)
 	if err != nil {
 		if errorsIs(err, pgx.ErrNoRows) {
@@ -319,7 +324,8 @@ func (s *PgStore) ListContracts(ctx context.Context, f domain.ContractFilter) ([
 		       effective_at, amended_at, amended_by, renewed_at, renewed_by,
 		       terminated_at, terminated_by, termination_note,
 		       currency, total_value, document_vault_id, governance_decision_id, created_by, created_at, updated_at,
-		       execution_recorded_by
+		       execution_recorded_by,
+		       COALESCE(jurisdiction,''), COALESCE(template_id,''), document_hash, auto_renew, renewal_notice_days
 		FROM contracts c
 		WHERE `+where+fmt.Sprintf(`
 		ORDER BY c.created_at DESC, c.contract_id
@@ -344,6 +350,7 @@ func (s *PgStore) ListContracts(ctx context.Context, f domain.ContractFilter) ([
 			&c.TerminatedAt, &c.TerminatedBy, &c.TerminationNote,
 			&c.Currency, &c.TotalValue, &c.DocumentVaultID, &c.GovernanceDecisionID, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
 			&c.ExecutionRecordedBy,
+		&c.Jurisdiction, &c.TemplateID, &c.DocumentHash, &c.AutoRenew, &c.RenewalNoticeDays,
 		); err != nil {
 			return nil, 0, err
 		}
@@ -395,11 +402,14 @@ func (s *PgStore) UpdateContract(ctx context.Context, c *domain.Contract, change
 	_, err = tx.Exec(ctx, `
 		UPDATE contracts
 		SET title=$1, description=$2, counterparty_name=$3, effective_to=$4,
-		    currency=$5, total_value=$6, version=$7, updated_at=$8
+		    currency=$5, total_value=$6, version=$7, updated_at=$8,
+		    jurisdiction=NULLIF($11,''), template_id=NULLIF($12,''),
+		    auto_renew=$13, renewal_notice_days=$14
 		WHERE contract_id=$9 AND tenant_id=$10`,
 		c.Title, c.Description, c.CounterpartyName, c.EffectiveTo,
 		c.Currency, c.TotalValue, c.Version, c.UpdatedAt, c.ContractID,
 		middleware.GetTenantID(ctx),
+		c.Jurisdiction, c.TemplateID, c.AutoRenew, c.RenewalNoticeDays,
 	)
 	if err != nil {
 		return fmt.Errorf("update contract: %w", err)
@@ -429,7 +439,8 @@ func (s *PgStore) lockContract(ctx context.Context, tx pgx.Tx, id string) (*doma
 		       effective_at, amended_at, amended_by, renewed_at, renewed_by,
 		       terminated_at, terminated_by, termination_note,
 		       currency, total_value, document_vault_id, governance_decision_id, created_by, created_at, updated_at,
-		       execution_recorded_by
+		       execution_recorded_by,
+		       COALESCE(jurisdiction,''), COALESCE(template_id,''), document_hash, auto_renew, renewal_notice_days
 		FROM contracts WHERE contract_id = $1 AND tenant_id = $2 FOR UPDATE`,
 		id, middleware.GetTenantID(ctx),
 	).Scan(
@@ -441,6 +452,7 @@ func (s *PgStore) lockContract(ctx context.Context, tx pgx.Tx, id string) (*doma
 		&c.TerminatedAt, &c.TerminatedBy, &c.TerminationNote,
 		&c.Currency, &c.TotalValue, &c.DocumentVaultID, &c.GovernanceDecisionID, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
 		&c.ExecutionRecordedBy,
+		&c.Jurisdiction, &c.TemplateID, &c.DocumentHash, &c.AutoRenew, &c.RenewalNoticeDays,
 	)
 	if err != nil {
 		if errorsIs(err, pgx.ErrNoRows) {
@@ -648,16 +660,22 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 	recordedBy := a.ActorID
 	c.ExecutionRecordedBy = &recordedBy
 	c.DocumentVaultID = req.DocumentVaultID
+	if req.DocumentHash != "" {
+		h := req.DocumentHash
+		c.DocumentHash = &h
+	}
 	c.UpdatedAt = now
 	c.Version++
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE contracts
 		SET status=$1, signature_status=$2, executed_at=$3, effective_at=$4, signed_by=$5,
-		    document_vault_id=$6, version=$7, updated_at=$8, execution_recorded_by=$11
+		    document_vault_id=$6, version=$7, updated_at=$8, execution_recorded_by=$11,
+		    document_hash=$12
 		WHERE contract_id=$9 AND tenant_id=$10`,
 		string(c.Status), string(c.SignatureStatus), c.ExecutedAt, c.EffectiveAt, c.SignedBy,
 		c.DocumentVaultID, c.Version, c.UpdatedAt, id, middleware.GetTenantID(ctx), c.ExecutionRecordedBy,
+		c.DocumentHash,
 	); err != nil {
 		return nil, err
 	}

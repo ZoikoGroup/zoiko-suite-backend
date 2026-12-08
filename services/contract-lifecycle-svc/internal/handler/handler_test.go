@@ -151,6 +151,10 @@ func (s *stubStore) RecordExecution(_ context.Context, id string, req *domain.Re
 	c.Status = domain.ContractStatusEffective
 	c.SignatureStatus = domain.SignatureStatusCompleted
 	c.SignedBy = &req.SignedBy
+	if req.DocumentHash != "" {
+		h := req.DocumentHash
+		c.DocumentHash = &h
+	}
 	return c, nil
 }
 

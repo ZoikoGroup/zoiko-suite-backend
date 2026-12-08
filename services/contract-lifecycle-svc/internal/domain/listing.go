@@ -14,6 +14,8 @@ type ContractFilter struct {
 	Statuses        []ContractStatus
 	SignatureStatus []SignatureStatus
 	ContractType    ContractType
+	// Jurisdiction is an exact (normalised) match on the governing-law code.
+	Jurisdiction string
 	// Query matches title or counterparty name, case-insensitively.
 	Query string
 	// RenewalWithinDays keeps contracts whose effective_to falls between today

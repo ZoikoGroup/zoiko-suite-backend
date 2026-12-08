@@ -1,0 +1,10 @@
+BEGIN;
+DROP INDEX IF EXISTS idx_contracts_jurisdiction;
+ALTER TABLE contracts DROP CONSTRAINT IF EXISTS contracts_renewal_notice_days_check;
+ALTER TABLE contracts DROP CONSTRAINT IF EXISTS contracts_document_hash_check;
+ALTER TABLE contracts DROP COLUMN IF EXISTS renewal_notice_days;
+ALTER TABLE contracts DROP COLUMN IF EXISTS auto_renew;
+ALTER TABLE contracts DROP COLUMN IF EXISTS document_hash;
+ALTER TABLE contracts DROP COLUMN IF EXISTS template_id;
+ALTER TABLE contracts DROP COLUMN IF EXISTS jurisdiction;
+COMMIT;

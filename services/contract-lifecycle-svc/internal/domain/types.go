@@ -129,7 +129,16 @@ type Contract struct {
 	TotalValue           float64    `json:"total_value"`
 	DocumentVaultID      *string    `json:"document_vault_id,omitempty"`
 	GovernanceDecisionID *string    `json:"governance_decision_id,omitempty"`
-	CreatedBy            string     `json:"created_by"`
+	// Jurisdiction is the governing-law code (e.g. GB, US-DE); TemplateID is the
+	// clause-template-svc template the contract was drafted from (opaque).
+	Jurisdiction string `json:"jurisdiction,omitempty"`
+	TemplateID   string `json:"template_id,omitempty"`
+	// DocumentHash is the sha256 (hex) of the executed document, recorded with
+	// DocumentVaultID at execution. Caller-supplied evidence; not re-verified.
+	DocumentHash      *string `json:"document_hash,omitempty"`
+	AutoRenew         bool    `json:"auto_renew"`
+	RenewalNoticeDays *int    `json:"renewal_notice_days,omitempty"`
+	CreatedBy         string  `json:"created_by"`
 	CreatedAt            time.Time  `json:"created_at"`
 	UpdatedAt            time.Time  `json:"updated_at"`
 }
@@ -164,6 +173,10 @@ type CreateContractRequest struct {
 	Currency         string       `json:"currency"`
 	TotalValue       float64      `json:"total_value"`
 	CreatedBy        string       `json:"created_by"`
+	Jurisdiction      string `json:"jurisdiction,omitempty"`
+	TemplateID        string `json:"template_id,omitempty"`
+	AutoRenew         bool   `json:"auto_renew,omitempty"`
+	RenewalNoticeDays *int   `json:"renewal_notice_days,omitempty"`
 }
 
 type UpdateContractRequest struct {
@@ -175,6 +188,11 @@ type UpdateContractRequest struct {
 	TotalValue       float64 `json:"total_value,omitempty"`
 	ChangeSummary    string  `json:"change_summary"`
 	UpdatedBy        string  `json:"updated_by"`
+	// Pointers so an explicit false / 0 is distinguishable from "not sent".
+	Jurisdiction      string `json:"jurisdiction,omitempty"`
+	TemplateID        string `json:"template_id,omitempty"`
+	AutoRenew         *bool  `json:"auto_renew,omitempty"`
+	RenewalNoticeDays *int   `json:"renewal_notice_days,omitempty"`
 }
 
 type SubmitReviewRequest struct {
@@ -209,6 +227,9 @@ type RecordExecutionRequest struct {
 	// without it.
 	SignatoryPrincipalID string  `json:"signatory_principal_id"`
 	DocumentVaultID      *string `json:"document_vault_id,omitempty"`
+	// DocumentHash is the sha256 hex of the executed document; it requires
+	// DocumentVaultID.
+	DocumentHash string `json:"document_hash,omitempty"`
 }
 
 type AmendContractRequest struct {

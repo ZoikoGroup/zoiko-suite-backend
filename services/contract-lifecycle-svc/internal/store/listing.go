@@ -50,6 +50,9 @@ func contractWhere(f domain.ContractFilter, tenantID string) (string, []any) {
 	if f.ContractType != "" {
 		conds = append(conds, "c.contract_type = "+next(string(f.ContractType)))
 	}
+	if f.Jurisdiction != "" {
+		conds = append(conds, "c.jurisdiction = "+next(f.Jurisdiction))
+	}
 	if q := strings.TrimSpace(f.Query); q != "" {
 		p := next("%" + escapeLike(q) + "%")
 		conds = append(conds, "(c.title ILIKE "+p+" OR c.counterparty_name ILIKE "+p+")")

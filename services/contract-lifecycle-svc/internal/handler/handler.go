@@ -105,6 +105,17 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	jurisdiction, err := domain.NormalizeJurisdiction(req.Jurisdiction)
+	if err != nil {
+		writeCoded(w, http.StatusBadRequest, "invalid_jurisdiction", err.Error())
+		return
+	}
+	req.Jurisdiction = jurisdiction
+	if err := domain.ValidateRenewalNotice(req.RenewalNoticeDays); err != nil {
+		writeCoded(w, http.StatusBadRequest, "invalid_renewal_notice_days", err.Error())
+		return
+	}
+
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
 		return
@@ -130,6 +141,11 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 		Currency:         req.Currency,
 		TotalValue:       req.TotalValue,
 		CreatedBy:        principalID,
+
+		Jurisdiction:      req.Jurisdiction,
+		TemplateID:        req.TemplateID,
+		AutoRenew:         req.AutoRenew,
+		RenewalNoticeDays: req.RenewalNoticeDays,
 	}
 
 	if err := h.store.CreateContract(r.Context(), c, auditOf(r, principalID)); err != nil {
@@ -201,6 +217,27 @@ func (h *Handler) UpdateContract(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.TotalValue > 0 {
 		existing.TotalValue = req.TotalValue
+	}
+	if req.Jurisdiction != "" {
+		j, err := domain.NormalizeJurisdiction(req.Jurisdiction)
+		if err != nil {
+			writeCoded(w, http.StatusBadRequest, "invalid_jurisdiction", err.Error())
+			return
+		}
+		existing.Jurisdiction = j
+	}
+	if req.TemplateID != "" {
+		existing.TemplateID = req.TemplateID
+	}
+	if req.AutoRenew != nil {
+		existing.AutoRenew = *req.AutoRenew
+	}
+	if req.RenewalNoticeDays != nil {
+		if err := domain.ValidateRenewalNotice(req.RenewalNoticeDays); err != nil {
+			writeCoded(w, http.StatusBadRequest, "invalid_renewal_notice_days", err.Error())
+			return
+		}
+		existing.RenewalNoticeDays = req.RenewalNoticeDays
 	}
 
 	if err := h.store.UpdateContract(r.Context(), existing, req.ChangeSummary, auditOf(r, principalID)); err != nil {
@@ -337,6 +374,17 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 			"signatory_principal_id is required: execution is refused without a named signatory whose authority can be checked")
 		return
 	}
+
+	hash, err := domain.NormalizeDocumentHash(req.DocumentHash)
+	if err != nil {
+		writeCoded(w, http.StatusBadRequest, "invalid_document_hash", err.Error())
+		return
+	}
+	if hash != "" && (req.DocumentVaultID == nil || *req.DocumentVaultID == "") {
+		writeCoded(w, http.StatusBadRequest, "document_hash_needs_vault", domain.ErrDocumentHashNeedsVault.Error())
+		return
+	}
+	req.DocumentHash = hash
 
 	existing, err := h.store.GetContract(r.Context(), id)
 	if err != nil {

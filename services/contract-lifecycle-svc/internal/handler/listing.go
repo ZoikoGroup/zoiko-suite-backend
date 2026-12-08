@@ -88,6 +88,14 @@ func parseContractFilter(w http.ResponseWriter, r *http.Request) (domain.Contrac
 		}
 		f.ContractType = ct
 	}
+	if j := q.Get("jurisdiction"); j != "" {
+		nj, err := domain.NormalizeJurisdiction(j)
+		if err != nil {
+			writeCoded(w, http.StatusBadRequest, "invalid_jurisdiction", err.Error())
+			return f, false
+		}
+		f.Jurisdiction = nj
+	}
 	var ok bool
 	if f.RenewalWithinDays, ok = intParam(w, r, "renewal_within_days"); !ok {
 		return f, false
