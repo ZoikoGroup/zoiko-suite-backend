@@ -389,51 +389,6 @@ func (s *PgStore) GetRequest(ctx context.Context, requestID string) (*domain.Pur
 	return r, nil
 }
 
-// ListRequests returns purchase requests matching the given filter
-// (tenant_id is required; the others are optional). Lines are included.
-func (s *PgStore) ListRequests(ctx context.Context, filter domain.ListRequestsFilter) ([]domain.PurchaseRequest, error) {
-	var out []domain.PurchaseRequest
-	status := ""
-	if filter.Status != "" {
-		status = string(domain.NormalizeStatus(filter.Status))
-	}
-	err := s.withRLS(ctx, filter.TenantID, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT `+hdrCols+`
-			FROM purchase_requests
-			WHERE tenant_id = $1
-			  AND ($2 = '' OR legal_entity_id::text = $2)
-			  AND ($3 = '' OR status = $3)
-			ORDER BY created_at DESC
-		`, filter.TenantID, filter.LegalEntityID, status)
-		if err != nil {
-			return mapPgError(err)
-		}
-		var heads []*domain.PurchaseRequest
-		for rows.Next() {
-			r, err := scanHeader(rows)
-			if err != nil {
-				rows.Close()
-				return err
-			}
-			heads = append(heads, r)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		for _, h := range heads {
-			h.Lines, err = s.loadLines(ctx, tx, h.TenantID, h.RequestID)
-			if err != nil {
-				return err
-			}
-			out = append(out, *h)
-		}
-		return nil
-	})
-	return out, err
-}
-
 // GetHistory returns a requisition's append-only history, oldest first.
 func (s *PgStore) GetHistory(ctx context.Context, requestID string) ([]domain.HistoryEntry, error) {
 	tenantID := svcmiddleware.TenantFromContext(ctx)

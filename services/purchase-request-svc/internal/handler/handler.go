@@ -43,6 +43,10 @@ type Store interface {
 	CreateRequest(ctx context.Context, r *domain.PurchaseRequest) (created bool, err error)
 	GetRequest(ctx context.Context, requestID string) (*domain.PurchaseRequest, error)
 	ListRequests(ctx context.Context, filter domain.ListRequestsFilter) ([]domain.PurchaseRequest, error)
+	// ListRequestsPage is ListRequests plus the number of matches ignoring Limit/Offset.
+	ListRequestsPage(ctx context.Context, filter domain.ListRequestsFilter) ([]domain.PurchaseRequest, int, error)
+	// SummarizeRequests is the tiles aggregate for the tenant.
+	SummarizeRequests(ctx context.Context, tenantID, legalEntityID string, approvalThreshold float64, expiryWindowDays int, now time.Time) (*domain.RequestSummary, error)
 	GetHistory(ctx context.Context, requestID string) ([]domain.HistoryEntry, error)
 	Apply(ctx context.Context, t store.Transition) (*domain.PurchaseRequest, error)
 	AmendRequest(ctx context.Context, a store.Amendment) (*domain.PurchaseRequest, bool, error)
@@ -115,6 +119,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/purchase-requests", func(r chi.Router) {
 		r.Post("/", h.CreateRequest)
 		r.Get("/", h.ListRequests)
+		r.Get("/summary", h.RequestsSummary)
 		r.Get("/{request_id}", h.GetRequest)
 		r.Get("/{request_id}/approval-status", h.GetApprovalStatus)
 		r.Get("/{request_id}/available-actions", h.GetAvailableActions)
@@ -352,55 +357,6 @@ func (h *Handler) GetRequest(w http.ResponseWriter, r *http.Request) {
 	if pr, ok := h.loadForRead(w, r); ok {
 		writeJSON(w, http.StatusOK, pr)
 	}
-}
-
-// ListRequests returns the caller's own tenant's register.
-//
-// The scope comes from the verified X-Tenant-Id header. It used to come from
-// ?tenant_id=, which the store both filtered on AND set app.tenant_id from — so
-// `?tenant_id=<any-uuid>` returned that tenant's entire register.
-func (h *Handler) ListRequests(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := h.requireTenant(w, r)
-	if !ok {
-		return
-	}
-	q := r.URL.Query()
-	if claimed := q.Get("tenant_id"); claimed != "" && claimed != tenantID {
-		writeError(w, http.StatusForbidden, "tenant_scope_mismatch", domain.ErrTenantScopeMismatch.Error())
-		return
-	}
-	if status := q.Get("status"); status != "" && !domain.ValidRequestStatus(status) {
-		writeError(w, http.StatusBadRequest, "invalid_field", "status is not a recognised purchase request status")
-		return
-	}
-	// legal_entity_id is compared as `legal_entity_id::text = $n`, so a
-	// malformed value would silently match nothing. Refused here instead.
-	legalEntityID := q.Get("legal_entity_id")
-	if legalEntityID != "" && !isUUID(legalEntityID) {
-		writeError(w, http.StatusBadRequest, "invalid_field", "legal_entity_id must be a UUID")
-		return
-	}
-	scope := legalEntityID
-	if scope == "" {
-		scope = tenantID
-	}
-	if !h.authorizeRead(w, r, scope) {
-		return
-	}
-	filter := domain.ListRequestsFilter{TenantID: tenantID, LegalEntityID: legalEntityID, Status: q.Get("status")}
-	list, err := h.store.ListRequests(r.Context(), filter)
-	if err != nil {
-		if errors.Is(err, domain.ErrInvalidIdentifier) {
-			writeError(w, http.StatusBadRequest, "invalid_field", "tenant scope must be a UUID")
-			return
-		}
-		h.writeStoreErr(w, "ListRequests", err)
-		return
-	}
-	if list == nil {
-		list = []domain.PurchaseRequest{}
-	}
-	writeJSON(w, http.StatusOK, list)
 }
 
 // GET /{id}/approval-status
