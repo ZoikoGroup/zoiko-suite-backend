@@ -279,6 +279,11 @@ func (s *PgStore) decideGroup(ctx context.Context, tx pgx.Tx, tenantID, groupID,
 	if err != nil {
 		return nil, err
 	}
+	// BR-13: the caller decides the version of the group they read (If-Match), under the row lock. Before the
+	// state checks: a group that was already decided is a stale read (412), not an invalid transition.
+	if err := domain.CheckExpectedVersion(ctx, g.Version); err != nil {
+		return nil, err
+	}
 	from, lineFrom := domain.MatchGroupProposed, "PENDING_CONFIRMATION"
 	if to == domain.MatchGroupReversed {
 		from, lineFrom = domain.MatchGroupConfirmed, "MATCHED"

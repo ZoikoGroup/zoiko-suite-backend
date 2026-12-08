@@ -181,6 +181,10 @@ func (s *PgStore) DecideReconcilingItem(ctx context.Context, tenantID, itemID, p
 		if item.Status == target && item.DecidedByPrincipal != nil && *item.DecidedByPrincipal == principalID {
 			return nil // idempotent repeat
 		}
+		// BR-13: the caller decides the version of the item they read (If-Match), under the row lock.
+		if err := domain.CheckExpectedVersion(ctx, int64(item.Version)); err != nil {
+			return err
+		}
 		if item.Status != domain.ReconcilingItemPendingApproval {
 			return domain.ErrReconcilingItemInvalidTransition
 		}

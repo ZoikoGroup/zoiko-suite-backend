@@ -1250,7 +1250,28 @@ unchanged by this fix.
   that check leaves); the sequence orders a group birth, a confirm, a reversal, an approval, a certification and a
   clearing strictly; the RFC 8785 encoder has its own unit tests; migration rollback and re-apply; one handler test.
   Not done: the manifest content, hash and retention still need Evidence, Finance Controls and Platform Architecture;
-  the legacy certificate (`run_id` NULL) is exempt; there is no purge. Runbook: `docs/runbooks/br17e-certificate-manifests.md`.
+  the legacy certificate (`run_id` NULL) is exempt; there is no purge. Runbook: `docs/runbooks/br17e-certificate-manifests.md`. (The down migration was made non-destructive afterwards: B47.)
+
+- **B47. Expected-version / ETag on the certification commands (BR-13, part; migration `000032`) and a
+  non-destructive rollback of `000031`.** Required by ZS-API-001 A-08/§10, ZS-SVC-E-001 §4 and ZS-CONTROL-001 §25, not an
+  engineering choice. `version` on `reconciliation_runs` and `bank_match_groups` (items already had one), advanced by
+  a BEFORE UPDATE trigger on any real change so no caller or raw writer can set it. `ETag` is `"<version>"` on every
+  GET and command response; `If-Match` is required on run freeze/certify/reperform/bind-policy, group
+  confirm/reject/reverse and item approve/reject (428 missing; 412 malformed, weak, list, `*` or stale). The store
+  compares under the row lock, after the idempotent-replay path (a retry whose version has since moved still gets the
+  original result). The expected version travels in the context (`domain.WithExpectedVersion`) so internal flows and
+  the many existing callers are unchanged. A weak or wildcard validator is refused (RFC 9110 strong comparison; `*`
+  would defeat the guard). **Also:** `000031`'s down migration no longer drops the manifests (ZS-QA-001 §18:
+  "No rollback plan may depend on deleting posted/regulated records"; CONTROL inv 13): it renames them
+  `reconciliation_certificate_manifests_retained`, keeps them append-only with a trigger, keeps the sequence columns
+  and the sequence, removes only behaviour; the up migration renames the table back. Not done (tracked): the
+  protected-field fingerprint, the durable `Idempotency-Key` header, and expected version on single-line commands.
+  Verification: the version advances only by real changes and cannot be forged (as the runtime role); stale and
+  future versions refused on certify, supersede, freeze, bind-policy, group decision and item decision, each leaving
+  nothing written; replays succeed; 8 racing certifiers with one version make one certificate; a second reviewer who
+  read the old version is told 412, not "invalid transition"; every protected route is behind If-Match and the
+  append-only creates are not; migration rollback and re-apply for both migrations, including a manifest issued before
+  the rollback being readable and still immutable while retained. Runbook: `docs/runbooks/br13-expected-version.md`.
 
 ## C. Duplication vs. genuine difference
 

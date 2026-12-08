@@ -54,10 +54,12 @@
 
 ## Rollback
 
-`000031_certificate_manifests.down.sql` drops the manifests, the stamp columns and the sequence. **That deletes
-evidence**: take a backup of `reconciliation_certificate_manifests` first if any certificate has been issued
-since the up migration. Certificates, groups and items are untouched. After a rollback, run-based certificates
-are accepted without a manifest again.
+`000031_certificate_manifests.down.sql` keeps the evidence: the manifests are renamed
+`reconciliation_certificate_manifests_retained` and stay append-only (a trigger refuses UPDATE and DELETE); the
+evidence-sequence columns and the sequence stay. It removes behaviour only (the stamping triggers, the deferred
+"certificate needs its manifest" check, the manifest guards). Applying `000031` again renames the table back, so a down
+then up loses nothing. While rolled back, decisions are no longer numbered or clocked by the database and a certificate
+can be written without a manifest.
 
 ## Limits (tracked, not hidden)
 

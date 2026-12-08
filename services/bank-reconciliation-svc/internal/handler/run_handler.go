@@ -83,6 +83,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 		h.writeStoreErr(w, "GetRun", err)
 		return
 	}
+	setETag(w, run.Version)
 	writeJSON(w, http.StatusOK, run)
 }
 
@@ -211,7 +212,16 @@ func (h *Handler) FreezePopulation(w http.ResponseWriter, r *http.Request) {
 	if !created {
 		status = http.StatusOK
 	}
+	h.setRunETag(w, r, tenantID, runID)
 	writeJSON(w, status, pop)
+}
+
+// setRunETag sets the run's current version as the ETag of a command response (best effort: a failed read just
+// leaves the header off, and the client takes the ETag from the next GET).
+func (h *Handler) setRunETag(w http.ResponseWriter, r *http.Request, tenantID, runID string) {
+	if run, err := h.store.GetRun(r.Context(), tenantID, runID); err == nil && run != nil {
+		setETag(w, run.Version)
+	}
 }
 
 // writeFreezeErr maps a freeze failure. The BOOK side fails closed: an
@@ -423,6 +433,7 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 	if !created {
 		status = http.StatusOK
 	}
+	h.setRunETag(w, r, tenantID, runID)
 	writeJSON(w, status, cert)
 }
 
@@ -494,6 +505,7 @@ func (h *Handler) ReperformRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	setETag(w, newRun.Version)
 	writeJSON(w, http.StatusCreated, newRun)
 }
 
@@ -680,6 +692,7 @@ func (h *Handler) BindPolicy(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	setETag(w, run.Version)
 	writeJSON(w, http.StatusOK, run)
 }
 

@@ -204,9 +204,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/", h.ListMatchGroups)
 		r.Post("/", h.ProposeMatchGroup)
 		r.Get("/{match_group_id}", h.GetMatchGroup)
-		r.Post("/{match_group_id}/confirm", h.ConfirmMatchGroup)
-		r.Post("/{match_group_id}/reject", h.RejectMatchGroup)
-		r.Post("/{match_group_id}/reverse", h.ReverseMatchGroup)
+		r.Post("/{match_group_id}/confirm", ifMatch(h.ConfirmMatchGroup))
+		r.Post("/{match_group_id}/reject", ifMatch(h.RejectMatchGroup))
+		r.Post("/{match_group_id}/reverse", ifMatch(h.ReverseMatchGroup))
 	})
 
 	// Reconciliation run lifecycle.
@@ -214,14 +214,14 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/", h.StartRun)
 		r.Get("/period-status", h.GetPeriodReconciliationStatus)
 		r.Get("/{run_id}", h.GetRun)
-		r.Post("/{run_id}/freeze", h.FreezePopulation)
+		r.Post("/{run_id}/freeze", ifMatch(h.FreezePopulation))
 		r.Get("/{run_id}/population", h.GetRunPopulation)
 		r.Get("/{run_id}/balance-proof", h.GetRunBalanceProof)
 		r.Get("/{run_id}/certificate-manifest", h.GetCertificateManifest)
-		r.Post("/{run_id}/certify", h.CertifyRun)
-		r.Post("/{run_id}/reperform", h.ReperformRun)
+		r.Post("/{run_id}/certify", ifMatch(h.CertifyRun))
+		r.Post("/{run_id}/reperform", ifMatch(h.ReperformRun))
 		r.Post("/{run_id}/auto-match", h.RunAutomaticMatching)
-		r.Post("/{run_id}/bind-policy", h.BindPolicy)
+		r.Post("/{run_id}/bind-policy", ifMatch(h.BindPolicy))
 		r.Post("/{run_id}/reconciling-items", h.DeclareReconcilingItem)
 		r.Get("/{run_id}/reconciling-items", h.ListRunReconcilingItems)
 	})
@@ -230,8 +230,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/reconciling-items", func(r chi.Router) {
 		r.Get("/", h.ListBankAccountReconcilingItems)
 		r.Get("/{id}", h.GetReconcilingItem)
-		r.Post("/{id}/approve", h.ApproveReconcilingItem)
-		r.Post("/{id}/reject", h.RejectReconcilingItem)
+		r.Post("/{id}/approve", ifMatch(h.ApproveReconcilingItem))
+		r.Post("/{id}/reject", ifMatch(h.RejectReconcilingItem))
 	})
 
 	// Tolerance/materiality policies.
@@ -907,6 +907,9 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, op string, err error) {
 		writeError(w, http.StatusConflict, "stale_proposal", err.Error())
 	// BR-17c: another transaction holds the account lock (a certification, freeze, start or supersede is running),
 	// or a trigger found it held. Nothing was written; retrying shortly succeeds.
+	// BR-13: the caller's If-Match is not the current version (ZS-API-001 §10).
+	case errors.Is(err, domain.ErrStaleVersion):
+		writeError(w, http.StatusPreconditionFailed, "stale_version", err.Error())
 	case errors.Is(err, domain.ErrReconciliationBusy):
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusServiceUnavailable, "reconciliation_busy", err.Error())
@@ -1031,6 +1034,9 @@ func (h *Handler) handleTransitionErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "stale_proposal", err.Error())
 	// BR-17c: another transaction holds the account lock (a certification, freeze, start or supersede is running),
 	// or a trigger found it held. Nothing was written; retrying shortly succeeds.
+	// BR-13: the caller's If-Match is not the current version (ZS-API-001 §10).
+	case errors.Is(err, domain.ErrStaleVersion):
+		writeError(w, http.StatusPreconditionFailed, "stale_version", err.Error())
 	case errors.Is(err, domain.ErrReconciliationBusy):
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusServiceUnavailable, "reconciliation_busy", err.Error())

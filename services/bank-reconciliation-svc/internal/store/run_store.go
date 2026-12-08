@@ -32,7 +32,7 @@ func scanRun(row interface{ Scan(...any) error }, r *domain.ReconciliationRun) e
 		&r.CertifiedByPrincipalID, &r.CertifiedAt,
 		&r.SupersededByRunID, &r.PriorRunID,
 		&r.CreatedByPrincipalID, &r.CreatedAt, &r.UpdatedAt, &r.CorrelationID,
-		&r.GLCashAccountCode,
+		&r.GLCashAccountCode, &r.Version,
 	); err != nil {
 		return err
 	}
@@ -48,7 +48,7 @@ const runSelectColumns = `
 	certified_by_principal_id, certified_at,
 	superseded_by_run_id, prior_run_id,
 	created_by_principal_id, created_at, updated_at, correlation_id,
-	gl_cash_account_code
+	gl_cash_account_code, version
 `
 
 func scanPolicy(row interface{ Scan(...any) error }, p *domain.ReconciliationPolicy) error {
@@ -282,6 +282,11 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 			return nil
 		}
 
+		// BR-13: the caller freezes the version of the run they read (If-Match). After the idempotent replay
+		// above, which must still answer a retry whose version has since moved.
+		if err := domain.CheckExpectedVersion(ctx, run.Version); err != nil {
+			return err
+		}
 		if run.Status != domain.RunStatusDraft {
 			return domain.ErrRunInvalidTransition
 		}
@@ -933,11 +938,16 @@ func (s *PgStore) BindPolicy(ctx context.Context, tenantID, runID, policyID stri
 		}
 		// BR-11a: a run is governed only by its own entity's policy.
 		var runEntity string
-		if err := tx.QueryRow(ctx, `SELECT legal_entity_id::text FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2`,
-			runID, tenantID).Scan(&runEntity); err != nil {
+		var runVersion int64
+		if err := tx.QueryRow(ctx, `SELECT legal_entity_id::text, version FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2 FOR UPDATE`,
+			runID, tenantID).Scan(&runEntity, &runVersion); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.ErrRunNotFound
 			}
+			return err
+		}
+		// BR-13: the caller binds a policy to the version of the run they read (If-Match), under the row lock.
+		if err := domain.CheckExpectedVersion(ctx, runVersion); err != nil {
 			return err
 		}
 		if runEntity != policyEntity {
@@ -1017,6 +1027,12 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			}
 			created = false
 			return nil
+		}
+
+		// 2b. BR-13: the caller certifies the version of the run they read (If-Match), under the row lock.
+		// After the idempotent replay above, which must still answer a retry whose version has since moved.
+		if err := domain.CheckExpectedVersion(ctx, run.Version); err != nil {
+			return err
 		}
 
 		// 3. Validate state: must be RUNNING, EXCEPTIONS_OPEN, or READY_FOR_CERTIFICATION.
@@ -1426,6 +1442,11 @@ func (s *PgStore) SupersedeRun(ctx context.Context, tenantID, existingRunID, pri
 			// A FAILED run is not live: there is nothing to supersede, and a successor would start a day
 			// that StartRun can already start.
 			return domain.ErrRunInvalidTransition
+		}
+
+		// 1b. BR-13: the caller supersedes the version of the run they read (If-Match), under the row lock.
+		if err := domain.CheckExpectedVersion(ctx, existing.Version); err != nil {
+			return err
 		}
 
 		// 2. Retire the existing run FIRST (BR-17b): the one-live-run index forbids the successor while

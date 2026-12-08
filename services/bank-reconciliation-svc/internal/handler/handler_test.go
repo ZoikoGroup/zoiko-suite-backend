@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -611,6 +612,7 @@ func doRequestAs(r chi.Router, method, path string, body any, principalID, tenan
 	}
 	req := httptest.NewRequest(method, path, &buf)
 	req.Header.Set("Content-Type", "application/json")
+	addIfMatch(req)
 	if principalID != "" {
 		req.Header.Set("X-Principal-Id", principalID)
 	}
@@ -622,11 +624,23 @@ func doRequestAs(r chi.Router, method, path string, body any, principalID, tenan
 	return rec
 }
 
+// ifMatchCommands are the commands on an existing aggregate (BR-13): they require If-Match. The stub stores do not
+// track versions, so the shared helpers send a well-formed one; the tests of the precondition itself (if_match_test.go)
+// build their own requests.
+var ifMatchCommands = regexp.MustCompile(`^/v1/(reconciliation-runs/[^/]+/(freeze|certify|reperform|bind-policy)|match-groups/[^/]+/(confirm|reject|reverse)|reconciling-items/[^/]+/(approve|reject))$`)
+
+func addIfMatch(req *http.Request) {
+	if req.Method == http.MethodPost && ifMatchCommands.MatchString(req.URL.Path) {
+		req.Header.Set("If-Match", `"1"`)
+	}
+}
+
 // doRawRequest sends a body verbatim, so a test can send JSON that the Go
 // request type cannot express — an unrecognised field, for instance.
 func doRawRequest(r chi.Router, method, path, body, principalID, tenantID string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	addIfMatch(req)
 	if principalID != "" {
 		req.Header.Set("X-Principal-Id", principalID)
 	}

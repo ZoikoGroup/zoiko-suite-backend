@@ -487,56 +487,83 @@ func TestEvidenceSequence_AndTheClockCannotBeSuppliedByACaller(t *testing.T) {
 
 // ── 5. the migration ─────────────────────────────────────────────────────────
 
-func TestManifestMigration_RollbackAndReapply(t *testing.T) {
+// The rollback keeps the evidence (ZS-QA-001 §18, ZS-CONTROL-001 inv 13): the manifests stay, append-only, under a
+// retained name; the sequence columns stay; only behaviour is removed. Applying the migration again restores them.
+func TestManifestMigration_RollbackKeepsTheEvidenceAndReapplyRestoresIt(t *testing.T) {
 	ctx := context.Background()
 	up, down := readMigrationFile(t, "000031_certificate_manifests.up.sql"), readMigrationFile(t, "000031_certificate_manifests.down.sql")
 	// Recreating the sequence loses its grants; production restores them with ALTER DEFAULT PRIVILEGES
-	// (create-app-roles.sh), the test role of this package needs the same.
+	// (create-app-roles.sh), the test role of this package needs the same. The down keeps the sequence, so this is
+	// belt and braces.
 	regrant := func() {
 		_, err := testPool.Exec(ctx, `DO $do$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'bankrec_evidence_app') THEN
 			GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO bankrec_evidence_app; END IF; END $do$`)
 		require.NoError(t, err)
 	}
 	t.Cleanup(func() { _, _ = testPool.Exec(ctx, up); regrant() })
-	present := func() (table bool, cols, trg int) {
-		require.NoError(t, testPool.QueryRow(ctx, `SELECT to_regclass('reconciliation_certificate_manifests') IS NOT NULL`).Scan(&table))
-		require.NoError(t, testPool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND
-			((table_name = 'bank_match_groups' AND column_name IN ('decided_seq', 'reversed_seq'))
-			 OR (table_name = 'reconciling_items' AND column_name IN ('decided_seq', 'cleared_seq'))
-			 OR (table_name = 'reconciliation_certificates' AND column_name = 'evidence_cutoff_seq'))`).Scan(&cols))
-		require.NoError(t, testPool.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgname IN ('trg_stamp_group_evidence', 'trg_stamp_item_evidence',
-			'trg_stamp_certificate', 'trg_guard_certificate_manifest', 'trg_certificate_requires_manifest')`).Scan(&trg))
+	exists := func(name string) (b bool) {
+		require.NoError(t, testPool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, name).Scan(&b))
 		return
 	}
-	table, cols, trg := present()
-	require.True(t, table)
-	require.Equal(t, 5, cols)
-	require.Equal(t, 5, trg)
+	count := func(q string) (n int) {
+		require.NoError(t, testPool.QueryRow(ctx, q).Scan(&n))
+		return
+	}
+	const behaviour = `SELECT count(*) FROM pg_trigger WHERE tgname IN ('trg_stamp_group_evidence', 'trg_stamp_item_evidence',
+		'trg_stamp_certificate', 'trg_guard_certificate_manifest', 'trg_certificate_requires_manifest')`
+	const columns = `SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND
+		((table_name = 'bank_match_groups' AND column_name IN ('decided_seq', 'reversed_seq'))
+		 OR (table_name = 'reconciling_items' AND column_name IN ('decided_seq', 'cleared_seq'))
+		 OR (table_name = 'reconciliation_certificates' AND column_name = 'evidence_cutoff_seq'))`
+	require.True(t, exists("reconciliation_certificate_manifests"))
+	require.Equal(t, 5, count(behaviour))
+	require.Equal(t, 5, count(columns))
 
-	_, err := testPool.Exec(ctx, down)
+	// A real certificate and its manifest, issued before the rollback.
+	sc, _, _ := certifyWithApprovedCheque(t)
+	before, err := testStore.GetCertificateManifest(ctx, sc.tenantID, sc.run.RunID)
+	require.NoError(t, err)
+
+	_, err = testPool.Exec(ctx, down)
 	require.NoError(t, err, "the down migration runs cleanly")
-	table, cols, trg = present()
-	require.False(t, table)
-	require.Zero(t, cols)
-	require.Zero(t, trg)
-	var seqExists bool
-	require.NoError(t, testPool.QueryRow(ctx, `SELECT to_regclass('bankrec_evidence_seq') IS NOT NULL`).Scan(&seqExists))
-	require.False(t, seqExists)
+	require.False(t, exists("reconciliation_certificate_manifests"), "the live name is gone")
+	require.True(t, exists("reconciliation_certificate_manifests_retained"), "but the table is kept")
+	require.Zero(t, count(behaviour), "the stamping and guard behaviour is removed")
+	require.Equal(t, 5, count(columns), "the recorded sequence values are kept")
+	require.True(t, exists("bankrec_evidence_seq"), "and so is the sequence")
+	var kept int
+	require.NoError(t, testPool.QueryRow(ctx, `SELECT count(*) FROM reconciliation_certificate_manifests_retained WHERE run_id = $1`, sc.run.RunID).Scan(&kept))
+	require.Equal(t, 1, kept, "the manifest issued before the rollback is still there")
+
+	t.Run("the retained evidence is still append-only", func(t *testing.T) {
+		_, err := testPool.Exec(ctx, `UPDATE reconciliation_certificate_manifests_retained SET schema_version = schema_version WHERE run_id = $1`, sc.run.RunID)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "append-only")
+		_, err = testPool.Exec(ctx, `DELETE FROM reconciliation_certificate_manifests_retained WHERE run_id = $1`, sc.run.RunID)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "append-only")
+	})
+	t.Run("running the down migration twice is harmless", func(t *testing.T) {
+		_, err := testPool.Exec(ctx, down)
+		require.NoError(t, err)
+		require.True(t, exists("reconciliation_certificate_manifests_retained"))
+	})
 
 	_, err = testPool.Exec(ctx, up)
 	require.NoError(t, err, "the up migration applies again")
 	_, err = testPool.Exec(ctx, up)
 	require.NoError(t, err, "and is re-runnable")
-	table, cols, trg = present()
-	require.True(t, table)
-	require.Equal(t, 5, cols)
-	require.Equal(t, 5, trg)
 	regrant()
-	// Works again end to end after the round trip.
-	_, _, err = func() (int, int, error) {
-		sc, _, _ := certifyWithApprovedCheque(t)
-		_, e := testStore.GetCertificateManifest(ctx, sc.tenantID, sc.run.RunID)
-		return 0, 0, e
-	}()
+	require.True(t, exists("reconciliation_certificate_manifests"))
+	require.False(t, exists("reconciliation_certificate_manifests_retained"), "the retained table was brought back, not duplicated")
+	require.Equal(t, 5, count(behaviour))
+	after, err := testStore.GetCertificateManifest(ctx, sc.tenantID, sc.run.RunID)
+	require.NoError(t, err, "the manifest issued before the rollback is readable again")
+	require.Equal(t, before.ManifestText, after.ManifestText)
+	require.Equal(t, before.ManifestSHA256, after.ManifestSHA256)
+
+	// And it works end to end again.
+	sc2, _, _ := certifyWithApprovedCheque(t)
+	_, err = testStore.GetCertificateManifest(ctx, sc2.tenantID, sc2.run.RunID)
 	require.NoError(t, err)
 }

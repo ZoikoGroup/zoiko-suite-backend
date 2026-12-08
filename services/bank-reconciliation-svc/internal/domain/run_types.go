@@ -51,6 +51,8 @@ type ReconciliationRun struct {
 	CreatedAt              time.Time  `json:"created_at"`
 	UpdatedAt              time.Time  `json:"updated_at"`
 	CorrelationID          string     `json:"correlation_id"`
+	// Version is the aggregate version the ETag carries (ZS-API-001 §10): advanced by the database on every change.
+	Version int64 `json:"version"`
 }
 
 type StartRunRequest struct {
@@ -321,6 +323,11 @@ var ErrStaleProposal = errorString("the automatic proposal belongs to a run that
 // that does not hold the exclusive account locks, or for a run in the wrong state. The service never does this; it
 // means a raw writer or a bug, and retrying cannot help.
 var ErrEvidenceInsertGuard = errorString("the write is not allowed for the run's state or without the account locks")
+
+// ErrStaleVersion: BR-13 (migration 000032). The caller's expected version (If-Match) is not the aggregate's
+// current version: something changed after they read it. Nothing was written; they must re-read and decide again.
+// HTTP 412 stale_version (ZS-API-001 §10).
+var ErrStaleVersion = errorString("the resource changed since it was read; re-read it and try again")
 
 // ErrReconciliationBusy: BR-17c (migration 000029). Another transaction holds the exclusive account lock (a run for this
 // account is being started, frozen, certified or superseded), or this one waited too long for it. Nothing was written;

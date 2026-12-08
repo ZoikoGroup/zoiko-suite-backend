@@ -133,6 +133,18 @@ ALTER TABLE reconciliation_certificates ADD CONSTRAINT certificates_cutoff_requi
     CHECK (run_id IS NULL OR evidence_cutoff_seq IS NOT NULL) NOT VALID;
 
 -- ── the manifest ────────────────────────────────────────────────────────────────────────────────────
+-- Re-applying after a rollback: the down migration keeps the manifests (renamed ..._retained, append-only);
+-- bring them back instead of creating an empty table beside them.
+DO $do$
+BEGIN
+    IF to_regclass('reconciliation_certificate_manifests') IS NULL
+       AND to_regclass('reconciliation_certificate_manifests_retained') IS NOT NULL THEN
+        DROP TRIGGER IF EXISTS trg_retained_manifests_immutable ON reconciliation_certificate_manifests_retained;
+        ALTER TABLE reconciliation_certificate_manifests_retained RENAME TO reconciliation_certificate_manifests;
+    END IF;
+END $do$;
+DROP FUNCTION IF EXISTS bankrec_reject_retained_change();
+
 CREATE TABLE IF NOT EXISTS reconciliation_certificate_manifests (
     certificate_id   UUID PRIMARY KEY REFERENCES reconciliation_certificates (certificate_id),
     tenant_id        UUID NOT NULL,

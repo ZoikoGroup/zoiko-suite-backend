@@ -99,6 +99,7 @@ func (h *Handler) decideReconcilingItem(w http.ResponseWriter, r *http.Request, 
 		h.writeReconcilingErr(w, "DecideReconcilingItem", err)
 		return
 	}
+	setETag(w, int64(item.Version))
 	writeJSON(w, http.StatusOK, item)
 }
 
@@ -121,6 +122,7 @@ func (h *Handler) GetReconcilingItem(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	setETag(w, int64(item.Version))
 	writeJSON(w, http.StatusOK, item)
 }
 
