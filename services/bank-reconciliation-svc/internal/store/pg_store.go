@@ -172,6 +172,13 @@ func mapPgError(err error) error {
 			if pgErr.ConstraintName == "certified_evidence_immutable" {
 				return domain.ErrCertifiedEvidenceImmutable
 			}
+			// BR-17g: migration 000028's guards.
+			switch pgErr.ConstraintName {
+			case "stale_automatic_proposal":
+				return domain.ErrStaleProposal
+			case "run_policy_frozen":
+				return domain.ErrRunPolicyFrozen
+			}
 			// BR-04a: migration 000025's triggers raise check_violation with a stable marker.
 			switch {
 			case strings.Contains(pgErr.Message, "matching_rule_backdated"):
@@ -820,7 +827,7 @@ func (s *PgStore) ConfirmMatch(ctx context.Context, tenantID, statementLineID, c
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrStatementLineNotFound
 		}
-		if errors.Is(err, domain.ErrInvalidTransition) || errors.Is(err, domain.ErrMatchSelfConfirmation) {
+		if errors.Is(err, domain.ErrInvalidTransition) || errors.Is(err, domain.ErrMatchSelfConfirmation) || errors.Is(err, domain.ErrStaleProposal) {
 			return nil, err
 		}
 		return nil, mapPgError(err)

@@ -898,6 +898,10 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, op string, err error) {
 	// the run's state, not an outage: retrying can't succeed, superseding the run is the way.
 	case errors.Is(err, domain.ErrCertifiedEvidenceImmutable):
 		writeError(w, http.StatusConflict, "certified_evidence_immutable", err.Error())
+	// BR-17g: an automatic proposal of a run that can no longer change (migration 000028). A conflict with
+	// the run's state: reject the proposal; the current run proposes again.
+	case errors.Is(err, domain.ErrStaleProposal):
+		writeError(w, http.StatusConflict, "stale_proposal", err.Error())
 	// BR-11a: the account-to-entity guard, wherever it fires (the store's own
 	// checks or migration 000021's trigger as the backstop).
 	case errors.Is(err, domain.ErrEntityScopeMismatch):
@@ -1013,6 +1017,10 @@ func (h *Handler) handleTransitionErr(w http.ResponseWriter, err error) {
 	// the run's state, not an outage: retrying can't succeed, superseding the run is the way.
 	case errors.Is(err, domain.ErrCertifiedEvidenceImmutable):
 		writeError(w, http.StatusConflict, "certified_evidence_immutable", err.Error())
+	// BR-17g: an automatic proposal of a run that can no longer change (migration 000028). A conflict with
+	// the run's state: reject the proposal; the current run proposes again.
+	case errors.Is(err, domain.ErrStaleProposal):
+		writeError(w, http.StatusConflict, "stale_proposal", err.Error())
 	case errors.Is(err, domain.ErrMatchGroupMissing):
 		h.log.Error("transition: match state inconsistent", zap.Error(err))
 		writeError(w, http.StatusConflict, "match_state_inconsistent", err.Error())

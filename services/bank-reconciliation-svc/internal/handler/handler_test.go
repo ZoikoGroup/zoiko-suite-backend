@@ -1372,6 +1372,34 @@ func TestBindPolicy_MissingPolicyID_Returns400(t *testing.T) {
 	}
 }
 
+// BR-17g: the single-line confirm reaches an automatic proposal too, and answers the same stable 409.
+func TestConfirmMatch_StaleProposal_Returns409(t *testing.T) {
+	s := newStubStore()
+	maker, j1 := "maker-1", "j1"
+	s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("600"),
+		Status: domain.StatementLineStatusPendingConfirmation, GLCashAccountCode: cashAcct(),
+		ProposedJournalID: &j1, ProposedByPrincipalID: &maker}
+	s.transitionErr = domain.ErrStaleProposal
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, twoJournals())
+	rec := doRequest(r, http.MethodPost, "/v1/statement-lines/l1/confirm-match", nil, "checker-1")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "stale_proposal") {
+		t.Fatalf("expected 409 stale_proposal, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// BR-17g: a policy frozen by the database answers like the service's own DRAFT-only refusal.
+func TestBindPolicy_FrozenRun_Returns409(t *testing.T) {
+	for _, err := range []error{domain.ErrRunInvalidTransition, domain.ErrRunPolicyFrozen} {
+		s := newStubStore()
+		s.bindPolicyErr = err
+		r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
+		rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/bind-policy", map[string]string{"policy_id": "pol-1"}, "principal-1")
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "run_invalid_transition") {
+			t.Fatalf("%v: expected 409 run_invalid_transition, got %d: %s", err, rec.Code, rec.Body.String())
+		}
+	}
+}
+
 func TestBindPolicy_Success_Returns200(t *testing.T) {
 	r := newRouter(newStubStore(), &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
 	rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/bind-policy", map[string]string{"policy_id": "pol-1"}, "principal-1")

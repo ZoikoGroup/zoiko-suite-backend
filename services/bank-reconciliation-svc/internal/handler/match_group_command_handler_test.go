@@ -265,6 +265,7 @@ func TestConfirmMatchGroup_Refusals(t *testing.T) {
 		"inconsistent lines": {proposedGroup(domain.MatchGroupProposed), domain.ErrMatchGroupMissing, 409, "match_state_inconsistent", "checker-1"},
 		"already confirmed":  {proposedGroup(domain.MatchGroupConfirmed), domain.ErrInvalidTransition, 422, "invalid_transition", "checker-1"},
 		"unknown group":      {nil, nil, 404, "match_group_not_found", "checker-1"},
+		"stale proposal":     {proposedGroup(domain.MatchGroupProposed), domain.ErrStaleProposal, 409, "stale_proposal", "checker-1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newStubStore()

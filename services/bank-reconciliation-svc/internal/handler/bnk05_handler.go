@@ -285,6 +285,10 @@ func (h *Handler) writeConfirmMatchErr(w http.ResponseWriter, err error) {
 	// the run's state, not an outage: retrying can't succeed, superseding the run is the way.
 	case errors.Is(err, domain.ErrCertifiedEvidenceImmutable):
 		writeError(w, http.StatusConflict, "certified_evidence_immutable", err.Error())
+	// BR-17g: an automatic proposal of a run that can no longer change (migration 000028). A conflict with
+	// the run's state: reject the proposal; the current run proposes again.
+	case errors.Is(err, domain.ErrStaleProposal):
+		writeError(w, http.StatusConflict, "stale_proposal", err.Error())
 	case errors.Is(err, domain.ErrMatchGroupMissing):
 		h.log.Error("ConfirmMatch: match state inconsistent", zap.Error(err))
 		writeError(w, http.StatusConflict, "match_state_inconsistent", err.Error())

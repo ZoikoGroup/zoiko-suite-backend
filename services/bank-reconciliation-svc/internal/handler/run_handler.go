@@ -649,7 +649,7 @@ func (h *Handler) BindPolicy(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "run_not_found", "")
 		case errors.Is(err, domain.ErrPolicyNotFound):
 			writeError(w, http.StatusNotFound, "policy_not_found", "")
-		case errors.Is(err, domain.ErrRunInvalidTransition):
+		case errors.Is(err, domain.ErrRunInvalidTransition), errors.Is(err, domain.ErrRunPolicyFrozen):
 			writeError(w, http.StatusConflict, "run_invalid_transition", "run must be in DRAFT status to bind a policy")
 		default:
 			h.writeStoreErr(w, "BindPolicy", err)

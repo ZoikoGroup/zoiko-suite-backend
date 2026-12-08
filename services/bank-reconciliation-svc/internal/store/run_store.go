@@ -1044,6 +1044,23 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 		// (ConfirmMatch); this is the run-level analogue, using the complete
 		// preparer set rather than only the matcher of the last line.
 		prepRows, err := tx.Query(ctx, `
+			WITH auto AS (
+				-- BR-17g: an automatic match belongs to this run's preparation when this run proposed it
+				-- OR when it touches a line of this run's population. Keying by run_id alone missed a
+				-- match carried over from a superseded run: its engine identity (recorded on the group,
+				-- and possibly not the configured one) was outside the successor's preparer set.
+				-- Any state counts, rejected and reversed included, as before.
+				SELECT g.proposed_by_principal_id AS proposer, g.executed_by_principal_id AS executor,
+				       g.decided_by_principal_id AS checker
+				FROM bank_match_groups g
+				WHERE g.tenant_id = $2::uuid AND g.method = 'AUTOMATIC'
+				  AND (g.run_id = $1 OR EXISTS (
+				        SELECT 1 FROM bank_match_group_bank_items bi
+				        JOIN reconciliation_population_lines pl
+				          ON pl.statement_line_id = bi.statement_line_id AND pl.tenant_id = bi.tenant_id
+				        WHERE bi.match_group_id = g.match_group_id AND bi.tenant_id = g.tenant_id
+				          AND pl.population_id = $3 AND pl.included = TRUE))
+			)
 			SELECT DISTINCT principal_id
 			FROM (
 				SELECT created_by_principal_id AS principal_id
@@ -1076,17 +1093,11 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				-- any state: the human preparer, the engine that executed it,
 				-- and the human checker of a proposal. Certification stays
 				-- attributable to someone who did none of it.
-				SELECT proposed_by_principal_id
-				FROM bank_match_groups
-				WHERE run_id = $1 AND tenant_id = $2::uuid AND method = 'AUTOMATIC'
+				SELECT proposer FROM auto
 				UNION
-				SELECT executed_by_principal_id
-				FROM bank_match_groups
-				WHERE run_id = $1 AND tenant_id = $2::uuid AND method = 'AUTOMATIC'
+				SELECT executor FROM auto
 				UNION
-				SELECT decided_by_principal_id
-				FROM bank_match_groups
-				WHERE run_id = $1 AND tenant_id = $2::uuid AND method = 'AUTOMATIC'
+				SELECT checker FROM auto
 			) p
 			WHERE principal_id IS NOT NULL AND principal_id <> ''
 		`, runID, tenantID, *run.PopulationID)

@@ -313,6 +313,14 @@ func CheckCertifierIndependence(actor string, preparers []string) error {
 // so it fires for any writer; the fix is to supersede the run, never to retry.
 var ErrCertifiedEvidenceImmutable = errorString("the record belongs to a certified reconciliation run and can't be changed; supersede the run to correct it")
 
+// ErrStaleProposal: BR-17g (migration 000028). An automatic match proposal belongs to a run that can no
+// longer change (superseded, failed, certified), so it can't be confirmed. Reject it; the current run proposes again.
+var ErrStaleProposal = errorString("the automatic proposal belongs to a run that can no longer change; reject it and let the current run propose again")
+
+// ErrRunPolicyFrozen: BR-17g (migration 000028). The database refused a change to the policy a run is judged
+// against because the run has left DRAFT.
+var ErrRunPolicyFrozen = errorString("the run's policy can't be changed once the run has left DRAFT")
+
 // Sentinel errors for the run model.
 var (
 	ErrRunNotFound                 = errorString("reconciliation run not found")

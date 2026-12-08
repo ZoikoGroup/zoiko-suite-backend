@@ -223,6 +223,12 @@ func (s *PgStore) transitionLineGroup(ctx context.Context, tx pgx.Tx, tenantID, 
 	if err != nil {
 		return err
 	}
+	// BR-17g: the single-line confirm reaches an automatic proposal through here too.
+	if to == domain.MatchGroupConfirmed {
+		if err := requireLiveRunForAutomaticConfirm(ctx, tx, tenantID, groupID); err != nil {
+			return err
+		}
+	}
 	now := time.Now().UTC()
 	var reasonArg any
 	if strings.TrimSpace(reason) != "" {

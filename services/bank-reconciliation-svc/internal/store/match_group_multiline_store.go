@@ -297,6 +297,13 @@ func (s *PgStore) decideGroup(ctx context.Context, tx pgx.Tx, tenantID, groupID,
 			(strings.TrimSpace(s.engineIdentity) != "" && strings.TrimSpace(s.engineIdentity) == actorID)) {
 		return nil, domain.ErrMatchSelfConfirmation
 	}
+	// BR-17g: an automatic proposal is confirmed only while its run can still change. Rejecting one stays
+	// allowed, so a checker can always clear a stale proposal.
+	if to == domain.MatchGroupConfirmed && g.Method == domain.MatchMethodAutomatic {
+		if err := requireLiveRunForAutomaticConfirm(ctx, tx, tenantID, groupID); err != nil {
+			return nil, err
+		}
+	}
 	for _, st := range statuses {
 		if st != lineFrom {
 			return nil, fmt.Errorf("%w (group %s: a line is %s, expected %s)", domain.ErrMatchGroupMissing, groupID, st, lineFrom)

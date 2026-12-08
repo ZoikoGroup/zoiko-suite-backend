@@ -1149,6 +1149,33 @@ unchanged by this fix.
   start/supersede storm (one live run, no other error), idempotent supersede replay, the migration pre-flight, rollback
   and re-apply; 1 handler test.
 
+- **B43. Stale automatic proposals, frozen run policy, preparer set (BR-17g, migration `000028`).**
+  (1) An AUTOMATIC proposal can be confirmed only while its run can still change (not DRAFT, CERTIFIED, SUPERSEDED or
+  FAILED, and not superseded_by anyone): the predicate that already limits where an automatic match is recorded
+  (`guard_automatic_match_run`). Both confirm paths (`decideGroup`, and `transitionLineGroup` behind the single-line
+  confirm) call `requireLiveRunForAutomaticConfirm`, which locks the run row `FOR SHARE` and answers
+  `ErrStaleProposal` (HTTP 409 `stale_proposal`); a supersede holds the row `FOR UPDATE`, so a racing confirm waits
+  and then finds the run retired. Confirms share the lock and never block each other. Reject stays allowed.
+  `guard_stale_automatic_confirm` (BEFORE UPDATE OF status, PROPOSED to CONFIRMED, AUTOMATIC) is the backstop for any
+  other writer (23514, `stale_automatic_proposal`). The pin cannot disagree with the group: its foreign key already
+  names the run's own (rule version, digest) and a pin is sealed once, so no pin check was added. The tracker's
+  "policy-binding" rule is `guard_run_policy_frozen`: the policy id and version and the four threshold columns are
+  immutable once OLD.status is not DRAFT (23514, `run_policy_frozen`, mapped to the existing 409
+  `run_invalid_transition` of bind-policy). Known cost of the share lock: a certification waits for confirms in
+  flight; a confirm holds it for one checker action, and BR-17c's account-day lock would replace it.
+  (2) The candidate defect in the tracker ("`CertifyRun`'s preparer set keys automatic groups by `run_id`") is
+  **verified and fixed**: with the old query, the preparer of a rejected automatic proposal of a superseded run, its
+  checker, and the engine identity recorded on it (rotated since) could certify the successor, whose population holds
+  the same lines. The set now takes every proposer, executor and checker of an automatic group that proposed on this
+  run or touches an included line of its population, in any state. That can refuse a certifier who prepared a match
+  of a superseded run's line; it is deliberate and consistent with how a manual match's preparer is already excluded.
+  Verification: confirm after supersede on both endpoints (nothing half-applied, reject still works), every run
+  status, manual groups untouched, a confirm that waits for an uncommitted supersede (and fails without the lock),
+  confirms not blocking each other, raw SQL as the runtime role with a mutation check, every policy column on every
+  non-DRAFT status plus the DRAFT cases, the certify defect reproduced against the old query, an unrelated group not
+  widening the set, migration rollback and re-apply; 3 handler tests. Runbook (with a read-only query for existing
+  stale proposals): `docs/runbooks/br17g-stale-proposals-and-policy-freeze.md`.
+
 ## C. Duplication vs. genuine difference
 
 ### C1. Where this service duplicates a pattern another service solved better
