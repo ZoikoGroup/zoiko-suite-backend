@@ -100,7 +100,13 @@ func actorOf(ctx context.Context) (string, error) {
 type Store interface {
 	CreateObligation(ctx context.Context, o *domain.Obligation) error
 	GetObligation(ctx context.Context, id string) (*domain.Obligation, error)
-	ListObligations(ctx context.Context, legalEntityID, status, sourceType string) ([]domain.Obligation, error)
+	// ListObligations returns one page matching the filter, soonest due first, and
+	// the total number matching (ignoring Limit/Offset).
+	ListObligations(ctx context.Context, f domain.ObligationFilter) ([]domain.Obligation, int, error)
+	// SummarizeObligations is the tiles aggregate; sourceID narrows it to one contract.
+	SummarizeObligations(ctx context.Context, legalEntityID, sourceID string, dueWindowDays int, now time.Time) (*domain.ObligationSummary, error)
+	// RollupBySource is one row per source (contract) with open/overdue counts.
+	RollupBySource(ctx context.Context, legalEntityID, sourceType string, now time.Time) ([]domain.SourceRollup, error)
 	// UpdateObligation edits non-protected fields; only valid while the
 	// obligation is CANDIDATE or PLANNED.
 	UpdateObligation(ctx context.Context, o *domain.Obligation) error
@@ -261,45 +267,6 @@ func (s *PgStore) lockObligation(ctx context.Context, tx pgx.Tx, id, tenantID st
 		`SELECT `+obligationColumns+` FROM obligations WHERE obligation_id = $1 AND tenant_id = $2 FOR UPDATE`, id, tenantID))
 }
 
-func (s *PgStore) ListObligations(ctx context.Context, legalEntityID, status, sourceType string) ([]domain.Obligation, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	tenantID, err := s.setRLS(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-
-	rows, err := tx.Query(ctx, `
-		SELECT `+obligationColumns+`
-		FROM obligations
-		WHERE tenant_id = $1
-		  AND ($2 = '' OR legal_entity_id = $2)
-		  AND ($3 = '' OR status = $3)
-		  AND ($4 = '' OR source_type = $4)
-		ORDER BY due_date ASC, created_at DESC`, tenantID, legalEntityID, status, sourceType,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []domain.Obligation
-	for rows.Next() {
-		o, err := scanObligation(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *o)
-	}
-	_ = tx.Commit(ctx)
-	return out, nil
-}
-
-// UpdateObligation may only act while the obligation is CANDIDATE or
-// PLANNED — every later transition goes through its own named command.
 func (s *PgStore) UpdateObligation(ctx context.Context, o *domain.Obligation) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
