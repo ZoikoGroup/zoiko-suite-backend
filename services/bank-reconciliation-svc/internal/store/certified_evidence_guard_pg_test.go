@@ -82,11 +82,20 @@ type certifiedDay struct {
 	groupConfirmed             string
 	groupProposedConfirm       string
 	groupProposedReject        string
+
+	// tx, while set, carries every write of the builder: BR-17d (migration 000030) lets a population be
+	// written only by a transaction holding the exclusive account locks, into a DRAFT run.
+	tx pgx.Tx
 }
 
 func (d *certifiedDay) exec(t *testing.T, sql string, args ...any) {
 	t.Helper()
-	_, err := testPool.Exec(context.Background(), sql, args...)
+	var err error
+	if d.tx != nil {
+		_, err = d.tx.Exec(context.Background(), sql, args...)
+	} else {
+		_, err = testPool.Exec(context.Background(), sql, args...)
+	}
 	require.NoError(t, err)
 }
 
@@ -115,13 +124,20 @@ func (d *certifiedDay) group(t *testing.T, status, line string) string {
 	return g
 }
 
-// newCertifiedDay builds a RUNNING run with its population and matches, then certifies it directly (a
-// RUNNING -> CERTIFIED update, which the lifecycle guard allows).
+// newCertifiedDay builds a DRAFT run with its population and matches in one transaction that holds the
+// exclusive account locks (as a freeze does, BR-17d), then starts it and certifies it directly (DRAFT -> RUNNING
+// -> CERTIFIED, which the lifecycle guard allows).
 func newCertifiedDay(t *testing.T) *certifiedDay {
 	t.Helper()
 	d := &certifiedDay{tenant: uuid.NewString(), entity: uuid.NewString(), acct: uuid.NewString(), date: "2026-11-30"}
-	d.run = seedRun(t, d.tenant, d.entity, d.acct, d.date, "RUNNING", nil, nil)
-	require.NoError(t, testPool.QueryRow(context.Background(), `INSERT INTO reconciliation_populations (run_id, tenant_id, legal_entity_id, bank_account_id,
+	d.run = seedRun(t, d.tenant, d.entity, d.acct, d.date, "DRAFT", nil, nil)
+	tx, err := testPool.Begin(context.Background())
+	require.NoError(t, err)
+	d.tx = tx
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	d.exec(t, `SELECT pg_advisory_xact_lock(bankrec_account_key($1::uuid, $2::uuid)), pg_advisory_xact_lock(bankrec_account_day_key($1::uuid, $2::uuid, $3::date))`,
+		d.tenant, d.acct, d.date)
+	require.NoError(t, tx.QueryRow(context.Background(), `INSERT INTO reconciliation_populations (run_id, tenant_id, legal_entity_id, bank_account_id,
 		statement_date, frozen_by_principal_id, bank_source, bank_statement_id, bank_source_watermark, bank_source_query, statement_currency,
 		statement_opening_balance, statement_closing_balance, book_balances, book_balance_watermark, book_balance_query)
 		VALUES ($1,$2,$3,$4,$5::date,'freezer-1','BNK-03','stmt-1','w','q','EUR',0,0,jsonb_build_object('EUR','0'),'w','q') RETURNING population_id::text`,
@@ -137,6 +153,9 @@ func newCertifiedDay(t *testing.T) *certifiedDay {
 	d.groupProposedConfirm = d.group(t, "PROPOSED", d.proposedConfirm)
 	d.groupProposedReject = d.group(t, "PROPOSED", d.proposedReject)
 	d.exec(t, `INSERT INTO statement_line_matched_journals (tenant_id, statement_line_id, journal_id, net_amount_cents) VALUES ($1,$2,$3,1000)`, d.tenant, d.plain, uuid.NewString())
+	require.NoError(t, tx.Commit(context.Background()))
+	d.tx = nil
+	d.exec(t, `UPDATE reconciliation_runs SET status = 'RUNNING' WHERE run_id = $1`, d.run)
 	d.exec(t, `UPDATE reconciliation_runs SET status = 'CERTIFIED', certified_by_principal_id = 'certifier-1', certified_at = now(), population_id = $2 WHERE run_id = $1`, d.run, d.pop)
 	return d
 }

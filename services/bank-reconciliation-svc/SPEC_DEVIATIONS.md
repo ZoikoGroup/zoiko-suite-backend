@@ -1201,6 +1201,26 @@ unchanged by this fix.
   within noise with the trigger (325 ms against 329 ms). Not tested: the isolation-level refusal (the service
   always opens READ COMMITTED). Runbook: `docs/runbooks/br17c-account-locks.md`.
 
+- **B45. INSERT-path guards on populations and certificates (BR-17d, migration `000030`).** The four tables that
+  freeze and certify a run refused UPDATE and DELETE but accepted an INSERT from any path. Now an INSERT needs this
+  session to hold BOTH advisory locks exclusive (`bankrec_holds_account_day_exclusive`, reading `pg_locks` for this
+  backend; migration 000029) for the row's tenant, account and date, and a run in the right state: DRAFT for a
+  population and its bank and book lines (row-level BEFORE INSERT on populations; statement-level AFTER INSERT with a
+  transition table on the line tables, one membership query per statement), and RUNNING, EXCEPTIONS_OPEN,
+  READY_FOR_CERTIFICATION or REPERFORMED for a certificate. 23514, constraint `evidence_insert_guard`, mapped to
+  `ErrEvidenceInsertGuard` (never a caller mistake, so not retryable). **Deviations from the tracker row:** the
+  certificate rule is the four states `CertifyRun` accepts, not RUNNING only (RUNNING only would refuse real
+  certifications); a legacy certificate (`run_id` NULL, `CertifyStatement`) is exempt; the "certificate requires its
+  manifest (deferred check)" half is added by BR-17e's migration, which creates the manifest table.
+  `bankrec_holds_lock` was **unverified for a non-superuser** until this change; it is now proven as the runtime role
+  (it sees its own advisory locks in the right mode and nobody else's). The BR-17a test builder had to change: it
+  wrote a population into a RUNNING run with no locks, exactly what the guard now refuses; it builds the day in one
+  locked transaction into a DRAFT run, as `FreezePopulation` does. Verification: raw SQL as the runtime role for
+  every table against seven lock variants (both exclusive passes; none, account only, day only, both shared, another
+  day's locks and another account's locks are refused) and every run state, a legacy certificate, a mutation check
+  per trigger, migration rollback and re-apply, a missing run. Cost: a 5,000-line population insert 184 ms against
+  160 ms. Runbook: `docs/runbooks/br17d-insert-path-guards.md`.
+
 ## C. Duplication vs. genuine difference
 
 ### C1. Where this service duplicates a pattern another service solved better

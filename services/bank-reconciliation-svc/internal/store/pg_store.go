@@ -185,6 +185,9 @@ func mapPgError(err error) error {
 				return domain.ErrStaleProposal
 			case "run_policy_frozen":
 				return domain.ErrRunPolicyFrozen
+			case "evidence_insert_guard":
+				// BR-17d: migration 000030. Never a caller mistake; the service itself takes the locks.
+				return domain.ErrEvidenceInsertGuard
 			}
 			// BR-04a: migration 000025's triggers raise check_violation with a stable marker.
 			switch {

@@ -317,6 +317,11 @@ var ErrCertifiedEvidenceImmutable = errorString("the record belongs to a certifi
 // longer change (superseded, failed, certified), so it can't be confirmed. Reject it; the current run proposes again.
 var ErrStaleProposal = errorString("the automatic proposal belongs to a run that can no longer change; reject it and let the current run propose again")
 
+// ErrEvidenceInsertGuard: BR-17d (migration 000030). A population or certificate row was written from a transaction
+// that does not hold the exclusive account locks, or for a run in the wrong state. The service never does this; it
+// means a raw writer or a bug, and retrying cannot help.
+var ErrEvidenceInsertGuard = errorString("the write is not allowed for the run's state or without the account locks")
+
 // ErrReconciliationBusy: BR-17c (migration 000029). Another transaction holds the exclusive account lock (a run for this
 // account is being started, frozen, certified or superseded), or this one waited too long for it. Nothing was written;
 // retrying shortly succeeds. SQLSTATE 55P03.
