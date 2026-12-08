@@ -48,7 +48,12 @@ type Audit struct {
 type Store interface {
 	CreateContract(ctx context.Context, c *domain.Contract, a Audit) error
 	GetContract(ctx context.Context, id string) (*domain.Contract, error)
-	ListContracts(ctx context.Context, legalEntityID string) ([]domain.Contract, error)
+	// ListContracts returns one page of contracts matching the filter, newest
+	// first, and the total number matching (ignoring Limit/Offset).
+	ListContracts(ctx context.Context, f domain.ContractFilter) ([]domain.Contract, int, error)
+	// SummarizeContracts returns the KPI aggregate for the tenant, optionally
+	// scoped to one legal entity.
+	SummarizeContracts(ctx context.Context, legalEntityID string, renewalWindowDays int, now time.Time) (*domain.ContractSummary, error)
 	// UpdateContract is LEG-05's named CreateVersion command: it may only act
 	// while the contract is DRAFT or REVIEW — an approved-for-signature
 	// version is immutable (LEG-05 §7.1).
@@ -275,16 +280,36 @@ func (s *PgStore) GetContract(ctx context.Context, id string) (*domain.Contract,
 	return &c, nil
 }
 
-// ListContracts returns all contracts for the tenant, optionally filtered by legal entity.
-func (s *PgStore) ListContracts(ctx context.Context, legalEntityID string) ([]domain.Contract, error) {
+// ListContracts returns one page of the tenant's contracts matching f.
+func (s *PgStore) ListContracts(ctx context.Context, f domain.ContractFilter) ([]domain.Contract, int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := s.setRLS(ctx, tx); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+
+	where, args := contractWhere(f, middleware.GetTenantID(ctx))
+
+	var total int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM contracts c WHERE `+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	limit := f.Limit
+	if limit <= 0 {
+		limit = domain.DefaultListLimit
+	}
+	if limit > domain.MaxListLimit {
+		limit = domain.MaxListLimit
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	args = append(args, limit, offset)
 
 	rows, err := tx.Query(ctx, `
 		SELECT contract_id, tenant_id, legal_entity_id, contract_type, title,
@@ -295,13 +320,14 @@ func (s *PgStore) ListContracts(ctx context.Context, legalEntityID string) ([]do
 		       terminated_at, terminated_by, termination_note,
 		       currency, total_value, document_vault_id, governance_decision_id, created_by, created_at, updated_at,
 		       execution_recorded_by
-		FROM contracts
-		WHERE tenant_id = $2 AND ($1 = '' OR legal_entity_id = $1)
-		ORDER BY created_at DESC`,
-		legalEntityID, middleware.GetTenantID(ctx),
+		FROM contracts c
+		WHERE `+where+fmt.Sprintf(`
+		ORDER BY c.created_at DESC, c.contract_id
+		LIMIT $%d OFFSET $%d`, len(args)-1, len(args)),
+		args...,
 	)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
@@ -319,15 +345,18 @@ func (s *PgStore) ListContracts(ctx context.Context, legalEntityID string) ([]do
 			&c.Currency, &c.TotalValue, &c.DocumentVaultID, &c.GovernanceDecisionID, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
 			&c.ExecutionRecordedBy,
 		); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		c.ContractType = domain.ContractType(ctype)
 		c.Status = domain.ContractStatus(status)
 		c.SignatureStatus = domain.SignatureStatus(sigStatus)
 		out = append(out, c)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
 	_ = tx.Commit(ctx)
-	return out, nil
+	return out, total, nil
 }
 
 // UpdateContract is LEG-05's named CreateVersion command. It may only act

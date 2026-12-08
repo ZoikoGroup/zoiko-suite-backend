@@ -68,6 +68,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/contracts", func(r chi.Router) {
 		r.Post("/", h.CreateContract)
 		r.Get("/", h.ListContracts)
+		r.Get("/summary", h.ContractSummary)
 		r.Get("/{id}", h.GetContract)
 		r.Put("/{id}", h.UpdateContract)
 		r.Post("/{id}/submit-review", h.SubmitReview)
@@ -150,22 +151,6 @@ func (h *Handler) GetContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, c)
-}
-
-func (h *Handler) ListContracts(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.requirePrincipal(w, r); !ok {
-		return
-	}
-	legalEntityID := r.URL.Query().Get("legal_entity_id")
-	contracts, err := h.store.ListContracts(r.Context(), legalEntityID)
-	if err != nil {
-		h.writeLifecycleErr(w, "failed to list contracts", err)
-		return
-	}
-	if contracts == nil {
-		contracts = []domain.Contract{}
-	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"contracts": contracts, "total": len(contracts)})
 }
 
 func (h *Handler) UpdateContract(w http.ResponseWriter, r *http.Request) {

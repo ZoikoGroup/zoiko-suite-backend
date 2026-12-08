@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
@@ -26,6 +27,8 @@ type stubStore struct {
 	deviations map[string][]*domain.Deviation
 	// lastAudit is the attribution the handler handed to the last write.
 	lastAudit store.Audit
+	// lastFilter is the filter the handler handed to ListContracts.
+	lastFilter domain.ContractFilter
 }
 
 func newStubStore() *stubStore {
@@ -55,12 +58,17 @@ func (s *stubStore) GetContract(_ context.Context, id string) (*domain.Contract,
 	return nil, domain.ErrContractNotFound
 }
 
-func (s *stubStore) ListContracts(_ context.Context, _ string) ([]domain.Contract, error) {
+func (s *stubStore) ListContracts(_ context.Context, f domain.ContractFilter) ([]domain.Contract, int, error) {
+	s.lastFilter = f
 	var out []domain.Contract
 	for _, c := range s.contracts {
 		out = append(out, *c)
 	}
-	return out, nil
+	return out, len(out), nil
+}
+
+func (s *stubStore) SummarizeContracts(_ context.Context, _ string, days int, now time.Time) (*domain.ContractSummary, error) {
+	return &domain.ContractSummary{Total: len(s.contracts), RenewalWindowDays: days, AsOf: now}, nil
 }
 
 func (s *stubStore) UpdateContract(_ context.Context, c *domain.Contract, _ string, a store.Audit) error {
