@@ -301,6 +301,286 @@ decisions a reviewer may want to reverse are B1–B19.
       round-trips through `QueryLedger` as the exact same string);
       reconciliation-intelligence-svc's `internal/ledger/client_test.go`
       (`TestListCashAccountEntries_AcceptsQuotedDecimalStringAmount`).
+- **A16. Journal amounts went through float64 — closed 2026-11-28.**
+  ZS-DATA-001 D06: "authoritative money and rates use exact decimal types;
+  binary floating point is prohibited." A15 left `JournalLine`,
+  `CreateJournalLineInput`, `PostingEventLineInput`, recurring-template lines
+  and `appendLedgerEntries`' copy into `ledger_entries` on float64. Now:
+  - `domain.Amount` (`internal/domain/amount.go`) holds the canonical exact
+    decimal. JSON in: a number or a numeric string, parsed exactly (never
+    through float64). JSON out: a JSON number, so the create-journal wire
+    format is unchanged for every caller. Zero has one representation.
+  - Every journal_lines/ledger_entries read is `::text` scanned into Amount
+    (its `sql.Scanner` canonicalises "100.00" to 100); every write sends the
+    exact text with `::numeric`. `appendLedgerEntries` no longer hops through
+    float64, so the ledger holds exactly what the journal line held.
+  - `SumLines` returns exact totals; it used `SUM(...) * 100 ::bigint`, which
+    truncates past two decimals. The recurring-template balance check and the
+    manual-journal evidence threshold (`MANUAL_JOURNAL_EVIDENCE_THRESHOLD`) are
+    compared exactly; both rounded each line to cents, wrong for every
+    currency without two decimals.
+  - The approval fingerprint renders amounts with `Amount.Fixed(2)`: byte-
+    identical to the old `%.2f` for every 2-decimal amount, so stored
+    fingerprints still match; it used to round a third decimal into a
+    collision.
+  - An amount the ledger cannot hold exactly is refused (400), never rounded:
+    more than `domain.AmountScale` (2) decimals, more than
+    `domain.AmountIntegerDigits` (16) integer digits, negative, NaN/Inf, a
+    fraction, text over 64 characters, or an exponent beyond +/-40 (big.Rat
+    expands exponents exactly, so "1e100000000" was a cheap allocation bomb).
+  - *Money columns widened — closed 2026-11-28 (migration 000037).* They were
+    NUMERIC(18,2) (or (24,2)/(20,2)), where ZS-DATA-001 §18 recommends
+    NUMERIC(38,12). Postgres does not refuse a third decimal there, it rounds
+    it on insert, so a three-decimal currency (KWD, BHD) entered through the
+    journal API was silently changed. (The accounting kernel was not rounded:
+    its own 2-decimal guards refused such postings with `LEDGER_PRECISION`,
+    which is equally wrong for a KWD book; see *Kernel* below.) 000037 gives journal_lines, ledger_entries, ledger_balances,
+    trial_balance_lines, balance_snapshots, consolidation_groups.ic_tolerance,
+    allocation_runs.pool_amount, migration_batches and migration_batch_lines
+    the canonical capacity (12 decimals, 26 integer digits); `domain.AmountScale`
+    is 12 and `AmountIntegerDigits` 26 to match. Columns already at six or more
+    decimals are unchanged.
+    - *Deviation: unconstrained NUMERIC + CHECK, not the typmod NUMERIC(38,12).*
+      A typmod pads every value on output (100.00 reads back as
+      "100.000000000000"). Signed balance snapshots, content hashes,
+      reconciliations and the API are computed over that text, so every
+      existing signature would stop verifying and every consumer would see a
+      different value (the store suite failed 29 tests that way). The columns
+      are plain NUMERIC with a CHECK `scale(x) <= 12 AND abs(x) < 1e26`
+      (identical capacity), and a BEFORE INSERT/UPDATE trigger per table pads a
+      value with fewer than two decimals to two (`gl_money_min_scale`), which
+      is what NUMERIC(18,2) did for every writer. So a two-decimal amount keeps
+      exactly the text it had, and a KWD 1234.125 reads back as 1234.125.
+    - *Operations.* Relaxing NUMERIC(p,s) to NUMERIC is catalog-only: no table
+      rewrite (verified: the relation file node is unchanged). The CHECKs are
+      added NOT VALID and validated afterwards under SHARE UPDATE EXCLUSIVE,
+      which does not block reads or writes; `lock_timeout = 10s` keeps the
+      brief catalog lock from queueing behind a long transaction. The down
+      migration refuses while any amount has more than two decimals
+      (narrowing would round it), then restores the original types.
+    - *Per-currency precision.* With 12 decimals of storage, the column no
+      longer stops a USD 100.005. Every journal entry point (create/copy,
+      draft amendment, correction, accounting event, recurring template) now
+      refuses an amount with more decimals than its currency's REF-02 minor
+      units as of the posting date (400 `amount_precision_exceeded`); REF-02
+      not answering refuses the journal (503 `currency_registry_unavailable`),
+      as the kernel does. Reversals copy existing amounts and need no check.
+    - *Kernel — closed 2026-11-28.* The accounting kernel (`internal/kernel`)
+      kept the old 2-decimal bound in five places: `checkLedgerPrecision` on
+      every posting, the allocation, revaluation and consolidation runs
+      (refusing any currency with more than two minor units), and the
+      opening-balance migration (`amount2`, which refused a third decimal
+      outright). A KWD book could not post, allocate, revalue, consolidate or
+      migrate. Now `kernel.LedgerScale` (12, held equal to
+      `domain.AmountScale` by a test) is the storage bound; the currency's
+      REF-02 minor units are the business rule, as the engine already applied
+      them when it rounds. The migration refuses figures with more decimals
+      than the book's functional currency (`MIGRATION_INVALID` /
+      `AMOUNT_PRECISION`, REF-02 down → `CURRENCY_UNAVAILABLE`), and a
+      consolidation adjustment refuses an amount past the presentation
+      currency's minor units; it used to round it to two decimals *after* the
+      zero-sum check, so the stored lines could stop summing to zero. Kernel
+      amounts are rendered by `money()`: two decimals or fewer exactly as
+      before ("100.00", so signed snapshot totals, migration line hashes and
+      stored totals do not move), more decimals in full, never rounded into a
+      match (the migration reconciliation compared the rounded strings). The
+      kernel's parsers also refuse exponents and fractions, which `big.Rat`
+      accepts ("1e100000000", "1/3"). Tests: `internal/kernel/money_test.go`,
+      `posting_test.go`, `migration_test.go`.
+    - *Migration tie-out.* The control-population tie-out casts sums to text
+      for comparison and digest. A two-decimal sum still renders exactly as
+      before ("100.00"); a wider one is shown in full instead of being rounded
+      into agreement.
+  - *Tests:* `internal/domain/amount_test.go`;
+    `internal/handler/journal_amounts_test.go` (JSON numbers and strings,
+    2^53+1 kept exactly, over-precision refused);
+    `internal/handler/journal_controls_test.go` (exact threshold);
+    `internal/handler/journal_amounts_test.go` (GBP 100.005 and JPY 1500.5
+    refused, KWD 100.125 accepted, registry down fails closed);
+    `internal/store/money_scale_pg_smoke_test.go` (real Postgres: KWD 1234.125
+    exact through journal line, SumLines, posting and the ledger; fails
+    without 000037). The full store suite passes on real Postgres.
+- **A17. Journal balance was held only by application code — closed 2026-11-28 (migration 000038).**
+  ZS-DATA-001 §11 "Ledger integrity constraint": a posted journal has at least
+  two non-zero lines and balances on the ledger currency basis; "the database
+  may enforce local structural constraints". Only the journal API's balance
+  check and the kernel's `checkBalanced` held it, so any other writer (a
+  future path, a direct SQL feed, a bug in either path) could leave an
+  unbalanced journal in the ledger. Both posting paths end in
+  `ledger_entries` (`appendLedgerEntries`, in the posting transaction), so
+  000038 holds it there:
+  - `ledger_entries_line_shape` CHECK: amounts non-negative, at most one side.
+  - `ledger_journal_balanced` constraint trigger, DEFERRABLE INITIALLY
+    DEFERRED: at commit, every journal the transaction wrote has at least two
+    lines with an amount and balances exactly per currency. A transaction-local
+    marker of the highest `entry_seq` checked makes an n-line journal one
+    check, not n; a line written after an immediate check re-checks.
+  - A violation rolls the posting back and surfaces as a store error (fail
+    closed); it is a backstop that application checks should always pre-empt,
+    so it is not mapped to a 4xx.
+  - *Existing rows* are not rescanned (CHECK NOT VALID; the trigger fires on
+    insert only). The migration counts pre-existing malformed lines and
+    unbalanced or one-line journals and reports them as a WARNING instead of
+    failing the deploy. To list them:
+    `SELECT tenant_id, journal_id, currency_code, sum(debit_amount), sum(credit_amount) FROM ledger_entries GROUP BY 1,2,3 HAVING sum(debit_amount) <> sum(credit_amount);`
+    Each is corrected with a new balancing journal, never by editing the
+    append-only ledger; then `ALTER TABLE ledger_entries VALIDATE CONSTRAINT
+    ledger_entries_line_shape;`.
+  - Store fixtures that wrote ledger rows one autocommit statement at a time
+    now write each journal in one transaction (`execInTx`), as the service
+    does; the three tests that model a pre-000038 legacy feed write it with
+    `execLegacyLedger` (superuser, `session_replication_role = replica`).
+  - *Tests:* `internal/store/ledger_balance_constraint_pg_test.go` (balanced
+    and per-currency journals accepted; unbalanced, one-line, cross-currency,
+    two-sided, negative and post-check additions refused; nothing of a refused
+    journal persists). Up → down → up verified on a database holding a legacy
+    one-line journal (warning, deploy succeeds).
+- **A18. The trial balance had no lifecycle — closed 2026-11-28 (migration 000039).**
+  ACC-15: "Generated → Validated → Superseded/Expired when newer watermark
+  selected; immutable generation metadata"; "dataset must reconcile to ledger
+  watermark; projection mismatch blocks snapshot certification"; commands
+  Generate/Validate, queries Get/Export/GetGenerationMetadata. GL had only
+  compile and get. Now:
+  - *Generation metadata* on each new dataset: book scope (`book_id`, optional
+    on compile; null is every book), `ledger_entry_watermark` (MAX ledger
+    `entry_seq` of the scope, read in the same REPEATABLE READ snapshot as the
+    lines), totals, line count, and per-line debit/credit totals.
+    `trial_balance_snapshots` stays append-only.
+  - *Lifecycle* in the append-only `trial_balance_events` (VALIDATED,
+    MISMATCH_DETECTED, SUPERSEDED; at most one VALIDATED and one SUPERSEDED per
+    dataset); `status` is derived. `POST /v1/trial-balance/{id}/validate`
+    (`GL_TRIAL_BALANCE_VALIDATE`) recomputes each account's net balance from
+    `ledger_entries` up to the watermark and compares exactly. Match: VALIDATED,
+    and every older validated dataset of the scope is SUPERSEDED by it (a scope
+    advisory lock serializes this). Mismatch: recorded with the differences,
+    `trial-balance.mismatch-detected` raised, 422 `trial_balance_mismatch`; the
+    dataset stays GENERATED. 409 for a superseded dataset, an older one when a
+    newer of the scope is validated, or one compiled before 000039.
+  - `GET /v1/trial-balance/{id}/metadata` (GetGenerationMetadata) and
+    `GET /v1/trial-balance/{id}/export` (CSV, identity/status/watermarks in
+    headers; `GL_TRIAL_BALANCE_EXPORT`, not implied by view). Events
+    `trial-balance.generated/validated/mismatch-detected` (asyncapi,
+    contracts/events). access-control-svc 000060 registers the two actions;
+    the demo seed grants them.
+  - financial-close-svc certifies only a validated dataset: the hard close and
+    the ACC-16 snapshot-from-trial-balance validate after compiling and refuse
+    on a mismatch (422 `trial_balance_mismatch`). Working calculations
+    (allocation, subledger control, revaluation) do not validate.
+  - *Not done / deviations.* No `Expired` state: datasets are superseded, not
+    timed out. `RebuildTrialBalanceProjection` and `DrillAccountBalance` are
+    not added (the dataset is compiled from source, not kept as a projection;
+    drill-down is `GET /v1/ledger`). The canonical model defines no
+    sensitive-account classification, so "unauthorized sensitive account
+    export" is held by the export permission on the whole dataset, not per
+    account. A posting into the period while a dataset is compiled can, rarely,
+    commit with an `entry_seq` below the captured watermark and make validation
+    report a mismatch: it fails safe (nothing is certified) and a recompile
+    clears it. These routes are on the journal router, which openapi.yaml
+    (kernel routes only) does not document.
+  - *Tests:* `internal/store/trial_balance_lifecycle_pg_test.go` (real
+    Postgres, `-tags integration`), `internal/handler/handler_test.go`
+    (`TestTrialBalanceLifecycleRoutes`); financial-close-svc
+    `internal/clients/trial_balance_validate_test.go` and the
+    `TrialBalanceMismatch` handler tests.
+- **A19. Balance snapshots were signed with an HMAC secret from the environment — closed 2026-11-28.**
+  ACC-16 signed snapshots are evidence; a symmetric key held in configuration
+  lets anyone with the configuration forge one, nobody outside the service can
+  verify one, and `HMACSigner.Verify` knew a single key id, so rotating the
+  key would have orphaned every earlier snapshot. Now (`internal/signing`):
+  - ECDSA P-256 over SHA-256 of the content hash, signature as hex DER. Keys
+    are PEM files from the secret store or Cloud KMS key versions
+    (`gcpkms://`, EC_SIGN_P256_SHA256, HSM in production) whose private half
+    never leaves KMS; the service holds only the public half and asks KMS to
+    sign (the client identity-context-svc already uses: workload identity via
+    the metadata server). A signature that does not verify under the key's
+    public half is never stored.
+  - A key ring: `SNAPSHOT_SIGNING_KEYS` (kid=source), `SNAPSHOT_SIGNING_ACTIVE_KID`,
+    `SNAPSHOT_VERIFY_KEYS` (retired public keys). Every key id ever used keeps
+    verifying.
+  - `kernel.Signer.Sign` takes a context and can fail: an unreachable KMS
+    refuses the snapshot (`AK-EXT/SIGNING_UNAVAILABLE`), it is never stored
+    unsigned.
+  - Legacy `SNAPSHOT_SIGNING_KEY` (HMAC) verifies the snapshots it signed; it
+    signs only with `ENV=local` and no asymmetric key. Without a signing key the
+    service starts, verifies existing snapshots and refuses new ones.
+  - *Not done.* The public keys are not yet published on an endpoint for
+    external verifiers (`Ring.PublicKeyPEM` exists). No environment has keys
+    configured yet; a rollout provisions the KMS key and sets
+    `SNAPSHOT_SIGNING_KEYS`. financial-close-svc signs its evidence with the
+    same key ring design (its B18), which also records why
+    `/v1/balance-snapshots` here is the kernel's ledger attestation and not a
+    second ACC-16.
+  - *Tests:* `internal/signing/signing_test.go` (file and KMS keys, rotation,
+    verify-only keys, legacy HMAC, local-only HMAC signing, KMS outage).
+- **A20. Five spec negative paths had no test — closed 2026-11-28 (audit #13).**
+  - ACC-04 "posting rule ambiguity": two active rule sets for one event and
+    date are refused with AK-RULE/AMBIGUOUS_RULE naming both
+    (`internal/kernel/ambiguity_test.go`).
+  - ACC-05 "cross-book query leakage": a ledger query scoped to one book of an
+    entity returns no entry of its other books or of another entity
+    (`internal/store/ledger_cross_book_pg_test.go`, real Postgres).
+  - ACC-16 "signing key invalid/revoked": a revocation list was added to the
+    key ring (`SNAPSHOT_REVOKED_KEYS`): a revoked key never signs (startup
+    refuses it as the active key; the default signer skips it) and its
+    signatures no longer verify; snapshot verify reports `key_revoked`
+    (`internal/signing/signing_test.go` TestRevokedKey).
+  - ACC-15 "unauthorized sensitive account export" and "snapshot built from
+    unvalidated TB": see A18 (`TestTrialBalanceLifecycleRoutes` export grant;
+    financial-close-svc mismatch tests).
+- **A21. Two posting paths (audit #11) — guarantees converged, legacy path deprecated, 2026-11-28.**
+  The legacy `/v1/postings` (events, journals, reversals) and the accounting
+  kernel (`/v1/accounting-events`, `/v1/accounting-postings`) both post. 14
+  services still call the legacy path, so it is not removed here; moving them
+  is the per-domain switch of `tools/gak-rollout`. What made two paths
+  dangerous was two places holding the accounting rules, and those now meet
+  in one place: every ledger write goes through `appendLedgerEntries` inside a
+  transaction that takes the period fence (`assertPeriodOpen`, sealed by the
+  close: REF05 deviations), the ledger refuses an unbalanced or one-line
+  journal at commit (A17), and amounts are checked against the currency's
+  minor units on both (A16). The legacy write routes now answer
+  `Deprecation: true` with a `Link: </v1/accounting-events>;
+  rel="successor-version"`, and `gl_legacy_posting_requests_total{route,
+  source_channel}` counts them per caller, which is the list of callers left
+  to move. No sunset date is set: that is the owning teams' commitment.
+  Test: `internal/handler/legacy_posting_test.go`.
+- **A22. Shadow Ledger and Equivalence Reports did not exist — built 2026-11-30 (audit #4, migration 000040).**
+  Blueprint Phase 3: pilot customers run their existing finance system in
+  parallel, compare outputs and get Equivalence Reports; exit criterion
+  "shadow-mode finance equivalence reporting operational", gate "Shadow
+  Equivalence: parity against legacy-system outputs", metric
+  "shadow-equivalence success rate". No detailed service specification
+  exists; the design follows the blueprint, ZS-SVC-V-001 PDC-I-23 (shadow
+  evaluation never mutates production data) and the migration-batch
+  conventions (frozen extract, its hash, per-line account mapping).
+  - `POST /v1/shadow-ledger/equivalence-reports` (`GL_SHADOW_LEDGER_COMPARE`):
+    the legacy trial balance as a frozen extract (`source_system`,
+    `source_extract_ref`, `source_extract_hash`; lines of legacy account ->
+    ZoikoSuite account -> signed net balance) against a **VALIDATED** ACC-15
+    dataset (A18), so the ZoikoSuite side is already reconciled to the
+    ledger. An extract that is empty, malformed, maps a legacy account twice
+    or does not balance is refused (422 `invalid_legacy_extract`); a dataset
+    not validated is refused (422 `trial_balance_not_validated`).
+  - The report (`internal/shadowledger`): per ZoikoSuite account MATCHED,
+    DIFFERENT, ONLY_LEGACY or ONLY_ZOIKO, exact decimals, an explicit absolute
+    tolerance (zero unless stated); verdict EQUIVALENT only when every account
+    matches; debit/credit totals of both sides; a `report_hash` over inputs
+    and every row. Append-only; the same dataset, extract, lines and
+    tolerance return the report already made (200). Event
+    `shadow-equivalence.reported`.
+  - `GET .../equivalence-reports?legal_entity_id=` (`GL_SHADOW_LEDGER_READ`)
+    lists newest first with the success rate over the latest report of each
+    period and book; `GET .../{id}` returns one with its rows.
+  - Never writes to the ledger: the store test asserts the ledger row count
+    is unchanged. access-control-svc 000061 registers the actions; the demo
+    seed grants them.
+  - *Not done.* Comparison is at trial-balance level (account net balances);
+    journal-level or document-level equivalence, and a legacy-to-ZoikoSuite
+    chart mapping kept as reference data (rather than stated per extract),
+    are later steps. Shadow Payroll exists separately in payroll-run-svc (and
+    still uses float64 money).
+  - *Tests:* `internal/shadowledger/shadowledger_test.go`,
+    `internal/handler/shadow_ledger_test.go`,
+    `internal/store/shadow_ledger_pg_test.go` (real Postgres, `-tags integration`).
 
 ## B. Interpretations and additions (decisions a reviewer may want to reverse)
 
@@ -612,3 +892,35 @@ decisions a reviewer may want to reverse are B1–B19.
     on real Postgres — an unregistered code still posts successfully and the
     event names it exactly once; an all-registered journal carries no such
     field at all.
+
+- **B20. `account-balances` control population: an account's balance at a
+  cut-off (BR-02b, 2026-12-02).** bank-reconciliation-svc's balance proof
+  needs "book cash balance" at the statement date (ZS-CONTROL-001 §14
+  "Statement closing balance = book cash balance +/- approved reconciling
+  items"). Nothing here answered that: `QueryAccountBalance` reads the
+  derived `ledger_balances` projection for ONE fiscal period's movement, with
+  no currency; `trial-balance` is one fiscal period; `account-postings` up to
+  the cut-off is the account's whole history, which a consumer must page
+  through to verify. So: `GET /v1/control-populations/account-balances`
+  (`legal_entity_id`, `account_codes` 1-20, `normal_balance`, `as_of`
+  required): one record per account and currency, the exact sum of EVERY
+  posted `ledger_entries` row dated on or before `as_of`, across fiscal
+  periods, read from the entries themselves, never the projection.
+  Reversed originals and their reversals are both included and net to zero.
+  An account nobody posted to is an empty population (the consumer reads
+  zero); an account with two currencies is two records, never netted.
+  Watermark `gl13:n=<records>;entry_seq=<max>;md5=<digest>` (digest over
+  amount, entry count and max entry_seq), so a back-dated posting moves it
+  even when it nets to zero; a posting after `as_of` does not. Same
+  `GL_CONTROL_POPULATION_READ` action, same REPEATABLE READ read-only
+  snapshot and paging as the other grouped populations (no new store
+  machinery). An unregistered account code (B19) is not an error here: with
+  no postings it is an empty population. Tests:
+  `internal/store/control_population_account_balances_integration_test.go`
+  (cumulative across periods, inclusive cut-off, exact 0.1 + 0.2, sign by
+  normal balance, empty account, currencies split, paging with a stable
+  watermark, back-dated pair moves the watermark, later posting doesn't,
+  entity and tenant isolation, nothing inserted) and
+  `internal/handler/control_population_account_balances_test.go` (every
+  parameter rule, authz action, fail-closed paths); mutation checks on the
+  inclusive cut-off and the entity filter.

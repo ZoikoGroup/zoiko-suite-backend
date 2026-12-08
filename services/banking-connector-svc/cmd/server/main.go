@@ -17,6 +17,7 @@ import (
 	"zoiko.io/banking-connector-svc/internal/authz"
 	"zoiko.io/banking-connector-svc/internal/clients"
 	"zoiko.io/banking-connector-svc/internal/config"
+	"zoiko.io/banking-connector-svc/internal/currency"
 	"zoiko.io/banking-connector-svc/internal/documentvault"
 	svcenvelope "zoiko.io/banking-connector-svc/internal/envelope"
 	"zoiko.io/banking-connector-svc/internal/handler"
@@ -136,7 +137,10 @@ func main() {
 		authzClient = authz.NewClient(cfg.AuthzServiceURL)
 	}
 
-	h := handler.New(st, authzClient, logger).WithTokenizer(tokenizer)
+	h := handler.New(st, authzClient, logger).WithTokenizer(tokenizer).
+		// BR-01b: statement amounts must fit the account currency's ISO 4217
+		// minor units on the statement date (currency-registry-svc, REF-02).
+		WithCurrencyRegistry(currency.New(cfg.CurrencyRegistryURL))
 
 	// BNK-02 dependencies — real HTTP clients to secret-vault-integration-svc
 	// (revoke only — see internal/clients/vault.go's own doc comment on why

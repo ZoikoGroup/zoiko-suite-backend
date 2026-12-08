@@ -160,7 +160,60 @@ unchanged by this fix.
 ## A. Not implemented / weaker than the spec
 
 - **A1. Reconciliation is one-sided: there is no book/ledger population and no
-  balance reconciliation.** `FreezePopulation` reads only `statement_lines`
+  balance reconciliation. — Closed: BOOK population 2026-12-01 (BR-02a),
+  reconciling items 2026-12-01 (BR-02c), balance reconciliation 2026-12-02
+  (BR-02b).** Balance, now: a run frozen from BNK-03 also freezes the
+  statement's opening and closing balances (opening + frozen lines = closing
+  is checked first, exactly) and the GL cash account's balance at the
+  statement date (general-ledger-svc `account-balances`, as the freezer), on
+  the append-only population (migration 000023). Certification requires
+  "statement closing balance = book cash balance +/- approved reconciling
+  items" exactly (ZS-CONTROL-001 §14), checked last so earlier refusals keep
+  their reasons; the certificate and `run.certified` record the result
+  (`PASS` / `PASS_WITH_APPROVED_EXCEPTIONS`), both balances, the open items
+  and the zero difference. `GET /v1/reconciliation-runs/{run_id}/balance-proof`
+  shows the same computation before certifying. Tests:
+  `internal/store/balance_proof_pg_test.go` (the duplicate posting outside the
+  day's window that only the balance catches, exactness to 0.001, pending vs
+  approved items, carried-forward items, superseded runs' items, certifying an
+  older day after a newer one, legacy, other currencies, freeze without
+  evidence, refusing down migration), `internal/bankpop/client_test.go`
+  (statement identity), `internal/bookpop/balance_test.go`,
+  `internal/handler/balance_proof_handler_test.go`; mutation checks on the
+  gate, the approved-only rule, the superseded-run filter, the
+  cleared-by-this-run exclusion and the statement identity. BOOK population,
+  as of BR-02a:
+  `FreezePopulation` also freezes the BOOK side, every general-ledger posting on
+  the run's GL cash account dated the statement date, read through
+  general-ledger-svc's `account-postings` control population (new
+  `date_from`/`date_to` window) with the contract's caller rules enforced
+  (`internal/bookpop`): watermark and declared totals required and stable,
+  totals tied to the records, every record in the requested account and date,
+  fail closed otherwise. It is stored with count, exact total, hash, the GL
+  watermark and the source query (migration 000019, `population_sides` = 2,
+  `reconciliation_book_population_lines` append-only). Certification counts a
+  book item whose journal is not the counterpart of a MATCHED bank line as
+  unresolved, in the count and in the exposure, so an entry that exists only in
+  the books (a duplicate posting, an uncleared cheque) blocks like an unmatched
+  bank line. A bank-only population (frozen before this) can't be certified
+  (`book_population_required`, reperform the run). Tests:
+  `internal/store/book_population_pg_test.go`, `internal/bookpop/client_test.go`,
+  `internal/handler/book_population_test.go`; a mutation check (removing the
+  book rule) made the scenario tests fail. Still open: opening/closing balances
+  and the balance proof (BR-02b); declaring an outstanding item (deposit/cheque
+  in transit) with an expected clearing date instead of absorbing it in the
+  tolerance (BR-02c); payment/receipt populations (AR/AP cash facts) as further
+  sides. **Reconciling items: closed 2026-12-01 (BR-02c).** An unmatched book
+  item can be declared a timing difference (`DEPOSIT_IN_TRANSIT` /
+  `OUTSTANDING_PAYMENT`, sign-checked) with an expected clearing date, reason
+  and evidence; another principal approves or rejects it; an approved item
+  explains its book item at certification, which records the count and exact
+  total relied on; a later run's certified match of the journal clears it
+  (migration 000020, `internal/store/reconciling_item_pg_test.go`; mutation
+  check done). Also fixed in BR-02c: BR-02a had added matched book items to
+  the certificate's `matched_line_count`, over-reporting it
+  (`TestBookSide_CertificateCountsMatchedBankLinesOnly`). Original finding, as
+  surveyed: `FreezePopulation` reads only `statement_lines`
   for the run's bank account and date. `verifyJournalMatches` verifies one
   caller-supplied journal at a time and only when a match is attempted; there
   is no ledger cash population, no payment/receipt population, no opening or
@@ -254,6 +307,58 @@ unchanged by this fix.
   the service has `UNMATCHED`, `PENDING_CONFIRMATION`, `MATCHED` and
   `EXCEPTION`, but no exact/partial distinction.
 
+  **Partially closed 2026-12-02 (BR-03a): the match group exists.** Every
+  match is now a `BankMatchGroup` (migration 000024): its bank side
+  (statement lines) and book side (journals or BNK-04 transactions) each with
+  an explicit amount (exact: the sides must agree), how it was made (DIRECT,
+  MAKER_CHECKER, LEGACY), who proposed and decided it, and its lifecycle
+  PROPOSED -> CONFIRMED | REJECTED, CONFIRMED -> REVERSED (an unmatch). Groups
+  are never edited or deleted (triggers), so a rematch no longer overwrites the
+  first match: both groups stay, the first REVERSED with who and why. Every
+  match path writes groups in the same transaction as the line (direct,
+  canonical, propose, many-to-one propose, confirm, reject, unmatch, automatic
+  matching through the direct path); the line columns stay as a projection for
+  existing readers. A journal or transaction is in at most one live group
+  (database index plus a service check that also covers back-filled double
+  claims), so one book entry can no longer explain two bank lines: the second
+  claim is 409 `counterpart_already_matched`, a skipped candidate in
+  automatic matching. Certification, the balance proof and reconciling-item
+  clearing read matched journals from confirmed groups. `GET
+  /v1/match-groups/{id}` (GetMatch, A4 in part) and `GET
+  /v1/match-groups?statement_line_id|journal_id|transaction_id=` (a line's or
+  counterpart's whole history). Events `match-group.created / confirmed /
+  rejected / reversed` (schemas in contracts/events). Existing matches are
+  back-filled, report only for what the old data got wrong (B30). Tests:
+  `internal/store/match_group_pg_test.go` (direct match, double claims on every
+  path incl. upper-case ids and canonical transactions, a proposal reserving
+  its journal until rejected, concurrent claims, the database refusing a
+  second live claim, unmatch history and release, maker-checker incl. the
+  database check, many-to-one, immutability, tenant isolation, a missing group
+  refused, back-fill of every old shape with idempotence and the legacy
+  double-claim rules, the report, a proposed match not counted at
+  certification, refusing down migration),
+  `internal/handler/match_group_handler_test.go`; 7 mutation checks. Still
+  open: partial matches with an approved tolerance (BR-03c, after BR-10),
+  partial use of a journal across days (BR-03b2), match rule/version and
+  confidence from a matching engine (BR-04).
+
+  **Multi-line groups: closed 2026-12-02 (BR-03b1).** One bank deposit
+  journal for two bank credits, or a settlement's gross and fee lines against
+  several journals, are now one group: `POST /v1/match-groups` with
+  `statement_line_ids` (2-50) and `journal_ids` or `transaction_ids` (1-10,
+  not both), every line and counterpart used in full, totals exactly equal.
+  Every counterpart is verified with its owner as a single-line match would be
+  (and re-verified, with the amounts the group recorded, when it is
+  confirmed); `POST /v1/match-groups/{id}/confirm` (another principal),
+  `/reject` and `/reverse` (a reason of 1-500 characters) act on the whole
+  group. No schema change: migration 000024's tables already hold several
+  lines. Tests: `internal/store/match_group_multiline_pg_test.go` and
+  `match_group_multiline_edge_pg_test.go` (see B34-B36 for the rules and what
+  is deliberately not covered), `internal/handler/match_group_command_handler_test.go`;
+  19 mutation checks (18 caught; the in-loop line-status guard is redundant
+  with the `UPDATE` predicate and the unique index on live lines, so removing
+  the first two changes nothing observable).
+
 - **A3. `RunAutomaticMatching` is caller-sourced, and there is no matching
   tolerance.** The command requires the caller to supply each
   `(statement_line, journal|transaction)` candidate. The service verifies the
@@ -267,6 +372,10 @@ unchanged by this fix.
   met. *Why it was not fixed here:* candidate generation needs both
   populations (A1) and a rule/version model; the current exact per-candidate
   verification is a deliberate "never guess" posture, not the named command.
+  **Partly addressed by BR-04a (2026-12-03):** the rule model now exists (B37), a run is pinned to the rule
+  version and governed tolerance in force (B38), and an automatic match has an identity (B39). Still missing, by
+  design of the BR-04 split: candidate generation and every matching pass (BR-04b exact, BR-04c date tolerance,
+  BR-04d grouping). This command is unchanged and remains caller-sourced.
 
 - **A4. Half the named query surface is missing.** `GetReconciliation` exists
   as `GET /v1/reconciliation-runs/{run_id}`. `GetPopulationSnapshot` exists
@@ -398,7 +507,44 @@ unchanged by this fix.
   would invalidate existing test fixtures; it needs a deliberate migration of
   policy values.
 
-- **A12. Entity and source scope are not enforced consistently.** The
+- **A12. Entity and source scope are not enforced consistently. — Entity
+  scope closed 2026-12-01 (BR-11a); source scope closed 2026-12-01 (BR-11b),
+  behind `BANK_SIDE_SOURCE=bnk03` (default `legacy` until cutover, see
+  `docs/runbooks/br11b-bank-side-cutover.md`).** Source scope, now: in bnk03
+  mode `FreezePopulation` reads the BANK side from BNK-03 (banking-connector-svc
+  `bank-statements` + `bank-statement-lines` populations, as the freezer,
+  `internal/bankpop` on the shared `internal/popclient` contract reader), uses
+  the one ACCEPTED statement for the run's account and date, and projects its
+  lines into `statement_lines` keyed by the BNK-03 line id (migration 000022,
+  `source_system` / `source_statement_id`) only to carry match state. The
+  population records `bank_source = 'BNK-03'`, the statement id, both
+  watermarks, the exact reads and any QUARANTINED/REJECTED statements
+  excluded with their line counts. The register route `POST
+  /v1/statement-lines` is 410 in that mode, so a line cannot enter twice
+  under a new correlation id. Tests: `internal/bankpop/client_test.go`,
+  `internal/store/bank_source_pg_test.go`,
+  `internal/handler/bank_side_handler_test.go`, `internal/config/config_test.go`
+  and banking-connector `statement_lines_population_test.go` +
+  `TestControlPopulation_StatementLinesAndDateWindow`; mutation checks on the
+  410 guard, the bnk03 cash-account requirement and the source filter that
+  keeps register and projected lines apart. Entity scope, now:
+  a bank account belongs to one legal entity per tenant, enforced by migration
+  000021 (`bank_account_scopes` + a trigger on every statement-line and run
+  insert/update, refusing another entity's row or an account in conflict),
+  and confirmed against BNK-01 (treasury-svc) before an account's first use
+  (`internal/accountregistry`, `ensureAccountScope` on `CreateStatementLine`
+  and `StartRun`); `StartRun`'s idempotent retry refuses a different entity;
+  `BindPolicy` refuses another entity's policy; `FreezePopulation` refuses if
+  a mis-scoped line from before the constraint exists for the account/date.
+  Existing rows were backfilled; an account they tie to two entities is a
+  conflict, refused until resolved (B21). Tests:
+  `internal/store/entity_scope_pg_test.go` (red first: every leak was
+  reproduced, including entity B receiving entity A's run),
+  `internal/handler/entity_scope_handler_test.go`,
+  `internal/accountregistry/client_test.go`; mutation checks on the retry check
+  and the BNK-01 owner comparison. `TestPeriodReconciliationStatus` no longer
+  seeds another entity's run on the same account (now impossible by design).
+  Original finding, as surveyed: The
   statement `source_watermark` is this service's `max(created_at)`, not
   BNK-03's import watermark, and `statement_lines` is this service's own
   register: it stores no BNK-03 statement id, raw source hash/version,
@@ -474,14 +620,38 @@ unchanged by this fix.
   insert loop is the clearest candidate for `CopyFrom`/batch insert; the
   certification aggregates are the clearest candidate for one query.
 
-- **A16. Amounts are `float64`, not exact.** `statement_lines.amount` is
-  `NUMERIC(18,2)`, but the domain uses `float64` and `FreezePopulation`
-  computes cents with `math.Round(amount * 100)`. Policy thresholds are
-  `float64` too, and certification converts `max_unresolved_amount` to cents
-  the same way. Values above the exact integer range (or repeated arithmetic)
-  can lose a cent; the `financial-control-svc` and `reconciliation-engine-svc`
-  patterns use exact decimal/rational arithmetic. The NFR asks for
-  deterministic population reproduction and exact control totals.
+- **A16. Amounts were `float64`, not exact. — Closed 2026-12-01 (BR-01,
+  `docs/architecture/phase3-financial-engine-tracker.md`).** Was: the domain,
+  the GL and banking clients and the policy thresholds were `float64`;
+  matching compared `math.Round(x*100)` cents; `statement_lines.amount` was
+  `NUMERIC(18,2)`, which ROUNDED a 3-decimal amount on write; the frozen
+  population total and row hashes were built from float cents; certification
+  compared `ROUND(amount*100)` with `MaxUnresolvedAmount*100`. Proven defects
+  (tests named below failed on the old code): 1.234 vs 1.231 BHD reconciled;
+  98,765,432,109,876.53 vs .54 reconciled; 1.234 BHD stored as 1.23; a frozen
+  total one cent off the rows it froze; a run certified one cent over its
+  limit. Now:
+  - `internal/exact.Decimal` (exact, signed, <= 12 dp, < 1e26, JSON number in
+    and out, never through float64) everywhere money or a policy ratio is held
+    (B9).
+  - Matching (journal, multi-journal, canonical) compares exact values; the
+    unmatched ratio is an exact fraction; the exposure is an exact `NUMERIC`
+    sum compared with the run's pinned exact limit.
+  - Migration 000016: `statement_lines.amount` is `NUMERIC` bounded by a CHECK
+    (<= 12 dp, < 1e26), keeping each value's own scale (B10).
+  - Migrations 000017/000018: exact evidence columns beside the legacy cents,
+    plus `hash_version` (B11).
+  Tests: `internal/handler/exact_money_test.go`,
+  `internal/store/exact_money_pg_test.go` (integration),
+  `internal/domain/population_hash_test.go`, `internal/exact/decimal_test.go`,
+  `internal/ledger/cash_movement_test.go`. Still open and tracked separately:
+  a statement line's decimals aren't checked against its currency's minor
+  units (BR-01b). Closed 2026-12-02 where the lines now come from: BNK-03
+  (banking-connector-svc B15) validates every line and balance against the
+  account currency's minor units before a statement can be accepted, so the
+  bank side frozen in `bnk03` mode always fits. The legacy register route
+  (`POST /v1/statement-lines`, retired in `bnk03` mode, its runs no longer
+  certifiable since BR-02b) is deliberately not given a registry dependency.
 
 ## B. Interpretations and decisions a reviewer may want to reverse
 
@@ -561,7 +731,10 @@ unchanged by this fix.
   included statement lines. It records when this service ingested the rows,
   not when the source last changed. Any late-data sweep built on it would
   compare the wrong clock. This is documented as a decision so a future
-  integration does not mistake it for a source watermark.
+  integration does not mistake it for a source watermark. Since BR-11b, a
+  population frozen in bnk03 mode also records BNK-03's own watermarks
+  (`bank_source_watermark`, `statements=<wm>;lines=<wm>`), the clock a
+  late-data sweep (A8, still open) should compare against.
 
 - **B8. Certificate immutability and supersession.** A certificate is
   append-only and never updated or deleted (trigger
@@ -571,6 +744,362 @@ unchanged by this fix.
   certificate read (A4/A13) would show an apparently current certificate for a
   superseded run. A reviewer may want an explicit `SUPERSEDED` certificate
   state or a `superseded_by_certificate_id` reference.
+
+- **B9. A service-local exact decimal type, not `_contract`'s
+  `MoneyDecimal`.** `internal/exact.Decimal` is general-ledger-svc's
+  `domain.Amount` (the platform's proven exact money type) made signed, since
+  a statement line is negative for money out. `_contract/types.MoneyDecimal`
+  was rejected: its `Value()` writes `FloatString(12)`, so 100.50 would be
+  stored as `100.500000000000` (breaking 000016's byte-identical read-back);
+  its JSON form is a string, which would change the API and the `ingested`
+  event from a number to a string; and its parser accepts fractions such as
+  "1/3". A reviewer may prefer fixing `MoneyDecimal` and adopting it platform
+  wide.
+
+- **B10. `NUMERIC` bounded by a CHECK, not `NUMERIC(38,12)`.** Same choice as
+  general-ledger-svc 000037: a typmod pads every value to 12 places on output,
+  changing the text of every existing amount the API, events and evidence are
+  built from. A trigger keeps the old two-decimal minimum (80 -> 80.00).
+
+- **B11. Legacy cents kept beside exact evidence, never backfilled.** Frozen
+  evidence is append-only, so 000017/000018 add `total_amount`, `amount` and
+  `net_amount` rather than rewriting the `*_cents` columns. Rows recorded
+  before BR-01 keep only their cents (backfilling cents/100 would present a
+  float-derived figure as exact). New rows still get cents, but only when
+  exact; a 3-decimal amount gets NULL, and the API's `*_cents` field is then
+  null. `hash_version` records which recipe produced each population and row
+  hash: 1 = cents (`HashPopulationLinesV1`, kept so old evidence can still
+  be verified), 2 = exact canonical text. Nothing re-verifies a stored hash
+  yet (A8/A13).
+
+- **B12. The BOOK side is owned here; FIN-CTRL-003 stays independent.**
+  financial-control-svc's FIN-CTRL-003 "Bank statement to cash GL" tests the
+  same two populations (banking-connector `bank-transactions` against GL
+  `account-postings`). BNK-05 still owns the operational reconciliation, its
+  match state and the certificate financial-close-svc's gate reads, so the
+  book side is built here and FIN-CTRL-003 remains the second-line control over
+  the same data. Both read the same contract, so they can't silently read
+  different ledgers. Decided by the user 2026-12-01.
+
+- **B13. The BOOK window is the statement date, one day.** The run is per bank
+  account and statement date, so the book side is that date's postings
+  (`date_from` = `date_to`). A posting booked a day before its bank line
+  appears unmatched on its own day's run; until BR-02c adds declared
+  outstanding items with an expected clearing date, it is absorbed by the
+  policy tolerance or blocks. A period (month) window belongs with BR-02b's
+  balance proof.
+
+- **B14. A canonical-transaction match doesn't account for the books.**
+  Matching a line by `transaction_id` verifies it against the bank's own
+  normalised record (BNK-04), not against a ledger journal, so it says nothing
+  about the BOOK side. A book item behind such a line stays unmatched and is
+  unresolved at certification. This is deliberate: certifying it would be the
+  one-sided check BR-02a removes. A reviewer may want the canonical path to
+  name its journal too.
+
+- **B15. The cash account comes from the run or the lines, never guessed.**
+  `gl_cash_account_code` is optional on `StartRun`; without it the freeze
+  derives it from the statement lines, which must all agree (409
+  `cash_account_conflict`), and a run with neither can't freeze (422
+  `cash_account_unknown`). The freeze re-checks the lines inside its
+  transaction against the account the book side was read for. Reperform
+  carries the account to the new run. The freezing principal needs
+  `GL_CONTROL_POPULATION_READ` on the entity (403 `book_source_forbidden`
+  otherwise); that action is not yet seeded in authorization-svc.
+
+- **B16. Reconciling items are BOOK-side only.** A timing difference is
+  something already in the ledger the bank hasn't processed: a deposit in
+  transit or an outstanding cheque/transfer. A bank-only item (a fee or
+  interest not yet booked) is not a timing item; it needs a correcting
+  posting (ZS-CONTROL-001 §20: "Clearance requires authoritative correction
+  ... not manual status-only closure"), so it stays an exception.
+
+- **B17. Clearing is authoritative, never a command.** There is no "clear"
+  endpoint. An APPROVED item becomes CLEARED only when a later run for the
+  same bank account certifies a match of its journal to a bank line (§20).
+  A match alone doesn't clear it; certification does, so an unmatched line
+  can't leave a cleared item behind.
+
+- **B18. Amounts come from evidence; the category must agree with the
+  sign.** The declaration has no amount field (an extra field is refused):
+  amount, currency, journal and date are copied from the frozen book item
+  (§10: a manual action "cannot hide amount difference"). A deposit in
+  transit must be positive, an outstanding payment negative, enforced in Go
+  and by a CHECK. The declared facts are immutable (trigger), the lifecycle
+  only moves PENDING_APPROVAL -> APPROVED | REJECTED -> (APPROVED) CLEARED,
+  nothing is deleted, and every transition is in the append-only
+  `reconciling_item_transitions`.
+
+- **B19. Maker-checker, aging derived, overdue doesn't un-approve.** The
+  declarer can't approve or reject (also a CHECK) and counts as a preparer,
+  so can't certify the run. `days_outstanding` and `overdue` are computed on
+  read, never stored over the status (§7: derived signals "never overwrite
+  authoritative states"). An approved item past its expected clearing date
+  still explains its own run's book item; acting on overdue items
+  (escalation, carry-forward "under authority" with a next review date, §20)
+  and using open items in the balance proof are BR-02b. New actions
+  `BANKREC_RECONCILING_ITEM_DECLARE` / `BANKREC_RECONCILING_ITEM_APPROVE` are
+  not yet seeded in authorization-svc (like XC-03).
+
+- **B20. The database keeps accounts to one entity; BNK-01 says which.**
+  A12 asked for "a fail-closed check plus a data constraint". The trigger
+  guarantees consistency on every insert path (a first insert that reaches the
+  database unchecked binds the account as `first-use`); the service guarantees
+  correctness by asking BNK-01, the owner of "Bank-account identity, ownership
+  evidence" (Banking spec authority table), before first use, as the caller,
+  and recording `BNK-01` as the source. A `first-use` or `legacy-backfill`
+  binding is re-confirmed with BNK-01 on its next use and upgraded if it
+  agrees. Every failure stops the request: unknown account 422, another
+  entity 403, BNK-01 refusing the caller 403, BNK-01 down 503, no registry
+  configured 503. Callers need `TREASURY_POSITIONS_VIEW` on the account's
+  entity for that first-use read. Account status (ACTIVE/CLOSED) is not
+  checked: a closed account still needs its final reconciliations.
+
+- **B21. Disagreements and conflicts are refused, never resolved silently.**
+  If BNK-01 and an unverified binding disagree, or existing rows tie an
+  account to two entities (`conflict = true`), the account is refused until a
+  person resolves it: the registry is never re-pointed automatically ("No
+  Silent State Change"). Find them with
+  `SELECT * FROM bank_account_scopes WHERE conflict OR scope_source <> 'BNK-01'`
+  (migration role). There is no governed resolve command yet (tracker
+  BR-11c); until then, resolution is an operations change with evidence.
+
+- **B22. BNK-03 owns the bank side; bank-rec keeps a projection (BR-11b).**
+  Banking spec authority table: BNK-03 owns "Statement/source evidence,
+  balances, source IDs and import watermark", and BNK-05 consumes it;
+  Microservices §18: no service claims an object owned elsewhere. So bank-rec
+  never stores its own copy as authority: a projected line has the BNK-03
+  line id as its `statement_line_id`, `source_system =
+  'banking-connector-svc'` and the statement id, and exists only so the
+  existing MATCH / exception / reconciling-item machinery has a row to act
+  on. Re-freezing reprojects idempotently (`ON CONFLICT DO NOTHING`, then a
+  verification that every projected row still equals BNK-03's line); a
+  difference is `bank_projection_conflict` (409), never an overwrite, so
+  match state is kept and a changed bank fact is surfaced. The bank side is
+  read from lines, not canonical transactions, so a line whose code mapping
+  failed still counts (completeness, ZS-CONTROL-001 §9).
+
+- **B23. One statement per run, chosen by status, never guessed.** A run
+  reconciles the statement for its account and date: none is
+  `statement_missing` (422); one still RECEIVED/VALIDATING is
+  `statement_not_accepted` (409, try again once BNK-03 decides); two ACCEPTED
+  is `statement_ambiguous` (409); QUARANTINED/REJECTED statements are not
+  used and are recorded on the population as exclusions with their line
+  counts (§9: exclusions carry count impact). An ACCEPTED statement with no
+  lines is a valid, empty bank side. A record of another entity or account,
+  a line of a statement the statements read did not return, a status that
+  differs between the two reads, or a non-ISO-4217 currency means the source
+  is inconsistent (502). BNK-03 refusing the freezer is 403, BNK-03 down
+  503. The freezer needs `BANKING_CONTROL_POPULATION_READ` (not yet seeded,
+  like the other population actions). BNK-03 is asked for the run's own
+  `legal_entity_id` / `bank_account_id` (UUIDs here, free-form ids there); a
+  connection registered under other identifiers yields `statement_missing`,
+  never a guessed mapping. The cutover runbook makes matching ids a
+  precondition.
+
+- **B24. The two sources never mix, and cutover is a flag.**
+  `BANK_SIDE_SOURCE` is `legacy` (default) or `bnk03`; any other value stops
+  startup. A population is built from one source only: legacy mode ignores
+  projected lines, bnk03 mode ignores register lines (`lineSourceFilter`),
+  and the population says which (`bank_source`, a CHECK requires the
+  statement id, watermark and query for BNK-03). A run already frozen keeps
+  its population whichever mode is active (the freeze is idempotent), so
+  cutover does not rewrite evidence. In bnk03 mode a run must carry
+  `gl_cash_account_code` (422 otherwise): with no register lines there is
+  nothing to derive it from. Rolling the flag back is safe (projected lines
+  are ignored by legacy freezes); rolling migration 000022 back is refused
+  while BNK-03-sourced data exists.
+
+- **B25. The register route is retired, not deleted (BR-11b).** In bnk03 mode
+  `POST /v1/statement-lines` answers 410 `statement_lines_owned_by_bnk03`
+  before reading or writing anything; reads and match actions on lines stay.
+  The route remains for legacy mode until every tenant has cut over; removing
+  it is a later, separate change. BNK-03's ingest route refuses a statement
+  with no lines (banking-connector B12), so an empty ACCEPTED statement can
+  only come from its legacy header-only route (tracker XC-05); bnk03 mode
+  treats one as an empty bank side, not as missing.
+
+- **B26. The balance proof is an identity, not a tolerance (BR-02b).**
+  ZS-CONTROL-001 §14: "Statement closing balance = book cash balance +/-
+  approved reconciling items"; invariant 5: "A tolerance never converts
+  missing or unauthorized records into valid records". So the unexplained
+  difference (closing - book + open approved items) must be exactly zero; the
+  run policy's count/per cent/amount tolerances stay line-matching
+  tolerances and never apply to it. A books-only item within the exposure
+  limit therefore no longer certifies on its own: it must be matched or
+  declared and approved as a reconciling item (BR-02c). Unmatched bank lines
+  explain nothing either: §14 routes unidentified bank transactions to
+  suspense/clearing through accounting, after which they are in the book
+  balance (a booked-but-unmatched line passes the proof; matching tolerance
+  still governs it). Result values follow §7 (`NOT_EVALUATED`, `PASS`,
+  `PASS_WITH_APPROVED_EXCEPTIONS`, `FAIL`, `INDETERMINATE`), kept separate
+  from the run's lifecycle status; only the two passes certify.
+
+- **B27. A proof that can't be evaluated is INDETERMINATE and blocks (BR-02b,
+  2026-12-02).** §1: a control is green "only when its defined assertion has
+  been tested"; negative path 09: "Indeterminate/Failed, never Pass".
+  INDETERMINATE when the population has no statement balances (every legacy
+  register population, and BNK-03 populations frozen before BR-02b), when the
+  GL cash account holds a non-zero balance in another currency, or when an
+  open reconciling item is in another currency (no FX basis, as with the
+  exposure check). Consequence: in `BANK_SIDE_SOURCE=legacy` no new run can be
+  certified (`balance_not_proven`, 422), and financial-close-svc's bank
+  reconciliation gate then blocks close in that environment. Switch to
+  `bnk03` before deploying (runbook `docs/runbooks/br11b-bank-side-cutover.md`).
+  Existing certificates are untouched (their balance fields are NULL).
+
+- **B28. Which reconciling items are open on a statement date (BR-02b).**
+  Every item on the run's bank account with a book date on or before the
+  statement date that is APPROVED, or CLEARED by a run for a later statement
+  date (it was open on this date; this lets an older day be certified after a
+  newer one), declared on a run that is not SUPERSEDED or FAILED (a
+  reperformed run re-declares its items; counting both would explain one
+  difference twice), excluding items whose journal this run's own matches
+  reach (they are in this closing balance, and certifying clears them).
+  PENDING and REJECTED items explain nothing. Items are read at
+  certification, not frozen: approving them is what explains a frozen
+  difference.
+
+- **B29. Balance evidence is frozen, never re-read (BR-02b).** Both balances
+  are written in the population's INSERT (the row is append-only), each with
+  its source's watermark and exact query; a BNK-03 freeze without them fails
+  (`ErrBalanceEvidenceRequired`), as does a book balance for another date or
+  another account. A back-dated GL posting after the freeze moves
+  general-ledger-svc's `account-balances` watermark, but the frozen run keeps
+  its evidence; detecting that late data and reperforming is A8 (still open).
+  `CompleteStatement` (A7) still writes certificates with no run and no
+  balance proof; it remains the weaker legacy path to retire.
+
+- **B30. Existing matches: back-filled, report only (BR-03a, user decision
+  2026-12-02).** `backfill_bank_match_groups()` (run by migration 000024,
+  idempotent, `row_security = off` so a role subject to RLS fails loudly
+  instead of back-filling nothing) turns MATCHED lines into CONFIRMED groups,
+  PENDING_CONFIRMATION lines into PROPOSED groups and lines unmatched earlier
+  (EXCEPTION with the old match columns, or a many-to-one allocation, still
+  set) into REVERSED groups, keeping that history. Book side: the many-to-one
+  allocation rows, else the scalar journal, else the canonical transaction.
+  A counterpart two live matches use keeps its first holder (confirmed, then
+  earliest); the others are flagged `legacy_issue = 'double_claim'` and stay
+  live (never re-opened here: "No Silent State Change"), their book item
+  excluded from the uniqueness index; while any of them is live, no new match
+  can claim the counterpart. A matched line with no counterpart recorded is
+  flagged `no_counterpart_recorded`. Both are listed by
+  `deployments/reports/br03a_match_group_legacy_issues.sql`, reviewed per
+  `docs/runbooks/br03a-match-group-review.md`, and corrected through the
+  service's own commands (unmatch with a reason, then rematch).
+
+- **B31. A pending proposal reserves its counterpart (BR-03a).** A PROPOSED
+  group is live: its journals can't be proposed or matched for another line
+  until it is confirmed, rejected or (after confirmation) reversed. Otherwise
+  two checkers could each confirm one line against the same journal.
+
+- **B32. Unmatch releases the many-to-one projection rows (BR-03a).**
+  `statement_line_matched_journals` is now only the projection of a line's
+  live many-to-one match (the group holds the history), so `UnmatchWithReason`
+  deletes them as `RejectProposedMatch` already did. Before, they stayed and
+  re-proposing the same journals for that line failed on their unique index;
+  `GetStatementLine` no longer shows a reversed many-to-one match's journals
+  (`GET /v1/match-groups?statement_line_id=` does).
+
+- **B33. Store-level exactness of allocations (BR-03a).** A group's book
+  amounts must equal its bank amount exactly (a CHECK on the group's totals;
+  the store sums the items and refuses before inserting); the handlers already verified this against
+  general-ledger-svc, so this only stops a caller that bypasses them. The
+  `reconciliation.matched` event schema no longer requires
+  `matched_journal_id`: a canonical-transaction match carries
+  `matched_transaction_id` instead (the inferred schema had only ever seen the
+  journal path).
+
+- **B34. A multi-line group is decided as a whole (BR-03b1).** All of a
+  group's lines move together: PENDING_CONFIRMATION on proposal, MATCHED on
+  confirm, EXCEPTION on reject or reverse; there is no state in which part of
+  a group is matched. The existing per-line commands follow that on a member
+  line: `confirm-match` is refused (409 `use_group_endpoint`, nothing
+  changes); `reject-match` rejects the whole group; `unmatch` reverses the
+  whole group with the one reason (user decision 2026-12-02: one action, one
+  reason, the history kept). Single-line groups behave exactly as before.
+
+- **B35. What may be grouped (BR-03b1).** Lines must be UNMATCHED or
+  EXCEPTION and share legal entity, bank account, currency, statement date,
+  GL cash account, source (this service's register, or one BNK-03 statement)
+  and the same frozen population(s); a line that arrived after a freeze can't
+  join one that is frozen. Matching is on the exact total, not on every line
+  having one sign: an all-outflow group, and a netting group whose lines and
+  counterparts both total zero, are valid. A proposal locks its lines in id
+  order, so two proposals sharing a line can't deadlock: the loser sees the
+  line already pending (422). A decision locks the group row first, so a
+  decision queued behind another sees the final state and answers a clean
+  invalid transition.
+
+- **B36. Compatibility and what a group does not project (BR-03b1).** A
+  member line reports the journals its group claims in `matched_journal_ids`
+  / `proposed_journal_ids`, and `GET /v1/statement-lines?journal_ids=` finds
+  every member line (reconciliation-intelligence-svc's "already claimed"
+  lookup); a single-line group adds nothing, so existing responses are
+  unchanged. Per-line `reconciliation.matched` / `exception.raised` events
+  are still emitted for each member line, beside the group's own event, which
+  lists `statement_line_ids` (the single `statement_line_id` only when the
+  group has one line; the transition schemas were updated, nothing consumed
+  them yet). A group of canonical transactions leaves the lines'
+  `matched_transaction_id` unset (the column holds one): the group is the
+  record, readable at `/v1/match-groups`. Not covered, deliberately: a journal
+  used only in part, or across days (BR-03b2, which also changes
+  reconciling items and the balance proof); partial matches with a difference
+  (BR-03c); a group spanning more than one day's statement; per-pair
+  allocation between lines and counterparts (a group is all lines against all
+  counterparts).
+
+- **B37. Matching rule sets and versions (BR-04a).** Per legal entity (user decision 2026-12-03). A rule set is a
+  name; its rules live in versions, appended and never edited. A version is born DRAFT, approved once by a principal
+  other than its author, then immutable (code, CHECK and trigger). The version in effect is the latest approved one
+  whose `effective_from` has arrived, by effective date then version number, and approval cannot back-date behind an
+  approved version. The rules are a closed vocabulary (DUPLICATES, EXACT_KEY, EXACT_AMOUNT_DATE, DATE_TOLERANCE; CONFIRM
+  or PROPOSE per pass; ambiguity always LEAVE_UNMATCHED; a tolerance pass can only PROPOSE, ZS-CONTROL-001 invariant
+  5) with a SHA-256 of their canonical form, re-verified on every load: a document that no longer hashes to its seal
+  is refused (`matching_rules_integrity`), never used. The pattern is DATA-07's governance; its algorithm is not
+  inherited. A tolerance is referenced by metric and context and holds no value. **An EXACT_AMOUNT_DATE pass can
+  only PROPOSE** (2026-12-04, ADR-BR04-03: amount and date are not an authoritative key). Validation refuses CONFIRM
+  on it, a draft that has it cannot be approved, and execution bounds the pass to PROPOSE
+  (`MatchingPass.EffectiveAction`) whatever an already-approved version says: approved versions are immutable and
+  digest-sealed, so such a version still loads and verifies (`ParseStoredMatchingRules`) but cannot confirm a match.
+- **B38. A run is pinned once, before it is frozen, to what was in force (BR-04a).** `POST
+  /v1/reconciliation-runs/{id}/bind-matching-rules`: the pin records the exact version and digest, the pin date, and
+  (only when a pass references one) the governed tolerance copied with its provenance: policy id and version, metric,
+  context, values, basis, effective date, approver and the resolution digest. The tolerance comes from
+  financial-control-svc's resolve endpoint (its B11), which refuses unapproved, future-dated and not-permitted-for-the-
+  context policies; the digest is recomputed here and every echoed field checked, twice (client and store). The
+  resolution date is the pin date, not the statement date (user decision). Enforced by the database: one pin per run,
+  append-only, only on a DRAFT and not-superseded run, run/rule set/pin agree on tenant and legal entity, only an
+  approved version in effect, and a tolerance exactly when the rules reference one. Repeating a bind returns the sealed
+  pin; concurrent binds yield one. A reperformed run is a new run and is pinned afresh. An exact-only rule set needs no
+  financial-control call. `BUSINESS` basis is refused (no business-day calendar exists).
+- **B39. Three identities on an automatic match, and certification (BR-04a).** `method = AUTOMATIC` groups carry
+  `proposed_by` (the human the matching ran for), `executed_by` (the engine's own configured service identity, never
+  a request field) and `decided_by` (the human checker; NULL only for a match the rules confirmed themselves, i.e. a
+  CONFIRM pass). The run, rule version, digest, pass and confidence class are recorded and must agree with the run's
+  pin (foreign key). A human checker is never the preparer and never the engine (CHECK, and `confirm` refuses the
+  recorded and the configured engine identity). Manual routes cannot produce any of this: their bodies refuse unknown
+  fields, no route records an engine match, and the CHECK keeps the columns null for every other method. Certification
+  now also refuses every identity of every automatic match of the run in any state (including a rejected proposal,
+  whose group is the only record) and the configured engine identity on every run. A rule-confirmed line is projected
+  as matched by the engine and proposed by the human preparer.
+- **B40. What BR-04a deliberately does not do.** No candidate generation and no matching pass: `RecordEngineMatch` records
+  an already-determined match (it checks the pin, rule digest, pass and confidence class, that the lines are in the
+  run's frozen bank population and the journals in its frozen book population for exactly the frozen amount, then
+  writes group, lines and events atomically; a retry returns the existing group and writes nothing). A tolerance-pass
+  match is refused until BR-04c adds the date check. A pinned tolerance implies no tolerance matching. The engine does
+  not remember rejected proposals: BR-04b must not re-propose a rejected pair. Frozen-window expansion (the frozen
+  book population holds only statement-date postings; a date tolerance reaches other days) is to be decided before
+  BR-04c. Partial journal allocation (BR-03b2), differences (BR-03c) and certification thresholds are untouched. The
+  legacy `/auto-match` (caller-chosen candidates, recorded as the caller's own direct matches) is unchanged for an
+  unpinned run, and is refused on a run pinned to matching rules (409 `run_pinned_to_matching_rules`, fails closed if
+  the pin cannot be read), so it cannot bypass the pinned workflow. The engine identity is also refused at the
+  certify endpoint (403 `engine_identity_cannot_certify`) before the store is reached. The new actions `BANKREC_MATCHING_RULES_MANAGE` and
+  `BANKREC_MATCHING_RULES_APPROVE` must be seeded in authorization-svc. Runbook:
+  `docs/runbooks/br04a-matching-rules-rollout.md`. Verification: red-first; migration `000025`; 26 database-layer tests
+  (constraints and triggers by raw SQL), 43 store tests including concurrency (concurrent binds, publishes, approvals,
+  identical and competing engine matches) and tamper tests, 9 handler tests, 4 tolerance-client tests (23 cases), 7 rule-model
+  tests; 39 mutation checks: 38 caught, 1 survived by design (the store's self-approval guard is redundant with the CHECK constraint, same refusal).
 
 ## C. Duplication vs. genuine difference
 

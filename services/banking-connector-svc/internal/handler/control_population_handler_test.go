@@ -233,3 +233,36 @@ func TestControlPopulation_HappyPath_Statements(t *testing.T) {
 		t.Fatalf("body: %s", w.Body.String())
 	}
 }
+
+// BR-11b: the bank-statement-lines population and the date window.
+func TestControlPopulation_StatementLinesAndDateWindow(t *testing.T) {
+	const lines = "/v1/control-populations/bank-statement-lines?legal_entity_id=le-1"
+	for name, path := range map[string]string{
+		"lines without a bank account":  lines,
+		"bad date_from":                 lines + "&bank_account_id=a1&date_from=2026-13-01",
+		"bad date_to":                   lines + "&bank_account_id=a1&date_to=30-11-2026",
+		"impossible date":               lines + "&bank_account_id=a1&date_from=2026-02-30",
+		"date_from after date_to":       lines + "&bank_account_id=a1&date_from=2026-11-30&date_to=2026-11-29",
+		"date_to after the period":      lines + "&bank_account_id=a1&period_id=2026-10&date_to=2026-11-01",
+		"window param given twice":      lines + "&bank_account_id=a1&date_from=2026-11-30&date_from=2026-11-29",
+		"misspelt window param refused": lines + "&bank_account_id=a1&datefrom=2026-11-30",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeCPStore{page: samplePage()}
+			if w := cpGet(cpRouter(t, "GRANTED", f, nil), path, "t1", "p1"); w.Code != 400 {
+				t.Fatalf("got %d: %s", w.Code, w.Body.String())
+			}
+			if f.calls != 0 {
+				t.Fatal("store must not be queried for an invalid request")
+			}
+		})
+	}
+	f := &fakeCPStore{page: samplePage()}
+	w := cpGet(cpRouter(t, "GRANTED", f, nil), lines+"&bank_account_id=a1&date_from=2026-11-30&date_to=2026-11-30", "t1", "p1")
+	if w.Code != 200 || f.calls != 1 {
+		t.Fatalf("got %d with %d calls: %s", w.Code, f.calls, w.Body.String())
+	}
+	if f.last.Population != "bank-statement-lines" || f.last.DateFrom != "2026-11-30" || f.last.DateTo != "2026-11-30" || f.last.BankAccountID != "a1" {
+		t.Fatalf("query passed to the store: %+v", f.last)
+	}
+}

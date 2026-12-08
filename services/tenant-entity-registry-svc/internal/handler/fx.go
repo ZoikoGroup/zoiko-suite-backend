@@ -12,6 +12,7 @@ package handler
 //	POST /v1/fx/rate-sets/{id}:close             CloseRateSet
 //	GET  /v1/fx/rate-sets/{id}                   GetRateSet
 //	GET  /v1/fx/rates?base=&quote=&rate_type=&market_date=      GetRate: the approved direct rate, else 404 FX_RATE_MISSING
+//	GET  /v1/fx/rates:latest?...&max_age_days=   the latest approved direct rate on or before market_date, within the window
 //	GET  /v1/fx/rates:history?...&known_at=      GetHistoricalRate: as it was known at that instant
 //	GET  /v1/fx/rates:explain?...&via=           ExplainDerivedCrossRate: direct, inverse or cross, with its components
 //
@@ -19,6 +20,7 @@ package handler
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -42,6 +44,7 @@ type FXService interface {
 	GetFXRateSet(ctx context.Context, setID string) (*domain.FXRateSet, error)
 	ListFXRatesBySource(ctx context.Context, sourceID string, from, to time.Time, limit int, after string) ([]domain.FXObservation, string, error)
 	GetFXRate(ctx context.Context, q registry.FXRateQuery) (*domain.FXRate, error)
+	GetLatestFXRate(ctx context.Context, q registry.FXRateQuery, maxAgeDays int) (*domain.FXRate, error)
 	GetFXHistoricalRate(ctx context.Context, q registry.FXRateQuery) (*domain.FXRate, error)
 	ExplainDerivedCrossRate(ctx context.Context, q registry.FXRateQuery) (*domain.FXRate, error)
 }
@@ -60,6 +63,7 @@ func registerFXRoutes(r chi.Router, h *Handler) {
 	r.Post("/fx/rate-sets/{setID}:close", h.CloseFXRateSet)
 	r.Get("/fx/rate-sets/{setID}", h.GetFXRateSet)
 	r.Get("/fx/rates", h.GetFXRate)
+	r.Get("/fx/rates:latest", h.GetLatestFXRate)
 	r.Get("/fx/rates:history", h.GetFXHistoricalRate)
 	r.Get("/fx/rates:explain", h.ExplainDerivedCrossRate)
 }
@@ -257,6 +261,27 @@ func (h *Handler) GetFXRate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := h.fx().GetFXRate(r.Context(), q)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// GetLatestFXRate returns the latest approved direct rate on or before market_date within max_age_days (required),
+// or 404 FX_RATE_MISSING.
+func (h *Handler) GetLatestFXRate(w http.ResponseWriter, r *http.Request) {
+	q, ok := fxQuery(w, r)
+	if !ok {
+		return
+	}
+	raw := strings.TrimSpace(r.URL.Query().Get("max_age_days"))
+	n, err := strconv.Atoi(raw)
+	if raw == "" || err != nil || n < 0 || n > registry.MaxLatestWindowDays {
+		writeErrJSON(w, r, http.StatusBadRequest, fmt.Sprintf("max_age_days is required: an integer from 0 to %d", registry.MaxLatestWindowDays), correlationID(r))
+		return
+	}
+	out, err := h.fx().GetLatestFXRate(r.Context(), q, n)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return

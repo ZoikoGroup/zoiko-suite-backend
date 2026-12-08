@@ -1,5 +1,5 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.reconciliation.matched (bank-reconciliation-svc, schema 1.0.0). OBSERVED contract inferred from 16 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.reconciliation.matched (bank-reconciliation-svc, schema 1.0.0). OBSERVED contract inferred from 16 emitted payload(s), corrected 2026-12-02 (BR-03a): the inferred contract required matched_journal_id because every sample came from the journal path, but a match against a BNK-04 canonical transaction carries matched_transaction_id instead. Exactly one of matched_journal_id (single journal; empty on a many-to-one confirm), matched_journal_ids (many-to-one) or matched_transaction_id names the counterpart. The BankMatchGroup itself is announced by match-group.created / confirmed.",
   "properties": {
     "matched_journal_id": {
       "type": "string"
@@ -10,12 +10,15 @@
       },
       "type": "array"
     },
+    "matched_transaction_id": {
+      "type": "string",
+      "description": "The BNK-04 canonical transaction, when the match is on the canonical-transaction path."
+    },
     "statement_line_id": {
       "type": "string"
     }
   },
   "required": [
-    "matched_journal_id",
     "statement_line_id"
   ],
   "type": "object"

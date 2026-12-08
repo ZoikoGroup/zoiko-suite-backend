@@ -561,7 +561,7 @@ func PairPositions(members []ConsolMemberData, roles map[string]string) (pairs [
 				vb = v
 			}
 			d := new(big.Rat).Add(va, vb)
-			p.Currencies = append(p.Currencies, ICCurrencyRow{Currency: c, SideA: va.FloatString(2), SideB: vb.FloatString(2), Difference: d.FloatString(2)})
+			p.Currencies = append(p.Currencies, ICCurrencyRow{Currency: c, SideA: money(va), SideB: money(vb), Difference: money(d)})
 			diffAny = diffAny || d.Sign() != 0
 		}
 		sameSet := len(na) == len(nb)

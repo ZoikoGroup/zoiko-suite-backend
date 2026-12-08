@@ -65,15 +65,18 @@ const (
 const (
 	defaultTotalTimeout      = 5 * time.Second
 	defaultPerRequestTimeout = 3 * time.Second
-	maxResponseBytes         = 1 << 20
-	idempotencyKeyPrefix     = "close-mirror-"
-	headerIdempotencyKey     = "Idempotency-Key"
-	reopenScopeEntirePeriod  = `{}`
-	resolveDateLayout        = "2006-01-02"
-	reasonSoftCloseFmt       = "ACC-14 period close: soft close of %s (readiness passed; evidence document %q)"
-	reasonHardCloseFmt       = "ACC-14 period lock: hard close of %s (evidence document %q)"
-	reasonRecloseFmt         = "ACC-14 period lock after authorised reopen: reclose of %s (evidence document %q)"
-	reasonReplayPrefix       = "Replay of legacy ACC-14 state into REF-05: "
+	// defaultMaxReopenWindow is accounting-period-svc's REOPEN_MAX_WINDOW default; REF-05 refuses
+	// an expires_at further out than this.
+	defaultMaxReopenWindow  = 72 * time.Hour
+	maxResponseBytes        = 1 << 20
+	idempotencyKeyPrefix    = "close-mirror-"
+	headerIdempotencyKey    = "Idempotency-Key"
+	reopenScopeEntirePeriod = `{}`
+	resolveDateLayout       = "2006-01-02"
+	reasonSoftCloseFmt      = "ACC-14 period close: soft close of %s (readiness passed; evidence document %q)"
+	reasonHardCloseFmt      = "ACC-14 period lock: hard close of %s (evidence document %q)"
+	reasonRecloseFmt        = "ACC-14 period lock after authorised reopen: reclose of %s (evidence document %q)"
+	reasonReplayPrefix      = "Replay of legacy ACC-14 state into REF-05: "
 )
 
 // RefStore persists workflow refs. Each CreateWorkflowRef MUST commit before it
@@ -85,9 +88,16 @@ type RefStore interface {
 
 // Config configures a Mirror. Zero Timeout/PerRequestTimeout take safe defaults.
 type Config struct {
-	Enabled           bool
-	BaseURL           string
-	ReopenWindow      time.Duration
+	Enabled bool
+	// Authoritative (PERIOD_SERVICE_MIRROR=authoritative, REF-05 phase 3): REF-05 is the period
+	// authority. Each close step is commanded there FIRST and the local transition happens only if
+	// REF-05 accepted it. Implies Enabled.
+	Authoritative bool
+	BaseURL       string
+	ReopenWindow  time.Duration
+	// MaxReopenWindow is REF-05's REOPEN_MAX_WINDOW: the furthest out an AUTHORIZE_REOPEN may expire.
+	// Zero takes REF-05's default (72h).
+	MaxReopenWindow   time.Duration
 	Timeout           time.Duration // total budget of one mirror operation
 	PerRequestTimeout time.Duration
 }
@@ -97,8 +107,11 @@ type Request struct {
 	TenantID      string
 	CorrelationID string
 	// Principal is the HUMAN principal: the requester of the HARD_CLOSE /
-	// RECLOSE / AUTHORIZE_REOPEN step (the SOFT_CLOSE step is the workload's).
+	// RECLOSE / AUTHORIZE_REOPEN step.
 	Principal string
+	// SoftClosePrincipal is the human who soft-closed the period in ACC-14; it requests the
+	// SOFT_CLOSE step. Empty (a period closed before transitions were recorded) falls back to the workload.
+	SoftClosePrincipal string
 	// Period is the legacy fiscal period (its start date resolves the REF-05 period).
 	Period domain.FiscalPeriod
 	// EvidenceDocumentID is the close evidence document (for a reopen: the one
@@ -108,6 +121,9 @@ type Request struct {
 	Readiness *ReadinessSnapshot
 	// Reason is the reopen reason; unused by closes.
 	Reason string
+	// ReopenUntil, when set, is the approved end of the reopen and becomes REF-05's expires_at,
+	// so both authorities close the window at the same instant. Nil uses the configured window.
+	ReopenUntil *time.Time
 	// Replay marks a backfill replay (changes the recorded reason text only).
 	Replay bool
 }
@@ -130,6 +146,9 @@ func New(cfg Config, refs RefStore, httpClient *http.Client, metrics *Metrics, l
 	if cfg.PerRequestTimeout <= 0 {
 		cfg.PerRequestTimeout = defaultPerRequestTimeout
 	}
+	if cfg.MaxReopenWindow <= 0 {
+		cfg.MaxReopenWindow = defaultMaxReopenWindow
+	}
 	if httpClient == nil {
 		httpClient = &http.Client{}
 	}
@@ -144,6 +163,49 @@ func New(cfg Config, refs RefStore, httpClient *http.Client, metrics *Metrics, l
 
 // Enabled reports whether the mirror will make outbound calls.
 func (m *Mirror) Enabled() bool { return m != nil && m.cfg.Enabled }
+
+// Authoritative reports whether REF-05 decides period state (phase 3).
+func (m *Mirror) Authoritative() bool { return m.Enabled() && m.cfg.Authoritative }
+
+// ReopenLimit is the longest reopen REF-05 will authorize, measured from now.
+func (m *Mirror) ReopenLimit() time.Duration { return m.cfg.MaxReopenWindow }
+
+// AuthorityError is REF-05 declining a period command in authoritative mode. Unavailable
+// distinguishes "could not ask" (retry later) from "asked and refused" (fix the cause).
+type AuthorityError struct {
+	Command     string
+	Reason      string
+	Unavailable bool
+}
+
+func (e *AuthorityError) Error() string {
+	return "accounting-period-svc did not accept " + e.Command + ": " + e.Reason
+}
+
+// unavailableReasons are failures to reach a decision, as opposed to REF-05 refusing.
+var unavailableReasons = map[string]bool{
+	ReasonUnreachable: true, ReasonTimeout: true, ReasonHTTP5xx: true, ReasonBadResponse: true,
+	ReasonRefStore: true, ReasonReadinessUnavail: true, ReasonDisabled: true, ReasonUnauthenticated: true,
+}
+
+// Verdict is the authoritative reading of one operation's results: nil only when every step
+// was applied or was already in place. No results at all means no decision, never acceptance.
+func Verdict(results []domain.MirrorActionResult) error {
+	if len(results) == 0 {
+		return &AuthorityError{Command: "period command", Reason: ReasonDisabled, Unavailable: true}
+	}
+	for _, r := range results {
+		if r.Outcome == OutcomeApplied || r.Outcome == OutcomeSkipped {
+			continue
+		}
+		reason := r.Reason
+		if reason == "" {
+			reason = "unknown"
+		}
+		return &AuthorityError{Command: r.Command, Reason: reason, Unavailable: unavailableReasons[reason]}
+	}
+	return nil
+}
 
 // Fail records a mirror failure that happened outside the mirror (e.g. the
 // readiness recomputation of a replay) and returns the matching action result.
@@ -217,7 +279,11 @@ func (m *Mirror) closeFlow(ctx context.Context, req Request, hard bool) []domain
 
 	switch res.State {
 	case "OPEN":
-		ref, ferr := fl.command(ctx, res, domain.WorkflowCmdSoftClose, "request-soft-close", WorkloadID, "",
+		softBy, softHeader := WorkloadID, ""
+		if req.SoftClosePrincipal != "" {
+			softBy, softHeader = req.SoftClosePrincipal, req.SoftClosePrincipal
+		}
+		ref, ferr := fl.command(ctx, res, domain.WorkflowCmdSoftClose, "request-soft-close", softBy, softHeader,
 			fl.reason(reasonSoftCloseFmt, name, doc), req.Readiness)
 		if ferr != nil {
 			return append(out, fl.fail(domain.WorkflowCmdSoftClose, ref, ferr))
@@ -390,7 +456,19 @@ func (fl *flow) command(ctx context.Context, res *resolution, cmd, path, request
 	body := commandBody{ExpectedVersion: res.Version, Reason: reason, Acc14WorkflowRef: wr.RefID, ControlSnapshotRef: snapshot}
 	if cmd == domain.WorkflowCmdAuthorizeReopen {
 		body.ReopenScope = json.RawMessage(reopenScopeEntirePeriod)
-		exp := fl.m.now().UTC().Add(fl.m.cfg.ReopenWindow)
+		now := fl.m.now().UTC()
+		exp := now.Add(fl.m.cfg.ReopenWindow)
+		if fl.req.ReopenUntil != nil {
+			exp = fl.req.ReopenUntil.UTC()
+		}
+		// REF-05 refuses a window beyond its maximum. In authoritative mode the reopen request is refused
+		// up front instead (see RequestReopen); in mirror mode REF-05's window ends at its maximum and the
+		// shadow gate reports the remainder as a disagreement rather than the mirror failing outright.
+		if limit := now.Add(fl.m.cfg.MaxReopenWindow); exp.After(limit) {
+			fl.m.log.Warn("REF-05 mirror: reopen window beyond REF-05's maximum; clamped",
+				zap.Time("requested_until", exp), zap.Time("clamped_to", limit))
+			exp = limit
+		}
 		body.ExpiresAt = &exp
 	}
 	payload, _ := json.Marshal(body)

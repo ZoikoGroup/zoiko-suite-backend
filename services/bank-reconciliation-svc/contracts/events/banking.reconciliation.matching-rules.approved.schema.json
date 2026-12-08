@@ -1,0 +1,17 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.reconciliation.matching-rules.approved (bank-reconciliation-svc, schema 1.0.0). A matching rule version was approved by a principal other than its author; it is now immutable and governs runs pinned from its effective date. DESIGNED contract (BR-04a, 2026-12-03), not inferred from samples.",
+  "type": "object",
+  "properties": {
+    "rule_set_id": { "type": "string" },
+    "rule_version_id": { "type": "string" },
+    "tenant_id": { "type": "string" },
+    "legal_entity_id": { "type": "string" },
+    "version": { "type": "number" },
+    "rules_sha256": { "type": "string" },
+    "effective_from": { "type": "string", "description": "YYYY-MM-DD" },
+    "uses_tolerance": { "type": "boolean" },
+    "approved_by": { "type": "string" },
+    "created_by": { "type": "string", "description": "The author; never equal to approved_by." }
+  },
+  "required": ["rule_set_id", "rule_version_id", "tenant_id", "legal_entity_id", "version", "rules_sha256", "effective_from", "uses_tolerance", "approved_by", "created_by"]
+}

@@ -310,6 +310,10 @@ func (r *CreateTolerancePolicyRequest) Validate() error {
 	if _, err := time.Parse("2006-01-02", r.EffectiveFrom); err != nil {
 		return bad("effective_from must be YYYY-MM-DD")
 	}
+	// XC-10: a context that could never match a request is refused here.
+	if err := validatePermittedContexts(r.PermittedContexts); err != nil {
+		return err
+	}
 	return nil
 }
 

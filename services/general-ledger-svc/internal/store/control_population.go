@@ -20,7 +20,8 @@ import (
 // silently dropped from the population.
 //
 // $1 tenant_id, $2 legal_entity_id, $3 account codes, $4 period-end date (NULL
-// for no cut-off), $5 normal balance.
+// for no cut-off), $5 normal balance, $6/$7 inclusive date_from/date_to window
+// (NULL = unbounded).
 const accountPostingsScope = `
 	SELECT le.journal_line_id                                    AS record_id,
 	       COALESCE(NULLIF(BTRIM(jh.source_event_id), ''), 'journal:' || le.journal_id::text) AS reference,
@@ -36,7 +37,9 @@ const accountPostingsScope = `
 	WHERE le.tenant_id = $1::uuid
 	  AND le.legal_entity_id = $2::uuid
 	  AND le.account_code = ANY($3::text[])
-	  AND ($4::date IS NULL OR le.transaction_date <= $4::date)`
+	  AND ($4::date IS NULL OR le.transaction_date <= $4::date)
+	  AND ($6::date IS NULL OR le.transaction_date >= $6::date)
+	  AND ($7::date IS NULL OR le.transaction_date <= $7::date)`
 
 // QueryAccountPostings returns one keyset page (ordered by journal_line_id) of
 // the account-postings control population together with the whole-set
@@ -46,6 +49,13 @@ func (s *PgStore) QueryAccountPostings(ctx context.Context, tenantID string, q d
 	var periodEnd any // NULL when there is no cut-off
 	if q.PeriodEnd != "" {
 		periodEnd = q.PeriodEnd
+	}
+	var dateFrom, dateTo any // NULL when unbounded
+	if q.DateFrom != "" {
+		dateFrom = q.DateFrom
+	}
+	if q.DateTo != "" {
+		dateTo = q.DateTo
 	}
 	var after any
 	if q.AfterRecordID != "" {
@@ -86,7 +96,7 @@ func (s *PgStore) QueryAccountPostings(ctx context.Context, tenantID string, q d
 		           record_id::text || '|' || reference || '|' || amount::text || '|' || currency || '|' || txn_date::text,
 		           ',' ORDER BY record_id), ''))
 		FROM scope`,
-		tenantID, q.LegalEntityID, q.AccountCodes, periodEnd, q.NormalBalance,
+		tenantID, q.LegalEntityID, q.AccountCodes, periodEnd, q.NormalBalance, dateFrom, dateTo,
 	).Scan(&page.DeclaredTotals.RowCount, &maxEntrySeq, &maxJournalSeq, &digest)
 	if err != nil {
 		return nil, mapPgError(err)
@@ -100,7 +110,7 @@ func (s *PgStore) QueryAccountPostings(ctx context.Context, tenantID string, q d
 	totals, err := tx.Query(ctx, `
 		WITH scope AS (`+accountPostingsScope+`)
 		SELECT currency, SUM(amount)::text FROM scope GROUP BY currency ORDER BY currency`,
-		tenantID, q.LegalEntityID, q.AccountCodes, periodEnd, q.NormalBalance)
+		tenantID, q.LegalEntityID, q.AccountCodes, periodEnd, q.NormalBalance, dateFrom, dateTo)
 	if err != nil {
 		return nil, mapPgError(err)
 	}
@@ -118,17 +128,17 @@ func (s *PgStore) QueryAccountPostings(ctx context.Context, tenantID string, q d
 	}
 
 	// The page itself: keyset on journal_line_id, one extra row to learn
-	// whether more remain. $6 = cursor, $7 = limit+1.
+	// whether more remain. $8 = cursor, $9 = limit+1.
 	rows, err := tx.Query(ctx, `
 		WITH scope AS (`+accountPostingsScope+`)
 		SELECT record_id::text, reference, amount::text, currency,
 		       to_char(txn_date, 'YYYY-MM-DD'),
 		       account_code, journal_id::text, fiscal_period, book_id
 		FROM scope
-		WHERE ($6::uuid IS NULL OR record_id > $6::uuid)
+		WHERE ($8::uuid IS NULL OR record_id > $8::uuid)
 		ORDER BY record_id ASC
-		LIMIT $7`,
-		tenantID, q.LegalEntityID, q.AccountCodes, periodEnd, q.NormalBalance, after, limit+1)
+		LIMIT $9`,
+		tenantID, q.LegalEntityID, q.AccountCodes, periodEnd, q.NormalBalance, dateFrom, dateTo, after, limit+1)
 	if err != nil {
 		return nil, mapPgError(err)
 	}

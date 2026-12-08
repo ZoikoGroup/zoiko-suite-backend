@@ -112,7 +112,7 @@ func newKEnv(t *testing.T) *kenv {
 		WithObserver(e.obs).
 		WithSigner(kernel.HMACSigner{Key: []byte("test-signing-key-test-signing-key!!"), KeyID: "test-k1"}))
 	handler.RegisterRoutes(r, handler.New(e.pg, nopPublisher{}, fakeAuthz{e}, e.periods, kenvLogger()).
-		WithJournalControls(e.pg, handler.ManualJournalPolicy{EvidenceThresholdCents: 1000000}).
+		WithJournalControls(e.pg, handler.ManualJournalPolicy{EvidenceThreshold: domain.MustAmount("10000")}).
 		WithCertificationReliance(e.recorder).
 		WithCertificationWatch(&certwatch.Sweeper{Store: e.watch, Status: e.status}, e.watch))
 	e.ts = httptest.NewServer(r)
@@ -596,7 +596,7 @@ func TestKernelBooksAreBackfilledFromExistingJournals(t *testing.T) {
 		h := &domain.JournalHeader{JournalType: domain.JournalTypeStandard, TransactionDate: domain.NewDate(2026, 7, 15), PostingDate: domain.NewDate(2026, 7, 15), CurrencyCode: ccy,
 			JournalID: uuid.NewString(), TenantID: e.tenant, LegalEntityID: e.entity, FiscalPeriod: "2026-07", Status: domain.JournalStatusPending, Description: "legacy",
 			CreatedByPrincipalID: "x", CorrelationID: uuid.NewString(), BookID: bookID}
-		if _, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{{AccountCode: "1000", DebitAmount: 1}, {AccountCode: "4000", CreditAmount: 1}}); err != nil {
+		if _, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{{AccountCode: "1000", DebitAmount: domain.MustAmount("1")}, {AccountCode: "4000", CreditAmount: domain.MustAmount("1")}}); err != nil {
 			t.Fatal(err)
 		}
 	}

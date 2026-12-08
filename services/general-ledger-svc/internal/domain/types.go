@@ -292,13 +292,13 @@ type JournalHeader struct {
 // established pattern of application-layer validation over DB constraints
 // for anything beyond basic type/NOT NULL safety).
 type JournalLine struct {
-	JournalLineID string  `json:"journal_line_id"`
-	JournalID     string  `json:"journal_id"`
-	LineNumber    int     `json:"line_number"`
-	AccountCode   string  `json:"account_code"`
-	DebitAmount   float64 `json:"debit_amount"`
-	CreditAmount  float64 `json:"credit_amount"`
-	Description   string  `json:"description,omitempty"`
+	JournalLineID string `json:"journal_line_id"`
+	JournalID     string `json:"journal_id"`
+	LineNumber    int    `json:"line_number"`
+	AccountCode   string `json:"account_code"`
+	DebitAmount   Amount `json:"debit_amount"`
+	CreditAmount  Amount `json:"credit_amount"`
+	Description   string `json:"description,omitempty"`
 
 	// TaxCode and TaxLogicSnapshotID are nil unless this line has a tax
 	// component. No TaxLogicSnapshot-producing service exists yet anywhere
@@ -370,6 +370,63 @@ type TrialBalanceSnapshot struct {
 	CompiledAt            time.Time          `json:"compiled_at"`
 	CompiledByPrincipalID string             `json:"compiled_by_principal_id"`
 	Lines                 []TrialBalanceLine `json:"lines"`
+
+	// Generation metadata (ACC-15 "persist query scope, watermark, totals"; migration 000039). Nil on a dataset
+	// compiled before 000039. BookID nil is every book of the entity. LedgerEntryWatermark is MAX(ledger_entries.
+	// entry_seq) read in the same snapshot as the lines: the ledger point the dataset reconciles to.
+	BookID               *string `json:"book_id"`
+	LedgerEntryWatermark *int64  `json:"ledger_entry_watermark"`
+	TotalDebit           *string `json:"total_debit"`
+	TotalCredit          *string `json:"total_credit"`
+	LineCount            *int    `json:"line_count"`
+
+	// Lifecycle (derived from trial_balance_events): GENERATED, VALIDATED or SUPERSEDED.
+	Status       string                  `json:"status"`
+	Validation   *TrialBalanceValidation `json:"validation,omitempty"`
+	SupersededBy *string                 `json:"superseded_by,omitempty"`
+}
+
+// Trial balance lifecycle states (ACC-15: Generated -> Validated -> Superseded when a newer watermark is selected).
+const (
+	TrialBalanceGenerated  = "GENERATED"
+	TrialBalanceValidated  = "VALIDATED"
+	TrialBalanceSuperseded = "SUPERSEDED"
+)
+
+// TrialBalanceValidation is the reconciliation of a dataset to the ledger at its watermark: the ledger's own totals,
+// and every account whose net balance differs. Matched is true only when there are no differences and the ledger
+// totals balance.
+type TrialBalanceValidation struct {
+	Matched           bool                     `json:"matched"`
+	LedgerTotalDebit  string                   `json:"ledger_total_debit"`
+	LedgerTotalCredit string                   `json:"ledger_total_credit"`
+	Differences       []TrialBalanceDifference `json:"differences"`
+	ValidatedAt       time.Time                `json:"validated_at"`
+	ValidatedBy       string                   `json:"validated_by"`
+	Superseded        []string                 `json:"superseded,omitempty"`
+}
+
+// TrialBalanceDifference is one account whose dataset net balance is not the ledger's.
+type TrialBalanceDifference struct {
+	AccountCode   string `json:"account_code"`
+	DatasetNet    string `json:"dataset_net"`
+	LedgerNet     string `json:"ledger_net"`
+	DifferenceNet string `json:"difference_net"`
+}
+
+// TrialBalanceLifecycleRow is one recorded lifecycle event of a dataset (GetGenerationMetadata).
+type TrialBalanceLifecycleRow struct {
+	EventType    string          `json:"event_type"`
+	Result       json.RawMessage `json:"result"`
+	SupersededBy *string         `json:"superseded_by,omitempty"`
+	ActorID      string          `json:"actor_id"`
+	OccurredAt   time.Time       `json:"occurred_at"`
+}
+
+// TrialBalanceMetadata is ACC-15 GetGenerationMetadata: the dataset without its lines, and its lifecycle.
+type TrialBalanceMetadata struct {
+	Snapshot *TrialBalanceSnapshot      `json:"snapshot"`
+	History  []TrialBalanceLifecycleRow `json:"history"`
 }
 
 // TrialBalanceLine is one account's net balance (debit - credit) within a
@@ -378,13 +435,16 @@ type TrialBalanceSnapshot struct {
 //
 // NetBalance is an exact decimal string, never float64 — ZS-DATA-001 D06,
 // the same rule SumLines's own doc comment explains for this package. The
-// underlying trial_balance_lines.net_balance column is NUMERIC(18,2); a
+// underlying trial_balance_lines.net_balance column is an exact NUMERIC; a
 // float64 field here would silently reintroduce the exactness this
 // snapshot otherwise guarantees, for every consumer that reads it back
 // (e.g. REP-01's ACC-16 ingestion), not just for GL's own code.
 type TrialBalanceLine struct {
 	AccountCode string `json:"account_code"`
 	NetBalance  string `json:"net_balance"`
+	// DebitTotal and CreditTotal are the sums behind NetBalance (migration 000039); nil on an older dataset.
+	DebitTotal  *string `json:"debit_total,omitempty"`
+	CreditTotal *string `json:"credit_total,omitempty"`
 }
 
 // AccountType is one of the five fundamental account classes.
@@ -897,8 +957,8 @@ type PostingExecution struct {
 // ACC-02's mapping version/resolution evidence.
 type PostingEventLineInput struct {
 	MappingKey   *string `json:"mapping_key,omitempty"`
-	DebitAmount  float64 `json:"debit_amount,omitempty"`
-	CreditAmount float64 `json:"credit_amount,omitempty"`
+	DebitAmount  Amount  `json:"debit_amount,omitempty"`
+	CreditAmount Amount  `json:"credit_amount,omitempty"`
 	Description  string  `json:"description,omitempty"`
 }
 
@@ -1079,15 +1139,17 @@ type RebuildBalanceProjectionRequest struct {
 type CompileTrialBalanceRequest struct {
 	LegalEntityID string `json:"legal_entity_id"`
 	FiscalPeriod  string `json:"fiscal_period"`
+	// BookID scopes the dataset to one book; empty is every book of the entity.
+	BookID string `json:"book_id,omitempty"`
 }
 
 // ── wire types (request bodies) ─────────────────────────────────────────────
 
 type CreateJournalLineInput struct {
-	AccountCode  string  `json:"account_code"`
-	DebitAmount  float64 `json:"debit_amount,omitempty"`
-	CreditAmount float64 `json:"credit_amount,omitempty"`
-	Description  string  `json:"description,omitempty"`
+	AccountCode  string `json:"account_code"`
+	DebitAmount  Amount `json:"debit_amount,omitempty"`
+	CreditAmount Amount `json:"credit_amount,omitempty"`
+	Description  string `json:"description,omitempty"`
 
 	TaxCode            *string `json:"tax_code,omitempty"`
 	TaxLogicSnapshotID *string `json:"tax_logic_snapshot_id,omitempty"`
@@ -1283,6 +1345,12 @@ var (
 	ErrInvalidCloseJournalDesignation = errorString("close_journal_designation must name a recognised close workflow for this journal type")
 	ErrCloseServiceUnavailable        = errorString("financial-close-svc unavailable")
 
+	// REF-05 enforcement (PERIOD_GATE_MODE=enforce): accounting-period-svc decides whether a date may be posted to.
+	ErrPeriodNotRegistered        = errorString("no accounting period is registered for this legal entity and posting date; posting is not allowed")
+	ErrPeriodAmbiguous            = errorString("more than one accounting period covers this posting date with different outcomes; posting is not allowed")
+	ErrPeriodAuthorityUnavailable = errorString("accounting-period-svc could not confirm the period state; posting is not allowed")
+	ErrPostingDateRequired        = errorString("the period check needs the posting date; posting is not allowed")
+
 	// ErrInvalidIdentifier is returned when an id cannot be a UUID at all.
 	// journal_id, tenant_id and legal_entity_id are uuid columns, so Postgres
 	// raises SQLSTATE 22P02 from inside the driver before any row is examined.
@@ -1304,6 +1372,22 @@ var (
 	// ErrTrialBalanceNotFound is returned when a requested trial balance
 	// snapshot id does not exist for the caller's tenant.
 	ErrTrialBalanceNotFound = errorString("trial balance snapshot not found")
+
+	// ErrTrialBalanceMismatch: the dataset does not reconcile to the ledger at its watermark (ACC-15 negative path 1).
+	// The mismatch is recorded; the dataset stays GENERATED and cannot be certified.
+	ErrTrialBalanceMismatch = errorString("the trial balance does not reconcile to the ledger at its watermark")
+	// ErrTrialBalanceSuperseded: a superseded dataset is not validated again.
+	ErrTrialBalanceSuperseded = errorString("the trial balance has been superseded by a newer validated dataset")
+	// ErrTrialBalanceNewerValidated: a dataset at a newer watermark of the same scope is already validated.
+	ErrTrialBalanceNewerValidated = errorString("a trial balance at a newer watermark of the same scope is already validated")
+	// ErrTrialBalanceNotValidatable: the dataset was compiled before its generation metadata was kept (000039).
+	ErrTrialBalanceNotValidatable = errorString("the trial balance was compiled without a ledger watermark; compile it again")
+
+	// ErrShadowTrialBalanceNotValidated: an Equivalence Report compares against a VALIDATED trial balance only (its
+	// figures reconcile to the ledger); a generated or superseded dataset is refused.
+	ErrShadowTrialBalanceNotValidated = errorString("an equivalence report compares a legacy trial balance with a VALIDATED trial balance dataset only")
+	// ErrShadowReportNotFound: no equivalence report with that id for the tenant.
+	ErrShadowReportNotFound = errorString("shadow equivalence report not found")
 
 	ErrAccountNotFound       = errorString("account not found")
 	ErrAccountAlreadyExists  = errorString("an account with this code already exists")

@@ -32,8 +32,11 @@ import (
 	"github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
+	"zoiko.io/bank-reconciliation-svc/internal/accountregistry"
 	"zoiko.io/bank-reconciliation-svc/internal/authz"
 	"zoiko.io/bank-reconciliation-svc/internal/banking"
+	"zoiko.io/bank-reconciliation-svc/internal/bankpop"
+	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
 	"zoiko.io/bank-reconciliation-svc/internal/close"
 	"zoiko.io/bank-reconciliation-svc/internal/config"
 	svcenvelope "zoiko.io/bank-reconciliation-svc/internal/envelope"
@@ -45,6 +48,7 @@ import (
 	"zoiko.io/bank-reconciliation-svc/internal/mtls"
 	"zoiko.io/bank-reconciliation-svc/internal/store"
 	"zoiko.io/bank-reconciliation-svc/internal/telemetry"
+	"zoiko.io/bank-reconciliation-svc/internal/tolerance"
 	"zoiko.io/eventing/inbox"
 	"zoiko.io/eventing/kafkaout"
 	"zoiko.io/eventing/outbox"
@@ -131,7 +135,11 @@ func main() {
 	}
 
 	// ── 4. Store, outbox relay, jurisdiction validator ───────────────────────
-	pgStore := store.New(pool, log, store.WithEventRegion(cfg.EventResidencyRegion))
+	pgStore := store.New(pool, log, store.WithEventRegion(cfg.EventResidencyRegion),
+		// BR-04a: where a rule set's governed tolerance is resolved, and the
+		// service identity automatic matches are recorded under.
+		store.WithToleranceResolver(tolerance.NewHTTPClient(cfg.FinancialControlURL)),
+		store.WithEngineIdentity(cfg.MatchingEnginePrincipalID))
 
 	// ── 4b. Transactional outbox relay (ZS-EVENT-001 §6) ─────────────────────
 	// Reconciliation lifecycle events are written to eventing_outbox in the
@@ -229,7 +237,23 @@ func main() {
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
 	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
 
-	h := handler.New(pgStore, authzClient, ledgerClient, bankingClient, closeClient, log)
+	// BR-02a: the BOOK side of every reconciliation is read from the same
+	// general-ledger-svc the journal checks use, through its control
+	// population contract (account-postings).
+	ledgerPopulations := bookpop.NewHTTPSource(cfg.LedgerServiceURL)
+	h := handler.New(pgStore, authzClient, ledgerClient, bankingClient, closeClient, log).
+		WithBookSource(ledgerPopulations).
+		// BR-02b: the cash account's balance at the statement date, for the
+		// balance proof (same ledger, account-balances population).
+		WithBookBalanceSource(ledgerPopulations).
+		// BR-11a: BNK-01 (treasury-svc) says which entity owns a bank account.
+		WithAccountRegistry(accountregistry.NewHTTPRegistry(cfg.TreasuryServiceURL)).
+		// BR-11b: the BANK side, from this service's register (legacy) or from
+		// BNK-03's accepted statements (bnk03), per BANK_SIDE_SOURCE.
+		WithBankSide(cfg.BankSideSource, bankpop.NewHTTPSource(cfg.BankingConnectorURL)).
+		// BR-04a: matching rule sets, versions, approval and run pins.
+		WithMatchingRules(pgStore).
+		WithEngineIdentity(cfg.MatchingEnginePrincipalID)
 	handler.RegisterRoutes(r, h)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────

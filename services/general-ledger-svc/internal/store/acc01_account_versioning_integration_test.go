@@ -175,8 +175,8 @@ func TestPgStore_ReparentAccount_GuardsHierarchyAndLeavesPostedFactsAlone(t *tes
 		CorrelationID:        "reparent-fixture",
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1010", DebitAmount: 100},
-		{AccountCode: "4000", CreditAmount: 100},
+		{AccountCode: "1010", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("100")},
 	}
 	if _, _, err := s.CreateJournal(ctx, header, lines); err != nil {
 		t.Fatalf("CreateJournal: %v", err)

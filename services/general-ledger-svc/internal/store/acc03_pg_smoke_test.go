@@ -38,8 +38,8 @@ func TestPgStore_ACC03_SubmitApproveRequestPosting_RealDB(t *testing.T) {
 		ApprovalStatus: domain.ApprovalStatusDraft,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 100},
-		{AccountCode: "4000", CreditAmount: 100},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("100")},
 	}
 	if _, _, err := s.CreateJournal(ctx, h, lines); err != nil {
 		t.Fatalf("CreateJournal: %v", err)
@@ -93,8 +93,8 @@ func TestPgStore_ACC03_AmendDraftJournal_ReplacesLines_RealDB(t *testing.T) {
 		ApprovalStatus: domain.ApprovalStatusDraft,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 100},
-		{AccountCode: "4000", CreditAmount: 100},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("100")},
 	}
 	if _, _, err := s.CreateJournal(ctx, h, lines); err != nil {
 		t.Fatalf("CreateJournal: %v", err)
@@ -106,8 +106,8 @@ func TestPgStore_ACC03_AmendDraftJournal_ReplacesLines_RealDB(t *testing.T) {
 		CurrencyCode: "USD",
 	}
 	newLines := []domain.JournalLine{
-		{AccountCode: "2000", DebitAmount: 250},
-		{AccountCode: "5000", CreditAmount: 250},
+		{AccountCode: "2000", DebitAmount: domain.MustAmount("250")},
+		{AccountCode: "5000", CreditAmount: domain.MustAmount("250")},
 	}
 	if err := s.AmendDraftJournal(ctx, tenantID, h.JournalID, updated, newLines); err != nil {
 		t.Fatalf("AmendDraftJournal: %v", err)

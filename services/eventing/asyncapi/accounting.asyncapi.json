@@ -302,6 +302,18 @@
         },
         "rule-set.tested": {
           "$ref": "#/components/messages/kernel.rule-set.tested"
+        },
+        "shadow-equivalence.reported": {
+          "$ref": "#/components/messages/kernel.shadow-equivalence.reported"
+        },
+        "trial-balance.generated": {
+          "$ref": "#/components/messages/kernel.trial-balance.generated"
+        },
+        "trial-balance.mismatch-detected": {
+          "$ref": "#/components/messages/kernel.trial-balance.mismatch-detected"
+        },
+        "trial-balance.validated": {
+          "$ref": "#/components/messages/kernel.trial-balance.validated"
         }
       }
     },
@@ -1353,6 +1365,54 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.kernel.rule-set.tested",
         "x-zoiko-origin": "extension"
       },
+      "kernel.shadow-equivalence.reported": {
+        "contentType": "application/json",
+        "description": "Producer: Accounting Kernel. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.kernel.shadow-equivalence.reported",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Shadow Equivalence: reported.",
+        "title": "kernel shadow-equivalence reported",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.kernel.shadow-equivalence.reported",
+        "x-zoiko-origin": "extension"
+      },
+      "kernel.trial-balance.generated": {
+        "contentType": "application/json",
+        "description": "Producer: Accounting Kernel. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.kernel.trial-balance.generated",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Trial Balance: generated.",
+        "title": "kernel trial-balance generated",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.kernel.trial-balance.generated",
+        "x-zoiko-origin": "extension"
+      },
+      "kernel.trial-balance.mismatch-detected": {
+        "contentType": "application/json",
+        "description": "Producer: Accounting Kernel. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.kernel.trial-balance.mismatch-detected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Trial Balance: mismatch-detected.",
+        "title": "kernel trial-balance mismatch-detected",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.kernel.trial-balance.mismatch-detected",
+        "x-zoiko-origin": "extension"
+      },
+      "kernel.trial-balance.validated": {
+        "contentType": "application/json",
+        "description": "Producer: Accounting Kernel. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.kernel.trial-balance.validated",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Trial Balance: validated.",
+        "title": "kernel trial-balance validated",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.kernel.trial-balance.validated",
+        "x-zoiko-origin": "extension"
+      },
       "period.close-review-started": {
         "contentType": "application/json",
         "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2180,6 +2240,18 @@
         },
         {
           "$ref": "#/channels/kernel/messages/rule-set.tested"
+        },
+        {
+          "$ref": "#/channels/kernel/messages/shadow-equivalence.reported"
+        },
+        {
+          "$ref": "#/channels/kernel/messages/trial-balance.generated"
+        },
+        {
+          "$ref": "#/channels/kernel/messages/trial-balance.mismatch-detected"
+        },
+        {
+          "$ref": "#/channels/kernel/messages/trial-balance.validated"
         }
       ],
       "summary": "Publish kernel facts after the authoritative commit (transactional outbox)."

@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 	"testing"
@@ -17,13 +18,16 @@ import (
 func (w *w2) cost(t *testing.T, account, amount, day string) {
 	t.Helper()
 	journal := uuid.NewString()
+	var stmts []sqlStmt
 	for i, l := range [][3]string{{account, amount, "0"}, {"1000", "0", amount}} {
-		if err := w.exec(`INSERT INTO ledger_entries (ledger_entry_id, tenant_id, legal_entity_id, book_id, fiscal_period, journal_id, journal_line_id, line_number, account_code, debit_amount, credit_amount,
+		stmts = append(stmts, sqlStmt{`INSERT INTO ledger_entries (ledger_entry_id, tenant_id, legal_entity_id, book_id, fiscal_period, journal_id, journal_line_id, line_number, account_code, debit_amount, credit_amount,
 				currency_code, transaction_date, posting_date, correlation_id, created_at)
 			VALUES ($1::uuid, $2::uuid, $3::uuid, 'STAT', $4, $5::uuid, $6::uuid, $7, $8, $9::numeric, $10::numeric, 'GBP', $11::date, $11::date, 'seed', now())`,
-			uuid.NewString(), w.tenant, w.entity, day[:7], journal, uuid.NewString(), i+1, l[0], l[1], l[2], day); err != nil {
-			t.Fatal(err)
-		}
+			[]any{uuid.NewString(), w.tenant, w.entity, day[:7], journal, uuid.NewString(), i + 1, l[0], l[1], l[2], day}})
+	}
+	// the whole journal in one transaction: the ledger's balance check runs at commit (migration 000038)
+	if err := execInTx(context.Background(), w.admin, stmts...); err != nil {
+		t.Fatal(err)
 	}
 }
 

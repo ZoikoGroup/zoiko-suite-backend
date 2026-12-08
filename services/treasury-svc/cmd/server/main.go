@@ -21,6 +21,9 @@ import (
 	"github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
+	"zoiko.io/eventing/inbox"
+	"zoiko.io/eventing/kafkaout"
+	"zoiko.io/eventing/outbox"
 	"zoiko.io/treasury-svc/internal/authz"
 	"zoiko.io/treasury-svc/internal/clients"
 	"zoiko.io/treasury-svc/internal/config"
@@ -31,12 +34,10 @@ import (
 	"zoiko.io/treasury-svc/internal/health"
 	svcmiddleware "zoiko.io/treasury-svc/internal/middleware"
 	"zoiko.io/treasury-svc/internal/mtls"
+	"zoiko.io/treasury-svc/internal/ref03"
 	"zoiko.io/treasury-svc/internal/store"
 	"zoiko.io/treasury-svc/internal/telemetry"
 	"zoiko.io/treasury-svc/internal/tokenization"
-	"zoiko.io/eventing/inbox"
-	"zoiko.io/eventing/kafkaout"
-	"zoiko.io/eventing/outbox"
 )
 
 // platformScopeID is the legal-entity scope used for platform-wide authz
@@ -154,11 +155,19 @@ func main() {
 	registerOutboxMetrics(relay, log)
 
 	var authzClient authz.Client
-	if cfg.AuthzMTLSEnabled {
-		mtlsHTTPClient, err := mtls.NewClientHTTPClient(context.Background(), cfg.MTLSManagementServiceURL, "treasury-svc", platformScopeID)
+	var mtlsHTTPClient *http.Client // treasury's mTLS identity, when provisioned; reused for REF-03
+	// treasury's mTLS identity is provisioned when any peer is reached over mTLS: authorization-svc
+	// (AUTHZ_MTLS_ENABLED) or tenant-entity-registry-svc (TENANT_REGISTRY_MTLS_URL, used for REF-03 rates when
+	// FX_RATE_SOURCE_MODE is not off). Asked for and not obtained, the service does not start.
+	if cfg.AuthzMTLSEnabled || (cfg.TenantRegistryMTLSURL != "" && cfg.FXRateSourceMode != "off") {
+		var err error
+		mtlsHTTPClient, err = mtls.NewClientHTTPClient(context.Background(), cfg.MTLSManagementServiceURL, "treasury-svc", platformScopeID,
+			loadMTLSBootstrapToken(cfg.MTLSBootstrapTokenPath, log))
 		if err != nil {
 			log.Fatal("mtls: failed to provision client identity", zap.Error(err))
 		}
+	}
+	if cfg.AuthzMTLSEnabled {
 		log.Info("mTLS enabled for authorization-svc calls", zap.String("authz_mtls_url", cfg.AuthzMTLSURL))
 		authzClient = authz.NewHTTPClientWithClient(cfg.AuthzMTLSURL, log, mtlsHTTPClient)
 	} else {
@@ -209,6 +218,20 @@ func main() {
 
 	h := handler.New(pgStore, authzClient, clientsWrapper, transferClients, bankingConnectorClient, log, currencyClient).
 		WithTokenization(tokenizer, cfg.TokenizationEnforced)
+	// BNK-10 exchange rates: REF-03 (FX_RATE_SOURCE_MODE=registry) or treasury's own fx_rates (off).
+	if cfg.FXRateSourceMode == "registry" {
+		registryURL, hc := cfg.TenantRegistryURL, &http.Client{Timeout: cfg.FXRateRegistryTimeout}
+		if cfg.TenantRegistryMTLSURL != "" && mtlsHTTPClient != nil {
+			clone := *mtlsHTTPClient
+			clone.Timeout = cfg.FXRateRegistryTimeout
+			registryURL, hc = cfg.TenantRegistryMTLSURL, &clone
+		} else {
+			log.Warn("exchange rates are read from tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one every read is refused (set TENANT_REGISTRY_MTLS_URL and MTLS_BOOTSTRAP_TOKEN_PATH)")
+		}
+		h.WithFXRates(ref03.New(registryURL, hc, cfg.FXRateMaxAgeDays))
+		log.Warn("FX_RATE_SOURCE_MODE=registry: FX exposure is translated at REF-03's approved SPOT rate; treasury's own fx_rates take no new rates",
+			zap.Int("max_age_days", cfg.FXRateMaxAgeDays))
+	}
 	handler.RegisterRoutes(r, h)
 
 	// ── 4c. BankStatementAccepted consumer (BNK-08) ─────────────────────────

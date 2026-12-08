@@ -58,8 +58,11 @@ type Config struct {
 	CloseGateModeInvalid bool
 
 	// KernelCloseGateMode (KERNEL_CLOSE_GATE_MODE, "off" by default) makes the accounting kernel's close evidence a readiness input;
-	// KernelPeriodSealMode (KERNEL_PERIOD_SEAL_MODE, "off" by default) makes a close seal the period in the kernel and a reopen lift
-	// the seal. An unrecognised value is read as "enforce" (fail closed) and recorded, as for the other gates. KernelRequiredReconciliations
+	// KernelPeriodSealMode (KERNEL_PERIOD_SEAL_MODE, "enforce" by default) makes a close seal the period in the kernel and a reopen
+	// lift the seal. The seal is the only fence between a hard close and a posting already in flight (ACC-15 negative path "posting
+	// races close transition"): GL's posting transaction holds the period lock shared, the seal takes it exclusively, so a posting
+	// either commits before the close's watermark or is refused. "off" is an explicit opt-out that reopens the race; it is refused
+	// when REF-05 is authoritative (PERIOD_SERVICE_MIRROR=authoritative). An unrecognised value is read as "enforce" (fail closed) and recorded, as for the other gates. KernelRequiredReconciliations
 	// (KERNEL_REQUIRED_RECONCILIATIONS, e.g. "AR_GL,AP_GL,BANK_GL,EVENT_POSTING") names the reconciliations that must have been run.
 	KernelCloseGateMode           string
 	KernelPeriodSealMode          string
@@ -109,6 +112,20 @@ type Config struct {
 	// signature that looks like a guarantee and is not — so an unset key is a
 	// startup failure instead.
 	CloseSigningKey string
+	// CloseSigningKeyID (CLOSE_SIGNING_KEY_ID, default "legacy") names CloseSigningKey in the key ring: evidence
+	// recorded before signing key ids were stored verifies under it.
+	CloseSigningKeyID string
+
+	// Evidence signing key ring (internal/signing). CloseSigningKeys (CLOSE_SIGNING_KEYS, "kid=source,...") are ECDSA
+	// P-256 private keys, a PEM file path or gcpkms://<key version>; CloseSigningActiveKid (CLOSE_SIGNING_ACTIVE_KID)
+	// picks the signer; CloseVerifyKeys (CLOSE_VERIFY_KEYS, "kid=public PEM path") are retired keys that still verify.
+	// With an asymmetric key configured, CloseSigningKey only verifies; without one it signs only with ENV=local.
+	CloseSigningKeys      string
+	CloseSigningActiveKid string
+	CloseVerifyKeys       string
+	// CloseRevokedKeys (CLOSE_REVOKED_KEYS, "kid,kid"): compromised or withdrawn keys; what they signed no longer
+	// verifies and none of them signs.
+	CloseRevokedKeys string
 
 	// EventResidencyRegion is the residency region (e.g. "eu-west", "uk")
 	// stamped on every outbox event for data-residency compliance (ZS-EVENT-001 §4).
@@ -125,6 +142,9 @@ type Config struct {
 	// outbound write path; PeriodMirrorModeInvalid records that it happened.
 	PeriodMirrorEnabled     bool
 	PeriodMirrorModeInvalid bool
+	// PeriodAuthoritative is PERIOD_SERVICE_MIRROR=authoritative: REF-05 decides period state and
+	// every close step is refused unless accounting-period-svc accepts it first.
+	PeriodAuthoritative bool
 	// AccountingPeriodURL is accounting-period-svc (REF-05).
 	AccountingPeriodURL string
 	// PeriodMirrorReopenWindow is how long a mirrored AUTHORIZE_REOPEN stays
@@ -146,7 +166,7 @@ const MaxPeriodMirrorReopenWindow = 72 * time.Hour
 // DefaultPeriodMirrorReopenWindow is PERIOD_MIRROR_REOPEN_WINDOW's default.
 const DefaultPeriodMirrorReopenWindow = 24 * time.Hour
 
-// ErrSigningKeyMissing is returned by Load when CLOSE_SIGNING_KEY is unset.
+// ErrSigningKeyMissing is returned by Load when neither CLOSE_SIGNING_KEYS nor CLOSE_SIGNING_KEY is set.
 type ErrSigningKeyMissing struct{}
 
 func (ErrSigningKeyMissing) Error() string {
@@ -188,23 +208,35 @@ type KafkaConfig struct {
 
 func Load() (*Config, error) {
 	signingKey := env("CLOSE_SIGNING_KEY", "")
-	if signingKey == "" {
+	signingKeys := env("CLOSE_SIGNING_KEYS", "")
+	if signingKey == "" && signingKeys == "" {
 		return nil, ErrSigningKeyMissing{}
 	}
 
 	gateMode, gateModeInvalid := normalizeCloseGateMode(os.Getenv("FINCTRL_CLOSE_GATE_MODE"))
 	kernelGate, kernelGateInvalid := normalizeCloseGateMode(os.Getenv("KERNEL_CLOSE_GATE_MODE"))
-	kernelSeal, kernelSealInvalid := normalizeCloseGateMode(os.Getenv("KERNEL_PERIOD_SEAL_MODE"))
+	kernelSeal, kernelSealInvalid := normalizeSealMode(os.Getenv("KERNEL_PERIOD_SEAL_MODE"))
 	var kernelRequired []string
 	for _, t := range strings.Split(os.Getenv("KERNEL_REQUIRED_RECONCILIATIONS"), ",") {
 		if t = strings.ToUpper(strings.TrimSpace(t)); t != "" {
 			kernelRequired = append(kernelRequired, t)
 		}
 	}
-	mirrorOn, mirrorInvalid := normalizeMirrorMode(os.Getenv("PERIOD_SERVICE_MIRROR"))
+	mirrorOn, mirrorAuthoritative, mirrorInvalid := normalizeMirrorMode(os.Getenv("PERIOD_SERVICE_MIRROR"))
+	if mirrorAuthoritative && kernelSeal == "off" {
+		return nil, fmt.Errorf("PERIOD_SERVICE_MIRROR=authoritative requires KERNEL_PERIOD_SEAL_MODE=enforce: without the kernel seal a posting " +
+			"already in flight can land in a period REF-05 has hard-closed")
+	}
 	reopenWindow, reopenAdjusted := normalizeReopenWindow(os.Getenv("PERIOD_MIRROR_REOPEN_WINDOW"))
 	subledgerMode, subledgerModeInvalid := normalizeSubledgerControlGateMode(os.Getenv("SUBLEDGER_CONTROL_GATE_MODE"))
 	bankReconMode, bankReconModeInvalid := normalizeSubledgerControlGateMode(os.Getenv("BANK_RECON_GATE_MODE"))
+	// ACC-14 negative path 1, "hard close with unresolved bank break", is blocked. Switching the whole blocker off is a
+	// local-development convenience; anywhere else an account without a bank feed is excluded on the close checklist, a
+	// governed, per-entity, evidenced decision recorded in the close reliance. Same posture as MTLS_REVOCATION_CHECK=off.
+	if bankReconMode == "off" && env("ENV", "local") != "local" {
+		return nil, fmt.Errorf("BANK_RECON_GATE_MODE=off is accepted only with ENV=local: a hard close must not pass an unresolved bank " +
+			"break (ACC-14); exclude an account without a bank feed on the close checklist instead")
+	}
 	cutoffDays := 4
 	if raw := strings.TrimSpace(os.Getenv("BANK_RECON_CUTOFF_DAYS")); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -250,6 +282,11 @@ func Load() (*Config, error) {
 		InventoryEventsTopic:    env("INVENTORY_EVENTS_TOPIC", "zoiko.inventory.events"),
 		ProjectEventsTopic:      env("PROJECT_EVENTS_TOPIC", "zoiko.project.events"),
 		CloseSigningKey:         signingKey,
+		CloseSigningKeyID:       env("CLOSE_SIGNING_KEY_ID", "legacy"),
+		CloseSigningKeys:        signingKeys,
+		CloseSigningActiveKid:   env("CLOSE_SIGNING_ACTIVE_KID", ""),
+		CloseVerifyKeys:         env("CLOSE_VERIFY_KEYS", ""),
+		CloseRevokedKeys:        env("CLOSE_REVOKED_KEYS", ""),
 
 		FinancialControlServiceURL: env("FINCTRL_SERVICE_URL", "http://financial-control-svc:8171"),
 		CloseGateMode:              gateMode,
@@ -261,6 +298,7 @@ func Load() (*Config, error) {
 		KernelRequiredReconciliations: kernelRequired,
 
 		PeriodMirrorEnabled:              mirrorOn,
+		PeriodAuthoritative:              mirrorAuthoritative,
 		PeriodMirrorModeInvalid:          mirrorInvalid,
 		AccountingPeriodURL:              env("ACCOUNTING_PERIOD_URL", "http://accounting-period-svc:8174"),
 		PeriodMirrorReopenWindow:         reopenWindow,
@@ -294,16 +332,32 @@ func normalizeCloseGateMode(raw string) (mode string, invalid bool) {
 	}
 }
 
-// normalizeMirrorMode maps PERIOD_SERVICE_MIRROR to on/off. Only "on" turns the
-// mirror on; unset/"off" is off; anything else is off AND reported invalid.
-func normalizeMirrorMode(raw string) (on bool, invalid bool) {
+// normalizeSealMode maps KERNEL_PERIOD_SEAL_MODE. Unset is "enforce": the seal fences a hard close against in-flight
+// postings, so it is on unless switched off by name. "off" is off; anything else is enforce and reported invalid.
+func normalizeSealMode(raw string) (mode string, invalid bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "enforce":
+		return "enforce", false
+	case "off":
+		return "off", false
+	default:
+		return "enforce", true
+	}
+}
+
+// normalizeMirrorMode maps PERIOD_SERVICE_MIRROR. "on" is the best-effort mirror (phase 1);
+// "authoritative" makes REF-05 decide period state (phase 3) and implies on. Unset/"off" is off;
+// anything else is off AND reported invalid, so a typo never switches on a write path.
+func normalizeMirrorMode(raw string) (on, authoritative, invalid bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "off":
-		return false, false
+		return false, false, false
 	case "on":
-		return true, false
+		return true, false, false
+	case "authoritative":
+		return true, true, false
 	default:
-		return false, true
+		return false, false, true
 	}
 }
 

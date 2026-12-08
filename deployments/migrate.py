@@ -21,6 +21,12 @@ one uses CREATE INDEX CONCURRENTLY, so the runner cannot wrap them) with
 ON_ERROR_STOP, and is recorded only after it succeeds. A recorded file whose
 contents changed since is reported, never re-run.
 
+Two files may share a number (merged branches each added one): files are
+recorded by full filename and applied in byte order of the name, so that is
+deterministic. Never rename an applied file to "fix" it -- the new name would
+look pending and run again. migrate_test.py freezes the existing pairs and
+refuses new ones.
+
 Services and their migration directories are read from docker-compose.yml's
 postgres mounts (<host dir>:/migrations/<name>) and init-db.sh's database list.
 """

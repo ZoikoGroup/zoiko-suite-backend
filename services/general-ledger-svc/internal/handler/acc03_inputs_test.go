@@ -212,8 +212,8 @@ func TestACC03_ReversalInheritsBookCurrencyAndDocumentDate(t *testing.T) {
 	}
 	store.journals["j-1"] = original
 	store.lines["j-1"] = []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 100, Dimensions: domain.Dimensions{"cost_centre": "CC-100"}},
-		{AccountCode: "4000", CreditAmount: 100},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("100"), Dimensions: domain.Dimensions{"cost_centre": "CC-100"}},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("100")},
 	}
 
 	r := newRouter(store, &stubPublisher{}, &stubAuthZ{})

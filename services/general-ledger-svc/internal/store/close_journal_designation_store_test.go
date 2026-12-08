@@ -45,8 +45,8 @@ func TestPgStore_CloseJournalDesignation_RoundTripsAndEmitsEvent(t *testing.T) {
 	h := newDesignatedHeader(tenantID, legalEntityID, "close-journal-designation-smoke-1",
 		domain.CloseJournalDesignationAccrualRecognition, domain.JournalTypeAccrual)
 	lines := []domain.JournalLine{
-		{AccountCode: "6100", DebitAmount: 100},
-		{AccountCode: "2100", CreditAmount: 100},
+		{AccountCode: "6100", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "2100", CreditAmount: domain.MustAmount("100")},
 	}
 	if _, _, err := s.CreateJournal(ctx, h, lines); err != nil {
 		t.Fatalf("CreateJournal: %v", err)
@@ -99,8 +99,8 @@ func TestPgStore_CloseJournalDesignation_AbsentReadsBackAsNil(t *testing.T) {
 		ApprovalStatus: domain.ApprovalStatusDraft,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 50},
-		{AccountCode: "4000", CreditAmount: 50},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("50")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("50")},
 	}
 	if _, _, err := s.CreateJournal(ctx, h, lines); err != nil {
 		t.Fatalf("CreateJournal: %v", err)
@@ -123,8 +123,8 @@ func TestPgStore_CloseJournalDesignation_DatabaseRejectsInvalidValues(t *testing
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	legalEntityID := uuid.New().String()
 	lines := []domain.JournalLine{
-		{AccountCode: "6100", DebitAmount: 100},
-		{AccountCode: "2100", CreditAmount: 100},
+		{AccountCode: "6100", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "2100", CreditAmount: domain.MustAmount("100")},
 	}
 
 	cases := []struct {
@@ -165,8 +165,8 @@ func TestMigration000027_DownRefusesWhileDesignationExists(t *testing.T) {
 	h := newDesignatedHeader(tenantID, legalEntityID, "close-journal-designation-down-1",
 		domain.CloseJournalDesignationPrepaymentRecognition, domain.JournalTypeAccrual)
 	lines := []domain.JournalLine{
-		{AccountCode: "6200", DebitAmount: 100},
-		{AccountCode: "1400", CreditAmount: 100},
+		{AccountCode: "6200", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "1400", CreditAmount: domain.MustAmount("100")},
 	}
 	if _, _, err := s.CreateJournal(ctx, h, lines); err != nil {
 		t.Fatalf("CreateJournal: %v", err)

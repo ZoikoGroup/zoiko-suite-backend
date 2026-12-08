@@ -30,13 +30,16 @@ func TestMirrorFlags_Defaults(t *testing.T) {
 }
 
 func TestMirrorFlags_Parsing(t *testing.T) {
-	for raw, want := range map[string]struct{ on, invalid bool }{
-		"": {false, false}, "off": {false, false}, "OFF": {false, false}, "on": {true, false}, " On ": {true, false},
-		"true": {false, true}, "1": {false, true}, "yes": {false, true}, "enforce": {false, true},
+	for raw, want := range map[string]struct{ on, auth, invalid bool }{
+		"": {false, false, false}, "off": {false, false, false}, "OFF": {false, false, false},
+		"on": {true, false, false}, " On ": {true, false, false},
+		"authoritative": {true, true, false}, " AUTHORITATIVE ": {true, true, false},
+		"true": {false, false, true}, "1": {false, false, true}, "yes": {false, false, true}, "enforce": {false, false, true},
+		"authoritive": {false, false, true},
 	} {
-		on, invalid := normalizeMirrorMode(raw)
-		if on != want.on || invalid != want.invalid {
-			t.Errorf("%q => on=%v invalid=%v, want %v", raw, on, invalid, want)
+		on, auth, invalid := normalizeMirrorMode(raw)
+		if on != want.on || auth != want.auth || invalid != want.invalid {
+			t.Errorf("%q => on=%v authoritative=%v invalid=%v, want %v", raw, on, auth, invalid, want)
 		}
 	}
 	for raw, want := range map[string]struct {

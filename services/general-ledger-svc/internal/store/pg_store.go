@@ -104,7 +104,7 @@ func scanHeaderTargets(h *domain.JournalHeader, status, approvalStatus *string) 
 
 const journalLineColumns = `
 	journal_line_id, journal_id, line_number, account_code,
-	debit_amount, credit_amount, COALESCE(description, ''),
+	debit_amount::text, credit_amount::text, COALESCE(description, ''),
 	tax_code, tax_logic_snapshot_id, dimensions,
 	transaction_amount::text, transaction_currency, exchange_rate::text, rate_ref, posting_rule_line_ref, counterparty_id, tax_detail_ref, source_line_ref`
 
@@ -396,9 +396,9 @@ func insertJournal(ctx context.Context, tx pgx.Tx, tenantID string, h *domain.Jo
 				account_code, debit_amount, credit_amount, description,
 				tax_code, tax_logic_snapshot_id, dimensions,
 				transaction_amount, transaction_currency, exchange_rate, rate_ref, posting_rule_line_ref, counterparty_id, tax_detail_ref, source_line_ref
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::numeric, $13, $14::numeric, $15, $16, $17, $18, $19)
+			) VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8, $9, $10, $11, $12::numeric, $13, $14::numeric, $15, $16, $17, $18, $19)
 		`, lines[i].JournalLineID, h.JournalID, tenantID, lines[i].LineNumber,
-			lines[i].AccountCode, lines[i].DebitAmount, lines[i].CreditAmount, lines[i].Description,
+			lines[i].AccountCode, lines[i].DebitAmount.String(), lines[i].CreditAmount.String(), lines[i].Description,
 			lines[i].TaxCode, lines[i].TaxLogicSnapshotID, lines[i].Dimensions,
 			lines[i].TransactionAmount, lines[i].TransactionCcy, lines[i].ExchangeRate, lines[i].RateRef, lines[i].PostingRuleLineRef, lines[i].CounterpartyID, lines[i].TaxDetailRef, lines[i].SourceLineRef); err != nil {
 			return nil, false, mapPgError(err)
@@ -865,7 +865,7 @@ func transitionColumns(to domain.JournalStatus) (actorColumn, timeColumn string)
 func appendLedgerEntries(ctx context.Context, tx pgx.Tx, tenantID, journalID string) error {
 	rows, err := tx.Query(ctx, `
 		SELECT jl.journal_line_id, jl.line_number, jl.account_code,
-		       jl.debit_amount, jl.credit_amount, jl.dimensions,
+		       jl.debit_amount::text, jl.credit_amount::text, jl.dimensions,
 		       jh.legal_entity_id, COALESCE(jh.book_id, ''), jh.fiscal_period,
 		       jh.currency_code, jh.transaction_date, jh.posting_date,
 		       jh.source_event_id, jh.correlation_id, jl.counterparty_id, coa.control_type, jl.transaction_amount::text, jl.transaction_currency
@@ -880,7 +880,7 @@ func appendLedgerEntries(ctx context.Context, tx pgx.Tx, tenantID, journalID str
 	type entryRow struct {
 		lineID, accountCode, legalEntityID, bookID, fiscalPeriod, currencyCode, correlationID string
 		lineNumber                                                                            int
-		debit, credit                                                                         float64
+		debit, credit                                                                         string // exact NUMERIC text, never float64 (ZS-DATA-001 D06)
 		dimensions                                                                            domain.Dimensions
 		transactionDate, postingDate                                                          domain.Date
 		sourceEventID                                                                         *string
@@ -911,7 +911,7 @@ func appendLedgerEntries(ctx context.Context, tx pgx.Tx, tenantID, journalID str
 				debit_amount, credit_amount, currency_code, dimensions,
 				transaction_date, posting_date, source_event_id, correlation_id, created_at, counterparty_id, control_type,
 				transaction_amount, transaction_currency
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::numeric,$22)
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::numeric,$11::numeric,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::numeric,$22)
 			ON CONFLICT (tenant_id, journal_id, journal_line_id) DO NOTHING
 		`, uuid.NewString(), tenantID, e.legalEntityID, e.bookID, e.fiscalPeriod,
 			journalID, e.lineID, e.lineNumber, e.accountCode,
@@ -1128,146 +1128,26 @@ func (s *PgStore) RebuildDerivedBalanceProjection(ctx context.Context, tenantID 
 // used by the service layer to enforce the double-entry balance invariant
 // before allowing a PENDING -> VALIDATED transition.
 //
-// Both sums are computed by Postgres over NUMERIC(18,2) columns and returned
-// as exact minor units (cents), not as float64. Comparing two float64 sums for
-// equality is the classic way to reject a journal that balances perfectly well
-// in decimal, and the caller's decision here is exact equality.
-func (s *PgStore) SumLines(ctx context.Context, tenantID, journalID string) (debitTotal, creditTotal int64, err error) {
+// Both sums are computed by Postgres over the NUMERIC columns and returned as
+// exact decimals (ZS-DATA-001 D06), never float64 and never truncated to cents:
+// the caller's decision is exact equality, and "* 100 ::bigint" would have called
+// 1.001 and 1.002 equal once a column holds more than two decimals.
+func (s *PgStore) SumLines(ctx context.Context, tenantID, journalID string) (debitTotal, creditTotal domain.Amount, err error) {
 	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
-			SELECT (COALESCE(SUM(debit_amount), 0) * 100)::bigint,
-			       (COALESCE(SUM(credit_amount), 0) * 100)::bigint
+			SELECT COALESCE(SUM(debit_amount), 0)::text,
+			       COALESCE(SUM(credit_amount), 0)::text
 			FROM journal_lines WHERE journal_id = $1 AND tenant_id = $2
 		`, journalID, tenantID)
 		return mapPgError(row.Scan(&debitTotal, &creditTotal))
 	})
 	if err != nil {
-		return 0, 0, err
+		return "", "", err
 	}
 	return debitTotal, creditTotal, nil
 }
 
-// CompileTrialBalance is ACC-15's real, durable trial-balance capability —
-// see migration 000006's doc comment. It computes the watermark (the
-// highest journal_seq among the FINALIZED/REVERSED journals actually
-// included) and each account's net balance in ONE query each, inside the
-// same transaction the snapshot is written in — never N+1 per-journal
-// fetches, and never a page-size limit to be truncated by (unlike
-// ListJournals, which exists for a paginated UI, this reads everything
-// that matches directly from the store it already owns).
-func (s *PgStore) CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (*domain.TrialBalanceSnapshot, error) {
-	snap := &domain.TrialBalanceSnapshot{
-		TrialBalanceSnapshotID: uuid.NewString(),
-		TenantID:               tenantID,
-		LegalEntityID:          legalEntityID,
-		FiscalPeriod:           fiscalPeriod,
-		CompiledAt:             time.Now().UTC(),
-		CompiledByPrincipalID:  principalID,
-	}
-
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `
-			SELECT COALESCE(MAX(journal_seq), 0)
-			FROM journal_headers
-			WHERE tenant_id = $1 AND legal_entity_id = $2 AND fiscal_period = $3
-			  AND status IN ('FINALIZED', 'REVERSED')
-		`, tenantID, legalEntityID, fiscalPeriod).Scan(&snap.LedgerWatermark); err != nil {
-			return mapPgError(err)
-		}
-
-		rows, err := tx.Query(ctx, `
-			SELECT jl.account_code, SUM(jl.debit_amount - jl.credit_amount) AS net_balance
-			FROM journal_lines jl
-			JOIN journal_headers jh ON jh.journal_id = jl.journal_id
-			WHERE jh.tenant_id = $1 AND jh.legal_entity_id = $2 AND jh.fiscal_period = $3
-			  AND jh.status IN ('FINALIZED', 'REVERSED') AND jl.tenant_id = $1
-			GROUP BY jl.account_code
-			ORDER BY jl.account_code ASC
-		`, tenantID, legalEntityID, fiscalPeriod)
-		if err != nil {
-			return mapPgError(err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var line domain.TrialBalanceLine
-			if err := rows.Scan(&line.AccountCode, &line.NetBalance); err != nil {
-				return mapPgError(err)
-			}
-			snap.Lines = append(snap.Lines, line)
-		}
-		if err := mapPgError(rows.Err()); err != nil {
-			return err
-		}
-
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO trial_balance_snapshots (
-				trial_balance_snapshot_id, tenant_id, legal_entity_id, fiscal_period,
-				ledger_watermark, compiled_at, compiled_by_principal_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7)
-		`, snap.TrialBalanceSnapshotID, tenantID, legalEntityID, fiscalPeriod,
-			snap.LedgerWatermark, snap.CompiledAt, principalID); err != nil {
-			return mapPgError(err)
-		}
-
-		for _, line := range snap.Lines {
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO trial_balance_lines (trial_balance_snapshot_id, tenant_id, account_code, net_balance)
-				VALUES ($1, $2, $3, $4)
-			`, snap.TrialBalanceSnapshotID, tenantID, line.AccountCode, line.NetBalance); err != nil {
-				return mapPgError(err)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return snap, nil
-}
-
-// GetTrialBalance returns one previously-compiled snapshot by id, with its
-// lines, or domain.ErrTrialBalanceNotFound.
-func (s *PgStore) GetTrialBalance(ctx context.Context, tenantID, snapshotID string) (*domain.TrialBalanceSnapshot, error) {
-	var snap domain.TrialBalanceSnapshot
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `
-			SELECT trial_balance_snapshot_id, tenant_id, legal_entity_id, fiscal_period,
-			       ledger_watermark, compiled_at, compiled_by_principal_id
-			FROM trial_balance_snapshots
-			WHERE trial_balance_snapshot_id = $1 AND tenant_id = $2
-		`, snapshotID, tenantID).Scan(
-			&snap.TrialBalanceSnapshotID, &snap.TenantID, &snap.LegalEntityID, &snap.FiscalPeriod,
-			&snap.LedgerWatermark, &snap.CompiledAt, &snap.CompiledByPrincipalID,
-		); err != nil {
-			return mapPgError(err)
-		}
-
-		rows, err := tx.Query(ctx, `
-			SELECT account_code, net_balance FROM trial_balance_lines
-			WHERE trial_balance_snapshot_id = $1 AND tenant_id = $2
-			ORDER BY account_code ASC
-		`, snapshotID, tenantID)
-		if err != nil {
-			return mapPgError(err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var line domain.TrialBalanceLine
-			if err := rows.Scan(&line.AccountCode, &line.NetBalance); err != nil {
-				return mapPgError(err)
-			}
-			snap.Lines = append(snap.Lines, line)
-		}
-		return mapPgError(rows.Err())
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, domain.ErrTrialBalanceNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &snap, nil
-}
+// CompileTrialBalance, GetTrialBalance, ValidateTrialBalance and GetTrialBalanceMetadata: trial_balance.go.
 
 // ── ACC-01 Chart of Accounts ─────────────────────────────────────────────────
 
@@ -3376,9 +3256,9 @@ func (s *PgStore) AmendDraftJournal(ctx context.Context, tenantID, journalID str
 					journal_line_id, journal_id, tenant_id, line_number,
 					account_code, debit_amount, credit_amount, description,
 					tax_code, tax_logic_snapshot_id, dimensions
-				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+				) VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8, $9, $10, $11)
 			`, lines[i].JournalLineID, journalID, tenantID, lines[i].LineNumber,
-				lines[i].AccountCode, lines[i].DebitAmount, lines[i].CreditAmount, lines[i].Description,
+				lines[i].AccountCode, lines[i].DebitAmount.String(), lines[i].CreditAmount.String(), lines[i].Description,
 				lines[i].TaxCode, lines[i].TaxLogicSnapshotID, lines[i].Dimensions); err != nil {
 				return mapPgError(err)
 			}

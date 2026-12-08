@@ -1222,3 +1222,66 @@ currency, and the platform has nothing to backfill it from.
     against a real, disposable Postgres container per the verification note
     above. Migration `000024`'s down/up round-trip was also checked by hand
     against the same running instance.
+- **B16. The bank reconciliation blocker cannot be switched off outside
+  ENV=local (audit #14, 2026-11-28).** ACC-14 negative path 1, "hard close
+  with unresolved bank break", must be blocked. `BANK_RECON_GATE_MODE=off`
+  removed that blocker for every tenant and entity with a single environment
+  variable, recorded only as a log line and the `bank_reconciliation_gate:
+  off` field of the close reliance. It is now accepted only with `ENV=local`
+  (same posture as `MTLS_REVOCATION_CHECK=off`); anywhere else `config.Load`
+  refuses to start. The governed alternative already exists: an operational
+  bank account without a feed is excluded on the entity's close checklist,
+  a per-entity, attributed decision that the close reliance lists
+  (`excluded_bank_accounts`). The default stays `enforce`.
+  `SUBLEDGER_CONTROL_GATE_MODE=off` has the same shape and is left as it is
+  (its documented use is until control-account mappings exist).
+  Test: `internal/config/config_bankrecon_test.go`.
+- **B17. A close and an ACC-16 snapshot certify only a validated trial
+  balance (2026-11-28).** ACC-15 negative path 4, "snapshot built from
+  unvalidated TB". After compiling, the hard close
+  (`CompileValidatedTrialBalance`) and the snapshot-from-trial-balance command
+  (`CompileTrialBalanceDecimal`) call general-ledger-svc's
+  `POST /v1/trial-balance/{id}/validate`; a dataset that does not reconcile to
+  the ledger refuses the request with 422 `trial_balance_mismatch` and nothing
+  is closed or signed. The closing principal needs `GL_TRIAL_BALANCE_VALIDATE`
+  in general-ledger-svc. Allocation, subledger control and revaluation keep
+  the unvalidated compile (working figures, not certifications). See
+  general-ledger-svc SPEC_DEVIATIONS A18. Tests:
+  `internal/clients/trial_balance_validate_test.go`,
+  `TestLockPeriod_TrialBalanceMismatch_Returns422AndDoesNotClose`,
+  `TestCreateFinancialSnapshotFromTrialBalance_UnvalidatedTrialBalance_Returns422`.
+- **B18. Evidence is signed by a rotatable ECDSA key ring, and ACC-16's
+  ownership is stated (audits #5, #6; 2026-11-28).**
+  - *Signing.* Close evidence (trial-balance hash, reliance manifest) and
+    ACC-16 snapshots were signed with one HMAC secret (`CLOSE_SIGNING_KEY`),
+    with no record of the key: a symmetric key in configuration lets anyone
+    who has it forge evidence, and rotating it would have made every earlier
+    signature unverifiable. They are now signed by `internal/signing` (the
+    same key ring as general-ledger-svc A19): ECDSA P-256 under a PEM or
+    Cloud KMS key (`CLOSE_SIGNING_KEYS`, `CLOSE_SIGNING_ACTIVE_KID`,
+    `CLOSE_VERIFY_KEYS`), and migration 000026 stores `signing_key_id` with
+    each signature. Verification uses the key that signed; a key that is no
+    longer configured answers 503, never a false integrity failure. A signing
+    failure (KMS down) refuses the close or the seal before anything is
+    written. `CLOSE_SIGNING_KEY` keeps verifying what it signed (key id
+    `CLOSE_SIGNING_KEY_ID`, default "legacy", also for rows with no key id)
+    and signs only with `ENV=local` and no asymmetric key; the service starts
+    with either `CLOSE_SIGNING_KEYS` or `CLOSE_SIGNING_KEY`.
+  - *ACC-16 ownership (audit #6, "implemented twice").* The ACC-16 contract
+    (FinancialSnapshot: create, seal, certify, supersede, verify, supersession;
+    Draft -> Sealed -> Certified -> Superseded) is this service's
+    `/v1/financial-snapshots`. general-ledger-svc's `/v1/balance-snapshots`
+    is not a second ACC-16: it is the accounting kernel's signed ledger
+    attestation at a watermark, an input that consolidation certification
+    and the kernel's reconciliations consume, with no lifecycle of its own.
+    What was genuinely duplicated was the signing scheme; both now use the
+    same key ring design. Not done: a financial snapshot does not yet carry
+    the id of a kernel balance snapshot as its ledger attestation.
+  - *Revocation (ACC-16 negative path "signing key invalid/revoked").*
+    `CLOSE_REVOKED_KEYS` names compromised key ids: they never sign, and a
+    snapshot they sealed verifies as not verified with `key_revoked: true`,
+    without being recorded as tampered (its content still matches its hash).
+  - *Tests:* `internal/signing/signing_test.go`,
+    `internal/handler/acc16_verify_integrity_test.go`
+    (`TestSnapshotSigning_KeyIDsAndRotation`, including revocation),
+    `internal/store/snapshot_signing_key_pg_test.go`.

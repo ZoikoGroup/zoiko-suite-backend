@@ -3,15 +3,19 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+	"math/big"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 )
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -27,6 +31,7 @@ func scanRun(row interface{ Scan(...any) error }, r *domain.ReconciliationRun) e
 		&r.CertifiedByPrincipalID, &r.CertifiedAt,
 		&r.SupersededByRunID, &r.PriorRunID,
 		&r.CreatedByPrincipalID, &r.CreatedAt, &r.UpdatedAt, &r.CorrelationID,
+		&r.GLCashAccountCode,
 	); err != nil {
 		return err
 	}
@@ -41,7 +46,8 @@ const runSelectColumns = `
 	population_id, population_version,
 	certified_by_principal_id, certified_at,
 	superseded_by_run_id, prior_run_id,
-	created_by_principal_id, created_at, updated_at, correlation_id
+	created_by_principal_id, created_at, updated_at, correlation_id,
+	gl_cash_account_code
 `
 
 func scanPolicy(row interface{ Scan(...any) error }, p *domain.ReconciliationPolicy) error {
@@ -108,7 +114,12 @@ func (s *PgStore) StartRun(ctx context.Context, tenantID string, req domain.Star
 			return err
 		}
 		if err == nil {
-			// Active run exists.
+			// Active run exists. BR-11a: never hand one entity's run to a
+			// caller who asked (and was authorized) for another entity, even
+			// on an otherwise-identical idempotent retry.
+			if existing.LegalEntityID != req.LegalEntityID {
+				return domain.ErrEntityScopeMismatch
+			}
 			if existing.CorrelationID == req.CorrelationID && req.CorrelationID != "" {
 				// Idempotent retry: same correlation_id → return original.
 				run = existing
@@ -122,11 +133,11 @@ func (s *PgStore) StartRun(ctx context.Context, tenantID string, req domain.Star
 		runRow := tx.QueryRow(ctx, `
 			INSERT INTO reconciliation_runs (
 				tenant_id, legal_entity_id, bank_account_id, statement_date,
-				status, created_by_principal_id, correlation_id
-			) VALUES ($1,$2,$3,$4,'DRAFT',$5,$6)
+				status, created_by_principal_id, correlation_id, gl_cash_account_code
+			) VALUES ($1,$2,$3,$4,'DRAFT',$5,$6,NULLIF(btrim($7), ''))
 			RETURNING `+runSelectColumns,
 			tenantID, req.LegalEntityID, req.BankAccountID, req.StatementDate,
-			principalID, req.CorrelationID,
+			principalID, req.CorrelationID, req.GLCashAccountCode,
 		)
 		if err := scanRun(runRow, &run); err != nil {
 			return err
@@ -174,7 +185,21 @@ func (s *PgStore) GetRun(ctx context.Context, tenantID, runID string) (*domain.R
 // FreezePopulation snapshots all current statement lines for the run's
 // account+date into an immutable population. Transitions run DRAFT→RUNNING.
 // Idempotent: if the run already has a population, returns the existing one.
-func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, principalID, correlationID string) (*domain.ReconciliationPopulation, bool, error) {
+//
+// BR-02a: book is the BOOK side, read from general-ledger-svc for the cash
+// account ResolveRunCashAccount named. It is frozen in the same transaction
+// as the bank side. The statement lines are re-checked here, inside the
+// transaction, against the cash account the book side was read for: a line
+// ingested in between with another account would otherwise leave the two
+// sides describing different accounts. book may be nil only when the run is
+// already frozen (the idempotent return).
+//
+// BR-11b: bank is the BANK side read from BNK-03 (bnk03 mode), or nil for
+// this service's own register (legacy mode). In bnk03 mode the statement's
+// lines are projected into statement_lines first (one row per BNK-03 line id,
+// never overwritten) and only those lines are frozen; in legacy mode only
+// register lines are. The two sources never mix in one population.
+func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, principalID, correlationID string, book *domain.BookPopulation, bank *domain.BankPopulation) (*domain.ReconciliationPopulation, bool, error) {
 	var pop domain.ReconciliationPopulation
 	var created bool
 
@@ -199,7 +224,10 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 				SELECT population_id, run_id, tenant_id, legal_entity_id, bank_account_id,
 				       statement_date::text, snapshot_version, line_count, total_amount_cents,
 				       bank_population_hash, frozen_at, frozen_by_principal_id,
-				       source_watermark, policy_id, correlation_id
+				       source_watermark, policy_id, correlation_id, total_amount, hash_version,
+			       population_sides, book_cash_account_code, book_line_count, book_total_amount,
+			       book_population_hash, book_watermark, book_source,
+			       bank_source, bank_statement_id, bank_source_watermark, bank_source_query, bank_excluded_statements::text
 				FROM reconciliation_populations
 				WHERE population_id = $1 AND tenant_id = $2
 			`, *run.PopulationID, tenantID)
@@ -213,39 +241,79 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 		if run.Status != domain.RunStatusDraft {
 			return domain.ErrRunInvalidTransition
 		}
+		if book == nil || book.CashAccountCode == "" {
+			return domain.ErrRunCashAccountUnknown
+		}
+		// BR-11b: in bnk03 mode, project the statement's lines first. The
+		// source filter below then selects exactly them (or, in legacy mode,
+		// exactly the register's lines): $N is NULL for legacy, else the BNK-03
+		// statement id.
+		var bnk03Statement any
+		if bank != nil {
+			if err := projectBankLines(ctx, tx, tenantID, &run, book.CashAccountCode, bank); err != nil {
+				return err
+			}
+			bnk03Statement = bank.StatementID
+		}
+
+		// BR-11a, defence in depth: migration 000021 stops new mis-scoped
+		// lines, but a line stored for another entity before it must never be
+		// frozen into this run (and certified under this run's entity).
+		var foreignLines bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM statement_lines
+			               WHERE tenant_id = $1 AND bank_account_id = $2 AND statement_date = $3
+			                 AND legal_entity_id <> $4::uuid
+			                 AND `+lineSourceFilter("$5")+`)
+		`, tenantID, run.BankAccountID, run.StatementDate, run.LegalEntityID, bnk03Statement).Scan(&foreignLines); err != nil {
+			return err
+		}
+		if foreignLines {
+			return domain.ErrEntityScopeMismatch
+		}
+		if run.GLCashAccountCode != nil && *run.GLCashAccountCode != book.CashAccountCode {
+			return domain.ErrCashAccountConflict
+		}
 
 		// 3. Load all statement lines for this run's scope.
 		rows, err := tx.Query(ctx, `
 			SELECT statement_line_id, amount, currency_code, bank_reference,
-			       status, created_at, statement_date
+			       status, created_at, statement_date, COALESCE(gl_cash_account_code, '')
 			FROM statement_lines
 			WHERE tenant_id = $1
 			  AND bank_account_id = $2
 			  AND statement_date = $3
-		`, tenantID, run.BankAccountID, run.StatementDate)
+			  AND `+lineSourceFilter("$4")+`
+		`, tenantID, run.BankAccountID, run.StatementDate, bnk03Statement)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 
 		var lineItems []domain.PopulationLineItem
-		var totalAmountCents int64
+		total := new(big.Rat)
 		var latestWatermark *time.Time
 
 		for rows.Next() {
 			var lineID, currencyCode, bankRef, status string
-			var amount float64
+			var amount exact.Decimal
 			var createdAt time.Time
 			var stmtDate time.Time
-			if err := rows.Scan(&lineID, &amount, &currencyCode, &bankRef, &status, &createdAt, &stmtDate); err != nil {
+			var cashAccount string
+			if err := rows.Scan(&lineID, &amount, &currencyCode, &bankRef, &status, &createdAt, &stmtDate, &cashAccount); err != nil {
 				return err
 			}
-			cents := int64(math.Round(amount * 100))
-			totalAmountCents += cents
+			if cashAccount != "" && cashAccount != book.CashAccountCode {
+				return domain.ErrCashAccountConflict
+			}
+			total.Add(total, amount.Rat())
 
-			// Row hash: deterministic canonical serialization.
-			h := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%s|%s", lineID, cents, currencyCode, bankRef, status)))
+			// Row hash: deterministic canonical serialization, recipe
+			// domain.PopulationHashVersion (2): the exact canonical amount, never
+			// cents through float64 (BR-01). Recipe 1 hashed "%d" cents here.
+			h := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%s|%s", lineID, amount.String(), currencyCode, bankRef, status)))
 			rowHash := fmt.Sprintf("%x", h)
+			lineAmount := amount
 
 			if latestWatermark == nil || createdAt.After(*latestWatermark) {
 				t := createdAt
@@ -258,7 +326,8 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 				SourceSystem:    "bank-reconciliation-svc",
 				SourceRecordID:  lineID,
 				TransactionDate: stmtDate,
-				AmountCents:     cents,
+				Amount:          &lineAmount,
+				AmountCents:     exactCents(amount),
 				Currency:        currencyCode,
 				BankReference:   bankRef,
 				LineStatus:      status,
@@ -271,25 +340,68 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 			return err
 		}
 
-		// 4. Compute population hash.
+		// 4. Compute population hash and the exact control total. A total
+		// beyond the money columns' capacity can't be recorded exactly, so the
+		// freeze fails rather than storing a rounded figure.
 		popHash := domain.HashPopulationLines(lineItems)
 		lineCount := len(lineItems)
+		totalAmount, err := exact.FromRat(total)
+		if err != nil {
+			return fmt.Errorf("freeze population: control total: %w", err)
+		}
 
-		// 5. Write population row.
+		// 4b. The BOOK side: its exact total and hash, computed from the
+		// items exactly as they will be stored.
+		bookTotal := new(big.Rat)
+		for _, it := range book.Items {
+			bookTotal.Add(bookTotal, it.Amount.Rat())
+		}
+		bookTotalAmount, err := exact.FromRat(bookTotal)
+		if err != nil {
+			return fmt.Errorf("freeze population: book control total: %w", err)
+		}
+		bookHash := domain.HashBookItems(book.Items)
+
+		// 5. Write population row (BR-11b: with where its bank side came from).
+		bankSrc, err := bankSourceColumns(bank)
+		if err != nil {
+			return err
+		}
+		// BR-02b: a BNK-03 bank side freezes the balance proof's evidence with
+		// it (the row is append-only, so it is written now or never).
+		bal, err := balanceEvidenceColumns(&run, book, bank)
+		if err != nil {
+			return err
+		}
 		popRow := tx.QueryRow(ctx, `
 			INSERT INTO reconciliation_populations (
 				run_id, tenant_id, legal_entity_id, bank_account_id, statement_date,
 				snapshot_version, line_count, total_amount_cents, bank_population_hash,
-				frozen_by_principal_id, source_watermark, policy_id, correlation_id
-			) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$10,$11,$12)
+				frozen_by_principal_id, source_watermark, policy_id, correlation_id,
+				total_amount, hash_version,
+				population_sides, book_cash_account_code, book_line_count, book_total_amount,
+				book_population_hash, book_watermark, book_source,
+				bank_source, bank_statement_id, bank_source_watermark, bank_source_query, bank_excluded_statements,
+				statement_currency, statement_opening_balance, statement_closing_balance,
+				book_balances, book_balance_watermark, book_balance_query
+			) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$10,$11,$12,$13,$14,2,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25::jsonb,
+			          $26,$27::numeric,$28::numeric,$29::jsonb,$30,$31)
 			RETURNING population_id, run_id, tenant_id, legal_entity_id, bank_account_id,
 			          statement_date::text, snapshot_version, line_count, total_amount_cents,
 			          bank_population_hash, frozen_at, frozen_by_principal_id,
-			          source_watermark, policy_id, correlation_id
+			          source_watermark, policy_id, correlation_id, total_amount, hash_version,
+			       population_sides, book_cash_account_code, book_line_count, book_total_amount,
+			       book_population_hash, book_watermark, book_source,
+			       bank_source, bank_statement_id, bank_source_watermark, bank_source_query, bank_excluded_statements::text
 		`,
 			runID, tenantID, run.LegalEntityID, run.BankAccountID, run.StatementDate,
-			lineCount, totalAmountCents, popHash,
+			lineCount, exactCents(totalAmount), popHash,
 			principalID, latestWatermark, run.PolicyID, correlationID,
+			totalAmount, domain.PopulationHashVersion,
+			book.CashAccountCode, len(book.Items), bookTotalAmount,
+			bookHash, book.Watermark, book.Source,
+			bankSrc.label, bankSrc.statementID, bankSrc.watermark, bankSrc.query, bankSrc.excluded,
+			bal.currency, bal.opening, bal.closing, bal.bookBalances, bal.watermark, bal.query,
 		)
 		if err := scanPopulation(popRow, &pop); err != nil {
 			return err
@@ -301,12 +413,29 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 				INSERT INTO reconciliation_population_lines (
 					population_id, tenant_id, statement_line_id, source_system,
 					source_record_id, transaction_date, amount_cents, currency,
-					bank_reference, line_status, included, row_hash, source_watermark
-				) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+					bank_reference, line_status, included, row_hash, source_watermark,
+					amount
+				) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 			`,
 				pop.PopulationID, tenantID, item.StatementLineID, item.SourceSystem,
 				item.SourceRecordID, item.TransactionDate, item.AmountCents, item.Currency,
 				item.BankReference, item.LineStatus, item.Included, item.RowHash, item.SourceWatermark,
+				item.Amount,
+			); err != nil {
+				return err
+			}
+		}
+
+		// 6b. Write the BOOK side's items.
+		for _, it := range book.Items {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO reconciliation_book_population_lines (
+					population_id, tenant_id, record_id, journal_id, reference,
+					account_code, amount, currency, transaction_date, row_hash
+				) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::date,$10)
+			`,
+				pop.PopulationID, tenantID, it.RecordID, it.JournalID, it.Reference,
+				it.AccountCode, it.Amount, it.Currency, it.TransactionDate, domain.BookItemRowHash(it),
 			); err != nil {
 				return err
 			}
@@ -331,13 +460,229 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 	return &pop, created, nil
 }
 
+// matchedJournalsCTE lists the journals that are the counterpart of a MATCHED
+// bank line in population $1 (tenant $2), single-journal or many-to-one
+// (BR-02a). A BOOK item whose journal isn't in it exists only in the books.
+// Shared by the unresolved count and the unresolved exposure so the two can
+// never disagree about what "matched" means.
+const matchedJournalsCTE = `
+			WITH matched_journals AS (
+				-- BR-03a: the journals of confirmed match groups holding a line
+				-- of this population (single, many-to-one and back-filled
+				-- matches alike).
+				SELECT DISTINCT bk.ref_id AS journal_id
+				FROM bank_match_group_bank_items bi
+				JOIN bank_match_groups g ON g.match_group_id = bi.match_group_id AND g.status = 'CONFIRMED'
+				JOIN bank_match_group_book_items bk ON bk.match_group_id = g.match_group_id AND bk.ref_type = 'JOURNAL'
+				JOIN reconciliation_population_lines pl ON pl.statement_line_id = bi.statement_line_id
+				WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
+				  AND bi.tenant_id = $2::uuid AND bi.active
+			)`
+
+// ResolveRunCashAccount names the GL cash account whose postings form the
+// run's BOOK side (BR-02a): the account the run was started with, or else the
+// one every statement line in the run's scope names. Lines that disagree
+// with each other or with the run are a conflict; a run with no account and
+// no lines naming one can't be reconciled to the books at all. Read before
+// general-ledger-svc is called; FreezePopulation re-checks it in its own
+// transaction.
+func (s *PgStore) ResolveRunCashAccount(ctx context.Context, tenantID, runID string) (string, error) {
+	var account string
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		var runAccount *string
+		var bankAccountID, statementDate string
+		if err := tx.QueryRow(ctx, `
+			SELECT gl_cash_account_code, bank_account_id, statement_date::text
+			FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2
+		`, runID, tenantID).Scan(&runAccount, &bankAccountID, &statementDate); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrRunNotFound
+			}
+			return err
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT DISTINCT gl_cash_account_code
+			FROM statement_lines
+			WHERE tenant_id = $1 AND bank_account_id = $2 AND statement_date = $3::date
+			  AND source_system = 'bank-reconciliation-svc' -- BR-11b: the register only; bnk03 runs name their account
+			  AND gl_cash_account_code IS NOT NULL AND btrim(gl_cash_account_code) <> ''
+		`, tenantID, bankAccountID, statementDate)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var lineAccounts []string
+		for rows.Next() {
+			var a string
+			if err := rows.Scan(&a); err != nil {
+				return err
+			}
+			lineAccounts = append(lineAccounts, a)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		switch {
+		case len(lineAccounts) > 1:
+			return domain.ErrCashAccountConflict
+		case runAccount != nil && len(lineAccounts) == 1 && lineAccounts[0] != *runAccount:
+			return domain.ErrCashAccountConflict
+		case runAccount != nil:
+			account = *runAccount
+		case len(lineAccounts) == 1:
+			account = lineAccounts[0]
+		default:
+			return domain.ErrRunCashAccountUnknown
+		}
+		return nil
+	})
+	if err != nil {
+		return "", mapPgError(err)
+	}
+	return account, nil
+}
+
 func scanPopulation(row interface{ Scan(...any) error }, p *domain.ReconciliationPopulation) error {
 	return row.Scan(
 		&p.PopulationID, &p.RunID, &p.TenantID, &p.LegalEntityID, &p.BankAccountID,
 		&p.StatementDate, &p.SnapshotVersion, &p.LineCount, &p.TotalAmountCents,
 		&p.BankPopulationHash, &p.FrozenAt, &p.FrozenByPrincipalID,
 		&p.SourceWatermark, &p.PolicyID, &p.CorrelationID,
+		&p.TotalAmount, &p.HashVersion,
+		&p.PopulationSides, &p.BookCashAccountCode, &p.BookLineCount, &p.BookTotalAmount,
+		&p.BookPopulationHash, &p.BookWatermark, &p.BookSource,
+		&p.BankSource, &p.BankStatementID, &p.BankSourceWatermark, &p.BankSourceQuery, &p.BankExcludedStatements,
 	)
+}
+
+// lineSourceFilter is the statement_lines predicate that keeps the two bank
+// sources apart (BR-11b): with param NULL (legacy mode) only this service's
+// register rows, else only the projected lines of that BNK-03 statement.
+func lineSourceFilter(param string) string {
+	return `((` + param + `::text IS NULL AND source_system = 'bank-reconciliation-svc') OR source_statement_id = ` + param + `::text)`
+}
+
+type bankSourceRow struct {
+	label                         string
+	statementID, watermark, query any
+	excluded                      string
+}
+
+// balanceEvidence is what a BNK-03 population records for the balance proof
+// (BR-02b); every field nil for a legacy population.
+type balanceEvidence struct {
+	currency, opening, closing, bookBalances, watermark, query any
+}
+
+// balanceEvidenceColumns checks and serialises the balance proof's evidence. A
+// BNK-03 bank side must come with the statement's balances and the book
+// balance at the statement date on the run's cash account: anything else is a
+// wiring fault and the freeze fails (it can't be added later: populations are
+// append-only).
+func balanceEvidenceColumns(run *domain.ReconciliationRun, book *domain.BookPopulation, bank *domain.BankPopulation) (balanceEvidence, error) {
+	if bank == nil {
+		return balanceEvidence{}, nil
+	}
+	b := book.Balance
+	// Zero is a valid balance (exact.Decimal's zero is ""), so the
+	// statement's currency, which bankpop always sets with its balances, is
+	// what shows they were read.
+	if b == nil || bank.Currency == "" {
+		return balanceEvidence{}, domain.ErrBalanceEvidenceRequired
+	}
+	if b.AccountCode != book.CashAccountCode {
+		return balanceEvidence{}, domain.ErrCashAccountConflict
+	}
+	if b.AsOf != run.StatementDate || b.Watermark == "" || b.Source == "" {
+		return balanceEvidence{}, domain.ErrBalanceEvidenceRequired
+	}
+	m := make(map[string]string, len(b.Balances))
+	for cur, amt := range b.Balances {
+		m[cur] = amt.String()
+	}
+	js, err := json.Marshal(m)
+	if err != nil {
+		return balanceEvidence{}, err
+	}
+	return balanceEvidence{currency: bank.Currency, opening: bank.OpeningBalance.String(), closing: bank.ClosingBalance.String(),
+		bookBalances: string(js), watermark: b.Watermark, query: b.Source}, nil
+}
+
+// bankSourceColumns is what a population records about its bank side.
+func bankSourceColumns(bank *domain.BankPopulation) (bankSourceRow, error) {
+	if bank == nil {
+		return bankSourceRow{label: domain.BankSourceLegacyLabel, excluded: "[]"}, nil
+	}
+	ex := bank.Excluded
+	if ex == nil {
+		ex = []domain.ExcludedStatement{}
+	}
+	b, err := json.Marshal(ex)
+	if err != nil {
+		return bankSourceRow{}, err
+	}
+	return bankSourceRow{label: domain.BankSourceBNK03Label, statementID: bank.StatementID,
+		watermark: bank.Watermark, query: bank.Source, excluded: string(b)}, nil
+}
+
+// projectBankLines writes the BNK-03 statement's lines into statement_lines
+// (one row per BNK-03 line id) and proves every row matches its line. A row
+// that already exists is never overwritten: it must still say exactly what
+// BNK-03 says (BNK-03 lines are immutable), else ErrBankProjectionConflict.
+// Projected rows carry no ingested event: ingestion is BNK-03's, and
+// banking-connector-svc already emitted it.
+func projectBankLines(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun, cashAccount string, bank *domain.BankPopulation) error {
+	n := len(bank.Lines)
+	if n == 0 {
+		return nil // a no-activity day: an accepted statement with no lines
+	}
+	ids, amounts, currencies, refs := make([]string, n), make([]string, n), make([]string, n), make([]string, n)
+	for i, l := range bank.Lines {
+		if _, err := uuid.Parse(l.LineID); err != nil {
+			return fmt.Errorf("%w: BNK-03 line id %q is not a UUID", domain.ErrBankSourceInconsistent, l.LineID)
+		}
+		ids[i], amounts[i], currencies[i], refs[i] = strings.ToLower(l.LineID), l.Amount.String(), l.Currency, l.Reference
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO statement_lines (
+			statement_line_id, tenant_id, legal_entity_id, bank_account_id, statement_date,
+			amount, currency_code, bank_reference, status, gl_cash_account_code, correlation_id,
+			source_system, source_statement_id
+		)
+		SELECT u.id::uuid, $1, $2, $3, $4::date, u.amount::numeric, u.currency, u.ref, 'UNMATCHED', $5,
+		       'bnk03:' || u.id, 'banking-connector-svc', $6
+		FROM unnest($7::text[], $8::text[], $9::text[], $10::text[]) AS u(id, amount, currency, ref)
+		ON CONFLICT (statement_line_id) DO NOTHING
+	`, tenantID, run.LegalEntityID, run.BankAccountID, run.StatementDate, cashAccount, bank.StatementID,
+		ids, amounts, currencies, refs); err != nil {
+		return err
+	}
+	var agree int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*) FILTER (WHERE sl.statement_line_id IS NOT NULL
+		         AND sl.legal_entity_id = $2 AND sl.bank_account_id = $3 AND sl.statement_date = $4::date
+		         AND sl.amount = u.amount::numeric AND sl.currency_code = u.currency AND sl.bank_reference = u.ref
+		         AND sl.source_system = 'banking-connector-svc' AND sl.source_statement_id = $5)
+		FROM unnest($6::text[], $7::text[], $8::text[], $9::text[]) AS u(id, amount, currency, ref)
+		LEFT JOIN statement_lines sl ON sl.statement_line_id = u.id::uuid AND sl.tenant_id = $1
+	`, tenantID, run.LegalEntityID, run.BankAccountID, run.StatementDate, bank.StatementID,
+		ids, amounts, currencies, refs).Scan(&agree); err != nil {
+		return err
+	}
+	if agree != n {
+		return fmt.Errorf("%w: %d of %d projected lines differ from BNK-03", domain.ErrBankProjectionConflict, n-agree, n)
+	}
+	return nil
+}
+
+// exactCents is the legacy *_cents value of d: exact, or nil when d has no
+// exact cents value (more than two decimal places) — never rounded (BR-01).
+func exactCents(d exact.Decimal) *int64 {
+	c, ok := d.Cents()
+	if !ok {
+		return nil
+	}
+	return &c
 }
 
 // ── GetPopulation ─────────────────────────────────────────────────────────────
@@ -349,7 +694,10 @@ func (s *PgStore) GetPopulation(ctx context.Context, tenantID, populationID stri
 			SELECT population_id, run_id, tenant_id, legal_entity_id, bank_account_id,
 			       statement_date::text, snapshot_version, line_count, total_amount_cents,
 			       bank_population_hash, frozen_at, frozen_by_principal_id,
-			       source_watermark, policy_id, correlation_id
+			       source_watermark, policy_id, correlation_id, total_amount, hash_version,
+			       population_sides, book_cash_account_code, book_line_count, book_total_amount,
+			       book_population_hash, book_watermark, book_source,
+			       bank_source, bank_statement_id, bank_source_watermark, bank_source_query, bank_excluded_statements::text
 			FROM reconciliation_populations
 			WHERE population_id = $1 AND tenant_id = $2
 		`, populationID, tenantID)
@@ -411,13 +759,13 @@ func (s *PgStore) CreatePolicy(ctx context.Context, tenantID string, req domain.
 		}
 		for rows.Next() {
 			var boundCount int
-			var boundPct, boundAmount float64
+			var boundPct, boundAmount exact.Decimal
 			var boundCurrency string
 			if err := rows.Scan(&boundCount, &boundPct, &boundAmount, &boundCurrency); err != nil {
 				rows.Close()
 				return err
 			}
-			if req.MaxUnmatchedCount > boundCount || req.MaxUnmatchedPct > boundPct {
+			if req.MaxUnmatchedCount > boundCount || req.MaxUnmatchedPct.Cmp(boundPct) > 0 {
 				rows.Close()
 				return domain.ErrPolicyWouldWidenActiveRun
 			}
@@ -428,7 +776,7 @@ func (s *PgStore) CreatePolicy(ctx context.Context, tenantID string, req domain.
 				rows.Close()
 				return domain.ErrPolicyWouldWidenActiveRun
 			}
-			if req.MaxUnresolvedAmount > boundAmount {
+			if req.MaxUnresolvedAmount.Cmp(boundAmount) > 0 {
 				rows.Close()
 				return domain.ErrPolicyWouldWidenActiveRun
 			}
@@ -525,19 +873,31 @@ func (s *PgStore) BindPolicy(ctx context.Context, tenantID, runID, policyID stri
 		// Verify policy belongs to tenant.
 		var polVersion int
 		var maxCount int
-		var maxPct, maxAmount float64
-		var currency string
+		var maxPct, maxAmount exact.Decimal
+		var currency, policyEntity string
 		polRow := tx.QueryRow(ctx, `
 			SELECT policy_version, max_unmatched_count, max_unmatched_pct,
-			       max_unresolved_amount, currency
+			       max_unresolved_amount, currency, legal_entity_id::text
 			FROM reconciliation_policies
 			WHERE policy_id = $1 AND tenant_id = $2
 		`, policyID, tenantID)
-		if err := polRow.Scan(&polVersion, &maxCount, &maxPct, &maxAmount, &currency); err != nil {
+		if err := polRow.Scan(&polVersion, &maxCount, &maxPct, &maxAmount, &currency, &policyEntity); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.ErrPolicyNotFound
 			}
 			return err
+		}
+		// BR-11a: a run is governed only by its own entity's policy.
+		var runEntity string
+		if err := tx.QueryRow(ctx, `SELECT legal_entity_id::text FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2`,
+			runID, tenantID).Scan(&runEntity); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrRunNotFound
+			}
+			return err
+		}
+		if runEntity != policyEntity {
+			return domain.ErrEntityScopeMismatch
 		}
 
 		tag, err := tx.Exec(ctx, `
@@ -591,16 +951,19 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			certRow := tx.QueryRow(ctx, `
 				SELECT certificate_id, tenant_id, legal_entity_id, bank_account_id,
 				       statement_date::text, matched_line_count, certified_by_principal_id,
-				       certified_at, correlation_id, run_id, population_id, population_version
+				       certified_at, correlation_id, run_id, population_id, population_version,
+				       approved_reconciling_item_count, approved_reconciling_item_amount,
+				       `+certBalanceColumns+`
 				FROM reconciliation_certificates
 				WHERE run_id = $1 AND tenant_id = $2
 			`, runID, tenantID)
-			if err := certRow.Scan(
+			if err := certRow.Scan(append([]any{
 				&cert.CertificateID, &cert.TenantID, &cert.LegalEntityID, &cert.BankAccountID,
 				&cert.StatementDate, &cert.MatchedLineCount, &cert.CertifiedByPrincipalID,
 				&cert.CertifiedAt, &cert.CorrelationID,
 				&cert.RunID, &cert.PopulationID, &cert.PopulationVersion,
-			); err != nil {
+				&cert.ApprovedReconcilingItemCount, &cert.ApprovedReconcilingItemAmount,
+			}, certBalanceTargets(&cert)...)...); err != nil {
 				return err
 			}
 			created = false
@@ -621,6 +984,19 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 		// 4. Population must be frozen.
 		if run.PopulationID == nil {
 			return domain.ErrRunPopulationNotFrozen
+		}
+		// 4a. BR-02a: and frozen with its BOOK side. A bank-only population
+		// (frozen before BR-02a) never enumerated the books, so it can't show
+		// that nothing exists only there; it must be reperformed, not certified.
+		var sides int
+		if err := tx.QueryRow(ctx, `
+			SELECT population_sides FROM reconciliation_populations
+			WHERE population_id = $1 AND tenant_id = $2::uuid
+		`, *run.PopulationID, tenantID).Scan(&sides); err != nil {
+			return err
+		}
+		if sides != 2 {
+			return domain.ErrBookPopulationRequired
 		}
 
 		// 4b. Run-level SoD: the certifier must be independent of EVERYONE who
@@ -653,6 +1029,28 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
 				WHERE pl.population_id = $3 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
 				  AND sl.proposed_by_principal_id IS NOT NULL
+				UNION
+				-- BR-02c: declaring a reconciling item explains part of the
+				-- population, so the declarer prepared it.
+				SELECT declared_by_principal_id
+				FROM reconciling_items
+				WHERE population_id = $3 AND tenant_id = $2::uuid AND status <> 'REJECTED'
+				UNION
+				-- BR-04a: every identity of an automatic match of this run, in
+				-- any state: the human preparer, the engine that executed it,
+				-- and the human checker of a proposal. Certification stays
+				-- attributable to someone who did none of it.
+				SELECT proposed_by_principal_id
+				FROM bank_match_groups
+				WHERE run_id = $1 AND tenant_id = $2::uuid AND method = 'AUTOMATIC'
+				UNION
+				SELECT executed_by_principal_id
+				FROM bank_match_groups
+				WHERE run_id = $1 AND tenant_id = $2::uuid AND method = 'AUTOMATIC'
+				UNION
+				SELECT decided_by_principal_id
+				FROM bank_match_groups
+				WHERE run_id = $1 AND tenant_id = $2::uuid AND method = 'AUTOMATIC'
 			) p
 			WHERE principal_id IS NOT NULL AND principal_id <> ''
 		`, runID, tenantID, *run.PopulationID)
@@ -671,6 +1069,11 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 		prepRows.Close()
 		if err := prepRows.Err(); err != nil {
 			return err
+		}
+		// BR-04a: the matching engine's configured service identity never
+		// certifies, on any run (a service identity is not an authorized owner).
+		if id := strings.TrimSpace(s.engineIdentity); id != "" {
+			preparers = append(preparers, id)
 		}
 		if err := domain.CheckCertifierIndependence(certifierPrincipalID, preparers); err != nil {
 			return err
@@ -693,6 +1096,40 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			return err
 		}
 
+		// 5b. BR-02a: every BOOK item must be accounted for too. A book item
+		// is matched when its journal is the counterpart of a MATCHED bank
+		// line in this population (single-journal or many-to-one). Anything
+		// else exists only in the books (a duplicate posting, an uncleared
+		// cheque) and is unresolved exactly like an unmatched bank line.
+		//
+		// BR-02c: an unmatched book item with an APPROVED (or since CLEARED)
+		// reconciling item is an explained timing difference, not an
+		// unresolved one; the certificate records how many it relied on and
+		// their total ("Pass with Approved Exceptions", ZS-CONTROL-001 §7).
+		var bookUnresolvedCount, bookMatchedCount, approvedItemCount int
+		var approvedItemText string
+		if err := tx.QueryRow(ctx, matchedJournalsCTE+`,
+			approved AS (
+				SELECT book_record_id FROM reconciling_items
+				WHERE population_id = $1 AND tenant_id = $2::uuid AND status IN ('APPROVED', 'CLEARED')
+			)
+			SELECT COUNT(*) FILTER (WHERE mj.journal_id IS NULL AND a.book_record_id IS NULL),
+			       COUNT(*) FILTER (WHERE mj.journal_id IS NOT NULL),
+			       COUNT(*) FILTER (WHERE mj.journal_id IS NULL AND a.book_record_id IS NOT NULL),
+			       COALESCE(SUM(b.amount) FILTER (WHERE mj.journal_id IS NULL AND a.book_record_id IS NOT NULL), 0)::text
+			FROM reconciliation_book_population_lines b
+			LEFT JOIN matched_journals mj ON mj.journal_id = b.journal_id
+			LEFT JOIN approved a ON a.book_record_id = b.record_id
+			WHERE b.population_id = $1 AND b.tenant_id = $2::uuid
+		`, *run.PopulationID, tenantID).Scan(&bookUnresolvedCount, &bookMatchedCount, &approvedItemCount, &approvedItemText); err != nil {
+			return err
+		}
+		unresolvedCount += bookUnresolvedCount
+		approvedItemAmount, err := exact.Parse(approvedItemText)
+		if err != nil {
+			return fmt.Errorf("certify run: approved reconciling item total: %w", err)
+		}
+
 		// 6. Count matched lines within the frozen population.
 		var matchedCount int
 		mRow := tx.QueryRow(ctx, `
@@ -705,14 +1142,21 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 		if err := mRow.Scan(&matchedCount); err != nil {
 			return err
 		}
+		// matchedCount stays the bank lines matched: it is the certificate's
+		// matched_line_count. (BR-02a added the book side's matched items to
+		// it, which over-reported the certificate; fixed in BR-02c.) The
+		// tolerance ratio is over the whole two-sided population.
+		populationSize := unresolvedCount + matchedCount + bookMatchedCount + approvedItemCount
 
 		// 7. Policy check.
 		if run.MaxUnmatchedCount >= 0 && unresolvedCount > run.MaxUnmatchedCount {
 			// Check pct tolerance only if count check fails.
-			totalLines := unresolvedCount + matchedCount
+			totalLines := populationSize
 			if totalLines > 0 {
-				unmatchedPct := float64(unresolvedCount) / float64(totalLines)
-				if unmatchedPct > run.MaxUnmatchedPct {
+				// Exact ratio (BR-01): unresolved/total as a fraction, never a
+				// float64 that 1/3 or 0.3333 can't be held in exactly.
+				unmatchedPct := big.NewRat(int64(unresolvedCount), int64(totalLines))
+				if unmatchedPct.Cmp(run.MaxUnmatchedPct.Rat()) > 0 {
 					return domain.ErrMaterialResidualBlocked
 				}
 			} else {
@@ -727,25 +1171,62 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 		// without an FX basis, so that is refused rather than assumed within
 		// tolerance.
 		if run.PolicyID != nil {
-			var exposureCents int64
+			// Exact (BR-01): the unresolved exposure is summed as NUMERIC in
+			// SQL and read as text, and the limit is the run's pinned exact
+			// decimal. Neither side is rounded to cents or passed through
+			// float64, which let a run one cent over its limit certify.
+			var exposureText string
 			var foreignCurrencyCount int
-			exRow := tx.QueryRow(ctx, `
-				SELECT COALESCE(SUM(ABS(ROUND(sl.amount * 100))), 0)::bigint,
-				       COUNT(*) FILTER (WHERE sl.currency_code <> $3)::int
+			// BR-02a: the BOOK side's unmatched items are exposure too: a
+			// duplicate posting is as material as an unrecorded bank fee.
+			exRow := tx.QueryRow(ctx, matchedJournalsCTE+`,
+			unresolved AS (
+				SELECT sl.amount, sl.currency_code AS currency
 				FROM statement_lines sl
 				JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
 				WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
 				  AND sl.status <> 'MATCHED'
+				UNION ALL
+				SELECT b.amount, b.currency
+				FROM reconciliation_book_population_lines b
+				LEFT JOIN matched_journals mj ON mj.journal_id = b.journal_id
+				WHERE b.population_id = $1 AND b.tenant_id = $2::uuid AND mj.journal_id IS NULL
+				  AND NOT EXISTS (
+					SELECT 1 FROM reconciling_items ri
+					WHERE ri.population_id = b.population_id AND ri.book_record_id = b.record_id
+					  AND ri.status IN ('APPROVED', 'CLEARED'))
+			)
+			SELECT COALESCE(SUM(ABS(amount)), 0)::text,
+			       COUNT(*) FILTER (WHERE currency <> $3)::int
+			FROM unresolved
 			`, *run.PopulationID, tenantID, run.PolicyCurrency)
-			if err := exRow.Scan(&exposureCents, &foreignCurrencyCount); err != nil {
+			if err := exRow.Scan(&exposureText, &foreignCurrencyCount); err != nil {
 				return err
 			}
 			if foreignCurrencyCount > 0 {
 				return domain.ErrUnresolvedExposureUnassessable
 			}
-			if exposureCents > int64(math.Round(run.MaxUnresolvedAmount*100)) {
+			exposure, ok := new(big.Rat).SetString(exposureText)
+			if !ok {
+				return fmt.Errorf("certify run: unreadable unresolved exposure %q", exposureText)
+			}
+			if exposure.Cmp(run.MaxUnresolvedAmount.Rat()) > 0 {
 				return domain.ErrMaterialResidualBlocked
 			}
+		}
+
+		// 7c. BR-02b: the balance proof, last, so every earlier refusal keeps
+		// its own reason. "Statement closing balance = book cash balance +/-
+		// approved reconciling items" (ZS-CONTROL-001 §14), exactly: no
+		// tolerance converts a missing or duplicate record into a valid one
+		// (invariant 5), and a proof that can't be evaluated is never a pass
+		// (§1, negative path 09).
+		proof, err := computeBalanceProof(ctx, tx, tenantID, &run)
+		if err != nil {
+			return err
+		}
+		if !proof.Result.Certifiable() {
+			return balanceProofError(proof)
 		}
 
 		now := time.Now().UTC()
@@ -755,22 +1236,39 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			INSERT INTO reconciliation_certificates (
 				certificate_id, tenant_id, legal_entity_id, bank_account_id, statement_date,
 				matched_line_count, certified_by_principal_id, certified_at,
-				correlation_id, run_id, population_id, population_version
-			) VALUES (gen_random_uuid(), $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+				correlation_id, run_id, population_id, population_version,
+				approved_reconciling_item_count, approved_reconciling_item_amount,
+				balance_result, balance_currency, statement_closing_balance, book_balance,
+				open_reconciling_item_count, open_reconciling_item_amount, unexplained_difference
+			) VALUES (gen_random_uuid(), $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+			          $14,$15,$16::numeric,$17::numeric,$18,$19::numeric,$20::numeric)
 			RETURNING certificate_id, tenant_id, legal_entity_id, bank_account_id,
 			          statement_date::text, matched_line_count, certified_by_principal_id,
-			          certified_at, correlation_id, run_id, population_id, population_version
+			          certified_at, correlation_id, run_id, population_id, population_version,
+			          approved_reconciling_item_count, approved_reconciling_item_amount,
+			          `+certBalanceColumns+`
 		`,
 			tenantID, run.LegalEntityID, run.BankAccountID, run.StatementDate,
 			matchedCount, certifierPrincipalID, now,
 			correlationID, runID, run.PopulationID, run.PopulationVersion,
+			approvedItemCount, approvedItemAmount,
+			string(proof.Result), proof.Currency, proof.StatementClosingBalance.String(), proof.BookBalance.String(),
+			proof.OpenReconcilingItemCount, proof.OpenReconcilingItemAmount.String(), proof.UnexplainedDifference.String(),
 		)
-		if err := certRow.Scan(
+		if err := certRow.Scan(append([]any{
 			&cert.CertificateID, &cert.TenantID, &cert.LegalEntityID, &cert.BankAccountID,
 			&cert.StatementDate, &cert.MatchedLineCount, &cert.CertifiedByPrincipalID,
 			&cert.CertifiedAt, &cert.CorrelationID,
 			&cert.RunID, &cert.PopulationID, &cert.PopulationVersion,
-		); err != nil {
+			&cert.ApprovedReconcilingItemCount, &cert.ApprovedReconcilingItemAmount,
+		}, certBalanceTargets(&cert)...)...); err != nil {
+			return err
+		}
+
+		// 8b. BR-02c: this run's certified matches clear earlier outstanding
+		// items for the same bank account whose journal they match. Clearing
+		// is the authoritative event (§20), never a status command.
+		if err := s.clearReconcilingItems(ctx, tx, tenantID, &run, *run.PopulationID, certifierPrincipalID, correlationID); err != nil {
 			return err
 		}
 
@@ -794,6 +1292,17 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				"bank_account_id":    run.BankAccountID,
 				"statement_date":     run.StatementDate,
 				"matched_line_count": cert.MatchedLineCount,
+				// BR-02c: the approved timing differences this certificate relied on.
+				"approved_reconciling_item_count":  cert.ApprovedReconcilingItemCount,
+				"approved_reconciling_item_amount": cert.ApprovedReconcilingItemAmount,
+				// BR-02b: the balance proof it relied on.
+				"balance_result":               proof.Result,
+				"balance_currency":             proof.Currency,
+				"statement_closing_balance":    proof.StatementClosingBalance,
+				"book_balance":                 proof.BookBalance,
+				"open_reconciling_item_count":  proof.OpenReconcilingItemCount,
+				"open_reconciling_item_amount": proof.OpenReconcilingItemAmount,
+				"unexplained_difference":       proof.UnexplainedDifference,
 			})
 	})
 	if err != nil {
@@ -830,14 +1339,16 @@ func (s *PgStore) SupersedeRun(ctx context.Context, tenantID, existingRunID, pri
 				tenant_id, legal_entity_id, bank_account_id, statement_date,
 				status, prior_run_id, created_by_principal_id, correlation_id,
 				policy_id, policy_version, max_unmatched_count, max_unmatched_pct,
-				max_unresolved_amount, policy_currency
-			) VALUES ($1,$2,$3,$4,'DRAFT',$5,$6,$7,$8,$9,$10,$11,$12,$13)
+				max_unresolved_amount, policy_currency, gl_cash_account_code
+			) VALUES ($1,$2,$3,$4,'DRAFT',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 			RETURNING `+runSelectColumns,
 			tenantID, existing.LegalEntityID, existing.BankAccountID, existing.StatementDate,
 			existingRunID, principalID, correlationID,
 			existing.PolicyID, existing.PolicyVersion,
 			existing.MaxUnmatchedCount, existing.MaxUnmatchedPct,
 			existing.MaxUnresolvedAmount, existing.PolicyCurrency,
+			// BR-02a: the new run reads the same cash account's book side.
+			existing.GLCashAccountCode,
 		)
 		if err := scanRun(newRunRow, &newRun); err != nil {
 			return err

@@ -1,0 +1,161 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: financial-close-signing
+  namespace: zoiko-finance
+type: Opaque
+stringData:
+  # Local kind cluster only, like the postgres password in these manifests.
+  close-signing-key: "local-dev-close-signing-key-not-for-production"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: financial-close-svc
+  namespace: zoiko-finance
+  labels:
+    app: financial-close-svc
+spec:
+  ports:
+  - port: 8104
+    targetPort: 8104
+    name: http
+  selector:
+    app: financial-close-svc
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: financial-close-svc
+  namespace: zoiko-finance
+  labels:
+    app: financial-close-svc
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: financial-close-svc
+  template:
+    metadata:
+      labels:
+        app: financial-close-svc
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+      - name: financial-close-svc
+        image: financial-close-svc:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8104
+          name: http
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        env:
+        - name: PORT
+          value: "8104"
+        - name: DB_HOST
+          value: "postgres.zoiko-infra.svc.cluster.local"
+        - name: DB_PORT
+          value: "5432"
+        - name: DB_NAME
+          value: "financial_close"
+        - name: DB_USER
+          value: "postgres"
+        - name: DB_PASSWORD
+          value: "postgres"
+        - name: DB_SSLMODE
+          value: "disable"
+        - name: KAFKA_BROKERS
+          value: "kafka.zoiko-infra.svc.cluster.local:9092"
+        - name: KAFKA_EVENTS_TOPIC
+          value: "zoiko.close.events"
+        - name: EVENT_RESIDENCY_REGION
+          value: "local"
+        # The kernel period seal fences a hard close against in-flight postings (on by default; REF05 deviations).
+        - name: KERNEL_CLOSE_GATE_MODE
+          value: "off"
+        - name: KERNEL_PERIOD_SEAL_MODE
+          value: "enforce"
+        # REF-05 cutover: off -> on (mirror) -> authoritative (requires the seal).
+        - name: PERIOD_SERVICE_MIRROR
+          value: "off"
+        - name: ACCOUNTING_PERIOD_URL
+          value: "http://accounting-period-svc.zoiko-finance.svc.cluster.local:8174"
+        - name: WORKFLOW_REF_CALLERS
+          value: "accounting-period-svc"
+        - name: PERIOD_MIRROR_REOPEN_WINDOW
+          value: "24h"
+        - name: AUTHZ_SERVICE_URL
+          value: "http://authorization-svc.zoiko-governance.svc.cluster.local:8089"
+        - name: LEDGER_SERVICE_URL
+          value: "http://general-ledger-svc.zoiko-finance.svc.cluster.local:8098"
+        - name: AP_SERVICE_URL
+          value: "http://accounts-payable-svc.zoiko-finance.svc.cluster.local:8099"
+        - name: AR_SERVICE_URL
+          value: "http://accounts-receivable-svc.zoiko-finance.svc.cluster.local:8101"
+        - name: EVIDENCE_REQUIREMENTS_URL
+          value: "http://evidence-requirements-svc.zoiko-governance.svc.cluster.local:8130"
+        - name: TREASURY_SERVICE_URL
+          value: "http://treasury-svc.zoiko-finance.svc.cluster.local:8103"
+        - name: BANK_RECONCILIATION_SERVICE_URL
+          value: "http://bank-reconciliation-svc.zoiko-finance.svc.cluster.local:8102"
+        # not deployed in this cluster: calls to it fail closed (document-vault, asset, inventory, project, financial-control).
+        - name: VAULT_SERVICE_URL
+          value: "http://document-vault-svc.zoiko-evidence.svc.cluster.local:8094"
+        - name: ASSET_SERVICE_URL
+          value: "http://asset-management-svc.zoiko-finance.svc.cluster.local:8167"
+        - name: INVENTORY_SERVICE_URL
+          value: "http://inventory-management-svc.zoiko-finance.svc.cluster.local:8168"
+        - name: PROJECT_SERVICE_URL
+          value: "http://project-accounting-svc.zoiko-finance.svc.cluster.local:8169"
+        - name: FINCTRL_SERVICE_URL
+          value: "http://financial-control-svc.zoiko-finance.svc.cluster.local:8171"
+        - name: FINCTRL_CLOSE_GATE_MODE
+          value: "off"
+        - name: SUBLEDGER_CONTROL_GATE_MODE
+          value: "enforce"
+        # BANK_RECON_GATE_MODE=off is accepted only with ENV=local (close SPEC_DEVIATIONS B16).
+        - name: BANK_RECON_GATE_MODE
+          value: "enforce"
+        - name: BANK_RECON_CUTOFF_DAYS
+          value: "4"
+        # Evidence signing (close SPEC_DEVIATIONS B18): the legacy HMAC key from a Secret,
+        # never a literal. Production sets CLOSE_SIGNING_KEYS (ECDSA, PEM or gcpkms://) instead;
+        # an HMAC key signs only with ENV=local.
+        - name: CLOSE_SIGNING_KEY
+          valueFrom:
+            secretKeyRef:
+              name: financial-close-signing
+              key: close-signing-key
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: "http://otel-collector.zoiko-infra.svc.cluster.local:4318"
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8104
+          initialDelaySeconds: 15
+          periodSeconds: 10
+        # readyz, not healthz: liveness answers whenever the process is up; readiness checks the database.
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8104
+          initialDelaySeconds: 15
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: "500m"
+            memory: "256Mi"
+          requests:
+            cpu: "100m"
+            memory: "128Mi"

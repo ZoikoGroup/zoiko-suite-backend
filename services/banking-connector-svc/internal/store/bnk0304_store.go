@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"zoiko.io/banking-connector-svc/internal/domain"
+	"zoiko.io/banking-connector-svc/internal/exact"
 )
 
 const statementColumns = `
@@ -61,7 +62,10 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 			tenantIDs := make([]string, len(req.Lines))
 			seqs := make([]int32, len(req.Lines))
 			postedDates := make([]time.Time, len(req.Lines))
-			amounts := make([]float64, len(req.Lines))
+			// Exact decimal text (XC-04): this went through float8[], and
+			// Postgres converts float8 to numeric with 15 significant digits,
+			// so the bank's own figures were altered on arrival.
+			amounts := make([]string, len(req.Lines))
 			currencies := make([]string, len(req.Lines))
 			descriptions := make([]string, len(req.Lines))
 			rawReferences := make([]string, len(req.Lines))
@@ -72,7 +76,7 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 				tenantIDs[i] = tenantID
 				seqs[i] = int32(i + 1)
 				postedDates[i] = line.PostedDate
-				amounts[i] = line.Amount
+				amounts[i] = line.Amount.String()
 				currencies[i] = line.Currency
 				descriptions[i] = line.Description
 				rawReferences[i] = line.RawReference
@@ -83,11 +87,11 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 					SELECT *
 					FROM unnest(
 						$1::text[], $2::text[], $3::text[], $4::int4[], $5::timestamptz[],
-						$6::float8[], $7::text[], $8::text[], $9::text[], $10::text[]
+						$6::text[], $7::text[], $8::text[], $9::text[], $10::text[]
 					) AS t(line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code)
 				), inserted AS (
 					INSERT INTO bank_statement_lines (line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code)
-					SELECT line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code
+					SELECT line_id, statement_id, tenant_id, line_seq, posted_date, amount::numeric, currency, description, raw_reference, bank_code
 					FROM input
 					RETURNING line_id, statement_id, tenant_id, line_seq, posted_date, amount, currency, description, raw_reference, bank_code, created_at
 				)
@@ -109,6 +113,13 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 				return err
 			}
 			result.Statement = s
+			if result.Lines == nil {
+				// A statement with no lines (a day with no activity) is valid
+				// evidence; its event must still carry "lines": [] as the
+				// published contract requires, never null (found by XC-04's
+				// empty-statement edge case).
+				result.Lines = []domain.StatementLine{}
+			}
 			return p.enqueueEvent(ctx, tx, "com.zoikosuite.banking.bank-statement.ingested", "banking.statement.ingested",
 				"bank-statement", s.StatementID, tenantID, "", actorPrincipalID, correlationID, result)
 		}
@@ -134,6 +145,9 @@ func (p *PgStore) IngestStatement(ctx context.Context, tenantID string, req doma
 			result.Lines = append(result.Lines, l)
 		}
 		result.Statement = s
+		if result.Lines == nil {
+			result.Lines = []domain.StatementLine{} // a replayed empty statement: [] not null, as on first ingest
+		}
 		return rows.Err()
 	})
 	if err != nil {
@@ -162,11 +176,11 @@ func loadStatementLine(ctx context.Context, tx pgx.Tx, tenantID, lineID string) 
 // assertRawEvidence refuses a caller-supplied date/amount/currency that
 // contradicts the raw line. The parameters are optional assertions; the
 // canonical insert always uses the raw values returned by loadStatementLine.
-func assertRawEvidence(line *domain.StatementLine, date *time.Time, amount *float64, currency string) error {
+func assertRawEvidence(line *domain.StatementLine, date *time.Time, amount *exact.Decimal, currency string) error {
 	if date != nil && !date.Equal(line.PostedDate) {
 		return domain.ErrTransactionEvidenceMismatch
 	}
-	if amount != nil && *amount != line.Amount {
+	if amount != nil && amount.Cmp(line.Amount) != 0 { // exact (XC-04): no float equality
 		return domain.ErrTransactionEvidenceMismatch
 	}
 	if currency != "" && !strings.EqualFold(strings.TrimSpace(currency), line.Currency) {
@@ -198,12 +212,145 @@ func (p *PgStore) notFoundOrInvalidStatement(ctx context.Context, tenantID, stat
 // ErrStatementBalanceMismatch, the same fail-closed posture as every other
 // evidence-integrity check in this service, so a caller cannot retry their
 // way past a bad statement by calling AcceptStatement directly.
-func (p *PgStore) ValidateStatement(ctx context.Context, tenantID, statementID, actorPrincipalID, correlationID string) error {
-	var mismatchReason string
+// StatementCurrencyContext is the account currency, statement date and status
+// of a statement (BR-01b): what the handler needs to resolve the CurrencyRule
+// before validating. A statement's currency and date are immutable evidence,
+// so resolving the rule outside the validating transaction is safe.
+func (p *PgStore) StatementCurrencyContext(ctx context.Context, tenantID, statementID string) (*domain.StatementCurrencyContext, error) {
+	var out domain.StatementCurrencyContext
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
-		var opening, closing float64
-		var status string
-		if err := tx.QueryRow(ctx, `SELECT opening_balance, closing_balance, status FROM bank_statements WHERE statement_id=$1 AND tenant_id=$2`, statementID, tenantID).Scan(&opening, &closing, &status); err != nil {
+		err := tx.QueryRow(ctx, `
+			SELECT c.currency, s.statement_date, s.status
+			FROM bank_statements s
+			JOIN bank_connections c ON c.connection_id = s.connection_id
+			WHERE s.statement_id::text = $1 AND s.tenant_id = $2`, statementID, tenantID).Scan(&out.Currency, &out.StatementDate, &out.Status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrStatementNotFound
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// maxReasonLines bounds how many offending lines a quarantine reason lists.
+const maxReasonLines = 5
+
+func decimals(n int) string {
+	if n == 1 {
+		return "1 decimal"
+	}
+	return fmt.Sprintf("%d decimals", n)
+}
+
+// currencyProblems is BR-01b: every line amount and both balances must fit
+// the account currency's minor units on the statement date (a statement
+// records cash that actually moved: after rounding, never before), and every
+// line must be in the account currency. Significant decimals are counted with
+// min_scale (XC-04 stores at least four: 250.0000 is a valid USD amount).
+// Nothing is rounded; the problems become the quarantine reason.
+func currencyProblems(ctx context.Context, tx pgx.Tx, tenantID, statementID, statementDay string, rule domain.CurrencyRule) ([]string, error) {
+	var problems []string
+	units := rule.MinorUnits
+	if !rule.Known {
+		problems = append(problems, fmt.Sprintf("currency %s has no ISO 4217 minor unit in currency-registry-svc on %s", rule.Code, statementDay))
+		units = -1 // precision can't be judged; currency mismatches still can
+	}
+	var precision bool
+	if rule.Known {
+		var opening, closing string
+		var openingScale, closingScale int
+		if err := tx.QueryRow(ctx, `
+			SELECT trim_scale(opening_balance)::text, min_scale(opening_balance),
+			       trim_scale(closing_balance)::text, min_scale(closing_balance)
+			FROM bank_statements WHERE statement_id = $1 AND tenant_id = $2`, statementID, tenantID).Scan(
+			&opening, &openingScale, &closing, &closingScale); err != nil {
+			return nil, err
+		}
+		if openingScale > units {
+			problems = append(problems, fmt.Sprintf("opening_balance %s has %s", opening, decimals(openingScale)))
+			precision = true
+		}
+		if closingScale > units {
+			problems = append(problems, fmt.Sprintf("closing_balance %s has %s", closing, decimals(closingScale)))
+			precision = true
+		}
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT line_seq, trim_scale(amount)::text, min_scale(amount), currency
+		FROM bank_statement_lines
+		WHERE statement_id = $1 AND tenant_id = $2
+		  AND (($3::int >= 0 AND min_scale(amount) > $3::int) OR currency <> $4)
+		ORDER BY line_seq`, statementID, tenantID, units, rule.Code)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	listed, more := 0, 0
+	for rows.Next() {
+		var seq, scale int
+		var amount, cur string
+		if err := rows.Scan(&seq, &amount, &scale, &cur); err != nil {
+			return nil, err
+		}
+		var parts []string
+		if cur != rule.Code {
+			parts = append(parts, fmt.Sprintf("line %d is in %s, the account currency is %s", seq, cur, rule.Code))
+		}
+		if units >= 0 && scale > units {
+			parts = append(parts, fmt.Sprintf("line %d amount %s has %s", seq, amount, decimals(scale)))
+			precision = true
+		}
+		for _, p := range parts {
+			if listed < maxReasonLines {
+				problems = append(problems, p)
+				listed++
+			} else {
+				more++
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if more > 0 {
+		problems = append(problems, fmt.Sprintf("and %d more", more))
+	}
+	if precision {
+		problems = append(problems, fmt.Sprintf("%s allows %s (ISO 4217, currency-registry-svc, as of %s)", rule.Code, decimals(units), statementDay))
+	}
+	return problems, nil
+}
+
+func (p *PgStore) ValidateStatement(ctx context.Context, tenantID, statementID, actorPrincipalID, correlationID string, rule domain.CurrencyRule) error {
+	var mismatchReason string
+	var currencyInvalid bool
+	err := p.withTenant(ctx, func(tx pgx.Tx) error {
+		// XC-04: the guard is an exact identity, decided in SQL over the
+		// stored NUMERIC values, with no tolerance. The previous float64 sum
+		// with a 0.005 epsilon accepted real sub-cent differences (a 4-fils
+		// BHD gap) and quarantined ~3% of exactly balanced statements near
+		// 1e13-1e14. BNK-03: "balance inconsistency ... quarantines";
+		// ZS-CONTROL-001: a tolerance "never converts missing ... records
+		// into valid records". The figures are read as text for the reason.
+		var opening, closing, lineSum, expected, status, accountCurrency, statementDay string
+		var balanced bool
+		if err := tx.QueryRow(ctx, `
+			SELECT s.opening_balance::text, s.closing_balance::text, s.status,
+			       COALESCE(l.total, 0)::text,
+			       (s.opening_balance + COALESCE(l.total, 0))::text,
+			       s.opening_balance + COALESCE(l.total, 0) = s.closing_balance,
+			       c.currency, to_char(s.statement_date AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+			FROM bank_statements s
+			JOIN bank_connections c ON c.connection_id = s.connection_id
+			LEFT JOIN LATERAL (
+				SELECT SUM(amount) AS total FROM bank_statement_lines
+				WHERE statement_id = s.statement_id AND tenant_id = s.tenant_id
+			) l ON true
+			WHERE s.statement_id = $1 AND s.tenant_id = $2`, statementID, tenantID).Scan(
+			&opening, &closing, &status, &lineSum, &expected, &balanced, &accountCurrency, &statementDay); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.ErrStatementNotFound
 			}
@@ -212,13 +359,21 @@ func (p *PgStore) ValidateStatement(ctx context.Context, tenantID, statementID, 
 		if !domain.CanValidateStatement(status) {
 			return domain.ErrInvalidStatementTransition
 		}
-		var lineSum float64
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount), 0) FROM bank_statement_lines WHERE statement_id=$1 AND tenant_id=$2`, statementID, tenantID).Scan(&lineSum); err != nil {
+		if rule.Code != accountCurrency {
+			return domain.ErrCurrencyRuleMismatch
+		}
+		// BR-01b first, then XC-04's identity; one quarantine reason names
+		// every problem so the file is corrected once.
+		problems, err := currencyProblems(ctx, tx, tenantID, statementID, statementDay, rule)
+		if err != nil {
 			return err
 		}
-		const epsilon = 0.005 // half a cent — floating-point tolerance, not a business allowance
-		if diff := opening + lineSum - closing; diff > epsilon || diff < -epsilon {
-			mismatchReason = fmt.Sprintf("opening_balance (%.2f) + sum(lines) (%.2f) = %.2f does not equal closing_balance (%.2f)", opening, lineSum, opening+lineSum, closing)
+		currencyInvalid = len(problems) > 0
+		if !balanced {
+			problems = append(problems, fmt.Sprintf("opening_balance (%s) + sum(lines) (%s) = %s does not equal closing_balance (%s)", opening, lineSum, expected, closing))
+		}
+		if len(problems) > 0 {
+			mismatchReason = strings.Join(problems, "; ")
 			tag, err := tx.Exec(ctx, `UPDATE bank_statements SET status='QUARANTINED', quarantine_reason=$3 WHERE statement_id=$1 AND tenant_id=$2 AND status='RECEIVED'`, statementID, tenantID, mismatchReason)
 			if err != nil {
 				return err
@@ -239,6 +394,9 @@ func (p *PgStore) ValidateStatement(ctx context.Context, tenantID, statementID, 
 	})
 	if err != nil {
 		return err
+	}
+	if currencyInvalid {
+		return domain.ErrStatementCurrencyInvalid
 	}
 	if mismatchReason != "" {
 		return domain.ErrStatementBalanceMismatch
