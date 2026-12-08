@@ -207,6 +207,11 @@ var registeredActionMigrations = []struct {
 		"GL_CERTIFICATION_FLAG_VIEW":        "STANDARD",
 		"GL_CERTIFICATION_FLAG_ACKNOWLEDGE": "HIGH",
 	}},
+	{"000067_register_contract_execution_gate_actions", "contract-lifecycle-svc", map[string]string{
+		"CONTRACT_SIGN":            "STANDARD",
+		"CONTRACT_DEVIATION_RAISE": "STANDARD",
+		"CONTRACT_DEVIATION_CLEAR": "STANDARD",
+	}},
 	{"000060_register_signatory_office_actions", "workflow-svc", map[string]string{
 		"SIGNATORY_SIGN_AS_DIRECTOR":          "HIGH",
 		"SIGNATORY_SIGN_AS_CFO":               "HIGH",

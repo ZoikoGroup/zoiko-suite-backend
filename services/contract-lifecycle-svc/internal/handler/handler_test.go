@@ -22,6 +22,8 @@ import (
 type stubStore struct {
 	contracts map[string]*domain.Contract
 	versions  map[string][]domain.ContractVersion
+	// deviations are keyed by contract id; see gate_test.go for the methods.
+	deviations map[string][]*domain.Deviation
 	// lastAudit is the attribution the handler handed to the last write.
 	lastAudit store.Audit
 }
@@ -30,6 +32,7 @@ func newStubStore() *stubStore {
 	return &stubStore{
 		contracts: make(map[string]*domain.Contract),
 		versions:  make(map[string][]domain.ContractVersion),
+		deviations: make(map[string][]*domain.Deviation),
 	}
 }
 
@@ -131,6 +134,11 @@ func (s *stubStore) RecordExecution(_ context.Context, id string, req *domain.Re
 	}
 	if c.SignatureStatus != domain.SignatureStatusSent && c.SignatureStatus != domain.SignatureStatusPartiallySigned {
 		return nil, domain.ErrSignatureNotSent
+	}
+	for _, d := range s.deviations[id] {
+		if d.Status.Blocks() {
+			return nil, domain.ErrDeviationsUncleared
+		}
 	}
 	c.Status = domain.ContractStatusEffective
 	c.SignatureStatus = domain.SignatureStatusCompleted
@@ -447,7 +455,7 @@ func TestRecordExecution_WithoutSendForSignature_Returns409(t *testing.T) {
 	h := New(store, &stubAuthzClient{}, &stubGovernanceLogClient{}, zap.NewNop())
 	router := newChiRouter(h)
 
-	body := domain.RecordExecutionRequest{SignedBy: "user-001"}
+	body := domain.RecordExecutionRequest{SignedBy: "user-001", SignatoryPrincipalID: "signer-001"}
 	req := buildRequest(http.MethodPost, "/v1/contracts/ctr-001/record-execution", body)
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
@@ -462,7 +470,7 @@ func TestSendForSignatureThenRecordExecution_MovesToEffective(t *testing.T) {
 		ContractID: "ctr-001", TenantID: "tenant-test-01", LegalEntityID: "le-001",
 		Status: domain.ContractStatusApproved, SignatureStatus: domain.SignatureStatusNotRequested,
 	}
-	h := New(store, &stubAuthzClient{}, &stubGovernanceLogClient{}, zap.NewNop())
+	h := New(store, &stubAuthzClient{}, &stubGovernanceLogClient{}, zap.NewNop()).WithSignerAuthority(&stubSigner{}, true)
 	router := newChiRouter(h)
 
 	wSend := httptest.NewRecorder()
@@ -473,7 +481,7 @@ func TestSendForSignatureThenRecordExecution_MovesToEffective(t *testing.T) {
 
 	wExec := httptest.NewRecorder()
 	router.ServeHTTP(wExec, buildRequest(http.MethodPost, "/v1/contracts/ctr-001/record-execution",
-		domain.RecordExecutionRequest{SignedBy: "user-001"}))
+		domain.RecordExecutionRequest{SignedBy: "user-001", SignatoryPrincipalID: "signer-001"}))
 	if wExec.Code != http.StatusOK {
 		t.Fatalf("record-execution: expected 200, got %d — %s", wExec.Code, wExec.Body.String())
 	}
@@ -699,10 +707,10 @@ func TestRecordExecution_SignedByIsEvidence_RecorderIsPrincipal(t *testing.T) {
 		ContractID: "ctr-001", TenantID: "tenant-test-01", LegalEntityID: "le-001",
 		Status: domain.ContractStatusApproved, SignatureStatus: domain.SignatureStatusSent,
 	}
-	router := newChiRouter(New(st, &stubAuthzClient{}, &stubGovernanceLogClient{}, zap.NewNop()))
+	router := newChiRouter(New(st, &stubAuthzClient{}, &stubGovernanceLogClient{}, zap.NewNop()).WithSignerAuthority(&stubSigner{}, true))
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, buildRequest(http.MethodPost, "/v1/contracts/ctr-001/record-execution",
-		domain.RecordExecutionRequest{SignedBy: "Jane Counterparty"}))
+		domain.RecordExecutionRequest{SignedBy: "Jane Counterparty", SignatoryPrincipalID: "signer-001"}))
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d — %s", w.Code, w.Body.String())
 	}

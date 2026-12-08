@@ -31,6 +31,13 @@ type Config struct {
 	GovernanceLogMTLSURL     string
 	GovernanceLogPrincipalID string
 	MTLSBootstrapTokenPath   string
+
+	// SignerRequireAuthorityLimit makes the execution gate refuse a signatory who
+	// has no applicable authority limit, instead of passing them on the strength
+	// of CONTRACT_SIGN alone. On by default: a signatory is not authorized by the
+	// absence of a limit. Set CONTRACT_SIGNER_REQUIRE_AUTHORITY_LIMIT=false only
+	// where authority limits are not yet configured.
+	SignerRequireAuthorityLimit bool
 }
 
 func Load() (*Config, error) {
@@ -58,6 +65,8 @@ func Load() (*Config, error) {
 		GovernanceLogMTLSURL:     os.Getenv("GOVERNANCE_LOG_MTLS_URL"),
 		GovernanceLogPrincipalID: getEnvOrDefault("GOVERNANCE_LOG_PRINCIPAL_ID", "svc-contract-lifecycle"),
 		MTLSBootstrapTokenPath:   os.Getenv("MTLS_BOOTSTRAP_TOKEN_PATH"),
+
+		SignerRequireAuthorityLimit: getEnvOrDefault("CONTRACT_SIGNER_REQUIRE_AUTHORITY_LIMIT", "true") != "false",
 	}, nil
 }
 

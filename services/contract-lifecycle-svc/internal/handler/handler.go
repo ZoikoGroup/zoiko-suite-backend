@@ -49,6 +49,11 @@ type Handler struct {
 	authz         AuthZClient
 	governanceLog GovernanceLogClient
 	logger        *zap.Logger
+
+	// signer is the execution gate's signatory-authority check; see
+	// WithSignerAuthority. Nil means the gate cannot pass.
+	signer             SignerAuthorityClient
+	signerRequireLimit bool
 }
 
 // New creates a new Handler. Events are not published from here: each store
@@ -73,6 +78,14 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/renew", h.RenewContract)
 		r.Post("/{id}/terminate", h.TerminateContract)
 		r.Get("/{id}/versions", h.ListContractVersions)
+
+		// Execution gate and the deviations that feed it.
+		r.Get("/{id}/execution-readiness", h.ExecutionReadiness)
+		r.Post("/{id}/deviations", h.RaiseDeviation)
+		r.Get("/{id}/deviations", h.ListDeviations)
+		r.Post("/{id}/deviations/{deviation_id}/clear", h.decideDeviation(domain.DeviationDecisionClear))
+		r.Post("/{id}/deviations/{deviation_id}/reject", h.decideDeviation(domain.DeviationDecisionReject))
+		r.Post("/{id}/deviations/{deviation_id}/withdraw", h.decideDeviation(domain.DeviationDecisionWithdraw))
 	})
 }
 
@@ -334,6 +347,11 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "signed_by is required")
 		return
 	}
+	if req.SignatoryPrincipalID == "" {
+		writeCoded(w, http.StatusBadRequest, "signatory_required",
+			"signatory_principal_id is required: execution is refused without a named signatory whose authority can be checked")
+		return
+	}
 
 	existing, err := h.store.GetContract(r.Context(), id)
 	if err != nil {
@@ -347,6 +365,21 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionContractRecordExec); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+
+	// Wrong status and unsent signature keep their own 409s; the gate then
+	// judges deviations and signing authority.
+	if existing.Status != domain.ContractStatusApproved {
+		h.writeLifecycleErr(w, "failed to record contract execution", domain.ErrWrongLifecycleStatus)
+		return
+	}
+	if existing.SignatureStatus != domain.SignatureStatusSent && existing.SignatureStatus != domain.SignatureStatusPartiallySigned {
+		h.writeLifecycleErr(w, "failed to record contract execution", domain.ErrSignatureNotSent)
+		return
+	}
+	if gate := h.evaluateGate(r.Context(), existing, req.SignatoryPrincipalID); !gate.Ready {
+		writeGateRefusal(w, gate)
 		return
 	}
 
@@ -546,6 +579,14 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
 	case errors.Is(err, domain.ErrSignatureNotSent):
 		writeError(w, http.StatusConflict, domain.ErrSignatureNotSent.Error())
+	case errors.Is(err, domain.ErrDeviationsUncleared):
+		writeCoded(w, http.StatusUnprocessableEntity, "execution_blocked", domain.ErrDeviationsUncleared.Error())
+	case errors.Is(err, domain.ErrDeviationNotFound):
+		writeError(w, http.StatusNotFound, domain.ErrDeviationNotFound.Error())
+	case errors.Is(err, domain.ErrDeviationNotDecidable), errors.Is(err, domain.ErrDeviationContractStatus):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrDeviationSelfDecision), errors.Is(err, domain.ErrDeviationWithdrawNotRaiser):
+		writeError(w, http.StatusForbidden, err.Error())
 	default:
 		h.logger.Error(what, zap.Error(err))
 		writeError(w, http.StatusInternalServerError, what)

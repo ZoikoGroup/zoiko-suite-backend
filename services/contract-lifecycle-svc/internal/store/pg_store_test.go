@@ -39,7 +39,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	_, filename, _, _ := runtime.Caller(0)
 	base := filepath.Dir(filename)
 
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS contract_versions, contracts, outbox_events, idempotency_keys CASCADE;`)
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS contract_deviations, contract_versions, contracts, outbox_events, idempotency_keys CASCADE;`)
 
 	// Every forward migration, in order — the same set init-db.sh applies.
 	ups, err := filepath.Glob(filepath.Join(base, "../../deployments/migrations", "*.up.sql"))
@@ -297,5 +297,137 @@ func TestPgStore_Transitions_AreTenantScoped(t *testing.T) {
 	}
 	if _, err := s.GetContract(tenantCtx("tenant-b"), c.ContractID); !errors.Is(err, domain.ErrContractNotFound) {
 		t.Fatalf("cross-tenant read returned %v, want ErrContractNotFound", err)
+	}
+}
+
+// approvedAndSent drives a new contract to APPROVED with signature SENT, the
+// state in which the execution gate is judged.
+func approvedAndSent(t *testing.T, s *store.PgStore, ctx context.Context, entity string) *domain.Contract {
+	t.Helper()
+	c := newContract(entity, "drafter-1")
+	if err := s.CreateContract(ctx, c, store.Audit{ActorID: "drafter-1"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := s.SubmitReview(ctx, c.ContractID, store.Audit{ActorID: "drafter-1"}); err != nil {
+		t.Fatalf("submit review: %v", err)
+	}
+	if _, err := s.ApproveContract(ctx, c.ContractID, "dec-001", store.Audit{ActorID: "legal-lead-1"}); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, err := s.SendForSignature(ctx, c.ContractID, store.Audit{ActorID: "legal-lead-1"}); err != nil {
+		t.Fatalf("send for signature: %v", err)
+	}
+	return c
+}
+
+func raiseDeviation(t *testing.T, s *store.PgStore, ctx context.Context, contractID, by string) *domain.Deviation {
+	t.Helper()
+	d := &domain.Deviation{ContractID: contractID, Description: "Uncapped liability", RiskLevel: domain.DeviationRiskHigh}
+	if err := s.CreateDeviation(ctx, d, store.Audit{ActorID: by}); err != nil {
+		t.Fatalf("raise deviation: %v", err)
+	}
+	return d
+}
+
+// An open deviation stops RecordExecution at the write, under the row lock —
+// the check that cannot be raced, whatever the handler saw.
+func TestPgStore_RecordExecution_RefusedWhileADeviationIsOpen(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	c := approvedAndSent(t, s, ctx, "le-us")
+	d := raiseDeviation(t, s, ctx, c.ContractID, "drafter-1")
+
+	if _, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "x", SignatoryPrincipalID: "signer-1"}, store.Audit{ActorID: "legal-lead-1"}); !errors.Is(err, domain.ErrDeviationsUncleared) {
+		t.Fatalf("execution with an open deviation returned %v, want ErrDeviationsUncleared", err)
+	}
+	if _, err := s.DecideDeviation(ctx, c.ContractID, d.DeviationID, domain.DeviationDecisionClear, "accepted", store.Audit{ActorID: "counsel-2"}); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	executed, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "x", SignatoryPrincipalID: "signer-1"}, store.Audit{ActorID: "legal-lead-1"})
+	if err != nil {
+		t.Fatalf("execution after clearing: %v", err)
+	}
+	if executed.Status != domain.ContractStatusEffective {
+		t.Fatalf("status = %s, want EFFECTIVE", executed.Status)
+	}
+	versions, _ := s.ListContractVersions(ctx, c.ContractID)
+	last := versions[len(versions)-1]
+	if !strings.Contains(last.ChangeSummary, "signer-1") {
+		t.Errorf("version summary %q does not name the validated signatory", last.ChangeSummary)
+	}
+}
+
+func TestPgStore_Deviation_RaiserCannotClearOrReject_AtTheWrite(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	c := approvedAndSent(t, s, ctx, "le-us")
+	d := raiseDeviation(t, s, ctx, c.ContractID, "drafter-1")
+
+	for _, decision := range []domain.DeviationDecision{domain.DeviationDecisionClear, domain.DeviationDecisionReject} {
+		if _, err := s.DecideDeviation(ctx, c.ContractID, d.DeviationID, decision, "", store.Audit{ActorID: "drafter-1"}); !errors.Is(err, domain.ErrDeviationSelfDecision) {
+			t.Fatalf("%s by the raiser returned %v, want ErrDeviationSelfDecision", decision, err)
+		}
+	}
+}
+
+func TestPgStore_Deviation_RejectedBlocksUntilWithdrawnByRaiser(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	c := approvedAndSent(t, s, ctx, "le-us")
+	d := raiseDeviation(t, s, ctx, c.ContractID, "drafter-1")
+
+	if _, err := s.DecideDeviation(ctx, c.ContractID, d.DeviationID, domain.DeviationDecisionReject, "no", store.Audit{ActorID: "counsel-2"}); err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	req := &domain.RecordExecutionRequest{SignedBy: "x", SignatoryPrincipalID: "signer-1"}
+	if _, err := s.RecordExecution(ctx, c.ContractID, req, store.Audit{ActorID: "legal-lead-1"}); !errors.Is(err, domain.ErrDeviationsUncleared) {
+		t.Fatalf("a rejected deviation must keep blocking, got %v", err)
+	}
+	if _, err := s.DecideDeviation(ctx, c.ContractID, d.DeviationID, domain.DeviationDecisionWithdraw, "", store.Audit{ActorID: "counsel-2"}); !errors.Is(err, domain.ErrDeviationWithdrawNotRaiser) {
+		t.Fatalf("withdraw by a non-raiser returned %v, want ErrDeviationWithdrawNotRaiser", err)
+	}
+	if _, err := s.DecideDeviation(ctx, c.ContractID, d.DeviationID, domain.DeviationDecisionWithdraw, "fixed", store.Audit{ActorID: "drafter-1"}); err != nil {
+		t.Fatalf("withdraw by the raiser: %v", err)
+	}
+	if _, err := s.RecordExecution(ctx, c.ContractID, req, store.Audit{ActorID: "legal-lead-1"}); err != nil {
+		t.Fatalf("execution after withdrawal: %v", err)
+	}
+	// A decided deviation cannot be decided again.
+	if _, err := s.DecideDeviation(ctx, c.ContractID, d.DeviationID, domain.DeviationDecisionClear, "", store.Audit{ActorID: "counsel-3"}); !errors.Is(err, domain.ErrDeviationNotDecidable) {
+		t.Fatalf("re-deciding a withdrawn deviation returned %v, want ErrDeviationNotDecidable", err)
+	}
+}
+
+func TestPgStore_Deviation_CannotBeRaisedAgainstAnExecutedContract(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	c := approvedAndSent(t, s, ctx, "le-us")
+	if _, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "x", SignatoryPrincipalID: "signer-1"}, store.Audit{ActorID: "legal-lead-1"}); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	d := &domain.Deviation{ContractID: c.ContractID, Description: "late", RiskLevel: domain.DeviationRiskLow}
+	if err := s.CreateDeviation(ctx, d, store.Audit{ActorID: "drafter-1"}); !errors.Is(err, domain.ErrDeviationContractStatus) {
+		t.Fatalf("raising against an EFFECTIVE contract returned %v, want ErrDeviationContractStatus", err)
+	}
+}
+
+func TestPgStore_Deviations_AreTenantScoped(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	c := approvedAndSent(t, s, tenantCtx("tenant-a"), "le-us")
+	d := raiseDeviation(t, s, tenantCtx("tenant-a"), c.ContractID, "drafter-1")
+
+	if _, err := s.DecideDeviation(tenantCtx("tenant-b"), c.ContractID, d.DeviationID, domain.DeviationDecisionClear, "", store.Audit{ActorID: "counsel-2"}); !errors.Is(err, domain.ErrContractNotFound) {
+		t.Fatalf("cross-tenant decision returned %v, want ErrContractNotFound", err)
+	}
+	if devs, err := s.ListDeviations(tenantCtx("tenant-b"), c.ContractID); err != nil || len(devs) != 0 {
+		t.Fatalf("cross-tenant list returned %v, %v; want nothing", devs, err)
+	}
+	if devs, err := s.ListDeviations(tenantCtx("tenant-a"), c.ContractID); err != nil || len(devs) != 1 {
+		t.Fatalf("owner list returned %v, %v; want one", devs, err)
 	}
 }

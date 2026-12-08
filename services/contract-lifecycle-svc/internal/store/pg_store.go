@@ -64,6 +64,14 @@ type Store interface {
 	RenewContract(ctx context.Context, id string, req *domain.RenewContractRequest, a Audit) (*domain.Contract, error)
 	TerminateContract(ctx context.Context, id string, req *domain.TerminateContractRequest, a Audit) (*domain.Contract, error)
 	ListContractVersions(ctx context.Context, contractID string) ([]domain.ContractVersion, error)
+
+	// CreateDeviation records a deviation from standard clause language against a
+	// contract that has not been executed. RecordExecution refuses while any
+	// deviation is neither CLEARED nor WITHDRAWN.
+	CreateDeviation(ctx context.Context, d *domain.Deviation, a Audit) error
+	// DecideDeviation clears, rejects or withdraws a deviation; see PgStore.
+	DecideDeviation(ctx context.Context, contractID, deviationID string, decision domain.DeviationDecision, note string, a Audit) (*domain.Deviation, error)
+	ListDeviations(ctx context.Context, contractID string) ([]domain.Deviation, error)
 }
 
 // effectiveDateColumns is the SELECT fragment for the two effective-date
@@ -589,6 +597,17 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 	if c.SignatureStatus != domain.SignatureStatusSent && c.SignatureStatus != domain.SignatureStatusPartiallySigned {
 		return nil, domain.ErrSignatureNotSent
 	}
+	// The execution gate's deviation check, repeated here under the contract row
+	// lock. The handler checks it too, to tell the caller why; this is the check
+	// that cannot be raced, because CreateDeviation and DecideDeviation lock the
+	// same row.
+	blocking, err := countBlockingDeviations(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if blocking > 0 {
+		return nil, domain.ErrDeviationsUncleared
+	}
 
 	now := time.Now().UTC()
 	c.Status = domain.ContractStatusEffective
@@ -613,7 +632,11 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 	); err != nil {
 		return nil, err
 	}
-	if err := s.snapshotVersion(ctx, tx, c, "Contract executed and effective"); err != nil {
+	summary := "Contract executed and effective"
+	if req.SignatoryPrincipalID != "" {
+		summary += "; signatory " + req.SignatoryPrincipalID + " validated for CONTRACT_SIGN"
+	}
+	if err := s.snapshotVersion(ctx, tx, c, summary); err != nil {
 		return nil, err
 	}
 	if err := s.emit(ctx, tx, "contract.executed", c, a); err != nil {

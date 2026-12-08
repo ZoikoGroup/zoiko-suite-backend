@@ -97,7 +97,8 @@ func main() {
 			zap.String("url", cfg.GovernanceLogURL))
 	}
 
-	h := handler.New(pgStore, authzClient, governanceLogClient, logger)
+	h := handler.New(pgStore, authzClient, governanceLogClient, logger).
+		WithSignerAuthority(authzClient, cfg.SignerRequireAuthorityLimit)
 
 	// Transactional outbox relay: delivers the events each store write
 	// committed into outbox_events, retrying until Kafka accepts them.

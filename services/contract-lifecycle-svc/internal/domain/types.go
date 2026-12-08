@@ -200,8 +200,15 @@ type SendForSignatureRequest struct {
 // here — the same documented limitation pattern as board-resolutions-svc's
 // voter roster.
 type RecordExecutionRequest struct {
-	SignedBy        string  `json:"signed_by"`
-	DocumentVaultID *string `json:"document_vault_id,omitempty"`
+	// SignedBy is signing evidence: the signatory named on the instrument. It may
+	// be someone outside the platform, such as a counterparty signatory.
+	SignedBy string `json:"signed_by"`
+	// SignatoryPrincipalID is the platform principal signing on this entity's
+	// behalf. The execution gate checks that principal holds CONTRACT_SIGN and
+	// any authority limit that covers the contract value; execution is refused
+	// without it.
+	SignatoryPrincipalID string  `json:"signatory_principal_id"`
+	DocumentVaultID      *string `json:"document_vault_id,omitempty"`
 }
 
 type AmendContractRequest struct {
