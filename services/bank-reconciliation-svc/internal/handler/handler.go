@@ -78,6 +78,8 @@ type Store interface {
 	GetPopulation(ctx context.Context, tenantID, populationID string) (*domain.ReconciliationPopulation, error)
 	// BR-02b: the run's balance proof as it stands now.
 	GetBalanceProof(ctx context.Context, tenantID, runID string) (*domain.BalanceProof, error)
+	// BR-17e: the stored evidence a run's certificate was issued on.
+	GetCertificateManifest(ctx context.Context, tenantID, runID string) (*domain.CertificateManifest, error)
 	AdvanceRunStatus(ctx context.Context, tenantID, runID string, from, to domain.ReconciliationRunStatus) error
 	BindPolicy(ctx context.Context, tenantID, runID, policyID string) (*domain.ReconciliationRun, error)
 	CertifyRun(ctx context.Context, tenantID, runID, certifierPrincipalID, correlationID string) (*domain.ReconciliationCertificate, bool, error)
@@ -215,6 +217,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{run_id}/freeze", h.FreezePopulation)
 		r.Get("/{run_id}/population", h.GetRunPopulation)
 		r.Get("/{run_id}/balance-proof", h.GetRunBalanceProof)
+		r.Get("/{run_id}/certificate-manifest", h.GetCertificateManifest)
 		r.Post("/{run_id}/certify", h.CertifyRun)
 		r.Post("/{run_id}/reperform", h.ReperformRun)
 		r.Post("/{run_id}/auto-match", h.RunAutomaticMatching)

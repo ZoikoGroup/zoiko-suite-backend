@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -50,6 +51,32 @@ func (s *stubStore) GetBalanceProof(_ context.Context, _, runID string) (*domain
 		return s.balanceProof, nil
 	}
 	return &domain.BalanceProof{RunID: runID, Result: domain.BalanceNotEvaluated, OpenReconcilingItemIDs: []string{}}, nil
+}
+
+func (s *stubStore) GetCertificateManifest(_ context.Context, _, runID string) (*domain.CertificateManifest, error) {
+	if s.manifestErr != nil {
+		return nil, s.manifestErr
+	}
+	return &domain.CertificateManifest{CertificateID: "c-1", RunID: runID, SchemaVersion: 1, ManifestSHA256: strings.Repeat("a", 64), ManifestText: `{"schema_version":1}`}, nil
+}
+
+func TestGetCertificateManifest(t *testing.T) {
+	s := newStubStore()
+	rec := doRequest(routerWithBook(s, &stubBook{}), http.MethodGet, "/v1/reconciliation-runs/run-1/certificate-manifest", nil, "viewer-1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body["manifest_text"] != `{"schema_version":1}` || body["run_id"] != "run-1" {
+		t.Fatalf("body %s", rec.Body.String())
+	}
+	for err, want := range map[error]int{domain.ErrCertificateManifestNotFound: 404, domain.ErrCertificateManifestCorrupt: 500, domain.ErrReconciliationBusy: 503} {
+		s.manifestErr = err
+		if rec := doRequest(routerWithBook(s, &stubBook{}), http.MethodGet, "/v1/reconciliation-runs/run-1/certificate-manifest", nil, "viewer-1"); rec.Code != want {
+			t.Fatalf("%v: got %d, want %d: %s", err, rec.Code, want, rec.Body.String())
+		}
+	}
 }
 
 func routerWithBalance(s *stubStore, mode string, bank bankpop.Source, bal bookpop.BalanceSource) chi.Router {

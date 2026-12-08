@@ -55,6 +55,7 @@ type stubStore struct {
 	certifyCalls        int
 	reperformErr        error
 	bindPolicyErr       error
+	manifestErr         error
 	createPolicyErr     error
 	getCurrentPolicyErr error
 	raiseConflictErr    error

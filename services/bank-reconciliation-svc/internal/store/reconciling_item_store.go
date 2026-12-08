@@ -302,7 +302,7 @@ func (s *PgStore) ListReconcilingItems(ctx context.Context, tenantID string, f d
 // clearReconcilingItems runs inside CertifyRun: every APPROVED item for the
 // same bank account, declared in an earlier population, whose journal this
 // run's certified matches now match, becomes CLEARED by this run.
-func (s *PgStore) clearReconcilingItems(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun, populationID, certifierID, correlationID string) error {
+func (s *PgStore) clearReconcilingItems(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun, populationID, certifierID, correlationID string) ([]domain.ReconcilingItem, error) {
 	rows, err := tx.Query(ctx, matchedJournalsCTE+`
 		UPDATE reconciling_items ri
 		SET status = 'CLEARED', cleared_by_run_id = $4::uuid, cleared_at = now(), version = version + 1
@@ -312,32 +312,32 @@ func (s *PgStore) clearReconcilingItems(ctx context.Context, tx pgx.Tx, tenantID
 		RETURNING `+reconcilingItemColumns,
 		populationID, tenantID, run.BankAccountID, run.RunID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var cleared []domain.ReconcilingItem
 	for rows.Next() {
 		var it domain.ReconcilingItem
 		if err := scanReconcilingItem(rows, &it); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		cleared = append(cleared, it)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	for i := range cleared {
 		it := &cleared[i]
 		if err := insertReconcilingTransition(ctx, tx, it, domain.ReconcilingItemApproved, domain.ReconcilingItemCleared,
 			certifierID, "cleared by a certified match in a later run", &run.RunID, correlationID); err != nil {
-			return err
+			return nil, err
 		}
 		if err := s.enqueueReconcilingItemEvent(ctx, tx, "reconciling-item.cleared", it, certifierID, correlationID); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return cleared, nil
 }
 
 // reconcilableRun: a run's population can be explained only while the run is

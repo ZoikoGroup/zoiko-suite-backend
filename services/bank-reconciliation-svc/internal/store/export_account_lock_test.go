@@ -11,3 +11,6 @@ func AccountLockKeysForTest(tenantID, accountID, date string) (account, day int6
 	}
 	return account, day, nil
 }
+
+// CanonicalJSONForTest exposes the manifest's canonical serialiser to the external test package.
+func CanonicalJSONForTest(v any) ([]byte, error) { return canonicalJSON(v) }

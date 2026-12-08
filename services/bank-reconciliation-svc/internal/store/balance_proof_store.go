@@ -131,7 +131,8 @@ func computeBalanceProof(ctx context.Context, tx pgx.Tx, tenantID string, run *d
 	}
 
 	rows, err := tx.Query(ctx, matchedJournalsCTE+`
-		SELECT ri.reconciling_item_id::text, ri.amount::text, ri.currency
+		SELECT ri.reconciling_item_id::text, ri.amount::text, ri.currency, ri.status, ri.population_id::text, ri.run_id::text,
+		       ri.journal_id, ri.decided_seq, ri.cleared_seq, ri.cleared_by_run_id::text
 		FROM reconciling_items ri
 		JOIN reconciliation_runs dr ON dr.run_id = ri.run_id AND dr.tenant_id = ri.tenant_id
 		LEFT JOIN reconciliation_runs cr ON cr.run_id = ri.cleared_by_run_id AND cr.tenant_id = ri.tenant_id
@@ -150,9 +151,12 @@ func computeBalanceProof(ctx context.Context, tx pgx.Tx, tenantID string, run *d
 	otherCurrency := false
 	for rows.Next() {
 		var id, amount, cur string
-		if err := rows.Scan(&id, &amount, &cur); err != nil {
+		var it domain.BalanceProofItem
+		if err := rows.Scan(&id, &amount, &cur, &it.Status, &it.DeclaredInPopulationID, &it.DeclaredByRunID,
+			&it.JournalID, &it.DecidedSeq, &it.ClearedSeq, &it.ClearedByRunID); err != nil {
 			return nil, err
 		}
+		it.ID, it.Amount, it.Currency = id, amount, cur
 		d, err := parse("reconciling item amount", amount)
 		if err != nil {
 			return nil, err
@@ -162,6 +166,7 @@ func computeBalanceProof(ctx context.Context, tx pgx.Tx, tenantID string, run *d
 		}
 		items.Add(items, d.Rat())
 		proof.OpenReconcilingItemIDs = append(proof.OpenReconcilingItemIDs, id)
+		proof.OpenItems = append(proof.OpenItems, it)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

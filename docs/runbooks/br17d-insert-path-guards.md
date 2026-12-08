@@ -53,6 +53,6 @@ any path again. It must run before `000029`'s down (it uses `bankrec_holds_lock`
 | Item | Note |
 |---|---|
 | Tracker says "run RUNNING for certificate insert" | `CertifyRun` certifies from four states; a RUNNING-only rule would refuse real certifications, so all four are allowed |
-| "A certificate insert requires its manifest (deferred check)" | Added by BR-17e's migration, which creates the manifest table |
+| "A certificate insert requires its manifest (deferred check)" | Added by BR-17e's migration (`000031`), which creates the manifest table; done |
 | Cost | A 5,000-line population insert measured 184 ms with the guard against 160 ms without (one membership query per statement, not per row) |
 | The guard proves the session holds the locks, not that the holder is the service | by design; the lock is what serialises |

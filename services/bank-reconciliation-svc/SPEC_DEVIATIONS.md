@@ -1211,7 +1211,7 @@ unchanged by this fix.
   `ErrEvidenceInsertGuard` (never a caller mistake, so not retryable). **Deviations from the tracker row:** the
   certificate rule is the four states `CertifyRun` accepts, not RUNNING only (RUNNING only would refuse real
   certifications); a legacy certificate (`run_id` NULL, `CertifyStatement`) is exempt; the "certificate requires its
-  manifest (deferred check)" half is added by BR-17e's migration, which creates the manifest table.
+  manifest (deferred check)" half was added by BR-17e's migration (000031, B46), which creates the manifest table.
   `bankrec_holds_lock` was **unverified for a non-superuser** until this change; it is now proven as the runtime role
   (it sees its own advisory locks in the right mode and nobody else's). The BR-17a test builder had to change: it
   wrote a population into a RUNNING run with no locks, exactly what the guard now refuses; it builds the day in one
@@ -1220,6 +1220,37 @@ unchanged by this fix.
   day's locks and another account's locks are refused) and every run state, a legacy certificate, a mutation check
   per trigger, migration rollback and re-apply, a missing run. Cost: a 5,000-line population insert 184 ms against
   160 ms. Runbook: `docs/runbooks/br17d-insert-path-guards.md`.
+
+- **B46. Certificate manifests, the evidence sequence and the database clock (BR-17e, migration `000031`).**
+  `reconciliation_certificate_manifests`: one append-only row per run-based certificate, written by `CertifyRun`
+  after the certificate and the clearing, in the same transaction, under the exclusive locks. `manifest_text` is
+  canonical JSON per RFC 8785 (own encoder: keys sorted by UTF-16 code unit, minimal escaping, integers only, floats
+  refused, money as decimal strings), `manifest_sha256` its SHA-256, and a CHECK re-verifies the digest over the
+  stored text so a mismatched row cannot be stored; the text must be an object whose `schema_version` equals the
+  column. It is built from the values the certification computed (the matched lines, the book lines with their
+  state and the explaining item, the carried-forward items the balance proof counted, the proof's figures, the
+  population hashes, the policy, the matching pin, the preparers), not re-derived, and holds no live join. A
+  run-based certificate must have its manifest by COMMIT (deferred constraint trigger, `certificate_manifest_required`),
+  which completes BR-17d; the manifest insert needs the exclusive locks and must describe its own certificate.
+  `bankrec_evidence_seq` is stamped by triggers: `decided_seq` (groups confirmed or rejected, items approved or
+  rejected), `reversed_seq` (groups), `cleared_seq` (items; **an addition to the tracker's list**: without it a later
+  clearing cannot be ordered against an earlier certificate) and `evidence_cutoff_seq` on the certificate. The same
+  triggers overwrite `decided_at`, `reversed_at`, `cleared_at` and, for a run-based certificate, `certified_at` with
+  `clock_timestamp()`, so a caller can neither supply a sequence nor a time (tested by forging both). Rows from before
+  the migration have NULL stamps and no manifest. **The tracker's "reproducible after the fact" is by storing, not
+  re-deriving:** the scratch prototype rebuilt the manifest from history as of `certified_at`; the production
+  manifest is written when the certification decides, so nothing has to be reconstructed. New read endpoint
+  `GET /v1/reconciliation-runs/{run_id}/certificate-manifest` (404 for a run with no manifest). `computeBalanceProof`
+  now also returns per-item evidence (`BalanceProof.OpenItems`, not in the API response). Verification: the real
+  `CertifyRun`'s manifest verifies (digest, canonical re-serialisation, no whitespace), reproduces every stored
+  certificate field from the manifest alone, stays byte-identical after a later run clears the item it counted, its
+  run is superseded and a line is unmatched; the manifest is immutable and tamper-evident as the runtime role
+  (update, delete, duplicate, wrong digest, wrong shape, non-object, schema mismatch, other run); a certificate
+  cannot commit without it (with a mutation check, and the manifest guard's lock rule shown on the bare certificate
+  that check leaves); the sequence orders a group birth, a confirm, a reversal, an approval, a certification and a
+  clearing strictly; the RFC 8785 encoder has its own unit tests; migration rollback and re-apply; one handler test.
+  Not done: the manifest content, hash and retention still need Evidence, Finance Controls and Platform Architecture;
+  the legacy certificate (`run_id` NULL) is exempt; there is no purge. Runbook: `docs/runbooks/br17e-certificate-manifests.md`.
 
 ## C. Duplication vs. genuine difference
 

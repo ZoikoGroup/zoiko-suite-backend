@@ -282,6 +282,30 @@ func (h *Handler) GetRunBalanceProof(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, proof)
 }
 
+// GET /v1/reconciliation-runs/{run_id}/certificate-manifest (BR-17e): the stored evidence the run's certificate
+// was issued on. manifest_text is the exact canonical JSON that was hashed; a client verifies manifest_sha256 by
+// hashing it as UTF-8.
+func (h *Handler) GetCertificateManifest(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	m, err := h.store.GetCertificateManifest(r.Context(), tenantID, chi.URLParam(r, "run_id"))
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrCertificateManifestNotFound):
+			writeError(w, http.StatusNotFound, "certificate_manifest_not_found", err.Error())
+		case errors.Is(err, domain.ErrCertificateManifestCorrupt):
+			h.log.Error("GetCertificateManifest: stored manifest does not match its digest", zap.Error(err))
+			writeError(w, http.StatusInternalServerError, "certificate_manifest_corrupt", "")
+		default:
+			h.writeStoreErr(w, "GetCertificateManifest", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, m)
+}
+
 func (h *Handler) GetRunPopulation(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := h.requireTenant(w, r)
 	if !ok {

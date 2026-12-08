@@ -1306,29 +1306,45 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			          statement_date::text, matched_line_count, certified_by_principal_id,
 			          certified_at, correlation_id, run_id, population_id, population_version,
 			          approved_reconciling_item_count, approved_reconciling_item_amount,
-			          `+certBalanceColumns+`
+			          `+certBalanceColumns+`, evidence_cutoff_seq
 		`,
 			tenantID, run.LegalEntityID, run.BankAccountID, run.StatementDate,
+			// BR-17e: certified_at is replaced by the database clock (clock_timestamp()) by a trigger, and
+			// evidence_cutoff_seq is taken from the evidence sequence there too; the value passed is ignored.
 			matchedCount, certifierPrincipalID, now,
 			correlationID, runID, run.PopulationID, run.PopulationVersion,
 			approvedItemCount, approvedItemAmount,
 			string(proof.Result), proof.Currency, proof.StatementClosingBalance.String(), proof.BookBalance.String(),
 			proof.OpenReconcilingItemCount, proof.OpenReconcilingItemAmount.String(), proof.UnexplainedDifference.String(),
 		)
-		if err := certRow.Scan(append([]any{
+		var evidenceCutoff *int64
+		if err := certRow.Scan(append(append([]any{
 			&cert.CertificateID, &cert.TenantID, &cert.LegalEntityID, &cert.BankAccountID,
 			&cert.StatementDate, &cert.MatchedLineCount, &cert.CertifiedByPrincipalID,
 			&cert.CertifiedAt, &cert.CorrelationID,
 			&cert.RunID, &cert.PopulationID, &cert.PopulationVersion,
 			&cert.ApprovedReconcilingItemCount, &cert.ApprovedReconcilingItemAmount,
-		}, certBalanceTargets(&cert)...)...); err != nil {
+		}, certBalanceTargets(&cert)...), &evidenceCutoff)...); err != nil {
 			return err
+		}
+		if evidenceCutoff == nil {
+			return fmt.Errorf("certify run: the database did not stamp an evidence cutoff on the certificate")
 		}
 
 		// 8b. BR-02c: this run's certified matches clear earlier outstanding
 		// items for the same bank account whose journal they match. Clearing
 		// is the authoritative event (§20), never a status command.
-		if err := s.clearReconcilingItems(ctx, tx, tenantID, &run, *run.PopulationID, certifierPrincipalID, correlationID); err != nil {
+		clearedItems, err := s.clearReconcilingItems(ctx, tx, tenantID, &run, *run.PopulationID, certifierPrincipalID, correlationID)
+		if err != nil {
+			return err
+		}
+
+		// 8c. BR-17e: the evidence this certificate was issued on, as canonical JSON with its digest, in the
+		// same transaction and under the same locks. A certificate for a run cannot commit without it.
+		if err := writeCertificateManifest(ctx, tx, tenantID, &run, &cert, proof, certifyEvidence{
+			unresolvedCount: unresolvedCount, matchedCount: matchedCount, bookMatchedCount: bookMatchedCount,
+			approvedCount: approvedItemCount, approvedAmount: approvedItemAmount, preparers: preparers, clearedItems: clearedItems,
+		}, *evidenceCutoff); err != nil {
 			return err
 		}
 
@@ -1339,7 +1355,7 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			    certified_by_principal_id = $1, certified_at = $2,
 			    updated_at = now()
 			WHERE run_id = $3 AND tenant_id = $4
-		`, certifierPrincipalID, now, runID, tenantID); err != nil {
+		`, certifierPrincipalID, cert.CertifiedAt, runID, tenantID); err != nil {
 			return err
 		}
 

@@ -1,6 +1,10 @@
 package domain
 
-import "zoiko.io/bank-reconciliation-svc/internal/exact"
+import (
+	"time"
+
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
+)
 
 // BalanceResult is the balance proof's result (BR-02b). ZS-CONTROL-001 §7
 // keeps the result orthogonal to the run's lifecycle, with these values.
@@ -61,6 +65,24 @@ type BalanceProof struct {
 	UnexplainedDifference     *exact.Decimal    `json:"unexplained_difference,omitempty"`
 	BookBalanceWatermark      string            `json:"book_balance_watermark,omitempty"`
 	OtherBookBalances         map[string]string `json:"other_book_balances,omitempty"`
+
+	// OpenItems is the evidence behind OpenReconcilingItemIDs: what each counted item was when the proof
+	// counted it. BR-17e writes it into the certificate manifest; it is not part of the API response.
+	OpenItems []BalanceProofItem `json:"-"`
+}
+
+// BalanceProofItem is one reconciling item as the balance proof counted it.
+type BalanceProofItem struct {
+	ID                     string
+	Amount                 string
+	Currency               string
+	Status                 string
+	DeclaredInPopulationID string
+	DeclaredByRunID        string
+	JournalID              string
+	DecidedSeq             *int64
+	ClearedSeq             *int64
+	ClearedByRunID         *string
 }
 
 var (
@@ -73,4 +95,25 @@ var (
 	// ErrBalanceEvidenceRequired: a BNK-03 freeze was attempted without the
 	// statement balances or the book balance (a wiring fault, never data).
 	ErrBalanceEvidenceRequired = errorString("freezing from BNK-03 requires the statement balances and the book cash balance")
+)
+
+// CertificateManifest is the evidence a certificate was issued on (BR-17e, migration 000031): canonical JSON text
+// (RFC 8785) and its SHA-256, exactly as stored. ManifestText is the text that was hashed; a client verifies by
+// hashing it as UTF-8.
+type CertificateManifest struct {
+	CertificateID     string    `json:"certificate_id"`
+	RunID             string    `json:"run_id"`
+	SchemaVersion     int       `json:"schema_version"`
+	ManifestSHA256    string    `json:"manifest_sha256"`
+	EvidenceCutoffSeq *int64    `json:"evidence_cutoff_seq,omitempty"`
+	ManifestText      string    `json:"manifest_text"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+var (
+	// ErrCertificateManifestNotFound: the run has no certificate manifest (not certified, or certified before BR-17e).
+	ErrCertificateManifestNotFound = errorString("no certificate manifest exists for this run")
+	// ErrCertificateManifestCorrupt: the stored text does not hash to its stored digest. The database refuses to
+	// store such a row, so this means the table was altered outside the service.
+	ErrCertificateManifestCorrupt = errorString("the stored certificate manifest does not match its digest")
 )
