@@ -27,6 +27,19 @@ groups:
         annotations:
           summary: "{{ $labels.service }} readiness probe reports DB unreachable for 2m"
 
+      # ReadinessProbeFailing needs a scrape: readiness_up is only recorded when
+      # /metrics answers. A service that is down, crash-looping or unreachable
+      # records no readiness_up at all, so without this rule it raised no alert.
+      # `up` is Prometheus's own per-target series; the job label is the service.
+      - alert: ServiceDown
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.job }} is down: Prometheus cannot scrape it"
+          description: "Every scrape of {{ $labels.instance }} has failed for 2m, so the service is not running or cannot be reached, and its readiness cannot be read."
+
   # ---------------------------------------------------------------------------
   # GOV-01 (identity-context-svc)
   # ---------------------------------------------------------------------------

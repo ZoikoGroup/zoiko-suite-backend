@@ -278,6 +278,8 @@ jobs:
         run: |
           promtool check rules deployments/prometheus-rules.yml
           promtool test rules deployments/prometheus-rules-gl-certwatch.test.yml
+          # Shared baseline: a service Prometheus cannot scrape pages through ServiceDown.
+          promtool test rules deployments/prometheus-rules-baseline.test.yml
 
       - name: Integration test — health probes with embedded Postgres
         if: matrix.service == 'audit-event-store-svc' || matrix.service == 'workflow-history-svc'
