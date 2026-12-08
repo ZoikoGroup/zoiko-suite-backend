@@ -1176,6 +1176,31 @@ unchanged by this fix.
   widening the set, migration rollback and re-apply; 3 handler tests. Runbook (with a read-only query for existing
   stale proposals): `docs/runbooks/br17g-stale-proposals-and-policy-freeze.md`.
 
+- **B44. Writers are serialised with certification (BR-17c, migration `000029`).** Two advisory locks per bank
+  account, `bankrec_account_key` and `bankrec_account_day_key` (first 8 bytes of SHA-256 over
+  `bankrec:acct:v1|tenant|acct` and `bankrec:acctday:v1|tenant|acct|date`, signed 64-bit), computed identically in
+  Go and SQL (2,000-input key-equality test, plus the service waiting on a lock the SQL functions took). Start,
+  freeze, certify and supersede take both exclusive, account then day, **before** any row lock; item declare,
+  approve and reject take both shared; a wait over 5 s (`WithAccountLockWait`) or a refused try is SQLSTATE 55P03,
+  mapped to `ErrReconciliationBusy` and HTTP 503 `reconciliation_busy` with `Retry-After`. READ COMMITTED is
+  required; the helper refuses another isolation level. **Deviation from the tracker text:** the database
+  triggers do not try both locks. Statement-level AFTER triggers on `statement_lines` (insert, update, delete) try
+  the shared **day** lock; on `reconciling_items` (insert, update) the shared **account** lock. A line has a date
+  and every matching flow updates a line, so that one trigger covers groups and allocations; an item is read by
+  every later day's balance proof, so only the account lock excludes a certification of another day. A
+  transaction never gets refused its own locks. **Bug found by the soak and fixed before commit:** triggers fire
+  in name order, and BR-17a's `trg_guard_*` read the run's status, so with the lock triggers sorting after them a
+  writer could pass that check just before a certification committed and win the lock just after (1 trial in 40);
+  the lock triggers are named `trg_acct_lock_*` to fire first, and a test pins the order. Verification: raw SQL as
+  the runtime role (refused on every statement type while the locks are held, allowed for another day, another
+  account and shared holders), a mutation check per trigger, certification waiting for a writer in flight and
+  seeing its result, a writer refused at once while certification holds the locks, every run operation waiting
+  then giving up, items sharing the lock, mixed operations without 40P01, a seeded 40-trial soak where
+  certification and a write to its own line race in both orders (never both succeed, the certificate always agrees
+  with the live matched count), migration rollback and re-apply, one handler test. Cost: a 5,000-row UPDATE is
+  within noise with the trigger (325 ms against 329 ms). Not tested: the isolation-level refusal (the service
+  always opens READ COMMITTED). Runbook: `docs/runbooks/br17c-account-locks.md`.
+
 ## C. Duplication vs. genuine difference
 
 ### C1. Where this service duplicates a pattern another service solved better

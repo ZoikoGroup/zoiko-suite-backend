@@ -57,6 +57,10 @@ func (s *PgStore) DeclareReconcilingItem(ctx context.Context, tenantID, runID, p
 	var item domain.ReconcilingItem
 	var created bool
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		// BR-17c: a declaration is evidence a certificate may count; it can't overlap a certification.
+		if err := s.lockRunAccountDay(ctx, tx, tenantID, runID, accountLockShared); err != nil {
+			return err
+		}
 		var run domain.ReconciliationRun
 		if err := scanRun(tx.QueryRow(ctx, `SELECT `+runSelectColumns+` FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2`, runID, tenantID), &run); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -154,6 +158,19 @@ func (s *PgStore) DecideReconcilingItem(ctx context.Context, tenantID, itemID, p
 	}
 	var item domain.ReconcilingItem
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		// BR-17c: an approval or rejection is evidence a certificate may count (for this day and every
+		// later one); it can't overlap a certification. The run is found through the item.
+		var itemRun string
+		if err := tx.QueryRow(ctx, `SELECT run_id::text FROM reconciling_items WHERE reconciling_item_id = $1 AND tenant_id = $2::uuid`,
+			itemID, tenantID).Scan(&itemRun); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrReconcilingItemNotFound
+			}
+			return err
+		}
+		if err := s.lockRunAccountDay(ctx, tx, tenantID, itemRun, accountLockShared); err != nil {
+			return err
+		}
 		if err := scanReconcilingItem(tx.QueryRow(ctx, `SELECT `+reconcilingItemColumns+` FROM reconciling_items
 			WHERE reconciling_item_id = $1 AND tenant_id = $2::uuid FOR UPDATE`, itemID, tenantID), &item); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {

@@ -317,6 +317,11 @@ var ErrCertifiedEvidenceImmutable = errorString("the record belongs to a certifi
 // longer change (superseded, failed, certified), so it can't be confirmed. Reject it; the current run proposes again.
 var ErrStaleProposal = errorString("the automatic proposal belongs to a run that can no longer change; reject it and let the current run propose again")
 
+// ErrReconciliationBusy: BR-17c (migration 000029). Another transaction holds the exclusive account lock (a run for this
+// account is being started, frozen, certified or superseded), or this one waited too long for it. Nothing was written;
+// retrying shortly succeeds. SQLSTATE 55P03.
+var ErrReconciliationBusy = errorString("a reconciliation for this bank account is in progress; retry shortly")
+
 // ErrRunPolicyFrozen: BR-17g (migration 000028). The database refused a change to the policy a run is judged
 // against because the run has left DRAFT.
 var ErrRunPolicyFrozen = errorString("the run's policy can't be changed once the run has left DRAFT")

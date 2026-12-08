@@ -1387,6 +1387,43 @@ func TestConfirmMatch_StaleProposal_Returns409(t *testing.T) {
 	}
 }
 
+// BR-17c: a store refusal because another transaction holds the account lock is retryable, not a conflict and not
+// an outage: 503 with Retry-After, from every kind of write.
+func TestAccountBusy_Returns503WithRetryAfter(t *testing.T) {
+	check := func(name string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "reconciliation_busy") {
+			t.Fatalf("%s: expected 503 reconciliation_busy, got %d: %s", name, rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("%s: no Retry-After header", name)
+		}
+	}
+	{ // an unmatch (transition errors)
+		s := newStubStore()
+		s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Status: domain.StatementLineStatusMatched, GLCashAccountCode: cashAcct()}
+		s.transitionErr = domain.ErrReconciliationBusy
+		r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
+		check("unmatch", doRequest(r, http.MethodPost, "/v1/statement-lines/l1/unmatch", domain.FlagExceptionRequest{Reason: "wrong journal"}, "principal-1"))
+	}
+	{ // a run-level command (generic store errors)
+		s := newStubStore()
+		s.bindPolicyErr = domain.ErrReconciliationBusy
+		r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
+		check("bind-policy", doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/bind-policy", map[string]string{"policy_id": "pol-1"}, "principal-1"))
+	}
+	{ // the single-line confirm
+		s := newStubStore()
+		maker, j1 := "maker-1", "j1"
+		s.lines["l1"] = &domain.StatementLine{StatementLineID: "l1", TenantID: "t1", LegalEntityID: "e1", Amount: exact.Must("600"),
+			Status: domain.StatementLineStatusPendingConfirmation, GLCashAccountCode: cashAcct(),
+			ProposedJournalID: &j1, ProposedByPrincipalID: &maker}
+		s.transitionErr = domain.ErrReconciliationBusy
+		r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, twoJournals())
+		check("confirm-match", doRequest(r, http.MethodPost, "/v1/statement-lines/l1/confirm-match", nil, "checker-1"))
+	}
+}
+
 // BR-17g: a policy frozen by the database answers like the service's own DRAFT-only refusal.
 func TestBindPolicy_FrozenRun_Returns409(t *testing.T) {
 	for _, err := range []error{domain.ErrRunInvalidTransition, domain.ErrRunPolicyFrozen} {

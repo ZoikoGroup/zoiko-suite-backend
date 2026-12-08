@@ -47,6 +47,9 @@ type PgStore struct {
 	// recorded under (never supplied by a caller). Empty/nil fail closed.
 	toleranceResolver tolerance.Resolver
 	engineIdentity    string
+
+	// BR-17c: how long a run-level or item operation waits for the account lock (0 = the default).
+	lockWait time.Duration
 }
 
 // Option configures a PgStore.
@@ -148,6 +151,10 @@ func mapPgError(err error) error {
 		switch pgErr.Code {
 		case "22P02", "22007", "22008", "22001":
 			return domain.ErrInvalidIdentifier
+		case "55P03":
+			// BR-17c: lock_not_available: the account lock timed out, or migration 000029's trigger found it
+			// held by a certification. Always retryable.
+			return domain.ErrReconciliationBusy
 		case "23505":
 			// BR-03a: migration 000024's exclusivity indexes. Two concurrent
 			// claims of one counterpart (or of one line) serialise here.

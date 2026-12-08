@@ -289,6 +289,11 @@ func (h *Handler) writeConfirmMatchErr(w http.ResponseWriter, err error) {
 	// the run's state: reject the proposal; the current run proposes again.
 	case errors.Is(err, domain.ErrStaleProposal):
 		writeError(w, http.StatusConflict, "stale_proposal", err.Error())
+	// BR-17c: another transaction holds the account lock (a certification, freeze, start or supersede is running),
+	// or a trigger found it held. Nothing was written; retrying shortly succeeds.
+	case errors.Is(err, domain.ErrReconciliationBusy):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "reconciliation_busy", err.Error())
 	case errors.Is(err, domain.ErrMatchGroupMissing):
 		h.log.Error("ConfirmMatch: match state inconsistent", zap.Error(err))
 		writeError(w, http.StatusConflict, "match_state_inconsistent", err.Error())

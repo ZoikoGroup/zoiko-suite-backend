@@ -124,6 +124,10 @@ func (s *PgStore) startRunOnce(ctx context.Context, tenantID string, req domain.
 	var created bool
 
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		// BR-17c: starting a run is a run-level operation on the account and day.
+		if err := s.lockAccountDay(ctx, tx, tenantID, req.BankAccountID, req.StatementDate, accountLockExclusive); err != nil {
+			return err
+		}
 		// 1. Check for a live run for the same account+date. BR-17b: a CERTIFIED run is live too
 		// (the day already has its certificate); a day is corrected by superseding that run, not by
 		// starting another one beside it.
@@ -240,6 +244,10 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 	var created bool
 
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		// BR-17c: freezing reads the day's lines and books and writes the population; no writer may slip in.
+		if err := s.lockRunAccountDay(ctx, tx, tenantID, runID, accountLockExclusive); err != nil {
+			return err
+		}
 		// 1. Load run.
 		runRow := tx.QueryRow(ctx, `
 			SELECT `+runSelectColumns+`
@@ -970,6 +978,11 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 	var created bool
 
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		// BR-17c: certification reads many tables in separate statements; the exclusive account and
+		// account-day locks make those reads one consistent view (every writer has committed or is refused).
+		if err := s.lockRunAccountDay(ctx, tx, tenantID, runID, accountLockExclusive); err != nil {
+			return err
+		}
 		// 1. Load and lock the run. Two certifiers racing must serialise here:
 		// the second waits, then sees CERTIFIED and returns the original
 		// certificate instead of inserting a second one.
@@ -1367,6 +1380,10 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 func (s *PgStore) SupersedeRun(ctx context.Context, tenantID, existingRunID, principalID, correlationID string) (*domain.ReconciliationRun, error) {
 	var newRun domain.ReconciliationRun
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		// BR-17c: advisory locks first, then the run row, so the order is the same everywhere.
+		if err := s.lockRunAccountDay(ctx, tx, tenantID, existingRunID, accountLockExclusive); err != nil {
+			return err
+		}
 		// 1. Load and LOCK the existing run (BR-17b): two concurrent supersedes of one run, or a
 		// supersede racing a certification, serialise here, and the loser re-reads the new state.
 		runRow := tx.QueryRow(ctx, `SELECT `+runSelectColumns+` FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2 FOR UPDATE`, existingRunID, tenantID)
