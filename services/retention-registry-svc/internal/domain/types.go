@@ -76,6 +76,8 @@ type LegalHold struct {
 	// Revision increases on every change to the hold; commands may name the
 	// revision they were read at.
 	Revision                     int        `json:"revision"`
+	// ScopeRevision increases only when what the hold covers is amended.
+	ScopeRevision int `json:"scope_revision"`
 	SubmittedByPrincipalID       *string    `json:"submitted_by_principal_id,omitempty"`
 	SubmittedAt                  *time.Time `json:"submitted_at,omitempty"`
 	ApprovedByPrincipalID        *string    `json:"approved_by_principal_id,omitempty"`

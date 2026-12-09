@@ -192,6 +192,12 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/release-request", h.holdCommand(domain.CmdRequestRelease, LegalHoldRelease, "legal_hold.release_requested"))
 		r.Post("/{id}/release-reject", h.holdCommand(domain.CmdRejectRelease, LegalHoldRelease, "legal_hold.release_rejected"))
 		r.Post("/{id}/review", h.ReviewLegalHold)
+
+		// Preservation targets, their receipts, and amendment of what a hold says.
+		r.Post("/{id}/amend", h.AmendLegalHold)
+		r.Get("/{id}/targets", h.ListHoldTargets)
+		r.Post("/{id}/targets", h.AddHoldTarget)
+		r.Post("/{id}/targets/{target_id}/receipt", h.RecordTargetReceipt)
 	})
 	r.Get("/v1/retention/resolve", h.Resolve)
 }
@@ -354,6 +360,7 @@ func (h *Handler) CreateLegalHold(w http.ResponseWriter, r *http.Request) {
 		OwnerPrincipalID:     strPtrOrNil(strings.TrimSpace(req.OwnerPrincipalID)),
 		ReviewCadenceDays:    req.ReviewCadenceDays,
 		Revision:             1,
+		ScopeRevision:        1,
 	}
 	if status == domain.HoldStatusActive {
 		hld.ActivatedAt = &now

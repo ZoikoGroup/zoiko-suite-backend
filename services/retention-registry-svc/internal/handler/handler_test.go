@@ -23,6 +23,7 @@ type stubStore struct {
 	policies     []domain.RetentionPolicy
 	holds        []domain.LegalHold
 	outboxEvents []outbox.Event
+	targets      []domain.HoldTarget
 }
 
 func (s *stubStore) CreateRetentionPolicy(_ context.Context, p *domain.RetentionPolicy, outboxEvents ...outbox.Event) error {

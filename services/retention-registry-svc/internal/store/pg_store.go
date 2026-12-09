@@ -36,6 +36,10 @@ type Store interface {
 	ReviewLegalHold(ctx context.Context, in domain.ReviewInput, correlationID string, outboxEvents ...outbox.Event) (*domain.LegalHold, error)
 	ListHoldEvents(ctx context.Context, id, callerTenantID string) ([]domain.HoldEvent, error)
 	SummariseHolds(ctx context.Context, callerTenantID string, now time.Time) (*domain.HoldSummary, error)
+	AddHoldTarget(ctx context.Context, in domain.AddTargetInput, correlationID string, outboxEvents ...outbox.Event) (*domain.HoldTarget, error)
+	ListHoldTargets(ctx context.Context, holdID, callerTenantID string) (*domain.HoldCoverage, error)
+	RecordTargetReceipt(ctx context.Context, in domain.ReceiptInput, correlationID string, outboxEvents ...outbox.Event) (*domain.HoldTarget, error)
+	AmendLegalHold(ctx context.Context, in domain.AmendInput, correlationID string, outboxEvents ...outbox.Event) (*domain.LegalHold, error)
 
 	Resolve(ctx context.Context, recordClass string, jurisdictionCode, tenantID, entityRef *string) (*domain.RetentionResolution, error)
 }
@@ -170,7 +174,7 @@ const holdColumns = `
 	record_class, tenant_id, entity_ref, hold_status,
 	started_at, released_at, released_by_principal_id, release_approved_by_principal_id,
 	created_at, created_by_principal_id,
-	matter_ref, title, owner_principal_id, review_cadence_days, next_review_at, last_reviewed_at, revision,
+	matter_ref, title, owner_principal_id, review_cadence_days, next_review_at, last_reviewed_at, revision, scope_revision,
 	submitted_by_principal_id, submitted_at, approved_by_principal_id, approved_at, activated_at,
 	release_requested_by_principal_id, release_requested_at, release_reason,
 	voided_by_principal_id, voided_at, void_reason`
@@ -183,7 +187,7 @@ func scanHold(row pgx.Row) (*domain.LegalHold, error) {
 		&h.RecordClass, &h.TenantID, &h.EntityRef, &h.HoldStatus,
 		&h.StartedAt, &h.ReleasedAt, &h.ReleasedByPrincipalID, &h.ReleaseApprovedByPrincipalID,
 		&h.CreatedAt, &h.CreatedByPrincipalID,
-		&h.MatterRef, &h.Title, &h.OwnerPrincipalID, &h.ReviewCadenceDays, &h.NextReviewAt, &h.LastReviewedAt, &h.Revision,
+		&h.MatterRef, &h.Title, &h.OwnerPrincipalID, &h.ReviewCadenceDays, &h.NextReviewAt, &h.LastReviewedAt, &h.Revision, &h.ScopeRevision,
 		&h.SubmittedByPrincipalID, &h.SubmittedAt, &h.ApprovedByPrincipalID, &h.ApprovedAt, &h.ActivatedAt,
 		&h.ReleaseRequestedByPrincipalID, &h.ReleaseRequestedAt, &h.ReleaseReason,
 		&h.VoidedByPrincipalID, &h.VoidedAt, &h.VoidReason,
