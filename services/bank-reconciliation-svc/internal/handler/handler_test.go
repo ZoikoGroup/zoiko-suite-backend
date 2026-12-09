@@ -26,6 +26,8 @@ import (
 // ── stubs ────────────────────────────────────────────────────────────────────
 
 type stubStore struct {
+	matchCalls int
+	recorded   []domain.IdempotencyClaim
 	previewErr             error
 	preview                *domain.CertificationPreview
 	certifyFingerprint     string
@@ -165,9 +167,23 @@ func (s *stubStore) ListStatementLines(_ context.Context, f domain.ListStatement
 	return out, nil
 }
 
-func (s *stubStore) MatchStatementLine(_ context.Context, _, statementLineID, journalID, _ string) error {
+func (s *stubStore) MatchStatementLine(ctx context.Context, _, statementLineID, journalID, _ string) error {
+	s.matchCalls++
+	// A claim in the context behaves as the real store's: a completed key replays, a new one is recorded on success.
+	claim, claimed := domain.IdempotencyFrom(ctx)
+	if claimed {
+		if rec, ok := s.commands[claim.Key]; ok {
+			return &domain.IdempotentReplay{Status: rec.Status, Body: rec.Body}
+		}
+	}
 	if s.transitionErr != nil {
 		return s.transitionErr
+	}
+	if claimed {
+		if s.commands == nil {
+			s.commands = map[string]*domain.CommandRecord{}
+		}
+		s.commands[claim.Key] = &domain.CommandRecord{RequestHash: claim.RequestHash, Status: 200, Body: []byte("{}")}
 	}
 	l, ok := s.lines[statementLineID]
 	if !ok || (l.Status != domain.StatementLineStatusUnmatched && l.Status != domain.StatementLineStatusException) {
@@ -647,7 +663,7 @@ func doRequestAs(r chi.Router, method, path string, body any, principalID, tenan
 // the shared helpers send well-formed ones; the tests of the preconditions themselves (if_match_*_test.go,
 // idempotency_test.go) build their own requests.
 var ifMatchCommands = regexp.MustCompile(`^/v1/(reconciliation-runs/[^/]+/(freeze|certify|reperform|bind-policy)|match-groups/[^/]+/(confirm|reject|reverse)|reconciling-items/[^/]+/(approve|reject)|statement-lines/[^/]+/(match|exception|unmatch|propose-match|confirm-match|reject-match))$`)
-var idempotentCommands = regexp.MustCompile(`^/v1/(reconciliation-runs/?|match-groups/?|reconciliation-runs/[^/]+/(freeze|certify|reperform|bind-policy|reconciling-items)|match-groups/[^/]+/(confirm|reject|reverse)|reconciling-items/[^/]+/(approve|reject)|statement-lines/?|reconciliation-policies/?|evidence-conflicts/?|evidence-conflicts/[^/]+/resolve|matching-rule-sets/?|matching-rule-sets/[^/]+/versions|matching-rule-sets/[^/]+/versions/[^/]+/approve|statement-lines/[^/]+/(match|exception|unmatch|propose-match|confirm-match|reject-match))$`)
+var idempotentCommands = regexp.MustCompile(`^/v1/(reconciliation-runs/?|match-groups/?|reconciliation-runs/[^/]+/(freeze|certify|reperform|bind-policy|reconciling-items|auto-match)|match-groups/[^/]+/(confirm|reject|reverse)|reconciling-items/[^/]+/(approve|reject)|statement-lines/?|reconciliation-policies/?|evidence-conflicts/?|evidence-conflicts/[^/]+/resolve|matching-rule-sets/?|matching-rule-sets/[^/]+/versions|matching-rule-sets/[^/]+/versions/[^/]+/approve|statement-lines/[^/]+/(match|exception|unmatch|propose-match|confirm-match|reject-match))$`)
 
 func addIfMatch(req *http.Request) {
 	if req.Method != http.MethodPost {

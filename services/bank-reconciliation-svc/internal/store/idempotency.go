@@ -101,6 +101,23 @@ func completeCommand(ctx context.Context, tx pgx.Tx, tenantID string, c domain.I
 	return nil
 }
 
+// RecordCommandResult stores the result of a batch command whose work was done in many transactions (auto-match):
+// the claim and its result are written together in one transaction, so the key is never in flight. If a concurrent
+// twin of the same batch recorded first, its stored result is returned as a replay (the same request) and this one is
+// discarded; a different request under the key is ErrIdempotencyKeyConflict.
+func (s *PgStore) RecordCommandResult(ctx context.Context, tenantID string, c domain.IdempotencyClaim, status int, result any) error {
+	return mapPgError(s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		replay, err := claimCommand(ctx, tx, tenantID, c)
+		if err != nil {
+			return err
+		}
+		if replay != nil {
+			return replay
+		}
+		return completeCommand(ctx, tx, tenantID, c, status, result)
+	}))
+}
+
 // withRLSResult is withRLS for a replay-capable command. With no Idempotency-Key in the context it is exactly
 // withRLS (internal callers, tests and keyless clients are unchanged). With one it claims the key first, runs fn, and
 // records finish()'s status and result before the commit.

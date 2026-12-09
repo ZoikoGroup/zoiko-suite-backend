@@ -81,6 +81,7 @@ type Store interface {
 	// BR-17e: the stored evidence a run's certificate was issued on.
 	GetCertificateManifest(ctx context.Context, tenantID, runID string) (*domain.CertificateManifest, error)
 	// BR-13: the completed record of an Idempotency-Key claim, or nil (ZS-API-001 §9.1).
+	RecordCommandResult(ctx context.Context, tenantID string, c domain.IdempotencyClaim, status int, result any) error
 	LookupCommand(ctx context.Context, tenantID string, c domain.IdempotencyClaim) (*domain.CommandRecord, error)
 	AdvanceRunStatus(ctx context.Context, tenantID, runID string, from, to domain.ReconciliationRunStatus) error
 	BindPolicy(ctx context.Context, tenantID, runID, policyID string) (*domain.ReconciliationRun, error)
@@ -224,7 +225,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{run_id}/certification-preview", h.GetCertificationPreview)
 		r.Post("/{run_id}/certify", h.idempotent(ifMatch(h.CertifyRun)))
 		r.Post("/{run_id}/reperform", h.idempotent(ifMatch(h.ReperformRun)))
-		r.Post("/{run_id}/auto-match", h.RunAutomaticMatching)
+		r.Post("/{run_id}/auto-match", h.idempotentBatch(h.RunAutomaticMatching))
 		r.Post("/{run_id}/bind-policy", h.idempotent(ifMatch(h.BindPolicy)))
 		r.Post("/{run_id}/reconciling-items", h.idempotent(h.DeclareReconcilingItem))
 		r.Get("/{run_id}/reconciling-items", h.ListRunReconcilingItems)

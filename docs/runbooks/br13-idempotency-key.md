@@ -44,6 +44,24 @@ correlation id, timestamps and `If-Match`.
 
 Start run, declare item, propose group, freeze, certify, reperform, bind-policy, group confirm/reject/reverse, item approve/reject (000033); statement-line ingest, match, exception, unmatch, propose-match, confirm-match, reject-match (the stored result is the line as committed, re-read in the same transaction), reconciliation policy, evidence-conflict raise and resolve, matching-rule-set create, version create and approve (this pass).
 
+## Auto-match batches
+
+`POST .../auto-match` requires an `Idempotency-Key` and treats the batch as one logical operation made of many
+transactions (each candidate calls the ledger or banking connector before it writes, so one database transaction cannot
+hold the batch):
+
+- Each candidate is its own idempotent command under a key derived from the batch key, the line and the candidate's
+  content, so it is atomic with its own stored result. A retried or resumed batch replays what it applied
+  (`replayed: true`) and decides only what is left; nothing is allocated twice.
+- A candidate that could not be decided because a dependency was down is `retryable`, and the response is `incomplete`;
+  it is NOT stored as the key's result, so the same key finishes it. A business refusal (the ledger says no, the line is
+  not UNMATCHED in the population) is final and is part of the stored summary.
+- When nothing is left undecided, the summary is stored once under the batch key (the claim and its result in one
+  transaction); a later identical request gets it back with `Idempotent-Replayed: true`, a different request under the
+  key gets 409. `operation_id` (SHA-256 of tenant, principal, route and key) is the same on every attempt.
+- Two different batches naming the same line are not serialised by a lock: the database's exclusivity (the line's
+  status and the counterpart's active-claim index) lets exactly one win; the other's candidate is a business refusal.
+
 ## With expected-version (If-Match)
 
 Idempotency is evaluated first (ZS-API-001 §5): a retry of a completed command returns the original result even if its
@@ -75,7 +93,7 @@ level replay paths (same correlation id) remain.
 
 | Gap | Note |
 |---|---|
-| `RunAutomaticMatching` | Not keyed. It is a batch of per-line matches issued from the handler; a claim in the request context would be taken by the first inner match and refused by the second. Retrying is safe by construction (only lines still UNMATCHED in the run's population are acted on), but a batch-level claim with a stored summary is still owed |
+| `RunAutomaticMatching` | Done (CTO directive D7, SPEC_DEVIATIONS B51): see "Auto-match batches" below |
 | `CompleteStatement` (legacy `CertifyStatement`) | Not keyed. Idempotent on the statement (a repeat returns the original certificate); retained for the pre-run flow |
 | `bind-matching-rules` | Not keyed. Two-phase (reads the tolerance service between reads and write); idempotent by construction (an existing pin is returned) |
 | The engine match record (`RecordEngineMatch`) | No HTTP route; internal |

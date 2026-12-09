@@ -189,3 +189,57 @@ func TestIdempotentCommands_PolicyConflictAndIngest(t *testing.T) {
 		require.Equal(t, first.StatementLineID, got.StatementLineID, "the same line, not a second one with no correlation id")
 	})
 }
+
+// ── batch summary (auto-match, CTO directive D7) ─────────────────────────────────────────────────────────────
+
+func TestRecordCommandResult_OneSummaryPerBatchKey(t *testing.T) {
+	f := setupIsolationFixture(t, "batch-summary")
+	base := svcmiddleware.WithTenant(context.Background(), f.tenantID)
+	claim := domain.IdempotencyClaim{PrincipalID: "p-1", RouteTemplate: "/v1/reconciliation-runs/{run_id}/auto-match", Key: uuid.NewString(), RequestHash: h64("batch")}
+
+	require.NoError(t, testStore.RecordCommandResult(base, f.tenantID, claim, 200, map[string]any{"matched_count": 2}))
+	rec, err := testStore.LookupCommand(base, f.tenantID, claim)
+	require.NoError(t, err)
+	require.NotNil(t, rec)
+	require.Equal(t, 200, rec.Status)
+
+	// A twin that finished second gets the first one's stored summary, and writes nothing.
+	err = testStore.RecordCommandResult(base, f.tenantID, claim, 200, map[string]any{"matched_count": 99})
+	replay, ok := domain.AsReplay(err)
+	require.True(t, ok, "got %v", err)
+	require.JSONEq(t, `{"matched_count":2}`, string(replay.Body))
+
+	// A different request under the key is a conflict.
+	other := claim
+	other.RequestHash = h64("different")
+	require.ErrorIs(t, testStore.RecordCommandResult(base, f.tenantID, other, 200, map[string]any{}), domain.ErrIdempotencyKeyConflict)
+}
+
+// Two batches (different keys) naming the same line: the database lets exactly one allocate it, whichever order they
+// arrive in, and the loser is a business refusal, not a second allocation.
+func TestAutoMatch_OverlappingBatchesAllocateALineOnce(t *testing.T) {
+	f := setupIsolationFixture(t, "batch-overlap")
+	journal := uuid.NewString()
+	run := func(key string) error {
+		ctx := svcmiddleware.WithTenant(idemCtx("p-1", "/v1/reconciliation-runs/{run_id}/auto-match#candidate", key, h64(key)), f.tenantID)
+		return testStore.MatchStatementLine(ctx, f.tenantID, f.statementLineID, journal, "p-1")
+	}
+	errs := make(chan error, 2)
+	go func() { errs <- run("am:batch-a") }()
+	go func() { errs <- run("am:batch-b") }()
+	a, b := <-errs, <-errs
+	wins := 0
+	for _, err := range []error{a, b} {
+		if err == nil {
+			wins++
+		} else {
+			require.True(t, domain.IsDomainError(err), "the loser is a business refusal, got %v", err)
+		}
+	}
+	require.Equal(t, 1, wins, "exactly one batch allocates the line (got %v, %v)", a, b)
+	var groups int
+	require.NoError(t, testPool.QueryRow(context.Background(), `SELECT count(*) FROM bank_match_groups g
+		JOIN bank_match_group_bank_items bi ON bi.match_group_id = g.match_group_id WHERE bi.statement_line_id = $1 AND g.status = 'CONFIRMED'`,
+		f.statementLineID).Scan(&groups))
+	require.Equal(t, 1, groups)
+}

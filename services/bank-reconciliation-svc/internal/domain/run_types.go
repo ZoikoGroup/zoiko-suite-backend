@@ -286,13 +286,25 @@ type AutoMatchResult struct {
 	StatementLineID string `json:"statement_line_id"`
 	Matched         bool   `json:"matched"`
 	Reason          string `json:"reason,omitempty"`
+	// Replayed: this candidate was already applied by an earlier attempt of the same batch (same Idempotency-Key);
+	// nothing was allocated again.
+	Replayed bool `json:"replayed,omitempty"`
+	// Retryable: the candidate was not decided because a dependency (the ledger, the banking connector, the
+	// database) was unavailable. Resubmitting the same batch with the same key decides it.
+	Retryable bool `json:"retryable,omitempty"`
 }
 
 type RunAutomaticMatchingResponse struct {
-	RunID        string            `json:"run_id"`
+	RunID string `json:"run_id"`
+	// OperationID is the batch's deterministic identity: SHA-256 of tenant, principal, route template and
+	// Idempotency-Key. The same batch retried carries the same id.
+	OperationID  string            `json:"operation_id,omitempty"`
 	MatchedCount int               `json:"matched_count"`
 	SkippedCount int               `json:"skipped_count"`
 	Results      []AutoMatchResult `json:"results"`
+	// Incomplete: at least one candidate is Retryable, so this summary is not stored as the batch's result and the
+	// same key may be resubmitted to finish the batch.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 // CheckCertifierIndependence applies the run-level segregation-of-duties rule:

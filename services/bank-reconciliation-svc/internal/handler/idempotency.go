@@ -35,6 +35,17 @@ const maxIdempotencyBody = 1 << 20
 var idempotencyKeyRe = regexp.MustCompile(`^[A-Za-z0-9._:~=+/@-]{1,255}$`)
 
 func (h *Handler) idempotent(next http.HandlerFunc) http.HandlerFunc {
+	return h.idempotentMode(next, false)
+}
+
+// idempotentBatch is idempotent for a command that does its work in many transactions (auto-match): the claim goes
+// to the handler as a batch claim, not to the store, so each inner command claims its own derived key and the
+// handler records the batch summary last (D7: "auto-match must claim the entire batch with a stored summary").
+func (h *Handler) idempotentBatch(next http.HandlerFunc) http.HandlerFunc {
+	return h.idempotentMode(next, true)
+}
+
+func (h *Handler) idempotentMode(next http.HandlerFunc, batch bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tenantID, ok := h.requireTenant(w, r)
 		if !ok {
@@ -78,6 +89,10 @@ func (h *Handler) idempotent(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 			writeReplay(w, rec.Status, rec.Body)
+			return
+		}
+		if batch {
+			next(w, r.WithContext(domain.WithBatchClaim(r.Context(), claim)))
 			return
 		}
 		next(w, r.WithContext(domain.WithIdempotency(r.Context(), claim)))

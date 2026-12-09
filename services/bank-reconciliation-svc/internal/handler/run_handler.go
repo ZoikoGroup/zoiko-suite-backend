@@ -2,6 +2,8 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"strings"
@@ -642,8 +644,34 @@ func (h *Handler) RunAutomaticMatching(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := domain.RunAutomaticMatchingResponse{RunID: runID}
+	batch, batched := domain.BatchClaimFrom(r.Context())
+	if batched {
+		resp.OperationID = operationID(tenantID, batch)
+	}
 	for _, c := range req.Candidates {
 		result := domain.AutoMatchResult{StatementLineID: c.StatementLineID}
+
+		// D7: every candidate is its own idempotent command under a key derived from the batch's key, so a retried or
+		// resumed batch replays what it already applied and decides only what is left, and two batches racing for the
+		// same line cannot both allocate it (the database's exclusivity decides).
+		cctx := r.Context()
+		var cclaim domain.IdempotencyClaim
+		if batched {
+			cclaim = candidateClaim(batch, c)
+			if rec, err := h.store.LookupCommand(r.Context(), tenantID, cclaim); err != nil {
+				result.Reason, result.Retryable = "could not establish replay protection: "+err.Error(), true
+				resp.SkippedCount++
+				resp.Incomplete = true
+				resp.Results = append(resp.Results, result)
+				continue
+			} else if rec != nil {
+				result.Matched, result.Replayed = true, true
+				resp.MatchedCount++
+				resp.Results = append(resp.Results, result)
+				continue
+			}
+			cctx = domain.WithIdempotency(r.Context(), cclaim)
+		}
 
 		l, inPopulation := byLineID[c.StatementLineID]
 		switch {
@@ -657,12 +685,13 @@ func (h *Handler) RunAutomaticMatching(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			if err := h.verifyCanonicalMatch(r.Context(), l, principalID, c.TransactionID); err != nil {
-				result.Reason = err.Error()
+				result.Reason, result.Retryable = err.Error(), !finalVerificationRefusal(err)
 				break
 			}
-			if err := h.store.MatchStatementLineWithCanonical(r.Context(), tenantID, c.StatementLineID, c.TransactionID, principalID); err != nil {
-				result.Reason = err.Error()
-				break
+			if err := h.store.MatchStatementLineWithCanonical(cctx, tenantID, c.StatementLineID, c.TransactionID, principalID); err != nil {
+				if !h.settleCandidate(&result, err) {
+					break
+				}
 			}
 			l.Status = domain.StatementLineStatusMatched
 			l.MatchedTransactionID = &c.TransactionID
@@ -670,12 +699,13 @@ func (h *Handler) RunAutomaticMatching(w http.ResponseWriter, r *http.Request) {
 			result.Matched = true
 		default:
 			if err := h.verifyJournalMatches(r.Context(), l, c.JournalID); err != nil {
-				result.Reason = err.Error()
+				result.Reason, result.Retryable = err.Error(), !finalVerificationRefusal(err)
 				break
 			}
-			if err := h.store.MatchStatementLine(r.Context(), tenantID, c.StatementLineID, c.JournalID, principalID); err != nil {
-				result.Reason = err.Error()
-				break
+			if err := h.store.MatchStatementLine(cctx, tenantID, c.StatementLineID, c.JournalID, principalID); err != nil {
+				if !h.settleCandidate(&result, err) {
+					break
+				}
 			}
 			l.Status = domain.StatementLineStatusMatched
 			l.MatchedJournalID = &c.JournalID
@@ -690,10 +720,62 @@ func (h *Handler) RunAutomaticMatching(w http.ResponseWriter, r *http.Request) {
 			h.log.Info("RunAutomaticMatching: candidate skipped",
 				zap.String("run_id", runID), zap.String("statement_line_id", c.StatementLineID), zap.String("reason", result.Reason))
 		}
+		if result.Retryable {
+			resp.Incomplete = true
+		}
 		resp.Results = append(resp.Results, result)
 	}
 
+	// D7: a batch with nothing left undecided is recorded as one result under its key; a batch with a candidate that
+	// could not be decided (a dependency was down) is returned but not recorded, so the same key finishes it.
+	if batched && !resp.Incomplete {
+		if err := h.store.RecordCommandResult(r.Context(), tenantID, batch, http.StatusOK, resp); err != nil {
+			h.writeStoreErr(w, "RunAutomaticMatching/RecordCommandResult", err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// settleCandidate interprets a store error from a candidate's match command. A replay (the key already completed:
+// an earlier attempt applied it) counts as matched and allocates nothing; a business refusal is a final skip;
+// anything else (the database is busy or down) leaves the candidate undecided and retryable. It reports whether the
+// candidate matched.
+func (h *Handler) settleCandidate(result *domain.AutoMatchResult, err error) bool {
+	if _, ok := domain.AsReplay(err); ok {
+		result.Replayed = true
+		return true
+	}
+	result.Reason = err.Error()
+	result.Retryable = !domain.IsDomainError(err) || errors.Is(err, domain.ErrReconciliationBusy)
+	return false
+}
+
+// finalVerificationRefusal: the independent verification answered "no" (a business refusal), as opposed to being
+// unable to answer (an outage), which the batch must not record as a decision.
+func finalVerificationRefusal(err error) bool {
+	return errors.Is(err, domain.ErrCashAccountUnknown) || errors.Is(err, domain.ErrLedgerVerificationFailed) ||
+		errors.Is(err, domain.ErrCanonicalTransactionNotFound) || errors.Is(err, domain.ErrCanonicalVerificationFailed)
+}
+
+// operationID is the batch's deterministic identity.
+func operationID(tenantID string, c domain.IdempotencyClaim) string {
+	sum := sha256.Sum256([]byte(tenantID + "\x00" + c.PrincipalID + "\x00" + c.RouteTemplate + "\x00" + c.Key))
+	return hex.EncodeToString(sum[:])
+}
+
+// candidateClaim derives a candidate's own claim from the batch's: its key is a digest of the batch key, the line and
+// the candidate's content, so the same candidate in a retried batch finds its earlier result, and a different
+// counterpart for the same line is a different command.
+func candidateClaim(batch domain.IdempotencyClaim, c domain.AutoMatchCandidate) domain.IdempotencyClaim {
+	content := sha256.Sum256([]byte(c.StatementLineID + "\x00" + c.JournalID + "\x00" + c.TransactionID))
+	keySum := sha256.Sum256([]byte(batch.Key + "\x00" + hex.EncodeToString(content[:])))
+	return domain.IdempotencyClaim{
+		PrincipalID:   batch.PrincipalID,
+		RouteTemplate: batch.RouteTemplate + "#candidate",
+		Key:           "am:" + hex.EncodeToString(keySum[:]),
+		RequestHash:   hex.EncodeToString(content[:]),
+	}
 }
 
 // ── POST /v1/reconciliation-runs/{run_id}/bind-policy ────────────────────────

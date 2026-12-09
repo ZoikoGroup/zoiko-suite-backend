@@ -1439,3 +1439,13 @@ unchanged by this fix.
   child amount, status, policy, balance, sequence and membership, key-order stability, floats refused; preview stable,
   read-only and lock-free; mismatch refused with no side effect; required mode; retry returns the original; migration
   rollback and re-apply; handler codes 412/428. Runbook: `docs/runbooks/br13-certification-fingerprint.md`.
+- **B51. Auto-match batch idempotency (BR-13; CTO directive D7).** The batch is one logical operation over many transactions
+  because every candidate calls the ledger or banking connector before writing. A claim in the request context
+  (what the other commands use) would be taken by the first inner match and refused by the second, so the batch uses
+  `idempotentBatch`: the claim goes to the handler, each candidate claims a derived key in its own transaction (replayable
+  result), and the summary is stored last by `RecordCommandResult` (claim and result together, so no key is ever in
+  flight). Incomplete batches (a dependency down) are returned but not stored. Overlapping batches are fenced by the
+  existing exclusivity constraints, not a new lock. A candidate refused before its store call (verification failed) stores
+  nothing, so on a resumed batch it is re-evaluated; that can only complete the operation, never double-allocate. Tests:
+  stored summary and replay without re-applying, resumed batch, final vs retryable refusals, same-key-different-body 409,
+  summary twin race, two batches racing for one line (exactly one allocation). Runbook: `docs/runbooks/br13-idempotency-key.md`.

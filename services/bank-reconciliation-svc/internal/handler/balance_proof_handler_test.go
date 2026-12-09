@@ -60,6 +60,16 @@ func (s *stubStore) GetCertificateManifest(_ context.Context, _, runID string) (
 	return &domain.CertificateManifest{CertificateID: "c-1", RunID: runID, SchemaVersion: 1, ManifestSHA256: strings.Repeat("a", 64), ManifestText: `{"schema_version":1}`}, nil
 }
 
+func (s *stubStore) RecordCommandResult(_ context.Context, _ string, c domain.IdempotencyClaim, status int, result any) error {
+	body, _ := json.Marshal(result)
+	if s.commands == nil {
+		s.commands = map[string]*domain.CommandRecord{}
+	}
+	s.commands[c.Key] = &domain.CommandRecord{RequestHash: c.RequestHash, Status: status, Body: body}
+	s.recorded = append(s.recorded, c)
+	return nil
+}
+
 func (s *stubStore) LookupCommand(_ context.Context, _ string, c domain.IdempotencyClaim) (*domain.CommandRecord, error) {
 	if s.onLookup != nil {
 		s.onLookup(c)

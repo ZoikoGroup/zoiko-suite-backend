@@ -30,6 +30,21 @@ func IdempotencyFrom(ctx context.Context) (IdempotencyClaim, bool) {
 	return c, ok
 }
 
+type batchClaimKey struct{}
+
+// WithBatchClaim carries the claim of a multi-transaction batch command (auto-match). Unlike WithIdempotency it is
+// NOT taken by the store inside every transaction: the handler derives one claim per candidate from it, so each
+// inner command is atomic with its own stored result, and the batch summary is recorded last.
+func WithBatchClaim(ctx context.Context, c IdempotencyClaim) context.Context {
+	return context.WithValue(ctx, batchClaimKey{}, c)
+}
+
+// BatchClaimFrom returns the batch claim of the request, if it carries one.
+func BatchClaimFrom(ctx context.Context) (IdempotencyClaim, bool) {
+	c, ok := ctx.Value(batchClaimKey{}).(IdempotencyClaim)
+	return c, ok
+}
+
 // CommandRecord is a stored, completed claim: the original result of the command.
 type CommandRecord struct {
 	RequestHash string
