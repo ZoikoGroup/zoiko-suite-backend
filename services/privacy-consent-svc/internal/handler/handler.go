@@ -119,6 +119,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/ledger", h.ListLedger)
 		r.Get("/ledger/summary", h.LedgerSummary)
 		r.Post("/{consentReceiptID}/withdraw", h.WithdrawConsent)
+		r.Get("/{consentReceiptID}/propagation", h.GetPropagation)
+		r.Post("/{consentReceiptID}/propagation-targets", h.AddPropagationTarget)
+		r.Post("/{consentReceiptID}/propagation-targets/{targetSystemID}/confirmation", h.RecordPropagationConfirmation)
 		// InvalidateConsent — the platform-initiated counterpart to
 		// withdrawal. See domain.ConsentInvalidation's own doc comment.
 		r.Post("/{consentReceiptID}/invalidate", h.InvalidateConsent)

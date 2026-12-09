@@ -212,6 +212,9 @@ var registeredActionMigrations = []struct {
 		"CONTRACT_DEVIATION_RAISE": "STANDARD",
 		"CONTRACT_DEVIATION_CLEAR": "STANDARD",
 	}},
+	{"000071_register_privacy_propagation_record", "privacy-consent-svc", map[string]string{
+		"PRIVACY_PROPAGATION_RECORD": "STANDARD",
+	}},
 	{"000070_register_legal_hold_approve", "retention-registry-svc", map[string]string{
 		"LEGAL_HOLD_APPROVE": "STANDARD",
 	}},
