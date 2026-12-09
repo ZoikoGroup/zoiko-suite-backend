@@ -51,6 +51,10 @@ const (
 
 	ExcOpen     = "OPEN"
 	ExcResolved = "RESOLVED"
+	// ExcWaived is terminal: a governed, evidenced waiver by a principal other than the
+	// one who raised the exception and the one who received the result. The waiver stays
+	// on the record and the close gate lists it as a warning.
+	ExcWaived = "WAIVED"
 
 	AmountDeclared         = "DECLARED_NOT_BANK_VERIFIED"
 	AmountInstructionBound = "INSTRUCTION_BOUND"
@@ -62,7 +66,59 @@ const (
 	EventPayrollLiabilityAdjusted             = "payroll_liability_adjusted"
 	EventPayrollLiabilityDisputed             = "payroll_liability_disputed"
 	EventPayrollLiabilityReconciliationFailed = "payroll_liability_reconciliation_failed"
+	EventPayrollLiabilityExceptionWaived      = "payroll_liability_exception_waived"
 )
+
+// waivableLiabilityExceptions is the explicit, conservative allow-list of liability
+// exception codes a governed waiver may close. A code belongs here only when the
+// exception records a known limitation of the payroll SOURCE that no action in this
+// service can clear, so without a waiver it would block the period close forever.
+//
+//   - EMPLOYER_LIABILITIES_NOT_COMPUTED: the source (Zoiko) does not compute employer
+//     liabilities; the result's evidence flag says so on every result. The only
+//     "cause-cleared" path is a corrected result from a source that computes them. A
+//     waiver records, with evidence, that employer liabilities are handled elsewhere.
+//
+// Deliberately NOT waivable (each has a fix inside the platform, and waiving it would
+// hide money that is owed or a books difference):
+//   - UNMAPPED_LIABILITY_CLASS, LIABILITY_CLASS_CONFLICT: fix the class registry and
+//     recognize again (recognition resolves them as CAUSE_CLEARED).
+//   - MISSING_EXPECTED_LIABILITY: a class the entity declared required is absent (the
+//     completeness control WFP-CTRL-014); change the registry or correct the result.
+//   - LIABILITY_AUTHORITY_INVALID: fix the counterparty and recognize again.
+//   - LIABILITY_GL_MISMATCH: liabilities differ from the posted journal; reconcile.
+//
+// The database (migration 000016, constraint wfp_exc_waivable) enforces the same list;
+// change both together.
+var waivableLiabilityExceptions = map[string]bool{
+	ExcEmployerNotComputed: true,
+}
+
+// LiabilityExceptionWaivable reports whether a governed waiver may close an exception of this code.
+func LiabilityExceptionWaivable(code string) bool { return waivableLiabilityExceptions[code] }
+
+// WaivableLiabilityExceptionCodes lists the allow-list, sorted.
+func WaivableLiabilityExceptionCodes() []string { return keys(waivableLiabilityExceptions) }
+
+// CheckLiabilityExceptionWaiver decides whether actor may waive e. raisedBy is the
+// principal who raised (or last re-raised) the exception and receivedBy the principal who
+// received the payroll result; an unknown raiser is a refusal, because separation of
+// duties cannot then be shown. Checks run in a fixed order: state, code, then duties.
+func CheckLiabilityExceptionWaiver(e *LiabilityException, raisedBy, receivedBy, actor string) error {
+	if e.State != ExcOpen {
+		return ErrLiabilityExceptionClosed
+	}
+	if !LiabilityExceptionWaivable(e.Code) {
+		return ErrLiabilityExceptionNotWaivable
+	}
+	if strings.TrimSpace(raisedBy) == "" || strings.TrimSpace(receivedBy) == "" {
+		return ErrLiabilityWaiverRaiserUnknown
+	}
+	if actor == raisedBy || actor == receivedBy {
+		return ErrLiabilityWaiverSoD
+	}
+	return nil
+}
 
 var liabilityTypes = map[string]bool{"TAX": true, "SOCIAL": true, "PENSION": true, "BENEFIT": true, "GARNISHMENT": true, "OTHER": true}
 
@@ -534,7 +590,31 @@ type LiabilityException struct {
 	State         string     `json:"state"`
 	Resolution    *string    `json:"resolution,omitempty"`
 	ResolvedAt    *time.Time `json:"resolved_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
+	// RaisedBy is the principal whose command raised (or last re-raised) the exception;
+	// nil on rows raised by a command that carries no principal (liability reconciliation).
+	RaisedBy          *string    `json:"raised_by,omitempty"`
+	WaivedBy          *string    `json:"waived_by,omitempty"`
+	WaivedAt          *time.Time `json:"waived_at,omitempty"`
+	WaiverReason      *string    `json:"waiver_reason,omitempty"`
+	WaiverEvidenceRef *string    `json:"waiver_evidence_ref,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+}
+
+// WaiveLiabilityExceptionRequest is the body of a governed waiver. The exception table
+// carries no version: the store locks the row and refuses anything not OPEN.
+type WaiveLiabilityExceptionRequest struct {
+	Reason      string `json:"reason"`
+	EvidenceRef string `json:"evidence_ref"`
+}
+
+func (r WaiveLiabilityExceptionRequest) Validate() error {
+	if strings.TrimSpace(r.Reason) == "" || strings.TrimSpace(r.EvidenceRef) == "" {
+		return fmt.Errorf("reason and evidence_ref are required")
+	}
+	if len(r.Reason) > 2000 || len(r.EvidenceRef) > 500 {
+		return fmt.Errorf("reason (at most 2000 characters) or evidence_ref (at most 500) is too long")
+	}
+	return nil
 }
 
 // ── commands ─────────────────────────────────────────────────────────────────
@@ -684,4 +764,10 @@ var (
 	ErrPaymentInConflict        = errorString("Banking shows an open status conflict on this payment")
 	ErrInstructionMismatch      = errorString("the instruction does not match this settlement (liability, amount, currency, state or Banking source reference)")
 	ErrNoPostedAccounting       = errorString("the result has no POSTED accounting subject to reconcile against")
+
+	ErrLiabilityExceptionNotFound    = errorString("liability exception not found")
+	ErrLiabilityExceptionClosed      = errorString("this liability exception is not OPEN; only an open exception can be waived")
+	ErrLiabilityExceptionNotWaivable = errorString("this liability exception code cannot be waived; fix its cause instead")
+	ErrLiabilityWaiverSoD            = errorString("separation of duties: the principal who raised a liability exception, or who received the payroll result, cannot waive it")
+	ErrLiabilityWaiverRaiserUnknown  = errorString("separation of duties cannot be shown: the principal who raised this liability exception (or received the result) is not recorded")
 )

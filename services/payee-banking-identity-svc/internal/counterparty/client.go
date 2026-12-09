@@ -34,7 +34,7 @@ type Client interface {
 	// response includes Status and ComplianceStatus, but the caller
 	// currently does not enforce either one; see SPEC_DEVIATIONS A3 for
 	// the server-resolved-context gap.
-	GetParty(ctx context.Context, tenantID, legalEntityID, partyRef string) (*Counterparty, error)
+	GetParty(ctx context.Context, tenantID, principalID, legalEntityID, partyRef string) (*Counterparty, error)
 }
 
 type HTTPClient struct {
@@ -47,7 +47,7 @@ func NewHTTPClient(baseURL string, log *zap.Logger) *HTTPClient {
 	return &HTTPClient{baseURL: baseURL, log: log, http: &http.Client{Timeout: 3 * time.Second}}
 }
 
-func (c *HTTPClient) GetParty(ctx context.Context, tenantID, legalEntityID, partyRef string) (*Counterparty, error) {
+func (c *HTTPClient) GetParty(ctx context.Context, tenantID, principalID, legalEntityID, partyRef string) (*Counterparty, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/counterparties/"+partyRef, nil)
 	if err != nil {
 		return nil, domain.ErrPartyServiceUnavailable
@@ -57,6 +57,9 @@ func (c *HTTPClient) GetParty(ctx context.Context, tenantID, legalEntityID, part
 	}
 	reqID := uuid.New().String()
 	req.Header.Set("X-Tenant-Id", tenantID)
+	// The caller is forwarded: counterparty-management-svc refuses a read with no actor (401),
+	// which this client used to report as the service being unavailable.
+	req.Header.Set("X-Principal-Id", principalID)
 	req.Header.Set("X-Legal-Entity-Id", legalEntityID)
 	req.Header.Set("X-Request-Id", reqID)
 	req.Header.Set("X-Correlation-ID", reqID)

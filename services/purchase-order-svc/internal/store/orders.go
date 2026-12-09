@@ -19,7 +19,7 @@ import (
 // order. Text columns that are NULL for a draft or a legacy row are COALESCEd
 // so a missing value is the empty string, never a scan error.
 const orderColumns = `
-	purchase_order_id, tenant_id, legal_entity_id, purchase_request_id, vendor_profile_id, supplier_ref,
+	purchase_order_id, tenant_id, legal_entity_id, purchase_request_id, contract_id, vendor_profile_id, supplier_ref,
 	po_number, po_status, total_amount, currency_code, version, revision,
 	COALESCE(delivery_terms, ''), COALESCE(payment_terms, ''),
 	COALESCE(prepared_by_principal_id, ''), submitted_by_principal_id, submitted_at,
@@ -34,7 +34,7 @@ func scanOrder(row pgx.Row) (*domain.PurchaseOrder, error) {
 	var o domain.PurchaseOrder
 	var status string
 	err := row.Scan(
-		&o.PurchaseOrderID, &o.TenantID, &o.LegalEntityID, &o.PurchaseRequestID, &o.VendorProfileID, &o.SupplierRef,
+		&o.PurchaseOrderID, &o.TenantID, &o.LegalEntityID, &o.PurchaseRequestID, &o.ContractID, &o.VendorProfileID, &o.SupplierRef,
 		&o.PONumber, &status, &o.TotalAmount, &o.CurrencyCode, &o.Version, &o.Revision,
 		&o.DeliveryTerms, &o.PaymentTerms,
 		&o.PreparedByPrincipalID, &o.SubmittedByPrincipalID, &o.SubmittedAt,
@@ -180,6 +180,7 @@ type CreateDraftInput struct {
 	TenantID             string
 	LegalEntityID        string
 	PurchaseRequestID    *string
+	ContractID           *string
 	VendorProfileID      *string
 	SupplierRef          string
 	CurrencyCode         string
@@ -230,13 +231,13 @@ func (s *PgStore) insertDraft(ctx context.Context, tx pgx.Tx, in CreateDraftInpu
 			purchase_order_id, tenant_id, legal_entity_id, purchase_request_id, vendor_profile_id, supplier_ref,
 			po_number, po_status, total_amount, currency_code, version, revision,
 			delivery_terms, payment_terms, prepared_by_principal_id, supplier_exception_ref, supplier_exception_by,
-			correlation_id, created_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,'DRAFT',$8,$9,1,1,$10,$11,$12,$13,$14,$15,NOW())
+			correlation_id, created_at, contract_id
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,'DRAFT',$8,$9,1,1,$10,$11,$12,$13,$14,$15,NOW(),$16)
 		ON CONFLICT (tenant_id, correlation_id) DO NOTHING`,
 		orderID, in.TenantID, in.LegalEntityID, in.PurchaseRequestID, in.VendorProfileID, supplier,
 		poNumber, total, in.CurrencyCode,
 		in.DeliveryTerms, in.PaymentTerms, in.PreparedBy, in.SupplierExceptionRef, in.SupplierExceptionBy,
-		in.CorrelationID)
+		in.CorrelationID, in.ContractID)
 	if err != nil {
 		return nil, false, err
 	}

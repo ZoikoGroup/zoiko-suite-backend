@@ -28,6 +28,13 @@ type Payments interface {
 }
 
 // Source is the store surface the refresher needs.
+// Registrar registers a handed-off payment at payment-status-svc. Optional: a Payments
+// implementation that also registers lets the refresh complete a registration the submit
+// could not (payment-status unreachable at the time).
+type Registrar interface {
+	Register(ctx context.Context, tenantID, legalEntityID, providerRequestID, instructionID string) (string, error)
+}
+
 type Source interface {
 	RefreshBankingOutcomes(ctx context.Context, limit int, observe store.ObserveFunc, mk store.ReconEventBuilder) (int, error)
 }
@@ -97,8 +104,21 @@ func (r *Refresher) Observe(ctx context.Context, in domain.PaymentInstruction) *
 		}
 		obs = &domain.BankingObservation{Source: domain.ObsSourceAttempt, RawStatus: status, Outcome: domain.OutcomeOfAttempt(status), AttemptID: in.AttemptID}
 	}
-	if in.PaymentID != nil && r.payments != nil {
-		snap, err := r.payments.Snapshot(ctx, in.TenantID, in.LegalEntityID, *in.PaymentID)
+	paymentID := in.PaymentID
+	if paymentID == nil && obs.Source == domain.ObsSourceAttempt && obs.RawStatus == "SUBMITTED" && r.payments != nil {
+		// Handed off but never registered with payment-status: register it now (idempotent on the
+		// instruction id). The store links the id in the same transaction as this observation.
+		if reg, ok := r.payments.(Registrar); ok {
+			id, err := reg.Register(ctx, in.TenantID, in.LegalEntityID, "", in.InstructionID)
+			if err != nil {
+				r.log.Warn("payment-status registration still pending", zap.String("instruction_id", in.InstructionID), zap.Error(err))
+			} else {
+				paymentID = &id
+			}
+		}
+	}
+	if paymentID != nil && r.payments != nil {
+		snap, err := r.payments.Snapshot(ctx, in.TenantID, in.LegalEntityID, *paymentID)
 		if err != nil {
 			r.log.Warn("banking payment status unavailable", zap.String("instruction_id", in.InstructionID), zap.Error(err))
 			return nil
@@ -115,7 +135,7 @@ func (r *Refresher) Observe(ctx context.Context, in domain.PaymentInstruction) *
 			d := "Banking holds an open status conflict for this payment"
 			detail = &d
 		}
-		obs = &domain.BankingObservation{Source: domain.ObsSourcePayment, RawStatus: snap.Status, Outcome: out, AttemptID: in.AttemptID, PaymentID: in.PaymentID, Detail: detail}
+		obs = &domain.BankingObservation{Source: domain.ObsSourcePayment, RawStatus: snap.Status, Outcome: out, AttemptID: in.AttemptID, PaymentID: paymentID, Detail: detail}
 	}
 	return obs
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -29,6 +30,16 @@ type Store interface {
 	FindLegalHoldByID(ctx context.Context, id, callerTenantID string) (*domain.LegalHold, error)
 	ReleaseLegalHold(ctx context.Context, id, callerTenantID, releasedBy, releaseApprovedBy string, outboxEvents ...outbox.Event) (*domain.LegalHold, error)
 	FindActiveHoldForScope(ctx context.Context, recordClass, tenantID, entityRef *string) (*domain.LegalHold, error)
+
+	// Lifecycle, review and history (migration 000005).
+	TransitionLegalHold(ctx context.Context, in domain.TransitionInput, correlationID string, outboxEvents ...outbox.Event) (*domain.LegalHold, error)
+	ReviewLegalHold(ctx context.Context, in domain.ReviewInput, correlationID string, outboxEvents ...outbox.Event) (*domain.LegalHold, error)
+	ListHoldEvents(ctx context.Context, id, callerTenantID string) ([]domain.HoldEvent, error)
+	SummariseHolds(ctx context.Context, callerTenantID string, now time.Time) (*domain.HoldSummary, error)
+	AddHoldTarget(ctx context.Context, in domain.AddTargetInput, correlationID string, outboxEvents ...outbox.Event) (*domain.HoldTarget, error)
+	ListHoldTargets(ctx context.Context, holdID, callerTenantID string) (*domain.HoldCoverage, error)
+	RecordTargetReceipt(ctx context.Context, in domain.ReceiptInput, correlationID string, outboxEvents ...outbox.Event) (*domain.HoldTarget, error)
+	AmendLegalHold(ctx context.Context, in domain.AmendInput, correlationID string, outboxEvents ...outbox.Event) (*domain.LegalHold, error)
 
 	Resolve(ctx context.Context, recordClass string, jurisdictionCode, tenantID, entityRef *string) (*domain.RetentionResolution, error)
 }
@@ -162,7 +173,11 @@ const holdColumns = `
 	legal_hold_id, scope_description, custodians_objects, authority,
 	record_class, tenant_id, entity_ref, hold_status,
 	started_at, released_at, released_by_principal_id, release_approved_by_principal_id,
-	created_at, created_by_principal_id`
+	created_at, created_by_principal_id,
+	matter_ref, title, owner_principal_id, review_cadence_days, next_review_at, last_reviewed_at, revision, scope_revision,
+	submitted_by_principal_id, submitted_at, approved_by_principal_id, approved_at, activated_at,
+	release_requested_by_principal_id, release_requested_at, release_reason,
+	voided_by_principal_id, voided_at, void_reason`
 
 func scanHold(row pgx.Row) (*domain.LegalHold, error) {
 	h := &domain.LegalHold{}
@@ -172,11 +187,16 @@ func scanHold(row pgx.Row) (*domain.LegalHold, error) {
 		&h.RecordClass, &h.TenantID, &h.EntityRef, &h.HoldStatus,
 		&h.StartedAt, &h.ReleasedAt, &h.ReleasedByPrincipalID, &h.ReleaseApprovedByPrincipalID,
 		&h.CreatedAt, &h.CreatedByPrincipalID,
+		&h.MatterRef, &h.Title, &h.OwnerPrincipalID, &h.ReviewCadenceDays, &h.NextReviewAt, &h.LastReviewedAt, &h.Revision, &h.ScopeRevision,
+		&h.SubmittedByPrincipalID, &h.SubmittedAt, &h.ApprovedByPrincipalID, &h.ApprovedAt, &h.ActivatedAt,
+		&h.ReleaseRequestedByPrincipalID, &h.ReleaseRequestedAt, &h.ReleaseReason,
+		&h.VoidedByPrincipalID, &h.VoidedAt, &h.VoidReason,
 	)
 	if err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal(custodians, &h.CustodiansObjects)
+	h.Decorate(time.Now().UTC())
 	return h, nil
 }
 
@@ -195,15 +215,34 @@ func (s *PgStore) CreateLegalHold(ctx context.Context, h *domain.LegalHold, outb
 	// dangerous operation is release, and release is authz-gated against
 	// the hold's own tenant. See migration 000002's header.
 	err = s.withTenant(ctx, func(tx pgx.Tx) error {
+		status := h.HoldStatus
+		if status == "" {
+			status = domain.HoldStatusActive
+		}
+		h.HoldStatus = status
+		if h.Revision == 0 {
+			h.Revision = 1
+		}
 		_, err := tx.Exec(ctx, `
 			INSERT INTO legal_holds (
 				legal_hold_id, scope_description, custodians_objects, authority,
-				record_class, tenant_id, entity_ref, created_by_principal_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+				record_class, tenant_id, entity_ref, created_by_principal_id,
+				hold_status, matter_ref, title, owner_principal_id, review_cadence_days, next_review_at,
+				activated_at, revision
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		`, h.LegalHoldID, h.ScopeDescription, custodiansJSON, h.Authority,
 			h.RecordClass, h.TenantID, h.EntityRef, h.CreatedByPrincipalID,
+			status, h.MatterRef, h.Title, h.OwnerPrincipalID, h.ReviewCadenceDays, h.NextReviewAt,
+			h.ActivatedAt, h.Revision,
 		)
 		if err != nil {
+			return err
+		}
+		eventType := "CREATED"
+		if status == domain.HoldStatusActive {
+			eventType = "CREATED_ACTIVE"
+		}
+		if err := insertHoldEvent(ctx, tx, h, eventType, h.CreatedByPrincipalID, correlationOf(outboxEvents), map[string]any{"status": status}); err != nil {
 			return err
 		}
 		for _, oEvt := range outboxEvents {
@@ -353,7 +392,7 @@ func (s *PgStore) ListLegalHolds(ctx context.Context, f domain.LegalHoldFilter) 
 		WHERE (tenant_id IS NULL OR tenant_id = $1::uuid)
 		  AND ($2 = '' OR hold_status = $2)
 		  AND ($3 = '' OR record_class = $3)
-		ORDER BY (hold_status = 'ACTIVE') DESC, started_at DESC
+		ORDER BY (hold_status IN ('ACTIVE','RELEASE_PENDING')) DESC, started_at DESC
 		LIMIT $4 OFFSET $5;`
 
 	// See ListRetentionPolicies's comment: must run through withTenant so
@@ -409,46 +448,54 @@ func pageBounds(limit, offset int) (int, int, error) {
 // tenant's row is being written. Releasing a hold unblocks deletion of records
 // something ordered frozen, so this is a poor place to rely on one gate.
 func (s *PgStore) ReleaseLegalHold(ctx context.Context, id, callerTenantID, releasedBy, releaseApprovedBy string, outboxEvents ...outbox.Event) (*domain.LegalHold, error) {
-	if callerTenantID == "" {
-		return nil, domain.ErrTenantMissing
-	}
-	if _, err := uuid.Parse(id); err != nil {
-		return nil, domain.ErrLegalHoldNotFound
-	}
-
-	const query = `
-		UPDATE legal_holds
-		SET hold_status = 'RELEASED', released_at = NOW(),
-		    released_by_principal_id = $1, release_approved_by_principal_id = $2
-		WHERE legal_hold_id = $3
-		  AND hold_status = 'ACTIVE'
-		  AND (tenant_id IS NULL OR tenant_id = $4::uuid)
-		RETURNING ` + holdColumns + `;`
-
-	var h *domain.LegalHold
+	var out *domain.LegalHold
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
-		var scanErr error
-		h, scanErr = scanHold(tx.QueryRow(ctx, query, releasedBy, releaseApprovedBy, id, callerTenantID))
-		if scanErr != nil {
-			return scanErr
+		h, err := lockHold(ctx, tx, id, callerTenantID)
+		if err != nil {
+			return err
+		}
+		if !domain.BlocksDisposal(h.HoldStatus) {
+			return domain.ErrHoldNotActive
+		}
+		// A release that was requested by someone is decided by someone else, on both
+		// the releasing principal and the named approver.
+		if h.HoldStatus == domain.HoldStatusReleasePending && h.ReleaseRequestedByPrincipalID != nil &&
+			(releasedBy == *h.ReleaseRequestedByPrincipalID || releaseApprovedBy == *h.ReleaseRequestedByPrincipalID) {
+			return domain.ErrHoldSelfDecision
+		}
+		now := time.Now().UTC()
+		from := h.HoldStatus
+		h.HoldStatus = domain.HoldStatusReleased
+		h.ReleasedAt, h.ReleasedByPrincipalID, h.ReleaseApprovedByPrincipalID = &now, &releasedBy, &releaseApprovedBy
+		h.Revision++
+		if _, err := tx.Exec(ctx, `
+			UPDATE legal_holds
+			SET hold_status = 'RELEASED', released_at = $2, released_by_principal_id = $3,
+			    release_approved_by_principal_id = $4, revision = $5
+			WHERE legal_hold_id = $1`, h.LegalHoldID, now, releasedBy, releaseApprovedBy, h.Revision); err != nil {
+			return err
+		}
+		if err := insertHoldEvent(ctx, tx, h, "RELEASED", releasedBy, correlationOf(outboxEvents),
+			map[string]any{"from": from, "release_approved_by": releaseApprovedBy}); err != nil {
+			return err
 		}
 		for _, oEvt := range outboxEvents {
 			if err := outbox.Insert(ctx, tx, oEvt); err != nil {
 				return fmt.Errorf("insert outbox event: %w", err)
 			}
 		}
+		h.Decorate(now)
+		out = h
 		return nil
 	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		if _, findErr := s.FindLegalHoldByID(ctx, id, callerTenantID); findErr != nil {
-			return nil, findErr
-		}
-		return nil, domain.ErrHoldNotActive
-	}
 	if err != nil {
+		if errors.Is(err, domain.ErrLegalHoldNotFound) || errors.Is(err, domain.ErrTenantMissing) ||
+			errors.Is(err, domain.ErrHoldNotActive) || errors.Is(err, domain.ErrHoldSelfDecision) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("release legal hold: %w", err)
 	}
-	return h, nil
+	return out, nil
 }
 
 // FindActiveHoldForScope returns the most specific ACTIVE hold compatible
@@ -458,7 +505,7 @@ func (s *PgStore) FindActiveHoldForScope(ctx context.Context, recordClass, tenan
 	const query = `
 		SELECT ` + holdColumns + `
 		FROM legal_holds
-		WHERE hold_status = 'ACTIVE'
+		WHERE hold_status IN ('ACTIVE','RELEASE_PENDING')
 		  AND (record_class IS NULL OR record_class = $1)
 		  AND (tenant_id IS NULL OR tenant_id = $2::uuid)
 		  AND (entity_ref IS NULL OR entity_ref = $3)

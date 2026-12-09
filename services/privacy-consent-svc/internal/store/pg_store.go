@@ -58,6 +58,9 @@ type Store interface {
 	// why the two are not the same fact.
 	InvalidateConsent(ctx context.Context, receiptID, reason, channel, principalID, correlationID string) (*domain.ConsentInvalidation, error)
 	ResolveConsentStatus(ctx context.Context, subjectRef, purposeID string) (*domain.ConsentResolution, error)
+	// ListLedger and SummariseLedger back the console's Consent Ledger tab.
+	ListLedger(ctx context.Context, f domain.LedgerFilter) (*domain.LedgerPage, error)
+	SummariseLedger(ctx context.Context, now time.Time) (*domain.LedgerSummary, error)
 
 	SetPreference(ctx context.Context, tenantID string, req domain.SetPreferenceRequest) (*domain.PreferenceAssertion, error)
 	ResolvePreference(ctx context.Context, subjectRef, channelOrPurpose string) (*domain.PreferenceAssertion, error)

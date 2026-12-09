@@ -31,6 +31,7 @@ import (
 
 	"zoiko.io/purchase-order-svc/internal/authz"
 	"zoiko.io/purchase-order-svc/internal/config"
+	"zoiko.io/purchase-order-svc/internal/contractref"
 	svcenvelope "zoiko.io/purchase-order-svc/internal/envelope"
 	"zoiko.io/purchase-order-svc/internal/events"
 	"zoiko.io/purchase-order-svc/internal/handler"
@@ -213,6 +214,7 @@ func main() {
 	h := handler.New(pgStore, authzClient, prClient, log).
 		WithSupplierClient(supplierClient).
 		WithProcurementCases(caseClient).
+		WithContracts(contractref.NewHTTPClient(cfg.ContractServiceURL, log)).
 		WithOptions(handler.Options{HighValueThreshold: cfg.HighValueThreshold})
 	handler.RegisterRoutes(r, h)
 

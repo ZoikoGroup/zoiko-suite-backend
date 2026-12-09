@@ -31,6 +31,29 @@ type Config struct {
 	GovernanceLogMTLSURL     string
 	GovernanceLogPrincipalID string
 	MTLSBootstrapTokenPath   string
+
+	// SignerRequireAuthorityLimit makes the execution gate refuse a signatory who
+	// has no applicable authority limit, instead of passing them on the strength
+	// of CONTRACT_SIGN alone. On by default: a signatory is not authorized by the
+	// absence of a limit. Set CONTRACT_SIGNER_REQUIRE_AUTHORITY_LIMIT=false only
+	// where authority limits are not yet configured.
+	SignerRequireAuthorityLimit bool
+
+	// ESignatureServiceURL is esignature-integration-svc, read for the
+	// signature_completed gate check.
+	ESignatureServiceURL string
+	// ObligationServiceURL is obligation-tracking-svc, read for the commercial
+	// register's delivery axis.
+	ObligationServiceURL string
+	// PurchaseOrderServiceURL is purchase-order-svc, read for the commercial
+	// register's supplier axis (orders, receipt and invoice progress).
+	PurchaseOrderServiceURL string
+	// RequireCompletedSignature makes that check block execution. OFF by default:
+	// no e-signature provider adapter exists yet, so no envelope can reach SIGNED
+	// and turning it on would refuse every execution. Set
+	// CONTRACT_REQUIRE_COMPLETED_SIGNATURE=true once a provider is live.
+	RequireApprovedVariation bool
+	RequireCompletedSignature bool
 }
 
 func Load() (*Config, error) {
@@ -58,6 +81,14 @@ func Load() (*Config, error) {
 		GovernanceLogMTLSURL:     os.Getenv("GOVERNANCE_LOG_MTLS_URL"),
 		GovernanceLogPrincipalID: getEnvOrDefault("GOVERNANCE_LOG_PRINCIPAL_ID", "svc-contract-lifecycle"),
 		MTLSBootstrapTokenPath:   os.Getenv("MTLS_BOOTSTRAP_TOKEN_PATH"),
+
+		SignerRequireAuthorityLimit: getEnvOrDefault("CONTRACT_SIGNER_REQUIRE_AUTHORITY_LIMIT", "true") != "false",
+
+		ESignatureServiceURL:      getEnvOrDefault("ESIGNATURE_SERVICE_URL", "http://esignature-integration-svc:8148"),
+		ObligationServiceURL:      getEnvOrDefault("OBLIGATION_SERVICE_URL", "http://obligation-tracking-svc:8121"),
+		PurchaseOrderServiceURL:   getEnvOrDefault("PURCHASE_ORDER_SERVICE_URL", "http://purchase-order-svc:8129"),
+		RequireApprovedVariation:  getEnvOrDefault("CONTRACT_REQUIRE_APPROVED_VARIATION", "false") == "true",
+		RequireCompletedSignature: getEnvOrDefault("CONTRACT_REQUIRE_COMPLETED_SIGNATURE", "false") == "true",
 	}, nil
 }
 

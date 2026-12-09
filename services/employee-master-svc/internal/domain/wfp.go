@@ -29,8 +29,8 @@ const (
 
 const (
 	PayeeNone       = "NONE"
-	PayeeUnverified = "UNVERIFIED" // stored as given; verified against payee-banking-identity-svc in Wave 7
-	PayeeVerified   = "VERIFIED"
+	PayeeUnverified = "UNVERIFIED" // stored as given, until a second principal verifies it
+	PayeeVerified   = "VERIFIED"   // set only by the verify-payee command (maker-checker), or carried to a new version with the same payee_ref
 )
 
 // Quarantine reasons. Stable codes: runbook WFP-RB-01 keys off them.
@@ -74,6 +74,13 @@ type WorkerFinancialProfile struct {
 	CreatedBy           string    `json:"created_by"`
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
+
+	// Payee verification evidence: all set when PayeeRefStatus is VERIFIED,
+	// all nil otherwise. The verifier is never CreatedBy (maker-checker).
+	PayeeVerifiedBy              *string    `json:"payee_verified_by,omitempty"`
+	PayeeVerifiedAt              *time.Time `json:"payee_verified_at,omitempty"`
+	PayeeVerificationMethod      *string    `json:"payee_verification_method,omitempty"`
+	PayeeVerificationEvidenceRef *string    `json:"payee_verification_evidence_ref,omitempty"`
 }
 
 // SyncWorkerFinancialProfileRequest deliberately has no tenant_id: the tenant is
@@ -101,6 +108,35 @@ type DeactivateProfileRequest struct {
 
 type RevalidateProfileRequest struct {
 	ExpectedVersion int `json:"expected_version"`
+}
+
+// VerifyPayeeRequest is the checker's attestation that the profile's payee_ref
+// was verified out of band (for example by a call-back to the worker).
+type VerifyPayeeRequest struct {
+	ExpectedVersion    int    `json:"expected_version"`
+	EvidenceRef        string `json:"evidence_ref"`
+	VerificationMethod string `json:"verification_method"`
+}
+
+const maxVerificationField = 256
+
+func (r VerifyPayeeRequest) Validate() error {
+	for _, f := range []struct{ name, v string }{{"evidence_ref", r.EvidenceRef}, {"verification_method", r.VerificationMethod}} {
+		if strings.TrimSpace(f.v) == "" {
+			return fmt.Errorf("%s is required", f.name)
+		}
+		if len(f.v) > maxVerificationField {
+			return fmt.Errorf("%s allows at most %d characters", f.name, maxVerificationField)
+		}
+	}
+	return nil
+}
+
+// PayeeVerification is what the store records for one verification.
+type PayeeVerification struct {
+	VerifiedBy  string
+	Method      string
+	EvidenceRef string
 }
 
 var currencyRE = regexp.MustCompile(`^[A-Z]{3}$`)
@@ -215,10 +251,12 @@ const (
 	EventProfileRejected    = "worker_financial_profile_rejected"
 	EventProfileSuperseded  = "worker_financial_profile_superseded"
 	EventProfileDeactivated = "worker_financial_profile_deactivated" // beyond spec 3.2
+	EventPayeeVerified      = "worker_financial_profile_payee_verified"
 )
 
 var EventCatalogue = map[string]bool{
 	EventProfileSynced: true, EventProfileRejected: true, EventProfileSuperseded: true, EventProfileDeactivated: true,
+	EventPayeeVerified: true,
 }
 
 // OutboxEvent is one event to be written in the caller's transaction.
@@ -242,4 +280,7 @@ var (
 	ErrJurisdictionUnavailable = errorString("jurisdiction registry could not be reached")
 	ErrProfileNotQuarantined   = errorString("only a QUARANTINED profile can be revalidated")
 	ErrProfileNotActive        = errorString("only an ACTIVE profile can be deactivated")
+	ErrPayeeNotVerifiable      = errorString("only the UNVERIFIED payee of an ACTIVE profile can be verified")
+	ErrPayeeRefMissing         = errorString("the profile has no payee_ref to verify")
+	ErrSelfVerification        = errorString("the principal who synced the profile cannot verify its payee (maker-checker)")
 )

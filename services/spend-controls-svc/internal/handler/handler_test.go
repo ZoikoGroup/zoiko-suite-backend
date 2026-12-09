@@ -909,3 +909,37 @@ func TestListPolicies_EmptyIsArrayNotNull(t *testing.T) {
 		t.Fatalf("expected [] for an empty register, got %q", got)
 	}
 }
+
+// PreviewSpend mirrors EvaluateSpend without recording anything.
+func (s *stubStore) PreviewSpend(_ context.Context, in domain.SpendEvaluation) (*domain.SpendDecision, error) {
+	if err := s.guard(); err != nil {
+		return nil, err
+	}
+	var policy *domain.SpendPolicy
+	for _, p := range s.policies {
+		if p.LegalEntityID == in.LegalEntityID && p.Category == in.Category && p.ActiveFlag {
+			policy = p
+		}
+	}
+	if policy == nil {
+		return &domain.SpendDecision{Outcome: "ALLOWED", Basis: "no_policy_configured", ProjectedTotal: in.Amount}, nil
+	}
+	if policy.CurrencyCode != in.CurrencyCode {
+		return nil, domain.ErrCurrencyMismatch
+	}
+	var prior float64
+	if policy.Period != "PER_TRANSACTION" {
+		for _, c := range s.consumptions {
+			if c.SpendPolicyID == policy.SpendPolicyID && c.DecisionOutcome == "ALLOWED" && c.CurrencyCode == in.CurrencyCode {
+				prior += c.Amount
+			}
+		}
+	}
+	d := &domain.SpendDecision{Policy: policy, PriorConsumption: prior, ProjectedTotal: prior + in.Amount}
+	if d.ProjectedTotal > policy.ThresholdAmount {
+		d.Outcome, d.Basis = "BLOCKED", "threshold_exceeded"
+	} else {
+		d.Outcome, d.Basis = "ALLOWED", "within_threshold"
+	}
+	return d, nil
+}

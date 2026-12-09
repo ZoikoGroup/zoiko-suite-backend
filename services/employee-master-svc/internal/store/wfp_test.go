@@ -464,3 +464,87 @@ func TestWFP01_OutboxIsAtomicWithStateChange(t *testing.T) {
 		`SELECT max(attempts) FROM wfp_outbox WHERE tenant_id = $1 AND published_at IS NULL`, tenant).Scan(&attempts))
 	assert.Equal(t, 1, attempts)
 }
+
+func TestWFP01_PayeeVerificationMakerChecker(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.New(pool, "")
+	tenant, ctx := tenantCtx()
+	worker := addEmployee(t, pool, tenant, "le-1", "ACTIVE", nil)
+	verified := func(p *domain.WorkerFinancialProfile, _ []domain.WorkerFinancialProfile) ([]domain.OutboxEvent, error) {
+		return []domain.OutboxEvent{{TenantID: tenant, ObjectID: p.WorkerID, EventType: domain.EventPayeeVerified, Payload: []byte(`{}`)}}, nil
+	}
+	check := func(by string) domain.PayeeVerification {
+		return domain.PayeeVerification{VerifiedBy: by, Method: "CALLBACK_CONFIRMED", EvidenceRef: "TICKET-1"}
+	}
+
+	// v1 synced by p-1 (newProfile's CreatedBy): UNVERIFIED.
+	v1, err := s.SyncWorkerFinancialProfile(ctx, newProfile(tenant, worker, profileOpts{version: 1, payee: sp("payee-A")}), "", nil)
+	require.NoError(t, err)
+	require.Equal(t, domain.PayeeUnverified, v1.Profile.PayeeRefStatus)
+
+	_, _, err = s.VerifyPayee(ctx, v1.Profile.ProfileID, v1.Profile.Version, check("p-1"), verified)
+	assert.ErrorIs(t, err, domain.ErrSelfVerification)
+	_, _, err = s.VerifyPayee(ctx, v1.Profile.ProfileID, 9, check("p-2"), verified)
+	assert.ErrorIs(t, err, domain.ErrProfileVersionConflict)
+
+	got, changed, err := s.VerifyPayee(ctx, v1.Profile.ProfileID, v1.Profile.Version, check("p-2"), verified)
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Equal(t, domain.PayeeVerified, got.PayeeRefStatus)
+	assert.Equal(t, "p-2", *got.PayeeVerifiedBy)
+	assert.NotNil(t, got.PayeeVerifiedAt)
+	assert.Equal(t, v1.Profile.Version+1, got.Version)
+	assert.Equal(t, []string{domain.EventPayeeVerified}, outboxTypes(t, pool, tenant))
+
+	again, changed, err := s.VerifyPayee(ctx, v1.Profile.ProfileID, v1.Profile.Version, check("p-3"), verified)
+	require.NoError(t, err)
+	assert.False(t, changed, "already verified is a no-op")
+	assert.Equal(t, "p-2", *again.PayeeVerifiedBy)
+	assert.Len(t, outboxTypes(t, pool, tenant), 1)
+
+	// The database holds the rules too.
+	for _, stmt := range []string{
+		`UPDATE wfp_worker_financial_profiles SET payee_ref_status = 'UNVERIFIED', payee_verified_by = NULL, payee_verified_at = NULL,
+			payee_verification_method = NULL, payee_verification_evidence_ref = NULL WHERE profile_id = $1`,
+		`UPDATE wfp_worker_financial_profiles SET payee_verified_by = 'p-9' WHERE profile_id = $1`,
+		`UPDATE wfp_worker_financial_profiles SET created_by = 'p-2' WHERE profile_id = $1`,
+	} {
+		_, err := pool.Exec(context.Background(), stmt, v1.Profile.ProfileID)
+		assert.Error(t, err, stmt)
+	}
+
+	// Same payee on a later version synced by someone other than the verifier: verification carries.
+	v2p := newProfile(tenant, worker, profileOpts{version: 2, from: "2026-03-01", payee: sp("payee-A")})
+	v2, err := s.SyncWorkerFinancialProfile(ctx, v2p, "", nil)
+	require.NoError(t, err)
+	assert.Equal(t, domain.PayeeVerified, v2.Profile.PayeeRefStatus)
+	assert.Equal(t, "p-2", *v2.Profile.PayeeVerifiedBy)
+
+	// Same payee but synced by the verifier: not carried (maker-checker on every row).
+	v3p := newProfile(tenant, worker, profileOpts{version: 3, from: "2026-04-01", payee: sp("payee-A")})
+	v3p.CreatedBy = "p-2"
+	v3, err := s.SyncWorkerFinancialProfile(ctx, v3p, "", nil)
+	require.NoError(t, err)
+	assert.Equal(t, domain.PayeeUnverified, v3.Profile.PayeeRefStatus)
+	assert.Nil(t, v3.Profile.PayeeVerifiedBy)
+
+	// Changed payee: UNVERIFIED, no evidence.
+	v4, err := s.SyncWorkerFinancialProfile(ctx, newProfile(tenant, worker, profileOpts{version: 4, from: "2026-05-01", payee: sp("payee-B")}), "", nil)
+	require.NoError(t, err)
+	assert.True(t, v4.Profile.PayeeRefChanged)
+	assert.Equal(t, domain.PayeeUnverified, v4.Profile.PayeeRefStatus)
+	assert.Nil(t, v4.Profile.PayeeVerifiedBy)
+	assert.Nil(t, v4.Profile.PayeeVerificationEvidenceRef)
+
+	// Only ACTIVE profiles, and only ones with a payee.
+	_, _, err = s.VerifyPayee(ctx, uuid.NewString(), 1, check("p-9"), nil)
+	assert.ErrorIs(t, err, domain.ErrProfileNotFound, "unknown id")
+	none, err := s.SyncWorkerFinancialProfile(ctx, newProfile(tenant, worker, profileOpts{version: 5, from: "2026-06-01"}), "", nil)
+	require.NoError(t, err)
+	_, _, err = s.VerifyPayee(ctx, none.Profile.ProfileID, none.Profile.Version, check("p-9"), nil)
+	assert.ErrorIs(t, err, domain.ErrPayeeRefMissing)
+	d, err := s.DeactivateWorkerFinancialProfile(ctx, none.Profile.ProfileID, none.Profile.Version, nil)
+	require.NoError(t, err)
+	_, _, err = s.VerifyPayee(ctx, d.ProfileID, d.Version, check("p-9"), nil)
+	assert.ErrorIs(t, err, domain.ErrPayeeNotVerifiable)
+}

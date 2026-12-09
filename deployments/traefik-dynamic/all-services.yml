@@ -621,6 +621,14 @@ http:
             middlewares:
                 - strip-payment-status-svc
             priority: 50
+        svc-workforce-console-svc:
+            rule: PathPrefix(`/workforce-console-svc`)
+            entryPoints:
+                - web
+            service: svc-workforce-console-svc
+            middlewares:
+                - strip-workforce-console-svc
+            priority: 50
         svc-payroll-exceptions-svc:
             rule: PathPrefix(`/payroll-exceptions-svc`)
             entryPoints:
@@ -1210,6 +1218,10 @@ http:
             stripPrefix:
                 prefixes:
                     - /payment-status-svc
+        strip-workforce-console-svc:
+            stripPrefix:
+                prefixes:
+                    - /workforce-console-svc
         strip-payroll-exceptions-svc:
             stripPrefix:
                 prefixes:
@@ -1655,6 +1667,10 @@ http:
             loadBalancer:
                 servers:
                     - url: http://payment-status-svc:8163
+        svc-workforce-console-svc:
+            loadBalancer:
+                servers:
+                    - url: http://workforce-console-svc:8193
         svc-payroll-exceptions-svc:
             loadBalancer:
                 servers:

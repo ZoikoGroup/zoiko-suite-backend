@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"zoiko.io/payroll-run-svc/internal/domain"
 )
 
@@ -35,7 +37,13 @@ func NewClient(baseURL string, c *http.Client) *Client {
 type Caller struct {
 	TenantID    string
 	PrincipalID string
+	// LegalEntityID is the run's entity. payroll-tax-svc authorizes and records the
+	// calculation against it, and its request envelope requires it on every write.
+	LegalEntityID string
 }
+
+// purposeContext is the processing purpose declared to payroll-tax-svc.
+const purposeContext = "payroll.run.calculation"
 
 type Request struct {
 	PayrollRunID          string  `json:"payroll_run_id"`
@@ -78,6 +86,14 @@ func (c *Client) Calculate(ctx context.Context, caller Caller, in Request) (*Res
 	req.Header.Set("X-Tenant-Id", caller.TenantID)
 	req.Header.Set("X-Principal-Id", caller.PrincipalID)
 	req.Header.Set("X-Correlation-ID", in.CorrelationID)
+	// payroll-tax-svc enforces the platform request envelope on writes. The
+	// idempotency key is the deterministic tax correlation id, so a retried
+	// calculation of the same inputs is the same request, never a second one.
+	req.Header.Set("X-Request-Id", uuid.NewString())
+	req.Header.Set("X-Source-Channel", "system")
+	req.Header.Set("Idempotency-Key", "payroll-tax:"+in.CorrelationID)
+	req.Header.Set("X-Legal-Entity-Id", caller.LegalEntityID)
+	req.Header.Set("X-Purpose-Context", purposeContext)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrTaxEngineUnavailable, err)

@@ -279,6 +279,18 @@ type ListRequestsFilter struct {
 	TenantID      string
 	LegalEntityID string
 	Status        string
+	// Statuses, when set, matches any of them (Status is added to the set).
+	Statuses []string
+	// BudgetDecision narrows to one budget decision (ALLOWED, BLOCKED, ...).
+	BudgetDecision string
+	// RequestedBy narrows to requests raised by one principal.
+	RequestedBy string
+	// Query matches description, supplier, cost centre, project or budget ref,
+	// case-insensitively.
+	Query string
+	// Limit > 0 pages the result (capped at MaxListLimit); 0 returns every match.
+	Limit  int
+	Offset int
 }
 
 // ── errors ───────────────────────────────────────────────────────────────────

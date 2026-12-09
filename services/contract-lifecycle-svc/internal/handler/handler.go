@@ -49,6 +49,23 @@ type Handler struct {
 	authz         AuthZClient
 	governanceLog GovernanceLogClient
 	logger        *zap.Logger
+
+	// signer is the execution gate's signatory-authority check; see
+	// WithSignerAuthority. Nil means the gate cannot pass.
+	signer             SignerAuthorityClient
+	signerRequireLimit bool
+	// esign reads whether a signing envelope bound to the contract completed;
+	// esignRequired makes that check block execution rather than only report.
+	esign         SignatureEvidenceClient
+	esignRequired bool
+	// obligations reads each contract's obligation position for the commercial
+	// register's delivery axis. Nil means not configured.
+	obligations ObligationReader
+	// purchaseOrders reads the supplier axis of the commercial register. Nil means
+	// not configured.
+	purchaseOrders PurchaseOrderReader
+	// requireVariation refuses direct amendment; see WithRequireApprovedVariation.
+	requireVariation bool
 }
 
 // New creates a new Handler. Events are not published from here: each store
@@ -63,6 +80,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/contracts", func(r chi.Router) {
 		r.Post("/", h.CreateContract)
 		r.Get("/", h.ListContracts)
+		r.Get("/summary", h.ContractSummary)
+		r.Get("/commercial", h.ListCommercial)
 		r.Get("/{id}", h.GetContract)
 		r.Put("/{id}", h.UpdateContract)
 		r.Post("/{id}/submit-review", h.SubmitReview)
@@ -73,6 +92,22 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/renew", h.RenewContract)
 		r.Post("/{id}/terminate", h.TerminateContract)
 		r.Get("/{id}/versions", h.ListContractVersions)
+
+		// Execution gate and the deviations that feed it.
+		r.Get("/{id}/execution-readiness", h.ExecutionReadiness)
+		r.Post("/{id}/deviations", h.RaiseDeviation)
+		r.Get("/{id}/deviations", h.ListDeviations)
+		r.Post("/{id}/deviations/{deviation_id}/clear", h.decideDeviation(domain.DeviationDecisionClear))
+		r.Post("/{id}/deviations/{deviation_id}/reject", h.decideDeviation(domain.DeviationDecisionReject))
+		r.Post("/{id}/deviations/{deviation_id}/withdraw", h.decideDeviation(domain.DeviationDecisionWithdraw))
+
+		// Variations to an effective contract: propose, decide, then apply.
+		r.Post("/{id}/variations", h.ProposeVariation)
+		r.Get("/{id}/variations", h.ListVariations)
+		r.Post("/{id}/variations/{variation_id}/approve", h.decideVariation(domain.VariationDecisionApprove))
+		r.Post("/{id}/variations/{variation_id}/reject", h.decideVariation(domain.VariationDecisionReject))
+		r.Post("/{id}/variations/{variation_id}/withdraw", h.decideVariation(domain.VariationDecisionWithdraw))
+		r.Post("/{id}/variations/{variation_id}/apply", h.ApplyVariation)
 	})
 }
 
@@ -88,6 +123,17 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Title == "" || req.CounterpartyID == "" || req.EffectiveFrom == "" {
 		writeError(w, http.StatusBadRequest, "title, counterparty_id, and effective_from are required")
+		return
+	}
+
+	jurisdiction, err := domain.NormalizeJurisdiction(req.Jurisdiction)
+	if err != nil {
+		writeCoded(w, http.StatusBadRequest, "invalid_jurisdiction", err.Error())
+		return
+	}
+	req.Jurisdiction = jurisdiction
+	if err := domain.ValidateRenewalNotice(req.RenewalNoticeDays); err != nil {
+		writeCoded(w, http.StatusBadRequest, "invalid_renewal_notice_days", err.Error())
 		return
 	}
 
@@ -116,6 +162,11 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 		Currency:         req.Currency,
 		TotalValue:       req.TotalValue,
 		CreatedBy:        principalID,
+
+		Jurisdiction:      req.Jurisdiction,
+		TemplateID:        req.TemplateID,
+		AutoRenew:         req.AutoRenew,
+		RenewalNoticeDays: req.RenewalNoticeDays,
 	}
 
 	if err := h.store.CreateContract(r.Context(), c, auditOf(r, principalID)); err != nil {
@@ -137,22 +188,6 @@ func (h *Handler) GetContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, c)
-}
-
-func (h *Handler) ListContracts(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.requirePrincipal(w, r); !ok {
-		return
-	}
-	legalEntityID := r.URL.Query().Get("legal_entity_id")
-	contracts, err := h.store.ListContracts(r.Context(), legalEntityID)
-	if err != nil {
-		h.writeLifecycleErr(w, "failed to list contracts", err)
-		return
-	}
-	if contracts == nil {
-		contracts = []domain.Contract{}
-	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"contracts": contracts, "total": len(contracts)})
 }
 
 func (h *Handler) UpdateContract(w http.ResponseWriter, r *http.Request) {
@@ -203,6 +238,27 @@ func (h *Handler) UpdateContract(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.TotalValue > 0 {
 		existing.TotalValue = req.TotalValue
+	}
+	if req.Jurisdiction != "" {
+		j, err := domain.NormalizeJurisdiction(req.Jurisdiction)
+		if err != nil {
+			writeCoded(w, http.StatusBadRequest, "invalid_jurisdiction", err.Error())
+			return
+		}
+		existing.Jurisdiction = j
+	}
+	if req.TemplateID != "" {
+		existing.TemplateID = req.TemplateID
+	}
+	if req.AutoRenew != nil {
+		existing.AutoRenew = *req.AutoRenew
+	}
+	if req.RenewalNoticeDays != nil {
+		if err := domain.ValidateRenewalNotice(req.RenewalNoticeDays); err != nil {
+			writeCoded(w, http.StatusBadRequest, "invalid_renewal_notice_days", err.Error())
+			return
+		}
+		existing.RenewalNoticeDays = req.RenewalNoticeDays
 	}
 
 	if err := h.store.UpdateContract(r.Context(), existing, req.ChangeSummary, auditOf(r, principalID)); err != nil {
@@ -334,6 +390,22 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "signed_by is required")
 		return
 	}
+	if req.SignatoryPrincipalID == "" {
+		writeCoded(w, http.StatusBadRequest, "signatory_required",
+			"signatory_principal_id is required: execution is refused without a named signatory whose authority can be checked")
+		return
+	}
+
+	hash, err := domain.NormalizeDocumentHash(req.DocumentHash)
+	if err != nil {
+		writeCoded(w, http.StatusBadRequest, "invalid_document_hash", err.Error())
+		return
+	}
+	if hash != "" && (req.DocumentVaultID == nil || *req.DocumentVaultID == "") {
+		writeCoded(w, http.StatusBadRequest, "document_hash_needs_vault", domain.ErrDocumentHashNeedsVault.Error())
+		return
+	}
+	req.DocumentHash = hash
 
 	existing, err := h.store.GetContract(r.Context(), id)
 	if err != nil {
@@ -347,6 +419,23 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionContractRecordExec); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+
+	// Wrong status and unsent signature keep their own 409s; the gate then
+	// judges deviations and signing authority.
+	if existing.Status != domain.ContractStatusApproved {
+		h.writeLifecycleErr(w, "failed to record contract execution", domain.ErrWrongLifecycleStatus)
+		return
+	}
+	if existing.SignatureStatus != domain.SignatureStatusSent && existing.SignatureStatus != domain.SignatureStatusPartiallySigned {
+		h.writeLifecycleErr(w, "failed to record contract execution", domain.ErrSignatureNotSent)
+		return
+	}
+	if gate := h.evaluateGate(r.Context(), existing, gateInput{
+		Signatory: req.SignatoryPrincipalID, DocumentHash: req.DocumentHash, Principal: principalID,
+	}); !gate.Ready {
+		writeGateRefusal(w, gate)
 		return
 	}
 
@@ -385,6 +474,10 @@ func (h *Handler) AmendContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.requireVariation {
+		writeCoded(w, http.StatusUnprocessableEntity, "variation_required", domain.ErrDirectAmendRefused.Error())
+		return
+	}
 	req.AmendedBy = principalID
 	c, err := h.store.AmendContract(r.Context(), id, &req, auditOf(r, principalID))
 	if err != nil {
@@ -546,6 +639,20 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
 	case errors.Is(err, domain.ErrSignatureNotSent):
 		writeError(w, http.StatusConflict, domain.ErrSignatureNotSent.Error())
+	case errors.Is(err, domain.ErrDeviationsUncleared):
+		writeCoded(w, http.StatusUnprocessableEntity, "execution_blocked", domain.ErrDeviationsUncleared.Error())
+	case errors.Is(err, domain.ErrDeviationNotFound):
+		writeError(w, http.StatusNotFound, domain.ErrDeviationNotFound.Error())
+	case errors.Is(err, domain.ErrDeviationNotDecidable), errors.Is(err, domain.ErrDeviationContractStatus):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrDeviationSelfDecision), errors.Is(err, domain.ErrDeviationWithdrawNotRaiser):
+		writeError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, domain.ErrVariationNotFound):
+		writeError(w, http.StatusNotFound, domain.ErrVariationNotFound.Error())
+	case errors.Is(err, domain.ErrVariationNotDecidable), errors.Is(err, domain.ErrVariationContractStatus), errors.Is(err, domain.ErrVariationStale):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrVariationSelfDecision), errors.Is(err, domain.ErrVariationWithdrawNotProposer):
+		writeError(w, http.StatusForbidden, err.Error())
 	default:
 		h.logger.Error(what, zap.Error(err))
 		writeError(w, http.StatusInternalServerError, what)

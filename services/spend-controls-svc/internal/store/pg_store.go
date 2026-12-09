@@ -508,6 +508,17 @@ func nullIfEmpty(s string) any {
 // which is what a replay needs; otherwise it resolves the active policy for the
 // entity and category.
 func findPolicyForUpdateTx(ctx context.Context, tx pgx.Tx, tenantID, legalEntityID, category, policyID string) (*domain.SpendPolicy, error) {
+	return findPolicyTx(ctx, tx, tenantID, legalEntityID, category, policyID, true)
+}
+
+// findPolicyTx reads the governing policy. lock=true takes the row lock a
+// recording check needs; a preview reads without it so it never blocks (or is
+// blocked by) a real check.
+func findPolicyTx(ctx context.Context, tx pgx.Tx, tenantID, legalEntityID, category, policyID string, lock bool) (*domain.SpendPolicy, error) {
+	forUpdate := ""
+	if lock {
+		forUpdate = " FOR UPDATE"
+	}
 	var (
 		p    domain.SpendPolicy
 		row  pgx.Row
@@ -518,15 +529,14 @@ func findPolicyForUpdateTx(ctx context.Context, tx pgx.Tx, tenantID, legalEntity
 
 	if policyID != "" {
 		row = tx.QueryRow(ctx, `SELECT `+cols+`
-			FROM spend_policies WHERE tenant_id = $1 AND spend_policy_id = $2 FOR UPDATE`,
+			FROM spend_policies WHERE tenant_id = $1 AND spend_policy_id = $2`+forUpdate,
 			tenantID, policyID)
 	} else {
 		row = tx.QueryRow(ctx, `SELECT `+cols+`
 			FROM spend_policies
 			WHERE tenant_id = $1 AND legal_entity_id = $2 AND category = $3 AND active_flag = TRUE
 			ORDER BY created_at DESC
-			LIMIT 1
-			FOR UPDATE`,
+			LIMIT 1`+forUpdate,
 			tenantID, legalEntityID, category)
 	}
 
@@ -615,4 +625,50 @@ func (s *PgStore) ListConsumptions(ctx context.Context, legalEntityID, spendPoli
 		return nil, err
 	}
 	return out, nil
+}
+
+// PreviewSpend answers what EvaluateSpend would decide for the same input, and
+// records nothing: no consumption row, no outbox event, no row lock. It does
+// not consult prior decisions by correlation id either: a preview is a
+// question about the current position, not a replay.
+func (s *PgStore) PreviewSpend(ctx context.Context, in domain.SpendEvaluation) (*domain.SpendDecision, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return nil, domain.ErrTenantMissing
+	}
+	decision := &domain.SpendDecision{}
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		policy, err := findPolicyTx(ctx, tx, tenantID, in.LegalEntityID, in.Category, "", false)
+		if err != nil {
+			return err
+		}
+		if policy == nil {
+			decision.Outcome, decision.Basis, decision.ProjectedTotal = "ALLOWED", "no_policy_configured", in.Amount
+			return nil
+		}
+		decision.Policy = policy
+		if policy.CurrencyCode != in.CurrencyCode {
+			return domain.ErrCurrencyMismatch
+		}
+		var prior float64
+		if policy.Period != "PER_TRANSACTION" {
+			if err := tx.QueryRow(ctx, sumConsumptionSQL,
+				tenantID, policy.SpendPolicyID, in.CurrencyCode, periodStart(policy.Period),
+			).Scan(&prior); err != nil {
+				return err
+			}
+		}
+		decision.PriorConsumption = prior
+		decision.ProjectedTotal = prior + in.Amount
+		if decision.ProjectedTotal > policy.ThresholdAmount {
+			decision.Outcome, decision.Basis = "BLOCKED", "threshold_exceeded"
+		} else {
+			decision.Outcome, decision.Basis = "ALLOWED", "within_threshold"
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decision, nil
 }

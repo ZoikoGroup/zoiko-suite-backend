@@ -321,8 +321,9 @@ type HandoffRequest struct {
 }
 
 type Attempt struct {
-	AttemptID string
-	Status    string
+	AttemptID         string
+	Status            string
+	ProviderRequestID string
 }
 
 // ErrRefused is a definitive refusal by Banking before any attempt exists (4xx): nothing reached

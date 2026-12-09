@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -47,6 +48,8 @@ type Store interface {
 	CreateRequest(ctx context.Context, tenantID string, req domain.CreateRightsRequestRequest, principalID string, idem *Idem) (*domain.RightsRequest, *domain.IdempotencyRecord, error)
 	FindRequest(ctx context.Context, requestID string) (*domain.RightsRequest, error)
 	ListRequestsBySubject(ctx context.Context, subjectRef string) ([]domain.RightsRequest, error)
+	ListRegister(ctx context.Context, f domain.RegisterFilter) (*domain.RegisterPage, error)
+	SummariseRegister(ctx context.Context, now time.Time) (*domain.RegisterSummary, error)
 
 	RecordIdentityVerification(ctx context.Context, requestID string, req domain.RecordIdentityVerificationRequest, principalID string, idem *Idem) (*IdentityResult, *domain.IdempotencyRecord, error)
 	AttachDiscoveryManifest(ctx context.Context, requestID string, req domain.AttachDiscoveryManifestRequest, principalID string, idem *Idem) (*ManifestResult, *domain.IdempotencyRecord, error)
@@ -184,11 +187,17 @@ const requestColumns = `
 	created_at, created_by_principal_id, closed_at`
 
 func scanRequest(row pgx.Row) (*domain.RightsRequest, error) {
+	return scanRequestWith(row)
+}
+
+// scanRequestWith scans the request columns followed by any extra destinations.
+func scanRequestWith(row pgx.Row, extra ...any) (*domain.RightsRequest, error) {
 	r := &domain.RightsRequest{}
 	var outcome *string
-	err := row.Scan(&r.RequestID, &r.TenantID, &r.SubjectRef, &r.RightFamily, &nullString{&r.Jurisdiction}, &nullString{&r.RequesterRef}, &nullString{&r.SubmittedVia},
+	dests := []any{&r.RequestID, &r.TenantID, &r.SubjectRef, &r.RightFamily, &nullString{&r.Jurisdiction}, &nullString{&r.RequesterRef}, &nullString{&r.SubmittedVia},
 		&r.Status, &r.IdentityVerified, &outcome, &r.ResponseEvidenceHash, &r.ResponsePackageVersion, &r.WFCProcessRef,
-		&r.CreatedAt, &r.CreatedByPrincipalID, &r.ClosedAt)
+		&r.CreatedAt, &r.CreatedByPrincipalID, &r.ClosedAt}
+	err := row.Scan(append(dests, extra...)...)
 	if err != nil {
 		return nil, err
 	}

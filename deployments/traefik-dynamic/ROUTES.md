@@ -81,6 +81,7 @@
 | `/payment-run-svc` | payment-run-svc | 8161 | 8161 |
 | `/payment-status-svc` | payment-status-svc | 8163 | 8163 |
 | `/payroll-exceptions-svc` | payroll-exceptions-svc | 8114 | 8114 |
+| `/workforce-console-svc` | workforce-console-svc | 8193 | 8193 |
 | `/payroll-run-svc` | payroll-run-svc | 8110 | 8110 |
 | `/payroll-tax-svc` | payroll-tax-svc | 8113 | 8113 |
 | `/performance-review-svc` | performance-review-svc | 8139 | 8139 |

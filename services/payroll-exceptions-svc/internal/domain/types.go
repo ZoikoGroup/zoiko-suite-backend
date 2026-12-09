@@ -15,6 +15,9 @@ type PayrollException struct {
 	ResolutionNotes *string    `json:"resolution_notes,omitempty"`
 	ResolvedBy      *string    `json:"resolved_by,omitempty"`
 	ResolvedAt      *time.Time `json:"resolved_at,omitempty"`
+	Assignee        *string    `json:"assignee,omitempty"`
+	DueAt           *time.Time `json:"due_at,omitempty"`
+	EvidenceRef     *string    `json:"evidence_ref,omitempty"`
 	CorrelationID   string     `json:"correlation_id"`
 	CreatedAt       time.Time  `json:"created_at"`
 }
@@ -27,11 +30,22 @@ type RaiseExceptionRequest struct {
 	Description   string  `json:"description"`
 	DetailsJSON   string  `json:"details_json,omitempty"`
 	CorrelationID string  `json:"correlation_id"`
+	// Optional triage fields; see AssignExceptionRequest.
+	Assignee string `json:"assignee,omitempty"`
+	DueAt    string `json:"due_at,omitempty"` // YYYY-MM-DD or RFC 3339
 }
 
 type ResolveExceptionRequest struct {
 	ResolutionNotes string `json:"resolution_notes"`
 	Status          string `json:"status"` // RESOLVED or WAIVED
+	// EvidenceRef points at the evidence behind the decision (a document or ticket reference).
+	EvidenceRef string `json:"evidence_ref,omitempty"`
+}
+
+// AssignExceptionRequest sets who owns an open exception and its deadline.
+type AssignExceptionRequest struct {
+	Assignee string `json:"assignee"`
+	DueAt    string `json:"due_at,omitempty"` // YYYY-MM-DD or RFC 3339
 }
 
 type ReleaseBlockerSummary struct {

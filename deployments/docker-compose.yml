@@ -131,6 +131,7 @@ services:
       - ../services/org-structure-svc/deployments/migrations:/migrations/org-structure:ro
       - ../services/offboarding-severance-svc/deployments/migrations:/migrations/offboarding-severance:ro
       - ../services/workforce-compliance-svc/deployments/migrations:/migrations/workforce-compliance:ro
+      - ../services/workforce-console-svc/deployments/migrations:/migrations/workforce-console:ro
       - ../services/contract-lifecycle-svc/deployments/migrations:/migrations/contract-lifecycle:ro
       - ../services/clause-template-svc/deployments/migrations:/migrations/clause-template:ro
       - ../services/obligation-tracking-svc/deployments/migrations:/migrations/obligation-tracking:ro
@@ -1301,7 +1302,7 @@ services:
       # the missing half: without a Reader subscribed to a topic, no event on
       # it is ever received regardless of how generic the handler is.
       # Blocks 6-10 topics added 2026-11-02: 20 services' events never reached the audit store.
-      KAFKA_TOPICS: "zoiko.access-control.events,zoiko.accounts-payable.events,zoiko.accounts-receivable.events,zoiko.ai-governance.events,zoiko.anomaly-detection.events,zoiko.asset.events,zoiko.authorization.events,zoiko.bank-reconciliation.events,zoiko.banking.connector.events,zoiko.benefits.events,zoiko.board-resolutions.events,zoiko.capability-registry.events,zoiko.clause.events,zoiko.close.events,zoiko.comments-collaboration.events,zoiko.commercial-account.events,zoiko.compensation.events,zoiko.compliance-risk-scoring.events,zoiko.compliance-status.events,zoiko.compliance.events,zoiko.configuration.events,zoiko.connectivity.api.bridge.events,zoiko.consolidation.events,zoiko.contract.events,zoiko.corporate-actions.events,zoiko.corporate-tax.events,zoiko.counterparty.events,zoiko.decision-support.events,zoiko.delegated-authority.events,zoiko.employee.events,zoiko.entity.events,zoiko.esignature.integration.events,zoiko.evidence-requirements.events,zoiko.evidence.events,zoiko.exception-escalation.events,zoiko.expense-claim.events,zoiko.external.data.feed.events,zoiko.filing-prep.events,zoiko.filing-tracker.events,zoiko.financial-control.events,zoiko.forecasting.events,zoiko.general-ledger.events,zoiko.goods-service-receipt.events,zoiko.governance.events,zoiko.hris.connector.events,zoiko.identity.events,zoiko.intercompany.events,zoiko.inventory.events,zoiko.invoice-approval.events,zoiko.jurisdiction.events,zoiko.kill-switch-registry.events,zoiko.leaveabsence.events,zoiko.metric-registry.events,zoiko.migration-integrity.events,zoiko.notification.events,zoiko.obligation-tracking.events,zoiko.obligations.events,zoiko.offboarding.events,zoiko.orgstructure.events,zoiko.payable-open-item.events,zoiko.payee-banking-identity.events,zoiko.payment-authorization.events,zoiko.payment-initiation.events,zoiko.payment-proposal.events,zoiko.payment-run.events,zoiko.payment-status.events,zoiko.payroll.events,zoiko.payrollexceptions.events,zoiko.payrolltax.events,zoiko.performance-review.events,zoiko.policy.events,zoiko.privacy-consent.events,zoiko.privacy-decision.events,zoiko.privacy-purpose-registry.events,zoiko.privacy-rights.events,zoiko.privacy-transfer.events,zoiko.procurement-workflow.events,zoiko.project.events,zoiko.purchase-order.events,zoiko.purchase-request.events,zoiko.reconciliation-intelligence.events,zoiko.reporting-orchestration.events,zoiko.retention-registry.events,zoiko.secretvault.events,zoiko.source-authority.events,zoiko.spend-controls.events,zoiko.supplier-financial-profile.events,zoiko.supplier-recovery.events,zoiko.tax-determination.events,zoiko.tax-rules.events,zoiko.tax.authority.interface.events,zoiko.treasury.events,zoiko.vat-gst.events,zoiko.vendor-due-diligence.events,zoiko.withholding-tax.events,zoiko.workflow.events"
+      KAFKA_TOPICS: "zoiko.access-control.events,zoiko.accounts-payable.events,zoiko.accounts-receivable.events,zoiko.ai-governance.events,zoiko.anomaly-detection.events,zoiko.asset.events,zoiko.authorization.events,zoiko.bank-reconciliation.events,zoiko.banking.connector.events,zoiko.benefits.events,zoiko.board-resolutions.events,zoiko.capability-registry.events,zoiko.clause.events,zoiko.close.events,zoiko.comments-collaboration.events,zoiko.commercial-account.events,zoiko.compensation.events,zoiko.compliance-risk-scoring.events,zoiko.compliance-status.events,zoiko.compliance.events,zoiko.configuration.events,zoiko.connectivity.api.bridge.events,zoiko.consolidation.events,zoiko.contract.events,zoiko.corporate-actions.events,zoiko.corporate-tax.events,zoiko.counterparty.events,zoiko.decision-support.events,zoiko.delegated-authority.events,zoiko.employee.events,zoiko.entity.events,zoiko.esignature.integration.events,zoiko.evidence-requirements.events,zoiko.evidence.events,zoiko.exception-escalation.events,zoiko.expense-claim.events,zoiko.external.data.feed.events,zoiko.filing-prep.events,zoiko.filing-tracker.events,zoiko.financial-control.events,zoiko.forecasting.events,zoiko.general-ledger.events,zoiko.goods-service-receipt.events,zoiko.governance.events,zoiko.hris.connector.events,zoiko.identity.events,zoiko.intercompany.events,zoiko.inventory.events,zoiko.invoice-approval.events,zoiko.jurisdiction.events,zoiko.kill-switch-registry.events,zoiko.leaveabsence.events,zoiko.metric-registry.events,zoiko.migration-integrity.events,zoiko.notification.events,zoiko.obligation-tracking.events,zoiko.obligations.events,zoiko.offboarding.events,zoiko.orgstructure.events,zoiko.payable-open-item.events,zoiko.payee-banking-identity.events,zoiko.payment-authorization.events,zoiko.payment-initiation.events,zoiko.payment-proposal.events,zoiko.payment-run.events,zoiko.payment-status.events,zoiko.payroll.events,zoiko.payrollexceptions.events,zoiko.payrolltax.events,zoiko.performance-review.events,zoiko.policy.events,zoiko.privacy-consent.events,zoiko.privacy-decision.events,zoiko.privacy-purpose-registry.events,zoiko.privacy-rights.events,zoiko.privacy-transfer.events,zoiko.procurement-workflow.events,zoiko.project.events,zoiko.purchase-order.events,zoiko.purchase-request.events,zoiko.reconciliation-intelligence.events,zoiko.reporting-orchestration.events,zoiko.retention-registry.events,zoiko.secretvault.events,zoiko.source-authority.events,zoiko.spend-controls.events,zoiko.supplier-financial-profile.events,zoiko.supplier-recovery.events,zoiko.tax-determination.events,zoiko.tax-rules.events,zoiko.tax.authority.interface.events,zoiko.treasury.events,zoiko.vat-gst.events,zoiko.vendor-due-diligence.events,zoiko.withholding-tax.events,zoiko.workflow.events,zoiko.workforce-console.events"
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
     depends_on:
       postgres:
@@ -4206,6 +4207,10 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.payroll.events"
       EMPLOYEE_MASTER_URL: "http://employee-master-svc:8108"
+      # HR to Payroll handoff (J06): consumes handoff requests from the register's event topic and answers
+      # them over HTTP as this service's own identity (WORKFORCE_HANDOFF_ACKNOWLEDGE, see seed-demo-rbac.ps1).
+      WORKFORCE_CONSOLE_URL: "http://workforce-console-svc:8193"
+      WORKFORCE_HANDOFF_TOPIC: "zoiko.workforce-console.events"
       EMPLOYMENT_CONTRACTS_URL: "http://employment-contracts-svc:8109"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
     depends_on:
@@ -4373,6 +4378,53 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "/healthcheck", "http://localhost:8114/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: on-failure
+
+  workforce-console-svc:
+    build:
+      context: ../services/workforce-console-svc
+      dockerfile: Dockerfile
+    container_name: workforce-console-svc
+    mem_limit: 256m
+    cpus: "0.5"
+    ports:
+      - "8193:8193"
+    environment:
+      PORT: "8193"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: workforce_console
+      DB_USER: zoiko_app
+      DB_PASSWORD: zoiko_app_password
+      DB_SSLMODE: disable
+      KAFKA_BROKERS: "kafka:9094"
+      KAFKA_EVENTS_TOPIC: "zoiko.workforce-console.events"
+      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # Mandatory onboarding prerequisite (AT-10, D04): identity and eligibility is read here.
+      COMPLIANCE_SERVICE_URL: "http://workforce-compliance-svc:8118"
+      ELIGIBILITY_PRINCIPAL_ID: "workforce-console-svc"
+      # In-app notices (F11) and the escalation of undecided leave (owner decisions, 7 Dec 2026):
+      # two working days before the start, to ONE HR contact. The tenant and contact below are
+      # the DEMO tenant and the demo HR director; set your own per environment. Leave them empty
+      # to switch the escalation off (the service logs that it is off).
+      NOTIFICATION_SERVICE_URL: "http://notification-svc:8133"
+      LEAVE_SERVICE_URL: "http://leave-absence-svc:8115"
+      ESCALATION_TENANT_ID: "11111111-1111-1111-1111-111111111111"
+      ESCALATION_PRINCIPAL_ID: "77777777-7777-7777-7777-777777777777"
+      ESCALATION_WORKING_DAYS: "2"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      authorization-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/healthcheck", "http://localhost:8193/healthz"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -6064,6 +6116,8 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.payment-initiation.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # Required, no default: the outbox stamps every event with the residency region (ZS-EVENT-001 section 4).
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -6111,6 +6165,8 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.payment-status.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # Required, no default: the outbox stamps every event with the residency region (ZS-EVENT-001 section 4).
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       WEBHOOK_SHARED_SECRET: "${WEBHOOK_SHARED_SECRET:-}"
     depends_on:
       postgres:

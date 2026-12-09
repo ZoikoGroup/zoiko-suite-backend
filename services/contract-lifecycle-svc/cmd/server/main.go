@@ -20,6 +20,10 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/config"
 	svcenvelope "zoiko.io/contract-lifecycle-svc/internal/envelope"
 	"zoiko.io/contract-lifecycle-svc/internal/events"
+	"zoiko.io/contract-lifecycle-svc/internal/expiry"
+	"zoiko.io/contract-lifecycle-svc/internal/esign"
+	"zoiko.io/contract-lifecycle-svc/internal/obligations"
+	"zoiko.io/contract-lifecycle-svc/internal/purchaseorders"
 	"zoiko.io/contract-lifecycle-svc/internal/governancelog"
 	"zoiko.io/contract-lifecycle-svc/internal/handler"
 	"zoiko.io/contract-lifecycle-svc/internal/health"
@@ -97,7 +101,12 @@ func main() {
 			zap.String("url", cfg.GovernanceLogURL))
 	}
 
-	h := handler.New(pgStore, authzClient, governanceLogClient, logger)
+	h := handler.New(pgStore, authzClient, governanceLogClient, logger).
+		WithSignerAuthority(authzClient, cfg.SignerRequireAuthorityLimit).
+		WithSignatureEvidence(esign.NewClient(cfg.ESignatureServiceURL), cfg.RequireCompletedSignature).
+		WithObligations(obligations.NewClient(cfg.ObligationServiceURL)).
+		WithPurchaseOrders(purchaseorders.NewClient(cfg.PurchaseOrderServiceURL)).
+		WithRequireApprovedVariation(cfg.RequireApprovedVariation)
 
 	// Transactional outbox relay: delivers the events each store write
 	// committed into outbox_events, retrying until Kafka accepts them.
@@ -105,6 +114,8 @@ func main() {
 	defer stopRelay()
 	if pool != nil {
 		go outbox.NewRelay(pool, publisher, 1500*time.Millisecond, 50, logger).Start(relayCtx)
+		// Moves EFFECTIVE, non-renewing contracts past their end date to EXPIRED.
+		go expiry.New(pgStore, logger).Run(relayCtx)
 	}
 
 	r := chi.NewRouter()

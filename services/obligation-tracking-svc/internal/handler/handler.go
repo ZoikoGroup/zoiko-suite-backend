@@ -90,6 +90,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/obligations", func(r chi.Router) {
 		r.Post("/", h.CreateObligation)
 		r.Get("/", h.ListObligations)
+		r.Get("/summary", h.ObligationSummary)
+		r.Get("/rollup", h.ObligationRollup)
 		r.Get("/{id}", h.GetObligation)
 		r.Put("/{id}", h.UpdateObligation)
 		r.Post("/{id}/validate", h.ValidateExtractedObligation)
@@ -174,25 +176,6 @@ func (h *Handler) GetObligation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, o)
-}
-
-func (h *Handler) ListObligations(w http.ResponseWriter, r *http.Request) {
-	// Read routes require an authenticated principal — previously unguarded.
-	if _, ok := h.requirePrincipal(w, r); !ok {
-		return
-	}
-	legalEntityID := r.URL.Query().Get("legal_entity_id")
-	status := r.URL.Query().Get("status")
-	sourceType := r.URL.Query().Get("source_type")
-	obligations, err := h.store.ListObligations(r.Context(), legalEntityID, status, sourceType)
-	if err != nil {
-		h.writeLifecycleErr(w, "failed to list obligations", err)
-		return
-	}
-	if obligations == nil {
-		obligations = []domain.Obligation{}
-	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"obligations": obligations, "total": len(obligations)})
 }
 
 func (h *Handler) UpdateObligation(w http.ResponseWriter, r *http.Request) {

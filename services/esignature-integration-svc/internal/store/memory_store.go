@@ -73,6 +73,20 @@ func (m *MemoryStore) ListEnvelopes(ctx context.Context, legalEntityID string) (
 	return res, nil
 }
 
+// ListEnvelopesByContract is scoped to the caller's tenant.
+func (m *MemoryStore) ListEnvelopesByContract(ctx context.Context, contractID string) ([]domain.SignatureEnvelope, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	tenantID := middleware.GetTenantID(ctx)
+	res := make([]domain.SignatureEnvelope, 0)
+	for _, env := range m.envelopes {
+		if env.TenantID == tenantID && env.ContractID == contractID {
+			res = append(res, *env)
+		}
+	}
+	return res, nil
+}
+
 // UpdateEnvelopeStatus is scoped to the caller's tenant — the most
 // serious hole in this service. Unscoped, any caller holding another
 // tenant's envelope_id could mark that tenant's document signed or

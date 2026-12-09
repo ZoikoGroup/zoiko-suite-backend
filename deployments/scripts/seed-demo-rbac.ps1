@@ -1265,6 +1265,75 @@ $BUNDLES = @(
         Code    = "KMS_TOKENIZE"
         Service = "key-management-svc"
         Actions = @("TOKEN_CREATE")
+    },
+    @{
+        # payroll-run-svc: the run lifecycle the Payroll Console drives. Copied
+        # from the action* constants in payroll-run-svc/internal/handler/handler.go.
+        Code    = "PAYROLL_RUN_CONSOLE"
+        Service = "payroll-run-svc"
+        Actions = @("PAYROLL_RUN_VIEW", "PAYROLL_RUN_CREATE", "PAYROLL_RUN_CALCULATE", "PAYROLL_RUN_FINALIZE")
+    },
+    @{
+        # The console's payroll reads (compensation, benefits, tax profile) and
+        # payroll-exceptions-svc's triage. Resolve and waive stay maker-checker in
+        # the service: the raiser cannot resolve their own exception.
+        Code    = "PAYROLL_READ_CONSOLE"
+        Service = "payroll-exceptions-svc"
+        Actions = @("COMPENSATION_VIEW", "BENEFITS_VIEW", "TAX_PROFILE_VIEW",
+                    "EXCEPTION_VIEW", "EXCEPTION_RAISE", "EXCEPTION_RESOLVE", "EXCEPTION_WAIVE")
+    },
+    @{
+        # payroll-run-svc WFP-04/07: promote a run to a result and take its payment
+        # instructions to Banking. The service still refuses the preparer, and the
+        # principal who received the result, approving an instruction.
+        # WFP_RULE_MANIFEST_REGISTER and WFP_SOURCE_TRUST_MANAGE are deliberately
+        # NOT here: who may register payroll rules is an owner decision.
+        Code    = "WFP_PAYMENT_CONSOLE"
+        Service = "payroll-run-svc"
+        Actions = @("WFP_VIEW", "WFP_RESULT_VIEW", "WFP_RESULT_SUBMIT", "WFP_RUN_REF_REGISTER",
+                    "WFP_PAYMENT_VIEW", "WFP_PAYMENT_CREATE", "WFP_PAYMENT_VALIDATE", "WFP_PAYMENT_APPROVE",
+                    "WFP_PAYMENT_APPROVE_HIGHVALUE", "WFP_PAYMENT_SUBMIT", "WFP_BANKING_VIEW", "WFP_CLOSE_GATE_VIEW")
+    },
+    @{
+        # payroll-run-svc WFP reconciliation. Certify stays a second person in the service.
+        Code    = "WFP_RECON_CONSOLE"
+        Service = "payroll-run-svc"
+        Actions = @("WFP_RECON_VIEW", "WFP_RECON_RUN", "WFP_RECON_ASSIGN", "WFP_RECON_CERTIFY", "WFP_RECON_WAIVE")
+    },
+    @{
+        # payment-status-svc: read where a payroll payment stands after hand-off
+        # (the console's Settlement column). Read only.
+        Code    = "PAYMENT_STATUS_CONSOLE"
+        Service = "payment-status-svc"
+        Actions = @("PAYMENT_STATUS_READ")
+    },
+    @{
+        # workforce-console-svc (HR & Workforce register, ZS-PP-HR-020-R). Working an
+        # action: read, register, assign and move it through IN_PROGRESS, WAITING_REVIEW
+        # and BLOCKED. The service refuses a verifier who is the actor that submitted
+        # the action for review, whatever either principal holds.
+        Code    = "WORKFORCE_CONSOLE_OPERATOR"
+        Service = "workforce-console-svc"
+        Actions = @("WORKFORCE_ACTION_VIEW", "WORKFORCE_ACTION_REGISTER", "WORKFORCE_ACTION_ASSIGN",
+                    "WORKFORCE_ACTION_TRANSITION")
+    },
+    @{
+        # Closing an action is a separate grant from working it: independent completion
+        # and cancellation. WORKFORCE_ACTION_VIEW_PRIVILEGED (unredacted PRIVILEGED
+        # records) is deliberately NOT here: who may read privileged HR content is an
+        # owner decision, so those fields stay redacted until it is granted.
+        Code    = "WORKFORCE_CONSOLE_VERIFIER"
+        Service = "workforce-console-svc"
+        Actions = @("WORKFORCE_ACTION_VERIFY", "WORKFORCE_ACTION_CANCEL")
+    },
+    @{
+        # HR to Payroll handoff (J06, owner decision D01): asking for a handoff of a
+        # completed action, seeing it, and retrying a rejected one. Answering it
+        # (WORKFORCE_HANDOFF_ACKNOWLEDGE) is deliberately NOT here: it belongs to the
+        # consumer's service identity, see $SERVICE_PRINCIPAL_ROLES below.
+        Code    = "WORKFORCE_HANDOFF_OPERATOR"
+        Service = "workforce-console-svc"
+        Actions = @("WORKFORCE_HANDOFF_VIEW", "WORKFORCE_HANDOFF_CREATE")
     }
 )
 
@@ -2388,7 +2457,38 @@ $TOKENIZATION_ROLES = @(
     }
 )
 
-foreach ($r in $TOKENIZATION_ROLES) {
+# Service identities that answer another service's request. Same shape as the token
+# roles above: one narrow role per service principal, on the demo legal entity only.
+#
+#   WORKFORCE_HANDOFF_CONSUMER -> payroll-run-svc
+#       WORKFORCE_HANDOFF_ACKNOWLEDGE answers an HR to Payroll handoff (J06, AT-14) as
+#       Payroll's own identity; HR staff who request a handoff cannot. And
+#       WFP_FINANCIAL_PROFILE_VIEW, which the worker-context check the answer rests on
+#       needs at employee-master-svc. Read only: Payroll changes no HR record.
+$HANDOFF_CONSUMER_ID = "payroll-run-svc"
+$SERVICE_PRINCIPAL_ROLES = $TOKENIZATION_ROLES + @(
+    @{
+        RoleId     = "5eed0000-0000-4000-8000-00000000a021"
+        Code       = "WORKFORCE_HANDOFF_CONSUMER"
+        Name       = "Payroll answer to HR workforce handoffs"
+        Principal  = $HANDOFF_CONSUMER_ID
+        BundleCode = "WORKFORCE_HANDOFF_ACK"
+        Actions    = @("WORKFORCE_HANDOFF_ACKNOWLEDGE", "WFP_FINANCIAL_PROFILE_VIEW")
+    },
+    @{
+        # workforce-console-svc's own identity sends the register's in-app notices
+        # (a rejected handoff tells whoever requested it; an undecided leave request
+        # tells the configured HR contact). It may send, and nothing else.
+        RoleId     = "5eed0000-0000-4000-8000-00000000a022"
+        Code       = "WORKFORCE_NOTIFIER"
+        Name       = "HR register in-app notifications"
+        Principal  = "workforce-console-svc"
+        BundleCode = "WORKFORCE_NOTIFY"
+        Actions    = @("NOTIFICATION_SEND")
+    }
+)
+
+foreach ($r in $SERVICE_PRINCIPAL_ROLES) {
     $roleMissing = @()
     foreach ($action in $r.Actions) {
         $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
@@ -2425,8 +2525,8 @@ foreach ($r in $TOKENIZATION_ROLES) {
     Add-Ref05Assignment -PrincipalId $r.Principal -RoleId $r.RoleId -Scope $LEGAL_ENTITY -Label "legal entity"
 }
 
-Write-Host "Verifying token-vault grants:" -ForegroundColor Cyan
-foreach ($r in $TOKENIZATION_ROLES) {
+Write-Host "Verifying service-principal grants (token vault, workforce handoff):" -ForegroundColor Cyan
+foreach ($r in $SERVICE_PRINCIPAL_ROLES) {
     foreach ($action in $r.Actions) {
         $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
             principal_id = $r.Principal; legal_entity_id = $LEGAL_ENTITY; action_type = $action
@@ -2457,6 +2557,19 @@ foreach ($p in @($PRINCIPAL_ID, $APPROVER_ID)) {
         } else {
             Write-Host "     $p does not hold TOKEN_DETOKENIZE on $scope ($outcome)" -ForegroundColor Green
         }
+    }
+}
+
+# Separate powers: the people who ask for a handoff must not be able to answer it.
+foreach ($p in @($PRINCIPAL_ID, $APPROVER_ID)) {
+    $outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{
+        principal_id = $p; legal_entity_id = $LEGAL_ENTITY; action_type = "WORKFORCE_HANDOFF_ACKNOWLEDGE"
+    }).body.decision_outcome
+    if ($outcome -eq "GRANTED") {
+        $failed += "$p unexpectedly holds WORKFORCE_HANDOFF_ACKNOWLEDGE on $LEGAL_ENTITY"
+        Write-Host "     $p holds WORKFORCE_HANDOFF_ACKNOWLEDGE -- HR must not answer its own handoff" -ForegroundColor Red
+    } else {
+        Write-Host "     $p does not hold WORKFORCE_HANDOFF_ACKNOWLEDGE ($outcome)" -ForegroundColor Green
     }
 }
 

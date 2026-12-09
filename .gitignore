@@ -69,3 +69,6 @@ deployments/public-ai-releases/
 
 # jurisdiction-rules-svc dev pack-signing key, written by the e2e (never commit a key)
 deployments/jurisdiction/dev-keys/
+
+# Local state of the payroll e2e harness (ids of demo records it created)
+deployments/scripts/e2e-payroll.state.json

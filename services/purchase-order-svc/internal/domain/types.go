@@ -104,6 +104,8 @@ type PurchaseOrder struct {
 	TenantID          string      `json:"tenant_id"`
 	LegalEntityID     string      `json:"legal_entity_id"`
 	PurchaseRequestID *string     `json:"purchase_request_id,omitempty"`
+	// ContractID is the contract this order is placed under, when there is one.
+	ContractID      *string     `json:"contract_id,omitempty"`
 	VendorProfileID   *string     `json:"vendor_profile_id,omitempty"`
 	SupplierRef       *string     `json:"supplier_ref,omitempty"`
 	PONumber          string      `json:"po_number"`
@@ -293,6 +295,7 @@ type CreateDraftRequest struct {
 	TenantID             string      `json:"tenant_id,omitempty"`
 	LegalEntityID        string      `json:"legal_entity_id"`
 	PurchaseRequestID    *string     `json:"purchase_request_id,omitempty"`
+	ContractID           *string     `json:"contract_id,omitempty"`
 	SupplierRef          string      `json:"supplier_ref"`
 	CurrencyCode         string      `json:"currency_code"`
 	CorrelationID        string      `json:"correlation_id"`
@@ -309,6 +312,7 @@ type IssueOrderRequest struct {
 	TenantID             string      `json:"tenant_id"`
 	LegalEntityID        string      `json:"legal_entity_id"`
 	PurchaseRequestID    *string     `json:"purchase_request_id,omitempty"`
+	ContractID           *string     `json:"contract_id,omitempty"`
 	VendorProfileID      *string     `json:"vendor_profile_id,omitempty"`
 	SupplierRef          string      `json:"supplier_ref,omitempty"`
 	TotalAmount          float64     `json:"total_amount"`
@@ -346,6 +350,13 @@ type ListOrdersFilter struct {
 	TenantID      string
 	LegalEntityID string
 	Status        string
+	// PurchaseRequestIDs keeps only orders raised from one of these requisitions
+	// (empty = no filter). Lets a requisition register read the PO state of a
+	// whole page in one call instead of one call per row.
+	PurchaseRequestIDs []string
+	// ContractIDs keeps only orders placed under one of these contracts (empty =
+	// no filter).
+	ContractIDs []string
 }
 
 // ── material change ──────────────────────────────────────────────────────────
@@ -432,6 +443,12 @@ var (
 	ErrPurchaseRequestNotApproved        = errorString("referenced purchase request is not APPROVED")
 	ErrPurchaseRequestMismatch           = errorString("referenced purchase request belongs to a different tenant or legal entity")
 	ErrPurchaseRequestServiceUnavailable = errorString("purchase-request-svc unavailable")
+
+	// Contract verification errors — fail closed, same posture as above.
+	ErrContractNotFound           = errorString("referenced contract not found")
+	ErrContractMismatch           = errorString("referenced contract belongs to a different tenant or legal entity")
+	ErrContractNotInForce         = errorString("referenced contract is not EXECUTED or EFFECTIVE")
+	ErrContractServiceUnavailable = errorString("contract-lifecycle-svc unavailable")
 
 	// ErrTenantScopeMissing is returned when a request carries no verified
 	// tenant scope (no X-Tenant-Id). Every order is tenant-owned, and a read

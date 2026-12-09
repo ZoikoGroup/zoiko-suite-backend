@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"zoiko.io/purchase-order-svc/internal/contractref"
 	"zoiko.io/purchase-order-svc/internal/domain"
 	svcmiddleware "zoiko.io/purchase-order-svc/internal/middleware"
 	"zoiko.io/purchase-order-svc/internal/procurementcase"
@@ -30,6 +31,7 @@ type Store interface {
 	GetOrder(ctx context.Context, orderID string) (*domain.PurchaseOrder, error)
 	GetOrderDetail(ctx context.Context, orderID string) (*domain.OrderDetail, error)
 	ListOrders(ctx context.Context, filter domain.ListOrdersFilter) ([]domain.PurchaseOrder, error)
+	ContractRollups(ctx context.Context, tenantID string, contractIDs []string) (map[string]domain.ContractRollup, error)
 	ListAmendments(ctx context.Context, orderID string) ([]domain.PurchaseOrderAmendment, error)
 	ListRevisions(ctx context.Context, orderID string) ([]domain.Revision, error)
 	ListEvents(ctx context.Context, orderID string) ([]domain.OrderEvent, error)
@@ -89,6 +91,7 @@ type Handler struct {
 	store    Store
 	authz    AuthZClient
 	prClient PurchaseRequestClient
+	contracts contractref.Client
 	supplier supplier.Client
 	cases    procurementcase.Client
 	opts     Options
@@ -116,6 +119,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		// CreatePurchaseOrder (governed flow).
 		r.Post("/draft", h.idempotent("draft", h.CreateDraft))
 		r.Get("/", h.ListOrders)
+		// Supplier-side position of a set of contracts; before /{purchase_order_id}.
+		r.Get("/contract-rollup", h.ContractRollup)
 
 		r.Route("/{purchase_order_id}", func(r chi.Router) {
 			r.Get("/", h.GetOrder)
@@ -193,6 +198,15 @@ func (h *Handler) CreateDraft(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	contractID, err := normaliseContractID(req.ContractID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_field", err.Error())
+		return
+	}
+	if err := h.verifyContract(r.Context(), tenantID, principalID, req.LegalEntityID, contractID); err != nil {
+		h.writeContractErr(w, err)
+		return
+	}
 	exceptionBy, err := h.verifySupplier(r.Context(), tenantID, principalID, req.LegalEntityID, req.SupplierRef, req.SupplierExceptionRef)
 	if err != nil {
 		h.writeSupplierErr(w, err)
@@ -200,7 +214,7 @@ func (h *Handler) CreateDraft(w http.ResponseWriter, r *http.Request) {
 	}
 
 	d, created, err := h.store.CreateDraft(r.Context(), store.CreateDraftInput{
-		TenantID: tenantID, LegalEntityID: req.LegalEntityID, PurchaseRequestID: req.PurchaseRequestID,
+		TenantID: tenantID, LegalEntityID: req.LegalEntityID, PurchaseRequestID: req.PurchaseRequestID, ContractID: contractID,
 		SupplierRef: strings.TrimSpace(req.SupplierRef), CurrencyCode: strings.ToUpper(req.CurrencyCode),
 		CorrelationID: req.CorrelationID, DeliveryTerms: req.DeliveryTerms, PaymentTerms: req.PaymentTerms,
 		SupplierExceptionRef: req.SupplierExceptionRef, SupplierExceptionBy: exceptionBy,
@@ -282,6 +296,15 @@ func (h *Handler) IssueOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	contractID, err := normaliseContractID(req.ContractID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_field", err.Error())
+		return
+	}
+	if err := h.verifyContract(r.Context(), tenantID, principalID, req.LegalEntityID, contractID); err != nil {
+		h.writeContractErr(w, err)
+		return
+	}
 	basis, ref, approvedBy, err := h.verifyApprovalBasis(r.Context(), tenantID, principalID, req, total)
 	if err != nil {
 		h.writeApprovalErr(w, err)
@@ -295,7 +318,7 @@ func (h *Handler) IssueOrder(w http.ResponseWriter, r *http.Request) {
 
 	d, created, err := h.store.CreateIssued(r.Context(), store.IssuedInput{
 		CreateDraftInput: store.CreateDraftInput{
-			TenantID: tenantID, LegalEntityID: req.LegalEntityID, PurchaseRequestID: req.PurchaseRequestID,
+			TenantID: tenantID, LegalEntityID: req.LegalEntityID, PurchaseRequestID: req.PurchaseRequestID, ContractID: contractID,
 			VendorProfileID: req.VendorProfileID, SupplierRef: strings.TrimSpace(req.SupplierRef),
 			CurrencyCode: strings.ToUpper(req.CurrencyCode), CorrelationID: req.CorrelationID,
 			SupplierExceptionRef: req.SupplierExceptionRef, SupplierExceptionBy: exceptionBy,
@@ -466,6 +489,29 @@ func (h *Handler) ListOrders(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_field", "legal_entity_id must be a UUID")
 		return
 	}
+	var requestIDs []string
+	if raw := strings.TrimSpace(q.Get("purchase_request_ids")); raw != "" {
+		for _, id := range strings.Split(raw, ",") {
+			if id = strings.TrimSpace(id); id != "" {
+				requestIDs = append(requestIDs, id)
+			}
+		}
+		if len(requestIDs) > maxRequestIDFilter {
+			writeError(w, http.StatusBadRequest, "invalid_field", "purchase_request_ids accepts at most 200 ids")
+			return
+		}
+		for _, id := range requestIDs {
+			if !isUUID(id) {
+				writeError(w, http.StatusBadRequest, "invalid_field", "purchase_request_ids must be comma-separated UUIDs")
+				return
+			}
+		}
+	}
+	contractIDs, err := parseContractIDs(q.Get("contract_ids"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_field", err.Error())
+		return
+	}
 	principalID, ok := h.readCaller(w, r)
 	if !ok {
 		return
@@ -479,6 +525,7 @@ func (h *Handler) ListOrders(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := h.store.ListOrders(r.Context(), domain.ListOrdersFilter{
 		TenantID: tenantID, LegalEntityID: legalEntityID, Status: q.Get("status"),
+		PurchaseRequestIDs: requestIDs, ContractIDs: contractIDs,
 	})
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidIdentifier) {
@@ -1142,6 +1189,9 @@ func (h *Handler) requireTenant(w http.ResponseWriter, r *http.Request) (string,
 	}
 	return tenantID, true
 }
+
+// maxRequestIDFilter bounds purchase_request_ids to one register page.
+const maxRequestIDFilter = 200
 
 func isUUID(s string) bool {
 	_, err := uuid.Parse(s)

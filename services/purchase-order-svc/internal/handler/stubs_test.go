@@ -108,7 +108,7 @@ func (s *stubStore) newOrder(in store.CreateDraftInput) *domain.OrderDetail {
 	}
 	return &domain.OrderDetail{PurchaseOrder: domain.PurchaseOrder{
 		PurchaseOrderID: uuid.NewString(), TenantID: in.TenantID, LegalEntityID: in.LegalEntityID,
-		PurchaseRequestID: in.PurchaseRequestID, VendorProfileID: in.VendorProfileID, SupplierRef: supplierRef,
+		PurchaseRequestID: in.PurchaseRequestID, ContractID: in.ContractID, VendorProfileID: in.VendorProfileID, SupplierRef: supplierRef,
 		PONumber: fmt.Sprintf("PO-%06d", len(s.orders)+1), Status: domain.OrderStatusDraft, TotalAmount: total,
 		CurrencyCode: in.CurrencyCode, Version: 1, Revision: 1, PreparedByPrincipalID: in.PreparedBy,
 		SupplierExceptionRef: in.SupplierExceptionRef, SupplierExceptionBy: in.SupplierExceptionBy,
@@ -186,7 +186,7 @@ func (s *stubStore) ListOrders(_ context.Context, f domain.ListOrdersFilter) ([]
 	}
 	var out []domain.PurchaseOrder
 	for _, o := range s.orders {
-		if o.TenantID == f.TenantID && (f.Status == "" || string(o.Status) == f.Status) {
+		if o.TenantID == f.TenantID && (f.Status == "" || string(o.Status) == f.Status) && matchesRequest(o.PurchaseOrder, f.PurchaseRequestIDs) && matchesContract(o.PurchaseOrder, f.ContractIDs) {
 			out = append(out, o.PurchaseOrder)
 		}
 	}
@@ -687,4 +687,19 @@ func newEnvWithoutCases() *env {
 	handler.RegisterRoutes(r, h)
 	e.router = r
 	return e
+}
+
+func matchesRequest(o domain.PurchaseOrder, ids []string) bool {
+	if len(ids) == 0 {
+		return true
+	}
+	if o.PurchaseRequestID == nil {
+		return false
+	}
+	for _, id := range ids {
+		if id == *o.PurchaseRequestID {
+			return true
+		}
+	}
+	return false
 }

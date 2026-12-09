@@ -33,18 +33,55 @@ const (
 	EventFilingSubmitted          = "filing.submitted"
 	EventFilingConfirmed          = "filing.confirmed"
 	EventFilingOverdue            = "filing.overdue"
+	EventFilingRejected           = "filing.rejected"
 )
+
+// requirementCols is the column list every read scans with scanRequirement.
+const requirementCols = `filing_id, tenant_id, legal_entity_id, jurisdiction_id, filing_authority,
+	       filing_type, period_key, due_date::text, status, submission_reference,
+	       submitted_at, submitted_by, confirmation_reference, confirmed_at,
+	       rejection_reason, notes, created_by, created_at, updated_at,
+	       source_type, source_ref, submission_evidence_ref, confirmed_by,
+	       confirmation_evidence_ref, rejected_at, rejected_by, rejection_evidence_ref`
+
+func scanRequirement(row pgx.Row) (*domain.FilingRequirement, error) {
+	var f domain.FilingRequirement
+	var statusStr string
+	if err := row.Scan(
+		&f.FilingID, &f.TenantID, &f.LegalEntityID, &f.JurisdictionID, &f.FilingAuthority,
+		&f.FilingType, &f.PeriodKey, &f.DueDate, &statusStr, &f.SubmissionReference,
+		&f.SubmittedAt, &f.SubmittedBy, &f.ConfirmationReference, &f.ConfirmedAt,
+		&f.RejectionReason, &f.Notes, &f.CreatedBy, &f.CreatedAt, &f.UpdatedAt,
+		&f.SourceType, &f.SourceRef, &f.SubmissionEvidenceRef, &f.ConfirmedBy,
+		&f.ConfirmationEvidenceRef, &f.RejectedAt, &f.RejectedBy, &f.RejectionEvidenceRef,
+	); err != nil {
+		return nil, err
+	}
+	f.Status = domain.FilingStatus(statusStr)
+	return &f, nil
+}
+
+// optional maps an empty string to SQL NULL.
+func optional(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
 
 type Store interface {
 	Create(ctx context.Context, f *domain.FilingRequirement, meta EventMeta) error
 	GetByID(ctx context.Context, id string) (*domain.FilingRequirement, error)
-	List(ctx context.Context, legalEntityID, jurisdictionID, filingAuthority, status string) ([]domain.FilingRequirement, error)
+	List(ctx context.Context, filter domain.ListFilter) ([]domain.FilingRequirement, error)
 	Update(ctx context.Context, f *domain.FilingRequirement, meta EventMeta) error
 	Submit(ctx context.Context, id string, req *domain.SubmitFilingRequest, meta EventMeta) (*domain.FilingRequirement, error)
 	// Confirm records the authority acknowledgement. meta.ActorID is the
 	// confirming principal; it must differ from the submitter
 	// (domain.ErrSegregationOfDuties), checked under the row lock.
 	Confirm(ctx context.Context, id string, req *domain.ConfirmFilingRequest, meta EventMeta) (*domain.FilingRequirement, error)
+	// Reject records that the authority rejected a submission. Like Confirm,
+	// it needs a SUBMITTED filing and a principal other than the submitter.
+	Reject(ctx context.Context, id string, req *domain.RejectFilingRequest, meta EventMeta) (*domain.FilingRequirement, error)
 	MarkOverdue(ctx context.Context, id, todayStr string, meta EventMeta) (*domain.FilingRequirement, error)
 }
 
@@ -109,11 +146,11 @@ func (s *PgStore) Create(ctx context.Context, f *domain.FilingRequirement, meta 
 		INSERT INTO filing_requirements
 			(filing_id, tenant_id, legal_entity_id, jurisdiction_id, filing_authority,
 			 filing_type, period_key, due_date, status, rejection_reason,
-			 notes, created_by, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+			 notes, created_by, created_at, updated_at, source_type, source_ref)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		f.FilingID, f.TenantID, f.LegalEntityID, f.JurisdictionID, f.FilingAuthority,
 		f.FilingType, f.PeriodKey, f.DueDate, string(f.Status), f.RejectionReason,
-		f.Notes, f.CreatedBy, f.CreatedAt, f.UpdatedAt,
+		f.Notes, f.CreatedBy, f.CreatedAt, f.UpdatedAt, f.SourceType, f.SourceRef,
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -137,32 +174,18 @@ func (s *PgStore) GetByID(ctx context.Context, id string) (*domain.FilingRequire
 		return nil, err
 	}
 
-	var f domain.FilingRequirement
-	var statusStr string
-	err = tx.QueryRow(ctx, `
-		SELECT filing_id, tenant_id, legal_entity_id, jurisdiction_id, filing_authority,
-		       filing_type, period_key, due_date::text, status, submission_reference,
-		       submitted_at, submitted_by, confirmation_reference, confirmed_at,
-		       rejection_reason, notes, created_by, created_at, updated_at
-		FROM filing_requirements WHERE filing_id = $1`, id,
-	).Scan(
-		&f.FilingID, &f.TenantID, &f.LegalEntityID, &f.JurisdictionID, &f.FilingAuthority,
-		&f.FilingType, &f.PeriodKey, &f.DueDate, &statusStr, &f.SubmissionReference,
-		&f.SubmittedAt, &f.SubmittedBy, &f.ConfirmationReference, &f.ConfirmedAt,
-		&f.RejectionReason, &f.Notes, &f.CreatedBy, &f.CreatedAt, &f.UpdatedAt,
-	)
+	f, err := scanRequirement(tx.QueryRow(ctx, `SELECT `+requirementCols+` FROM filing_requirements WHERE filing_id = $1`, id))
 	if err != nil {
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrRequirementNotFound
 		}
 		return nil, err
 	}
-	f.Status = domain.FilingStatus(statusStr)
 	_ = tx.Commit(ctx)
-	return &f, nil
+	return f, nil
 }
 
-func (s *PgStore) List(ctx context.Context, legalEntityID, jurisdictionID, filingAuthority, status string) ([]domain.FilingRequirement, error) {
+func (s *PgStore) List(ctx context.Context, filter domain.ListFilter) ([]domain.FilingRequirement, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -172,18 +195,17 @@ func (s *PgStore) List(ctx context.Context, legalEntityID, jurisdictionID, filin
 		return nil, err
 	}
 
-	rows, err := tx.Query(ctx, `
-		SELECT filing_id, tenant_id, legal_entity_id, jurisdiction_id, filing_authority,
-		       filing_type, period_key, due_date::text, status, submission_reference,
-		       submitted_at, submitted_by, confirmation_reference, confirmed_at,
-		       rejection_reason, notes, created_by, created_at, updated_at
+	rows, err := tx.Query(ctx, `SELECT `+requirementCols+`
 		FROM filing_requirements
 		WHERE ($1 = '' OR legal_entity_id = $1)
 		  AND ($2 = '' OR jurisdiction_id = $2)
 		  AND ($3 = '' OR filing_authority = $3)
 		  AND ($4 = '' OR status = $4)
+		  AND ($5 = '' OR source_type = $5)
+		  AND ($6 = '' OR source_ref = $6)
 		ORDER BY due_date ASC, created_at DESC`,
-		legalEntityID, jurisdictionID, filingAuthority, status,
+		filter.LegalEntityID, filter.JurisdictionID, filter.FilingAuthority, filter.Status,
+		filter.SourceType, filter.SourceRef,
 	)
 	if err != nil {
 		return nil, err
@@ -192,18 +214,14 @@ func (s *PgStore) List(ctx context.Context, legalEntityID, jurisdictionID, filin
 
 	var out []domain.FilingRequirement
 	for rows.Next() {
-		var f domain.FilingRequirement
-		var statusStr string
-		if err := rows.Scan(
-			&f.FilingID, &f.TenantID, &f.LegalEntityID, &f.JurisdictionID, &f.FilingAuthority,
-			&f.FilingType, &f.PeriodKey, &f.DueDate, &statusStr, &f.SubmissionReference,
-			&f.SubmittedAt, &f.SubmittedBy, &f.ConfirmationReference, &f.ConfirmedAt,
-			&f.RejectionReason, &f.Notes, &f.CreatedBy, &f.CreatedAt, &f.UpdatedAt,
-		); err != nil {
+		f, err := scanRequirement(rows)
+		if err != nil {
 			return nil, err
 		}
-		f.Status = domain.FilingStatus(statusStr)
-		out = append(out, f)
+		out = append(out, *f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	_ = tx.Commit(ctx)
 	return out, nil
@@ -236,14 +254,6 @@ func (s *PgStore) Update(ctx context.Context, f *domain.FilingRequirement, meta 
 }
 
 func (s *PgStore) Submit(ctx context.Context, id string, req *domain.SubmitFilingRequest, meta EventMeta) (*domain.FilingRequirement, error) {
-	f, err := s.GetByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if f.Status == domain.StatusSubmitted || f.Status == domain.StatusConfirmed {
-		return nil, domain.ErrAlreadySubmitted
-	}
-
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -253,11 +263,28 @@ func (s *PgStore) Submit(ctx context.Context, id string, req *domain.SubmitFilin
 		return nil, err
 	}
 
+	// The state is read under the row lock, so two concurrent submits cannot
+	// both pass the check.
+	f, err := scanRequirement(tx.QueryRow(ctx, `SELECT `+requirementCols+` FROM filing_requirements WHERE filing_id = $1 FOR UPDATE`, id))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, domain.ErrRequirementNotFound
+		}
+		return nil, err
+	}
+	if f.Status == domain.StatusSubmitted || f.Status == domain.StatusConfirmed {
+		return nil, domain.ErrAlreadySubmitted
+	}
+
+	// A resubmission after a rejection starts a fresh authority answer; the
+	// rejection itself stays on the filing.rejected event.
 	now := time.Now().UTC()
 	f.Status = domain.StatusSubmitted
 	f.SubmissionReference = &req.SubmissionReference
 	f.SubmittedAt = &now
 	f.SubmittedBy = &req.SubmittedBy
+	f.SubmissionEvidenceRef = optional(req.EvidenceRef)
+	f.RejectionReason, f.RejectedAt, f.RejectedBy, f.RejectionEvidenceRef = "", nil, nil, nil
 	if req.Notes != "" {
 		f.Notes = req.Notes
 	}
@@ -265,9 +292,11 @@ func (s *PgStore) Submit(ctx context.Context, id string, req *domain.SubmitFilin
 
 	_, err = tx.Exec(ctx, `
 		UPDATE filing_requirements
-		SET status=$1, submission_reference=$2, submitted_at=$3, submitted_by=$4, notes=$5, updated_at=$6
+		SET status=$1, submission_reference=$2, submitted_at=$3, submitted_by=$4, notes=$5, updated_at=$6,
+		    submission_evidence_ref=$8, rejection_reason='', rejected_at=NULL, rejected_by=NULL, rejection_evidence_ref=NULL
 		WHERE filing_id=$7`,
 		string(f.Status), f.SubmissionReference, f.SubmittedAt, f.SubmittedBy, f.Notes, f.UpdatedAt, id,
+		f.SubmissionEvidenceRef,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("submit filing requirement: %w", err)
@@ -327,9 +356,12 @@ func (s *PgStore) Confirm(ctx context.Context, id string, req *domain.ConfirmFil
 	}
 
 	now := time.Now().UTC()
+	actor := meta.ActorID
 	f.Status = domain.StatusConfirmed
 	f.ConfirmationReference = &req.ConfirmationReference
 	f.ConfirmedAt = &now
+	f.ConfirmedBy = &actor
+	f.ConfirmationEvidenceRef = optional(req.EvidenceRef)
 	if req.Notes != "" {
 		f.Notes = req.Notes
 	}
@@ -337,14 +369,75 @@ func (s *PgStore) Confirm(ctx context.Context, id string, req *domain.ConfirmFil
 
 	_, err = tx.Exec(ctx, `
 		UPDATE filing_requirements
-		SET status=$1, confirmation_reference=$2, confirmed_at=$3, notes=$4, updated_at=$5
+		SET status=$1, confirmation_reference=$2, confirmed_at=$3, notes=$4, updated_at=$5,
+		    confirmed_by=$7, confirmation_evidence_ref=$8
 		WHERE filing_id=$6`,
 		string(f.Status), f.ConfirmationReference, f.ConfirmedAt, f.Notes, f.UpdatedAt, id,
+		f.ConfirmedBy, f.ConfirmationEvidenceRef,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("confirm filing requirement: %w", err)
 	}
 	if err := enqueue(ctx, tx, EventFilingConfirmed, f, meta); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func (s *PgStore) Reject(ctx context.Context, id string, req *domain.RejectFilingRequest, meta EventMeta) (*domain.FilingRequirement, error) {
+	if meta.ActorID == "" {
+		return nil, domain.ErrActorRequired
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.setRLS(ctx, tx); err != nil {
+		return nil, err
+	}
+
+	f, err := scanRequirement(tx.QueryRow(ctx, `SELECT `+requirementCols+` FROM filing_requirements WHERE filing_id = $1 FOR UPDATE`, id))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, domain.ErrRequirementNotFound
+		}
+		return nil, err
+	}
+	if f.Status != domain.StatusSubmitted {
+		return nil, domain.ErrNotSubmittedForRejection
+	}
+	if f.SubmittedBy != nil && *f.SubmittedBy == meta.ActorID {
+		return nil, domain.ErrSegregationOfDuties
+	}
+
+	now := time.Now().UTC()
+	actor := meta.ActorID
+	f.Status = domain.StatusRejected
+	f.RejectionReason = req.RejectionReason
+	f.RejectedAt = &now
+	f.RejectedBy = &actor
+	f.RejectionEvidenceRef = optional(req.EvidenceRef)
+	if req.Notes != "" {
+		f.Notes = req.Notes
+	}
+	f.UpdatedAt = now
+
+	_, err = tx.Exec(ctx, `
+		UPDATE filing_requirements
+		SET status=$1, rejection_reason=$2, rejected_at=$3, rejected_by=$4, rejection_evidence_ref=$5,
+		    notes=$6, updated_at=$7
+		WHERE filing_id=$8`,
+		string(f.Status), f.RejectionReason, f.RejectedAt, f.RejectedBy, f.RejectionEvidenceRef,
+		f.Notes, f.UpdatedAt, id,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("reject filing requirement: %w", err)
+	}
+	if err := enqueue(ctx, tx, EventFilingRejected, f, meta); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
