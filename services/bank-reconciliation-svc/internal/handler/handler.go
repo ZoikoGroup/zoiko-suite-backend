@@ -85,6 +85,7 @@ type Store interface {
 	AdvanceRunStatus(ctx context.Context, tenantID, runID string, from, to domain.ReconciliationRunStatus) error
 	BindPolicy(ctx context.Context, tenantID, runID, policyID string) (*domain.ReconciliationRun, error)
 	CertifyRun(ctx context.Context, tenantID, runID, certifierPrincipalID, correlationID string) (*domain.ReconciliationCertificate, bool, error)
+	PreviewCertification(ctx context.Context, tenantID, runID, principalID string) (*domain.CertificationPreview, error)
 	SupersedeRun(ctx context.Context, tenantID, existingRunID, principalID, correlationID string) (*domain.ReconciliationRun, error)
 	ListUnmatchedLinesInPopulation(ctx context.Context, tenantID, populationID string) ([]domain.StatementLine, error)
 
@@ -220,6 +221,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{run_id}/population", h.GetRunPopulation)
 		r.Get("/{run_id}/balance-proof", h.GetRunBalanceProof)
 		r.Get("/{run_id}/certificate-manifest", h.GetCertificateManifest)
+		r.Get("/{run_id}/certification-preview", h.GetCertificationPreview)
 		r.Post("/{run_id}/certify", h.idempotent(ifMatch(h.CertifyRun)))
 		r.Post("/{run_id}/reperform", h.idempotent(ifMatch(h.ReperformRun)))
 		r.Post("/{run_id}/auto-match", h.RunAutomaticMatching)

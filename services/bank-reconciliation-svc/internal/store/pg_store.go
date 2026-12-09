@@ -48,6 +48,10 @@ type PgStore struct {
 	toleranceResolver tolerance.Resolver
 	engineIdentity    string
 
+	// BR-13 D1: when true a certification must carry the protected fingerprint (428 otherwise). Off by default until
+	// Finance Controls confirms the field schema; a fingerprint that IS supplied is always verified.
+	requireFingerprint bool
+
 	// BR-17c: how long a run-level or item operation waits for the account lock (0 = the default).
 	lockWait time.Duration
 }
@@ -66,6 +70,11 @@ func WithToleranceResolver(r tolerance.Resolver) Option {
 // principal that may never certify a run.
 func WithEngineIdentity(id string) Option {
 	return func(s *PgStore) { s.engineIdentity = id }
+}
+
+// WithRequireCertificationFingerprint makes the protected fingerprint mandatory on certify.
+func WithRequireCertificationFingerprint(required bool) Option {
+	return func(s *PgStore) { s.requireFingerprint = required }
 }
 
 // WithEventRegion sets the residency region carried by emitted events
@@ -1002,4 +1011,18 @@ func (s *PgStore) ProposeMatchWithCanonical(ctx context.Context, tenantID, state
 		return err
 	})
 	return mapPgError(err)
+}
+
+// withSnapshot is withRLS in one REPEATABLE READ, read-only transaction: every statement in fn sees the same committed
+// state, so a multi-query read (a certification preview) is internally consistent without taking any lock.
+func (s *PgStore) withSnapshot(ctx context.Context, tenantID string, fn func(pgx.Tx) error) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // read-only; nothing to keep
+	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantID); err != nil {
+		return fmt.Errorf("set_config app.tenant_id: %w", err)
+	}
+	return fn(tx)
 }

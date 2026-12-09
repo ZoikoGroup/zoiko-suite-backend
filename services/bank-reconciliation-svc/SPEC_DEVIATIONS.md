@@ -1427,3 +1427,15 @@ unchanged by this fix.
   advances only on a real change and cannot be set by the caller; stale `If-Match` refused with no side effect; the
   same read cannot be used by two reviewers; replay, key conflict and refusal leaving the key free; handler suite.
   Runbooks: `docs/runbooks/br13-expected-version.md`, `docs/runbooks/br13-idempotency-key.md`.
+- **B50. Certification protected-field fingerprint (BR-13 remainder; migration `000035`).** Requirement: ZS-SVC-E-001 §4;
+  the field set and behaviour are the CTO directive ZS-BNK05-CTO-001 D1 (proposed 2026-12-09, owner sign-off pending: this
+  is built behind `BANKREC_REQUIRE_CERT_FINGERPRINT`, default off, as the directive's gates require). `evaluateCertification`
+  was extracted from `CertifyRun` unchanged so the preview and the certification run the same checks; the manifest's
+  evidence builder was split into `reviewEvidence` (shared) and the certificate-specific part, so the fingerprint binds exactly
+  what the manifest states. Deviations from the letter of D1.3: the digest is returned by a dedicated
+  `certification-preview` endpoint, not on the run GET, to keep ordinary reads cheap; D1.6's close authorization and
+  attestation record are not built (D3 and the owners). Manifest schema is now 2 (adds `protected_fingerprint`); schema-1
+  manifests are read as written. Verification: golden vector checked in Go and independently in Python, sensitivity to
+  child amount, status, policy, balance, sequence and membership, key-order stability, floats refused; preview stable,
+  read-only and lock-free; mismatch refused with no side effect; required mode; retry returns the original; migration
+  rollback and re-apply; handler codes 412/428. Runbook: `docs/runbooks/br13-certification-fingerprint.md`.

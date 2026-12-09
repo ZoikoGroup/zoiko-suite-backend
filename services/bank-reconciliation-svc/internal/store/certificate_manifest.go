@@ -26,7 +26,7 @@ import (
 //
 // The schema is versioned. A change to what the manifest contains is a new version, never an edit of version 1:
 // a stored manifest is read back as it was written.
-const certificateManifestSchema = 1
+const certificateManifestSchema = 2
 
 // certifyEvidence is what CertifyRun computed on the way to the certificate, so the manifest records the very
 // values the decision used rather than a second derivation of them.
@@ -85,9 +85,12 @@ func ptrStrOrNil(p *string) any {
 
 const manifestTime = "2006-01-02T15:04:05.000000Z"
 
-// buildCertificateManifest assembles the manifest and returns its canonical text and digest.
-func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun,
-	cert *domain.ReconciliationCertificate, proof *domain.BalanceProof, ev certifyEvidence, cutoff int64) (string, string, error) {
+// reviewEvidence is the part of the evidence that does not depend on the certificate: the population, policy, rules,
+// matches, books, items and balance proof, and the counts the decision used. The certificate manifest embeds it, and
+// the protected fingerprint (BR-13, D1) is the digest of it, so a certifier is bound to exactly what the manifest will
+// later state, from one piece of code. It reads only; nothing in it is a live join into mutable display data.
+func reviewEvidence(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun,
+	proof *domain.BalanceProof, ev certifyEvidence) (map[string]any, error) {
 	pop := *run.PopulationID
 
 	population, err := queryJSON(ctx, tx, `SELECT jsonb_build_object(
@@ -105,7 +108,7 @@ func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, r
 			'book_balances', p.book_balances)::text
 		FROM reconciliation_populations p WHERE p.population_id = $1 AND p.tenant_id = $2::uuid`, pop, tenantID)
 	if err != nil {
-		return "", "", fmt.Errorf("manifest: population: %w", err)
+		return nil, fmt.Errorf("manifest: population: %w", err)
 	}
 
 	pin, err := queryJSON(ctx, tx, `SELECT jsonb_build_object(
@@ -118,7 +121,7 @@ func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, r
 				'effective_from', tol_effective_from::text, 'approved_by', tol_approved_by, 'digest', tol_digest) END)::text
 		FROM reconciliation_run_matching_pins WHERE run_id = $1 AND tenant_id = $2::uuid`, run.RunID, tenantID)
 	if err != nil {
-		return "", "", fmt.Errorf("manifest: matching pin: %w", err)
+		return nil, fmt.Errorf("manifest: matching pin: %w", err)
 	}
 
 	matched, err := queryJSON(ctx, tx, `SELECT COALESCE(jsonb_agg(sl.statement_line_id::text ORDER BY sl.statement_line_id), '[]'::jsonb)::text
@@ -126,7 +129,7 @@ func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, r
 		JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
 		WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE AND sl.status = 'MATCHED'`, pop, tenantID)
 	if err != nil {
-		return "", "", fmt.Errorf("manifest: matched lines: %w", err)
+		return nil, fmt.Errorf("manifest: matched lines: %w", err)
 	}
 
 	groups, err := queryJSON(ctx, tx, `SELECT COALESCE(jsonb_agg(jsonb_build_object(
@@ -138,7 +141,7 @@ func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, r
 		              JOIN reconciliation_population_lines pl ON pl.statement_line_id = bi.statement_line_id AND pl.tenant_id = bi.tenant_id
 		              WHERE bi.match_group_id = g.match_group_id AND bi.active AND pl.population_id = $1 AND pl.included = TRUE)`, pop, tenantID)
 	if err != nil {
-		return "", "", fmt.Errorf("manifest: groups: %w", err)
+		return nil, fmt.Errorf("manifest: groups: %w", err)
 	}
 
 	book, err := queryJSON(ctx, tx, matchedJournalsCTE+`,
@@ -155,7 +158,7 @@ func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, r
 		LEFT JOIN approved a ON a.book_record_id = b.record_id
 		WHERE b.population_id = $1 AND b.tenant_id = $2::uuid`, pop, tenantID)
 	if err != nil {
-		return "", "", fmt.Errorf("manifest: book lines: %w", err)
+		return nil, fmt.Errorf("manifest: book lines: %w", err)
 	}
 
 	items := make([]any, 0, len(proof.OpenItems))
@@ -166,13 +169,6 @@ func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, r
 			"decided_seq": ptrIntOrNil(it.DecidedSeq), "cleared_seq": ptrIntOrNil(it.ClearedSeq), "cleared_by_run": ptrStrOrNil(it.ClearedByRunID),
 		})
 	}
-	cleared := make([]any, 0, len(ev.clearedItems))
-	for _, it := range ev.clearedItems {
-		cleared = append(cleared, map[string]any{"id": it.ReconcilingItemID, "amount": it.Amount.String(), "journal_id": it.JournalID, "declared_by_run": it.RunID})
-	}
-	sort.Slice(cleared, func(i, j int) bool {
-		return cleared[i].(map[string]any)["id"].(string) < cleared[j].(map[string]any)["id"].(string)
-	})
 	preparers := append([]string(nil), ev.preparers...)
 	sort.Strings(preparers)
 	uniq := preparers[:0]
@@ -192,15 +188,7 @@ func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, r
 		policy["policy_version"] = nil
 	}
 
-	tree := map[string]any{
-		"schema_version": certificateManifestSchema,
-		"certificate": map[string]any{
-			"certificate_id": cert.CertificateID, "tenant_id": cert.TenantID, "legal_entity_id": cert.LegalEntityID,
-			"run_id": run.RunID, "population_id": pop, "population_version": run.PopulationVersion,
-			"bank_account_id": cert.BankAccountID, "statement_date": cert.StatementDate,
-			"certified_by": cert.CertifiedByPrincipalID, "certified_at": cert.CertifiedAt.UTC().Format(manifestTime),
-			"evidence_cutoff_seq": cutoff, "correlation_id": cert.CorrelationID,
-		},
+	return map[string]any{
 		"population":          population,
 		"policy":              policy,
 		"matching_rules":      pin,
@@ -208,7 +196,6 @@ func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, r
 		"groups":              groups,
 		"book":                book,
 		"items":               items,
-		"cleared_by_this_run": cleared,
 		"balance": map[string]any{
 			"result": string(proof.Result), "currency": proof.Currency,
 			"statement_opening_balance": decimalOrNil(proof.StatementOpeningBalance), "statement_closing_balance": decimalOrNil(proof.StatementClosingBalance),
@@ -220,6 +207,33 @@ func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, r
 			"matched_line_count": ev.matchedCount, "book_matched_count": ev.bookMatchedCount, "unresolved_count": ev.unresolvedCount,
 			"approved_item_count": ev.approvedCount, "approved_item_amount": ev.approvedAmount.String(), "preparers": uniq,
 		},
+	}, nil
+}
+
+// buildCertificateManifest assembles the manifest and returns its canonical text and digest.
+func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun,
+	cert *domain.ReconciliationCertificate, proof *domain.BalanceProof, ev certifyEvidence, cutoff int64, fp string) (string, string, error) {
+	pop := *run.PopulationID
+	tree, err := reviewEvidence(ctx, tx, tenantID, run, proof, ev)
+	if err != nil {
+		return "", "", err
+	}
+	cleared := make([]any, 0, len(ev.clearedItems))
+	for _, it := range ev.clearedItems {
+		cleared = append(cleared, map[string]any{"id": it.ReconcilingItemID, "amount": it.Amount.String(), "journal_id": it.JournalID, "declared_by_run": it.RunID})
+	}
+	sort.Slice(cleared, func(i, j int) bool {
+		return cleared[i].(map[string]any)["id"].(string) < cleared[j].(map[string]any)["id"].(string)
+	})
+	tree["schema_version"] = certificateManifestSchema
+	tree["cleared_by_this_run"] = cleared
+	tree["protected_fingerprint"] = map[string]any{"version": fingerprintVersion, "digest": fp}
+	tree["certificate"] = map[string]any{
+		"certificate_id": cert.CertificateID, "tenant_id": cert.TenantID, "legal_entity_id": cert.LegalEntityID,
+		"run_id": run.RunID, "population_id": pop, "population_version": run.PopulationVersion,
+		"bank_account_id": cert.BankAccountID, "statement_date": cert.StatementDate,
+		"certified_by": cert.CertifiedByPrincipalID, "certified_at": cert.CertifiedAt.UTC().Format(manifestTime),
+		"evidence_cutoff_seq": cutoff, "correlation_id": cert.CorrelationID,
 	}
 	text, err := canonicalJSON(tree)
 	if err != nil {
@@ -231,15 +245,17 @@ func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, r
 
 // writeCertificateManifest stores the manifest of a certificate just inserted in this transaction.
 func writeCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun,
-	cert *domain.ReconciliationCertificate, proof *domain.BalanceProof, ev certifyEvidence, cutoff int64) error {
-	text, digest, err := buildCertificateManifest(ctx, tx, tenantID, run, cert, proof, ev, cutoff)
+	cert *domain.ReconciliationCertificate, proof *domain.BalanceProof, ev certifyEvidence, cutoff int64, fp string) error {
+	text, digest, err := buildCertificateManifest(ctx, tx, tenantID, run, cert, proof, ev, cutoff, fp)
 	if err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO reconciliation_certificate_manifests
-		(certificate_id, tenant_id, run_id, bank_account_id, statement_date, schema_version, manifest_text, manifest_sha256)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::date, $6, $7, $8)`,
-		cert.CertificateID, tenantID, run.RunID, run.BankAccountID, run.StatementDate, certificateManifestSchema, text, digest)
+		(certificate_id, tenant_id, run_id, bank_account_id, statement_date, schema_version, manifest_text, manifest_sha256,
+		 protected_fingerprint, fingerprint_version)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::date, $6, $7, $8, $9, $10)`,
+		cert.CertificateID, tenantID, run.RunID, run.BankAccountID, run.StatementDate, certificateManifestSchema, text, digest,
+		fp, fingerprintVersion)
 	return err
 }
 
@@ -268,4 +284,41 @@ func (s *PgStore) GetCertificateManifest(ctx context.Context, tenantID, runID st
 	}
 	m.CreatedAt = created.UTC()
 	return &m, nil
+}
+
+// ── protected-field fingerprint (BR-13, D1; ZS-SVC-E-001 §4) ─────────────────────────────────────────────────────
+
+// fingerprintVersion identifies the algorithm and the field set: SHA-256 over the RFC 8785 canonical JSON of
+// {fingerprint_version, tenant, entity, account, statement date, run, reviewEvidence}. A change to either is a new
+// version; a stored fingerprint is verified under the version it was made with. The field set is the CTO directive's
+// D1.1/D1.2 selection and is pending Finance Controls' confirmation of the exact schema.
+const fingerprintVersion = 1
+
+// reviewFingerprint returns the protected-field fingerprint of the run's evidence as it stands in tx. It is the
+// digest the certifier is shown and must send back; CertifyRun recomputes it under the exclusive locks and never
+// trusts a client-supplied value, only compares with it.
+func reviewFingerprint(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun,
+	proof *domain.BalanceProof, ev certifyEvidence) (string, error) {
+	evidence, err := reviewEvidence(ctx, tx, tenantID, run, proof, ev)
+	if err != nil {
+		return "", fmt.Errorf("fingerprint: %w", err)
+	}
+	return fingerprintOf(tenantID, run, evidence)
+}
+
+func fingerprintOf(tenantID string, run *domain.ReconciliationRun, evidence map[string]any) (string, error) {
+	text, err := canonicalJSON(map[string]any{
+		"fingerprint_version": fingerprintVersion,
+		"tenant_id":           tenantID,
+		"legal_entity_id":     run.LegalEntityID,
+		"bank_account_id":     run.BankAccountID,
+		"statement_date":      run.StatementDate,
+		"run_id":              run.RunID,
+		"evidence":            evidence,
+	})
+	if err != nil {
+		return "", fmt.Errorf("fingerprint: %w", err)
+	}
+	sum := sha256.Sum256(text)
+	return hex.EncodeToString(sum[:]), nil
 }

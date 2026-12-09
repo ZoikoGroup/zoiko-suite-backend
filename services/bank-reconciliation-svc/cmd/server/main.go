@@ -139,7 +139,8 @@ func main() {
 		// BR-04a: where a rule set's governed tolerance is resolved, and the
 		// service identity automatic matches are recorded under.
 		store.WithToleranceResolver(tolerance.NewHTTPClient(cfg.FinancialControlURL)),
-		store.WithEngineIdentity(cfg.MatchingEnginePrincipalID))
+		store.WithEngineIdentity(cfg.MatchingEnginePrincipalID),
+		store.WithRequireCertificationFingerprint(cfg.RequireCertFingerprint))
 
 	// ── 4b. Transactional outbox relay (ZS-EVENT-001 §6) ─────────────────────
 	// Reconciliation lifecycle events are written to eventing_outbox in the

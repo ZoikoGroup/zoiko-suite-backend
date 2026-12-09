@@ -399,9 +399,28 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cert, created, err := h.store.CertifyRun(r.Context(), tenantID, runID, principalID, correlationID)
+	// BR-13 D1: the digest the certifier reviewed (from the certification preview), if they sent one. An empty body
+	// is accepted (a deployment that does not yet require the fingerprint); an unreadable one is a 400.
+	certCtx := r.Context()
+	if r.Body != nil && r.ContentLength != 0 {
+		var body struct {
+			ProtectedFingerprint string `json:"protected_fingerprint"`
+		}
+		if !decodeBody(w, r, &body) {
+			return
+		}
+		if body.ProtectedFingerprint != "" {
+			certCtx = domain.WithProtectedFingerprint(certCtx, strings.ToLower(strings.TrimSpace(body.ProtectedFingerprint)))
+		}
+	}
+
+	cert, created, err := h.store.CertifyRun(certCtx, tenantID, runID, principalID, correlationID)
 	if err != nil {
 		switch {
+		case errors.Is(err, domain.ErrFingerprintMismatch):
+			writeError(w, http.StatusPreconditionFailed, "fingerprint_mismatch", err.Error())
+		case errors.Is(err, domain.ErrFingerprintRequired):
+			writeError(w, http.StatusPreconditionRequired, "fingerprint_required", err.Error())
 		case errors.Is(err, domain.ErrRunNotFound):
 			writeError(w, http.StatusNotFound, "run_not_found", "")
 		case errors.Is(err, domain.ErrRunSuperseded):
@@ -435,6 +454,45 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 	}
 	h.setRunETag(w, r, tenantID, runID)
 	writeJSON(w, status, cert)
+}
+
+// GET /v1/reconciliation-runs/{run_id}/certification-preview (BR-13, D1): what certifying the run would certify, from
+// one consistent snapshot, computed by the same code that certifies. The ETag header is the run version to send as
+// If-Match; protected_fingerprint goes in the certify body. Nothing is written and no lock is taken.
+func (h *Handler) GetCertificationPreview(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	runID := chi.URLParam(r, "run_id")
+	run, err := h.store.GetRun(r.Context(), tenantID, runID)
+	if err != nil {
+		if errors.Is(err, domain.ErrRunNotFound) {
+			writeError(w, http.StatusNotFound, "run_not_found", "")
+			return
+		}
+		h.writeStoreErr(w, "GetCertificationPreview/GetRun", err)
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, actionCertify); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	preview, err := h.store.PreviewCertification(r.Context(), tenantID, runID, principalID)
+	if err != nil {
+		if errors.Is(err, domain.ErrRunNotFound) {
+			writeError(w, http.StatusNotFound, "run_not_found", "")
+			return
+		}
+		h.writeStoreErr(w, "GetCertificationPreview", err)
+		return
+	}
+	setETag(w, preview.RunVersion)
+	writeJSON(w, http.StatusOK, preview)
 }
 
 // checkPeriodOpenForCertification derives the doc-standard "YYYY-MM"

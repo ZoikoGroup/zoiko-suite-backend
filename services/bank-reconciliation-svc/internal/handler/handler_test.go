@@ -26,6 +26,10 @@ import (
 // ── stubs ────────────────────────────────────────────────────────────────────
 
 type stubStore struct {
+	previewErr             error
+	preview                *domain.CertificationPreview
+	certifyFingerprint     string
+	certifyFingerprintSent bool
 	periodStatus     []domain.AccountReconciliationStatus
 	periodStatusErr  error
 	periodStatusArgs []string
@@ -403,8 +407,19 @@ func (s *stubStore) BindPolicy(_ context.Context, _, _, _ string) (*domain.Recon
 	}
 	return &domain.ReconciliationRun{RunID: "run-1", Status: domain.RunStatusDraft, LegalEntityID: "e1"}, nil
 }
-func (s *stubStore) CertifyRun(_ context.Context, _, _, _, _ string) (*domain.ReconciliationCertificate, bool, error) {
+func (s *stubStore) PreviewCertification(_ context.Context, _, runID, _ string) (*domain.CertificationPreview, error) {
+	if s.previewErr != nil {
+		return nil, s.previewErr
+	}
+	if s.preview != nil {
+		return s.preview, nil
+	}
+	return &domain.CertificationPreview{RunID: runID, RunVersion: 3, Eligible: true, ProtectedFingerprint: strings.Repeat("a", 64), FingerprintVersion: 1}, nil
+}
+
+func (s *stubStore) CertifyRun(ctx context.Context, _, _, _, _ string) (*domain.ReconciliationCertificate, bool, error) {
 	s.certifyCalls++
+	s.certifyFingerprint, s.certifyFingerprintSent = domain.ProtectedFingerprint(ctx)
 	if s.certifyRunErr != nil {
 		return nil, false, s.certifyRunErr
 	}

@@ -131,7 +131,7 @@ func TestManifest_CertifyWritesAVerifiableManifestThatReproducesTheCertificate(t
 
 	m, err := testStore.GetCertificateManifest(ctx, sc.tenantID, sc.run.RunID)
 	require.NoError(t, err)
-	require.Equal(t, 1, m.SchemaVersion)
+	require.Equal(t, 2, m.SchemaVersion)
 	require.Equal(t, c.ID, m.CertificateID)
 	require.NotNil(t, m.EvidenceCutoffSeq)
 	require.Equal(t, c.Cutoff, *m.EvidenceCutoffSeq)
@@ -148,7 +148,8 @@ func TestManifest_CertifyWritesAVerifiableManifestThatReproducesTheCertificate(t
 	requireReproduces(t, c, doc)
 
 	t.Run("it records what the certificate relied on", func(t *testing.T) {
-		require.Equal(t, json.Number("1"), doc["schema_version"])
+		require.Equal(t, json.Number("2"), doc["schema_version"])
+		require.Regexp(t, hex64, doc.obj("protected_fingerprint")["digest"], "the fingerprint the certification was bound to (BR-13 D1)")
 		require.Len(t, doc.arr("items"), 1, "the carried approved item")
 		got := doc.arr("items")[0].(map[string]any)
 		require.Equal(t, item.ReconcilingItemID, got["id"])

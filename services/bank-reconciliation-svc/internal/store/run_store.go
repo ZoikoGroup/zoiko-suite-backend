@@ -978,6 +978,277 @@ func (s *PgStore) BindPolicy(ctx context.Context, tenantID, runID, policyID stri
 	return &run, nil
 }
 
+// evaluateCertification runs every check a certification depends on, on the evidence as it stands in tx, and returns
+// the figures the certificate and its manifest record. It writes nothing. CertifyRun calls it under the exclusive
+// account locks; the certification preview (BR-13, D1) calls it in a read-only snapshot, so what a reviewer is shown
+// and what is certified are computed by the same code. The caller supplies the run (loaded, and locked if it will
+// write) and the principal whose independence from the preparers is being tested.
+func (s *PgStore) evaluateCertification(ctx context.Context, tx pgx.Tx, tenantID, runID, certifierPrincipalID string,
+	run *domain.ReconciliationRun) (certifyEvidence, *domain.BalanceProof, error) {
+	// 4. Population must be frozen.
+	if run.PopulationID == nil {
+		return certifyEvidence{}, nil, domain.ErrRunPopulationNotFrozen
+	}
+	// 4a. BR-02a: and frozen with its BOOK side. A bank-only population
+	// (frozen before BR-02a) never enumerated the books, so it can't show
+	// that nothing exists only there; it must be reperformed, not certified.
+	var sides int
+	if err := tx.QueryRow(ctx, `
+		SELECT population_sides FROM reconciliation_populations
+		WHERE population_id = $1 AND tenant_id = $2::uuid
+	`, *run.PopulationID, tenantID).Scan(&sides); err != nil {
+		return certifyEvidence{}, nil, err
+	}
+	if sides != 2 {
+		return certifyEvidence{}, nil, domain.ErrBookPopulationRequired
+	}
+
+	// 4b. Run-level SoD: the certifier must be independent of EVERYONE who
+	// prepared this run — its creator, the principal who froze its
+	// population, every proposer and matcher of record in the frozen
+	// population, and (through the creator of a reperformed run) whoever
+	// reperformed it. Line-level maker-checker already blocks
+	// self-confirmation for an individual PENDING_CONFIRMATION match
+	// (ConfirmMatch); this is the run-level analogue, using the complete
+	// preparer set rather than only the matcher of the last line.
+	prepRows, err := tx.Query(ctx, `
+		WITH auto AS (
+			-- BR-17g: an automatic match belongs to this run's preparation when this run proposed it
+			-- OR when it touches a line of this run's population. Keying by run_id alone missed a
+			-- match carried over from a superseded run: its engine identity (recorded on the group,
+			-- and possibly not the configured one) was outside the successor's preparer set.
+			-- Any state counts, rejected and reversed included, as before.
+			SELECT g.proposed_by_principal_id AS proposer, g.executed_by_principal_id AS executor,
+			       g.decided_by_principal_id AS checker
+			FROM bank_match_groups g
+			WHERE g.tenant_id = $2::uuid AND g.method = 'AUTOMATIC'
+			  AND (g.run_id = $1 OR EXISTS (
+			        SELECT 1 FROM bank_match_group_bank_items bi
+			        JOIN reconciliation_population_lines pl
+			          ON pl.statement_line_id = bi.statement_line_id AND pl.tenant_id = bi.tenant_id
+			        WHERE bi.match_group_id = g.match_group_id AND bi.tenant_id = g.tenant_id
+			          AND pl.population_id = $3 AND pl.included = TRUE))
+		)
+		SELECT DISTINCT principal_id
+		FROM (
+			SELECT created_by_principal_id AS principal_id
+			FROM reconciliation_runs
+			WHERE run_id = $1 AND tenant_id = $2::uuid
+			UNION
+			SELECT frozen_by_principal_id
+			FROM reconciliation_populations
+			WHERE population_id = $3 AND tenant_id = $2::uuid
+			UNION
+			SELECT sl.matched_by_principal_id
+			FROM statement_lines sl
+			JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
+			WHERE pl.population_id = $3 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
+			  AND sl.matched_by_principal_id IS NOT NULL
+			UNION
+			SELECT sl.proposed_by_principal_id
+			FROM statement_lines sl
+			JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
+			WHERE pl.population_id = $3 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
+			  AND sl.proposed_by_principal_id IS NOT NULL
+			UNION
+			-- BR-02c: declaring a reconciling item explains part of the
+			-- population, so the declarer prepared it.
+			SELECT declared_by_principal_id
+			FROM reconciling_items
+			WHERE population_id = $3 AND tenant_id = $2::uuid AND status <> 'REJECTED'
+			UNION
+			-- BR-04a: every identity of an automatic match of this run, in
+			-- any state: the human preparer, the engine that executed it,
+			-- and the human checker of a proposal. Certification stays
+			-- attributable to someone who did none of it.
+			SELECT proposer FROM auto
+			UNION
+			SELECT executor FROM auto
+			UNION
+			SELECT checker FROM auto
+		) p
+		WHERE principal_id IS NOT NULL AND principal_id <> ''
+	`, runID, tenantID, *run.PopulationID)
+	if err != nil {
+		return certifyEvidence{}, nil, err
+	}
+	var preparers []string
+	for prepRows.Next() {
+		var principalID string
+		if err := prepRows.Scan(&principalID); err != nil {
+			prepRows.Close()
+			return certifyEvidence{}, nil, err
+		}
+		preparers = append(preparers, principalID)
+	}
+	prepRows.Close()
+	if err := prepRows.Err(); err != nil {
+		return certifyEvidence{}, nil, err
+	}
+	// BR-04a: the matching engine's configured service identity never
+	// certifies, on any run (a service identity is not an authorized owner).
+	if id := strings.TrimSpace(s.engineIdentity); id != "" {
+		preparers = append(preparers, id)
+	}
+	if err := domain.CheckCertifierIndependence(certifierPrincipalID, preparers); err != nil {
+		return certifyEvidence{}, nil, err
+	}
+
+	// 5. Count every included line that is not MATCHED as unresolved.
+	// UNMATCHED, EXCEPTION and PENDING_CONFIRMATION are all unresolved:
+	// an exception is an explained-but-unreconciled item, and a pending
+	// proposal has not been approved by a checker yet. Counting only
+	// UNMATCHED let a run certify with either of those still outstanding.
+	var unresolvedCount int
+	umRow := tx.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM statement_lines sl
+		JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
+		WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
+		  AND sl.status <> 'MATCHED'
+	`, *run.PopulationID, tenantID)
+	if err := umRow.Scan(&unresolvedCount); err != nil {
+		return certifyEvidence{}, nil, err
+	}
+
+	// 5b. BR-02a: every BOOK item must be accounted for too. A book item
+	// is matched when its journal is the counterpart of a MATCHED bank
+	// line in this population (single-journal or many-to-one). Anything
+	// else exists only in the books (a duplicate posting, an uncleared
+	// cheque) and is unresolved exactly like an unmatched bank line.
+	//
+	// BR-02c: an unmatched book item with an APPROVED (or since CLEARED)
+	// reconciling item is an explained timing difference, not an
+	// unresolved one; the certificate records how many it relied on and
+	// their total ("Pass with Approved Exceptions", ZS-CONTROL-001 §7).
+	var bookUnresolvedCount, bookMatchedCount, approvedItemCount int
+	var approvedItemText string
+	if err := tx.QueryRow(ctx, matchedJournalsCTE+`,
+		approved AS (
+			SELECT book_record_id FROM reconciling_items
+			WHERE population_id = $1 AND tenant_id = $2::uuid AND status IN ('APPROVED', 'CLEARED')
+		)
+		SELECT COUNT(*) FILTER (WHERE mj.journal_id IS NULL AND a.book_record_id IS NULL),
+		       COUNT(*) FILTER (WHERE mj.journal_id IS NOT NULL),
+		       COUNT(*) FILTER (WHERE mj.journal_id IS NULL AND a.book_record_id IS NOT NULL),
+		       COALESCE(SUM(b.amount) FILTER (WHERE mj.journal_id IS NULL AND a.book_record_id IS NOT NULL), 0)::text
+		FROM reconciliation_book_population_lines b
+		LEFT JOIN matched_journals mj ON mj.journal_id = b.journal_id
+		LEFT JOIN approved a ON a.book_record_id = b.record_id
+		WHERE b.population_id = $1 AND b.tenant_id = $2::uuid
+	`, *run.PopulationID, tenantID).Scan(&bookUnresolvedCount, &bookMatchedCount, &approvedItemCount, &approvedItemText); err != nil {
+		return certifyEvidence{}, nil, err
+	}
+	unresolvedCount += bookUnresolvedCount
+	approvedItemAmount, err := exact.Parse(approvedItemText)
+	if err != nil {
+		return certifyEvidence{}, nil, fmt.Errorf("certify run: approved reconciling item total: %w", err)
+	}
+
+	// 6. Count matched lines within the frozen population.
+	var matchedCount int
+	mRow := tx.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM statement_lines sl
+		JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
+		WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
+		  AND sl.status = 'MATCHED'
+	`, *run.PopulationID, tenantID)
+	if err := mRow.Scan(&matchedCount); err != nil {
+		return certifyEvidence{}, nil, err
+	}
+	// matchedCount stays the bank lines matched: it is the certificate's
+	// matched_line_count. (BR-02a added the book side's matched items to
+	// it, which over-reported the certificate; fixed in BR-02c.) The
+	// tolerance ratio is over the whole two-sided population.
+	populationSize := unresolvedCount + matchedCount + bookMatchedCount + approvedItemCount
+
+	// 7. Policy check.
+	if run.MaxUnmatchedCount >= 0 && unresolvedCount > run.MaxUnmatchedCount {
+		// Check pct tolerance only if count check fails.
+		totalLines := populationSize
+		if totalLines > 0 {
+			// Exact ratio (BR-01): unresolved/total as a fraction, never a
+			// float64 that 1/3 or 0.3333 can't be held in exactly.
+			unmatchedPct := big.NewRat(int64(unresolvedCount), int64(totalLines))
+			if unmatchedPct.Cmp(run.MaxUnmatchedPct.Rat()) > 0 {
+				return certifyEvidence{}, nil, domain.ErrMaterialResidualBlocked
+			}
+		} else {
+			return certifyEvidence{}, nil, domain.ErrMaterialResidualBlocked
+		}
+	}
+
+	// 7b. Unresolved exposure, in the currency the run pinned at bind
+	// time. MaxUnresolvedAmount was stored on the policy but never
+	// applied; a count/per cent tolerance alone lets one enormous
+	// exception through. A line in another currency cannot be assessed
+	// without an FX basis, so that is refused rather than assumed within
+	// tolerance.
+	if run.PolicyID != nil {
+		// Exact (BR-01): the unresolved exposure is summed as NUMERIC in
+		// SQL and read as text, and the limit is the run's pinned exact
+		// decimal. Neither side is rounded to cents or passed through
+		// float64, which let a run one cent over its limit certify.
+		var exposureText string
+		var foreignCurrencyCount int
+		// BR-02a: the BOOK side's unmatched items are exposure too: a
+		// duplicate posting is as material as an unrecorded bank fee.
+		exRow := tx.QueryRow(ctx, matchedJournalsCTE+`,
+		unresolved AS (
+			SELECT sl.amount, sl.currency_code AS currency
+			FROM statement_lines sl
+			JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
+			WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
+			  AND sl.status <> 'MATCHED'
+			UNION ALL
+			SELECT b.amount, b.currency
+			FROM reconciliation_book_population_lines b
+			LEFT JOIN matched_journals mj ON mj.journal_id = b.journal_id
+			WHERE b.population_id = $1 AND b.tenant_id = $2::uuid AND mj.journal_id IS NULL
+			  AND NOT EXISTS (
+				SELECT 1 FROM reconciling_items ri
+				WHERE ri.population_id = b.population_id AND ri.book_record_id = b.record_id
+				  AND ri.status IN ('APPROVED', 'CLEARED'))
+		)
+		SELECT COALESCE(SUM(ABS(amount)), 0)::text,
+		       COUNT(*) FILTER (WHERE currency <> $3)::int
+		FROM unresolved
+		`, *run.PopulationID, tenantID, run.PolicyCurrency)
+		if err := exRow.Scan(&exposureText, &foreignCurrencyCount); err != nil {
+			return certifyEvidence{}, nil, err
+		}
+		if foreignCurrencyCount > 0 {
+			return certifyEvidence{}, nil, domain.ErrUnresolvedExposureUnassessable
+		}
+		exposure, ok := new(big.Rat).SetString(exposureText)
+		if !ok {
+			return certifyEvidence{}, nil, fmt.Errorf("certify run: unreadable unresolved exposure %q", exposureText)
+		}
+		if exposure.Cmp(run.MaxUnresolvedAmount.Rat()) > 0 {
+			return certifyEvidence{}, nil, domain.ErrMaterialResidualBlocked
+		}
+	}
+
+	// 7c. BR-02b: the balance proof, last, so every earlier refusal keeps
+	// its own reason. "Statement closing balance = book cash balance +/-
+	// approved reconciling items" (ZS-CONTROL-001 §14), exactly: no
+	// tolerance converts a missing or duplicate record into a valid one
+	// (invariant 5), and a proof that can't be evaluated is never a pass
+	// (§1, negative path 09).
+	proof, err := computeBalanceProof(ctx, tx, tenantID, run)
+	if err != nil {
+		return certifyEvidence{}, nil, err
+	}
+	if !proof.Result.Certifiable() {
+		return certifyEvidence{}, nil, balanceProofError(proof)
+	}
+	return certifyEvidence{
+		unresolvedCount: unresolvedCount, matchedCount: matchedCount, bookMatchedCount: bookMatchedCount,
+		approvedCount: approvedItemCount, approvedAmount: approvedItemAmount, preparers: preparers,
+	}, proof, nil
+}
+
 // ── CertifyRun ────────────────────────────────────────────────────────────────
 
 // CertifyRun certifies the run if policy thresholds are met. Writes a
@@ -1046,264 +1317,25 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			return domain.ErrRunInvalidTransition
 		}
 
-		// 4. Population must be frozen.
-		if run.PopulationID == nil {
-			return domain.ErrRunPopulationNotFrozen
-		}
-		// 4a. BR-02a: and frozen with its BOOK side. A bank-only population
-		// (frozen before BR-02a) never enumerated the books, so it can't show
-		// that nothing exists only there; it must be reperformed, not certified.
-		var sides int
-		if err := tx.QueryRow(ctx, `
-			SELECT population_sides FROM reconciliation_populations
-			WHERE population_id = $1 AND tenant_id = $2::uuid
-		`, *run.PopulationID, tenantID).Scan(&sides); err != nil {
-			return err
-		}
-		if sides != 2 {
-			return domain.ErrBookPopulationRequired
-		}
-
-		// 4b. Run-level SoD: the certifier must be independent of EVERYONE who
-		// prepared this run — its creator, the principal who froze its
-		// population, every proposer and matcher of record in the frozen
-		// population, and (through the creator of a reperformed run) whoever
-		// reperformed it. Line-level maker-checker already blocks
-		// self-confirmation for an individual PENDING_CONFIRMATION match
-		// (ConfirmMatch); this is the run-level analogue, using the complete
-		// preparer set rather than only the matcher of the last line.
-		prepRows, err := tx.Query(ctx, `
-			WITH auto AS (
-				-- BR-17g: an automatic match belongs to this run's preparation when this run proposed it
-				-- OR when it touches a line of this run's population. Keying by run_id alone missed a
-				-- match carried over from a superseded run: its engine identity (recorded on the group,
-				-- and possibly not the configured one) was outside the successor's preparer set.
-				-- Any state counts, rejected and reversed included, as before.
-				SELECT g.proposed_by_principal_id AS proposer, g.executed_by_principal_id AS executor,
-				       g.decided_by_principal_id AS checker
-				FROM bank_match_groups g
-				WHERE g.tenant_id = $2::uuid AND g.method = 'AUTOMATIC'
-				  AND (g.run_id = $1 OR EXISTS (
-				        SELECT 1 FROM bank_match_group_bank_items bi
-				        JOIN reconciliation_population_lines pl
-				          ON pl.statement_line_id = bi.statement_line_id AND pl.tenant_id = bi.tenant_id
-				        WHERE bi.match_group_id = g.match_group_id AND bi.tenant_id = g.tenant_id
-				          AND pl.population_id = $3 AND pl.included = TRUE))
-			)
-			SELECT DISTINCT principal_id
-			FROM (
-				SELECT created_by_principal_id AS principal_id
-				FROM reconciliation_runs
-				WHERE run_id = $1 AND tenant_id = $2::uuid
-				UNION
-				SELECT frozen_by_principal_id
-				FROM reconciliation_populations
-				WHERE population_id = $3 AND tenant_id = $2::uuid
-				UNION
-				SELECT sl.matched_by_principal_id
-				FROM statement_lines sl
-				JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
-				WHERE pl.population_id = $3 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
-				  AND sl.matched_by_principal_id IS NOT NULL
-				UNION
-				SELECT sl.proposed_by_principal_id
-				FROM statement_lines sl
-				JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
-				WHERE pl.population_id = $3 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
-				  AND sl.proposed_by_principal_id IS NOT NULL
-				UNION
-				-- BR-02c: declaring a reconciling item explains part of the
-				-- population, so the declarer prepared it.
-				SELECT declared_by_principal_id
-				FROM reconciling_items
-				WHERE population_id = $3 AND tenant_id = $2::uuid AND status <> 'REJECTED'
-				UNION
-				-- BR-04a: every identity of an automatic match of this run, in
-				-- any state: the human preparer, the engine that executed it,
-				-- and the human checker of a proposal. Certification stays
-				-- attributable to someone who did none of it.
-				SELECT proposer FROM auto
-				UNION
-				SELECT executor FROM auto
-				UNION
-				SELECT checker FROM auto
-			) p
-			WHERE principal_id IS NOT NULL AND principal_id <> ''
-		`, runID, tenantID, *run.PopulationID)
+		ev, proof, err := s.evaluateCertification(ctx, tx, tenantID, runID, certifierPrincipalID, &run)
 		if err != nil {
 			return err
 		}
-		var preparers []string
-		for prepRows.Next() {
-			var principalID string
-			if err := prepRows.Scan(&principalID); err != nil {
-				prepRows.Close()
-				return err
-			}
-			preparers = append(preparers, principalID)
-		}
-		prepRows.Close()
-		if err := prepRows.Err(); err != nil {
-			return err
-		}
-		// BR-04a: the matching engine's configured service identity never
-		// certifies, on any run (a service identity is not an authorized owner).
-		if id := strings.TrimSpace(s.engineIdentity); id != "" {
-			preparers = append(preparers, id)
-		}
-		if err := domain.CheckCertifierIndependence(certifierPrincipalID, preparers); err != nil {
-			return err
-		}
-
-		// 5. Count every included line that is not MATCHED as unresolved.
-		// UNMATCHED, EXCEPTION and PENDING_CONFIRMATION are all unresolved:
-		// an exception is an explained-but-unreconciled item, and a pending
-		// proposal has not been approved by a checker yet. Counting only
-		// UNMATCHED let a run certify with either of those still outstanding.
-		var unresolvedCount int
-		umRow := tx.QueryRow(ctx, `
-			SELECT COUNT(*)
-			FROM statement_lines sl
-			JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
-			WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
-			  AND sl.status <> 'MATCHED'
-		`, *run.PopulationID, tenantID)
-		if err := umRow.Scan(&unresolvedCount); err != nil {
-			return err
-		}
-
-		// 5b. BR-02a: every BOOK item must be accounted for too. A book item
-		// is matched when its journal is the counterpart of a MATCHED bank
-		// line in this population (single-journal or many-to-one). Anything
-		// else exists only in the books (a duplicate posting, an uncleared
-		// cheque) and is unresolved exactly like an unmatched bank line.
-		//
-		// BR-02c: an unmatched book item with an APPROVED (or since CLEARED)
-		// reconciling item is an explained timing difference, not an
-		// unresolved one; the certificate records how many it relied on and
-		// their total ("Pass with Approved Exceptions", ZS-CONTROL-001 §7).
-		var bookUnresolvedCount, bookMatchedCount, approvedItemCount int
-		var approvedItemText string
-		if err := tx.QueryRow(ctx, matchedJournalsCTE+`,
-			approved AS (
-				SELECT book_record_id FROM reconciling_items
-				WHERE population_id = $1 AND tenant_id = $2::uuid AND status IN ('APPROVED', 'CLEARED')
-			)
-			SELECT COUNT(*) FILTER (WHERE mj.journal_id IS NULL AND a.book_record_id IS NULL),
-			       COUNT(*) FILTER (WHERE mj.journal_id IS NOT NULL),
-			       COUNT(*) FILTER (WHERE mj.journal_id IS NULL AND a.book_record_id IS NOT NULL),
-			       COALESCE(SUM(b.amount) FILTER (WHERE mj.journal_id IS NULL AND a.book_record_id IS NOT NULL), 0)::text
-			FROM reconciliation_book_population_lines b
-			LEFT JOIN matched_journals mj ON mj.journal_id = b.journal_id
-			LEFT JOIN approved a ON a.book_record_id = b.record_id
-			WHERE b.population_id = $1 AND b.tenant_id = $2::uuid
-		`, *run.PopulationID, tenantID).Scan(&bookUnresolvedCount, &bookMatchedCount, &approvedItemCount, &approvedItemText); err != nil {
-			return err
-		}
-		unresolvedCount += bookUnresolvedCount
-		approvedItemAmount, err := exact.Parse(approvedItemText)
-		if err != nil {
-			return fmt.Errorf("certify run: approved reconciling item total: %w", err)
-		}
-
-		// 6. Count matched lines within the frozen population.
-		var matchedCount int
-		mRow := tx.QueryRow(ctx, `
-			SELECT COUNT(*)
-			FROM statement_lines sl
-			JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
-			WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
-			  AND sl.status = 'MATCHED'
-		`, *run.PopulationID, tenantID)
-		if err := mRow.Scan(&matchedCount); err != nil {
-			return err
-		}
-		// matchedCount stays the bank lines matched: it is the certificate's
-		// matched_line_count. (BR-02a added the book side's matched items to
-		// it, which over-reported the certificate; fixed in BR-02c.) The
-		// tolerance ratio is over the whole two-sided population.
-		populationSize := unresolvedCount + matchedCount + bookMatchedCount + approvedItemCount
-
-		// 7. Policy check.
-		if run.MaxUnmatchedCount >= 0 && unresolvedCount > run.MaxUnmatchedCount {
-			// Check pct tolerance only if count check fails.
-			totalLines := populationSize
-			if totalLines > 0 {
-				// Exact ratio (BR-01): unresolved/total as a fraction, never a
-				// float64 that 1/3 or 0.3333 can't be held in exactly.
-				unmatchedPct := big.NewRat(int64(unresolvedCount), int64(totalLines))
-				if unmatchedPct.Cmp(run.MaxUnmatchedPct.Rat()) > 0 {
-					return domain.ErrMaterialResidualBlocked
-				}
-			} else {
-				return domain.ErrMaterialResidualBlocked
-			}
-		}
-
-		// 7b. Unresolved exposure, in the currency the run pinned at bind
-		// time. MaxUnresolvedAmount was stored on the policy but never
-		// applied; a count/per cent tolerance alone lets one enormous
-		// exception through. A line in another currency cannot be assessed
-		// without an FX basis, so that is refused rather than assumed within
-		// tolerance.
-		if run.PolicyID != nil {
-			// Exact (BR-01): the unresolved exposure is summed as NUMERIC in
-			// SQL and read as text, and the limit is the run's pinned exact
-			// decimal. Neither side is rounded to cents or passed through
-			// float64, which let a run one cent over its limit certify.
-			var exposureText string
-			var foreignCurrencyCount int
-			// BR-02a: the BOOK side's unmatched items are exposure too: a
-			// duplicate posting is as material as an unrecorded bank fee.
-			exRow := tx.QueryRow(ctx, matchedJournalsCTE+`,
-			unresolved AS (
-				SELECT sl.amount, sl.currency_code AS currency
-				FROM statement_lines sl
-				JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
-				WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE
-				  AND sl.status <> 'MATCHED'
-				UNION ALL
-				SELECT b.amount, b.currency
-				FROM reconciliation_book_population_lines b
-				LEFT JOIN matched_journals mj ON mj.journal_id = b.journal_id
-				WHERE b.population_id = $1 AND b.tenant_id = $2::uuid AND mj.journal_id IS NULL
-				  AND NOT EXISTS (
-					SELECT 1 FROM reconciling_items ri
-					WHERE ri.population_id = b.population_id AND ri.book_record_id = b.record_id
-					  AND ri.status IN ('APPROVED', 'CLEARED'))
-			)
-			SELECT COALESCE(SUM(ABS(amount)), 0)::text,
-			       COUNT(*) FILTER (WHERE currency <> $3)::int
-			FROM unresolved
-			`, *run.PopulationID, tenantID, run.PolicyCurrency)
-			if err := exRow.Scan(&exposureText, &foreignCurrencyCount); err != nil {
-				return err
-			}
-			if foreignCurrencyCount > 0 {
-				return domain.ErrUnresolvedExposureUnassessable
-			}
-			exposure, ok := new(big.Rat).SetString(exposureText)
-			if !ok {
-				return fmt.Errorf("certify run: unreadable unresolved exposure %q", exposureText)
-			}
-			if exposure.Cmp(run.MaxUnresolvedAmount.Rat()) > 0 {
-				return domain.ErrMaterialResidualBlocked
-			}
-		}
-
-		// 7c. BR-02b: the balance proof, last, so every earlier refusal keeps
-		// its own reason. "Statement closing balance = book cash balance +/-
-		// approved reconciling items" (ZS-CONTROL-001 §14), exactly: no
-		// tolerance converts a missing or duplicate record into a valid one
-		// (invariant 5), and a proof that can't be evaluated is never a pass
-		// (§1, negative path 09).
-		proof, err := computeBalanceProof(ctx, tx, tenantID, &run)
+		// BR-13 D1: bind the certification to the evidence the certifier reviewed. Recomputed here under the
+		// exclusive locks from the same code the preview used; the caller's value is only compared, never stored.
+		fp, err := reviewFingerprint(ctx, tx, tenantID, &run, proof, ev)
 		if err != nil {
 			return err
 		}
-		if !proof.Result.Certifiable() {
-			return balanceProofError(proof)
+		if claimed, supplied := domain.ProtectedFingerprint(ctx); supplied {
+			if claimed != fp {
+				return domain.ErrFingerprintMismatch
+			}
+		} else if s.requireFingerprint {
+			return domain.ErrFingerprintRequired
 		}
+		unresolvedCount, matchedCount, bookMatchedCount := ev.unresolvedCount, ev.matchedCount, ev.bookMatchedCount
+		approvedItemCount, approvedItemAmount, preparers := ev.approvedCount, ev.approvedAmount, ev.preparers
 
 		now := time.Now().UTC()
 
@@ -1360,7 +1392,7 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 		if err := writeCertificateManifest(ctx, tx, tenantID, &run, &cert, proof, certifyEvidence{
 			unresolvedCount: unresolvedCount, matchedCount: matchedCount, bookMatchedCount: bookMatchedCount,
 			approvedCount: approvedItemCount, approvedAmount: approvedItemAmount, preparers: preparers, clearedItems: clearedItems,
-		}, *evidenceCutoff); err != nil {
+		}, *evidenceCutoff, fp); err != nil {
 			return err
 		}
 
@@ -1636,6 +1668,67 @@ func (s *PgStore) PeriodReconciliationStatus(ctx context.Context, tenantID, lega
 	out := make([]domain.AccountReconciliationStatus, 0, len(order))
 	for _, id := range order {
 		out = append(out, *byAccount[id])
+	}
+	return out, nil
+}
+
+// ── PreviewCertification ──────────────────────────────────────────────────────
+
+// PreviewCertification shows what certifying the run would certify, without writing anything and without taking the
+// account locks (so it never makes a concurrent writer answer "busy"). It runs in one REPEATABLE READ read-only
+// snapshot, so the figures, the blockers and the fingerprint describe a single consistent state, and it uses the
+// same evaluateCertification and reviewFingerprint code CertifyRun does. A run the evidence of which cannot be
+// certified reports its business reasons as blockers; infrastructure errors are errors.
+func (s *PgStore) PreviewCertification(ctx context.Context, tenantID, runID, principalID string) (*domain.CertificationPreview, error) {
+	out := &domain.CertificationPreview{RunID: runID, ApprovedItemAmount: "0"}
+	err := s.withSnapshot(ctx, tenantID, func(tx pgx.Tx) error {
+		runRow := tx.QueryRow(ctx, `SELECT `+runSelectColumns+` FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2`, runID, tenantID)
+		var run domain.ReconciliationRun
+		if err := scanRun(runRow, &run); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrRunNotFound
+			}
+			return err
+		}
+		out.RunVersion = run.Version
+		switch run.Status {
+		case domain.RunStatusRunning, domain.RunStatusExceptionsOpen, domain.RunStatusReadyForCertification, domain.RunStatusReperformed:
+		case domain.RunStatusCertified:
+			out.Blockers = []string{"the run is already certified"}
+			return nil
+		case domain.RunStatusSuperseded:
+			out.Blockers = []string{domain.ErrRunSuperseded.Error()}
+			return nil
+		default:
+			out.Blockers = []string{domain.ErrRunInvalidTransition.Error()}
+			return nil
+		}
+		ev, proof, err := s.evaluateCertification(ctx, tx, tenantID, runID, principalID, &run)
+		if err != nil {
+			if domain.IsDomainError(err) {
+				out.Blockers = []string{err.Error()}
+				return nil
+			}
+			return err
+		}
+		fp, err := reviewFingerprint(ctx, tx, tenantID, &run, proof, ev)
+		if err != nil {
+			return err
+		}
+		out.Eligible = true
+		out.ProtectedFingerprint = fp
+		out.FingerprintVersion = fingerprintVersion
+		out.UnresolvedCount, out.MatchedLineCount, out.BookMatchedCount = ev.unresolvedCount, ev.matchedCount, ev.bookMatchedCount
+		out.ApprovedItemCount, out.ApprovedItemAmount = ev.approvedCount, ev.approvedAmount.String()
+		out.BalanceResult = string(proof.Result)
+		out.OpenReconcilingItemCount = proof.OpenReconcilingItemCount
+		if proof.UnexplainedDifference != nil {
+			out.UnexplainedDifference = proof.UnexplainedDifference.String()
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, mapPgError(err)
 	}
 	return out, nil
 }

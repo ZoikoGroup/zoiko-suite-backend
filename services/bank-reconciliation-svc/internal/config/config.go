@@ -72,6 +72,11 @@ type Config struct {
 	// it can never certify a run and never confirm an automatic proposal.
 	MatchingEnginePrincipalID string
 
+	// RequireCertFingerprint is BANKREC_REQUIRE_CERT_FINGERPRINT (BR-13, CTO directive D1): when true, certify answers 428
+	// unless the body carries the protected fingerprint from the certification preview. Default false until Finance
+	// Controls confirms the field schema; a fingerprint that is sent is verified either way.
+	RequireCertFingerprint bool
+
 	// OTELExporterEndpoint is where internal/telemetry sends OTLP/HTTP
 	// traces (03-microservices.md §3.8's Observability Baseline).
 	OTELExporterEndpoint string
@@ -159,6 +164,7 @@ func Load() (*Config, error) {
 		CloseServiceURL:           env("CLOSE_SERVICE_URL", "http://financial-close-svc:8104"),
 		FinancialControlURL:       env("FINANCIAL_CONTROL_SERVICE_URL", "http://financial-control-svc:8171"),
 		MatchingEnginePrincipalID: env("MATCHING_ENGINE_PRINCIPAL_ID", "service:bank-reconciliation-svc:matching-engine"),
+		RequireCertFingerprint:    env("BANKREC_REQUIRE_CERT_FINGERPRINT", "false") == "true",
 		OTELExporterEndpoint:      env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
 		EventResidencyRegion:      region,
 	}, nil
