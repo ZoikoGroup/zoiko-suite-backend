@@ -58,9 +58,9 @@ func (s *PgStore) GetBalanceProof(ctx context.Context, tenantID, runID string) (
 //   - or CLEARED by a run for a LATER statement date (it was still open on
 //     this date; this covers certifying an older day after a newer one);
 //
-// and was declared on a run that is not SUPERSEDED or FAILED (a reperformed
-// run re-declares its items; counting the replaced run's too would explain the
-// same difference twice). Unmatched bank lines explain nothing: §14 routes
+// and was declared on the run itself, or on a CERTIFIED run for an earlier statement date (CTO directive D2.2: a
+// reperformed run re-declares its items, and a running or superseded origin is not an authoritative input; counting
+// the replaced run's too would explain the same difference twice). Unmatched bank lines explain nothing: §14 routes
 // unknown transactions through accounting, after which they are in the book
 // balance.
 func computeBalanceProof(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun) (*domain.BalanceProof, error) {
@@ -132,13 +132,19 @@ func computeBalanceProof(ctx context.Context, tx pgx.Tx, tenantID string, run *d
 
 	rows, err := tx.Query(ctx, matchedJournalsCTE+`
 		SELECT ri.reconciling_item_id::text, ri.amount::text, ri.currency, ri.status, ri.population_id::text, ri.run_id::text,
-		       ri.journal_id, ri.decided_seq, ri.cleared_seq, ri.cleared_by_run_id::text
+		       ri.journal_id, ri.decided_seq, ri.cleared_seq, ri.cleared_by_run_id::text,
+		       oc.certificate_id::text, om.manifest_sha256
 		FROM reconciling_items ri
 		JOIN reconciliation_runs dr ON dr.run_id = ri.run_id AND dr.tenant_id = ri.tenant_id
 		LEFT JOIN reconciliation_runs cr ON cr.run_id = ri.cleared_by_run_id AND cr.tenant_id = ri.tenant_id
+		LEFT JOIN reconciliation_certificates oc ON oc.run_id = ri.run_id AND oc.tenant_id = ri.tenant_id
+		LEFT JOIN reconciliation_certificate_manifests om ON om.certificate_id = oc.certificate_id AND om.tenant_id = oc.tenant_id
 		WHERE ri.tenant_id = $2::uuid AND ri.bank_account_id = $3::uuid
 		  AND ri.transaction_date <= $4::date
-		  AND dr.status NOT IN ('SUPERSEDED', 'FAILED')
+		  -- CTO directive D2.2: an item is carried forward only from a CERTIFIED run for an EARLIER statement date
+		  -- (the as-issued predecessor snapshot); a running, draft, superseded or failed origin is never an input,
+		  -- and a later declaration can never change an earlier day's proof. Items of the run being proved always count.
+		  AND (ri.population_id = $1::uuid OR (dr.status = 'CERTIFIED' AND dr.statement_date < $4::date))
 		  AND (ri.status = 'APPROVED' OR (ri.status = 'CLEARED' AND cr.statement_date > $4::date))
 		  AND NOT (ri.population_id <> $1::uuid AND ri.journal_id IN (SELECT journal_id FROM matched_journals))
 		ORDER BY ri.reconciling_item_id
@@ -153,7 +159,7 @@ func computeBalanceProof(ctx context.Context, tx pgx.Tx, tenantID string, run *d
 		var id, amount, cur string
 		var it domain.BalanceProofItem
 		if err := rows.Scan(&id, &amount, &cur, &it.Status, &it.DeclaredInPopulationID, &it.DeclaredByRunID,
-			&it.JournalID, &it.DecidedSeq, &it.ClearedSeq, &it.ClearedByRunID); err != nil {
+			&it.JournalID, &it.DecidedSeq, &it.ClearedSeq, &it.ClearedByRunID, &it.OriginCertificateID, &it.OriginManifestSHA256); err != nil {
 			return nil, err
 		}
 		it.ID, it.Amount, it.Currency = id, amount, cur

@@ -1449,3 +1449,17 @@ unchanged by this fix.
   nothing, so on a resumed batch it is re-evaluated; that can only complete the operation, never double-allocate. Tests:
   stored summary and replay without re-applying, resumed batch, final vs retryable refusals, same-key-different-body 409,
   summary twin race, two batches racing for one line (exactly one allocation). Runbook: `docs/runbooks/br13-idempotency-key.md`.
+- **B52. Outstanding-item clearing rules (BR-17f; CTO directive D2; migration `000036`).** Built per the directive's disposition,
+  pending Accounting and Finance Controls sign-off; every rule is a refusal, so none loosens an existing control. D2.1 strictly-later
+  clearing in the clearing statement and a database trigger; D2.2 carry-forward only from a CERTIFIED run for an earlier date (the
+  proof's old "not superseded or failed" test also let a running origin and a later-dated declaration into an earlier day's proof)
+  with the origin certificate id and manifest digest recorded per carried item in the manifest; D2.3 certification refuses
+  any pending item (the previous tolerance-based refusal remains for the rest) and decisions on a closed run are refused by the
+  database; D2.4 no declaration for a matched or already-explained journal (declare path and an advisory-locked trigger) and whole-item
+  exact-amount clearance. Deviation: the clearing run's date is compared with the declaring run's, not with a cadence (the
+  directive's predecessor-chain completeness needs an approved cadence that does not exist). Existing certificates and
+  manifests are not rewritten; manifest items gain two fields inside schema 2 (not yet pushed). Verification: earlier-dated run does
+  not clear; raw SQL cannot clear with a same-day, earlier, other-account or failed run; uncertified origin excluded and carried
+  once certified, with lineage; pending refused at certify and decision refused on a closed run; double counting refused;
+  mutations of the clearing and carry predicates fail the tests; migration rollback and re-apply. Runbook:
+  `docs/runbooks/br17f-item-clearing-rules.md`.

@@ -63,7 +63,7 @@ func TestReconcilingItem_ApprovedOutstandingChequeLetsTheRunCertify(t *testing.T
 	require.Equal(t, "-300", item.Amount.String(), "the amount comes from the frozen book item, never the caller")
 	require.Equal(t, cheque.JournalID, item.JournalID)
 
-	require.ErrorIs(t, sc.certify(), domain.ErrMaterialResidualBlocked, "a pending declaration explains nothing yet")
+	require.ErrorIs(t, sc.certify(), domain.ErrReconcilingItemsPending, "a pending declaration explains nothing, and certification rejects it outright (CTO directive D2.3)")
 
 	item, err = sc.decide(t, item.ReconcilingItemID, "controller-1", true)
 	require.NoError(t, err)

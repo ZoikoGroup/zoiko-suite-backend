@@ -85,3 +85,14 @@ func TestCertify_UnknownBodyFieldIsRejected(t *testing.T) {
 		t.Fatalf("a misspelled field must not silently become 'no fingerprint': got %d", rec.Code)
 	}
 }
+
+// CTO directive D2: the new refusals have their own machine codes.
+func TestD2_RefusalCodes(t *testing.T) {
+	s := newStubStore()
+	s.certifyRunErr = domain.ErrReconcilingItemsPending
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
+	rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/certify", nil, "certifier-1")
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "reconciling_items_pending") {
+		t.Errorf("pending items: got %d %s", rec.Code, rec.Body.String())
+	}
+}

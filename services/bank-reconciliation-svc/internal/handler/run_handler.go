@@ -433,6 +433,8 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "book_population_required", err.Error())
 		case errors.Is(err, domain.ErrRunInvalidTransition):
 			writeError(w, http.StatusConflict, "run_invalid_transition", err.Error())
+		case errors.Is(err, domain.ErrReconcilingItemsPending):
+			writeError(w, http.StatusUnprocessableEntity, "reconciling_items_pending", err.Error())
 		case errors.Is(err, domain.ErrMaterialResidualBlocked):
 			writeError(w, http.StatusUnprocessableEntity, "material_residual_blocked", err.Error())
 		case errors.Is(err, domain.ErrUnresolvedExposureUnassessable):

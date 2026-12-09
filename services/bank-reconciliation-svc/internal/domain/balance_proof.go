@@ -83,6 +83,10 @@ type BalanceProofItem struct {
 	DecidedSeq             *int64
 	ClearedSeq             *int64
 	ClearedByRunID         *string
+	// OriginCertificateID and OriginManifestSHA256 identify the certified predecessor snapshot the item is carried
+	// from (CTO directive D2.2), as issued. Nil for an item declared on the run being proved.
+	OriginCertificateID  *string
+	OriginManifestSHA256 *string
 }
 
 var (

@@ -109,6 +109,21 @@ func (s *PgStore) DeclareReconcilingItem(ctx context.Context, tenantID, runID, p
 		if err != nil {
 			return err
 		}
+		// CTO directive D2.4: no double counting. A journal already matched to a bank line anywhere, or already
+		// explained by another live item (of a run that is still live), cannot also support this item.
+		var inUse bool
+		if err := tx.QueryRow(ctx, `SELECT
+			EXISTS (SELECT 1 FROM bank_match_group_book_items bk
+			        WHERE bk.tenant_id = $1::uuid AND bk.ref_type = 'JOURNAL' AND bk.ref_id = $2 AND bk.active)
+			OR EXISTS (SELECT 1 FROM reconciling_items ri
+			           JOIN reconciliation_runs r ON r.run_id = ri.run_id AND r.tenant_id = ri.tenant_id
+			           WHERE ri.tenant_id = $1::uuid AND ri.journal_id = $2 AND ri.run_id <> $3::uuid
+			             AND ri.status IN ('PENDING_APPROVAL', 'APPROVED') AND r.status NOT IN ('SUPERSEDED', 'FAILED'))`,
+			tenantID, journalID, runID).Scan(&inUse); err != nil {
+			return err
+		} else if inUse {
+			return domain.ErrReconcilingItemJournalInUse
+		}
 		if err := domain.ValidateDeclaration(req, amount, run.StatementDate); err != nil {
 			return err
 		}
@@ -310,11 +325,20 @@ func (s *PgStore) clearReconcilingItems(ctx context.Context, tx pgx.Tx, tenantID
 	rows, err := tx.Query(ctx, matchedJournalsCTE+`
 		UPDATE reconciling_items ri
 		SET status = 'CLEARED', cleared_by_run_id = $4::uuid, cleared_at = now(), version = version + 1
-		WHERE ri.tenant_id = $2::uuid AND ri.bank_account_id = $3::uuid AND ri.status = 'APPROVED'
+		WHERE ri.tenant_id = $2::uuid AND ri.bank_account_id = $3::uuid AND ri.legal_entity_id = $6::uuid AND ri.status = 'APPROVED'
 		  AND ri.population_id <> $1::uuid
+		  -- CTO directive D2.1/D2.2: only an item declared on a CERTIFIED run for a strictly EARLIER date is cleared
+		  -- here; same-day and earlier-dated runs use the in-run adjustment or match workflow, never carry-forward.
+		  AND ri.run_id IN (SELECT dr.run_id FROM reconciliation_runs dr
+		                    WHERE dr.tenant_id = $2::uuid AND dr.status = 'CERTIFIED' AND dr.statement_date < $5::date)
 		  AND ri.journal_id IN (SELECT journal_id FROM matched_journals)
+		  -- D2.4: whole-item clearance at the exact amount; a partial or split allocation needs a policy first.
+		  AND EXISTS (SELECT 1 FROM bank_match_group_book_items bk
+		              JOIN bank_match_groups g ON g.match_group_id = bk.match_group_id AND g.status = 'CONFIRMED'
+		              WHERE bk.tenant_id = $2::uuid AND bk.ref_type = 'JOURNAL' AND bk.ref_id = ri.journal_id
+		                AND bk.active AND bk.amount = ri.amount)
 		RETURNING `+reconcilingItemColumns,
-		populationID, tenantID, run.BankAccountID, run.RunID)
+		populationID, tenantID, run.BankAccountID, run.RunID, run.StatementDate, run.LegalEntityID)
 	if err != nil {
 		return nil, err
 	}

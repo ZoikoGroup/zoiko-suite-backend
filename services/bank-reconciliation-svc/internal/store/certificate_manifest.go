@@ -167,6 +167,7 @@ func reviewEvidence(ctx context.Context, tx pgx.Tx, tenantID string, run *domain
 			"id": it.ID, "amount": it.Amount, "currency": it.Currency, "status": it.Status, "journal_id": it.JournalID,
 			"declared_in_population": it.DeclaredInPopulationID, "declared_by_run": it.DeclaredByRunID,
 			"decided_seq": ptrIntOrNil(it.DecidedSeq), "cleared_seq": ptrIntOrNil(it.ClearedSeq), "cleared_by_run": ptrStrOrNil(it.ClearedByRunID),
+			"origin_certificate_id": ptrStrOrNil(it.OriginCertificateID), "origin_manifest_sha256": ptrStrOrNil(it.OriginManifestSHA256),
 		})
 	}
 	preparers := append([]string(nil), ev.preparers...)

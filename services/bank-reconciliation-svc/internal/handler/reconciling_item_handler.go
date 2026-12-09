@@ -208,6 +208,8 @@ func (h *Handler) writeReconcilingErr(w http.ResponseWriter, op string, err erro
 		writeError(w, http.StatusUnprocessableEntity, "not_an_unresolved_book_item", err.Error())
 	case errors.Is(err, domain.ErrReconcilingItemExists):
 		writeError(w, http.StatusConflict, "reconciling_item_exists", err.Error())
+	case errors.Is(err, domain.ErrReconcilingItemJournalInUse):
+		writeError(w, http.StatusConflict, "journal_already_accounted_for", err.Error())
 	case errors.Is(err, domain.ErrReconcilingItemSelfApproval):
 		writeError(w, http.StatusConflict, "self_approval_forbidden", err.Error())
 	case errors.Is(err, domain.ErrReconcilingItemInvalidTransition):

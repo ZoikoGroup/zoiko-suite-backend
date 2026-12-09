@@ -1163,6 +1163,17 @@ func (s *PgStore) evaluateCertification(ctx context.Context, tx pgx.Tx, tenantID
 	// tolerance ratio is over the whole two-sided population.
 	populationSize := unresolvedCount + matchedCount + bookMatchedCount + approvedItemCount
 
+	// 6b. CTO directive D2.3: an item nobody has decided is unexplained, however large the policy tolerance.
+	var pendingItems int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM reconciling_items
+		WHERE population_id = $1 AND tenant_id = $2::uuid AND status = 'PENDING_APPROVAL'`,
+		*run.PopulationID, tenantID).Scan(&pendingItems); err != nil {
+		return certifyEvidence{}, nil, err
+	}
+	if pendingItems > 0 {
+		return certifyEvidence{}, nil, domain.ErrReconcilingItemsPending
+	}
+
 	// 7. Policy check.
 	if run.MaxUnmatchedCount >= 0 && unresolvedCount > run.MaxUnmatchedCount {
 		// Check pct tolerance only if count check fails.
