@@ -107,6 +107,10 @@ type CommercialRow struct {
 	Delivery DeliveryPosition `json:"delivery"`
 	// Variations is the variation axis; Available=false means it could not be read.
 	Variations VariationPosition `json:"variations"`
+	// Supplier is what has been ordered under the contract and how far receipt and
+	// invoicing have got, read from purchase-order-svc. Available=false means it
+	// could not be read.
+	Supplier SupplierPosition `json:"supplier"`
 	// Exceptions and NextAction are derived from the axes above, never stored.
 	Exceptions []Exception `json:"exceptions"`
 	NextAction *NextAction `json:"next_action"`

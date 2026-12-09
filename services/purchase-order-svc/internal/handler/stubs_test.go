@@ -108,7 +108,7 @@ func (s *stubStore) newOrder(in store.CreateDraftInput) *domain.OrderDetail {
 	}
 	return &domain.OrderDetail{PurchaseOrder: domain.PurchaseOrder{
 		PurchaseOrderID: uuid.NewString(), TenantID: in.TenantID, LegalEntityID: in.LegalEntityID,
-		PurchaseRequestID: in.PurchaseRequestID, VendorProfileID: in.VendorProfileID, SupplierRef: supplierRef,
+		PurchaseRequestID: in.PurchaseRequestID, ContractID: in.ContractID, VendorProfileID: in.VendorProfileID, SupplierRef: supplierRef,
 		PONumber: fmt.Sprintf("PO-%06d", len(s.orders)+1), Status: domain.OrderStatusDraft, TotalAmount: total,
 		CurrencyCode: in.CurrencyCode, Version: 1, Revision: 1, PreparedByPrincipalID: in.PreparedBy,
 		SupplierExceptionRef: in.SupplierExceptionRef, SupplierExceptionBy: in.SupplierExceptionBy,
@@ -186,7 +186,7 @@ func (s *stubStore) ListOrders(_ context.Context, f domain.ListOrdersFilter) ([]
 	}
 	var out []domain.PurchaseOrder
 	for _, o := range s.orders {
-		if o.TenantID == f.TenantID && (f.Status == "" || string(o.Status) == f.Status) && matchesRequest(o.PurchaseOrder, f.PurchaseRequestIDs) {
+		if o.TenantID == f.TenantID && (f.Status == "" || string(o.Status) == f.Status) && matchesRequest(o.PurchaseOrder, f.PurchaseRequestIDs) && matchesContract(o.PurchaseOrder, f.ContractIDs) {
 			out = append(out, o.PurchaseOrder)
 		}
 	}

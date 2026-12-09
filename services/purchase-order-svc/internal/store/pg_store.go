@@ -127,8 +127,9 @@ func (s *PgStore) ListOrders(ctx context.Context, filter domain.ListOrdersFilter
 			  AND ($2 = '' OR legal_entity_id::text = $2)
 			  AND ($3 = '' OR po_status = $3)
 			  AND (cardinality($4::text[]) = 0 OR purchase_request_id::text = ANY($4::text[]))
+			  AND (cardinality($5::text[]) = 0 OR contract_id = ANY($5::text[]))
 			ORDER BY created_at DESC
-		`, filter.TenantID, filter.LegalEntityID, filter.Status, requestIDsParam(filter.PurchaseRequestIDs))
+		`, filter.TenantID, filter.LegalEntityID, filter.Status, requestIDsParam(filter.PurchaseRequestIDs), requestIDsParam(filter.ContractIDs))
 		if err != nil {
 			return err
 		}
@@ -196,4 +197,59 @@ func requestIDsParam(ids []string) []string {
 		return []string{}
 	}
 	return ids
+}
+
+// ContractRollups returns, for each contract id given, the supplier-side
+// position of the orders placed under it. Contracts with no order are absent
+// from the map. One query for the whole set; tenant scope is applied as an
+// explicit predicate as well as by RLS.
+func (s *PgStore) ContractRollups(ctx context.Context, tenantID string, contractIDs []string) (map[string]domain.ContractRollup, error) {
+	out := map[string]domain.ContractRollup{}
+	if len(contractIDs) == 0 {
+		return out, nil
+	}
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			WITH o AS (
+				SELECT contract_id, purchase_order_id, po_status
+				FROM purchase_orders
+				WHERE tenant_id = $1 AND contract_id = ANY($2::text[]) AND po_status <> 'CANCELLED'
+			),
+			l AS (
+				SELECT o.purchase_order_id,
+				       count(*)                                                       AS lines,
+				       count(*) FILTER (WHERE pl.received_quantity >= pl.quantity)    AS rec_full,
+				       count(*) FILTER (WHERE pl.received_quantity > 0)               AS rec_any,
+				       count(*) FILTER (WHERE pl.invoiced_quantity >= pl.quantity)    AS inv_full,
+				       count(*) FILTER (WHERE pl.invoiced_quantity > 0)               AS inv_any
+				FROM o JOIN purchase_order_lines pl
+				  ON pl.purchase_order_id = o.purchase_order_id AND pl.tenant_id = $1
+				WHERE o.po_status IN ('ISSUED','ON_HOLD','CLOSED')
+				GROUP BY o.purchase_order_id
+			)
+			SELECT o.contract_id,
+			       count(*) FILTER (WHERE o.po_status IN ('DRAFT','PENDING_APPROVAL','APPROVED')),
+			       count(*) FILTER (WHERE o.po_status IN ('ISSUED','ON_HOLD','CLOSED')),
+			       count(*) FILTER (WHERE o.po_status = 'ON_HOLD'),
+			       count(*) FILTER (WHERE o.po_status IN ('ISSUED','ON_HOLD','CLOSED') AND l.purchase_order_id IS NULL),
+			       COALESCE(sum(l.lines), 0), COALESCE(sum(l.rec_full), 0), COALESCE(sum(l.rec_any), 0),
+			       COALESCE(sum(l.inv_full), 0), COALESCE(sum(l.inv_any), 0)
+			FROM o LEFT JOIN l ON l.purchase_order_id = o.purchase_order_id
+			GROUP BY o.contract_id`, tenantID, contractIDs)
+		if err != nil {
+			return mapPgError(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r domain.ContractRollup
+			if err := rows.Scan(&r.ContractID, &r.Pending, &r.Issued, &r.OnHold, &r.IssuedWithoutLines,
+				&r.Lines, &r.LinesFullyReceived, &r.LinesPartReceived, &r.LinesFullyInvoiced, &r.LinesPartInvoiced); err != nil {
+				return err
+			}
+			r.Derive()
+			out[r.ContractID] = r
+		}
+		return rows.Err()
+	})
+	return out, err
 }

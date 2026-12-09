@@ -45,6 +45,9 @@ type Config struct {
 	// ObligationServiceURL is obligation-tracking-svc, read for the commercial
 	// register's delivery axis.
 	ObligationServiceURL string
+	// PurchaseOrderServiceURL is purchase-order-svc, read for the commercial
+	// register's supplier axis (orders, receipt and invoice progress).
+	PurchaseOrderServiceURL string
 	// RequireCompletedSignature makes that check block execution. OFF by default:
 	// no e-signature provider adapter exists yet, so no envelope can reach SIGNED
 	// and turning it on would refuse every execution. Set
@@ -83,6 +86,7 @@ func Load() (*Config, error) {
 
 		ESignatureServiceURL:      getEnvOrDefault("ESIGNATURE_SERVICE_URL", "http://esignature-integration-svc:8148"),
 		ObligationServiceURL:      getEnvOrDefault("OBLIGATION_SERVICE_URL", "http://obligation-tracking-svc:8121"),
+		PurchaseOrderServiceURL:   getEnvOrDefault("PURCHASE_ORDER_SERVICE_URL", "http://purchase-order-svc:8129"),
 		RequireApprovedVariation:  getEnvOrDefault("CONTRACT_REQUIRE_APPROVED_VARIATION", "false") == "true",
 		RequireCompletedSignature: getEnvOrDefault("CONTRACT_REQUIRE_COMPLETED_SIGNATURE", "false") == "true",
 	}, nil

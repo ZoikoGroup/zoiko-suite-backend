@@ -61,6 +61,9 @@ type Handler struct {
 	// obligations reads each contract's obligation position for the commercial
 	// register's delivery axis. Nil means not configured.
 	obligations ObligationReader
+	// purchaseOrders reads the supplier axis of the commercial register. Nil means
+	// not configured.
+	purchaseOrders PurchaseOrderReader
 	// requireVariation refuses direct amendment; see WithRequireApprovedVariation.
 	requireVariation bool
 }

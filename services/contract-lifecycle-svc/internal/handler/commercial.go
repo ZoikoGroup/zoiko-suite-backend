@@ -46,10 +46,11 @@ func (h *Handler) ListCommercial(w http.ResponseWriter, r *http.Request) {
 	deliveries := h.deliveryFor(r.Context(), principalID, contracts)
 	rows := make([]domain.CommercialRow, 0, len(contracts))
 	variations := h.variationsFor(r.Context(), contracts)
+	suppliers := h.supplierFor(r.Context(), principalID, contracts)
 	for _, c := range contracts {
 		ren, del, vp := domain.ComputeRenewal(c, now), deliveries[c.ContractID], variations[c.ContractID]
 		rows = append(rows, domain.CommercialRow{
-			Contract: c, Renewal: ren, Delivery: del, Variations: vp,
+			Contract: c, Renewal: ren, Delivery: del, Variations: vp, Supplier: suppliers[c.ContractID],
 			Exceptions: domain.ComputeExceptions(ren, del, vp), NextAction: domain.ComputeNextAction(ren, del, vp),
 		})
 	}
