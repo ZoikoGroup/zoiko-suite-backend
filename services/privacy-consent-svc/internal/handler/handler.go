@@ -115,6 +115,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/privacy/consents", func(r chi.Router) {
 		r.Post("/", h.RecordConsent)
 		r.Get("/", h.GetConsentStatus)
+		// Before /{consentReceiptID}/..., or "ledger" would be read as a receipt id.
+		r.Get("/ledger", h.ListLedger)
+		r.Get("/ledger/summary", h.LedgerSummary)
 		r.Post("/{consentReceiptID}/withdraw", h.WithdrawConsent)
 		// InvalidateConsent — the platform-initiated counterpart to
 		// withdrawal. See domain.ConsentInvalidation's own doc comment.
