@@ -169,3 +169,22 @@ func contains(s, sub string) bool {
 	}
 	return false
 }
+
+func TestGet_IncludePOState(t *testing.T) {
+	e := validateEnv()
+	r := e.router()
+	e.store.seed(draftWith("r1", "requester-1", "GENERAL", 100))
+	e.store.requests["r1"].Status = domain.RequestStatusApproved
+	e.po.states = map[string]purchaseorder.OrderState{"r1": {PurchaseOrderID: "po-1", PONumber: "PO-0001", Status: "APPROVED"}}
+
+	got := decodeAs[struct {
+		RequestID string         `json:"request_id"`
+		PO        domain.POState `json:"po_state"`
+	}](t, doRequest(r, http.MethodGet, "/v1/purchase-requests/r1?include=po_state", nil, "requester-1"))
+	if got.RequestID != "r1" || got.PO.State != "APPROVED" {
+		t.Fatalf("expected the single request with its PO status, got %+v", got)
+	}
+	if plain := doRequest(r, http.MethodGet, "/v1/purchase-requests/r1", nil, "requester-1"); contains(plain.Body.String(), "po_state") {
+		t.Fatal("po_state must be absent without include")
+	}
+}

@@ -355,9 +355,16 @@ func (h *Handler) loadForRead(w http.ResponseWriter, r *http.Request) (*domain.P
 
 // GET /v1/purchase-requests/{request_id}
 func (h *Handler) GetRequest(w http.ResponseWriter, r *http.Request) {
-	if pr, ok := h.loadForRead(w, r); ok {
-		writeJSON(w, http.StatusOK, pr)
+	pr, ok := h.loadForRead(w, r)
+	if !ok {
+		return
 	}
+	// include=po_state adds the purchase-order position, as on the list.
+	if includesPOState(r.URL.Query().Get("include")) {
+		writeJSON(w, http.StatusOK, h.attachPOState(r, pr.TenantID, []domain.PurchaseRequest{*pr})[0])
+		return
+	}
+	writeJSON(w, http.StatusOK, pr)
 }
 
 // GET /{id}/approval-status
