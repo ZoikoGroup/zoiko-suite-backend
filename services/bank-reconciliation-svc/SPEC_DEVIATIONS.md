@@ -1273,6 +1273,32 @@ unchanged by this fix.
   append-only creates are not; migration rollback and re-apply for both migrations, including a manifest issued before
   the rollback being readable and still immutable while retained. Runbook: `docs/runbooks/br13-expected-version.md`.
 
+- **B48. Durable Idempotency-Key (BR-13, part; migration `000033`).** Required by ZS-API-001 §9/§9.1, ZS-SVC-E-001 §4
+  and ZS-CONTROL-001 §25. Reuse was investigated first: there is no shared library (each service is its own module; about
+  25 table shapes across about 60 services). Two families exist: an HTTP response cache with a claim in its own
+  transaction (banking-connector-svc and three others), which has a crash window (a command that commits and dies before
+  storing its answer is re-run after the lease), and the platform's transactional claim (financial-close-svc
+  `command_idempotency`). Chosen: the transactional claim, extended to the §9.1 key (tenant + principal + route
+  template + key) and a stored result (the original status and body, not the resource's current state).
+  `withRLSResult` claims the key with `INSERT ... ON CONFLICT DO NOTHING` inside the command's transaction, runs the
+  command, and records the result before COMMIT; a deferred constraint trigger refuses a claim committed without a
+  result, so no key is ever in flight. A concurrent identical attempt waits on the key and replays; a different request
+  under the key is `ErrIdempotencyKeyConflict` (409 `idempotency_key_reuse_conflict`). The HTTP middleware (`idempotent`)
+  validates the key, computes the semantic fingerprint (canonical JSON via the new `canonjson` package, with numbers
+  normalised), and does the replay pre-check before any other work, ahead of `If-Match` (§5). Defaults chosen for the
+  five open questions, all reversible: transactional claim with a stored snapshot; correlation-id replay paths kept as a
+  legacy safety net; a second certify with another key still returns the existing certificate; claims are never
+  deleted; `If-Match` is outside the fingerprint. Defects reproduced first (throwaway test, removed): a retried group
+  confirm answered "invalid transition", a retried unmatch the same, declaring an item twice with the same correlation id
+  but a different body silently returned the first item, and a supersede retried by another principal returned the
+  original successor. Verification: replay of the original result and status, a changed request, scope, refusal and
+  rollback leaving the key unconsumed, replay before the version check, ten concurrent first attempts running once,
+  concurrent different requests, an uncommitted first attempt neither running beside nor poisoning the retry (both
+  outcomes), each wrapped command claiming once, the table as the runtime role (append-only, completed-at-commit,
+  success results only, tenant isolation), migration rollback that keeps the records and re-apply that restores them,
+  and handler tests for the key rules, replay, conflict, the fingerprint, fail-closed and the writers. Runbook:
+  `docs/runbooks/br13-idempotency-key.md`.
+
 ## C. Duplication vs. genuine difference
 
 ### C1. Where this service duplicates a pattern another service solved better

@@ -60,6 +60,19 @@ func (s *stubStore) GetCertificateManifest(_ context.Context, _, runID string) (
 	return &domain.CertificateManifest{CertificateID: "c-1", RunID: runID, SchemaVersion: 1, ManifestSHA256: strings.Repeat("a", 64), ManifestText: `{"schema_version":1}`}, nil
 }
 
+func (s *stubStore) LookupCommand(_ context.Context, _ string, c domain.IdempotencyClaim) (*domain.CommandRecord, error) {
+	if s.onLookup != nil {
+		s.onLookup(c)
+	}
+	if s.commandErr != nil {
+		return nil, s.commandErr
+	}
+	if rec, ok := s.commands[c.Key]; ok {
+		return rec, nil
+	}
+	return nil, nil
+}
+
 func TestGetCertificateManifest(t *testing.T) {
 	s := newStubStore()
 	rec := doRequest(routerWithBook(s, &stubBook{}), http.MethodGet, "/v1/reconciliation-runs/run-1/certificate-manifest", nil, "viewer-1")

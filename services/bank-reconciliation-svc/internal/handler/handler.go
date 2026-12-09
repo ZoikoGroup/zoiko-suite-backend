@@ -80,6 +80,8 @@ type Store interface {
 	GetBalanceProof(ctx context.Context, tenantID, runID string) (*domain.BalanceProof, error)
 	// BR-17e: the stored evidence a run's certificate was issued on.
 	GetCertificateManifest(ctx context.Context, tenantID, runID string) (*domain.CertificateManifest, error)
+	// BR-13: the completed record of an Idempotency-Key claim, or nil (ZS-API-001 §9.1).
+	LookupCommand(ctx context.Context, tenantID string, c domain.IdempotencyClaim) (*domain.CommandRecord, error)
 	AdvanceRunStatus(ctx context.Context, tenantID, runID string, from, to domain.ReconciliationRunStatus) error
 	BindPolicy(ctx context.Context, tenantID, runID, policyID string) (*domain.ReconciliationRun, error)
 	CertifyRun(ctx context.Context, tenantID, runID, certifierPrincipalID, correlationID string) (*domain.ReconciliationCertificate, bool, error)
@@ -202,27 +204,27 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	// BR-03a: BankMatchGroups (GetMatch), and a line's or counterpart's match history.
 	r.Route("/v1/match-groups", func(r chi.Router) {
 		r.Get("/", h.ListMatchGroups)
-		r.Post("/", h.ProposeMatchGroup)
+		r.Post("/", h.idempotent(h.ProposeMatchGroup))
 		r.Get("/{match_group_id}", h.GetMatchGroup)
-		r.Post("/{match_group_id}/confirm", ifMatch(h.ConfirmMatchGroup))
-		r.Post("/{match_group_id}/reject", ifMatch(h.RejectMatchGroup))
-		r.Post("/{match_group_id}/reverse", ifMatch(h.ReverseMatchGroup))
+		r.Post("/{match_group_id}/confirm", h.idempotent(ifMatch(h.ConfirmMatchGroup)))
+		r.Post("/{match_group_id}/reject", h.idempotent(ifMatch(h.RejectMatchGroup)))
+		r.Post("/{match_group_id}/reverse", h.idempotent(ifMatch(h.ReverseMatchGroup)))
 	})
 
 	// Reconciliation run lifecycle.
 	r.Route("/v1/reconciliation-runs", func(r chi.Router) {
-		r.Post("/", h.StartRun)
+		r.Post("/", h.idempotent(h.StartRun))
 		r.Get("/period-status", h.GetPeriodReconciliationStatus)
 		r.Get("/{run_id}", h.GetRun)
-		r.Post("/{run_id}/freeze", ifMatch(h.FreezePopulation))
+		r.Post("/{run_id}/freeze", h.idempotent(ifMatch(h.FreezePopulation)))
 		r.Get("/{run_id}/population", h.GetRunPopulation)
 		r.Get("/{run_id}/balance-proof", h.GetRunBalanceProof)
 		r.Get("/{run_id}/certificate-manifest", h.GetCertificateManifest)
-		r.Post("/{run_id}/certify", ifMatch(h.CertifyRun))
-		r.Post("/{run_id}/reperform", ifMatch(h.ReperformRun))
+		r.Post("/{run_id}/certify", h.idempotent(ifMatch(h.CertifyRun)))
+		r.Post("/{run_id}/reperform", h.idempotent(ifMatch(h.ReperformRun)))
 		r.Post("/{run_id}/auto-match", h.RunAutomaticMatching)
-		r.Post("/{run_id}/bind-policy", ifMatch(h.BindPolicy))
-		r.Post("/{run_id}/reconciling-items", h.DeclareReconcilingItem)
+		r.Post("/{run_id}/bind-policy", h.idempotent(ifMatch(h.BindPolicy)))
+		r.Post("/{run_id}/reconciling-items", h.idempotent(h.DeclareReconcilingItem))
 		r.Get("/{run_id}/reconciling-items", h.ListRunReconcilingItems)
 	})
 
@@ -230,8 +232,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/reconciling-items", func(r chi.Router) {
 		r.Get("/", h.ListBankAccountReconcilingItems)
 		r.Get("/{id}", h.GetReconcilingItem)
-		r.Post("/{id}/approve", ifMatch(h.ApproveReconcilingItem))
-		r.Post("/{id}/reject", ifMatch(h.RejectReconcilingItem))
+		r.Post("/{id}/approve", h.idempotent(ifMatch(h.ApproveReconcilingItem)))
+		r.Post("/{id}/reject", h.idempotent(ifMatch(h.RejectReconcilingItem)))
 	})
 
 	// Tolerance/materiality policies.
@@ -892,6 +894,12 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 // read as "the database is down" — both to whoever sent it and to anything
 // watching this service's error rate.
 func (h *Handler) writeStoreErr(w http.ResponseWriter, op string, err error) {
+	// BR-13: the command found its Idempotency-Key already completed (a concurrent first attempt won the race):
+	// answer with the original result.
+	if replay, ok := domain.AsReplay(err); ok {
+		writeReplay(w, replay.Status, replay.Body)
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrTenantScopeMissing):
 		writeError(w, http.StatusUnauthorized, "tenant_scope_missing", domain.ErrTenantScopeMissing.Error())
@@ -908,6 +916,9 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, op string, err error) {
 	// BR-17c: another transaction holds the account lock (a certification, freeze, start or supersede is running),
 	// or a trigger found it held. Nothing was written; retrying shortly succeeds.
 	// BR-13: the caller's If-Match is not the current version (ZS-API-001 §10).
+	// BR-13: the same Idempotency-Key was already used for a different request (ZS-API-001 §9).
+	case errors.Is(err, domain.ErrIdempotencyKeyConflict):
+		writeError(w, http.StatusConflict, "idempotency_key_reuse_conflict", err.Error())
 	case errors.Is(err, domain.ErrStaleVersion):
 		writeError(w, http.StatusPreconditionFailed, "stale_version", err.Error())
 	case errors.Is(err, domain.ErrReconciliationBusy):
@@ -1035,6 +1046,9 @@ func (h *Handler) handleTransitionErr(w http.ResponseWriter, err error) {
 	// BR-17c: another transaction holds the account lock (a certification, freeze, start or supersede is running),
 	// or a trigger found it held. Nothing was written; retrying shortly succeeds.
 	// BR-13: the caller's If-Match is not the current version (ZS-API-001 §10).
+	// BR-13: the same Idempotency-Key was already used for a different request (ZS-API-001 §9).
+	case errors.Is(err, domain.ErrIdempotencyKeyConflict):
+		writeError(w, http.StatusConflict, "idempotency_key_reuse_conflict", err.Error())
 	case errors.Is(err, domain.ErrStaleVersion):
 		writeError(w, http.StatusPreconditionFailed, "stale_version", err.Error())
 	case errors.Is(err, domain.ErrReconciliationBusy):

@@ -56,6 +56,6 @@ other data is touched. The service build requires the columns, so roll the servi
 | Gap | Note |
 |---|---|
 | A protected-field fingerprint on certification (population hash the certifier reviewed) | ZS-SVC-E-001 §4. Needs a decision on which fields are protected |
-| `Idempotency-Key` header with a durable store | CONTROL §25 requires it for run creation, execution, reperformance and certification. The existing correlation-id replay covers retries but is not the standard header |
+| `Idempotency-Key` header with a durable store | Done in `000033` (see `docs/runbooks/br13-idempotency-key.md`) |
 | Expected version on single-line commands (match, unmatch, propose, confirm-match, reject-match, flag) | The aggregates are statement lines; groups and items are covered |
 | `ErrStaleVersion` for a group confirmed through the single-line `confirm-match` | That path does not carry the group's version |

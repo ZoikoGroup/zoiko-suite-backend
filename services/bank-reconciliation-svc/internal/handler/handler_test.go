@@ -57,6 +57,9 @@ type stubStore struct {
 	reperformErr        error
 	bindPolicyErr       error
 	manifestErr         error
+	commandErr          error
+	commands            map[string]*domain.CommandRecord
+	onLookup            func(domain.IdempotencyClaim)
 	createPolicyErr     error
 	getCurrentPolicyErr error
 	raiseConflictErr    error
@@ -624,14 +627,22 @@ func doRequestAs(r chi.Router, method, path string, body any, principalID, tenan
 	return rec
 }
 
-// ifMatchCommands are the commands on an existing aggregate (BR-13): they require If-Match. The stub stores do not
-// track versions, so the shared helpers send a well-formed one; the tests of the precondition itself (if_match_test.go)
-// build their own requests.
+// ifMatchCommands are the commands on an existing aggregate (BR-13): they require If-Match; idempotentCommands are
+// every replay-capable command: they require an Idempotency-Key. The stub stores do not track versions or keys, so
+// the shared helpers send well-formed ones; the tests of the preconditions themselves (if_match_*_test.go,
+// idempotency_test.go) build their own requests.
 var ifMatchCommands = regexp.MustCompile(`^/v1/(reconciliation-runs/[^/]+/(freeze|certify|reperform|bind-policy)|match-groups/[^/]+/(confirm|reject|reverse)|reconciling-items/[^/]+/(approve|reject))$`)
+var idempotentCommands = regexp.MustCompile(`^/v1/(reconciliation-runs/?|match-groups/?|reconciliation-runs/[^/]+/(freeze|certify|reperform|bind-policy|reconciling-items)|match-groups/[^/]+/(confirm|reject|reverse)|reconciling-items/[^/]+/(approve|reject))$`)
 
 func addIfMatch(req *http.Request) {
-	if req.Method == http.MethodPost && ifMatchCommands.MatchString(req.URL.Path) {
+	if req.Method != http.MethodPost {
+		return
+	}
+	if ifMatchCommands.MatchString(req.URL.Path) {
 		req.Header.Set("If-Match", `"1"`)
+	}
+	if idempotentCommands.MatchString(req.URL.Path) && req.Header.Get("Idempotency-Key") == "" {
+		req.Header.Set("Idempotency-Key", "test-key-"+req.URL.Path)
 	}
 }
 

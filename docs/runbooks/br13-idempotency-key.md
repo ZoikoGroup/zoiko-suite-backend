@@ -1,0 +1,77 @@
+# Runbook: BR-13 (part), the durable Idempotency-Key
+
+**Service:** bank-reconciliation-svc (BNK-05)
+**When:** once, when migration `000033_command_idempotency` and this build are deployed.
+**Behaviour change for callers:** a missing `Idempotency-Key` on the commands below is now a 400.
+
+## Why
+
+ZS-API-001 §9 and §9.1: "Same key + same semantic request replays original result/operation; changed request returns
+409"; storage key "tenant_id + principal/client_id + normalized_route_template + idempotency_key -> request_hash +
+result_reference + status + timestamps"; "A network timeout after commit is safe to retry using the same key".
+ZS-SVC-E-001 §4: "Duplicate calls return the original stable attempt/result rather than create a second effect".
+ZS-CONTROL-001 §25: mandatory for run creation, execution, reperformance and certification. Before this the service
+required the header (the envelope does, in the default `write-strict` mode) and then ignored it.
+
+## The key is not the correlation id
+
+`X-Correlation-ID` names a business flow and is shared by many commands. `Idempotency-Key` identifies one command
+attempt and is chosen by the client: an opaque token (a UUID or ULID), never built from invoice numbers, tax ids or
+other business data. 1 to 255 characters of letters, digits and `. _ : ~ = + / @ -`.
+
+## What it does
+
+Commands covered: start run; declare reconciling item; propose match group; run freeze, certify, reperform,
+bind-policy; group confirm, reject, reverse; item approve, reject.
+
+| Situation | Answer |
+|---|---|
+| No `Idempotency-Key` | 400 `idempotency_key_required` |
+| Malformed key | 400 `invalid_idempotency_key` |
+| New key | runs once; the claim and the result are committed in the command's own transaction |
+| Same key, same request, again (a retry, even after a timeout or crash) | the original status and body, with `Idempotent-Replayed: true`; the command does not run again |
+| Same key, different request | 409 `idempotency_key_reuse_conflict` |
+| Same key, other principal, other route, other tenant | a different command (the scope is tenant + principal + route template + key) |
+| The command was refused or rolled back (412, 428, 503 busy, a business refusal) | nothing is stored; the key is unconsumed and the retry runs |
+| Two concurrent first attempts | the database serialises them on the key: one runs, the other waits and replays its result |
+| The first attempt crashed before committing | nothing was stored, so the retry runs; there is no "in flight" state to expire |
+
+The request fingerprint is the SHA-256 of the method, route template, path ids and the canonical JSON of the body
+(sorted keys, no whitespace, numbers normalised so `5000` and `5000.00` are one request). It leaves out the
+correlation id, timestamps and `If-Match`.
+
+## With expected-version (If-Match)
+
+Idempotency is evaluated first (ZS-API-001 §5): a retry of a completed command returns the original result even if its
+`If-Match` is now stale. A first attempt that fails with 412 rolls back, so the same key can be retried with the new
+ETag.
+
+## Before deploying
+
+- Callers of the covered commands must send a key. Compliant callers already did (the envelope required it); check any
+  that run with `ZS_ENVELOPE_ENFORCEMENT=observe`.
+- The runtime role needs INSERT and UPDATE on `command_idempotency` (the default privileges of `create-app-roles.sh`
+  cover tables the owner creates).
+
+## After deploying
+
+- Watch 400 `idempotency_key_required` (a caller without a key) and 409 `idempotency_key_reuse_conflict` (a client
+  reusing a key for a different request: a client bug).
+- `Idempotent-Replayed: true` responses are normal after timeouts.
+- Records are never deleted (append-only; at least the 30 days the standard requires for material commands). A
+  retention and archival policy is for the retention owner; do not purge by hand.
+
+## Rollback
+
+`000033_command_idempotency.down.sql` keeps the records: the table is renamed `command_idempotency_retained` and stays
+append-only; the up migration brings it back. While rolled back the service no longer claims keys; the older domain
+level replay paths (same correlation id) remain.
+
+## Not done (tracked under BR-13)
+
+| Gap | Note |
+|---|---|
+| `RunAutomaticMatching`, the engine match record, single-line commands (match, unmatch, propose, confirm-match, reject-match, flag, complete), policy and rule-set commands, conflict commands | Next pass; they are multi-transaction or lower risk |
+| The correlation-id replay in start run, supersede, declare item and engine match | Kept as a legacy safety net for callers without a key; a decision on removing it is open |
+| A second certify with a different key returns the existing certificate rather than 409 | Kept; the spec is silent |
+| Protected-field certification fingerprint | Waits for the owner decisions (see the BR-13 row) |

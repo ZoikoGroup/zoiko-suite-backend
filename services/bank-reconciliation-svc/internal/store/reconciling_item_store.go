@@ -56,7 +56,7 @@ func isUniqueViolation(err error) bool {
 func (s *PgStore) DeclareReconcilingItem(ctx context.Context, tenantID, runID, principalID string, req domain.DeclareReconcilingItemRequest) (*domain.ReconcilingItem, bool, error) {
 	var item domain.ReconcilingItem
 	var created bool
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		// BR-17c: a declaration is evidence a certificate may count; it can't overlap a certification.
 		if err := s.lockRunAccountDay(ctx, tx, tenantID, runID, accountLockShared); err != nil {
 			return err
@@ -140,7 +140,7 @@ func (s *PgStore) DeclareReconcilingItem(ctx context.Context, tenantID, runID, p
 			return err
 		}
 		return s.enqueueReconcilingItemEvent(ctx, tx, "reconciling-item.declared", &item, principalID, req.CorrelationID)
-	})
+	}, func() (int, any) { return createdStatus(created), &item })
 	if err != nil {
 		return nil, false, mapPgError(err)
 	}
@@ -157,7 +157,7 @@ func (s *PgStore) DecideReconcilingItem(ctx context.Context, tenantID, itemID, p
 		target = domain.ReconcilingItemApproved
 	}
 	var item domain.ReconcilingItem
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		// BR-17c: an approval or rejection is evidence a certificate may count (for this day and every
 		// later one); it can't overlap a certification. The run is found through the item.
 		var itemRun string
@@ -224,7 +224,7 @@ func (s *PgStore) DecideReconcilingItem(ctx context.Context, tenantID, itemID, p
 			fact = "reconciling-item.approved"
 		}
 		return s.enqueueReconcilingItemEvent(ctx, tx, fact, &item, principalID, item.CorrelationID)
-	})
+	}, func() (int, any) { return 200, &item })
 	if err != nil {
 		return nil, mapPgError(err)
 	}

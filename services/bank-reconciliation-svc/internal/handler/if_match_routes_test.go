@@ -24,6 +24,7 @@ func TestIfMatch_EveryProtectedCommandRoute(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Tenant-Id", testTenant)
 		req.Header.Set("X-Principal-Id", "p1")
+		req.Header.Set("Idempotency-Key", "k-"+path)
 		if ifMatch != "" {
 			req.Header.Set("If-Match", ifMatch)
 		}

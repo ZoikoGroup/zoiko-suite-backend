@@ -123,7 +123,7 @@ func (s *PgStore) startRunOnce(ctx context.Context, tenantID string, req domain.
 	var run domain.ReconciliationRun
 	var created bool
 
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		// BR-17c: starting a run is a run-level operation on the account and day.
 		if err := s.lockAccountDay(ctx, tx, tenantID, req.BankAccountID, req.StatementDate, accountLockExclusive); err != nil {
 			return err
@@ -191,7 +191,7 @@ func (s *PgStore) startRunOnce(ctx context.Context, tenantID string, req domain.
 				"statement_date":  run.StatementDate,
 				"status":          run.Status,
 			})
-	})
+	}, func() (int, any) { return createdStatus(created), &run })
 	if err != nil {
 		return err
 	}
@@ -243,7 +243,7 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 	var pop domain.ReconciliationPopulation
 	var created bool
 
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		// BR-17c: freezing reads the day's lines and books and writes the population; no writer may slip in.
 		if err := s.lockRunAccountDay(ctx, tx, tenantID, runID, accountLockExclusive); err != nil {
 			return err
@@ -502,7 +502,7 @@ func (s *PgStore) FreezePopulation(ctx context.Context, tenantID, runID, princip
 
 		created = true
 		return nil
-	})
+	}, func() (int, any) { return createdStatus(created), &pop })
 	if err != nil {
 		return nil, false, mapPgError(err)
 	}
@@ -918,7 +918,7 @@ func (s *PgStore) GetPolicy(ctx context.Context, tenantID, policyID string) (*do
 // the policy reference is locked.
 func (s *PgStore) BindPolicy(ctx context.Context, tenantID, runID, policyID string) (*domain.ReconciliationRun, error) {
 	var run domain.ReconciliationRun
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		// Verify policy belongs to tenant.
 		var polVersion int
 		var maxCount int
@@ -971,7 +971,7 @@ func (s *PgStore) BindPolicy(ctx context.Context, tenantID, runID, policyID stri
 
 		row := tx.QueryRow(ctx, `SELECT `+runSelectColumns+` FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2`, runID, tenantID)
 		return scanRun(row, &run)
-	})
+	}, func() (int, any) { return 200, &run })
 	if err != nil {
 		return nil, mapPgError(err)
 	}
@@ -987,7 +987,7 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 	var cert domain.ReconciliationCertificate
 	var created bool
 
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		// BR-17c: certification reads many tables in separate statements; the exclusive account and
 		// account-day locks make those reads one consistent view (every writer has committed or is refused).
 		if err := s.lockRunAccountDay(ctx, tx, tenantID, runID, accountLockExclusive); err != nil {
@@ -1396,7 +1396,7 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				"open_reconciling_item_amount": proof.OpenReconcilingItemAmount,
 				"unexplained_difference":       proof.UnexplainedDifference,
 			})
-	})
+	}, func() (int, any) { return createdStatus(created), &cert })
 	if err != nil {
 		return nil, false, mapPgError(err)
 	}
@@ -1411,7 +1411,7 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 // preserved (append-only). Returns the new DRAFT run.
 func (s *PgStore) SupersedeRun(ctx context.Context, tenantID, existingRunID, principalID, correlationID string) (*domain.ReconciliationRun, error) {
 	var newRun domain.ReconciliationRun
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		// BR-17c: advisory locks first, then the run row, so the order is the same everywhere.
 		if err := s.lockRunAccountDay(ctx, tx, tenantID, existingRunID, accountLockExclusive); err != nil {
 			return err
@@ -1511,7 +1511,7 @@ func (s *PgStore) SupersedeRun(ctx context.Context, tenantID, existingRunID, pri
 				"bank_account_id":      existing.BankAccountID,
 				"statement_date":       existing.StatementDate,
 			})
-	})
+	}, func() (int, any) { return 201, &newRun })
 	if err != nil {
 		return nil, mapPgError(err)
 	}
