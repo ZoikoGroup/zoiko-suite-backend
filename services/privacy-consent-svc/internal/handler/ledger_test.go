@@ -56,3 +56,34 @@ func TestLedger_ValidationAuthzAndRouting(t *testing.T) {
 		t.Error("cursor")
 	}
 }
+
+func (s *stubStore) ListNoticeVersions(_ context.Context, f domain.NoticeVersionFilter) (*domain.NoticeVersionPage, error) {
+	page := &domain.NoticeVersionPage{Data: []domain.NoticeVersion{}}
+	for _, v := range s.noticeVersions {
+		if f.Status != "" && v.VersionStatus != f.Status {
+			continue
+		}
+		page.Data = append(page.Data, *v)
+	}
+	return page, nil
+}
+
+func TestNoticeVersions_ValidationAuthzAndRouting(t *testing.T) {
+	r := newTestRouter(newStubStore(), &stubAuthz{}, grantingPurposeRegistry())
+	for _, q := range []string{"?status=NOPE", "?limit=0", "?cursor=junk"} {
+		if w := doRequest(r, http.MethodGet, "/privacy/notices/versions"+q, nil, testTenant); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: expected 400, got %d", q, w.Code)
+		}
+	}
+	if w := doRequest(r, http.MethodGet, "/privacy/notices/versions", nil, ""); w.Code != http.StatusUnauthorized {
+		t.Errorf("no tenant: expected 401, got %d", w.Code)
+	}
+	// "versions" must not be read as a notice id (that would be a 404 from GetNotice).
+	if w := doRequest(r, http.MethodGet, "/privacy/notices/versions?status=PUBLISHED", nil, testTenant); w.Code != http.StatusOK {
+		t.Errorf("list: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	deny := newTestRouter(newStubStore(), &stubAuthz{deny: true}, grantingPurposeRegistry())
+	if w := doRequest(deny, http.MethodGet, "/privacy/notices/versions", nil, testTenant); w.Code != http.StatusForbidden {
+		t.Errorf("denied: expected 403, got %d", w.Code)
+	}
+}

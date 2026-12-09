@@ -168,3 +168,53 @@ func DecodeLedgerCursor(c string) (time.Time, string, error) {
 	}
 	return t, id, nil
 }
+
+// ListNoticeVersions returns one page of the tenant's notice versions, newest first.
+// Scoping comes from RLS on notices/notice_versions through withTenant. Content hashes
+// are returned as stored; the notice text itself is not held here.
+func (s *PgStore) ListNoticeVersions(ctx context.Context, f domain.NoticeVersionFilter) (*domain.NoticeVersionPage, error) {
+	limit := f.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var after, afterID any
+	if f.AfterCreatedAt != nil {
+		after = *f.AfterCreatedAt
+		afterID = f.AfterVersionID
+	}
+	page := &domain.NoticeVersionPage{Data: []domain.NoticeVersion{}}
+	err := s.withTenant(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT `+noticeVersionColumnsJoined+`
+			FROM notice_versions nv
+			WHERE ($1 = '' OR nv.version_status = $1)
+			  AND ($2 = '' OR nv.locale = $2)
+			  AND ($3 = '' OR nv.audience = $3)
+			  AND ($4::timestamptz IS NULL OR (nv.created_at, nv.notice_version_id) < ($4, $5::uuid))
+			ORDER BY nv.created_at DESC, nv.notice_version_id DESC
+			LIMIT $6`,
+			string(f.Status), f.Locale, f.Audience, after, afterID, limit+1)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			v, err := scanNoticeVersion(rows)
+			if err != nil {
+				return err
+			}
+			page.Data = append(page.Data, *v)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		s.log.Error("pg ListNoticeVersions failed", zap.Error(err))
+		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+	}
+	if len(page.Data) > limit {
+		page.Data = page.Data[:limit]
+		last := page.Data[limit-1]
+		page.NextCursor = EncodeLedgerCursor(last.CreatedAt, last.NoticeVersionID)
+	}
+	return page, nil
+}

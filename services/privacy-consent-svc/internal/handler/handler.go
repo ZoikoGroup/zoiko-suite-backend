@@ -96,6 +96,8 @@ func New(st store.Store, az AuthzChecker, purposes PurposeChecker, log *zap.Logg
 func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/privacy/notices", func(r chi.Router) {
 		r.Post("/", h.CreateNotice)
+		// Before /{noticeID}, or "versions" would be read as a notice id.
+		r.Get("/versions", h.ListNoticeVersions)
 		r.Get("/{noticeID}", h.GetNotice)
 		r.Post("/{noticeID}/versions", h.CreateNoticeVersion)
 

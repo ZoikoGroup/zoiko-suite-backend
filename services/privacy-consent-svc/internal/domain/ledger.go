@@ -69,3 +69,19 @@ type LedgerSummary struct {
 	PropagationNote                string         `json:"propagation_note"`
 	WithdrawnByPropagation         map[string]int `json:"withdrawn_by_propagation_state"`
 }
+
+// NoticeVersionFilter selects notice versions for the console's Notices tab.
+type NoticeVersionFilter struct {
+	Status         NoticeVersionStatus
+	Locale         string
+	Audience       string
+	Limit          int
+	AfterCreatedAt *time.Time
+	AfterVersionID string
+}
+
+// NoticeVersionPage is one page of versions plus the next cursor, empty when none.
+type NoticeVersionPage struct {
+	Data       []NoticeVersion `json:"data"`
+	NextCursor string          `json:"next_cursor,omitempty"`
+}

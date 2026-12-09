@@ -60,6 +60,7 @@ type Store interface {
 	ResolveConsentStatus(ctx context.Context, subjectRef, purposeID string) (*domain.ConsentResolution, error)
 	// ListLedger and SummariseLedger back the console's Consent Ledger tab.
 	ListLedger(ctx context.Context, f domain.LedgerFilter) (*domain.LedgerPage, error)
+	ListNoticeVersions(ctx context.Context, f domain.NoticeVersionFilter) (*domain.NoticeVersionPage, error)
 	// Withdrawal propagation: downstream targets and what each has confirmed.
 	AddPropagationTarget(ctx context.Context, receiptID, systemID, principalID string) (*domain.PropagationTarget, error)
 	RecordPropagationConfirmation(ctx context.Context, receiptID, systemID string, req domain.PropagationConfirmationRequest, principalID string) (*domain.PropagationTarget, error)
