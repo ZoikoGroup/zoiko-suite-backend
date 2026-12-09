@@ -26,6 +26,8 @@ type stubStore struct {
 	// lastFilter / lastSource are what the handler passed to the list and summary reads.
 	lastFilter domain.ObligationFilter
 	lastSource string
+	// lastRollupIDs is the source_ids filter the rollup read received.
+	lastRollupIDs []string
 }
 
 func newStubStore() *stubStore {
@@ -69,7 +71,8 @@ func (s *stubStore) SummarizeObligations(_ context.Context, _, src string, days 
 	return &domain.ObligationSummary{Total: len(s.obligations), DueWindowDays: days, AsOf: now}, nil
 }
 
-func (s *stubStore) RollupBySource(_ context.Context, _, _ string, _ time.Time) ([]domain.SourceRollup, error) {
+func (s *stubStore) RollupBySource(_ context.Context, _, _ string, ids []string, _ time.Time) ([]domain.SourceRollup, error) {
+	s.lastRollupIDs = ids
 	return nil, nil
 }
 

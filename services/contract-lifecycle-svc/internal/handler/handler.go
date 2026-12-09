@@ -58,6 +58,9 @@ type Handler struct {
 	// esignRequired makes that check block execution rather than only report.
 	esign         SignatureEvidenceClient
 	esignRequired bool
+	// obligations reads each contract's obligation position for the commercial
+	// register's delivery axis. Nil means not configured.
+	obligations ObligationReader
 }
 
 // New creates a new Handler. Events are not published from here: each store
@@ -73,6 +76,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/", h.CreateContract)
 		r.Get("/", h.ListContracts)
 		r.Get("/summary", h.ContractSummary)
+		r.Get("/commercial", h.ListCommercial)
 		r.Get("/{id}", h.GetContract)
 		r.Put("/{id}", h.UpdateContract)
 		r.Post("/{id}/submit-review", h.SubmitReview)

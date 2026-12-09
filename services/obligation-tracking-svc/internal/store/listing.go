@@ -184,8 +184,10 @@ func (s *PgStore) SummarizeObligations(ctx context.Context, legalEntityID, sourc
 }
 
 // RollupBySource returns each source's obligation position, most overdue and
-// highest risk first. sourceType narrows to CONTRACT or CLAUSE when given.
-func (s *PgStore) RollupBySource(ctx context.Context, legalEntityID, sourceType string, now time.Time) ([]domain.SourceRollup, error) {
+// highest risk first. sourceType narrows to CONTRACT or CLAUSE when given, and
+// sourceIDs narrows to those sources (empty = all). A source with no obligations
+// has no row: absence means none recorded, not zero tracked.
+func (s *PgStore) RollupBySource(ctx context.Context, legalEntityID, sourceType string, sourceIDs []string, now time.Time) ([]domain.SourceRollup, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -208,9 +210,10 @@ func (s *PgStore) RollupBySource(ctx context.Context, legalEntityID, sourceType 
 		           FILTER (WHERE status NOT IN `+finalStatusSQL+`)
 		FROM obligations
 		WHERE tenant_id = $1 AND ($2 = '' OR legal_entity_id = $2) AND ($3 = '' OR source_type = $3)
+		  AND (cardinality($5::text[]) = 0 OR source_id::text = ANY($5::text[]))
 		GROUP BY source_type, source_id
 		ORDER BY 5 DESC, 7 DESC NULLS LAST, source_id
-		LIMIT 500`, tenantID, legalEntityID, sourceType, now.UTC().Format(domain.DateLayout))
+		LIMIT 500`, tenantID, legalEntityID, sourceType, now.UTC().Format(domain.DateLayout), nonNilIDs(sourceIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -234,4 +237,13 @@ func (s *PgStore) RollupBySource(ctx context.Context, legalEntityID, sourceType 
 	}
 	_ = tx.Commit(ctx)
 	return out, nil
+}
+
+// nonNilIDs never returns nil: a nil slice binds as NULL, and cardinality(NULL)
+// would make the filter match nothing.
+func nonNilIDs(ids []string) []string {
+	if ids == nil {
+		return []string{}
+	}
+	return ids
 }

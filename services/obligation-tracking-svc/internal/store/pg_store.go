@@ -106,7 +106,7 @@ type Store interface {
 	// SummarizeObligations is the tiles aggregate; sourceID narrows it to one contract.
 	SummarizeObligations(ctx context.Context, legalEntityID, sourceID string, dueWindowDays int, now time.Time) (*domain.ObligationSummary, error)
 	// RollupBySource is one row per source (contract) with open/overdue counts.
-	RollupBySource(ctx context.Context, legalEntityID, sourceType string, now time.Time) ([]domain.SourceRollup, error)
+	RollupBySource(ctx context.Context, legalEntityID, sourceType string, sourceIDs []string, now time.Time) ([]domain.SourceRollup, error)
 	// UpdateObligation edits non-protected fields; only valid while the
 	// obligation is CANDIDATE or PLANNED.
 	UpdateObligation(ctx context.Context, o *domain.Obligation) error

@@ -61,7 +61,7 @@ func TestPgStore_FiltersSummaryAndRollup(t *testing.T) {
 		t.Fatalf("summary wrong: %+v", sum)
 	}
 
-	roll, err := s.RollupBySource(ctx, "", "CONTRACT", now)
+	roll, err := s.RollupBySource(ctx, "", "CONTRACT", nil, now)
 	if err != nil || len(roll) != 2 {
 		t.Fatalf("rollup: %v %+v", err, roll)
 	}

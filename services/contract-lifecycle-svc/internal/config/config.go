@@ -42,6 +42,9 @@ type Config struct {
 	// ESignatureServiceURL is esignature-integration-svc, read for the
 	// signature_completed gate check.
 	ESignatureServiceURL string
+	// ObligationServiceURL is obligation-tracking-svc, read for the commercial
+	// register's delivery axis.
+	ObligationServiceURL string
 	// RequireCompletedSignature makes that check block execution. OFF by default:
 	// no e-signature provider adapter exists yet, so no envelope can reach SIGNED
 	// and turning it on would refuse every execution. Set
@@ -78,6 +81,7 @@ func Load() (*Config, error) {
 		SignerRequireAuthorityLimit: getEnvOrDefault("CONTRACT_SIGNER_REQUIRE_AUTHORITY_LIMIT", "true") != "false",
 
 		ESignatureServiceURL:      getEnvOrDefault("ESIGNATURE_SERVICE_URL", "http://esignature-integration-svc:8148"),
+		ObligationServiceURL:      getEnvOrDefault("OBLIGATION_SERVICE_URL", "http://obligation-tracking-svc:8121"),
 		RequireCompletedSignature: getEnvOrDefault("CONTRACT_REQUIRE_COMPLETED_SIGNATURE", "false") == "true",
 	}, nil
 }

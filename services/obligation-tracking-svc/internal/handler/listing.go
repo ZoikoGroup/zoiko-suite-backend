@@ -159,6 +159,9 @@ func (h *Handler) ObligationSummary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sum)
 }
 
+// maxRollupSourceIDs bounds source_ids to one register page.
+const maxRollupSourceIDs = 200
+
 // ObligationRollup serves GET /v1/obligations/rollup: one row per source (per
 // contract when source_type=CONTRACT) with open and overdue counts, the next due
 // date and the highest open risk.
@@ -172,7 +175,17 @@ func (h *Handler) ObligationRollup(w http.ResponseWriter, r *http.Request) {
 		writeCoded(w, http.StatusBadRequest, "invalid_source_type", "source_type must be CONTRACT or CLAUSE")
 		return
 	}
-	rows, err := h.store.RollupBySource(r.Context(), q.Get("legal_entity_id"), st, time.Now())
+	var ids []string
+	for _, id := range strings.Split(q.Get("source_ids"), ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) > maxRollupSourceIDs {
+		writeCoded(w, http.StatusBadRequest, "too_many_source_ids", "source_ids accepts at most 200 ids")
+		return
+	}
+	rows, err := h.store.RollupBySource(r.Context(), q.Get("legal_entity_id"), st, ids, time.Now())
 	if err != nil {
 		h.writeLifecycleErr(w, "failed to roll up obligations", err)
 		return
