@@ -77,6 +77,14 @@ type Store interface {
 	// DecideDeviation clears, rejects or withdraws a deviation; see PgStore.
 	DecideDeviation(ctx context.Context, contractID, deviationID string, decision domain.DeviationDecision, note string, a Audit) (*domain.Deviation, error)
 	ListDeviations(ctx context.Context, contractID string) ([]domain.Deviation, error)
+
+	// Variations: proposed changes to an EFFECTIVE contract. Requested, approved and
+	// applied are separate facts; only ApplyVariation writes to the contract.
+	CreateVariation(ctx context.Context, req *domain.ProposeVariationRequest, contractID string, a Audit) (*domain.Variation, error)
+	DecideVariation(ctx context.Context, contractID, variationID string, decision domain.VariationDecision, note string, a Audit) (*domain.Variation, error)
+	ApplyVariation(ctx context.Context, contractID, variationID string, a Audit) (*domain.Contract, *domain.Variation, error)
+	ListVariations(ctx context.Context, contractID string) ([]domain.Variation, error)
+	SummariseVariations(ctx context.Context, contractIDs []string) (map[string]domain.VariationSummary, error)
 }
 
 // effectiveDateColumns is the SELECT fragment for the two effective-date

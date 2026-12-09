@@ -105,6 +105,11 @@ type CommercialRow struct {
 	// Delivery is always present: UNAVAILABLE says the obligation service could
 	// not be read, which is different from NO_COMMITMENTS.
 	Delivery DeliveryPosition `json:"delivery"`
+	// Variations is the variation axis; Available=false means it could not be read.
+	Variations VariationPosition `json:"variations"`
+	// Exceptions and NextAction are derived from the axes above, never stored.
+	Exceptions []Exception `json:"exceptions"`
+	NextAction *NextAction `json:"next_action"`
 }
 
 // DeliveryState is the delivery position of a contract, derived from the

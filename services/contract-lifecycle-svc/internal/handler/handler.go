@@ -61,6 +61,8 @@ type Handler struct {
 	// obligations reads each contract's obligation position for the commercial
 	// register's delivery axis. Nil means not configured.
 	obligations ObligationReader
+	// requireVariation refuses direct amendment; see WithRequireApprovedVariation.
+	requireVariation bool
 }
 
 // New creates a new Handler. Events are not published from here: each store
@@ -95,6 +97,14 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/deviations/{deviation_id}/clear", h.decideDeviation(domain.DeviationDecisionClear))
 		r.Post("/{id}/deviations/{deviation_id}/reject", h.decideDeviation(domain.DeviationDecisionReject))
 		r.Post("/{id}/deviations/{deviation_id}/withdraw", h.decideDeviation(domain.DeviationDecisionWithdraw))
+
+		// Variations to an effective contract: propose, decide, then apply.
+		r.Post("/{id}/variations", h.ProposeVariation)
+		r.Get("/{id}/variations", h.ListVariations)
+		r.Post("/{id}/variations/{variation_id}/approve", h.decideVariation(domain.VariationDecisionApprove))
+		r.Post("/{id}/variations/{variation_id}/reject", h.decideVariation(domain.VariationDecisionReject))
+		r.Post("/{id}/variations/{variation_id}/withdraw", h.decideVariation(domain.VariationDecisionWithdraw))
+		r.Post("/{id}/variations/{variation_id}/apply", h.ApplyVariation)
 	})
 }
 
@@ -461,6 +471,10 @@ func (h *Handler) AmendContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.requireVariation {
+		writeCoded(w, http.StatusUnprocessableEntity, "variation_required", domain.ErrDirectAmendRefused.Error())
+		return
+	}
 	req.AmendedBy = principalID
 	c, err := h.store.AmendContract(r.Context(), id, &req, auditOf(r, principalID))
 	if err != nil {
@@ -629,6 +643,12 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 	case errors.Is(err, domain.ErrDeviationNotDecidable), errors.Is(err, domain.ErrDeviationContractStatus):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, domain.ErrDeviationSelfDecision), errors.Is(err, domain.ErrDeviationWithdrawNotRaiser):
+		writeError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, domain.ErrVariationNotFound):
+		writeError(w, http.StatusNotFound, domain.ErrVariationNotFound.Error())
+	case errors.Is(err, domain.ErrVariationNotDecidable), errors.Is(err, domain.ErrVariationContractStatus), errors.Is(err, domain.ErrVariationStale):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrVariationSelfDecision), errors.Is(err, domain.ErrVariationWithdrawNotProposer):
 		writeError(w, http.StatusForbidden, err.Error())
 	default:
 		h.logger.Error(what, zap.Error(err))

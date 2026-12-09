@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"time"
 
+	"go.uber.org/zap"
+
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
 	"zoiko.io/contract-lifecycle-svc/internal/middleware"
 )
@@ -43,8 +45,13 @@ func (h *Handler) ListCommercial(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	deliveries := h.deliveryFor(r.Context(), principalID, contracts)
 	rows := make([]domain.CommercialRow, 0, len(contracts))
+	variations := h.variationsFor(r.Context(), contracts)
 	for _, c := range contracts {
-		rows = append(rows, domain.CommercialRow{Contract: c, Renewal: domain.ComputeRenewal(c, now), Delivery: deliveries[c.ContractID]})
+		ren, del, vp := domain.ComputeRenewal(c, now), deliveries[c.ContractID], variations[c.ContractID]
+		rows = append(rows, domain.CommercialRow{
+			Contract: c, Renewal: ren, Delivery: del, Variations: vp,
+			Exceptions: domain.ComputeExceptions(ren, del, vp), NextAction: domain.ComputeNextAction(ren, del, vp),
+		})
 	}
 	limit := f.Limit
 	if limit <= 0 {
@@ -89,6 +96,25 @@ func (h *Handler) deliveryFor(ctx context.Context, principalID string, contracts
 		} else {
 			out[id] = domain.ComputeDelivery(nil)
 		}
+	}
+	return out
+}
+
+// variationsFor reads the variation summary of every contract on the page with
+// one query. If it cannot be read, every row says so rather than showing none.
+func (h *Handler) variationsFor(ctx context.Context, contracts []domain.Contract) map[string]domain.VariationPosition {
+	out := make(map[string]domain.VariationPosition, len(contracts))
+	ids := make([]string, 0, len(contracts))
+	for _, c := range contracts {
+		ids = append(ids, c.ContractID)
+	}
+	sums, err := h.store.SummariseVariations(ctx, ids)
+	if err != nil {
+		h.logger.Error("summarise variations", zap.Error(err))
+		return out // zero value: Available=false
+	}
+	for _, id := range ids {
+		out[id] = domain.VariationPosition{Available: true, VariationSummary: sums[id]}
 	}
 	return out
 }

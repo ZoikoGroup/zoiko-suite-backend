@@ -102,7 +102,8 @@ func main() {
 	h := handler.New(pgStore, authzClient, governanceLogClient, logger).
 		WithSignerAuthority(authzClient, cfg.SignerRequireAuthorityLimit).
 		WithSignatureEvidence(esign.NewClient(cfg.ESignatureServiceURL), cfg.RequireCompletedSignature).
-		WithObligations(obligations.NewClient(cfg.ObligationServiceURL))
+		WithObligations(obligations.NewClient(cfg.ObligationServiceURL)).
+		WithRequireApprovedVariation(cfg.RequireApprovedVariation)
 
 	// Transactional outbox relay: delivers the events each store write
 	// committed into outbox_events, retrying until Kafka accepts them.

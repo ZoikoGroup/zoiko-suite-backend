@@ -25,6 +25,8 @@ type stubStore struct {
 	versions  map[string][]domain.ContractVersion
 	// deviations are keyed by contract id; see gate_test.go for the methods.
 	deviations map[string][]*domain.Deviation
+	// variations are keyed by contract id; see variations_test.go.
+	variations map[string][]*domain.Variation
 	// lastAudit is the attribution the handler handed to the last write.
 	lastAudit store.Audit
 	// lastFilter is the filter the handler handed to ListContracts.

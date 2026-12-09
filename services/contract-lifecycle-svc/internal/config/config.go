@@ -49,6 +49,7 @@ type Config struct {
 	// no e-signature provider adapter exists yet, so no envelope can reach SIGNED
 	// and turning it on would refuse every execution. Set
 	// CONTRACT_REQUIRE_COMPLETED_SIGNATURE=true once a provider is live.
+	RequireApprovedVariation bool
 	RequireCompletedSignature bool
 }
 
@@ -82,6 +83,7 @@ func Load() (*Config, error) {
 
 		ESignatureServiceURL:      getEnvOrDefault("ESIGNATURE_SERVICE_URL", "http://esignature-integration-svc:8148"),
 		ObligationServiceURL:      getEnvOrDefault("OBLIGATION_SERVICE_URL", "http://obligation-tracking-svc:8121"),
+		RequireApprovedVariation:  getEnvOrDefault("CONTRACT_REQUIRE_APPROVED_VARIATION", "false") == "true",
 		RequireCompletedSignature: getEnvOrDefault("CONTRACT_REQUIRE_COMPLETED_SIGNATURE", "false") == "true",
 	}, nil
 }
