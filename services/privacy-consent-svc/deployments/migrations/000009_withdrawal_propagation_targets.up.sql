@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS withdrawal_propagation_targets (
     retry_count             INTEGER      NOT NULL DEFAULT 0,
     error_reason            TEXT,
     last_reported_by_principal_id TEXT,
+    last_reported_at        TIMESTAMPTZ,
     CONSTRAINT withdrawal_propagation_status_check CHECK (status IN ('PENDING','ACKNOWLEDGED','FAILED')),
     CONSTRAINT withdrawal_propagation_unique UNIQUE (withdrawal_receipt_id, target_system_id)
 );

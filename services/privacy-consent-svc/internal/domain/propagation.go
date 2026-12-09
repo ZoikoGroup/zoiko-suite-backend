@@ -39,6 +39,7 @@ type PropagationTarget struct {
 	ErrorReason           *string    `json:"error_reason"`
 	RequestedByPrincipal  string     `json:"requested_by_principal_id"`
 	LastReportedPrincipal *string    `json:"last_reported_by_principal_id"`
+	LastReportedAt        *time.Time `json:"last_reported_at"`
 }
 
 // ComputePropagationState derives the overall state from target counts.
@@ -115,3 +116,21 @@ var (
 	ErrConfirmationStale         = errorString("confirmation does not match this consent, or the effect was observed before the withdrawal")
 	ErrAlreadyAcknowledged       = errorString("target has already acknowledged; an acknowledgement is not downgraded")
 )
+
+// ConsentHistoryEvent is one fact in a consent's life, assembled from the append-only
+// receipts and the propagation targets. It is a read model, not a separate store.
+type ConsentHistoryEvent struct {
+	EventType string         `json:"event_type"`
+	At        time.Time      `json:"occurred_at"`
+	Actor     string         `json:"actor_principal_id"`
+	Detail    map[string]any `json:"detail"`
+}
+
+// ConsentHistory is the ordered history of one consent receipt. Propagation targets keep
+// only their latest report, so a target that failed and was then acknowledged shows the
+// acknowledgement and a retry count, not each earlier attempt.
+type ConsentHistory struct {
+	ConsentReceiptID string                `json:"consent_receipt_id"`
+	Events           []ConsentHistoryEvent `json:"events"`
+	Note             string                `json:"note"`
+}

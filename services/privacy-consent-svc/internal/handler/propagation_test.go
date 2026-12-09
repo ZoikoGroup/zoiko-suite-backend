@@ -226,3 +226,28 @@ func TestPropagation_AuthzTenantAndRouting(t *testing.T) {
 		t.Errorf("blank target: expected 400, got %d", w.Code)
 	}
 }
+
+func (s *stubStore) GetConsentHistory(_ context.Context, receiptID string) (*domain.ConsentHistory, error) {
+	if _, ok := s.consentReceipts[receiptID]; !ok {
+		return nil, domain.ErrConsentReceiptNotFound
+	}
+	return &domain.ConsentHistory{ConsentReceiptID: receiptID, Events: []domain.ConsentHistoryEvent{}}, nil
+}
+
+func TestConsentHistory_AuthzTenantAndRouting(t *testing.T) {
+	r := newTestRouter(newStubStore(), &stubAuthz{}, grantingPurposeRegistry())
+	id := withdrawnReceipt(t, r)
+	if w := doRequest(r, http.MethodGet, "/privacy/consents/"+id+"/history", nil, testTenant); w.Code != http.StatusOK {
+		t.Errorf("history: %d %s", w.Code, w.Body.String())
+	}
+	if w := doRequest(r, http.MethodGet, "/privacy/consents/"+id+"/history", nil, "other-tenant"); w.Code != http.StatusNotFound {
+		t.Errorf("another tenant: expected 404, got %d", w.Code)
+	}
+	if w := doRequest(r, http.MethodGet, "/privacy/consents/"+id+"/history", nil, ""); w.Code != http.StatusUnauthorized {
+		t.Errorf("no tenant: expected 401, got %d", w.Code)
+	}
+	deny := newTestRouter(newStubStore(), &stubAuthz{deny: true}, grantingPurposeRegistry())
+	if w := doRequest(deny, http.MethodGet, "/privacy/consents/"+id+"/history", nil, testTenant); w.Code != http.StatusForbidden {
+		t.Errorf("denied: expected 403, got %d", w.Code)
+	}
+}

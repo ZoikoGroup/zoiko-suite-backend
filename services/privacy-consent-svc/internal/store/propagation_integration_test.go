@@ -90,3 +90,43 @@ func TestPropagation_PG_FlowLedgerAndIsolation(t *testing.T) {
 		t.Fatalf("summary: %+v", sum)
 	}
 }
+
+func TestConsentHistory_PG_OrderedAndComplete(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := tctx(tenantA)
+	nv := noticeIn(t, s, tenantA, domain.NoticeStatusPublished).NoticeVersionID
+	rc := record(t, s, tenantA, creq("subj-hist", "marketing", nv, "GRANTED"))
+	id := rc.ConsentReceiptID
+	if _, err := s.WithdrawConsent(ctx, id, "WEB", "p", "c"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddPropagationTarget(ctx, id, "crm", "p"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordPropagationConfirmation(ctx, id, "crm", domain.PropagationConfirmationRequest{ConsentReceiptID: id, Outcome: "FAILED", ErrorReason: "timeout"}, "sys"); err != nil {
+		t.Fatal(err)
+	}
+	h, err := s.GetConsentHistory(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var types []string
+	for i, e := range h.Events {
+		types = append(types, e.EventType)
+		if i > 0 && e.At.Before(h.Events[i-1].At) {
+			t.Errorf("events out of order: %v", types)
+		}
+	}
+	want := []string{"CONSENT_CAPTURED", "CONSENT_WITHDRAWN", "PROPAGATION_TARGET_DECLARED", "PROPAGATION_FAILED"}
+	if len(types) != len(want) {
+		t.Fatalf("events %v, want %v", types, want)
+	}
+	for i := range want {
+		if types[i] != want[i] {
+			t.Fatalf("events %v, want %v", types, want)
+		}
+	}
+	if _, err := s.GetConsentHistory(tctx(tenantB), id); !errors.Is(err, domain.ErrConsentReceiptNotFound) {
+		t.Fatalf("cross-tenant history: %v", err)
+	}
+}

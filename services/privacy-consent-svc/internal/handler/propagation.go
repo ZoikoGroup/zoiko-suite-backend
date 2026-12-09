@@ -129,3 +129,21 @@ func (h *Handler) GetPropagation(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, view)
 }
+
+// GetConsentHistory handles GET /privacy/consents/{consentReceiptID}/history.
+func (h *Handler) GetConsentHistory(w http.ResponseWriter, r *http.Request) {
+	receiptID := chi.URLParam(r, "consentReceiptID")
+	_, tenant, ok := h.beginRead(w, r, PrivacyConsentRead)
+	if !ok {
+		return
+	}
+	if !h.ownedReceipt(w, r, "GetConsentHistory", receiptID, tenant) {
+		return
+	}
+	hist, err := h.store.GetConsentHistory(r.Context(), receiptID)
+	if err != nil {
+		h.writePropagationErr(w, "GetConsentHistory", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, hist)
+}

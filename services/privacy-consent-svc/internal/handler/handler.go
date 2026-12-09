@@ -122,6 +122,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/ledger/summary", h.LedgerSummary)
 		r.Post("/{consentReceiptID}/withdraw", h.WithdrawConsent)
 		r.Get("/{consentReceiptID}/propagation", h.GetPropagation)
+		r.Get("/{consentReceiptID}/history", h.GetConsentHistory)
 		r.Post("/{consentReceiptID}/propagation-targets", h.AddPropagationTarget)
 		r.Post("/{consentReceiptID}/propagation-targets/{targetSystemID}/confirmation", h.RecordPropagationConfirmation)
 		// InvalidateConsent — the platform-initiated counterpart to

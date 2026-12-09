@@ -65,6 +65,7 @@ type Store interface {
 	AddPropagationTarget(ctx context.Context, receiptID, systemID, principalID string) (*domain.PropagationTarget, error)
 	RecordPropagationConfirmation(ctx context.Context, receiptID, systemID string, req domain.PropagationConfirmationRequest, principalID string) (*domain.PropagationTarget, error)
 	GetPropagation(ctx context.Context, receiptID string) (*domain.PropagationView, error)
+	GetConsentHistory(ctx context.Context, receiptID string) (*domain.ConsentHistory, error)
 	SummariseLedger(ctx context.Context, now time.Time) (*domain.LedgerSummary, error)
 
 	SetPreference(ctx context.Context, tenantID string, req domain.SetPreferenceRequest) (*domain.PreferenceAssertion, error)
