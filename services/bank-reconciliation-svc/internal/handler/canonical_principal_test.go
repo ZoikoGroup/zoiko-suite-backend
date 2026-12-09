@@ -176,6 +176,7 @@ func TestCanonicalMatch_PropagatesCorrelationToConnector(t *testing.T) {
 	req.Header.Set("X-Tenant-Id", testTenant)
 	req.Header.Set("X-Principal-Id", "p-matcher")
 	req.Header.Set("X-Correlation-ID", "corr-c2")
+	addIfMatch(req)
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

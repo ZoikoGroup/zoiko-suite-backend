@@ -186,18 +186,18 @@ func (h *Handler) WithBookSource(s bookpop.Source) *Handler {
 func RegisterRoutes(r chi.Router, h *Handler) {
 	registerMatchingRuleRoutes(r, h)
 	r.Route("/v1/statement-lines", func(r chi.Router) {
-		r.Post("/", h.CreateStatementLine)
+		r.Post("/", h.idempotent(h.CreateStatementLine))
 		r.Get("/", h.ListStatementLines)
 		r.Get("/{statement_line_id}", h.GetStatementLine)
-		r.Post("/{statement_line_id}/match", h.MatchStatementLine)
-		r.Post("/{statement_line_id}/exception", h.FlagException)
-		r.Post("/{statement_line_id}/unmatch", h.UnmatchWithReason)
+		r.Post("/{statement_line_id}/match", h.idempotent(ifMatch(h.MatchStatementLine)))
+		r.Post("/{statement_line_id}/exception", h.idempotent(ifMatch(h.FlagException)))
+		r.Post("/{statement_line_id}/unmatch", h.idempotent(ifMatch(h.UnmatchWithReason)))
 
 		// BNK-05 maker-checker manual matching — additive alongside the
 		// single-actor /match above.
-		r.Post("/{statement_line_id}/propose-match", h.ProposeMatch)
-		r.Post("/{statement_line_id}/confirm-match", h.ConfirmMatch)
-		r.Post("/{statement_line_id}/reject-match", h.RejectProposedMatch)
+		r.Post("/{statement_line_id}/propose-match", h.idempotent(ifMatch(h.ProposeMatch)))
+		r.Post("/{statement_line_id}/confirm-match", h.idempotent(ifMatch(h.ConfirmMatch)))
+		r.Post("/{statement_line_id}/reject-match", h.idempotent(ifMatch(h.RejectProposedMatch)))
 	})
 	r.Post("/v1/bank-accounts/{bank_account_id}/statements/{statement_date}/complete", h.CompleteStatement)
 
@@ -238,16 +238,16 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 
 	// Tolerance/materiality policies.
 	r.Route("/v1/reconciliation-policies", func(r chi.Router) {
-		r.Post("/", h.CreatePolicy)
+		r.Post("/", h.idempotent(h.CreatePolicy))
 		r.Get("/current", h.GetCurrentPolicy)
 	})
 
 	// Evidence conflicts.
 	r.Route("/v1/evidence-conflicts", func(r chi.Router) {
-		r.Post("/", h.RaiseConflict)
+		r.Post("/", h.idempotent(h.RaiseConflict))
 		r.Get("/", h.ListConflicts)
 		r.Get("/{conflict_id}", h.GetConflict)
-		r.Post("/{conflict_id}/resolve", h.ResolveConflict)
+		r.Post("/{conflict_id}/resolve", h.idempotent(h.ResolveConflict))
 	})
 }
 
@@ -330,10 +330,12 @@ func (h *Handler) CreateStatementLine(w http.ResponseWriter, r *http.Request) {
 	if !created {
 		// Replay of a prior request with the same correlation_id — return
 		// the original line, do not re-enqueue the ingested event.
+		setETag(w, l.Version)
 		writeJSON(w, http.StatusOK, l)
 		return
 	}
 
+	setETag(w, l.Version)
 	writeJSON(w, http.StatusCreated, l)
 }
 
@@ -357,6 +359,7 @@ func (h *Handler) GetStatementLine(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "statement_line_not_found", "")
 		return
 	}
+	setETag(w, l.Version)
 	writeJSON(w, http.StatusOK, l)
 }
 
@@ -525,7 +528,7 @@ func (h *Handler) MatchStatementLine(w http.ResponseWriter, r *http.Request) {
 	}
 
 	l.MatchedByPrincipalID = &principalID
-	writeJSON(w, http.StatusOK, l)
+	h.writeLine(w, r, tenantID, statementLineID, l)
 }
 
 // verifyJournalMatches checks journalID against general-ledger-svc: it must
@@ -711,7 +714,7 @@ func (h *Handler) FlagException(w http.ResponseWriter, r *http.Request) {
 	l.Status = domain.StatementLineStatusException
 	l.ExceptionReason = &req.Reason
 	l.FlaggedByPrincipalID = &principalID
-	writeJSON(w, http.StatusOK, l)
+	h.writeLine(w, r, tenantID, statementLineID, l)
 }
 
 // ── POST /v1/statement-lines/{statement_line_id}/unmatch ─────────────────────
@@ -768,7 +771,7 @@ func (h *Handler) UnmatchWithReason(w http.ResponseWriter, r *http.Request) {
 	l.Status = domain.StatementLineStatusException
 	l.ExceptionReason = &req.Reason
 	l.FlaggedByPrincipalID = &principalID
-	writeJSON(w, http.StatusOK, l)
+	h.writeLine(w, r, tenantID, statementLineID, l)
 }
 
 // ── POST /v1/bank-accounts/{bank_account_id}/statements/{statement_date}/complete ──

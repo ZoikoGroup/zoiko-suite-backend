@@ -132,3 +132,37 @@ func createdStatus(created bool) int {
 	}
 	return 200
 }
+
+// withRLSLine runs a single-line command (match, unmatch, exception, propose, confirm, reject) under the line's
+// expected-version check and, when the request carries an Idempotency-Key, stores the line as the replayable result.
+//
+// Order inside the transaction: claim (a replay returns here, before anything else) -> row lock + expected-version
+// check -> the command -> reload the line as the result snapshot. The line is read back, not assembled by the caller,
+// so a replay returns exactly what the first call committed. Without a claim and without an expected version this is
+// plain withRLS, so internal callers and tests are unchanged.
+func (s *PgStore) withRLSLine(ctx context.Context, tenantID, statementLineID string, fn func(pgx.Tx) error) error {
+	_, claimed := domain.IdempotencyFrom(ctx)
+	var snap domain.StatementLine
+	return s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
+		if _, ok := domain.ExpectedVersion(ctx); ok {
+			var current int64
+			err := tx.QueryRow(ctx, `SELECT version FROM statement_lines
+				WHERE statement_line_id = $1 AND tenant_id = $2 FOR UPDATE`, statementLineID, tenantID).Scan(&current)
+			if err == nil {
+				if err := domain.CheckExpectedVersion(ctx, current); err != nil {
+					return err
+				}
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+		if err := fn(tx); err != nil {
+			return err
+		}
+		if !claimed {
+			return nil
+		}
+		return scanLine(tx.QueryRow(ctx, `SELECT `+selectColumns+` FROM statement_lines
+			WHERE statement_line_id = $1 AND tenant_id = $2`, statementLineID, tenantID), &snap)
+	}, func() (int, any) { return 200, &snap })
+}

@@ -46,10 +46,10 @@ func (h *Handler) WithMatchingRules(s MatchingRulesStore) *Handler {
 
 func registerMatchingRuleRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/matching-rule-sets", func(r chi.Router) {
-		r.Post("/", h.CreateMatchingRuleSet)
+		r.Post("/", h.idempotent(h.CreateMatchingRuleSet))
 		r.Get("/{rule_set_id}", h.GetMatchingRuleSet)
-		r.Post("/{rule_set_id}/versions", h.CreateMatchingRuleVersion)
-		r.Post("/{rule_set_id}/versions/{version}/approve", h.ApproveMatchingRuleVersion)
+		r.Post("/{rule_set_id}/versions", h.idempotent(h.CreateMatchingRuleVersion))
+		r.Post("/{rule_set_id}/versions/{version}/approve", h.idempotent(h.ApproveMatchingRuleVersion))
 	})
 	r.Post("/v1/reconciliation-runs/{run_id}/bind-matching-rules", h.BindMatchingRules)
 	r.Get("/v1/reconciliation-runs/{run_id}/matching-pin", h.GetRunMatchingPin)

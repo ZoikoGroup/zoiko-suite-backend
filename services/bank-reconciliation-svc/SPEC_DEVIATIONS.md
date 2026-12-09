@@ -1414,3 +1414,16 @@ unchanged by this fix.
   the policy-widening test (`TestCreatePolicy_WideningBlockedWhenRunActive`),
   the run-level SoD test (`TestCertifyRun_RejectsSelfCertification`), the
   conflict store tests, and the tenant-isolation suite.
+- **B49. Expected version and Idempotency-Key on the single-line, policy, conflict and rule commands (BR-13, part; migration `000034`).**
+  Same requirements as B47/B48 (ZS-API-001 A-07/A-08, §9, §10; ZS-SVC-E-001 §4; ZS-CONTROL-001 §25). `statement_lines`
+  gains `version`, advanced by a BEFORE UPDATE trigger that compares the whole row (`NEW IS DISTINCT FROM OLD`) rather
+  than the jsonb round trip used for runs and groups, because this is the high-volume table. `withRLSLine` runs, in one
+  transaction: claim (replay returns here) -> row lock and expected-version check -> the command -> re-read of the line as the
+  stored result, so a replay returns exactly what the first call committed; the handlers answer from the same re-read and
+  set the ETag. Also keyed: ingest, policy create, evidence-conflict raise/resolve, rule-set create, rule version create
+  and approve (rule versions are append-only and addressed by number, so they take a key but no `If-Match`). Not keyed, with
+  reasons in the runbook: auto-match (batch of inner commands; a claim in the context would be consumed by the first),
+  the legacy complete-statement, bind-matching-rules (two-phase, idempotent by construction). Verification: version
+  advances only on a real change and cannot be set by the caller; stale `If-Match` refused with no side effect; the
+  same read cannot be used by two reviewers; replay, key conflict and refusal leaving the key free; handler suite.
+  Runbooks: `docs/runbooks/br13-expected-version.md`, `docs/runbooks/br13-idempotency-key.md`.

@@ -57,5 +57,5 @@ other data is touched. The service build requires the columns, so roll the servi
 |---|---|
 | A protected-field fingerprint on certification (population hash the certifier reviewed) | ZS-SVC-E-001 §4. Needs a decision on which fields are protected |
 | `Idempotency-Key` header with a durable store | Done in `000033` (see `docs/runbooks/br13-idempotency-key.md`) |
-| Expected version on single-line commands (match, unmatch, propose, confirm-match, reject-match, flag) | The aggregates are statement lines; groups and items are covered |
+| Expected version on single-line commands (match, unmatch, propose, confirm-match, reject-match, flag) | Done in `000034`: `statement_lines.version`, advanced by a row-comparison trigger (a no-op UPDATE does not advance it; the caller cannot set it), checked under `FOR UPDATE` after the idempotency claim. Every line response, GET and command carries the ETag |
 | `ErrStaleVersion` for a group confirmed through the single-line `confirm-match` | That path does not carry the group's version |

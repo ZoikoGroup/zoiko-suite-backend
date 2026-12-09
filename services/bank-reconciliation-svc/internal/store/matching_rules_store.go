@@ -111,7 +111,7 @@ func (s *PgStore) CreateMatchingRuleSet(ctx context.Context, tenantID, principal
 	}
 	var set domain.MatchingRuleSet
 	var version *domain.MatchingRuleVersion
-	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err = s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO matching_rule_sets (tenant_id, legal_entity_id, name, created_by)
 			VALUES ($1, $2::uuid, $3, $4)
@@ -126,7 +126,7 @@ func (s *PgStore) CreateMatchingRuleSet(ctx context.Context, tenantID, principal
 		}
 		version, set.LatestVersion = v, 1
 		return s.enqueueRuleEvent(ctx, tx, "published", tenantID, set.LegalEntityID, v.RuleVersionID, principal, correlationID, ruleVersionEvent(v))
-	})
+	}, func() (int, any) { return 201, map[string]any{"rule_set": set, "version": version} })
 	if err != nil {
 		return nil, nil, mapPgError(err)
 	}
@@ -162,7 +162,7 @@ func (s *PgStore) CreateMatchingRuleVersion(ctx context.Context, tenantID, ruleS
 		return nil, err
 	}
 	var out *domain.MatchingRuleVersion
-	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err = s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		entityID, latest, err := lockRuleSet(ctx, tx, tenantID, ruleSetID)
 		if err != nil {
 			return err
@@ -176,7 +176,7 @@ func (s *PgStore) CreateMatchingRuleVersion(ctx context.Context, tenantID, ruleS
 		}
 		out = v
 		return s.enqueueRuleEvent(ctx, tx, "published", tenantID, entityID, v.RuleVersionID, principal, correlationID, ruleVersionEvent(v))
-	})
+	}, func() (int, any) { return 201, out })
 	if err != nil {
 		return nil, mapPgError(err)
 	}
@@ -191,7 +191,7 @@ func (s *PgStore) ApproveMatchingRuleVersion(ctx context.Context, tenantID, rule
 		return nil, fmt.Errorf("%w: an authenticated principal is required", domain.ErrInvalidMatchingRules)
 	}
 	var out *domain.MatchingRuleVersion
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		entityID, _, err := lockRuleSet(ctx, tx, tenantID, ruleSetID)
 		if err != nil {
 			return err
@@ -227,7 +227,7 @@ func (s *PgStore) ApproveMatchingRuleVersion(ctx context.Context, tenantID, rule
 		data["approved_by"] = principal
 		data["created_by"] = approved.CreatedBy
 		return s.enqueueRuleEvent(ctx, tx, "approved", tenantID, entityID, approved.RuleVersionID, principal, correlationID, data)
-	})
+	}, func() (int, any) { return 200, out })
 	if err != nil {
 		return nil, mapPgError(err)
 	}

@@ -132,7 +132,7 @@ func (h *Handler) ProposeMatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	l.ProposedByPrincipalID = &principalID
-	writeJSON(w, http.StatusOK, l)
+	h.writeLine(w, r, tenantID, statementLineID, l)
 }
 
 // ── POST /v1/statement-lines/{statement_line_id}/confirm-match ───────────────
@@ -220,7 +220,7 @@ func (h *Handler) ConfirmMatch(w http.ResponseWriter, r *http.Request) {
 		h.writeConfirmMatchErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, confirmed)
+	h.writeLine(w, r, tenantID, statementLineID, confirmed)
 }
 
 // ── POST /v1/statement-lines/{statement_line_id}/reject-match ────────────────
@@ -268,7 +268,7 @@ func (h *Handler) RejectProposedMatch(w http.ResponseWriter, r *http.Request) {
 	l.FlaggedByPrincipalID = &principalID
 	l.ProposedJournalID = nil
 	l.ProposedByPrincipalID = nil
-	writeJSON(w, http.StatusOK, l)
+	h.writeLine(w, r, tenantID, statementLineID, l)
 }
 
 func (h *Handler) writeConfirmMatchErr(w http.ResponseWriter, err error) {
@@ -303,4 +303,16 @@ func (h *Handler) writeConfirmMatchErr(w http.ResponseWriter, err error) {
 		h.log.Error("ConfirmMatch: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
 	}
+}
+
+// writeLine answers a successful single-line command with the line as it now stands in the store, so the response is
+// the same record a replay of the Idempotency-Key returns, and carries the new ETag. If the re-read fails (it is a
+// read-only courtesy, the command has committed) the handler's own view of the line is returned.
+func (h *Handler) writeLine(w http.ResponseWriter, r *http.Request, tenantID, statementLineID string, fallback *domain.StatementLine) {
+	out := fallback
+	if fresh, err := h.store.GetStatementLine(r.Context(), statementLineID); err == nil && fresh != nil {
+		out = fresh
+	}
+	setETag(w, out.Version)
+	writeJSON(w, http.StatusOK, out)
 }

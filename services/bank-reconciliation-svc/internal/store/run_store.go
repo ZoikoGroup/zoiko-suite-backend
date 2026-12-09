@@ -788,7 +788,7 @@ func (s *PgStore) AdvanceRunStatus(ctx context.Context, tenantID, runID string, 
 // a policy with stricter values.
 func (s *PgStore) CreatePolicy(ctx context.Context, tenantID string, req domain.CreatePolicyRequest, principalID string) (*domain.ReconciliationPolicy, error) {
 	var pol domain.ReconciliationPolicy
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		// 1. Every policy bound to an active run for this legal entity is a
 		// constraint, not just the newest one. A run bound to an older,
 		// stricter policy must not have its tolerance widened underneath it
@@ -861,7 +861,7 @@ func (s *PgStore) CreatePolicy(ctx context.Context, tenantID string, req domain.
 			req.Currency, req.Rationale, req.EffectiveFrom, principalID,
 		)
 		return scanPolicy(polRow, &pol)
-	})
+	}, func() (int, any) { return 201, &pol })
 	if err != nil {
 		return nil, mapPgError(err)
 	}
@@ -1534,7 +1534,7 @@ func (s *PgStore) ListUnmatchedLinesInPopulation(ctx context.Context, tenantID, 
 			       sl.matched_journal_id, sl.matched_transaction_id, sl.matched_by_principal_id, sl.matched_at,
 			       sl.exception_reason, sl.flagged_by_principal_id, sl.flagged_at,
 			       sl.gl_cash_account_code, sl.correlation_id, sl.created_at,
-			       sl.proposed_journal_id, sl.proposed_transaction_id, sl.proposed_by_principal_id, sl.proposed_at
+			       sl.proposed_journal_id, sl.proposed_transaction_id, sl.proposed_by_principal_id, sl.proposed_at, sl.version
 			FROM statement_lines sl
 			JOIN reconciliation_population_lines pl ON pl.statement_line_id = sl.statement_line_id
 			WHERE pl.population_id = $1 AND pl.tenant_id = $2::uuid AND pl.included = TRUE

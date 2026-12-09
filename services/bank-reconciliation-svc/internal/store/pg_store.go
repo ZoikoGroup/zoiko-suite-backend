@@ -226,7 +226,7 @@ const selectColumns = `
 	matched_journal_id, matched_transaction_id, matched_by_principal_id, matched_at,
 	exception_reason, flagged_by_principal_id, flagged_at,
 	gl_cash_account_code, correlation_id, created_at,
-	proposed_journal_id, proposed_transaction_id, proposed_by_principal_id, proposed_at
+	proposed_journal_id, proposed_transaction_id, proposed_by_principal_id, proposed_at, version
 `
 
 func scanLine(row interface{ Scan(...any) error }, l *domain.StatementLine) error {
@@ -237,7 +237,7 @@ func scanLine(row interface{ Scan(...any) error }, l *domain.StatementLine) erro
 		&l.MatchedJournalID, &l.MatchedTransactionID, &l.MatchedByPrincipalID, &l.MatchedAt,
 		&l.ExceptionReason, &l.FlaggedByPrincipalID, &l.FlaggedAt,
 		&l.GLCashAccountCode, &l.CorrelationID, &l.CreatedAt,
-		&l.ProposedJournalID, &l.ProposedTransactionID, &l.ProposedByPrincipalID, &l.ProposedAt,
+		&l.ProposedJournalID, &l.ProposedTransactionID, &l.ProposedByPrincipalID, &l.ProposedAt, &l.Version,
 	); err != nil {
 		return err
 	}
@@ -266,7 +266,7 @@ func (s *PgStore) CreateStatementLine(ctx context.Context, l *domain.StatementLi
 	tenantID := tenantFromCtxOrFallback(ctx, l.TenantID)
 	l.TenantID = tenantID
 
-	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err = s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		now := time.Now().UTC()
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO statement_lines (
@@ -297,6 +297,7 @@ func (s *PgStore) CreateStatementLine(ctx context.Context, l *domain.StatementLi
 			return nil
 		}
 		l.CreatedAt = now
+		l.Version = 1
 		created = true
 		return s.enqueueReconciliationEvent(ctx, tx, "ingested", "statement.ingested",
 			tenantID, l.LegalEntityID, l.StatementLineID, actorID, l.CorrelationID, map[string]any{
@@ -306,7 +307,7 @@ func (s *PgStore) CreateStatementLine(ctx context.Context, l *domain.StatementLi
 				"bank_account_id":   l.BankAccountID,
 				"amount":            l.Amount,
 			})
-	})
+	}, func() (int, any) { return createdStatus(created), l })
 	return created, mapPgError(err)
 }
 
@@ -497,7 +498,7 @@ func (s *PgStore) ListStatementLines(ctx context.Context, filter domain.ListStat
 // by the caller (internal/handler) before this is invoked; this method only
 // persists the outcome.
 func (s *PgStore) MatchStatementLine(ctx context.Context, tenantID, statementLineID, journalID, actorPrincipalID string) error {
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
 		l, err := scanMatchLine(tx.QueryRow(ctx, `
 			UPDATE statement_lines
 			SET status = 'MATCHED', matched_journal_id = $1, matched_by_principal_id = $2, matched_at = $3
@@ -526,7 +527,7 @@ func (s *PgStore) MatchStatementLine(ctx context.Context, tenantID, statementLin
 
 // FlagException transitions a line from UNMATCHED to EXCEPTION, atomically.
 func (s *PgStore) FlagException(ctx context.Context, tenantID, statementLineID, reason, actorPrincipalID string) error {
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
 		var legalEntityID, correlationID string
 		err := tx.QueryRow(ctx, `
 			UPDATE statement_lines
@@ -566,7 +567,7 @@ func (s *PgStore) FlagException(ctx context.Context, tenantID, statementLineID, 
 // method re-checks, so unmatching a line from an already-certified run's
 // population will not update or invalidate that certificate.
 func (s *PgStore) UnmatchWithReason(ctx context.Context, tenantID, statementLineID, reason, actorPrincipalID string) error {
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
 		// BR-03b1: unmatching a line of a multi-line group reverses the whole
 		// group (one action, one reason, the history kept): a part of a group
 		// cannot stay matched.
@@ -694,7 +695,7 @@ func (s *PgStore) StatementLegalEntities(ctx context.Context, tenantID, bankAcco
 // which journal. It does not touch the matched_* columns at all — those
 // are only ever written by ConfirmMatch.
 func (s *PgStore) ProposeMatch(ctx context.Context, tenantID, statementLineID, journalID, proposedByPrincipalID string) error {
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
 		l, err := scanMatchLine(tx.QueryRow(ctx, `
 			UPDATE statement_lines
 			SET status = 'PENDING_CONFIRMATION', proposed_journal_id = $1, proposed_by_principal_id = $2, proposed_at = $3
@@ -765,7 +766,7 @@ func (s *PgStore) ProposeMultiMatch(ctx context.Context, tenantID, statementLine
 // codebase's maker-checker flows.
 func (s *PgStore) ConfirmMatch(ctx context.Context, tenantID, statementLineID, confirmingPrincipalID string) (*domain.StatementLine, error) {
 	var l domain.StatementLine
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `SELECT `+selectColumns+`
 			FROM statement_lines WHERE statement_line_id = $1 AND tenant_id = $2 FOR UPDATE
 		`, statementLineID, tenantID)
@@ -850,7 +851,7 @@ func (s *PgStore) ConfirmMatch(ctx context.Context, tenantID, statementLineID, c
 // EXCEPTION, with the rejection reason recorded in exception_reason so
 // it becomes a normal queue item again.
 func (s *PgStore) RejectProposedMatch(ctx context.Context, tenantID, statementLineID, reason, actorPrincipalID string) error {
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
 		// BR-03b1: a line of a multi-line group is rejected with its group:
 		// a part of a group cannot be sent back on its own.
 		if gid, err := multiLineGroupOf(ctx, tx, tenantID, statementLineID); err != nil {
@@ -955,7 +956,7 @@ func (s *PgStore) CertifyStatement(ctx context.Context, tenantID, legalEntityID,
 }
 
 func (s *PgStore) MatchStatementLineWithCanonical(ctx context.Context, tenantID, statementLineID, transactionID, actorPrincipalID string) error {
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
 		l, err := scanMatchLine(tx.QueryRow(ctx, `
 			UPDATE statement_lines
 			SET status = 'MATCHED', matched_transaction_id = $1, matched_by_principal_id = $2, matched_at = $3
@@ -984,7 +985,7 @@ func (s *PgStore) MatchStatementLineWithCanonical(ctx context.Context, tenantID,
 }
 
 func (s *PgStore) ProposeMatchWithCanonical(ctx context.Context, tenantID, statementLineID, transactionID, proposedByPrincipalID string) error {
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSLine(ctx, tenantID, statementLineID, func(tx pgx.Tx) error {
 		l, err := scanMatchLine(tx.QueryRow(ctx, `
 			UPDATE statement_lines
 			SET status = 'PENDING_CONFIRMATION', proposed_transaction_id = $1, proposed_by_principal_id = $2, proposed_at = $3

@@ -40,6 +40,10 @@ The request fingerprint is the SHA-256 of the method, route template, path ids a
 (sorted keys, no whitespace, numbers normalised so `5000` and `5000.00` are one request). It leaves out the
 correlation id, timestamps and `If-Match`.
 
+## Commands covered
+
+Start run, declare item, propose group, freeze, certify, reperform, bind-policy, group confirm/reject/reverse, item approve/reject (000033); statement-line ingest, match, exception, unmatch, propose-match, confirm-match, reject-match (the stored result is the line as committed, re-read in the same transaction), reconciliation policy, evidence-conflict raise and resolve, matching-rule-set create, version create and approve (this pass).
+
 ## With expected-version (If-Match)
 
 Idempotency is evaluated first (ZS-API-001 §5): a retry of a completed command returns the original result even if its
@@ -71,7 +75,10 @@ level replay paths (same correlation id) remain.
 
 | Gap | Note |
 |---|---|
-| `RunAutomaticMatching`, the engine match record, single-line commands (match, unmatch, propose, confirm-match, reject-match, flag, complete), policy and rule-set commands, conflict commands | Next pass; they are multi-transaction or lower risk |
+| `RunAutomaticMatching` | Not keyed. It is a batch of per-line matches issued from the handler; a claim in the request context would be taken by the first inner match and refused by the second. Retrying is safe by construction (only lines still UNMATCHED in the run's population are acted on), but a batch-level claim with a stored summary is still owed |
+| `CompleteStatement` (legacy `CertifyStatement`) | Not keyed. Idempotent on the statement (a repeat returns the original certificate); retained for the pre-run flow |
+| `bind-matching-rules` | Not keyed. Two-phase (reads the tolerance service between reads and write); idempotent by construction (an existing pin is returned) |
+| The engine match record (`RecordEngineMatch`) | No HTTP route; internal |
 | The correlation-id replay in start run, supersede, declare item and engine match | Kept as a legacy safety net for callers without a key; a decision on removing it is open |
 | A second certify with a different key returns the existing certificate rather than 409 | Kept; the spec is silent |
 | Protected-field certification fingerprint | Waits for the owner decisions (see the BR-13 row) |

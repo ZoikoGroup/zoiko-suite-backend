@@ -90,6 +90,9 @@ type StatementLine struct {
 	ProposedByPrincipalID *string    `json:"proposed_by_principal_id,omitempty"`
 	ProposedAt            *time.Time `json:"proposed_at,omitempty"`
 
+	// Version is the optimistic-concurrency counter (migration 000034), the ETag of the line.
+	Version int64 `json:"version"`
+
 	// ProposedJournalIDs is ProposedJournalID's many-to-one form (A2b part
 	// 2): set instead of it while the line is PENDING_CONFIRMATION against
 	// two or more journals together. The two fields are mutually exclusive.
