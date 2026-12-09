@@ -51,17 +51,17 @@ func registerFXRoutes(r chi.Router, h *Handler) {
 		return
 	}
 	r.Post("/fx/sources", h.CreateFXSource)
-	r.Get("/fx/sources", h.ListFXSources)
+	r.With(h.masterDataReadGate).Get("/fx/sources", h.ListFXSources)
 	r.Post("/fx/sources/{sourceID}:withdraw", h.WithdrawFXSource)
-	r.Get("/fx/sources/{sourceID}/rates", h.ListFXRatesBySource)
+	r.With(h.masterDataReadGate).Get("/fx/sources/{sourceID}/rates", h.ListFXRatesBySource)
 	r.Post("/fx/observations", h.IngestFXObservation)
 	r.Post("/fx/observations/{observationID}:supersede", h.SupersedeFXObservation)
 	r.Post("/fx/rate-sets", h.ApproveFXRateSet)
 	r.Post("/fx/rate-sets/{setID}:close", h.CloseFXRateSet)
-	r.Get("/fx/rate-sets/{setID}", h.GetFXRateSet)
-	r.Get("/fx/rates", h.GetFXRate)
-	r.Get("/fx/rates:history", h.GetFXHistoricalRate)
-	r.Get("/fx/rates:explain", h.ExplainDerivedCrossRate)
+	r.With(h.masterDataReadGate).Get("/fx/rate-sets/{setID}", h.GetFXRateSet)
+	r.With(h.masterDataReadGate).Get("/fx/rates", h.GetFXRate)
+	r.With(h.masterDataReadGate).Get("/fx/rates:history", h.GetFXHistoricalRate)
+	r.With(h.masterDataReadGate).Get("/fx/rates:explain", h.ExplainDerivedCrossRate)
 }
 
 func (h *Handler) fx() FXService {

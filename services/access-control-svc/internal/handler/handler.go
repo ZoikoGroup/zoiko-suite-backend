@@ -22,6 +22,7 @@ import (
 	"zoiko.io/access-control-svc/internal/domain"
 	svcmiddleware "zoiko.io/access-control-svc/internal/middleware"
 	"zoiko.io/access-control-svc/internal/telemetry"
+	idenv "zoiko.io/identity-envelope"
 	"zoiko.io/identity-envelope/apicontract"
 )
 
@@ -124,7 +125,24 @@ type PermissionTaxonomy interface {
 // close a working page against every existing operator; and
 // identity-context-svc reads this catalogue as a WORKLOAD on its session
 // resolution hot path, where a grant check has no principal to evaluate.
+//
+// 9 Dec 2026: reads are now gated (doc 05 §3.1), because a person holding no
+// role at all could read the whole catalogue: who may do what, every bundle,
+// every assignment request. Both reasons above are answered. The demo IAM
+// bundle (IAM_ADMIN_FULL, seed-demo-rbac.ps1) carries iam.role.read and
+// iam.assignment.read, and now iam.access_review.read. A WORKLOAD read is
+// admitted without a grant check: readGate asks idenv.ClassifyReader, which
+// tells a service from a person by the gate's X-Identity-Basis.
 const actionRoleManage = telemetry.ActionRoleManage
+
+// The read actions (access-control migration 000067 catalogues the ones the
+// taxonomy lacked). One per kind of register, so reading the catalogue does
+// not imply reading who asked for which role.
+const (
+	actionRoleRead         = "iam.role.read"          // roles, bundles, permission catalogue, templates, groups, federation eligibility
+	actionAssignmentRead   = "iam.assignment.read"    // assignment requests, group assignments, subject links
+	actionAccessReviewRead = "iam.access_review.read" // access review campaigns
+)
 
 type Handler struct {
 	store                 Store
@@ -302,12 +320,7 @@ func (h *Handler) CreateRole(w http.ResponseWriter, r *http.Request) {
 // no cap: paging is something a caller asks for, because a silently truncated
 // catalogue would make its totals wrong.
 func (h *Handler) ListRoles(w http.ResponseWriter, r *http.Request) {
-	_, ok := h.requireCaller(w, r)
-	if !ok {
-		return
-	}
-	_, ok = h.requireTenant(w, r, nil)
-	if !ok {
+	if _, ok := h.readGate(w, r, actionRoleRead); !ok {
 		return
 	}
 
@@ -359,12 +372,7 @@ func (h *Handler) ListRoles(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) GetRole(w http.ResponseWriter, r *http.Request) {
 	roleDefinitionID := chi.URLParam(r, "role_definition_id")
 
-	_, ok := h.requireCaller(w, r)
-	if !ok {
-		return
-	}
-	_, ok = h.requireTenant(w, r, nil)
-	if !ok {
+	if _, ok := h.readGate(w, r, actionRoleRead); !ok {
 		return
 	}
 
@@ -612,12 +620,7 @@ func (h *Handler) CreateBundle(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) ListBundles(w http.ResponseWriter, r *http.Request) {
 	roleDefinitionID := chi.URLParam(r, "role_definition_id")
 
-	_, ok := h.requireCaller(w, r)
-	if !ok {
-		return
-	}
-	_, ok = h.requireTenant(w, r, nil)
-	if !ok {
+	if _, ok := h.readGate(w, r, actionRoleRead); !ok {
 		return
 	}
 
@@ -639,12 +642,7 @@ func (h *Handler) GetBundle(w http.ResponseWriter, r *http.Request) {
 	roleDefinitionID := chi.URLParam(r, "role_definition_id")
 	bundleID := chi.URLParam(r, "bundle_id")
 
-	_, ok := h.requireCaller(w, r)
-	if !ok {
-		return
-	}
-	_, ok = h.requireTenant(w, r, nil)
-	if !ok {
+	if _, ok := h.readGate(w, r, actionRoleRead); !ok {
 		return
 	}
 
@@ -942,12 +940,7 @@ func (h *Handler) DetachBundle(w http.ResponseWriter, r *http.Request) {
 // search, and paging. This is the view the detach flow and cross-role reviews
 // need, and the role-scoped ListBundles cannot provide.
 func (h *Handler) ListAllBundles(w http.ResponseWriter, r *http.Request) {
-	_, ok := h.requireCaller(w, r)
-	if !ok {
-		return
-	}
-	_, ok = h.requireTenant(w, r, nil)
-	if !ok {
+	if _, ok := h.readGate(w, r, actionRoleRead); !ok {
 		return
 	}
 
@@ -1301,6 +1294,52 @@ func (h *Handler) requireCaller(w http.ResponseWriter, r *http.Request) (string,
 	}
 	writeError(w, r, http.StatusUnauthorized, "identity_missing", string(domain.ErrIdentityMissing))
 	return "", false
+}
+
+// readGate admits a read of one of this service's registers (doc 05 §3.1).
+//
+// The caller is identified and tenant-scoped as before. Then: a service reading
+// on its own account (idenv.ClassifyReader: a verified mTLS peer, or a bare
+// workload where the gate only warns) is admitted, because the peer allow-list
+// already decides which services connect; a person is asked about at
+// authorization-svc, on the legal entity their envelope names. Refused: 403;
+// authorization-svc unreachable: 503 (fail closed), as writes answer.
+func (h *Handler) readGate(w http.ResponseWriter, r *http.Request, action string) (string, bool) {
+	caller, ok := h.requireCaller(w, r)
+	if !ok {
+		return "", false
+	}
+	if _, ok := h.requireTenant(w, r, nil); !ok {
+		return "", false
+	}
+	principalID := r.Header.Get("X-Principal-Id")
+	switch idenv.ClassifyReader(r.Header.Get(idenv.HeaderIdentityBasis), principalID, r.Header.Get(idenv.HeaderWorkloadID)) {
+	case idenv.ReaderService:
+		return caller, true
+	case idenv.ReaderPerson:
+		if err := h.checkAction(r.Context(), principalID, r.Header.Get("X-Legal-Entity-Id"), action); err != nil {
+			h.writeAuthzErr(w, r, err, nil)
+			return "", false
+		}
+		return principalID, true
+	}
+	writeError(w, r, http.StatusUnauthorized, "identity_missing", string(domain.ErrIdentityMissing))
+	return "", false
+}
+
+// checkAction asks authorization-svc whether principalID holds action in the
+// entity, counting the decision as checkAllowed does for ROLE_MANAGE.
+func (h *Handler) checkAction(ctx context.Context, principalID, legalEntityID, action string) error {
+	err := h.authz.CheckAllowed(ctx, principalID, legalEntityID, action)
+	switch {
+	case err == nil:
+		h.metrics.AuthZDecisions.WithLabelValues(action, telemetry.AuthZGranted).Inc()
+	case errors.Is(err, domain.ErrAuthorizationDenied):
+		h.metrics.AuthZDecisions.WithLabelValues(action, telemetry.AuthZDenied).Inc()
+	default:
+		h.metrics.AuthZDecisions.WithLabelValues(action, telemetry.AuthZUnavailable).Inc()
+	}
+	return err
 }
 
 func (h *Handler) requireTenant(w http.ResponseWriter, r *http.Request, counter *prometheus.CounterVec) (string, bool) {

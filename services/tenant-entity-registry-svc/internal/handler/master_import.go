@@ -42,10 +42,10 @@ func registerMasterImportRoutes(r chi.Router, h *Handler) {
 		return
 	}
 	r.Post("/master-imports", h.CreateMasterImport)
-	r.Get("/master-imports/{importID}", h.GetMasterImport)
-	r.Get("/master-imports/{importID}/rows", h.ListImportRows)
+	r.With(h.masterDataReadGate).Get("/master-imports/{importID}", h.GetMasterImport)
+	r.With(h.masterDataReadGate).Get("/master-imports/{importID}/rows", h.ListImportRows)
 	r.Post("/master-imports/{importID}:approve", h.ApproveMasterImport)
-	r.Get("/operations/{operationID}", h.GetOperation)
+	r.With(h.masterDataReadGate).Get("/operations/{operationID}", h.GetOperation)
 	r.Post("/operations/{operationID}:cancel", h.CancelOperation)
 }
 

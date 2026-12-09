@@ -36,6 +36,13 @@ import (
 // registered below had a single test. The concrete *registry.Service satisfies
 // this unchanged, so production wiring is unaffected.
 type Service interface {
+	// AuthorizeTenantRead admits a read of the tenant's administration records.
+	AuthorizeTenantRead(ctx context.Context) error
+	// AuthorizeEntityRead admits a read of the entity directory and records.
+	AuthorizeEntityRead(ctx context.Context) error
+	// AuthorizeMasterDataRead admits a read of reference and master data.
+	AuthorizeMasterDataRead(ctx context.Context) error
+
 	// Tenant
 	ProvisionTenant(ctx context.Context, req domain.ProvisionTenantRequest, correlationID string) (*domain.Tenant, error)
 	GetTenant(ctx context.Context, tenantID string) (*domain.Tenant, error)
@@ -154,41 +161,41 @@ func RegisterRoutes(r chi.Router, h *Handler, mws ...func(http.Handler) http.Han
 		r.Get("/tenants/{tenantID}/residency-region", h.ResolveTenantRegion)
 
 		// ── Entities ─────────────────────────────────────────────────────────
-		r.Get("/tenants/{tenantID}/entities", h.ListEntities)
+		r.With(h.entityReadGate).Get("/tenants/{tenantID}/entities", h.ListEntities)
 		r.Get("/tenants/{tenantID}/workspaces", h.ListWorkspaces)
 		r.Post("/workspaces", h.CreateWorkspace)
 		r.Get("/workspaces/{workspaceID}", h.GetWorkspace)
 		r.Patch("/workspaces/{workspaceID}", h.UpdateWorkspace)
 		r.Post("/workspaces/{workspaceID}/status", h.TransitionWorkspaceStatus)
 		r.Post("/entities", h.CreateEntity)
-		r.Get("/entities/{entityID}", h.GetEntity)
+		r.With(h.entityReadGate).Get("/entities/{entityID}", h.GetEntity)
 		r.Patch("/entities/{entityID}", h.UpdateEntity)
 		// Status probe — renamed GET /v1/entities/{entityID}/status per approved answers.
-		r.Get("/entities/{entityID}/status", h.GetEntityStatus)
+		r.With(h.entityReadGate).Get("/entities/{entityID}/status", h.GetEntityStatus)
 		r.Post("/entities/{entityID}/status", h.TransitionEntityStatus)
 
 		// ── Hierarchies ──────────────────────────────────────────────────────
 		r.Post("/entity-hierarchies", h.CreateHierarchy)
-		r.Get("/entities/{entityID}/hierarchies", h.ListHierarchies)
+		r.With(h.entityReadGate).Get("/entities/{entityID}/hierarchies", h.ListHierarchies)
 		r.Delete("/entity-hierarchies/{hierarchyID}", h.EndDateHierarchy)
 
 		// ── Jurisdiction assignments ─────────────────────────────────────────
 		r.Post("/entities/{entityID}/jurisdictions", h.AssignJurisdiction)
-		r.Get("/entities/{entityID}/jurisdictions", h.ListJurisdictions)
+		r.With(h.entityReadGate).Get("/entities/{entityID}/jurisdictions", h.ListJurisdictions)
 		r.Delete("/entity-jurisdictions/{assignmentID}", h.EndDateJurisdictionAssignment)
 
 		// ── Data Residency Policies ──────────────────────────────────────────
 		r.Post("/residency-policies", h.CreateResidencyPolicy)
-		r.Get("/residency-policies/{policyID}", h.GetResidencyPolicy)
+		r.With(h.masterDataReadGate).Get("/residency-policies/{policyID}", h.GetResidencyPolicy)
 
 		// ── Residency Regions — read-only (IaC-managed, per Q1 resolution) ───
-		r.Get("/residency-regions", h.ListResidencyRegions)
-		r.Get("/residency-regions/{regionID}", h.GetResidencyRegion)
+		r.With(h.masterDataReadGate).Get("/residency-regions", h.ListResidencyRegions)
+		r.With(h.masterDataReadGate).Get("/residency-regions/{regionID}", h.GetResidencyRegion)
 
 		// ── TaxIdentityBundles ───────────────────────────────────────────────
 		r.Post("/entities/{entityID}/tax-identity-bundles", h.CreateTaxIdentityBundle)
-		r.Get("/entities/{entityID}/tax-identity-bundles", h.ListTaxIdentityBundles)
-		r.Get("/tax-identity-bundles/{bundleID}", h.GetTaxIdentityBundle)
+		r.With(h.entityReadGate).Get("/entities/{entityID}/tax-identity-bundles", h.ListTaxIdentityBundles)
+		r.With(h.entityReadGate).Get("/tax-identity-bundles/{bundleID}", h.GetTaxIdentityBundle)
 		r.Post("/tax-identity-bundles/{bundleID}/status", h.TransitionTaxIdentityBundleStatus)
 	})
 }
@@ -215,6 +222,9 @@ func (h *Handler) ProvisionTenant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) GetTenant(w http.ResponseWriter, r *http.Request) {
+	if !h.tenantRead(w, r) {
+		return
+	}
 	t, err := h.svc.GetTenant(r.Context(), chi.URLParam(r, "tenantID"))
 	if err != nil {
 		h.writeErr(w, r, err)
@@ -229,6 +239,9 @@ func (h *Handler) GetTenant(w http.ResponseWriter, r *http.Request) {
 // region assigned yet (registry.ErrRegionUnresolved) — a real, expected
 // state, not treated as "not found."
 func (h *Handler) ResolveTenantRegion(w http.ResponseWriter, r *http.Request) {
+	if !h.tenantRead(w, r) {
+		return
+	}
 	region, err := h.svc.ResolveTenantRegion(r.Context(), chi.URLParam(r, "tenantID"))
 	if err != nil {
 		h.writeErr(w, r, err)
@@ -317,6 +330,9 @@ func (h *Handler) CreateWorkspace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) GetWorkspace(w http.ResponseWriter, r *http.Request) {
+	if !h.tenantRead(w, r) {
+		return
+	}
 	ws, err := h.svc.GetWorkspace(r.Context(), chi.URLParam(r, "workspaceID"))
 	if err != nil {
 		h.writeErr(w, r, err)
@@ -326,6 +342,9 @@ func (h *Handler) GetWorkspace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) ListWorkspaces(w http.ResponseWriter, r *http.Request) {
+	if !h.tenantRead(w, r) {
+		return
+	}
 	limit, cursor := parseLimitCursor(r)
 	workspaces, next, err := h.svc.ListWorkspaces(r.Context(), chi.URLParam(r, "tenantID"), limit, cursor)
 	if err != nil {
@@ -672,6 +691,38 @@ func (h *Handler) TransitionTaxIdentityBundleStatus(w http.ResponseWriter, r *ht
 
 // ── Error mapping ────────────────────────────────────────────────────────────
 
+// tenantRead admits a read of the tenant's administration records, answering
+// the refusal itself (401 nobody, 403 refused, 503 authorization down).
+func (h *Handler) tenantRead(w http.ResponseWriter, r *http.Request) bool {
+	if err := h.svc.AuthorizeTenantRead(r.Context()); err != nil {
+		h.writeErr(w, r, err)
+		return false
+	}
+	return true
+}
+
+// entityReadGate and masterDataReadGate guard a read route (tracker RG-2):
+// ENTITY_READ for the entity directory and entity records, MASTER_DATA_READ for
+// reference and master data. A service reading on its own account is admitted
+// (Service.authorizeRead). The refusal is answered here, before the handler.
+func (h *Handler) entityReadGate(next http.Handler) http.Handler {
+	return h.readGate(h.svc.AuthorizeEntityRead, next)
+}
+
+func (h *Handler) masterDataReadGate(next http.Handler) http.Handler {
+	return h.readGate(h.svc.AuthorizeMasterDataRead, next)
+}
+
+func (h *Handler) readGate(check func(context.Context) error, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := check(r.Context()); err != nil {
+			h.writeErr(w, r, err)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (h *Handler) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	corrID := correlationID(r)
 
@@ -803,6 +854,9 @@ func parseEndDate(w http.ResponseWriter, r *http.Request) (time.Time, bool) {
 // GetRegistrySummary returns KPIs for the console header.
 // TER-FE-1: Summary route for the Tenants & Entities console page.
 func (h *Handler) GetRegistrySummary(w http.ResponseWriter, r *http.Request) {
+	if !h.tenantRead(w, r) {
+		return
+	}
 	// GET /v1/registry/summary carries no {tenantID}: the summary is the
 	// caller's own tenant. Reading the absent URL parameter passed "" and the
 	// scope check answered 404 to everyone.

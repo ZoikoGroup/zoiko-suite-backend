@@ -83,6 +83,15 @@ type Config struct {
 	// plain HTTP to TenantRegistryURL.
 	TenantRegistryMTLSURL string
 
+	// AccessControlMTLSURL, when set, sends the access-control-svc calls (the
+	// permission-bundle reads of a context resolve and federation
+	// provisioning) to its mTLS listener with this service's own workload
+	// certificate, from the same bootstrap token (tracker RG-4). Like the
+	// registry, access-control-svc in require mode admits a caller with no
+	// envelope only as a registered mTLS peer. Empty means plain HTTP to
+	// AccessControlURL.
+	AccessControlMTLSURL string
+
 	// CommercialAccountURL is COM-03 Entitlement (commercial-account-svc), the
 	// "commercial entitlement read model" §4 names for the entitlement context
 	// reference. Empty leaves it UPSTREAM_NOT_CONFIGURED. ServicePrincipalID is
@@ -610,6 +619,10 @@ func Load() (*Config, error) {
 	cfg.TenantRegistryMTLSURL = strings.TrimSpace(env("TENANT_REGISTRY_MTLS_URL", ""))
 	if cfg.TenantRegistryMTLSURL != "" && (cfg.MTLSManagementURL == "" || cfg.MTLSBootstrapTokenPath == "") {
 		return nil, fmt.Errorf("TENANT_REGISTRY_MTLS_URL needs MTLS_MANAGEMENT_SERVICE_URL and MTLS_BOOTSTRAP_TOKEN_PATH: the client certificate comes from mtls-management-svc")
+	}
+	cfg.AccessControlMTLSURL = strings.TrimSpace(env("ACCESS_CONTROL_MTLS_URL", ""))
+	if cfg.AccessControlMTLSURL != "" && (cfg.MTLSManagementURL == "" || cfg.MTLSBootstrapTokenPath == "") {
+		return nil, fmt.Errorf("ACCESS_CONTROL_MTLS_URL needs MTLS_MANAGEMENT_SERVICE_URL and MTLS_BOOTSTRAP_TOKEN_PATH: the client certificate comes from mtls-management-svc")
 	}
 
 	if err := loadAuthPlane(cfg); err != nil {

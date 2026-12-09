@@ -39,6 +39,16 @@ type Config struct {
 	MTLSManagementServiceURL string
 	MTLSBootstrapTokenPath   string
 
+	// MTLSEnabled starts a second, mutual-TLS listener on MTLSPort in front of
+	// the same router (tracker RG-4). A caller with no envelope, such as
+	// identity-context-svc reading permission bundles while it mints one, is
+	// then admitted as a verified peer instead of an asserted X-Workload-Id.
+	// MTLSAllowedClients lists the client certificate names admitted there;
+	// the identity gate takes the same list as its peers.
+	MTLSEnabled        bool
+	MTLSPort           int
+	MTLSAllowedClients []string
+
 	OTELExporterEndpoint string
 }
 
@@ -98,6 +108,10 @@ func Load() (*Config, error) {
 		MTLSManagementServiceURL: env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
 		MTLSBootstrapTokenPath:   env("MTLS_BOOTSTRAP_TOKEN_PATH", "/bootstrap/token"),
 
+		MTLSEnabled:        env("MTLS_ENABLED", "false") == "true",
+		MTLSPort:           envInt("MTLS_PORT", 8449),
+		MTLSAllowedClients: splitList(env("MTLS_ALLOWED_CLIENTS", "")),
+
 		OTELExporterEndpoint: env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
 	}, nil
 }
@@ -107,6 +121,17 @@ func env(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// splitList splits a comma-separated list, dropping blanks.
+func splitList(v string) []string {
+	var out []string
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func envInt(key string, def int) int {

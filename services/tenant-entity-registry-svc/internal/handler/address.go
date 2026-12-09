@@ -40,12 +40,12 @@ func registerAddressRoutes(r chi.Router, h *Handler) {
 		return
 	}
 	r.Post("/addresses", h.CreateAddress)
-	r.Get("/addresses", h.SearchAddresses)
-	r.Get("/addresses/{addressID}", h.GetAddress)
+	r.With(h.masterDataReadGate).Get("/addresses", h.SearchAddresses)
+	r.With(h.masterDataReadGate).Get("/addresses/{addressID}", h.GetAddress)
 	r.Post("/addresses/{addressID}/versions", h.AmendAddress)
 	r.Post("/addresses/{addressID}:verify", h.VerifyAddress)
 	r.Post("/parties/{partyID}/addresses", h.LinkAddressToParty)
-	r.Get("/parties/{partyID}/addresses", h.ListPartyAddresses)
+	r.With(h.masterDataReadGate).Get("/parties/{partyID}/addresses", h.ListPartyAddresses)
 }
 
 func (h *Handler) addresses() AddressService {

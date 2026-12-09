@@ -47,11 +47,11 @@ func registerRegistrationRoutes(r chi.Router, h *Handler) {
 		return
 	}
 	r.Post("/registrations", h.CreateRegistration)
-	r.Get("/registrations", h.ListRegistrations)
-	r.Get("/registrations:find", h.FindRegistrationsByNumber)
-	r.Get("/registrations/expiring", h.ListExpiringRegistrations)
-	r.Get("/registrations/{registrationID}", h.GetRegistration)
-	r.Get("/registrations/{registrationID}/history", h.GetRegistrationHistory)
+	r.With(h.masterDataReadGate).Get("/registrations", h.ListRegistrations)
+	r.With(h.masterDataReadGate).Get("/registrations:find", h.FindRegistrationsByNumber)
+	r.With(h.masterDataReadGate).Get("/registrations/expiring", h.ListExpiringRegistrations)
+	r.With(h.masterDataReadGate).Get("/registrations/{registrationID}", h.GetRegistration)
+	r.With(h.masterDataReadGate).Get("/registrations/{registrationID}/history", h.GetRegistrationHistory)
 	r.Post("/registrations/{registrationID}:verify", h.VerifyRegistration)
 	r.Post("/registrations/{registrationID}:renew", h.RenewRegistration)
 	r.Post("/registrations/{registrationID}:suspend", h.registrationEnd(domain.RegSuspended))

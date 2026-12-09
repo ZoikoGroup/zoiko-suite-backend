@@ -647,6 +647,14 @@ services:
       # every context resolution 404 upstream and return 503 — fail-closed and
       # correct, but for a wiring reason rather than a real outage.
       ACCESS_CONTROL_URL: "http://access-control-svc:8137"
+      # access-control-svc's identity gate is strict (require, RG-4): a caller
+      # with no envelope is admitted only as a registered mTLS peer, and a
+      # context resolve reads permission bundles before it has minted one.
+      # This sends every access-control call (bundle reads, federation
+      # provisioning) to its mTLS listener with this service's own
+      # certificate; access-control-svc lists identity-context-svc in
+      # MTLS_ALLOWED_CLIENTS. Empty = plain HTTP to ACCESS_CONTROL_URL.
+      ACCESS_CONTROL_MTLS_URL: "${IDENTITY_ACCESS_CONTROL_MTLS_URL:-https://access-control-svc:8449}"
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
       # siem-integration-svc lives in docker-compose.phase6.yml — reachable
       # only when that file is up alongside this one. Streaming degrades to
@@ -3175,8 +3183,12 @@ services:
     environment:
       # Identity gate (X-R3): a presented signed envelope is verified and its
       # session checked; its claims replace X-Principal-Id / X-Tenant-Id.
-      # warn here: HR and other out-of-domain event sources call without the envelope. The code default outside local is require.
-      IDENTITY_VERIFY: "${ACCESS_CONTROL_IDENTITY_VERIFY:-warn}"
+      # require (RG-4, 9 Dec 2026): every caller sends the envelope or calls
+      # the mTLS listener below as a registered peer. identity-context-svc,
+      # which reads permission bundles while minting an envelope, moved to
+      # mTLS (ACCESS_CONTROL_MTLS_URL). HR lifecycle events arrive over Kafka,
+      # not HTTP, so they never meet this gate.
+      IDENTITY_VERIFY: "${ACCESS_CONTROL_IDENTITY_VERIFY:-require}"
       IDENTITY_JWKS_URL: "http://identity-context-svc:8080/.well-known/jwks.json"
       IDENTITY_INTROSPECT_URL: "http://identity-context-svc:8080/v1/context/session/introspect"
       IDENTITY_ISSUER: "identity-context-svc"
@@ -3205,6 +3217,11 @@ services:
       AUTHZ_MTLS_URL: "https://authorization-svc:8449"
       MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
       MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
+      # Mutual-TLS listener (RG-4): same router, server certificate from
+      # mtls-management-svc. The identity gate takes this list as its peers.
+      MTLS_ENABLED: "true"
+      MTLS_PORT: "8449"
+      MTLS_ALLOWED_CLIENTS: "identity-context-svc"
     volumes:
       # Only this service's own bootstrap token (register M-01): the
       # sub-directory access-control-svc/ of the keygen volume, so /bootstrap/token

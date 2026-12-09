@@ -61,6 +61,13 @@ const (
 type stubSvc struct {
 	err error
 
+	// readErr is what AuthorizeTenantRead answers (nil: the read is admitted).
+	readErr error
+	// entityReadErr and masterReadErr are what AuthorizeEntityRead and
+	// AuthorizeMasterDataRead answer (nil: the read is admitted).
+	entityReadErr error
+	masterReadErr error
+
 	gotID      string
 	gotCorrID  string
 	gotEndDate time.Time
@@ -236,6 +243,12 @@ func (s *stubSvc) TransitionTaxIdentityBundleStatus(_ context.Context, id string
 	s.gotID = id
 	return s.err
 }
+
+func (s *stubSvc) AuthorizeTenantRead(_ context.Context) error { return s.readErr }
+
+func (s *stubSvc) AuthorizeEntityRead(_ context.Context) error { return s.entityReadErr }
+
+func (s *stubSvc) AuthorizeMasterDataRead(_ context.Context) error { return s.masterReadErr }
 
 func (s *stubSvc) GetRegistrySummary(_ context.Context, id string) (*domain.RegistrySummary, error) {
 	s.gotID = id
@@ -698,9 +711,9 @@ func TestWriteErr_PendingApprovalIs202WithTheRequest(t *testing.T) {
 			}
 			// Check new problem details format
 			var body struct {
-				Code     string `json:"code"`
-				Detail   string `json:"detail"`
-				Extra    map[string]any `json:"-"`
+				Code   string         `json:"code"`
+				Detail string         `json:"detail"`
+				Extra  map[string]any `json:"-"`
 			}
 			// Parse the full body to check Extra
 			var fullBody map[string]any

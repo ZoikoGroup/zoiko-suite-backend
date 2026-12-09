@@ -101,13 +101,20 @@ func TestTemplatesSeedTheArchetypes(t *testing.T) {
 			// 000021, 000022 and 000023 published versions 2, 3 and 4 of the
 			// read-only archetype (governance-platform, accounting-kernel and
 			// migration reads); 000050 published version 2 of the IAM access
-			// administrator (adds iam.assignment.read). Every other archetype
-			// is at 1.
+			// administrator (adds iam.assignment.read). 000067 published
+			// version 3 of it (adds iam.role.read, iam.access_review.read) and
+			// version 2 of the security access approver (adds
+			// iam.assignment.read, iam.role.read). 000069 published version 5
+			// of the read-only archetype (the three IAM reads, RG-5) and 000070
+			// version 6 (ENTITY_READ, MASTER_DATA_READ, RG-2). Every other
+			// archetype is at 1.
 			want := 1
 			switch tpl.TemplateCode {
 			case "VIEWER_AUDITOR_READ_ONLY":
-				want = 4
+				want = 6
 			case "IAM_ACCESS_ADMINISTRATOR":
+				want = 3
+			case "SECURITY_ACCESS_APPROVER":
 				want = 2
 			}
 			require.Equal(t, want, tpl.LatestVersion, tpl.TemplateCode)
@@ -344,6 +351,31 @@ func TestMigrationCutoverActionsAreSplitAcrossThreeTemplates(t *testing.T) {
 	require.Contains(t, byCode["VIEWER_AUDITOR_READ_ONLY"], "GL_CONSOLIDATION_READ", "version 4 keeps what version 3 granted")
 }
 
+// RG-5 (000069): the read-only archetype reads the access catalogue, the
+// assignments and the review campaigns, keeps every action of version 4, and
+// still holds nothing that writes.
+func TestAuditorTemplateReadsTheAccessCatalogue(t *testing.T) {
+	s := store.New(appPool)
+	ctx := svcmiddleware.WithTenant(context.Background(), tenantGov)
+	v5, err := s.GetTemplateVersion(ctx, "VIEWER_AUDITOR_READ_ONLY", 5)
+	require.NoError(t, err)
+	v4, err := s.GetTemplateVersion(ctx, "VIEWER_AUDITOR_READ_ONLY", 4)
+	require.NoError(t, err)
+	for _, a := range v4.PermittedActions {
+		require.Contains(t, v5.PermittedActions, a, "version 5 keeps what version 4 granted")
+	}
+	for _, a := range []string{"iam.role.read", "iam.assignment.read", "iam.access_review.read"} {
+		require.Contains(t, v5.PermittedActions, a)
+		require.NotContains(t, v4.PermittedActions, a, "version 4 is unchanged")
+	}
+	require.Len(t, v5.PermittedActions, len(v4.PermittedActions)+3)
+	for _, a := range v5.PermittedActions {
+		for _, w := range []string{"MANAGE", "APPROVE", "grant", "revoke", "approve", "manage", "CREATE", "UPDATE"} {
+			require.NotContains(t, a, w, a)
+		}
+	}
+}
+
 // evidenceActions is every action evidence-requirements-svc checks
 // (grep -rhoE "EVIDENCE_[A-Z_]+" internal/handler internal/authz there).
 var evidenceActions = []string{
@@ -433,4 +465,28 @@ func TestR5_EvidenceManifestActionsAreInTemplates(t *testing.T) {
 		require.NoError(t, err)
 		require.Subset(t, n.PermittedActions, o.PermittedActions, "%s v%d keeps what v%d granted", prev.code, prev.newer, prev.old)
 	}
+}
+
+// RG-2 (000070): the entity directory and the master data each have a small
+// companion template, and the read-only archetype v6 adds both reads to v5.
+func TestEntityAndMasterDataReaderTemplates(t *testing.T) {
+	s := store.New(appPool)
+	ctx := svcmiddleware.WithTenant(context.Background(), tenantGov)
+	dir, err := s.GetTemplateVersion(ctx, "ENTITY_DIRECTORY_READER", 0)
+	require.NoError(t, err)
+	require.Equal(t, []string{"ENTITY_READ"}, dir.PermittedActions)
+	md, err := s.GetTemplateVersion(ctx, "MASTER_DATA_READER", 0)
+	require.NoError(t, err)
+	require.Equal(t, []string{"MASTER_DATA_READ"}, md.PermittedActions)
+
+	v6, err := s.GetTemplateVersion(ctx, "VIEWER_AUDITOR_READ_ONLY", 6)
+	require.NoError(t, err)
+	v5, err := s.GetTemplateVersion(ctx, "VIEWER_AUDITOR_READ_ONLY", 5)
+	require.NoError(t, err)
+	for _, a := range v5.PermittedActions {
+		require.Contains(t, v6.PermittedActions, a, "version 6 keeps what version 5 granted")
+	}
+	require.Contains(t, v6.PermittedActions, "ENTITY_READ")
+	require.Contains(t, v6.PermittedActions, "MASTER_DATA_READ")
+	require.Len(t, v6.PermittedActions, len(v5.PermittedActions)+2)
 }

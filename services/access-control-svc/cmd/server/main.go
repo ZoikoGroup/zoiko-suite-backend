@@ -39,6 +39,7 @@ import (
 	"zoiko.io/access-control-svc/internal/hrevents"
 	"zoiko.io/access-control-svc/internal/idempotency"
 	svcmiddleware "zoiko.io/access-control-svc/internal/middleware"
+	"zoiko.io/access-control-svc/internal/mtlslistener"
 	"zoiko.io/access-control-svc/internal/outbox"
 	"zoiko.io/access-control-svc/internal/store"
 	"zoiko.io/access-control-svc/internal/telemetry"
@@ -387,7 +388,10 @@ func main() {
 	// its claims become the only source of X-Principal-Id / X-Tenant-Id; a peer
 	// over verified mTLS may vouch for them instead. Until now this service took
 	// those headers as sent. IDENTITY_VERIFY: require (default outside local) | warn.
-	gate, gateSettings, err := idenv.NewGateFromEnv("access-control-svc", log, idenv.EnvOptions{DefaultPeers: nil})
+	// Peers are the mTLS listener's allowed clients (RG-4): identity-context-svc
+	// reads permission bundles while minting an envelope, so it has none to
+	// send and is admitted on its verified certificate instead.
+	gate, gateSettings, err := idenv.NewGateFromEnv("access-control-svc", log, idenv.EnvOptions{DefaultPeers: cfg.MTLSAllowedClients})
 	if err != nil {
 		log.Fatal("identity gate configuration refused", zap.Error(err))
 	}
@@ -510,6 +514,25 @@ func main() {
 		}
 	}()
 
+	// Mutual-TLS listener (RG-4): same router, certificate from
+	// mtls-management-svc, provisioned in the background so an unavailable
+	// mtls-management-svc never stops the plaintext listener. Callers with no
+	// envelope (identity-context-svc during a context resolve) reach this
+	// service here and are admitted by the identity gate as verified peers,
+	// which lets IDENTITY_VERIFY run in require.
+	mtlsCtx, stopMTLS := context.WithCancel(context.Background())
+	defer stopMTLS()
+	var mtlsListener *mtlslistener.Listener
+	if cfg.MTLSEnabled {
+		mtlsListener = mtlslistener.Start(mtlsCtx, mtlslistener.Options{
+			ServiceName:        "access-control-svc",
+			Port:               cfg.MTLSPort,
+			ManagementURL:      cfg.MTLSManagementServiceURL,
+			BootstrapTokenPath: cfg.MTLSBootstrapTokenPath,
+			AllowedClients:     cfg.MTLSAllowedClients,
+		}, r, log)
+	}
+
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	select {
@@ -523,6 +546,12 @@ func main() {
 	defer shutdownCancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("graceful shutdown failed", zap.Error(err))
+	}
+	if mtlsListener != nil {
+		stopMTLS()
+		if err := mtlsListener.Shutdown(shutdownCtx); err != nil {
+			log.Error("mtls listener shutdown failed", zap.Error(err))
+		}
 	}
 	// After the server, not before: a request still in flight may yet enqueue
 	// an event, and the relay is what delivers it. One last drain then runs

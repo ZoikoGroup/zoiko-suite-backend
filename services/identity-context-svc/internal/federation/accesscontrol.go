@@ -82,6 +82,17 @@ func NewACClient(baseURL, servicePrincipal string, timeout time.Duration) *ACCli
 	return &ACClient{baseURL: strings.TrimRight(baseURL, "/"), principal: servicePrincipal, client: &http.Client{Timeout: timeout}}
 }
 
+// WithMTLS sends every call to access-control-svc's mTLS listener at baseURL
+// through client, which presents this service's workload certificate (tracker
+// RG-4). There the identity gate admits this service as a verified peer that
+// vouches for its own service principal; on the plain URL a principal with no
+// envelope is refused in require mode.
+func (c *ACClient) WithMTLS(baseURL string, client *http.Client) *ACClient {
+	c.baseURL = strings.TrimRight(baseURL, "/")
+	c.client = client
+	return c
+}
+
 func (c *ACClient) do(ctx context.Context, method, path, tenantID, entityID, correlationID, idem string, body any) (int, []byte, error) {
 	var rd io.Reader
 	if body != nil {

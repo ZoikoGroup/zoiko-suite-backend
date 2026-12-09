@@ -40,7 +40,6 @@ import (
 	"zoiko.io/identity-context-svc/internal/idempotency"
 	ic8metrics "zoiko.io/identity-context-svc/internal/metrics"
 	"zoiko.io/identity-context-svc/internal/mfa"
-	"zoiko.io/identity-context-svc/internal/webauthn"
 	"zoiko.io/identity-context-svc/internal/mtlslistener"
 	"zoiko.io/identity-context-svc/internal/oidc"
 	"zoiko.io/identity-context-svc/internal/outbox"
@@ -51,6 +50,7 @@ import (
 	"zoiko.io/identity-context-svc/internal/store"
 	"zoiko.io/identity-context-svc/internal/telemetry"
 	"zoiko.io/identity-context-svc/internal/upstream"
+	"zoiko.io/identity-context-svc/internal/webauthn"
 	idenv "zoiko.io/identity-envelope"
 	"zoiko.io/identity-envelope/apicontract"
 	"zoiko.io/identity-envelope/mtlsclient"
@@ -262,18 +262,29 @@ func main() {
 		WithRevocationHorizon(time.Duration(cfg.EnvelopeJWTTTLSeconds)*time.Second + time.Minute)
 	go consumer.Run(consumerCtx, kafkaReader)
 	upstreamRegistry := upstream.NewRegistryClient(cfg, log)
-	if cfg.TenantRegistryMTLSURL != "" {
-		// The registry's identity gate admits a caller with no envelope only as
-		// a registered mTLS peer, and a resolve has none yet. Calls fail their
-		// handshake until the first certificate is installed, so a resolve in
-		// the first seconds after start fails closed (503) rather than open.
-		registryIdentity := mtlsclient.Start(context.Background(), mtlsclient.Options{
+	// One workload identity for every upstream that admits this service only
+	// as a registered mTLS peer: the tenant registry and access-control-svc
+	// (RG-4). A context resolve has no envelope yet, so neither can be called
+	// with one. Calls fail their handshake until the first certificate is
+	// installed, so a resolve in the first seconds after start fails closed
+	// (503) rather than open.
+	var acMTLSClient *http.Client
+	if cfg.TenantRegistryMTLSURL != "" || cfg.AccessControlMTLSURL != "" {
+		upstreamIdentity := mtlsclient.Start(context.Background(), mtlsclient.Options{
 			ServiceName:        "identity-context-svc",
 			ManagementURL:      cfg.MTLSManagementURL,
 			BootstrapTokenPath: cfg.MTLSBootstrapTokenPath,
 		}, log)
-		upstreamRegistry.WithMTLS(cfg.TenantRegistryMTLSURL, registryIdentity.HTTPClient(3*time.Second))
-		log.Info("tenant registry over mTLS", zap.String("url", cfg.TenantRegistryMTLSURL))
+		upstreamClient := upstreamIdentity.HTTPClient(3 * time.Second)
+		if cfg.TenantRegistryMTLSURL != "" {
+			upstreamRegistry.WithMTLS(cfg.TenantRegistryMTLSURL, upstreamClient)
+			log.Info("tenant registry over mTLS", zap.String("url", cfg.TenantRegistryMTLSURL))
+		}
+		if cfg.AccessControlMTLSURL != "" {
+			upstreamRegistry.WithAccessControlMTLS(cfg.AccessControlMTLSURL, upstreamClient)
+			acMTLSClient = upstreamIdentity.HTTPClient(5 * time.Second)
+			log.Info("access-control over mTLS", zap.String("url", cfg.AccessControlMTLSURL))
+		}
 	}
 
 	// ── Transactional outbox ──────────────────────────────────────────────
@@ -737,7 +748,7 @@ func main() {
 	}
 	provider.RegisterRoutes(r)
 	identityctx.RegisterRoutes(r, h)
-	rootHandler, stopFederation := mountFederation(r, config.LoadFederation(), config.LoadProvisioning(), cfg, principalRepo, idpIssuer, authzClient, siemClient, sessionEvictor{cache: sessionCache}, log)
+	rootHandler, stopFederation := mountFederation(r, config.LoadFederation(), config.LoadProvisioning(), cfg, principalRepo, idpIssuer, authzClient, siemClient, sessionEvictor{cache: sessionCache}, acMTLSClient, log)
 	defer stopFederation()
 
 	// Expired codes, revoked-jti rows and dead refresh families are only ever

@@ -28,7 +28,7 @@ func registerIdentifierVerificationRoutes(r chi.Router, h *Handler) {
 		return
 	}
 	r.Post("/identifiers/{identifierID}:verify", h.VerifyIdentifier)
-	r.Get("/identifiers/{identifierID}/verifications", h.ListIdentifierVerifications)
+	r.With(h.masterDataReadGate).Get("/identifiers/{identifierID}/verifications", h.ListIdentifierVerifications)
 }
 
 func (h *Handler) identifierVerifications() IdentifierVerificationService {

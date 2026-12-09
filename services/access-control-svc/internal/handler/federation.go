@@ -24,7 +24,7 @@ import (
 // know is HIGH (see roleRisk), so an unclassified role is not eligible either. A taxonomy outage is a 503, never
 // "eligible".
 func (g *Gov) RoleEligibility(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionRoleRead); !ok {
 		return
 	}
 	roleID := strings.TrimSpace(r.URL.Query().Get("role_definition_id"))
