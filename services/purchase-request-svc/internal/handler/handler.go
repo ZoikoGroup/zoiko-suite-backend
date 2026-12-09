@@ -124,6 +124,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{request_id}/approval-status", h.GetApprovalStatus)
 		r.Get("/{request_id}/available-actions", h.GetAvailableActions)
 		r.Get("/{request_id}/history", h.GetRequisitionHistory)
+		r.Post("/{request_id}/validate", h.ValidateRequest)
 		r.Post("/{request_id}/amend", h.AmendRequest)
 		r.Post("/{request_id}/submit", h.SubmitRequest)
 		r.Post("/{request_id}/approve", h.ApproveRequest)

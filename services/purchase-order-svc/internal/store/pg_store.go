@@ -126,8 +126,9 @@ func (s *PgStore) ListOrders(ctx context.Context, filter domain.ListOrdersFilter
 			WHERE tenant_id = $1
 			  AND ($2 = '' OR legal_entity_id::text = $2)
 			  AND ($3 = '' OR po_status = $3)
+			  AND (cardinality($4::text[]) = 0 OR purchase_request_id::text = ANY($4::text[]))
 			ORDER BY created_at DESC
-		`, filter.TenantID, filter.LegalEntityID, filter.Status)
+		`, filter.TenantID, filter.LegalEntityID, filter.Status, requestIDsParam(filter.PurchaseRequestIDs))
 		if err != nil {
 			return err
 		}
@@ -186,4 +187,13 @@ func (s *PgStore) ListAmendments(ctx context.Context, orderID string) ([]domain.
 		return rows.Err()
 	})
 	return out, err
+}
+
+// requestIDsParam never returns nil: a nil slice binds as NULL and
+// cardinality(NULL) would make the filter match nothing.
+func requestIDsParam(ids []string) []string {
+	if ids == nil {
+		return []string{}
+	}
+	return ids
 }

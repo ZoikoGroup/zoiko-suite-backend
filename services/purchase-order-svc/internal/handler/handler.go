@@ -466,6 +466,24 @@ func (h *Handler) ListOrders(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_field", "legal_entity_id must be a UUID")
 		return
 	}
+	var requestIDs []string
+	if raw := strings.TrimSpace(q.Get("purchase_request_ids")); raw != "" {
+		for _, id := range strings.Split(raw, ",") {
+			if id = strings.TrimSpace(id); id != "" {
+				requestIDs = append(requestIDs, id)
+			}
+		}
+		if len(requestIDs) > maxRequestIDFilter {
+			writeError(w, http.StatusBadRequest, "invalid_field", "purchase_request_ids accepts at most 200 ids")
+			return
+		}
+		for _, id := range requestIDs {
+			if !isUUID(id) {
+				writeError(w, http.StatusBadRequest, "invalid_field", "purchase_request_ids must be comma-separated UUIDs")
+				return
+			}
+		}
+	}
 	principalID, ok := h.readCaller(w, r)
 	if !ok {
 		return
@@ -479,6 +497,7 @@ func (h *Handler) ListOrders(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := h.store.ListOrders(r.Context(), domain.ListOrdersFilter{
 		TenantID: tenantID, LegalEntityID: legalEntityID, Status: q.Get("status"),
+		PurchaseRequestIDs: requestIDs,
 	})
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidIdentifier) {
@@ -1142,6 +1161,9 @@ func (h *Handler) requireTenant(w http.ResponseWriter, r *http.Request) (string,
 	}
 	return tenantID, true
 }
+
+// maxRequestIDFilter bounds purchase_request_ids to one register page.
+const maxRequestIDFilter = 200
 
 func isUUID(s string) bool {
 	_, err := uuid.Parse(s)

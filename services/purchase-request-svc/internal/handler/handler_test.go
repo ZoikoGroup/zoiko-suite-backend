@@ -264,6 +264,11 @@ type stubSpend struct {
 	outcome string
 	err     error
 	calls   []spendcontrols.CheckInput
+
+	// Preview (dry run) behaviour; previews are counted separately from Check.
+	preview      *spendcontrols.PreviewResult
+	previewErr   error
+	previewCalls int
 }
 
 func (s *stubSpend) Check(_ context.Context, in spendcontrols.CheckInput) (*spendcontrols.Result, error) {
@@ -278,6 +283,11 @@ type stubPO struct {
 	calls   []purchaseorder.DraftInput
 	err     error
 	created purchaseorder.Created
+
+	// StatesByRequest behaviour.
+	states     map[string]purchaseorder.OrderState
+	statesErr  error
+	statesCall int
 }
 
 func (p *stubPO) CreateDraft(_ context.Context, in purchaseorder.DraftInput) (*purchaseorder.Created, error) {

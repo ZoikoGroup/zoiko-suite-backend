@@ -346,6 +346,10 @@ type ListOrdersFilter struct {
 	TenantID      string
 	LegalEntityID string
 	Status        string
+	// PurchaseRequestIDs keeps only orders raised from one of these requisitions
+	// (empty = no filter). Lets a requisition register read the PO state of a
+	// whole page in one call instead of one call per row.
+	PurchaseRequestIDs []string
 }
 
 // ── material change ──────────────────────────────────────────────────────────

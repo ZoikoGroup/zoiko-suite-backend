@@ -31,6 +31,9 @@ type Store interface {
 	// transactions, which let concurrent checks each see the same prior total and
 	// each be recorded — overspending the very threshold being enforced.
 	EvaluateSpend(ctx context.Context, in domain.SpendEvaluation) (*domain.SpendDecision, error)
+	// PreviewSpend is EvaluateSpend without any write: the same decision, no
+	// consumption recorded and no event emitted.
+	PreviewSpend(ctx context.Context, in domain.SpendEvaluation) (*domain.SpendDecision, error)
 	ListConsumptions(ctx context.Context, legalEntityID, spendPolicyID string) ([]domain.SpendConsumption, error)
 }
 
@@ -71,6 +74,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	})
 	r.Route("/v1/spend-checks", func(r chi.Router) {
 		r.Post("/", h.SubmitCheck)
+		// Read-only dry run of a check: what would be decided, nothing recorded.
+		r.Post("/preview", h.PreviewCheck)
 	})
 	r.Route("/v1/spend-consumptions", func(r chi.Router) {
 		r.Get("/", h.ListConsumptions)
@@ -524,4 +529,56 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// ── POST /v1/spend-checks/preview ─────────────────────────────────────────────
+
+// PreviewCheck answers what a spend check would decide right now without
+// consuming any budget. correlation_id is not required (nothing is recorded to
+// make idempotent) and is never used to replay a prior decision.
+func (h *Handler) PreviewCheck(w http.ResponseWriter, r *http.Request) {
+	var req domain.SpendCheckRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.LegalEntityID == "" || req.Category == "" || req.CurrencyCode == "" {
+		writeError(w, http.StatusBadRequest, "missing_fields", "legal_entity_id, category, currency_code are required")
+		return
+	}
+	if req.Amount <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid_amount", "amount must be > 0")
+		return
+	}
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionCheckSubmit); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	decision, err := h.store.PreviewSpend(r.Context(), domain.SpendEvaluation{
+		LegalEntityID: req.LegalEntityID, Category: req.Category, Amount: req.Amount,
+		CurrencyCode: req.CurrencyCode, SourceReference: req.SourceReference, PrincipalID: principalID,
+	})
+	if err != nil {
+		if errors.Is(err, domain.ErrCurrencyMismatch) {
+			writeError(w, http.StatusUnprocessableEntity, "currency_mismatch",
+				"this category's policy is set in a different currency, and nothing in this platform holds an FX rate, so the two amounts cannot be compared")
+			return
+		}
+		h.writeStoreErr(w, "failed to preview spend check", err)
+		return
+	}
+	resp := domain.SpendCheckResponse{
+		DecisionOutcome: decision.Outcome, DecisionBasis: decision.Basis,
+		PriorConsumption: decision.PriorConsumption, ProjectedTotal: decision.ProjectedTotal,
+		CurrencyCode: req.CurrencyCode,
+	}
+	if decision.Policy != nil {
+		resp.SpendPolicyID = decision.Policy.SpendPolicyID
+		resp.ThresholdAmount = decision.Policy.ThresholdAmount
+		resp.CurrencyCode = decision.Policy.CurrencyCode
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

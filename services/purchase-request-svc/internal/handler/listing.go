@@ -58,6 +58,16 @@ func (h *Handler) readScope(w http.ResponseWriter, r *http.Request) (tenantID, l
 	return tenantID, legalEntityID, true
 }
 
+// includesPOState reports whether ?include= asks for po_state (comma-separated).
+func includesPOState(include string) bool {
+	for _, p := range strings.Split(include, ",") {
+		if strings.EqualFold(strings.TrimSpace(p), "po_state") {
+			return true
+		}
+	}
+	return false
+}
+
 // ListRequests returns the caller's own tenant's register as a JSON array.
 //
 // The scope comes from the verified X-Tenant-Id header. It used to come from
@@ -65,7 +75,8 @@ func (h *Handler) readScope(w http.ResponseWriter, r *http.Request) (tenantID, l
 // `?tenant_id=<any-uuid>` returned that tenant's entire register.
 //
 // Filters: status (comma-separated), budget_decision, requested_by, q. Paging is
-// opt-in: with no limit every match is returned. The number of matches is always
+// opt-in: with no limit every match is returned. include=po_state adds each
+// row's purchase-order position (see attachPOState). The number of matches is always
 // in the X-Total-Count header, so a paged client knows how many there are.
 func (h *Handler) ListRequests(w http.ResponseWriter, r *http.Request) {
 	tenantID, legalEntityID, ok := h.readScope(w, r)
@@ -115,6 +126,10 @@ func (h *Handler) ListRequests(w http.ResponseWriter, r *http.Request) {
 		list = []domain.PurchaseRequest{}
 	}
 	w.Header().Set("X-Total-Count", strconv.Itoa(total))
+	if includesPOState(q.Get("include")) {
+		writeJSON(w, http.StatusOK, h.attachPOState(r, tenantID, list))
+		return
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 

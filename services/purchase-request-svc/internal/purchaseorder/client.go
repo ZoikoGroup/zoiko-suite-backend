@@ -68,6 +68,8 @@ type Created struct {
 // Client is the narrow interface the handler depends on.
 type Client interface {
 	CreateDraft(ctx context.Context, in DraftInput) (*Created, error)
+	// StatesByRequest reads the purchase-order position of a page of requisitions.
+	StatesByRequest(ctx context.Context, in StatesInput) (map[string]OrderState, error)
 }
 
 // HTTPClient implements Client.
@@ -128,4 +130,79 @@ func (c *HTTPClient) CreateDraft(ctx context.Context, in DraftInput) (*Created, 
 		_ = json.Unmarshal(raw, &e)
 		return nil, &RefusedError{Status: resp.StatusCode, Code: e.Code, Detail: strings.TrimSpace(e.Error + " " + e.Detail)}
 	}
+}
+
+// ErrForbidden: purchase-order-svc refused the caller's read (403).
+var ErrForbidden = errors.New("purchase-order-svc: read not permitted")
+
+// OrderState is the part of a purchase order a requisition register shows.
+type OrderState struct {
+	PurchaseOrderID string
+	PONumber        string
+	Status          string
+}
+
+// StatesInput identifies the requisitions to look up. PrincipalID is the
+// caller's, so purchase-order-svc applies its own read authorization; empty
+// means an internal system read.
+type StatesInput struct {
+	TenantID    string
+	PrincipalID string
+	RequestIDs  []string
+}
+
+// StatesByRequest returns, per requisition id, the live purchase order raised
+// from it (the newest one that is not cancelled, else the newest). Requisitions
+// with no order are absent from the map. One call covers the whole page.
+func (c *HTTPClient) StatesByRequest(ctx context.Context, in StatesInput) (map[string]OrderState, error) {
+	if len(in.RequestIDs) == 0 {
+		return map[string]OrderState{}, nil
+	}
+	url := c.baseURL + "/v1/purchase-orders/?purchase_request_ids=" + strings.Join(in.RequestIDs, ",")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	req.Header.Set("X-Tenant-Id", in.TenantID)
+	if in.PrincipalID != "" {
+		req.Header.Set("X-Principal-Id", in.PrincipalID)
+	} else {
+		req.Header.Set("X-Source-Channel", "system")
+	}
+	req.Header.Set("X-Request-Id", uuid.NewString())
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	switch {
+	case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized:
+		return nil, ErrForbidden
+	case resp.StatusCode != http.StatusOK:
+		return nil, fmt.Errorf("%w: purchase-order-svc returned %d", ErrUnavailable, resp.StatusCode)
+	}
+	var orders []struct {
+		PurchaseOrderID   string  `json:"purchase_order_id"`
+		PurchaseRequestID *string `json:"purchase_request_id"`
+		PONumber          string  `json:"po_number"`
+		Status            string  `json:"po_status"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&orders); err != nil {
+		return nil, fmt.Errorf("%w: malformed purchase order list: %v", ErrUnavailable, err)
+	}
+	// The list is newest first: keep the first non-cancelled order per
+	// requisition, falling back to the newest one.
+	out := map[string]OrderState{}
+	for _, o := range orders {
+		if o.PurchaseRequestID == nil {
+			continue
+		}
+		cur, seen := out[*o.PurchaseRequestID]
+		st := OrderState{PurchaseOrderID: o.PurchaseOrderID, PONumber: o.PONumber, Status: o.Status}
+		if !seen || (cur.Status == "CANCELLED" && o.Status != "CANCELLED") {
+			out[*o.PurchaseRequestID] = st
+		}
+	}
+	return out, nil
 }
