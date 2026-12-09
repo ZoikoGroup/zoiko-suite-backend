@@ -39,6 +39,11 @@ import (
 // Errors surfaced to the caller. They are distinguished because the gateway
 // answers them differently: a tenant that may not transact is a decision (403),
 // while a registry that could not be reached is an inability to decide (503).
+// workloadName is sent as X-Workload-Id on every registry read the resolver
+// makes (tracker RG-3): the registry, reached over its mTLS listener, sees
+// this service reading on its own account.
+const workloadName = "gateway-auth-svc"
+
 var (
 	// ErrDenied means the registry answered and the answer was no: unknown
 	// tenant, suspended tenant, or an entity belonging to a different tenant.
@@ -117,7 +122,7 @@ func New(registryBaseURL string, ttl, staleGrace time.Duration) *Resolver {
 		return nil
 	}
 	return &Resolver{
-		inner:      envelope.NewResolver(registryBaseURL),
+		inner:      envelope.NewResolver(registryBaseURL).WithWorkload(workloadName),
 		ttl:        ttl,
 		staleGrace: staleGrace,
 		cache:      make(map[string]entry),
@@ -132,7 +137,7 @@ func NewWithHTTPClient(registryBaseURL string, ttl, staleGrace time.Duration, ht
 		return nil
 	}
 	return &Resolver{
-		inner:      envelope.NewResolverWithHTTPClient(registryBaseURL, httpClient),
+		inner:      envelope.NewResolverWithHTTPClient(registryBaseURL, httpClient).WithWorkload(workloadName),
 		ttl:        ttl,
 		staleGrace: staleGrace,
 		cache:      make(map[string]entry),

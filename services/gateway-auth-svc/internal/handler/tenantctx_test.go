@@ -37,12 +37,18 @@ type stubRegistry struct {
 	regionBody string
 	regionCode int
 	calls      atomic.Int32
+	// noWorkload counts registry reads that did not name the gateway in
+	// X-Workload-Id (RG-3).
+	noWorkload atomic.Int32
 }
 
 func (s *stubRegistry) start(t *testing.T) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.calls.Add(1)
+		if r.Header.Get("X-Workload-Id") != "gateway-auth-svc" {
+			s.noWorkload.Add(1)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/v1/tenants/tenant-abc":
@@ -239,4 +245,20 @@ func TestVerify_ForwardedMethodDecidesWritePosture(t *testing.T) {
 	h.Verify(rec, req)
 
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+}
+
+// RG-3: every registry read the gateway's resolver makes names the gateway in
+// X-Workload-Id, so the registry sees the service reading on its own account.
+func TestVerify_RegistryReadsNameTheGateway(t *testing.T) {
+	reg := &stubRegistry{tenantBody: activeTenant, entityBody: ownEntity}
+	rec := verifyWithRegistry(t, http.MethodGet, reg)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("verify: %d %s", rec.Code, rec.Body.String())
+	}
+	if reg.calls.Load() == 0 {
+		t.Fatal("the registry was never read")
+	}
+	if n := reg.noWorkload.Load(); n != 0 {
+		t.Fatalf("%d of %d registry reads did not send X-Workload-Id: gateway-auth-svc", n, reg.calls.Load())
+	}
 }
