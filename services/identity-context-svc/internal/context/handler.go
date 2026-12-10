@@ -189,8 +189,9 @@ func (h *Handler) WithAuthenticateEndpoint(mode string, peerName func(*http.Requ
 	return h
 }
 
-// WithLoginSessionEnder lets a LOGOUT invalidation end the login session
-// too, so a refresh token cannot mint a replacement envelope (AU-01).
+// WithLoginSessionEnder lets an invalidation (LOGOUT, ADMIN_REVOKE,
+// RISK_ESCALATION) end the login session too, so a refresh token cannot mint a
+// replacement envelope (AU-01).
 func (h *Handler) WithLoginSessionEnder(f func(ctx context.Context, tenantID, sid, reason, actor, correlationID string) error) *Handler {
 	h.endLogin = f
 	return h
@@ -749,16 +750,34 @@ func (h *Handler) InvalidateSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusInternalServerError, "failed to invalidate session")
 		return
 	}
-	// A logout ends the login session the envelope came from, so a refresh
-	// token cannot mint a replacement (AU-01). An administrative revoke of one
-	// session leaves the person's other sessions alone.
-	if req.Reason == domain.InvalidationReasonLogout && sc.AuthSessionID != "" && h.endLogin != nil {
-		if err := h.endLogin(r.Context(), tenantID, sc.AuthSessionID, domain.SessionEndLogout, callerPrincipalID, correlationID); err != nil {
-			h.log.Error("login session not ended with its session", zap.Error(err))
+	// Ending a session ends the login session the envelope came from, so a
+	// refresh token cannot mint a replacement (AU-01). Until 10 Dec 2026 only a
+	// LOGOUT did this: an administrator's "End session" was undone by the next
+	// refresh. The person's other login sessions are left alone.
+	if end := loginSessionEndFor(req.Reason); end != "" && sc.AuthSessionID != "" && h.endLogin != nil {
+		if err := h.endLogin(r.Context(), tenantID, sc.AuthSessionID, end, callerPrincipalID, correlationID); err != nil {
+			h.log.Error("login session not ended with its session", zap.String("reason", end), zap.Error(err))
 		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// loginSessionEndFor names the login-session end an invalidation reason
+// carries, or "" when the login stays. DELEGATION_REVOKED keeps it: the login
+// is still legitimate, only the delegated authority is gone, and the next
+// resolve leaves that out.
+func loginSessionEndFor(reason domain.InvalidationReason) string {
+	switch reason {
+	case domain.InvalidationReasonLogout:
+		return domain.SessionEndLogout
+	case domain.InvalidationReasonAdminRevoke:
+		return domain.SessionEndAdminRevoke
+	case domain.InvalidationReasonRiskEscalation:
+		return domain.SessionEndRiskEscalation
+	default:
+		return ""
+	}
 }
 
 // ── GET /v1/principals/:principalID ─────────────────────────────────────────
