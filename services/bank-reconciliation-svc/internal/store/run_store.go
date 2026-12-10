@@ -1448,9 +1448,23 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			return err
 		}
 
+		// 9b. BR-17h D3.3: the effective pointer moves to this certificate, atomically with it (a successor's
+		// certification promotes a pending amendment; the prior certificate stays as issued).
+		replaced, amendmentRequest, err := promoteEffectiveCertificate(ctx, tx, tenantID, &run, cert.CertificateID, certifierPrincipalID)
+		if err != nil {
+			return err
+		}
+
 		created = true
+		promotion := map[string]any{}
+		if replaced != nil {
+			promotion["promoted_from_certificate_id"] = *replaced
+			if amendmentRequest != nil {
+				promotion["amendment_request_id"] = *amendmentRequest
+			}
+		}
 		return s.enqueueReconciliationEvent(ctx, tx, "run.certified", "reconciliation.run.certified",
-			tenantID, run.LegalEntityID, runID, certifierPrincipalID, correlationID, map[string]any{
+			tenantID, run.LegalEntityID, runID, certifierPrincipalID, correlationID, mergeEventData(promotion, map[string]any{
 				"run_id":             runID,
 				"certificate_id":     cert.CertificateID,
 				"tenant_id":          tenantID,
@@ -1468,7 +1482,7 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 				"open_reconciling_item_count":  proof.OpenReconcilingItemCount,
 				"open_reconciling_item_amount": proof.OpenReconcilingItemAmount,
 				"unexplained_difference":       proof.UnexplainedDifference,
-			})
+			}))
 	}, func() (int, any) { return createdStatus(created), &cert })
 	if err != nil {
 		return nil, false, mapPgError(err)
@@ -1572,6 +1586,11 @@ func (s *PgStore) supersedeInTx(ctx context.Context, tx pgx.Tx, tenantID, existi
 		existing.GLCashAccountCode,
 	)
 	if err := scanRun(newRunRow, newRun); err != nil {
+		return err
+	}
+
+	// 3b. BR-17h D3.3: the prior certificate is kept as issued and the account-day's pointer is marked AMENDMENT_PENDING.
+	if err := markAmendmentPending(ctx, tx, tenantID, &existing, newRun.RunID, principalID); err != nil {
 		return err
 	}
 
@@ -1725,6 +1744,13 @@ func (s *PgStore) PeriodReconciliationStatus(ctx context.Context, tenantID, lega
 		}
 		for id, runs := range review {
 			get(id).ReviewRequiredRunIDs = runs
+		}
+		pointers, err := effectiveCertificates(ctx, tx, tenantID, legalEntityID, periodStart, periodEnd)
+		if err != nil {
+			return err
+		}
+		for id, p := range pointers {
+			get(id).EffectiveCertificates = p
 		}
 		return nil
 	})

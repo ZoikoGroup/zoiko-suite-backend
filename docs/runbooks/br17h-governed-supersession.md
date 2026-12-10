@@ -38,6 +38,15 @@ changed request facts and deletes.
 With the flag on, the plain `POST /{run_id}/reperform` answers 409 `supersession_requires_governed_request` for a CERTIFIED
 run. It still works for runs that are not certified.
 
+## Effective pointer (CTO directive D3.3, migration `000043`)
+
+`effective_run_certificates` names, per account-day, the certificate that proves it. After execution the pointer is
+`AMENDMENT_PENDING`: it still names the prior certificate as issued, plus the successor run and request; the day is NOT proven. The
+successor's certification (with its fresh grant) promotes the pointer in the same transaction; `effective_run_certificate_history`
+records CERTIFIED / AMENDMENT_STARTED / PROMOTED. `period-status` returns `effective_certificates` and `amendment_pending`.
+Check: `SELECT * FROM effective_run_certificates WHERE state = 'AMENDMENT_PENDING'` (stuck amendments: a successor that was never
+certified; certify it, or let a later run of the day certify, which promotes the pointer).
+
 ## Downstream impact and close blockers (CTO directive D3.3/D3.4, migration `000041`)
 
 Executing a supersession marks the later runs of the account that relied on the superseded run's items with an OPEN review

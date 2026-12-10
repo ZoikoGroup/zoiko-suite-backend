@@ -158,6 +158,25 @@ func amendmentPendingAccounts(ctx context.Context, tx pgx.Tx, tenantID, legalEnt
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
+	// D3.3: the effective pointer names every pending amendment, governed or not.
+	rows, err = tx.Query(ctx, `SELECT DISTINCT bank_account_id::text FROM effective_run_certificates
+		WHERE tenant_id = $1 AND legal_entity_id = $2 AND state = 'AMENDMENT_PENDING' AND statement_date BETWEEN $3::date AND $4::date`,
+		tenantID, legalEntityID, periodStart, periodEnd)
+	if err != nil {
+		return nil, nil, err
+	}
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		pending[a] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
 	rows, err = tx.Query(ctx, `
 		SELECT v.bank_account_id::text, v.run_id::text
 		  FROM run_review_requirements v

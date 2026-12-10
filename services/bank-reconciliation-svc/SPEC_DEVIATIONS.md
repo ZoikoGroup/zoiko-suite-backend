@@ -1534,6 +1534,8 @@ unchanged by this fix.
   supersession whose successor is not yet certified) and `review_required_run_ids` (OPEN requirements) so period close can block;
   `GET .../{run_id}/review-requirements` lists them; `POST .../review-requirements/{id}/resolve {"note"}` (action `BANKREC_CERTIFY`)
   closes one, and the resolver must differ from the request's requester and executor (service and database trigger). Append-only.
+  **Superseded by B59 for the pointer part:** the effective-certificate pointer is now built. The paragraph below explains why the
+  prior RUN is still marked SUPERSEDED at execution.
   **Not built, and why:** D3.3 asks that the prior certificate stay effective ("amendment pending") until the successor certifies and
   then be promoted atomically. That cannot be done by a flag. Every exclusivity guarantee of BR-03a, BR-17b and D2.4 (one live run per
   account-day, one active claim per journal and per bank line, one live item per journal) is enforced against the CERTIFIED run's
@@ -1564,3 +1566,27 @@ unchanged by this fix.
   boundary, the minimum age, hold and release, idempotent re-run, tenant isolation, digest tamper detection, append-only, answered-from-archive
   (replay, conflict, expired, lookup off) with mutations of the hold and age checks caught; handler and config tests.
   Runbook: `docs/runbooks/br13-idempotency-key.md`.
+- **B59. Effective-certificate pointer: amendment pending and atomic promotion (BR-17h; CTO directive D3.3; migration `000043`).**
+  Built: `effective_run_certificates`, one row per (tenant, bank account, statement date), is the "effective pointer" and its primary
+  key is "at most one effective certificate per scope". EFFECTIVE names the certificate that proves the day. Executing a supersession
+  (governed or the plain route) marks the pointer AMENDMENT_PENDING: it keeps naming the prior certificate AS ISSUED (never altered
+  or deleted), the successor run and, for a governed amendment, the request. The successor's certification promotes the pointer to the
+  new certificate in the SAME transaction as the certificate (after the run is CERTIFIED), appends the facts to
+  `effective_run_certificate_history` (CERTIFIED, AMENDMENT_STARTED, PROMOTED) and adds `promoted_from_certificate_id` /
+  `amendment_request_id` to the `run.certified` event. A database trigger holds the lifecycle against any writer (no delete, scope
+  immutable, a pending amendment keeps the prior certificate, a promotion must name the CERTIFIED run's own certificate and change it).
+  `period-status` returns the pointers (`effective_certificates`) and `amendment_pending` from them. A request or an approval alone
+  changes nothing: the prior certificate stays effective until execution. Existing CERTIFIED non-superseded runs are backfilled as
+  EFFECTIVE; amendments already in flight before the migration get a pointer at their next event.
+  **Deviation from the directive's letter:** the directive says the prior certificate stays effective during the amendment and the old
+  evidence is not marked superseded when a successor is requested. Here the prior certificate is NOT effective during the amendment
+  (the pointer says AMENDMENT_PENDING, the account-day is unproven and close is blocked) and the prior RUN is marked SUPERSEDED at
+  execution. Reason: statement-line state and the BR-03a/BR-17b/D2.4 exclusivity guards belong to one run at a time (a line of a
+  CERTIFIED run cannot be updated, and one journal or bank line has one active claim), so a successor cannot re-match anything while
+  the original is still CERTIFIED; making them coexist means per-run line state, which is a rewrite of the matching model. Under the
+  pointer the control outcome is the one the directive states ("prevent close sign-off until resolved", one effective certificate,
+  atomic promotion, nothing deleted), with the interim state stricter rather than looser. A successor that never certifies leaves
+  the pointer AMENDMENT_PENDING until a later run of the day certifies (a FAILED successor frees the day for StartRun). financial-close-svc
+  does not read the pointer yet. Verification: embedded-Postgres tests (governed amendment end to end, the plain route, an uncertified
+  supersede, raw-SQL backstop, one pointer per account-day) with a mutation of the pending marking caught. Runbook:
+  `docs/runbooks/br17h-governed-supersession.md`.

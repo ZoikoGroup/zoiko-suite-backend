@@ -430,6 +430,18 @@ type AccountReconciliationStatus struct {
 	// ReviewRequiredRunIDs (D3.4): runs of this account in the period with an OPEN review requirement caused by a
 	// supersession. Close completion stays blocked until each is resolved.
 	ReviewRequiredRunIDs []string `json:"review_required_run_ids,omitempty"`
+	// EffectiveCertificates (D3.3): the effective-certificate pointer of each account-day in the period.
+	EffectiveCertificates []EffectiveCertificateDigest `json:"effective_certificates,omitempty"`
+}
+
+// EffectiveCertificateDigest is one account-day's pointer: EFFECTIVE proves the day; AMENDMENT_PENDING names the prior
+// certificate as issued while SuccessorRunID is being reperformed, and the day is not proven.
+type EffectiveCertificateDigest struct {
+	StatementDate  string  `json:"statement_date"`
+	RunID          string  `json:"run_id"`
+	CertificateID  string  `json:"certificate_id"`
+	State          string  `json:"state"`
+	SuccessorRunID *string `json:"successor_run_id,omitempty"`
 }
 
 // RunStatusDigest is the part of a run period close reports and pins.

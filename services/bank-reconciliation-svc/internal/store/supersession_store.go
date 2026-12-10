@@ -340,6 +340,9 @@ func (s *PgStore) ExecuteSupersession(ctx context.Context, tenantID, requestID, 
 		if err != nil {
 			return err
 		}
+		if err := attachAmendmentRequest(ctx, tx, tenantID, original, requestID); err != nil {
+			return err
+		}
 		affected, err := markDownstreamReview(ctx, tx, &q, original)
 		if err != nil {
 			return err

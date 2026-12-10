@@ -19,6 +19,14 @@
     "tenant_id": {
       "type": "string"
     },
+    "promoted_from_certificate_id": {
+      "type": "string",
+      "description": "BR-17h D3.3: set when this certificate promoted a pending amendment: the prior certificate (kept as issued) it replaced as the effective one."
+    },
+    "amendment_request_id": {
+      "type": "string",
+      "description": "BR-17h D3.3: the governed supersession request behind the promotion, when there was one."
+    },
     "approved_reconciling_item_count": {
       "type": "integer",
       "minimum": 0,
