@@ -259,10 +259,9 @@ func main() {
 		WithEngineIdentity(cfg.MatchingEnginePrincipalID)
 	h.WithLegacyCompletion(cfg.LegacyCompleteMode, cfg.LegacyDeprecationAt)
 	if cfg.GovernedSupersede {
-		// BR-17h (CTO directive D3): no period authorizer is wired because the close service has no single-use,
-		// scope-bound reperform grant yet (ACC-14). Requests and approvals work; execution fails closed (503).
-		h.WithGovernedSupersession(pgStore, nil)
-		log.Warn("governed supersession is on but no period authorizer exists: executions will fail closed until the close service defines the grant contract")
+		// BR-17h (CTO directive D3): execution needs the close service's single-use period grant, consumed over HTTP. It
+		// fails closed (503) when the close service is unreachable, has the grant routes off, or refuses.
+		h.WithGovernedSupersession(pgStore, close.NewGrantClient(cfg.CloseServiceURL, cfg.ServicePrincipalID, log))
 	}
 	handler.RegisterRoutes(r, h)
 

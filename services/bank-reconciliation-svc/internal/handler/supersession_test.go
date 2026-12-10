@@ -149,6 +149,7 @@ func TestSupersession_RequestOfAnotherRunIsNotFound(t *testing.T) {
 // Execution fails closed at every step before the transaction, and never reaches the store.
 func TestSupersession_ExecuteFailsClosed(t *testing.T) {
 	path := supBase + "/req-1/execute"
+	grantBody := map[string]string{"period_grant_id": "g-1"}
 
 	// Not approved: no grant is burned.
 	sup := newStubSupersession(domain.SupersessionRequested)
@@ -161,7 +162,7 @@ func TestSupersession_ExecuteFailsClosed(t *testing.T) {
 	// No authorizer configured (the close contract does not exist yet).
 	sup = newStubSupersession(domain.SupersessionApproved)
 	r = supersessionRouter(sup, nil)
-	rec := doRequest(r, http.MethodPost, path, nil, "requester-1")
+	rec := doRequest(r, http.MethodPost, path, grantBody, "requester-1")
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "period_authorization_unavailable") || sup.executeCalls != 0 {
 		t.Errorf("no authorizer: got %d %s, store calls %d", rec.Code, rec.Body.String(), sup.executeCalls)
 	}
@@ -169,7 +170,7 @@ func TestSupersession_ExecuteFailsClosed(t *testing.T) {
 	// The close service is down or errors: still 503, nothing written.
 	sup = newStubSupersession(domain.SupersessionApproved)
 	r = supersessionRouter(sup, &stubPeriodAuth{err: errors.New("connection refused")})
-	rec = doRequest(r, http.MethodPost, path, nil, "requester-1")
+	rec = doRequest(r, http.MethodPost, path, grantBody, "requester-1")
 	if rec.Code != http.StatusServiceUnavailable || sup.executeCalls != 0 {
 		t.Errorf("close outage: got %d, store calls %d", rec.Code, sup.executeCalls)
 	}
@@ -177,7 +178,7 @@ func TestSupersession_ExecuteFailsClosed(t *testing.T) {
 	// The close service refuses: 403.
 	sup = newStubSupersession(domain.SupersessionApproved)
 	r = supersessionRouter(sup, &stubPeriodAuth{err: domain.ErrPeriodAuthorizationDenied})
-	rec = doRequest(r, http.MethodPost, path, nil, "requester-1")
+	rec = doRequest(r, http.MethodPost, path, grantBody, "requester-1")
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "period_authorization_denied") || sup.executeCalls != 0 {
 		t.Errorf("denied: got %d %s", rec.Code, rec.Body.String())
 	}
@@ -187,13 +188,13 @@ func TestSupersession_ExecuteSendsTheScopedGrantToTheStore(t *testing.T) {
 	sup := newStubSupersession(domain.SupersessionApproved)
 	auth := &stubPeriodAuth{}
 	r := supersessionRouter(sup, auth)
-	rec := doRequest(r, http.MethodPost, supBase+"/req-1/execute", nil, "requester-1")
+	rec := doRequest(r, http.MethodPost, supBase+"/req-1/execute", map[string]string{"period_grant_id": "g-1"}, "requester-1")
 	if rec.Code != http.StatusCreated || sup.grantSeen != "grant-9" || sup.executeCalls != 1 {
 		t.Fatalf("got %d: %s (grant %q)", rec.Code, rec.Body.String(), sup.grantSeen)
 	}
 	s := auth.scope
 	if s.RunID != "run-1" || s.RequestID != "req-1" || s.RequestedBy != "requester-1" || s.ApprovedBy != "approver-1" ||
-		s.LegalEntityID != "e1" || s.StatementDate == "" {
+		s.LegalEntityID != "e1" || s.StatementDate == "" || s.GrantID != "g-1" {
 		t.Errorf("the grant must be scoped to the run, request and both principals: %+v", s)
 	}
 }
@@ -205,5 +206,15 @@ func TestReperform_CertifiedRunRefusedWhenGoverned(t *testing.T) {
 	rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/reperform", nil, "p1")
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "supersession_requires_governed_request") {
 		t.Fatalf("got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSupersession_ExecuteNeedsTheGrantId(t *testing.T) {
+	sup := newStubSupersession(domain.SupersessionApproved)
+	auth := &stubPeriodAuth{}
+	r := supersessionRouter(sup, auth)
+	rec := doRequest(r, http.MethodPost, supBase+"/req-1/execute", nil, "requester-1")
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "period_grant_id_required") || auth.calls != 0 || sup.executeCalls != 0 {
+		t.Fatalf("got %d %s, grant calls %d", rec.Code, rec.Body.String(), auth.calls)
 	}
 }

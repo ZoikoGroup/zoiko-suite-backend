@@ -96,14 +96,15 @@ record. ZS-QA-001 §18 only rules out rollbacks that delete evidence.
 
 **Blocked until answered.** BR-17h. Depends on whether financial-close exposes a reopen authorisation.
 
-**Build status (2026-12-10).** The directive adopts D3.1 to D3.5. Built behind the default-off flag
-`BANKREC_RUN_SUPERSEDE_GOVERNED` (B53, runbook `br17h-governed-supersession.md`): the two-step request and approval, CERTIFIED-only,
-the append-only record and events. Not built: the financial-close grant (D3.2). financial-close has period status and a reopen
-request flow, but no single-use, scope-bound grant tied to a period revision; until the financial-close owner defines it, execution
-answers 503. **Request to the financial-close owner:** a grant consumed once per (tenant, entity, book, period, account, action,
-run, certificate, period revision), idempotent per request id, with an expiry, and an event when a period revision changes. Open
-for Finance Controls: is the original certifier also barred from certifying the successor (built: only requester, approver
-and executor are)?
+**Build status (2026-12-10).** The directive adopts D3.1 to D3.5, and every part except the items below is built, default off:
+the two-step request and approval, CERTIFIED-only, the append-only record and events in bank-reconciliation-svc (B53, runbook
+`br17h-governed-supersession.md`), and the single-use, scope-bound, period-revision-bound grant in financial-close-svc (B19, runbook
+`acc14-reperform-grants.md`), consumed on execute and fail-closed. The four actions are registered in access-control-svc. Not built:
+the amendment-pending flag with the prior certificate kept effective until the successor certifies, atomic effective-pointer
+promotion, and downstream-impact marking (the prior run is superseded at execution; close is blocked by the absence of a CERTIFIED
+run). Needs: Finance Controls, Accounting and the financial-close owner to sign; the period authority's role (who issues
+grants, never the requester or approver); and Finance Controls on whether the original certifier is also barred from certifying
+the successor (built: only the requester, approver and executor are).
 
 Decision: ____________  Decided by: ____________  Date: ______
 

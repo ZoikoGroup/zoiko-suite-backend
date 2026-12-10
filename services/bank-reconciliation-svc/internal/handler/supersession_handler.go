@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -254,7 +255,7 @@ func (h *Handler) CancelSupersession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// POST .../supersession-requests/{request_id}/execute
+// POST .../supersession-requests/{request_id}/execute   {"period_grant_id": "..."}
 //
 // Order: authorise the caller -> check the approval is live -> obtain the close service's single-use period grant
 // (fail closed: no authorizer, an outage or a refusal stops here and nothing is written) -> supersede the run and
@@ -277,13 +278,25 @@ func (h *Handler) ExecuteSupersession(w http.ResponseWriter, r *http.Request) {
 		h.writeSupersessionErr(w, "ExecuteSupersession", domain.ErrPeriodAuthorizationUnavailable)
 		return
 	}
+	// The grant is issued beforehand by the close service's period authority (never by this service) and named here.
+	var body struct {
+		PeriodGrantID string `json:"period_grant_id"`
+	}
+	if r.ContentLength != 0 && !decodeBody(w, r, &body) {
+		return
+	}
+	if strings.TrimSpace(body.PeriodGrantID) == "" {
+		writeError(w, http.StatusBadRequest, "period_grant_id_required",
+			"execution needs the period_grant_id the close service issued for this run")
+		return
+	}
 	approvedBy := ""
 	if q.DecidedBy != nil {
 		approvedBy = *q.DecidedBy
 	}
 	grant, err := h.periodAuth.Consume(r.Context(), domain.PeriodAuthorizationScope{
 		TenantID: tenantID, LegalEntityID: run.LegalEntityID, BankAccountID: run.BankAccountID,
-		StatementDate: run.StatementDate, RunID: run.RunID, RequestID: q.RequestID,
+		StatementDate: run.StatementDate, RunID: run.RunID, RequestID: q.RequestID, GrantID: strings.TrimSpace(body.PeriodGrantID),
 		RequestedBy: q.RequestedBy, ApprovedBy: approvedBy,
 	})
 	if err != nil {

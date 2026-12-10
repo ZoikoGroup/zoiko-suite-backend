@@ -1469,11 +1469,13 @@ unchanged by this fix.
   event row plus an outbox fact; the schema enforces the lifecycle, separation of duties, one open request per run, CERTIFIED-only
   and the 24-hour approval window (my choice, not in the directive) against raw SQL. The successor's certifier must differ from the
   requester, approver and executor (the directive's "independent"; whether the original certifier is also excluded is open).
-  Deviations: (1) the period grant is NOT implemented, because financial-close has no single-use, scope-bound grant or period
-  revision; a `PeriodAuthorizer` port exists, none is wired, and execute fails closed with 503. (2) The prior certificate is not kept
+  Deviations: (1) the period grant is built in financial-close-svc (ACC-14, its B19, migration `000027`) and consumed over HTTP
+  by `close.GrantClient`; execute takes `period_grant_id`, fails closed on a refusal or an outage, and stores the grant reference.
+  Neither service has the feature switched on. The grant is not re-validated at the successor's certification (it is consumed);
+  `CertifyRun`'s existing period-open check still runs. (2) The prior certificate is not kept
   effective until a successor certifies: execution supersedes the run at once, so close is blocked by the absence of a CERTIFIED
-  run; no amendment-pending flag, effective-pointer promotion or downstream-impact marking. (3) No period re-check at the
-  successor's certification. (4) The plain reperform route keeps accepting runs that are not CERTIFIED (the directive's CERTIFIED-only
+  run; no amendment-pending flag, effective-pointer promotion or downstream-impact marking. (3) "Book" and "certificate" are not
+  separate grant scope fields (the run id names its certificate). (4) The plain reperform route keeps accepting runs that are not CERTIFIED (the directive's CERTIFIED-only
   applies to the governed path). (5) Event schemas are added under `contracts/events/`; there is no separate catalogue entry.
   Verification: integration tests for the happy path, every refusal, expiry and a raw-SQL backstop; handler tests for the fail-closed
   execute path. Runbook: `docs/runbooks/br17h-governed-supersession.md`.

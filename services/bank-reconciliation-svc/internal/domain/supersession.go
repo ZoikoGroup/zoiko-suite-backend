@@ -76,8 +76,10 @@ type PeriodAuthorizationScope struct {
 	StatementDate string
 	RunID         string
 	RequestID     string
-	RequestedBy   string
-	ApprovedBy    string
+	// GrantID is the close service's reperform grant, issued by its period authority before execution.
+	GrantID     string
+	RequestedBy string
+	ApprovedBy  string
 }
 
 // PeriodAuthorizer consumes the close service's reperform grant. Consume must be idempotent per RequestID (a retry

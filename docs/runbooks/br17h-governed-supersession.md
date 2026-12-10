@@ -14,7 +14,7 @@ A CERTIFIED run is corrected through four recorded steps instead of one call:
 2. **Decision** `POST .../{request_id}/decision` `{"decision": "APPROVE"|"REJECT", "note": "..."}` (action
    `BANKREC_RUN_SUPERSEDE_APPROVE`, `If-Match` required). The approver must differ from the requester and from the original
    certifier. A rejection needs a note. An approval is executable for 24 hours.
-3. **Execute** `POST .../{request_id}/execute` (action `BANKREC_RUN`). Order: authorise the caller, check the approval is
+3. **Execute** `POST .../{request_id}/execute` `{"period_grant_id": "..."}` (action `BANKREC_RUN`). Order: authorise the caller, check the approval is
    live, obtain the close service's period grant, then supersede the run and create the successor DRAFT run in ONE transaction.
 4. **Cancel** `POST .../{request_id}/cancel` withdraws a REQUESTED or APPROVED request.
 
@@ -31,19 +31,21 @@ run. It still works for runs that are not certified.
 
 ## What is NOT built, and why (read before enabling)
 
-- **The period grant does not exist.** The directive requires a short-lived, single-use grant from financial-close, scoped to
-  tenant, entity, book, period, account, action, run, certificate and period revision, consumed atomically, failing closed.
-  financial-close-svc has period status, a reopen-request/approval flow and period events, and no such grant or period
-  revision. A read-only status call is not an authorization, so none is wired: with the flag on, **execute answers 503
-  `period_authorization_unavailable`**. Requests and approvals work. The port is `domain.PeriodAuthorizer`
-  (`Consume(ctx, scope)`, idempotent per request id, fail closed). When financial-close defines the grant, implement that
-  interface and pass it to `Handler.WithGovernedSupersession`.
+- **The period grant is built but not enabled anywhere.** financial-close-svc now has the single-use, scope-bound reperform
+  grant (migration `000027`, runbook `docs/runbooks/acc14-reperform-grants.md`, B19, flag `FINCLOSE_REPERFORM_GRANTS`). With
+  `BANKREC_RUN_SUPERSEDE_GOVERNED` on, execute takes `{"period_grant_id": "..."}` (400 `period_grant_id_required` otherwise),
+  consumes the grant through `close.GrantClient` (identity `BANKREC_SERVICE_PRINCIPAL_ID`, default `bank-reconciliation-svc`)
+  and stores the grant reference on the request. It fails closed: a refusal by the close service (expired, consumed, revoked,
+  wrong scope, period changed, issuer not independent, no permission) is 403 `period_authorization_denied`; a transport error,
+  a 5xx, an unreadable answer, or the close routes being off is 503 `period_authorization_unavailable`. Nothing is written in
+  either case, and a retry of the same execute replays the same grant. A grant must be issued by the period authority first.
 - The prior certificate is not kept "effective with an amendment-pending flag" until a successor certifies: execution sets
   the old run SUPERSEDED immediately (as `SupersedeRun` always did), so the period has no CERTIFIED run for the account and
   close sign-off is blocked by absence. No atomic effective-pointer promotion, no downstream-impact marking (the
-  `supersession.executed` event is the signal), no period re-check at the successor's certification (it needs the grant).
-- The actions `BANKREC_RUN_SUPERSEDE_REQUEST` and `BANKREC_RUN_SUPERSEDE_APPROVE` must be registered in authorization-svc
-  before anyone can use the routes.
+  `supersession.executed` event is the signal). The successor's certification re-checks only that the period is open (the existing
+  `CheckPeriodOpen` call in `CertifyRun`); it does not re-validate the grant, which is already consumed.
+- The actions `BANKREC_RUN_SUPERSEDE_REQUEST` and `BANKREC_RUN_SUPERSEDE_APPROVE` are registered by access-control-svc migration
+  `000067` (no roles are created: who holds them is the owners' decision).
 
 ## Operating it
 
@@ -53,8 +55,9 @@ run. It still works for runs that are not certified.
 | 403 `separation_of_duties` | requester, approver and original certifier are not three different principals | another principal acts |
 | 409 `supersession_request_open` | the run already has a REQUESTED or APPROVED request | decide or cancel it |
 | 409 `supersession_approval_expired` | more than 24 hours since approval | cancel and request again |
-| 503 `period_authorization_unavailable` | no grant (contract missing, or close service down/changed period revision) | nothing was written; retry later |
-| 403 `period_authorization_denied` | the close service refused | the period needs reopening through financial-close |
+| 400 `period_grant_id_required` | execute named no grant | the period authority issues one; send its id |
+| 503 `period_authorization_unavailable` | close service down, grant routes off, or an unreadable answer | nothing was written; retry later |
+| 403 `period_authorization_denied` | the close service refused (see its error code in the message) | e.g. the period needs reopening through financial-close, or a fresh grant |
 
 Retrying execute is safe: the grant is idempotent per request, and an already EXECUTED request with the same grant returns
 its successor.

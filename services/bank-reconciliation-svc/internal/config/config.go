@@ -83,6 +83,9 @@ type Config struct {
 	// execution) and the plain reperform route refuses it. Default false until the owners authorize D3. The close
 	// service's single-use grant contract (ACC-14) does not exist yet, so with this on execution fails closed (503).
 	GovernedSupersede bool
+	// ServicePrincipalID is BANKREC_SERVICE_PRINCIPAL_ID: the identity this service presents to financial-close-svc when it
+	// consumes a period reperform grant. financial-close-svc must authorize it for PERIOD_REPERFORM_GRANT_CONSUME.
+	ServicePrincipalID string
 
 	// LegacyCompleteMode is BANKREC_LEGACY_COMPLETE_MODE (BR-17i / BR-06, CTO directive D6.2): how the legacy
 	// POST .../statements/{date}/complete behaves. "allow" (default) is today's behaviour; "guarded" refuses it for an
@@ -195,6 +198,7 @@ func Load() (*Config, error) {
 		MatchingEnginePrincipalID: env("MATCHING_ENGINE_PRINCIPAL_ID", "service:bank-reconciliation-svc:matching-engine"),
 		RequireCertFingerprint:    env("BANKREC_REQUIRE_CERT_FINGERPRINT", "false") == "true",
 		GovernedSupersede:         env("BANKREC_RUN_SUPERSEDE_GOVERNED", "false") == "true",
+		ServicePrincipalID:        env("BANKREC_SERVICE_PRINCIPAL_ID", "bank-reconciliation-svc"),
 		LegacyCompleteMode:        legacyMode,
 		LegacyDeprecationAt:       legacyDeprecatedAt,
 		OTELExporterEndpoint:      env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
