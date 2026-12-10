@@ -141,7 +141,8 @@ func main() {
 		store.WithToleranceResolver(tolerance.NewHTTPClient(cfg.FinancialControlURL)),
 		store.WithEngineIdentity(cfg.MatchingEnginePrincipalID),
 		store.WithRequireCertificationFingerprint(cfg.RequireCertFingerprint),
-		store.WithGovernedSupersession(cfg.GovernedSupersede))
+		store.WithGovernedSupersession(cfg.GovernedSupersede),
+		store.WithLegacyCompletionGuard(cfg.LegacyCompleteMode != "allow"))
 
 	// ── 4b. Transactional outbox relay (ZS-EVENT-001 §6) ─────────────────────
 	// Reconciliation lifecycle events are written to eventing_outbox in the
@@ -256,6 +257,7 @@ func main() {
 		// BR-04a: matching rule sets, versions, approval and run pins.
 		WithMatchingRules(pgStore).
 		WithEngineIdentity(cfg.MatchingEnginePrincipalID)
+	h.WithLegacyCompletion(cfg.LegacyCompleteMode, cfg.LegacyDeprecationAt)
 	if cfg.GovernedSupersede {
 		// BR-17h (CTO directive D3): no period authorizer is wired because the close service has no single-use,
 		// scope-bound reperform grant yet (ACC-14). Requests and approvals work; execution fails closed (503).

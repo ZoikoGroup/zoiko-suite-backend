@@ -109,4 +109,9 @@ var (
 	ErrPeriodAuthorizationDenied = errorString("the close service refused the period authorization for reperformance")
 	// ErrSupersessionDisabled: the governed supersession feature is off.
 	ErrSupersessionDisabled = errorString("governed supersession is not enabled")
+	// ErrLegacyCompletionRunInUse: the account-day has a live reconciliation run, so the legacy completion would be a
+	// second, uncontrolled certification of the same day (BR-17i, CTO directive D6.2).
+	ErrLegacyCompletionRunInUse = errorString("this account and date are reconciled through a reconciliation run; certify the run instead of completing the statement")
+	// ErrLegacyCompletionDisabled: the legacy completion route is switched off.
+	ErrLegacyCompletionDisabled = errorString("legacy statement completion is disabled; use the reconciliation run workflow (create, freeze, match, certify)")
 )

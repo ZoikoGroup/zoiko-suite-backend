@@ -24,3 +24,35 @@ func TestLoad_BankSideSource(t *testing.T) {
 		}
 	}
 }
+
+// BR-17i D6.2: the legacy completion mode and its deprecation date. Defaults change nothing; a typo stops startup.
+func TestLoad_LegacyCompletion(t *testing.T) {
+	t.Setenv("EVENT_RESIDENCY_REGION", "uk")
+	t.Setenv("BANKREC_LEGACY_COMPLETE_MODE", "")
+	cfg, err := Load()
+	if err != nil || cfg.LegacyCompleteMode != "allow" || !cfg.LegacyDeprecationAt.IsZero() {
+		t.Fatalf("defaults: %+v %v", cfg, err)
+	}
+	for _, m := range []string{"allow", "guarded", "block"} {
+		t.Setenv("BANKREC_LEGACY_COMPLETE_MODE", m)
+		if cfg, err := Load(); err != nil || cfg.LegacyCompleteMode != m {
+			t.Fatalf("%q: %v", m, err)
+		}
+	}
+	for _, bad := range []string{"Block", "off", "deny"} {
+		t.Setenv("BANKREC_LEGACY_COMPLETE_MODE", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("mode %q must be refused", bad)
+		}
+	}
+	t.Setenv("BANKREC_LEGACY_COMPLETE_MODE", "allow")
+	t.Setenv("BANKREC_LEGACY_DEPRECATION_AT", "2027-01-15T00:00:00+02:00")
+	cfg, err = Load()
+	if err != nil || cfg.LegacyDeprecationAt.Unix() != 1799964000 {
+		t.Fatalf("date: %v %v", cfg.LegacyDeprecationAt, err)
+	}
+	t.Setenv("BANKREC_LEGACY_DEPRECATION_AT", "15 Jan 2027")
+	if _, err := Load(); err == nil {
+		t.Fatal("a non-RFC 3339 date must be refused")
+	}
+}

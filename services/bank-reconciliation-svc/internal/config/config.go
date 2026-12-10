@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config holds all runtime configuration for bank-reconciliation-svc.
@@ -83,6 +84,16 @@ type Config struct {
 	// service's single-use grant contract (ACC-14) does not exist yet, so with this on execution fails closed (503).
 	GovernedSupersede bool
 
+	// LegacyCompleteMode is BANKREC_LEGACY_COMPLETE_MODE (BR-17i / BR-06, CTO directive D6.2): how the legacy
+	// POST .../statements/{date}/complete behaves. "allow" (default) is today's behaviour; "guarded" refuses it for an
+	// account-day that has a live reconciliation run (no dual-write path); "block" refuses it always and points callers
+	// at the run workflow. Default allow until the console owner and Finance Controls sign.
+	LegacyCompleteMode string
+	// LegacyDeprecationAt is BANKREC_LEGACY_DEPRECATION_AT (RFC 3339): when set, the legacy route answers with the
+	// Deprecation header (RFC 9745) and a successor-version link. Unset sends nothing: no date is invented, and no Sunset
+	// is ever sent from here.
+	LegacyDeprecationAt time.Time
+
 	// OTELExporterEndpoint is where internal/telemetry sends OTLP/HTTP
 	// traces (03-microservices.md §3.8's Observability Baseline).
 	OTELExporterEndpoint string
@@ -139,6 +150,18 @@ func Load() (*Config, error) {
 	if bankSide != "legacy" && bankSide != "bnk03" {
 		return nil, fmt.Errorf("BANK_SIDE_SOURCE must be \"legacy\" or \"bnk03\", got %q", bankSide)
 	}
+	legacyMode := env("BANKREC_LEGACY_COMPLETE_MODE", "allow")
+	if legacyMode != "allow" && legacyMode != "guarded" && legacyMode != "block" {
+		return nil, fmt.Errorf("BANKREC_LEGACY_COMPLETE_MODE must be \"allow\", \"guarded\" or \"block\", got %q", legacyMode)
+	}
+	var legacyDeprecatedAt time.Time
+	if v := os.Getenv("BANKREC_LEGACY_DEPRECATION_AT"); v != "" {
+		parsed, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			return nil, fmt.Errorf("BANKREC_LEGACY_DEPRECATION_AT must be an RFC 3339 time, got %q", v)
+		}
+		legacyDeprecatedAt = parsed.UTC()
+	}
 	return &Config{
 		Env: env("ENV", "local"),
 		// 8102: 8080-8099 are already taken by every other service built so
@@ -172,6 +195,8 @@ func Load() (*Config, error) {
 		MatchingEnginePrincipalID: env("MATCHING_ENGINE_PRINCIPAL_ID", "service:bank-reconciliation-svc:matching-engine"),
 		RequireCertFingerprint:    env("BANKREC_REQUIRE_CERT_FINGERPRINT", "false") == "true",
 		GovernedSupersede:         env("BANKREC_RUN_SUPERSEDE_GOVERNED", "false") == "true",
+		LegacyCompleteMode:        legacyMode,
+		LegacyDeprecationAt:       legacyDeprecatedAt,
 		OTELExporterEndpoint:      env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
 		EventResidencyRegion:      region,
 	}, nil

@@ -1477,3 +1477,15 @@ unchanged by this fix.
   applies to the governed path). (5) Event schemas are added under `contracts/events/`; there is no separate catalogue entry.
   Verification: integration tests for the happy path, every refusal, expiry and a raw-SQL backstop; handler tests for the fail-closed
   execute path. Runbook: `docs/runbooks/br17h-governed-supersession.md`.
+- **B54. Legacy statement completion: modes and deprecation metadata (BR-17i / BR-06; CTO directive D6.2; no migration).** The
+  legacy `.../statements/{date}/complete` route certifies from a matched-line count with no population, proof, policy or run, and
+  can leave a day with both a legacy and a run certificate. Added, all defaulting to today's behaviour pending console-owner,
+  BNK-05 API owner and Finance Controls sign-off: `BANKREC_LEGACY_COMPLETE_MODE` (`allow`, `guarded` refuses a day with a live run
+  under the account-day lock, `block` refuses everything with 409 `legacy_completion_disabled` and a successor-version link) and
+  `BANKREC_LEGACY_DEPRECATION_AT` (an RFC 3339 time that adds `Deprecation: @<unix>` per RFC 9745). Deviations: no `Sunset` header
+  and never a 410 (the directive requires an agreed date, client inventory, a full close cycle of zero calls and a rollback
+  rehearsal); no deprecation date is invented, so the header is off until configured; starting a run on a day that already has a
+  legacy certificate is still allowed (the directive does not say to prevent it); the console changes (`PENDING_CONFIRMATION`,
+  fail-closed unknown statuses, run panel) are not in this repository. Verification: handler, config and embedded-Postgres tests
+  including a retry of an earlier completion after a run starts, a FAILED run not owning the day, flag-off unchanged, and mutations
+  of the guard predicate. Runbook: `docs/runbooks/br17i-legacy-completion.md`.

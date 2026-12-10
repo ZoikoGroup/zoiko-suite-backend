@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
@@ -299,4 +301,23 @@ func (h *Handler) ExecuteSupersession(w http.ResponseWriter, r *http.Request) {
 	}
 	setETag(w, res.SuccessorRun.Version)
 	writeJSON(w, http.StatusCreated, res)
+}
+
+// legacyLinks points a caller of the legacy completion route at its replacement (RFC 8288 relations).
+const legacyLinks = `</v1/reconciliation-runs>; rel="successor-version"`
+
+// WithLegacyCompletion sets how the legacy completion route behaves (BR-17i, CTO directive D6.2): mode is "allow",
+// "guarded" or "block"; deprecatedAt, when non-zero, adds the Deprecation header (RFC 9745). No Sunset header is ever
+// sent from here: that needs an agreed date.
+func (h *Handler) WithLegacyCompletion(mode string, deprecatedAt time.Time) *Handler {
+	h.legacyMode, h.legacyDeprecatedAt = mode, deprecatedAt
+	return h
+}
+
+func (h *Handler) legacyDeprecationHeaders(w http.ResponseWriter) {
+	if h.legacyDeprecatedAt.IsZero() {
+		return
+	}
+	w.Header().Set("Deprecation", "@"+strconv.FormatInt(h.legacyDeprecatedAt.Unix(), 10))
+	w.Header().Set("Link", legacyLinks)
 }

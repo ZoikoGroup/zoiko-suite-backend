@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
+
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
 	"zoiko.io/bank-reconciliation-svc/internal/store"
 )
@@ -217,4 +219,46 @@ func TestSupersessionMigration_RollbackKeepsDataAndReapplies(t *testing.T) {
 	_, err = testPool.Exec(ctx, up)
 	require.NoError(t, err, "re-runnable")
 	require.Equal(t, 1, count("trg_guard_run_supersession_request"))
+}
+
+// BR-17i D6.2: with the guard on, the legacy completion cannot give a day a second, uncontrolled certificate.
+func TestLegacyCompletion_GuardRefusesALiveRunDay(t *testing.T) {
+	ctx := context.Background()
+	guarded := store.New(testPool, zap.NewNop(), store.WithEventRegion("uk"), store.WithLegacyCompletionGuard(true))
+	tenant, le, acct := newTenant(), newLE(), newAcct()
+
+	// No run: the legacy completion still works, and retrying it returns the same certificate.
+	first, created, err := guarded.CertifyStatement(ctx, tenant, le, acct, "2026-11-20", "certifier-1", newCorr(), 3)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	// A live run now owns that day; a retry of the earlier completion is still answered, not refused.
+	mustPolicy(t, tenant, le, 0, exact.Must("0"), exact.Must("0"), "EUR")
+	run := mustRun(t, tenant, le, acct, "2026-11-20", "creator-1")
+	again, created, err := guarded.CertifyStatement(ctx, tenant, le, acct, "2026-11-20", "certifier-1", newCorr(), 3)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Equal(t, first.CertificateID, again.CertificateID)
+
+	// A different day with a live run is refused, and nothing is written.
+	other := mustRun(t, tenant, le, acct, "2026-11-21", "creator-1")
+	_, _, err = guarded.CertifyStatement(ctx, tenant, le, acct, "2026-11-21", "certifier-1", newCorr(), 3)
+	require.ErrorIs(t, err, domain.ErrLegacyCompletionRunInUse)
+	var n int
+	require.NoError(t, testPool.QueryRow(ctx, `SELECT count(*) FROM reconciliation_certificates
+		WHERE tenant_id = $1 AND bank_account_id = $2 AND statement_date = '2026-11-21' AND run_id IS NULL`, tenant, acct).Scan(&n))
+	require.Zero(t, n)
+
+	// The ungoverned store is unchanged (flag off): the old behaviour stays until the owners sign.
+	_, created, err = testStore.CertifyStatement(ctx, tenant, le, acct, "2026-11-21", "certifier-1", newCorr(), 3)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	// A FAILED run no longer owns the day.
+	require.NotEmpty(t, run.RunID)
+	require.NotEmpty(t, other.RunID)
+	_, err = testPool.Exec(ctx, `UPDATE reconciliation_runs SET status = 'FAILED', version = version + 1 WHERE run_id = $1`, run.RunID)
+	require.NoError(t, err)
+	_, _, err = guarded.CertifyStatement(ctx, tenant, le, acct, "2026-11-22", "certifier-1", newCorr(), 1)
+	require.NoError(t, err, "another account-day with no run is unaffected")
 }

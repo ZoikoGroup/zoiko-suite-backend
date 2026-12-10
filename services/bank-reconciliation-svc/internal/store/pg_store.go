@@ -56,6 +56,10 @@ type PgStore struct {
 	// governed request (request, independent approval, period authorization, execution).
 	governedSupersede bool
 
+	// BR-17i D6.2: when true the legacy statement completion takes the account-day lock and refuses an account-day that
+	// has a live reconciliation run, so one day can never carry both a run certificate and a legacy one.
+	legacyCompleteGuard bool
+
 	// BR-17c: how long a run-level or item operation waits for the account lock (0 = the default).
 	lockWait time.Duration
 }
@@ -84,6 +88,11 @@ func WithRequireCertificationFingerprint(required bool) Option {
 // WithGovernedSupersession turns the D3 governed-supersession rules on in the store.
 func WithGovernedSupersession(on bool) Option {
 	return func(s *PgStore) { s.governedSupersede = on }
+}
+
+// WithLegacyCompletionGuard makes the legacy statement completion refuse an account-day that has a live run.
+func WithLegacyCompletionGuard(on bool) Option {
+	return func(s *PgStore) { s.legacyCompleteGuard = on }
 }
 
 // WithEventRegion sets the residency region carried by emitted events
@@ -930,6 +939,26 @@ func (s *PgStore) CertifyStatement(ctx context.Context, tenantID, legalEntityID,
 	created := false
 	var c domain.ReconciliationCertificate
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		if s.legacyCompleteGuard {
+			// BR-17i D6.2: no dual-write path. Same lock order as every run-level operation, then refuse when a live run
+			// owns the day. A retry of a completion that already happened still returns its certificate.
+			if err := s.lockAccountDay(ctx, tx, tenantID, bankAccountID, statementDate, accountLockExclusive); err != nil {
+				return err
+			}
+			var legacyExists, liveRun bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS (SELECT 1 FROM reconciliation_certificates
+				               WHERE tenant_id = $1 AND bank_account_id = $2 AND statement_date = $3 AND run_id IS NULL),
+				       EXISTS (SELECT 1 FROM reconciliation_runs
+				               WHERE tenant_id = $1 AND bank_account_id = $2 AND statement_date = $3
+				                 AND status NOT IN ('SUPERSEDED','FAILED'))
+			`, tenantID, bankAccountID, statementDate).Scan(&legacyExists, &liveRun); err != nil {
+				return err
+			}
+			if liveRun && !legacyExists {
+				return domain.ErrLegacyCompletionRunInUse
+			}
+		}
 		row := tx.QueryRow(ctx, `
 			INSERT INTO reconciliation_certificates (
 				certificate_id, tenant_id, legal_entity_id, bank_account_id, statement_date,

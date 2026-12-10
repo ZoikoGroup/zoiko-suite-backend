@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -149,6 +150,9 @@ type Handler struct {
 	rules MatchingRulesStore
 	// engineIdentity is the matching engine service identity (WithEngineIdentity); it may never certify.
 	engineIdentity string
+	// legacyMode / legacyDeprecatedAt: BR-17i D6.2 behaviour of the legacy completion route (WithLegacyCompletion).
+	legacyMode         string
+	legacyDeprecatedAt time.Time
 	// supersession / periodAuth: BR-17h governed supersession (WithGovernedSupersession); nil = feature off.
 	supersession SupersessionStore
 	periodAuth   domain.PeriodAuthorizer
@@ -787,6 +791,7 @@ func (h *Handler) UnmatchWithReason(w http.ResponseWriter, r *http.Request) {
 // statement date is still UNMATCHED. This is a derived signal, not stored
 // state — there's no separate "reconciliation batch" record in v1.
 func (h *Handler) CompleteStatement(w http.ResponseWriter, r *http.Request) {
+	h.legacyDeprecationHeaders(w)
 	bankAccountID := chi.URLParam(r, "bank_account_id")
 	statementDate := chi.URLParam(r, "statement_date")
 
@@ -814,6 +819,13 @@ func (h *Handler) CompleteStatement(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, legalEntityID, actionCompleteStatement); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	// BR-17i D6.2: the legacy path certifies without a frozen population, balance proof or policy. When switched off it
+	// answers with an explicit blocked response and the replacement, never silently succeeds.
+	if h.legacyMode == "block" {
+		w.Header().Set("Link", legacyLinks)
+		writeError(w, http.StatusConflict, "legacy_completion_disabled", domain.ErrLegacyCompletionDisabled.Error())
 		return
 	}
 
@@ -860,6 +872,10 @@ func (h *Handler) CompleteStatement(w http.ResponseWriter, r *http.Request) {
 
 	cert, _, err := h.store.CertifyStatement(r.Context(), tenantID, legalEntityID, bankAccountID, statementDate,
 		principalID, r.Header.Get("X-Correlation-ID"), matchedCount)
+	if errors.Is(err, domain.ErrLegacyCompletionRunInUse) {
+		writeError(w, http.StatusConflict, "run_workflow_in_use", err.Error())
+		return
+	}
 	if err != nil {
 		h.writeStoreErr(w, "CompleteStatement", err)
 		return
