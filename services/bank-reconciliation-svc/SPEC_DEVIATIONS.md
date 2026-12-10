@@ -1515,3 +1515,14 @@ unchanged by this fix.
   decision aborts the change; unknown obligations are refused first), with no new migration; the outbox events are unchanged.
   Verification: domain, client, handler and embedded-Postgres tests, with
   mutations of the expiry and obligation checks both caught. Runbook: `docs/runbooks/br17j-certification-authority-evidence.md`.
+- **B56. Authorization is rechecked when an idempotent command is replayed (BR-13; CTO directive D7; migration `000040`).** The
+  directive's command-processing contract says "recheck authorization on replay; never expose another principal's data". A keyed
+  command now records, with its claim, the distinct authorization checks (legal entity and action) it passed (the authorization
+  client is wrapped once, in `handler.New`, so every check is collected without touching the individual handlers); a replay asks
+  authorization-svc again for each before returning the stored result: refused is 403 `authorization_denied`, unavailable is 503
+  (fail closed), and in both cases the stored body is not sent. **Deviations:** claims written before this migration have no
+  recorded checks (NULL) and replay as before, since nothing is known to recheck; only checks that PASSED are recorded; the
+  recheck uses the client's 5-second decision cache like any other check; the archive/tombstone, legal hold, claim-age and
+  archive-lag monitoring parts of D7 are not built (no purge exists, and the retention policy is the owner's). Verification: handler
+  tests (recorded with the claim, rechecked on replay, withdrawn permission, outage, legacy claim) with a mutation of the loop
+  caught, and an embedded-Postgres test of storing and reading the checks. Runbook: `docs/runbooks/br13-idempotency-key.md`.

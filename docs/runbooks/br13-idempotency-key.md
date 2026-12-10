@@ -62,6 +62,14 @@ hold the batch):
 - Two different batches naming the same line are not serialised by a lock: the database's exclusivity (the line's
   status and the counterpart's active-claim index) lets exactly one win; the other's candidate is a business refusal.
 
+## Authorization on replay (CTO directive D7, migration `000040`)
+
+Each keyed command stores the authorization checks it passed (`command_idempotency.authz_checks`, legal entity and action). A
+replay repeats them before returning the stored result: 403 `authorization_denied` if the principal no longer holds the permission,
+503 `authorization_service_unavailable` if authorization-svc cannot answer; the stored body is never sent in either case. Claims
+written before the migration have no checks (NULL) and replay as before. Expect 403s on retries from principals whose roles were
+removed: that is the control working.
+
 ## With expected-version (If-Match)
 
 Idempotency is evaluated first (ZS-API-001 §5): a retry of a completed command returns the original result even if its

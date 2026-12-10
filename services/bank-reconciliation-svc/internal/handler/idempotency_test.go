@@ -1,12 +1,18 @@
 package handler_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+	"go.uber.org/zap"
+
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
+	"zoiko.io/bank-reconciliation-svc/internal/handler"
+	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
 )
 
 // BR-13: ZS-API-001 §9. A replay-capable command needs an Idempotency-Key; a key already completed with the same
@@ -164,5 +170,82 @@ func TestIdempotency_StoreReplayThroughTheGroupAndFreezeWriters(t *testing.T) {
 	rec = idemRequest(newRouter(s, &stubPublisher{}, &stubAuthZ{}, twoJournals()), "/v1/match-groups/g-1/confirm", "k", "{}")
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "idempotency_key_reuse_conflict") {
 		t.Fatalf("group confirm conflict: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// capturingAuthz records every check and can be told to refuse (CTO directive D7).
+type capturingAuthz struct {
+	err   error
+	calls [][2]string
+}
+
+func (a *capturingAuthz) CheckAllowed(_ context.Context, _, entity, action string) error {
+	a.calls = append(a.calls, [2]string{entity, action})
+	return a.err
+}
+
+func replayRouter(s *stubStore, a *capturingAuthz) http.Handler {
+	r := chi.NewRouter()
+	r.Use(svcmiddleware.TenantContext())
+	h := handler.New(s, a, &stubLedger{}, nil, &stubClose{}, zap.NewNop()).WithBookSource(&stubBook{}).WithAccountRegistry(&stubRegistry{})
+	handler.RegisterRoutes(r, h)
+	return r
+}
+
+// CTO directive D7: the checks a keyed command passes are recorded with its claim, and a replay repeats them.
+func TestIdempotency_ReplayRechecksAuthorization(t *testing.T) {
+	const path = "/v1/reconciliation-runs/r1/bind-policy"
+	s := newStubStore()
+	s.commands = map[string]*domain.CommandRecord{}
+	var claim domain.IdempotencyClaim
+	s.onLookup = func(c domain.IdempotencyClaim) { claim = c }
+	a := &capturingAuthz{}
+	r := replayRouter(s, a)
+
+	if rec := idemRequest(r, path, "key-d7", `{"policy_id":"pol-1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("first attempt: %d %s", rec.Code, rec.Body.String())
+	}
+	got := claim.Authz.Snapshot()
+	if len(got) == 0 {
+		t.Fatal("the checks the command passed were not recorded with the claim")
+	}
+	for _, c := range got {
+		if c.LegalEntityID == "" || c.Action == "" {
+			t.Fatalf("incomplete recorded check: %+v", c)
+		}
+	}
+
+	hash := claim.RequestHash
+	s.commands["key-d7"] = &domain.CommandRecord{RequestHash: hash, Status: 201, Body: []byte(`{"secret":"original"}`), AuthzChecks: got}
+
+	// Still permitted: replayed, and the recorded (entity, action) pairs were asked again.
+	a.calls = nil
+	rep := idemRequest(r, path, "key-d7", `{"policy_id":"pol-1"}`)
+	if rep.Code != 201 || rep.Header().Get("Idempotent-Replayed") != "true" {
+		t.Fatalf("permitted replay: %d %s", rep.Code, rep.Body.String())
+	}
+	if len(a.calls) != len(got) || a.calls[0][0] != got[0].LegalEntityID || a.calls[0][1] != got[0].Action {
+		t.Fatalf("replay rechecked %v, want %v", a.calls, got)
+	}
+
+	// Permission withdrawn: refused, and the stored result is not exposed.
+	a.err = domain.ErrAuthorizationDenied
+	denied := idemRequest(r, path, "key-d7", `{"policy_id":"pol-1"}`)
+	if denied.Code != http.StatusForbidden || strings.Contains(denied.Body.String(), "secret") || denied.Header().Get("Idempotent-Replayed") != "" {
+		t.Fatalf("withdrawn permission: %d %s", denied.Code, denied.Body.String())
+	}
+	// Authorization unavailable: fail closed.
+	a.err = domain.ErrAuthorizationServiceUnavailable
+	down := idemRequest(r, path, "key-d7", `{"policy_id":"pol-1"}`)
+	if down.Code != http.StatusServiceUnavailable || strings.Contains(down.Body.String(), "secret") {
+		t.Fatalf("authz down: %d %s", down.Code, down.Body.String())
+	}
+
+	// A claim written before migration 000040 has no recorded checks and replays as before.
+	a.err = domain.ErrAuthorizationDenied
+	s.commands["key-d7"] = &domain.CommandRecord{RequestHash: hash, Status: 201, Body: []byte(`{"secret":"original"}`)}
+	legacy := idemRequest(r, path, "key-d7", `{"policy_id":"pol-1"}`)
+	if legacy.Code != 201 {
+		t.Fatalf("legacy claim: %d", legacy.Code)
 	}
 }

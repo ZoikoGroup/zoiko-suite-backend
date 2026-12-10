@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"errors"
+	"sync"
 )
 
 // BR-13: the durable Idempotency-Key contract (ZS-API-001 §9, §9.1). The HTTP layer resolves the claim (tenant,
@@ -15,6 +16,58 @@ type IdempotencyClaim struct {
 	RouteTemplate string
 	Key           string
 	RequestHash   string
+	// Authz collects the authorization checks the command passes while it runs, to be stored with the claim so a
+	// replay can repeat them (CTO directive D7). Shared by pointer: filled after the claim is built.
+	Authz *AuthzRecorder
+}
+
+// AuthzCheck is one authorization the command passed: the legal entity and the action.
+type AuthzCheck struct {
+	LegalEntityID string `json:"legal_entity_id"`
+	Action        string `json:"action"`
+}
+
+// AuthzRecorder collects the distinct authorization checks a command passed.
+type AuthzRecorder struct {
+	mu     sync.Mutex
+	checks []AuthzCheck
+}
+
+// Record adds a passed check once.
+func (r *AuthzRecorder) Record(c AuthzCheck) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, e := range r.checks {
+		if e == c {
+			return
+		}
+	}
+	r.checks = append(r.checks, c)
+}
+
+// Snapshot returns a copy of the checks recorded so far (never nil).
+func (r *AuthzRecorder) Snapshot() []AuthzCheck {
+	if r == nil {
+		return []AuthzCheck{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]AuthzCheck, len(r.checks))
+	copy(out, r.checks)
+	return out
+}
+
+type authzRecorderKey struct{}
+
+// WithAuthzRecorder attaches the recorder so authorization checks made further down are collected.
+func WithAuthzRecorder(ctx context.Context, r *AuthzRecorder) context.Context {
+	return context.WithValue(ctx, authzRecorderKey{}, r)
+}
+
+// AuthzRecorderFrom returns the recorder, if a keyed command is running.
+func AuthzRecorderFrom(ctx context.Context) *AuthzRecorder {
+	r, _ := ctx.Value(authzRecorderKey{}).(*AuthzRecorder)
+	return r
 }
 
 type idempotencyKey struct{}
@@ -50,6 +103,9 @@ type CommandRecord struct {
 	RequestHash string
 	Status      int
 	Body        []byte
+	// AuthzChecks are the authorizations the command passed when it first ran; nil on claims written before
+	// migration 000040 (not re-checkable).
+	AuthzChecks []AuthzCheck
 }
 
 // IdempotentReplay is returned by a store command that found its key already completed with the same request: the

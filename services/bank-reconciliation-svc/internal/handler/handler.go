@@ -160,7 +160,7 @@ type Handler struct {
 }
 
 func New(store Store, authz AuthZClient, ledgerClient ledger.Client, bankingClient banking.Client, closeClient close.Client, log *zap.Logger) *Handler {
-	return &Handler{store: store, authz: authz, ledger: ledgerClient, banking: bankingClient, closeClient: closeClient, log: log}
+	return &Handler{store: store, authz: recordAuthz(authz), ledger: ledgerClient, banking: bankingClient, closeClient: closeClient, log: log}
 }
 
 // WithBankSide sets where the BANK side comes from (BR-11b): mode is

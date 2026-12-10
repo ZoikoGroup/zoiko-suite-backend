@@ -75,7 +75,7 @@ func (h *Handler) idempotentMode(next http.HandlerFunc, batch bool) http.Handler
 
 		route, params := routeOf(r)
 		claim := domain.IdempotencyClaim{PrincipalID: principalID, RouteTemplate: route, Key: key,
-			RequestHash: requestFingerprint(r.Method, route, params, body)}
+			RequestHash: requestFingerprint(r.Method, route, params, body), Authz: &domain.AuthzRecorder{}}
 
 		rec, err := h.store.LookupCommand(r.Context(), tenantID, claim)
 		if err != nil {
@@ -88,9 +88,18 @@ func (h *Handler) idempotentMode(next http.HandlerFunc, batch bool) http.Handler
 				writeError(w, http.StatusConflict, "idempotency_key_reuse_conflict", domain.ErrIdempotencyKeyConflict.Error())
 				return
 			}
+			// CTO directive D7: authorization is rechecked on replay. A principal whose permission has been withdrawn
+			// since the command ran no longer receives its stored result.
+			for _, c := range rec.AuthzChecks {
+				if err := h.authz.CheckAllowed(r.Context(), principalID, c.LegalEntityID, c.Action); err != nil {
+					h.writeAuthzErr(w, err)
+					return
+				}
+			}
 			writeReplay(w, rec.Status, rec.Body)
 			return
 		}
+		r = r.WithContext(domain.WithAuthzRecorder(r.Context(), claim.Authz))
 		if batch {
 			next(w, r.WithContext(domain.WithBatchClaim(r.Context(), claim)))
 			return

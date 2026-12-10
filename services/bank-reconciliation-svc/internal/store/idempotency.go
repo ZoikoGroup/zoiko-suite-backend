@@ -23,11 +23,15 @@ import (
 
 // claimCommand records the claim. It returns a replay when the key already completed with the same request.
 func claimCommand(ctx context.Context, tx pgx.Tx, tenantID string, c domain.IdempotencyClaim) (*domain.IdempotentReplay, error) {
+	checks, err := json.Marshal(c.Authz.Snapshot())
+	if err != nil {
+		return nil, err
+	}
 	tag, err := tx.Exec(ctx, `
-		INSERT INTO command_idempotency (tenant_id, principal_id, route_template, idempotency_key, request_hash)
-		VALUES ($1::uuid, $2, $3, $4, $5)
+		INSERT INTO command_idempotency (tenant_id, principal_id, route_template, idempotency_key, request_hash, authz_checks)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6::jsonb)
 		ON CONFLICT (tenant_id, principal_id, route_template, idempotency_key) DO NOTHING`,
-		tenantID, c.PrincipalID, c.RouteTemplate, c.Key, c.RequestHash)
+		tenantID, c.PrincipalID, c.RouteTemplate, c.Key, c.RequestHash, string(checks))
 	if err != nil {
 		return nil, err
 	}
@@ -51,10 +55,11 @@ func lookupCommand(ctx context.Context, tx pgx.Tx, tenantID string, c domain.Ide
 	var rec domain.CommandRecord
 	var status *int
 	var body *string
+	var checks []byte
 	err := tx.QueryRow(ctx, `
-		SELECT request_hash, result_status, result_body FROM command_idempotency
+		SELECT request_hash, result_status, result_body, authz_checks FROM command_idempotency
 		WHERE tenant_id = $1::uuid AND principal_id = $2 AND route_template = $3 AND idempotency_key = $4`,
-		tenantID, c.PrincipalID, c.RouteTemplate, c.Key).Scan(&rec.RequestHash, &status, &body)
+		tenantID, c.PrincipalID, c.RouteTemplate, c.Key).Scan(&rec.RequestHash, &status, &body, &checks)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -65,6 +70,14 @@ func lookupCommand(ctx context.Context, tx pgx.Tx, tenantID string, c domain.Ide
 		return nil, errors.New("idempotency record has no result: a claim must never commit without one")
 	}
 	rec.Status, rec.Body = *status, []byte(*body)
+	if checks != nil {
+		if err := json.Unmarshal(checks, &rec.AuthzChecks); err != nil {
+			return nil, fmt.Errorf("idempotency: decode the recorded authorization checks: %w", err)
+		}
+		if rec.AuthzChecks == nil {
+			rec.AuthzChecks = []domain.AuthzCheck{}
+		}
+	}
 	return &rec, nil
 }
 
