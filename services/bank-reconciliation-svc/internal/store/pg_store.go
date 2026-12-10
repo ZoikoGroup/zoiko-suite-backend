@@ -59,6 +59,8 @@ type PgStore struct {
 	// BR-17i D6.2: when true the legacy statement completion takes the account-day lock and refuses an account-day that
 	// has a live reconciliation run, so one day can never carry both a run certificate and a legacy one.
 	legacyCompleteGuard bool
+	// archiveLookup makes an old-key retry consult command_idempotency_archive when the hot row is missing (D7).
+	archiveLookup bool
 
 	// BR-17c: how long a run-level or item operation waits for the account lock (0 = the default).
 	lockWait time.Duration
@@ -91,6 +93,10 @@ func WithGovernedSupersession(on bool) Option {
 }
 
 // WithLegacyCompletionGuard makes the legacy statement completion refuse an account-day that has a live run.
+func WithIdempotencyArchiveLookup(on bool) Option {
+	return func(s *PgStore) { s.archiveLookup = on }
+}
+
 func WithLegacyCompletionGuard(on bool) Option {
 	return func(s *PgStore) { s.legacyCompleteGuard = on }
 }

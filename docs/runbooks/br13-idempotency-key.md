@@ -70,6 +70,20 @@ replay repeats them before returning the stored result: 403 `authorization_denie
 written before the migration have no checks (NULL) and replay as before. Expect 403s on retries from principals whose roles were
 removed: that is the control working.
 
+## Archive and legal hold (CTO directive D7, migration `000042`)
+
+Policy is "no purge now": the service never deletes a claim. The archive exists so a purge can later be approved safely.
+- `ArchiveCompletedCommands(tenant, olderThan, limit)` copies completed claims (at least 30 days old, no active hold, not in
+  flight) to `command_idempotency_archive` with a result digest. It copies; the hot row stays.
+- Before any hot deletion is ever approved: `VerifyCommandArchive` must return no differences, and a restore must have been
+  rehearsed (not done yet).
+- `PlaceLegalHold` / `ReleaseLegalHold` stop archival (and, by policy, purge) for a tenant or a route. Holds are evidence, never deleted.
+- `BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP=true` makes an old-key retry consult the archive when the hot row is missing (replay, 409
+  conflict, or 409 `idempotency_result_expired`). Leave it off until a purge exists.
+- `IdempotencyStats` gives claim counts, archive lag (`OldestUnarchived`), unfinished claims (must be zero) and storage; not yet exported
+  as metrics.
+Nobody calls these on a schedule yet; the Retention owner sets the hot interval, hold authority and jurisdiction schedules.
+
 ## With expected-version (If-Match)
 
 Idempotency is evaluated first (ZS-API-001 §5): a retry of a completed command returns the original result even if its

@@ -56,3 +56,16 @@ func TestLoad_LegacyCompletion(t *testing.T) {
 		t.Fatal("a non-RFC 3339 date must be refused")
 	}
 }
+
+// CTO directive D7: archive lookup is off unless explicitly enabled.
+func TestLoad_IdempotencyArchiveLookup(t *testing.T) {
+	t.Setenv("EVENT_RESIDENCY_REGION", "uk")
+	t.Setenv("BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP", "")
+	if cfg, err := Load(); err != nil || cfg.IdempotencyArchiveLookup {
+		t.Fatalf("default must be off: %+v %v", cfg, err)
+	}
+	t.Setenv("BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP", "true")
+	if cfg, err := Load(); err != nil || !cfg.IdempotencyArchiveLookup {
+		t.Fatalf("enabled: %+v %v", cfg, err)
+	}
+}

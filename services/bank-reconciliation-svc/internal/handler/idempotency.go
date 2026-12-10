@@ -88,6 +88,12 @@ func (h *Handler) idempotentMode(next http.HandlerFunc, batch bool) http.Handler
 				writeError(w, http.StatusConflict, "idempotency_key_reuse_conflict", domain.ErrIdempotencyKeyConflict.Error())
 				return
 			}
+			// CTO directive D7: a key answered from the archive. The command is never executed again; if the payload
+			// was lawfully expired only the tombstone remains.
+			if rec.Archived && rec.BodyExpired {
+				writeError(w, http.StatusConflict, "idempotency_result_expired", domain.ErrIdempotencyResultExpired.Error())
+				return
+			}
 			// CTO directive D7: authorization is rechecked on replay. A principal whose permission has been withdrawn
 			// since the command ran no longer receives its stored result.
 			for _, c := range rec.AuthzChecks {
@@ -95,6 +101,9 @@ func (h *Handler) idempotentMode(next http.HandlerFunc, batch bool) http.Handler
 					h.writeAuthzErr(w, err)
 					return
 				}
+			}
+			if rec.Archived {
+				w.Header().Set("Idempotency-Archived", "true")
 			}
 			writeReplay(w, rec.Status, rec.Body)
 			return

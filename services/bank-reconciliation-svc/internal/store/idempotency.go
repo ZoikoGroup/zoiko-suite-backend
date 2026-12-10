@@ -22,7 +22,23 @@ import (
 // Called from withRLSResult, which every replay-capable command uses.
 
 // claimCommand records the claim. It returns a replay when the key already completed with the same request.
-func claimCommand(ctx context.Context, tx pgx.Tx, tenantID string, c domain.IdempotencyClaim) (*domain.IdempotentReplay, error) {
+func claimCommand(ctx context.Context, tx pgx.Tx, tenantID string, c domain.IdempotencyClaim, useArchive bool) (*domain.IdempotentReplay, error) {
+	if useArchive {
+		// CTO directive D7: a key whose hot row is gone is answered from the archive, never executed again.
+		rec, err := lookupArchive(ctx, tx, tenantID, c)
+		if err != nil {
+			return nil, err
+		}
+		if rec != nil {
+			if rec.RequestHash != c.RequestHash {
+				return nil, domain.ErrIdempotencyKeyConflict
+			}
+			if rec.BodyExpired {
+				return nil, domain.ErrIdempotencyResultExpired
+			}
+			return &domain.IdempotentReplay{Status: rec.Status, Body: rec.Body}, nil
+		}
+	}
 	checks, err := json.Marshal(c.Authz.Snapshot())
 	if err != nil {
 		return nil, err
@@ -88,6 +104,9 @@ func (s *PgStore) LookupCommand(ctx context.Context, tenantID string, c domain.I
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		var err error
 		rec, err = lookupCommand(ctx, tx, tenantID, c)
+		if err == nil && rec == nil && s.archiveLookup {
+			rec, err = lookupArchive(ctx, tx, tenantID, c)
+		}
 		return err
 	})
 	return rec, err
@@ -120,7 +139,7 @@ func completeCommand(ctx context.Context, tx pgx.Tx, tenantID string, c domain.I
 // discarded; a different request under the key is ErrIdempotencyKeyConflict.
 func (s *PgStore) RecordCommandResult(ctx context.Context, tenantID string, c domain.IdempotencyClaim, status int, result any) error {
 	return mapPgError(s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		replay, err := claimCommand(ctx, tx, tenantID, c)
+		replay, err := claimCommand(ctx, tx, tenantID, c, s.archiveLookup)
 		if err != nil {
 			return err
 		}
@@ -140,7 +159,7 @@ func (s *PgStore) withRLSResult(ctx context.Context, tenantID string, fn func(pg
 		return s.withRLS(ctx, tenantID, fn)
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		replay, err := claimCommand(ctx, tx, tenantID, claim)
+		replay, err := claimCommand(ctx, tx, tenantID, claim, s.archiveLookup)
 		if err != nil {
 			return err
 		}

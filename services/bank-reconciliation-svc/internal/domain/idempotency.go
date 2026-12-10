@@ -106,7 +106,16 @@ type CommandRecord struct {
 	// AuthzChecks are the authorizations the command passed when it first ran; nil on claims written before
 	// migration 000040 (not re-checkable).
 	AuthzChecks []AuthzCheck
+	// Archived is true when the record comes from the archive (the hot row is gone). BodyExpired: the payload was
+	// lawfully expired, only the tombstone remains; the command is not re-executed and the original body is not
+	// available (CTO directive D7).
+	Archived    bool
+	BodyExpired bool
 }
+
+// ErrIdempotencyResultExpired: the key completed earlier and its result payload has been lawfully expired from the
+// archive; the command is NOT executed again.
+var ErrIdempotencyResultExpired = errorString("this Idempotency-Key already completed and its result is no longer retained; the command is not executed again")
 
 // IdempotentReplay is returned by a store command that found its key already completed with the same request: the
 // original result, to be written as the response. It is an error only so that it unwinds the (empty) transaction.

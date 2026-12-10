@@ -249,3 +249,31 @@ func TestIdempotency_ReplayRechecksAuthorization(t *testing.T) {
 		t.Fatalf("legacy claim: %d", legacy.Code)
 	}
 }
+
+// CTO directive D7: a key answered from the archive is never executed again; an expired payload is a defined 409.
+func TestIdempotency_ArchivedKeys(t *testing.T) {
+	const path = "/v1/reconciliation-runs/r1/bind-policy"
+	s := newStubStore()
+	s.commands = map[string]*domain.CommandRecord{}
+	a := &capturingAuthz{}
+	r := replayRouter(s, a)
+	hash := hashOf(t, r, path, `{"policy_id":"pol-1"}`)
+	s.bindPolicyErr = domain.ErrRunInvalidTransition // proves the handler never runs
+
+	s.commands["k-arch"] = &domain.CommandRecord{RequestHash: hash, Status: 201, Body: []byte(`{"archived":true}`), Archived: true,
+		AuthzChecks: []domain.AuthzCheck{{LegalEntityID: "le-1", Action: "BANKREC_RUN"}}}
+	rep := idemRequest(r, path, "k-arch", `{"policy_id":"pol-1"}`)
+	if rep.Code != 201 || rep.Header().Get("Idempotency-Archived") != "true" || rep.Header().Get("Idempotent-Replayed") != "true" ||
+		!strings.Contains(rep.Body.String(), `"archived":true`) {
+		t.Fatalf("archived replay: %d %s %v", rep.Code, rep.Body.String(), rep.Header())
+	}
+	if len(a.calls) != 1 {
+		t.Fatalf("an archived replay is authorization-checked too: %v", a.calls)
+	}
+
+	s.commands["k-exp"] = &domain.CommandRecord{RequestHash: hash, Status: 201, Archived: true, BodyExpired: true}
+	exp := idemRequest(r, path, "k-exp", `{"policy_id":"pol-1"}`)
+	if exp.Code != http.StatusConflict || !strings.Contains(exp.Body.String(), "idempotency_result_expired") {
+		t.Fatalf("expired payload: %d %s", exp.Code, exp.Body.String())
+	}
+}

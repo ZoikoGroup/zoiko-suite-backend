@@ -1545,3 +1545,22 @@ unchanged by this fix.
   or deleted). financial-close-svc does not read the two new fields yet; its owner must adopt them. Verification: embedded-Postgres
   tests (cleared-by-later-run, carried-forward, nothing-relied, retry, period status, resolver independence, raw SQL) with mutations of
   both impact branches caught; handler tests. Runbook: `docs/runbooks/br17h-governed-supersession.md`.
+- **B58. Idempotency archive, legal hold and monitoring figures (BR-13; CTO directive D7 "Archival and deletion design"; migration `000042`).**
+  The directive's decision is NO PURGE NOW; it also requires the archive to exist and be tested before any purge can be approved.
+  Built: `command_idempotency_archive` (append-only tombstone of a COMPLETED claim: tenant scope, command identity, request hash,
+  status, SHA-256 of the result, the stored result, the authorization checks, timestamps; the only permitted change is a lawful
+  expiry of the payload) and `command_idempotency_legal_holds` (tenant-wide or per route; release is recorded, never deleted).
+  Store functions: `ArchiveCompletedCommands` (COPIES only claims that completed at least 30 days ago, are not in flight, are not
+  covered by an active hold and are not yet archived; a shorter age is refused), `VerifyCommandArchive` (recomputes digests against
+  the hot rows), `Place/ReleaseLegalHold`, `IdempotencyStats` (hot and archived counts, archive lag, unfinished claims, holds, bytes).
+  With `BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP=true` an old-key retry whose hot row is missing is answered from the archive: the same
+  request replays the archived result (header `Idempotency-Archived: true`, authorization rechecked as in B56), a different one is 409
+  `idempotency_key_reuse_conflict`, an expired payload is 409 `idempotency_result_expired`; the command is never executed again.
+  **Deviations / not built:** the service never deletes a hot claim (its DELETE guard is untouched) and ships NO purge; nothing
+  calls `ArchiveCompletedCommands` on a schedule (no job runner here: it is an operator or future-job entry point); there is no HTTP
+  route for holds; payload minimisation/encryption, jurisdiction schedules and the hot interval are the Retention owner's and
+  Legal/Privacy's to set; metrics export of `IdempotencyStats` and alerting are not wired (the service has no metrics
+  infrastructure). "Restore" is not rehearsed beyond the digest verification. Verification: embedded-Postgres tests for the 29/31-day
+  boundary, the minimum age, hold and release, idempotent re-run, tenant isolation, digest tamper detection, append-only, answered-from-archive
+  (replay, conflict, expired, lookup off) with mutations of the hold and age checks caught; handler and config tests.
+  Runbook: `docs/runbooks/br13-idempotency-key.md`.

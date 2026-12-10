@@ -946,6 +946,8 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, op string, err error) {
 	// BR-13: the same Idempotency-Key was already used for a different request (ZS-API-001 §9).
 	case errors.Is(err, domain.ErrIdempotencyKeyConflict):
 		writeError(w, http.StatusConflict, "idempotency_key_reuse_conflict", err.Error())
+	case errors.Is(err, domain.ErrIdempotencyResultExpired):
+		writeError(w, http.StatusConflict, "idempotency_result_expired", err.Error())
 	case errors.Is(err, domain.ErrStaleVersion):
 		writeError(w, http.StatusPreconditionFailed, "stale_version", err.Error())
 	case errors.Is(err, domain.ErrReconciliationBusy):
@@ -1076,6 +1078,8 @@ func (h *Handler) handleTransitionErr(w http.ResponseWriter, err error) {
 	// BR-13: the same Idempotency-Key was already used for a different request (ZS-API-001 §9).
 	case errors.Is(err, domain.ErrIdempotencyKeyConflict):
 		writeError(w, http.StatusConflict, "idempotency_key_reuse_conflict", err.Error())
+	case errors.Is(err, domain.ErrIdempotencyResultExpired):
+		writeError(w, http.StatusConflict, "idempotency_result_expired", err.Error())
 	case errors.Is(err, domain.ErrStaleVersion):
 		writeError(w, http.StatusPreconditionFailed, "stale_version", err.Error())
 	case errors.Is(err, domain.ErrReconciliationBusy):

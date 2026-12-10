@@ -180,7 +180,7 @@ repository and is not started. Needs from the console owner: a named lead, and t
 ## D7. Idempotency retention
 
 ZS-API-001 requires at least 30 days of retention for Class A commands. The service never deletes claims. Is that
-acceptable for storage, or is there an archival or purge policy? Until the retention owner answers, nothing is purged.
+acceptable for storage, or is there an archival or purge policy? Until the retention owner answers, nothing is purged. Built meanwhile (B58): an append-only archive, legal holds and digest verification, with no purge.
 
 Decision: ____________  Decided by: ____________  Date: ______
 

@@ -83,6 +83,9 @@ type Config struct {
 	// execution) and the plain reperform route refuses it. Default false until the owners authorize D3. The close
 	// service's single-use grant contract (ACC-14) does not exist yet, so with this on execution fails closed (503).
 	GovernedSupersede bool
+	// IdempotencyArchiveLookup is BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP (CTO directive D7): an old-key retry whose hot row is
+	// missing consults the archive instead of re-executing. Off by default: nothing is purged, so the hot table answers.
+	IdempotencyArchiveLookup bool
 	// ServicePrincipalID is BANKREC_SERVICE_PRINCIPAL_ID: the identity this service presents to financial-close-svc when it
 	// consumes a period reperform grant. financial-close-svc must authorize it for PERIOD_REPERFORM_GRANT_CONSUME.
 	ServicePrincipalID string
@@ -198,6 +201,7 @@ func Load() (*Config, error) {
 		MatchingEnginePrincipalID: env("MATCHING_ENGINE_PRINCIPAL_ID", "service:bank-reconciliation-svc:matching-engine"),
 		RequireCertFingerprint:    env("BANKREC_REQUIRE_CERT_FINGERPRINT", "false") == "true",
 		GovernedSupersede:         env("BANKREC_RUN_SUPERSEDE_GOVERNED", "false") == "true",
+		IdempotencyArchiveLookup:  env("BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP", "false") == "true",
 		ServicePrincipalID:        env("BANKREC_SERVICE_PRINCIPAL_ID", "bank-reconciliation-svc"),
 		LegacyCompleteMode:        legacyMode,
 		LegacyDeprecationAt:       legacyDeprecatedAt,

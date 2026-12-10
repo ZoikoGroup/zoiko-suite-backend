@@ -142,6 +142,7 @@ func main() {
 		store.WithEngineIdentity(cfg.MatchingEnginePrincipalID),
 		store.WithRequireCertificationFingerprint(cfg.RequireCertFingerprint),
 		store.WithGovernedSupersession(cfg.GovernedSupersede),
+		store.WithIdempotencyArchiveLookup(cfg.IdempotencyArchiveLookup),
 		store.WithLegacyCompletionGuard(cfg.LegacyCompleteMode != "allow"))
 
 	// ── 4b. Transactional outbox relay (ZS-EVENT-001 §6) ─────────────────────
