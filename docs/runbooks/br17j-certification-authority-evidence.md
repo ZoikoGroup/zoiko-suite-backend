@@ -8,6 +8,12 @@ reason codes, expiry, time decided), the SoD result (`PASSED`) and the sorted pr
 against. Read it: `GET /v1/reconciliation-runs/{run_id}/certificate-authority` (404 for uncertified runs and for
 certificates issued before migration `000038`; those are never back-filled).
 
+## Supersession
+Request, approve/reject, cancel and execute of a governed supersession (BR-17h) record the same PDP decision in
+`run_supersession_events.detail->'authority_decision'` (append-only). `null` means no decision was captured (a client that
+cannot return one). The same 403 `unmet_authorization_obligation` and `authority_decision_expired` refusals apply, and a
+refused action changes nothing.
+
 ## Refusals at certify
 | Response | Meaning | Action |
 |---|---|---|
@@ -25,5 +31,4 @@ certificates issued before migration `000038`; those are never back-filled).
 Migration `000038` down keeps the table and rows (still append-only). The previous service version ignores it. Nothing else changes.
 
 ## Not covered
-`matched_grants` / `negative_controls` (not in `/v1/authorize`), the same evidence for supersession approve/execute, and
-the confirmed obligation list. See SPEC_DEVIATIONS B55.
+`matched_grants` / `negative_controls` (not in `/v1/authorize`) and the confirmed obligation list. See SPEC_DEVIATIONS B55.

@@ -9,6 +9,7 @@ package store_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -261,4 +262,52 @@ func TestLegacyCompletion_GuardRefusesALiveRunDay(t *testing.T) {
 	require.NoError(t, err)
 	_, _, err = guarded.CertifyStatement(ctx, tenant, le, acct, "2026-11-22", "certifier-1", newCorr(), 1)
 	require.NoError(t, err, "another account-day with no run is unaffected")
+}
+
+// BR-17j: the PDP decision behind approve and execute is recorded with the append-only history, revalidated in
+// the same transaction; a lapsed decision aborts the change.
+func TestSupersession_RecordsPDPDecisionForApproveAndExecute(t *testing.T) {
+	sc := certifiedRun(t)
+	gs := governedStore()
+	ctx := context.Background()
+	live := time.Now().UTC().Add(time.Minute)
+	withDec := func(id string) context.Context {
+		return domain.WithAuthorityDecision(ctx, domain.AuthorityDecision{
+			DecisionID: id, PolicySetVersion: "ps-3", Obligations: []string{}, ReasonCodes: []string{}, ExpiresAt: &live, DecidedAt: time.Now().UTC()})
+	}
+	q, err := gs.RequestSupersession(withDec("dec-req"), sc.tenantID, sc.run.RunID, "requester-1", "late bank file", newCorr())
+	require.NoError(t, err)
+
+	// A decision that lapsed before the change is written aborts it: the request stays REQUESTED.
+	past := time.Now().UTC().Add(-time.Second)
+	_, err = gs.DecideSupersession(domain.WithAuthorityDecision(ctx, domain.AuthorityDecision{DecisionID: "dec-old", ExpiresAt: &past, DecidedAt: past}),
+		sc.tenantID, q.RequestID, "approver-1", true, "", newCorr())
+	require.ErrorIs(t, err, domain.ErrAuthorityDecisionExpired)
+	got, err := gs.GetSupersession(ctx, sc.tenantID, q.RequestID)
+	require.NoError(t, err)
+	require.Equal(t, domain.SupersessionRequested, got.Status)
+
+	_, err = gs.DecideSupersession(domain.WithAuthorityDecision(ctx, domain.AuthorityDecision{DecisionID: "dec-bad", Obligations: []string{"SOMETHING_NEW"}, DecidedAt: time.Now().UTC()}),
+		sc.tenantID, q.RequestID, "approver-1", true, "", newCorr())
+	require.ErrorIs(t, err, domain.ErrUnmetObligation)
+
+	_, err = gs.DecideSupersession(withDec("dec-approve"), sc.tenantID, q.RequestID, "approver-1", true, "ok", newCorr())
+	require.NoError(t, err)
+	_, err = gs.ExecuteSupersession(withDec("dec-exec"), sc.tenantID, q.RequestID, "executor-1", "grant-1", newCorr())
+	require.NoError(t, err)
+
+	rows, err := testPool.Query(ctx, `SELECT event_type, detail->'authority_decision'->>'decision_id', detail->'authority_decision'->>'policy_set_version'
+		FROM run_supersession_events WHERE tenant_id = $1 AND request_id = $2 ORDER BY occurred_at, event_id`, sc.tenantID, q.RequestID)
+	require.NoError(t, err)
+	defer rows.Close()
+	got2 := map[string]string{}
+	for rows.Next() {
+		var typ string
+		var id, ps *string
+		require.NoError(t, rows.Scan(&typ, &id, &ps))
+		require.NotNil(t, id, typ)
+		require.Equal(t, "ps-3", *ps, typ)
+		got2[typ] = *id
+	}
+	require.Equal(t, map[string]string{"REQUESTED": "dec-req", "APPROVED": "dec-approve", "EXECUTED": "dec-exec"}, got2)
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -41,11 +42,28 @@ func scanSupersession(row interface{ Scan(...any) error }, q *domain.Supersessio
 	return nil
 }
 
+// appendSupersessionEvent writes one append-only history fact. BR-17j: when the handler captured the PDP decision
+// for this action, it is revalidated here (obligations understood, still live at this instant, in the same
+// transaction as the state change) and recorded with the event; a decision lapsed in between aborts the change.
 func (s *PgStore) appendSupersessionEvent(ctx context.Context, tx pgx.Tx, q *domain.SupersessionRequest, eventType, actor string, detail string) error {
+	decision := []byte("null")
+	if dec, ok := domain.AuthorityDecisionFrom(ctx); ok {
+		if err := dec.CheckObligations(); err != nil {
+			return err
+		}
+		if err := dec.CheckLive(time.Now().UTC()); err != nil {
+			return err
+		}
+		b, err := json.Marshal(dec)
+		if err != nil {
+			return err
+		}
+		decision = b
+	}
 	_, err := tx.Exec(ctx, `
 		INSERT INTO run_supersession_events (tenant_id, request_id, event_type, actor, detail)
-		VALUES ($1, $2, $3, $4, jsonb_build_object('run_id', $5::text, 'note', $6::text))
-	`, q.TenantID, q.RequestID, eventType, actor, q.RunID, detail)
+		VALUES ($1, $2, $3, $4, jsonb_build_object('run_id', $5::text, 'note', $6::text, 'authority_decision', $7::jsonb))
+	`, q.TenantID, q.RequestID, eventType, actor, q.RunID, detail, string(decision))
 	return err
 }
 

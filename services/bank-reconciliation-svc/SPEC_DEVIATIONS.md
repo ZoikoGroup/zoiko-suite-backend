@@ -1506,6 +1506,9 @@ unchanged by this fix.
   rather than refusing; (2) certificates issued before this migration have no row and are never back-filled; (3) the authority
   snapshot is the PDP decision (grants matched are not in `/v1/authorize`'s response today, so `matched_grants` and
   `negative_controls` are not stored; the canonical `/internal/authorization/decisions` carries them and is the follow-up);
-  (4) the known-obligation list is this service's own choice and needs Finance Controls/IAM to confirm; (5) supersession approve
-  and execute do not yet record the PDP decision. Verification: domain, client, handler and embedded-Postgres tests, with
+  (4) the known-obligation list is this service's own choice and needs Finance Controls/IAM to confirm; (5) supersession request,
+  approve/reject, cancel and execute record the same PDP decision (id, basis, policy set version, obligations, expiry) under an
+  `authority_decision` key in the append-only `run_supersession_events.detail`, revalidated in the same transaction (a lapsed
+  decision aborts the change; unknown obligations are refused first), with no new migration; the outbox events are unchanged.
+  Verification: domain, client, handler and embedded-Postgres tests, with
   mutations of the expiry and obligation checks both caught. Runbook: `docs/runbooks/br17j-certification-authority-evidence.md`.

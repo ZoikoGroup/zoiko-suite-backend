@@ -68,6 +68,10 @@ func (h *Handler) writeSupersessionErr(w http.ResponseWriter, op string, err err
 		writeError(w, http.StatusConflict, "supersession_request_open", err.Error())
 	case errors.Is(err, domain.ErrSupersessionInvalidState):
 		writeError(w, http.StatusConflict, "supersession_invalid_state", err.Error())
+	case errors.Is(err, domain.ErrAuthorityDecisionExpired):
+		writeError(w, http.StatusForbidden, "authority_decision_expired", err.Error())
+	case errors.Is(err, domain.ErrUnmetObligation):
+		writeError(w, http.StatusForbidden, "unmet_authorization_obligation", err.Error())
 	case errors.Is(err, domain.ErrSupersessionExpired):
 		writeError(w, http.StatusConflict, "supersession_approval_expired", err.Error())
 	case errors.Is(err, domain.ErrSupersessionSeparationOfDuties):
@@ -83,6 +87,15 @@ func (h *Handler) writeSupersessionErr(w http.ResponseWriter, op string, err err
 	default:
 		h.writeStoreErr(w, op, err)
 	}
+}
+
+// writeSupersessionAuthzErr maps an authorization failure, including an obligation this service cannot satisfy.
+func (h *Handler) writeSupersessionAuthzErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, domain.ErrUnmetObligation) {
+		writeError(w, http.StatusForbidden, "unmet_authorization_obligation", err.Error())
+		return
+	}
+	h.writeAuthzErr(w, err)
 }
 
 // supersessionContext loads the request and its run (which must agree with the URL) and authorises the action.
@@ -109,10 +122,21 @@ func (h *Handler) supersessionContext(w http.ResponseWriter, r *http.Request, ac
 		h.writeSupersessionErr(w, "supersession/GetRun", err)
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, action); err != nil {
-		h.writeAuthzErr(w, err)
+	if action == actionRead {
+		if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, action); err != nil {
+			h.writeAuthzErr(w, err)
+			return
+		}
+		return tenantID, principalID, q, run, true
+	}
+	// BR-17j: approve, cancel and execute are material; the PDP decision is carried to the store, which records it
+	// in the append-only history. The request is re-pointed at the decision-bearing context for the store call.
+	authCtx, err := h.authorizeMaterial(r.Context(), principalID, run.LegalEntityID, action)
+	if err != nil {
+		h.writeSupersessionAuthzErr(w, err)
 		return
 	}
+	*r = *r.WithContext(authCtx)
 	return tenantID, principalID, q, run, true
 }
 
@@ -143,11 +167,12 @@ func (h *Handler) RequestSupersession(w http.ResponseWriter, r *http.Request) {
 		h.writeSupersessionErr(w, "RequestSupersession/GetRun", err)
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, actionSupersedeRequest); err != nil {
-		h.writeAuthzErr(w, err)
+	authCtx, err := h.authorizeMaterial(r.Context(), principalID, run.LegalEntityID, actionSupersedeRequest)
+	if err != nil {
+		h.writeSupersessionAuthzErr(w, err)
 		return
 	}
-	q, err := h.supersession.RequestSupersession(r.Context(), tenantID, runID, principalID, req.Reason, r.Header.Get("X-Correlation-ID"))
+	q, err := h.supersession.RequestSupersession(authCtx, tenantID, runID, principalID, req.Reason, r.Header.Get("X-Correlation-ID"))
 	if err != nil {
 		h.writeSupersessionErr(w, "RequestSupersession", err)
 		return

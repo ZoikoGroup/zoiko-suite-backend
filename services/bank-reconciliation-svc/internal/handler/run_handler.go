@@ -377,7 +377,7 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 	// BR-17j: certification is a material action, so the PDP decision it relied on is captured for the evidence
 	// (decision id, policy set version, obligations, expiry). A client that cannot return the decision (a test
 	// double) falls back to the plain check and the certificate records that no decision was captured.
-	authCtx, err := h.authorizeCertify(r.Context(), principalID, run.LegalEntityID)
+	authCtx, err := h.authorizeMaterial(r.Context(), principalID, run.LegalEntityID, actionCertify)
 	if err != nil {
 		if errors.Is(err, domain.ErrUnmetObligation) {
 			writeError(w, http.StatusForbidden, "unmet_authorization_obligation", err.Error())
@@ -958,12 +958,12 @@ func (h *Handler) GetPeriodReconciliationStatus(w http.ResponseWriter, r *http.R
 	})
 }
 
-// authorizeCertify checks BANKREC_CERTIFY and, when the authorization client can return it, attaches the PDP
-// decision to the context for the store to record. Obligations this service cannot satisfy refuse the action
+// authorizeMaterial checks a material action (certify, supersession request/approve/execute) and, when the
+// authorization client can return it, attaches the PDP decision to the context for the store to record. Obligations this service cannot satisfy refuse the action
 // (a PEP never downgrades an obligation).
-func (h *Handler) authorizeCertify(ctx context.Context, principalID, legalEntityID string) (context.Context, error) {
+func (h *Handler) authorizeMaterial(ctx context.Context, principalID, legalEntityID, action string) (context.Context, error) {
 	if d, ok := h.authz.(authz.Decider); ok {
-		dec, err := d.Decide(ctx, principalID, legalEntityID, actionCertify)
+		dec, err := d.Decide(ctx, principalID, legalEntityID, action)
 		if err != nil {
 			return ctx, err
 		}
@@ -972,7 +972,7 @@ func (h *Handler) authorizeCertify(ctx context.Context, principalID, legalEntity
 		}
 		return domain.WithAuthorityDecision(ctx, dec), nil
 	}
-	return ctx, h.authz.CheckAllowed(ctx, principalID, legalEntityID, actionCertify)
+	return ctx, h.authz.CheckAllowed(ctx, principalID, legalEntityID, action)
 }
 
 // GET /v1/reconciliation-runs/{run_id}/certificate-authority (BR-17j): the authority and segregation-of-duties

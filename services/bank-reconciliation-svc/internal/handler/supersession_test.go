@@ -24,6 +24,7 @@ type stubSupersession struct {
 	executeCalls int
 	grantSeen    string
 	reasonSeen   string
+	decisionSeen map[string]string
 }
 
 func newStubSupersession(status domain.SupersessionStatus) *stubSupersession {
@@ -38,13 +39,23 @@ func (s *stubSupersession) RequestSupersession(_ context.Context, _, _, _, reaso
 	s.reasonSeen = reason
 	return &s.req, s.err
 }
-func (s *stubSupersession) DecideSupersession(_ context.Context, _, _, _ string, _ bool, _, _ string) (*domain.SupersessionRequest, error) {
+func (s *stubSupersession) seeDecision(ctx context.Context, op string) {
+	if d, ok := domain.AuthorityDecisionFrom(ctx); ok {
+		if s.decisionSeen == nil {
+			s.decisionSeen = map[string]string{}
+		}
+		s.decisionSeen[op] = d.DecisionID
+	}
+}
+func (s *stubSupersession) DecideSupersession(ctx context.Context, _, _, _ string, _ bool, _, _ string) (*domain.SupersessionRequest, error) {
+	s.seeDecision(ctx, "decide")
 	return &s.req, s.err
 }
 func (s *stubSupersession) CancelSupersession(_ context.Context, _, _, _, _, _ string) (*domain.SupersessionRequest, error) {
 	return &s.req, s.err
 }
-func (s *stubSupersession) ExecuteSupersession(_ context.Context, _, _, _, ref, _ string) (*domain.ExecuteSupersessionResult, error) {
+func (s *stubSupersession) ExecuteSupersession(ctx context.Context, _, _, _, ref, _ string) (*domain.ExecuteSupersessionResult, error) {
+	s.seeDecision(ctx, "execute")
 	s.executeCalls++
 	s.grantSeen = ref
 	if s.err != nil {
@@ -75,9 +86,13 @@ func (a *stubPeriodAuth) Consume(_ context.Context, scope domain.PeriodAuthoriza
 }
 
 func supersessionRouter(sup handler.SupersessionStore, auth domain.PeriodAuthorizer) chi.Router {
+	return supersessionRouterAuthz(sup, auth, &stubAuthZ{})
+}
+
+func supersessionRouterAuthz(sup handler.SupersessionStore, auth domain.PeriodAuthorizer, az handler.AuthZClient) chi.Router {
 	r := chi.NewRouter()
 	r.Use(svcmiddleware.TenantContext())
-	h := handler.New(newStubStore(), &stubAuthZ{}, &stubLedger{}, nil, close.Client(&stubClose{}), zap.NewNop()).
+	h := handler.New(newStubStore(), az, &stubLedger{}, nil, close.Client(&stubClose{}), zap.NewNop()).
 		WithBookSource(&stubBook{}).WithAccountRegistry(&stubRegistry{})
 	if sup != nil {
 		h.WithGovernedSupersession(sup, auth)
@@ -216,5 +231,29 @@ func TestSupersession_ExecuteNeedsTheGrantId(t *testing.T) {
 	rec := doRequest(r, http.MethodPost, supBase+"/req-1/execute", nil, "requester-1")
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "period_grant_id_required") || auth.calls != 0 || sup.executeCalls != 0 {
 		t.Fatalf("got %d %s, grant calls %d", rec.Code, rec.Body.String(), auth.calls)
+	}
+}
+
+// BR-17j: approve and execute carry the PDP decision to the store; an unknown obligation is refused first.
+func TestSupersession_MaterialActionsCarryThePDPDecision(t *testing.T) {
+	sup := newStubSupersession(domain.SupersessionApproved)
+	az := &deciderAuthz{dec: domain.AuthorityDecision{DecisionID: "dec-77"}}
+	r := supersessionRouterAuthz(sup, &stubPeriodAuth{}, az)
+	if rec := doRequest(r, http.MethodPost, supBase+"/req-1/decision", map[string]string{"decision": "APPROVE"}, "approver-1"); rec.Code != http.StatusOK {
+		t.Fatalf("approve: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doRequest(r, http.MethodPost, supBase+"/req-1/execute", map[string]string{"period_grant_id": "g-1"}, "executor-1"); rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+		t.Fatalf("execute: %d %s", rec.Code, rec.Body.String())
+	}
+	if sup.decisionSeen["decide"] != "dec-77" || sup.decisionSeen["execute"] != "dec-77" {
+		t.Fatalf("store did not receive the decision: %v", sup.decisionSeen)
+	}
+
+	az.dec.Obligations = []string{"SOMETHING_NEW"}
+	sup2 := newStubSupersession(domain.SupersessionRequested)
+	r2 := supersessionRouterAuthz(sup2, &stubPeriodAuth{}, az)
+	rec := doRequest(r2, http.MethodPost, supBase+"/req-1/decision", map[string]string{"decision": "APPROVE"}, "approver-1")
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "unmet_authorization_obligation") || sup2.decisionSeen != nil {
+		t.Fatalf("unknown obligation: %d %s seen=%v", rec.Code, rec.Body.String(), sup2.decisionSeen)
 	}
 }
