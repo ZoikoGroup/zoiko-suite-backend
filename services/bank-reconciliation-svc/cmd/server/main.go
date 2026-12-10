@@ -260,7 +260,7 @@ func main() {
 		WithEngineIdentity(cfg.MatchingEnginePrincipalID)
 	h.WithLegacyCompletion(cfg.LegacyCompleteMode, cfg.LegacyDeprecationAt)
 	if cfg.MatchingEngine {
-		h.WithMatchingEngine(pgStore)
+		h.WithMatchingEngine(pgStore).WithCandidateWindows(pgStore)
 	}
 	if cfg.GovernedSupersede {
 		// BR-17h (CTO directive D3): execution needs the close service's single-use period grant, consumed over HTTP. It

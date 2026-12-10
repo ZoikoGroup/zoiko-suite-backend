@@ -144,3 +144,48 @@ func TestFetch_UnreachableFailsClosed(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// BR-04c: a window read asks for the date range, carries the journal's status,
+// reversal link and posting time, and refuses anything outside what it asked.
+func TestFetchWindow_RangeAttributesAndRefusals(t *testing.T) {
+	wq := bookpop.WindowQuery{TenantID: "t1", PrincipalID: "freezer-1", LegalEntityID: "11111111-1111-1111-1111-111111111111",
+		CashAccountCode: "1000", DateFrom: "2026-11-27", DateTo: "2026-11-30", CorrelationID: "c1"}
+	early := posting("a", "j1", "250")
+	early.Date = "2026-11-28"
+	early.Attributes["journal_status"] = "FINALIZED"
+	early.Attributes["posted_at"] = "2026-11-28T10:00:00Z"
+	rev := posting("b", "j2", "-250")
+	rev.Date = "2026-11-29"
+	rev.Attributes["reversal_of_journal_id"] = "j1"
+	srv, seen := serve(t, http.StatusOK, page{Records: []rec{early, rev}, Watermark: "w1", DeclaredTotals: declared(2, "0")})
+	w, err := bookpop.NewHTTPSource(srv.URL).FetchWindow(context.Background(), wq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := (*seen)[0].URL.Query()
+	if got.Get("date_from") != "2026-11-27" || got.Get("date_to") != "2026-11-30" || got.Get("account_codes") != "1000" {
+		t.Fatalf("query %v", got)
+	}
+	if len(w.Items) != 2 || w.Items[0].JournalStatus != "FINALIZED" || w.Items[0].PostedAt != "2026-11-28T10:00:00Z" || w.Items[1].ReversalOf != "j1" {
+		t.Fatalf("%+v", w.Items)
+	}
+
+	for name, mut := range map[string]func(r *rec){
+		"a posting after the window":  func(r *rec) { r.Date = "2026-12-01" },
+		"a posting before the window": func(r *rec) { r.Date = "2026-11-26" },
+		"another account":             func(r *rec) { r.Attributes["account_code"] = "2000" },
+		"no journal":                  func(r *rec) { delete(r.Attributes, "journal_id") },
+	} {
+		bad := posting("c", "j3", "5")
+		bad.Date = "2026-11-29"
+		mut(&bad)
+		srv, _ := serve(t, http.StatusOK, page{Records: []rec{bad}, Watermark: "w1", DeclaredTotals: declared(1, "5")})
+		if _, err := bookpop.NewHTTPSource(srv.URL).FetchWindow(context.Background(), wq); !errors.Is(err, domain.ErrBookSourceInconsistent) {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+	wq.DateTo = ""
+	if _, err := bookpop.NewHTTPSource("http://unused").FetchWindow(context.Background(), wq); !errors.Is(err, domain.ErrBookSourceUnavailable) {
+		t.Fatalf("an incomplete query is refused: %v", err)
+	}
+}

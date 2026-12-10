@@ -157,7 +157,7 @@ is a different population, with its own watermark and declared totals.
 | `amount` | per `normal_balance` above |
 | `currency` | `currency_code` |
 | `date` | `transaction_date` |
-| `attributes` | `account_code`, `journal_id`, `fiscal_period`, `book_id` |
+| `attributes` | `account_code`, `journal_id`, `fiscal_period`, `book_id`; and, when known (BR-04c, additive, not part of the watermark digest): `journal_status` (e.g. `FINALIZED`, `REVERSED`), `reversal_of_journal_id` (set on a reversing journal), `posted_at` (UTC, RFC 3339) |
 
 **Convention:** a journal posted for a subledger document carries that document's
 business reference (`invoice_number`) in `source_event_id`. Several ledger lines may share

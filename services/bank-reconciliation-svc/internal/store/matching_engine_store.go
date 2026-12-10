@@ -112,6 +112,40 @@ func (s *PgStore) runMatchingEngineTx(ctx context.Context, tx pgx.Tx, tenantID, 
 	// 3. Plan.
 	plan := domain.PlanExactMatches(v.Rules, bank.lines, book)
 
+	// 3b. The tolerance pass (BR-04c) runs after every exact pass, over the lines they left, and only against a frozen
+	// candidate window. Without one (no tolerance pass, a tolerance of zero days, or no window frozen yet) it stays dormant.
+	var skipped []string
+	if tp, ok := tolerancePass(v.Rules); ok {
+		if win, items, err := loadCandidateWindowTx(ctx, tx, tenantID, runID); errors.Is(err, domain.ErrCandidateWindowNotFrozen) {
+			skipped = append(skipped, tp.ID+": no candidate window is frozen for this run (zero-day tolerance, or freeze it first)")
+		} else if err != nil {
+			return nil, err
+		} else {
+			held, err := heldJournalsTx(ctx, tx, tenantID, items)
+			if err != nil {
+				return nil, err
+			}
+			used := map[string]bool{}
+			for _, m := range plan.Matches {
+				used[m.LineID] = true
+			}
+			for _, e := range plan.Exceptions {
+				used[e.LineID] = true
+			}
+			var left []domain.EngineBankLine
+			for _, b := range bank.lines {
+				if !used[b.ID] {
+					left = append(left, b)
+				}
+			}
+			tplan := domain.PlanToleranceMatches(tp, win.ToleranceDays, left, domain.WindowCandidates(items, held))
+			plan.Matches = append(plan.Matches, tplan.Matches...)
+			plan.Exceptions = append(plan.Exceptions, tplan.Exceptions...)
+			skipped = append(skipped, tplan.SkippedPasses...)
+		}
+	}
+	plan.SkippedPasses = append(plan.SkippedPasses, skipped...)
+
 	// 4. Record. Matches first, then exceptions.
 	res := &domain.EngineRunResult{
 		RunID: runID, RuleVersionID: pin.RuleVersionID, RuleVersion: pin.RuleVersion, RulesSHA256: pin.RulesSHA256,
@@ -122,8 +156,9 @@ func (s *PgStore) runMatchingEngineTx(ctx context.Context, tx pgx.Tx, tenantID, 
 	for _, m := range plan.Matches {
 		em := domain.EngineMatch{
 			RuleVersionID: pin.RuleVersionID, RulesSHA256: pin.RulesSHA256, PassID: m.PassID, Confidence: m.Confidence,
-			LineIDs: []string{m.LineID},
-			Refs:    []domain.MatchGroupRef{{RefType: domain.MatchRefJournal, RefID: m.JournalID, Amount: m.Amount}},
+			LineIDs:    []string{m.LineID},
+			Refs:       []domain.MatchGroupRef{{RefType: domain.MatchRefJournal, RefID: m.JournalID, Amount: m.Amount}},
+			FromWindow: m.FromWindow,
 		}
 		ids, err := engineLineIDs(em.LineIDs)
 		if err != nil {
@@ -249,3 +284,6 @@ func engineBookCandidates(ctx context.Context, tx pgx.Tx, tenantID, populationID
 	}
 	return out, rows.Err()
 }
+
+// tolerancePass is the rule set's date-tolerance pass, if it has one (a rule set has at most one).
+func tolerancePass(r domain.MatchingRules) (domain.MatchingPass, bool) { return r.TolerancePass() }

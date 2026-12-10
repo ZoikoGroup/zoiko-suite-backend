@@ -26,8 +26,8 @@ import (
 //     from the pinned rules, applied by RecordEngineMatch, not decided here.
 //   - Only one-line to one-journal matches are made. Larger groups stay manual
 //     until their cardinalities are tested and approved (D4.3).
-//   - A tolerance pass (BR-04c) is skipped and reported; no date is ever
-//     widened here.
+//   - A tolerance pass is not run here: PlanToleranceMatches runs it after all
+//     exact passes, over the frozen candidate window. No date is widened here.
 
 // EngineBankLine is a candidate bank statement line.
 type EngineBankLine struct {
@@ -63,6 +63,8 @@ type EnginePlannedMatch struct {
 	LineID     string
 	JournalID  string
 	Amount     exact.Decimal
+	// FromWindow: the counterpart is a posting of the run's frozen candidate window (BR-04c), not of the as-of book population.
+	FromWindow bool
 }
 
 // EngineException is a bank line the engine could not safely match and which a
@@ -137,7 +139,7 @@ func PlanExactMatches(rules MatchingRules, bank []EngineBankLine, book []EngineB
 		case PassExactAmountDate:
 			planKeyPass(&plan, p, []string{"amount", "currency", "date"}, bankLive, bookLive)
 		case PassDateTolerance:
-			plan.SkippedPasses = append(plan.SkippedPasses, p.ID+": a date-tolerance pass is not run by the exact engine (BR-04c)")
+			// Runs after every exact pass, over the candidate window (PlanToleranceMatches); the store drives it.
 		default:
 			plan.SkippedPasses = append(plan.SkippedPasses, p.ID+": unknown pass kind")
 		}

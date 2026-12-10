@@ -152,9 +152,9 @@ func (s *PgStore) recordEngineMatchTx(ctx context.Context, tx pgx.Tx, tenantID, 
 	}
 	class, ok := domain.ConfidenceClassFor(pass.Kind)
 	switch {
-	case !ok || pass.Kind == domain.PassDateTolerance:
-		// A duplicate detector makes no match; a tolerance-based match needs
-		// the date check BR-04c adds, so it cannot be recorded yet.
+	case !ok || m.FromWindow != (pass.Kind == domain.PassDateTolerance):
+		// A duplicate detector makes no match; a tolerance match is recorded only from the candidate window (BR-04c)
+		// and only a tolerance pass may take its counterpart from there.
 		return nil, false, domain.ErrEngineMatchPassAction
 	case m.Confidence != class:
 		return nil, false, domain.ErrEngineMatchInvalid
@@ -240,6 +240,13 @@ func (s *PgStore) recordEngineMatchTx(ctx context.Context, tx pgx.Tx, tenantID, 
 	for _, r := range refs {
 		if r.Type != domain.MatchRefJournal {
 			return nil, false, domain.ErrEngineMatchNotInPopulation
+		}
+		if m.FromWindow {
+			if err := checkWindowCounterpart(ctx, tx, tenantID, runID, pin, first, r); err != nil {
+				return nil, false, err
+			}
+			book.Add(book, r.Amount.Rat())
+			continue
 		}
 		var count int
 		var sum *string

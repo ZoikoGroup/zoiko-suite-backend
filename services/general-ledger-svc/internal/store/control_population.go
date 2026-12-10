@@ -30,7 +30,10 @@ const accountPostingsScope = `
 	       le.currency_code                                       AS currency,
 	       le.transaction_date                                    AS txn_date,
 	       le.account_code, le.journal_id, le.fiscal_period, le.book_id,
-	       le.entry_seq, COALESCE(jh.journal_seq, 0)              AS journal_seq
+	       le.entry_seq, COALESCE(jh.journal_seq, 0)              AS journal_seq,
+	       jh.status                                              AS journal_status,
+	       jh.reversal_of_journal_id                              AS reversal_of,
+	       jh.posted_at                                           AS posted_at
 	FROM ledger_entries le
 	LEFT JOIN journal_headers jh
 	       ON jh.tenant_id = le.tenant_id AND jh.journal_id = le.journal_id
@@ -133,7 +136,9 @@ func (s *PgStore) QueryAccountPostings(ctx context.Context, tenantID string, q d
 		WITH scope AS (`+accountPostingsScope+`)
 		SELECT record_id::text, reference, amount::text, currency,
 		       to_char(txn_date, 'YYYY-MM-DD'),
-		       account_code, journal_id::text, fiscal_period, book_id
+		       account_code, journal_id::text, fiscal_period, book_id,
+		       COALESCE(journal_status, ''), COALESCE(reversal_of::text, ''),
+		       COALESCE(to_char(posted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), '')
 		FROM scope
 		WHERE ($8::uuid IS NULL OR record_id > $8::uuid)
 		ORDER BY record_id ASC
@@ -145,9 +150,9 @@ func (s *PgStore) QueryAccountPostings(ctx context.Context, tenantID string, q d
 	defer rows.Close()
 	for rows.Next() {
 		var r domain.ControlPopulationRecord
-		var account, journalID, fiscalPeriod, bookID string
+		var account, journalID, fiscalPeriod, bookID, journalStatus, reversalOf, postedAt string
 		if err := rows.Scan(&r.RecordID, &r.Reference, &r.Amount, &r.Currency, &r.Date,
-			&account, &journalID, &fiscalPeriod, &bookID); err != nil {
+			&account, &journalID, &fiscalPeriod, &bookID, &journalStatus, &reversalOf, &postedAt); err != nil {
 			return nil, mapPgError(err)
 		}
 		r.Attributes = map[string]string{
@@ -155,6 +160,17 @@ func (s *PgStore) QueryAccountPostings(ctx context.Context, tenantID string, q d
 			"journal_id":    journalID,
 			"fiscal_period": fiscalPeriod,
 			"book_id":       bookID,
+		}
+		// BR-04c: what a consumer needs to judge a candidate posting. Additive, and not part of the
+		// watermark digest, so every existing consumer's hash is unchanged. Empty values are omitted.
+		if journalStatus != "" {
+			r.Attributes["journal_status"] = journalStatus
+		}
+		if reversalOf != "" {
+			r.Attributes["reversal_of_journal_id"] = reversalOf
+		}
+		if postedAt != "" {
+			r.Attributes["posted_at"] = postedAt
 		}
 		page.Records = append(page.Records, r)
 	}

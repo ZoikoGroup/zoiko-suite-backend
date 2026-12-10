@@ -167,11 +167,11 @@ func TestEngine_KeyWithDate(t *testing.T) {
 	}
 }
 
-func TestEngine_TolerancePassSkippedNotRun(t *testing.T) {
+func TestEngine_TolerancePassIsNotAnExactPass(t *testing.T) {
 	p := PlanExactMatches(engRules(passTol),
 		[]EngineBankLine{bl("l1", "R", "10", "2026-10-30")}, []EngineBookJournal{bj("j1", "R", "10", "2026-10-31")})
-	if len(p.Matches) != 0 || len(p.SkippedPasses) != 1 {
-		t.Fatalf("%v %v", p.Matches, p.SkippedPasses)
+	if len(p.Matches) != 0 || len(p.Exceptions) != 0 {
+		t.Fatalf("the exact engine never matches across dates: %v %v", p.Matches, p.Exceptions)
 	}
 }
 

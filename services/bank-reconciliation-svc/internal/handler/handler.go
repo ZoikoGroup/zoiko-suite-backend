@@ -152,6 +152,8 @@ type Handler struct {
 	engineIdentity string
 	// engine is the BR-04b matching engine (WithMatchingEngine); nil = the route answers 404.
 	engine MatchingEngineStore
+	// windows is the BR-04c candidate-window store (WithCandidateWindows); nil = its routes answer 404.
+	windows CandidateWindowStore
 	// legacyMode / legacyDeprecatedAt: BR-17i D6.2 behaviour of the legacy completion route (WithLegacyCompletion).
 	legacyMode         string
 	legacyDeprecatedAt time.Time
@@ -238,6 +240,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		registerSupersessionRoutes(r, h)
 		r.Post("/{run_id}/auto-match", h.idempotentBatch(h.RunAutomaticMatching))
 		r.Post("/{run_id}/run-matching", h.idempotent(h.RunMatchingEngine))
+		r.Post("/{run_id}/freeze-candidate-window", h.idempotent(h.FreezeCandidateWindow))
+		r.Get("/{run_id}/candidate-window", h.GetCandidateWindow)
 		r.Post("/{run_id}/bind-policy", h.idempotent(ifMatch(h.BindPolicy)))
 		r.Post("/{run_id}/reconciling-items", h.idempotent(h.DeclareReconcilingItem))
 		r.Get("/{run_id}/reconciling-items", h.ListRunReconcilingItems)

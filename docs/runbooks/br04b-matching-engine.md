@@ -16,7 +16,7 @@ transaction**:
 | `DUPLICATES` | Bank lines sharing reference, amount, currency and date are set aside as exceptions (`DUPLICATE_BANK_LINES`) and take no further part. Lines with no reference are not judged duplicates. Journals that share all four are reported in `book_duplicate_journals`. |
 | `EXACT_KEY` | Key fields from the rule (always reference, amount, currency; optionally date). A match needs exactly one bank line and exactly one journal with that key. The rule's action applies (CONFIRM or PROPOSE). |
 | `EXACT_AMOUNT_DATE` | Exact amount, currency and date. Always a **proposal** for an independent checker (D4.3: amount and date alone are not an authoritative key). |
-| `DATE_TOLERANCE` | **Not run** (BR-04c). Listed in `skipped_passes`. |
+| `DATE_TOLERANCE` | Runs after all exact passes, over the frozen candidate window; proposes only. Dormant (and listed in `skipped_passes`) without a window. See `docs/runbooks/br04c-candidate-window.md`. |
 
 Rules the engine never bends:
 
@@ -71,6 +71,6 @@ the existing routes (the reason and history are kept). There is nothing to migra
 
 ## Not yet in place
 
-Tolerance matching (BR-04c); many-to-one and one-to-many groups; fuzzy or AI-assisted matching (never, by design);
+Business-day tolerance; many-to-one and one-to-many groups; fuzzy or AI-assisted matching (never, by design);
 a verified reference alias from Treasury (D4.1/D4.2); `book_duplicate_journals` does not raise an exception anywhere
 (the books are not this service's to change).
