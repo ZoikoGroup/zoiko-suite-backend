@@ -150,6 +150,8 @@ type Handler struct {
 	rules MatchingRulesStore
 	// engineIdentity is the matching engine service identity (WithEngineIdentity); it may never certify.
 	engineIdentity string
+	// engine is the BR-04b matching engine (WithMatchingEngine); nil = the route answers 404.
+	engine MatchingEngineStore
 	// legacyMode / legacyDeprecatedAt: BR-17i D6.2 behaviour of the legacy completion route (WithLegacyCompletion).
 	legacyMode         string
 	legacyDeprecatedAt time.Time
@@ -235,6 +237,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{run_id}/reperform", h.idempotent(ifMatch(h.ReperformRun)))
 		registerSupersessionRoutes(r, h)
 		r.Post("/{run_id}/auto-match", h.idempotentBatch(h.RunAutomaticMatching))
+		r.Post("/{run_id}/run-matching", h.idempotent(h.RunMatchingEngine))
 		r.Post("/{run_id}/bind-policy", h.idempotent(ifMatch(h.BindPolicy)))
 		r.Post("/{run_id}/reconciling-items", h.idempotent(h.DeclareReconcilingItem))
 		r.Get("/{run_id}/reconciling-items", h.ListRunReconcilingItems)

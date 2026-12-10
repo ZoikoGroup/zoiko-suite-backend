@@ -83,6 +83,10 @@ type Config struct {
 	// execution) and the plain reperform route refuses it. Default false until the owners authorize D3. The close
 	// service's single-use grant contract (ACC-14) does not exist yet, so with this on execution fails closed (503).
 	GovernedSupersede bool
+	// MatchingEngine is BANKREC_MATCHING_ENGINE (BR-04b, CTO directive D4): enables POST /v1/reconciliation-runs/{id}/run-matching,
+	// the engine that records unique exact matches under the run's pinned rules. Default false until Finance Controls approves the
+	// rule sets (D4.4) and Treasury/GL settle the stable identity contract (D4.1/D4.2).
+	MatchingEngine bool
 	// IdempotencyArchiveLookup is BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP (CTO directive D7): an old-key retry whose hot row is
 	// missing consults the archive instead of re-executing. Off by default: nothing is purged, so the hot table answers.
 	IdempotencyArchiveLookup bool
@@ -201,6 +205,7 @@ func Load() (*Config, error) {
 		MatchingEnginePrincipalID: env("MATCHING_ENGINE_PRINCIPAL_ID", "service:bank-reconciliation-svc:matching-engine"),
 		RequireCertFingerprint:    env("BANKREC_REQUIRE_CERT_FINGERPRINT", "false") == "true",
 		GovernedSupersede:         env("BANKREC_RUN_SUPERSEDE_GOVERNED", "false") == "true",
+		MatchingEngine:            env("BANKREC_MATCHING_ENGINE", "false") == "true",
 		IdempotencyArchiveLookup:  env("BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP", "false") == "true",
 		ServicePrincipalID:        env("BANKREC_SERVICE_PRINCIPAL_ID", "bank-reconciliation-svc"),
 		LegacyCompleteMode:        legacyMode,

@@ -259,6 +259,9 @@ func main() {
 		WithMatchingRules(pgStore).
 		WithEngineIdentity(cfg.MatchingEnginePrincipalID)
 	h.WithLegacyCompletion(cfg.LegacyCompleteMode, cfg.LegacyDeprecationAt)
+	if cfg.MatchingEngine {
+		h.WithMatchingEngine(pgStore)
+	}
 	if cfg.GovernedSupersede {
 		// BR-17h (CTO directive D3): execution needs the close service's single-use period grant, consumed over HTTP. It
 		// fails closed (503) when the close service is unreachable, has the grant routes off, or refuses.

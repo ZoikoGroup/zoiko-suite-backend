@@ -69,3 +69,16 @@ func TestLoad_IdempotencyArchiveLookup(t *testing.T) {
 		t.Fatalf("enabled: %+v %v", cfg, err)
 	}
 }
+
+// CTO directive D4: the matching engine is off unless explicitly enabled.
+func TestLoad_MatchingEngine(t *testing.T) {
+	t.Setenv("EVENT_RESIDENCY_REGION", "uk")
+	t.Setenv("BANKREC_MATCHING_ENGINE", "")
+	if cfg, err := Load(); err != nil || cfg.MatchingEngine {
+		t.Fatalf("default must be off: %+v %v", cfg, err)
+	}
+	t.Setenv("BANKREC_MATCHING_ENGINE", "true")
+	if cfg, err := Load(); err != nil || !cfg.MatchingEngine {
+		t.Fatalf("enabled: %+v %v", cfg, err)
+	}
+}
