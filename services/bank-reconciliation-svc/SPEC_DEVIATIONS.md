@@ -1587,6 +1587,6 @@ unchanged by this fix.
   pointer the control outcome is the one the directive states ("prevent close sign-off until resolved", one effective certificate,
   atomic promotion, nothing deleted), with the interim state stricter rather than looser. A successor that never certifies leaves
   the pointer AMENDMENT_PENDING until a later run of the day certifies (a FAILED successor frees the day for StartRun). financial-close-svc
-  does not read the pointer yet. Verification: embedded-Postgres tests (governed amendment end to end, the plain route, an uncertified
+  does not read the pointer itself, but blocks close on its two signals (`amendment_pending`, `review_required_run_ids`; financial-close B20). Verification: embedded-Postgres tests (governed amendment end to end, the plain route, an uncertified
   supersede, raw-SQL backstop, one pointer per account-day) with a mutation of the pending marking caught. Runbook:
   `docs/runbooks/br17h-governed-supersession.md`.
