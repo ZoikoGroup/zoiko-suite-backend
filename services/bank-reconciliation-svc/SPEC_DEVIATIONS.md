@@ -1526,3 +1526,22 @@ unchanged by this fix.
   archive-lag monitoring parts of D7 are not built (no purge exists, and the retention policy is the owner's). Verification: handler
   tests (recorded with the claim, rechecked on replay, withdrawn permission, outage, legacy claim) with a mutation of the loop
   caught, and an embedded-Postgres test of storing and reading the checks. Runbook: `docs/runbooks/br13-idempotency-key.md`.
+- **B57. Downstream impact and the close blockers of a governed supersession (BR-17h; CTO directive D3.3/D3.4; migration `000041`).**
+  Built: executing a supersession finds the later runs of the account that relied on the superseded run's items (a run that cleared
+  one, or a CERTIFIED run on or after the item's transaction date that carried an APPROVED one forward) and records an OPEN
+  `run_review_requirements` row for each, in the same transaction, listed in the `supersession.executed` event
+  (`review_required_run_ids`). `GET /v1/reconciliation-runs/period-status` now reports per account `amendment_pending` (an executed
+  supersession whose successor is not yet certified) and `review_required_run_ids` (OPEN requirements) so period close can block;
+  `GET .../{run_id}/review-requirements` lists them; `POST .../review-requirements/{id}/resolve {"note"}` (action `BANKREC_CERTIFY`)
+  closes one, and the resolver must differ from the request's requester and executor (service and database trigger). Append-only.
+  **Not built, and why:** D3.3 asks that the prior certificate stay effective ("amendment pending") until the successor certifies and
+  then be promoted atomically. That cannot be done by a flag. Every exclusivity guarantee of BR-03a, BR-17b and D2.4 (one live run per
+  account-day, one active claim per journal and per bank line, one live item per journal) is enforced against the CERTIFIED run's
+  rows and is released only when the run is SUPERSEDED, so a successor that coexists with a still-effective original could neither
+  re-match nor re-declare anything the original holds. Doing it means re-scoping those unique indexes and triggers to an "effective
+  set" across five migrations, and a financial-close contract for the interim state; it was not attempted without owner sign-off.
+  Today the effect for close is the directive's own ("prevent close sign-off until resolved"): the account has no CERTIFIED run
+  until the successor certifies, and `amendment_pending` says why. The prior certificate is kept exactly as issued (never altered
+  or deleted). financial-close-svc does not read the two new fields yet; its owner must adopt them. Verification: embedded-Postgres
+  tests (cleared-by-later-run, carried-forward, nothing-relied, retry, period status, resolver independence, raw SQL) with mutations of
+  both impact branches caught; handler tests. Runbook: `docs/runbooks/br17h-governed-supersession.md`.

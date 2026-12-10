@@ -134,3 +134,32 @@ var (
 	// ErrLegacyCompletionDisabled: the legacy completion route is switched off.
 	ErrLegacyCompletionDisabled = errorString("legacy statement completion is disabled; use the reconciliation run workflow (create, freeze, match, certify)")
 )
+
+// ReviewRequirement (CTO directive D3.4) marks a later run that relied on a superseded run's reconciling items: its
+// certification must be reviewed (and the account's close stays blocked) until an independent principal resolves it.
+type ReviewRequirement struct {
+	RequirementID     string     `json:"requirement_id"`
+	TenantID          string     `json:"tenant_id"`
+	LegalEntityID     string     `json:"legal_entity_id"`
+	BankAccountID     string     `json:"bank_account_id"`
+	RunID             string     `json:"run_id"`
+	CausedByRequestID string     `json:"caused_by_request_id"`
+	CausedByRunID     string     `json:"caused_by_run_id"`
+	Reason            string     `json:"reason"`
+	Status            string     `json:"status"`
+	ResolvedBy        *string    `json:"resolved_by,omitempty"`
+	ResolvedAt        *time.Time `json:"resolved_at,omitempty"`
+	ResolutionNote    *string    `json:"resolution_note,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+}
+
+var (
+	// ErrReviewRequirementNotFound: no such requirement for this run.
+	ErrReviewRequirementNotFound = errorString("review requirement not found")
+	// ErrReviewRequirementResolved: the requirement is already resolved.
+	ErrReviewRequirementResolved = errorString("the review requirement is already resolved")
+	// ErrReviewResolverNotIndependent: the resolver must differ from the request's requester and executor.
+	ErrReviewResolverNotIndependent = errorString("the resolver must differ from the supersession request's requester and executor")
+	// ErrReviewNoteRequired: a resolution states what was reviewed.
+	ErrReviewNoteRequired = errorString("a resolution note stating what was reviewed is required")
+)

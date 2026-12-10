@@ -336,9 +336,22 @@ func (s *PgStore) ExecuteSupersession(ctx context.Context, tenantID, requestID, 
 		if err := s.appendSupersessionEvent(ctx, tx, &q, "EXECUTED", principalID, periodAuthRef); err != nil {
 			return err
 		}
+		original, err := s.loadRunInTx(ctx, tx, tenantID, runID)
+		if err != nil {
+			return err
+		}
+		affected, err := markDownstreamReview(ctx, tx, &q, original)
+		if err != nil {
+			return err
+		}
+		if affected == nil {
+			affected = []string{}
+		}
 		return s.supersessionFact(ctx, tx, "executed", &q, principalID, correlationID, map[string]any{
 			"successor_run_id":         successor.RunID,
 			"period_authorization_ref": periodAuthRef,
+			// D3.4: later runs that relied on the superseded run's items, now marked for review.
+			"review_required_run_ids": affected,
 		})
 	}, func() (int, any) {
 		return 201, &domain.ExecuteSupersessionResult{Request: &q, SuccessorRun: &successor}
@@ -356,6 +369,7 @@ func mapSupersessionError(err error) error {
 		domain.ErrSupersessionSeparationOfDuties, domain.ErrSupersessionInvalidState, domain.ErrSupersessionExpired,
 		domain.ErrPeriodAuthorizationUnavailable, domain.ErrRunNotFound, domain.ErrRunInvalidTransition,
 		domain.ErrRunSuperseded, domain.ErrStaleVersion,
+		domain.ErrReviewRequirementNotFound, domain.ErrReviewRequirementResolved, domain.ErrReviewResolverNotIndependent, domain.ErrReviewNoteRequired,
 	} {
 		if errors.Is(err, domainErr) {
 			return err

@@ -1715,6 +1715,17 @@ func (s *PgStore) PeriodReconciliationStatus(ctx context.Context, tenantID, lega
 				return err
 			}
 		}
+		// BR-17h D3.3/D3.4: an amendment in progress and the review requirements it raised are close blockers.
+		pending, review, err := amendmentPendingAccounts(ctx, tx, tenantID, legalEntityID, periodStart, periodEnd)
+		if err != nil {
+			return err
+		}
+		for id := range pending {
+			get(id).AmendmentPending = true
+		}
+		for id, runs := range review {
+			get(id).ReviewRequiredRunIDs = runs
+		}
 		return nil
 	})
 	if err != nil {

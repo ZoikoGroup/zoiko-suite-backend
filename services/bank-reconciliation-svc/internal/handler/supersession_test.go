@@ -26,6 +26,7 @@ type stubSupersession struct {
 	reasonSeen   string
 	decisionSeen map[string]string
 	successorOf  *domain.SupersessionRequest
+	reviews      []domain.ReviewRequirement
 }
 
 func newStubSupersession(status domain.SupersessionStatus) *stubSupersession {
@@ -66,6 +67,15 @@ func (s *stubSupersession) ExecuteSupersession(ctx context.Context, _, _, _, ref
 }
 func (s *stubSupersession) GovernedSuccessorOf(_ context.Context, _, _ string) (*domain.SupersessionRequest, error) {
 	return s.successorOf, s.err
+}
+func (s *stubSupersession) ListReviewRequirements(_ context.Context, _, _ string) ([]domain.ReviewRequirement, error) {
+	return s.reviews, s.err
+}
+func (s *stubSupersession) ResolveReviewRequirement(_ context.Context, _, _, id, principalID, note string) (*domain.ReviewRequirement, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return &domain.ReviewRequirement{RequirementID: id, Status: "RESOLVED", ResolvedBy: &principalID, ResolutionNote: &note}, nil
 }
 func (s *stubSupersession) GetSupersession(_ context.Context, _, _ string) (*domain.SupersessionRequest, error) {
 	return &s.req, nil
@@ -259,5 +269,50 @@ func TestSupersession_MaterialActionsCarryThePDPDecision(t *testing.T) {
 	rec := doRequest(r2, http.MethodPost, supBase+"/req-1/decision", map[string]string{"decision": "APPROVE"}, "approver-1")
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "unmet_authorization_obligation") || sup2.decisionSeen != nil {
 		t.Fatalf("unknown obligation: %d %s seen=%v", rec.Code, rec.Body.String(), sup2.decisionSeen)
+	}
+}
+
+// CTO directive D3.4: the review requirements a supersession raised, and their independent resolution.
+func TestReviewRequirements_ListAndResolve(t *testing.T) {
+	sup := newStubSupersession(domain.SupersessionExecuted)
+	sup.reviews = []domain.ReviewRequirement{{RequirementID: "rq-1", RunID: "run-1", Status: "OPEN"}}
+	r := supersessionRouter(sup, nil)
+	rec := doRequest(r, http.MethodGet, "/v1/reconciliation-runs/run-1/review-requirements", nil, "viewer-1")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "rq-1") {
+		t.Fatalf("list: %d %s", rec.Code, rec.Body.String())
+	}
+	empty := newStubSupersession(domain.SupersessionExecuted)
+	rec = doRequest(supersessionRouter(empty, nil), http.MethodGet, "/v1/reconciliation-runs/run-1/review-requirements", nil, "viewer-1")
+	if !strings.Contains(rec.Body.String(), `"review_requirements":[]`) {
+		t.Fatalf("an empty list is [], not null: %s", rec.Body.String())
+	}
+
+	path := "/v1/reconciliation-runs/run-1/review-requirements/rq-1/resolve"
+	if rec := doRequest(r, http.MethodPost, path, map[string]string{"note": "re-checked"}, "reviewer-1"); rec.Code != http.StatusOK {
+		t.Fatalf("resolve: %d %s", rec.Code, rec.Body.String())
+	}
+	cases := []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{domain.ErrReviewResolverNotIndependent, http.StatusForbidden, "separation_of_duties"},
+		{domain.ErrReviewRequirementResolved, http.StatusConflict, "review_requirement_resolved"},
+		{domain.ErrReviewRequirementNotFound, http.StatusNotFound, "review_requirement_not_found"},
+		{domain.ErrReviewNoteRequired, http.StatusBadRequest, "resolution_note_required"},
+	}
+	for _, c := range cases {
+		sup.err = c.err
+		rec := doRequest(r, http.MethodPost, path, map[string]string{"note": "x"}, "reviewer-1")
+		if rec.Code != c.status || !strings.Contains(rec.Body.String(), c.code) {
+			t.Errorf("%v: %d %s", c.err, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestReviewRequirements_OffByDefault(t *testing.T) {
+	r := supersessionRouter(nil, nil)
+	if rec := doRequest(r, http.MethodGet, "/v1/reconciliation-runs/run-1/review-requirements", nil, "p"); rec.Code != http.StatusNotFound {
+		t.Fatalf("got %d", rec.Code)
 	}
 }

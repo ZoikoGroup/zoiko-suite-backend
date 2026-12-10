@@ -8,7 +8,8 @@
     "requested_by": { "type": "string" },
     "original_certifier": { "type": "string" },
     "successor_run_id": { "type": "string" },
-    "period_authorization_ref": { "type": "string" }
+    "period_authorization_ref": { "type": "string" },
+    "review_required_run_ids": { "type": "array", "items": { "type": "string" } }
   },
   "required": [
     "request_id",

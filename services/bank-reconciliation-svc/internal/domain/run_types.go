@@ -424,6 +424,12 @@ type AccountReconciliationStatus struct {
 	BankAccountID   string           `json:"bank_account_id"`
 	LatestCertified *RunStatusDigest `json:"latest_certified,omitempty"`
 	LatestRun       *RunStatusDigest `json:"latest_run,omitempty"`
+	// AmendmentPending (CTO directive D3.3): a governed supersession of a certified run of this account is in progress
+	// (its successor is not yet certified). Close must not treat the account as reconciled.
+	AmendmentPending bool `json:"amendment_pending,omitempty"`
+	// ReviewRequiredRunIDs (D3.4): runs of this account in the period with an OPEN review requirement caused by a
+	// supersession. Close completion stays blocked until each is resolved.
+	ReviewRequiredRunIDs []string `json:"review_required_run_ids,omitempty"`
 }
 
 // RunStatusDigest is the part of a run period close reports and pins.

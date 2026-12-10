@@ -38,6 +38,15 @@ changed request facts and deletes.
 With the flag on, the plain `POST /{run_id}/reperform` answers 409 `supersession_requires_governed_request` for a CERTIFIED
 run. It still works for runs that are not certified.
 
+## Downstream impact and close blockers (CTO directive D3.3/D3.4, migration `000041`)
+
+Executing a supersession marks the later runs of the account that relied on the superseded run's items with an OPEN review
+requirement (`GET /v1/reconciliation-runs/{run_id}/review-requirements`). A requirement is resolved with
+`POST .../review-requirements/{id}/resolve {"note": "what was reviewed"}` (action `BANKREC_CERTIFY`; the resolver must not be the
+request's requester or executor; 403 `separation_of_duties`, 409 `review_requirement_resolved`, 400 `resolution_note_required`).
+`period-status` reports `amendment_pending` and `review_required_run_ids` per account; period close should treat either as "not
+reconciled". Check: `SELECT * FROM run_review_requirements WHERE status = 'OPEN'`.
+
 ## What is NOT built, and why (read before enabling)
 
 - **The period grant is built but not enabled anywhere.** financial-close-svc now has the single-use, scope-bound reperform

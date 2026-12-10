@@ -33,6 +33,9 @@ type SupersessionStore interface {
 	// GovernedSuccessorOf returns the EXECUTED request that created runID as its successor, or nil if runID is not
 	// a governed successor.
 	GovernedSuccessorOf(ctx context.Context, tenantID, runID string) (*domain.SupersessionRequest, error)
+	// D3.4: the review requirements a supersession raised against later runs, and their independent resolution.
+	ListReviewRequirements(ctx context.Context, tenantID, runID string) ([]domain.ReviewRequirement, error)
+	ResolveReviewRequirement(ctx context.Context, tenantID, runID, requirementID, principalID, note string) (*domain.ReviewRequirement, error)
 }
 
 // WithGovernedSupersession turns the governed supersession routes on. authorizer may be nil: execution then fails
@@ -49,6 +52,8 @@ func registerSupersessionRoutes(r chi.Router, h *Handler) {
 	r.Post("/{run_id}/supersession-requests/{request_id}/decision", h.idempotent(ifMatch(h.DecideSupersession)))
 	r.Post("/{run_id}/supersession-requests/{request_id}/cancel", h.idempotent(ifMatch(h.CancelSupersession)))
 	r.Post("/{run_id}/supersession-requests/{request_id}/execute", h.idempotent(h.ExecuteSupersession))
+	r.Get("/{run_id}/review-requirements", h.ListReviewRequirements)
+	r.Post("/{run_id}/review-requirements/{requirement_id}/resolve", h.idempotent(h.ResolveReviewRequirement))
 }
 
 func (h *Handler) supersessionEnabled(w http.ResponseWriter) bool {
@@ -71,6 +76,14 @@ func (h *Handler) writeSupersessionErr(w http.ResponseWriter, op string, err err
 		writeError(w, http.StatusConflict, "supersession_request_open", err.Error())
 	case errors.Is(err, domain.ErrSupersessionInvalidState):
 		writeError(w, http.StatusConflict, "supersession_invalid_state", err.Error())
+	case errors.Is(err, domain.ErrReviewRequirementNotFound):
+		writeError(w, http.StatusNotFound, "review_requirement_not_found", "")
+	case errors.Is(err, domain.ErrReviewRequirementResolved):
+		writeError(w, http.StatusConflict, "review_requirement_resolved", err.Error())
+	case errors.Is(err, domain.ErrReviewResolverNotIndependent):
+		writeError(w, http.StatusForbidden, "separation_of_duties", err.Error())
+	case errors.Is(err, domain.ErrReviewNoteRequired):
+		writeError(w, http.StatusBadRequest, "resolution_note_required", err.Error())
 	case errors.Is(err, domain.ErrAuthorityDecisionExpired):
 		writeError(w, http.StatusForbidden, "authority_decision_expired", err.Error())
 	case errors.Is(err, domain.ErrUnmetObligation):
@@ -361,4 +374,77 @@ func (h *Handler) legacyDeprecationHeaders(w http.ResponseWriter) {
 	}
 	w.Header().Set("Deprecation", "@"+strconv.FormatInt(h.legacyDeprecatedAt.Unix(), 10))
 	w.Header().Set("Link", legacyLinks)
+}
+
+// GET /v1/reconciliation-runs/{run_id}/review-requirements (D3.4): why this run needs review after a supersession.
+func (h *Handler) ListReviewRequirements(w http.ResponseWriter, r *http.Request) {
+	if !h.supersessionEnabled(w) {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	runID := chi.URLParam(r, "run_id")
+	run, err := h.store.GetRun(r.Context(), tenantID, runID)
+	if err != nil {
+		h.writeSupersessionErr(w, "ListReviewRequirements/GetRun", err)
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, actionRead); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	list, err := h.supersession.ListReviewRequirements(r.Context(), tenantID, runID)
+	if err != nil {
+		h.writeSupersessionErr(w, "ListReviewRequirements", err)
+		return
+	}
+	if list == nil {
+		list = []domain.ReviewRequirement{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"review_requirements": list})
+}
+
+// POST /v1/reconciliation-runs/{run_id}/review-requirements/{requirement_id}/resolve {"note": "..."} (D3.4): an
+// independent principal with certification authority records that the run's certification was reviewed.
+func (h *Handler) ResolveReviewRequirement(w http.ResponseWriter, r *http.Request) {
+	if !h.supersessionEnabled(w) {
+		return
+	}
+	var body struct {
+		Note string `json:"note"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	runID := chi.URLParam(r, "run_id")
+	run, err := h.store.GetRun(r.Context(), tenantID, runID)
+	if err != nil {
+		h.writeSupersessionErr(w, "ResolveReviewRequirement/GetRun", err)
+		return
+	}
+	authCtx, err := h.authorizeMaterial(r.Context(), principalID, run.LegalEntityID, actionCertify)
+	if err != nil {
+		h.writeSupersessionAuthzErr(w, err)
+		return
+	}
+	req, err := h.supersession.ResolveReviewRequirement(authCtx, tenantID, runID, chi.URLParam(r, "requirement_id"), principalID, body.Note)
+	if err != nil {
+		h.writeSupersessionErr(w, "ResolveReviewRequirement", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, req)
 }
