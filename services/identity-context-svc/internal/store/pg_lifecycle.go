@@ -164,7 +164,7 @@ func (s *PgStore) UpdatePrincipalProfile(ctx context.Context, tenantID, principa
 			    email = COALESCE(NULLIF($3,''), email),
 			    display_name = COALESCE(NULLIF($4,''), display_name),
 			    external_id = COALESCE(NULLIF($5,''), external_id),
-			    updated_at = NOW()
+			    updated_at = NOW(), record_version = record_version + 1
 			WHERE principal_id = $1 AND tenant_id = $2`, principalID, tenantID,
 			strings.ToLower(strings.TrimSpace(email)), displayName, externalID)
 		return err
@@ -193,7 +193,9 @@ func (s *PgStore) SetPrincipalLifecycle(ctx context.Context, tenantID, principal
 		case domain.PrincipalStatusActive:
 			activatedAt = &now
 		}
-		tag, err := tx.Exec(ctx, `UPDATE principals SET status = $3, updated_at = $4,
+		// record_version is the If-Match token the status route checks: a
+		// change that leaves it alone lets a stale second write through.
+		tag, err := tx.Exec(ctx, `UPDATE principals SET status = $3, updated_at = $4, record_version = record_version + 1,
 			    disabled_at = CASE WHEN $5::timestamptz IS NOT NULL THEN $5 WHEN $3 = 'ACTIVE' THEN NULL ELSE disabled_at END,
 			    disabled_reason = CASE WHEN $5::timestamptz IS NOT NULL THEN $6 WHEN $3 = 'ACTIVE' THEN NULL ELSE disabled_reason END,
 			    activated_at = COALESCE(activated_at, $7)
@@ -300,7 +302,8 @@ func (s *PgStore) SetPasswordTx(ctx context.Context, tx pgx.Tx, tenantID, princi
 
 // ActivatePrincipalTx moves a PENDING_ACTIVATION subject to ACTIVE inside tx.
 func (s *PgStore) ActivatePrincipalTx(ctx context.Context, tx pgx.Tx, tenantID, principalID string) error {
-	_, err := tx.Exec(ctx, `UPDATE principals SET status = 'ACTIVE', activated_at = NOW(), updated_at = NOW()
+	_, err := tx.Exec(ctx, `UPDATE principals SET status = 'ACTIVE', activated_at = NOW(), updated_at = NOW(),
+		    record_version = record_version + 1
 		WHERE principal_id = $1 AND tenant_id = $2 AND status = 'PENDING_ACTIVATION'`, principalID, tenantID)
 	return err
 }
