@@ -420,6 +420,8 @@ type Handler struct {
 	kernelSeal         bool
 	kernelRequire      []string
 	mirror             PeriodMirror
+	// grants: ACC-14 reperform grants for BNK-05 (SetReperformGrants); nil = off.
+	grants ReperformGrantStore
 	workflowRefs       WorkflowRefReader
 	workflowRefCallers map[string]struct{}
 }
@@ -518,6 +520,7 @@ func evidenceRefsFromHeader(raw string) []string {
 }
 
 func RegisterRoutes(r chi.Router, h *Handler) {
+	registerReperformGrantRoutes(r, h)
 	r.Route("/v1/close/reopen-requests", func(r chi.Router) {
 		r.Post("/{request_id}/approve", h.ApproveReopen)
 		r.Post("/{request_id}/reject", h.RejectReopen)
@@ -542,6 +545,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/lock", h.HardClosePeriod)
 		r.Post("/{id}/reclose", h.ReclosePeriod)
 		r.Post("/{id}/reopen-requests", h.RequestReopen)
+		r.Post("/{id}/reperform-grants", h.IssueReperformGrant)
 		r.Post("/{id}/reopen", h.RetiredReopen)
 		r.Get("/{id}/history", h.GetCloseHistory)
 		r.Get("/{id}/available-actions", h.GetAvailableCloseActions)

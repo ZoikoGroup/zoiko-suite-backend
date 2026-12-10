@@ -207,6 +207,14 @@ var registeredActionMigrations = []struct {
 		"GL_CERTIFICATION_FLAG_VIEW":        "STANDARD",
 		"GL_CERTIFICATION_FLAG_ACKNOWLEDGE": "HIGH",
 	}},
+	{"000067_register_bankrec_supersession_actions", "bank-reconciliation-svc", map[string]string{
+		"BANKREC_RUN_SUPERSEDE_REQUEST": "HIGH",
+		"BANKREC_RUN_SUPERSEDE_APPROVE": "HIGH",
+	}},
+	{"000068_register_close_reperform_grant_actions", "financial-close-svc", map[string]string{
+		"PERIOD_REPERFORM_GRANT_ISSUE":   "HIGH",
+		"PERIOD_REPERFORM_GRANT_CONSUME": "HIGH",
+	}},
 	{"000060_register_signatory_office_actions", "workflow-svc", map[string]string{
 		"SIGNATORY_SIGN_AS_DIRECTOR":          "HIGH",
 		"SIGNATORY_SIGN_AS_CFO":               "HIGH",

@@ -1285,3 +1285,20 @@ currency, and the platform has nothing to backfill it from.
     `internal/handler/acc16_verify_integrity_test.go`
     (`TestSnapshotSigning_KeyIDsAndRotation`, including revocation),
     `internal/store/snapshot_signing_key_pg_test.go`.
+
+- **B19. Period reperform grants for BNK-05 BR-17h (ACC-14; CTO directive ZS-BNK05-CTO-001 D3; migration `000027`).** Built per the
+  directive's disposition, pending Finance Controls, Accounting and financial-close owner sign-off; default off
+  (`FINCLOSE_REPERFORM_GRANTS`). The directive asks for a short-lived, single-use grant scoped to tenant, entity, book, period,
+  account, action and run/certificate, tied to the period revision, consumed atomically, failing closed. Built: issue, get,
+  revoke and consume (`POST /v1/close/periods/{id}/reperform-grants`, `/v1/close/reperform-grants/{id}/...`), an append-only table
+  whose trigger enforces expiry, the period revision and the lifecycle against raw SQL, and outbox events with schemas.
+  Interpretations a reviewer may reverse: (1) the "period revision" is the count of `period_state_transitions` rows (append-only,
+  so it only grows), not a new column; a lapsed reopen window writes no transition, so consume also re-checks that the period
+  accepts ordinary activity now. (2) Only OPEN or reopened-inside-its-window periods issue a grant (`OrdinaryPostingAllowed`);
+  SOFT_CLOSE and CLOSE_REVIEW refuse. (3) "Book" and "certificate" are not separate scope fields: the run id names its one
+  certificate, and this service has no book concept for a bank reconciliation. (4) The grant's issuer must differ from the
+  amendment's requester and approver (the consumer sends both); the directive asks for independence without saying from whom.
+  (5) TTL default 15 minutes, maximum one hour: my choice. Not built: no use of the grant by anything but bank-reconciliation-svc;
+  the REF-05 authority mode is not consulted (see the runbook). Tests: embedded-Postgres store tests with a mutation check on each
+  consume predicate (revision, state, issuer independence, expiry), handler tests, a rollback and re-apply test. Runbook:
+  `docs/runbooks/acc14-reperform-grants.md`.

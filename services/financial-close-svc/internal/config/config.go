@@ -94,6 +94,10 @@ type Config struct {
 	// passing on a week-old reconciliation while the last statement is late.
 	BankReconCutoffDays int
 
+	// ReperformGrants is FINCLOSE_REPERFORM_GRANTS (ACC-14 / BNK-05 BR-17h, CTO directive D3): turns on the period reperform
+	// grant routes. Default false until the owners authorize D3.
+	ReperformGrants bool
+
 	// AssetEventsTopic/InventoryEventsTopic/ProjectEventsTopic are the
 	// three Kafka topics this service's own ACC-18 lineage consumer
 	// subscribes to — asset-management-svc's, inventory-management-svc's
@@ -313,6 +317,7 @@ func Load() (*Config, error) {
 		BankReconGateMode:            bankReconMode,
 		BankReconGateModeInvalid:     bankReconModeInvalid,
 		BankReconCutoffDays:          cutoffDays,
+		ReperformGrants:              env("FINCLOSE_REPERFORM_GRANTS", "false") == "true",
 		EventResidencyRegion:         env("EVENT_RESIDENCY_REGION", ""),
 		OTELExporterEndpoint:         env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
 	}, nil
