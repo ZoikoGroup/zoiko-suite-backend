@@ -104,7 +104,58 @@ type authorizeRequest struct {
 }
 
 type authorizeResponse struct {
-	DecisionOutcome string `json:"decision_outcome"`
+	DecisionOutcome  string   `json:"decision_outcome"`
+	DecisionBasis    string   `json:"decision_basis"`
+	AccessDecisionID string   `json:"access_decision_id"`
+	PolicySetVersion string   `json:"policy_set_version"`
+	Obligations      []string `json:"obligations"`
+	ReasonCodes      []string `json:"reason_codes"`
+	ExpiresAt        string   `json:"expires_at"`
+}
+
+// Decider is implemented by clients that can return the full authorization decision, for material actions whose
+// evidence must record it (BR-17j). It is never cached: evidence must describe the decision made for THIS action.
+type Decider interface {
+	// Decide returns the PDP decision when the action is GRANTED; domain.ErrAuthorizationDenied when it is not;
+	// domain.ErrAuthorizationServiceUnavailable (fail closed) when no usable decision could be obtained.
+	Decide(ctx context.Context, principalID, legalEntityID, actionType string) (domain.AuthorityDecision, error)
+}
+
+// Decide implements Decider.
+func (c *HTTPClient) Decide(ctx context.Context, principalID, legalEntityID, actionType string) (domain.AuthorityDecision, error) {
+	out, err := c.authorizeLive(ctx, principalID, legalEntityID, actionType)
+	if err != nil {
+		return domain.AuthorityDecision{}, err
+	}
+	if out.DecisionOutcome != "GRANTED" {
+		return domain.AuthorityDecision{}, domain.ErrAuthorizationDenied
+	}
+	// A grant without a decision id cannot be evidenced: treat it as an unusable response, fail closed.
+	if out.AccessDecisionID == "" {
+		c.log.Error("authorization-svc granted without a decision id - failing closed", zap.String("action_type", actionType))
+		return domain.AuthorityDecision{}, domain.ErrAuthorizationServiceUnavailable
+	}
+	d := domain.AuthorityDecision{
+		DecisionID: out.AccessDecisionID, DecisionBasis: out.DecisionBasis, PolicySetVersion: out.PolicySetVersion,
+		Obligations: nonNilStrings(out.Obligations), ReasonCodes: nonNilStrings(out.ReasonCodes),
+		DecidedAt: time.Now().UTC(),
+	}
+	if out.ExpiresAt != "" {
+		t, perr := time.Parse(time.RFC3339, out.ExpiresAt)
+		if perr != nil {
+			return domain.AuthorityDecision{}, domain.ErrAuthorizationServiceUnavailable
+		}
+		t = t.UTC()
+		d.ExpiresAt = &t
+	}
+	return d, nil
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
 }
 
 func (c *HTTPClient) CheckAllowed(ctx context.Context, principalID, legalEntityID, actionType string) error {
@@ -165,38 +216,48 @@ func (c *HTTPClient) storeCache(key string, decision error) {
 
 // checkAllowedLive is the real, uncached call to authorization-svc.
 func (c *HTTPClient) checkAllowedLive(ctx context.Context, principalID, legalEntityID, actionType string) error {
-	body, err := json.Marshal(authorizeRequest{PrincipalID: principalID, LegalEntityID: legalEntityID, ActionType: actionType})
+	out, err := c.authorizeLive(ctx, principalID, legalEntityID, actionType)
 	if err != nil {
-		return fmt.Errorf("marshal authorize request: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/authorize", bytes.NewReader(body))
-	if err != nil {
-		return domain.ErrAuthorizationServiceUnavailable
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		c.log.Error("authorization-svc unreachable — failing closed",
-			zap.String("principal_id", principalID), zap.String("action_type", actionType), zap.Error(err))
-		return domain.ErrAuthorizationServiceUnavailable
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		c.log.Error("unexpected response from authorization-svc — failing closed",
-			zap.Int("status", resp.StatusCode), zap.ByteString("body", respBody))
-		return domain.ErrAuthorizationServiceUnavailable
-	}
-
-	var out authorizeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return domain.ErrAuthorizationServiceUnavailable
+		return err
 	}
 	if out.DecisionOutcome != "GRANTED" {
 		return domain.ErrAuthorizationDenied
 	}
 	return nil
+}
+
+// authorizeLive posts the authorize request and decodes the response; every transport or shape failure is
+// ErrAuthorizationServiceUnavailable (fail closed).
+func (c *HTTPClient) authorizeLive(ctx context.Context, principalID, legalEntityID, actionType string) (*authorizeResponse, error) {
+	body, err := json.Marshal(authorizeRequest{PrincipalID: principalID, LegalEntityID: legalEntityID, ActionType: actionType})
+	if err != nil {
+		return nil, fmt.Errorf("marshal authorize request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/authorize", bytes.NewReader(body))
+	if err != nil {
+		return nil, domain.ErrAuthorizationServiceUnavailable
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		c.log.Error("authorization-svc unreachable - failing closed",
+			zap.String("principal_id", principalID), zap.String("action_type", actionType), zap.Error(err))
+		return nil, domain.ErrAuthorizationServiceUnavailable
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		c.log.Error("unexpected response from authorization-svc - failing closed",
+			zap.Int("status", resp.StatusCode), zap.ByteString("body", respBody))
+		return nil, domain.ErrAuthorizationServiceUnavailable
+	}
+
+	var out authorizeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, domain.ErrAuthorizationServiceUnavailable
+	}
+	return &out, nil
 }

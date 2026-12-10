@@ -60,6 +60,8 @@ type stubStore struct {
 	getPopulationErr    error
 	certifyRunErr       error
 	certifyCalls        int
+	certifyDecision     domain.AuthorityDecision
+	certifyDecisionSent bool
 	reperformErr        error
 	bindPolicyErr       error
 	manifestErr         error
@@ -436,6 +438,7 @@ func (s *stubStore) PreviewCertification(_ context.Context, _, runID, _ string) 
 func (s *stubStore) CertifyRun(ctx context.Context, _, _, _, _ string) (*domain.ReconciliationCertificate, bool, error) {
 	s.certifyCalls++
 	s.certifyFingerprint, s.certifyFingerprintSent = domain.ProtectedFingerprint(ctx)
+	s.certifyDecision, s.certifyDecisionSent = domain.AuthorityDecisionFrom(ctx)
 	if s.certifyRunErr != nil {
 		return nil, false, s.certifyRunErr
 	}

@@ -1491,3 +1491,21 @@ unchanged by this fix.
   fail-closed unknown statuses, run panel) are not in this repository. Verification: handler, config and embedded-Postgres tests
   including a retry of an earlier completion after a run starts, a FAILED run not owning the day, flag-off unchanged, and mutations
   of the guard predicate. Runbook: `docs/runbooks/br17i-legacy-completion.md`.
+
+- **B55. Certification authority and SoD evidence (BR-17j; CTO directive D1 attestation; migration `000038`).** The Authorization
+  standard (ZS-IAM-001 §8.2/§20) requires a material decision's evidence (decision id, policy set version, obligations, reason
+  codes, expiry) to be persisted, and the Reconciliation Control Framework's `ControlCertification` requires the certifier's
+  authority snapshot and the segregation-of-duties outcome. Built: `authz.HTTPClient.Decide` returns the full PDP decision for
+  `BANKREC_CERTIFY` (never cached, a grant without a decision id fails closed); the handler refuses obligations this service does
+  not understand (`unmet_authorization_obligation`, a PEP never downgrades an obligation); `CertifyRun` revalidates, in the
+  certificate's own transaction, that the decision is still live (`authority_decision_expired`) and writes the append-only
+  `certificate_authority_evidence` row (certifier, run version, decision, SoD result `PASSED`, the sorted preparer set tested,
+  certified_at); `GET /v1/reconciliation-runs/{run_id}/certificate-authority` reads it. Database backstop: update/delete refused,
+  SoD result must be `PASSED`, the certifier can never be in the recorded preparer set. **Deviations:** (1) a certifier call through a
+  client that cannot return a decision (test doubles only; the production client always can) records `decision_captured = false`
+  rather than refusing; (2) certificates issued before this migration have no row and are never back-filled; (3) the authority
+  snapshot is the PDP decision (grants matched are not in `/v1/authorize`'s response today, so `matched_grants` and
+  `negative_controls` are not stored; the canonical `/internal/authorization/decisions` carries them and is the follow-up);
+  (4) the known-obligation list is this service's own choice and needs Finance Controls/IAM to confirm; (5) supersession approve
+  and execute do not yet record the PDP decision. Verification: domain, client, handler and embedded-Postgres tests, with
+  mutations of the expiry and obligation checks both caught. Runbook: `docs/runbooks/br17j-certification-authority-evidence.md`.

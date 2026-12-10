@@ -7,7 +7,7 @@ the engineering proposal (a proposal, not a decision), and what stays blocked un
 **Update 2026-12-09:** the CTO directive ZS-BNK05-CTO-001 (`original_doc/ZoikoSuite_BNK05_CTO_Decision_Directive.docx`)
 answers D1 to D7 as proposed dispositions. Each is "adopt, subject to named-owner approval"; the decision records are
 still unsigned, so the Decision lines below stay blank until the owners sign. Build status: D1 built behind a default-off
-flag (B50); D2, D3, D4, D6 and D5 are specified in the directive but not built, and nothing is enabled without sign-off.
+flag (B50), and the authority/SoD evidence the directive asks it to record is built (B55); D2, D3, D4, D6 and D5 are specified in the directive but not built, and nothing is enabled without sign-off.
 
 Reply format: for each item, record the decision, the decider and the date next to the "Decision" line. Do not edit
 the original specifications; if an answer changes them, raise that through their owners.

@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"zoiko.io/bank-reconciliation-svc/internal/authz"
 	"zoiko.io/bank-reconciliation-svc/internal/bankpop"
 	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
@@ -373,7 +374,15 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 		h.writeStoreErr(w, "CertifyRun/GetRun", err)
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, actionCertify); err != nil {
+	// BR-17j: certification is a material action, so the PDP decision it relied on is captured for the evidence
+	// (decision id, policy set version, obligations, expiry). A client that cannot return the decision (a test
+	// double) falls back to the plain check and the certificate records that no decision was captured.
+	authCtx, err := h.authorizeCertify(r.Context(), principalID, run.LegalEntityID)
+	if err != nil {
+		if errors.Is(err, domain.ErrUnmetObligation) {
+			writeError(w, http.StatusForbidden, "unmet_authorization_obligation", err.Error())
+			return
+		}
 		h.writeAuthzErr(w, err)
 		return
 	}
@@ -403,7 +412,7 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 
 	// BR-13 D1: the digest the certifier reviewed (from the certification preview), if they sent one. An empty body
 	// is accepted (a deployment that does not yet require the fingerprint); an unreadable one is a 400.
-	certCtx := r.Context()
+	certCtx := authCtx
 	if r.Body != nil && r.ContentLength != 0 {
 		var body struct {
 			ProtectedFingerprint string `json:"protected_fingerprint"`
@@ -421,6 +430,10 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, domain.ErrFingerprintMismatch):
 			writeError(w, http.StatusPreconditionFailed, "fingerprint_mismatch", err.Error())
+		case errors.Is(err, domain.ErrAuthorityDecisionExpired):
+			writeError(w, http.StatusForbidden, "authority_decision_expired", err.Error())
+		case errors.Is(err, domain.ErrUnmetObligation):
+			writeError(w, http.StatusForbidden, "unmet_authorization_obligation", err.Error())
 		case errors.Is(err, domain.ErrFingerprintRequired):
 			writeError(w, http.StatusPreconditionRequired, "fingerprint_required", err.Error())
 		case errors.Is(err, domain.ErrRunNotFound):
@@ -943,4 +956,47 @@ func (h *Handler) GetPeriodReconciliationStatus(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, domain.PeriodReconciliationStatus{
 		LegalEntityID: entity, PeriodStart: start, PeriodEnd: end, Accounts: accounts,
 	})
+}
+
+// authorizeCertify checks BANKREC_CERTIFY and, when the authorization client can return it, attaches the PDP
+// decision to the context for the store to record. Obligations this service cannot satisfy refuse the action
+// (a PEP never downgrades an obligation).
+func (h *Handler) authorizeCertify(ctx context.Context, principalID, legalEntityID string) (context.Context, error) {
+	if d, ok := h.authz.(authz.Decider); ok {
+		dec, err := d.Decide(ctx, principalID, legalEntityID, actionCertify)
+		if err != nil {
+			return ctx, err
+		}
+		if err := dec.CheckObligations(); err != nil {
+			return ctx, err
+		}
+		return domain.WithAuthorityDecision(ctx, dec), nil
+	}
+	return ctx, h.authz.CheckAllowed(ctx, principalID, legalEntityID, actionCertify)
+}
+
+// GET /v1/reconciliation-runs/{run_id}/certificate-authority (BR-17j): the authority and segregation-of-duties
+// evidence a certificate was issued under.
+func (h *Handler) GetCertificateAuthority(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	reader, ok := h.store.(interface {
+		GetCertificateAuthority(ctx context.Context, tenantID, runID string) (*domain.CertificateAuthorityEvidence, error)
+	})
+	if !ok {
+		writeError(w, http.StatusNotFound, "certificate_authority_not_found", "")
+		return
+	}
+	ev, err := reader.GetCertificateAuthority(r.Context(), tenantID, chi.URLParam(r, "run_id"))
+	if err != nil {
+		if errors.Is(err, domain.ErrCertificateAuthorityNotFound) {
+			writeError(w, http.StatusNotFound, "certificate_authority_not_found", err.Error())
+			return
+		}
+		h.writeStoreErr(w, "GetCertificateAuthority", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ev)
 }

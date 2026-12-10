@@ -1401,6 +1401,12 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			return fmt.Errorf("certify run: the database did not stamp an evidence cutoff on the certificate")
 		}
 
+		// 8a. BR-17j: the authority and independence this certificate was issued under (PDP decision revalidated
+		// here, SoD outcome and the preparer set it was tested against), in the same transaction.
+		if err := writeCertificateAuthority(ctx, tx, tenantID, &run, &cert, certifierPrincipalID, preparers); err != nil {
+			return err
+		}
+
 		// 8b. BR-02c: this run's certified matches clear earlier outstanding
 		// items for the same bank account whose journal they match. Clearing
 		// is the authoritative event (§20), never a status command.
