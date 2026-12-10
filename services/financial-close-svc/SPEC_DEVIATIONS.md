@@ -1302,3 +1302,8 @@ currency, and the platform has nothing to backfill it from.
   the REF-05 authority mode is not consulted (see the runbook). Tests: embedded-Postgres store tests with a mutation check on each
   consume predicate (revision, state, issuer independence, expiry), handler tests, a rollback and re-apply test. Runbook:
   `docs/runbooks/acc14-reperform-grants.md`.
+- **B20. Close blocks on open bank-reconciliation amendments and unresolved downstream reviews (BNK-05 CTO directive ZS-BNK05-CTO-001 D3.3/D3.4).**
+  Adds `amendment_pending` and `review_required_run_ids` to the mirrored period-status account digest; `bankReconciliationIssues` emits
+  `bank_reconciliation_amendment_pending` / `bank_reconciliation_review_required` and withholds the account from reliance proofs, so close
+  fails closed even when a later day's certificate exists. Absent fields (older bank-reconciliation-svc) read as false, i.e. no new blocker.
+  Not built: reading the effective-certificate pointer itself. Tests: `TestClose_AmendmentPendingBlocks`, `TestClose_ReviewRequiredBlocks`.

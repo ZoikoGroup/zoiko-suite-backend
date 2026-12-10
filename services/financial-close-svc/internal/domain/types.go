@@ -1493,4 +1493,10 @@ type BankAccountReconStatus struct {
 	BankAccountID   string              `json:"bank_account_id"`
 	LatestCertified *BankReconRunDigest `json:"latest_certified,omitempty"`
 	LatestRun       *BankReconRunDigest `json:"latest_run,omitempty"`
+
+	// AmendmentPending: a governed supersession of an in-period certificate is
+	// open (BR-17h/D3.3). ReviewRequiredRunIDs: downstream runs whose review
+	// requirement is unresolved (BR-17h/D3.4). Either blocks close sign-off.
+	AmendmentPending     bool     `json:"amendment_pending,omitempty"`
+	ReviewRequiredRunIDs []string `json:"review_required_run_ids,omitempty"`
 }

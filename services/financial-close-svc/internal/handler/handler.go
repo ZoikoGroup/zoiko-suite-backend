@@ -5533,6 +5533,14 @@ func bankReconciliationIssues(accounts []domain.BankAccountRef, recon []domain.B
 		if st.LatestRun != nil && (st.LatestCertified == nil || st.LatestRun.RunID != st.LatestCertified.RunID) {
 			attempt = fmt.Sprintf("; the %s run is %s", st.LatestRun.StatementDate, st.LatestRun.Status)
 		}
+		if st.AmendmentPending {
+			issues = append(issues, fmt.Sprintf("bank_reconciliation_amendment_pending: a supersession of a certified reconciliation for %s is awaiting completion; the successor must be certified before close", name))
+			continue
+		}
+		if len(st.ReviewRequiredRunIDs) > 0 {
+			issues = append(issues, fmt.Sprintf("bank_reconciliation_review_required: %d downstream reconciliation %s for %s must be reviewed after a supersession (%s)", len(st.ReviewRequiredRunIDs), plural(len(st.ReviewRequiredRunIDs), "run", "runs"), name, strings.Join(st.ReviewRequiredRunIDs, ", ")))
+			continue
+		}
 		if st.LatestCertified == nil {
 			if st.LatestRun == nil {
 				issues = append(issues, fmt.Sprintf("bank_reconciliation_missing: %s has no reconciliation run for %s", name, fp.PeriodName))

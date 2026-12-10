@@ -422,6 +422,26 @@ func TestClose_CutoffIsConfigurable(t *testing.T) {
 	}
 }
 
+func TestClose_AmendmentPendingBlocks(t *testing.T) {
+	s := octoberStore()
+	bothMatched(s)
+	st := certified("acct-barclays", "2026-10-30")
+	st.AmendmentPending = true
+	cl := &stubClients{bankAccounts: []domain.BankAccountRef{barclays}, bankRecon: []domain.BankAccountReconStatus{st}}
+	code, resp, body := lock(t, s, cl)
+	requireBlockedWith(t, code, resp, body, "bank_reconciliation_amendment_pending: a supersession of a certified reconciliation for Barclays operating (****4021)")
+}
+
+func TestClose_ReviewRequiredBlocks(t *testing.T) {
+	s := octoberStore()
+	bothMatched(s)
+	st := certified("acct-barclays", "2026-10-30")
+	st.ReviewRequiredRunIDs = []string{"run-a", "run-b"}
+	cl := &stubClients{bankAccounts: []domain.BankAccountRef{barclays}, bankRecon: []domain.BankAccountReconStatus{st}}
+	code, resp, body := lock(t, s, cl)
+	requireBlockedWith(t, code, resp, body, "bank_reconciliation_review_required: 2 downstream reconciliation runs for Barclays operating (****4021)", "run-a, run-b")
+}
+
 func TestClose_AccountWithNoReconciliationBlocks(t *testing.T) {
 	s := octoberStore()
 	bothMatched(s)

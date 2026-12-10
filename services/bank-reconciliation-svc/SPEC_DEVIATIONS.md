@@ -1544,7 +1544,7 @@ unchanged by this fix.
   set" across five migrations, and a financial-close contract for the interim state; it was not attempted without owner sign-off.
   Today the effect for close is the directive's own ("prevent close sign-off until resolved"): the account has no CERTIFIED run
   until the successor certifies, and `amendment_pending` says why. The prior certificate is kept exactly as issued (never altered
-  or deleted). financial-close-svc does not read the two new fields yet; its owner must adopt them. Verification: embedded-Postgres
+  or deleted). financial-close-svc reads both fields and blocks close (financial-close B20). Verification: embedded-Postgres
   tests (cleared-by-later-run, carried-forward, nothing-relied, retry, period status, resolver independence, raw SQL) with mutations of
   both impact branches caught; handler tests. Runbook: `docs/runbooks/br17h-governed-supersession.md`.
 - **B58. Idempotency archive, legal hold and monitoring figures (BR-13; CTO directive D7 "Archival and deletion design"; migration `000042`).**
