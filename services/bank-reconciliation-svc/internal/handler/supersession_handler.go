@@ -1,0 +1,302 @@
+package handler
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+	"go.uber.org/zap"
+
+	"zoiko.io/bank-reconciliation-svc/internal/domain"
+)
+
+// BR-17h, CTO directive ZS-BNK05-CTO-001 D3 (owner sign-off pending). Governed supersession of a certified run.
+// Off until WithGovernedSupersession is called (BANKREC_RUN_SUPERSEDE_GOVERNED); until then every route answers 404.
+
+const (
+	actionSupersedeRequest = "BANKREC_RUN_SUPERSEDE_REQUEST"
+	actionSupersedeApprove = "BANKREC_RUN_SUPERSEDE_APPROVE"
+)
+
+// SupersessionStore is the store surface of the governed supersession (PgStore implements it).
+type SupersessionStore interface {
+	RequestSupersession(ctx context.Context, tenantID, runID, principalID, reason, correlationID string) (*domain.SupersessionRequest, error)
+	DecideSupersession(ctx context.Context, tenantID, requestID, principalID string, approve bool, note, correlationID string) (*domain.SupersessionRequest, error)
+	CancelSupersession(ctx context.Context, tenantID, requestID, principalID, reason, correlationID string) (*domain.SupersessionRequest, error)
+	ExecuteSupersession(ctx context.Context, tenantID, requestID, principalID, periodAuthRef, correlationID string) (*domain.ExecuteSupersessionResult, error)
+	GetSupersession(ctx context.Context, tenantID, requestID string) (*domain.SupersessionRequest, error)
+	ListSupersessions(ctx context.Context, tenantID, runID string) ([]domain.SupersessionRequest, error)
+}
+
+// WithGovernedSupersession turns the governed supersession routes on. authorizer may be nil: execution then fails
+// closed (503), because without the close service's grant nothing may reperform a certified run's period.
+func (h *Handler) WithGovernedSupersession(store SupersessionStore, authorizer domain.PeriodAuthorizer) *Handler {
+	h.supersession, h.periodAuth = store, authorizer
+	return h
+}
+
+func registerSupersessionRoutes(r chi.Router, h *Handler) {
+	r.Post("/{run_id}/supersession-requests", h.idempotent(h.RequestSupersession))
+	r.Get("/{run_id}/supersession-requests", h.ListSupersessions)
+	r.Get("/{run_id}/supersession-requests/{request_id}", h.GetSupersession)
+	r.Post("/{run_id}/supersession-requests/{request_id}/decision", h.idempotent(ifMatch(h.DecideSupersession)))
+	r.Post("/{run_id}/supersession-requests/{request_id}/cancel", h.idempotent(ifMatch(h.CancelSupersession)))
+	r.Post("/{run_id}/supersession-requests/{request_id}/execute", h.idempotent(h.ExecuteSupersession))
+}
+
+func (h *Handler) supersessionEnabled(w http.ResponseWriter) bool {
+	if h.supersession == nil {
+		writeError(w, http.StatusNotFound, "governed_supersession_not_enabled", domain.ErrSupersessionDisabled.Error())
+		return false
+	}
+	return true
+}
+
+func (h *Handler) writeSupersessionErr(w http.ResponseWriter, op string, err error) {
+	switch {
+	case errors.Is(err, domain.ErrSupersessionNotFound):
+		writeError(w, http.StatusNotFound, "supersession_request_not_found", "")
+	case errors.Is(err, domain.ErrRunNotFound):
+		writeError(w, http.StatusNotFound, "run_not_found", "")
+	case errors.Is(err, domain.ErrSupersessionNotCertified):
+		writeError(w, http.StatusConflict, "run_not_certified", err.Error())
+	case errors.Is(err, domain.ErrSupersessionOpen):
+		writeError(w, http.StatusConflict, "supersession_request_open", err.Error())
+	case errors.Is(err, domain.ErrSupersessionInvalidState):
+		writeError(w, http.StatusConflict, "supersession_invalid_state", err.Error())
+	case errors.Is(err, domain.ErrSupersessionExpired):
+		writeError(w, http.StatusConflict, "supersession_approval_expired", err.Error())
+	case errors.Is(err, domain.ErrSupersessionSeparationOfDuties):
+		writeError(w, http.StatusForbidden, "separation_of_duties", err.Error())
+	case errors.Is(err, domain.ErrPeriodAuthorizationDenied):
+		writeError(w, http.StatusForbidden, "period_authorization_denied", err.Error())
+	case errors.Is(err, domain.ErrPeriodAuthorizationUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "period_authorization_unavailable", err.Error())
+	case errors.Is(err, domain.ErrRunSuperseded):
+		writeError(w, http.StatusConflict, "run_superseded", err.Error())
+	case errors.Is(err, domain.ErrRunInvalidTransition):
+		writeError(w, http.StatusConflict, "run_invalid_transition", err.Error())
+	default:
+		h.writeStoreErr(w, op, err)
+	}
+}
+
+// supersessionContext loads the request and its run (which must agree with the URL) and authorises the action.
+func (h *Handler) supersessionContext(w http.ResponseWriter, r *http.Request, action string) (tenantID, principalID string, q *domain.SupersessionRequest, run *domain.ReconciliationRun, ok bool) {
+	if tenantID, ok = h.requireTenant(w, r); !ok {
+		return
+	}
+	if principalID, ok = h.requirePrincipal(w, r); !ok {
+		return
+	}
+	ok = false
+	var err error
+	q, err = h.supersession.GetSupersession(r.Context(), tenantID, chi.URLParam(r, "request_id"))
+	if err != nil {
+		h.writeSupersessionErr(w, "supersession/Get", err)
+		return
+	}
+	if q.RunID != chi.URLParam(r, "run_id") {
+		writeError(w, http.StatusNotFound, "supersession_request_not_found", "")
+		return
+	}
+	run, err = h.store.GetRun(r.Context(), tenantID, q.RunID)
+	if err != nil {
+		h.writeSupersessionErr(w, "supersession/GetRun", err)
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, action); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	return tenantID, principalID, q, run, true
+}
+
+// POST /v1/reconciliation-runs/{run_id}/supersession-requests
+func (h *Handler) RequestSupersession(w http.ResponseWriter, r *http.Request) {
+	if !h.supersessionEnabled(w) {
+		return
+	}
+	var req domain.CreateSupersessionRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if req.Reason == "" {
+		writeError(w, http.StatusBadRequest, "reason_required", "a supersession request states why the certified run must be amended")
+		return
+	}
+	runID := chi.URLParam(r, "run_id")
+	run, err := h.store.GetRun(r.Context(), tenantID, runID)
+	if err != nil {
+		h.writeSupersessionErr(w, "RequestSupersession/GetRun", err)
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, actionSupersedeRequest); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	q, err := h.supersession.RequestSupersession(r.Context(), tenantID, runID, principalID, req.Reason, r.Header.Get("X-Correlation-ID"))
+	if err != nil {
+		h.writeSupersessionErr(w, "RequestSupersession", err)
+		return
+	}
+	setETag(w, q.Version)
+	writeJSON(w, http.StatusCreated, q)
+}
+
+// GET /v1/reconciliation-runs/{run_id}/supersession-requests
+func (h *Handler) ListSupersessions(w http.ResponseWriter, r *http.Request) {
+	if !h.supersessionEnabled(w) {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	runID := chi.URLParam(r, "run_id")
+	run, err := h.store.GetRun(r.Context(), tenantID, runID)
+	if err != nil {
+		h.writeSupersessionErr(w, "ListSupersessions/GetRun", err)
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, actionRead); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	list, err := h.supersession.ListSupersessions(r.Context(), tenantID, runID)
+	if err != nil {
+		h.writeSupersessionErr(w, "ListSupersessions", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"supersession_requests": list})
+}
+
+// GET /v1/reconciliation-runs/{run_id}/supersession-requests/{request_id}
+func (h *Handler) GetSupersession(w http.ResponseWriter, r *http.Request) {
+	if !h.supersessionEnabled(w) {
+		return
+	}
+	_, _, q, _, ok := h.supersessionContext(w, r, actionRead)
+	if !ok {
+		return
+	}
+	setETag(w, q.Version)
+	writeJSON(w, http.StatusOK, q)
+}
+
+// POST .../supersession-requests/{request_id}/decision   {"decision":"APPROVE"|"REJECT","note":"..."}
+func (h *Handler) DecideSupersession(w http.ResponseWriter, r *http.Request) {
+	if !h.supersessionEnabled(w) {
+		return
+	}
+	var req domain.DecideSupersessionRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if req.Decision != "APPROVE" && req.Decision != "REJECT" {
+		writeError(w, http.StatusBadRequest, "invalid_decision", `decision must be "APPROVE" or "REJECT"`)
+		return
+	}
+	if req.Decision == "REJECT" && req.Note == "" {
+		writeError(w, http.StatusBadRequest, "note_required", "a rejection states why")
+		return
+	}
+	tenantID, principalID, q, _, ok := h.supersessionContext(w, r, actionSupersedeApprove)
+	if !ok {
+		return
+	}
+	out, err := h.supersession.DecideSupersession(r.Context(), tenantID, q.RequestID, principalID,
+		req.Decision == "APPROVE", req.Note, r.Header.Get("X-Correlation-ID"))
+	if err != nil {
+		h.writeSupersessionErr(w, "DecideSupersession", err)
+		return
+	}
+	setETag(w, out.Version)
+	writeJSON(w, http.StatusOK, out)
+}
+
+// POST .../supersession-requests/{request_id}/cancel   {"note":"..."}
+func (h *Handler) CancelSupersession(w http.ResponseWriter, r *http.Request) {
+	if !h.supersessionEnabled(w) {
+		return
+	}
+	var req struct {
+		Note string `json:"note"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	tenantID, principalID, q, _, ok := h.supersessionContext(w, r, actionRun)
+	if !ok {
+		return
+	}
+	out, err := h.supersession.CancelSupersession(r.Context(), tenantID, q.RequestID, principalID, req.Note, r.Header.Get("X-Correlation-ID"))
+	if err != nil {
+		h.writeSupersessionErr(w, "CancelSupersession", err)
+		return
+	}
+	setETag(w, out.Version)
+	writeJSON(w, http.StatusOK, out)
+}
+
+// POST .../supersession-requests/{request_id}/execute
+//
+// Order: authorise the caller -> check the approval is live -> obtain the close service's single-use period grant
+// (fail closed: no authorizer, an outage or a refusal stops here and nothing is written) -> supersede the run and
+// create the successor in one transaction. The grant is idempotent per request, so a retry after a failure after
+// this point finds the same grant rather than needing a second one.
+func (h *Handler) ExecuteSupersession(w http.ResponseWriter, r *http.Request) {
+	if !h.supersessionEnabled(w) {
+		return
+	}
+	tenantID, principalID, q, run, ok := h.supersessionContext(w, r, actionRun)
+	if !ok {
+		return
+	}
+	if q.Status != domain.SupersessionApproved && q.Status != domain.SupersessionExecuted {
+		h.writeSupersessionErr(w, "ExecuteSupersession", domain.ErrSupersessionInvalidState)
+		return
+	}
+	if h.periodAuth == nil {
+		h.log.Error("ExecuteSupersession: no period authorizer configured — failing closed")
+		h.writeSupersessionErr(w, "ExecuteSupersession", domain.ErrPeriodAuthorizationUnavailable)
+		return
+	}
+	approvedBy := ""
+	if q.DecidedBy != nil {
+		approvedBy = *q.DecidedBy
+	}
+	grant, err := h.periodAuth.Consume(r.Context(), domain.PeriodAuthorizationScope{
+		TenantID: tenantID, LegalEntityID: run.LegalEntityID, BankAccountID: run.BankAccountID,
+		StatementDate: run.StatementDate, RunID: run.RunID, RequestID: q.RequestID,
+		RequestedBy: q.RequestedBy, ApprovedBy: approvedBy,
+	})
+	if err != nil {
+		if !errors.Is(err, domain.ErrPeriodAuthorizationDenied) {
+			h.log.Error("ExecuteSupersession: period authorization failed — failing closed", zap.Error(err))
+			err = domain.ErrPeriodAuthorizationUnavailable
+		}
+		h.writeSupersessionErr(w, "ExecuteSupersession", err)
+		return
+	}
+	res, err := h.supersession.ExecuteSupersession(r.Context(), tenantID, q.RequestID, principalID, grant.Reference, r.Header.Get("X-Correlation-ID"))
+	if err != nil {
+		h.writeSupersessionErr(w, "ExecuteSupersession", err)
+		return
+	}
+	setETag(w, res.SuccessorRun.Version)
+	writeJSON(w, http.StatusCreated, res)
+}

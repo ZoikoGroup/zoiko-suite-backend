@@ -77,6 +77,12 @@ type Config struct {
 	// Controls confirms the field schema; a fingerprint that is sent is verified either way.
 	RequireCertFingerprint bool
 
+	// GovernedSupersede is BANKREC_RUN_SUPERSEDE_GOVERNED (BR-17h, CTO directive D3): when true a CERTIFIED run can be
+	// superseded only through the governed request (request, independent approval, close-service period grant,
+	// execution) and the plain reperform route refuses it. Default false until the owners authorize D3. The close
+	// service's single-use grant contract (ACC-14) does not exist yet, so with this on execution fails closed (503).
+	GovernedSupersede bool
+
 	// OTELExporterEndpoint is where internal/telemetry sends OTLP/HTTP
 	// traces (03-microservices.md §3.8's Observability Baseline).
 	OTELExporterEndpoint string
@@ -165,6 +171,7 @@ func Load() (*Config, error) {
 		FinancialControlURL:       env("FINANCIAL_CONTROL_SERVICE_URL", "http://financial-control-svc:8171"),
 		MatchingEnginePrincipalID: env("MATCHING_ENGINE_PRINCIPAL_ID", "service:bank-reconciliation-svc:matching-engine"),
 		RequireCertFingerprint:    env("BANKREC_REQUIRE_CERT_FINGERPRINT", "false") == "true",
+		GovernedSupersede:         env("BANKREC_RUN_SUPERSEDE_GOVERNED", "false") == "true",
 		OTELExporterEndpoint:      env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
 		EventResidencyRegion:      region,
 	}, nil

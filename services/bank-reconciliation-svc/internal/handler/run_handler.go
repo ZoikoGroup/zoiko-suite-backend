@@ -557,6 +557,8 @@ func (h *Handler) ReperformRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "run_not_found", "")
 		case errors.Is(err, domain.ErrRunSuperseded):
 			writeError(w, http.StatusConflict, "run_superseded", "run is already superseded; use the current run")
+		case errors.Is(err, domain.ErrSupersedeRequiresGovernance):
+			writeError(w, http.StatusConflict, "supersession_requires_governed_request", err.Error())
 		case errors.Is(err, domain.ErrRunInvalidTransition):
 			writeError(w, http.StatusConflict, "run_invalid_transition", "a FAILED run is not live, so there is nothing to supersede; start a new run")
 		case errors.Is(err, domain.ErrRunAlreadyExists):

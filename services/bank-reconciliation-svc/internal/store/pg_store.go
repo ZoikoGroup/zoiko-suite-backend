@@ -52,6 +52,10 @@ type PgStore struct {
 	// Finance Controls confirms the field schema; a fingerprint that IS supplied is always verified.
 	requireFingerprint bool
 
+	// BR-17h D3: when true a CERTIFIED run can no longer be superseded through the plain reperform route; it needs a
+	// governed request (request, independent approval, period authorization, execution).
+	governedSupersede bool
+
 	// BR-17c: how long a run-level or item operation waits for the account lock (0 = the default).
 	lockWait time.Duration
 }
@@ -75,6 +79,11 @@ func WithEngineIdentity(id string) Option {
 // WithRequireCertificationFingerprint makes the protected fingerprint mandatory on certify.
 func WithRequireCertificationFingerprint(required bool) Option {
 	return func(s *PgStore) { s.requireFingerprint = required }
+}
+
+// WithGovernedSupersession turns the D3 governed-supersession rules on in the store.
+func WithGovernedSupersession(on bool) Option {
+	return func(s *PgStore) { s.governedSupersede = on }
 }
 
 // WithEventRegion sets the residency region carried by emitted events

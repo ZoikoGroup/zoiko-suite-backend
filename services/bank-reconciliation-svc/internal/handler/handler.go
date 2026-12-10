@@ -149,7 +149,10 @@ type Handler struct {
 	rules MatchingRulesStore
 	// engineIdentity is the matching engine service identity (WithEngineIdentity); it may never certify.
 	engineIdentity string
-	log     *zap.Logger
+	// supersession / periodAuth: BR-17h governed supersession (WithGovernedSupersession); nil = feature off.
+	supersession SupersessionStore
+	periodAuth   domain.PeriodAuthorizer
+	log          *zap.Logger
 }
 
 func New(store Store, authz AuthZClient, ledgerClient ledger.Client, bankingClient banking.Client, closeClient close.Client, log *zap.Logger) *Handler {
@@ -225,6 +228,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{run_id}/certification-preview", h.GetCertificationPreview)
 		r.Post("/{run_id}/certify", h.idempotent(ifMatch(h.CertifyRun)))
 		r.Post("/{run_id}/reperform", h.idempotent(ifMatch(h.ReperformRun)))
+		registerSupersessionRoutes(r, h)
 		r.Post("/{run_id}/auto-match", h.idempotentBatch(h.RunAutomaticMatching))
 		r.Post("/{run_id}/bind-policy", h.idempotent(ifMatch(h.BindPolicy)))
 		r.Post("/{run_id}/reconciling-items", h.idempotent(h.DeclareReconcilingItem))
