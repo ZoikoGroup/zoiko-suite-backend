@@ -211,6 +211,11 @@ var registeredActionMigrations = []struct {
 		"BANKREC_RUN_SUPERSEDE_REQUEST": "HIGH",
 		"BANKREC_RUN_SUPERSEDE_APPROVE": "HIGH",
 	}},
+	{"000069_register_banking_inbound_settlement_actions", "banking-connector-svc", map[string]string{
+		"BANKING_INBOUND_SETTLEMENT_CONFIRM": "HIGH",
+		"BANKING_INBOUND_SETTLEMENT_REVERSE": "HIGH",
+		"BANKING_INBOUND_SETTLEMENT_READ":    "STANDARD",
+	}},
 	{"000068_register_close_reperform_grant_actions", "financial-close-svc", map[string]string{
 		"PERIOD_REPERFORM_GRANT_ISSUE":   "HIGH",
 		"PERIOD_REPERFORM_GRANT_CONSUME": "HIGH",

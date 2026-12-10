@@ -351,6 +351,7 @@ func main() {
 	postingDispatcher.Register(kit.SourceRefund, ar10m)
 	postingDispatcher.Register(kit.SourceWriteOff, ar10m)
 	go postingDispatcher.Start(relayCtx)
+	defer startInboundSettlement(relayCtx, kitDeps, cfg.Kafka.Brokers, cfg.Kafka.GroupID, log)()
 
 	// Legacy /v1/invoices create and pay are deprecated in favour of AR-04 / AR-08.
 	// They stay on by default; AR_LEGACY_INVOICE_API=false retires them (410), and

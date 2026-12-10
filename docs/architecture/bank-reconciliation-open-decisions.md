@@ -7,7 +7,7 @@ the engineering proposal (a proposal, not a decision), and what stays blocked un
 **Update 2026-12-09:** the CTO directive ZS-BNK05-CTO-001 (`original_doc/ZoikoSuite_BNK05_CTO_Decision_Directive.docx`)
 answers D1 to D7 as proposed dispositions. Each is "adopt, subject to named-owner approval"; the decision records are
 still unsigned, so the Decision lines below stay blank until the owners sign. Build status: D1 built behind a default-off
-flag (B50), and the authority/SoD evidence the directive asks it to record is built (B55); D2, D3, D4, D6 and D5 are specified in the directive but not built, and nothing is enabled without sign-off.
+flag (B50), and the authority/SoD evidence the directive asks it to record is built (B55); D3, D4 and D6 are built as recorded below, D5 (inbound receipts) is built except the GL posting and the triage commands (B16), and D2 is specified but not built; nothing is enabled without sign-off.
 
 Reply format: for each item, record the decision, the decider and the date next to the "Decision" line. Do not edit
 the original specifications; if an answer changes them, raise that through their owners.
@@ -147,7 +147,7 @@ reconciliation.
 | D5.3 | How are unidentified receipts (no customer reference) handled and by whom? |
 | D5.4 | Which event announces a received payment, and who owns its contract? |
 
-**Blocked until answered.** Any inbound confirmation logic. Engineering will not invent the flow.
+**Build status (2026-12-10).** The directive adopts D5.1 to D5.4 and the flow is built, default off (B16, runbook `docs/runbooks/d5-inbound-settlement.md`): Banking confirms and classifies a final credit (`bank_inbound_settlements`, event `Banking.InboundSettlementConfirmed.v1`, linked compensating reversal), and AR-08 creates or links the receipt from that event only (inbox dedupe by event id, unique settlement key, dead-letter and replay). Unidentified cash gets a receipt with no customer plus a triage record; AR never assigns a customer. D5.2: reconciliation and the receipt stay independent. **Not built, needs owners:** the GL posting and accounting treatment of unapplied cash (Accounting sign-off; no posting is invented), the Treasury triage / AR investigation commands, and which roles hold the three new Banking actions.
 
 Decision: ____________  Decided by: ____________  Date: ______
 
