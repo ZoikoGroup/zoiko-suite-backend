@@ -68,6 +68,10 @@ type PrincipalDetail struct {
 	ActivatedAt *time.Time `json:"activated_at,omitempty"`
 	DisabledAt  *time.Time `json:"disabled_at,omitempty"`
 	UpdatedAt   time.Time  `json:"updated_at"`
+	// HasSecondFactor is set by the console list (an active TOTP factor or
+	// passkey) and absent elsewhere, so the console offers a factor reset only
+	// when there is a factor to reset.
+	HasSecondFactor *bool `json:"has_second_factor,omitempty"`
 }
 
 const principalDetailCols = `principal_id, tenant_id, principal_type, identity_provider_subject, email, display_name,

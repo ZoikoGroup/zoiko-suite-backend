@@ -46,7 +46,7 @@ func (s *PgStore) ListPrincipalsPage(ctx context.Context, tenantID string, f Pri
 		where = append(where, fmt.Sprintf("(principal_id ILIKE $%d OR email ILIKE $%d OR display_name ILIKE $%d)", n, n, n))
 	}
 	args = append(args, offset, limit)
-	query := `SELECT ` + principalDetailCols + `, record_version FROM principals WHERE ` + strings.Join(where, " AND ") +
+	query := `SELECT ` + principalDetailCols + `, record_version, ` + hasSecondFactor + ` FROM principals p WHERE ` + strings.Join(where, " AND ") +
 		fmt.Sprintf(` ORDER BY created_at DESC, principal_id DESC OFFSET $%d LIMIT $%d`, len(args)-1, len(args))
 
 	out := []PrincipalDetail{}
@@ -58,11 +58,13 @@ func (s *PgStore) ListPrincipalsPage(ctx context.Context, tenantID string, f Pri
 		defer rows.Close()
 		for rows.Next() {
 			var p PrincipalDetail
+			var held bool
 			if err := rows.Scan(&p.PrincipalID, &p.TenantID, &p.PrincipalType, &p.IdentityProviderSubject, &p.Email,
 				&p.DisplayName, &p.Status, &p.CreatedAt, &p.DataClassification, &p.ExternalID, &p.Source,
-				&p.InvitedAt, &p.ActivatedAt, &p.DisabledAt, &p.UpdatedAt, &p.RecordVersion); err != nil {
+				&p.InvitedAt, &p.ActivatedAt, &p.DisabledAt, &p.UpdatedAt, &p.RecordVersion, &held); err != nil {
 				return err
 			}
+			p.HasSecondFactor = &held
 			out = append(out, p)
 		}
 		return rows.Err()
