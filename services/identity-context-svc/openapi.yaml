@@ -4039,6 +4039,27 @@ paths:
         "429":
           description: Too many attempts (Retry-After)
 
+  /oauth2/login/enrol:
+    post:
+      summary: Hosted login, set up a first authenticator (LOGIN_MFA=required)
+      operationId: loginEnrol
+      security: []
+      description: >-
+        Offered only after the password, to a person who holds no second factor while the
+        tenant requires one (new, or reset after a lost phone). The page that leads here shows
+        the new authenticator's secret and otpauth address once. The first code from the app
+        activates the factor and completes the sign-in with both factors; no login session
+        exists before that. Same throttle and wrong-code limit as /oauth2/login/mfa.
+      responses:
+        "302":
+          description: Factor active and login complete; redirect to the client with a code
+        "400":
+          description: The step is out of order (no setup was offered in this sign-in)
+        "401":
+          description: Login page again with an error, too many incorrect codes, or the account can no longer sign in
+        "429":
+          description: Too many attempts (Retry-After)
+
   /oauth2/login/passkey/begin:
     post:
       summary: Hosted login, passkey challenge

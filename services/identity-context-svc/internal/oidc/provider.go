@@ -47,10 +47,15 @@ type PasswordVerifier interface {
 	VerifyPassword(ctx context.Context, tenantID, email, password, correlationID string) (*domain.Principal, error)
 }
 
-// SecondFactor is TOTP at login (context.MFAService).
+// SecondFactor is TOTP at login (context.MFAService). EnrolAtLogin and
+// ActivateAtLogin set up a first authenticator inside the sign-in when
+// LOGIN_MFA=required and the person has none (new, or reset after a lost
+// phone).
 type SecondFactor interface {
 	HasActiveTOTP(ctx context.Context, principalID, tenantID string) (bool, error)
 	VerifyLoginTOTP(ctx context.Context, p *domain.Principal, code, correlationID string) error
+	EnrolAtLogin(ctx context.Context, p *domain.Principal, correlationID string) (*domain.TOTPEnrollment, error)
+	ActivateAtLogin(ctx context.Context, p *domain.Principal, factorID, code, correlationID string) error
 }
 
 // Passkeys is WebAuthn at login (internal/webauthn). Optional.
@@ -139,6 +144,7 @@ func (p *Provider) RegisterRoutes(r chi.Router) {
 	r.Post("/oauth2/authorize", p.Authorize)
 	r.Post("/oauth2/login", p.LoginPassword)
 	r.Post("/oauth2/login/mfa", p.LoginTOTP)
+	r.Post("/oauth2/login/enrol", p.LoginEnrol)
 	r.Post("/oauth2/login/passkey/begin", p.LoginPasskeyBegin)
 	r.Post("/oauth2/login/passkey/finish", p.LoginPasskeyFinish)
 	r.Get("/oauth2/login/federate/{idpID}", p.LoginFederate)

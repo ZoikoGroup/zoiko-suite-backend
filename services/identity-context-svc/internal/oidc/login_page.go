@@ -14,15 +14,28 @@ type loginView struct {
 	Tenant  string
 	Email   string
 	Error   string
-	// Step is "" (password) or "second".
+	// Step is "" (password), "second" or "enrol".
 	Step    string
 	Factors []string
+	// Enrol is the new authenticator's secret, shown once when the enrol step
+	// starts; nil when the step is shown again after a wrong code.
+	Enrol *enrolView
 	IdPs    []domain.IdentityProvider
 	Status  int
 	Nonce   string
 }
 
 func (v loginView) Has(f string) bool { return containsString(v.Factors, f) }
+
+// enrolView is what the person needs to add the new authenticator: the
+// secret to type in, and the otpauth address (the QR code's content, opened
+// directly on a phone). OTPAuthURI is a template.URL because html/template
+// would otherwise blank the non-http scheme; it is built by this service
+// (mfa.OTPAuthURI), never taken from the request.
+type enrolView struct {
+	Secret     string
+	OTPAuthURI template.URL
+}
 
 var loginTmpl = template.Must(template.New("login").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -53,6 +66,23 @@ button,.btn{display:block;width:100%;margin-top:20px;padding:11px;border:0;borde
     <button type="submit">Verify</button>
   </form>
   {{end}}
+{{else if eq .Step "enrol"}}
+  <p>Your organisation requires an authenticator app. Set one up to continue.</p>
+  {{if .Enrol}}
+  <div id="enrol" data-secret="{{.Enrol.Secret}}" data-otpauth-uri="{{.Enrol.OTPAuthURI}}">
+    <label>Add this key in your authenticator app</label>
+    <input id="secret" value="{{.Enrol.Secret}}" readonly>
+    <a class="btn alt" href="{{.Enrol.OTPAuthURI}}">Open in authenticator app</a>
+  </div>
+  {{else}}
+  <p class="sub">Use the key you added a moment ago. If you did not add it, start again from the application.</p>
+  {{end}}
+  <form method="post" action="/oauth2/login/enrol" autocomplete="off">
+    <input type="hidden" name="pending" value="{{.Pending.ID}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label for="code">Code from the app</label>
+    <input id="code" name="code" inputmode="numeric" pattern="[0-9 ]{6,8}" autocomplete="one-time-code" required autofocus>
+    <button type="submit">Verify and continue</button>
+  </form>
 {{else}}
   <form method="post" action="/oauth2/login">
     <input type="hidden" name="pending" value="{{.Pending.ID}}"><input type="hidden" name="csrf" value="{{.CSRF}}">

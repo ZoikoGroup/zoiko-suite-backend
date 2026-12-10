@@ -190,6 +190,7 @@ func TestEveryContractPathIsServed(t *testing.T) {
 		"POST /oauth2/authorize":                      true,
 		"POST /oauth2/login":                          true,
 		"POST /oauth2/login/mfa":                      true,
+		"POST /oauth2/login/enrol":                    true,
 		"POST /oauth2/login/passkey/begin":            true,
 		"POST /oauth2/login/passkey/finish":           true,
 		"GET /oauth2/login/federate/{idpid}":          true,

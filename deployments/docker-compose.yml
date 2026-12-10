@@ -751,6 +751,14 @@ services:
       MFA_SECRET_KEY: "bG9jYWwtZGV2LW1mYS1rZXktMzItYnl0ZXMtbG9uZyE=" # gitleaks:allow -- local-only key; identity-context-svc refuses it in staging/production
       MFA_SECRET_KEY_ID: "local-1"
       MFA_RECENT_AUTH_SECONDS: "900"
+      # Every hosted sign-in needs a second factor (10 Dec 2026). A person with
+      # none (new, or after an administrator's "Reset second factor") sets one
+      # up inside the sign-in before any session exists. Locally, make codes
+      # from the secret the setup screen shows:
+      #   node D:/zoikocomp/.cache/tools/totp-now.cjs <secret>
+      # Set LOGIN_MFA=enrolled to let accounts without a factor sign in with
+      # the password alone.
+      LOGIN_MFA: "${LOGIN_MFA:-required}"
       # ── OIDC provider and login throttling (wired 19 Oct 2026, F-5) ─────────
       # The provider is mounted at /.well-known/openid-configuration and
       # /oauth2/*. The local registry holds a public loopback client for

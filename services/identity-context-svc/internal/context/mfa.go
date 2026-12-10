@@ -288,6 +288,35 @@ func (s *MFAService) Enrol(ctx context.Context, c *MFACaller, correlationID stri
 	}, nil
 }
 
+// loginCaller is the person whose password the hosted sign-in has just
+// verified: fresh, not yet second-factor verified, and with no session yet.
+// Enrol and Activate read only Principal and AuthTime, never the envelope.
+func (s *MFAService) loginCaller(pr *domain.Principal) *MFACaller {
+	return &MFACaller{Principal: pr, AuthTime: s.now(), MFAVerified: false}
+}
+
+// EnrolAtLogin starts setting up an authenticator inside the sign-in, for a
+// person who holds no factor (LOGIN_MFA=required: new, or reset after a lost
+// phone). No session exists until ActivateAtLogin succeeds. Someone who
+// already holds a factor is refused (ErrMFAStepUpRequired) exactly as on the
+// account page: a password alone never adds a second authenticator.
+func (s *MFAService) EnrolAtLogin(ctx context.Context, pr *domain.Principal, correlationID string) (*domain.TOTPEnrollment, error) {
+	if pr == nil {
+		return nil, ErrMFASessionInvalid
+	}
+	return s.Enrol(ctx, s.loginCaller(pr), correlationID)
+}
+
+// ActivateAtLogin proves the factor EnrolAtLogin started with its first code;
+// the sign-in then completes with both factors.
+func (s *MFAService) ActivateAtLogin(ctx context.Context, pr *domain.Principal, factorID, code, correlationID string) error {
+	if pr == nil {
+		return ErrMFASessionInvalid
+	}
+	_, err := s.Activate(ctx, s.loginCaller(pr), factorID, code, correlationID)
+	return err
+}
+
 // Activate proves a PENDING factor with a code from it, making it ACTIVE and
 // retiring any previous one. Activation is not a step-up: the session's
 // assurance is unchanged until the person steps up.
