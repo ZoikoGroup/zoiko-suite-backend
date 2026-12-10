@@ -38,6 +38,7 @@ const (
 	SessionEndPasswordChanged = "PASSWORD_CHANGED"
 	SessionEndAdminRevoke     = "ADMIN_REVOKE"
 	SessionEndRiskEscalation  = "RISK_ESCALATION"
+	SessionEndMFAReset        = "MFA_RESET"
 	SessionEndMerged          = "IDENTITY_MERGED"
 	SessionEndPrincipalStatus = "PRINCIPAL_STATUS_CHANGED"
 )

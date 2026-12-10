@@ -134,8 +134,18 @@ type MFAService struct {
 	// passkeys is the WebAuthn factor; nil when no relying party is
 	// configured (see mfa_passkey.go).
 	passkeys PasskeyFactor
+	// endSessions ends every login session of a principal (the lifecycle's
+	// session ender); nil leaves sessions alone.
+	endSessions func(ctx context.Context, tenantID, principalID, reason, actor, correlationID string) (int, error)
 
 	wg sync.WaitGroup
+}
+
+// WithSessionEnder lets an administrator's factor reset end the person's
+// sessions, as a password reset does.
+func (s *MFAService) WithSessionEnder(end func(ctx context.Context, tenantID, principalID, reason, actor, correlationID string) (int, error)) *MFAService {
+	s.endSessions = end
+	return s
 }
 
 // NewMFAService wires the second factor. keys may be nil (MFA unconfigured):
@@ -564,6 +574,15 @@ func (s *MFAService) ResetFactors(ctx context.Context, admin *MFACaller, subject
 		s.siem.Stream(ctx, tenantID, "identity.mfa_factor.reset", siem.SeverityHigh,
 			fmt.Sprintf("Administrator %s reset %d TOTP factor(s) and %d passkey(s) of principal %s (%s)",
 				admin.Principal.PrincipalID, n, keys, subjectPrincipalID, reasonCode))
+		// Sessions proven with the retired factor end with it: whoever holds
+		// the lost device must not keep an MFA session (found live 10 Dec 2026).
+		if s.endSessions != nil {
+			if _, err := s.endSessions(ctx, tenantID, subjectPrincipalID, domain.SessionEndMFAReset,
+				admin.Principal.PrincipalID, correlationID); err != nil {
+				s.log.Error("sessions not ended after a second-factor reset",
+					zap.String("principal_id", subjectPrincipalID), zap.Error(err))
+			}
+		}
 	}
 	return n + keys, nil
 }

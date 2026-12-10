@@ -547,11 +547,15 @@ func main() {
 		zap.Int("clients", oidcClients.Count()),
 		zap.String("authenticate_endpoint", cfg.AuthPlane.PasswordEndpoint))
 
-	lifecycleSvc, devLinks, err := newLifecycle(cfg, principalRepo, hasher,
-		principalSessionEnder(principalRepo, provider, sessionCache, publisher, log), loginLimiter, log)
+	// One session ender for every credential recovery: a password reset, a
+	// status change and an administrator's second-factor reset all end the
+	// person's sessions the same way.
+	endSessions := principalSessionEnder(principalRepo, provider, sessionCache, publisher, log)
+	lifecycleSvc, devLinks, err := newLifecycle(cfg, principalRepo, hasher, endSessions, loginLimiter, log)
 	if err != nil {
 		log.Fatal("failed to build the subject lifecycle", zap.Error(err))
 	}
+	mfaService.WithSessionEnder(endSessions)
 
 	// ── HTTP router ───────────────────────────────────────────────────────
 	r := chi.NewRouter()
