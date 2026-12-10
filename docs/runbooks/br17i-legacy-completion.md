@@ -37,3 +37,22 @@ still uses it stops its Complete button; do it per environment, after the consol
 ## Rollback
 
 Set `BANKREC_LEGACY_COMPLETE_MODE=allow` and restart. Nothing is stored, so nothing needs undoing.
+
+## Update 2026-12-10: PENDING_CONFIRMATION no longer passes legacy completion (B64)
+
+The legacy `CompleteStatement` counted only `UNMATCHED` lines, so a statement whose lines were `PENDING_CONFIRMATION` (a maker
+proposed a match, no checker had confirmed it) could be declared reconciled in every mode. It now counts `UNMATCHED` and
+`PENDING_CONFIRMATION` and answers 422 `statement_incomplete` ("... still unmatched or awaiting confirmation"). `EXCEPTION`
+lines still do not block the legacy declaration (documented legacy behaviour), but they are not matches; the console now says so.
+Callers that were declaring statements with proposals still pending will be refused until the checker confirms or the proposal is
+dealt with. Check before relying on it:
+
+```sql
+SELECT tenant_id, bank_account_id, statement_date, count(*) FROM statement_lines
+WHERE status = 'PENDING_CONFIRMATION' GROUP BY 1,2,3;
+```
+
+Console (zoiko-suite-frontend-platform, D6.3 P0): the status model (`lib/api/statement-line-status.ts`) knows all four statuses,
+renders an unrecognised status read-only and counts it as undecided, and the completion copy no longer says an exception is
+resolved. The run panel (create, bind, freeze, certify, items, groups) is not built: the directive sequences it after D1 to D5
+are signed and API-ready.

@@ -866,7 +866,7 @@ func (h *Handler) CompleteStatement(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if count > 0 {
-		writeError(w, http.StatusUnprocessableEntity, "statement_incomplete", plural(count)+" still unmatched: "+domain.ErrStatementIncomplete.Error())
+		writeError(w, http.StatusUnprocessableEntity, "statement_incomplete", plural(count)+" still unmatched or awaiting confirmation: "+domain.ErrStatementIncomplete.Error())
 		return
 	}
 	if len(entities) == 0 {

@@ -326,7 +326,7 @@ var (
 
 	// ErrStatementIncomplete means at least one line for the given bank
 	// account + statement date is still UNMATCHED.
-	ErrStatementIncomplete = errorString("statement has unresolved (UNMATCHED) lines")
+	ErrStatementIncomplete = errorString("statement has unresolved (UNMATCHED or PENDING_CONFIRMATION) lines")
 
 	// ErrTenantScopeMissing is returned when a request carries no verified
 	// tenant scope. Distinguished from "not found" so it answers 401 rather

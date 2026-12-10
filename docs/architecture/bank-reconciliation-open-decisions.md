@@ -170,10 +170,10 @@ Blocked: BR-17i and BR-06. No 410 without the console owner's approval.
 
 Decision: ____________  Decided by: ____________  Date: ______
 
-**Build status (2026-12-10), backend only.** The directive's D6.2 is built as default-off settings (B54, runbook
+**Build status (2026-12-10).** The directive's D6.2 is built as default-off settings (B54, runbook
 `br17i-legacy-completion.md`): `BANKREC_LEGACY_COMPLETE_MODE` (`allow`, `guarded`, `block`) and `BANKREC_LEGACY_DEPRECATION_AT`
-(the `Deprecation` header; no Sunset, no 410). The console work (D6.1 owner, D6.3 status mapping and run panel) lives outside this
-repository and is not started. Needs from the console owner: a named lead, and the usage evidence for the legacy route.
+(the `Deprecation` header; no Sunset, no 410). D6.3 P0 is built in zoiko-suite-frontend-platform (B64): `PENDING_CONFIRMATION` and an unknown-status fail-closed rule, exception copy corrected, contract tests; and legacy completion now refuses `PENDING_CONFIRMATION` lines. Not built: the run panel (the directive sequences it after D1 to D5 are signed and API-ready), the D6.1 named lead, and any 410. The console work for the run panel lives outside this
+repository (zoiko-suite-frontend-platform) and is not started. Needs from the console owner: a named lead, and the usage evidence for the legacy route.
 
 ---
 

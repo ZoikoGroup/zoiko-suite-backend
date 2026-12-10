@@ -655,7 +655,7 @@ func (s *PgStore) UnmatchWithReason(ctx context.Context, tenantID, statementLine
 	return mapPgError(err)
 }
 
-// CountUnmatched returns how many lines are still UNMATCHED for the given
+// CountUnmatched returns how many lines are still undecided (UNMATCHED, or PENDING_CONFIRMATION: proposed, no checker yet) for the given
 // bank account + statement date — used to decide whether the statement can
 // be marked complete. tenantID must be the caller's verified scope.
 func (s *PgStore) CountUnmatched(ctx context.Context, tenantID, bankAccountID, statementDate string) (int, error) {
@@ -663,7 +663,7 @@ func (s *PgStore) CountUnmatched(ctx context.Context, tenantID, bankAccountID, s
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
 			SELECT COUNT(*) FROM statement_lines
-			WHERE tenant_id = $1 AND bank_account_id = $2::uuid AND statement_date = $3::date AND status = 'UNMATCHED'
+			WHERE tenant_id = $1 AND bank_account_id = $2::uuid AND statement_date = $3::date AND status IN ('UNMATCHED', 'PENDING_CONFIRMATION')
 		`, tenantID, bankAccountID, statementDate).Scan(&count)
 	})
 	if err != nil {
