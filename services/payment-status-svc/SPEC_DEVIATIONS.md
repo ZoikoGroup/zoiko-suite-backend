@@ -514,3 +514,16 @@ closed in this pass. Roughly 70% of BNK-07.
   record/state in front of this command, not weakening the existing checks.
   The provider/bank references are recorded as evidence but are not
   independently verified against BNK-06/BNK-03 in this pass (A10).
+- **B13. Read-only settlement-alias lookup for BNK-05 (D4.1/D4.2).**
+  `POST /bnk07/settlement-aliases/lookup` (`{legal_entity_id, reference}`)
+  returns the SETTLED, conflict-free payments whose `CONFIRM_SETTLEMENT`
+  evidence carries the reference as its bank or provider reference, with the
+  payment's `source_reference` (the instruction reference), evidence id, hash
+  and mapping version. It is a POST because the reference is a body value that
+  should not sit in a URL or access log; it changes nothing. It authorizes
+  `PAYMENT_STATUS_READ` on the requested legal entity and filters by tenant
+  explicitly as well as by RLS. Rejection evidence, unsettled payments and
+  conflicted payments never resolve, and zero or several matches are both
+  valid answers (the caller, bank-reconciliation-svc, fails closed on anything
+  but exactly one). It is a lookup, not an authority: nothing here lets a
+  caller settle, link or change a payment.

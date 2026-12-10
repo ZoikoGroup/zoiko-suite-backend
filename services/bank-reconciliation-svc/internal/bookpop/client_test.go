@@ -189,3 +189,42 @@ func TestFetchWindow_RangeAttributesAndRefusals(t *testing.T) {
 		t.Fatalf("an incomplete query is refused: %v", err)
 	}
 }
+
+func TestFetchOrigins_CarriesTheRecordedOrigin(t *testing.T) {
+	withOrigin := posting("a", "j1", "100")
+	withOrigin.Attributes["origin_system"] = "payment-run-svc"
+	withOrigin.Attributes["origin_object_type"] = "PAYMENT_INSTRUCTION"
+	withOrigin.Attributes["origin_object_id"] = "PI-1"
+	noOrigin := posting("b", "j2", "50")
+	partial := posting("c", "j3", "5") // a type with no id is not an origin
+	partial.Attributes["origin_object_type"] = "PAYMENT_INSTRUCTION"
+	srv, _ := serve(t, http.StatusOK, page{Records: []rec{withOrigin, noOrigin, partial}, Watermark: "w1", DeclaredTotals: declared(3, "155")})
+	pop, err := bookpop.NewHTTPSource(srv.URL).FetchOrigins(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pop.Records) != 3 || pop.Watermark != "w1" || pop.Source == "" {
+		t.Fatalf("%+v", pop)
+	}
+	if o := pop.Records[0]; o.System != "payment-run-svc" || o.ObjectType != "PAYMENT_INSTRUCTION" || o.ObjectID != "PI-1" || o.Item.JournalID != "j1" {
+		t.Fatalf("%+v", o)
+	}
+	for _, o := range pop.Records[1:] {
+		if o.ObjectID != "" || o.ObjectType != "" || o.System != "" {
+			t.Fatalf("no recorded origin means none: %+v", o)
+		}
+	}
+}
+
+func TestFetchOrigins_FailsClosedLikeFetch(t *testing.T) {
+	bad := posting("a", "j1", "100")
+	bad.Date = "2026-12-01"
+	srv, _ := serve(t, http.StatusOK, page{Records: []rec{bad}, Watermark: "w1", DeclaredTotals: declared(1, "100")})
+	if _, err := bookpop.NewHTTPSource(srv.URL).FetchOrigins(context.Background(), q); !errors.Is(err, domain.ErrBookSourceInconsistent) {
+		t.Fatalf("%v", err)
+	}
+	srv2, _ := serve(t, http.StatusForbidden)
+	if _, err := bookpop.NewHTTPSource(srv2.URL).FetchOrigins(context.Background(), q); !errors.Is(err, domain.ErrBookSourceForbidden) {
+		t.Fatalf("%v", err)
+	}
+}

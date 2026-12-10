@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"zoiko.io/bank-reconciliation-svc/internal/identity"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -154,6 +155,9 @@ type Handler struct {
 	engine MatchingEngineStore
 	// windows is the BR-04c candidate-window store (WithCandidateWindows); nil = its routes answer 404.
 	windows CandidateWindowStore
+	// identity is the BR-04e identity-snapshot store and aliases its payment-status source (WithIdentity); nil = its routes answer 404.
+	identity IdentityStore
+	aliases  identity.Source
 	// legacyMode / legacyDeprecatedAt: BR-17i D6.2 behaviour of the legacy completion route (WithLegacyCompletion).
 	legacyMode         string
 	legacyDeprecatedAt time.Time
@@ -242,6 +246,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{run_id}/run-matching", h.idempotent(h.RunMatchingEngine))
 		r.Post("/{run_id}/freeze-candidate-window", h.idempotent(h.FreezeCandidateWindow))
 		r.Get("/{run_id}/candidate-window", h.GetCandidateWindow)
+		r.Post("/{run_id}/freeze-identity-snapshot", h.idempotent(h.FreezeIdentitySnapshot))
+		r.Get("/{run_id}/identity-snapshot", h.GetIdentitySnapshot)
 		r.Post("/{run_id}/bind-policy", h.idempotent(ifMatch(h.BindPolicy)))
 		r.Post("/{run_id}/reconciling-items", h.idempotent(h.DeclareReconcilingItem))
 		r.Get("/{run_id}/reconciling-items", h.ListRunReconcilingItems)

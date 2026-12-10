@@ -43,6 +43,7 @@ import (
 	"zoiko.io/bank-reconciliation-svc/internal/events"
 	"zoiko.io/bank-reconciliation-svc/internal/handler"
 	"zoiko.io/bank-reconciliation-svc/internal/health"
+	"zoiko.io/bank-reconciliation-svc/internal/identity"
 	"zoiko.io/bank-reconciliation-svc/internal/ledger"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
 	"zoiko.io/bank-reconciliation-svc/internal/mtls"
@@ -260,7 +261,9 @@ func main() {
 		WithEngineIdentity(cfg.MatchingEnginePrincipalID)
 	h.WithLegacyCompletion(cfg.LegacyCompleteMode, cfg.LegacyDeprecationAt)
 	if cfg.MatchingEngine {
-		h.WithMatchingEngine(pgStore).WithCandidateWindows(pgStore)
+		h.WithMatchingEngine(pgStore).WithCandidateWindows(pgStore).
+			// BR-04e: stable financial identity; the payment aliases are read-only from payment-status-svc.
+			WithIdentity(pgStore, identity.NewHTTPSource(cfg.PaymentStatusServiceURL))
 	}
 	if cfg.GovernedSupersede {
 		// BR-17h (CTO directive D3): execution needs the close service's single-use period grant, consumed over HTTP. It

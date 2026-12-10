@@ -40,6 +40,9 @@ type Config struct {
 	LedgerServiceURL string
 	// TreasuryServiceURL is BNK-01 (treasury-svc), asked which legal entity owns a bank account (BR-11a).
 	TreasuryServiceURL string
+	// PaymentStatusServiceURL is BNK-07 (payment-status-svc), asked read-only for the verified settlement alias of a bank
+	// reference (BR-04e, D4.1/D4.2). Used only while the matching engine is on.
+	PaymentStatusServiceURL string
 
 	// BankSideSource is BANK_SIDE_SOURCE (BR-11b): "legacy" (default, this
 	// service's own statement-line register) or "bnk03" (BNK-03's accepted
@@ -198,6 +201,7 @@ func Load() (*Config, error) {
 		MTLSManagementServiceURL:  env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
 		LedgerServiceURL:          env("LEDGER_SERVICE_URL", "http://general-ledger-svc:8098"),
 		TreasuryServiceURL:        env("TREASURY_SERVICE_URL", "http://treasury-svc:8103"),
+		PaymentStatusServiceURL:   env("PAYMENT_STATUS_SERVICE_URL", "http://payment-status-svc:8163"),
 		BankSideSource:            bankSide,
 		BankingConnectorURL:       env("BANKING_CONNECTOR_URL", "http://banking-connector-svc:8145"),
 		CloseServiceURL:           env("CLOSE_SERVICE_URL", "http://financial-close-svc:8104"),

@@ -109,8 +109,25 @@ func (s *PgStore) runMatchingEngineTx(ctx context.Context, tx pgx.Tx, tenantID, 
 		return nil, err
 	}
 
+	// 2b. The identity snapshot (BR-04e), when the rules have a STABLE_IDENTITY pass and the run froze one. Without one the
+	// pass stays dormant and says so.
+	var identity *domain.IdentitySnapshot
+	for _, p := range v.Rules.Passes {
+		if p.Kind != domain.PassStableIdentity {
+			continue
+		}
+		if _, snap, err := loadIdentitySnapshotTx(ctx, tx, tenantID, runID); errors.Is(err, domain.ErrIdentitySnapshotNotFrozen) {
+			identity = nil
+		} else if err != nil {
+			return nil, err
+		} else {
+			identity = snap
+		}
+		break
+	}
+
 	// 3. Plan.
-	plan := domain.PlanExactMatches(v.Rules, bank.lines, book)
+	plan := domain.PlanMatches(v.Rules, bank.lines, book, identity)
 
 	// 3b. The tolerance pass (BR-04c) runs after every exact pass, over the lines they left, and only against a frozen
 	// candidate window. Without one (no tolerance pass, a tolerance of zero days, or no window frozen yet) it stays dormant.

@@ -74,24 +74,30 @@ func params(q Query) url.Values {
 
 // Fetch reads every page of the BOOK side and proves it complete.
 func (s *HTTPSource) Fetch(ctx context.Context, q Query) (*domain.BookPopulation, error) {
+	pop, _, err := s.fetch(ctx, q)
+	return pop, err
+}
+
+// fetch is Fetch that also returns the contract records the items were made from.
+func (s *HTTPSource) fetch(ctx context.Context, q Query) (*domain.BookPopulation, []popclient.Record, error) {
 	if q.TenantID == "" || q.PrincipalID == "" || q.LegalEntityID == "" || q.CashAccountCode == "" || q.StatementDate == "" {
-		return nil, fmt.Errorf("%w: tenant, principal, legal entity, cash account and statement date are required", domain.ErrBookSourceUnavailable)
+		return nil, nil, fmt.Errorf("%w: tenant, principal, legal entity, cash account and statement date are required", domain.ErrBookSourceUnavailable)
 	}
 	res, err := s.pop.Fetch(ctx, population, params(q), popclient.Headers{
 		TenantID: q.TenantID, PrincipalID: q.PrincipalID, LegalEntityID: q.LegalEntityID, CorrelationID: q.CorrelationID,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := &domain.BookPopulation{CashAccountCode: q.CashAccountCode, Source: res.Query, Watermark: res.Watermark}
 	for _, r := range res.Records {
 		it, err := toItem(r, q)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out.Items = append(out.Items, it)
 	}
-	return out, nil
+	return out, res.Records, nil
 }
 
 // toItem validates one record against the query it answers: a source that
@@ -186,6 +192,46 @@ func (s *HTTPSource) FetchWindow(ctx context.Context, q WindowQuery) (*domain.Ca
 			PostedAt: r.Attributes["posted_at"], JournalStatus: r.Attributes["journal_status"],
 			ReversalOf: r.Attributes["reversal_of_journal_id"],
 		})
+	}
+	return out, nil
+}
+
+// OriginRecord is a posting with its recorded ledger origin (BR-04e): which source system and object the journal was
+// made for. The ledger records it; BNK-05 only reads it.
+type OriginRecord struct {
+	Item       domain.BookItem
+	System     string
+	ObjectType string
+	ObjectID   string
+}
+
+// OriginSource is a Source that can also read ledger origins. Optional: a source that cannot leaves the identity pass
+// dormant.
+type OriginSource interface {
+	FetchOrigins(ctx context.Context, q Query) (*OriginPopulation, error)
+}
+
+// OriginPopulation is what the ledger answered: each posting's origin, plus the exact query it was read with.
+type OriginPopulation struct {
+	Records   []OriginRecord
+	Watermark string
+	Source    string
+}
+
+// FetchOrigins reads the book population (same query, same completeness proofs as Fetch) and keeps each posting's
+// origin. A posting with no recorded origin carries empty origin fields: it can never be identity-matched.
+func (s *HTTPSource) FetchOrigins(ctx context.Context, q Query) (*OriginPopulation, error) {
+	pop, recs, err := s.fetch(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	out := &OriginPopulation{Watermark: pop.Watermark, Source: pop.Source}
+	for i, r := range recs {
+		o := OriginRecord{Item: pop.Items[i]}
+		if t, id := r.Attributes["origin_object_type"], r.Attributes["origin_object_id"]; t != "" && id != "" {
+			o.System, o.ObjectType, o.ObjectID = r.Attributes["origin_system"], t, id
+		}
+		out.Records = append(out.Records, o)
 	}
 	return out, nil
 }

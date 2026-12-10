@@ -127,7 +127,7 @@ frozen book population holds only statement-date postings.
 | D4.3 | What does "ambiguous" do? | pick the best; leave unmatched | leave unmatched and raise an exception; never pick |
 | D4.4 | Date tolerance: how wide, and is the book window extended at freeze? | fixed; per-policy; unbounded | per-policy value governed by financial-control; the freeze must include the tolerance window or the pass cannot see its candidates |
 
-**BR-04b is built (2026-12-10, default off, B60) but must not be enabled until D4.1/D4.2 and the rule approval are answered:** until then a key match is only literal string equality. **BR-04c is built (2026-12-10, default off, B61):** the date-tolerance pass proposes only, from a frozen candidate window; D4.4 decisions were taken as recorded in its design doc.
+**BR-04b is built (2026-12-10, default off, B60) but must not be enabled until the rule approval is answered. D4.1/D4.2 are now built (BR-04e, B62):** a verified chain (bank reference -> settled payment alias -> ledger origin) is available through the `STABLE_IDENTITY` pass; a plain key match is still only literal string equality. **BR-04c is built (2026-12-10, default off, B61):** the date-tolerance pass proposes only, from a frozen candidate window; D4.4 decisions were taken as recorded in its design doc.
 
 Decision: ____________  Decided by: ____________  Date: ______
 

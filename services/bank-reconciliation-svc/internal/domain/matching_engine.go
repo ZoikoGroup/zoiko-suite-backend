@@ -94,8 +94,14 @@ type EnginePlan struct {
 	EligibleBookJournals int
 }
 
-// PlanExactMatches runs the pinned rules' exact passes in their order.
+// PlanExactMatches runs the pinned rules' exact passes in their order, without identity evidence: a STABLE_IDENTITY pass
+// is skipped (reported in SkippedPasses).
 func PlanExactMatches(rules MatchingRules, bank []EngineBankLine, book []EngineBookJournal) EnginePlan {
+	return PlanMatches(rules, bank, book, nil)
+}
+
+// PlanMatches is PlanExactMatches with the run's frozen identity snapshot (BR-04e), which the STABLE_IDENTITY pass reads.
+func PlanMatches(rules MatchingRules, bank []EngineBankLine, book []EngineBookJournal, identity *IdentitySnapshot) EnginePlan {
 	plan := EnginePlan{}
 
 	// Normalise and drop what cannot take part. A zero amount, a blank
@@ -138,6 +144,8 @@ func PlanExactMatches(rules MatchingRules, bank []EngineBankLine, book []EngineB
 			planKeyPass(&plan, p, p.Key, bankLive, bookLive)
 		case PassExactAmountDate:
 			planKeyPass(&plan, p, []string{"amount", "currency", "date"}, bankLive, bookLive)
+		case PassStableIdentity:
+			planIdentityPass(&plan, p, identity, bankLive, bookLive)
 		case PassDateTolerance:
 			// Runs after every exact pass, over the candidate window (PlanToleranceMatches); the store drives it.
 		default:

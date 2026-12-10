@@ -82,3 +82,15 @@ func TestLoad_MatchingEngine(t *testing.T) {
 		t.Fatalf("enabled: %+v %v", cfg, err)
 	}
 }
+
+func TestLoad_PaymentStatusServiceURL(t *testing.T) {
+	t.Setenv("EVENT_RESIDENCY_REGION", "uk")
+	t.Setenv("PAYMENT_STATUS_SERVICE_URL", "")
+	if cfg, err := Load(); err != nil || cfg.PaymentStatusServiceURL != "http://payment-status-svc:8163" {
+		t.Fatalf("default: %+v %v", cfg.PaymentStatusServiceURL, err)
+	}
+	t.Setenv("PAYMENT_STATUS_SERVICE_URL", "http://ps:1")
+	if cfg, err := Load(); err != nil || cfg.PaymentStatusServiceURL != "http://ps:1" {
+		t.Fatalf("override: %+v %v", cfg.PaymentStatusServiceURL, err)
+	}
+}
