@@ -143,6 +143,7 @@ func main() {
 		store.WithEngineIdentity(cfg.MatchingEnginePrincipalID),
 		store.WithRequireCertificationFingerprint(cfg.RequireCertFingerprint),
 		store.WithGovernedSupersession(cfg.GovernedSupersede),
+		store.WithPredecessorChain(cfg.RequirePredecessorChain),
 		store.WithIdempotencyArchiveLookup(cfg.IdempotencyArchiveLookup),
 		store.WithLegacyCompletionGuard(cfg.LegacyCompleteMode != "allow"))
 

@@ -61,6 +61,8 @@ type PgStore struct {
 	legacyCompleteGuard bool
 	// archiveLookup makes an old-key retry consult command_idempotency_archive when the hot row is missing (D7).
 	archiveLookup bool
+	// requirePredecessorChain (D2.2): certification refuses a run that carries an item across a day that has a statement or run but no certified run.
+	requirePredecessorChain bool
 
 	// BR-17c: how long a run-level or item operation waits for the account lock (0 = the default).
 	lockWait time.Duration
@@ -90,6 +92,11 @@ func WithRequireCertificationFingerprint(required bool) Option {
 // WithGovernedSupersession turns the D3 governed-supersession rules on in the store.
 func WithGovernedSupersession(on bool) Option {
 	return func(s *PgStore) { s.governedSupersede = on }
+}
+
+// WithPredecessorChain turns the D2.2 completeness check on in the store.
+func WithPredecessorChain(on bool) Option {
+	return func(s *PgStore) { s.requirePredecessorChain = on }
 }
 
 // WithLegacyCompletionGuard makes the legacy statement completion refuse an account-day that has a live run.

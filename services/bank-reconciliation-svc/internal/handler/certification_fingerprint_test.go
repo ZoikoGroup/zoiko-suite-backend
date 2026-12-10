@@ -1,6 +1,7 @@
 package handler_test
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -94,5 +95,16 @@ func TestD2_RefusalCodes(t *testing.T) {
 	rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/certify", nil, "certifier-1")
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "reconciling_items_pending") {
 		t.Errorf("pending items: got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// D2.2: an incomplete predecessor chain is a 422 with its own code, and the wrapped detail (the missing days) is kept.
+func TestD2_PredecessorChainRefusalCode(t *testing.T) {
+	s := newStubStore()
+	s.certifyRunErr = fmt.Errorf("%w: no certified run for 2026-12-01 (items carried from 2026-11-30)", domain.ErrPredecessorChainIncomplete)
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{}, &stubLedger{})
+	rec := doRequest(r, http.MethodPost, "/v1/reconciliation-runs/run-1/certify", nil, "certifier-1")
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "predecessor_chain_incomplete") || !strings.Contains(rec.Body.String(), "2026-12-01") {
+		t.Errorf("incomplete chain: got %d %s", rec.Code, rec.Body.String())
 	}
 }

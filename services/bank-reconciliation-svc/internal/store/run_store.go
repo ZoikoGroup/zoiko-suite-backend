@@ -1262,6 +1262,9 @@ func (s *PgStore) evaluateCertification(ctx context.Context, tx pgx.Tx, tenantID
 	if err != nil {
 		return certifyEvidence{}, nil, err
 	}
+	if err := s.checkPredecessorChain(ctx, tx, tenantID, run, proof); err != nil {
+		return certifyEvidence{}, nil, err
+	}
 	if !proof.Result.Certifiable() {
 		return certifyEvidence{}, nil, balanceProofError(proof)
 	}

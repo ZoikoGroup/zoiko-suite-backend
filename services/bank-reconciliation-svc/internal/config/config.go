@@ -90,6 +90,10 @@ type Config struct {
 	// the engine that records unique exact matches under the run's pinned rules. Default false until Finance Controls approves the
 	// rule sets (D4.4) and Treasury/GL settle the stable identity contract (D4.1/D4.2).
 	MatchingEngine bool
+	// RequirePredecessorChain is BANKREC_REQUIRE_PREDECESSOR_CHAIN (BR-17f, CTO directive D2.2): when true a run that carries an item
+	// forward is refused certification if a day between the item's origin and the run has a statement or a run but no CERTIFIED run.
+	// Default false until Finance Controls approves the reconciliation cadence; it needs no cadence to detect a skipped run.
+	RequirePredecessorChain bool
 	// IdempotencyArchiveLookup is BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP (CTO directive D7): an old-key retry whose hot row is
 	// missing consults the archive instead of re-executing. Off by default: nothing is purged, so the hot table answers.
 	IdempotencyArchiveLookup bool
@@ -210,6 +214,7 @@ func Load() (*Config, error) {
 		RequireCertFingerprint:    env("BANKREC_REQUIRE_CERT_FINGERPRINT", "false") == "true",
 		GovernedSupersede:         env("BANKREC_RUN_SUPERSEDE_GOVERNED", "false") == "true",
 		MatchingEngine:            env("BANKREC_MATCHING_ENGINE", "false") == "true",
+		RequirePredecessorChain:   env("BANKREC_REQUIRE_PREDECESSOR_CHAIN", "false") == "true",
 		IdempotencyArchiveLookup:  env("BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP", "false") == "true",
 		ServicePrincipalID:        env("BANKREC_SERVICE_PRINCIPAL_ID", "bank-reconciliation-svc"),
 		LegacyCompleteMode:        legacyMode,

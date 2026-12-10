@@ -7,7 +7,7 @@ the engineering proposal (a proposal, not a decision), and what stays blocked un
 **Update 2026-12-09:** the CTO directive ZS-BNK05-CTO-001 (`original_doc/ZoikoSuite_BNK05_CTO_Decision_Directive.docx`)
 answers D1 to D7 as proposed dispositions. Each is "adopt, subject to named-owner approval"; the decision records are
 still unsigned, so the Decision lines below stay blank until the owners sign. Build status: D1 built behind a default-off
-flag (B50), and the authority/SoD evidence the directive asks it to record is built (B55); D3, D4 and D6 are built as recorded below, D5 (inbound receipts) is built except the GL posting and the triage commands (B16), and D2 is specified but not built; nothing is enabled without sign-off.
+flag (B50), and the authority/SoD evidence the directive asks it to record is built (B55); D2, D3, D4 and D6 are built as recorded below, and D5 (inbound receipts) is built except the GL posting and the triage commands (B16); nothing is enabled without sign-off.
 
 Reply format: for each item, record the decision, the decider and the date next to the "Decision" line. Do not edit
 the original specifications; if an answer changes them, raise that through their owners.
@@ -71,7 +71,7 @@ uncertified run may be carried forward.
 | D2.3 | May a PENDING item on a certified run still be approved? | yes; no | no: an item decided after certification is late data and goes through D3 |
 | D2.4 | May an item be declared for a journal that is already matched? | yes; no | no |
 
-**Blocked until answered.** BR-17f. Engineering will not pick an accounting treatment.
+**Build status (2026-12-10).** The directive adopts D2.1 to D2.4 and they are built (BR-17f, B52, runbook `docs/runbooks/br17f-item-clearing-rules.md`): strictly-later clearing enforced in the service and by a database trigger, now also scoped to the same currency (B63); carry-forward only from CERTIFIED origins with the origin certificate and digest recorded in the manifest; no decision on a pending item after its run closes, and certification refuses any pending item; no double counting, whole-item exact-amount clearance only. The predecessor-chain completeness check is built behind `BANKREC_REQUIRE_PREDECESSOR_CHAIN` (default off, B63): it refuses a carry across a day that has a statement or run but no certified run. **Still needs owners:** the reconciliation cadence (a day with no statement and no run is invisible without it), partial clearance, split allocations and reversals (need an allocation policy), and Accounting and Finance Controls signing the decision.
 
 Decision: ____________  Decided by: ____________  Date: ______
 

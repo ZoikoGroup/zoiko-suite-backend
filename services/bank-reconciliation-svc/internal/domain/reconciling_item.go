@@ -193,6 +193,9 @@ var (
 	// ErrReconcilingItemsPending: CTO directive D2.3, "certification must reject pending approval items": an item
 	// nobody has approved or rejected is unexplained, whatever the policy tolerance.
 	ErrReconcilingItemsPending = errorString("one or more reconciling items are still pending approval; approve or reject them before certifying")
+	// ErrPredecessorChainIncomplete: CTO directive D2.2, "do not silently skip missing runs": the run carries an item
+	// forward across a day this service saw a statement or a run for that has no CERTIFIED run.
+	ErrPredecessorChainIncomplete = errorString("the carried-forward chain is incomplete: a day between the item's origin and this run has a statement or run but no certified run")
 	// ErrReconcilingItemJournalInUse: CTO directive D2.4, no double counting: the journal is already matched to a
 	// bank line, or already explained by another live reconciling item.
 	ErrReconcilingItemJournalInUse = errorString("the book item's journal is already matched, or already explained by another reconciling item")

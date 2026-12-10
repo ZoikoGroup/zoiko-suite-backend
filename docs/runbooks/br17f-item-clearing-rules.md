@@ -54,7 +54,34 @@ Report counts to Accounting; do not rewrite history.
 
 | Gap | Note |
 |---|---|
-| Completeness of the predecessor chain under the approved reconciliation cadence (D2.2: "do not silently skip missing runs") | The cadence is not defined anywhere; needs Finance Controls. Today a skipped day simply carries nothing |
+| The approved reconciliation cadence itself (D2.2) | Not defined anywhere; needs Finance Controls. The visible-gap check below needs no cadence, but a day with no statement and no run is invisible without one |
 | Partial clearance, split allocations, reversals (D2.4) | Whole-item exact amount only, as the directive requires for the initial release |
 | Dependent review when an origin is later superseded | D3 (governed supersession) |
 | Sign conventions, cutoff, rounding of the residual (directive "Accounting invariants") | Accounting approval; the exact zero residual is the current rule |
+
+## Predecessor-chain completeness and currency scope (2026-12-10, migration `000046`, B63)
+
+**Chain (D2.2 "do not silently skip missing runs").** `BANKREC_REQUIRE_PREDECESSOR_CHAIN=true` (default false). When a run
+carries an item forward from an earlier run, certification is refused with 422 `predecessor_chain_incomplete` if, between the
+oldest origin run of a carried item and this run (both exclusive), there is a day for the same legal entity and bank account that has a
+statement line or a reconciliation run of any status but no CERTIFIED run. The message lists the days (at most ten) and the
+origin date. A run that carries nothing is never judged; another account's days, days before the origin and days after the run
+do not count. It needs no cadence because it only judges what this service can see. Remedy: certify (or supersede and
+certify) the listed day, then retry; do not skip it.
+
+Turn it on only after checking real data would not be refused:
+
+```sql
+-- days with a statement line or a run but no certified run, per account (candidates for refusal)
+SELECT d.tenant_id, d.bank_account_id, d.day FROM (
+  SELECT tenant_id, bank_account_id, statement_date AS day FROM statement_lines
+  UNION SELECT tenant_id, bank_account_id, statement_date FROM reconciliation_runs) d
+WHERE NOT EXISTS (SELECT 1 FROM reconciliation_runs r WHERE r.tenant_id = d.tenant_id AND r.bank_account_id = d.bank_account_id
+                  AND r.statement_date = d.day AND r.status = 'CERTIFIED');
+```
+
+**Currency (D2.1 "same tenant/entity/account/book/currency").** The clearing statement and the transition trigger now also
+require the clearing run's statement currency to equal the item's (a legacy population with no recorded currency is not
+judged). `000046` only replaces the trigger function; its down restores the `000036` version, no data touched. The directive
+also says "book": reconciliation runs carry no book id today (one GL cash account per bank account), so there is nothing to
+compare; recorded, not invented.

@@ -168,6 +168,7 @@ func TestItemDeclaration_NoDoubleCounting(t *testing.T) {
 func TestItemClearingRulesMigration_RollbackAndReapply(t *testing.T) {
 	ctx := context.Background()
 	up, down := readMigrationFile(t, "000036_item_clearing_rules.up.sql"), readMigrationFile(t, "000036_item_clearing_rules.down.sql")
+	t.Cleanup(func() { _, _ = testPool.Exec(ctx, readMigrationFile(t, "000046_item_clearing_currency.up.sql")) })
 	t.Cleanup(func() { _, _ = testPool.Exec(ctx, up) })
 	triggers := func() (n int) {
 		require.NoError(t, testPool.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgname IN ('trg_guard_reconciling_item_rules', 'trg_guard_reconciling_item_no_double_count')`).Scan(&n))

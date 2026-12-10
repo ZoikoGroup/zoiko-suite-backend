@@ -332,6 +332,8 @@ func (s *PgStore) clearReconcilingItems(ctx context.Context, tx pgx.Tx, tenantID
 		  AND ri.run_id IN (SELECT dr.run_id FROM reconciliation_runs dr
 		                    WHERE dr.tenant_id = $2::uuid AND dr.status = 'CERTIFIED' AND dr.statement_date < $5::date)
 		  AND ri.journal_id IN (SELECT journal_id FROM matched_journals)
+		  -- D2.1: same currency as the clearing run's statement (a population with no recorded currency, a legacy register, keeps the item's own).
+		  AND ri.currency = COALESCE((SELECT statement_currency FROM reconciliation_populations WHERE population_id = $1::uuid AND tenant_id = $2::uuid), ri.currency)
 		  -- D2.4: whole-item clearance at the exact amount; a partial or split allocation needs a policy first.
 		  AND EXISTS (SELECT 1 FROM bank_match_group_book_items bk
 		              JOIN bank_match_groups g ON g.match_group_id = bk.match_group_id AND g.status = 'CONFIRMED'
