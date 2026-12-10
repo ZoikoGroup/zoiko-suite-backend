@@ -45,15 +45,20 @@ func writeCertificateAuthority(ctx context.Context, tx pgx.Tx, tenantID string, 
 	if captured {
 		decisionID, basis, policySet, decidedAt = &dec.DecisionID, &dec.DecisionBasis, &dec.PolicySetVersion, &dec.DecidedAt
 	}
+	// BR-17h D3.2: the period authorization a governed successor's certification relied on, when there is one.
+	var periodRef *string
+	if pa, ok := domain.PeriodAuthorizationFrom(ctx); ok {
+		periodRef = &pa.Reference
+	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO certificate_authority_evidence (
 			certificate_id, tenant_id, run_id, certifier, run_version, decision_captured,
 			decision_id, decision_basis, policy_set_version, obligations, reason_codes,
-			decision_expires_at, decided_at, sod_result, preparers_checked, certified_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,'PASSED',$14::jsonb,$15)`,
+			decision_expires_at, decided_at, sod_result, preparers_checked, certified_at, period_authorization_ref
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,'PASSED',$14::jsonb,$15,$16)`,
 		cert.CertificateID, tenantID, run.RunID, certifier, run.Version, captured,
 		decisionID, basis, policySet, string(obligations), string(reasons),
-		dec.ExpiresAt, decidedAt, string(checked), cert.CertifiedAt)
+		dec.ExpiresAt, decidedAt, string(checked), cert.CertifiedAt, periodRef)
 	return err
 }
 
@@ -76,10 +81,10 @@ func (s *PgStore) GetCertificateAuthority(ctx context.Context, tenantID, runID s
 		err := tx.QueryRow(ctx, `
 			SELECT certificate_id, run_id, certifier, run_version, decision_captured, decision_id, decision_basis,
 			       policy_set_version, obligations, reason_codes, decision_expires_at, decided_at, sod_result,
-			       preparers_checked, certified_at
+			       preparers_checked, certified_at, period_authorization_ref
 			FROM certificate_authority_evidence WHERE run_id = $1 AND tenant_id = $2`, runID, tenantID).Scan(
 			&ev.CertificateID, &ev.RunID, &ev.Certifier, &ev.RunVersion, &ev.DecisionCaptured, &decisionID, &basis,
-			&policySet, &obl, &reasons, &expires, &decided, &ev.SoDResult, &checked, &ev.CertifiedAt)
+			&policySet, &obl, &reasons, &expires, &decided, &ev.SoDResult, &checked, &ev.CertifiedAt, &ev.PeriodAuthorizationRef)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.ErrCertificateAuthorityNotFound
 		}

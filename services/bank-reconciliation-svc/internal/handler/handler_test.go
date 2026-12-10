@@ -62,6 +62,8 @@ type stubStore struct {
 	certifyCalls        int
 	certifyDecision     domain.AuthorityDecision
 	certifyDecisionSent bool
+	certifyPeriodAuth     domain.PeriodAuthorization
+	certifyPeriodAuthSent bool
 	reperformErr        error
 	bindPolicyErr       error
 	manifestErr         error
@@ -439,6 +441,7 @@ func (s *stubStore) CertifyRun(ctx context.Context, _, _, _, _ string) (*domain.
 	s.certifyCalls++
 	s.certifyFingerprint, s.certifyFingerprintSent = domain.ProtectedFingerprint(ctx)
 	s.certifyDecision, s.certifyDecisionSent = domain.AuthorityDecisionFrom(ctx)
+	s.certifyPeriodAuth, s.certifyPeriodAuthSent = domain.PeriodAuthorizationFrom(ctx)
 	if s.certifyRunErr != nil {
 		return nil, false, s.certifyRunErr
 	}

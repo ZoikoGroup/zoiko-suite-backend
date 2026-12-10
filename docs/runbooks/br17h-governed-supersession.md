@@ -16,7 +16,16 @@ A CERTIFIED run is corrected through four recorded steps instead of one call:
    certifier. A rejection needs a note. An approval is executable for 24 hours.
 3. **Execute** `POST .../{request_id}/execute` `{"period_grant_id": "..."}` (action `BANKREC_RUN`). Order: authorise the caller, check the approval is
    live, obtain the close service's period grant, then supersede the run and create the successor DRAFT run in ONE transaction.
-4. **Cancel** `POST .../{request_id}/cancel` withdraws a REQUESTED or APPROVED request.
+4. **Certify the successor** `POST /v1/reconciliation-runs/{successor_run_id}/certify` takes `{"period_grant_id": "...", "protected_fingerprint": "..."}`.
+   CTO directive D3.2 asks for a FRESH authorization here: the period authority issues a second single-use grant scoped to the
+   SUCCESSOR run id (the grant used at execute is scoped to the old run and is refused). The service consumes it (consumer request
+   id `<supersession request id>:certify`, so a retry after a stale fingerprint or a transient failure replays the same
+   consumption instead of needing a new grant), records its reference in `certificate_authority_evidence.period_authorization_ref`,
+   and fails closed: 400 `period_grant_id_required`, 403 `period_authorization_denied` (including the period's revision having
+   moved or the period no longer open), 503 `period_authorization_unavailable`. The store refuses a governed successor
+   certified without one (backstop for any other caller). An already certified run replays without a grant; an ordinary run is
+   untouched. Migration `000039` adds the column.
+5. **Cancel** `POST .../{request_id}/cancel` withdraws a REQUESTED or APPROVED request.
 
 The successor run is certified by someone who is not the requester, the approver or the executor (it joins the run-level
 preparer set in `evaluateCertification`).
@@ -42,8 +51,8 @@ run. It still works for runs that are not certified.
 - The prior certificate is not kept "effective with an amendment-pending flag" until a successor certifies: execution sets
   the old run SUPERSEDED immediately (as `SupersedeRun` always did), so the period has no CERTIFIED run for the account and
   close sign-off is blocked by absence. No atomic effective-pointer promotion, no downstream-impact marking (the
-  `supersession.executed` event is the signal). The successor's certification re-checks only that the period is open (the existing
-  `CheckPeriodOpen` call in `CertifyRun`); it does not re-validate the grant, which is already consumed.
+  `supersession.executed` event is the signal). The successor's certification now consumes a fresh grant (step 4 above); the existing
+  `CheckPeriodOpen` call still runs as well.
 - The actions `BANKREC_RUN_SUPERSEDE_REQUEST` and `BANKREC_RUN_SUPERSEDE_APPROVE` are registered by access-control-svc migration
   `000067` (no roles are created: who holds them is the owners' decision).
 

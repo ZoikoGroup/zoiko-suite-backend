@@ -68,6 +68,20 @@ type PeriodAuthorization struct {
 	Reference string
 }
 
+type periodAuthKey struct{}
+
+// WithPeriodAuthorization carries the period authorization consumed for a governed successor's certification to the
+// store, which records it and uses its presence as the backstop for the handler's requirement.
+func WithPeriodAuthorization(ctx context.Context, a PeriodAuthorization) context.Context {
+	return context.WithValue(ctx, periodAuthKey{}, a)
+}
+
+// PeriodAuthorizationFrom returns the period authorization the handler consumed, if any.
+func PeriodAuthorizationFrom(ctx context.Context) (PeriodAuthorization, bool) {
+	a, ok := ctx.Value(periodAuthKey{}).(PeriodAuthorization)
+	return a, ok && a.Reference != ""
+}
+
 // PeriodAuthorizationScope is everything the grant must be scoped to.
 type PeriodAuthorizationScope struct {
 	TenantID      string
@@ -93,6 +107,9 @@ type PeriodAuthorizer interface {
 var (
 	// ErrSupersedeRequiresGovernance: the plain reperform route refuses a CERTIFIED run once D3 is on.
 	ErrSupersedeRequiresGovernance = errorString("a certified run is amended through a governed supersession request (request, independent approval, period authorization), not the plain reperform route")
+	// ErrSuccessorCertificationNeedsGrant: a governed successor is certified only with a fresh period authorization
+	// scoped to the successor run (CTO directive D3.2: recheck at successor certification).
+	ErrSuccessorCertificationNeedsGrant = errorString("certifying a governed successor run needs a fresh period authorization (period_grant_id) issued by the close service for that run")
 	// ErrSupersessionNotFound: no such request for this tenant.
 	ErrSupersessionNotFound = errorString("supersession request not found")
 	// ErrSupersessionOpen: the run already has an open request.

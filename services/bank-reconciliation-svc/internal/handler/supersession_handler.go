@@ -30,6 +30,9 @@ type SupersessionStore interface {
 	ExecuteSupersession(ctx context.Context, tenantID, requestID, principalID, periodAuthRef, correlationID string) (*domain.ExecuteSupersessionResult, error)
 	GetSupersession(ctx context.Context, tenantID, requestID string) (*domain.SupersessionRequest, error)
 	ListSupersessions(ctx context.Context, tenantID, runID string) ([]domain.SupersessionRequest, error)
+	// GovernedSuccessorOf returns the EXECUTED request that created runID as its successor, or nil if runID is not
+	// a governed successor.
+	GovernedSuccessorOf(ctx context.Context, tenantID, runID string) (*domain.SupersessionRequest, error)
 }
 
 // WithGovernedSupersession turns the governed supersession routes on. authorizer may be nil: execution then fails

@@ -311,3 +311,58 @@ func TestSupersession_RecordsPDPDecisionForApproveAndExecute(t *testing.T) {
 	}
 	require.Equal(t, map[string]string{"REQUESTED": "dec-req", "APPROVED": "dec-approve", "EXECUTED": "dec-exec"}, got2)
 }
+
+// BR-17h, CTO directive D3.2: a governed successor is certified only under a fresh period authorization, which the
+// store requires (backstop) and records with the certificate's authority evidence.
+func TestSupersession_SuccessorCertificationNeedsAFreshGrant(t *testing.T) {
+	sc := certifiedRun(t)
+	ctx := context.Background()
+	// The governed store is the one that requires the grant; build it with the same flag the service uses.
+	gs := governedStore()
+	q, err := gs.RequestSupersession(ctx, sc.tenantID, sc.run.RunID, "requester-1", "late bank file", newCorr())
+	require.NoError(t, err)
+	_, err = gs.DecideSupersession(ctx, sc.tenantID, q.RequestID, "approver-1", true, "ok", newCorr())
+	require.NoError(t, err)
+	res, err := gs.ExecuteSupersession(ctx, sc.tenantID, q.RequestID, "executor-1", "grant-exec", newCorr())
+	require.NoError(t, err)
+	succ := &scenario{tenantID: sc.tenantID, leID: sc.leID, acctID: sc.acctID, date: sc.date, ctx: sc.ctx, run: res.SuccessorRun}
+	succ.freezeWith(t, "0", "0")
+
+	got, err := gs.GovernedSuccessorOf(ctx, sc.tenantID, res.SuccessorRun.RunID)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, q.RequestID, got.RequestID)
+	none, err := gs.GovernedSuccessorOf(ctx, sc.tenantID, sc.run.RunID)
+	require.NoError(t, err)
+	require.Nil(t, none, "the original run is not a successor")
+
+	// Without the grant: refused, nothing certified.
+	_, _, err = gs.CertifyRun(ctx, sc.tenantID, res.SuccessorRun.RunID, "certifier-2", newCorr())
+	require.ErrorIs(t, err, domain.ErrSuccessorCertificationNeedsGrant)
+	var n int
+	require.NoError(t, testPool.QueryRow(ctx, `SELECT count(*) FROM reconciliation_certificates WHERE run_id=$1`, res.SuccessorRun.RunID).Scan(&n))
+	require.Zero(t, n)
+
+	// With the grant: certified, and the grant's reference is recorded with the evidence.
+	grantCtx := domain.WithPeriodAuthorization(ctx, domain.PeriodAuthorization{Reference: "grant-cert-1"})
+	cert, created, err := gs.CertifyRun(grantCtx, sc.tenantID, res.SuccessorRun.RunID, "certifier-2", newCorr())
+	require.NoError(t, err)
+	require.True(t, created)
+	ev, err := gs.GetCertificateAuthority(ctx, sc.tenantID, res.SuccessorRun.RunID)
+	require.NoError(t, err)
+	require.Equal(t, cert.CertificateID, ev.CertificateID)
+	require.NotNil(t, ev.PeriodAuthorizationRef)
+	require.Equal(t, "grant-cert-1", *ev.PeriodAuthorizationRef)
+
+	// An idempotent replay needs no new grant.
+	again, created, err := gs.CertifyRun(ctx, sc.tenantID, res.SuccessorRun.RunID, "certifier-2", newCorr())
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Equal(t, cert.CertificateID, again.CertificateID)
+
+	// An ordinary run's evidence carries no period authorization.
+	ord := certifiedRun(t)
+	oev, err := testStore.GetCertificateAuthority(ctx, ord.tenantID, ord.run.RunID)
+	require.NoError(t, err)
+	require.Nil(t, oev.PeriodAuthorizationRef)
+}

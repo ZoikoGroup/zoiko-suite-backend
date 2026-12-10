@@ -25,6 +25,7 @@ type stubSupersession struct {
 	grantSeen    string
 	reasonSeen   string
 	decisionSeen map[string]string
+	successorOf  *domain.SupersessionRequest
 }
 
 func newStubSupersession(status domain.SupersessionStatus) *stubSupersession {
@@ -62,6 +63,9 @@ func (s *stubSupersession) ExecuteSupersession(ctx context.Context, _, _, _, ref
 		return nil, s.err
 	}
 	return &domain.ExecuteSupersessionResult{Request: &s.req, SuccessorRun: &domain.ReconciliationRun{RunID: "run-2", Version: 1}}, nil
+}
+func (s *stubSupersession) GovernedSuccessorOf(_ context.Context, _, _ string) (*domain.SupersessionRequest, error) {
+	return s.successorOf, s.err
 }
 func (s *stubSupersession) GetSupersession(_ context.Context, _, _ string) (*domain.SupersessionRequest, error) {
 	return &s.req, nil

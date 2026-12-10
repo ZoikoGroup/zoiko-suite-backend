@@ -1471,8 +1471,11 @@ unchanged by this fix.
   requester, approver and executor (the directive's "independent"; whether the original certifier is also excluded is open).
   Deviations: (1) the period grant is built in financial-close-svc (ACC-14, its B19, migration `000027`) and consumed over HTTP
   by `close.GrantClient`; execute takes `period_grant_id`, fails closed on a refusal or an outage, and stores the grant reference.
-  Neither service has the feature switched on. The grant is not re-validated at the successor's certification (it is consumed);
-  `CertifyRun`'s existing period-open check still runs. (2) The prior certificate is not kept
+  Neither service has the feature switched on. The successor's certification consumes a FRESH grant scoped to the successor run
+  (D3.2; `period_grant_id` in the certify body, consumer request id `<request id>:certify`, fail closed, recorded in
+  `certificate_authority_evidence.period_authorization_ref`, migration `000039`, store backstop); `CertifyRun`'s existing
+  period-open check still runs. Not covered: the grant is not re-issued if the certification retry happens after the period
+  revision moves (the close service then refuses, correctly). (2) The prior certificate is not kept
   effective until a successor certifies: execution supersedes the run at once, so close is blocked by the absence of a CERTIFIED
   run; no amendment-pending flag, effective-pointer promotion or downstream-impact marking. (3) "Book" and "certificate" are not
   separate grant scope fields (the run id names its certificate). (4) The plain reperform route keeps accepting runs that are not CERTIFIED (the directive's CERTIFIED-only

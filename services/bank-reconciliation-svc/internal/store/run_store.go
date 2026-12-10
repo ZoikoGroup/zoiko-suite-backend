@@ -1339,6 +1339,19 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 			return domain.ErrRunInvalidTransition
 		}
 
+		// BR-17h, CTO directive D3.2: a governed successor is certified only under a fresh period authorization.
+		// The handler consumes the close service's grant; this is the backstop for any other caller of the store.
+		if s.governedSupersede {
+			var governedSuccessor bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM run_supersession_requests
+				WHERE successor_run_id = $1 AND tenant_id = $2 AND status = 'EXECUTED')`, runID, tenantID).Scan(&governedSuccessor); err != nil {
+				return err
+			}
+			if _, granted := domain.PeriodAuthorizationFrom(ctx); governedSuccessor && !granted {
+				return domain.ErrSuccessorCertificationNeedsGrant
+			}
+		}
+
 		ev, proof, err := s.evaluateCertification(ctx, tx, tenantID, runID, certifierPrincipalID, &run)
 		if err != nil {
 			return err

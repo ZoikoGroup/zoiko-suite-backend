@@ -216,6 +216,29 @@ func (s *PgStore) CancelSupersession(ctx context.Context, tenantID, requestID, p
 	return &q, nil
 }
 
+// GovernedSuccessorOf returns the EXECUTED request whose successor is runID, or nil when runID is not a governed
+// successor.
+func (s *PgStore) GovernedSuccessorOf(ctx context.Context, tenantID, runID string) (*domain.SupersessionRequest, error) {
+	var q domain.SupersessionRequest
+	found := false
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		err := scanSupersession(tx.QueryRow(ctx, `SELECT `+supersessionColumns+` FROM run_supersession_requests
+			WHERE successor_run_id = $1 AND tenant_id = $2 AND status = 'EXECUTED'`, runID, tenantID), &q)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		found = err == nil
+		return err
+	})
+	if err != nil {
+		return nil, mapPgError(err)
+	}
+	if !found {
+		return nil, nil
+	}
+	return &q, nil
+}
+
 // GetSupersession returns one request.
 func (s *PgStore) GetSupersession(ctx context.Context, tenantID, requestID string) (*domain.SupersessionRequest, error) {
 	var q domain.SupersessionRequest

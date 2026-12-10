@@ -413,9 +413,11 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 	// BR-13 D1: the digest the certifier reviewed (from the certification preview), if they sent one. An empty body
 	// is accepted (a deployment that does not yet require the fingerprint); an unreadable one is a 400.
 	certCtx := authCtx
+	var periodGrantID string
 	if r.Body != nil && r.ContentLength != 0 {
 		var body struct {
 			ProtectedFingerprint string `json:"protected_fingerprint"`
+			PeriodGrantID        string `json:"period_grant_id"`
 		}
 		if !decodeBody(w, r, &body) {
 			return
@@ -423,6 +425,14 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 		if body.ProtectedFingerprint != "" {
 			certCtx = domain.WithProtectedFingerprint(certCtx, strings.ToLower(strings.TrimSpace(body.ProtectedFingerprint)))
 		}
+		periodGrantID = strings.TrimSpace(body.PeriodGrantID)
+	}
+
+	// BR-17h, CTO directive D3.2: a governed successor is certified only under a FRESH period authorization, a
+	// second single-use close-service grant scoped to the successor run. Fails closed.
+	certCtx, ok = h.authorizeSuccessorCertification(w, certCtx, tenantID, run, periodGrantID)
+	if !ok {
+		return
 	}
 
 	cert, created, err := h.store.CertifyRun(certCtx, tenantID, runID, principalID, correlationID)
@@ -430,6 +440,8 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, domain.ErrFingerprintMismatch):
 			writeError(w, http.StatusPreconditionFailed, "fingerprint_mismatch", err.Error())
+		case errors.Is(err, domain.ErrSuccessorCertificationNeedsGrant):
+			writeError(w, http.StatusBadRequest, "period_grant_id_required", err.Error())
 		case errors.Is(err, domain.ErrAuthorityDecisionExpired):
 			writeError(w, http.StatusForbidden, "authority_decision_expired", err.Error())
 		case errors.Is(err, domain.ErrUnmetObligation):
@@ -999,4 +1011,50 @@ func (h *Handler) GetCertificateAuthority(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, ev)
+}
+
+// authorizeSuccessorCertification consumes the close service's grant when run is the successor of an executed governed
+// supersession. The consumer request id is derived from the supersession request, so a retry after a failed certify
+// (a stale fingerprint, say) replays the same consumption instead of needing a new grant. A run that is not a
+// governed successor, an already certified run (an idempotent replay), or a deployment without the feature, is
+// untouched. On refusal it has already written the response and returns ok=false.
+func (h *Handler) authorizeSuccessorCertification(w http.ResponseWriter, ctx context.Context, tenantID string, run *domain.ReconciliationRun, grantID string) (context.Context, bool) {
+	if h.supersession == nil || run.Status == domain.RunStatusCertified {
+		return ctx, true
+	}
+	q, err := h.supersession.GovernedSuccessorOf(ctx, tenantID, run.RunID)
+	if err != nil {
+		h.writeSupersessionErr(w, "CertifyRun/GovernedSuccessorOf", err)
+		return ctx, false
+	}
+	if q == nil {
+		return ctx, true
+	}
+	if grantID == "" {
+		writeError(w, http.StatusBadRequest, "period_grant_id_required", domain.ErrSuccessorCertificationNeedsGrant.Error())
+		return ctx, false
+	}
+	if h.periodAuth == nil {
+		h.log.Error("CertifyRun: no period authorizer configured for a governed successor - failing closed")
+		h.writeSupersessionErr(w, "CertifyRun", domain.ErrPeriodAuthorizationUnavailable)
+		return ctx, false
+	}
+	approvedBy := ""
+	if q.DecidedBy != nil {
+		approvedBy = *q.DecidedBy
+	}
+	grant, err := h.periodAuth.Consume(ctx, domain.PeriodAuthorizationScope{
+		TenantID: tenantID, LegalEntityID: run.LegalEntityID, BankAccountID: run.BankAccountID,
+		StatementDate: run.StatementDate, RunID: run.RunID, RequestID: q.RequestID + ":certify", GrantID: grantID,
+		RequestedBy: q.RequestedBy, ApprovedBy: approvedBy,
+	})
+	if err != nil {
+		if !errors.Is(err, domain.ErrPeriodAuthorizationDenied) {
+			h.log.Error("CertifyRun: period authorization failed - failing closed", zap.Error(err))
+			err = domain.ErrPeriodAuthorizationUnavailable
+		}
+		h.writeSupersessionErr(w, "CertifyRun", err)
+		return ctx, false
+	}
+	return domain.WithPeriodAuthorization(ctx, grant), true
 }

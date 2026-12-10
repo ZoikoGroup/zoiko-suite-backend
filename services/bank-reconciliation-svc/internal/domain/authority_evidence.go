@@ -46,6 +46,8 @@ type CertificateAuthorityEvidence struct {
 	SoDResult        string             `json:"sod_result"`
 	PreparersChecked []string           `json:"preparers_checked"`
 	CertifiedAt      time.Time          `json:"certified_at"`
+	// PeriodAuthorizationRef is the fresh close-service grant a governed successor was certified under (D3.2).
+	PeriodAuthorizationRef *string `json:"period_authorization_ref,omitempty"`
 }
 
 // knownObligation reports whether this service understands (and so honours or safely ignores) an obligation.
