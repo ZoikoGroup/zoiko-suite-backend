@@ -2553,7 +2553,61 @@ func (s *PgStore) CreateFinancialSnapshot(ctx context.Context, snap *domain.Fina
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
-	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return insertFinancialSnapshot(ctx, tx, tenantID, snap) })
+}
+
+// snapshotCommand names the claim of one of the two creates (plain and from-trial-balance), so a key used for one is a conflict
+// for the other.
+func snapshotCommand(fromTrialBalance bool) string {
+	if fromTrialBalance {
+		return CommandCreateFinancialSnapshotFromTB
+	}
+	return CommandCreateFinancialSnapshot
+}
+
+// CreateFinancialSnapshotClaimed mints a DRAFT snapshot under the caller's Idempotency-Key (tracker ID-01).
+func (s *PgStore) CreateFinancialSnapshotClaimed(ctx context.Context, snap *domain.FinancialSnapshot, fromTrialBalance bool, idempotencyKey, requestHash string) (bool, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	command := snapshotCommand(fromTrialBalance)
+	return s.createWithClaim(ctx, idempotencyKey, command, requestHash, targetFinancialSnapshot, snap.SnapshotID,
+		func(tx pgx.Tx) error { return insertFinancialSnapshot(ctx, tx, tenantID, snap) },
+		func(tx pgx.Tx, id string) error { return loadFinancialSnapshot(ctx, tx, tenantID, id, snap) })
+}
+
+// ReplayFinancialSnapshot answers a snapshot-create retry before anything is recompiled (the from-trial-balance create calls the ledger):
+// the stored snapshot, nil for an unused key, or a conflict.
+func (s *PgStore) ReplayFinancialSnapshot(ctx context.Context, fromTrialBalance bool, idempotencyKey, requestHash string) (*domain.FinancialSnapshot, error) {
+	command := snapshotCommand(fromTrialBalance)
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return nil, domain.ErrIdentityMissing
+	}
+	var out *domain.FinancialSnapshot
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		claim, err := lookupCommandClaim(ctx, tx, tenantID, idempotencyKey)
+		if err != nil || claim == nil {
+			return err
+		}
+		if claim.Command != command || claim.RequestHash != requestHash {
+			return fmt.Errorf("%w: key %q was used for %s", domain.ErrIdempotencyKeyConflict, idempotencyKey, claim.Command)
+		}
+		out = &domain.FinancialSnapshot{}
+		return loadFinancialSnapshot(ctx, tx, tenantID, claim.TargetID, out)
+	})
+	return out, mapPgError(err)
+}
+
+func loadFinancialSnapshot(ctx context.Context, tx pgx.Tx, tenantID, id string, into *domain.FinancialSnapshot) error {
+	snap, err := scanFinancialSnapshot(tx.QueryRow(ctx, `SELECT `+financialSnapshotColumns+` FROM financial_snapshots WHERE tenant_id = $1 AND snapshot_id = $2`, tenantID, id))
+	if err != nil {
+		return err
+	}
+	*into = *snap
+	return nil
+}
+
+func insertFinancialSnapshot(ctx context.Context, tx pgx.Tx, tenantID string, snap *domain.FinancialSnapshot) error {
+	{
 		_, err := tx.Exec(ctx, `
 			INSERT INTO financial_snapshots (
 				snapshot_id, tenant_id, legal_entity_id, purpose, content, source_references,
@@ -2562,7 +2616,7 @@ func (s *PgStore) CreateFinancialSnapshot(ctx context.Context, snap *domain.Fina
 		`, snap.SnapshotID, tenantID, snap.LegalEntityID, snap.Purpose, snap.Content, snap.SourceReferences,
 			snap.HasUnresolvedExceptions, snap.Status, snap.CreatedAt, snap.CreatedByPrincipalID)
 		return mapPgError(err)
-	})
+	}
 }
 
 func (s *PgStore) GetFinancialSnapshot(ctx context.Context, snapshotID string) (*domain.FinancialSnapshot, error) {
@@ -2572,7 +2626,7 @@ func (s *PgStore) GetFinancialSnapshot(ctx context.Context, snapshotID string) (
 	}
 	var snap *domain.FinancialSnapshot
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `SELECT `+financialSnapshotColumns+` FROM financial_snapshots WHERE snapshot_id = $1`, snapshotID)
+		row := tx.QueryRow(ctx, `SELECT `+financialSnapshotColumns+` FROM financial_snapshots WHERE tenant_id = $1 AND snapshot_id = $2`, tenantID, snapshotID)
 		var err error
 		snap, err = scanFinancialSnapshot(row)
 		if errors.Is(err, pgx.ErrNoRows) {

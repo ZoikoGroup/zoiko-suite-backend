@@ -174,6 +174,9 @@ type Store interface {
 	// ACC-16 (Signed Financial Snapshot) — see domain.FinancialSnapshot's
 	// doc comment for the authority boundary these implement.
 	CreateFinancialSnapshot(ctx context.Context, snap *domain.FinancialSnapshot) error
+	// Tracker ID-01: the claimed snapshot creates and their pre-computation replay lookup.
+	CreateFinancialSnapshotClaimed(ctx context.Context, snap *domain.FinancialSnapshot, fromTrialBalance bool, idempotencyKey, requestHash string) (bool, error)
+	ReplayFinancialSnapshot(ctx context.Context, fromTrialBalance bool, idempotencyKey, requestHash string) (*domain.FinancialSnapshot, error)
 	GetFinancialSnapshot(ctx context.Context, snapshotID string) (*domain.FinancialSnapshot, error)
 	SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID string, at time.Time) error
 	CertifyFinancialSnapshot(ctx context.Context, snapshotID, principalID, reason string, at time.Time) error
@@ -4419,6 +4422,21 @@ func (h *Handler) CreateFinancialSnapshot(w http.ResponseWriter, r *http.Request
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// Tracker ID-01 (A11): a retry under the same Idempotency-Key returns the first DRAFT, before anything is recompiled.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(req)
+	if prior, err := h.store.ReplayFinancialSnapshot(r.Context(), false, idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	} else if prior != nil {
+		writeCreateResult(w, true, prior)
+		return
+	}
 
 	snap := &domain.FinancialSnapshot{
 		SnapshotID:              uuid.NewString(),
@@ -4432,12 +4450,16 @@ func (h *Handler) CreateFinancialSnapshot(w http.ResponseWriter, r *http.Request
 		CreatedAt:               time.Now().UTC(),
 		CreatedByPrincipalID:    principalID,
 	}
-	if err := h.store.CreateFinancialSnapshot(r.Context(), snap); err != nil {
+	replay, err := h.store.CreateFinancialSnapshotClaimed(r.Context(), snap, false, idemKey, idemFP)
+	if err != nil {
+		if writeClaimErr(w, err) {
+			return
+		}
 		h.log.Error("failed to create financial snapshot", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, snap)
+	writeCreateResult(w, replay, snap)
 }
 
 // CreateFinancialSnapshotFromTrialBalance is the ACC-15->ACC-16 glue command:
@@ -4466,6 +4488,21 @@ func (h *Handler) CreateFinancialSnapshotFromTrialBalance(w http.ResponseWriter,
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionSnapshotCreate); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	// Tracker ID-01 (A11): a retry under the same Idempotency-Key returns the first DRAFT, before anything is recompiled.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(req)
+	if prior, err := h.store.ReplayFinancialSnapshot(r.Context(), true, idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	} else if prior != nil {
+		writeCreateResult(w, true, prior)
 		return
 	}
 
@@ -4538,12 +4575,16 @@ func (h *Handler) CreateFinancialSnapshotFromTrialBalance(w http.ResponseWriter,
 		CreatedAt:            time.Now().UTC(),
 		CreatedByPrincipalID: principalID,
 	}
-	if err := h.store.CreateFinancialSnapshot(r.Context(), snap); err != nil {
+	replay, err := h.store.CreateFinancialSnapshotClaimed(r.Context(), snap, true, idemKey, idemFP)
+	if err != nil {
+		if writeClaimErr(w, err) {
+			return
+		}
 		h.log.Error("failed to create financial snapshot", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, snap)
+	writeCreateResult(w, replay, snap)
 }
 
 // SealSnapshot computes the content hash and HMAC signature over the

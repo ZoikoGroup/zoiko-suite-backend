@@ -61,6 +61,9 @@ const (
 	CommandVerifyTracePath = "VerifyTracePath"
 	// ACC-14 RequestReopen (tracker ID-01, migration 000030): a retry returns the request it created instead of 409 pending.
 	CommandRequestReopen = "RequestReopen"
+	// ACC-16 snapshot creates (tracker ID-01, migration 000031): a retry returns the first DRAFT, not a second one.
+	CommandCreateFinancialSnapshot       = "CreateFinancialSnapshot"
+	CommandCreateFinancialSnapshotFromTB = "CreateFinancialSnapshotFromTrialBalance"
 )
 
 // claimTarget is the command_idempotency column naming what a command
@@ -77,6 +80,7 @@ const (
 	targetControlRun         claimTarget = "subledger_control_run_id"
 	targetTraceVerification  claimTarget = "trace_verification_id"
 	targetReopenRequest      claimTarget = "reopen_request_id"
+	targetFinancialSnapshot  claimTarget = "financial_snapshot_id"
 )
 
 // commandClaim is one command_idempotency row.
@@ -93,7 +97,7 @@ func lookupCommandClaim(ctx context.Context, tx pgx.Tx, tenantID, idempotencyKey
 		       COALESCE(accrual_schedule_id, prepayment_schedule_id,
 		                allocation_rule_version_id, fx_revaluation_run_id,
 		                migration_batch_id, fiscal_period_id, subledger_control_run_id,
-		                trace_verification_id, reopen_request_id)::text
+		                trace_verification_id, reopen_request_id, financial_snapshot_id)::text
 		FROM command_idempotency
 		WHERE tenant_id = $1 AND idempotency_key = $2
 	`, tenantID, idempotencyKey).Scan(&c.Command, &c.RequestHash, &c.TargetID)

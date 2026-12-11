@@ -615,10 +615,9 @@ instead of the original result, or a duplicate append-only row:
 | Reopen request | original result (B23, claimed; 409 `reopen_request_pending` only for another caller's pending request) |
 | RunSubledgerControl | original result (B21, claimed; answered before anything is recomputed) |
 | VerifyTracePath | original result (B22, claimed: the first verdict) |
-| Mirror replay | header required but never stored |
+| Mirror replay | idempotent by reconciliation, no claim needed (B25) |
 
-`expected_version` is not implemented on any command. ACC-16's snapshot
-creates have no claim either (outside this survey).
+`expected_version` is not implemented on any command. ACC-16's two snapshot creates claim a key since B24.
 
 ### A12. Most ACC-06..18 domain events are not emitted — partially closed 2026-11-06
 
@@ -1337,3 +1336,17 @@ currency, and the platform has nothing to backfill it from.
   request as it stands now (for example APPROVED), the same way every other claimed command reloads its resource; (3) a different key
   while a request is pending is still the real 409, one pending request per period. Tests: `TestReopenRequestClaim_RetryReturnsTheOriginalRequest`
   (real Postgres: replay, replay after approval, conflict, one request, one event) and `TestRequestReopen_RetryUnderSameKeyReturnsTheOriginalRequest` (handler).
+- **B24. The ACC-16 snapshot creates claim an Idempotency-Key, and a snapshot read carries an explicit tenant filter (tracker ID-01;
+  migration `000031`).** A retry minted a second DRAFT snapshot. Both creates (plain and from-trial-balance) now require
+  `Idempotency-Key` under their own command names, so a key used for one is a conflict for the other. The key is checked before the
+  trial balance is recompiled, so a from-trial-balance retry returns the first draft even while general-ledger-svc is unreachable.
+  While here: `GetFinancialSnapshot` read by id alone and relied on row-level security, which the doctrine forbids (the service may
+  connect as a role that bypasses it); it now filters by tenant explicitly, and a test reads another tenant's snapshot through a
+  superuser pool and gets not-found. Tests: `TestFinancialSnapshotClaim_RetryReturnsTheFirstDraft` (real Postgres) and
+  `TestFinancialSnapshotCreates_RetryUnderSameKeyReturnsTheFirstDraft` (handler).
+- **B25. The period mirror replay is idempotent by reconciliation; no claim is added (tracker ID-01, closes A11's mirror row by analysis).**
+  `POST /v1/close/periods/{id}:mirror-to-period-service` resolves the period's current state in accounting-period-svc and sends only
+  the transitions that are missing, each with `expected_version` and its own downstream `Idempotency-Key` (`close-mirror-<ref>`). A
+  retry therefore finds the earlier transitions already applied and sends nothing for them, so storing the caller's key would replay
+  a result the reconciliation already reproduces. The header stays required (the platform contract) but is deliberately not stored.
+  If a reviewer wants a stored claim anyway, the target would be the period and the answer the resolution, as for StartSoftClose (B15).

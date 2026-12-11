@@ -40,6 +40,7 @@ type stubStore struct {
 	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
 	traceClaims         map[string][2]string // tracker ID-01, VerifyTracePath
 	reopenClaims        map[string][2]string // tracker ID-01, RequestReopen
+	snapshotClaims      map[string][3]string // tracker ID-01: key -> {command, request hash, snapshot id}
 	controlExceptions   map[string]*domain.ControlException // control_exception_id -> row
 	closeRequirements   []*domain.CloseRequirement
 	listRequirementsErr error
@@ -4481,4 +4482,42 @@ func (s *stubStore) ReplayReopenRequest(_ context.Context, key, hash string) (*d
 		return nil, domain.ErrIdempotencyKeyConflict
 	}
 	return s.findReopen(c[1]), nil
+}
+
+// Tracker ID-01: the claimed snapshot creates, mirroring the real store's rule (command + request must both match).
+func snapCmd(tb bool) string {
+	if tb {
+		return "tb"
+	}
+	return "plain"
+}
+
+func (s *stubStore) CreateFinancialSnapshotClaimed(ctx context.Context, snap *domain.FinancialSnapshot, tb bool, key, hash string) (bool, error) {
+	if s.snapshotClaims == nil {
+		s.snapshotClaims = map[string][3]string{}
+	}
+	if c, ok := s.snapshotClaims[key]; ok {
+		if c[0] != snapCmd(tb) || c[1] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		*snap = *s.snapshots[c[2]]
+		return true, nil
+	}
+	if err := s.CreateFinancialSnapshot(ctx, snap); err != nil {
+		return false, err
+	}
+	s.snapshotClaims[key] = [3]string{snapCmd(tb), hash, snap.SnapshotID}
+	return false, nil
+}
+
+func (s *stubStore) ReplayFinancialSnapshot(_ context.Context, tb bool, key, hash string) (*domain.FinancialSnapshot, error) {
+	c, ok := s.snapshotClaims[key]
+	if !ok {
+		return nil, nil
+	}
+	if c[0] != snapCmd(tb) || c[1] != hash {
+		return nil, domain.ErrIdempotencyKeyConflict
+	}
+	cp := *s.snapshots[c[2]]
+	return &cp, nil
 }

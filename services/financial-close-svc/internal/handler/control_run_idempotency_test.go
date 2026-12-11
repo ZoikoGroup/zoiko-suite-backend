@@ -123,3 +123,38 @@ func TestRequestReopen_RetryUnderSameKeyReturnsTheOriginalRequest(t *testing.T) 
 		t.Fatalf("no key: %d", rr.Code)
 	}
 }
+
+// Tracker ID-01 (A11): both ACC-16 snapshot creates claim their Idempotency-Key. A retry returns the first DRAFT; the
+// from-trial-balance retry is answered even while the ledger is unreachable; a key used for one create is a conflict for the other.
+func TestFinancialSnapshotCreates_RetryUnderSameKeyReturnsTheFirstDraft(t *testing.T) {
+	s := newStubStore()
+	cl := &stubClients{}
+	r := newRouter(s, &stubAuthZ{}, cl)
+
+	plain := domain.CreateFinancialSnapshotRequest{LegalEntityID: "le-1", Purpose: "board_pack", Content: `{"x":1}`}
+	a := doReqKeyed(r, http.MethodPost, "/v1/financial-snapshots/", plain, "preparer-1", testTenantID, "k-snap")
+	b := doReqKeyed(r, http.MethodPost, "/v1/financial-snapshots/", plain, "preparer-1", testTenantID, "k-snap")
+	var sa, sb domain.FinancialSnapshot
+	_ = json.NewDecoder(a.Body).Decode(&sa)
+	_ = json.NewDecoder(b.Body).Decode(&sb)
+	if a.Code != http.StatusCreated || b.Code != http.StatusOK || sa.SnapshotID != sb.SnapshotID || len(s.snapshots) != 1 {
+		t.Fatalf("plain: %d/%d %s/%s snapshots=%d", a.Code, b.Code, sa.SnapshotID, sb.SnapshotID, len(s.snapshots))
+	}
+
+	tb := domain.CreateFinancialSnapshotFromTrialBalanceRequest{LegalEntityID: "le-1", FiscalPeriod: "2026-01", Purpose: "month_end_close", Currency: "USD"}
+	if rr := doReqKeyed(r, http.MethodPost, "/v1/financial-snapshots/from-trial-balance", tb, "preparer-1", testTenantID, "k-snap"); rr.Code != http.StatusConflict {
+		t.Fatalf("a key used for the plain create is a conflict for the other: %d %s", rr.Code, rr.Body.String())
+	}
+	first := doReqKeyed(r, http.MethodPost, "/v1/financial-snapshots/from-trial-balance", tb, "preparer-1", testTenantID, "k-tb")
+	if first.Code != http.StatusCreated {
+		t.Fatalf("tb first: %d %s", first.Code, first.Body.String())
+	}
+	cl.trialBalDecimalErr = errors.New("general-ledger-svc unreachable")
+	retry := doReqKeyed(r, http.MethodPost, "/v1/financial-snapshots/from-trial-balance", tb, "preparer-1", testTenantID, "k-tb")
+	if retry.Code != http.StatusOK || len(s.snapshots) != 2 {
+		t.Fatalf("tb retry with the ledger down must return the first draft: %d %s (snapshots %d)", retry.Code, retry.Body.String(), len(s.snapshots))
+	}
+	if rr := doReqKeyed(r, http.MethodPost, "/v1/financial-snapshots/", plain, "preparer-1", testTenantID, ""); rr.Code != http.StatusBadRequest {
+		t.Fatalf("no key: %d", rr.Code)
+	}
+}

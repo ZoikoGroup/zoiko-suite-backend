@@ -173,3 +173,36 @@ func TestReopenRequestClaim_RetryReturnsTheOriginalRequest(t *testing.T) {
 		t.Fatalf("one reopen-requested event, got %d %v", n, err)
 	}
 }
+
+// Tracker ID-01 (A11): the snapshot creates' claim against a real Postgres, and GetFinancialSnapshot's explicit tenant filter.
+func TestFinancialSnapshotClaim_RetryReturnsTheFirstDraft(t *testing.T) {
+	pool, s, ctx, tenantID := newHardeningStore(t)
+	h := strings.Repeat("3", 64)
+	mk := func() *domain.FinancialSnapshot {
+		return &domain.FinancialSnapshot{SnapshotID: uuid.New().String(), TenantID: tenantID, LegalEntityID: "le-1", Purpose: "board_pack",
+			Content: `{"x":1}`, Status: domain.SnapshotStatusDraft, CreatedAt: time.Now().UTC(), CreatedByPrincipalID: "preparer-1"}
+	}
+	first := mk()
+	if replay, err := s.CreateFinancialSnapshotClaimed(ctx, first, false, "k-s", h); err != nil || replay {
+		t.Fatalf("first: %v %v", replay, err)
+	}
+	retry := mk()
+	if replay, err := s.CreateFinancialSnapshotClaimed(ctx, retry, false, "k-s", h); err != nil || !replay || retry.SnapshotID != first.SnapshotID {
+		t.Fatalf("retry: %v %v", replay, err)
+	}
+	if _, err := s.CreateFinancialSnapshotClaimed(ctx, mk(), true, "k-s", h); !errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+		t.Fatalf("the same key for the other create: %v", err)
+	}
+	if got, err := s.ReplayFinancialSnapshot(ctx, false, "k-s", h); err != nil || got == nil || got.SnapshotID != first.SnapshotID {
+		t.Fatalf("lookup: %+v %v", got, err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM financial_snapshots WHERE tenant_id = $1`, tenantID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("one snapshot, got %d %v", n, err)
+	}
+	// Another tenant cannot read it by id, even through a pool that bypasses row-level security.
+	other := svcmiddleware.WithTenant(context.Background(), uuid.NewString())
+	if _, err := s.GetFinancialSnapshot(other, first.SnapshotID); !errors.Is(err, domain.ErrFinancialSnapshotNotFound) {
+		t.Fatalf("cross-tenant read by id: %v", err)
+	}
+}
