@@ -37,6 +37,7 @@ type stubStore struct {
 	reopenRequests []*domain.ReopenRequest
 
 	controlRuns         []domain.SubledgerControlRun
+	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
 	controlExceptions   map[string]*domain.ControlException // control_exception_id -> row
 	closeRequirements   []*domain.CloseRequirement
 	listRequirementsErr error
@@ -4385,4 +4386,34 @@ type recordingAuthZ struct {
 
 func (a *recordingAuthZ) CheckAllowed(_ context.Context, principalID, legalEntityID, actionType string) error {
 	return a.onCheck(principalID, legalEntityID, actionType)
+}
+
+// Tracker ID-01: the claimed control-run create, mirroring the real store's rule (same key + same request = the original run).
+func (s *stubStore) CreateControlRunClaimed(ctx context.Context, run *domain.SubledgerControlRun, correlationID, actorID, key, hash string) (bool, error) {
+	if c, ok := s.controlRunClaims[key]; ok {
+		if c[0] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		*run = *s.findControlRun(c[1])
+		return true, nil
+	}
+	if err := s.CreateControlRun(ctx, run, correlationID, actorID); err != nil {
+		return false, err
+	}
+	if s.controlRunClaims == nil {
+		s.controlRunClaims = map[string][2]string{}
+	}
+	s.controlRunClaims[key] = [2]string{hash, run.ControlRunID}
+	return false, nil
+}
+
+func (s *stubStore) ReplayControlRun(_ context.Context, key, hash string) (*domain.SubledgerControlRun, error) {
+	c, ok := s.controlRunClaims[key]
+	if !ok {
+		return nil, nil
+	}
+	if c[0] != hash {
+		return nil, domain.ErrIdempotencyKeyConflict
+	}
+	return s.findControlRun(c[1]), nil
 }

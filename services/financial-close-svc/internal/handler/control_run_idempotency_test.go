@@ -1,0 +1,58 @@
+package handler_test
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"testing"
+
+	"zoiko.io/financial-close-svc/internal/domain"
+)
+
+// Tracker ID-01 (A11): RunSubledgerControl claims its Idempotency-Key. A retry returns the original run and appends nothing; the
+// same key with another request is a conflict; no key is refused.
+func TestRunSubledgerControl_RetryUnderSameKeyReturnsTheOriginalRun(t *testing.T) {
+	s := newStubStore()
+	cl := &stubClients{
+		controlAccountCodes: map[string]string{"AP_CONTROL": "2000-AP"},
+		apSubledgerTotal:    5000.00,
+		trialBalances:       map[string]float64{"2000-AP": 5000.00},
+	}
+	r := newRouter(s, &stubAuthZ{}, cl)
+	req := domain.RunSubledgerControlRequest{LegalEntityID: "le-1", FiscalPeriod: "2026-08", Subledger: "AP", ControlAccountMappingKey: "AP_CONTROL"}
+
+	first := doReqKeyed(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1", testTenantID, "key-1")
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first: %d %s", first.Code, first.Body.String())
+	}
+	var a domain.SubledgerControlRun
+	_ = json.NewDecoder(first.Body).Decode(&a)
+
+	// The ledger moved and the subledger service is unreachable now: the retry must still answer with what was recorded.
+	cl.trialBalErr = errors.New("general-ledger-svc unreachable")
+	cl.apSubledgerErr = errors.New("accounts-payable-svc unreachable")
+	retry := doReqKeyed(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1", testTenantID, "key-1")
+	if retry.Code != http.StatusOK {
+		t.Fatalf("retry: %d %s", retry.Code, retry.Body.String())
+	}
+	var b domain.SubledgerControlRun
+	_ = json.NewDecoder(retry.Body).Decode(&b)
+	if b.ControlRunID != a.ControlRunID || b.Status != "MATCHED" {
+		t.Fatalf("the retry must return the original run: %+v vs %+v", b, a)
+	}
+	if len(s.controlRuns) != 1 {
+		t.Fatalf("a retry must not append a second run, got %d", len(s.controlRuns))
+	}
+
+	other := req
+	other.FiscalPeriod = "2026-09"
+	if rr := doReqKeyed(r, http.MethodPost, "/v1/subledger-control/runs/", other, "principal-1", testTenantID, "key-1"); rr.Code != http.StatusConflict {
+		t.Fatalf("same key, different request: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := doReqKeyed(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1", testTenantID, ""); rr.Code != http.StatusBadRequest {
+		t.Fatalf("no key: %d %s", rr.Code, rr.Body.String())
+	}
+	if len(s.controlRuns) != 1 {
+		t.Fatalf("refused requests must not record runs, got %d", len(s.controlRuns))
+	}
+}

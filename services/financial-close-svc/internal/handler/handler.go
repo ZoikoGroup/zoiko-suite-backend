@@ -60,6 +60,9 @@ type Store interface {
 	// result — append-only, see migration 000004's doc comment.
 	// If the run's status is EXCEPTION, enqueues a period.subledger_control_exception event.
 	CreateControlRun(ctx context.Context, run *domain.SubledgerControlRun, correlationID, actorID string) error
+	// Tracker ID-01: the claimed variant RunSubledgerControl uses, and the pre-computation replay lookup.
+	CreateControlRunClaimed(ctx context.Context, run *domain.SubledgerControlRun, correlationID, actorID, idempotencyKey, requestHash string) (bool, error)
+	ReplayControlRun(ctx context.Context, idempotencyKey, requestHash string) (*domain.SubledgerControlRun, error)
 	ListControlRuns(ctx context.Context, legalEntityID, fiscalPeriod string) ([]domain.SubledgerControlRun, error)
 
 	// ACC-06 governance (migration 000025, SPEC_DEVIATIONS A1): the
@@ -1413,6 +1416,24 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tracker ID-01 (A11): a retry with the same Idempotency-Key and request returns the run the first attempt recorded, before
+	// anything is recomputed, so it neither appends a second run nor depends on the ledger/subledger services answering again.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(req)
+	if prior, err := h.store.ReplayControlRun(r.Context(), idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			h.log.Error("RunSubledgerControl: claim lookup failed", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	} else if prior != nil {
+		writeCreateResult(w, true, prior)
+		return
+	}
+
 	// DEPRECIATION_COMPLETENESS repurposes this run's own generic
 	// "actual total vs expected total, MATCHED/EXCEPTION" shape for a
 	// coverage check rather than a GL balance tie-out — the AST/INV/PRJ
@@ -1430,7 +1451,7 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 			h.writeSubledgerControlErr(w, err, "asset-management-svc")
 			return
 		}
-		h.recordAndRespondControlRun(w, r, correlationID, principalID, tenantID, req, "N/A (completeness check — no GL account)", float64(covered), float64(eligible))
+		h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, "N/A (completeness check — no GL account)", float64(covered), float64(eligible))
 		return
 	}
 
@@ -1451,7 +1472,7 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 			h.writeSubledgerControlErr(w, err, "inventory-management-svc")
 			return
 		}
-		h.recordAndRespondControlRun(w, r, correlationID, principalID, tenantID, req, "N/A (integrity check — no GL account)", float64(negativeCount), 0)
+		h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, "N/A (integrity check — no GL account)", float64(negativeCount), 0)
 		return
 	}
 
@@ -1465,7 +1486,7 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 			h.writeSubledgerControlErr(w, err, "inventory-management-svc")
 			return
 		}
-		h.recordAndRespondControlRun(w, r, correlationID, principalID, tenantID, req, "N/A (integrity check — no GL account)", float64(unapprovedCount), 0)
+		h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, "N/A (integrity check — no GL account)", float64(unapprovedCount), 0)
 		return
 	}
 
@@ -1520,7 +1541,7 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.recordAndRespondControlRun(w, r, correlationID, principalID, tenantID, req, controlAccountCode, subledgerTotal, glBalance)
+	h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, controlAccountCode, subledgerTotal, glBalance)
 }
 
 // recordAndRespondControlRun is the shared tail every subledger type
@@ -1528,7 +1549,7 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 // exception if one occurred, respond. Factored out once
 // DEPRECIATION_COMPLETENESS needed to reach this same tail without the
 // GL-comparison steps above it.
-func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Request, correlationID, principalID, tenantID string, req domain.RunSubledgerControlRequest, controlAccountCode string, subledgerTotal, glBalance float64) {
+func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Request, idemKey, idemFP, correlationID, principalID, tenantID string, req domain.RunSubledgerControlRequest, controlAccountCode string, subledgerTotal, glBalance float64) {
 	difference := subledgerTotal - glBalance
 	status := "MATCHED"
 	if difference > matchToleranceAmount || difference < -matchToleranceAmount {
@@ -1551,13 +1572,17 @@ func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Requ
 		RunByPrincipalID:       principalID,
 	}
 
-	if err := h.store.CreateControlRun(r.Context(), run, correlationID, principalID); err != nil {
+	replay, err := h.store.CreateControlRunClaimed(r.Context(), run, correlationID, principalID, idemKey, idemFP)
+	if err != nil {
+		if writeClaimErr(w, err) {
+			return
+		}
 		h.log.Error("failed to record subledger control run", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, run)
+	writeCreateResult(w, replay, run)
 }
 
 // ── GET /v1/subledger-control/runs ────────────────────────────────────────────────

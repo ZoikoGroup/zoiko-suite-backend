@@ -54,6 +54,9 @@ const (
 	// not — see the SPEC_DEVIATIONS note on why.
 	CommandStartSoftClose   = "StartSoftClose"
 	CommandEnterCloseReview = "EnterCloseReview"
+
+	// ACC-06 RunSubledgerControl (tracker ID-01, migration 000028): a retry must return the original run, not append a second one.
+	CommandRunSubledgerControl = "RunSubledgerControl"
 )
 
 // claimTarget is the command_idempotency column naming what a command
@@ -67,6 +70,7 @@ const (
 	targetAllocationRule     claimTarget = "allocation_rule_version_id"
 	targetFXRevaluationRun   claimTarget = "fx_revaluation_run_id"
 	targetFiscalPeriod       claimTarget = "fiscal_period_id"
+	targetControlRun         claimTarget = "subledger_control_run_id"
 )
 
 // commandClaim is one command_idempotency row.
@@ -82,7 +86,7 @@ func lookupCommandClaim(ctx context.Context, tx pgx.Tx, tenantID, idempotencyKey
 		SELECT command, request_hash,
 		       COALESCE(accrual_schedule_id, prepayment_schedule_id,
 		                allocation_rule_version_id, fx_revaluation_run_id,
-		                migration_batch_id, fiscal_period_id)::text
+		                migration_batch_id, fiscal_period_id, subledger_control_run_id)::text
 		FROM command_idempotency
 		WHERE tenant_id = $1 AND idempotency_key = $2
 	`, tenantID, idempotencyKey).Scan(&c.Command, &c.RequestHash, &c.TargetID)
@@ -213,4 +217,45 @@ func (s *PgStore) transitionWithClaim(ctx context.Context, idempotencyKey, comma
 func isUniqueViolation(err error, name string) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23505" && (name == "" || pgErr.ConstraintName == name)
+}
+
+// CreateControlRunClaimed records a subledger control run under the caller's Idempotency-Key (tracker ID-01): the first use inserts the
+// run (and its exception event, if any) and the claim in one transaction; a retry with the same key and request returns the run the
+// first use recorded, appending nothing. replay reports which happened; on a replay *run is overwritten with the stored run.
+func (s *PgStore) CreateControlRunClaimed(ctx context.Context, run *domain.SubledgerControlRun, correlationID, actorID, idempotencyKey, requestHash string) (bool, error) {
+	return s.createWithClaim(ctx, idempotencyKey, CommandRunSubledgerControl, requestHash, targetControlRun, run.ControlRunID,
+		func(tx pgx.Tx) error { return s.insertControlRun(ctx, tx, run, correlationID, actorID) },
+		func(tx pgx.Tx, id string) error {
+			got, err := scanSubledgerControlRun(tx.QueryRow(ctx, `SELECT `+subledgerControlRunColumns+`
+				FROM subledger_control_runs WHERE tenant_id = $1 AND control_run_id = $2`, svcmiddleware.TenantFromContext(ctx), id))
+			if err != nil {
+				return err
+			}
+			*run = *got
+			return nil
+		})
+}
+
+// ReplayControlRun answers a RunSubledgerControl retry BEFORE the handler recomputes anything: the stored run when the key was already
+// used for the same request (so a retry does not depend on the ledger and subledger services being reachable again), nil when the key
+// is unused, and ErrIdempotencyKeyConflict when it was used for something else.
+func (s *PgStore) ReplayControlRun(ctx context.Context, idempotencyKey, requestHash string) (*domain.SubledgerControlRun, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return nil, domain.ErrIdentityMissing
+	}
+	var out *domain.SubledgerControlRun
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		claim, err := lookupCommandClaim(ctx, tx, tenantID, idempotencyKey)
+		if err != nil || claim == nil {
+			return err
+		}
+		if claim.Command != CommandRunSubledgerControl || claim.RequestHash != requestHash {
+			return fmt.Errorf("%w: key %q was used for %s", domain.ErrIdempotencyKeyConflict, idempotencyKey, claim.Command)
+		}
+		out, err = scanSubledgerControlRun(tx.QueryRow(ctx, `SELECT `+subledgerControlRunColumns+`
+			FROM subledger_control_runs WHERE tenant_id = $1 AND control_run_id = $2`, tenantID, claim.TargetID))
+		return err
+	})
+	return out, mapPgError(err)
 }

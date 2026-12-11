@@ -505,7 +505,14 @@ func (s *PgStore) CreateControlRun(ctx context.Context, run *domain.SubledgerCon
 		return domain.ErrIdentityMissing
 	}
 
-	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return s.insertControlRun(ctx, tx, run, correlationID, actorID) })
+}
+
+// insertControlRun writes one control run (and, for an EXCEPTION, its event and open exception) in tx. Shared by CreateControlRun and
+// the claimed CreateControlRunClaimed.
+func (s *PgStore) insertControlRun(ctx context.Context, tx pgx.Tx, run *domain.SubledgerControlRun, correlationID, actorID string) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	{
 		_, err := tx.Exec(ctx, `
 			INSERT INTO subledger_control_runs (
 				control_run_id, tenant_id, legal_entity_id, fiscal_period, subledger,
@@ -548,7 +555,7 @@ func (s *PgStore) CreateControlRun(ctx context.Context, run *domain.SubledgerCon
 			}
 		}
 		return nil
-	})
+	}
 }
 
 const subledgerControlRunColumns = `

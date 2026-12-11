@@ -112,7 +112,7 @@ would bake the error into the new code.
 
 | ID | Source | Issue | Status | Commit / note |
 |---|---|---|---|---|
-| ID-01 | financial-close-svc#A11 | `Idempotency-Key` and `expected_version` coverage on ACC-06…18 commands is partial. | Not Started | |
+| ID-01 | financial-close-svc#A11 | `Idempotency-Key` and `expected_version` coverage on ACC-06…18 commands is partial. | In Progress | 2026-12-11: RunSubledgerControl claims its key (B21, migration `000028`): a retry returns the recorded run before anything is recomputed, and appends no second run, exception or event. Remaining, one commit each: VerifyTracePath, mirror replay, reopen request, ACC-16 snapshot creates, then `expected_version` on the stateful commands. HardClose/Reclose stay excluded (B15) until the kernel-seal boundary is designed. |
 | ID-02 | consolidation-svc#A14 | `Idempotency-Key` is done. `expected_version` (optimistic concurrency) is still missing. | Not Started | |
 | ID-03 | intercompany-accounting-svc#A10 | `Idempotency-Key` is done. `expected_version` on lifecycle commands is still missing. | Not Started | |
 | ID-04 | — | Sweep every Phase 3 service for state-changing routes with no idempotency handling. List them here as new rows. | Not Started | |
@@ -296,3 +296,4 @@ Found while mapping the payment workflow (2026-12-05). `payment-initiation-adapt
 | 2026-12-11 | D7 completed (BR-13, B67): scheduled archiver (named tenants, copy-only, 30-day minimum), legal-hold/verification/statistics routes with a new BANKREC_IDEMPOTENCY_ADMIN permission; still no purge. |
 | 2026-12-11 | XC-11 started: banking-connector-svc added to the CI matrix with an embedded-Postgres integration step. Six finance services remain out of CI. |
 | 2026-12-11 | XC-11 Done: the six remaining finance services are in CI, the payment services' DB tests now run against their own migrations. Stage 0 also added the D5 Banking-to-AR wire contract (banking test pins the emitted shape to checked-in examples; AR test consumes them). |
+| 2026-12-11 | Stage 1 started. ID-01 In Progress: financial-close RunSubledgerControl claims its Idempotency-Key (B21). |

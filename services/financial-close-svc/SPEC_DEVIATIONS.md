@@ -613,7 +613,7 @@ instead of the original result, or a duplicate append-only row:
 | Period soft-close / close-review | original result (B15, claimed) |
 | Period hard-close / reclose | 422 `period_already_locked` if already at the target state (corrected from this table's prior "200 with current state" claim, which did not match the code; not claimed this pass — see B15) |
 | Reopen request | 409 `reopen_request_pending` |
-| RunSubledgerControl | a second append-only run |
+| RunSubledgerControl | original result (B21, claimed; answered before anything is recomputed) |
 | VerifyTracePath | a second verification record |
 | Mirror replay | header required but never stored |
 
@@ -1307,3 +1307,18 @@ currency, and the platform has nothing to backfill it from.
   `bank_reconciliation_amendment_pending` / `bank_reconciliation_review_required` and withholds the account from reliance proofs, so close
   fails closed even when a later day's certificate exists. Absent fields (older bank-reconciliation-svc) read as false, i.e. no new blocker.
   Not built: reading the effective-certificate pointer itself. Tests: `TestClose_AmendmentPendingBlocks`, `TestClose_ReviewRequiredBlocks`.
+- **B21. RunSubledgerControl claims an Idempotency-Key (tracker ID-01, closes A11's RunSubledgerControl row; migration `000028`).**
+  A retry after a lost response appended a second control run, so a period's control evidence could show two runs (and, for an
+  EXCEPTION, two open exceptions and two `subledger-control-exception` events) for one act. The command now requires `Idempotency-Key`
+  (400 `idempotency_key_required`). Interpretations a reviewer may reverse: (1) the key is checked BEFORE the subledger total and trial
+  balance are recomputed (`ReplayControlRun`), so a retry returns the recorded run (200) even when general-ledger-svc or the subledger
+  service is unreachable at retry time, and the answer is the original finding, not a recomputation; (2) the run, its exception and its
+  event are written with the claim in one transaction (`CreateControlRunClaimed`, the house `createWithClaim`), so concurrent first
+  attempts with one key record one run; (3) the same key with another request body is 409 `idempotency_key_conflict`; (4) the request
+  fingerprint is the decoded request re-encoded, as for every other claimed command. No external caller of the route exists in the
+  repository (checked: no service or console page calls it), so requiring the key breaks nobody. Still open from A11: VerifyTracePath,
+  the mirror replay header, the reopen request, HardClose/Reclose (deliberately excluded, see B15), ACC-16 snapshot creates, and
+  `expected_version` on every stateful command. Tests: `internal/store/control_run_idempotency_test.go` (real Postgres: replay returns
+  the stored run, one run, one exception and one event; other request and no key refused; six concurrent attempts under one key record
+  one run; another tenant does not see the claim), `internal/handler/control_run_idempotency_test.go` (retry answered while both
+  dependencies fail, conflict, no key), with mutations of the pre-computation replay and the conflict check caught.

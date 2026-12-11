@@ -1,0 +1,97 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"go.uber.org/zap"
+
+	"zoiko.io/financial-close-svc/internal/domain"
+	svcmiddleware "zoiko.io/financial-close-svc/internal/middleware"
+	"zoiko.io/financial-close-svc/internal/store"
+)
+
+// Tracker ID-01 (A11), against a real Postgres: RunSubledgerControl's claim. A retry returns the original run and appends nothing
+// (no second run, no second exception, no second exception event); a different request under the same key is a conflict; concurrent
+// first attempts with one key record exactly one run.
+func TestControlRunClaim_RetryReplaysAndAppendsNothing(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.New(pool, zap.NewNop(), store.WithEventRegion("uk"))
+	tenant := uuid.NewString()
+	ctx := svcmiddleware.WithTenant(context.Background(), tenant)
+	entity := uuid.NewString() // control_exceptions holds legal_entity_id as UUID
+	mk := func() *domain.SubledgerControlRun {
+		return &domain.SubledgerControlRun{ControlRunID: uuid.NewString(), TenantID: tenant, LegalEntityID: entity, FiscalPeriod: "2026-10",
+			Subledger: "AP", ControlAccountCode: "2000", SubledgerTotalAmount: 100, GLControlBalanceAmount: 90, DifferenceAmount: 10,
+			Status: "EXCEPTION", RunAt: time.Now().UTC(), RunByPrincipalID: "controller-1"}
+	}
+	count := func(sql string) int {
+		var n int
+		if err := pool.QueryRow(ctx, sql, tenant).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	h1, h2, hOther := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64) // request_hash is a sha256 hex (CHAR(64))
+	if got, err := s.ReplayControlRun(ctx, "k1", h1); err != nil || got != nil {
+		t.Fatalf("an unused key replays nothing: %v %v", got, err)
+	}
+	first := mk()
+	replay, err := s.CreateControlRunClaimed(ctx, first, "c1", "controller-1", "k1", h1)
+	if err != nil || replay {
+		t.Fatalf("first: %v %v", replay, err)
+	}
+	second := mk() // the retry computes a new id; the stored one must win
+	replay, err = s.CreateControlRunClaimed(ctx, second, "c1", "controller-1", "k1", h1)
+	if err != nil || !replay || second.ControlRunID != first.ControlRunID {
+		t.Fatalf("retry: replay=%v err=%v id=%s want %s", replay, err, second.ControlRunID, first.ControlRunID)
+	}
+	if got, err := s.ReplayControlRun(ctx, "k1", h1); err != nil || got == nil || got.ControlRunID != first.ControlRunID {
+		t.Fatalf("lookup: %+v %v", got, err)
+	}
+	if n := count(`SELECT count(*) FROM subledger_control_runs WHERE tenant_id = $1`); n != 1 {
+		t.Fatalf("one run, got %d", n)
+	}
+	if n := count(`SELECT count(*) FROM control_exceptions WHERE tenant_id::text = $1`); n != 1 {
+		t.Fatalf("one exception, got %d", n)
+	}
+	if n := count(`SELECT count(*) FROM eventing_outbox WHERE tenant_id::text = $1 AND event_type LIKE '%subledger-control-exception'`); n != 1 {
+		t.Fatalf("one exception event, got %d", n)
+	}
+
+	if _, err := s.CreateControlRunClaimed(ctx, mk(), "c1", "controller-1", "k1", hOther); !errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+		t.Fatalf("same key, other request: %v", err)
+	}
+	if _, err := s.ReplayControlRun(ctx, "k1", hOther); !errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+		t.Fatalf("lookup with other request: %v", err)
+	}
+	if _, err := s.CreateControlRunClaimed(ctx, mk(), "c1", "controller-1", "", h1); !errors.Is(err, domain.ErrIdempotencyKeyRequired) {
+		t.Fatalf("no key: %v", err)
+	}
+
+	// Concurrent first attempts with one fresh key: exactly one run.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = s.CreateControlRunClaimed(ctx, mk(), "c2", "controller-1", "k2", h2)
+		}()
+	}
+	wg.Wait()
+	if n := count(`SELECT count(*) FROM subledger_control_runs WHERE tenant_id = $1`); n != 2 {
+		t.Fatalf("concurrent attempts under one key must record one run (2 in total), got %d", n)
+	}
+
+	// Another tenant's key with the same text is its own.
+	other := svcmiddleware.WithTenant(context.Background(), uuid.NewString())
+	if got, err := s.ReplayControlRun(other, "k1", h1); err != nil || got != nil {
+		t.Fatalf("another tenant must not see this claim: %v %v", got, err)
+	}
+}
