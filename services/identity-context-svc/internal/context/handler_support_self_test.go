@@ -18,6 +18,7 @@ import (
 	"zoiko.io/identity-envelope/apicontract"
 	identityctx "zoiko.io/identity-context-svc/internal/context"
 	"zoiko.io/identity-context-svc/internal/domain"
+	"zoiko.io/identity-context-svc/internal/ratelimit"
 	"zoiko.io/identity-context-svc/internal/store"
 )
 
@@ -228,4 +229,41 @@ func TestMeSupport_ListNamesTheSubjectAndHelper(t *testing.T) {
 	require.Len(t, list.Items, 1)
 	assert.Equal(t, "Alice Person", list.Items[0]["subject_name"])
 	assert.Equal(t, "Helen Helper", list.Items[0]["helper_name"])
+}
+
+// Final review (11 Dec 2026): every self-service request streams a HIGH
+// alert and lands in the approvers' queue, so asking is throttled like the
+// other self-service routes.
+func TestMeSupport_CreateIsThrottled(t *testing.T) {
+	fx := newMFAFixture(t)
+	fx.store.principals[supportHelper] = &domain.Principal{PrincipalID: supportHelper, TenantID: mfaTenant,
+		PrincipalType: domain.PrincipalTypeHuman, Status: domain.PrincipalStatusActive}
+	lim := ratelimit.New(ratelimit.NewMemoryCounter(), ratelimit.Limits{AttemptsPerIPPerMinute: 2,
+		FailuresPerIP: 100, FailuresPerTenant: 100, FailureWindow: time.Minute}, nil)
+	r := chi.NewRouter()
+	identityctx.RegisterRoutes(r, identityctx.NewHandler(nil, nil, nil, nil, agentsOnlyHelper(), zap.NewNop()).
+		WithMFA(fx.svc).WithSupport(newSupportFixture().build()).WithLoginThrottle(lim, nil))
+	var last int
+	for i := 0; i < 3; i++ {
+		w := mfaDo(r, http.MethodPost, "/v1/me/support-requests", fx.session(alice, time.Duration(i+1)*time.Minute, true), nil, selfBody(supportHelper))
+		last = w.Code
+	}
+	assert.Equal(t, http.StatusTooManyRequests, last)
+}
+
+// Final review: a helper whose support agent role was removed after the
+// request is not approved into someone's records.
+func TestApprove_SelfServiceHelperMustStillBeAnAgent(t *testing.T) {
+	m := newMeSupport(t, agentsOnlyHelper())
+	id := m.create(t, alice)["support_context_id"].(string)
+
+	r := chi.NewRouter()
+	sup := &supportFixture{store: m.store, sod: &clearSoD{}}
+	identityctx.RegisterRoutes(r, identityctx.NewHandler(nil, nil, nil, nil, supportAuthz{agents: map[string]bool{}}, zap.NewNop()).WithSupport(sup.build()))
+	w := mfaDo(r, http.MethodPost, "/v1/context/support/"+id+"/approve", "", map[string]string{
+		"X-Tenant-Id": mfaTenant, "X-Principal-Id": admin, "X-Correlation-ID": "c", "If-Match": `"v1"`,
+	}, nil)
+	assert.Equal(t, http.StatusUnprocessableEntity, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "support_helper_not_eligible")
+	assert.Equal(t, domain.SupportPendingApproval, m.store.contexts[id].ApprovalStatus)
 }

@@ -328,6 +328,21 @@ func (h *Handler) ApproveSupportContext(w http.ResponseWriter, r *http.Request) 
 			"only the named approver may approve")
 		return
 	}
+	// A self-service request's helper must still be a support agent: the role
+	// may have been removed since the person asked.
+	if sc.SubjectPrincipalID != nil && *sc.SubjectPrincipalID == sc.RequestedByPrincipalID {
+		agent, err := h.isSupportAgent(r, sc.SupportPrincipalID, tenantID)
+		if err != nil {
+			writeCoded(w, r, http.StatusServiceUnavailable, domain.ErrCodeUpstreamUnavailable,
+				"could not check whether the helper is still a support agent")
+			return
+		}
+		if !agent {
+			writeCoded(w, r, http.StatusUnprocessableEntity, "support_helper_not_eligible",
+				"the helper is no longer a support agent; the person must ask again")
+			return
+		}
+	}
 	if !h.requireIfMatch(w, r, sc.RecordVersion) {
 		return
 	}

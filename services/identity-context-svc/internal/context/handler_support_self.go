@@ -54,6 +54,10 @@ func (h *Handler) RequestSupportForMe(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Each request streams a HIGH alert and lands in the approvers' queue.
+	if _, ok := h.throttle(w, r, "support_request_self", c.Principal.TenantID); !ok {
+		return
+	}
 	var req SelfSupportRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid request body")

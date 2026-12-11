@@ -3282,6 +3282,12 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
           description: Already approved (BREAK_GLASS_REQUIRED), the approval window lapsed (BREAK_GLASS_EXPIRED), or a GOV-04 conflict (SOD_CONFLICT).
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "`support_helper_not_eligible`: a self-service request's helper no longer holds IDENTITY_SUPPORT_SESSION_WORK (11 Dec 2026)."
         "503":
           content:
             application/problem+json:
@@ -4013,6 +4019,12 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
           description: "`support_helper_not_eligible`: the helper is not a support agent"
+        "429":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "`too_many_attempts`: asking is throttled per client address; see Retry-After"
         "503":
           content:
             application/problem+json:
