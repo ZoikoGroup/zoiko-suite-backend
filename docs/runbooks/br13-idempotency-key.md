@@ -84,6 +84,27 @@ Policy is "no purge now": the service never deletes a claim. The archive exists 
   as metrics.
 Nobody calls these on a schedule yet; the Retention owner sets the hot interval, hold authority and jurisdiction schedules.
 
+### Scheduled archiving, holds over HTTP, verification and figures (2026-12-11, B67, access-control `000070`)
+
+All default off; none deletes anything.
+
+- **Scheduled archiver.** `BANKREC_IDEMPOTENCY_ARCHIVE_TENANTS=<uuid>,<uuid>` starts it for exactly those tenants (the table is
+  row-level secured, so the service cannot discover tenants, and archiving a tenant nobody named would be a guess; a value that is
+  not a UUID stops startup). `BANKREC_IDEMPOTENCY_ARCHIVE_INTERVAL` (default `24h`), `BANKREC_IDEMPOTENCY_ARCHIVE_AGE` (default
+  `720h`; clamped UP to the 30-day minimum, never below) and `BANKREC_IDEMPOTENCY_ARCHIVE_BATCH` (default `1000`). Each pass per
+  tenant: archive in batches until a short one, verify the archive against the hot claims, read the figures, log one line
+  (`archived`, `hot`, `archived_total`, `unfinished`, `holds`, `hot_bytes`, `archive_bytes`, `oldest_unarchived`). A failure for one tenant never stops
+  another's. **Alert on the log lines "idempotency archive DIFFERS from the hot claims" (no purge may ever be approved while that
+  stands) and "pass failed", and on `unfinished` above zero.**
+- **Administration routes** (`BANKREC_IDEMPOTENCY_ADMIN=true`, permission `BANKREC_IDEMPOTENCY_ADMIN` on the named legal entity,
+  registered by access-control `000070`, no role created): `POST /v1/idempotency-admin/legal-holds {legal_entity_id, route_template?, reason}`
+  (201 `hold_id`; reason required), `POST .../legal-holds/{hold_id}/release {legal_entity_id}` (404 for an unknown, other tenant's or already
+  released hold), `GET .../stats?legal_entity_id=` (counts, archive lag, unfinished claims, holds, bytes), `GET .../archive-verification?legal_entity_id=&limit=`
+  (`clean`, and the keys that differ). With the flag off they answer 404.
+- Still not built: a purge (none is approved), a restore rehearsal beyond the digest verification, payload minimisation or encryption,
+  jurisdiction schedules and the hot interval (the Retention owner's and Legal/Privacy's), metrics export (the figures are logged and
+  served by the stats route; the service has no metrics infrastructure).
+
 ## With expected-version (If-Match)
 
 Idempotency is evaluated first (ZS-API-001 §5): a retry of a completed command returns the original result even if its

@@ -25,6 +25,7 @@ import (
 	"github.com/exaring/otelpgx"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -43,6 +44,7 @@ import (
 	"zoiko.io/bank-reconciliation-svc/internal/events"
 	"zoiko.io/bank-reconciliation-svc/internal/handler"
 	"zoiko.io/bank-reconciliation-svc/internal/health"
+	"zoiko.io/bank-reconciliation-svc/internal/idemarchive"
 	"zoiko.io/bank-reconciliation-svc/internal/identity"
 	"zoiko.io/bank-reconciliation-svc/internal/ledger"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
@@ -266,6 +268,17 @@ func main() {
 			// BR-04e: stable financial identity; the payment aliases are read-only from payment-status-svc.
 			WithIdentity(pgStore, identity.NewHTTPSource(cfg.PaymentStatusServiceURL))
 	}
+	if cfg.IdempotencyAdmin {
+		h.WithIdempotencyAdmin(pgStore) // D7: legal holds, archive verification, retention figures; never deletes
+	}
+	// D7: scheduled archiving of completed claims for the named tenants (copies only; 30-day minimum enforced by the store).
+	for _, t := range cfg.IdempotencyArchiveTenants {
+		if _, err := uuid.Parse(t); err != nil {
+			log.Fatal("BANKREC_IDEMPOTENCY_ARCHIVE_TENANTS holds a value that is not a UUID", zap.String("value", t))
+		}
+	}
+	go idemarchive.Run(relayCtx, pgStore, idemarchive.Config{Tenants: cfg.IdempotencyArchiveTenants, Interval: cfg.IdempotencyArchiveInterval,
+		Age: cfg.IdempotencyArchiveAge, Batch: cfg.IdempotencyArchiveBatch}, log)
 	if cfg.GovernedSupersede {
 		// BR-17h (CTO directive D3): execution needs the close service's single-use period grant, consumed over HTTP. It
 		// fails closed (503) when the close service is unreachable, has the grant routes off, or refuses.

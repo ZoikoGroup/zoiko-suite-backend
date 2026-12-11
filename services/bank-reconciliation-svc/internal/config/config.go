@@ -97,6 +97,18 @@ type Config struct {
 	// IdempotencyArchiveLookup is BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP (CTO directive D7): an old-key retry whose hot row is
 	// missing consults the archive instead of re-executing. Off by default: nothing is purged, so the hot table answers.
 	IdempotencyArchiveLookup bool
+	// IdempotencyAdmin is BANKREC_IDEMPOTENCY_ADMIN (CTO directive D7): enables the legal-hold, archive-verification and statistics
+	// routes under /v1/idempotency-admin (permission BANKREC_IDEMPOTENCY_ADMIN). Default false. They never delete anything.
+	IdempotencyAdmin bool
+	// IdempotencyArchiveTenants is BANKREC_IDEMPOTENCY_ARCHIVE_TENANTS (comma-separated tenant UUIDs): the scheduled archiver runs
+	// only for these (the table is row-level secured, so tenants cannot be discovered). Empty = no scheduled archiving.
+	// IdempotencyArchiveInterval (BANKREC_IDEMPOTENCY_ARCHIVE_INTERVAL, default 24h), IdempotencyArchiveAge
+	// (BANKREC_IDEMPOTENCY_ARCHIVE_AGE, default 720h; never below the 30-day minimum) and IdempotencyArchiveBatch
+	// (BANKREC_IDEMPOTENCY_ARCHIVE_BATCH, default 1000). The archiver only copies; nothing is ever purged.
+	IdempotencyArchiveTenants  []string
+	IdempotencyArchiveInterval time.Duration
+	IdempotencyArchiveAge      time.Duration
+	IdempotencyArchiveBatch    int
 	// ServicePrincipalID is BANKREC_SERVICE_PRINCIPAL_ID: the identity this service presents to financial-close-svc when it
 	// consumes a period reperform grant. financial-close-svc must authorize it for PERIOD_REPERFORM_GRANT_CONSUME.
 	ServicePrincipalID string
@@ -199,29 +211,52 @@ func Load() (*Config, error) {
 			PaymentStatusEventsTopic: env("PAYMENT_STATUS_EVENTS_TOPIC", "zoiko.payment-status.events"),
 			ConflictConsumerGroupID:  env("CONFLICT_CONSUMER_GROUP_ID", "bank-reconciliation-svc-evidence-conflicts"),
 		},
-		AuthZServiceURL:           env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
-		AuthzMTLSEnabled:          env("AUTHZ_MTLS_ENABLED", "false") == "true",
-		AuthzMTLSURL:              env("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
-		MTLSManagementServiceURL:  env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
-		LedgerServiceURL:          env("LEDGER_SERVICE_URL", "http://general-ledger-svc:8098"),
-		TreasuryServiceURL:        env("TREASURY_SERVICE_URL", "http://treasury-svc:8103"),
-		PaymentStatusServiceURL:   env("PAYMENT_STATUS_SERVICE_URL", "http://payment-status-svc:8163"),
-		BankSideSource:            bankSide,
-		BankingConnectorURL:       env("BANKING_CONNECTOR_URL", "http://banking-connector-svc:8145"),
-		CloseServiceURL:           env("CLOSE_SERVICE_URL", "http://financial-close-svc:8104"),
-		FinancialControlURL:       env("FINANCIAL_CONTROL_SERVICE_URL", "http://financial-control-svc:8171"),
-		MatchingEnginePrincipalID: env("MATCHING_ENGINE_PRINCIPAL_ID", "service:bank-reconciliation-svc:matching-engine"),
-		RequireCertFingerprint:    env("BANKREC_REQUIRE_CERT_FINGERPRINT", "false") == "true",
-		GovernedSupersede:         env("BANKREC_RUN_SUPERSEDE_GOVERNED", "false") == "true",
-		MatchingEngine:            env("BANKREC_MATCHING_ENGINE", "false") == "true",
-		RequirePredecessorChain:   env("BANKREC_REQUIRE_PREDECESSOR_CHAIN", "false") == "true",
-		IdempotencyArchiveLookup:  env("BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP", "false") == "true",
-		ServicePrincipalID:        env("BANKREC_SERVICE_PRINCIPAL_ID", "bank-reconciliation-svc"),
-		LegacyCompleteMode:        legacyMode,
-		LegacyDeprecationAt:       legacyDeprecatedAt,
-		OTELExporterEndpoint:      env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
-		EventResidencyRegion:      region,
+		AuthZServiceURL:            env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
+		AuthzMTLSEnabled:           env("AUTHZ_MTLS_ENABLED", "false") == "true",
+		AuthzMTLSURL:               env("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
+		MTLSManagementServiceURL:   env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
+		LedgerServiceURL:           env("LEDGER_SERVICE_URL", "http://general-ledger-svc:8098"),
+		TreasuryServiceURL:         env("TREASURY_SERVICE_URL", "http://treasury-svc:8103"),
+		PaymentStatusServiceURL:    env("PAYMENT_STATUS_SERVICE_URL", "http://payment-status-svc:8163"),
+		BankSideSource:             bankSide,
+		BankingConnectorURL:        env("BANKING_CONNECTOR_URL", "http://banking-connector-svc:8145"),
+		CloseServiceURL:            env("CLOSE_SERVICE_URL", "http://financial-close-svc:8104"),
+		FinancialControlURL:        env("FINANCIAL_CONTROL_SERVICE_URL", "http://financial-control-svc:8171"),
+		MatchingEnginePrincipalID:  env("MATCHING_ENGINE_PRINCIPAL_ID", "service:bank-reconciliation-svc:matching-engine"),
+		RequireCertFingerprint:     env("BANKREC_REQUIRE_CERT_FINGERPRINT", "false") == "true",
+		GovernedSupersede:          env("BANKREC_RUN_SUPERSEDE_GOVERNED", "false") == "true",
+		MatchingEngine:             env("BANKREC_MATCHING_ENGINE", "false") == "true",
+		RequirePredecessorChain:    env("BANKREC_REQUIRE_PREDECESSOR_CHAIN", "false") == "true",
+		IdempotencyArchiveLookup:   env("BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP", "false") == "true",
+		IdempotencyAdmin:           env("BANKREC_IDEMPOTENCY_ADMIN", "false") == "true",
+		IdempotencyArchiveTenants:  splitList(env("BANKREC_IDEMPOTENCY_ARCHIVE_TENANTS", "")),
+		IdempotencyArchiveInterval: envDuration("BANKREC_IDEMPOTENCY_ARCHIVE_INTERVAL", 24*time.Hour),
+		IdempotencyArchiveAge:      envDuration("BANKREC_IDEMPOTENCY_ARCHIVE_AGE", 720*time.Hour),
+		IdempotencyArchiveBatch:    envInt("BANKREC_IDEMPOTENCY_ARCHIVE_BATCH", 1000),
+		ServicePrincipalID:         env("BANKREC_SERVICE_PRINCIPAL_ID", "bank-reconciliation-svc"),
+		LegacyCompleteMode:         legacyMode,
+		LegacyDeprecationAt:        legacyDeprecatedAt,
+		OTELExporterEndpoint:       env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
+		EventResidencyRegion:       region,
 	}, nil
+}
+
+// splitList parses a comma-separated list, dropping blanks.
+func splitList(v string) []string {
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func envDuration(key string, def time.Duration) time.Duration {
+	if d, err := time.ParseDuration(os.Getenv(key)); err == nil && d > 0 {
+		return d
+	}
+	return def
 }
 
 func env(key, def string) string {

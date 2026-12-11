@@ -165,7 +165,9 @@ type Handler struct {
 	// supersession / periodAuth: BR-17h governed supersession (WithGovernedSupersession); nil = feature off.
 	supersession SupersessionStore
 	periodAuth   domain.PeriodAuthorizer
-	log          *zap.Logger
+	// idemAdmin: D7 idempotency administration (WithIdempotencyAdmin); nil = routes answer 404.
+	idemAdmin IdempotencyAdminStore
+	log       *zap.Logger
 }
 
 func New(store Store, authz AuthZClient, ledgerClient ledger.Client, bankingClient banking.Client, closeClient close.Client, log *zap.Logger) *Handler {
@@ -268,6 +270,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/", h.idempotent(h.CreatePolicy))
 		r.Get("/current", h.GetCurrentPolicy)
 	})
+
+	registerIdempotencyAdminRoutes(r, h)
 
 	// Evidence conflicts.
 	r.Route("/v1/evidence-conflicts", func(r chi.Router) {

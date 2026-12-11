@@ -181,7 +181,7 @@ repository (zoiko-suite-frontend-platform) and is not started. Needs from the co
 ## D7. Idempotency retention
 
 ZS-API-001 requires at least 30 days of retention for Class A commands. The service never deletes claims. Is that
-acceptable for storage, or is there an archival or purge policy? Until the retention owner answers, nothing is purged. Built meanwhile (B58): an append-only archive, legal holds and digest verification, with no purge.
+acceptable for storage, or is there an archival or purge policy? Until the retention owner answers, nothing is purged. Built meanwhile (B58, B67): an append-only archive, legal holds and digest verification, with no purge; a scheduled archiver for named tenants (copies only, 30-day minimum), legal-hold, verification and statistics routes, and archive-lookup on an old-key retry, all default off. Still the Retention owner's and Legal/Privacy's: the hot interval, hold authority, jurisdiction schedules, payload minimisation and any purge.
 
 Decision: ____________  Decided by: ____________  Date: ______
 

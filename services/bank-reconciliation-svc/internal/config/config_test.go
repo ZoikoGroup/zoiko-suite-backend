@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // BR-11b: BANK_SIDE_SOURCE picks where the BANK side comes from. Unset means
 // legacy; only "legacy" and "bnk03" are accepted, anything else (including a
@@ -92,5 +95,29 @@ func TestLoad_PaymentStatusServiceURL(t *testing.T) {
 	t.Setenv("PAYMENT_STATUS_SERVICE_URL", "http://ps:1")
 	if cfg, err := Load(); err != nil || cfg.PaymentStatusServiceURL != "http://ps:1" {
 		t.Fatalf("override: %+v %v", cfg.PaymentStatusServiceURL, err)
+	}
+}
+
+// D7: the idempotency administration routes and the scheduled archiver are off unless configured.
+func TestLoad_IdempotencyAdminAndArchiver(t *testing.T) {
+	t.Setenv("EVENT_RESIDENCY_REGION", "uk")
+	for _, k := range []string{"BANKREC_IDEMPOTENCY_ADMIN", "BANKREC_IDEMPOTENCY_ARCHIVE_TENANTS", "BANKREC_IDEMPOTENCY_ARCHIVE_INTERVAL", "BANKREC_IDEMPOTENCY_ARCHIVE_AGE", "BANKREC_IDEMPOTENCY_ARCHIVE_BATCH"} {
+		t.Setenv(k, "")
+	}
+	cfg, err := Load()
+	if err != nil || cfg.IdempotencyAdmin || len(cfg.IdempotencyArchiveTenants) != 0 {
+		t.Fatalf("default must be off: %+v %v", cfg, err)
+	}
+	if cfg.IdempotencyArchiveInterval != 24*time.Hour || cfg.IdempotencyArchiveAge != 720*time.Hour || cfg.IdempotencyArchiveBatch != 1000 {
+		t.Fatalf("defaults: %v %v %d", cfg.IdempotencyArchiveInterval, cfg.IdempotencyArchiveAge, cfg.IdempotencyArchiveBatch)
+	}
+	t.Setenv("BANKREC_IDEMPOTENCY_ADMIN", "true")
+	t.Setenv("BANKREC_IDEMPOTENCY_ARCHIVE_TENANTS", " a , ,b,")
+	t.Setenv("BANKREC_IDEMPOTENCY_ARCHIVE_INTERVAL", "6h")
+	t.Setenv("BANKREC_IDEMPOTENCY_ARCHIVE_AGE", "bogus") // unparsable: falls back to the default, never to zero
+	cfg, err = Load()
+	if err != nil || !cfg.IdempotencyAdmin || len(cfg.IdempotencyArchiveTenants) != 2 || cfg.IdempotencyArchiveTenants[1] != "b" ||
+		cfg.IdempotencyArchiveInterval != 6*time.Hour || cfg.IdempotencyArchiveAge != 720*time.Hour {
+		t.Fatalf("enabled: %+v %v", cfg, err)
 	}
 }

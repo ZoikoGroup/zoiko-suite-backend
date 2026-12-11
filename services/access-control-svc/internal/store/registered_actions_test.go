@@ -216,6 +216,9 @@ var registeredActionMigrations = []struct {
 		"BANKING_INBOUND_SETTLEMENT_REVERSE": "HIGH",
 		"BANKING_INBOUND_SETTLEMENT_READ":    "STANDARD",
 	}},
+	{"000070_register_bankrec_idempotency_admin_action", "bank-reconciliation-svc", map[string]string{
+		"BANKREC_IDEMPOTENCY_ADMIN": "HIGH",
+	}},
 	{"000068_register_close_reperform_grant_actions", "financial-close-svc", map[string]string{
 		"PERIOD_REPERFORM_GRANT_ISSUE":   "HIGH",
 		"PERIOD_REPERFORM_GRANT_CONSUME": "HIGH",

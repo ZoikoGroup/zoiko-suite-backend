@@ -24,6 +24,8 @@ const MinIdempotencyArchiveAge = 30 * 24 * time.Hour
 var (
 	// ErrArchiveAgeTooShort: olderThan is more recent than the minimum replay retention.
 	ErrArchiveAgeTooShort = errors.New("idempotency archive: completed claims are archived only after the 30-day minimum replay retention")
+	// ErrLegalHoldNotFound: no such ACTIVE hold for this tenant (unknown, other tenant, or already released).
+	ErrLegalHoldNotFound = errors.New("legal hold not found or already released")
 	// ErrLegalHoldReasonRequired: a hold states why.
 	ErrLegalHoldReasonRequired = errors.New("a legal hold needs a reason")
 )
@@ -124,7 +126,7 @@ func (s *PgStore) ReleaseLegalHold(ctx context.Context, tenantID, holdID, princi
 			return err
 		}
 		if tag.RowsAffected() != 1 {
-			return errors.New("legal hold not found or already released")
+			return ErrLegalHoldNotFound
 		}
 		return nil
 	}))
