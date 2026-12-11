@@ -188,3 +188,44 @@ func TestApprove_OpenApproverNeedsApprovePermission(t *testing.T) {
 	assert.Equal(t, http.StatusOK, approve(r), "any authorised approver may approve an open request")
 	assert.Equal(t, admin, m.store.contexts[id].ApproverPrincipalID)
 }
+
+// namesStore answers display names; every other PrincipalStore method is
+// unused here (the embedded nil interface would panic if one were called).
+type namesStore struct {
+	identityctx.PrincipalStore
+	names map[string]string
+}
+
+func (n namesStore) FindByID(_ context.Context, id, tenantID string) (*domain.Principal, error) {
+	if name, ok := n.names[id]; ok {
+		return &domain.Principal{PrincipalID: id, TenantID: tenantID, DisplayName: name}, nil
+	}
+	return nil, nil
+}
+
+// The agent cannot read people's names (no principal read), so the list says
+// who asked and who helps.
+func TestMeSupport_ListNamesTheSubjectAndHelper(t *testing.T) {
+	fx := newMFAFixture(t)
+	fx.store.principals[supportHelper] = &domain.Principal{PrincipalID: supportHelper, TenantID: mfaTenant,
+		PrincipalType: domain.PrincipalTypeHuman, Status: domain.PrincipalStatusActive}
+	sup := newSupportFixture()
+	signer, err := apicontract.NewCursorSigner([]byte("0123456789abcdef0123456789abcdef"))
+	require.NoError(t, err)
+	r := chi.NewRouter()
+	names := namesStore{names: map[string]string{alice: "Alice Person", supportHelper: "Helen Helper"}}
+	identityctx.RegisterRoutes(r, identityctx.NewHandler(nil, nil, nil, names, agentsOnlyHelper(), zap.NewNop()).
+		WithMFA(fx.svc).WithSupport(sup.build()).WithConsole(&agentsConsole{}, signer))
+	m := &meSupport{fx: fx, store: sup.store, router: r}
+	m.create(t, alice)
+
+	w := mfaDo(r, http.MethodGet, "/v1/me/support-requests", fx.session(supportHelper, time.Minute, true), nil, nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	var list struct {
+		Items []map[string]any `json:"items"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &list))
+	require.Len(t, list.Items, 1)
+	assert.Equal(t, "Alice Person", list.Items[0]["subject_name"])
+	assert.Equal(t, "Helen Helper", list.Items[0]["helper_name"])
+}

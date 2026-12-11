@@ -4040,6 +4040,12 @@ paths:
                             my_role:
                               type: string
                               enum: [subject, helper]
+                            subject_name:
+                              type: string
+                              description: The person helped, by display name
+                            helper_name:
+                              type: string
+                              description: The support agent, by display name
         "401":
           content:
             application/problem+json:

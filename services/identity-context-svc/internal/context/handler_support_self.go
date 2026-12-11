@@ -33,6 +33,10 @@ type mySupportItem struct {
 	domain.SupportContext
 	// MyRole is "subject" (you asked for help) or "helper" (you were asked).
 	MyRole string `json:"my_role"`
+	// The two people's names, so each side sees who the other is without a
+	// principal read (a support agent holds none).
+	SubjectName string `json:"subject_name,omitempty"`
+	HelperName  string `json:"helper_name,omitempty"`
 }
 
 type supportAgent struct {
@@ -96,13 +100,34 @@ func (h *Handler) ListMySupport(w http.ResponseWriter, r *http.Request) {
 		writeCoded(w, r, http.StatusServiceUnavailable, domain.ErrCodeUpstreamUnavailable, "could not read your support requests")
 		return
 	}
+	names := map[string]string{}
+	nameOf := func(id string) string {
+		if id == "" || h.principals == nil {
+			return ""
+		}
+		if n, ok := names[id]; ok {
+			return n
+		}
+		p, err := h.principals.FindByID(r.Context(), id, c.Principal.TenantID)
+		if err != nil || p == nil {
+			names[id] = ""
+			return ""
+		}
+		names[id] = p.DisplayName
+		return p.DisplayName
+	}
 	items := make([]mySupportItem, 0, len(rows))
 	for _, sc := range rows {
 		role := "helper"
-		if sc.SubjectPrincipalID != nil && *sc.SubjectPrincipalID == c.Principal.PrincipalID {
+		subject := ""
+		if sc.SubjectPrincipalID != nil {
+			subject = *sc.SubjectPrincipalID
+		}
+		if subject == c.Principal.PrincipalID {
 			role = "subject"
 		}
-		items = append(items, mySupportItem{SupportContext: sc, MyRole: role})
+		items = append(items, mySupportItem{SupportContext: sc, MyRole: role,
+			SubjectName: nameOf(subject), HelperName: nameOf(sc.SupportPrincipalID)})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
