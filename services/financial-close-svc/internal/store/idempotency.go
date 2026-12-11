@@ -57,6 +57,8 @@ const (
 
 	// ACC-06 RunSubledgerControl (tracker ID-01, migration 000028): a retry must return the original run, not append a second one.
 	CommandRunSubledgerControl = "RunSubledgerControl"
+	// ACC-18 VerifyTracePath (tracker ID-01, migration 000029): a retry returns the first verification, not a second record.
+	CommandVerifyTracePath = "VerifyTracePath"
 )
 
 // claimTarget is the command_idempotency column naming what a command
@@ -71,6 +73,7 @@ const (
 	targetFXRevaluationRun   claimTarget = "fx_revaluation_run_id"
 	targetFiscalPeriod       claimTarget = "fiscal_period_id"
 	targetControlRun         claimTarget = "subledger_control_run_id"
+	targetTraceVerification  claimTarget = "trace_verification_id"
 )
 
 // commandClaim is one command_idempotency row.
@@ -86,7 +89,8 @@ func lookupCommandClaim(ctx context.Context, tx pgx.Tx, tenantID, idempotencyKey
 		SELECT command, request_hash,
 		       COALESCE(accrual_schedule_id, prepayment_schedule_id,
 		                allocation_rule_version_id, fx_revaluation_run_id,
-		                migration_batch_id, fiscal_period_id, subledger_control_run_id)::text
+		                migration_batch_id, fiscal_period_id, subledger_control_run_id,
+		                trace_verification_id)::text
 		FROM command_idempotency
 		WHERE tenant_id = $1 AND idempotency_key = $2
 	`, tenantID, idempotencyKey).Scan(&c.Command, &c.RequestHash, &c.TargetID)

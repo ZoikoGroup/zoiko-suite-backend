@@ -95,3 +95,33 @@ func TestControlRunClaim_RetryReplaysAndAppendsNothing(t *testing.T) {
 		t.Fatalf("another tenant must not see this claim: %v %v", got, err)
 	}
 }
+
+// Tracker ID-01 (A11): VerifyTracePath's claim against a real Postgres. A retry returns the FIRST verification (its id and verdict),
+// records nothing new, and another request under the same key is a conflict.
+func TestTraceVerificationClaim_RetryReturnsTheFirstVerdict(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.New(pool, zap.NewNop(), store.WithEventRegion("uk"))
+	tenant := uuid.NewString()
+	ctx := svcmiddleware.WithTenant(context.Background(), tenant)
+	h, other := strings.Repeat("d", 64), strings.Repeat("e", 64)
+	mk := func(verified bool) *domain.TracePathVerification {
+		return &domain.TracePathVerification{VerificationID: uuid.NewString(), LegalEntityID: "le-1", FromType: "invoice", FromID: "inv-1",
+			ToType: "journal", ToID: "j-1", Verified: verified, VerifiedAt: time.Now().UTC(), VerifiedByPrincipalID: "auditor-1"}
+	}
+	first := mk(false)
+	if replay, err := s.CreateTracePathVerificationClaimed(ctx, first, "k-t", h); err != nil || replay {
+		t.Fatalf("first: %v %v", replay, err)
+	}
+	retry := mk(true) // a retry that would now find a path must still answer with what was recorded
+	replay, err := s.CreateTracePathVerificationClaimed(ctx, retry, "k-t", h)
+	if err != nil || !replay || retry.VerificationID != first.VerificationID || retry.Verified {
+		t.Fatalf("retry: replay=%v err=%v %+v", replay, err, retry)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM lineage_trace_verifications WHERE tenant_id = $1`, tenant).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("one verification, got %d %v", n, err)
+	}
+	if _, err := s.CreateTracePathVerificationClaimed(ctx, mk(false), "k-t", other); !errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+		t.Fatalf("other request: %v", err)
+	}
+}

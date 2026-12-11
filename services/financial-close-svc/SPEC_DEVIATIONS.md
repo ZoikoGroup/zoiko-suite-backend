@@ -614,7 +614,7 @@ instead of the original result, or a duplicate append-only row:
 | Period hard-close / reclose | 422 `period_already_locked` if already at the target state (corrected from this table's prior "200 with current state" claim, which did not match the code; not claimed this pass — see B15) |
 | Reopen request | 409 `reopen_request_pending` |
 | RunSubledgerControl | original result (B21, claimed; answered before anything is recomputed) |
-| VerifyTracePath | a second verification record |
+| VerifyTracePath | original result (B22, claimed: the first verdict) |
 | Mirror replay | header required but never stored |
 
 `expected_version` is not implemented on any command. ACC-16's snapshot
@@ -1322,3 +1322,9 @@ currency, and the platform has nothing to backfill it from.
   the stored run, one run, one exception and one event; other request and no key refused; six concurrent attempts under one key record
   one run; another tenant does not see the claim), `internal/handler/control_run_idempotency_test.go` (retry answered while both
   dependencies fail, conflict, no key), with mutations of the pre-computation replay and the conflict check caught.
+- **B22. VerifyTracePath claims an Idempotency-Key (tracker ID-01, closes A11's VerifyTracePath row; migration `000029`).** A retry
+  recorded a second verification of the same check. The command now requires `Idempotency-Key`; a retry with the same key and request
+  returns the FIRST verification (its id, verdict and time) even if the lineage changed in between, and records nothing; another request
+  under the same key is 409. A later, deliberate re-verification uses a new key and is a new record, which is the point of keeping
+  verifications append-only. No caller of the route exists in the repository. Tests: `TestTraceVerificationClaim_RetryReturnsTheFirstVerdict`
+  (real Postgres), `TestVerifyTracePath_RetryUnderSameKeyReturnsTheFirstVerification` (handler).

@@ -112,7 +112,7 @@ would bake the error into the new code.
 
 | ID | Source | Issue | Status | Commit / note |
 |---|---|---|---|---|
-| ID-01 | financial-close-svc#A11 | `Idempotency-Key` and `expected_version` coverage on ACC-06…18 commands is partial. | In Progress | 2026-12-11: RunSubledgerControl claims its key (B21, migration `000028`): a retry returns the recorded run before anything is recomputed, and appends no second run, exception or event. Remaining, one commit each: VerifyTracePath, mirror replay, reopen request, ACC-16 snapshot creates, then `expected_version` on the stateful commands. HardClose/Reclose stay excluded (B15) until the kernel-seal boundary is designed. |
+| ID-01 | financial-close-svc#A11 | `Idempotency-Key` and `expected_version` coverage on ACC-06…18 commands is partial. | In Progress | 2026-12-11: RunSubledgerControl claims its key (B21, migration `000028`): a retry returns the recorded run before anything is recomputed, and appends no second run, exception or event. VerifyTracePath claims its key too (B22, `000029`). Remaining, one commit each: mirror replay, reopen request, ACC-16 snapshot creates, then `expected_version` on the stateful commands. HardClose/Reclose stay excluded (B15) until the kernel-seal boundary is designed. |
 | ID-02 | consolidation-svc#A14 | `Idempotency-Key` is done. `expected_version` (optimistic concurrency) is still missing. | Not Started | |
 | ID-03 | intercompany-accounting-svc#A10 | `Idempotency-Key` is done. `expected_version` on lifecycle commands is still missing. | Not Started | |
 | ID-04 | — | Sweep every Phase 3 service for state-changing routes with no idempotency handling. List them here as new rows. | Not Started | |

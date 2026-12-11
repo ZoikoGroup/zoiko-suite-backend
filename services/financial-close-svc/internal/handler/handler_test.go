@@ -38,6 +38,7 @@ type stubStore struct {
 
 	controlRuns         []domain.SubledgerControlRun
 	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
+	traceClaims         map[string][2]string // tracker ID-01, VerifyTracePath
 	controlExceptions   map[string]*domain.ControlException // control_exception_id -> row
 	closeRequirements   []*domain.CloseRequirement
 	listRequirementsErr error
@@ -4416,4 +4417,27 @@ func (s *stubStore) ReplayControlRun(_ context.Context, key, hash string) (*doma
 		return nil, domain.ErrIdempotencyKeyConflict
 	}
 	return s.findControlRun(c[1]), nil
+}
+
+// Tracker ID-01: the claimed trace verification, mirroring the real store's rule.
+func (s *stubStore) CreateTracePathVerificationClaimed(ctx context.Context, v *domain.TracePathVerification, key, hash string) (bool, error) {
+	if s.traceClaims == nil {
+		s.traceClaims = map[string][2]string{}
+	}
+	if c, ok := s.traceClaims[key]; ok {
+		if c[0] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		for _, x := range s.tracePathVerifications {
+			if x.VerificationID == c[1] {
+				*v = x
+			}
+		}
+		return true, nil
+	}
+	if err := s.CreateTracePathVerification(ctx, v); err != nil {
+		return false, err
+	}
+	s.traceClaims[key] = [2]string{hash, v.VerificationID}
+	return false, nil
 }

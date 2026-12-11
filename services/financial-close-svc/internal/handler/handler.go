@@ -190,6 +190,8 @@ type Store interface {
 	// own doc comments in internal/store.
 	ListLineageEdgesToAsOf(ctx context.Context, toType, toID string, asOf time.Time) ([]domain.LineageEdge, error)
 	CreateTracePathVerification(ctx context.Context, v *domain.TracePathVerification) error
+	// Tracker ID-01: the claimed variant VerifyTracePath uses.
+	CreateTracePathVerificationClaimed(ctx context.Context, v *domain.TracePathVerification, idempotencyKey, requestHash string) (bool, error)
 	CreateQuarantinedLineageGap(ctx context.Context, g *domain.QuarantinedLineageGap) error
 	ListQuarantinedLineageGaps(ctx context.Context, legalEntityID string) ([]domain.QuarantinedLineageGap, error)
 	ListPostedJournalRefs(ctx context.Context, legalEntityID string) ([]domain.PostedJournalRef, error)
@@ -5081,6 +5083,11 @@ func (h *Handler) VerifyTracePath(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// Tracker ID-01 (A11): one verification per Idempotency-Key; a retry returns the first verdict.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
 
 	edges, err := h.store.ListLineageEdgesTo(r.Context(), toType, req.ToID)
 	if err != nil {
@@ -5105,7 +5112,10 @@ func (h *Handler) VerifyTracePath(w http.ResponseWriter, r *http.Request) {
 		FromType: req.FromType, FromID: req.FromID, ToType: toType, ToID: req.ToID,
 		Verified: verified, VerifiedAt: time.Now().UTC(), VerifiedByPrincipalID: principalID,
 	}
-	if err := h.store.CreateTracePathVerification(r.Context(), result); err != nil {
+	if _, err := h.store.CreateTracePathVerificationClaimed(r.Context(), result, idemKey, requestFingerprint(req)); err != nil {
+		if writeClaimErr(w, err) {
+			return
+		}
 		h.log.Error("VerifyTracePath: failed to record verification result", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return

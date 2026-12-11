@@ -2824,7 +2824,26 @@ func (s *PgStore) CreateTracePathVerification(ctx context.Context, v *domain.Tra
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
-	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return insertTracePathVerification(ctx, tx, tenantID, v) })
+}
+
+// CreateTracePathVerificationClaimed records a verification under the caller's Idempotency-Key (tracker ID-01): a retry with the same
+// key and request returns the first verification (its verdict and time) and records nothing new.
+func (s *PgStore) CreateTracePathVerificationClaimed(ctx context.Context, v *domain.TracePathVerification, idempotencyKey, requestHash string) (bool, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	return s.createWithClaim(ctx, idempotencyKey, CommandVerifyTracePath, requestHash, targetTraceVerification, v.VerificationID,
+		func(tx pgx.Tx) error { return insertTracePathVerification(ctx, tx, tenantID, v) },
+		func(tx pgx.Tx, id string) error {
+			return tx.QueryRow(ctx, `SELECT verification_id::text, tenant_id, legal_entity_id, from_type, from_id, to_type, to_id, verified,
+					verified_at, verified_by_principal_id
+				FROM lineage_trace_verifications WHERE tenant_id = $1 AND verification_id = $2`, tenantID, id).
+				Scan(&v.VerificationID, &v.TenantID, &v.LegalEntityID, &v.FromType, &v.FromID, &v.ToType, &v.ToID, &v.Verified,
+					&v.VerifiedAt, &v.VerifiedByPrincipalID)
+		})
+}
+
+func insertTracePathVerification(ctx context.Context, tx pgx.Tx, tenantID string, v *domain.TracePathVerification) error {
+	{
 		_, err := tx.Exec(ctx, `
 			INSERT INTO lineage_trace_verifications (
 				verification_id, tenant_id, legal_entity_id, from_type, from_id, to_type, to_id,
@@ -2833,7 +2852,7 @@ func (s *PgStore) CreateTracePathVerification(ctx context.Context, v *domain.Tra
 		`, v.VerificationID, tenantID, v.LegalEntityID, v.FromType, v.FromID, v.ToType, v.ToID,
 			v.Verified, v.VerifiedAt, v.VerifiedByPrincipalID)
 		return mapPgError(err)
-	})
+	}
 }
 
 // CreateQuarantinedLineageGap inserts a permanent record of one

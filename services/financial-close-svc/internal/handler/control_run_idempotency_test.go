@@ -56,3 +56,30 @@ func TestRunSubledgerControl_RetryUnderSameKeyReturnsTheOriginalRun(t *testing.T
 		t.Fatalf("refused requests must not record runs, got %d", len(s.controlRuns))
 	}
 }
+
+// Tracker ID-01 (A11): VerifyTracePath claims its Idempotency-Key: one verification per key; a retry returns the first verdict.
+func TestVerifyTracePath_RetryUnderSameKeyReturnsTheFirstVerification(t *testing.T) {
+	s := newStubStore()
+	r := newRouter(s, &stubAuthZ{}, &stubClients{})
+	req := domain.VerifyTracePathRequest{LegalEntityID: "le-1", FromType: "invoice", FromID: "inv-1", ToID: "j-1"}
+	first := doReqKeyed(r, http.MethodPost, "/v1/lineage/verify-path", req, "principal-1", testTenantID, "k-trace")
+	if first.Code != http.StatusOK {
+		t.Fatalf("first: %d %s", first.Code, first.Body.String())
+	}
+	var a domain.TracePathVerification
+	_ = json.NewDecoder(first.Body).Decode(&a)
+	retry := doReqKeyed(r, http.MethodPost, "/v1/lineage/verify-path", req, "principal-1", testTenantID, "k-trace")
+	var b domain.TracePathVerification
+	_ = json.NewDecoder(retry.Body).Decode(&b)
+	if retry.Code != http.StatusOK || b.VerificationID != a.VerificationID || len(s.tracePathVerifications) != 1 {
+		t.Fatalf("retry: %d %+v vs %+v, records %d", retry.Code, b, a, len(s.tracePathVerifications))
+	}
+	other := req
+	other.ToID = "j-2"
+	if rr := doReqKeyed(r, http.MethodPost, "/v1/lineage/verify-path", other, "principal-1", testTenantID, "k-trace"); rr.Code != http.StatusConflict {
+		t.Fatalf("conflict: %d", rr.Code)
+	}
+	if rr := doReqKeyed(r, http.MethodPost, "/v1/lineage/verify-path", req, "principal-1", testTenantID, ""); rr.Code != http.StatusBadRequest {
+		t.Fatalf("no key: %d", rr.Code)
+	}
+}
