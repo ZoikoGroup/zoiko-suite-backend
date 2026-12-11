@@ -39,14 +39,40 @@ type SupersessionRequest struct {
 	SuccessorRunID         *string            `json:"successor_run_id,omitempty"`
 	PeriodAuthorizationRef *string            `json:"period_authorization_ref,omitempty"`
 	CorrelationID          string             `json:"correlation_id,omitempty"`
-	Version                int64              `json:"version"`
-	CreatedAt              time.Time          `json:"created_at"`
-	UpdatedAt              time.Time          `json:"updated_at"`
+	// D3.1: the certificate being amended, as the service read it (never the caller's claim), whether the requester's expected
+	// fingerprint (what they reviewed) matched it, and the evidence reference they gave. Nil/false before migration 000048.
+	OldCertificateID            *string   `json:"old_certificate_id,omitempty"`
+	OldFingerprint              *string   `json:"old_fingerprint,omitempty"`
+	OldManifestSHA256           *string   `json:"old_manifest_sha256,omitempty"`
+	ExpectedFingerprintVerified bool      `json:"expected_fingerprint_verified"`
+	EvidenceID                  *string   `json:"evidence_id,omitempty"`
+	Version                     int64     `json:"version"`
+	CreatedAt                   time.Time `json:"created_at"`
+	UpdatedAt                   time.Time `json:"updated_at"`
 }
 
 // CreateSupersessionRequest is the body of a request to amend a certified run.
 type CreateSupersessionRequest struct {
 	Reason string `json:"reason"`
+	// ExpectedCertificateFingerprint is the protected fingerprint of the certificate the requester reviewed (from the
+	// certificate manifest). Optional; when sent it must match the stored one (412), and the match is recorded. EvidenceID
+	// references the late-data evidence the request rests on.
+	ExpectedCertificateFingerprint string `json:"expected_certificate_fingerprint,omitempty"`
+	EvidenceID                     string `json:"evidence_id,omitempty"`
+}
+
+type supersessionBasisKey struct{}
+
+// SupersessionBasis is the expected old-certificate fingerprint and evidence reference a request carries to the store.
+type SupersessionBasis struct{ ExpectedFingerprint, EvidenceID string }
+
+func WithSupersessionBasis(ctx context.Context, b SupersessionBasis) context.Context {
+	return context.WithValue(ctx, supersessionBasisKey{}, b)
+}
+
+func SupersessionBasisFrom(ctx context.Context) SupersessionBasis {
+	b, _ := ctx.Value(supersessionBasisKey{}).(SupersessionBasis)
+	return b
 }
 
 // DecideSupersessionRequest approves or rejects a request.
@@ -118,6 +144,8 @@ var (
 	ErrSupersessionNotCertified = errorString("only a CERTIFIED run can be superseded through a governed request")
 	// ErrSupersessionSeparationOfDuties: requester, approver and original certifier must be pairwise different.
 	ErrSupersessionSeparationOfDuties = errorString("the requester, the approver and the original certifier must be three different principals")
+	// ErrSupersessionFingerprintMismatch: the fingerprint the requester says they reviewed is not the certificate's own (D3.1).
+	ErrSupersessionFingerprintMismatch = errorString("the expected certificate fingerprint is not the fingerprint of the certificate being amended")
 	// ErrSupersessionInvalidState: the request is not in a state that allows this step.
 	ErrSupersessionInvalidState = errorString("the supersession request is not in a state that allows this step")
 	// ErrSupersessionExpired: the approval's window has passed; request again.

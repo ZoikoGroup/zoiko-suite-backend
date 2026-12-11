@@ -28,14 +28,15 @@ const supersessionApprovalWindow = 24 * time.Hour
 
 const supersessionColumns = `request_id, tenant_id, legal_entity_id, run_id, original_certifier, requested_by, reason,
 	status, decided_by, decided_at, decision_note, approval_expires_at, executed_by, executed_at, successor_run_id,
-	period_authorization_ref, correlation_id, version, created_at, updated_at`
+	period_authorization_ref, correlation_id, version, created_at, updated_at,
+	old_certificate_id::text, old_fingerprint, old_manifest_sha256, expected_fingerprint_verified, evidence_id`
 
 func scanSupersession(row interface{ Scan(...any) error }, q *domain.SupersessionRequest) error {
 	var status string
 	if err := row.Scan(&q.RequestID, &q.TenantID, &q.LegalEntityID, &q.RunID, &q.OriginalCertifier, &q.RequestedBy,
 		&q.Reason, &status, &q.DecidedBy, &q.DecidedAt, &q.DecisionNote, &q.ApprovalExpiresAt, &q.ExecutedBy,
 		&q.ExecutedAt, &q.SuccessorRunID, &q.PeriodAuthorizationRef, &q.CorrelationID, &q.Version, &q.CreatedAt,
-		&q.UpdatedAt); err != nil {
+		&q.UpdatedAt, &q.OldCertificateID, &q.OldFingerprint, &q.OldManifestSHA256, &q.ExpectedFingerprintVerified, &q.EvidenceID); err != nil {
 		return err
 	}
 	q.Status = domain.SupersessionStatus(status)
@@ -123,17 +124,41 @@ func (s *PgStore) RequestSupersession(ctx context.Context, tenantID, runID, prin
 		if open > 0 {
 			return domain.ErrSupersessionOpen
 		}
+		// D3.1: read the certificate and its manifest ourselves; the requester's expected fingerprint is only compared.
+		var certID string
+		var oldFP, oldSHA *string
+		if err := tx.QueryRow(ctx, `SELECT c.certificate_id::text, m.protected_fingerprint, m.manifest_sha256
+			FROM reconciliation_certificates c
+			LEFT JOIN reconciliation_certificate_manifests m ON m.certificate_id = c.certificate_id AND m.tenant_id = c.tenant_id
+			WHERE c.run_id = $1 AND c.tenant_id = $2::uuid`, runID, tenantID).Scan(&certID, &oldFP, &oldSHA); err != nil {
+			return err
+		}
+		basis := domain.SupersessionBasisFrom(ctx)
+		verified := false
+		if claimed := strings.ToLower(strings.TrimSpace(basis.ExpectedFingerprint)); claimed != "" {
+			if oldFP == nil || claimed != *oldFP {
+				return domain.ErrSupersessionFingerprintMismatch
+			}
+			verified = true
+		}
+		var evidence any
+		if e := strings.TrimSpace(basis.EvidenceID); e != "" {
+			evidence = e
+		}
 		if err := scanSupersession(tx.QueryRow(ctx, `
 			INSERT INTO run_supersession_requests (tenant_id, legal_entity_id, run_id, original_certifier, requested_by,
-				reason, correlation_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING `+supersessionColumns,
-			tenantID, run.LegalEntityID, runID, *run.CertifiedByPrincipalID, principalID, reason, correlationID), &q); err != nil {
+				reason, correlation_id, old_certificate_id, old_fingerprint, old_manifest_sha256, expected_fingerprint_verified, evidence_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8::uuid, $9, $10, $11, $12) RETURNING `+supersessionColumns,
+			tenantID, run.LegalEntityID, runID, *run.CertifiedByPrincipalID, principalID, reason, correlationID,
+			certID, oldFP, oldSHA, verified, evidence), &q); err != nil {
 			return err
 		}
 		if err := s.appendSupersessionEvent(ctx, tx, &q, "REQUESTED", principalID, reason); err != nil {
 			return err
 		}
-		return s.supersessionFact(ctx, tx, "requested", &q, principalID, correlationID, map[string]any{"reason": reason})
+		return s.supersessionFact(ctx, tx, "requested", &q, principalID, correlationID, map[string]any{
+			"reason": reason, "old_certificate_id": certID, "old_fingerprint": oldFP, "old_manifest_sha256": oldSHA,
+			"expected_fingerprint_verified": verified, "evidence_id": evidence})
 	}, func() (int, any) { return 201, &q })
 	if err != nil {
 		return nil, mapSupersessionError(err)
@@ -369,7 +394,7 @@ func (s *PgStore) ExecuteSupersession(ctx context.Context, tenantID, requestID, 
 func mapSupersessionError(err error) error {
 	for _, domainErr := range []error{
 		domain.ErrSupersessionNotFound, domain.ErrSupersessionOpen, domain.ErrSupersessionNotCertified,
-		domain.ErrSupersessionSeparationOfDuties, domain.ErrSupersessionInvalidState, domain.ErrSupersessionExpired,
+		domain.ErrSupersessionSeparationOfDuties, domain.ErrSupersessionFingerprintMismatch, domain.ErrSupersessionInvalidState, domain.ErrSupersessionExpired,
 		domain.ErrPeriodAuthorizationUnavailable, domain.ErrRunNotFound, domain.ErrRunInvalidTransition,
 		domain.ErrRunSuperseded, domain.ErrStaleVersion,
 		domain.ErrReviewRequirementNotFound, domain.ErrReviewRequirementResolved, domain.ErrReviewResolverNotIndependent, domain.ErrReviewNoteRequired,

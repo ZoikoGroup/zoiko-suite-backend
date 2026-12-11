@@ -66,11 +66,11 @@ reconciled". Check: `SELECT * FROM run_review_requirements WHERE status = 'OPEN'
   wrong scope, period changed, issuer not independent, no permission) is 403 `period_authorization_denied`; a transport error,
   a 5xx, an unreadable answer, or the close routes being off is 503 `period_authorization_unavailable`. Nothing is written in
   either case, and a retry of the same execute replays the same grant. A grant must be issued by the period authority first.
-- The prior certificate is not kept "effective with an amendment-pending flag" until a successor certifies: execution sets
-  the old run SUPERSEDED immediately (as `SupersedeRun` always did), so the period has no CERTIFIED run for the account and
-  close sign-off is blocked by absence. No atomic effective-pointer promotion, no downstream-impact marking (the
-  `supersession.executed` event is the signal). The successor's certification now consumes a fresh grant (step 4 above); the existing
-  `CheckPeriodOpen` call still runs as well.
+- The prior certificate is NOT effective while an amendment is pending: execution sets the old run SUPERSEDED immediately (as
+  `SupersedeRun` always did) and the pointer says AMENDMENT_PENDING. The effective pointer, its atomic promotion and the downstream
+  review requirements ARE built (sections above, migrations `000043` and `000041`); only the directive's literal "prior certificate
+  stays effective during the amendment" is not, because it needs per-run line state (SPEC_DEVIATIONS B59). The successor's
+  certification consumes a fresh grant (step 4 above); the existing `CheckPeriodOpen` call still runs as well.
 - The actions `BANKREC_RUN_SUPERSEDE_REQUEST` and `BANKREC_RUN_SUPERSEDE_APPROVE` are registered by access-control-svc migration
   `000067` (no roles are created: who holds them is the owners' decision).
 
@@ -93,3 +93,17 @@ its successor.
 
 `000037.down` keeps both tables and their data, drops only the request lifecycle guard, and leaves the event table
 append-only. Turn the flag off first; the plain route then behaves as before.
+
+## Old-certificate record and reperform period check (2026-12-11, migration `000048`, B66)
+
+- **Request records the certificate it amends (D3.1).** `POST .../supersession-requests` accepts optional
+  `expected_certificate_fingerprint` (the fingerprint from the certificate manifest the requester reviewed) and `evidence_id`. The
+  service reads the run's certificate and manifest itself and records `old_certificate_id`, `old_fingerprint`,
+  `old_manifest_sha256`, `expected_fingerprint_verified` and `evidence_id` on the request (and in its `requested` event). A wrong
+  expected fingerprint is 412 `certificate_fingerprint_mismatch` and no request is created. Omitting it is allowed and recorded as
+  `expected_fingerprint_verified = false`. The database refuses a request naming another run's certificate or a fingerprint that is
+  not the manifest's own, and the recorded facts cannot be changed. Requests made before the migration have NULLs.
+- **Reperform needs an open period (D3.5).** With `BANKREC_RUN_SUPERSEDE_GOVERNED` on, `POST .../reperform` of a run that is not
+  CERTIFIED first validates the period with financial-close-svc exactly as certification does: 409 `period_locked`, or 503
+  `close_service_unavailable` (fail closed). A CERTIFIED run still goes through the governed request. With the flag off nothing changes.
+- Not done: making the expected fingerprint mandatory (a policy decision), and the literal "prior certificate stays effective".

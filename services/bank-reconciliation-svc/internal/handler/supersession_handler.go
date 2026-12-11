@@ -70,6 +70,8 @@ func (h *Handler) writeSupersessionErr(w http.ResponseWriter, op string, err err
 		writeError(w, http.StatusNotFound, "supersession_request_not_found", "")
 	case errors.Is(err, domain.ErrRunNotFound):
 		writeError(w, http.StatusNotFound, "run_not_found", "")
+	case errors.Is(err, domain.ErrSupersessionFingerprintMismatch):
+		writeError(w, http.StatusPreconditionFailed, "certificate_fingerprint_mismatch", err.Error())
 	case errors.Is(err, domain.ErrSupersessionNotCertified):
 		writeError(w, http.StatusConflict, "run_not_certified", err.Error())
 	case errors.Is(err, domain.ErrSupersessionOpen):
@@ -188,6 +190,7 @@ func (h *Handler) RequestSupersession(w http.ResponseWriter, r *http.Request) {
 		h.writeSupersessionAuthzErr(w, err)
 		return
 	}
+	authCtx = domain.WithSupersessionBasis(authCtx, domain.SupersessionBasis{ExpectedFingerprint: req.ExpectedCertificateFingerprint, EvidenceID: req.EvidenceID})
 	q, err := h.supersession.RequestSupersession(authCtx, tenantID, runID, principalID, req.Reason, r.Header.Get("X-Correlation-ID"))
 	if err != nil {
 		h.writeSupersessionErr(w, "RequestSupersession", err)

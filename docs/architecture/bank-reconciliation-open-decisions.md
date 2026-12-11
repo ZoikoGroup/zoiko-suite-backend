@@ -99,10 +99,11 @@ record. ZS-QA-001 §18 only rules out rollbacks that delete evidence.
 **Build status (2026-12-10).** The directive adopts D3.1 to D3.5, and every part except the items below is built, default off:
 the two-step request and approval, CERTIFIED-only, the append-only record and events in bank-reconciliation-svc (B53, runbook
 `br17h-governed-supersession.md`), and the single-use, scope-bound, period-revision-bound grant in financial-close-svc (B19, runbook
-`acc14-reperform-grants.md`), consumed on execute and fail-closed. The four actions are registered in access-control-svc. Not built:
-the amendment-pending flag with the prior certificate kept effective until the successor certifies, atomic effective-pointer
-promotion, and downstream-impact marking (the prior run is superseded at execution; close is blocked by the absence of a CERTIFIED
-run). Needs: Finance Controls, Accounting and the financial-close owner to sign; the period authority's role (who issues
+`acc14-reperform-grants.md`), consumed on execute and fail-closed. The four actions are registered in access-control-svc. Also built: the effective-certificate pointer with AMENDMENT_PENDING and atomic promotion (B59, migration `000043`), the downstream
+review requirements (migration `000041`), the old-certificate record with the expected fingerprint and evidence on a request, and the
+open-period check on reperform (B66, migration `000048`). Not built: the directive's literal "prior certificate stays effective during
+the amendment" (the pointer says AMENDMENT_PENDING and the day is unproven instead, stricter; B59), and a mandatory expected
+fingerprint. Needs: Finance Controls, Accounting and the financial-close owner to sign; the period authority's role (who issues
 grants, never the requester or approver); and Finance Controls on whether the original certifier is also barred from certifying
 the successor (built: only the requester, approver and executor are).
 

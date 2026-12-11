@@ -24,6 +24,8 @@ type stubSupersession struct {
 	executeCalls int
 	grantSeen    string
 	reasonSeen   string
+	basisSeen    domain.SupersessionBasis
+	requestErr   error
 	decisionSeen map[string]string
 	successorOf  *domain.SupersessionRequest
 	reviews      []domain.ReviewRequirement
@@ -37,8 +39,12 @@ func newStubSupersession(status domain.SupersessionStatus) *stubSupersession {
 	}}
 }
 
-func (s *stubSupersession) RequestSupersession(_ context.Context, _, _, _, reason, _ string) (*domain.SupersessionRequest, error) {
+func (s *stubSupersession) RequestSupersession(ctx context.Context, _, _, _, reason, _ string) (*domain.SupersessionRequest, error) {
 	s.reasonSeen = reason
+	s.basisSeen = domain.SupersessionBasisFrom(ctx)
+	if s.requestErr != nil {
+		return nil, s.requestErr
+	}
 	return &s.req, s.err
 }
 func (s *stubSupersession) seeDecision(ctx context.Context, op string) {
@@ -314,5 +320,49 @@ func TestReviewRequirements_OffByDefault(t *testing.T) {
 	r := supersessionRouter(nil, nil)
 	if rec := doRequest(r, http.MethodGet, "/v1/reconciliation-runs/run-1/review-requirements", nil, "p"); rec.Code != http.StatusNotFound {
 		t.Fatalf("got %d", rec.Code)
+	}
+}
+
+// D3.5: with the governed supersession on, a state-changing reperformance of a run that is not CERTIFIED needs authoritative
+// open-period validation, failing closed. With it off the route behaves as before.
+func TestReperform_PeriodValidationWhenGoverned(t *testing.T) {
+	build := func(closeErr error, governed bool) chi.Router {
+		r := chi.NewRouter()
+		r.Use(svcmiddleware.TenantContext())
+		h := handler.New(newStubStore(), &stubAuthZ{}, &stubLedger{}, nil, close.Client(&stubClose{err: closeErr}), zap.NewNop()).
+			WithBookSource(&stubBook{}).WithAccountRegistry(&stubRegistry{})
+		if governed {
+			h.WithGovernedSupersession(newStubSupersession(domain.SupersessionRequested), nil)
+		}
+		handler.RegisterRoutes(r, h)
+		return r
+	}
+	const path = "/v1/reconciliation-runs/run-1/reperform"
+	if rec := doRequest(build(domain.ErrPeriodLocked, true), http.MethodPost, path, nil, "p-1"); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "period_locked") {
+		t.Fatalf("locked period: got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doRequest(build(domain.ErrCloseServiceUnavailable, true), http.MethodPost, path, nil, "p-1"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("close service down must fail closed: got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doRequest(build(nil, true), http.MethodPost, path, nil, "p-1"); rec.Code != http.StatusCreated {
+		t.Fatalf("open period: got %d %s", rec.Code, rec.Body.String())
+	}
+	// not governed: unchanged behaviour, no period call
+	if rec := doRequest(build(domain.ErrPeriodLocked, false), http.MethodPost, path, nil, "p-1"); rec.Code != http.StatusCreated {
+		t.Fatalf("governed off must not add the check: got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSupersession_RequestCarriesExpectedFingerprintAndEvidence(t *testing.T) {
+	sup := newStubSupersession(domain.SupersessionRequested)
+	r := supersessionRouter(sup, nil)
+	rec := doRequest(r, http.MethodPost, supBase, map[string]string{"reason": "late bank file", "expected_certificate_fingerprint": "ab", "evidence_id": "ev-9"}, "requester-1")
+	if rec.Code != http.StatusCreated || sup.basisSeen.ExpectedFingerprint != "ab" || sup.basisSeen.EvidenceID != "ev-9" {
+		t.Fatalf("got %d %s basis %+v", rec.Code, rec.Body.String(), sup.basisSeen)
+	}
+	sup.requestErr = domain.ErrSupersessionFingerprintMismatch
+	rec = doRequest(r, http.MethodPost, supBase, map[string]string{"reason": "x", "expected_certificate_fingerprint": "zz"}, "requester-1")
+	if rec.Code != http.StatusPreconditionFailed || !strings.Contains(rec.Body.String(), "certificate_fingerprint_mismatch") {
+		t.Fatalf("mismatch: got %d %s", rec.Code, rec.Body.String())
 	}
 }

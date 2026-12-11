@@ -596,6 +596,23 @@ func (h *Handler) ReperformRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// CTO directive D3.5: with the governed supersession on, every state-changing reperformance needs authoritative open-period
+	// validation, failing closed (a locked period, or a close service that cannot answer, refuses). A CERTIFIED run is handled by
+	// the store below (it refuses the plain route and points at the governed request), so it is not period-checked here.
+	if h.supersession != nil && run.Status != domain.RunStatusCertified {
+		if err := h.checkPeriodOpenForCertification(r.Context(), tenantID, run); err != nil {
+			switch {
+			case errors.Is(err, domain.ErrPeriodLocked):
+				writeError(w, http.StatusConflict, "period_locked", err.Error())
+			case errors.Is(err, domain.ErrCloseServiceUnavailable):
+				writeError(w, http.StatusServiceUnavailable, "close_service_unavailable", err.Error())
+			default:
+				h.writeStoreErr(w, "ReperformRun/CheckPeriodOpen", err)
+			}
+			return
+		}
+	}
+
 	newRun, err := h.store.SupersedeRun(r.Context(), tenantID, runID, principalID, correlationID)
 	if err != nil {
 		switch {
