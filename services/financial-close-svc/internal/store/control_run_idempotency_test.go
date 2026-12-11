@@ -206,3 +206,68 @@ func TestFinancialSnapshotClaim_RetryReturnsTheFirstDraft(t *testing.T) {
 		t.Fatalf("cross-tenant read by id: %v", err)
 	}
 }
+
+// Tracker ID-01 (A11), real Postgres: expected_version on Amend. The database advances the version on every update (a caller cannot
+// set it), a stale version is refused and changes nothing, no version is refused, and two amenders who read the same version race:
+// exactly one wins.
+func TestScheduleExpectedVersion_StaleRefusedAndRacesHaveOneWinner(t *testing.T) {
+	pool, s, ctx, _ := newHardeningStore(t)
+	now := time.Now().UTC()
+	sch := draftAccrual("audit fee")
+	if _, err := s.CreateAccrualSchedule(ctx, sch, uuid.NewString(), testRequestHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SubmitAccrualSchedule(ctx, sch, "submitter-1", uuid.NewString(), testRequestHash, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApproveAccrualSchedule(ctx, sch, "approver-1", uuid.NewString(), testRequestHash, now); err != nil {
+		t.Fatal(err)
+	}
+	if sch.Version != 3 {
+		t.Fatalf("create, submit and approve leave version 3, got %d", sch.Version)
+	}
+	read := sch.Version
+
+	if _, err := s.AmendAccrualSchedule(ctx, sch, 1200, 3, uuid.NewString(), testRequestHash); !errors.Is(err, domain.ErrExpectedVersionRequired) {
+		t.Fatalf("no version: %v", err)
+	}
+	if _, err := s.AmendAccrualSchedule(domain.WithExpectedVersion(ctx, read-1), sch, 1200, 3, uuid.NewString(), testRequestHash); !errors.Is(err, domain.ErrStaleVersion) {
+		t.Fatalf("stale version: %v", err)
+	}
+
+	// Two amenders read version 3 and amend at once.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	won, stale := 0, 0
+	for _, total := range []float64{1500, 1800} {
+		wg.Add(1)
+		go func(total float64) {
+			defer wg.Done()
+			c := *sch
+			_, err := s.AmendAccrualSchedule(domain.WithExpectedVersion(ctx, read), &c, total, 3, uuid.NewString(), testRequestHash)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				won++
+			case errors.Is(err, domain.ErrStaleVersion):
+				stale++
+			default:
+				t.Errorf("unexpected: %v", err)
+			}
+		}(total)
+	}
+	wg.Wait()
+	if won != 1 || stale != 1 {
+		t.Fatalf("one amender must win and one be told the schedule changed: won=%d stale=%d", won, stale)
+	}
+
+	// The counter belongs to the database.
+	if _, err := pool.Exec(ctx, `UPDATE accrual_schedules SET version = 99 WHERE schedule_id = $1`, sch.ScheduleID); err != nil {
+		t.Fatal(err)
+	}
+	var v int64
+	if err := pool.QueryRow(ctx, `SELECT version FROM accrual_schedules WHERE schedule_id = $1`, sch.ScheduleID).Scan(&v); err != nil || v != read+2 {
+		t.Fatalf("a caller cannot set the version: got %d %v, want %d", v, err, read+2)
+	}
+}

@@ -617,7 +617,7 @@ instead of the original result, or a duplicate append-only row:
 | VerifyTracePath | original result (B22, claimed: the first verdict) |
 | Mirror replay | idempotent by reconciliation, no claim needed (B25) |
 
-`expected_version` is not implemented on any command. ACC-16's two snapshot creates claim a key since B24.
+`expected_version` is required on Amend/Cancel (ACC-07) and Modify/Terminate (ACC-08) since B26; the other commands rely on their status guard (B26 says why). ACC-16's two snapshot creates claim a key since B24.
 
 ### A12. Most ACC-06..18 domain events are not emitted — partially closed 2026-11-06
 
@@ -1350,3 +1350,20 @@ currency, and the platform has nothing to backfill it from.
   retry therefore finds the earlier transitions already applied and sends nothing for them, so storing the caller's key would replay
   a result the reconciliation already reproduces. The header stays required (the platform contract) but is deliberately not stored.
   If a reviewer wants a stored claim anyway, the target would be the period and the answer the resolution, as for StartSoftClose (B15).
+- **B26. expected_version on the commands that change an approved or active schedule (tracker ID-01, closes A11's expected_version
+  half; migration `000032`).** ZS-ACC §22: "expected_version | Required for mutable pre-posting state transitions". Interpretations a
+  reviewer may reverse: (1) it is required where a stale read can actually lose an update: ACC-07 Amend/Cancel and ACC-08
+  Modify/Terminate act on an APPROVED/ACTIVE schedule whose CONTENT can change while its status does not (an approved schedule can be
+  amended again), so two amenders who read the same schedule both succeeded and the second silently overwrote the first; (2) it is NOT
+  added to submit/approve/supersede, the FX and allocation transitions or the period transitions: each moves a status the command
+  guards on (`UPDATE ... WHERE status = ...`) and no content of those aggregates changes while they wait, so a version would duplicate
+  the guard (the same reasoning as consolidation-svc B11 and intercompany-accounting-svc B14); (3) the version is the database's: a
+  `version` column advanced by a BEFORE UPDATE trigger on every change, returned on every schedule read, which a caller cannot set or
+  hold still; (4) the caller sends it as `If-Match` ("3", W/"3" or 3); none is 428 `expected_version_required`, another is 412
+  `stale_version` and changes nothing; (5) the check runs inside the command's own transaction with the schedule locked, AFTER an
+  Idempotency-Key replay is answered, so a retry is never refused because the version moved since the first attempt; (6) a create
+  reports version 1. No external caller of these four routes exists in the repository. Tests: real Postgres
+  (`TestScheduleExpectedVersion_StaleRefusedAndRacesHaveOneWinner`: version after create/submit/approve, none refused, stale refused,
+  two concurrent amenders who read the same version have exactly one winner, a caller cannot set the counter; existing lifecycle tests
+  updated to name the version), handler (`TestScheduleCommands_ExpectedVersion`: 428, 412 with nothing changed, success advances the
+  version, replay after the version moved, the lost update refused), with mutations of the stale comparison and the requirement caught.

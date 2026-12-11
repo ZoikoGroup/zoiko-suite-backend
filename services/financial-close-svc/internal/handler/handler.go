@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -2436,7 +2437,7 @@ func (h *Handler) AmendFutureSchedule(w http.ResponseWriter, r *http.Request) {
 		ScheduleID string
 		Req        domain.AmendFutureScheduleRequest
 	}{id, req})
-	if _, err := h.store.AmendAccrualSchedule(r.Context(), sch, req.TotalAmount, req.PeriodCount, idempotencyKey, requestHash); err != nil {
+	if _, err := h.store.AmendAccrualSchedule(withIfMatch(r), sch, req.TotalAmount, req.PeriodCount, idempotencyKey, requestHash); err != nil {
 		h.writeAccrualStoreErr(w, err)
 		return
 	}
@@ -2472,7 +2473,7 @@ func (h *Handler) CancelFutureAccrual(w http.ResponseWriter, r *http.Request) {
 	// claim lookup ever runs.
 	now := time.Now().UTC()
 	requestHash := requestFingerprint(struct{ ScheduleID string }{id})
-	if _, err := h.store.CancelAccrualSchedule(r.Context(), sch, principalID, idempotencyKey, requestHash, now); err != nil {
+	if _, err := h.store.CancelAccrualSchedule(withIfMatch(r), sch, principalID, idempotencyKey, requestHash, now); err != nil {
 		h.writeAccrualStoreErr(w, err)
 		return
 	}
@@ -2755,6 +2756,10 @@ func (h *Handler) ReverseAccrualRecognition(w http.ResponseWriter, r *http.Reque
 // a store outage), everything else is 503.
 func (h *Handler) writeAccrualStoreErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, domain.ErrStaleVersion):
+		writeError(w, http.StatusPreconditionFailed, "stale_version", string(domain.ErrStaleVersion))
+	case errors.Is(err, domain.ErrExpectedVersionRequired):
+		writeError(w, http.StatusPreconditionRequired, "expected_version_required", string(domain.ErrExpectedVersionRequired))
 	case errors.Is(err, domain.ErrAccrualNotFound):
 		writeError(w, http.StatusNotFound, "accrual_not_found", "")
 	case errors.Is(err, domain.ErrInvalidAccrualTransition):
@@ -2989,7 +2994,7 @@ func (h *Handler) ModifyPrepayment(w http.ResponseWriter, r *http.Request) {
 		ScheduleID string
 		Req        domain.ModifyFutureScheduleRequest
 	}{id, req})
-	if _, err := h.store.ModifyFuturePrepaymentSchedule(r.Context(), sch, req.TotalAmount, req.PeriodCount, idempotencyKey, requestHash); err != nil {
+	if _, err := h.store.ModifyFuturePrepaymentSchedule(withIfMatch(r), sch, req.TotalAmount, req.PeriodCount, idempotencyKey, requestHash); err != nil {
 		h.writePrepaymentStoreErr(w, err)
 		return
 	}
@@ -3314,7 +3319,7 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 		ScheduleID string
 		Req        domain.TerminatePrepaymentRequest
 	}{id, req})
-	if _, err := h.store.TerminatePrepaymentSchedule(r.Context(), sch, principalID, req.Reason, req.FinalBalanceTreatment, idempotencyKey, requestHash, now); err != nil {
+	if _, err := h.store.TerminatePrepaymentSchedule(withIfMatch(r), sch, principalID, req.Reason, req.FinalBalanceTreatment, idempotencyKey, requestHash, now); err != nil {
 		h.writePrepaymentStoreErr(w, err)
 		return
 	}
@@ -3323,6 +3328,10 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) writePrepaymentStoreErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, domain.ErrStaleVersion):
+		writeError(w, http.StatusPreconditionFailed, "stale_version", string(domain.ErrStaleVersion))
+	case errors.Is(err, domain.ErrExpectedVersionRequired):
+		writeError(w, http.StatusPreconditionRequired, "expected_version_required", string(domain.ErrExpectedVersionRequired))
 	case errors.Is(err, domain.ErrPrepaymentNotFound):
 		writeError(w, http.StatusNotFound, "prepayment_not_found", "")
 	case errors.Is(err, domain.ErrInvalidPrepaymentTransition):
@@ -6014,6 +6023,19 @@ func derefString(s *string) string {
 // aggregate must carry (ZS-SVC-B-001 §22: "Mandatory for I2–I4 accounting
 // writes"). Without one a retried create after a lost response is a second
 // accrual, schedule, rule or revaluation run.
+// withIfMatch returns the request context carrying the schedule version the caller sent as If-Match ("3", W/"3" or 3), for
+// expected_version (tracker ID-01). A missing or unreadable header carries nothing, and the store then answers 428: the check is made
+// inside the command's transaction, after an Idempotency-Key replay is answered, so a retry is never refused for an old version.
+func withIfMatch(r *http.Request) context.Context {
+	v := strings.TrimSpace(r.Header.Get("If-Match"))
+	v = strings.Trim(strings.TrimPrefix(v, "W/"), "\"")
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 1 {
+		return r.Context()
+	}
+	return domain.WithExpectedVersion(r.Context(), n)
+}
+
 func requireIdempotencyKey(w http.ResponseWriter, r *http.Request) (string, bool) {
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if key == "" {

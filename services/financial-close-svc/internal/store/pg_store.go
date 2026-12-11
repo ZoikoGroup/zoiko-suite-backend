@@ -980,7 +980,7 @@ const accrualScheduleColumns = `
 	total_amount, start_fiscal_period, period_count, debit_account_code,
 	credit_account_code, status, created_at, created_by_principal_id,
 	submitted_at, submitted_by_principal_id, approved_at, approved_by_principal_id,
-	cancelled_at, cancelled_by_principal_id, COALESCE(currency_code, '')`
+	cancelled_at, cancelled_by_principal_id, COALESCE(currency_code, ''), version`
 
 func scanAccrualSchedule(row pgx.Row) (*domain.AccrualSchedule, error) {
 	var sch domain.AccrualSchedule
@@ -989,7 +989,7 @@ func scanAccrualSchedule(row pgx.Row) (*domain.AccrualSchedule, error) {
 		&sch.TotalAmount, &sch.StartFiscalPeriod, &sch.PeriodCount, &sch.DebitAccountCode,
 		&sch.CreditAccountCode, &sch.Status, &sch.CreatedAt, &sch.CreatedByPrincipalID,
 		&sch.SubmittedAt, &sch.SubmittedByPrincipalID, &sch.ApprovedAt, &sch.ApprovedByPrincipalID,
-		&sch.CancelledAt, &sch.CancelledByPrincipalID, &sch.CurrencyCode,
+		&sch.CancelledAt, &sch.CancelledByPrincipalID, &sch.CurrencyCode, &sch.Version,
 	); err != nil {
 		return nil, err
 	}
@@ -1012,6 +1012,9 @@ func (s *PgStore) CreateAccrualSchedule(ctx context.Context, sch *domain.Accrual
 			`, sch.ScheduleID, svcmiddleware.TenantFromContext(ctx), sch.LegalEntityID, sch.Description, sch.PolicyVersion,
 				sch.TotalAmount, sch.StartFiscalPeriod, sch.PeriodCount, sch.DebitAccountCode,
 				sch.CreditAccountCode, sch.Status, sch.CreatedAt, sch.CreatedByPrincipalID, sch.CurrencyCode)
+			if err == nil {
+				sch.Version = 1 // the row was just inserted at version 1 (migration 000032)
+			}
 			return err
 		},
 		func(tx pgx.Tx, id string) error {
@@ -1198,6 +1201,9 @@ func (s *PgStore) CompleteAccrualSchedule(ctx context.Context, scheduleID string
 func (s *PgStore) CancelAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, principalID, idempotencyKey, requestHash string, at time.Time) (replay bool, err error) {
 	return s.transitionWithClaim(ctx, idempotencyKey, CommandCancelAccrual, requestHash, targetAccrualSchedule, sch.ScheduleID,
 		func(tx pgx.Tx) error {
+			if err := checkExpectedVersion(ctx, tx, "accrual_schedules", sch.ScheduleID); err != nil {
+				return err
+			}
 			tag, err := tx.Exec(ctx, `
 				UPDATE accrual_schedules SET status = $2, cancelled_at = $3, cancelled_by_principal_id = $4
 				WHERE schedule_id = $1 AND status NOT IN ($5, $6)
@@ -1230,6 +1236,9 @@ func (s *PgStore) CancelAccrualSchedule(ctx context.Context, sch *domain.Accrual
 func (s *PgStore) AmendAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, totalAmount float64, periodCount int, idempotencyKey, requestHash string) (replay bool, err error) {
 	return s.transitionWithClaim(ctx, idempotencyKey, CommandAmendAccrual, requestHash, targetAccrualSchedule, sch.ScheduleID,
 		func(tx pgx.Tx) error {
+			if err := checkExpectedVersion(ctx, tx, "accrual_schedules", sch.ScheduleID); err != nil {
+				return err
+			}
 			tag, err := tx.Exec(ctx, `
 				UPDATE accrual_schedules SET total_amount = $1, period_count = $2
 				WHERE schedule_id = $3 AND status IN ($4, $5)
@@ -1440,7 +1449,7 @@ const prepaymentScheduleColumns = `
 	credit_account_code, status, created_at, created_by_principal_id,
 	approved_at, approved_by_principal_id,
 	terminated_at, terminated_by_principal_id, termination_reason, termination_final_treatment,
-	COALESCE(currency_code, '')`
+	COALESCE(currency_code, ''), version`
 
 func scanPrepaymentSchedule(row pgx.Row) (*domain.PrepaymentSchedule, error) {
 	var sch domain.PrepaymentSchedule
@@ -1450,7 +1459,7 @@ func scanPrepaymentSchedule(row pgx.Row) (*domain.PrepaymentSchedule, error) {
 		&sch.CreditAccountCode, &sch.Status, &sch.CreatedAt, &sch.CreatedByPrincipalID,
 		&sch.ApprovedAt, &sch.ApprovedByPrincipalID,
 		&sch.TerminatedAt, &sch.TerminatedByPrincipalID, &sch.TerminationReason, &sch.TerminationFinalTreatment,
-		&sch.CurrencyCode,
+		&sch.CurrencyCode, &sch.Version,
 	); err != nil {
 		return nil, err
 	}
@@ -1471,6 +1480,9 @@ func (s *PgStore) CreatePrepaymentSchedule(ctx context.Context, sch *domain.Prep
 			`, sch.ScheduleID, svcmiddleware.TenantFromContext(ctx), sch.LegalEntityID, sch.Description,
 				sch.TotalAmount, sch.StartFiscalPeriod, sch.PeriodCount, sch.DebitAccountCode,
 				sch.CreditAccountCode, sch.Status, sch.CreatedAt, sch.CreatedByPrincipalID, sch.CurrencyCode)
+			if err == nil {
+				sch.Version = 1 // the row was just inserted at version 1 (migration 000032)
+			}
 			return err
 		},
 		func(tx pgx.Tx, id string) error {
@@ -1617,6 +1629,9 @@ func (s *PgStore) CompletePrepaymentSchedule(ctx context.Context, scheduleID str
 func (s *PgStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, principalID, reason, treatment, idempotencyKey, requestHash string, at time.Time) (replay bool, err error) {
 	return s.transitionWithClaim(ctx, idempotencyKey, CommandTerminatePrepayment, requestHash, targetPrepaymentSchedule, sch.ScheduleID,
 		func(tx pgx.Tx) error {
+			if err := checkExpectedVersion(ctx, tx, "prepayment_schedules", sch.ScheduleID); err != nil {
+				return err
+			}
 			tag, err := tx.Exec(ctx, `
 				UPDATE prepayment_schedules
 				SET status = $2, terminated_at = $3, terminated_by_principal_id = $4,
@@ -1651,6 +1666,9 @@ func (s *PgStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain.P
 func (s *PgStore) ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, idempotencyKey, requestHash string) (replay bool, err error) {
 	return s.transitionWithClaim(ctx, idempotencyKey, CommandModifyPrepayment, requestHash, targetPrepaymentSchedule, sch.ScheduleID,
 		func(tx pgx.Tx) error {
+			if err := checkExpectedVersion(ctx, tx, "prepayment_schedules", sch.ScheduleID); err != nil {
+				return err
+			}
 			tag, err := tx.Exec(ctx, `
 				UPDATE prepayment_schedules SET total_amount = $1, period_count = $2
 				WHERE schedule_id = $3 AND status IN ($4, $5)

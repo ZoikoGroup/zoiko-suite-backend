@@ -270,3 +270,26 @@ func (s *PgStore) ReplayControlRun(ctx context.Context, idempotencyKey, requestH
 	})
 	return out, mapPgError(err)
 }
+
+// checkExpectedVersion enforces expected_version (tracker ID-01, migration 000032) inside a command's own transaction: the schedule is
+// locked and its version compared with the one the caller read (If-Match). A missing row is left to the command's own not-found
+// handling. table is one of two constants, never caller input.
+func checkExpectedVersion(ctx context.Context, tx pgx.Tx, table, scheduleID string) error {
+	want, ok := domain.ExpectedVersion(ctx)
+	if !ok {
+		return domain.ErrExpectedVersionRequired
+	}
+	var have int64
+	err := tx.QueryRow(ctx, `SELECT version FROM `+table+` WHERE tenant_id = $1 AND schedule_id = $2 FOR UPDATE`,
+		svcmiddleware.TenantFromContext(ctx), scheduleID).Scan(&have)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if have != want {
+		return domain.ErrStaleVersion
+	}
+	return nil
+}

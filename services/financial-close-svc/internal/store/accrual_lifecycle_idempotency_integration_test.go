@@ -96,7 +96,7 @@ func TestPgStore_AmendAccrual_RetryUnderSameKeyReplays_RealDB(t *testing.T) {
 	}
 
 	key := uuid.NewString()
-	if replay, err := s.AmendAccrualSchedule(ctx, sch, 2400, 12, key, testRequestHash); err != nil || replay {
+	if replay, err := s.AmendAccrualSchedule(domain.WithExpectedVersion(ctx, sch.Version), sch, 2400, 12, key, testRequestHash); err != nil || replay {
 		t.Fatalf("first amend: replay=%v err=%v", replay, err)
 	}
 	if sch.TotalAmount != 2400 || sch.PeriodCount != 12 {
@@ -104,7 +104,7 @@ func TestPgStore_AmendAccrual_RetryUnderSameKeyReplays_RealDB(t *testing.T) {
 	}
 
 	retrySch := &domain.AccrualSchedule{ScheduleID: sch.ScheduleID}
-	replay, err := s.AmendAccrualSchedule(ctx, retrySch, 2400, 12, key, testRequestHash)
+	replay, err := s.AmendAccrualSchedule(domain.WithExpectedVersion(ctx, retrySch.Version), retrySch, 2400, 12, key, testRequestHash)
 	if err != nil || !replay {
 		t.Fatalf("retried amend: want replay, got replay=%v err=%v", replay, err)
 	}
@@ -123,7 +123,7 @@ func TestPgStore_CancelAccrual_RetryUnderSameKeyReplays_RealDB(t *testing.T) {
 	}
 
 	key := uuid.NewString()
-	if replay, err := s.CancelAccrualSchedule(ctx, sch, "canceller-1", key, testRequestHash, now); err != nil || replay {
+	if replay, err := s.CancelAccrualSchedule(domain.WithExpectedVersion(ctx, sch.Version), sch, "canceller-1", key, testRequestHash, now); err != nil || replay {
 		t.Fatalf("first cancel: replay=%v err=%v", replay, err)
 	}
 	if sch.Status != domain.AccrualStatusCancelled {
@@ -134,7 +134,7 @@ func TestPgStore_CancelAccrual_RetryUnderSameKeyReplays_RealDB(t *testing.T) {
 	// CANCELLED (which a fresh attempt must refuse — see the "new key"
 	// case in TestPgStore_TransitionsWithSetClause_ApplyAgainstRealDB).
 	retrySch := &domain.AccrualSchedule{ScheduleID: sch.ScheduleID}
-	replay, err := s.CancelAccrualSchedule(ctx, retrySch, "canceller-1", key, testRequestHash, now)
+	replay, err := s.CancelAccrualSchedule(domain.WithExpectedVersion(ctx, retrySch.Version), retrySch, "canceller-1", key, testRequestHash, now)
 	if err != nil || !replay {
 		t.Fatalf("retried cancel: want replay, got replay=%v err=%v", replay, err)
 	}

@@ -66,7 +66,7 @@ func TestPgStore_ModifyPrepayment_RetryUnderSameKeyReplays_RealDB(t *testing.T) 
 	}
 
 	key := uuid.NewString()
-	if replay, err := s.ModifyFuturePrepaymentSchedule(ctx, sch, 2400, 24, key, testRequestHash); err != nil || replay {
+	if replay, err := s.ModifyFuturePrepaymentSchedule(domain.WithExpectedVersion(ctx, sch.Version), sch, 2400, 24, key, testRequestHash); err != nil || replay {
 		t.Fatalf("first modify: replay=%v err=%v", replay, err)
 	}
 	if sch.TotalAmount != 2400 || sch.PeriodCount != 24 {
@@ -74,7 +74,7 @@ func TestPgStore_ModifyPrepayment_RetryUnderSameKeyReplays_RealDB(t *testing.T) 
 	}
 
 	retrySch := &domain.PrepaymentSchedule{ScheduleID: sch.ScheduleID}
-	replay, err := s.ModifyFuturePrepaymentSchedule(ctx, retrySch, 2400, 24, key, testRequestHash)
+	replay, err := s.ModifyFuturePrepaymentSchedule(domain.WithExpectedVersion(ctx, retrySch.Version), retrySch, 2400, 24, key, testRequestHash)
 	if err != nil || !replay {
 		t.Fatalf("retried modify: want replay, got replay=%v err=%v", replay, err)
 	}
@@ -93,7 +93,7 @@ func TestPgStore_TerminatePrepayment_RetryUnderSameKeyReplays_RealDB(t *testing.
 	}
 
 	key := uuid.NewString()
-	if replay, err := s.TerminatePrepaymentSchedule(ctx, sch, "terminator-1", "contract ended",
+	if replay, err := s.TerminatePrepaymentSchedule(domain.WithExpectedVersion(ctx, sch.Version), sch, "terminator-1", "contract ended",
 		domain.TerminationTreatmentWriteOff, key, testRequestHash, now); err != nil || replay {
 		t.Fatalf("first terminate: replay=%v err=%v", replay, err)
 	}
@@ -104,7 +104,7 @@ func TestPgStore_TerminatePrepayment_RetryUnderSameKeyReplays_RealDB(t *testing.
 	// Retry under the same key replays, even though the schedule is now
 	// TERMINATED (which a fresh attempt must refuse).
 	retrySch := &domain.PrepaymentSchedule{ScheduleID: sch.ScheduleID}
-	replay, err := s.TerminatePrepaymentSchedule(ctx, retrySch, "terminator-1", "contract ended",
+	replay, err := s.TerminatePrepaymentSchedule(domain.WithExpectedVersion(ctx, retrySch.Version), retrySch, "terminator-1", "contract ended",
 		domain.TerminationTreatmentWriteOff, key, testRequestHash, now)
 	if err != nil || !replay {
 		t.Fatalf("retried terminate: want replay, got replay=%v err=%v", replay, err)
@@ -115,7 +115,7 @@ func TestPgStore_TerminatePrepayment_RetryUnderSameKeyReplays_RealDB(t *testing.
 
 	// A genuinely new attempt (a different key) against the now-TERMINATED
 	// schedule must still be refused.
-	if _, err := s.TerminatePrepaymentSchedule(ctx, sch, "terminator-1", "retry with new key",
+	if _, err := s.TerminatePrepaymentSchedule(domain.WithExpectedVersion(ctx, sch.Version), sch, "terminator-1", "retry with new key",
 		domain.TerminationTreatmentWriteOff, uuid.NewString(), testRequestHash, now); !errors.Is(err, domain.ErrInvalidPrepaymentTransition) {
 		t.Fatalf("new terminate attempt on an already-terminated schedule: want ErrInvalidPrepaymentTransition, got %v", err)
 	}
