@@ -82,6 +82,7 @@ type Store interface {
 	GetBalanceProof(ctx context.Context, tenantID, runID string) (*domain.BalanceProof, error)
 	// BR-17e: the stored evidence a run's certificate was issued on.
 	GetCertificateManifest(ctx context.Context, tenantID, runID string) (*domain.CertificateManifest, error)
+	GetCertificationAttestation(ctx context.Context, tenantID, runID string) (*domain.CertificationAttestation, error)
 	// BR-13: the completed record of an Idempotency-Key claim, or nil (ZS-API-001 §9.1).
 	RecordCommandResult(ctx context.Context, tenantID string, c domain.IdempotencyClaim, status int, result any) error
 	LookupCommand(ctx context.Context, tenantID string, c domain.IdempotencyClaim) (*domain.CommandRecord, error)
@@ -237,6 +238,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{run_id}/population", h.GetRunPopulation)
 		r.Get("/{run_id}/balance-proof", h.GetRunBalanceProof)
 		r.Get("/{run_id}/certificate-manifest", h.GetCertificateManifest)
+		r.Get("/{run_id}/certification-attestation", h.GetCertificationAttestation)
 		r.Get("/{run_id}/certificate-authority", h.GetCertificateAuthority)
 		r.Get("/{run_id}/certification-preview", h.GetCertificationPreview)
 		r.Post("/{run_id}/certify", h.idempotent(ifMatch(h.CertifyRun)))

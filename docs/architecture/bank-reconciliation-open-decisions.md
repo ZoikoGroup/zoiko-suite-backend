@@ -47,7 +47,7 @@ stored, and how it relates to the ETag.
 **Needs from the decider.** The field set (D1.1, D1.2) is an accounting/control judgement: which facts must a certifier
 have seen for the certificate to be a valid attestation. D1.3 to D1.6 are architecture.
 
-**Blocked until answered.** The fingerprint check on certify. Engineering will not guess the field set.
+**Build status (2026-12-11).** The directive adopts option (c), strengthened, and it is built behind `BANKREC_REQUIRE_CERT_FINGERPRINT` (default off; B50, runbook `br13-certification-fingerprint.md`): the preview endpoint, the fingerprint recomputed under the locks and compared, 412 and 428 refusals with no side effect, the digest stored on the append-only manifest, and (B65) an append-only attestation record of who certified, when, on what basis and which manifest. Open: Finance Controls confirming the exact field schema, the fingerprint on the run GET itself (kept on the preview endpoint), the fenced close authorization (D3), and the decision to make the fingerprint mandatory.
 
 Decision: ____________  Decided by: ____________  Date: ______
 

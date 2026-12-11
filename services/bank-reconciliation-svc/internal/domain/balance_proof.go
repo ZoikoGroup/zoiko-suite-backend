@@ -121,3 +121,31 @@ var (
 	// store such a row, so this means the table was altered outside the service.
 	ErrCertificateManifestCorrupt = errorString("the stored certificate manifest does not match its digest")
 )
+
+// AttestationBasis says what a certifier certified on (CTO directive D1.6).
+type AttestationBasis string
+
+const (
+	// AttestationFingerprintVerified: the certifier sent the protected fingerprint of the preview they reviewed and it matched
+	// the service's recomputation under the locks.
+	AttestationFingerprintVerified AttestationBasis = "FINGERPRINT_VERIFIED"
+	// AttestationNoFingerprint: certified without a fingerprint (allowed while it is not required): not bound to a reviewed snapshot.
+	AttestationNoFingerprint AttestationBasis = "NO_FINGERPRINT"
+)
+
+// CertificationAttestation is the append-only record of who certified, when, on what basis, and the manifest it matched. A
+// fingerprint is a hash, not a digital signature or proof of human review by itself.
+type CertificationAttestation struct {
+	CertificateID      string    `json:"certificate_id"`
+	RunID              string    `json:"run_id"`
+	AttestedBy         string    `json:"attested_by"`
+	AttestedAt         time.Time `json:"attested_at"`
+	ReviewBasis        string    `json:"review_basis"`
+	FingerprintVersion int       `json:"fingerprint_version"`
+	Fingerprint        string    `json:"fingerprint"`
+	RunVersion         int64     `json:"run_version"`
+	ManifestSHA256     string    `json:"manifest_sha256"`
+}
+
+// ErrCertificationAttestationNotFound: the run has no attestation (not certified, or certified before D1.6).
+var ErrCertificationAttestationNotFound = errorString("no certification attestation exists for this run")

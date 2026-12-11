@@ -246,10 +246,10 @@ func buildCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, r
 
 // writeCertificateManifest stores the manifest of a certificate just inserted in this transaction.
 func writeCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun,
-	cert *domain.ReconciliationCertificate, proof *domain.BalanceProof, ev certifyEvidence, cutoff int64, fp string) error {
+	cert *domain.ReconciliationCertificate, proof *domain.BalanceProof, ev certifyEvidence, cutoff int64, fp string) (string, error) {
 	text, digest, err := buildCertificateManifest(ctx, tx, tenantID, run, cert, proof, ev, cutoff, fp)
 	if err != nil {
-		return err
+		return "", err
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO reconciliation_certificate_manifests
 		(certificate_id, tenant_id, run_id, bank_account_id, statement_date, schema_version, manifest_text, manifest_sha256,
@@ -257,7 +257,7 @@ func writeCertificateManifest(ctx context.Context, tx pgx.Tx, tenantID string, r
 		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::date, $6, $7, $8, $9, $10)`,
 		cert.CertificateID, tenantID, run.RunID, run.BankAccountID, run.StatementDate, certificateManifestSchema, text, digest,
 		fp, fingerprintVersion)
-	return err
+	return digest, err
 }
 
 // GetCertificateManifest returns the stored manifest of a run's certificate, verifying its digest as it reads.

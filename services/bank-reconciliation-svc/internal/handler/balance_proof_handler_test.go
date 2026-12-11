@@ -83,6 +83,25 @@ func (s *stubStore) LookupCommand(_ context.Context, _ string, c domain.Idempote
 	return nil, nil
 }
 
+func (s *stubStore) GetCertificationAttestation(_ context.Context, _, runID string) (*domain.CertificationAttestation, error) {
+	if s.manifestErr != nil {
+		return nil, s.manifestErr
+	}
+	return &domain.CertificationAttestation{CertificateID: "c-1", RunID: runID, AttestedBy: "certifier-1", ReviewBasis: "FINGERPRINT_VERIFIED"}, nil
+}
+
+func TestGetCertificationAttestation(t *testing.T) {
+	s := newStubStore()
+	rec := doRequest(routerWithBook(s, &stubBook{}), http.MethodGet, "/v1/reconciliation-runs/run-1/certification-attestation", nil, "viewer-1")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "FINGERPRINT_VERIFIED") {
+		t.Fatalf("got %d: %s", rec.Code, rec.Body.String())
+	}
+	s.manifestErr = domain.ErrCertificationAttestationNotFound
+	if rec := doRequest(routerWithBook(s, &stubBook{}), http.MethodGet, "/v1/reconciliation-runs/run-1/certification-attestation", nil, "viewer-1"); rec.Code != 404 {
+		t.Fatalf("a certificate with no attestation is 404, got %d", rec.Code)
+	}
+}
+
 func TestGetCertificateManifest(t *testing.T) {
 	s := newStubStore()
 	rec := doRequest(routerWithBook(s, &stubBook{}), http.MethodGet, "/v1/reconciliation-runs/run-1/certificate-manifest", nil, "viewer-1")

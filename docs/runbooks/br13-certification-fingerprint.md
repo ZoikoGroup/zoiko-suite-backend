@@ -60,5 +60,24 @@ the code back first.
 |---|---|
 | Fingerprint on the run GET itself | The directive says "return protected_fingerprint and strong ETag"; delivered on a dedicated preview endpoint so ordinary run reads do not compute the evidence |
 | Child edits invalidating the run version | The fingerprint covers child state, so a child change is caught at certify even though the run row's ETag does not move |
-| Attestation actor/time and review evidence | The certificate records who and when; a separate attestation record awaits the owners |
+| Attestation actor/time and review evidence | Built 2026-12-11 (migration `000047`, see below) |
 | Close authorization at certify (D1.6) | The period check exists; the fenced authorization is D3 |
+
+## Certification attestation (2026-12-11, migration `000047`, B65)
+
+D1.6 asks to "record attestation actor/time and review evidence". Every certification now also writes one append-only row to
+`reconciliation_certification_attestations`, in the certification transaction under the same exclusive locks: the certifier of
+record, the database time, the **review basis**, the fingerprint and its version, the run version the certifier saw (the ETag) and
+the digest of the manifest the certificate was issued on.
+
+- `FINGERPRINT_VERIFIED`: the certifier sent the fingerprint of the preview they reviewed and the locked recomputation matched.
+- `NO_FINGERPRINT`: certified without one (possible only while `BANKREC_REQUIRE_CERT_FINGERPRINT` is off). The record says so
+  plainly: this certification was not bound to a reviewed snapshot. Count them to see who still needs to move to the preview flow:
+  `SELECT attested_by, count(*) FROM reconciliation_certification_attestations WHERE review_basis = 'NO_FINGERPRINT' GROUP BY 1;`
+- Read it: `GET /v1/reconciliation-runs/{run_id}/certification-attestation` (404 for a certificate issued before this migration:
+  nothing is backfilled, append-only evidence is not invented afterwards).
+- The database refuses a row whose attestor is not the certificate's certifier, whose manifest digest or fingerprint is not the
+  manifest the certificate was issued on, or that is written without the exclusive account locks; it can never be updated or deleted.
+
+A fingerprint is a hash, not a digital signature or proof of human review by itself (directive D1.5): this records what was bound,
+by whom and when. Rollback: `000047_certification_attestations.down.sql` drops the table; the fingerprint stays on the manifest.

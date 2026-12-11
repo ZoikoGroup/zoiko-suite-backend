@@ -1365,7 +1365,8 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 		if err != nil {
 			return err
 		}
-		if claimed, supplied := domain.ProtectedFingerprint(ctx); supplied {
+		claimed, supplied := domain.ProtectedFingerprint(ctx)
+		if supplied {
 			if claimed != fp {
 				return domain.ErrFingerprintMismatch
 			}
@@ -1433,10 +1434,17 @@ func (s *PgStore) CertifyRun(ctx context.Context, tenantID, runID, certifierPrin
 
 		// 8c. BR-17e: the evidence this certificate was issued on, as canonical JSON with its digest, in the
 		// same transaction and under the same locks. A certificate for a run cannot commit without it.
-		if err := writeCertificateManifest(ctx, tx, tenantID, &run, &cert, proof, certifyEvidence{
+		manifestDigest, err := writeCertificateManifest(ctx, tx, tenantID, &run, &cert, proof, certifyEvidence{
 			unresolvedCount: unresolvedCount, matchedCount: matchedCount, bookMatchedCount: bookMatchedCount,
 			approvedCount: approvedItemCount, approvedAmount: approvedItemAmount, preparers: preparers, clearedItems: clearedItems,
-		}, *evidenceCutoff, fp); err != nil {
+		}, *evidenceCutoff, fp)
+		if err != nil {
+			return err
+		}
+
+		// 8d. D1.6: record what basis the certifier certified on (a verified fingerprint, or none), by whom, and the manifest it
+		// matched. Append-only, same transaction and locks.
+		if err := writeCertificationAttestation(ctx, tx, tenantID, &cert, supplied, fp, run.Version, manifestDigest); err != nil {
 			return err
 		}
 

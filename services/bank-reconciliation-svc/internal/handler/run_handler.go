@@ -319,6 +319,25 @@ func (h *Handler) GetCertificateManifest(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, m)
 }
 
+// GET /v1/reconciliation-runs/{run_id}/certification-attestation (D1.6): who certified, when, on what basis (a verified fingerprint
+// or none), and the manifest it matched. A certificate issued before D1.6 has none (404).
+func (h *Handler) GetCertificationAttestation(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	a, err := h.store.GetCertificationAttestation(r.Context(), tenantID, chi.URLParam(r, "run_id"))
+	if err != nil {
+		if errors.Is(err, domain.ErrCertificationAttestationNotFound) {
+			writeError(w, http.StatusNotFound, "certification_attestation_not_found", err.Error())
+			return
+		}
+		h.writeStoreErr(w, "GetCertificationAttestation", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, a)
+}
+
 func (h *Handler) GetRunPopulation(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := h.requireTenant(w, r)
 	if !ok {
