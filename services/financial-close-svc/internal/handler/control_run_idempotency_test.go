@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
+	"time"
 
 	"zoiko.io/financial-close-svc/internal/domain"
 )
@@ -80,6 +82,44 @@ func TestVerifyTracePath_RetryUnderSameKeyReturnsTheFirstVerification(t *testing
 		t.Fatalf("conflict: %d", rr.Code)
 	}
 	if rr := doReqKeyed(r, http.MethodPost, "/v1/lineage/verify-path", req, "principal-1", testTenantID, ""); rr.Code != http.StatusBadRequest {
+		t.Fatalf("no key: %d", rr.Code)
+	}
+}
+
+// Tracker ID-01 (A11): RequestReopen claims its Idempotency-Key. A retry returns the request the first attempt created (200), not
+// 409 reopen_request_pending, and still does after that request was decided; another request under the key is a conflict.
+func TestRequestReopen_RetryUnderSameKeyReturnsTheOriginalRequest(t *testing.T) {
+	s := newStubStore()
+	s.periods["fp-r"] = &domain.FiscalPeriod{FiscalPeriodID: "fp-r", TenantID: testTenantID, LegalEntityID: "le-1", CloseStatus: domain.PeriodHardClosed}
+	r := newRouter(s, &stubAuthZ{}, &stubClients{})
+	body := domain.RequestReopenRequest{Reason: "misposting found", ReopenUntil: time.Now().UTC().Add(48 * time.Hour)}
+
+	first := doReqKeyed(r, http.MethodPost, "/v1/close/periods/fp-r/reopen-requests", body, "accountant-1", testTenantID, "k-reopen")
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first: %d %s", first.Code, first.Body.String())
+	}
+	var a domain.ReopenRequest
+	_ = json.NewDecoder(first.Body).Decode(&a)
+
+	retry := doReqKeyed(r, http.MethodPost, "/v1/close/periods/fp-r/reopen-requests", body, "accountant-1", testTenantID, "k-reopen")
+	var b domain.ReopenRequest
+	_ = json.NewDecoder(retry.Body).Decode(&b)
+	if retry.Code != http.StatusOK || b.RequestID != a.RequestID || len(s.reopenRequests) != 1 {
+		t.Fatalf("retry: %d %+v (requests %d)", retry.Code, b, len(s.reopenRequests))
+	}
+
+	// A different key while the first is pending is still the real 409: one pending request per period.
+	if rr := doReqKeyed(r, http.MethodPost, "/v1/close/periods/fp-r/reopen-requests", body, "accountant-2", testTenantID, "k-other"); rr.Code != http.StatusConflict {
+		t.Fatalf("another caller's request while one is pending: %d", rr.Code)
+	}
+	// The same key on another period, or with another body, is a key conflict.
+	other := body
+	other.Reason = "different reason"
+	if rr := doReqKeyed(r, http.MethodPost, "/v1/close/periods/fp-r/reopen-requests", other, "accountant-1", testTenantID, "k-reopen"); rr.Code != http.StatusConflict ||
+		!strings.Contains(rr.Body.String(), "idempotency_key_conflict") {
+		t.Fatalf("same key, other body: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := doReqKeyed(r, http.MethodPost, "/v1/close/periods/fp-r/reopen-requests", body, "accountant-1", testTenantID, ""); rr.Code != http.StatusBadRequest {
 		t.Fatalf("no key: %d", rr.Code)
 	}
 }

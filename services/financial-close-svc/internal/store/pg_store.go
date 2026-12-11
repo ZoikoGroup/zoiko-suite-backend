@@ -3259,7 +3259,53 @@ func (s *PgStore) CreateReopenRequest(ctx context.Context, req *domain.ReopenReq
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return s.insertReopenRequest(ctx, tx, tenantID, req, correlationID, actorID) })
+	return mapPgError(err)
+}
+
+// CreateReopenRequestClaimed records a reopen request under the caller's Idempotency-Key (tracker ID-01): a retry with the same key
+// and request returns the request the first attempt created (whatever its status is now) instead of 409 reopen_request_pending.
+func (s *PgStore) CreateReopenRequestClaimed(ctx context.Context, req *domain.ReopenRequest, correlationID, actorID, idempotencyKey, requestHash string) (bool, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	return s.createWithClaim(ctx, idempotencyKey, CommandRequestReopen, requestHash, targetReopenRequest, req.RequestID,
+		func(tx pgx.Tx) error { return s.insertReopenRequest(ctx, tx, tenantID, req, correlationID, actorID) },
+		func(tx pgx.Tx, id string) error { return loadReopenRequest(ctx, tx, tenantID, id, req) })
+}
+
+// ReplayReopenRequest answers a RequestReopen retry before the request is re-validated (its reopen window is judged against "now",
+// so a late retry of an accepted request must not be refused): the stored request, nil for an unused key, or a conflict.
+func (s *PgStore) ReplayReopenRequest(ctx context.Context, idempotencyKey, requestHash string) (*domain.ReopenRequest, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return nil, domain.ErrIdentityMissing
+	}
+	var out *domain.ReopenRequest
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		claim, err := lookupCommandClaim(ctx, tx, tenantID, idempotencyKey)
+		if err != nil || claim == nil {
+			return err
+		}
+		if claim.Command != CommandRequestReopen || claim.RequestHash != requestHash {
+			return fmt.Errorf("%w: key %q was used for %s", domain.ErrIdempotencyKeyConflict, idempotencyKey, claim.Command)
+		}
+		out = &domain.ReopenRequest{}
+		return loadReopenRequest(ctx, tx, tenantID, claim.TargetID, out)
+	})
+	return out, mapPgError(err)
+}
+
+func loadReopenRequest(ctx context.Context, tx pgx.Tx, tenantID, id string, into *domain.ReopenRequest) error {
+	r, err := scanReopenRequest(tx.QueryRow(ctx, `SELECT `+reopenRequestColumns+`
+		FROM period_reopen_requests WHERE tenant_id = $1 AND request_id::text = $2`, tenantID, id))
+	if err != nil {
+		return err
+	}
+	*into = *r
+	return nil
+}
+
+func (s *PgStore) insertReopenRequest(ctx context.Context, tx pgx.Tx, tenantID string, req *domain.ReopenRequest, correlationID, actorID string) error {
+	{
 		var status, legalEntityID string
 		err := tx.QueryRow(ctx, `SELECT close_status, legal_entity_id FROM fiscal_periods
 			WHERE fiscal_period_id = $1 AND tenant_id = $2 FOR UPDATE`, req.FiscalPeriodID, tenantID).Scan(&status, &legalEntityID)
@@ -3297,8 +3343,7 @@ func (s *PgStore) CreateReopenRequest(ctx context.Context, req *domain.ReopenReq
 			return err
 		}
 		return nil
-	})
-	return mapPgError(err)
+	}
 }
 
 // GetReopenRequest returns one request, decided or not.

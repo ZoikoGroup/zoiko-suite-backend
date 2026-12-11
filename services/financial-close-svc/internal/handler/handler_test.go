@@ -39,6 +39,7 @@ type stubStore struct {
 	controlRuns         []domain.SubledgerControlRun
 	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
 	traceClaims         map[string][2]string // tracker ID-01, VerifyTracePath
+	reopenClaims        map[string][2]string // tracker ID-01, RequestReopen
 	controlExceptions   map[string]*domain.ControlException // control_exception_id -> row
 	closeRequirements   []*domain.CloseRequirement
 	listRequirementsErr error
@@ -4440,4 +4441,44 @@ func (s *stubStore) CreateTracePathVerificationClaimed(ctx context.Context, v *d
 	}
 	s.traceClaims[key] = [2]string{hash, v.VerificationID}
 	return false, nil
+}
+
+// Tracker ID-01: the claimed reopen request, mirroring the real store's rule.
+func (s *stubStore) findReopen(id string) *domain.ReopenRequest {
+	for _, r := range s.reopenRequests {
+		if r.RequestID == id {
+			cp := *r
+			return &cp
+		}
+	}
+	return nil
+}
+
+func (s *stubStore) CreateReopenRequestClaimed(ctx context.Context, req *domain.ReopenRequest, correlationID, actorID, key, hash string) (bool, error) {
+	if s.reopenClaims == nil {
+		s.reopenClaims = map[string][2]string{}
+	}
+	if c, ok := s.reopenClaims[key]; ok {
+		if c[0] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		*req = *s.findReopen(c[1])
+		return true, nil
+	}
+	if err := s.CreateReopenRequest(ctx, req, correlationID, actorID); err != nil {
+		return false, err
+	}
+	s.reopenClaims[key] = [2]string{hash, req.RequestID}
+	return false, nil
+}
+
+func (s *stubStore) ReplayReopenRequest(_ context.Context, key, hash string) (*domain.ReopenRequest, error) {
+	c, ok := s.reopenClaims[key]
+	if !ok {
+		return nil, nil
+	}
+	if c[0] != hash {
+		return nil, domain.ErrIdempotencyKeyConflict
+	}
+	return s.findReopen(c[1]), nil
 }

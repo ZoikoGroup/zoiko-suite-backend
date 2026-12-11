@@ -612,7 +612,7 @@ instead of the original result, or a duplicate append-only row:
 | Migration validate/approve/certify | validate: still 422 (A11 residual, see B14); approve/certify: original result (B14, claimed); commit: original (status), now also retries reconciliation |
 | Period soft-close / close-review | original result (B15, claimed) |
 | Period hard-close / reclose | 422 `period_already_locked` if already at the target state (corrected from this table's prior "200 with current state" claim, which did not match the code; not claimed this pass — see B15) |
-| Reopen request | 409 `reopen_request_pending` |
+| Reopen request | original result (B23, claimed; 409 `reopen_request_pending` only for another caller's pending request) |
 | RunSubledgerControl | original result (B21, claimed; answered before anything is recomputed) |
 | VerifyTracePath | original result (B22, claimed: the first verdict) |
 | Mirror replay | header required but never stored |
@@ -1328,3 +1328,12 @@ currency, and the platform has nothing to backfill it from.
   under the same key is 409. A later, deliberate re-verification uses a new key and is a new record, which is the point of keeping
   verifications append-only. No caller of the route exists in the repository. Tests: `TestTraceVerificationClaim_RetryReturnsTheFirstVerdict`
   (real Postgres), `TestVerifyTracePath_RetryUnderSameKeyReturnsTheFirstVerification` (handler).
+- **B23. RequestReopen claims an Idempotency-Key (tracker ID-01, closes A11's reopen-request row; migration `000030`).** A retry
+  after a lost response was answered 409 `reopen_request_pending` by the first attempt's own request, so a client could not tell
+  "mine exists" from "someone else's does". The command now requires `Idempotency-Key`; the request fingerprint folds in the period id
+  from the URL. Interpretations a reviewer may reverse: (1) the key is looked up after authorization (a replay is still only the
+  caller's to see) and BEFORE the reopen window is judged against "now", so a late retry of a request that was accepted returns it
+  rather than failing window validation (not covered by a test: the handler has no injectable clock); (2) the replay returns the
+  request as it stands now (for example APPROVED), the same way every other claimed command reloads its resource; (3) a different key
+  while a request is pending is still the real 409, one pending request per period. Tests: `TestReopenRequestClaim_RetryReturnsTheOriginalRequest`
+  (real Postgres: replay, replay after approval, conflict, one request, one event) and `TestRequestReopen_RetryUnderSameKeyReturnsTheOriginalRequest` (handler).

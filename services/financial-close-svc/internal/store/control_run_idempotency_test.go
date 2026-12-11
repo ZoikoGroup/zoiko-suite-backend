@@ -125,3 +125,51 @@ func TestTraceVerificationClaim_RetryReturnsTheFirstVerdict(t *testing.T) {
 		t.Fatalf("other request: %v", err)
 	}
 }
+
+// Tracker ID-01 (A11): RequestReopen's claim against a real Postgres. A retry returns the request the first attempt created, even after
+// it was approved, instead of 409 reopen_request_pending; the reopen-requested event is enqueued once.
+func TestReopenRequestClaim_RetryReturnsTheOriginalRequest(t *testing.T) {
+	pool, s, ctx, tenantID := newHardeningStore(t)
+	fp := &domain.FiscalPeriod{FiscalPeriodID: uuid.New().String(), LegalEntityID: "le-1", PeriodName: "2026-02",
+		PeriodStart: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), PeriodEnd: time.Date(2026, 2, 28, 0, 0, 0, 0, time.UTC), CloseStatus: domain.PeriodOpen}
+	if _, err := s.CreateFiscalPeriod(ctx, fp); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	for _, step := range [][2]string{{domain.PeriodOpen, domain.PeriodSoftClose}, {domain.PeriodSoftClose, domain.PeriodCloseReview}, {domain.PeriodCloseReview, domain.PeriodHardClosed}} {
+		if _, err := s.ApplyPeriodTransition(ctx, fp.FiscalPeriodID, []string{step[0]}, domain.PeriodUpdate{To: step[1], PrincipalID: "closer-1", At: at, LockedAt: &at}, "", "", "c", "closer-1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk := func() *domain.ReopenRequest {
+		return &domain.ReopenRequest{RequestID: uuid.New().String(), TenantID: tenantID, FiscalPeriodID: fp.FiscalPeriodID, RequestedByPrincipalID: "requester-1",
+			Reason: "late invoice", ReopenUntil: time.Now().UTC().Add(48 * time.Hour), Status: domain.ReopenPending, CreatedAt: time.Now().UTC()}
+	}
+	h, other := strings.Repeat("1", 64), strings.Repeat("2", 64)
+	first := mk()
+	if replay, err := s.CreateReopenRequestClaimed(ctx, first, "c", "requester-1", "k-ro", h); err != nil || replay {
+		t.Fatalf("first: %v %v", replay, err)
+	}
+	retry := mk()
+	if replay, err := s.CreateReopenRequestClaimed(ctx, retry, "c", "requester-1", "k-ro", h); err != nil || !replay || retry.RequestID != first.RequestID {
+		t.Fatalf("retry: %v %v %s vs %s", replay, err, retry.RequestID, first.RequestID)
+	}
+	// Approved in between: the replay still returns it (now APPROVED), never 409.
+	if _, _, err := s.ApproveReopenRequest(ctx, first.RequestID, "cfo-1", "ok", time.Now().UTC(), "c", "cfo-1"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ReplayReopenRequest(ctx, "k-ro", h)
+	if err != nil || got == nil || got.RequestID != first.RequestID || got.Status != domain.ReopenApproved {
+		t.Fatalf("replay after approval: %+v %v", got, err)
+	}
+	if _, err := s.ReplayReopenRequest(ctx, "k-ro", other); !errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+		t.Fatalf("other request: %v", err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM period_reopen_requests WHERE tenant_id = $1`, tenantID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("one request, got %d %v", n, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM eventing_outbox WHERE tenant_id::text = $1 AND event_type LIKE '%reopen-requested'`, tenantID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("one reopen-requested event, got %d %v", n, err)
+	}
+}
