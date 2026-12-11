@@ -33,8 +33,9 @@ func TestPgStore_SupportSessionFromGrant_Idempotent(t *testing.T) {
 	if ss.SupportContextID != p.SupportContextID || ss.SubjectPrincipalID != "priya" || ss.SupportOperatorID != "arjun" {
 		t.Errorf("link and subject not recorded: %+v", ss)
 	}
-	if !ss.ReadOnly || !ss.TenantConsentObtained || ss.AllowBulkExport || ss.Status != domain.SupportSessionStatusActive {
-		t.Errorf("a grant's session is read-only, consented, export off and ACTIVE: %+v", ss)
+	if ss.ReadOnly || !ss.TenantConsentObtained || ss.AllowBulkExport || ss.Status != domain.SupportSessionStatusActive ||
+		len(ss.AllowedActions) != 1 || ss.AllowedActions[0] != "IDENTITY_CONTEXT_CACHE_REFRESH" {
+		t.Errorf("a grant's session reads, writes only its named action, is consented, export off and ACTIVE: %+v", ss)
 	}
 	if !ss.ExpiresAt.Equal(p.ExpiresAt) {
 		t.Errorf("expires_at = %v, want the grant's %v", ss.ExpiresAt, p.ExpiresAt)

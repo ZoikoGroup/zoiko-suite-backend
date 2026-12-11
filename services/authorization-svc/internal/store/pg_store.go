@@ -3759,6 +3759,9 @@ func (s *PgStore) CreateSupportSession(ctx context.Context, params domain.Create
 // CreateSupportSessionFromGrant makes the support session an approved
 // identity support grant stands for (000049). Idempotent on the grant: when a
 // session for it exists already, that session is returned with created=false.
+// Reads are allowed; the only writes are p.AllowedActions. The support layer
+// refuses every write in a read_only session, named or not, so a session with
+// allowed writes is stored read_only=false: "writes only when named".
 func (s *PgStore) CreateSupportSessionFromGrant(ctx context.Context, p domain.GrantSupportSessionParams) (*domain.SupportSession, bool, error) {
 	if p.TenantID == "" {
 		return nil, false, domain.ErrTenantScopeRequired
@@ -3780,7 +3783,7 @@ func (s *PgStore) CreateSupportSessionFromGrant(ctx context.Context, p domain.Gr
 			allowed_actions, status, duration_seconds, expires_at, tenant_consent_obtained, requested_by,
 			support_context_id, subject_principal_id
 		) VALUES (
-			$1::uuid, $2, $3, $4, true, false, $5, 'ACTIVE', $6, $7, true, NULLIF($8, ''), $9, NULLIF($10, '')
+			$1::uuid, $2, $3, $4, cardinality($5::text[]) = 0, false, $5, 'ACTIVE', $6, $7, true, NULLIF($8, ''), $9, NULLIF($10, '')
 		)
 		ON CONFLICT (tenant_id, support_context_id) WHERE support_context_id IS NOT NULL DO NOTHING
 		RETURNING ` + supportSessionColumns + `;`

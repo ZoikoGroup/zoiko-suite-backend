@@ -3560,6 +3560,8 @@ components:
         privileged_session_id: { type: string, description: JIT session id (ZS-IAM-001 §13). }
         break_glass_session_id: { type: string, description: Break-glass session id (§14). }
         support_session_id: { type: string, description: Support session id (§15). }
+        support_context_id: { type: string, description: "The support session named by the identity support grant it was made from (000049, 11 Dec 2026)." }
+        data_subject_id: { type: string, description: "Whose records the action touches. A support session limited to one person grants nothing for anyone else." }
         principal_type: { type: string, description: '`WORKLOAD` narrows to the binding; bound principals are evaluated as workloads regardless.' }
         audience: { type: string }
         initiating_subject_id: { type: string }

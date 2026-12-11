@@ -40,6 +40,10 @@ type evalContext struct {
 	PrivilegedSessionID string
 	BreakGlassSessionID string
 	SupportSessionID    string
+	// SupportContextID: the support session named by the identity grant it
+	// was made from; DataSubjectID: whose records the action touches.
+	SupportContextID    string
+	DataSubjectID       string
 	CorrelationID       string
 	InitiatingSubjectID string
 	ResourceVersion     string
@@ -311,6 +315,12 @@ func (h *Handler) evaluateDecisionLayers(ctx context.Context, in evalContext, ev
 	}
 
 	// ── Layer 3.2: Support Session ────────────────────────────────────────────
+	// A session limited to one person (made from an identity support grant)
+	// says nothing about anyone else's records: it neither grants nor denies
+	// them, and the caller's standing access decides.
+	if ss := sess.support; ss != nil && ss.SubjectPrincipalID != "" && in.DataSubjectID != ss.SubjectPrincipalID {
+		sess.support = nil
+	}
 	if ss := sess.support; ss != nil {
 		// §15: consent stated, export off by default, read-only by
 		// default, and writes only when named. "Write" is anything that

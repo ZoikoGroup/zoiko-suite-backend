@@ -2474,6 +2474,13 @@ type authorizeRequest struct {
 	// Purpose-bound diagnostic / support access with operator attribution.
 	SupportSessionID string `json:"support_session_id,omitempty"`
 
+	// SupportContextID names the session by the identity support grant it was
+	// made from (000049), and DataSubjectID is the person whose records the
+	// action touches (11 Dec 2026). A session limited to one person grants
+	// nothing for anyone else's records.
+	SupportContextID string `json:"support_context_id,omitempty"`
+	DataSubjectID    string `json:"data_subject_id,omitempty"`
+
 	// Workload Identity (ZS-IAM-001 §16)
 	PrincipalType       string `json:"principal_type,omitempty"`
 	Audience            string `json:"audience,omitempty"`
@@ -2944,6 +2951,8 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 		PrivilegedSessionID: req.PrivilegedSessionID,
 		BreakGlassSessionID: req.BreakGlassSessionID,
 		SupportSessionID:    req.SupportSessionID,
+		SupportContextID:    req.SupportContextID,
+		DataSubjectID:       req.DataSubjectID,
 		CorrelationID:       correlationID,
 		InitiatingSubjectID: req.InitiatingSubjectID,
 		SkipAvailable:       true,
