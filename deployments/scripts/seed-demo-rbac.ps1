@@ -2428,6 +2428,36 @@ if ($outcome -eq "GRANTED") {
     Write-Host "     hr.director@ reads the directory only (MASTER_DATA_READ: $outcome)" -ForegroundColor Green
 }
 
+# Support agent (11 Dec 2026, access-control 000072): a holder of
+# IDENTITY_SUPPORT_SESSION_WORK can be chosen as the helper on a person's
+# self-service support request (identity-context-svc /v1/me/support-requests).
+# The role is created here but assigned to nobody: an administrator assigns it
+# in the Authorization console, which is part of what the walkthrough tests.
+$SUPPORT_AGENT_ROLE_ID = "5eed0000-0000-4000-8000-00000000a040"
+Write-Host "role SUPPORT_AGENT" -NoNewline
+try {
+    $role = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles" -Body @{
+        role_id                 = $SUPPORT_AGENT_ROLE_ID
+        tenant_id               = $TENANT_ID
+        role_code               = "SUPPORT_AGENT"
+        role_name               = "Support agent (can be asked for help)"
+        role_scope_type         = "LEGAL_ENTITY"
+        created_by_principal_id = $SEED_ADMIN_ID
+    }
+    Write-Host "  -> $($role.status)"
+} catch {
+    Write-Host "  -> already exists" -ForegroundColor DarkGray
+}
+try {
+    $bundle = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$SUPPORT_AGENT_ROLE_ID/permission-bundles" -Body @{
+        bundle_code       = "SUPPORT_AGENT"
+        permitted_actions = @("IDENTITY_SUPPORT_SESSION_WORK")
+    }
+    Write-Host "bundle SUPPORT_AGENT  -> $($bundle.status) [$($bundle.body.permitted_actions -join ', ')]"
+} catch {
+    Write-Host "bundle SUPPORT_AGENT  -> already exists" -ForegroundColor DarkGray
+}
+
 # IC-15: identity-context-svc provisioning operator must hold ROLE_MANAGE on the
 # demo legal entity (migration 000061 provisions it in every tenant).
 Write-Host "Verifying identity-context-svc provisioning operator (IC-15):" -ForegroundColor Cyan
