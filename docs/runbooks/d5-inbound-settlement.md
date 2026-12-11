@@ -68,7 +68,31 @@ it is left uncommitted and re-read.
 ## Not built (needs an owner decision)
 
 - GL posting and the accounting treatment of unapplied / unidentified cash.
-- The triage workflow commands (Treasury assigns, AR investigates, resolves): the table, statuses and aging data exist; there are
-  no commands or screens to move a row off `OPEN` yet.
+- (Built 2026-12-11, see "Unidentified-cash triage" below.) The triage workflow commands: previously only the table and aging data existed; there were
+  no commands to move a row off `OPEN`. Still no screens.
 - Which role holds the three Banking actions (registered by access-control-svc migration `000069`, no role template created).
 - Whether reconciliation consumes the receipt or the match (D5.2): this build leaves them independent; neither blocks the other.
+
+## Unidentified-cash triage (2026-12-11, AR migration `001400`, B16 addendum)
+
+The specifications define no triage commands, states or permission names. The directive (D5.3) fixes only this: Treasury owns triage,
+AR owns customer investigation and allocation, never assign a fictitious customer, track aging, owner, evidence and escalation. The
+states and commands below are engineering's proposal, built to exactly that, and post nothing to the GL.
+
+`OPEN` -> `INVESTIGATING` -> `RESOLVED` (customer identified) or `REFERRED_TO_TREASURY` (unknown credit type, Treasury's case).
+`REVERSED` is set by the Banking reversal consumer.
+
+| Command (`POST /internal/v1/ar08/commands/...`) | Permission | Rule |
+|---|---|---|
+| `assignUnidentifiedCash` `{receipt_id, investigator, note}` | `AR08_UNIDENTIFIED_TRIAGE` (Treasury) | OPEN or INVESTIGATING (reassign); cannot assign to yourself; same assignee again is a no-op |
+| `recordUnidentifiedCashFinding` `{receipt_id, note, evidence_id}` | `AR08_UNIDENTIFIED_INVESTIGATE` (AR) | only the assigned investigator; case must be INVESTIGATING |
+| `escalateUnidentifiedCash` `{receipt_id, reason}` | `AR08_UNIDENTIFIED_TRIAGE` | OPEN or INVESTIGATING; once only, the first reason stands |
+| `resolveUnidentifiedCash` `{receipt_id, resolution, customer_party_id, reason, evidence_id}` | `AR08_UNIDENTIFIED_RESOLVE` (AR) | only the assigned investigator, never the person who triaged; `CUSTOMER_IDENTIFIED` needs a UUID customer with an ACTIVE AR profile (checked, fails closed), a reason and evidence, an unblocked receipt that has no customer yet; `REFERRED_TO_TREASURY` needs a reason and names no customer; retrying the same decision is a no-op |
+
+All commands need `legal_entity_id` and an `Idempotency-Key`; every change appends to `ar08_unidentified_cash_events` and the audit trail.
+Query: `GET /internal/v1/ar08/getUnidentifiedCash?legal_entity_id=&status=&escalated=true` (default: OPEN and INVESTIGATING, oldest first,
+with `age_days`). No aging threshold is applied; Finance Controls sets those.
+
+Not built: the three permission names are not registered anywhere (AR08 actions are enforced by authorization-svc action type, like the
+others); no screens; no automatic escalation by age; what Treasury does with a `REFERRED_TO_TREASURY` case; the GL treatment. A resolved
+case leaves the receipt unapplied: applying it is the normal AR-08 flow.
