@@ -102,6 +102,9 @@ jobs:
           - treasury-svc
           - financial-close-svc
           - bank-reconciliation-svc
+          # BNK-02 to BNK-04 and the D5 inbound settlement record. It was in no workflow, so nothing built, vetted or tested it on a PR
+          # (tracker XC-11). Its store suite starts its own embedded Postgres, see the step further down.
+          - banking-connector-svc
           - intercompany-accounting-svc
           - consolidation-svc
           - invoice-approval-svc
@@ -337,6 +340,22 @@ jobs:
           # retry so a transient "no version found matching" is not a red build.
           for attempt in 1 2 3; do
             if go test -v -tags=integration -count=1 -timeout=600s ./internal/store/; then
+              exit 0
+            fi
+            echo "::warning::integration attempt ${attempt} failed"
+            sleep $((attempt * 30))
+          done
+          exit 1
+
+      # banking-connector-svc: the store suite (RLS, tenant isolation, the inbound settlement record and its outbox events) needs a
+      # real Postgres. Its TestMain starts an embedded one when TEST_DATABASE_URL is unset, which is how it is run locally, so this
+      # step deliberately does NOT set it. Binaries come from Maven Central; retry a transient "no version found".
+      - name: Integration test — banking-connector store suite with embedded Postgres
+        if: matrix.service == 'banking-connector-svc'
+        working-directory: services/${{ matrix.service }}
+        run: |
+          for attempt in 1 2 3; do
+            if go test -v -tags=integration -count=1 -timeout=900s ./internal/store/; then
               exit 0
             fi
             echo "::warning::integration attempt ${attempt} failed"
