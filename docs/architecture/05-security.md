@@ -390,6 +390,15 @@ Privileged actions must support:
 
 - session recording for high-risk admin operations
 
+*Self-service support access (recorded 11 Dec 2026; design `docs/superpowers/specs/2026-12-11-support-access-design.md`):*
+- **Request.** A person asks for help for themselves: identity-context-svc `POST /v1/me/support-requests`, where the requester and the subject are the session envelope's principal. They choose a helper who holds `IDENTITY_SUPPORT_SESSION_WORK` (role `SUPPORT_AGENT`, access-control 000072, HIGH).
+- **Approval.** Any holder of `IDENTITY_SUPPORT_CONTEXT_APPROVE` other than the requester and the helper approves, and is recorded (`support_contexts.approver_principal_id` is NULL until then, identity 000028).
+- **Projection.** `identity.support_context.attached` becomes an authorization-svc support session (000049: `support_context_id`, `subject_principal_id`). The session reads only the subject's records; its one named write is `IDENTITY_CONTEXT_CACHE_REFRESH`; consent is recorded and export is off.
+- **Use.** The helper resolves their own session with `X-Support-Context-Id`; the envelope names the grant. Identity re-checks the grant on every read and asks `/v1/authorize` with `support_context_id` and `data_subject_id`.
+- **Scope.** A session limited to one person neither grants nor denies anyone else's records. Decisions under it are tagged `SUPPORT_SESSION` in `access_decision_log`.
+- **End.** The subject or the helper ends it with `POST /v1/me/support-requests/{id}/end`; `identity.support_context.revoked` revokes the authorization session. The helper never signs in as the subject.
+- **Not yet.** Business services do not send `data_subject_id` yet, so support reads cover identity records only.
+
 ## **6.4 Denial Is a First-Class Outcome**
 
 Denied actions must:
