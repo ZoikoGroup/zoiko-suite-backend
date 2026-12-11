@@ -75,6 +75,17 @@
         }
       }
     },
+    "inbound-settlement": {
+      "address": "zoikosuite.banking.inbound-settlement.v1",
+      "messages": {
+        "confirmed": {
+          "$ref": "#/components/messages/inbound-settlement.confirmed"
+        },
+        "reversed": {
+          "$ref": "#/components/messages/inbound-settlement.reversed"
+        }
+      }
+    },
     "mapping-exception": {
       "address": "zoikosuite.banking.mapping-exception.v1",
       "messages": {
@@ -274,6 +285,21 @@
         },
         "run.superseded": {
           "$ref": "#/components/messages/reconciliation.run.superseded"
+        },
+        "run.supersession.approved": {
+          "$ref": "#/components/messages/reconciliation.run.supersession.approved"
+        },
+        "run.supersession.cancelled": {
+          "$ref": "#/components/messages/reconciliation.run.supersession.cancelled"
+        },
+        "run.supersession.executed": {
+          "$ref": "#/components/messages/reconciliation.run.supersession.executed"
+        },
+        "run.supersession.rejected": {
+          "$ref": "#/components/messages/reconciliation.run.supersession.rejected"
+        },
+        "run.supersession.requested": {
+          "$ref": "#/components/messages/reconciliation.run.supersession.requested"
         }
       }
     },
@@ -443,6 +469,30 @@
         "title": "cash-position calculated",
         "x-zoiko-event-type": "com.zoikosuite.banking.cash-position.calculated",
         "x-zoiko-origin": "spec"
+      },
+      "inbound-settlement.confirmed": {
+        "contentType": "application/json",
+        "description": "Producer: Banking Connector Service. Primary consumers / intent: Accounts Receivable cash application (AR-08 receipt create or link); Treasury (D5, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.inbound-settlement.confirmed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Inbound settlement: confirmed.",
+        "title": "inbound-settlement confirmed",
+        "x-zoiko-event-type": "com.zoikosuite.banking.inbound-settlement.confirmed",
+        "x-zoiko-origin": "extension"
+      },
+      "inbound-settlement.reversed": {
+        "contentType": "application/json",
+        "description": "Producer: Banking Connector Service. Primary consumers / intent: Accounts Receivable cash application (blocks the receipt); Treasury (D5, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.inbound-settlement.reversed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Inbound settlement: reversed.",
+        "title": "inbound-settlement reversed",
+        "x-zoiko-event-type": "com.zoikosuite.banking.inbound-settlement.reversed",
+        "x-zoiko-origin": "extension"
       },
       "mapping-exception.approved": {
         "contentType": "application/json",
@@ -1092,6 +1142,66 @@
         "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.run.superseded",
         "x-zoiko-origin": "extension"
       },
+      "reconciliation.run.supersession.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: Financial close (amendment pending and review requirements); audit (D3, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.run.supersession.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Governed supersession of a certified reconciliation run: approved.",
+        "title": "reconciliation run supersession approved",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.run.supersession.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.run.supersession.cancelled": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: Financial close (amendment pending and review requirements); audit (D3, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.run.supersession.cancelled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Governed supersession of a certified reconciliation run: cancelled.",
+        "title": "reconciliation run supersession cancelled",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.run.supersession.cancelled",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.run.supersession.executed": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: Financial close (amendment pending and review requirements); audit (D3, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.run.supersession.executed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Governed supersession of a certified reconciliation run: executed.",
+        "title": "reconciliation run supersession executed",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.run.supersession.executed",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.run.supersession.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: Financial close (amendment pending and review requirements); audit (D3, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.run.supersession.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Governed supersession of a certified reconciliation run: rejected.",
+        "title": "reconciliation run supersession rejected",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.run.supersession.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "reconciliation.run.supersession.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Bank Reconciliation Service. Primary consumers / intent: Financial close (amendment pending and review requirements); audit (D3, CTO directive ZS-BNK05-CTO-001). Family: Banking (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.reconciliation.run.supersession.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Governed supersession of a certified reconciliation run: requested.",
+        "title": "reconciliation run supersession requested",
+        "x-zoiko-event-type": "com.zoikosuite.banking.reconciliation.run.supersession.requested",
+        "x-zoiko-origin": "extension"
+      },
       "treasury-transfer.settled": {
         "contentType": "application/json",
         "description": "Producer: Treasury. Primary consumers / intent: Accounting/cash position. Family: Banking, Cash & Payments. Origin: ZS-EVENT-001 section 19.",
@@ -1334,6 +1444,22 @@
       ],
       "summary": "Publish cash-position facts after the authoritative commit (transactional outbox)."
     },
+    "publish.inbound-settlement": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/inbound-settlement"
+      },
+      "description": "Producer(s): Banking Connector Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/inbound-settlement/messages/confirmed"
+        },
+        {
+          "$ref": "#/channels/inbound-settlement/messages/reversed"
+        }
+      ],
+      "summary": "Publish inbound-settlement facts after the authoritative commit (transactional outbox)."
+    },
     "publish.mapping-exception": {
       "action": "send",
       "channel": {
@@ -1572,6 +1698,21 @@
         },
         {
           "$ref": "#/channels/reconciliation/messages/run.superseded"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/run.supersession.approved"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/run.supersession.cancelled"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/run.supersession.executed"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/run.supersession.rejected"
+        },
+        {
+          "$ref": "#/channels/reconciliation/messages/run.supersession.requested"
         }
       ],
       "summary": "Publish reconciliation facts after the authoritative commit (transactional outbox)."
