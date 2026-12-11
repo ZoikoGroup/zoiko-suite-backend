@@ -6,6 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -380,4 +383,43 @@ func TestInbound_ParkedMessageIsReplayedOnce(t *testing.T) {
 	_, err = e.h.ReplayDeadLetters(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, 1, e.receiptsFor(s.Txn))
+}
+
+// The cross-service handoff, from Banking's side of the wire: the banking-connector contract examples (checked by banking's own test
+// against what its outbox really writes) are fed to this consumer unchanged except for fresh ids. If Banking changes the shape of
+// the event, its test fails until the example is updated, and this test then shows whether AR still understands it.
+func TestInbound_BankingContractExamplesAreUnderstood(t *testing.T) {
+	read := func(name string) string {
+		b, err := os.ReadFile(filepath.Join("..", "..", "..", "banking-connector-svc", "contracts", "events", "examples", name))
+		require.NoError(t, err, "the banking contract example must exist")
+		return string(b)
+	}
+	e := newInboundEnv(t)
+	ids := map[string]string{ // the examples' fixed ids -> fresh ones, so runs never collide
+		"11111111-1111-4111-8111-111111111111": e.tenant, "22222222-2222-4222-8222-222222222222": e.entity,
+		"33333333-3333-4333-8333-333333333333": uuid.NewString(), "44444444-4444-4444-8444-444444444444": uuid.NewString(),
+		"55555555-5555-4555-8555-555555555555": uuid.NewString(), "66666666-6666-4666-8666-666666666666": uuid.NewString(),
+		"88888888-8888-4888-8888-888888888888": uuid.NewString(), "77777777-7777-4777-8777-777777777777": uuid.NewString(),
+	}
+	fresh := func(s string) []byte {
+		for from, to := range ids {
+			s = strings.ReplaceAll(s, from, to)
+		}
+		return []byte(s)
+	}
+	confirmed, reversed := fresh(read("inbound-settlement.confirmed.example.json")), fresh(read("inbound-settlement.reversed.example.json"))
+
+	require.Equal(t, OutReceipted, e.handle(confirmed), "the real confirmed event creates the receipt")
+	require.Equal(t, 1, e.count(`SELECT count(*) FROM ar08_receipts WHERE tenant_id = $1`))
+	var amount, currency string
+	require.NoError(t, pool.QueryRow(context.Background(), `SELECT amount::text, currency FROM ar08_receipts WHERE tenant_id = $1`, e.tenant).Scan(&amount, &currency))
+	require.Equal(t, "250.5000", amount, "the exact settled amount survives the bare-number wire form")
+	require.Equal(t, "USD", currency)
+	require.Equal(t, 1, e.count(`SELECT count(*) FROM ar08_unidentified_cash WHERE tenant_id = $1 AND status = 'OPEN'`), "the example's reference is not a party id: unidentified, never guessed")
+
+	require.Equal(t, OutDuplicate, e.handle(confirmed), "redelivery")
+	require.Equal(t, OutReversed, e.handle(reversed), "the real reversed event blocks the receipt")
+	var blocked bool
+	require.NoError(t, pool.QueryRow(context.Background(), `SELECT blocked FROM ar08_receipts WHERE tenant_id = $1`, e.tenant).Scan(&blocked))
+	require.True(t, blocked)
 }

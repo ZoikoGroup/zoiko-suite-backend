@@ -96,3 +96,13 @@ with `age_days`). No aging threshold is applied; Finance Controls sets those.
 Not built: the three permission names are not registered anywhere (AR08 actions are enforced by authorization-svc action type, like the
 others); no screens; no automatic escalation by age; what Treasury does with a `REFERRED_TO_TREASURY` case; the GL treatment. A resolved
 case leaves the receipt unapplied: applying it is the normal AR-08 flow.
+
+## Wire contract between Banking and AR (2026-12-11)
+
+`services/banking-connector-svc/contracts/events/examples/inbound-settlement.{confirmed,reversed}.example.json` are the events as the
+banking outbox really writes them (ids normalized). Banking's `TestInboundSettlement_EmittedEventsMatchTheContractExamples` fails if
+what it emits stops having that shape; AR's `TestInbound_BankingContractExamplesAreUnderstood` feeds the same files to the consumer
+(receipt created with the exact amount from the bare-number wire form, unidentified triage opened, redelivery deduplicated, reversal
+blocks the receipt). To change the event: change the producer, regenerate the examples with
+`DUMP_EVENT_EXAMPLES=<dir> go test -tags=integration -run TestInboundSettlement_EmittedEvents ./internal/store/`, normalize the ids to
+the fixed ones in the files, and run AR's suite. A renamed field was checked to break both tests.
