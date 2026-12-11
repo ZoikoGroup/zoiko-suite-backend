@@ -61,6 +61,11 @@ type Config struct {
 	// Lockout policy for online password guessing.
 	AuthMaxFailedAttempts   int
 	AuthLockDurationSeconds int
+	// AuthLockUntilUnlocked (AUTH_LOCK_UNTIL_UNLOCKED, default true since
+	// 11 Dec 2026): a locked password stays locked until an administrator
+	// unlocks it, and the sign-in page says to contact them. false restores
+	// the timed lock of AuthLockDurationSeconds.
+	AuthLockUntilUnlocked bool
 
 	DB    DBConfig
 	Redis RedisConfig
@@ -399,6 +404,7 @@ func Load() (*Config, error) {
 
 		AuthMaxFailedAttempts:   envInt("AUTH_MAX_FAILED_ATTEMPTS", 5),
 		AuthLockDurationSeconds: envInt("AUTH_LOCK_DURATION_SECONDS", 900),
+		AuthLockUntilUnlocked:   envBool("AUTH_LOCK_UNTIL_UNLOCKED", true),
 		DB: DBConfig{
 			Host:     env("DB_HOST", "localhost"),
 			Port:     envInt("DB_PORT", 5432),

@@ -161,7 +161,7 @@ func (p *Provider) LoginPassword(w http.ResponseWriter, r *http.Request) {
 		}
 		p.o.Limiter.Failure(ctx, ip, tenant)
 		p.o.Metrics.Login("password", "failed")
-		view.Error = "Sign-in failed. Check your details and try again."
+		explainRefusal(&view, err)
 		p.renderLogin(w, r, view)
 		return
 	}
@@ -678,6 +678,36 @@ func firstOf(vals ...string) string {
 
 // isUnavailable reports an infrastructure failure (as opposed to a wrong
 // credential) by the error text the context package wraps with.
+// Messages for a refused password (decided 11 Dec 2026): a plain "try again",
+// a warning when 2 and then 1 tries are left, and the lock, which only an
+// administrator lifts.
+const (
+	msgWrongPassword  = "Wrong email or password. Try again."
+	msgTwoTriesLeft   = "Wrong email or password. Try again. You have 2 tries left before your account is locked."
+	msgOneTryLeft     = "Wrong email or password. You have 1 try left before your account is locked."
+	msgAccountLocked  = "Your account is locked after too many wrong passwords. Contact your administrator."
+	warnFromTriesLeft = 2
+)
+
+// explainRefusal words a refused password on the login view. An unknown
+// email and the early wrong tries get the same plain message; the count is
+// shown, and put on the page for the console, only with a warning or a lock.
+func explainRefusal(view *loginView, err error) {
+	view.Error = msgWrongPassword
+	var r *domain.PasswordRefusal
+	if !errors.As(err, &r) {
+		return
+	}
+	switch {
+	case r.Locked:
+		view.Error, view.Locked = msgAccountLocked, true
+	case r.AttemptsLeft == 1:
+		view.Error, view.AttemptsLeft = msgOneTryLeft, 1
+	case r.AttemptsLeft > 0 && r.AttemptsLeft <= warnFromTriesLeft:
+		view.Error, view.AttemptsLeft = msgTwoTriesLeft, r.AttemptsLeft
+	}
+}
+
 func isUnavailable(err error) bool {
 	for e := err; e != nil; e = errors.Unwrap(e) {
 		if strings.Contains(e.Error(), "authentication unavailable") {

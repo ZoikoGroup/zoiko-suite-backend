@@ -3954,6 +3954,82 @@ paths:
                 $ref: "#/components/schemas/Problem"
           description: authorization-svc or the store is unreachable
 
+  /v1/principals/{principalId}/password/unlock:
+    post:
+      summary: Unlock another principal's password (administrator)
+      operationId: unlockPrincipalPassword
+      description: |
+        Lifts the lock that AUTH_MAX_FAILED_ATTEMPTS wrong passwords put on a
+        password. With AUTH_LOCK_UNTIL_UNLOCKED (the default since 11 Dec 2026)
+        that lock holds until an administrator calls this; the sign-in page
+        tells the person to contact their administrator. Guarded like a factor
+        reset: the administrator's own session envelope, a step-up within
+        MFA_RECENT_AUTH_SECONDS, `IDENTITY_PASSWORD_UNLOCK` in
+        authorization-svc, a reason_code, and never themselves. The failure
+        count is cleared with the lock; the decision is written to
+        access_decision_log and streamed to SIEM (`identity.credential.unlocked`).
+      parameters:
+        - name: principalId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResetMFARequest"
+      responses:
+        "200":
+          description: Unlocked, or nothing was locked (`unlocked` false)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  principal_id:
+                    type: string
+                  unlocked:
+                    type: boolean
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: reason_code missing
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "`session_invalid`"
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: |
+            `self_unlock_refused`, `step_up_required`, `identity_mismatch`, or
+            the administrator lacks IDENTITY_PASSWORD_UNLOCK.
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: No such principal in the tenant
+        "503":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: authorization-svc or the store is unreachable
+
   # -- OpenID Connect provider (internal/oidc; AU-01, AU-04, AU-06, AU-10, AU-12, AU-27) --
   #
   # Mounted outside the §4 envelope and the idempotency replay store: these

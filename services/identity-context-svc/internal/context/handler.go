@@ -419,6 +419,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/mfa/totp/revoke", h.RevokeTOTP)
 		r.Get("/mfa/factors", h.ListMFAFactors)
 		r.Post("/principals/{principalID}/mfa/reset", h.ResetPrincipalMFA)
+		r.Post("/principals/{principalID}/password/unlock", h.UnlockPrincipalPassword)
 
 		// ── Passkeys (WebAuthn, AU-11) ───────────────────────────────────────
 		// Same caller rule as TOTP. See handler_passkeys.go.

@@ -635,6 +635,43 @@ type PrincipalCredential struct {
 	LastAuthenticatedAt *time.Time
 }
 
+// LockedUntilUnlocked is the locked_until written for a password lock that
+// only an administrator lifts (AUTH_LOCK_UNTIL_UNLOCKED, 11 Dec 2026). A
+// far-future time rather than 'infinity': pgx cannot scan 'infinity' into the
+// *time.Time the credential lookup reads, and a real timestamp keeps every
+// existing `locked_until > now` check correct.
+var LockedUntilUnlocked = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+
+// PasswordRefusal is a refused password that the sign-in page may explain:
+// how many wrong tries are left before the lock, or that the account is
+// locked. It is returned only for a real account with a password; an unknown
+// email gets the plain error, so nothing here is invented for it.
+//
+// Error() is the cause's message ("invalid credentials"), so the JSON route
+// /v1/authenticate answers exactly as before.
+//
+// ENUMERATION NOTE (user's decision, 11 Dec 2026): because an unknown email
+// never gets a countdown, a 3rd wrong try that shows one reveals that the
+// account exists. This departs from doc 05 §10.4 "enumeration resistance";
+// the user accepted it for the warning.
+type PasswordRefusal struct {
+	// AttemptsLeft is the wrong tries left before the lock (0 when Locked).
+	AttemptsLeft int
+	// Locked is true when the account is locked, by this try or before it.
+	Locked bool
+	// Cause is the sentinel callers match with errors.Is.
+	Cause error
+}
+
+func (r *PasswordRefusal) Error() string {
+	if r.Cause != nil {
+		return r.Cause.Error()
+	}
+	return "invalid credentials"
+}
+
+func (r *PasswordRefusal) Unwrap() error { return r.Cause }
+
 // CredentialStatus values. A RETIRED credential is kept rather than deleted so
 // a rotation leaves a trail (doctrine §2.11).
 const (

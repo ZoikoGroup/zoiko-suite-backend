@@ -1022,6 +1022,10 @@ $BUNDLES = @(
                     "IDENTITY_PRINCIPAL_CREATE", "IDENTITY_PASSWORD_RESET_REQUEST",
                     "IDENTITY_PASSWORD_RESET_APPROVE", "IDENTITY_AUTH_EVENTS_READ",
                     "IDENTITY_SUBJECT_MERGE", "IDENTITY_MFA_RESET",
+                    # 11 Dec 2026 (access-control 000071): a password locked
+                    # after too many wrong tries holds until an administrator
+                    # unlocks it (POST /v1/principals/{id}/password/unlock).
+                    "IDENTITY_PASSWORD_UNLOCK",
                     "IDENTITY_SUPPORT_CONTEXT_ATTACH", "IDENTITY_SUPPORT_CONTEXT_REVIEW",
                     "IDENTITY_SUPPORT_CONTEXT_APPROVE", "IDENTITY_SUPPORT_CONTEXT_REVOKE",
                     "IDENTITY_CONTEXT_EXPLAIN", "IDENTITY_CONTEXT_CACHE_REFRESH",

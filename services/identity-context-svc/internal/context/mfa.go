@@ -70,6 +70,9 @@ const (
 	ActionMFAStepUp   = "MFA_STEP_UP"
 	ActionMFARevoke   = "MFA_REVOKE"
 	ActionMFAReset    = "MFA_RESET"
+	// ActionPasswordUnlock is the access_decision_log action of an
+	// administrator lifting a password lock.
+	ActionPasswordUnlock = "PASSWORD_UNLOCK"
 	// ActionMFALogin is the second factor presented at the hosted login.
 	ActionMFALogin = "MFA_LOGIN"
 )
@@ -87,6 +90,9 @@ type MFAStore interface {
 	RecordMFADecision(ctx context.Context, principalID, tenantID, action, outcome, basis, correlationID string) error
 	RetireTOTPFactors(ctx context.Context, principalID, tenantID, factorID, reason, actorPrincipalID, action, correlationID string, rec outbox.Record) (int, error)
 	ListMFAFactors(ctx context.Context, principalID, tenantID string) ([]domain.MFAFactor, error)
+	// UnlockPasswordCredential clears a live password lock and its failure
+	// count, appending the decision; false when nothing was locked.
+	UnlockPasswordCredential(ctx context.Context, principalID, tenantID, basis, correlationID string) (bool, error)
 }
 
 // EnvelopeVerifier verifies a session envelope this service signed.
@@ -614,6 +620,44 @@ func (s *MFAService) ResetFactors(ctx context.Context, admin *MFACaller, subject
 		}
 	}
 	return n + keys, nil
+}
+
+// UnlockPassword lifts the lock on subjectPrincipalID's password, which holds
+// until an administrator does this when AUTH_LOCK_UNTIL_UNLOCKED is on. The
+// handler has already refused a self-unlock and checked
+// IDENTITY_PASSWORD_UNLOCK; this requires the administrator's own recent
+// second factor, like a factor reset. It reports whether anything was locked.
+//
+// No outbox event is written: a new event type needs the estate catalogue's
+// producer ACL and a published schema (services/eventing). The decision row
+// (projected to the ledger) and the SIEM line carry the record.
+func (s *MFAService) UnlockPassword(ctx context.Context, admin *MFACaller, subjectPrincipalID, reasonCode, purpose, correlationID string) (bool, error) {
+	if err := s.requireRecentMFA(admin); err != nil {
+		s.evidence(ctx, admin, ActionPasswordUnlock, "DENIED", "unlock_requires_step_up", correlationID)
+		return false, err
+	}
+	tenantID := admin.Principal.TenantID
+	subject, err := s.store.FindByID(ctx, subjectPrincipalID, tenantID)
+	if err != nil {
+		return false, fmt.Errorf("%w: principal lookup: %v", ErrAuthUnavailable, err)
+	}
+	if subject == nil {
+		return false, domain.ErrPrincipalNotFound
+	}
+	basis := "admin_unlock:" + truncate(reasonCode, 60) + ":by:" + admin.Principal.PrincipalID
+	unlocked, err := s.store.UnlockPasswordCredential(ctx, subjectPrincipalID, tenantID, basis, correlationID)
+	if err != nil {
+		return false, fmt.Errorf("%w: unlock: %v", ErrAuthUnavailable, err)
+	}
+	if unlocked {
+		detail := fmt.Sprintf("Administrator %s unlocked the password of principal %s (%s)",
+			admin.Principal.PrincipalID, subjectPrincipalID, reasonCode)
+		if p := strings.TrimSpace(purpose); p != "" {
+			detail += ": " + truncate(p, 200)
+		}
+		s.siem.Stream(ctx, tenantID, "identity.credential.unlocked", siem.SeverityMedium, detail)
+	}
+	return unlocked, nil
 }
 
 // verifyCode checks code against factor f and records the outcome.

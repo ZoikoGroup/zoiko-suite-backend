@@ -460,6 +460,7 @@ func main() {
 		identityctx.LockoutPolicy{
 			MaxFailedAttempts: cfg.AuthMaxFailedAttempts,
 			LockDuration:      time.Duration(cfg.AuthLockDurationSeconds) * time.Second,
+			UntilUnlocked:     cfg.AuthLockUntilUnlocked,
 		},
 	).WithMFAStatus(principalRepo)
 

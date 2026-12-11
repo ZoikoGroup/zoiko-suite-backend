@@ -72,6 +72,9 @@ type PrincipalDetail struct {
 	// passkey) and absent elsewhere, so the console offers a factor reset only
 	// when there is a factor to reset.
 	HasSecondFactor *bool `json:"has_second_factor,omitempty"`
+	// PasswordLocked is set by the console list: the ACTIVE password is locked
+	// after too many wrong tries, so the console offers Unlock account.
+	PasswordLocked *bool `json:"password_locked,omitempty"`
 }
 
 const principalDetailCols = `principal_id, tenant_id, principal_type, identity_provider_subject, email, display_name,

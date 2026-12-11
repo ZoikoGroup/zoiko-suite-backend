@@ -14,6 +14,12 @@ type loginView struct {
 	Tenant  string
 	Email   string
 	Error   string
+	// AttemptsLeft (a warning, 1 or 2 tries left) and Locked ride on the
+	// error as data attributes for the console's own sign-in form. They are
+	// set only when the page warns or reports a lock, never on a plain "try
+	// again", so the first tries read the same for every email.
+	AttemptsLeft int
+	Locked       bool
 	// Step is "" (password), "second" or "enrol".
 	Step    string
 	Factors []string
@@ -95,7 +101,7 @@ button,.btn{display:block;width:100%;margin-top:20px;padding:11px;border:0;borde
   {{if .IdPs}}<p class="or">or</p>{{range .IdPs}}
   <a class="btn alt" href="/oauth2/login/federate/{{.IdPID}}?pending={{$.Pending.ID}}&amp;csrf={{$.CSRF}}">Continue with {{.DisplayName}}</a>{{end}}{{end}}
 {{end}}
-{{if .Error}}<p class="err" role="alert">{{.Error}}</p>{{end}}
+{{if .Error}}<p class="err" role="alert"{{if .Locked}} data-account-locked="true"{{else if .AttemptsLeft}} data-attempts-left="{{.AttemptsLeft}}"{{end}}>{{.Error}}</p>{{end}}
 </main>
 {{if and (eq .Step "second") (.Has "passkey")}}
 <script nonce="{{.Nonce}}">
