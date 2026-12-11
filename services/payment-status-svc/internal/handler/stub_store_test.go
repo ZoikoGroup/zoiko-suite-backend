@@ -307,3 +307,27 @@ func (s *stubStore) ApplySubmissionEvent(_ context.Context, tenantID, sourceRefe
 	s.recordEvent(found, eventType, string(fromStatus), string(toStatus), providerRef, "", actorPrincipalID)
 	return found, true, nil
 }
+
+func (s *stubStore) LookupSettlementAliases(ctx context.Context, legalEntityID, reference string) ([]domain.SettlementAlias, error) {
+	tenant := middleware.TenantFromContext(ctx)
+	out := []domain.SettlementAlias{}
+	for id, p := range s.payments {
+		if p.LegalEntityID != legalEntityID || p.Status != domain.StatusSettled || p.HasOpenConflict {
+			continue
+		}
+		if p.TenantID != nil && *p.TenantID != tenant {
+			continue
+		}
+		for _, e := range s.finalityEvidence[id] {
+			if e.Command != domain.CommandConfirmSettlement || (e.BankReference != reference && e.ProviderReference != reference) {
+				continue
+			}
+			out = append(out, domain.SettlementAlias{
+				PaymentID: id, LegalEntityID: p.LegalEntityID, SourceReference: p.SourceReference,
+				ProviderReference: e.ProviderReference, BankReference: e.BankReference,
+				EvidenceID: e.EvidenceID, EvidenceHash: e.EvidenceHash, MappingVersion: e.MappingVersion,
+			})
+		}
+	}
+	return out, nil
+}

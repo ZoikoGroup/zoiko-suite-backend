@@ -275,6 +275,9 @@ func main() {
 		SetBankReconciliationGate(cfg.BankReconGateMode == "enforce", cfg.BankReconCutoffDays).
 		SetKernelClose(clientsWrapper, cfg.KernelCloseGateMode == "enforce", cfg.KernelPeriodSealMode == "enforce", cfg.KernelRequiredReconciliations).
 		SetPeriodMirror(periodMirror)
+	if cfg.ReperformGrants {
+		h.SetReperformGrants(pgStore)
+	}
 	if cfg.KernelModeInvalid {
 		log.Warn("unrecognised KERNEL_CLOSE_GATE_MODE or KERNEL_PERIOD_SEAL_MODE; treating as enforce (fail closed)")
 	}

@@ -132,7 +132,7 @@ func (h *Handler) ProposeMatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	l.ProposedByPrincipalID = &principalID
-	writeJSON(w, http.StatusOK, l)
+	h.writeLine(w, r, tenantID, statementLineID, l)
 }
 
 // ── POST /v1/statement-lines/{statement_line_id}/confirm-match ───────────────
@@ -220,7 +220,7 @@ func (h *Handler) ConfirmMatch(w http.ResponseWriter, r *http.Request) {
 		h.writeConfirmMatchErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, confirmed)
+	h.writeLine(w, r, tenantID, statementLineID, confirmed)
 }
 
 // ── POST /v1/statement-lines/{statement_line_id}/reject-match ────────────────
@@ -268,7 +268,7 @@ func (h *Handler) RejectProposedMatch(w http.ResponseWriter, r *http.Request) {
 	l.FlaggedByPrincipalID = &principalID
 	l.ProposedJournalID = nil
 	l.ProposedByPrincipalID = nil
-	writeJSON(w, http.StatusOK, l)
+	h.writeLine(w, r, tenantID, statementLineID, l)
 }
 
 func (h *Handler) writeConfirmMatchErr(w http.ResponseWriter, err error) {
@@ -281,6 +281,21 @@ func (h *Handler) writeConfirmMatchErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_transition", err.Error())
 	case errors.Is(err, domain.ErrMatchGroupUseGroupEndpoint):
 		writeError(w, http.StatusConflict, "use_group_endpoint", err.Error())
+	// BR-17a: the database refused a write to certified evidence (migration 000026). A conflict with
+	// the run's state, not an outage: retrying can't succeed, superseding the run is the way.
+	case errors.Is(err, domain.ErrCertifiedEvidenceImmutable):
+		writeError(w, http.StatusConflict, "certified_evidence_immutable", err.Error())
+	// BR-17g: an automatic proposal of a run that can no longer change (migration 000028). A conflict with
+	// the run's state: reject the proposal; the current run proposes again.
+	case errors.Is(err, domain.ErrStaleProposal):
+		writeError(w, http.StatusConflict, "stale_proposal", err.Error())
+	// BR-17c: another transaction holds the account lock (a certification, freeze, start or supersede is running),
+	// or a trigger found it held. Nothing was written; retrying shortly succeeds.
+	case errors.Is(err, domain.ErrStaleVersion):
+		writeError(w, http.StatusPreconditionFailed, "stale_version", err.Error())
+	case errors.Is(err, domain.ErrReconciliationBusy):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "reconciliation_busy", err.Error())
 	case errors.Is(err, domain.ErrMatchGroupMissing):
 		h.log.Error("ConfirmMatch: match state inconsistent", zap.Error(err))
 		writeError(w, http.StatusConflict, "match_state_inconsistent", err.Error())
@@ -288,4 +303,16 @@ func (h *Handler) writeConfirmMatchErr(w http.ResponseWriter, err error) {
 		h.log.Error("ConfirmMatch: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
 	}
+}
+
+// writeLine answers a successful single-line command with the line as it now stands in the store, so the response is
+// the same record a replay of the Idempotency-Key returns, and carries the new ETag. If the re-read fails (it is a
+// read-only courtesy, the command has committed) the handler's own view of the line is returned.
+func (h *Handler) writeLine(w http.ResponseWriter, r *http.Request, tenantID, statementLineID string, fallback *domain.StatementLine) {
+	out := fallback
+	if fresh, err := h.store.GetStatementLine(r.Context(), statementLineID); err == nil && fresh != nil {
+		out = fresh
+	}
+	setETag(w, out.Version)
+	writeJSON(w, http.StatusOK, out)
 }

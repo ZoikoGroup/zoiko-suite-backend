@@ -219,6 +219,7 @@ func (h *Handler) ConfirmMatchGroup(w http.ResponseWriter, r *http.Request) {
 		h.writeMatchGroupErr(w, "ConfirmMatchGroup", err)
 		return
 	}
+	setETag(w, out.Version)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -282,6 +283,7 @@ func (h *Handler) groupReasonCommand(w http.ResponseWriter, r *http.Request, op 
 		h.writeMatchGroupErr(w, op, err)
 		return
 	}
+	setETag(w, out.Version)
 	writeJSON(w, http.StatusOK, out)
 }
 

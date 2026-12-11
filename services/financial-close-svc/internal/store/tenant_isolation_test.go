@@ -107,6 +107,7 @@ func TestMain(m *testing.M) {
 	}
 
 	_, _ = testPool.Exec(ctx, `DROP TABLE IF EXISTS
+		period_reperform_grants,
 		close_workflow_refs, close_evidences, fiscal_periods, period_reopen_events,
 		period_reopen_requests, period_state_transitions,
 		control_exceptions, subledger_control_runs,

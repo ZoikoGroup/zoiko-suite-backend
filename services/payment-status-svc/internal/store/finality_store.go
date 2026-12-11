@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/payment-status-svc/internal/domain"
+	"zoiko.io/payment-status-svc/internal/middleware"
 )
 
 // finalityCommandSpec is the only per-command difference between
@@ -342,6 +343,54 @@ func (s *PgStore) ListFinalityEvidence(ctx context.Context, paymentID string) ([
 	}
 	if err != nil {
 		s.log.Error("pg ListFinalityEvidence failed", zap.Error(err))
+		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+	}
+	return out, nil
+}
+
+// LookupSettlementAliases is the read-only alias lookup BNK-05 uses for stable
+// financial identity. Only CONFIRM_SETTLEMENT evidence of a payment that is
+// currently SETTLED with no open conflict counts; rejections, returns and
+// conflicted payments never resolve. Scoped by tenant (explicit filter plus
+// RLS) and legal entity.
+func (s *PgStore) LookupSettlementAliases(ctx context.Context, legalEntityID, reference string) ([]domain.SettlementAlias, error) {
+	out := []domain.SettlementAlias{}
+	tenantID := middleware.TenantFromContext(ctx)
+	err := s.withTenant(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT p.payment_id::text, p.legal_entity_id::text, COALESCE(p.source_reference, ''),
+			       COALESCE(e.provider_reference, ''), COALESCE(e.bank_reference, ''),
+			       e.evidence_id::text, COALESCE(e.evidence_hash, ''), e.mapping_version
+			FROM payment_finality_evidence e
+			JOIN payment_execution_states p ON p.payment_id = e.payment_id
+			WHERE p.tenant_id::text = $1
+			  AND e.tenant_id::text = $1
+			  AND p.legal_entity_id::text = $2
+			  AND e.command = $3
+			  AND p.status = $4
+			  AND p.has_open_conflict = false
+			  AND (e.bank_reference = $5 OR e.provider_reference = $5)
+			ORDER BY e.created_at ASC, e.evidence_id ASC`,
+			tenantID, legalEntityID, domain.CommandConfirmSettlement, domain.StatusSettled, reference)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var a domain.SettlementAlias
+			if err := rows.Scan(&a.PaymentID, &a.LegalEntityID, &a.SourceReference, &a.ProviderReference,
+				&a.BankReference, &a.EvidenceID, &a.EvidenceHash, &a.MappingVersion); err != nil {
+				return err
+			}
+			out = append(out, a)
+		}
+		return rows.Err()
+	})
+	if isInvalidUUID(err) {
+		return []domain.SettlementAlias{}, nil
+	}
+	if err != nil {
+		s.log.Error("pg LookupSettlementAliases failed", zap.Error(err))
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
 	return out, nil

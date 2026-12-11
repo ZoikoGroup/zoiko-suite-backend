@@ -1,0 +1,25 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.reconciliation.run.supersession.executed (bank-reconciliation-svc, schema 1.0.0). BR-17h, CTO directive ZS-BNK05-CTO-001 D3 (owner sign-off pending): a step of the governed supersession of a certified run. Emitted only when BANKREC_RUN_SUPERSEDE_GOVERNED is on.",
+  "properties": {
+    "request_id": { "type": "string" },
+    "run_id": { "type": "string" },
+    "tenant_id": { "type": "string" },
+    "status": { "type": "string", "enum": ["REQUESTED", "APPROVED", "REJECTED", "CANCELLED", "EXECUTED"] },
+    "requested_by": { "type": "string" },
+    "original_certifier": { "type": "string" },
+    "successor_run_id": { "type": "string" },
+    "period_authorization_ref": { "type": "string" },
+    "review_required_run_ids": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": [
+    "request_id",
+    "run_id",
+    "tenant_id",
+    "status",
+    "requested_by",
+    "original_certifier",
+    "successor_run_id",
+    "period_authorization_ref"
+  ],
+  "type": "object"
+}

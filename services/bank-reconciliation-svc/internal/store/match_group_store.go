@@ -223,6 +223,12 @@ func (s *PgStore) transitionLineGroup(ctx context.Context, tx pgx.Tx, tenantID, 
 	if err != nil {
 		return err
 	}
+	// BR-17g: the single-line confirm reaches an automatic proposal through here too.
+	if to == domain.MatchGroupConfirmed {
+		if err := requireLiveRunForAutomaticConfirm(ctx, tx, tenantID, groupID); err != nil {
+			return err
+		}
+	}
 	now := time.Now().UTC()
 	var reasonArg any
 	if strings.TrimSpace(reason) != "" {
@@ -264,7 +270,7 @@ const matchGroupColumns = `match_group_id::text, tenant_id::text, legal_entity_i
 	method, book_ref_type, currency, bank_total::text, book_total::text, difference::text, proposed_by_principal_id,
 	proposed_at, decided_by_principal_id, decided_at, decision_reason, reversed_by_principal_id, reversed_at,
 	reversal_reason, source, legacy_issue, correlation_id, created_at,
-	executed_by_principal_id, run_id::text, rule_version_id::text, rules_sha256, pass_id, confidence`
+	executed_by_principal_id, run_id::text, rule_version_id::text, rules_sha256, pass_id, confidence, version`
 
 func scanMatchGroup(row pgx.Row, g *domain.MatchGroup) error {
 	var bank, book, diff string
@@ -272,7 +278,7 @@ func scanMatchGroup(row pgx.Row, g *domain.MatchGroup) error {
 		&g.BookRefType, &g.Currency, &bank, &book, &diff, &g.ProposedByPrincipalID, &g.ProposedAt,
 		&g.DecidedByPrincipalID, &g.DecidedAt, &g.DecisionReason, &g.ReversedByPrincipalID, &g.ReversedAt,
 		&g.ReversalReason, &g.Source, &g.LegacyIssue, &g.CorrelationID, &g.CreatedAt,
-		&g.ExecutedByPrincipalID, &g.RunID, &g.RuleVersionID, &g.RulesSHA256, &g.PassID, &g.Confidence); err != nil {
+		&g.ExecutedByPrincipalID, &g.RunID, &g.RuleVersionID, &g.RulesSHA256, &g.PassID, &g.Confidence, &g.Version); err != nil {
 		return err
 	}
 	for _, p := range []struct {

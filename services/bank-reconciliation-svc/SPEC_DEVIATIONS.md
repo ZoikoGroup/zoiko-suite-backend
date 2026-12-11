@@ -1101,6 +1101,204 @@ unchanged by this fix.
   identical and competing engine matches) and tamper tests, 9 handler tests, 4 tolerance-client tests (23 cases), 7 rule-model
   tests; 39 mutation checks: 38 caught, 1 survived by design (the store's self-approval guard is redundant with the CHECK constraint, same refusal).
 
+- **B41. Certified evidence is protected by the database (BR-17a, migration `000026`).** A statement line that belongs to
+  the included population of a CERTIFIED run cannot be updated (any column) or deleted, cannot join a new match group or
+  allocation, and a CERTIFIED run cannot take a new reconciling item. Confirming or reversing a group whose lines are
+  certified is refused; rejecting a proposal that was still PROPOSED at certification is allowed (it changes nothing a
+  certificate counts). A new line for a certified day stays insertable (late data), and a line the population excluded
+  stays mutable. A CERTIFIED run only moves to SUPERSEDED (its certifier and population reference are fixed), a
+  SUPERSEDED run is terminal, and runs are never deleted: the membership test hangs on `status`, so `status` is guarded
+  too. Superseding is the one way to correct a certified day, and it releases the original lines to the successor.
+  Raised as check_violation with the stable constraint `certified_evidence_immutable`; the service maps it to
+  `ErrCertifiedEvidenceImmutable` and HTTP 409 `certified_evidence_immutable` (never 503: retrying can't succeed).
+  Why statement-level AFTER triggers over transition tables: one set-based membership query per statement instead of one
+  per row. Measured on embedded Postgres 16 as the runtime role, bulk UPDATE of N lines with nothing certified:
+  1,000 rows 26.4 to 33.4 ms, 5,000 rows 111.1 to 125.7 ms, 20,000 rows 634.2 to 713.9 ms (median of 5, about +12 to
+  +13%); the row-level variant measured +55% on 5,000 rows in an earlier scratch test. An exception aborts the statement
+  and the transaction, so "after" is as safe as "before". **Not closed by this change:** the guard reads committed
+  state, so it doesn't serialise a writer against a certification in flight (BR-17c); INSERTs into the population and
+  certificate tables are unguarded (BR-17d); a legacy certificate with no run (`CertifyStatement`) has no population to
+  protect (BR-11d, BR-06); deciding an item that was PENDING when the run was certified is a policy question (BR-17f);
+  and the runtime role still holds DELETE on every table (the new triggers cover lines, runs and the rows above; the
+  rest rely on their existing never-delete triggers). Migration: transactional, `lock_timeout` 10 s, re-runnable
+  (each trigger dropped first, because `TestMigration000015DownGuard` re-applies every later migration that mentions a
+  table it recreates), validates no existing row so it can't fail on history; the down migration drops the triggers and
+  functions and touches no data. Runbook: `docs/runbooks/br17a-certified-evidence-guard.md`. Verification: as the runtime role, 14 refused and 4 allowed
+  statements by raw SQL, supersede release, tenant scope, the real `CertifyRun` reproducing the original defect, a
+  mutation check that drops each of the 8 triggers in turn and shows the statements it refuses then succeed (13 cases),
+  rollback and re-apply, bulk cost; 1 handler test; one existing BR-04a test reordered because it flipped a run CERTIFIED to SUPERSEDED to FAILED.
+
+- **B42. One live run per account-day (BR-17b, migration `000027`).** A run is live unless SUPERSEDED or FAILED. A
+  partial unique index on (tenant, bank account, statement date) allows at most one. `StartRun` now treats a CERTIFIED
+  run as live: a certified day answers 409 `run_already_exists` (detail: the run and its status, and that superseding
+  is the way) instead of starting a second run beside the certificate. Concurrent starts serialise on the index; the
+  loser is retried once so an idempotent retry (same correlation id) gets the winner's run back and a genuine duplicate
+  gets the 409. `SupersedeRun` locks the old run (`FOR UPDATE`), retires it first, inserts the successor, then links
+  `superseded_by_run_id` (the index forbids the successor while the old run is live); a retry with the same correlation
+  id returns the same successor and writes no second event; a FAILED run answers 409 `run_invalid_transition`.
+  **Deliberate deviation from the tracker row:** supersede still accepts any live status, not only CERTIFIED. The
+  tests and the in-flight "restart this run" path use it that way, and restricting it removes an operator path with no
+  replacement; the restriction belongs with the governed supersede (BR-17h: approval, period check, audit record).
+  Migration: pre-flight counts account-days that already hold more than one live run, names the first 10 and stops
+  with a pointer to the runbook, changing no data (a person decides which run is authoritative); transactional,
+  `lock_timeout` 10 s, `CREATE UNIQUE INDEX IF NOT EXISTS` (not `CONCURRENTLY`: golang-migrate runs files in a
+  transaction), down drops the index only. Runbook with the read-only pre-flight query and the retire-the-extra-run
+  steps: `docs/runbooks/br17b-one-live-run.md`. Verification: raw SQL as the runtime role (6 refused, 4 allowed
+  cases), a mutation check that drops the index, 20 concurrent starts (different correlations: 1 run and 19
+  conflicts; one correlation: every caller gets the same run), 12 concurrent supersedes (1 successor), a mixed
+  start/supersede storm (one live run, no other error), idempotent supersede replay, the migration pre-flight, rollback
+  and re-apply; 1 handler test.
+
+- **B43. Stale automatic proposals, frozen run policy, preparer set (BR-17g, migration `000028`).**
+  (1) An AUTOMATIC proposal can be confirmed only while its run can still change (not DRAFT, CERTIFIED, SUPERSEDED or
+  FAILED, and not superseded_by anyone): the predicate that already limits where an automatic match is recorded
+  (`guard_automatic_match_run`). Both confirm paths (`decideGroup`, and `transitionLineGroup` behind the single-line
+  confirm) call `requireLiveRunForAutomaticConfirm`, which locks the run row `FOR SHARE` and answers
+  `ErrStaleProposal` (HTTP 409 `stale_proposal`); a supersede holds the row `FOR UPDATE`, so a racing confirm waits
+  and then finds the run retired. Confirms share the lock and never block each other. Reject stays allowed.
+  `guard_stale_automatic_confirm` (BEFORE UPDATE OF status, PROPOSED to CONFIRMED, AUTOMATIC) is the backstop for any
+  other writer (23514, `stale_automatic_proposal`). The pin cannot disagree with the group: its foreign key already
+  names the run's own (rule version, digest) and a pin is sealed once, so no pin check was added. The tracker's
+  "policy-binding" rule is `guard_run_policy_frozen`: the policy id and version and the four threshold columns are
+  immutable once OLD.status is not DRAFT (23514, `run_policy_frozen`, mapped to the existing 409
+  `run_invalid_transition` of bind-policy). Known cost of the share lock: a certification waits for confirms in
+  flight; a confirm holds it for one checker action, and BR-17c's account-day lock would replace it.
+  (2) The candidate defect in the tracker ("`CertifyRun`'s preparer set keys automatic groups by `run_id`") is
+  **verified and fixed**: with the old query, the preparer of a rejected automatic proposal of a superseded run, its
+  checker, and the engine identity recorded on it (rotated since) could certify the successor, whose population holds
+  the same lines. The set now takes every proposer, executor and checker of an automatic group that proposed on this
+  run or touches an included line of its population, in any state. That can refuse a certifier who prepared a match
+  of a superseded run's line; it is deliberate and consistent with how a manual match's preparer is already excluded.
+  Verification: confirm after supersede on both endpoints (nothing half-applied, reject still works), every run
+  status, manual groups untouched, a confirm that waits for an uncommitted supersede (and fails without the lock),
+  confirms not blocking each other, raw SQL as the runtime role with a mutation check, every policy column on every
+  non-DRAFT status plus the DRAFT cases, the certify defect reproduced against the old query, an unrelated group not
+  widening the set, migration rollback and re-apply; 3 handler tests. Runbook (with a read-only query for existing
+  stale proposals): `docs/runbooks/br17g-stale-proposals-and-policy-freeze.md`.
+
+- **B44. Writers are serialised with certification (BR-17c, migration `000029`).** Two advisory locks per bank
+  account, `bankrec_account_key` and `bankrec_account_day_key` (first 8 bytes of SHA-256 over
+  `bankrec:acct:v1|tenant|acct` and `bankrec:acctday:v1|tenant|acct|date`, signed 64-bit), computed identically in
+  Go and SQL (2,000-input key-equality test, plus the service waiting on a lock the SQL functions took). Start,
+  freeze, certify and supersede take both exclusive, account then day, **before** any row lock; item declare,
+  approve and reject take both shared; a wait over 5 s (`WithAccountLockWait`) or a refused try is SQLSTATE 55P03,
+  mapped to `ErrReconciliationBusy` and HTTP 503 `reconciliation_busy` with `Retry-After`. READ COMMITTED is
+  required; the helper refuses another isolation level. **Deviation from the tracker text:** the database
+  triggers do not try both locks. Statement-level AFTER triggers on `statement_lines` (insert, update, delete) try
+  the shared **day** lock; on `reconciling_items` (insert, update) the shared **account** lock. A line has a date
+  and every matching flow updates a line, so that one trigger covers groups and allocations; an item is read by
+  every later day's balance proof, so only the account lock excludes a certification of another day. A
+  transaction never gets refused its own locks. **Bug found by the soak and fixed before commit:** triggers fire
+  in name order, and BR-17a's `trg_guard_*` read the run's status, so with the lock triggers sorting after them a
+  writer could pass that check just before a certification committed and win the lock just after (1 trial in 40);
+  the lock triggers are named `trg_acct_lock_*` to fire first, and a test pins the order. Verification: raw SQL as
+  the runtime role (refused on every statement type while the locks are held, allowed for another day, another
+  account and shared holders), a mutation check per trigger, certification waiting for a writer in flight and
+  seeing its result, a writer refused at once while certification holds the locks, every run operation waiting
+  then giving up, items sharing the lock, mixed operations without 40P01, a seeded 40-trial soak where
+  certification and a write to its own line race in both orders (never both succeed, the certificate always agrees
+  with the live matched count), migration rollback and re-apply, one handler test. Cost: a 5,000-row UPDATE is
+  within noise with the trigger (325 ms against 329 ms). Not tested: the isolation-level refusal (the service
+  always opens READ COMMITTED). Runbook: `docs/runbooks/br17c-account-locks.md`.
+
+- **B45. INSERT-path guards on populations and certificates (BR-17d, migration `000030`).** The four tables that
+  freeze and certify a run refused UPDATE and DELETE but accepted an INSERT from any path. Now an INSERT needs this
+  session to hold BOTH advisory locks exclusive (`bankrec_holds_account_day_exclusive`, reading `pg_locks` for this
+  backend; migration 000029) for the row's tenant, account and date, and a run in the right state: DRAFT for a
+  population and its bank and book lines (row-level BEFORE INSERT on populations; statement-level AFTER INSERT with a
+  transition table on the line tables, one membership query per statement), and RUNNING, EXCEPTIONS_OPEN,
+  READY_FOR_CERTIFICATION or REPERFORMED for a certificate. 23514, constraint `evidence_insert_guard`, mapped to
+  `ErrEvidenceInsertGuard` (never a caller mistake, so not retryable). **Deviations from the tracker row:** the
+  certificate rule is the four states `CertifyRun` accepts, not RUNNING only (RUNNING only would refuse real
+  certifications); a legacy certificate (`run_id` NULL, `CertifyStatement`) is exempt; the "certificate requires its
+  manifest (deferred check)" half was added by BR-17e's migration (000031, B46), which creates the manifest table.
+  `bankrec_holds_lock` was **unverified for a non-superuser** until this change; it is now proven as the runtime role
+  (it sees its own advisory locks in the right mode and nobody else's). The BR-17a test builder had to change: it
+  wrote a population into a RUNNING run with no locks, exactly what the guard now refuses; it builds the day in one
+  locked transaction into a DRAFT run, as `FreezePopulation` does. Verification: raw SQL as the runtime role for
+  every table against seven lock variants (both exclusive passes; none, account only, day only, both shared, another
+  day's locks and another account's locks are refused) and every run state, a legacy certificate, a mutation check
+  per trigger, migration rollback and re-apply, a missing run. Cost: a 5,000-line population insert 184 ms against
+  160 ms. Runbook: `docs/runbooks/br17d-insert-path-guards.md`.
+
+- **B46. Certificate manifests, the evidence sequence and the database clock (BR-17e, migration `000031`).**
+  `reconciliation_certificate_manifests`: one append-only row per run-based certificate, written by `CertifyRun`
+  after the certificate and the clearing, in the same transaction, under the exclusive locks. `manifest_text` is
+  canonical JSON per RFC 8785 (own encoder: keys sorted by UTF-16 code unit, minimal escaping, integers only, floats
+  refused, money as decimal strings), `manifest_sha256` its SHA-256, and a CHECK re-verifies the digest over the
+  stored text so a mismatched row cannot be stored; the text must be an object whose `schema_version` equals the
+  column. It is built from the values the certification computed (the matched lines, the book lines with their
+  state and the explaining item, the carried-forward items the balance proof counted, the proof's figures, the
+  population hashes, the policy, the matching pin, the preparers), not re-derived, and holds no live join. A
+  run-based certificate must have its manifest by COMMIT (deferred constraint trigger, `certificate_manifest_required`),
+  which completes BR-17d; the manifest insert needs the exclusive locks and must describe its own certificate.
+  `bankrec_evidence_seq` is stamped by triggers: `decided_seq` (groups confirmed or rejected, items approved or
+  rejected), `reversed_seq` (groups), `cleared_seq` (items; **an addition to the tracker's list**: without it a later
+  clearing cannot be ordered against an earlier certificate) and `evidence_cutoff_seq` on the certificate. The same
+  triggers overwrite `decided_at`, `reversed_at`, `cleared_at` and, for a run-based certificate, `certified_at` with
+  `clock_timestamp()`, so a caller can neither supply a sequence nor a time (tested by forging both). Rows from before
+  the migration have NULL stamps and no manifest. **The tracker's "reproducible after the fact" is by storing, not
+  re-deriving:** the scratch prototype rebuilt the manifest from history as of `certified_at`; the production
+  manifest is written when the certification decides, so nothing has to be reconstructed. New read endpoint
+  `GET /v1/reconciliation-runs/{run_id}/certificate-manifest` (404 for a run with no manifest). `computeBalanceProof`
+  now also returns per-item evidence (`BalanceProof.OpenItems`, not in the API response). Verification: the real
+  `CertifyRun`'s manifest verifies (digest, canonical re-serialisation, no whitespace), reproduces every stored
+  certificate field from the manifest alone, stays byte-identical after a later run clears the item it counted, its
+  run is superseded and a line is unmatched; the manifest is immutable and tamper-evident as the runtime role
+  (update, delete, duplicate, wrong digest, wrong shape, non-object, schema mismatch, other run); a certificate
+  cannot commit without it (with a mutation check, and the manifest guard's lock rule shown on the bare certificate
+  that check leaves); the sequence orders a group birth, a confirm, a reversal, an approval, a certification and a
+  clearing strictly; the RFC 8785 encoder has its own unit tests; migration rollback and re-apply; one handler test.
+  Not done: the manifest content, hash and retention still need Evidence, Finance Controls and Platform Architecture;
+  the legacy certificate (`run_id` NULL) is exempt; there is no purge. Runbook: `docs/runbooks/br17e-certificate-manifests.md`. (The down migration was made non-destructive afterwards: B47.)
+
+- **B47. Expected-version / ETag on the certification commands (BR-13, part; migration `000032`) and a
+  non-destructive rollback of `000031`.** Required by ZS-API-001 A-08/§10, ZS-SVC-E-001 §4 and ZS-CONTROL-001 §25, not an
+  engineering choice. `version` on `reconciliation_runs` and `bank_match_groups` (items already had one), advanced by
+  a BEFORE UPDATE trigger on any real change so no caller or raw writer can set it. `ETag` is `"<version>"` on every
+  GET and command response; `If-Match` is required on run freeze/certify/reperform/bind-policy, group
+  confirm/reject/reverse and item approve/reject (428 missing; 412 malformed, weak, list, `*` or stale). The store
+  compares under the row lock, after the idempotent-replay path (a retry whose version has since moved still gets the
+  original result). The expected version travels in the context (`domain.WithExpectedVersion`) so internal flows and
+  the many existing callers are unchanged. A weak or wildcard validator is refused (RFC 9110 strong comparison; `*`
+  would defeat the guard). **Also:** `000031`'s down migration no longer drops the manifests (ZS-QA-001 §18:
+  "No rollback plan may depend on deleting posted/regulated records"; CONTROL inv 13): it renames them
+  `reconciliation_certificate_manifests_retained`, keeps them append-only with a trigger, keeps the sequence columns
+  and the sequence, removes only behaviour; the up migration renames the table back. Not done (tracked): the
+  protected-field fingerprint, the durable `Idempotency-Key` header, and expected version on single-line commands.
+  Verification: the version advances only by real changes and cannot be forged (as the runtime role); stale and
+  future versions refused on certify, supersede, freeze, bind-policy, group decision and item decision, each leaving
+  nothing written; replays succeed; 8 racing certifiers with one version make one certificate; a second reviewer who
+  read the old version is told 412, not "invalid transition"; every protected route is behind If-Match and the
+  append-only creates are not; migration rollback and re-apply for both migrations, including a manifest issued before
+  the rollback being readable and still immutable while retained. Runbook: `docs/runbooks/br13-expected-version.md`.
+
+- **B48. Durable Idempotency-Key (BR-13, part; migration `000033`).** Required by ZS-API-001 §9/§9.1, ZS-SVC-E-001 §4
+  and ZS-CONTROL-001 §25. Reuse was investigated first: there is no shared library (each service is its own module; about
+  25 table shapes across about 60 services). Two families exist: an HTTP response cache with a claim in its own
+  transaction (banking-connector-svc and three others), which has a crash window (a command that commits and dies before
+  storing its answer is re-run after the lease), and the platform's transactional claim (financial-close-svc
+  `command_idempotency`). Chosen: the transactional claim, extended to the §9.1 key (tenant + principal + route
+  template + key) and a stored result (the original status and body, not the resource's current state).
+  `withRLSResult` claims the key with `INSERT ... ON CONFLICT DO NOTHING` inside the command's transaction, runs the
+  command, and records the result before COMMIT; a deferred constraint trigger refuses a claim committed without a
+  result, so no key is ever in flight. A concurrent identical attempt waits on the key and replays; a different request
+  under the key is `ErrIdempotencyKeyConflict` (409 `idempotency_key_reuse_conflict`). The HTTP middleware (`idempotent`)
+  validates the key, computes the semantic fingerprint (canonical JSON via the new `canonjson` package, with numbers
+  normalised), and does the replay pre-check before any other work, ahead of `If-Match` (§5). Defaults chosen for the
+  five open questions, all reversible: transactional claim with a stored snapshot; correlation-id replay paths kept as a
+  legacy safety net; a second certify with another key still returns the existing certificate; claims are never
+  deleted; `If-Match` is outside the fingerprint. Defects reproduced first (throwaway test, removed): a retried group
+  confirm answered "invalid transition", a retried unmatch the same, declaring an item twice with the same correlation id
+  but a different body silently returned the first item, and a supersede retried by another principal returned the
+  original successor. Verification: replay of the original result and status, a changed request, scope, refusal and
+  rollback leaving the key unconsumed, replay before the version check, ten concurrent first attempts running once,
+  concurrent different requests, an uncommitted first attempt neither running beside nor poisoning the retry (both
+  outcomes), each wrapped command claiming once, the table as the runtime role (append-only, completed-at-commit,
+  success results only, tenant isolation), migration rollback that keeps the records and re-apply that restores them,
+  and handler tests for the key rules, replay, conflict, the fingerprint, fail-closed and the writers. Runbook:
+  `docs/runbooks/br13-idempotency-key.md`.
+
 ## C. Duplication vs. genuine difference
 
 ### C1. Where this service duplicates a pattern another service solved better
@@ -1216,3 +1414,187 @@ unchanged by this fix.
   the policy-widening test (`TestCreatePolicy_WideningBlockedWhenRunActive`),
   the run-level SoD test (`TestCertifyRun_RejectsSelfCertification`), the
   conflict store tests, and the tenant-isolation suite.
+- **B49. Expected version and Idempotency-Key on the single-line, policy, conflict and rule commands (BR-13, part; migration `000034`).**
+  Same requirements as B47/B48 (ZS-API-001 A-07/A-08, §9, §10; ZS-SVC-E-001 §4; ZS-CONTROL-001 §25). `statement_lines`
+  gains `version`, advanced by a BEFORE UPDATE trigger that compares the whole row (`NEW IS DISTINCT FROM OLD`) rather
+  than the jsonb round trip used for runs and groups, because this is the high-volume table. `withRLSLine` runs, in one
+  transaction: claim (replay returns here) -> row lock and expected-version check -> the command -> re-read of the line as the
+  stored result, so a replay returns exactly what the first call committed; the handlers answer from the same re-read and
+  set the ETag. Also keyed: ingest, policy create, evidence-conflict raise/resolve, rule-set create, rule version create
+  and approve (rule versions are append-only and addressed by number, so they take a key but no `If-Match`). Not keyed, with
+  reasons in the runbook: auto-match (batch of inner commands; a claim in the context would be consumed by the first),
+  the legacy complete-statement, bind-matching-rules (two-phase, idempotent by construction). Verification: version
+  advances only on a real change and cannot be set by the caller; stale `If-Match` refused with no side effect; the
+  same read cannot be used by two reviewers; replay, key conflict and refusal leaving the key free; handler suite.
+  Runbooks: `docs/runbooks/br13-expected-version.md`, `docs/runbooks/br13-idempotency-key.md`.
+- **B50. Certification protected-field fingerprint (BR-13 remainder; migration `000035`).** Requirement: ZS-SVC-E-001 §4;
+  the field set and behaviour are the CTO directive ZS-BNK05-CTO-001 D1 (proposed 2026-12-09, owner sign-off pending: this
+  is built behind `BANKREC_REQUIRE_CERT_FINGERPRINT`, default off, as the directive's gates require). `evaluateCertification`
+  was extracted from `CertifyRun` unchanged so the preview and the certification run the same checks; the manifest's
+  evidence builder was split into `reviewEvidence` (shared) and the certificate-specific part, so the fingerprint binds exactly
+  what the manifest states. Deviations from the letter of D1.3: the digest is returned by a dedicated
+  `certification-preview` endpoint, not on the run GET, to keep ordinary reads cheap; D1.6's close authorization and
+  attestation record are not built (D3 and the owners). Manifest schema is now 2 (adds `protected_fingerprint`); schema-1
+  manifests are read as written. Verification: golden vector checked in Go and independently in Python, sensitivity to
+  child amount, status, policy, balance, sequence and membership, key-order stability, floats refused; preview stable,
+  read-only and lock-free; mismatch refused with no side effect; required mode; retry returns the original; migration
+  rollback and re-apply; handler codes 412/428. Runbook: `docs/runbooks/br13-certification-fingerprint.md`.
+- **B51. Auto-match batch idempotency (BR-13; CTO directive D7).** The batch is one logical operation over many transactions
+  because every candidate calls the ledger or banking connector before writing. A claim in the request context
+  (what the other commands use) would be taken by the first inner match and refused by the second, so the batch uses
+  `idempotentBatch`: the claim goes to the handler, each candidate claims a derived key in its own transaction (replayable
+  result), and the summary is stored last by `RecordCommandResult` (claim and result together, so no key is ever in
+  flight). Incomplete batches (a dependency down) are returned but not stored. Overlapping batches are fenced by the
+  existing exclusivity constraints, not a new lock. A candidate refused before its store call (verification failed) stores
+  nothing, so on a resumed batch it is re-evaluated; that can only complete the operation, never double-allocate. Tests:
+  stored summary and replay without re-applying, resumed batch, final vs retryable refusals, same-key-different-body 409,
+  summary twin race, two batches racing for one line (exactly one allocation). Runbook: `docs/runbooks/br13-idempotency-key.md`.
+- **B52. Outstanding-item clearing rules (BR-17f; CTO directive D2; migration `000036`).** Built per the directive's disposition,
+  pending Accounting and Finance Controls sign-off; every rule is a refusal, so none loosens an existing control. D2.1 strictly-later
+  clearing in the clearing statement and a database trigger; D2.2 carry-forward only from a CERTIFIED run for an earlier date (the
+  proof's old "not superseded or failed" test also let a running origin and a later-dated declaration into an earlier day's proof)
+  with the origin certificate id and manifest digest recorded per carried item in the manifest; D2.3 certification refuses
+  any pending item (the previous tolerance-based refusal remains for the rest) and decisions on a closed run are refused by the
+  database; D2.4 no declaration for a matched or already-explained journal (declare path and an advisory-locked trigger) and whole-item
+  exact-amount clearance. Deviation: the clearing run's date is compared with the declaring run's, not with a cadence (the
+  directive's predecessor-chain completeness needs an approved cadence that does not exist). Existing certificates and
+  manifests are not rewritten; manifest items gain two fields inside schema 2 (not yet pushed). Verification: earlier-dated run does
+  not clear; raw SQL cannot clear with a same-day, earlier, other-account or failed run; uncertified origin excluded and carried
+  once certified, with lineage; pending refused at certify and decision refused on a closed run; double counting refused;
+  mutations of the clearing and carry predicates fail the tests; migration rollback and re-apply. Runbook:
+  `docs/runbooks/br17f-item-clearing-rules.md`.
+- **B53. Governed supersession of a certified run (BR-17h; CTO directive D3; migration `000037`).** Built per the directive's
+  disposition, pending Finance Controls, Accounting and financial-close sign-off; default off (`BANKREC_RUN_SUPERSEDE_GOVERNED`).
+  Request, independent decision (approver differs from requester and original certifier), execution and cancel, each an append-only
+  event row plus an outbox fact; the schema enforces the lifecycle, separation of duties, one open request per run, CERTIFIED-only
+  and the 24-hour approval window (my choice, not in the directive) against raw SQL. The successor's certifier must differ from the
+  requester, approver and executor (the directive's "independent"; whether the original certifier is also excluded is open).
+  Deviations: (1) the period grant is built in financial-close-svc (ACC-14, its B19, migration `000027`) and consumed over HTTP
+  by `close.GrantClient`; execute takes `period_grant_id`, fails closed on a refusal or an outage, and stores the grant reference.
+  Neither service has the feature switched on. The successor's certification consumes a FRESH grant scoped to the successor run
+  (D3.2; `period_grant_id` in the certify body, consumer request id `<request id>:certify`, fail closed, recorded in
+  `certificate_authority_evidence.period_authorization_ref`, migration `000039`, store backstop); `CertifyRun`'s existing
+  period-open check still runs. Not covered: the grant is not re-issued if the certification retry happens after the period
+  revision moves (the close service then refuses, correctly). (2) The prior certificate is not kept
+  effective until a successor certifies: execution supersedes the run at once, so close is blocked by the absence of a CERTIFIED
+  run; no amendment-pending flag, effective-pointer promotion or downstream-impact marking. (3) "Book" and "certificate" are not
+  separate grant scope fields (the run id names its certificate). (4) The plain reperform route keeps accepting runs that are not CERTIFIED (the directive's CERTIFIED-only
+  applies to the governed path). (5) Event schemas are added under `contracts/events/`; there is no separate catalogue entry.
+  Verification: integration tests for the happy path, every refusal, expiry and a raw-SQL backstop; handler tests for the fail-closed
+  execute path. Runbook: `docs/runbooks/br17h-governed-supersession.md`.
+- **B54. Legacy statement completion: modes and deprecation metadata (BR-17i / BR-06; CTO directive D6.2; no migration).** The
+  legacy `.../statements/{date}/complete` route certifies from a matched-line count with no population, proof, policy or run, and
+  can leave a day with both a legacy and a run certificate. Added, all defaulting to today's behaviour pending console-owner,
+  BNK-05 API owner and Finance Controls sign-off: `BANKREC_LEGACY_COMPLETE_MODE` (`allow`, `guarded` refuses a day with a live run
+  under the account-day lock, `block` refuses everything with 409 `legacy_completion_disabled` and a successor-version link) and
+  `BANKREC_LEGACY_DEPRECATION_AT` (an RFC 3339 time that adds `Deprecation: @<unix>` per RFC 9745). Deviations: no `Sunset` header
+  and never a 410 (the directive requires an agreed date, client inventory, a full close cycle of zero calls and a rollback
+  rehearsal); no deprecation date is invented, so the header is off until configured; starting a run on a day that already has a
+  legacy certificate is still allowed (the directive does not say to prevent it); the console changes (`PENDING_CONFIRMATION`,
+  fail-closed unknown statuses, run panel) are not in this repository. Verification: handler, config and embedded-Postgres tests
+  including a retry of an earlier completion after a run starts, a FAILED run not owning the day, flag-off unchanged, and mutations
+  of the guard predicate. Runbook: `docs/runbooks/br17i-legacy-completion.md`.
+
+- **B55. Certification authority and SoD evidence (BR-17j; CTO directive D1 attestation; migration `000038`).** The Authorization
+  standard (ZS-IAM-001 §8.2/§20) requires a material decision's evidence (decision id, policy set version, obligations, reason
+  codes, expiry) to be persisted, and the Reconciliation Control Framework's `ControlCertification` requires the certifier's
+  authority snapshot and the segregation-of-duties outcome. Built: `authz.HTTPClient.Decide` returns the full PDP decision for
+  `BANKREC_CERTIFY` (never cached, a grant without a decision id fails closed); the handler refuses obligations this service does
+  not understand (`unmet_authorization_obligation`, a PEP never downgrades an obligation); `CertifyRun` revalidates, in the
+  certificate's own transaction, that the decision is still live (`authority_decision_expired`) and writes the append-only
+  `certificate_authority_evidence` row (certifier, run version, decision, SoD result `PASSED`, the sorted preparer set tested,
+  certified_at); `GET /v1/reconciliation-runs/{run_id}/certificate-authority` reads it. Database backstop: update/delete refused,
+  SoD result must be `PASSED`, the certifier can never be in the recorded preparer set. **Deviations:** (1) a certifier call through a
+  client that cannot return a decision (test doubles only; the production client always can) records `decision_captured = false`
+  rather than refusing; (2) certificates issued before this migration have no row and are never back-filled; (3) the authority
+  snapshot is the PDP decision (grants matched are not in `/v1/authorize`'s response today, so `matched_grants` and
+  `negative_controls` are not stored; the canonical `/internal/authorization/decisions` carries them and is the follow-up);
+  (4) the known-obligation list is this service's own choice and needs Finance Controls/IAM to confirm; (5) supersession request,
+  approve/reject, cancel and execute record the same PDP decision (id, basis, policy set version, obligations, expiry) under an
+  `authority_decision` key in the append-only `run_supersession_events.detail`, revalidated in the same transaction (a lapsed
+  decision aborts the change; unknown obligations are refused first), with no new migration; the outbox events are unchanged.
+  Verification: domain, client, handler and embedded-Postgres tests, with
+  mutations of the expiry and obligation checks both caught. Runbook: `docs/runbooks/br17j-certification-authority-evidence.md`.
+- **B56. Authorization is rechecked when an idempotent command is replayed (BR-13; CTO directive D7; migration `000040`).** The
+  directive's command-processing contract says "recheck authorization on replay; never expose another principal's data". A keyed
+  command now records, with its claim, the distinct authorization checks (legal entity and action) it passed (the authorization
+  client is wrapped once, in `handler.New`, so every check is collected without touching the individual handlers); a replay asks
+  authorization-svc again for each before returning the stored result: refused is 403 `authorization_denied`, unavailable is 503
+  (fail closed), and in both cases the stored body is not sent. **Deviations:** claims written before this migration have no
+  recorded checks (NULL) and replay as before, since nothing is known to recheck; only checks that PASSED are recorded; the
+  recheck uses the client's 5-second decision cache like any other check; the archive/tombstone, legal hold, claim-age and
+  archive-lag monitoring parts of D7 are not built (no purge exists, and the retention policy is the owner's). Verification: handler
+  tests (recorded with the claim, rechecked on replay, withdrawn permission, outage, legacy claim) with a mutation of the loop
+  caught, and an embedded-Postgres test of storing and reading the checks. Runbook: `docs/runbooks/br13-idempotency-key.md`.
+- **B57. Downstream impact and the close blockers of a governed supersession (BR-17h; CTO directive D3.3/D3.4; migration `000041`).**
+  Built: executing a supersession finds the later runs of the account that relied on the superseded run's items (a run that cleared
+  one, or a CERTIFIED run on or after the item's transaction date that carried an APPROVED one forward) and records an OPEN
+  `run_review_requirements` row for each, in the same transaction, listed in the `supersession.executed` event
+  (`review_required_run_ids`). `GET /v1/reconciliation-runs/period-status` now reports per account `amendment_pending` (an executed
+  supersession whose successor is not yet certified) and `review_required_run_ids` (OPEN requirements) so period close can block;
+  `GET .../{run_id}/review-requirements` lists them; `POST .../review-requirements/{id}/resolve {"note"}` (action `BANKREC_CERTIFY`)
+  closes one, and the resolver must differ from the request's requester and executor (service and database trigger). Append-only.
+  **Superseded by B59 for the pointer part:** the effective-certificate pointer is now built. The paragraph below explains why the
+  prior RUN is still marked SUPERSEDED at execution.
+  **Not built, and why:** D3.3 asks that the prior certificate stay effective ("amendment pending") until the successor certifies and
+  then be promoted atomically. That cannot be done by a flag. Every exclusivity guarantee of BR-03a, BR-17b and D2.4 (one live run per
+  account-day, one active claim per journal and per bank line, one live item per journal) is enforced against the CERTIFIED run's
+  rows and is released only when the run is SUPERSEDED, so a successor that coexists with a still-effective original could neither
+  re-match nor re-declare anything the original holds. Doing it means re-scoping those unique indexes and triggers to an "effective
+  set" across five migrations, and a financial-close contract for the interim state; it was not attempted without owner sign-off.
+  Today the effect for close is the directive's own ("prevent close sign-off until resolved"): the account has no CERTIFIED run
+  until the successor certifies, and `amendment_pending` says why. The prior certificate is kept exactly as issued (never altered
+  or deleted). financial-close-svc reads both fields and blocks close (financial-close B20). Verification: embedded-Postgres
+  tests (cleared-by-later-run, carried-forward, nothing-relied, retry, period status, resolver independence, raw SQL) with mutations of
+  both impact branches caught; handler tests. Runbook: `docs/runbooks/br17h-governed-supersession.md`.
+- **B58. Idempotency archive, legal hold and monitoring figures (BR-13; CTO directive D7 "Archival and deletion design"; migration `000042`).**
+  The directive's decision is NO PURGE NOW; it also requires the archive to exist and be tested before any purge can be approved.
+  Built: `command_idempotency_archive` (append-only tombstone of a COMPLETED claim: tenant scope, command identity, request hash,
+  status, SHA-256 of the result, the stored result, the authorization checks, timestamps; the only permitted change is a lawful
+  expiry of the payload) and `command_idempotency_legal_holds` (tenant-wide or per route; release is recorded, never deleted).
+  Store functions: `ArchiveCompletedCommands` (COPIES only claims that completed at least 30 days ago, are not in flight, are not
+  covered by an active hold and are not yet archived; a shorter age is refused), `VerifyCommandArchive` (recomputes digests against
+  the hot rows), `Place/ReleaseLegalHold`, `IdempotencyStats` (hot and archived counts, archive lag, unfinished claims, holds, bytes).
+  With `BANKREC_IDEMPOTENCY_ARCHIVE_LOOKUP=true` an old-key retry whose hot row is missing is answered from the archive: the same
+  request replays the archived result (header `Idempotency-Archived: true`, authorization rechecked as in B56), a different one is 409
+  `idempotency_key_reuse_conflict`, an expired payload is 409 `idempotency_result_expired`; the command is never executed again.
+  **Deviations / not built:** the service never deletes a hot claim (its DELETE guard is untouched) and ships NO purge; nothing
+  calls `ArchiveCompletedCommands` on a schedule (no job runner here: it is an operator or future-job entry point); there is no HTTP
+  route for holds; payload minimisation/encryption, jurisdiction schedules and the hot interval are the Retention owner's and
+  Legal/Privacy's to set; metrics export of `IdempotencyStats` and alerting are not wired (the service has no metrics
+  infrastructure). "Restore" is not rehearsed beyond the digest verification. Verification: embedded-Postgres tests for the 29/31-day
+  boundary, the minimum age, hold and release, idempotent re-run, tenant isolation, digest tamper detection, append-only, answered-from-archive
+  (replay, conflict, expired, lookup off) with mutations of the hold and age checks caught; handler and config tests.
+  Runbook: `docs/runbooks/br13-idempotency-key.md`.
+- **B59. Effective-certificate pointer: amendment pending and atomic promotion (BR-17h; CTO directive D3.3; migration `000043`).**
+  Built: `effective_run_certificates`, one row per (tenant, bank account, statement date), is the "effective pointer" and its primary
+  key is "at most one effective certificate per scope". EFFECTIVE names the certificate that proves the day. Executing a supersession
+  (governed or the plain route) marks the pointer AMENDMENT_PENDING: it keeps naming the prior certificate AS ISSUED (never altered
+  or deleted), the successor run and, for a governed amendment, the request. The successor's certification promotes the pointer to the
+  new certificate in the SAME transaction as the certificate (after the run is CERTIFIED), appends the facts to
+  `effective_run_certificate_history` (CERTIFIED, AMENDMENT_STARTED, PROMOTED) and adds `promoted_from_certificate_id` /
+  `amendment_request_id` to the `run.certified` event. A database trigger holds the lifecycle against any writer (no delete, scope
+  immutable, a pending amendment keeps the prior certificate, a promotion must name the CERTIFIED run's own certificate and change it).
+  `period-status` returns the pointers (`effective_certificates`) and `amendment_pending` from them. A request or an approval alone
+  changes nothing: the prior certificate stays effective until execution. Existing CERTIFIED non-superseded runs are backfilled as
+  EFFECTIVE; amendments already in flight before the migration get a pointer at their next event.
+  **Deviation from the directive's letter:** the directive says the prior certificate stays effective during the amendment and the old
+  evidence is not marked superseded when a successor is requested. Here the prior certificate is NOT effective during the amendment
+  (the pointer says AMENDMENT_PENDING, the account-day is unproven and close is blocked) and the prior RUN is marked SUPERSEDED at
+  execution. Reason: statement-line state and the BR-03a/BR-17b/D2.4 exclusivity guards belong to one run at a time (a line of a
+  CERTIFIED run cannot be updated, and one journal or bank line has one active claim), so a successor cannot re-match anything while
+  the original is still CERTIFIED; making them coexist means per-run line state, which is a rewrite of the matching model. Under the
+  pointer the control outcome is the one the directive states ("prevent close sign-off until resolved", one effective certificate,
+  atomic promotion, nothing deleted), with the interim state stricter rather than looser. A successor that never certifies leaves
+  the pointer AMENDMENT_PENDING until a later run of the day certifies (a FAILED successor frees the day for StartRun). financial-close-svc
+  does not read the pointer itself, but blocks close on its two signals (`amendment_pending`, `review_required_run_ids`; financial-close B20). Verification: embedded-Postgres tests (governed amendment end to end, the plain route, an uncertified
+  supersede, raw-SQL backstop, one pointer per account-day) with a mutation of the pending marking caught. Runbook:
+  `docs/runbooks/br17h-governed-supersession.md`.
+- **B60. The matching engine's exact passes (BR-04b; CTO directive D4; no migration).** Built from the tracker row and D4.1 to D4.4: `domain.PlanExactMatches` is a pure, deterministic planner (candidate order never changes the plan) and `RunMatchingEngine` executes it through `recordEngineMatchTx` in one transaction. Interpretations a reviewer may reverse: (1) *ambiguity* is a key held by more than one line or journal on EITHER side; all of them are withdrawn for the rest of the run and the bank lines become `EXCEPTION` (a line with no candidate stays plainly UNMATCHED: that is an outstanding item, not an exception); (2) *duplicates* are judged only among bank lines that carry a reference (identical blank-reference lines are not evidently the same item) and duplicate journals are reported, never flagged (the books are not this service's); (3) an EXACT_KEY match is on LITERAL reference equality after trimming, case-sensitive, because no verified alias exists yet (D4.1/D4.2): the safe use is a rule set that keeps EXACT_KEY at PROPOSE until Treasury/GL settle the reference; (4) a journal is one matching unit (its cash-account postings netted, its reference/date only when its lines agree); (5) only 1:1 matches are made (D4.3 "enable only tested cardinalities"); (6) EXCEPTION and PENDING lines are never re-matched by the engine, so a person's flag stands. A tolerance pass is skipped and reported (BR-04c). Off by default (`BANKREC_MATCHING_ENGINE`). Route `POST /v1/reconciliation-runs/{run_id}/run-matching` reuses the `BANKREC_MATCH` grant; the legacy `/auto-match` route still refuses pinned runs. Verification: pure-planner tests (shuffle determinism, no double use over random inputs), embedded-Postgres tests (end to end, rerun, atomic rollback under an injected fault, concurrent runs, claimed journal, refusals, exact money, human-flagged exceptions) with mutations of the UNMATCHED-only and live-claim predicates caught; handler and config tests. Runbook: `docs/runbooks/br04b-matching-engine.md`.
+- **B61. The frozen candidate window and the date-tolerance pass (BR-04c; CTO directive D4.4; migration `000044`).** Built as in `docs/architecture/br04c-frozen-candidate-window-design.md`. Interpretations a reviewer may reverse: (1) a window is COPIED into append-only tables, so no ledger "as of" cut is needed (an `entry_seq` cut would be unsound anyway: it is a BIGSERIAL assigned at insert, not commit order); (2) postings dated after the statement date are never candidates and same-day ones are left to the exact passes, so only postings 1..N calendar days earlier are offered; (3) a journal held by a live reconciling item is never offered (an outstanding item is cleared by its own governed act); (4) the tolerance is whatever the pinned governed policy says, capped at 10 days, zero = dormant; (5) CALENDAR basis only (BUSINESS is refused by the BR-04a pin); (6) the tolerance pass runs after all exact passes whatever its position in the rule set; (7) the pass only proposes. `RecordEngineMatch` gained a `FromWindow` path, the one deliberate loosening, refused unless it agrees with the pass kind in both directions and re-checked against the window, the pin and the line. general-ledger-svc's `account-postings` gained additive attributes `journal_status`, `reversal_of_journal_id`, `posted_at` (not in the watermark). Routes: `POST /v1/reconciliation-runs/{id}/freeze-candidate-window`, `GET .../candidate-window`; off with the engine flag. Verification: pure planner tests (boundaries, direction, ambiguity, shuffle determinism, exclusions, hash), embedded-Postgres tests (freeze once, refusals, append-only, proposal then human confirmation, dormant without a window, reversed/same-day not offered, ambiguity, held journal, strict recording path) with mutations of the date-range and as-of predicates caught; handler, bookpop and GL tests. Runbook: `docs/runbooks/br04c-candidate-window.md`.
+- **B62. Stable financial identity: the `STABLE_IDENTITY` pass (BR-04e; CTO directive D4.1/D4.2; migration `000045`).** Interpretations a reviewer may reverse: (1) identity is a verified chain, not a shared string: bank line `bank_reference` -> a SETTLED, conflict-free payment whose `CONFIRM_SETTLEMENT` evidence carries that reference as its bank or provider reference (payment-status-svc, read-only) -> that payment's instruction reference (`source_reference`) -> the journal whose recorded ledger origin object id equals it (general-ledger-svc, read-only, from the `accounting_events` row linked to the journal) -> the journal's cash-account leg (the engine already nets the run's frozen book population per journal). (2) D4.2 owner: the producer of the payment records the origin and the settlement evidence; BNK-05 reads both and writes neither, and never manufactures payment evidence. (3) Both inputs are COPIED into an append-only snapshot (`reconciliation_identity_snapshots/origins/aliases`, one per run, content-hashed, re-derived on every load) so what a match relied on is stored, and the exact link of every identity match is stored with its group (`bank_match_group_identity_links`). (4) Only a unique chain auto-matches: one line, one payment, one journal, same exact signed amount (so direction), same currency, a known journal date not after the bank line's; any ambiguity (a reference resolving to several payments, several lines for one payment, several journals for one origin) or disagreement (amount, currency, date) sets the line aside as an `AMBIGUOUS_IDENTITY` / `IDENTITY_MISMATCH` exception and withdraws the journal for the run; a verified payment with no ledger posting yet stays unmatched. (5) A rule set may let the pass CONFIRM (no checker, like an exact key) or PROPOSE; confidence class `VERIFIED_IDENTITY`. (6) `RecordEngineMatch` re-proves the chain from the stored snapshot on the strict path (one line, one journal, `ResolveIdentityLink`) and refuses anything else; the identity pass never takes its counterpart from the candidate window. (7) A journal whose frozen postings are not all offered by the ledger with the same record, amount, currency and origin gets no origin (never matchable by identity); the freeze keeps only evidence that agrees with the run's frozen population. (8) A source failure (ledger or payment-status unavailable, inconsistent, forbidden) refuses the whole freeze: no partial snapshot. At most 5000 distinct bank references per freeze. general-ledger-svc `account-postings` gained additive attributes `origin_system`, `origin_object_type`, `origin_object_id` (not in the watermark digest); payment-status-svc gained the read-only `POST /bnk07/settlement-aliases/lookup` (`PAYMENT_STATUS_READ`). Routes: `POST /v1/reconciliation-runs/{id}/freeze-identity-snapshot`, `GET .../identity-snapshot`; off with the engine flag; dormant (reported in `skipped_passes`) without a snapshot. Verification: pure planner tests with mutation checks (date, currency, amount, multi-payment, uniqueness, link resolution, origin equality), hash sensitivity, embedded-Postgres tests (freeze keeps only agreeing evidence, once; end-to-end match with stored link; dormant without a snapshot; PROPOSE; strict recording path; append-only; tamper detection; link guard) with mutations of the strict check, the freeze amount/reference/partial-journal predicates caught; client, handler, config, bookpop, GL and payment-status tests. Runbook: `docs/runbooks/br04e-stable-identity.md`.
+- **B63. D2 completion: predecessor-chain completeness and the clearing currency scope (BR-17f; CTO directive D2.1/D2.2; migration `000046`).** B52 built D2's four rules; two parts of the directive text were left. Interpretations a reviewer may reverse: (1) "require completeness of the required predecessor chain under the approved reconciliation cadence; do not silently skip missing runs": the cadence is not defined anywhere, so the check does not guess one; it refuses only what is visible. A run that carries an item forward is refused certification (422 `predecessor_chain_incomplete`) when, strictly between the oldest origin run of a carried item and the run, the same legal entity and bank account has a statement line (the legacy `statement_lines`) or a reconciliation run of any status on a day with no CERTIFIED run. A day with neither is not judged (that needs the cadence). A run carrying nothing is never judged. Off by default (`BANKREC_REQUIRE_PREDECESSOR_CHAIN`), because turning it on can refuse certifications that succeed today; a preflight query is in the runbook. It runs inside the certification transaction under the account locks, after the balance proof and before the proof is accepted. (2) "same tenant/entity/account/book/currency": currency is now enforced in the clearing statement and, as the database backstop, in the item transition trigger (a clearing run whose population records a different statement currency is refused; a population with no recorded currency, a legacy register, is not judged). "Book" is not enforced because a run carries no book id (one GL cash account per bank account); that is a recorded gap, not an invented rule. Verification: embedded-Postgres tests (an uncertified day in the gap refuses, with the option off the same run certifies; a certified gap day completes the chain; a statement line with no run is a gap; days before the origin, after the run and on another account are ignored; a run that carries nothing is not judged; raw-SQL clearing from a USD run is refused and a same-currency later run is allowed) with mutations of the flag, the date bounds, the certified-only test, the account scope and both gap sources caught (two mutants survive and are equivalent: including the origin day itself, which is CERTIFIED by definition, and counting a run's own items as carried, which leaves an empty date range); a handler test for the 422 code. Runbook: `docs/runbooks/br17f-item-clearing-rules.md`.
+- **B64. D6.3 P0: status semantics in the console and legacy completion (BR-17i; CTO directive D6.3).** Interpretations a reviewer may reverse: (1) a line proposed for a match and awaiting a checker (`PENDING_CONFIRMATION`) is undecided, so the legacy `CompleteStatement` now refuses it like `UNMATCHED` (a refusal only, 422 `statement_incomplete`); `EXCEPTION` still does not block the legacy declaration (documented legacy behaviour; changing it would be a policy call for Finance Controls), but the console no longer calls it resolved; (2) the console (zoiko-suite-frontend-platform) models all four statuses in a pure module with contract tests against the backend list, shows a proposal as pending a different person, renders any status it does not know read-only and counts it as undecided (never as matched), offers no action on it, and words completion as "no line left untouched or awaiting confirmation; exceptions remain open; not a certification"; (3) the run panel and any 410 are not built (the directive sequences the panel after D1 to D5 are API-ready, and a 410 needs the console owner and a 30-day zero-call window). Verification: embedded-Postgres test that a proposed line counts until the checker confirms it; node contract tests for the console status model; typecheck and lint clean. The frontend's vitest suite fails at setup for all 31 files (`reading 'config'`), in files this change does not touch. Runbook: `docs/runbooks/br17i-legacy-completion.md`.
+- **B65. Certification attestation (BR-13 remainder; CTO directive D1.6; migration `000047`).** D1.6 asks to "record attestation actor/time and review evidence"; the certificate already named the certifier and time, but nothing said what the certifier had reviewed. Interpretations a reviewer may reverse: (1) an attestation is one append-only row per certificate, written in the certification transaction under the exclusive account locks, holding the certifier, the database time, the review basis (`FINGERPRINT_VERIFIED` when the certifier sent the preview's fingerprint and the locked recomputation matched, `NO_FINGERPRINT` otherwise), the fingerprint and version, the run version the certifier saw, and the manifest digest; (2) a certification without a fingerprint is not refused here (that stays the `BANKREC_REQUIRE_CERT_FINGERPRINT` decision) but is recorded as `NO_FINGERPRINT`, so unbound certifications are countable; (3) a mismatch refuses the certification, so it leaves no attestation; (4) the database refuses an attestor other than the certificate's certifier, a manifest digest or fingerprint other than the manifest's own, and any write without the account locks; (5) nothing is backfilled for earlier certificates, and the hash is not described as a signature or proof of human review (D1.5). `GET /v1/reconciliation-runs/{run_id}/certification-attestation` reads it. Still open from D1: the fingerprint on the run GET itself (kept on the dedicated preview endpoint), the fenced close authorization (D3), and Finance Controls confirming the exact field schema. Verification: embedded-Postgres tests (verified and no-fingerprint bases, the manifest it matched, the run version, a refused certification leaves none, append-only, tenant scope, the database refusing a forged attestor, a forged manifest digest and an unlocked write) with mutations of the basis, the run version and the supplied flag caught; a handler test. Runbook: `docs/runbooks/br13-certification-fingerprint.md`.
+- **B66. D3 completion: the old certificate on a supersession request, and the reperform period check (BR-17h; CTO directive D3.1/D3.5; migration `000048`).** B53 and B59 built the rest of D3. Interpretations a reviewer may reverse: (1) D3.1 says to record "reason, evidence and expected old certificate fingerprint": a request now stores the certificate id, the manifest's protected fingerprint and digest as the SERVICE read them, whether the requester's optional `expected_certificate_fingerprint` (what they reviewed) matched (a mismatch is 412 and creates nothing), and an optional evidence reference; the database checks they are the run's own certificate and manifest and makes them immutable; (2) the expected fingerprint stays optional (recorded as unverified when omitted) because mandating it is a policy decision and the governed routes are default off; (3) D3.5 "all state-changing reperformance requires authoritative open-period validation": with the governed supersession on, reperform of a run that is not CERTIFIED validates the period with financial-close-svc as certification does and fails closed (409, 503); a CERTIFIED run still must use the governed request, and with the flag off behaviour is unchanged; (4) nothing is backfilled for earlier requests. Still not done: the literal "prior certificate stays effective during the amendment" (B59). Verification: embedded-Postgres tests (the old certificate recorded as read, a wrong fingerprint refused with no request, the right one in any case and padding recorded as verified with its evidence, the recorded facts immutable, raw SQL refused for another run's certificate and for a made-up fingerprint) and handler tests (period locked, close service down, open period, flag off; the 412 code), with mutations of the period check, the governed gate, the mismatch check, the verified flag and the normalisation caught. Runbook: `docs/runbooks/br17h-governed-supersession.md`.
+- **B67. D7 completion: the scheduled archiver, legal-hold routes, verification and retention figures (BR-13; CTO directive D7; no migration here, access-control `000070`).** B58 built the archive, the holds (store only), the digest verification, the statistics and archive-lookup, and listed what was not built. The directive's decision is still NO PURGE; this adds the operating surface a purge approval would need. Interpretations a reviewer may reverse: (1) the scheduled archiver (`internal/idemarchive`) only COPIES, runs only for the tenants named in `BANKREC_IDEMPOTENCY_ARCHIVE_TENANTS` (the table is FORCE row-level secured so tenants cannot be discovered, and archiving an unnamed tenant would be a guess), clamps the configured age UP to the 30-day minimum, and after each pass verifies the archive against the hot claims and logs the figures; a difference is logged at error level and is the signal that no purge may be approved; (2) holds, verification and statistics are exposed over HTTP under `/v1/idempotency-admin` behind `BANKREC_IDEMPOTENCY_ADMIN` (default off) and a new HIGH permission `BANKREC_IDEMPOTENCY_ADMIN` checked on a named legal entity (registered in access-control `000070`, no role created); the permission is tenant-wide in effect, which is a decision for the Retention owner and Legal/Privacy to confirm; (3) releasing an unknown, another tenant's or an already-released hold is 404; (4) metrics export is not built (the service has no metrics infrastructure): the figures are logged and served by the stats route. Not built: any purge, a restore rehearsal beyond the digest check, payload minimisation or encryption, jurisdiction schedules, the hot interval. Verification: unit tests of the archiver (age clamp, batch loop, errors, differences, no-op without tenants), embedded-Postgres tests of a pass (copies past the minimum, never deletes, another tenant untouched, idempotent, a hold blocks and its release admits, a tampered hot claim is reported), handler tests (off by default, entity and permission, hold lifecycle and reads, limit bounds) and config tests, with mutations of the age clamp, the batch loop, the difference reporting, the permission, the limit bounds and the feature gate caught. Runbook: `docs/runbooks/br13-idempotency-key.md`.

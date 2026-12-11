@@ -72,7 +72,7 @@ func (s *PgStore) ProposeMatchGroup(ctx context.Context, tenantID string, lineID
 	}
 	sort.Strings(ids)
 	var group *domain.MatchGroup
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT statement_line_id::text, legal_entity_id::text, bank_account_id::text, amount::text, currency_code,
 			       COALESCE(correlation_id, ''), status, statement_date::text, COALESCE(gl_cash_account_code, ''),
@@ -188,7 +188,7 @@ func (s *PgStore) ProposeMatchGroup(ctx context.Context, tenantID string, lineID
 		g, err := loadMatchGroupTx(ctx, tx, tenantID, gid)
 		group = g
 		return err
-	})
+	}, func() (int, any) { return 201, group })
 	if err != nil {
 		return nil, mapPgError(err)
 	}
@@ -279,6 +279,11 @@ func (s *PgStore) decideGroup(ctx context.Context, tx pgx.Tx, tenantID, groupID,
 	if err != nil {
 		return nil, err
 	}
+	// BR-13: the caller decides the version of the group they read (If-Match), under the row lock. Before the
+	// state checks: a group that was already decided is a stale read (412), not an invalid transition.
+	if err := domain.CheckExpectedVersion(ctx, g.Version); err != nil {
+		return nil, err
+	}
 	from, lineFrom := domain.MatchGroupProposed, "PENDING_CONFIRMATION"
 	if to == domain.MatchGroupReversed {
 		from, lineFrom = domain.MatchGroupConfirmed, "MATCHED"
@@ -296,6 +301,13 @@ func (s *PgStore) decideGroup(ctx context.Context, tx pgx.Tx, tenantID, groupID,
 		((g.ExecutedByPrincipalID != nil && *g.ExecutedByPrincipalID == actorID) ||
 			(strings.TrimSpace(s.engineIdentity) != "" && strings.TrimSpace(s.engineIdentity) == actorID)) {
 		return nil, domain.ErrMatchSelfConfirmation
+	}
+	// BR-17g: an automatic proposal is confirmed only while its run can still change. Rejecting one stays
+	// allowed, so a checker can always clear a stale proposal.
+	if to == domain.MatchGroupConfirmed && g.Method == domain.MatchMethodAutomatic {
+		if err := requireLiveRunForAutomaticConfirm(ctx, tx, tenantID, groupID); err != nil {
+			return nil, err
+		}
 	}
 	for _, st := range statuses {
 		if st != lineFrom {
@@ -376,11 +388,11 @@ func (s *PgStore) runGroupDecision(ctx context.Context, tenantID, groupID, actor
 		}
 	}
 	var out *domain.MatchGroup
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		g, err := s.decideGroup(ctx, tx, tenantID, groupID, actorID, reason, to)
 		out = g
 		return err
-	})
+	}, func() (int, any) { return 200, out })
 	if err != nil {
 		return nil, mapPgError(err)
 	}

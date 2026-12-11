@@ -56,7 +56,11 @@ func isUniqueViolation(err error) bool {
 func (s *PgStore) DeclareReconcilingItem(ctx context.Context, tenantID, runID, principalID string, req domain.DeclareReconcilingItemRequest) (*domain.ReconcilingItem, bool, error) {
 	var item domain.ReconcilingItem
 	var created bool
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
+		// BR-17c: a declaration is evidence a certificate may count; it can't overlap a certification.
+		if err := s.lockRunAccountDay(ctx, tx, tenantID, runID, accountLockShared); err != nil {
+			return err
+		}
 		var run domain.ReconciliationRun
 		if err := scanRun(tx.QueryRow(ctx, `SELECT `+runSelectColumns+` FROM reconciliation_runs WHERE run_id = $1 AND tenant_id = $2`, runID, tenantID), &run); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -105,6 +109,21 @@ func (s *PgStore) DeclareReconcilingItem(ctx context.Context, tenantID, runID, p
 		if err != nil {
 			return err
 		}
+		// CTO directive D2.4: no double counting. A journal already matched to a bank line anywhere, or already
+		// explained by another live item (of a run that is still live), cannot also support this item.
+		var inUse bool
+		if err := tx.QueryRow(ctx, `SELECT
+			EXISTS (SELECT 1 FROM bank_match_group_book_items bk
+			        WHERE bk.tenant_id = $1::uuid AND bk.ref_type = 'JOURNAL' AND bk.ref_id = $2 AND bk.active)
+			OR EXISTS (SELECT 1 FROM reconciling_items ri
+			           JOIN reconciliation_runs r ON r.run_id = ri.run_id AND r.tenant_id = ri.tenant_id
+			           WHERE ri.tenant_id = $1::uuid AND ri.journal_id = $2 AND ri.run_id <> $3::uuid
+			             AND ri.status IN ('PENDING_APPROVAL', 'APPROVED') AND r.status NOT IN ('SUPERSEDED', 'FAILED'))`,
+			tenantID, journalID, runID).Scan(&inUse); err != nil {
+			return err
+		} else if inUse {
+			return domain.ErrReconcilingItemJournalInUse
+		}
 		if err := domain.ValidateDeclaration(req, amount, run.StatementDate); err != nil {
 			return err
 		}
@@ -136,7 +155,7 @@ func (s *PgStore) DeclareReconcilingItem(ctx context.Context, tenantID, runID, p
 			return err
 		}
 		return s.enqueueReconcilingItemEvent(ctx, tx, "reconciling-item.declared", &item, principalID, req.CorrelationID)
-	})
+	}, func() (int, any) { return createdStatus(created), &item })
 	if err != nil {
 		return nil, false, mapPgError(err)
 	}
@@ -153,7 +172,20 @@ func (s *PgStore) DecideReconcilingItem(ctx context.Context, tenantID, itemID, p
 		target = domain.ReconcilingItemApproved
 	}
 	var item domain.ReconcilingItem
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
+		// BR-17c: an approval or rejection is evidence a certificate may count (for this day and every
+		// later one); it can't overlap a certification. The run is found through the item.
+		var itemRun string
+		if err := tx.QueryRow(ctx, `SELECT run_id::text FROM reconciling_items WHERE reconciling_item_id = $1 AND tenant_id = $2::uuid`,
+			itemID, tenantID).Scan(&itemRun); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrReconcilingItemNotFound
+			}
+			return err
+		}
+		if err := s.lockRunAccountDay(ctx, tx, tenantID, itemRun, accountLockShared); err != nil {
+			return err
+		}
 		if err := scanReconcilingItem(tx.QueryRow(ctx, `SELECT `+reconcilingItemColumns+` FROM reconciling_items
 			WHERE reconciling_item_id = $1 AND tenant_id = $2::uuid FOR UPDATE`, itemID, tenantID), &item); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -163,6 +195,10 @@ func (s *PgStore) DecideReconcilingItem(ctx context.Context, tenantID, itemID, p
 		}
 		if item.Status == target && item.DecidedByPrincipal != nil && *item.DecidedByPrincipal == principalID {
 			return nil // idempotent repeat
+		}
+		// BR-13: the caller decides the version of the item they read (If-Match), under the row lock.
+		if err := domain.CheckExpectedVersion(ctx, int64(item.Version)); err != nil {
+			return err
 		}
 		if item.Status != domain.ReconcilingItemPendingApproval {
 			return domain.ErrReconcilingItemInvalidTransition
@@ -203,7 +239,7 @@ func (s *PgStore) DecideReconcilingItem(ctx context.Context, tenantID, itemID, p
 			fact = "reconciling-item.approved"
 		}
 		return s.enqueueReconcilingItemEvent(ctx, tx, fact, &item, principalID, item.CorrelationID)
-	})
+	}, func() (int, any) { return 200, &item })
 	if err != nil {
 		return nil, mapPgError(err)
 	}
@@ -285,42 +321,53 @@ func (s *PgStore) ListReconcilingItems(ctx context.Context, tenantID string, f d
 // clearReconcilingItems runs inside CertifyRun: every APPROVED item for the
 // same bank account, declared in an earlier population, whose journal this
 // run's certified matches now match, becomes CLEARED by this run.
-func (s *PgStore) clearReconcilingItems(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun, populationID, certifierID, correlationID string) error {
+func (s *PgStore) clearReconcilingItems(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.ReconciliationRun, populationID, certifierID, correlationID string) ([]domain.ReconcilingItem, error) {
 	rows, err := tx.Query(ctx, matchedJournalsCTE+`
 		UPDATE reconciling_items ri
 		SET status = 'CLEARED', cleared_by_run_id = $4::uuid, cleared_at = now(), version = version + 1
-		WHERE ri.tenant_id = $2::uuid AND ri.bank_account_id = $3::uuid AND ri.status = 'APPROVED'
+		WHERE ri.tenant_id = $2::uuid AND ri.bank_account_id = $3::uuid AND ri.legal_entity_id = $6::uuid AND ri.status = 'APPROVED'
 		  AND ri.population_id <> $1::uuid
+		  -- CTO directive D2.1/D2.2: only an item declared on a CERTIFIED run for a strictly EARLIER date is cleared
+		  -- here; same-day and earlier-dated runs use the in-run adjustment or match workflow, never carry-forward.
+		  AND ri.run_id IN (SELECT dr.run_id FROM reconciliation_runs dr
+		                    WHERE dr.tenant_id = $2::uuid AND dr.status = 'CERTIFIED' AND dr.statement_date < $5::date)
 		  AND ri.journal_id IN (SELECT journal_id FROM matched_journals)
+		  -- D2.1: same currency as the clearing run's statement (a population with no recorded currency, a legacy register, keeps the item's own).
+		  AND ri.currency = COALESCE((SELECT statement_currency FROM reconciliation_populations WHERE population_id = $1::uuid AND tenant_id = $2::uuid), ri.currency)
+		  -- D2.4: whole-item clearance at the exact amount; a partial or split allocation needs a policy first.
+		  AND EXISTS (SELECT 1 FROM bank_match_group_book_items bk
+		              JOIN bank_match_groups g ON g.match_group_id = bk.match_group_id AND g.status = 'CONFIRMED'
+		              WHERE bk.tenant_id = $2::uuid AND bk.ref_type = 'JOURNAL' AND bk.ref_id = ri.journal_id
+		                AND bk.active AND bk.amount = ri.amount)
 		RETURNING `+reconcilingItemColumns,
-		populationID, tenantID, run.BankAccountID, run.RunID)
+		populationID, tenantID, run.BankAccountID, run.RunID, run.StatementDate, run.LegalEntityID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var cleared []domain.ReconcilingItem
 	for rows.Next() {
 		var it domain.ReconcilingItem
 		if err := scanReconcilingItem(rows, &it); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		cleared = append(cleared, it)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	for i := range cleared {
 		it := &cleared[i]
 		if err := insertReconcilingTransition(ctx, tx, it, domain.ReconcilingItemApproved, domain.ReconcilingItemCleared,
 			certifierID, "cleared by a certified match in a later run", &run.RunID, correlationID); err != nil {
-			return err
+			return nil, err
 		}
 		if err := s.enqueueReconcilingItemEvent(ctx, tx, "reconciling-item.cleared", it, certifierID, correlationID); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return cleared, nil
 }
 
 // reconcilableRun: a run's population can be explained only while the run is

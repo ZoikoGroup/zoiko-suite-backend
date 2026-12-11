@@ -99,6 +99,9 @@ type Store interface {
 
 	ListEvents(ctx context.Context, paymentID string) ([]domain.StatusEvent, error)
 	ListFinalityEvidence(ctx context.Context, paymentID string) ([]domain.FinalityEvidence, error)
+	// LookupSettlementAliases resolves a bank/provider reference to the SETTLED,
+	// conflict-free payments whose settlement evidence carries it (read-only).
+	LookupSettlementAliases(ctx context.Context, legalEntityID, reference string) ([]domain.SettlementAlias, error)
 	ListUnresolved(ctx context.Context, legalEntityID string) ([]domain.PaymentExecutionState, error)
 }
 

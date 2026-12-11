@@ -2,6 +2,8 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"zoiko.io/bank-reconciliation-svc/internal/authz"
 	"zoiko.io/bank-reconciliation-svc/internal/bankpop"
 	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
@@ -83,6 +86,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 		h.writeStoreErr(w, "GetRun", err)
 		return
 	}
+	setETag(w, run.Version)
 	writeJSON(w, http.StatusOK, run)
 }
 
@@ -211,7 +215,16 @@ func (h *Handler) FreezePopulation(w http.ResponseWriter, r *http.Request) {
 	if !created {
 		status = http.StatusOK
 	}
+	h.setRunETag(w, r, tenantID, runID)
 	writeJSON(w, status, pop)
+}
+
+// setRunETag sets the run's current version as the ETag of a command response (best effort: a failed read just
+// leaves the header off, and the client takes the ETag from the next GET).
+func (h *Handler) setRunETag(w http.ResponseWriter, r *http.Request, tenantID, runID string) {
+	if run, err := h.store.GetRun(r.Context(), tenantID, runID); err == nil && run != nil {
+		setETag(w, run.Version)
+	}
 }
 
 // writeFreezeErr maps a freeze failure. The BOOK side fails closed: an
@@ -282,6 +295,49 @@ func (h *Handler) GetRunBalanceProof(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, proof)
 }
 
+// GET /v1/reconciliation-runs/{run_id}/certificate-manifest (BR-17e): the stored evidence the run's certificate
+// was issued on. manifest_text is the exact canonical JSON that was hashed; a client verifies manifest_sha256 by
+// hashing it as UTF-8.
+func (h *Handler) GetCertificateManifest(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	m, err := h.store.GetCertificateManifest(r.Context(), tenantID, chi.URLParam(r, "run_id"))
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrCertificateManifestNotFound):
+			writeError(w, http.StatusNotFound, "certificate_manifest_not_found", err.Error())
+		case errors.Is(err, domain.ErrCertificateManifestCorrupt):
+			h.log.Error("GetCertificateManifest: stored manifest does not match its digest", zap.Error(err))
+			writeError(w, http.StatusInternalServerError, "certificate_manifest_corrupt", "")
+		default:
+			h.writeStoreErr(w, "GetCertificateManifest", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, m)
+}
+
+// GET /v1/reconciliation-runs/{run_id}/certification-attestation (D1.6): who certified, when, on what basis (a verified fingerprint
+// or none), and the manifest it matched. A certificate issued before D1.6 has none (404).
+func (h *Handler) GetCertificationAttestation(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	a, err := h.store.GetCertificationAttestation(r.Context(), tenantID, chi.URLParam(r, "run_id"))
+	if err != nil {
+		if errors.Is(err, domain.ErrCertificationAttestationNotFound) {
+			writeError(w, http.StatusNotFound, "certification_attestation_not_found", err.Error())
+			return
+		}
+		h.writeStoreErr(w, "GetCertificationAttestation", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, a)
+}
+
 func (h *Handler) GetRunPopulation(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := h.requireTenant(w, r)
 	if !ok {
@@ -337,7 +393,15 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 		h.writeStoreErr(w, "CertifyRun/GetRun", err)
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, actionCertify); err != nil {
+	// BR-17j: certification is a material action, so the PDP decision it relied on is captured for the evidence
+	// (decision id, policy set version, obligations, expiry). A client that cannot return the decision (a test
+	// double) falls back to the plain check and the certificate records that no decision was captured.
+	authCtx, err := h.authorizeMaterial(r.Context(), principalID, run.LegalEntityID, actionCertify)
+	if err != nil {
+		if errors.Is(err, domain.ErrUnmetObligation) {
+			writeError(w, http.StatusForbidden, "unmet_authorization_obligation", err.Error())
+			return
+		}
 		h.writeAuthzErr(w, err)
 		return
 	}
@@ -365,9 +429,44 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cert, created, err := h.store.CertifyRun(r.Context(), tenantID, runID, principalID, correlationID)
+	// BR-13 D1: the digest the certifier reviewed (from the certification preview), if they sent one. An empty body
+	// is accepted (a deployment that does not yet require the fingerprint); an unreadable one is a 400.
+	certCtx := authCtx
+	var periodGrantID string
+	if r.Body != nil && r.ContentLength != 0 {
+		var body struct {
+			ProtectedFingerprint string `json:"protected_fingerprint"`
+			PeriodGrantID        string `json:"period_grant_id"`
+		}
+		if !decodeBody(w, r, &body) {
+			return
+		}
+		if body.ProtectedFingerprint != "" {
+			certCtx = domain.WithProtectedFingerprint(certCtx, strings.ToLower(strings.TrimSpace(body.ProtectedFingerprint)))
+		}
+		periodGrantID = strings.TrimSpace(body.PeriodGrantID)
+	}
+
+	// BR-17h, CTO directive D3.2: a governed successor is certified only under a FRESH period authorization, a
+	// second single-use close-service grant scoped to the successor run. Fails closed.
+	certCtx, ok = h.authorizeSuccessorCertification(w, certCtx, tenantID, run, periodGrantID)
+	if !ok {
+		return
+	}
+
+	cert, created, err := h.store.CertifyRun(certCtx, tenantID, runID, principalID, correlationID)
 	if err != nil {
 		switch {
+		case errors.Is(err, domain.ErrFingerprintMismatch):
+			writeError(w, http.StatusPreconditionFailed, "fingerprint_mismatch", err.Error())
+		case errors.Is(err, domain.ErrSuccessorCertificationNeedsGrant):
+			writeError(w, http.StatusBadRequest, "period_grant_id_required", err.Error())
+		case errors.Is(err, domain.ErrAuthorityDecisionExpired):
+			writeError(w, http.StatusForbidden, "authority_decision_expired", err.Error())
+		case errors.Is(err, domain.ErrUnmetObligation):
+			writeError(w, http.StatusForbidden, "unmet_authorization_obligation", err.Error())
+		case errors.Is(err, domain.ErrFingerprintRequired):
+			writeError(w, http.StatusPreconditionRequired, "fingerprint_required", err.Error())
 		case errors.Is(err, domain.ErrRunNotFound):
 			writeError(w, http.StatusNotFound, "run_not_found", "")
 		case errors.Is(err, domain.ErrRunSuperseded):
@@ -378,6 +477,10 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "book_population_required", err.Error())
 		case errors.Is(err, domain.ErrRunInvalidTransition):
 			writeError(w, http.StatusConflict, "run_invalid_transition", err.Error())
+		case errors.Is(err, domain.ErrReconcilingItemsPending):
+			writeError(w, http.StatusUnprocessableEntity, "reconciling_items_pending", err.Error())
+		case errors.Is(err, domain.ErrPredecessorChainIncomplete):
+			writeError(w, http.StatusUnprocessableEntity, "predecessor_chain_incomplete", err.Error())
 		case errors.Is(err, domain.ErrMaterialResidualBlocked):
 			writeError(w, http.StatusUnprocessableEntity, "material_residual_blocked", err.Error())
 		case errors.Is(err, domain.ErrUnresolvedExposureUnassessable):
@@ -399,7 +502,47 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 	if !created {
 		status = http.StatusOK
 	}
+	h.setRunETag(w, r, tenantID, runID)
 	writeJSON(w, status, cert)
+}
+
+// GET /v1/reconciliation-runs/{run_id}/certification-preview (BR-13, D1): what certifying the run would certify, from
+// one consistent snapshot, computed by the same code that certifies. The ETag header is the run version to send as
+// If-Match; protected_fingerprint goes in the certify body. Nothing is written and no lock is taken.
+func (h *Handler) GetCertificationPreview(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	runID := chi.URLParam(r, "run_id")
+	run, err := h.store.GetRun(r.Context(), tenantID, runID)
+	if err != nil {
+		if errors.Is(err, domain.ErrRunNotFound) {
+			writeError(w, http.StatusNotFound, "run_not_found", "")
+			return
+		}
+		h.writeStoreErr(w, "GetCertificationPreview/GetRun", err)
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, actionCertify); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	preview, err := h.store.PreviewCertification(r.Context(), tenantID, runID, principalID)
+	if err != nil {
+		if errors.Is(err, domain.ErrRunNotFound) {
+			writeError(w, http.StatusNotFound, "run_not_found", "")
+			return
+		}
+		h.writeStoreErr(w, "GetCertificationPreview", err)
+		return
+	}
+	setETag(w, preview.RunVersion)
+	writeJSON(w, http.StatusOK, preview)
 }
 
 // checkPeriodOpenForCertification derives the doc-standard "YYYY-MM"
@@ -453,6 +596,23 @@ func (h *Handler) ReperformRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// CTO directive D3.5: with the governed supersession on, every state-changing reperformance needs authoritative open-period
+	// validation, failing closed (a locked period, or a close service that cannot answer, refuses). A CERTIFIED run is handled by
+	// the store below (it refuses the plain route and points at the governed request), so it is not period-checked here.
+	if h.supersession != nil && run.Status != domain.RunStatusCertified {
+		if err := h.checkPeriodOpenForCertification(r.Context(), tenantID, run); err != nil {
+			switch {
+			case errors.Is(err, domain.ErrPeriodLocked):
+				writeError(w, http.StatusConflict, "period_locked", err.Error())
+			case errors.Is(err, domain.ErrCloseServiceUnavailable):
+				writeError(w, http.StatusServiceUnavailable, "close_service_unavailable", err.Error())
+			default:
+				h.writeStoreErr(w, "ReperformRun/CheckPeriodOpen", err)
+			}
+			return
+		}
+	}
+
 	newRun, err := h.store.SupersedeRun(r.Context(), tenantID, runID, principalID, correlationID)
 	if err != nil {
 		switch {
@@ -460,12 +620,19 @@ func (h *Handler) ReperformRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "run_not_found", "")
 		case errors.Is(err, domain.ErrRunSuperseded):
 			writeError(w, http.StatusConflict, "run_superseded", "run is already superseded; use the current run")
+		case errors.Is(err, domain.ErrSupersedeRequiresGovernance):
+			writeError(w, http.StatusConflict, "supersession_requires_governed_request", err.Error())
+		case errors.Is(err, domain.ErrRunInvalidTransition):
+			writeError(w, http.StatusConflict, "run_invalid_transition", "a FAILED run is not live, so there is nothing to supersede; start a new run")
+		case errors.Is(err, domain.ErrRunAlreadyExists):
+			writeError(w, http.StatusConflict, "run_already_exists", err.Error())
 		default:
 			h.writeStoreErr(w, "ReperformRun", err)
 		}
 		return
 	}
 
+	setETag(w, newRun.Version)
 	writeJSON(w, http.StatusCreated, newRun)
 }
 
@@ -544,8 +711,34 @@ func (h *Handler) RunAutomaticMatching(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := domain.RunAutomaticMatchingResponse{RunID: runID}
+	batch, batched := domain.BatchClaimFrom(r.Context())
+	if batched {
+		resp.OperationID = operationID(tenantID, batch)
+	}
 	for _, c := range req.Candidates {
 		result := domain.AutoMatchResult{StatementLineID: c.StatementLineID}
+
+		// D7: every candidate is its own idempotent command under a key derived from the batch's key, so a retried or
+		// resumed batch replays what it already applied and decides only what is left, and two batches racing for the
+		// same line cannot both allocate it (the database's exclusivity decides).
+		cctx := r.Context()
+		var cclaim domain.IdempotencyClaim
+		if batched {
+			cclaim = candidateClaim(batch, c)
+			if rec, err := h.store.LookupCommand(r.Context(), tenantID, cclaim); err != nil {
+				result.Reason, result.Retryable = "could not establish replay protection: "+err.Error(), true
+				resp.SkippedCount++
+				resp.Incomplete = true
+				resp.Results = append(resp.Results, result)
+				continue
+			} else if rec != nil {
+				result.Matched, result.Replayed = true, true
+				resp.MatchedCount++
+				resp.Results = append(resp.Results, result)
+				continue
+			}
+			cctx = domain.WithIdempotency(r.Context(), cclaim)
+		}
 
 		l, inPopulation := byLineID[c.StatementLineID]
 		switch {
@@ -559,12 +752,13 @@ func (h *Handler) RunAutomaticMatching(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			if err := h.verifyCanonicalMatch(r.Context(), l, principalID, c.TransactionID); err != nil {
-				result.Reason = err.Error()
+				result.Reason, result.Retryable = err.Error(), !finalVerificationRefusal(err)
 				break
 			}
-			if err := h.store.MatchStatementLineWithCanonical(r.Context(), tenantID, c.StatementLineID, c.TransactionID, principalID); err != nil {
-				result.Reason = err.Error()
-				break
+			if err := h.store.MatchStatementLineWithCanonical(cctx, tenantID, c.StatementLineID, c.TransactionID, principalID); err != nil {
+				if !h.settleCandidate(&result, err) {
+					break
+				}
 			}
 			l.Status = domain.StatementLineStatusMatched
 			l.MatchedTransactionID = &c.TransactionID
@@ -572,12 +766,13 @@ func (h *Handler) RunAutomaticMatching(w http.ResponseWriter, r *http.Request) {
 			result.Matched = true
 		default:
 			if err := h.verifyJournalMatches(r.Context(), l, c.JournalID); err != nil {
-				result.Reason = err.Error()
+				result.Reason, result.Retryable = err.Error(), !finalVerificationRefusal(err)
 				break
 			}
-			if err := h.store.MatchStatementLine(r.Context(), tenantID, c.StatementLineID, c.JournalID, principalID); err != nil {
-				result.Reason = err.Error()
-				break
+			if err := h.store.MatchStatementLine(cctx, tenantID, c.StatementLineID, c.JournalID, principalID); err != nil {
+				if !h.settleCandidate(&result, err) {
+					break
+				}
 			}
 			l.Status = domain.StatementLineStatusMatched
 			l.MatchedJournalID = &c.JournalID
@@ -592,10 +787,62 @@ func (h *Handler) RunAutomaticMatching(w http.ResponseWriter, r *http.Request) {
 			h.log.Info("RunAutomaticMatching: candidate skipped",
 				zap.String("run_id", runID), zap.String("statement_line_id", c.StatementLineID), zap.String("reason", result.Reason))
 		}
+		if result.Retryable {
+			resp.Incomplete = true
+		}
 		resp.Results = append(resp.Results, result)
 	}
 
+	// D7: a batch with nothing left undecided is recorded as one result under its key; a batch with a candidate that
+	// could not be decided (a dependency was down) is returned but not recorded, so the same key finishes it.
+	if batched && !resp.Incomplete {
+		if err := h.store.RecordCommandResult(r.Context(), tenantID, batch, http.StatusOK, resp); err != nil {
+			h.writeStoreErr(w, "RunAutomaticMatching/RecordCommandResult", err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// settleCandidate interprets a store error from a candidate's match command. A replay (the key already completed:
+// an earlier attempt applied it) counts as matched and allocates nothing; a business refusal is a final skip;
+// anything else (the database is busy or down) leaves the candidate undecided and retryable. It reports whether the
+// candidate matched.
+func (h *Handler) settleCandidate(result *domain.AutoMatchResult, err error) bool {
+	if _, ok := domain.AsReplay(err); ok {
+		result.Replayed = true
+		return true
+	}
+	result.Reason = err.Error()
+	result.Retryable = !domain.IsDomainError(err) || errors.Is(err, domain.ErrReconciliationBusy)
+	return false
+}
+
+// finalVerificationRefusal: the independent verification answered "no" (a business refusal), as opposed to being
+// unable to answer (an outage), which the batch must not record as a decision.
+func finalVerificationRefusal(err error) bool {
+	return errors.Is(err, domain.ErrCashAccountUnknown) || errors.Is(err, domain.ErrLedgerVerificationFailed) ||
+		errors.Is(err, domain.ErrCanonicalTransactionNotFound) || errors.Is(err, domain.ErrCanonicalVerificationFailed)
+}
+
+// operationID is the batch's deterministic identity.
+func operationID(tenantID string, c domain.IdempotencyClaim) string {
+	sum := sha256.Sum256([]byte(tenantID + "\x00" + c.PrincipalID + "\x00" + c.RouteTemplate + "\x00" + c.Key))
+	return hex.EncodeToString(sum[:])
+}
+
+// candidateClaim derives a candidate's own claim from the batch's: its key is a digest of the batch key, the line and
+// the candidate's content, so the same candidate in a retried batch finds its earlier result, and a different
+// counterpart for the same line is a different command.
+func candidateClaim(batch domain.IdempotencyClaim, c domain.AutoMatchCandidate) domain.IdempotencyClaim {
+	content := sha256.Sum256([]byte(c.StatementLineID + "\x00" + c.JournalID + "\x00" + c.TransactionID))
+	keySum := sha256.Sum256([]byte(batch.Key + "\x00" + hex.EncodeToString(content[:])))
+	return domain.IdempotencyClaim{
+		PrincipalID:   batch.PrincipalID,
+		RouteTemplate: batch.RouteTemplate + "#candidate",
+		Key:           "am:" + hex.EncodeToString(keySum[:]),
+		RequestHash:   hex.EncodeToString(content[:]),
+	}
 }
 
 // ── POST /v1/reconciliation-runs/{run_id}/bind-policy ────────────────────────
@@ -645,13 +892,14 @@ func (h *Handler) BindPolicy(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "run_not_found", "")
 		case errors.Is(err, domain.ErrPolicyNotFound):
 			writeError(w, http.StatusNotFound, "policy_not_found", "")
-		case errors.Is(err, domain.ErrRunInvalidTransition):
+		case errors.Is(err, domain.ErrRunInvalidTransition), errors.Is(err, domain.ErrRunPolicyFrozen):
 			writeError(w, http.StatusConflict, "run_invalid_transition", "run must be in DRAFT status to bind a policy")
 		default:
 			h.writeStoreErr(w, "BindPolicy", err)
 		}
 		return
 	}
+	setETag(w, run.Version)
 	writeJSON(w, http.StatusOK, run)
 }
 
@@ -758,4 +1006,93 @@ func (h *Handler) GetPeriodReconciliationStatus(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, domain.PeriodReconciliationStatus{
 		LegalEntityID: entity, PeriodStart: start, PeriodEnd: end, Accounts: accounts,
 	})
+}
+
+// authorizeMaterial checks a material action (certify, supersession request/approve/execute) and, when the
+// authorization client can return it, attaches the PDP decision to the context for the store to record. Obligations this service cannot satisfy refuse the action
+// (a PEP never downgrades an obligation).
+func (h *Handler) authorizeMaterial(ctx context.Context, principalID, legalEntityID, action string) (context.Context, error) {
+	if d, ok := h.authz.(authz.Decider); ok {
+		dec, err := d.Decide(ctx, principalID, legalEntityID, action)
+		if err != nil {
+			return ctx, err
+		}
+		if err := dec.CheckObligations(); err != nil {
+			return ctx, err
+		}
+		return domain.WithAuthorityDecision(ctx, dec), nil
+	}
+	return ctx, h.authz.CheckAllowed(ctx, principalID, legalEntityID, action)
+}
+
+// GET /v1/reconciliation-runs/{run_id}/certificate-authority (BR-17j): the authority and segregation-of-duties
+// evidence a certificate was issued under.
+func (h *Handler) GetCertificateAuthority(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	reader, ok := h.store.(interface {
+		GetCertificateAuthority(ctx context.Context, tenantID, runID string) (*domain.CertificateAuthorityEvidence, error)
+	})
+	if !ok {
+		writeError(w, http.StatusNotFound, "certificate_authority_not_found", "")
+		return
+	}
+	ev, err := reader.GetCertificateAuthority(r.Context(), tenantID, chi.URLParam(r, "run_id"))
+	if err != nil {
+		if errors.Is(err, domain.ErrCertificateAuthorityNotFound) {
+			writeError(w, http.StatusNotFound, "certificate_authority_not_found", err.Error())
+			return
+		}
+		h.writeStoreErr(w, "GetCertificateAuthority", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ev)
+}
+
+// authorizeSuccessorCertification consumes the close service's grant when run is the successor of an executed governed
+// supersession. The consumer request id is derived from the supersession request, so a retry after a failed certify
+// (a stale fingerprint, say) replays the same consumption instead of needing a new grant. A run that is not a
+// governed successor, an already certified run (an idempotent replay), or a deployment without the feature, is
+// untouched. On refusal it has already written the response and returns ok=false.
+func (h *Handler) authorizeSuccessorCertification(w http.ResponseWriter, ctx context.Context, tenantID string, run *domain.ReconciliationRun, grantID string) (context.Context, bool) {
+	if h.supersession == nil || run.Status == domain.RunStatusCertified {
+		return ctx, true
+	}
+	q, err := h.supersession.GovernedSuccessorOf(ctx, tenantID, run.RunID)
+	if err != nil {
+		h.writeSupersessionErr(w, "CertifyRun/GovernedSuccessorOf", err)
+		return ctx, false
+	}
+	if q == nil {
+		return ctx, true
+	}
+	if grantID == "" {
+		writeError(w, http.StatusBadRequest, "period_grant_id_required", domain.ErrSuccessorCertificationNeedsGrant.Error())
+		return ctx, false
+	}
+	if h.periodAuth == nil {
+		h.log.Error("CertifyRun: no period authorizer configured for a governed successor - failing closed")
+		h.writeSupersessionErr(w, "CertifyRun", domain.ErrPeriodAuthorizationUnavailable)
+		return ctx, false
+	}
+	approvedBy := ""
+	if q.DecidedBy != nil {
+		approvedBy = *q.DecidedBy
+	}
+	grant, err := h.periodAuth.Consume(ctx, domain.PeriodAuthorizationScope{
+		TenantID: tenantID, LegalEntityID: run.LegalEntityID, BankAccountID: run.BankAccountID,
+		StatementDate: run.StatementDate, RunID: run.RunID, RequestID: q.RequestID + ":certify", GrantID: grantID,
+		RequestedBy: q.RequestedBy, ApprovedBy: approvedBy,
+	})
+	if err != nil {
+		if !errors.Is(err, domain.ErrPeriodAuthorizationDenied) {
+			h.log.Error("CertifyRun: period authorization failed - failing closed", zap.Error(err))
+			err = domain.ErrPeriodAuthorizationUnavailable
+		}
+		h.writeSupersessionErr(w, "CertifyRun", err)
+		return ctx, false
+	}
+	return domain.WithPeriodAuthorization(ctx, grant), true
 }

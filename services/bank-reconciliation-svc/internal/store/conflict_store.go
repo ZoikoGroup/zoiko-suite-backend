@@ -45,11 +45,11 @@ func scanConflict(row interface{ Scan(...any) error }, c *domain.EvidenceConflic
 func (s *PgStore) RaiseEvidenceConflict(ctx context.Context, tenantID string, req domain.RaiseEvidenceConflictRequest) (*domain.EvidenceConflict, bool, error) {
 	var conflict *domain.EvidenceConflict
 	var created bool
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		var err error
 		conflict, created, err = s.RaiseEvidenceConflictInTx(ctx, tx, tenantID, req)
 		return err
-	})
+	}, func() (int, any) { return createdStatus(created), conflict })
 	if err != nil {
 		return nil, false, mapPgError(err)
 	}
@@ -221,7 +221,7 @@ func (s *PgStore) ListOpenConflicts(ctx context.Context, tenantID string, limit 
 // ResolveEvidenceConflict transitions an OPEN conflict to RESOLVED.
 func (s *PgStore) ResolveEvidenceConflict(ctx context.Context, tenantID, conflictID, principalID, note string) (*domain.EvidenceConflict, error) {
 	var conflict domain.EvidenceConflict
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	err := s.withRLSResult(ctx, tenantID, func(tx pgx.Tx) error {
 		now := time.Now().UTC()
 		row := tx.QueryRow(ctx, `
 			UPDATE evidence_conflicts
@@ -260,7 +260,7 @@ func (s *PgStore) ResolveEvidenceConflict(ctx context.Context, tenantID, conflic
 				"statement_line_id": conflict.StatementLineID,
 				"payment_id":        conflict.PaymentID,
 			})
-	})
+	}, func() (int, any) { return 200, &conflict })
 	if err != nil {
 		return nil, mapPgError(err)
 	}

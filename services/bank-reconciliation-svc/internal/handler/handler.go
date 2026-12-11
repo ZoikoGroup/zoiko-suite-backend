@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
+	"zoiko.io/bank-reconciliation-svc/internal/identity"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -78,9 +80,16 @@ type Store interface {
 	GetPopulation(ctx context.Context, tenantID, populationID string) (*domain.ReconciliationPopulation, error)
 	// BR-02b: the run's balance proof as it stands now.
 	GetBalanceProof(ctx context.Context, tenantID, runID string) (*domain.BalanceProof, error)
+	// BR-17e: the stored evidence a run's certificate was issued on.
+	GetCertificateManifest(ctx context.Context, tenantID, runID string) (*domain.CertificateManifest, error)
+	GetCertificationAttestation(ctx context.Context, tenantID, runID string) (*domain.CertificationAttestation, error)
+	// BR-13: the completed record of an Idempotency-Key claim, or nil (ZS-API-001 §9.1).
+	RecordCommandResult(ctx context.Context, tenantID string, c domain.IdempotencyClaim, status int, result any) error
+	LookupCommand(ctx context.Context, tenantID string, c domain.IdempotencyClaim) (*domain.CommandRecord, error)
 	AdvanceRunStatus(ctx context.Context, tenantID, runID string, from, to domain.ReconciliationRunStatus) error
 	BindPolicy(ctx context.Context, tenantID, runID, policyID string) (*domain.ReconciliationRun, error)
 	CertifyRun(ctx context.Context, tenantID, runID, certifierPrincipalID, correlationID string) (*domain.ReconciliationCertificate, bool, error)
+	PreviewCertification(ctx context.Context, tenantID, runID, principalID string) (*domain.CertificationPreview, error)
 	SupersedeRun(ctx context.Context, tenantID, existingRunID, principalID, correlationID string) (*domain.ReconciliationRun, error)
 	ListUnmatchedLinesInPopulation(ctx context.Context, tenantID, populationID string) ([]domain.StatementLine, error)
 
@@ -143,11 +152,26 @@ type Handler struct {
 	rules MatchingRulesStore
 	// engineIdentity is the matching engine service identity (WithEngineIdentity); it may never certify.
 	engineIdentity string
-	log     *zap.Logger
+	// engine is the BR-04b matching engine (WithMatchingEngine); nil = the route answers 404.
+	engine MatchingEngineStore
+	// windows is the BR-04c candidate-window store (WithCandidateWindows); nil = its routes answer 404.
+	windows CandidateWindowStore
+	// identity is the BR-04e identity-snapshot store and aliases its payment-status source (WithIdentity); nil = its routes answer 404.
+	identity IdentityStore
+	aliases  identity.Source
+	// legacyMode / legacyDeprecatedAt: BR-17i D6.2 behaviour of the legacy completion route (WithLegacyCompletion).
+	legacyMode         string
+	legacyDeprecatedAt time.Time
+	// supersession / periodAuth: BR-17h governed supersession (WithGovernedSupersession); nil = feature off.
+	supersession SupersessionStore
+	periodAuth   domain.PeriodAuthorizer
+	// idemAdmin: D7 idempotency administration (WithIdempotencyAdmin); nil = routes answer 404.
+	idemAdmin IdempotencyAdminStore
+	log       *zap.Logger
 }
 
 func New(store Store, authz AuthZClient, ledgerClient ledger.Client, bankingClient banking.Client, closeClient close.Client, log *zap.Logger) *Handler {
-	return &Handler{store: store, authz: authz, ledger: ledgerClient, banking: bankingClient, closeClient: closeClient, log: log}
+	return &Handler{store: store, authz: recordAuthz(authz), ledger: ledgerClient, banking: bankingClient, closeClient: closeClient, log: log}
 }
 
 // WithBankSide sets where the BANK side comes from (BR-11b): mode is
@@ -182,44 +206,54 @@ func (h *Handler) WithBookSource(s bookpop.Source) *Handler {
 func RegisterRoutes(r chi.Router, h *Handler) {
 	registerMatchingRuleRoutes(r, h)
 	r.Route("/v1/statement-lines", func(r chi.Router) {
-		r.Post("/", h.CreateStatementLine)
+		r.Post("/", h.idempotent(h.CreateStatementLine))
 		r.Get("/", h.ListStatementLines)
 		r.Get("/{statement_line_id}", h.GetStatementLine)
-		r.Post("/{statement_line_id}/match", h.MatchStatementLine)
-		r.Post("/{statement_line_id}/exception", h.FlagException)
-		r.Post("/{statement_line_id}/unmatch", h.UnmatchWithReason)
+		r.Post("/{statement_line_id}/match", h.idempotent(ifMatch(h.MatchStatementLine)))
+		r.Post("/{statement_line_id}/exception", h.idempotent(ifMatch(h.FlagException)))
+		r.Post("/{statement_line_id}/unmatch", h.idempotent(ifMatch(h.UnmatchWithReason)))
 
 		// BNK-05 maker-checker manual matching — additive alongside the
 		// single-actor /match above.
-		r.Post("/{statement_line_id}/propose-match", h.ProposeMatch)
-		r.Post("/{statement_line_id}/confirm-match", h.ConfirmMatch)
-		r.Post("/{statement_line_id}/reject-match", h.RejectProposedMatch)
+		r.Post("/{statement_line_id}/propose-match", h.idempotent(ifMatch(h.ProposeMatch)))
+		r.Post("/{statement_line_id}/confirm-match", h.idempotent(ifMatch(h.ConfirmMatch)))
+		r.Post("/{statement_line_id}/reject-match", h.idempotent(ifMatch(h.RejectProposedMatch)))
 	})
 	r.Post("/v1/bank-accounts/{bank_account_id}/statements/{statement_date}/complete", h.CompleteStatement)
 
 	// BR-03a: BankMatchGroups (GetMatch), and a line's or counterpart's match history.
 	r.Route("/v1/match-groups", func(r chi.Router) {
 		r.Get("/", h.ListMatchGroups)
-		r.Post("/", h.ProposeMatchGroup)
+		r.Post("/", h.idempotent(h.ProposeMatchGroup))
 		r.Get("/{match_group_id}", h.GetMatchGroup)
-		r.Post("/{match_group_id}/confirm", h.ConfirmMatchGroup)
-		r.Post("/{match_group_id}/reject", h.RejectMatchGroup)
-		r.Post("/{match_group_id}/reverse", h.ReverseMatchGroup)
+		r.Post("/{match_group_id}/confirm", h.idempotent(ifMatch(h.ConfirmMatchGroup)))
+		r.Post("/{match_group_id}/reject", h.idempotent(ifMatch(h.RejectMatchGroup)))
+		r.Post("/{match_group_id}/reverse", h.idempotent(ifMatch(h.ReverseMatchGroup)))
 	})
 
 	// Reconciliation run lifecycle.
 	r.Route("/v1/reconciliation-runs", func(r chi.Router) {
-		r.Post("/", h.StartRun)
+		r.Post("/", h.idempotent(h.StartRun))
 		r.Get("/period-status", h.GetPeriodReconciliationStatus)
 		r.Get("/{run_id}", h.GetRun)
-		r.Post("/{run_id}/freeze", h.FreezePopulation)
+		r.Post("/{run_id}/freeze", h.idempotent(ifMatch(h.FreezePopulation)))
 		r.Get("/{run_id}/population", h.GetRunPopulation)
 		r.Get("/{run_id}/balance-proof", h.GetRunBalanceProof)
-		r.Post("/{run_id}/certify", h.CertifyRun)
-		r.Post("/{run_id}/reperform", h.ReperformRun)
-		r.Post("/{run_id}/auto-match", h.RunAutomaticMatching)
-		r.Post("/{run_id}/bind-policy", h.BindPolicy)
-		r.Post("/{run_id}/reconciling-items", h.DeclareReconcilingItem)
+		r.Get("/{run_id}/certificate-manifest", h.GetCertificateManifest)
+		r.Get("/{run_id}/certification-attestation", h.GetCertificationAttestation)
+		r.Get("/{run_id}/certificate-authority", h.GetCertificateAuthority)
+		r.Get("/{run_id}/certification-preview", h.GetCertificationPreview)
+		r.Post("/{run_id}/certify", h.idempotent(ifMatch(h.CertifyRun)))
+		r.Post("/{run_id}/reperform", h.idempotent(ifMatch(h.ReperformRun)))
+		registerSupersessionRoutes(r, h)
+		r.Post("/{run_id}/auto-match", h.idempotentBatch(h.RunAutomaticMatching))
+		r.Post("/{run_id}/run-matching", h.idempotent(h.RunMatchingEngine))
+		r.Post("/{run_id}/freeze-candidate-window", h.idempotent(h.FreezeCandidateWindow))
+		r.Get("/{run_id}/candidate-window", h.GetCandidateWindow)
+		r.Post("/{run_id}/freeze-identity-snapshot", h.idempotent(h.FreezeIdentitySnapshot))
+		r.Get("/{run_id}/identity-snapshot", h.GetIdentitySnapshot)
+		r.Post("/{run_id}/bind-policy", h.idempotent(ifMatch(h.BindPolicy)))
+		r.Post("/{run_id}/reconciling-items", h.idempotent(h.DeclareReconcilingItem))
 		r.Get("/{run_id}/reconciling-items", h.ListRunReconcilingItems)
 	})
 
@@ -227,22 +261,24 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/reconciling-items", func(r chi.Router) {
 		r.Get("/", h.ListBankAccountReconcilingItems)
 		r.Get("/{id}", h.GetReconcilingItem)
-		r.Post("/{id}/approve", h.ApproveReconcilingItem)
-		r.Post("/{id}/reject", h.RejectReconcilingItem)
+		r.Post("/{id}/approve", h.idempotent(ifMatch(h.ApproveReconcilingItem)))
+		r.Post("/{id}/reject", h.idempotent(ifMatch(h.RejectReconcilingItem)))
 	})
 
 	// Tolerance/materiality policies.
 	r.Route("/v1/reconciliation-policies", func(r chi.Router) {
-		r.Post("/", h.CreatePolicy)
+		r.Post("/", h.idempotent(h.CreatePolicy))
 		r.Get("/current", h.GetCurrentPolicy)
 	})
 
+	registerIdempotencyAdminRoutes(r, h)
+
 	// Evidence conflicts.
 	r.Route("/v1/evidence-conflicts", func(r chi.Router) {
-		r.Post("/", h.RaiseConflict)
+		r.Post("/", h.idempotent(h.RaiseConflict))
 		r.Get("/", h.ListConflicts)
 		r.Get("/{conflict_id}", h.GetConflict)
-		r.Post("/{conflict_id}/resolve", h.ResolveConflict)
+		r.Post("/{conflict_id}/resolve", h.idempotent(h.ResolveConflict))
 	})
 }
 
@@ -325,10 +361,12 @@ func (h *Handler) CreateStatementLine(w http.ResponseWriter, r *http.Request) {
 	if !created {
 		// Replay of a prior request with the same correlation_id — return
 		// the original line, do not re-enqueue the ingested event.
+		setETag(w, l.Version)
 		writeJSON(w, http.StatusOK, l)
 		return
 	}
 
+	setETag(w, l.Version)
 	writeJSON(w, http.StatusCreated, l)
 }
 
@@ -352,6 +390,7 @@ func (h *Handler) GetStatementLine(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "statement_line_not_found", "")
 		return
 	}
+	setETag(w, l.Version)
 	writeJSON(w, http.StatusOK, l)
 }
 
@@ -520,7 +559,7 @@ func (h *Handler) MatchStatementLine(w http.ResponseWriter, r *http.Request) {
 	}
 
 	l.MatchedByPrincipalID = &principalID
-	writeJSON(w, http.StatusOK, l)
+	h.writeLine(w, r, tenantID, statementLineID, l)
 }
 
 // verifyJournalMatches checks journalID against general-ledger-svc: it must
@@ -706,7 +745,7 @@ func (h *Handler) FlagException(w http.ResponseWriter, r *http.Request) {
 	l.Status = domain.StatementLineStatusException
 	l.ExceptionReason = &req.Reason
 	l.FlaggedByPrincipalID = &principalID
-	writeJSON(w, http.StatusOK, l)
+	h.writeLine(w, r, tenantID, statementLineID, l)
 }
 
 // ── POST /v1/statement-lines/{statement_line_id}/unmatch ─────────────────────
@@ -763,7 +802,7 @@ func (h *Handler) UnmatchWithReason(w http.ResponseWriter, r *http.Request) {
 	l.Status = domain.StatementLineStatusException
 	l.ExceptionReason = &req.Reason
 	l.FlaggedByPrincipalID = &principalID
-	writeJSON(w, http.StatusOK, l)
+	h.writeLine(w, r, tenantID, statementLineID, l)
 }
 
 // ── POST /v1/bank-accounts/{bank_account_id}/statements/{statement_date}/complete ──
@@ -772,6 +811,7 @@ func (h *Handler) UnmatchWithReason(w http.ResponseWriter, r *http.Request) {
 // statement date is still UNMATCHED. This is a derived signal, not stored
 // state — there's no separate "reconciliation batch" record in v1.
 func (h *Handler) CompleteStatement(w http.ResponseWriter, r *http.Request) {
+	h.legacyDeprecationHeaders(w)
 	bankAccountID := chi.URLParam(r, "bank_account_id")
 	statementDate := chi.URLParam(r, "statement_date")
 
@@ -801,6 +841,13 @@ func (h *Handler) CompleteStatement(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// BR-17i D6.2: the legacy path certifies without a frozen population, balance proof or policy. When switched off it
+	// answers with an explicit blocked response and the replacement, never silently succeeds.
+	if h.legacyMode == "block" {
+		w.Header().Set("Link", legacyLinks)
+		writeError(w, http.StatusConflict, "legacy_completion_disabled", domain.ErrLegacyCompletionDisabled.Error())
+		return
+	}
 
 	// Bind the authorization to the resource it just authorized. The check
 	// above passed for the legal entity the CALLER named; nothing until now
@@ -825,7 +872,7 @@ func (h *Handler) CompleteStatement(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if count > 0 {
-		writeError(w, http.StatusUnprocessableEntity, "statement_incomplete", plural(count)+" still unmatched: "+domain.ErrStatementIncomplete.Error())
+		writeError(w, http.StatusUnprocessableEntity, "statement_incomplete", plural(count)+" still unmatched or awaiting confirmation: "+domain.ErrStatementIncomplete.Error())
 		return
 	}
 	if len(entities) == 0 {
@@ -845,6 +892,10 @@ func (h *Handler) CompleteStatement(w http.ResponseWriter, r *http.Request) {
 
 	cert, _, err := h.store.CertifyStatement(r.Context(), tenantID, legalEntityID, bankAccountID, statementDate,
 		principalID, r.Header.Get("X-Correlation-ID"), matchedCount)
+	if errors.Is(err, domain.ErrLegacyCompletionRunInUse) {
+		writeError(w, http.StatusConflict, "run_workflow_in_use", err.Error())
+		return
+	}
 	if err != nil {
 		h.writeStoreErr(w, "CompleteStatement", err)
 		return
@@ -889,11 +940,38 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 // read as "the database is down" — both to whoever sent it and to anything
 // watching this service's error rate.
 func (h *Handler) writeStoreErr(w http.ResponseWriter, op string, err error) {
+	// BR-13: the command found its Idempotency-Key already completed (a concurrent first attempt won the race):
+	// answer with the original result.
+	if replay, ok := domain.AsReplay(err); ok {
+		writeReplay(w, replay.Status, replay.Body)
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrTenantScopeMissing):
 		writeError(w, http.StatusUnauthorized, "tenant_scope_missing", domain.ErrTenantScopeMissing.Error())
 	case errors.Is(err, domain.ErrInvalidIdentifier):
 		writeError(w, http.StatusBadRequest, "invalid_identifier", domain.ErrInvalidIdentifier.Error())
+	// BR-17a: the database refused a write to certified evidence (migration 000026). A conflict with
+	// the run's state, not an outage: retrying can't succeed, superseding the run is the way.
+	case errors.Is(err, domain.ErrCertifiedEvidenceImmutable):
+		writeError(w, http.StatusConflict, "certified_evidence_immutable", err.Error())
+	// BR-17g: an automatic proposal of a run that can no longer change (migration 000028). A conflict with
+	// the run's state: reject the proposal; the current run proposes again.
+	case errors.Is(err, domain.ErrStaleProposal):
+		writeError(w, http.StatusConflict, "stale_proposal", err.Error())
+	// BR-17c: another transaction holds the account lock (a certification, freeze, start or supersede is running),
+	// or a trigger found it held. Nothing was written; retrying shortly succeeds.
+	// BR-13: the caller's If-Match is not the current version (ZS-API-001 §10).
+	// BR-13: the same Idempotency-Key was already used for a different request (ZS-API-001 §9).
+	case errors.Is(err, domain.ErrIdempotencyKeyConflict):
+		writeError(w, http.StatusConflict, "idempotency_key_reuse_conflict", err.Error())
+	case errors.Is(err, domain.ErrIdempotencyResultExpired):
+		writeError(w, http.StatusConflict, "idempotency_result_expired", err.Error())
+	case errors.Is(err, domain.ErrStaleVersion):
+		writeError(w, http.StatusPreconditionFailed, "stale_version", err.Error())
+	case errors.Is(err, domain.ErrReconciliationBusy):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "reconciliation_busy", err.Error())
 	// BR-11a: the account-to-entity guard, wherever it fires (the store's own
 	// checks or migration 000021's trigger as the backstop).
 	case errors.Is(err, domain.ErrEntityScopeMismatch):
@@ -1005,6 +1083,27 @@ func (h *Handler) handleTransitionErr(w http.ResponseWriter, err error) {
 	// BR-03a: one journal or transaction can't explain two bank lines.
 	case errors.Is(err, domain.ErrCounterpartAlreadyMatched):
 		writeError(w, http.StatusConflict, "counterpart_already_matched", err.Error())
+	// BR-17a: the database refused a write to certified evidence (migration 000026). A conflict with
+	// the run's state, not an outage: retrying can't succeed, superseding the run is the way.
+	case errors.Is(err, domain.ErrCertifiedEvidenceImmutable):
+		writeError(w, http.StatusConflict, "certified_evidence_immutable", err.Error())
+	// BR-17g: an automatic proposal of a run that can no longer change (migration 000028). A conflict with
+	// the run's state: reject the proposal; the current run proposes again.
+	case errors.Is(err, domain.ErrStaleProposal):
+		writeError(w, http.StatusConflict, "stale_proposal", err.Error())
+	// BR-17c: another transaction holds the account lock (a certification, freeze, start or supersede is running),
+	// or a trigger found it held. Nothing was written; retrying shortly succeeds.
+	// BR-13: the caller's If-Match is not the current version (ZS-API-001 §10).
+	// BR-13: the same Idempotency-Key was already used for a different request (ZS-API-001 §9).
+	case errors.Is(err, domain.ErrIdempotencyKeyConflict):
+		writeError(w, http.StatusConflict, "idempotency_key_reuse_conflict", err.Error())
+	case errors.Is(err, domain.ErrIdempotencyResultExpired):
+		writeError(w, http.StatusConflict, "idempotency_result_expired", err.Error())
+	case errors.Is(err, domain.ErrStaleVersion):
+		writeError(w, http.StatusPreconditionFailed, "stale_version", err.Error())
+	case errors.Is(err, domain.ErrReconciliationBusy):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "reconciliation_busy", err.Error())
 	case errors.Is(err, domain.ErrMatchGroupMissing):
 		h.log.Error("transition: match state inconsistent", zap.Error(err))
 		writeError(w, http.StatusConflict, "match_state_inconsistent", err.Error())

@@ -152,12 +152,30 @@ func (s *PgStore) recordEngineMatchTx(ctx context.Context, tx pgx.Tx, tenantID, 
 	}
 	class, ok := domain.ConfidenceClassFor(pass.Kind)
 	switch {
-	case !ok || pass.Kind == domain.PassDateTolerance:
-		// A duplicate detector makes no match; a tolerance-based match needs
-		// the date check BR-04c adds, so it cannot be recorded yet.
+	case !ok || m.FromWindow != (pass.Kind == domain.PassDateTolerance):
+		// A duplicate detector makes no match; a tolerance match is recorded only from the candidate window (BR-04c)
+		// and only a tolerance pass may take its counterpart from there.
 		return nil, false, domain.ErrEngineMatchPassAction
 	case m.Confidence != class:
 		return nil, false, domain.ErrEngineMatchInvalid
+	}
+	// BR-04e: an identity match is recorded only with a link the run's frozen snapshot proves: the line's aliases name exactly
+	// one payment and the journal's recorded origin is that payment's instruction. The link is stored with the group.
+	var idLink *domain.IdentityLink
+	var idSnapshotID string
+	if pass.Kind == domain.PassStableIdentity {
+		if len(ids) != 1 || len(refs) != 1 || refs[0].Type != domain.MatchRefJournal {
+			return nil, false, domain.ErrEngineMatchInvalid
+		}
+		sum, snap, err := loadIdentitySnapshotTx(ctx, tx, tenantID, runID)
+		if err != nil {
+			return nil, false, err
+		}
+		link, ok := domain.ResolveIdentityLink(*snap, ids[0], refs[0].ID)
+		if !ok {
+			return nil, false, domain.ErrEngineMatchInvalid
+		}
+		idLink, idSnapshotID = &link, sum.SnapshotID
 	}
 	groupStatus := domain.MatchGroupConfirmed
 	// The pass's EFFECTIVE action, not its text: a version approved before
@@ -241,6 +259,13 @@ func (s *PgStore) recordEngineMatchTx(ctx context.Context, tx pgx.Tx, tenantID, 
 		if r.Type != domain.MatchRefJournal {
 			return nil, false, domain.ErrEngineMatchNotInPopulation
 		}
+		if m.FromWindow {
+			if err := checkWindowCounterpart(ctx, tx, tenantID, runID, pin, first, r); err != nil {
+				return nil, false, err
+			}
+			book.Add(book, r.Amount.Rat())
+			continue
+		}
 		var count int
 		var sum *string
 		var currencies int
@@ -299,6 +324,16 @@ func (s *PgStore) recordEngineMatchTx(ctx context.Context, tx pgx.Tx, tenantID, 
 			PassID: pass.ID, Confidence: class})
 	if err != nil {
 		return nil, false, err
+	}
+	if idLink != nil {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO bank_match_group_identity_links (match_group_id, tenant_id, run_id, snapshot_id, statement_line_id, journal_id,
+				payment_id, source_reference, alias_evidence_id, alias_evidence_hash, origin_system, origin_type, origin_id)
+			VALUES ($1::uuid, $2, $3::uuid, $4::uuid, $5::uuid, $6, $7, $8, $9, $10, $11, $12, $13)`,
+			gid, tenantID, runID, idSnapshotID, idLink.LineID, idLink.JournalID, idLink.PaymentID, idLink.SourceReference,
+			idLink.EvidenceID, idLink.EvidenceHash, idLink.OriginSystem, idLink.OriginType, idLink.OriginID); err != nil {
+			return nil, false, err
+		}
 	}
 	if groupStatus == domain.MatchGroupConfirmed {
 		var journals []string
