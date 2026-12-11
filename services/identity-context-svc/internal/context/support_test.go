@@ -59,17 +59,30 @@ func (f *fakeSupportStore) InsertSupportContextWithEvent(_ context.Context, sc d
 	return nil
 }
 
-// Mirrors the store: only a pending, unrevoked request naming this approver.
+// Mirrors the store: only a pending, unrevoked request naming this approver,
+// or naming none (000028), whose approver is then recorded.
 func (f *fakeSupportStore) ApproveSupportContextWithEvent(_ context.Context, id, tenantID, approver string, grantedAt, expiresAt time.Time, rec outbox.Record) (bool, error) {
 	sc, ok := f.contexts[id]
-	if !ok || sc.TenantID != tenantID || sc.ApproverPrincipalID != approver ||
+	if !ok || sc.TenantID != tenantID || (sc.ApproverPrincipalID != "" && sc.ApproverPrincipalID != approver) ||
 		sc.ApprovalStatus != domain.SupportPendingApproval || sc.RevokedAt != nil {
 		return false, nil
 	}
+	sc.ApproverPrincipalID = approver
 	sc.ApprovalStatus, sc.ApprovedAt, sc.GrantedAt, sc.ExpiresAt = domain.SupportApproved, &grantedAt, grantedAt, expiresAt
 	sc.RecordVersion++ // Increment version on mutation
 	f.events = append(f.events, rec)
 	return true, nil
+}
+
+func (f *fakeSupportStore) ListMySupportContexts(_ context.Context, tenantID, principalID string, limit int) ([]domain.SupportContext, error) {
+	var out []domain.SupportContext
+	for _, sc := range f.contexts {
+		if sc.TenantID == tenantID && (sc.SupportPrincipalID == principalID ||
+			(sc.SubjectPrincipalID != nil && *sc.SubjectPrincipalID == principalID)) {
+			out = append(out, *sc)
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeSupportStore) FindSupportContext(_ context.Context, id, tenantID string) (*domain.SupportContext, error) {
