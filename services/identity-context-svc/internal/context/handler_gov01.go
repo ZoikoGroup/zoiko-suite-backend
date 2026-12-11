@@ -319,7 +319,9 @@ func (h *Handler) ApproveSupportContext(w http.ResponseWriter, r *http.Request) 
 			"a support context may not be approved by its requester or grantee")
 		return
 	}
-	if sc.ApproverPrincipalID != callerPrincipalID {
+	// A self-service request names no approver (000028): any caller
+	// authorised above for IDENTITY_SUPPORT_CONTEXT_APPROVE may approve it.
+	if sc.ApproverPrincipalID != "" && sc.ApproverPrincipalID != callerPrincipalID {
 		writeCoded(w, r, http.StatusForbidden, domain.ErrCodeAuthorizationDenied,
 			"only the named approver may approve")
 		return

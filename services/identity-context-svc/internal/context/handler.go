@@ -448,6 +448,12 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 
 		// AttachSupportContext (privileged)
 		r.Post("/context/support", h.AttachSupportContext)
+		// Self-service support (11 Dec 2026): the caller is the envelope's
+		// principal. See handler_support_self.go.
+		r.Post("/me/support-requests", h.RequestSupportForMe)
+		r.Get("/me/support-requests", h.ListMySupport)
+		r.Post("/me/support-requests/{supportContextID}/end", h.EndMySupport)
+		r.Get("/me/support-agents", h.ListSupportAgents)
 		r.Get("/context/support/{supportContextID}", h.GetSupportContext)
 		r.Delete("/context/support/{supportContextID}", h.RevokeSupportContext)
 		// The review half of §1's "followed by reconciliation/review". The
