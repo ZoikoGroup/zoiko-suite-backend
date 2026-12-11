@@ -475,11 +475,28 @@ func (h *Handler) SubmitAttempt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
+	updated, err := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
+	if errors.Is(err, domain.ErrInvalidTransition) {
+		// Tracker PY-02: another caller put this attempt in flight (or finished it) between our read and our claim. Nothing was sent.
+		writeError(w, http.StatusConflict, "a submission of this attempt is already in flight or has finished")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "the attempt could not be put in flight; nothing was sent")
+		return
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
-func (h *Handler) submitToProvider(ctx context.Context, a *domain.PaymentInitiationAttempt, principalID, correlationID string) *domain.PaymentInitiationAttempt {
+// submitToProvider sends one attempt on the default (non-engine) path. Tracker PY-02: it first moves the attempt to SUBMITTING by
+// compare-and-set from the status the caller read, so of two concurrent submits (or retries) exactly one reaches the provider, and a
+// crash between the provider's answer and the recorded outcome leaves a durable in-flight row the sweeper releases to
+// PENDING_UNKNOWN instead of a PREPARED row that would be sent again. Every send of an attempt carries the attempt's own
+// IdempotencyKey, so a provider that dedupes on it never executes a retry twice.
+func (h *Handler) submitToProvider(ctx context.Context, a *domain.PaymentInitiationAttempt, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error) {
+	if _, err := h.store.BeginLegacySend(ctx, a.AttemptID, a.Status, principalID); err != nil {
+		return nil, err
+	}
 	result, err := h.provider.Submit(ctx, provideradapter.SubmitRequest{
 		IdempotencyKey: a.IdempotencyKey, PayerAccountRef: a.PayerAccountRef, PayeeRef: a.PayeeRef,
 		Amount: string(a.Amount), Currency: a.Currency, PaymentReference: a.PaymentReference,
@@ -489,9 +506,9 @@ func (h *Handler) submitToProvider(ctx context.Context, a *domain.PaymentInitiat
 		updated, err := h.store.MarkPendingUnknown(ctx, a.AttemptID, principalID, correlationID)
 		if err != nil {
 			h.log.Error("failed to record PENDING_UNKNOWN", zap.Error(err))
-			return a
+			return a, nil
 		}
-		return updated
+		return updated, nil
 	}
 
 	var updated *domain.PaymentInitiationAttempt
@@ -507,9 +524,9 @@ func (h *Handler) submitToProvider(ctx context.Context, a *domain.PaymentInitiat
 	}
 	if err != nil {
 		h.log.Error("failed to record submission outcome", zap.Error(err))
-		return a
+		return a, nil
 	}
-	return updated
+	return updated, nil
 }
 
 // RetrySameAttempt reuses the SAME AttemptID/IdempotencyKey — there is no
@@ -537,7 +554,16 @@ func (h *Handler) RetrySameAttempt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
+	updated, err := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
+	if errors.Is(err, domain.ErrInvalidTransition) {
+		// Tracker PY-02: another caller put this attempt in flight (or finished it) between our read and our claim. Nothing was sent.
+		writeError(w, http.StatusConflict, "a submission of this attempt is already in flight or has finished")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "the attempt could not be put in flight; nothing was sent")
+		return
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 

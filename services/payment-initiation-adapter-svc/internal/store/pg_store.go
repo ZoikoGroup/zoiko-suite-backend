@@ -54,6 +54,9 @@ type Store interface {
 	FindByIdempotencyKey(ctx context.Context, idempotencyKey string) (*domain.PaymentInitiationAttempt, error)
 	ListPaymentAttempts(ctx context.Context, f domain.ListPaymentAttemptsFilter) ([]domain.PaymentAttemptSummary, error)
 
+	// BeginLegacySend is the compare-and-set that puts an attempt in flight on the default (non-engine) send path (tracker PY-02):
+	// from (PREPARED, or PENDING_UNKNOWN for a retry) to SUBMITTING. Only its winner calls the provider.
+	BeginLegacySend(ctx context.Context, attemptID string, from domain.AttemptStatus, principalID string) (*domain.PaymentInitiationAttempt, error)
 	MarkSubmitted(ctx context.Context, attemptID, providerRequestID, responseRef, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error)
 	MarkPendingUnknown(ctx context.Context, attemptID, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error)
 	MarkRejected(ctx context.Context, attemptID, reason, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error)
@@ -444,14 +447,42 @@ func attemptEventData(a *domain.PaymentInitiationAttempt, extra map[string]any) 
 	return d
 }
 
+// BeginLegacySend: see Store. It records PROVIDER_SEND_STARTED with the attempt, in the same transaction. A row that is not in
+// from (another caller won, or it already finished) answers ErrInvalidTransition and nothing changes. A process that dies after
+// this, before recording the outcome, leaves the attempt SUBMITTING with in_flight_since set: the sweeper moves it to
+// PENDING_UNKNOWN later and nothing resends it blindly.
+func (s *PgStore) BeginLegacySend(ctx context.Context, attemptID string, from domain.AttemptStatus, principalID string) (*domain.PaymentInitiationAttempt, error) {
+	var a *domain.PaymentInitiationAttempt
+	err := s.withTenant(ctx, func(tx pgx.Tx) error {
+		var err error
+		a, err = scanAttempt(tx.QueryRow(ctx, `
+			UPDATE payment_initiation_attempts SET status = 'SUBMITTING', in_flight_since = NOW(), sent_at = NOW(),
+				send_count = send_count + 1, updated_at = NOW()
+			WHERE attempt_id = $1 AND status = $2 AND status IN ('PREPARED', 'PENDING_UNKNOWN')
+			RETURNING `+attemptColumns, attemptID, string(from)))
+		if err != nil {
+			return err
+		}
+		return s.recordEvent(ctx, tx, a.TenantID, attemptID, "PROVIDER_SEND_STARTED", "send via the default provider adapter", principalID)
+	})
+	if errors.Is(err, pgx.ErrNoRows) || isInvalidUUID(err) {
+		return nil, domain.ErrInvalidTransition
+	}
+	if err != nil {
+		s.log.Error("pg BeginLegacySend failed", zap.Error(err))
+		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+	}
+	return a, nil
+}
+
 func (s *PgStore) MarkSubmitted(ctx context.Context, attemptID, providerRequestID, responseRef, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error) {
 	var a *domain.PaymentInitiationAttempt
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
 		var err error
 		a, err = scanAttempt(tx.QueryRow(ctx, `
 			UPDATE payment_initiation_attempts SET status = 'SUBMITTED', provider_request_id = $2, provider_response_ref = $3,
-				submitted_at = NOW(), updated_at = NOW()
-			WHERE attempt_id = $1 AND status IN ('PREPARED', 'PENDING_UNKNOWN')
+				submitted_at = NOW(), updated_at = NOW(), in_flight_since = NULL
+			WHERE attempt_id = $1 AND status IN ('PREPARED', 'PENDING_UNKNOWN', 'SUBMITTING')
 			RETURNING `+attemptColumns,
 			attemptID, providerRequestID, responseRef,
 		))
@@ -480,8 +511,8 @@ func (s *PgStore) MarkPendingUnknown(ctx context.Context, attemptID, principalID
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
 		var err error
 		a, err = scanAttempt(tx.QueryRow(ctx, `
-			UPDATE payment_initiation_attempts SET status = 'PENDING_UNKNOWN', updated_at = NOW()
-			WHERE attempt_id = $1 AND status IN ('PREPARED', 'PENDING_UNKNOWN')
+			UPDATE payment_initiation_attempts SET status = 'PENDING_UNKNOWN', updated_at = NOW(), in_flight_since = NULL
+			WHERE attempt_id = $1 AND status IN ('PREPARED', 'PENDING_UNKNOWN', 'SUBMITTING')
 			RETURNING `+attemptColumns,
 			attemptID,
 		))
@@ -509,8 +540,8 @@ func (s *PgStore) MarkRejected(ctx context.Context, attemptID, reason, principal
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
 		var err error
 		a, err = scanAttempt(tx.QueryRow(ctx, `
-			UPDATE payment_initiation_attempts SET status = 'REJECTED_BEFORE_SUBMISSION', rejection_reason = $2, updated_at = NOW()
-			WHERE attempt_id = $1 AND status IN ('PREPARED', 'PENDING_UNKNOWN')
+			UPDATE payment_initiation_attempts SET status = 'REJECTED_BEFORE_SUBMISSION', rejection_reason = $2, updated_at = NOW(), in_flight_since = NULL
+			WHERE attempt_id = $1 AND status IN ('PREPARED', 'PENDING_UNKNOWN', 'SUBMITTING')
 			RETURNING `+attemptColumns,
 			attemptID, reason,
 		))

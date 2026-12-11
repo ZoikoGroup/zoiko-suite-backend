@@ -117,7 +117,7 @@ A later pass closed A6.
   local patch. Until then, `PrepareAttempt` should not be treated as proof
   that the stored subject is the approved one.
 - **A3. The legacy (default) send path has no durable in-flight state and no
-  reconcile-before-resend.** `SubmitAttempt`/`RetrySameAttempt` read the
+  reconcile-before-resend. — Durable in-flight state closed 2026-12-11 (B12); reconcile-before-resend still needs a provider query (PY-04/PY-05).** `SubmitAttempt`/`RetrySameAttempt` read the
   attempt, check `PREPARED`/`PENDING_UNKNOWN`, and call
   `provideradapter.Client.Submit`; only after the call returns does
   `MarkSubmitted`/`MarkPendingUnknown`/`MarkRejected` write the outcome. Two
@@ -393,3 +393,17 @@ A later pass closed A6.
   either event type in this repository, and no existing test asserted the
   payloads' exact key set, so this was a safe, self-contained fix — not a
   producer redesign.
+- **B12. The default send path puts an attempt in flight by compare-and-set before the provider is called (tracker PY-02, closes
+  A3's durable-in-flight part; no migration: `SUBMITTING` and `in_flight_since` exist since INT-07's 000006).** `SubmitAttempt` and
+  `RetrySameAttempt` without the provider engine now call `BeginLegacySend` first: one UPDATE moves the attempt from the status the
+  caller read (only PREPARED, or PENDING_UNKNOWN for a retry) to SUBMITTING with `in_flight_since`, and records
+  `PROVIDER_SEND_STARTED`. Only its winner calls the provider; a loser answers 409 and sends nothing (eight concurrent claims on one
+  attempt: one winner). The outcome marks now accept SUBMITTING and clear `in_flight_since`. A process that dies between the claim
+  and the outcome leaves a durable SUBMITTING row, never PREPARED, so nothing sends it again; the sweeper (now also run when the engine
+  is off, `PROVIDER_STALE_AFTER`/`PROVIDER_SWEEP_INTERVAL`) releases it to PENDING_UNKNOWN, after which exactly one retry can claim it.
+  Still open: the retry from PENDING_UNKNOWN resends without asking the provider first, because the default adapter interface has
+  only `Submit` (no status query); it carries the attempt's own idempotency key every time, so a provider that dedupes on it does not
+  execute it twice. Real reconcile-before-resend needs a provider query (PY-04/PY-05). Tests: `internal/store/legacy_send_test.go`
+  (real Postgres as the unprivileged role: one sender of eight, outcome recorded from SUBMITTING, no send from SUBMITTED, a crashed send
+  is not resendable, swept to PENDING_UNKNOWN, one retry claims it) and `TestSubmitAttempt_LostInFlightClaimSendsNothing` (handler), with
+  mutations of the claim and of the allowed start statuses caught.

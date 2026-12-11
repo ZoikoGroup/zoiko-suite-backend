@@ -90,6 +90,10 @@ func main() {
 		h = h.WithProviders(engine)
 		go runSweeper(bg, engine, cfg.Providers.SweepInterval, logger)
 		logger.Info("provider adapters enabled")
+	} else {
+		// Tracker PY-02: the default send path also puts attempts in flight (SUBMITTING) before calling the provider, so the same
+		// sweeper must release one whose process died mid-call to PENDING_UNKNOWN, or it would stay in flight forever.
+		go runLegacySweeper(bg, pgStore, cfg.Providers.StaleAfter, cfg.Providers.SweepInterval, logger)
 	}
 
 	brokers := strings.Split(cfg.KafkaBrokers, ",")

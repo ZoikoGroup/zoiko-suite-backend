@@ -662,3 +662,20 @@ func TestPrepareAttempt_AuthorizationDenied(t *testing.T) {
 		t.Fatalf("expected 403, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+// Tracker PY-02: when another caller has put the attempt in flight between this request's read and its claim, the handler answers
+// 409 and the provider is never called; the attempt is left as the winner made it.
+func TestSubmitAttempt_LostInFlightClaimSendsNothing(t *testing.T) {
+	st := newStubStore()
+	r := newTestRouter(st, &stubAuthz{}, provideradapter.NewStubProviderAdapter())
+	a := prepareAttempt(t, r, newPrepareReq("idem-py02", "invoice-payment"))
+	st.beginErr = domain.ErrInvalidTransition
+
+	w := doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/submit", nil, testTenant)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s", w.Code, w.Body.String())
+	}
+	if got := st.attempts[a.AttemptID]; got.Status != domain.StatusPrepared || got.ProviderRequestID != "" {
+		t.Fatalf("nothing may be sent or recorded by the loser: %+v", got)
+	}
+}
