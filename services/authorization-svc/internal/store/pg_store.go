@@ -3678,7 +3678,7 @@ func (s *PgStore) RevokeBreakGlassSession(ctx context.Context, sessionID, tenant
 
 // ── Tenant Support Sessions (ZS-IAM-001 §15 & §21) ──────────────────────────
 
-const supportSessionColumns = "session_id, tenant_id, support_operator_id, ticket_ref, purpose, read_only, allow_bulk_export, allowed_actions, status, duration_seconds, expires_at, tenant_consent_obtained, created_at, revoked_at, revoked_by, requested_by, record_version"
+const supportSessionColumns = "session_id, tenant_id, support_operator_id, ticket_ref, purpose, read_only, allow_bulk_export, allowed_actions, status, duration_seconds, expires_at, tenant_consent_obtained, created_at, revoked_at, revoked_by, requested_by, record_version, COALESCE(support_context_id, ''), COALESCE(subject_principal_id, '')"
 
 func scanSupportSession(row pgx.Row) (*domain.SupportSession, error) {
 	var ss domain.SupportSession
@@ -3701,6 +3701,8 @@ func scanSupportSession(row pgx.Row) (*domain.SupportSession, error) {
 		&ss.RevokedBy,
 		&ss.RequestedBy,
 		&ss.RecordVersion,
+		&ss.SupportContextID,
+		&ss.SubjectPrincipalID,
 	)
 	if err != nil {
 		return nil, err
@@ -3752,6 +3754,106 @@ func (s *PgStore) CreateSupportSession(ctx context.Context, params domain.Create
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
 	return ss, nil
+}
+
+// CreateSupportSessionFromGrant makes the support session an approved
+// identity support grant stands for (000049). Idempotent on the grant: when a
+// session for it exists already, that session is returned with created=false.
+func (s *PgStore) CreateSupportSessionFromGrant(ctx context.Context, p domain.GrantSupportSessionParams) (*domain.SupportSession, bool, error) {
+	if p.TenantID == "" {
+		return nil, false, domain.ErrTenantScopeRequired
+	}
+	if p.SupportContextID == "" || p.SupportOperatorID == "" || p.TicketRef == "" || p.Purpose == "" {
+		return nil, false, domain.ErrSupportSessionIncomplete
+	}
+	actions := p.AllowedActions
+	if actions == nil {
+		actions = []string{}
+	}
+	duration := int(time.Until(p.ExpiresAt) / time.Second)
+	if duration < 1 {
+		duration = 1
+	}
+	const insert = `
+		INSERT INTO support_sessions (
+			tenant_id, support_operator_id, ticket_ref, purpose, read_only, allow_bulk_export,
+			allowed_actions, status, duration_seconds, expires_at, tenant_consent_obtained, requested_by,
+			support_context_id, subject_principal_id
+		) VALUES (
+			$1::uuid, $2, $3, $4, true, false, $5, 'ACTIVE', $6, $7, true, NULLIF($8, ''), $9, NULLIF($10, '')
+		)
+		ON CONFLICT (tenant_id, support_context_id) WHERE support_context_id IS NOT NULL DO NOTHING
+		RETURNING ` + supportSessionColumns + `;`
+	const existing = `SELECT ` + supportSessionColumns + ` FROM support_sessions WHERE tenant_id = $1::uuid AND support_context_id = $2;`
+
+	var ss *domain.SupportSession
+	created := true
+	err := s.withRLS(ctx, p.TenantID, func(tx pgx.Tx) error {
+		var scanErr error
+		ss, scanErr = scanSupportSession(tx.QueryRow(ctx, insert, p.TenantID, p.SupportOperatorID, p.TicketRef, p.Purpose,
+			actions, duration, p.ExpiresAt, p.RequestedBy, p.SupportContextID, p.SubjectPrincipalID))
+		if errors.Is(scanErr, pgx.ErrNoRows) {
+			created = false
+			ss, scanErr = scanSupportSession(tx.QueryRow(ctx, existing, p.TenantID, p.SupportContextID))
+		}
+		return scanErr
+	})
+	if err != nil {
+		s.log.Error("pg CreateSupportSessionFromGrant failed", zap.Error(err))
+		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+	}
+	return ss, created, nil
+}
+
+// FindSupportSessionByContextID reads the session made from an identity
+// support grant. Expiry is applied as FindSupportSessionByID applies it.
+func (s *PgStore) FindSupportSessionByContextID(ctx context.Context, supportContextID, tenantID string) (*domain.SupportSession, error) {
+	if supportContextID == "" || tenantID == "" {
+		return nil, domain.ErrSupportSessionNotFound
+	}
+	const q = `SELECT ` + supportSessionColumns + ` FROM support_sessions WHERE tenant_id = $1::uuid AND support_context_id = $2;`
+	var ss *domain.SupportSession
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		var scanErr error
+		ss, scanErr = scanSupportSession(tx.QueryRow(ctx, q, tenantID, supportContextID))
+		return scanErr
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) || isUndefinedTable(err) {
+			return nil, domain.ErrSupportSessionNotFound
+		}
+		s.log.Error("pg FindSupportSessionByContextID failed", zap.Error(err))
+		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+	}
+	if ss.Status == domain.SupportSessionStatusActive && time.Now().UTC().After(ss.ExpiresAt) {
+		ss.Status = domain.SupportSessionStatusExpired
+	}
+	return ss, nil
+}
+
+// RevokeSupportSessionByContext revokes the ACTIVE session made from an
+// identity support grant. Reports whether one changed: a revocation for a
+// grant with no live session (already revoked, or never projected) is a no-op.
+func (s *PgStore) RevokeSupportSessionByContext(ctx context.Context, tenantID, supportContextID, revokedBy string) (bool, error) {
+	if tenantID == "" || supportContextID == "" {
+		return false, domain.ErrTenantScopeRequired
+	}
+	var changed bool
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE support_sessions
+			   SET status = 'REVOKED', revoked_at = NOW(), revoked_by = NULLIF($3, ''),
+			       record_version = record_version + 1
+			 WHERE tenant_id = $1::uuid AND support_context_id = $2 AND status = 'ACTIVE'`,
+			tenantID, supportContextID, revokedBy)
+		changed = err == nil && tag.RowsAffected() > 0
+		return err
+	})
+	if err != nil {
+		s.log.Error("pg RevokeSupportSessionByContext failed", zap.Error(err))
+		return false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+	}
+	return changed, nil
 }
 
 func (s *PgStore) FindSupportSessionByID(ctx context.Context, sessionID, tenantID string) (*domain.SupportSession, error) {

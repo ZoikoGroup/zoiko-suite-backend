@@ -618,6 +618,28 @@ type SupportSession struct {
 	RequestedBy           *string    `json:"requested_by,omitempty"`
 	// RecordVersion is the optimistic-concurrency token (migration 000037).
 	RecordVersion int64 `json:"record_version"`
+	// SupportContextID is the identity-context-svc support grant this session
+	// was made from (000049); empty for a session made here directly.
+	SupportContextID string `json:"support_context_id,omitempty"`
+	// SubjectPrincipalID limits the session to one person's records; empty
+	// means tenant-wide (000049).
+	SubjectPrincipalID string `json:"subject_principal_id,omitempty"`
+}
+
+// GrantSupportSessionParams makes a support session from an approved
+// identity support grant (identity.support_context.attached, 11 Dec 2026).
+// The session is read-only, consented (the tenant's own approver approved the
+// grant), export off, and ends when the grant does.
+type GrantSupportSessionParams struct {
+	TenantID           string
+	SupportContextID   string
+	SupportOperatorID  string
+	SubjectPrincipalID string
+	TicketRef          string
+	Purpose            string
+	AllowedActions     []string
+	RequestedBy        string
+	ExpiresAt          time.Time
 }
 
 type CreateSupportSessionParams struct {
