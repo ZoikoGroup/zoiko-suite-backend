@@ -364,7 +364,106 @@ func (h *Handler) authorizeUnlessSelf(w http.ResponseWriter, r *http.Request, ca
 	if callerPrincipalID == subjectPrincipalID {
 		return true
 	}
-	return h.authorize(w, r, callerPrincipalID, tenantID, action)
+	return h.authorizeFor(w, r, callerPrincipalID, tenantID, action, subjectPrincipalID)
+}
+
+// SupportAwareAuthz is an authorization client that can name a support grant
+// and the person whose data an action reads (authorization-svc /v1/authorize
+// support_context_id and data_subject_id, 11 Dec 2026).
+type SupportAwareAuthz interface {
+	CheckAllowedUnderSupport(ctx context.Context, principalID, legalEntityID, actionType, tenantID, supportContextID, dataSubjectID string) error
+}
+
+// authorizeFor is authorize for an action on subjectPrincipalID's records.
+// When the caller's verified envelope carries a support grant that covers the
+// subject, the question names the grant and the subject, so authorization-svc
+// can answer it under the grant's read-only support session. Otherwise it is
+// the caller's standing access, exactly as authorize.
+func (h *Handler) authorizeFor(w http.ResponseWriter, r *http.Request, callerPrincipalID, tenantID, action, subjectPrincipalID string) bool {
+	return h.authorizeUnderGrant(w, r, callerPrincipalID, tenantID, action, func(*domain.SupportContext) string { return subjectPrincipalID })
+}
+
+// authorizeForGrantSubject is authorizeFor for a command with no subject of
+// its own (a cache refresh): under a grant, the grant's subject.
+func (h *Handler) authorizeForGrantSubject(w http.ResponseWriter, r *http.Request, callerPrincipalID, tenantID, action string) bool {
+	return h.authorizeUnderGrant(w, r, callerPrincipalID, tenantID, action, func(sc *domain.SupportContext) string {
+		if sc.SubjectPrincipalID == nil {
+			return ""
+		}
+		return *sc.SubjectPrincipalID
+	})
+}
+
+func (h *Handler) authorizeUnderGrant(w http.ResponseWriter, r *http.Request, callerPrincipalID, tenantID, action string,
+	subjectOf func(*domain.SupportContext) string) bool {
+	sc, ok := h.supportGrantOf(w, r, callerPrincipalID, tenantID)
+	if !ok {
+		return false
+	}
+	if sc == nil {
+		return h.authorize(w, r, callerPrincipalID, tenantID, action)
+	}
+	subject := subjectOf(sc)
+	if !sc.Covers(subject) || (sc.SubjectPrincipalID != nil && subject == "") {
+		// Not the grant's subject: the caller's own standing access.
+		return h.authorize(w, r, callerPrincipalID, tenantID, action)
+	}
+	sa, ok := h.authz.(SupportAwareAuthz)
+	if !ok {
+		// A grant this client cannot name is refused, never read as no grant.
+		writeError(w, r, http.StatusServiceUnavailable, "authorization service unavailable")
+		return false
+	}
+	err := sa.CheckAllowedUnderSupport(r.Context(), callerPrincipalID, legalEntityOf(r), action, tenantID, sc.SupportContextID, subject)
+	if err != nil {
+		if errors.Is(err, domain.ErrAuthorizationDenied) {
+			writeError(w, r, http.StatusForbidden, "not authorized to perform this action")
+			return false
+		}
+		h.log.Error("authorization check under a support grant failed", zap.Error(err))
+		writeError(w, r, http.StatusServiceUnavailable, "authorization service unavailable")
+		return false
+	}
+	return true
+}
+
+// supportGrantOf returns the live support grant the request's verified
+// envelope carries, nil when it carries none. ok is false when a response was
+// written. The grant is re-checked here on every request, so a revoked or
+// expired grant is refused at once rather than when authorization-svc
+// consumes the revocation.
+func (h *Handler) supportGrantOf(w http.ResponseWriter, r *http.Request, callerPrincipalID, tenantID string) (*domain.SupportContext, bool) {
+	if h.mfa == nil || h.support == nil {
+		return nil, true
+	}
+	bearer, has := bearerToken(r.Header.Get("Authorization"))
+	if !has {
+		return nil, true
+	}
+	env, err := h.mfa.envelopes.Verify(bearer)
+	if err != nil || env.SupportContextID == nil || *env.SupportContextID == "" {
+		return nil, true
+	}
+	c, ok := h.mfaCaller(w, r)
+	if !ok {
+		return nil, false
+	}
+	if c.Principal.PrincipalID != callerPrincipalID || c.Principal.TenantID != tenantID {
+		writeCoded(w, r, http.StatusForbidden, errCodeIdentityMismatch, "the session does not match the caller")
+		return nil, false
+	}
+	sc, err := h.support.Verify(r.Context(), *env.SupportContextID, tenantID, callerPrincipalID, "")
+	switch {
+	case errors.Is(err, domain.ErrSupportContextExpired), errors.Is(err, domain.ErrSupportContextNotFound):
+		writeCoded(w, r, http.StatusForbidden, "support_context_ended",
+			"your support access has ended; return to your own view")
+		return nil, false
+	case err != nil:
+		h.log.Error("support grant check failed", zap.Error(err))
+		writeCoded(w, r, http.StatusServiceUnavailable, domain.ErrCodeUpstreamUnavailable, "could not check the support grant")
+		return nil, false
+	}
+	return sc, true
 }
 
 // authorize asks authorization-svc whether this principal may perform

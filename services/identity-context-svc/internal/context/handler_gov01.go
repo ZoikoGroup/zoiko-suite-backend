@@ -117,7 +117,9 @@ func (h *Handler) RefreshContextCache(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !h.authorize(w, r, callerPrincipalID, tenantID, ActionRefreshContextCache) {
+	// Under a support grant this is the one command the grant allows: it is
+	// asked with the grant's subject named.
+	if !h.authorizeForGrantSubject(w, r, callerPrincipalID, tenantID, ActionRefreshContextCache) {
 		return
 	}
 

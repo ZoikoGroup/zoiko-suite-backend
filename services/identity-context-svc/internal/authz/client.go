@@ -72,6 +72,12 @@ type authorizeRequest struct {
 	LegalEntityID string `json:"legal_entity_id"`
 	ActionType    string `json:"action_type"`
 	TenantID      string `json:"tenant_id,omitempty"`
+	// SupportContextID and DataSubjectID name a support grant and the person
+	// whose data the action reads (11 Dec 2026). authorization-svc grants the
+	// action under that grant's support session only when the session's
+	// subject is DataSubjectID.
+	SupportContextID string `json:"support_context_id,omitempty"`
+	DataSubjectID    string `json:"data_subject_id,omitempty"`
 }
 
 // authorizeResponse matches authorization-svc's response. Both GRANTED and
@@ -84,13 +90,24 @@ type authorizeResponse struct {
 }
 
 func (c *HTTPClient) CheckAllowed(ctx context.Context, principalID, legalEntityID, actionType, tenantID string) error {
-	key := principalID + "|" + legalEntityID + "|" + actionType + "|" + tenantID
+	return c.check(ctx, authorizeRequest{PrincipalID: principalID, LegalEntityID: legalEntityID, ActionType: actionType, TenantID: tenantID})
+}
+
+// CheckAllowedUnderSupport asks the same question for a caller working under
+// a support grant, naming the grant and the person whose data is read.
+func (c *HTTPClient) CheckAllowedUnderSupport(ctx context.Context, principalID, legalEntityID, actionType, tenantID, supportContextID, dataSubjectID string) error {
+	return c.check(ctx, authorizeRequest{PrincipalID: principalID, LegalEntityID: legalEntityID, ActionType: actionType,
+		TenantID: tenantID, SupportContextID: supportContextID, DataSubjectID: dataSubjectID})
+}
+
+func (c *HTTPClient) check(ctx context.Context, q authorizeRequest) error {
+	key := q.PrincipalID + "|" + q.LegalEntityID + "|" + q.ActionType + "|" + q.TenantID + "|" + q.SupportContextID + "|" + q.DataSubjectID
 
 	if decision, hit := c.lookupCache(key); hit {
 		return decision
 	}
 
-	err := c.checkAllowedLive(ctx, principalID, legalEntityID, actionType, tenantID)
+	err := c.checkAllowedLive(ctx, q)
 
 	// Cache the decision itself (GRANTED or DENIED), never an unavailable
 	// outcome — see the doc comment on decisionCacheTTL.
@@ -140,13 +157,9 @@ func (c *HTTPClient) storeCache(key string, decision error) {
 }
 
 // checkAllowedLive is the real, uncached call to authorization-svc.
-func (c *HTTPClient) checkAllowedLive(ctx context.Context, principalID, legalEntityID, actionType, tenantID string) error {
-	body, err := json.Marshal(authorizeRequest{
-		PrincipalID:   principalID,
-		LegalEntityID: legalEntityID,
-		ActionType:    actionType,
-		TenantID:      tenantID,
-	})
+func (c *HTTPClient) checkAllowedLive(ctx context.Context, q authorizeRequest) error {
+	principalID, actionType := q.PrincipalID, q.ActionType
+	body, err := json.Marshal(q)
 	if err != nil {
 		return fmt.Errorf("marshal authorize request: %w", err)
 	}
