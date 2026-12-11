@@ -362,7 +362,7 @@ func (s *PgStore) InsertSupportContextWithEvent(
 				granted_at, expires_at, evidence_id, correlation_id,
 				requested_by_principal_id, approval_status, requested_ttl_seconds,
 				record_version)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULLIF($13::text, ''),$14,NULLIF($15::int, 0), 1)`,
+			VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8::text, ''),$9,$10,$11,$12,NULLIF($13::text, ''),$14,NULLIF($15::int, 0), 1)`,
 			sc.SupportContextID, sc.TenantID, sc.SupportPrincipalID, sc.SubjectPrincipalID,
 			sc.ReasonCode, sc.Justification, sc.TicketRef, sc.ApproverPrincipalID,
 			sc.GrantedAt, sc.ExpiresAt, sc.EvidenceID, sc.CorrelationID,
@@ -397,6 +397,42 @@ func (s *PgStore) FindSupportContext(ctx context.Context, supportContextID, tena
 		return nil, fmt.Errorf("find support_context: %w", err)
 	}
 	return &sc, nil
+}
+
+// ListMySupportContexts returns the support requests and grants a principal
+// is part of, as the person helped (subject) or as the helper (support
+// principal), newest first. It backs a person's own "Get support" card and an
+// agent's queue (11 Dec 2026).
+func (s *PgStore) ListMySupportContexts(ctx context.Context, tenantID, principalID string, limit int) ([]domain.SupportContext, error) {
+	if tenantID == "" || principalID == "" {
+		return nil, errors.New("ListMySupportContexts: tenant_id and principal_id are required")
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	var out []domain.SupportContext
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, supportContextColumns+`
+			 WHERE tenant_id = $1 AND (subject_principal_id = $2 OR support_principal_id = $2)
+			 ORDER BY granted_at DESC, support_context_id
+			 LIMIT $3`, tenantID, principalID, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var sc domain.SupportContext
+			if err := scanSupportContext(rows, &sc); err != nil {
+				return err
+			}
+			out = append(out, sc)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list my support_contexts: %w", err)
+	}
+	return out, nil
 }
 
 // FindLiveSupportContext returns the support principal's usable grant in a
@@ -620,7 +656,7 @@ func (s *PgStore) MarkSupportContextReviewedWithEvent(
 // order cannot drift out of step with scanSupportContext.
 const supportContextColumns = `
 	SELECT support_context_id, tenant_id, support_principal_id, subject_principal_id,
-	       reason_code, justification, ticket_ref, approver_principal_id,
+	       reason_code, justification, ticket_ref, COALESCE(approver_principal_id, ''),
 	       granted_at, expires_at, revoked_at, revocation_reason,
 	       reviewed_at, reviewed_by, evidence_id, correlation_id,
 	       COALESCE(requested_by_principal_id, ''), approval_status, approved_at, COALESCE(requested_ttl_seconds, 0), record_version
@@ -649,9 +685,10 @@ func approvalStatusOrApproved(s string) string {
 	return s
 }
 
-// ApproveSupportContextWithEvent records the named approver's approval and
-// starts the grant's window, atomically with its attached event. Only a
-// PENDING, unrevoked request naming this approver changes; reports whether
+// ApproveSupportContextWithEvent records the approver's approval and starts
+// the grant's window, atomically with its attached event. Only a PENDING,
+// unrevoked request naming this approver, or naming none (a self-service
+// request, 000028, whose approver is recorded here), changes; reports whether
 // one did, so a racing second approval is answered, not doubled.
 func (s *PgStore) ApproveSupportContextWithEvent(
 	ctx context.Context,
@@ -667,10 +704,11 @@ func (s *PgStore) ApproveSupportContextWithEvent(
 		tag, err := tx.Exec(ctx, `
 			UPDATE support_contexts
 			   SET approval_status = 'APPROVED', approved_at = $1, granted_at = $1, expires_at = $2,
+			       approver_principal_id = $5,
 			       record_version = record_version + 1
 			 WHERE support_context_id = $3
 			   AND tenant_id = $4
-			   AND approver_principal_id = $5
+			   AND (approver_principal_id = $5 OR approver_principal_id IS NULL)
 			   AND approval_status = 'PENDING_APPROVAL'
 			   AND revoked_at IS NULL`,
 			grantedAt, expiresAt, supportContextID, tenantID, approverPrincipalID)
