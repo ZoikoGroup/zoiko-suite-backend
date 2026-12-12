@@ -176,6 +176,9 @@
         "settled": {
           "$ref": "#/components/messages/payment-execution-state.settled"
         },
+        "statement-conflict-raised": {
+          "$ref": "#/components/messages/payment-execution-state.statement-conflict-raised"
+        },
         "status-updated": {
           "$ref": "#/components/messages/payment-execution-state.status-updated"
         },
@@ -713,6 +716,18 @@
         "x-zoiko-event-type": "com.zoikosuite.banking.payment-execution-state.settled",
         "x-zoiko-origin": "extension"
       },
+      "payment-execution-state.statement-conflict-raised": {
+        "contentType": "application/json",
+        "description": "Producer: Payment Status Service. Primary consumers / intent: Not yet declared (BNK-07 statement-evidence exception, tracker PY-06; operators read it from the payment's status history). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.payment-execution-state.statement-conflict-raised",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Payment Execution State: statement-conflict-raised.",
+        "title": "payment-execution-state statement-conflict-raised",
+        "x-zoiko-event-type": "com.zoikosuite.banking.payment-execution-state.statement-conflict-raised",
+        "x-zoiko-origin": "extension"
+      },
       "payment-execution-state.status-updated": {
         "contentType": "application/json",
         "description": "Producer: Payment Status Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -775,7 +790,7 @@
       },
       "payment-initiation-attempt.rejected": {
         "contentType": "application/json",
-        "description": "Producer: Payment Initiation Adapter. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "description": "Producer: Payment Initiation Adapter. Primary consumers / intent: payment-status-svc (the payment subject a statement is checked against; no BNK-07 status change). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
         "name": "com.zoikosuite.banking.payment-initiation-attempt.rejected",
         "payload": {
           "$ref": "#/components/schemas/CloudEventEnvelope"
@@ -1583,6 +1598,9 @@
         },
         {
           "$ref": "#/channels/payment-execution-state/messages/settled"
+        },
+        {
+          "$ref": "#/channels/payment-execution-state/messages/statement-conflict-raised"
         },
         {
           "$ref": "#/channels/payment-execution-state/messages/status-updated"

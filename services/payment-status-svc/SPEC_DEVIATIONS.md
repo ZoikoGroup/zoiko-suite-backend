@@ -327,6 +327,16 @@ closed in this pass. Roughly 70% of BNK-07.
   was not fixed here:* the trigger must distinguish conflict-metadata updates
   from status regressions, which is an immutability-policy change with its own
   security and state-machine tests.
+  *Partly closed by B14 (tracker PY-06, migration `000010`):* the trigger now
+  lets the conflict flag and reason change on a REJECTED, CANCELLED or
+  RETURNED payment while its status, finality source, mapping version and
+  provider key stay frozen, and `ResolveStatusConflict` can close such an
+  exception keeping the same status (the finality basis is kept, not
+  rewritten to MANUAL_OVERRIDE). Still open: resolving it to a *different*
+  final status (e.g. REJECTED to SETTLED when the bank shows the money left)
+  is refused as a regression, and a RETURNED payment's exception cannot be
+  closed at all because `ValidResolutionStatus` does not include RETURNED.
+  Both need a governed correction workflow, not a trigger change.
 - **A12. Read endpoints had no authorization — closed in this pass.**
   `GetPaymentStatus`, `GetStatusHistory`, `GetFinalityEvidence` and
   `GetProviderReference` previously returned any payment visible under RLS to
@@ -457,6 +467,10 @@ closed in this pass. Roughly 70% of BNK-07.
   negative path ("provider says settled but statement evidence conflicts and is
   ignored"), but it is not independent evidence. A10 records the related
   evidence gap for manual resolution.
+  B14 adds the independent path: banking-connector-svc's confirmed
+  statement transactions are matched to payments automatically, so
+  `LinkStatementConfirmation` is no longer the only way statement evidence
+  reaches this service.
 - **B10. Verification.** `go build ./...`, `go vet ./...` (including
   `go vet -tags=integration ./...`) and `go test ./...` pass. The full
   integration suite (`go test -tags=integration -count=1
@@ -527,3 +541,62 @@ closed in this pass. Roughly 70% of BNK-07.
   valid answers (the caller, bank-reconciliation-svc, fails closed on anything
   but exactly one). It is a lookup, not an authority: nothing here lets a
   caller settle, link or change a payment.
+- **B14. Statement evidence settles, confirms or contradicts a payment
+  automatically (tracker PY-06).** BNK-07's purpose names "statement
+  evidence", §7 asks for "near-real-time plus eventual statement
+  confirmation", and "conflicting provider/statement evidence raises exception
+  rather than silent overwrite". Until now nothing called
+  `LinkStatementConfirmation` (B9). Three pieces, one per service:
+  1. *payment-initiation-adapter-svc* (its B13) puts the payment subject
+     (`attempt_id`, `amount` as exact text, `currency`, `payer_account_ref`,
+     `end_to_end_id`, plus `provider_ref` where known) on its submitted,
+     ambiguous, rejected and quarantined events. This service's BNK-06
+     consumer keeps it in `payment_attempt_subjects`, keyed by attempt, so the
+     order the event and `RecordPaymentStatus` arrive in does not matter. A
+     rejection only records the subject (outcome `subject_only`); it changes
+     no status, as before. An event without a complete subject (an adapter
+     build before B13) still moves the status and is simply not
+     statement-checkable.
+  2. *banking-connector-svc* announces
+     `com.zoikosuite.banking.canonical-transaction.confirmed` once a
+     transaction is both NORMALIZED and on an ACCEPTED statement.
+  3. A new consumer here (`internal/statementevidence`, group
+     `STATEMENT_EVENT_GROUP_ID`, topics `STATEMENT_EVENT_TOPICS`, default
+     `zoiko.banking.connector.events`) matches each money-out line whose
+     reference is *exactly* an attempt's end-to-end id or provider reference,
+     within the line's tenant and legal entity, and decides
+     (`domain.DecideStatementMatch`, in this order): an open exception on the
+     payment holds the evidence (HELD); a second line for a payment a line
+     already settled or confirmed is a possible duplicate debit (CONFLICT);
+     any difference in paying account, currency or exact amount is a CONFLICT
+     even on a SETTLED payment; otherwise SETTLED is CONFIRMED, a payment not
+     yet final is SETTLED, and REJECTED/CANCELLED/RETURNED is a CONFLICT (the
+     bank shows the money left). A reference naming several attempts or
+     payments is AMBIGUOUS; an attempt with no payment recorded is UNLINKED;
+     an unknown reference writes nothing (most lines are not our payments).
+  A settlement writes status SETTLED with finality source `STATEMENT`, a
+  `CONFIRM_SETTLEMENT` finality-evidence row (bank reference = the line's
+  reference, evidence reference `bank-statement-line:<id>`, a SHA-256 of the
+  line's facts), a status event and `PaymentSettled`, so B13's alias lookup
+  finds it. A conflict sets the open exception and emits
+  `com.zoikosuite.banking.payment-execution-state.statement-conflict-raised`
+  — deliberately *not* `conflict-raised`: bank-reconciliation-svc consumes
+  that one and resolves its `statement_line_id` against its own lines, which
+  banking-connector-svc's line ids are not, so every such event would be
+  retried and quarantined there. Every decided line is kept in the
+  append-only `statement_payment_matches`, unique per (tenant, line), so a
+  redelivery, a re-normalization or two concurrent deliveries decide a line
+  once. A store outage is retried until it clears (statement evidence is
+  never dropped and the offset is committed only after); an invalid line is
+  logged and skipped. Amounts are compared as exact decimals and stored
+  unscaled, never rounded.
+  *Known limits.* (a) The reference a real bank echoes on the statement is
+  unproven until a real provider is connected (tracker PY-05); with no echo
+  every line is NO_MATCH, which is safe. (b) `payer_account_ref` (BNK-06) and
+  `bank_account_id` (BNK-03) are assumed to name the same account; if they do
+  not, every match is a CONFLICT (fails loud, never settles wrongly), and a
+  legacy connection with no bank account id always conflicts. (c) AMBIGUOUS
+  and UNLINKED lines are recorded but not re-evaluated when the missing
+  payment arrives later; an operator works them from the table. (d) A11's
+  remaining half: a terminal payment's statement conflict can only be closed
+  keeping its status.

@@ -27,6 +27,7 @@ import (
 	"zoiko.io/payment-status-svc/internal/health"
 	"zoiko.io/payment-status-svc/internal/middleware"
 	"zoiko.io/payment-status-svc/internal/paymentinit"
+	"zoiko.io/payment-status-svc/internal/statementevidence"
 	"zoiko.io/payment-status-svc/internal/store"
 )
 
@@ -126,6 +127,25 @@ func main() {
 		logger.Info("BNK-06 event processed", zap.String("outcome", outcome))
 	})
 	logger.Info("BNK-06 event consumer on", zap.Strings("topics", cfg.BNK06EventTopics), zap.String("group_id", cfg.BNK06EventGroupID))
+
+	// Statement evidence consumer (tracker PY-06): BNK-07's "eventual statement confirmation". Always
+	// on, like the BNK-06 consumer: without it a statement never confirms or contradicts a payment.
+	// Its own group, so a stalled statement line never holds up the BNK-06 events.
+	stmtReader := kafka.NewReader(kafka.ReaderConfig{
+		Brokers:     brokers,
+		GroupID:     cfg.StatementEventGroupID,
+		GroupTopics: cfg.StatementEventTopics,
+		StartOffset: kafka.FirstOffset,
+		ErrorLogger: kafka.LoggerFunc(func(msg string, args ...interface{}) {
+			logger.Warn(fmt.Sprintf("statement-evidence reader: "+msg, args...))
+		}),
+	})
+	defer func() { _ = stmtReader.Close() }()
+	stmtHandler := statementevidence.NewHandler(pgStore, logger)
+	go statementevidence.Run(relayCtx, stmtReader, stmtHandler, logger, func(outcome string) {
+		logger.Info("bank transaction event processed", zap.String("outcome", outcome))
+	})
+	logger.Info("statement evidence consumer on", zap.Strings("topics", cfg.StatementEventTopics), zap.String("group_id", cfg.StatementEventGroupID))
 
 	authzClient := authz.NewClient(cfg.AuthzServiceURL)
 

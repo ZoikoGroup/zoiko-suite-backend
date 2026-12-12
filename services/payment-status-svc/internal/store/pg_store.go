@@ -197,6 +197,8 @@ func canonicalForLegacy(legacy string) string {
 		return "com.zoikosuite.banking.payment-execution-state.conflict-raised"
 	case domain.EventPaymentStatusConflictResolved:
 		return "com.zoikosuite.banking.payment-execution-state.conflict-resolved"
+	case domain.EventStatementConflictRaised:
+		return "com.zoikosuite.banking.payment-execution-state.statement-conflict-raised"
 	case domain.EventPaymentSubmitted:
 		return "com.zoikosuite.banking.payment-execution-state.submitted"
 	case domain.EventPaymentPendingUnknown:
@@ -666,7 +668,11 @@ func (s *PgStore) ResolveConflict(ctx context.Context, paymentID string, req dom
 		var err error
 		p, err = scanState(tx.QueryRow(ctx, `
 			UPDATE payment_execution_states SET status = $2, has_open_conflict = FALSE, conflict_reason = '',
-				finality_source = 'MANUAL_OVERRIDE', updated_at = NOW()
+				-- A REJECTED, CANCELLED or RETURNED payment keeps its finality basis when its exception is
+				-- closed keeping that status (migration 000010 allows only the conflict to change there).
+				finality_source = CASE WHEN status IN ('REJECTED', 'CANCELLED', 'RETURNED') AND status = $2
+					THEN finality_source ELSE 'MANUAL_OVERRIDE' END,
+				updated_at = NOW()
 			WHERE payment_id = $1 AND has_open_conflict = TRUE
 			RETURNING `+stateColumns,
 			paymentID, string(req.FinalStatus),
