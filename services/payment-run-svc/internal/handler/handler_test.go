@@ -458,11 +458,11 @@ func TestCreateRun_MultiPayeeProposal_OneInstructionPerPayee(t *testing.T) {
 	if w := e.submit(run.RunID, "idem-mp"); w.Code != http.StatusOK {
 		t.Fatalf("submit: expected 200, got %d: %s", w.Code, w.Body.String())
 	}
-	sent := map[string]float64{}
+	sent := map[string]string{}
 	for _, p := range e.provider.prepared {
 		sent[p.PayeeRef] = p.Amount
 	}
-	if len(sent) != 2 || sent["supplier-a"] != 150.25 || sent["supplier-b"] != 200 {
+	if len(sent) != 2 || sent["supplier-a"] != "150.25" || sent["supplier-b"] != "200.00" {
 		t.Fatalf("expected Banking to receive one payment per payee with its own amount, got %v", sent)
 	}
 }

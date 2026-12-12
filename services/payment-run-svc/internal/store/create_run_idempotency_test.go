@@ -47,12 +47,12 @@ func runFixture(authID string) (domain.CreateRunRequest, []domain.RunInstruction
 			LegalEntityID: uuid.New().String(), PayingBankAccountRef: "acct", Currency: "USD",
 			ValueDate: time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), PaymentMethod: "ACH", AuthorizationIDs: []string{authID},
 		}, []domain.RunInstruction{
-			{AuthorizationID: authID, AuthorizationFingerprint: "fp", PayeeRef: "a", NetAmount: 150.25, Currency: "USD",
+			{AuthorizationID: authID, AuthorizationFingerprint: "fp", PayeeRef: "a", NetAmount: 150.25, NetAmountText: "150.25", Currency: "USD",
 				Payables: []domain.InstructionPayable{
 					{PayableSource: "AP_INVOICE", SourceReference: "inv-1", GrossAmount: 110, WithholdingAmount: 10, NetAmount: 100},
 					{PayableSource: "AP_INVOICE", SourceReference: "inv-2", GrossAmount: 50.25, NetAmount: 50.25},
 				}},
-			{AuthorizationID: authID, AuthorizationFingerprint: "fp", PayeeRef: "b", NetAmount: 200, Currency: "USD",
+			{AuthorizationID: authID, AuthorizationFingerprint: "fp", PayeeRef: "b", NetAmount: 200, NetAmountText: "200.00", Currency: "USD",
 				Payables: []domain.InstructionPayable{{PayableSource: "EXPENSE_CLAIM", SourceReference: "c-1", GrossAmount: 200, NetAmount: 200}}},
 		}
 }

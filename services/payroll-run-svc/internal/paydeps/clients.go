@@ -314,10 +314,12 @@ type HandoffRequest struct {
 	Fingerprint     string
 	PayerAccountRef string
 	PayeeRef        string
-	Amount          float64
-	Currency        string
-	ValueDate       time.Time
-	Reference       string
+	// Amount is the instruction's exact decimal text (the column's own), sent as a JSON string that
+	// Banking reads without a float64 in between (tracker PY-07).
+	Amount    string
+	Currency  string
+	ValueDate time.Time
+	Reference string
 }
 
 type Attempt struct {

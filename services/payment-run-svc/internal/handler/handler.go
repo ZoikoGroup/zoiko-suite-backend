@@ -199,11 +199,23 @@ func instructionsForAuthorization(run domain.CreateRunRequest, a *paymentauthori
 		return nil, domain.ErrAuthorizedSubjectMismatch
 	}
 
+	// Amounts arrive from AP-09 and AP-10 as float64. Each must be an exact
+	// cent value, or it is refused rather than rounded: rounding would pay
+	// something other than what was authorized (PY-07).
+	authorizedCents, ok := domain.CentsFromFloat(a.NetAmount)
+	if !ok {
+		return nil, domain.ErrAmountNotExact
+	}
 	byPayee := map[string]*domain.RunInstruction{}
+	payeeCents := map[string]int64{}
 	var payees []string
 	var totalCents int64
 	for _, it := range p.Items {
-		if it.PayeeRef == "" || it.Currency != run.Currency || toCents(it.NetAmount) <= 0 {
+		itemCents, exact := domain.CentsFromFloat(it.NetAmount)
+		if !exact {
+			return nil, domain.ErrAmountNotExact
+		}
+		if it.PayeeRef == "" || it.Currency != run.Currency || itemCents <= 0 {
 			return nil, domain.ErrAuthorizedSubjectMismatch
 		}
 		ins, ok := byPayee[it.PayeeRef]
@@ -215,14 +227,16 @@ func instructionsForAuthorization(run domain.CreateRunRequest, a *paymentauthori
 			byPayee[it.PayeeRef] = ins
 			payees = append(payees, it.PayeeRef)
 		}
-		ins.NetAmount = float64(toCents(ins.NetAmount)+toCents(it.NetAmount)) / 100
+		payeeCents[it.PayeeRef] += itemCents
+		ins.NetAmount = float64(payeeCents[it.PayeeRef]) / 100
+		ins.NetAmountText = domain.FormatCents(payeeCents[it.PayeeRef])
 		ins.Payables = append(ins.Payables, domain.InstructionPayable{
 			PayableSource: it.PayableSource, SourceReference: it.PayableID,
 			GrossAmount: it.GrossAmount, WithholdingAmount: it.WithholdingAmount, NetAmount: it.NetAmount,
 		})
-		totalCents += toCents(it.NetAmount)
+		totalCents += itemCents
 	}
-	if totalCents != toCents(a.NetAmount) {
+	if totalCents != authorizedCents {
 		return nil, domain.ErrAuthorizedSubjectMismatch
 	}
 
@@ -299,7 +313,11 @@ func (h *Handler) CreateRun(w http.ResponseWriter, r *http.Request) {
 		}
 		built, err := instructionsForAuthorization(req, a, proposal)
 		if err != nil {
-			writeError(w, http.StatusConflict, "authorization "+authID+": "+err.Error())
+			status := http.StatusConflict
+			if errors.Is(err, domain.ErrAmountNotExact) {
+				status = http.StatusUnprocessableEntity // the amount itself cannot be paid exactly (PY-07)
+			}
+			writeError(w, status, "authorization "+authID+": "+err.Error())
 			return
 		}
 		instructions = append(instructions, built...)
@@ -319,6 +337,8 @@ func (h *Handler) writeCreateRunResult(w http.ResponseWriter, run *domain.Paymen
 		writeError(w, http.StatusConflict, "one of these authorizations is already used by another run")
 	case errors.Is(err, domain.ErrTenantRequired):
 		writeError(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, domain.ErrAmountNotExact):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	case err != nil:
 		h.log.Error("CreateRun: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store unavailable")
@@ -602,12 +622,18 @@ func (h *Handler) handOff(ctx context.Context, tenantID, principalID, correlatio
 
 	var attempt *provideradapter.Attempt
 	if ins.ProviderAttemptID == "" {
+		// The column's own text is what Banking receives (PY-07). It is
+		// checked again here so a malformed value can never be sent;
+		// returning an error leaves the instruction PENDING, nothing sent.
+		if cents, err := domain.ParseCents(ins.NetAmountText); err != nil || cents <= 0 {
+			return fmt.Errorf("instruction %s: %w", ins.InstructionID, domain.ErrAmountNotExact)
+		}
 		a, err := h.provider.Prepare(ctx, tenantID, principalID, provideradapter.PrepareRequest{
 			LegalEntityID:   run.LegalEntityID,
 			SourceReference: ins.InstructionID,
 			PayerAccountRef: run.PayingBankAccountRef,
 			PayeeRef:        ins.PayeeRef,
-			Amount:          ins.NetAmount,
+			Amount:          ins.NetAmountText,
 			Currency:        ins.Currency,
 			ExecutionDate:   run.ValueDate,
 			// The fingerprint captured from AP-10 at CreateRun, plus which

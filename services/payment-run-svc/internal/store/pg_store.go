@@ -133,14 +133,18 @@ func scanRun(row pgx.Row) (*domain.PaymentRun, error) {
 	return r, nil
 }
 
-const instructionColumns = `
+const instructionInsertColumns = `
 	instruction_id, tenant_id, run_id, authorization_id, authorization_fingerprint, payee_ref, net_amount, currency, status, status_reason, consumed_at,
 	provider_attempt_id, bnk07_payment_id, created_at`
+
+// instructionColumns reads the insert columns plus net_amount's own text, the
+// exact amount sent to Banking (tracker PY-07).
+const instructionColumns = instructionInsertColumns + `, net_amount::text`
 
 func scanInstruction(row pgx.Row) (*domain.RunInstruction, error) {
 	i := &domain.RunInstruction{}
 	err := row.Scan(&i.InstructionID, &i.TenantID, &i.RunID, &i.AuthorizationID, &i.AuthorizationFingerprint, &i.PayeeRef, &i.NetAmount,
-		&i.Currency, &i.Status, &i.StatusReason, &i.ConsumedAt, &i.ProviderAttemptID, &i.Bnk07PaymentID, &i.CreatedAt)
+		&i.Currency, &i.Status, &i.StatusReason, &i.ConsumedAt, &i.ProviderAttemptID, &i.Bnk07PaymentID, &i.CreatedAt, &i.NetAmountText)
 	if err != nil {
 		return nil, err
 	}
@@ -174,6 +178,9 @@ func (s *PgStore) CreateRun(ctx context.Context, tenantID string, req domain.Cre
 	if isUniqueViolation(err) {
 		return nil, nil, domain.ErrAuthorizationNotEligible
 	}
+	if errors.Is(err, domain.ErrAmountNotExact) {
+		return nil, nil, err
+	}
 	if err != nil {
 		s.log.Error("pg CreateRun failed", zap.Error(err))
 		return nil, nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
@@ -196,12 +203,17 @@ func (s *PgStore) insertRun(ctx context.Context, tx pgx.Tx, tenantID string, req
 		return nil, nil, err
 	}
 	for _, ins := range instructions {
+		// The net amount is written from its exact text, never from the
+		// float64: the column must hold what Banking will be sent (PY-07).
+		if cents, err := domain.ParseCents(ins.NetAmountText); err != nil || cents <= 0 {
+			return nil, nil, fmt.Errorf("instruction for payee %q: %w", ins.PayeeRef, domain.ErrAmountNotExact)
+		}
 		id := uuid.New().String()
 		created, err := scanInstruction(tx.QueryRow(ctx, `
-			INSERT INTO run_instructions (`+instructionColumns+`)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING', '', NULL, '', '', NOW())
+			INSERT INTO run_instructions (`+instructionInsertColumns+`)
+			VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, 'PENDING', '', NULL, '', '', NOW())
 			RETURNING `+instructionColumns,
-			id, run.TenantID, runID, ins.AuthorizationID, ins.AuthorizationFingerprint, ins.PayeeRef, ins.NetAmount, ins.Currency,
+			id, run.TenantID, runID, ins.AuthorizationID, ins.AuthorizationFingerprint, ins.PayeeRef, ins.NetAmountText, ins.Currency,
 		))
 		if err != nil {
 			return nil, nil, err
@@ -290,7 +302,8 @@ func (s *PgStore) claimedRunTx(ctx context.Context, tx pgx.Tx, tenantID, idempot
 // error (it can never own a run), anything else is the store being unavailable.
 func (s *PgStore) claimErr(op string, err error) error {
 	switch {
-	case errors.Is(err, domain.ErrIdempotencyKeyConflict), errors.Is(err, domain.ErrAuthorizationNotEligible):
+	case errors.Is(err, domain.ErrIdempotencyKeyConflict), errors.Is(err, domain.ErrAuthorizationNotEligible),
+		errors.Is(err, domain.ErrAmountNotExact):
 		return err
 	case isInvalidUUID(err):
 		return domain.ErrTenantRequired

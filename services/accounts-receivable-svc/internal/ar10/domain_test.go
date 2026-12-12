@@ -256,7 +256,7 @@ func TestCreateWriteOff_RefusalsBeforeStorage(t *testing.T) {
 
 func TestHTTPGateway_WireIsPascalCase(t *testing.T) {
 	// payment-initiation-adapter-svc and payment-status-svc decode WITHOUT json tags: the wire keys are the Go field names.
-	b, err := json.Marshal(prepareWire{LegalEntityID: "e", IdempotencyKey: "k", Amount: 1.5})
+	b, err := json.Marshal(prepareWire{LegalEntityID: "e", IdempotencyKey: "k", Amount: kit.MustAmount("1.5")})
 	require.NoError(t, err)
 	require.Contains(t, string(b), `"LegalEntityID":"e"`)
 	require.Contains(t, string(b), `"IdempotencyKey":"k"`)

@@ -61,3 +61,26 @@ Phase 3 tracker (`docs/architecture/phase3-financial-engine-tracker.md`).
     - pre-computation replay removed;
     - re-lookup after a unique violation removed;
     - tenant filter dropped from the claim lookup.
+
+- **B2. The amount handed to Banking is exact (tracker PY-07).**
+  - **What was wrong.** The instruction's net amount is a `NUMERIC(18,2)` column, but it was read into a `float64` and
+    sent to payment-initiation-adapter-svc as a JSON number. A `float64` carries about 15 significant digits and the
+    column holds 18, so from 10,000,000,000,000.00 up the bank could be sent a different amount from the one stored.
+    The adapter refuses what it cannot hold, but it cannot recover digits lost before they reach it.
+  - **The fix.** The store reads `net_amount::text` alongside the float (`RunInstruction.NetAmountText`, not part of
+    the JSON response) and the hand-off sends exactly that text as a JSON string, which the adapter's `Decimal`
+    reads without a float in between. The text is checked again before the call; a malformed or non-positive value is
+    never sent and the instruction stays PENDING. The insert writes the column from the same text, never from the
+    float.
+  - **Amounts from AP-09 and AP-10.** Those services still answer with JSON numbers. CreateRun now takes each item's
+    and the authorization's net amount only when it is an exact cent value: one with more than two decimal places
+    (`10.005`), or at or above 10,000,000,000,000.00 (beyond which a `float64` may not be the amount that was sent),
+    is refused with **422** and nothing is created. It is never rounded: rounding would pay something other than what
+    was authorized. Per-payee totals are summed in integer cents.
+  - **Not changed.** The response's `NetAmount` stays a number, so no caller has to change. Payable gross, withholding
+    and net amounts are still `float64`; they are not sent to Banking.
+  - **Tests.** `money_test.go` (parse, format and float-to-cents, including `0.1 + 0.2` and the column's largest value),
+    `provideradapter/client_test.go` (the wire carries `"9999999999999999.99"`), `handler/exact_amount_test.go`
+    (sub-cent and too-large amounts refused with nothing created; `9999999999999.99` sent as that text; a malformed
+    stored amount is never sent) and `store/exact_amount_test.go` (the largest value stored and read back exactly;
+    refused texts create no run). Five mutations were caught.

@@ -544,7 +544,7 @@ func TestWFP07_SubmitHandsAnApprovedInstructionToBankingAndRecordsTheAttempt(t *
 	assert.Equal(t, i.InstructionID, req.InstructionID)
 	assert.Equal(t, *i.ApprovedFingerprint, req.Fingerprint, "Banking is handed the APPROVED fingerprint")
 	assert.Equal(t, "payee-1", req.PayeeRef)
-	assert.Equal(t, 2400.4, req.Amount)
+	assert.Equal(t, "2400.4000", req.Amount, "the stored text, never a float (PY-07)")
 	assert.Equal(t, "p-9", req.PrincipalID)
 	assert.Equal(t, [3]string{"att-1", "SUBMITTED", ""}, st.outcome)
 	assert.Contains(t, rr.Body.String(), domain.PayHandedOff)

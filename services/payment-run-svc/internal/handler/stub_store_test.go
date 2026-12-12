@@ -119,7 +119,7 @@ func (s *stubStore) CreateRun(_ context.Context, tenantID string, req domain.Cre
 		created := domain.RunInstruction{
 			InstructionID: uuid.New().String(), TenantID: run.TenantID, RunID: run.RunID,
 			AuthorizationID: ins.AuthorizationID, AuthorizationFingerprint: ins.AuthorizationFingerprint,
-			PayeeRef: ins.PayeeRef, NetAmount: ins.NetAmount,
+			PayeeRef: ins.PayeeRef, NetAmount: ins.NetAmount, NetAmountText: ins.NetAmountText,
 			Currency: ins.Currency, Status: domain.InstructionPending, CreatedAt: now,
 		}
 		for _, p := range ins.Payables {

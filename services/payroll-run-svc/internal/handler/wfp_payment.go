@@ -646,9 +646,13 @@ func (h *WFPPaymentHandler) Submit(w http.ResponseWriter, r *http.Request) {
 		h.writeErr(w, err)
 		return
 	}
-	amount, err := domain.ToLedgerAmount(cur.Amount)
-	if err != nil {
+	// The stored text is handed to Banking as it is, never through a float64 (PY-07). It is checked
+	// first so a malformed or non-positive amount is never sent.
+	if a, err := domain.ParseDecimal(cur.Amount); err != nil {
 		h.writeErr(w, err)
+		return
+	} else if a.Sign() <= 0 {
+		h.writeErr(w, domain.ErrNothingToPay)
 		return
 	}
 	approved := ""
@@ -657,7 +661,7 @@ func (h *WFPPaymentHandler) Submit(w http.ResponseWriter, r *http.Request) {
 	}
 	attempt, herr := h.deps.Banking.Handoff(r.Context(), paydeps.HandoffRequest{
 		TenantID: tenant, PrincipalID: principal, CorrelationID: getCorrelationID(r), InstructionID: cur.InstructionID, LegalEntityID: cur.LegalEntityID,
-		Fingerprint: approved, PayerAccountRef: cur.PayerAccountRef, PayeeRef: cur.PayeeRef, Amount: amount, Currency: cur.Currency,
+		Fingerprint: approved, PayerAccountRef: cur.PayerAccountRef, PayeeRef: cur.PayeeRef, Amount: cur.Amount, Currency: cur.Currency,
 		ValueDate: valueDate, Reference: cur.PaymentReference,
 	})
 	var refused *paydeps.ErrRefused

@@ -146,7 +146,11 @@ type RunInstruction struct {
 	AuthorizationFingerprint string
 	PayeeRef                 string
 	NetAmount                float64
-	Currency                 string
+	// NetAmountText is the exact net amount, as the NUMERIC(18,2) column
+	// stores it ("1250.40"). It is the only form sent to Banking (tracker
+	// PY-07); NetAmount is kept for the existing JSON shape.
+	NetAmountText string `json:"-"`
+	Currency      string
 
 	Status           InstructionStatus
 	StatusReason     string
