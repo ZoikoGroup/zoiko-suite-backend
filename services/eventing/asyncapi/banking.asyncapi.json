@@ -59,6 +59,9 @@
     "canonical-transaction": {
       "address": "zoikosuite.banking.canonical-transaction.v1",
       "messages": {
+        "confirmed": {
+          "$ref": "#/components/messages/canonical-transaction.confirmed"
+        },
         "normalized": {
           "$ref": "#/components/messages/canonical-transaction.normalized"
         },
@@ -434,6 +437,18 @@
         "x-zoiko-event-type": "com.zoikosuite.banking.bank-transaction.normalized",
         "x-zoiko-origin": "spec"
       },
+      "canonical-transaction.confirmed": {
+        "contentType": "application/json",
+        "description": "Producer: Banking Connector Service. Primary consumers / intent: payment-status-svc (BNK-07 statement confirmation of payments, tracker PY-06). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.banking.canonical-transaction.confirmed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Canonical Transaction: confirmed.",
+        "title": "canonical-transaction confirmed",
+        "x-zoiko-event-type": "com.zoikosuite.banking.canonical-transaction.confirmed",
+        "x-zoiko-origin": "extension"
+      },
       "canonical-transaction.normalized": {
         "contentType": "application/json",
         "description": "Producer: Banking Connector Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -724,7 +739,7 @@
       },
       "payment-initiation-attempt.ambiguous": {
         "contentType": "application/json",
-        "description": "Producer: Payment Initiation Adapter. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "description": "Producer: Payment Initiation Adapter. Primary consumers / intent: payment-status-svc (BNK-07 SUBMITTED/PENDING_UNKNOWN and the payment subject a statement is checked against). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
         "name": "com.zoikosuite.banking.payment-initiation-attempt.ambiguous",
         "payload": {
           "$ref": "#/components/schemas/CloudEventEnvelope"
@@ -772,7 +787,7 @@
       },
       "payment-initiation-attempt.submitted": {
         "contentType": "application/json",
-        "description": "Producer: Payment Initiation Adapter. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "description": "Producer: Payment Initiation Adapter. Primary consumers / intent: payment-status-svc (BNK-07 SUBMITTED/PENDING_UNKNOWN and the payment subject a statement is checked against). Family: Banking, Cash & Payments (extension). Origin: extension (emitted by a service, not listed in section 19).",
         "name": "com.zoikosuite.banking.payment-initiation-attempt.submitted",
         "payload": {
           "$ref": "#/components/schemas/CloudEventEnvelope"
@@ -1422,6 +1437,9 @@
       },
       "description": "Producer(s): Banking Connector Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
       "messages": [
+        {
+          "$ref": "#/channels/canonical-transaction/messages/confirmed"
+        },
         {
           "$ref": "#/channels/canonical-transaction/messages/normalized"
         },

@@ -1286,3 +1286,25 @@ throughout.
   - the route's own grant check removed;
   - the token served on a vault failure;
   - the subrouter mount restored.
+
+## H. A confirmed bank transaction is announced as evidence (tracker PY-06, 2026-12-12)
+
+- **The gap.** BNK-07 must cross-check a payment against bank statement evidence ("Provider request/status <->
+  bank statement/transaction finality cross-check"), but nothing announced when a canonical transaction became
+  evidence. `banking.transaction.normalized` fires before the statement may be accepted, and it carries neither the
+  line's bank reference nor the bank account.
+- **The event.** `com.zoikosuite.banking.canonical-transaction.confirmed` (legacy `banking.transaction.confirmed`,
+  schema under `contracts/events`) says: this NORMALIZED transaction is on an ACCEPTED statement. Its payload is the
+  transaction id, statement, line, connection, legal entity, bank account, transaction date, the exact signed amount as
+  text (negative is money out), currency, the line's raw reference and the mapping version.
+- **Exactly once per transaction.** It is enqueued in the same transaction as whichever step completes the pair:
+  `NormalizeTransaction` on an accepted statement, `AcceptStatement` (one per transaction already normalized on it), or
+  `ReNormalizeTransaction` on an accepted statement (the superseding transaction, same line facts). Normalize and
+  re-normalize take `FOR SHARE` on the statement row and acceptance updates it, so the two are ordered and neither
+  can miss the other. A quarantined (never normalized) line is not announced.
+- **Choices a reviewer may reverse.** (1) A new event rather than enriching `normalized`: a consumer of the confirmed
+  event never has to join normalization and acceptance itself. (2) The amount is a string, not a JSON number like the
+  older events, so no consumer reads it through a float.
+- **Tests.** `TestConfirmedTransaction_AnnouncedWhenBothNormalizedAndAccepted`: nothing before acceptance, one event with
+  every field at acceptance, none for an unmapped line, one at normalize after acceptance, one for a re-normalization;
+  the suite's contract check validates the payload against the schema.

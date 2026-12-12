@@ -404,6 +404,64 @@ func (p *PgStore) ValidateStatement(ctx context.Context, tenantID, statementID, 
 	return nil
 }
 
+// enqueueTransactionConfirmed announces one NORMALIZED transaction on an ACCEPTED statement as bank
+// evidence (CanonicalTransactionConfirmedEvent, tracker PY-06). It reads the line, statement and
+// connection facts in the caller's transaction, each filtered by tenant explicitly as well as by RLS.
+func (p *PgStore) enqueueTransactionConfirmed(ctx context.Context, tx pgx.Tx, tenantID, transactionID, actorPrincipalID, correlationID string) error {
+	var ev domain.CanonicalTransactionConfirmedEvent
+	var amount exact.Decimal
+	err := tx.QueryRow(ctx, `
+		SELECT t.transaction_id, t.tenant_id, c.legal_entity_id, s.statement_id, t.statement_line_id, s.connection_id,
+		       c.bank_account_id, t.transaction_date, t.amount, t.currency, l.raw_reference, t.mapping_version
+		FROM bank_transactions_canonical t
+		JOIN bank_statement_lines l ON l.line_id = t.statement_line_id AND l.tenant_id = t.tenant_id
+		JOIN bank_statements s ON s.statement_id = l.statement_id AND s.tenant_id = t.tenant_id
+		JOIN bank_connections c ON c.connection_id = s.connection_id AND c.tenant_id = t.tenant_id
+		WHERE t.tenant_id = $1 AND t.transaction_id = $2 AND t.status = 'NORMALIZED' AND s.status = 'ACCEPTED'`,
+		tenantID, transactionID).Scan(&ev.TransactionID, &ev.TenantID, &ev.LegalEntityID, &ev.StatementID, &ev.StatementLineID,
+		&ev.ConnectionID, &ev.BankAccountID, &ev.TransactionDate, &amount, &ev.Currency, &ev.RawReference, &ev.MappingVersion)
+	if err != nil {
+		return fmt.Errorf("load confirmed transaction %s: %w", transactionID, err)
+	}
+	ev.Amount = amount.String()
+	return p.enqueueEvent(ctx, tx, "com.zoikosuite.banking.canonical-transaction.confirmed", "banking.transaction.confirmed",
+		"canonical-transaction", ev.TransactionID, tenantID, ev.LegalEntityID, actorPrincipalID, correlationID, ev)
+}
+
+// enqueueConfirmedForStatement announces every NORMALIZED transaction on a statement that has just been
+// accepted. The ids are read in full before any event is written: a pgx transaction cannot run a
+// second query while rows are still open.
+func (p *PgStore) enqueueConfirmedForStatement(ctx context.Context, tx pgx.Tx, tenantID, statementID, actorPrincipalID, correlationID string) error {
+	rows, err := tx.Query(ctx, `
+		SELECT t.transaction_id
+		FROM bank_transactions_canonical t
+		JOIN bank_statement_lines l ON l.line_id = t.statement_line_id AND l.tenant_id = t.tenant_id
+		WHERE t.tenant_id = $1 AND l.statement_id = $2 AND t.status = 'NORMALIZED'
+		ORDER BY l.line_seq`, tenantID, statementID)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := p.enqueueTransactionConfirmed(ctx, tx, tenantID, id, actorPrincipalID, correlationID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // statementWithConnectionSQL loads one statement joined to its connection
 // for the fields that live only on bank_connections (legal_entity_id,
 // bank_account_id, currency) — BNK-08's downstream consumer needs these to
@@ -427,6 +485,13 @@ func (p *PgStore) AcceptStatement(ctx context.Context, tenantID, statementID, ac
 		}
 		if tag.RowsAffected() == 0 {
 			return domain.ErrInvalidStatementTransition
+		}
+		// Every transaction already normalized on this statement becomes bank evidence now (PY-06).
+		// The UPDATE above holds the statement row, so a NormalizeTransaction running at the same
+		// time either committed before it (and is listed here) or reads ACCEPTED after it (and
+		// announces its own transaction): each transaction is announced exactly once.
+		if err := p.enqueueConfirmedForStatement(ctx, tx, tenantID, statementID, actorPrincipalID, correlationID); err != nil {
+			return err
 		}
 		var ev domain.BankStatementAcceptedEvent
 		if err := tx.QueryRow(ctx, statementWithConnectionSQL, statementID, tenantID).Scan(
@@ -590,6 +655,14 @@ func (p *PgStore) NormalizeTransaction(ctx context.Context, params domain.Normal
 				"mapping-exception", e.ExceptionID, params.TenantID, "", params.ActorPrincipalID, params.CorrelationID, e)
 		}
 
+		// Lock the statement row while the transaction is written, so this and AcceptStatement are
+		// ordered: see enqueueConfirmedForStatement (PY-06).
+		var statementStatus string
+		if err := tx.QueryRow(ctx, `SELECT status FROM bank_statements WHERE tenant_id = $1 AND statement_id = $2 FOR SHARE`,
+			params.TenantID, line.StatementID).Scan(&statementStatus); err != nil {
+			return err
+		}
+
 		var t domain.CanonicalTransaction
 		row := tx.QueryRow(ctx, `
 			INSERT INTO bank_transactions_canonical (transaction_id, tenant_id, statement_line_id, transaction_date, amount, currency, category, counterparty, created_by_principal_id)
@@ -600,8 +673,14 @@ func (p *PgStore) NormalizeTransaction(ctx context.Context, params domain.Normal
 			return err
 		}
 		result.Transaction = &t
-		return p.enqueueEvent(ctx, tx, "com.zoikosuite.banking.canonical-transaction.normalized", "banking.transaction.normalized",
-			"canonical-transaction", t.TransactionID, params.TenantID, "", params.ActorPrincipalID, params.CorrelationID, t)
+		if err := p.enqueueEvent(ctx, tx, "com.zoikosuite.banking.canonical-transaction.normalized", "banking.transaction.normalized",
+			"canonical-transaction", t.TransactionID, params.TenantID, "", params.ActorPrincipalID, params.CorrelationID, t); err != nil {
+			return err
+		}
+		if statementStatus != domain.StatementAccepted {
+			return nil // announced by AcceptStatement when the statement is accepted
+		}
+		return p.enqueueTransactionConfirmed(ctx, tx, params.TenantID, t.TransactionID, params.ActorPrincipalID, params.CorrelationID)
 	})
 	if err != nil {
 		return nil, err
@@ -673,8 +752,22 @@ func (p *PgStore) ReNormalizeTransaction(ctx context.Context, params domain.ReNo
 		if err := scanCanonicalTxn(row, &newTxn); err != nil {
 			return err
 		}
-		return p.enqueueEvent(ctx, tx, "com.zoikosuite.banking.canonical-transaction.renormalized", "banking.transaction.renormalized",
-			"canonical-transaction", newTxn.TransactionID, params.TenantID, "", params.ActorPrincipalID, params.CorrelationID, newTxn)
+		if err := p.enqueueEvent(ctx, tx, "com.zoikosuite.banking.canonical-transaction.renormalized", "banking.transaction.renormalized",
+			"canonical-transaction", newTxn.TransactionID, params.TenantID, "", params.ActorPrincipalID, params.CorrelationID, newTxn); err != nil {
+			return err
+		}
+		// The superseding transaction is a new transaction on the same line; when the statement is
+		// already accepted it is announced as evidence too (PY-06). Its raw facts (amount, date,
+		// reference) are the line's and unchanged, so a consumer keyed by statement line sees nothing new.
+		var statementStatus string
+		if err := tx.QueryRow(ctx, `SELECT status FROM bank_statements WHERE tenant_id = $1 AND statement_id = $2 FOR SHARE`,
+			params.TenantID, line.StatementID).Scan(&statementStatus); err != nil {
+			return err
+		}
+		if statementStatus != domain.StatementAccepted {
+			return nil
+		}
+		return p.enqueueTransactionConfirmed(ctx, tx, params.TenantID, newTxn.TransactionID, params.ActorPrincipalID, params.CorrelationID)
 	})
 	if err != nil {
 		return nil, err

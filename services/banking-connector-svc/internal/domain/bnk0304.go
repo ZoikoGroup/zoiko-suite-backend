@@ -116,6 +116,27 @@ type BankStatementAcceptedEvent struct {
 	AcceptedAt     time.Time     `json:"accepted_at"`
 }
 
+// CanonicalTransactionConfirmedEvent announces that a NORMALIZED canonical transaction sits on an
+// ACCEPTED statement: the point at which it is bank evidence other services may act on (tracker PY-06).
+// payment-status-svc (BNK-07) checks it against the payment it claims to settle. It is enqueued once
+// per transaction, at whichever of NormalizeTransaction or AcceptStatement completes the pair, so a
+// consumer never has to watch both. Amount is the exact signed text: negative is money out of the
+// account, positive is money in (the same convention inbound settlement uses).
+type CanonicalTransactionConfirmedEvent struct {
+	TransactionID   string    `json:"transaction_id"`
+	TenantID        string    `json:"tenant_id"`
+	LegalEntityID   string    `json:"legal_entity_id"`
+	StatementID     string    `json:"statement_id"`
+	StatementLineID string    `json:"statement_line_id"`
+	ConnectionID    string    `json:"connection_id"`
+	BankAccountID   string    `json:"bank_account_id"`
+	TransactionDate time.Time `json:"transaction_date"`
+	Amount          string    `json:"amount"`
+	Currency        string    `json:"currency"`
+	RawReference    string    `json:"raw_reference"`
+	MappingVersion  int       `json:"mapping_version"`
+}
+
 // BankStatementQuarantinedEvent is BNK-03's BankStatementQuarantined event
 // payload — enqueued at the two points that already transition a statement
 // to QUARANTINED (the balance-mismatch auto-quarantine in ValidateStatement

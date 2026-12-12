@@ -1,0 +1,63 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.canonical-transaction.confirmed (banking-connector-svc, schema 1.0.0). A NORMALIZED canonical transaction on an ACCEPTED statement: the point at which it is bank evidence other services may act on (tracker PY-06). Enqueued once per transaction by whichever of NormalizeTransaction, ReNormalizeTransaction or AcceptStatement completes the pair. Declared, not inferred.",
+  "properties": {
+    "amount": {
+      "description": "Exact signed decimal text, never a JSON number: negative is money out of the account, positive is money in.",
+      "type": "string"
+    },
+    "bank_account_id": {
+      "description": "treasury-svc bank account id of the connection; empty for a connection created before BNK-02 recorded one.",
+      "type": "string"
+    },
+    "connection_id": {
+      "type": "string"
+    },
+    "currency": {
+      "type": "string"
+    },
+    "legal_entity_id": {
+      "description": "Legal entity of the bank connection the statement arrived on.",
+      "type": "string"
+    },
+    "mapping_version": {
+      "type": "integer"
+    },
+    "raw_reference": {
+      "description": "The bank's own reference on the line, unchanged.",
+      "type": "string"
+    },
+    "statement_id": {
+      "description": "The ACCEPTED BNK-03 statement this transaction is on.",
+      "type": "string"
+    },
+    "statement_line_id": {
+      "description": "The immutable statement line; one line can be announced again by a re-normalization with the same raw facts.",
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "transaction_date": {
+      "format": "date-time",
+      "type": "string"
+    },
+    "transaction_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "amount",
+    "bank_account_id",
+    "connection_id",
+    "currency",
+    "legal_entity_id",
+    "mapping_version",
+    "raw_reference",
+    "statement_id",
+    "statement_line_id",
+    "tenant_id",
+    "transaction_date",
+    "transaction_id"
+  ],
+  "type": "object"
+}
