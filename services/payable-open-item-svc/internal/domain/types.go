@@ -70,7 +70,10 @@
 //     it, documented here rather than silently invented.
 package domain
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 type PayableStatus string
 
@@ -179,6 +182,17 @@ type CreatePayableRequest struct {
 	DueDate         time.Time
 }
 
+// MatchesCreate reports whether req is a retry of the create that made p: same source, legal entity, payee, currency,
+// amount (to the cent, as stored) and due date (to the microsecond, as stored). Tracker ID-06: a matching repeat is
+// answered with the existing payable; anything else under the same source is a conflict, never a silent "success" that
+// leaves the caller believing its own amount or payee was recorded.
+func (p *PayableOpenItem) MatchesCreate(req CreatePayableRequest) bool {
+	return p.SourceType == req.SourceType && p.SourceReference == req.SourceReference &&
+		p.LegalEntityID == req.LegalEntityID && p.PayeeRef == req.PayeeRef && p.Currency == req.Currency &&
+		math.Round(p.OriginalAmount*100) == math.Round(req.OriginalAmount*100) &&
+		p.DueDate.Truncate(time.Microsecond).Equal(req.DueDate.Truncate(time.Microsecond))
+}
+
 type ApplySupplierCreditRequest struct {
 	Amount    float64
 	CreditRef string
@@ -225,7 +239,8 @@ func (s sentinel) Error() string { return string(s) }
 const (
 	ErrPayableNotFound          = sentinel("payable open item not found")
 	ErrInvalidTransition        = sentinel("invalid payable state transition")
-	ErrDuplicateSource          = sentinel("a payable already exists for this source_type/source_reference")
+	ErrDuplicateSource          = sentinel("a payable already exists for this source_type/source_reference with different details")
+	ErrTenantRequired           = sentinel("a verified tenant is required for this command")
 	ErrResidualWouldGoNegative  = sentinel("this application would take the residual negative; only a supplier credit may do that")
 	ErrSettlementAlreadyApplied = sentinel("this settlement reference has already been applied")
 	ErrPayableHeldOrDisputed    = sentinel("payable is held or disputed and cannot be closed")

@@ -277,6 +277,8 @@ const (
 	ErrAuthorizationConsumeFailed      = sentinel("failed to consume one or more authorizations; run moved to EXCEPTION")
 	ErrIdempotencyKeyMismatch          = sentinel("run already submitted with a different idempotency key")
 	ErrIdempotencyKeyRequired          = sentinel("idempotency_key is required")
+	ErrIdempotencyKeyConflict          = sentinel("Idempotency-Key was already used for a different command or request body")
+	ErrTenantRequired                  = sentinel("a verified tenant is required for this command")
 	ErrProviderEventAlreadyApplied     = sentinel("this provider event has already been applied")
 	ErrStoreUnavailable                = sentinel("store unavailable")
 	ErrProviderAdapterUnavailable      = sentinel("payment-initiation-adapter-svc unavailable")

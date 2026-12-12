@@ -44,6 +44,9 @@ type Store interface {
 	QueryUnappliedSupplierPayments(ctx context.Context, tenantID string, q domain.UnappliedPaymentsQuery) (*domain.ControlPopulationPage, error)
 
 	CreateRun(ctx context.Context, tenantID string, req domain.CreateRunRequest, instructions []domain.RunInstruction, principalID string) (*domain.PaymentRun, []domain.RunInstruction, error)
+	// ReplayCreateRun and CreateRunClaimed are CreateRun under an Idempotency-Key (tracker ID-06).
+	ReplayCreateRun(ctx context.Context, tenantID, idempotencyKey, requestHash string) (*domain.PaymentRun, []domain.RunInstruction, bool, error)
+	CreateRunClaimed(ctx context.Context, tenantID string, req domain.CreateRunRequest, instructions []domain.RunInstruction, principalID, idempotencyKey, requestHash string) (*domain.PaymentRun, []domain.RunInstruction, bool, error)
 	FindRun(ctx context.Context, runID string) (*domain.PaymentRun, error)
 	ListInstructions(ctx context.Context, runID string) ([]domain.RunInstruction, error)
 	FindInstruction(ctx context.Context, instructionID string) (*domain.RunInstruction, error)
@@ -161,47 +164,12 @@ func scanInstructionPayable(row pgx.Row) (*domain.InstructionPayable, error) {
 // another run. Each instruction's payables are inserted in the same
 // transaction.
 func (s *PgStore) CreateRun(ctx context.Context, tenantID string, req domain.CreateRunRequest, instructions []domain.RunInstruction, principalID string) (*domain.PaymentRun, []domain.RunInstruction, error) {
-	runID := uuid.New().String()
 	var run *domain.PaymentRun
 	var out []domain.RunInstruction
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
 		var err error
-		run, err = scanRun(tx.QueryRow(ctx, `
-			INSERT INTO payment_runs (`+runColumns+`)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, 'DRAFT', '', $8, NULL, NULL, NULL, NULL, '', '', '', NOW(), NOW())
-			RETURNING `+runColumns,
-			runID, nullableTenant(tenantID), req.LegalEntityID, req.PayingBankAccountRef, req.Currency,
-			req.ValueDate, req.PaymentMethod, principalID,
-		))
-		if err != nil {
-			return err
-		}
-		for _, ins := range instructions {
-			id := uuid.New().String()
-			created, err := scanInstruction(tx.QueryRow(ctx, `
-				INSERT INTO run_instructions (`+instructionColumns+`)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING', '', NULL, '', '', NOW())
-				RETURNING `+instructionColumns,
-				id, run.TenantID, runID, ins.AuthorizationID, ins.AuthorizationFingerprint, ins.PayeeRef, ins.NetAmount, ins.Currency,
-			))
-			if err != nil {
-				return err
-			}
-			for _, p := range ins.Payables {
-				cp, err := scanInstructionPayable(tx.QueryRow(ctx, `
-					INSERT INTO run_instruction_payables (instruction_id, tenant_id, payable_source, source_reference, gross_amount, withholding_amount, net_amount)
-					VALUES ($1, $2, $3, $4, $5, $6, $7)
-					RETURNING `+instructionPayableColumns,
-					id, run.TenantID, p.PayableSource, p.SourceReference, p.GrossAmount, p.WithholdingAmount, p.NetAmount,
-				))
-				if err != nil {
-					return err
-				}
-				created.Payables = append(created.Payables, *cp)
-			}
-			out = append(out, *created)
-		}
-		return s.recordAndEnqueue(ctx, tx, run, domain.EventRunCreated, "", principalID)
+		run, out, err = s.insertRun(ctx, tx, tenantID, req, instructions, principalID)
+		return err
 	})
 	if isUniqueViolation(err) {
 		return nil, nil, domain.ErrAuthorizationNotEligible
@@ -211,6 +179,187 @@ func (s *PgStore) CreateRun(ctx context.Context, tenantID string, req domain.Cre
 		return nil, nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
 	return run, out, nil
+}
+
+// insertRun writes one DRAFT run, its per-payee instructions and their payables, and the created event, in tx.
+func (s *PgStore) insertRun(ctx context.Context, tx pgx.Tx, tenantID string, req domain.CreateRunRequest, instructions []domain.RunInstruction, principalID string) (*domain.PaymentRun, []domain.RunInstruction, error) {
+	runID := uuid.New().String()
+	var out []domain.RunInstruction
+	run, err := scanRun(tx.QueryRow(ctx, `
+			INSERT INTO payment_runs (`+runColumns+`)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, 'DRAFT', '', $8, NULL, NULL, NULL, NULL, '', '', '', NOW(), NOW())
+			RETURNING `+runColumns,
+		runID, nullableTenant(tenantID), req.LegalEntityID, req.PayingBankAccountRef, req.Currency,
+		req.ValueDate, req.PaymentMethod, principalID,
+	))
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, ins := range instructions {
+		id := uuid.New().String()
+		created, err := scanInstruction(tx.QueryRow(ctx, `
+			INSERT INTO run_instructions (`+instructionColumns+`)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING', '', NULL, '', '', NOW())
+			RETURNING `+instructionColumns,
+			id, run.TenantID, runID, ins.AuthorizationID, ins.AuthorizationFingerprint, ins.PayeeRef, ins.NetAmount, ins.Currency,
+		))
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, p := range ins.Payables {
+			cp, err := scanInstructionPayable(tx.QueryRow(ctx, `
+				INSERT INTO run_instruction_payables (instruction_id, tenant_id, payable_source, source_reference, gross_amount, withholding_amount, net_amount)
+				VALUES ($1, $2, $3, $4, $5, $6, $7)
+				RETURNING `+instructionPayableColumns,
+				id, run.TenantID, p.PayableSource, p.SourceReference, p.GrossAmount, p.WithholdingAmount, p.NetAmount,
+			))
+			if err != nil {
+				return nil, nil, err
+			}
+			created.Payables = append(created.Payables, *cp)
+		}
+		out = append(out, *created)
+	}
+	return run, out, s.recordAndEnqueue(ctx, tx, run, domain.EventRunCreated, "", principalID)
+}
+
+const commandCreateRun = "CreateRun"
+
+// claimedRunTx looks up an Idempotency-Key claim in tx. found=false means the key is unused. A claim for another command
+// or another request is ErrIdempotencyKeyConflict. Otherwise it loads the claimed run as it stands now, every query
+// filtered on the tenant explicitly (the runtime connects as a superuser, which bypasses RLS).
+func (s *PgStore) claimedRunTx(ctx context.Context, tx pgx.Tx, tenantID, idempotencyKey, requestHash string) (*domain.PaymentRun, []domain.RunInstruction, bool, error) {
+	var command, hash, runID string
+	err := tx.QueryRow(ctx, `SELECT command, request_hash, run_id::text FROM command_idempotency
+		WHERE tenant_id = $1 AND idempotency_key = $2`, tenantID, idempotencyKey).Scan(&command, &hash, &runID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, false, nil
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if command != commandCreateRun || hash != requestHash {
+		return nil, nil, false, domain.ErrIdempotencyKeyConflict
+	}
+	run, err := scanRun(tx.QueryRow(ctx, `SELECT `+runColumns+` FROM payment_runs WHERE tenant_id = $1 AND run_id = $2`, tenantID, runID))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	rows, err := tx.Query(ctx, `SELECT `+instructionColumns+` FROM run_instructions
+		WHERE tenant_id = $1 AND run_id = $2 ORDER BY created_at, instruction_id`, tenantID, runID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	var out []domain.RunInstruction
+	for rows.Next() {
+		i, err := scanInstruction(rows)
+		if err != nil {
+			rows.Close()
+			return nil, nil, false, err
+		}
+		out = append(out, *i)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, nil, false, err
+	}
+	byID := make(map[string]int, len(out))
+	for idx := range out {
+		byID[out[idx].InstructionID] = idx
+	}
+	prows, err := tx.Query(ctx, `SELECT `+instructionPayableColumns+` FROM run_instruction_payables
+		WHERE tenant_id = $1 AND instruction_id IN (SELECT instruction_id FROM run_instructions WHERE tenant_id = $1 AND run_id = $2)
+		ORDER BY instruction_id, payable_source, source_reference`, tenantID, runID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer prows.Close()
+	for prows.Next() {
+		p, err := scanInstructionPayable(prows)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if idx, ok := byID[p.InstructionID]; ok {
+			out[idx].Payables = append(out[idx].Payables, *p)
+		}
+	}
+	return run, out, true, prows.Err()
+}
+
+// claimErr maps a claimed-command failure: conflict and tenant errors pass through, a non-UUID tenant is a caller
+// error (it can never own a run), anything else is the store being unavailable.
+func (s *PgStore) claimErr(op string, err error) error {
+	switch {
+	case errors.Is(err, domain.ErrIdempotencyKeyConflict), errors.Is(err, domain.ErrAuthorizationNotEligible):
+		return err
+	case isInvalidUUID(err):
+		return domain.ErrTenantRequired
+	}
+	s.log.Error("pg "+op+" failed", zap.Error(err))
+	return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+}
+
+// ReplayCreateRun answers a retried CreateRun from its claim BEFORE the handler calls payment-authorization-svc and
+// payment-proposal-svc: a retry must be answered even when those are down, or when the authorization it used now reads
+// as no longer eligible because the first attempt used it.
+func (s *PgStore) ReplayCreateRun(ctx context.Context, tenantID, idempotencyKey, requestHash string) (*domain.PaymentRun, []domain.RunInstruction, bool, error) {
+	if tenantID == "" {
+		return nil, nil, false, domain.ErrTenantRequired
+	}
+	var run *domain.PaymentRun
+	var out []domain.RunInstruction
+	found := false
+	err := s.withTenant(ctx, func(tx pgx.Tx) error {
+		var err error
+		run, out, found, err = s.claimedRunTx(ctx, tx, tenantID, idempotencyKey, requestHash)
+		return err
+	})
+	if err != nil {
+		return nil, nil, false, s.claimErr("ReplayCreateRun", err)
+	}
+	return run, out, found, nil
+}
+
+// CreateRunClaimed creates the run and claims the key in ONE transaction, or replays the claim if a concurrent attempt
+// under the same key won meanwhile (replay=true). A unique violation means either that race (the claim's primary key)
+// or that an authorization is already in another run (uq_run_instructions_authorization_payee); the whole transaction
+// rolled back, so the claim is looked up again to tell the two apart.
+func (s *PgStore) CreateRunClaimed(ctx context.Context, tenantID string, req domain.CreateRunRequest, instructions []domain.RunInstruction, principalID, idempotencyKey, requestHash string) (*domain.PaymentRun, []domain.RunInstruction, bool, error) {
+	if idempotencyKey == "" {
+		return nil, nil, false, domain.ErrIdempotencyKeyRequired
+	}
+	if tenantID == "" {
+		return nil, nil, false, domain.ErrTenantRequired
+	}
+	var run *domain.PaymentRun
+	var out []domain.RunInstruction
+	replay := false
+	err := s.withTenant(ctx, func(tx pgx.Tx) error {
+		var err error
+		if run, out, replay, err = s.claimedRunTx(ctx, tx, tenantID, idempotencyKey, requestHash); err != nil || replay {
+			return err
+		}
+		if run, out, err = s.insertRun(ctx, tx, tenantID, req, instructions, principalID); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO command_idempotency (tenant_id, idempotency_key, command, request_hash, run_id)
+			VALUES ($1, $2, $3, $4, $5)`, tenantID, idempotencyKey, commandCreateRun, requestHash, run.RunID)
+		return err
+	})
+	if isUniqueViolation(err) {
+		run, out, replay, err = s.ReplayCreateRun(ctx, tenantID, idempotencyKey, requestHash)
+		if err == nil && !replay {
+			err = domain.ErrAuthorizationNotEligible
+		}
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return run, out, true, nil
+	}
+	if err != nil {
+		return nil, nil, false, s.claimErr("CreateRunClaimed", err)
+	}
+	return run, out, replay, nil
 }
 
 func nullableTenant(tenantID string) *string {

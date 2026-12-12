@@ -3,12 +3,15 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -259,7 +262,24 @@ func (h *Handler) CreateRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tracker ID-06: a retry after a lost response must get the run the first attempt created, not a 409 saying its
+	// own authorizations are "already used by another run". Checked after authorization, so a replay is only shown to
+	// a caller who may create runs for this legal entity.
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idemKey == "" || len(idemKey) > 255 {
+		writeError(w, http.StatusBadRequest, "Idempotency-Key header is required (at most 255 characters)")
+		return
+	}
 	verifiedTenant := svcmiddleware.TenantFromContext(r.Context())
+	hash := createRunFingerprint(req)
+
+	// Answered BEFORE the authorization and proposal lookups: they may be down, and the authorization the first
+	// attempt used no longer reads as free.
+	if run, ins, found, err := h.store.ReplayCreateRun(r.Context(), verifiedTenant, idemKey, hash); err != nil || found {
+		h.writeCreateRunResult(w, run, ins, found, err)
+		return
+	}
+
 	var instructions []domain.RunInstruction
 	seen := map[string]bool{}
 	for _, authID := range req.AuthorizationIDs {
@@ -285,18 +305,47 @@ func (h *Handler) CreateRun(w http.ResponseWriter, r *http.Request) {
 		instructions = append(instructions, built...)
 	}
 
-	run, createdInstructions, err := h.store.CreateRun(r.Context(), verifiedTenant, req, instructions, principalID)
-	if err != nil {
-		if errors.Is(err, domain.ErrAuthorizationNotEligible) {
-			writeError(w, http.StatusConflict, "one of these authorizations is already used by another run")
-			return
-		}
+	run, createdInstructions, replay, err := h.store.CreateRunClaimed(r.Context(), verifiedTenant, req, instructions, principalID, idemKey, hash)
+	h.writeCreateRunResult(w, run, createdInstructions, replay, err)
+}
+
+// writeCreateRunResult answers CreateRun: 201 for a new run, 200 with Idempotent-Replay for a retry (nothing is
+// recorded or announced again), 409 for a key reused with another request or an authorization used by another run.
+func (h *Handler) writeCreateRunResult(w http.ResponseWriter, run *domain.PaymentRun, instructions []domain.RunInstruction, replay bool, err error) {
+	switch {
+	case errors.Is(err, domain.ErrIdempotencyKeyConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrAuthorizationNotEligible):
+		writeError(w, http.StatusConflict, "one of these authorizations is already used by another run")
+	case errors.Is(err, domain.ErrTenantRequired):
+		writeError(w, http.StatusUnauthorized, err.Error())
+	case err != nil:
 		h.log.Error("CreateRun: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store unavailable")
-		return
+	case replay:
+		w.Header().Set("Idempotent-Replay", "true")
+		writeJSON(w, http.StatusOK, map[string]interface{}{"run": run, "instructions": instructions})
+	default:
+		writeJSON(w, http.StatusCreated, map[string]interface{}{"run": run, "instructions": instructions})
 	}
+}
 
-	writeJSON(w, http.StatusCreated, map[string]interface{}{"run": run, "instructions": createdInstructions})
+// createRunFingerprint is sha256 of the request with its authorization ids sorted and de-duplicated: the handler builds
+// the same run from [a, b], [b, a] and [a, a, b], so they are the same request.
+func createRunFingerprint(req domain.CreateRunRequest) string {
+	ids := map[string]bool{}
+	var sorted []string
+	for _, id := range req.AuthorizationIDs {
+		if !ids[id] {
+			ids[id] = true
+			sorted = append(sorted, id)
+		}
+	}
+	sort.Strings(sorted)
+	req.AuthorizationIDs = sorted
+	b, _ := json.Marshal(req)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
