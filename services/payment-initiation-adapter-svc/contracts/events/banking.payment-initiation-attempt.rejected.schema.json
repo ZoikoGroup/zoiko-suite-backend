@@ -1,13 +1,25 @@
 {
   "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.payment-initiation-attempt.rejected (payment-initiation-adapter-svc, schema 1.0.0). OBSERVED contract inferred from 2 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it.",
   "properties": {
+    "amount": {
+      "description": "Exact decimal text of the attempt amount (never a JSON number). Added for tracker PY-06.",
+      "type": "string"
+    },
     "attempt_id": {
       "type": "string"
     },
     "currency": {
       "type": "string"
     },
+    "end_to_end_id": {
+      "description": "End-to-end identification sent to the provider; what a bank statement is expected to echo. Added for tracker PY-06.",
+      "type": "string"
+    },
     "idempotency_key": {
+      "type": "string"
+    },
+    "payer_account_ref": {
+      "description": "treasury-svc bank account id the payment is paid from. Added for tracker PY-06.",
       "type": "string"
     },
     "provider_ref": {
@@ -27,9 +39,12 @@
     }
   },
   "required": [
+    "amount",
     "attempt_id",
     "currency",
+    "end_to_end_id",
     "idempotency_key",
+    "payer_account_ref",
     "source_reference",
     "status"
   ],

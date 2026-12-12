@@ -407,3 +407,14 @@ A later pass closed A6.
   (real Postgres as the unprivileged role: one sender of eight, outcome recorded from SUBMITTING, no send from SUBMITTED, a crashed send
   is not resendable, swept to PENDING_UNKNOWN, one retry claims it) and `TestSubmitAttempt_LostInFlightClaimSendsNothing` (handler), with
   mutations of the claim and of the allowed start statuses caught.
+- **B13. The outcome events carry the payment's subject (tracker PY-06).** PAYMENT_SUBMITTED, PAYMENT_SUBMISSION_AMBIGUOUS,
+  PAYMENT_SUBMISSION_REJECTED and the quarantined event now also carry `amount` (the exact column text as a JSON string, never a
+  number), `payer_account_ref` (the treasury-svc bank account id) and `end_to_end_id` (the idempotency key, which the provider engine
+  sends as the end-to-end identification). payment-status-svc keeps these so a bank-statement transaction can be checked against the
+  payment it claims to settle. Choices a reviewer may reverse: (1) the fields are additive and the schemas under `contracts/events`
+  list them as required, since every emitter now writes them; (2) `end_to_end_id` is the value a bank is expected to echo on the
+  statement. No real bank has confirmed that (PY-05), so the matching side treats it as an assumption. Also fixed: the in-flight
+  sweeper's PAYMENT_SUBMISSION_AMBIGUOUS carried only `{attempt_id, reason}`, without `source_reference`, so payment-status-svc
+  refused it as malformed and a swept attempt never reached PENDING_UNKNOWN there; it now carries the same payload as every other
+  ambiguous event. Tests: `TestPgStore_LegacyStub_OutcomeEventsWithCorrelation` checks the three fields on all four events, and the
+  suite's event contract check validates every emitted event against the updated schemas (71 events, 0 problems).

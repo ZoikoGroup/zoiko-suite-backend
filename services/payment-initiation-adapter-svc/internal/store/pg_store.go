@@ -425,6 +425,18 @@ func attemptTenantString(a *domain.PaymentInitiationAttempt) string {
 	return *a.TenantID
 }
 
+// addSubjectData adds what the payment's bank-statement line will be checked against (tracker PY-06):
+// payment-status-svc keeps it so a BNK-04 transaction on an accepted statement can confirm or contradict
+// the payment. amount is the exact column text, a JSON string, never a float. end_to_end_id is the
+// reference sent to the provider as the end-to-end identification (the idempotency key, see
+// providers.canonicalOf), the value a bank statement is expected to echo. payer_account_ref is the
+// treasury-svc bank account id, the same id banking-connector-svc's statements carry.
+func addSubjectData(d map[string]any, a *domain.PaymentInitiationAttempt) {
+	d["amount"] = string(a.Amount)
+	d["payer_account_ref"] = a.PayerAccountRef
+	d["end_to_end_id"] = a.IdempotencyKey
+}
+
 // attemptEventData is the stable payload of the legacy-stub outcome events.
 // The engine path has its own submittedData; both describe the attempt, not
 // provider internals.
@@ -441,6 +453,7 @@ func attemptEventData(a *domain.PaymentInitiationAttempt, extra map[string]any) 
 		"attempt_id": a.AttemptID, "status": a.Status, "idempotency_key": a.IdempotencyKey, "currency": a.Currency,
 		"source_reference": a.SourceReference,
 	}
+	addSubjectData(d, a)
 	for k, v := range extra {
 		d[k] = v
 	}
