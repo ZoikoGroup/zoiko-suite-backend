@@ -1367,3 +1367,19 @@ currency, and the platform has nothing to backfill it from.
   two concurrent amenders who read the same version have exactly one winner, a caller cannot set the counter; existing lifecycle tests
   updated to name the version), handler (`TestScheduleCommands_ExpectedVersion`: 428, 412 with nothing changed, success advances the
   version, replay after the version moved, the lost update refused), with mutations of the stale comparison and the requirement caught.
+- **B27. Every store query carries an explicit tenant predicate (tracker XC-13).** Doctrine: Postgres RLS (FORCE) AND an explicit
+  `tenant_id` filter in every query, because the runtime may connect as a role that bypasses RLS. Before this change 41 statements
+  selected or updated by id alone (accrual schedules, recognitions and reversals; prepayment schedules and recognitions; allocation
+  rules, runs and result lines; FX revaluation runs and items; snapshot seal, certify and supersede) plus the two dynamic status
+  transitions, so a connection that bypasses RLS let tenant B read tenant A's records by id and seal and certify A's snapshot. Choices a
+  reviewer may reverse: (1) the predicate's value is `tenantOf(ctx)`, the same context tenant `withRLS` writes to `app.tenant_id`, and
+  `withRLS` is the only way the store opens a transaction, so the predicate and the RLS setting cannot disagree; (2) an empty tenant
+  matches no row: a missing tenant fails closed as not found rather than being an error class of its own; (3) `allocation_drivers`
+  has no `tenant_id` column, so its read is scoped through the parent rule (`rule_version_id IN (SELECT ... FROM allocation_rules
+  WHERE tenant_id = $2)`) instead of adding a column and a migration; (4) two statements keep no predicate on purpose: the drivers
+  INSERT (its rule version was just written in the same tenant-checked transaction) and `period_revision_of($1, $2)`, which already
+  takes the tenant. No SQL exists outside `internal/store`. Tests: real Postgres through the test pool, which bypasses RLS as a
+  superuser runtime would (`TestXC13_*` in `tenant_isolation_xc13_pg_test.go`: per aggregate, tenant B cannot read, list or transition
+  A's accrual schedule, prepayment schedule, allocation rule and run, FX run, nor seal or certify A's snapshot, and A's
+  record is unchanged afterwards). All five failed against the previous store and pass now; the full suite, plain and
+  integration-tagged, passes.
