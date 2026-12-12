@@ -768,8 +768,13 @@ These BNK-10 rules are met and verified in the code:
   that convention. A dedicated read action is an authorization-svc follow-up.
 - **B11. `/transfers/{id}/fingerprint` stays principal-free.** It is the
   service-to-service read payment-initiation-adapter-svc calls to verify a
-  treasury payment. It is tenant-isolated by RLS and returns only the status
-  and an opaque hash of a transfer whose ID the caller already holds.
+  treasury payment. It is tenant-isolated by RLS and returns the status and
+  an opaque hash of a transfer whose ID the caller already holds. Since
+  tracker PY-01 it also returns the transfer's subject (source and target
+  bank account ids, amount as exact decimal text, currency) so the adapter
+  can bind its attempt to what was approved, not only to the hash. These are
+  internal account ids, not bank details. A reviewer may prefer a principal
+  on this read now that it carries amounts.
 - **B12. There is no `GetScenario`.** Scenario output is never persisted:
   "scenario outputs remain analytical and separate from approved treasury
   actions". `RunFXScenario` returns the full result synchronously. A
