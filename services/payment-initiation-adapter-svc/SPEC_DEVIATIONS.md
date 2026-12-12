@@ -26,10 +26,10 @@ durable `PrepareAttempt` followed by `SubmitAttempt` (B1), and
 five queries now exist (`ListPaymentAttempts` closed A1). The attempt row
 is committed before any provider call, is immutable in its protected fields,
 reuses one idempotency key for every retry, and a timeout becomes
-`PENDING_UNKNOWN`, never `REJECTED`. The material gaps are that the
-authorized subject is never bound to the request's payer/payee/amount/
-currency/date (A2), the default send path has no durable in-flight CAS (A3),
-and the stored evidence is far thinner than the contract (A4). Roughly 80% of
+`PENDING_UNKNOWN`, never `REJECTED`. The authorized subject is now bound to
+the request's payer/payee/amount/currency/date (A2 closed, B14). The
+remaining material gap is that the stored evidence is far thinner than the
+contract (A4). Roughly 80% of
 BNK-06.
 
 The INT-07 provider engine (`PROVIDER_ADAPTERS_ENABLED=true`) is materially
@@ -87,7 +87,13 @@ A later pass closed A6.
   tenant's row, which is now enforced twice instead of once. Covered by
   `TestPgStore_FindAttempt_FindByIdempotencyKey_ListEvents_ScopeByTenant`.
 - **A2. The authorized subject is not bound to the attempt's protected
-  fields.** This is the largest gap. `PrepareAttempt` re-fetches the upstream
+  fields. — Closed (tracker PY-01, B14).** Every attempt must now name its
+  authorization source; each source's live record returns the approved
+  subject, and any difference from the request is refused 422 before the
+  row is inserted. One live attempt per authorized subject is enforced by a
+  unique index. The original finding is kept below for the record.
+
+  *Original finding:* this was the largest gap. `PrepareAttempt` re-fetches the upstream
   authorization and compares only the opaque `ProposalFingerprint` string
   (`clients/authorization.go`, `clients/treasury.go`). It never recomputes a
   fingerprint over the request, and it never compares the request's
@@ -333,9 +339,9 @@ A later pass closed A6.
   When it is true, `PrepareAttempt` re-fetches the account from treasury-svc
   and requires `account_status == ACTIVE` and
   `is_ownership_verified == true` in the same tenant; a non-200, transport
-  error or decode failure is 503, never "assume good". The account's
-  legal-entity ownership is not compared with `legal_entity_id`; that is
-  part of A2.
+  error or decode failure is 503, never "assume good". Since PY-01 the
+  account must also be owned by the request's `legal_entity_id` (422
+  otherwise).
 - **B9. The INT-07 engine is an optional, stronger path.** With
   `PROVIDER_ADAPTERS_ENABLED=true`, `PrepareAttempt` can bind a provider
   key, rail and connector; the engine refuses uncertified/mismatched
@@ -418,3 +424,30 @@ A later pass closed A6.
   refused it as malformed and a swept attempt never reached PENDING_UNKNOWN there; it now carries the same payload as every other
   ambiguous event. Tests: `TestPgStore_LegacyStub_OutcomeEventsWithCorrelation` checks the three fields on all four events, and the
   suite's event contract check validates every emitted event against the updated schemas (71 events, 0 problems).
+- **B14. Each attempt is bound to the subject its authorization approved (tracker PY-01, closes A2).** `PrepareAttempt` now:
+  (1) refuses an empty `AuthorizationSource` (400). The old "empty source skips the check" path is gone; every caller names one of
+  `PAYMENT_AUTHORIZATION_SVC`, `TREASURY_SVC`, `PAYROLL_RUN_SVC` or the new `ACCOUNTS_RECEIVABLE_SVC`. (2) re-reads the source's live
+  record and gets back the approved subject: legal entity, paying account, payee, amount, currency and (where the source has one)
+  execution date. AP: the AP-10 authorization (APPROVED/CONSUMED, fingerprint equal) and then its AP-09 proposal from
+  payment-proposal-svc (FROZEN, live fingerprint equal to the authorization's, same legal entity); the amount is the exact sum of the
+  payee's active items in the proposal, and a payee that is not in the proposal is a mismatch. Treasury: the transfer fingerprint
+  endpoint now also returns source/target account, amount and currency. Payroll: the instruction fingerprint endpoint returns a
+  `subject` only while the instruction still re-derives its approved fingerprint. AR: the new query
+  `getRefundPaymentSubject` returns the subject only while the refund still re-derives its approved binding hash, and only
+  SUBMITTED or UNKNOWN refunds are accepted (AR moves the refund to SUBMITTED under its row lock before it prepares; UNKNOWN is its
+  crash-recovery re-prepare). (3) compares field by field (`domain.SubjectDifferences`): amounts exactly as decimals, currency
+  case-insensitively, the date as a UTC day; any difference is 422 and lists the fields. A missing or unreadable subject is 503,
+  never "assume good". (4) the paying account must belong to the request's legal entity (B8). (5) migration 000010 adds
+  `uq_payment_initiation_attempts_live_authorized_subject`: at most one PREPARED / SUBMITTING / PENDING_UNKNOWN / SUBMITTED attempt
+  per (tenant, source, authorization id, payee). A second prepare with a different idempotency key is 409; the same key is the
+  normal idempotent replay. REJECTED, QUARANTINED and CANCELLED free the subject so a corrected attempt can be prepared. The
+  migration refuses to apply if live duplicates already exist (it names the count) rather than guessing which one to keep.
+  Choices a reviewer may reverse: (a) for AP, one authorization pays each payee once, as the sum of that payee's items; a proposal
+  that should pay one payee in several separate payments would need a per-item subject. (b) Legacy rows with an empty source are
+  outside the index (they predate the rule). **Rollout order:** the upstream services (payment-authorization-svc needs no change;
+  payment-proposal-svc, treasury-svc, payroll-run-svc, accounts-receivable-svc) must be deployed before or with this adapter. An old
+  upstream returns no subject, and the adapter then refuses with 503 (fail closed), so deploying the adapter first stops payments
+  rather than letting an unbound one through. New config: `PAYMENT_PROPOSAL_SERVICE_URL`, `ACCOUNTS_RECEIVABLE_SERVICE_URL`. Tests:
+  `domain/subject_test.go`, `clients/subject_clients_test.go`, `handler/authorized_subject_test.go` (each field, each source),
+  `store/live_subject_test.go` (integration: one payment per approval, a refusal frees it, 8 concurrent prepares give 1 winner,
+  legacy rows unaffected, the migration's duplicate guard).

@@ -78,13 +78,13 @@ const (
 // live-refetch-and-compare idiom as the AP-10 path, just against a
 // different upstream.
 //
-// Any AuthorizationSource value outside these two, other than empty, is
-// rejected (ErrUnrecognizedAuthorizationSource) rather than silently
-// trusted — the two documented callers of this endpoint (payment-run-svc
-// for AP-10, treasury-svc for BNK-09) now both declare their source, so a
-// third, unrecognized one is more likely a bug or spoofing attempt than a
-// legitimate new caller. Empty remains exempted from verification for
-// backward compatibility with any caller that predates this field.
+// Any other AuthorizationSource value is rejected
+// (ErrUnrecognizedAuthorizationSource) rather than silently trusted, and an
+// empty one is refused too (ErrAuthorizationSourceRequired, tracker PY-01):
+// the old empty-source exemption let a caller skip every check by omitting
+// the field. Every source is now also bound to its authorized subject
+// (payer, payee, exact amount, currency and, where approved, the date): see
+// AuthorizedSubject in subject.go.
 const (
 	AuthorizationSourcePaymentAuthorization = "PAYMENT_AUTHORIZATION_SVC"
 	AuthorizationSourceTreasury             = "TREASURY_SVC"
@@ -92,6 +92,9 @@ const (
 	// payroll-run-svc. PrepareAttempt re-fetches the instruction's approved fingerprint from
 	// payroll-run-svc and refuses a mismatch, the same live-refetch idiom as the other two.
 	AuthorizationSourcePayroll = "PAYROLL_RUN_SVC"
+	// AuthorizationSourceReceivables is AR-10: an approved customer refund in
+	// accounts-receivable-svc, bound by its approved RefundBinding hash (tracker PY-01).
+	AuthorizationSourceReceivables = "ACCOUNTS_RECEIVABLE_SVC"
 )
 
 func CanSubmit(s AttemptStatus) bool                 { return s == StatusPrepared }
@@ -285,6 +288,9 @@ const (
 
 	// ErrPayrollFingerprintMismatch: the WFP-07 instruction is not APPROVED or its approved fingerprint differs.
 	ErrPayrollFingerprintMismatch = sentinel("authorization_fingerprint does not match the live approved payroll payment instruction")
+
+	// ErrRefundFingerprintMismatch: the AR-10 refund is not released for payment or its approved hash differs.
+	ErrRefundFingerprintMismatch = sentinel("authorization_fingerprint does not match the live approved customer refund")
 
 	// ErrUnrecognizedAuthorizationSource (Wave 11b): a non-empty
 	// authorization_source outside AuthorizationSourcePaymentAuthorization/

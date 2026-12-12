@@ -19,6 +19,7 @@ type stubStore struct {
 	idempotencyTenant map[string]string // idempotency_key -> owning tenant (RLS-visible lookup)
 	events            map[string][]domain.AttemptEvent
 	beginErr          error // tracker PY-02: forces the in-flight claim to fail, as when another caller won it
+	prepareErr        error // tracker PY-01: forces PrepareAttempt to fail, as the store's subject guard does
 
 	// control-population stub state (control_population_test.go)
 	popTenant string
@@ -53,6 +54,9 @@ func (s *stubStore) recordEvent(a *domain.PaymentInitiationAttempt, eventType, d
 }
 
 func (s *stubStore) PrepareAttempt(_ context.Context, tenantID string, req domain.PrepareAttemptRequest, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error) {
+	if s.prepareErr != nil {
+		return nil, s.prepareErr
+	}
 	if _, taken := s.byIdempotency[req.IdempotencyKey]; taken {
 		return nil, domain.ErrDuplicateIdempotencyKey
 	}

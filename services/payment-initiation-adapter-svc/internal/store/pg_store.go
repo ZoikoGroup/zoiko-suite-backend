@@ -35,6 +35,10 @@ func isUniqueViolation(err error) bool {
 // idempotency_key (same-or-another-tenant replay).
 const unresolvedSourceReferenceIndex = "uq_payment_initiation_attempts_unresolved_source_reference"
 
+// liveAuthorizedSubjectIndex (migration 000010, tracker PY-01): one live attempt per authorized
+// payment — per (tenant, authorization source, authorization id, payee).
+const liveAuthorizedSubjectIndex = "uq_payment_initiation_attempts_live_authorized_subject"
+
 type nullString struct{ dest *string }
 
 func (n *nullString) Scan(src interface{}) error {
@@ -235,6 +239,23 @@ func (s *PgStore) PrepareAttempt(ctx context.Context, tenantID string, req domai
 			}
 		}
 
+		// Tracker PY-01: one approval pays once. A second live attempt for the same authorized payment
+		// under a new idempotency key AND a new source_reference passes both checks above, so the
+		// authorized subject itself is checked too (and indexed, for concurrency: migration 000010).
+		if req.AuthorizationSource != "" && req.AuthorizationID != "" {
+			existing, err := liveAttemptForSubject(ctx, tx, tenantID, req)
+			if err == nil {
+				a = existing
+				if existing.IdempotencyKey == req.IdempotencyKey {
+					return domain.ErrDuplicateIdempotencyKey
+				}
+				return domain.ErrAuthorizedSubjectInFlight
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+
 		inserted, err := scanAttempt(tx.QueryRow(ctx, `
 			INSERT INTO payment_initiation_attempts (`+attemptInsertColumns+`)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'PREPARED', '', '', '', '', '', NULL, NULL, $16, NOW(), NOW())
@@ -264,6 +285,19 @@ func (s *PgStore) PrepareAttempt(ctx context.Context, tenantID string, req domai
 	if errors.Is(err, domain.ErrUnresolvedAttemptExists) {
 		return a, domain.ErrUnresolvedAttemptExists
 	}
+	if errors.Is(err, domain.ErrAuthorizedSubjectInFlight) || errors.Is(err, domain.ErrDuplicateIdempotencyKey) {
+		return nil, err
+	}
+	if isUniqueViolation(err) && pgConstraint(err) == liveAuthorizedSubjectIndex {
+		// Two concurrent prepares for one authorized payment under different keys: the loser lands
+		// here. The same key is the idempotent replay the handler answers with the original.
+		var winner *domain.PaymentInitiationAttempt
+		findErr := s.withTenant(ctx, func(tx pgx.Tx) (e error) { winner, e = liveAttemptForSubject(ctx, tx, tenantID, req); return })
+		if findErr == nil && winner.IdempotencyKey == req.IdempotencyKey {
+			return nil, domain.ErrDuplicateIdempotencyKey
+		}
+		return nil, domain.ErrAuthorizedSubjectInFlight
+	}
 	if isUniqueViolation(err) {
 		if pgConstraint(err) == unresolvedSourceReferenceIndex {
 			// The pre-insert check and this insert are not atomic without the
@@ -284,6 +318,17 @@ func (s *PgStore) PrepareAttempt(ctx context.Context, tenantID string, req domai
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
 	return a, nil
+}
+
+// liveAttemptForSubject finds the live attempt (the statuses uq_..._live_authorized_subject covers)
+// that already pays req's authorized subject in this tenant.
+func liveAttemptForSubject(ctx context.Context, tx pgx.Tx, tenantID string, req domain.PrepareAttemptRequest) (*domain.PaymentInitiationAttempt, error) {
+	return scanAttempt(tx.QueryRow(ctx, `
+		SELECT `+attemptColumns+` FROM payment_initiation_attempts
+		WHERE COALESCE(tenant_id::text, '') = $1 AND authorization_source = $2 AND authorization_id = $3 AND payee_ref = $4
+		  AND status IN ('PREPARED', 'SUBMITTING', 'PENDING_UNKNOWN', 'SUBMITTED')
+		ORDER BY created_at LIMIT 1`,
+		tenantID, req.AuthorizationSource, req.AuthorizationID, req.PayeeRef))
 }
 
 func (s *PgStore) FindAttempt(ctx context.Context, attemptID string) (*domain.PaymentInitiationAttempt, error) {

@@ -71,10 +71,11 @@ func main() {
 	// internal/provideradapter's package doc.
 	provider := provideradapter.NewStubProviderAdapter()
 	treasuryClient := clients.NewTreasuryHTTPClient(cfg.TreasuryServiceURL)
-	authorizationClient := clients.NewAuthorizationHTTPClient(cfg.AuthorizationServiceURL)
+	authorizationClient := clients.NewAuthorizationHTTPClient(cfg.AuthorizationServiceURL, cfg.PaymentProposalServiceURL)
 
 	h := handler.New(pgStore, authzClient, provider, treasuryClient, authorizationClient, logger).
 		WithPayroll(clients.NewPayrollHTTPClient(cfg.PayrollRunServiceURL)).
+		WithReceivables(clients.NewReceivablesHTTPClient(cfg.AccountsReceivableServiceURL)).
 		WithCurrency(currency.New(cfg.CurrencyRegistryURL))
 
 	// Background work (the outbox relay, the in-flight sweeper) lives for the life of the process, not for

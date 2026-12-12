@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -35,6 +36,7 @@ var ErrTransferFingerprintUnavailable = errors.New("treasury-svc transfer finger
 type payerAccountRef struct {
 	BankAccountID       string `json:"bank_account_id"`
 	TenantID            string `json:"tenant_id"`
+	LegalEntityID       string `json:"legal_entity_id"`
 	AccountStatus       string `json:"account_status"`
 	IsOwnershipVerified bool   `json:"is_ownership_verified"`
 }
@@ -46,15 +48,26 @@ type payerAccountRef struct {
 // check. VerifyTransferFingerprint (Wave 11b) is the BNK-09 analogue of
 // clients/authorization.go's VerifyFingerprint, against the same
 // treasury-svc dependency this client already has.
+//
+// VerifyPayerAccount also requires the account to belong to legalEntityID (tracker PY-01): an
+// ACTIVE, verified account of another legal entity in the same tenant is not this payment's payer.
+//
+// AuthorizedTransferSubject (tracker PY-01) replaces the fingerprint-only check: it returns what the
+// approved transfer pays (source account, target account, exact amount, currency) so PrepareAttempt
+// can compare the attempt with it.
 type TreasuryClient interface {
-	VerifyPayerAccount(ctx context.Context, tenantID, bankAccountID, principalID, correlationID string) error
-	VerifyTransferFingerprint(ctx context.Context, tenantID, transferID, fingerprint string) error
+	VerifyPayerAccount(ctx context.Context, tenantID, legalEntityID, bankAccountID, principalID, correlationID string) error
+	AuthorizedTransferSubject(ctx context.Context, tenantID, transferID, fingerprint string) (*domain.AuthorizedSubject, error)
 }
 
 type liveTreasuryTransferFingerprint struct {
-	TransferID  string `json:"transfer_id"`
-	Status      string `json:"status"`
-	Fingerprint string `json:"fingerprint"`
+	TransferID          string `json:"transfer_id"`
+	Status              string `json:"status"`
+	Fingerprint         string `json:"fingerprint"`
+	SourceBankAccountID string `json:"source_bank_account_id"`
+	TargetBankAccountID string `json:"target_bank_account_id"`
+	Amount              string `json:"amount"`
+	CurrencyCode        string `json:"currency_code"`
 }
 
 type TreasuryHTTPClient struct {
@@ -66,8 +79,8 @@ func NewTreasuryHTTPClient(baseURL string) *TreasuryHTTPClient {
 	return &TreasuryHTTPClient{baseURL: strings.TrimRight(baseURL, "/"), http: &http.Client{Timeout: 3 * time.Second}}
 }
 
-func (c *TreasuryHTTPClient) VerifyPayerAccount(ctx context.Context, tenantID, bankAccountID, principalID, correlationID string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/treasury/accounts/"+bankAccountID, nil)
+func (c *TreasuryHTTPClient) VerifyPayerAccount(ctx context.Context, tenantID, legalEntityID, bankAccountID, principalID, correlationID string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/treasury/accounts/"+url.PathEscape(bankAccountID), nil)
 	if err != nil {
 		return err
 	}
@@ -87,7 +100,7 @@ func (c *TreasuryHTTPClient) VerifyPayerAccount(ctx context.Context, tenantID, b
 	if err := json.NewDecoder(resp.Body).Decode(&ref); err != nil {
 		return ErrPayerAccountUnavailable
 	}
-	if ref.TenantID != tenantID {
+	if ref.TenantID != tenantID || ref.LegalEntityID == "" || ref.LegalEntityID != legalEntityID {
 		return ErrPayerAccountNotEligible
 	}
 	if ref.AccountStatus != "ACTIVE" || !ref.IsOwnershipVerified {
@@ -96,10 +109,11 @@ func (c *TreasuryHTTPClient) VerifyPayerAccount(ctx context.Context, tenantID, b
 	return nil
 }
 
-// VerifyTransferFingerprint (Wave 11b) fetches the live fingerprint for a
-// BNK-09 treasury transfer and compares it against the caller-supplied
-// one — never trusting it on its own, same fail-closed posture as
-// VerifyPayerAccount and clients/authorization.go's VerifyFingerprint.
+// AuthorizedTransferSubject fetches the live fingerprint for a BNK-09 treasury transfer, compares it
+// against the caller-supplied one (Wave 11b), and returns the transfer's protected subject from the
+// same response (tracker PY-01). treasury-svc computes that fingerprint from these very fields, so
+// they are the approved ones. A response without them (a treasury-svc build from before PY-01) is
+// unavailable, never a pass.
 //
 // Status check: SubmitTreasuryPayment computes the fingerprint from the
 // transfer while it is still APPROVED (MarkTransferSubmitted runs only
@@ -108,30 +122,36 @@ func (c *TreasuryHTTPClient) VerifyPayerAccount(ctx context.Context, tenantID, b
 // against; anything else means the transfer moved on (or never was
 // approved) and this attempt must not proceed regardless of whether the
 // fingerprint string still happens to match.
-func (c *TreasuryHTTPClient) VerifyTransferFingerprint(ctx context.Context, tenantID, transferID, fingerprint string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/treasury/transfers/"+transferID+"/fingerprint", nil)
+func (c *TreasuryHTTPClient) AuthorizedTransferSubject(ctx context.Context, tenantID, transferID, fingerprint string) (*domain.AuthorizedSubject, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/treasury/transfers/"+url.PathEscape(transferID)+"/fingerprint", nil)
 	if err != nil {
-		return err
+		return nil, ErrTransferFingerprintUnavailable
 	}
 	req.Header.Set("X-Tenant-Id", tenantID)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return ErrTransferFingerprintUnavailable
+		return nil, ErrTransferFingerprintUnavailable
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return ErrTransferFingerprintUnavailable
+		return nil, ErrTransferFingerprintUnavailable
 	}
 	var live liveTreasuryTransferFingerprint
 	if err := json.NewDecoder(resp.Body).Decode(&live); err != nil {
-		return ErrTransferFingerprintUnavailable
+		return nil, ErrTransferFingerprintUnavailable
 	}
 	if live.Status != "APPROVED" {
-		return domain.ErrTreasuryFingerprintMismatch
+		return nil, domain.ErrTreasuryFingerprintMismatch
 	}
-	if live.Fingerprint != fingerprint {
-		return domain.ErrTreasuryFingerprintMismatch
+	if live.Fingerprint == "" || live.Fingerprint != fingerprint {
+		return nil, domain.ErrTreasuryFingerprintMismatch
 	}
-	return nil
+	if live.SourceBankAccountID == "" || live.TargetBankAccountID == "" || live.Amount == "" || live.CurrencyCode == "" {
+		return nil, ErrTransferFingerprintUnavailable
+	}
+	return &domain.AuthorizedSubject{
+		PayerAccountRef: live.SourceBankAccountID, PayeeRef: live.TargetBankAccountID,
+		Amount: domain.Decimal(live.Amount), Currency: live.CurrencyCode,
+	}, nil
 }
