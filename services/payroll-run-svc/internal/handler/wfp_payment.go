@@ -798,6 +798,12 @@ func (h *WFPPaymentHandler) BankingStatus(w http.ResponseWriter, r *http.Request
 // ServiceFingerprint is the adapter's re-check of an instruction before it prepares an attempt. It is
 // service to service (tenant-scoped like the Treasury transfer fingerprint) and read-only: it returns
 // the state and the APPROVED fingerprint (empty when the instruction is not approved).
+//
+// PY-01: it also returns the approved payment SUBJECT (entity, paying account, payee, amount,
+// currency, value date) so the adapter can bind the attempt to what was approved, not only to an
+// opaque hash. The subject is returned ONLY while the instruction is approved AND its current
+// fields still re-derive the approved fingerprint; otherwise there is no subject and the adapter
+// refuses (fail closed). The fields are the same ones the fingerprint covers.
 func (h *WFPPaymentHandler) ServiceFingerprint(w http.ResponseWriter, r *http.Request) {
 	tenant := svcmiddleware.TenantFromContext(r.Context())
 	if tenant == "" {
@@ -805,10 +811,20 @@ func (h *WFPPaymentHandler) ServiceFingerprint(w http.ResponseWriter, r *http.Re
 		return
 	}
 	id := chi.URLParam(r, "id")
-	state, fp, err := h.store.PaymentInstructionFingerprint(r.Context(), id)
+	p, err := h.store.GetPaymentInstruction(r.Context(), id)
 	if err != nil {
 		h.writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"instruction_id": id, "state": state, "fingerprint": fp})
+	body := map[string]any{"instruction_id": id, "state": p.State, "fingerprint": ""}
+	if p.ApprovedFingerprint != nil {
+		body["fingerprint"] = *p.ApprovedFingerprint
+		if domain.ComputeInstructionFingerprint(p) == *p.ApprovedFingerprint {
+			body["subject"] = map[string]string{
+				"legal_entity_id": p.LegalEntityID, "payer_account_ref": p.PayerAccountRef, "payee_ref": p.PayeeRef,
+				"amount": p.Amount, "currency": p.Currency, "value_date": p.ValueDate,
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, body)
 }

@@ -2,6 +2,7 @@ package handler_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -662,9 +663,28 @@ func TestWFP07_ReadsAndTheAdaptersFingerprintLookup(t *testing.T) {
 	require.Equal(t, http.StatusOK, rr.Code)
 	assert.Contains(t, rr.Body.String(), *i.ApprovedFingerprint)
 	assert.Contains(t, rr.Body.String(), domain.PayApproved)
+	// PY-01: the approved subject travels with the fingerprint so the adapter can bind to it.
+	var got struct {
+		Fingerprint string            `json:"fingerprint"`
+		Subject     map[string]string `json:"subject"`
+	}
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
+	assert.Equal(t, map[string]string{
+		"legal_entity_id": "le-OF-REF", "payer_account_ref": "acct-1", "payee_ref": "payee-1",
+		"amount": "2400.4000", "currency": "GBP", "value_date": "2026-09-30",
+	}, got.Subject)
+
+	// A record that no longer re-derives its approved fingerprint exposes no subject: fail closed.
+	st.instr.Amount = "2400.4001"
+	rr = accDo(g.router, "GET", payBase+"/"+i.InstructionID+"/fingerprint", nil, "")
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.NotContains(t, rr.Body.String(), `"subject"`, "a changed instruction is not a payable subject")
+	st.instr.Amount = "2400.4000"
+
 	st.instr.State, st.instr.ApprovedFingerprint = domain.PayValidated, nil
 	rr = accDo(g.router, "GET", payBase+"/"+i.InstructionID+"/fingerprint", nil, "")
 	assert.Contains(t, rr.Body.String(), `"fingerprint":""`, "an unapproved instruction exposes no approved fingerprint")
+	assert.NotContains(t, rr.Body.String(), `"subject"`, "an unapproved instruction exposes no subject")
 	st.instr = nil
 	assert.Equal(t, http.StatusNotFound, accDo(g.router, "GET", payBase+"/"+uuid.NewString()+"/fingerprint", nil, "").Code)
 }
