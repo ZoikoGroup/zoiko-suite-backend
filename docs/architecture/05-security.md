@@ -272,6 +272,14 @@ ZoikoSuite should support:
 
 - **device and session trust evaluation** for elevated-risk scenarios
 
+> **14 Dec 2026, identity-context-svc (federation and envelope binding, as built):**
+> - `LOGIN_MFA=required` binds federated logins too: an IdP assertion without an approved second factor (`mfa_amr_values`) is refused and recorded in `federation_login_log` as DENIED `mfa_required`.
+> - A federated login's token and envelope carry `amr: ["fed"]`, or `["fed","mfa"]`, never `pwd`/`otp`.
+> - Revoking a federation connection suspends its ACTIVE links in the same transaction (`identity.federation.revoked` carries `links_suspended`). An administrator re-points a link to a replacement connection with `POST /v1/federation/links`.
+> - A request whose `X-Principal-Id` or `X-Tenant-Id` contradicts the identity envelope it presents is refused with 403 `identity_mismatch` / `tenant_scope_mismatch`, as authorization-svc's gate does. Headers-only callers remain the X5 work.
+> - SCIM provisioning acts as `svc-identity-context`, which holds `ROLE_MANAGE` plus `iam.assignment.grant`/`revoke` (authorization 000050). access-control-svc still limits a mapping to STANDARD-risk baseline roles.
+> - SAML and a browser sign-in through a tenant IdP are not built: only `POST /v1/authenticate/federated` exists.
+
 ## **5.3 Session Security**
 
 Sessions must support:
