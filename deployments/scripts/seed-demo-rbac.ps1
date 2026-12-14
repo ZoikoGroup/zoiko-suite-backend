@@ -1049,7 +1049,10 @@ $BUNDLES = @(
         # in every tenant; this bundle is the demo tenant verification.
         Code    = "IDENTITY_PROVISIONING_OPERATOR"
         Service = "identity-context-svc"
-        Actions = @("ROLE_MANAGE")
+        # 14 Dec 2026 (authorization 000050): access-control-svc forwards
+        # svc-identity-context to authorization-svc's role-assignment admin
+        # API, which needs iam.assignment.grant (and revoke on deprovision).
+        Actions = @("ROLE_MANAGE", "iam.assignment.grant", "iam.assignment.revoke")
     },
     @{
         # siem-integration-svc (access-control 000024): configuring where the
