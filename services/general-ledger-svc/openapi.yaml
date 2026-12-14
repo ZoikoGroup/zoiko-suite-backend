@@ -28,6 +28,9 @@ openapi: 3.0.3
 #     staging and posting a migration batch) are idempotent: the identity of the work is in the request (the event's idempotency_key and
 #     producer ids; the run's entity, book, period and kind), and a repeat returns the earlier result with 200 where the first call
 #     returned 201. The same identity with different content is refused rather than overwritten.
+#     Commands whose request carries no such identity (reconciliation runs, balance snapshots, allocation rules, reconciliation
+#     tolerances, FX override requests and consolidation mappings) require an Idempotency-Key header instead: a retry with the same
+#     key and request returns the first result with 200 and Idempotent-Replay: true, the same key with another request is 409.
 #
 #  5. NOTHING IS REWRITTEN. A posted journal, a snapshot, a seal, a migration batch's lines and every history are append-only; the database
 #     refuses an update. A mistake is corrected by a reversal, a correcting event or a correction batch, each with its own lineage. A
@@ -512,6 +515,8 @@ paths:
       summary: 'Create allocation rule'
       description: 'Needs the authorization action(s): GL_ALLOCATION_MANAGE.'
       x-authorization-actions: [GL_ALLOCATION_MANAGE]
+      parameters:
+        - $ref: '#/components/parameters/CommandIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -519,6 +524,7 @@ paths:
             schema:
               $ref: '#/components/schemas/AllocRuleRequest'
       responses:
+        '200': {$ref: '#/components/responses/Replayed'}
         '201':
           description: Created.
           content:
@@ -760,6 +766,8 @@ paths:
 
         Needs the authorization action(s): GL_SNAPSHOT_SIGN.
       x-authorization-actions: [GL_SNAPSHOT_SIGN]
+      parameters:
+        - $ref: '#/components/parameters/CommandIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -767,6 +775,7 @@ paths:
             schema:
               $ref: '#/components/schemas/SnapshotRequest'
       responses:
+        '200': {$ref: '#/components/responses/Replayed'}
         '201':
           description: Created.
           content:
@@ -1141,6 +1150,7 @@ paths:
           in: path
           required: true
           schema: {type: string}
+        - $ref: '#/components/parameters/CommandIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -1148,6 +1158,7 @@ paths:
             schema:
               $ref: '#/components/schemas/MappingRequest'
       responses:
+        '200': {$ref: '#/components/responses/Replayed'}
         '201':
           description: Created.
           content:
@@ -1563,6 +1574,8 @@ paths:
 
         Needs the authorization action(s): GL_FX_RATE_MANAGE.
       x-authorization-actions: [GL_FX_RATE_MANAGE]
+      parameters:
+        - $ref: '#/components/parameters/CommandIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -1570,6 +1583,7 @@ paths:
             schema:
               $ref: '#/components/schemas/fxRateBody'
       responses:
+        '200': {$ref: '#/components/responses/Replayed'}
         '201':
           description: Created.
           content:
@@ -2599,6 +2613,8 @@ paths:
       summary: 'Run reconciliation'
       description: 'Needs the authorization action(s): GL_RECON_RUN.'
       x-authorization-actions: [GL_RECON_RUN]
+      parameters:
+        - $ref: '#/components/parameters/CommandIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -2606,6 +2622,7 @@ paths:
             schema:
               $ref: '#/components/schemas/RunRequest'
       responses:
+        '200': {$ref: '#/components/responses/Replayed'}
         '201':
           description: Created.
           content:
@@ -2817,6 +2834,8 @@ paths:
       summary: 'Create reconciliation tolerance'
       description: 'Needs the authorization action(s): GL_RECON_TOLERANCE_MANAGE.'
       x-authorization-actions: [GL_RECON_TOLERANCE_MANAGE]
+      parameters:
+        - $ref: '#/components/parameters/CommandIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -2824,6 +2843,7 @@ paths:
             schema:
               $ref: '#/components/schemas/toleranceBody'
       responses:
+        '200': {$ref: '#/components/responses/Replayed'}
         '201':
           description: Created.
           content:
@@ -2915,8 +2935,25 @@ paths:
         '503': {$ref: '#/components/responses/Unavailable'}
 
 components:
-  parameters: {}
+  parameters:
+    CommandIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Names this command, so a retry after a lost response is answered with the record the first request created instead of
+        creating another. Required (400 missing_idempotency_key), at most 255 characters (400 invalid_idempotency_key), scoped to
+        the tenant. The same key with another request body, path or command is 409 and runs nothing.
+      schema: {type: string, maxLength: 255}
   responses:
+    Replayed:
+      description: |
+        A retry with the same Idempotency-Key and the same request: the record the first request created, as it stands now (a draft
+        since approved shows ACTIVE, a mapping since replaced shows SUPERSEDED), with the header Idempotent-Replay true. Nothing was
+        created and no event was raised.
+      headers:
+        Idempotent-Replay: {schema: {type: string, enum: ['true']}}
+      content: {application/json: {schema: {type: object}}}
     BadRequest:
       description: The request is malformed, or a mandatory field or query parameter is missing or invalid.
       content: {application/json: {schema: {$ref: '#/components/schemas/Problem'}}}

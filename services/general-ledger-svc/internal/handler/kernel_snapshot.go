@@ -213,6 +213,17 @@ func (h *KernelHandler) GetBalanceSnapshotTrace(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, res)
 }
 
+// writeCreatedOrReplay answers a command that creates one record: 201 for new work, 200 with Idempotent-Replay for a retry that
+// returned the record an earlier request with the same key created.
+func writeCreatedOrReplay(w http.ResponseWriter, body any, replay bool) {
+	if replay {
+		w.Header().Set("Idempotent-Replay", "true")
+		writeJSON(w, http.StatusOK, body)
+		return
+	}
+	writeJSON(w, http.StatusCreated, body)
+}
+
 // requireCommandKey reads the Idempotency-Key of a kernel command that creates a new record on every call (tracker ID-09). It is
 // required: without it a retry after a lost response would create a second run or snapshot. A key longer than the claim column
 // is refused here rather than failing in the database.

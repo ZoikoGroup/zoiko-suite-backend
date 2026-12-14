@@ -261,7 +261,12 @@ func (h *KernelHandler) CreateReconciliationTolerance(w http.ResponseWriter, r *
 	if !ok {
 		return
 	}
-	t := kernel.Tolerance{ReconciliationType: strings.ToUpper(b.ReconciliationType), LegalEntityID: b.LegalEntityID, MatchAmount: b.MatchAmount, WarningAmount: b.WarningAmount}
+	key, ok := requireCommandKey(w, r)
+	if !ok {
+		return
+	}
+	t := kernel.Tolerance{ReconciliationType: strings.ToUpper(b.ReconciliationType), LegalEntityID: b.LegalEntityID, MatchAmount: b.MatchAmount, WarningAmount: b.WarningAmount,
+		IdempotencyKey: key}
 	if b.EffectiveFrom != "" {
 		d, err := time.Parse("2006-01-02", b.EffectiveFrom)
 		if err != nil {
@@ -275,7 +280,7 @@ func (h *KernelHandler) CreateReconciliationTolerance(w http.ResponseWriter, r *
 		h.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, got)
+	writeCreatedOrReplay(w, got, got.Existing)
 }
 
 func (h *KernelHandler) ListReconciliationTolerances(w http.ResponseWriter, r *http.Request) {

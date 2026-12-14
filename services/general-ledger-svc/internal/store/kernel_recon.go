@@ -62,6 +62,11 @@ func (r *KernelRepo) PickTolerance(ctx context.Context, tenant, reconType, entit
 // InsertTolerance implements kernel.ReconRepo: the next version of the rule for its scope.
 func (r *KernelRepo) InsertTolerance(ctx context.Context, t *kernel.Tolerance, out kernel.OutEvent) error {
 	return r.tx(ctx, t.TenantID, func(tx pgx.Tx) error {
+		if t.IdempotencyKey != "" {
+			if e := claimCommandKey(ctx, tx, t.TenantID, t.IdempotencyKey, kernel.CommandCreateReconTolerance, t.ToleranceRuleID, t.RequestHash); e != nil {
+				return e
+			}
+		}
 		if _, e := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "tolerance:"+t.TenantID+":"+t.ReconciliationType+":"+t.LegalEntityID); e != nil {
 			return e
 		}
@@ -77,6 +82,21 @@ func (r *KernelRepo) InsertTolerance(ctx context.Context, t *kernel.Tolerance, o
 		out.Data["version"] = t.Version
 		return r.enqueue(ctx, tx, t.TenantID, out)
 	})
+}
+
+// GetTolerance implements kernel.ReconRepo.
+func (r *KernelRepo) GetTolerance(ctx context.Context, tenant, id string) (*kernel.Tolerance, error) {
+	if _, err := uuid.Parse(id); err != nil {
+		return nil, kernel.ErrNotFound
+	}
+	var t kernel.Tolerance
+	err := r.tx(ctx, tenant, func(tx pgx.Tx) error {
+		return scanTolerance(tx.QueryRow(ctx, `SELECT `+tolCols+` FROM reconciliation_tolerances WHERE tenant_id = $1::uuid AND tolerance_rule_id = $2::uuid`, tenant, id), &t)
+	})
+	if err != nil {
+		return nil, kernelErr(err)
+	}
+	return &t, nil
 }
 
 // ListTolerances implements kernel.ReconRepo.

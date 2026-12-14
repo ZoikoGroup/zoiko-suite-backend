@@ -20,6 +20,11 @@ import (
 const (
 	CommandRunReconciliation     = "RUN_RECONCILIATION"
 	CommandCreateBalanceSnapshot = "CREATE_BALANCE_SNAPSHOT"
+	// tracker ID-10: versioned creates and requests that took a new version or row on every call
+	CommandCreateAllocationRule    = "CREATE_ALLOCATION_RULE"
+	CommandCreateReconTolerance    = "CREATE_RECON_TOLERANCE"
+	CommandRequestFXOverride       = "REQUEST_FX_OVERRIDE"
+	CommandPutConsolidationMapping = "PUT_CONSOL_MAPPING"
 )
 
 // KeyClaim is what an Idempotency-Key was recorded under.
@@ -63,4 +68,18 @@ func claimFor(ctx context.Context, claims KeyClaims, tenant, key, command, hash 
 		return "", ErrIdempotency
 	}
 	return c.EntityID, nil
+}
+
+// replayClaimed returns the record an Idempotency-Key already created, read by get from the id the key was claimed with, and
+// ok=false when the key is unclaimed.
+func replayClaimed[T any](ctx context.Context, claims KeyClaims, tenant, key, command, hash string, get func(id string) (*T, error)) (*T, bool, error) {
+	id, err := claimFor(ctx, claims, tenant, key, command, hash)
+	if err != nil || id == "" {
+		return nil, false, err
+	}
+	rec, err := get(id)
+	if err != nil {
+		return nil, false, err
+	}
+	return rec, true, nil
 }

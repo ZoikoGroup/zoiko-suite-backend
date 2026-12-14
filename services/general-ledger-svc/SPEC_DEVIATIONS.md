@@ -981,3 +981,57 @@ decisions a reviewer may want to reverse are B1–B19.
   missing and over-long keys with nothing written; the claim is
   tenant-scoped; 8 concurrent retries create one run); every kernel test now
   sends a fresh key per call through the shared helper.
+- **B23. Versioned creates and the FX override request require an
+  `Idempotency-Key` and replay a retry (tracker ID-10).**
+  `CreateAllocationRule` (ACC-09), `CreateReconciliationTolerance`,
+  `RequestFXOverride` and `PutConsolidationMapping` created a new record per
+  call. A retry after a lost response added another version of the same
+  content: another allocation-rule DRAFT for an approver to choose between,
+  another tolerance version, another PENDING override request, or, for a
+  mapping, a new ACTIVE version that superseded the one just written. Each
+  retry also raised its event again. Each command now claims the key in
+  `command_idempotency` in the transaction of its insert, using the B22
+  mechanism, with no new migration. The commands are recorded as
+  `CREATE_ALLOCATION_RULE`, `CREATE_RECON_TOLERANCE`, `REQUEST_FX_OVERRIDE`
+  and `PUT_CONSOL_MAPPING`. A retry with the same key and request gets 200
+  with `Idempotent-Replay: true`. The record is returned as it stands now: a
+  draft approved since shows ACTIVE, a request decided since shows its
+  decision, and a mapping replaced since shows SUPERSEDED. A replayed mapping
+  is not put back in force. The same key with another request, or with
+  another command's key, gets 409. A missing key, or one over 255 characters,
+  gets 400. The mapping's request hash covers the group id from the path, so
+  the same key and body sent for another group is refused, not answered with
+  the first group's mapping. A mapping version has no id of its own, so it
+  is claimed as `<group_id>:<version>`. Its claim is taken after the next
+  version is read, under the existing per-group lock, so a concurrent retry
+  waits there and supersedes nothing. The replay is answered before the
+  request is validated again. So a retry still gets its result after
+  reference data changed (for example a group account deactivated since),
+  while a new request with that data is refused. The FX override route
+  checks the key after its REF-03 retirement check, so a retired route
+  always answers that it is retired. `openapi.yaml` now documents the
+  required header and the 200 replay on these four operations and on the two
+  B22 operations. That had been missing for B22; a test now keeps the
+  document and the handlers in step.
+  Tests:
+  - `internal/store/kernel_idempotency_versioned_integration_test.go`, per
+    command: replay, retry after approval or decision, 409 for another
+    request or another command's key, 400, and the mapping group scope and
+    the retry after a chart change.
+  - The same file holds deterministic concurrent-loser tests for all six
+    keyed commands (B22 and B23). The test holds the claim uncommitted until
+    the request blocks on it, so the loser path is always taken. The
+    8-goroutine race tests only reach it when the requests happen to
+    overlap.
+  - `internal/kernel/idempotency_test.go` holds the claim decision,
+    including another command's claim with an identical request hash.
+  - `internal/handler/openapi_parity_test.go` checks the header
+    documentation.
+
+  Mutation checks: B23 16 of 17 caught, B22 8 of 9. The B22 figure of 9 of 9
+  reported when it was committed came from a broken runner: the test pattern
+  was passed through `cmd.exe`, which split it at `|`, so every run failed.
+  The two survivors remove the early replay for allocation rules and for
+  snapshots. Those mutants are equivalent in output: rule validation reads
+  nothing that can change, and a re-executed snapshot still loses its claim
+  and returns the first. The early replay there only saves the work.
