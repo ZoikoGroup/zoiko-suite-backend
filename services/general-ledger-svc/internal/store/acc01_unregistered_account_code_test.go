@@ -40,8 +40,8 @@ func TestPgStore_CreateJournal_UnregisteredAccountCode_StillPostsAndIsObservable
 		ApprovalStatus: domain.ApprovalStatusDraft,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "9999", DebitAmount: 100},
-		{AccountCode: "9999", CreditAmount: 100},
+		{AccountCode: "9999", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "9999", CreditAmount: domain.MustAmount("100")},
 	}
 	if _, created, err := s.CreateJournal(ctx, h, lines); err != nil || !created {
 		t.Fatalf("CreateJournal must still succeed for an unregistered account code (the bootstrap gap is deliberate): created=%v err=%v", created, err)
@@ -90,8 +90,8 @@ func TestPgStore_CreateJournal_AllAccountsRegistered_NoUnregisteredCodeField(t *
 		ApprovalStatus: domain.ApprovalStatusDraft,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 100},
-		{AccountCode: "4000", CreditAmount: 100},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("100")},
 	}
 	if _, created, err := s.CreateJournal(ctx, h, lines); err != nil || !created {
 		t.Fatalf("CreateJournal: created=%v err=%v", created, err)

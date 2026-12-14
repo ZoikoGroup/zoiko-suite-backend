@@ -280,6 +280,40 @@ func (s *Service) GetFXRate(ctx context.Context, q FXRateQuery) (*domain.FXRate,
 		Method: domain.FXDirect, Formula: fmt.Sprintf("%s/%s as approved", q.Base, q.Quote), Components: []domain.FXComponent{component(c, domain.FXDirect)}}, nil
 }
 
+// MaxLatestWindowDays bounds GetLatestFXRate's look-back; a consumer's own rate policy states its age limit.
+const MaxLatestWindowDays = 366
+
+// GetLatestFXRate is GetRate for a consumer whose rate policy accepts the latest approved rate up to MaxAgeDays old:
+// the approved direct rate whose market date is the latest on or before MarketDate and no more than MaxAgeDays
+// earlier, or ErrRateMissing. Like GetRate, nothing is inverted, crossed or substituted, and the window is the
+// caller's stated policy, never a default: REF-03 has no silent fallback.
+func (s *Service) GetLatestFXRate(ctx context.Context, q FXRateQuery, maxAgeDays int) (*domain.FXRate, error) {
+	if err := q.validate(); err != nil {
+		return nil, err
+	}
+	if maxAgeDays < 0 || maxAgeDays > MaxLatestWindowDays {
+		return nil, fmt.Errorf("%w: max_age_days must be from 0 to %d", ErrInvalidInput, MaxLatestWindowDays)
+	}
+	if !q.KnownAt.IsZero() {
+		return nil, fmt.Errorf("%w: known_at is not supported by the latest-rate query; ask GetHistoricalRate for a date", ErrInvalidInput)
+	}
+	fs, err := s.fxStore()
+	if err != nil {
+		return nil, err
+	}
+	notBefore := q.MarketDate.AddDate(0, 0, -maxAgeDays)
+	c, err := fs.GetLatestApprovedFXComponent(ctx, q.Base, q.Quote, q.Type, q.MarketDate, notBefore, q.SetName)
+	if err != nil {
+		return nil, fmt.Errorf("store.GetLatestApprovedFXComponent: %w", err)
+	}
+	if c == nil {
+		return nil, ErrRateMissing
+	}
+	return &domain.FXRate{BaseCurrency: q.Base, QuoteCurrency: q.Quote, RateType: q.Type, MarketDate: c.MarketDate, Rate: c.Rate,
+		Method: domain.FXDirect, Formula: fmt.Sprintf("%s/%s as approved, latest on or before %s within %d day(s)", q.Base, q.Quote, q.MarketDate.Format("2006-01-02"), maxAgeDays),
+		Components: []domain.FXComponent{component(c, domain.FXDirect)}}, nil
+}
+
 // GetFXHistoricalRate is GetHistoricalRate: the rate as it was known at KnownAt, so a rate a later correction
 // replaced still answers a question about what was in force then.
 func (s *Service) GetFXHistoricalRate(ctx context.Context, q FXRateQuery) (*domain.FXRate, error) {

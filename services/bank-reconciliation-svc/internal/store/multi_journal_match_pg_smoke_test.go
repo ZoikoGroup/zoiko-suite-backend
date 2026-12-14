@@ -21,14 +21,17 @@ package store_test
 
 import (
 	"context"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
 )
 
@@ -41,12 +44,67 @@ func readMigrationFile(t *testing.T, name string) string {
 	return string(b)
 }
 
+// laterMigrationsTouching lists, in order, every *.up.sql after the one
+// numbered after that changes table: found by scanning the files, never a
+// named list, so a future migration on the table is picked up without anyone
+// remembering to edit this test. Such a migration must touch only that table
+// (see 000018's header), since the whole file is re-applied.
+func laterMigrationsTouching(t *testing.T, after, table string) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join("..", "..", "deployments", "migrations", "*.up.sql"))
+	require.NoError(t, err)
+	var out []string
+	for _, p := range paths { // Glob returns lexical order, which the NNNNNN_ prefix makes migration order
+		name := filepath.Base(p)
+		if name[:6] <= after {
+			continue
+		}
+		b, err := os.ReadFile(p)
+		require.NoError(t, err)
+		if sqlChanges(string(b), table) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// sqlChanges reports whether sql, outside "--" comments, changes table: an
+// ALTER TABLE or CREATE TABLE of it, or an index, trigger or policy ON it. A
+// migration that only names the table in its explanation, or only reads it
+// (000024's back-fill function), isn't re-applied.
+func sqlChanges(sql, table string) bool {
+	t := strings.ToUpper(table)
+	for _, line := range strings.Split(sql, "\n") {
+		if i := strings.Index(line, "--"); i >= 0 {
+			line = line[:i]
+		}
+		l := strings.ToUpper(line)
+		for _, form := range []string{"ALTER TABLE " + t, "CREATE TABLE " + t, " ON " + t} {
+			if strings.Contains(l, form+" ") || strings.Contains(l, form+"(") || strings.HasSuffix(strings.TrimSpace(l), form) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// twoAllocations splits total (in cents, as these tests were written) into
+// two exact journal allocations.
 func twoAllocations(total int64) []domain.JournalAllocation {
 	a, b := total/2, total-total/2
 	return []domain.JournalAllocation{
-		{JournalID: uuid.New().String(), NetCents: a},
-		{JournalID: uuid.New().String(), NetCents: b},
+		{JournalID: uuid.New().String(), NetAmount: fromCents(a)},
+		{JournalID: uuid.New().String(), NetAmount: fromCents(b)},
 	}
+}
+
+// fromCents is the exact decimal for a cents value: 1000 -> 10.00.
+func fromCents(c int64) exact.Decimal {
+	d, err := exact.FromRat(big.NewRat(c, 100))
+	if err != nil {
+		panic(err)
+	}
+	return d
 }
 
 // TestMigration000015DownGuard proves the down migration succeeds while no
@@ -70,10 +128,16 @@ func TestMigration000015DownGuard(t *testing.T) {
 		require.NoError(t, testPool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'statement_line_matched_journals')`).Scan(&exists))
 		require.False(t, exists)
 
-		// Restore the up shape before the next subtest (and every other test
-		// in this file) runs.
+		// Restore the CURRENT shape before the next subtest (and every other
+		// test in this file) runs: 000015 alone is no longer the whole table
+		// (000018 added the exact net_amount, BR-01), and re-running only
+		// 000015 silently dropped that column for every later test.
 		_, err = testPool.Exec(ctx, upSQL)
 		require.NoError(t, err)
+		for _, later := range laterMigrationsTouching(t, "000015", "statement_line_matched_journals") {
+			_, err = testPool.Exec(ctx, readMigrationFile(t, later))
+			require.NoError(t, err, later)
+		}
 	})
 
 	t.Run("refuses while a CONFIRMED multi-journal match exists", func(t *testing.T) {
@@ -114,7 +178,7 @@ func TestPgStore_ProposeMultiMatch_RequiresAtLeastTwoAllocations(t *testing.T) {
 	f := setupIsolationFixture(t, "multi-too-few")
 	ctx := svcmiddleware.WithTenant(context.Background(), f.tenantID)
 
-	err := testStore.ProposeMultiMatch(ctx, f.tenantID, f.statementLineID, []domain.JournalAllocation{{JournalID: uuid.New().String(), NetCents: 1000}}, "maker-1")
+	err := testStore.ProposeMultiMatch(ctx, f.tenantID, f.statementLineID, []domain.JournalAllocation{{JournalID: uuid.New().String(), NetAmount: fromCents(1000)}}, "maker-1")
 	require.ErrorIs(t, err, domain.ErrInvalidJournalIDs)
 
 	l, err := testStore.GetStatementLine(ctx, f.statementLineID)
@@ -201,4 +265,26 @@ func TestStatementLineMatchedJournals_AppendOnlyOnceConfirmed(t *testing.T) {
 	_, err = testPool.Exec(ctx, `DELETE FROM statement_line_matched_journals WHERE statement_line_id = $1`, f.statementLineID)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "confirmed match")
+}
+
+// BR-02a: a many-to-one match accounts for every journal it names on the BOOK
+// side. It lives in this file, after TestMigration000015DownGuard, because it
+// CONFIRMS a multi-journal match, which that test's "succeeds" half must run
+// before (see the file comment). The scenario helpers are in
+// book_population_pg_test.go.
+func TestBookSide_ManyToOneMatchAccountsForEachJournal(t *testing.T) {
+	sc := newScenario(t, 0, "0", "0")
+	ja, jb := uuid.New().String(), uuid.New().String()
+	// BR-02b: frozen from a BNK-03 statement (0 -> 1,000) with the ledger at
+	// 1,000, so certification can prove the balance.
+	line := lineIn("EUR", "1000")
+	b := book(bookItem(ja, "400"), bookItem(jb, "600"))
+	_, _, err := testStore.FreezePopulation(context.Background(), sc.tenantID, sc.run.RunID, "freezer-1", newCorr(),
+		withGL(b, sc.date, "EUR", "1000"), bnk03Bank("EUR", "0", line))
+	require.NoError(t, err)
+	require.NoError(t, testStore.ProposeMultiMatch(sc.ctx, sc.tenantID, line.LineID, []domain.JournalAllocation{
+		{JournalID: ja, NetAmount: exact.Must("400")}, {JournalID: jb, NetAmount: exact.Must("600")}}, "maker-1"))
+	_, err = testStore.ConfirmMatch(sc.ctx, sc.tenantID, line.LineID, "checker-1")
+	require.NoError(t, err)
+	require.NoError(t, sc.certify())
 }

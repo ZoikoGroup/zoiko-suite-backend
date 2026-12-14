@@ -81,9 +81,7 @@ func (c *HTTPClient) CheckPeriodOpen(ctx context.Context, tenantID, legalEntityI
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotFound {
-		return nil // If period not registered, default to open
-	}
+	// No 404 case: close-svc answers an unregistered period 200 OPEN, so a 404 means the call was misrouted.
 	if resp.StatusCode != http.StatusOK {
 		c.log.Error("unexpected status from financial-close-svc — failing closed", zap.Int("status", resp.StatusCode))
 		return domain.ErrCloseServiceUnavailable
@@ -107,6 +105,9 @@ func (c *HTTPClient) CheckPeriodOpen(ctx context.Context, tenantID, legalEntityI
 		return domain.ErrCloseJournalsOnly
 	case "CLOSED":
 		return domain.ErrPeriodHardClosed
+	case "UNREGISTERED":
+		// financial-close-svc has no such period for the entity: nothing posts into it (REF-05).
+		return domain.ErrPeriodNotRegistered
 	default:
 		c.log.Error("unrecognized posting_policy from financial-close-svc — failing closed", zap.String("posting_policy", statusResp.PostingPolicy), zap.String("period_state", statusResp.PeriodState))
 		return domain.ErrPeriodHardClosed

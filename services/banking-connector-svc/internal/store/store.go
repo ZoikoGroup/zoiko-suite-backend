@@ -48,7 +48,10 @@ type ControlPopulationStore interface {
 // synchronously.
 type BNK0304Store interface {
 	IngestStatement(ctx context.Context, tenantID string, req domain.IngestStatementLinesRequest, actorPrincipalID, correlationID string) (*domain.IngestStatementResult, error)
-	ValidateStatement(ctx context.Context, tenantID, statementID, actorPrincipalID, correlationID string) error
+	// BR-01b: rule is the account currency's ISO 4217 minor units on the
+	// statement date (StatementCurrencyContext says which currency and date).
+	ValidateStatement(ctx context.Context, tenantID, statementID, actorPrincipalID, correlationID string, rule domain.CurrencyRule) error
+	StatementCurrencyContext(ctx context.Context, tenantID, statementID string) (*domain.StatementCurrencyContext, error)
 	AcceptStatement(ctx context.Context, tenantID, statementID, actorPrincipalID, correlationID string) error
 	QuarantineStatement(ctx context.Context, tenantID, statementID, reason, actorPrincipalID, correlationID string) error
 	ReprocessQuarantinedStatement(ctx context.Context, tenantID, statementID string) error

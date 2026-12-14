@@ -33,6 +33,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"zoiko.io/banking-connector-svc/internal/domain"
+	"zoiko.io/banking-connector-svc/internal/exact"
 	"zoiko.io/banking-connector-svc/internal/middleware"
 	"zoiko.io/banking-connector-svc/internal/store"
 )
@@ -124,8 +125,8 @@ func TestPgStore_Outbox_RecordStatement_EnqueuesIngestedEvent(t *testing.T) {
 		ConnectionID:    connID,
 		StatementFormat: "MT940",
 		StatementDate:   time.Now(),
-		OpeningBalance:  1000,
-		ClosingBalance:  1500,
+		OpeningBalance:  exact.Must("1000"),
+		ClosingBalance:  exact.Must("1500"),
 	}
 	if err := s.RecordStatement(ctx, stmt, "le-outbox", "actor-1", "corr-record-stmt-1"); err != nil {
 		t.Fatalf("record statement: %v", err)
@@ -197,7 +198,7 @@ func TestPgStore_Outbox_IngestStatement_EnqueuesOnlyOnFirstIngest(t *testing.T) 
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(),
 		ContentHash: "hash-outbox-1",
 		Lines: []domain.StatementLineIn{
-			{PostedDate: time.Now(), Amount: 100, Currency: "USD", Description: "deposit"},
+			{PostedDate: time.Now(), Amount: exact.Must("100"), Currency: "USD", Description: "deposit"},
 		},
 	}
 	result, err := s.IngestStatement(ctx, "tenant-outbox-bnk03", req, "auditor-1", "corr-ingest-1")
@@ -242,7 +243,7 @@ func TestPgStore_Outbox_NormalizeTransaction_EnqueuesNormalizedOrException(t *te
 
 	mapped, err := s.IngestStatement(ctx, "tenant-outbox-bnk04", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-norm-mapped",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 250, Currency: "USD", BankCode: "WIRE-OUTBOX"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("250"), Currency: "USD", BankCode: "WIRE-OUTBOX"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest mapped: %v", err)
@@ -260,7 +261,7 @@ func TestPgStore_Outbox_NormalizeTransaction_EnqueuesNormalizedOrException(t *te
 
 	unmapped, err := s.IngestStatement(ctx, "tenant-outbox-bnk04", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-norm-unmapped",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 50, Currency: "USD", BankCode: "UNKNOWN-CODE"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("50"), Currency: "USD", BankCode: "UNKNOWN-CODE"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest unmapped: %v", err)
@@ -301,7 +302,7 @@ func TestPgStore_Outbox_ReNormalizeTransaction_EnqueuesRenormalizedEvent(t *test
 	}
 	result, err := s.IngestStatement(ctx, "tenant-outbox-renorm", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-renorm",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 75, Currency: "USD", BankCode: "MISC-RENORM"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("75"), Currency: "USD", BankCode: "MISC-RENORM"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)
@@ -340,7 +341,7 @@ func TestPgStore_Outbox_QuarantineAndApproveMappingException_EnqueueBothEvents(t
 	connID := seedConnection(t, ctx, s, "tenant-outbox-mapex")
 	result, err := s.IngestStatement(ctx, "tenant-outbox-mapex", domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-mapex",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 42, Currency: "USD", Description: "unknown"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("42"), Currency: "USD", Description: "unknown"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)

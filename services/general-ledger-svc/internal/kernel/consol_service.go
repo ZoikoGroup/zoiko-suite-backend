@@ -120,8 +120,8 @@ func (s *ConsolService) CreateGroup(ctx context.Context, tenant string, a Actor,
 	if req.ICTolerance != "" {
 		tol = req.ICTolerance
 	}
-	t, ok := new(big.Rat).SetString(tol)
-	if !ok || t.Sign() < 0 {
+	t, ok := parseLedgerAmount(tol, false)
+	if !ok {
 		return nil, consolBad("ic_tolerance", "zero or a positive decimal")
 	}
 	bk, err := s.Books.GetBook(ctx, tenant, req.GroupBookID)
@@ -139,7 +139,7 @@ func (s *ConsolService) CreateGroup(ctx context.Context, tenant string, a Actor,
 		return nil, exc(FamRule, "GROUP_BOOK_INVALID", "book %s is %s", bk.BookCode, strings.ToLower(bk.Status))
 	}
 	g := &ConsolGroup{GroupID: uuid.NewString(), GroupCode: req.GroupCode, GroupName: strings.TrimSpace(req.GroupName), ParentEntityID: req.ParentEntityID, GroupBookID: bk.BookID,
-		PresentationCurrency: req.PresentationCurrency, ICTolerance: t.FloatString(2), Status: "ACTIVE", CreatedBy: a.PrincipalID, CreatedAt: s.now()}
+		PresentationCurrency: req.PresentationCurrency, ICTolerance: money(t), Status: "ACTIVE", CreatedBy: a.PrincipalID, CreatedAt: s.now()}
 	if err := s.Repo.InsertGroup(ctx, tenant, g, OutEvent{Fact: "consolidation-group.created", AggregateType: "consolidation-group", AggregateID: g.GroupID, Actor: a.PrincipalID, CorrelationID: a.CorrelationID,
 		LegalEntityID: g.ParentEntityID, Data: map[string]any{"group_id": g.GroupID, "group_code": g.GroupCode, "group_book_id": g.GroupBookID, "presentation_currency": g.PresentationCurrency}}); err != nil {
 		return nil, err
@@ -481,8 +481,8 @@ func (s *ConsolService) Run(ctx context.Context, tenant string, a Actor, req Con
 	if err != nil {
 		return nil, exc(FamExt, "CURRENCY_UNAVAILABLE", "the precision of %s could not be read: %v", g.PresentationCurrency, err)
 	}
-	if scale > 2 {
-		return nil, exc(FamData, "LEDGER_PRECISION", "the ledger stores two decimals and %s has %d", g.PresentationCurrency, scale)
+	if scale > LedgerScale {
+		return nil, exc(FamData, "LEDGER_PRECISION", "the ledger stores %d decimals and %s has %d", LedgerScale, g.PresentationCurrency, scale)
 	}
 
 	// every member's book, and whether its period is sealed: a run over an unsealed population cannot be certified
@@ -805,7 +805,7 @@ func groupBookDifferences(lines []SnapshotLine, want map[string]string) []map[st
 			w = dec(v)
 		}
 		if h.Cmp(w) != 0 {
-			out = append(out, map[string]string{"account_code": k, "group_book": h.FloatString(2), "run": w.FloatString(2)})
+			out = append(out, map[string]string{"account_code": k, "group_book": money(h), "run": money(w)})
 		}
 	}
 	return out
@@ -877,20 +877,27 @@ func (s *ConsolService) CreateAdjustment(ctx context.Context, tenant string, a A
 	sum := new(big.Rat)
 	norm := make([]AdjustmentLine, 0, len(req.Lines))
 	_, pend, _ := periodBounds(req.FiscalPeriod)
+	units, uerr := s.Dir.MinorUnits(ctx, g.PresentationCurrency, pend)
+	if uerr != nil {
+		return nil, exc(FamExt, "CURRENCY_UNAVAILABLE", "the precision of %s could not be read: %v", g.PresentationCurrency, uerr)
+	}
 	for _, l := range req.Lines {
-		amt, ok := new(big.Rat).SetString(l.Amount)
+		amt, ok := parseLedgerAmount(l.Amount, true)
 		if !ok || amt.Sign() == 0 {
 			return nil, consolBad("lines", fmt.Sprintf("account %s needs a non-zero decimal amount", l.AccountCode))
+		}
+		if !fitsUnits(amt, units) {
+			return nil, consolBad("lines", fmt.Sprintf("account %s: %s amounts have at most %d decimal place(s), and %s is never rounded", l.AccountCode, g.PresentationCurrency, units, l.Amount))
 		}
 		info, aerr := s.Dir.ResolveAccount(ctx, AccountRef{AccountCode: l.AccountCode}, gbook.BookID, pend)
 		if aerr != nil || info == nil || !info.Active || !info.Postable {
 			return nil, exc(FamCOA, "GROUP_ACCOUNT_UNAVAILABLE", "group account %s is not an active, postable account of the chart", l.AccountCode).with("account_code", l.AccountCode)
 		}
 		sum.Add(sum, amt)
-		norm = append(norm, AdjustmentLine{AccountCode: l.AccountCode, Amount: amt.FloatString(2), Description: l.Description})
+		norm = append(norm, AdjustmentLine{AccountCode: l.AccountCode, Amount: money(amt), Description: l.Description})
 	}
 	if sum.Sign() != 0 {
-		return nil, exc(FamBal, "ADJUSTMENT_UNBALANCED", "the lines of the adjustment add up to %s, not zero", sum.FloatString(2))
+		return nil, exc(FamBal, "ADJUSTMENT_UNBALANCED", "the lines of the adjustment add up to %s, not zero", money(sum))
 	}
 	adj := &ConsolAdjustment{AdjustmentID: uuid.NewString(), GroupID: g.GroupID, FiscalPeriod: req.FiscalPeriod, Description: strings.TrimSpace(req.Description), PolicyRef: strings.TrimSpace(req.PolicyRef), SourceRef: strings.TrimSpace(req.SourceRef),
 		EvidenceRef: strings.TrimSpace(req.EvidenceRef), Lines: norm, Status: "PROPOSED", CreatedBy: a.PrincipalID, CreatedAt: s.now()}

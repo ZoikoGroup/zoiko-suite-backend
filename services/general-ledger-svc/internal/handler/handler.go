@@ -4,6 +4,7 @@ package handler
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -43,14 +44,18 @@ type Store interface {
 	// these cannot be two calls.
 	ReverseJournal(ctx context.Context, tenantID, originalJournalID string, reversing *domain.JournalHeader, reversingLines []domain.JournalLine, actorPrincipalID string) (resultLines []domain.JournalLine, created bool, err error)
 
-	// SumLines returns exact minor units (cents), not float64 — the balance
+	// SumLines returns the exact debit and credit totals (never float64, never cents) — the balance
 	// invariant below is decided by exact equality.
-	SumLines(ctx context.Context, tenantID, journalID string) (debitTotal, creditTotal int64, err error)
+	SumLines(ctx context.Context, tenantID, journalID string) (debitTotal, creditTotal domain.Amount, err error)
 
 	// CompileTrialBalance is ACC-15's real, durable trial-balance capability
 	// — see migration 000006's doc comment.
-	CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (*domain.TrialBalanceSnapshot, error)
+	CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, bookID, principalID string) (*domain.TrialBalanceSnapshot, error)
 	GetTrialBalance(ctx context.Context, tenantID, snapshotID string) (*domain.TrialBalanceSnapshot, error)
+	// ValidateTrialBalance reconciles a dataset to the ledger at its watermark (ACC-15); on a mismatch it returns the
+	// dataset with its recorded validation and domain.ErrTrialBalanceMismatch.
+	ValidateTrialBalance(ctx context.Context, tenantID, snapshotID, principalID string) (*domain.TrialBalanceSnapshot, error)
+	GetTrialBalanceMetadata(ctx context.Context, tenantID, snapshotID string) (*domain.TrialBalanceMetadata, error)
 
 	// ACC-01 Chart of Accounts — see migration 000007's doc comment.
 	CreateAccount(ctx context.Context, a *domain.Account) error
@@ -114,6 +119,8 @@ type Store interface {
 	QueryAccountPostings(ctx context.Context, tenantID string, q domain.AccountPostingsQuery) (*domain.AccountPostingsPage, error)
 	QueryJournalAccountTotals(ctx context.Context, tenantID string, q domain.JournalAccountTotalsQuery) (*domain.ControlPopulationPage, error)
 	QueryTrialBalancePopulation(ctx context.Context, tenantID string, q domain.TrialBalancePopulationQuery) (*domain.ControlPopulationPage, error)
+	// BR-02b: an account's balance at a cut-off, per currency (account-balances).
+	QueryAccountBalancesPopulation(ctx context.Context, tenantID string, q domain.AccountBalancesQuery) (*domain.ControlPopulationPage, error)
 	QueryJournalBalances(ctx context.Context, tenantID string, q domain.FiscalPeriodPopulationQuery) (*domain.ControlPopulationPage, error)
 	QueryControlAccountPostings(ctx context.Context, tenantID string, q domain.FiscalPeriodPopulationQuery) (*domain.ControlPopulationPage, error)
 	QueryUnpostedEvents(ctx context.Context, tenantID string, q domain.UnpostedEventsQuery) (*domain.ControlPopulationPage, error)
@@ -160,6 +167,11 @@ const (
 	// in consequence to a write than to GL_JOURNAL's own read actions.
 	actionCompileTrialBalance = "GL_TRIAL_BALANCE_COMPILE"
 	actionViewTrialBalance    = "GL_TRIAL_BALANCE_VIEW"
+	// ACC-15 ValidateTrialBalance: records a reconciliation and can supersede the scope's earlier validated dataset.
+	actionValidateTrialBalance = "GL_TRIAL_BALANCE_VALIDATE"
+	// ACC-15 trialbalance.export: taking the whole dataset out of the system is its own permission, not implied by
+	// viewing it (negative path 3, unauthorized export).
+	actionExportTrialBalance = "GL_TRIAL_BALANCE_EXPORT"
 
 	// ACC-01 Chart of Accounts actions — deliberately their own action
 	// namespace (COA_*, not GL_*), since this is a separate authority per
@@ -285,6 +297,65 @@ type Handler struct {
 	// a reversal landing in the wrong period is exactly the bug worth a test.
 	// Nil means time.Now — see Handler.now.
 	clock func() time.Time
+
+	// currency is REF-02 (currency-registry-svc): an amount may carry at most its currency's minor units. See
+	// WithCurrencyUnits and amountsFitCurrency.
+	currency CurrencyUnits
+
+	// legacyPostings counts calls to the deprecated /v1/postings write routes; nil counts nothing.
+	legacyPostings LegacyPostingObserver
+}
+
+// CurrencyUnits is the REF-02 read the journal API needs: a currency's minor units in force at a date. Implemented by
+// *currency.Client.
+type CurrencyUnits interface {
+	MinorUnits(ctx context.Context, code string, asOf time.Time) (int, error)
+}
+
+// WithCurrencyUnits wires REF-02 for the journal-amount precision rule (ZS-DATA-001 §18: money is stored as
+// NUMERIC(38,12); "currency/business rules determine posting/display rounding"). Without it only the storage scale
+// (domain.AmountScale) bounds an amount.
+func (h *Handler) WithCurrencyUnits(c CurrencyUnits) *Handler {
+	h.currency = c
+	return h
+}
+
+// amountsFitCurrency refuses an amount with more decimals than its currency's minor units as of asOf (USD 2, JPY 0,
+// KWD 3): a USD 100.005 is not a USD amount, and the ledger no longer rounds it away. REF-02 not answering refuses
+// the journal (503), as the accounting kernel does: an amount is never accepted on an unconfirmed precision.
+func (h *Handler) amountsFitCurrency(w http.ResponseWriter, r *http.Request, currency string, asOf time.Time, amounts ...domain.Amount) bool {
+	if h.currency == nil {
+		return true
+	}
+	max := 0
+	for _, a := range amounts {
+		if s := a.Scale(); s > max {
+			max = s
+		}
+	}
+	if max == 0 {
+		return true // a whole amount fits every currency
+	}
+	units, err := h.currency.MinorUnits(r.Context(), currency, asOf)
+	if err != nil {
+		h.log.Error("currency registry unavailable — refusing the journal rather than guessing its precision", zap.String("currency", currency), zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "currency_registry_unavailable", "the currency's precision could not be confirmed")
+		return false
+	}
+	if max > units {
+		writeError(w, http.StatusBadRequest, "amount_precision_exceeded",
+			fmt.Sprintf("%s amounts have at most %d decimal place(s); an amount here has %d", currency, units, max))
+		return false
+	}
+	return true
+}
+
+func journalLineAmounts(lines []domain.CreateJournalLineInput) []domain.Amount {
+	out := make([]domain.Amount, 0, 2*len(lines))
+	for _, l := range lines {
+		out = append(out, l.DebitAmount, l.CreditAmount)
+	}
+	return out
 }
 
 func New(store Store, publisher Publisher, authz AuthZClient, closeClient close.Client, log *zap.Logger) *Handler {
@@ -392,6 +463,14 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/trial-balance", func(r chi.Router) {
 		r.Post("/compile", h.CompileTrialBalance)
 		r.Get("/{snapshot_id}", h.GetTrialBalance)
+		r.Post("/{snapshot_id}/validate", h.ValidateTrialBalance)
+		r.Get("/{snapshot_id}/metadata", h.GetTrialBalanceMetadata)
+		r.Get("/{snapshot_id}/export", h.ExportTrialBalance)
+	})
+	r.Route("/v1/shadow-ledger/equivalence-reports", func(r chi.Router) {
+		r.Post("/", h.CreateShadowEquivalenceReport)
+		r.Get("/", h.ListShadowEquivalenceReports)
+		r.Get("/{id}", h.GetShadowEquivalenceReport)
 	})
 	r.Route("/v1/chart-of-accounts", func(r chi.Router) {
 		r.Post("/", h.CreateAccount)
@@ -433,9 +512,10 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Get("/v1/certification-flags", h.ListCertificationFlags)
 	r.Post("/v1/certification-flags/{flag_id}/acknowledge", h.AcknowledgeCertificationFlag)
 	r.Route("/v1/postings", func(r chi.Router) {
-		r.Post("/events", h.PostAccountingEvent)
-		r.Post("/journals", h.PostApprovedJournal)
-		r.Post("/reversals", h.CreateReversalPosting)
+		// The legacy posting path: deprecated in favour of the accounting kernel, counted per caller (legacy_posting.go).
+		r.With(h.legacyPosting("events")).Post("/events", h.PostAccountingEvent)
+		r.With(h.legacyPosting("journals")).Post("/journals", h.PostApprovedJournal)
+		r.With(h.legacyPosting("reversals")).Post("/reversals", h.CreateReversalPosting)
 		r.Get("/by-source", h.GetPostingBySource)
 		r.Get("/verify-uniqueness", h.VerifyPostingUniqueness)
 		r.Get("/{execution_id}", h.GetPostingExecution)
@@ -482,6 +562,9 @@ func (h *Handler) createJournal(w http.ResponseWriter, r *http.Request, req doma
 			writeError(w, http.StatusBadRequest, "invalid_line", domain.ErrInvalidLine.Error())
 			return
 		}
+	}
+	if !h.amountsFitCurrency(w, r, req.CurrencyCode, req.PostingDate.Time, journalLineAmounts(req.Lines)...) {
+		return
 	}
 
 	principalID, ok := h.requirePrincipal(w, r)
@@ -936,7 +1019,7 @@ func (h *Handler) CompileTrialBalance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snap, err := h.store.CompileTrialBalance(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, principalID)
+	snap, err := h.store.CompileTrialBalance(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, strings.TrimSpace(req.BookID), principalID)
 	if err != nil {
 		h.log.Error("CompileTrialBalance: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
@@ -946,6 +1029,139 @@ func (h *Handler) CompileTrialBalance(w http.ResponseWriter, r *http.Request) {
 		snap.Lines = []domain.TrialBalanceLine{}
 	}
 	writeJSON(w, http.StatusCreated, snap)
+}
+
+// ── POST /v1/trial-balance/{snapshot_id}/validate ───────────────────────────
+
+// ValidateTrialBalance is ACC-15 ValidateTrialBalance. 200 with the VALIDATED dataset; 422 trial_balance_mismatch with
+// the recorded reconciliation when it does not agree with the ledger; 409 when it is superseded, a newer dataset of
+// the scope is already validated, or it predates the generation metadata.
+func (h *Handler) ValidateTrialBalance(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	snapshotID := chi.URLParam(r, "snapshot_id")
+	cur, err := h.store.GetTrialBalance(r.Context(), tenantID, snapshotID)
+	if !h.trialBalanceFound(w, err) {
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, cur.LegalEntityID, actionValidateTrialBalance); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	snap, err := h.store.ValidateTrialBalance(r.Context(), tenantID, snapshotID, principalID)
+	switch {
+	case errors.Is(err, domain.ErrTrialBalanceMismatch):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			"error": "trial_balance_mismatch", "message": domain.ErrTrialBalanceMismatch.Error(), "validation": snap.Validation,
+		})
+		return
+	case errors.Is(err, domain.ErrTrialBalanceSuperseded):
+		writeError(w, http.StatusConflict, "trial_balance_superseded", err.Error())
+		return
+	case errors.Is(err, domain.ErrTrialBalanceNewerValidated):
+		writeError(w, http.StatusConflict, "trial_balance_newer_validated", err.Error())
+		return
+	case errors.Is(err, domain.ErrTrialBalanceNotValidatable):
+		writeError(w, http.StatusConflict, "trial_balance_not_validatable", err.Error())
+		return
+	case !h.trialBalanceFound(w, err):
+		return
+	}
+	if snap.Lines == nil {
+		snap.Lines = []domain.TrialBalanceLine{}
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+// trialBalanceFound writes the not-found / unavailable answer for err and reports whether there was none.
+func (h *Handler) trialBalanceFound(w http.ResponseWriter, err error) bool {
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, domain.ErrTrialBalanceNotFound):
+		writeError(w, http.StatusNotFound, "trial_balance_not_found", "")
+	default:
+		h.log.Error("trial balance: store unavailable", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
+	}
+	return false
+}
+
+// ── GET /v1/trial-balance/{snapshot_id}/metadata ────────────────────────────
+
+// GetTrialBalanceMetadata is ACC-15 GetGenerationMetadata: scope, watermarks, totals, creator and lifecycle.
+func (h *Handler) GetTrialBalanceMetadata(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	md, err := h.store.GetTrialBalanceMetadata(r.Context(), tenantID, chi.URLParam(r, "snapshot_id"))
+	if !h.trialBalanceFound(w, err) {
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, md.Snapshot.LegalEntityID, actionViewTrialBalance); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, md)
+}
+
+// ── GET /v1/trial-balance/{snapshot_id}/export ──────────────────────────────
+
+// ExportTrialBalance is ACC-15 ExportTrialBalance: the dataset as CSV (account_code, debit_total, credit_total,
+// net_balance), with its identity, state and watermarks in response headers so a file is never separated from what it
+// is. It needs GL_TRIAL_BALANCE_EXPORT on the entity; viewing does not imply it.
+func (h *Handler) ExportTrialBalance(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	snap, err := h.store.GetTrialBalance(r.Context(), tenantID, chi.URLParam(r, "snapshot_id"))
+	if !h.trialBalanceFound(w, err) {
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, snap.LegalEntityID, actionExportTrialBalance); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	var b strings.Builder
+	cw := csv.NewWriter(&b)
+	_ = cw.Write([]string{"account_code", "debit_total", "credit_total", "net_balance"})
+	for _, l := range snap.Lines {
+		dr, cr := "", ""
+		if l.DebitTotal != nil {
+			dr = *l.DebitTotal
+		}
+		if l.CreditTotal != nil {
+			cr = *l.CreditTotal
+		}
+		_ = cw.Write([]string{l.AccountCode, dr, cr, l.NetBalance})
+	}
+	cw.Flush()
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"trial-balance-%s.csv\"", snap.TrialBalanceSnapshotID))
+	w.Header().Set("X-Trial-Balance-Id", snap.TrialBalanceSnapshotID)
+	w.Header().Set("X-Trial-Balance-Status", snap.Status)
+	w.Header().Set("X-Ledger-Watermark", strconv.FormatInt(snap.LedgerWatermark, 10))
+	if snap.LedgerEntryWatermark != nil {
+		w.Header().Set("X-Ledger-Entry-Watermark", strconv.FormatInt(*snap.LedgerEntryWatermark, 10))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
 }
 
 // ── GET /v1/trial-balance/{snapshot_id} ─────────────────────────────────────
@@ -2138,17 +2354,18 @@ func (h *Handler) ValidateJournal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Exact equality on exact minor units. Postgres sums the NUMERIC(18,2)
-	// columns and returns cents as bigint, so this compares integers — the
+	// Exact equality on exact decimals. Postgres sums the NUMERIC columns and
+	// SumLines returns the exact totals, so this compares values exactly — the
 	// same test written over two float64 sums would reject journals that
-	// balance perfectly well in decimal.
+	// balance perfectly well in decimal, and one over cents would accept
+	// journals that differ past the second decimal.
 	debitTotal, creditTotal, err := h.store.SumLines(r.Context(), header.TenantID, journalID)
 	if err != nil {
 		h.log.Error("ValidateJournal: failed to sum lines", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
 		return
 	}
-	if debitTotal != creditTotal {
+	if debitTotal.Rat().Cmp(creditTotal.Rat()) != 0 {
 		writeError(w, http.StatusUnprocessableEntity, "unbalanced_journal", domain.ErrUnbalancedJournal.Error())
 		return
 	}
@@ -2490,6 +2707,9 @@ func (h *Handler) AmendDraftJournal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_posting_date", domain.ErrPostingBeforeTransaction.Error())
 		return
 	}
+	if !h.amountsFitCurrency(w, r, req.CurrencyCode, req.PostingDate.Time, journalLineAmounts(req.Lines)...) {
+		return
+	}
 
 	header, _, err := h.store.GetJournal(r.Context(), journalID)
 	if err != nil {
@@ -2582,7 +2802,7 @@ func (h *Handler) SubmitJournal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
 		return
 	}
-	if debitTotal != creditTotal {
+	if debitTotal.Rat().Cmp(creditTotal.Rat()) != 0 {
 		writeError(w, http.StatusUnprocessableEntity, "unbalanced_journal", domain.ErrJournalUnbalancedAtSubmit.Error())
 		return
 	}
@@ -2673,7 +2893,9 @@ func computeApprovalFingerprint(h domain.JournalHeader, lines []domain.JournalLi
 	fmt.Fprintf(&b, "%s|%s|%s|%s|%s|%s|%s\n", h.LegalEntityID, h.FiscalPeriod, h.Description,
 		h.JournalType, h.TransactionDate.String(), h.PostingDate.String(), h.CurrencyCode)
 	for _, l := range lines {
-		fmt.Fprintf(&b, "%d:%s:%.2f:%.2f\n", l.LineNumber, l.AccountCode, l.DebitAmount, l.CreditAmount)
+		// Fixed(2) is byte-identical to the "%.2f" this used for every 2-decimal amount, so fingerprints already
+		// stored still match; an amount with more decimals keeps them instead of being rounded into a collision.
+		fmt.Fprintf(&b, "%d:%s:%s:%s\n", l.LineNumber, l.AccountCode, l.DebitAmount.Fixed(2), l.CreditAmount.Fixed(2))
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
@@ -2817,6 +3039,9 @@ func (h *Handler) RequestCorrection(w http.ResponseWriter, r *http.Request) {
 	}
 	if original.ApprovalStatus != domain.ApprovalStatusPosted {
 		writeError(w, http.StatusUnprocessableEntity, "correction_source_not_posted", domain.ErrCorrectionSourceNotPosted.Error())
+		return
+	}
+	if !h.amountsFitCurrency(w, r, original.CurrencyCode, original.PostingDate.Time, journalLineAmounts(req.Lines)...) {
 		return
 	}
 
@@ -3017,7 +3242,7 @@ func (h *Handler) commitJournal(ctx context.Context, header *domain.JournalHeade
 	if err != nil {
 		return err
 	}
-	if debitTotal != creditTotal {
+	if debitTotal.Rat().Cmp(creditTotal.Rat()) != 0 {
 		return domain.ErrUnbalancedJournal
 	}
 	if err := h.store.TransitionJournal(ctx, header.TenantID, header.JournalID,
@@ -3084,6 +3309,13 @@ func (h *Handler) PostAccountingEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.PostingDate.Before(req.DocumentDate.Time) {
 		writeError(w, http.StatusBadRequest, "invalid_posting_date", domain.ErrPostingBeforeTransaction.Error())
+		return
+	}
+	eventAmounts := make([]domain.Amount, 0, 2*len(req.Lines))
+	for _, l := range req.Lines {
+		eventAmounts = append(eventAmounts, l.DebitAmount, l.CreditAmount)
+	}
+	if !h.amountsFitCurrency(w, r, req.TransactionCurrency, req.PostingDate.Time, eventAmounts...) {
 		return
 	}
 	if len(req.Lines) == 0 {
@@ -3334,7 +3566,15 @@ func (h *Handler) postReplayedEvent(w http.ResponseWriter, r *http.Request, tena
 		}
 		return "", false
 	}
-	if err := h.closeClient.CheckPeriodOpen(ctx, tenantID, req.LegalEntityID, req.FiscalPeriod); err != nil {
+	// Dated, like the first attempt (PostAccountingEvent): an undated check cannot be resolved by the
+	// REF-05 gate, so under PERIOD_GATE_MODE=enforce it would refuse every replay.
+	replayPostingDate := req.PostingDate
+	if replayPostingDate.IsZero() {
+		replayPostingDate = req.DocumentDate
+	}
+	if err := h.closeClient.CheckPeriodOpenAt(ctx, tenantID, close.PeriodRef{
+		LegalEntityID: req.LegalEntityID, PeriodName: req.FiscalPeriod, PostingDate: replayPostingDate,
+	}); err != nil {
 		if errors.Is(err, domain.ErrSoftCloseOverrideRequired) {
 			if !h.checkSoftCloseOverride(w, r, req.OverrideSoftClose, req.SoftCloseOverrideReason, principalID, req.LegalEntityID) {
 				h.failExecution(ctx, tenantID, exec.ExecutionID, err)
@@ -3407,7 +3647,7 @@ func (h *Handler) adoptExistingJournal(w http.ResponseWriter, r *http.Request, t
 		if header.SoftCloseOverrideReason != nil {
 			softCloseOverrideReason = *header.SoftCloseOverrideReason
 		}
-		if err := h.closeClient.CheckPeriodOpen(ctx, header.TenantID, header.LegalEntityID, header.FiscalPeriod); err != nil {
+		if err := h.closeClient.CheckPeriodOpenAt(ctx, header.TenantID, periodRefOf(header)); err != nil {
 			switch {
 			case errors.Is(err, domain.ErrSoftCloseOverrideRequired) && softCloseOverrideReason != "":
 				if !h.checkSoftCloseOverride(w, r, true, softCloseOverrideReason, principalID, header.LegalEntityID) {
@@ -3472,6 +3712,23 @@ func (h *Handler) writePeriodErr(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, domain.ErrInvalidCloseJournalDesignation) {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_close_journal_designation", err.Error())
+		return
+	}
+	// REF-05 enforcement: definitive refusals are 412/409 (do not retry); "could not confirm" is 503.
+	if errors.Is(err, domain.ErrPeriodNotRegistered) {
+		writeError(w, http.StatusPreconditionFailed, "period_not_registered", err.Error())
+		return
+	}
+	if errors.Is(err, domain.ErrPeriodAmbiguous) {
+		writeError(w, http.StatusConflict, "period_ambiguous", err.Error())
+		return
+	}
+	if errors.Is(err, domain.ErrPostingDateRequired) {
+		writeError(w, http.StatusInternalServerError, "period_check_undated", err.Error())
+		return
+	}
+	if errors.Is(err, domain.ErrPeriodAuthorityUnavailable) {
+		writeError(w, http.StatusServiceUnavailable, "period_authority_unavailable", err.Error())
 		return
 	}
 	if errors.Is(err, domain.ErrAuthorizationDenied) || errors.Is(err, domain.ErrAuthorizationServiceUnavailable) {
@@ -4283,8 +4540,8 @@ func invalidJournalInput(req domain.CreateJournalRequest) (code, detail string) 
 	return "", ""
 }
 
-func exactlyOneNonZero(debit, credit float64) bool {
-	return (debit > 0 && credit == 0) || (credit > 0 && debit == 0)
+func exactlyOneNonZero(debit, credit domain.Amount) bool {
+	return (debit.Sign() > 0 && credit.IsZero()) || (credit.Sign() > 0 && debit.IsZero())
 }
 
 // mergeEvidenceRefs unions the body's evidence_refs with the §4 envelope's

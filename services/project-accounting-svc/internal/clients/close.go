@@ -59,8 +59,11 @@ func (c *Clients) CheckPeriodOpen(ctx context.Context, tenantID, legalEntityID, 
 	}
 	defer resp.Body.Close()
 
+	// financial-close-svc answers an unregistered period 200 UNREGISTERED, so a 404 means the call was misrouted:
+	// fail closed, never "assume open".
 	if resp.StatusCode == http.StatusNotFound {
-		return nil // period not registered with financial-close-svc — defaults to open
+		c.log.Error("financial-close-svc answered 404 for the period status — misrouted; failing closed")
+		return domain.ErrPeriodCheckUnavailable
 	}
 	if resp.StatusCode != http.StatusOK {
 		c.log.Error("unexpected status from financial-close-svc — failing closed", zap.Int("status", resp.StatusCode))
@@ -71,8 +74,17 @@ func (c *Clients) CheckPeriodOpen(ctx context.Context, tenantID, legalEntityID, 
 	if err := json.NewDecoder(resp.Body).Decode(&statusResp); err != nil {
 		return domain.ErrPeriodCheckUnavailable
 	}
-	if statusResp.CloseStatus == "LOCKED" || statusResp.CloseStatus == "CLOSED" {
+	// financial-close-svc serves the legacy close_status as OPEN (posting unrestricted) or LOCKED, and
+	// UNREGISTERED for a period it has no record of. Anything else is refused, never read as open.
+	switch statusResp.CloseStatus {
+	case "OPEN":
+		return nil
+	case "LOCKED", "CLOSED":
 		return domain.ErrPeriodLocked
+	case "UNREGISTERED":
+		return domain.ErrPeriodNotRegistered
+	default:
+		c.log.Error("unrecognized close_status from financial-close-svc — failing closed", zap.String("close_status", statusResp.CloseStatus))
+		return domain.ErrPeriodCheckUnavailable
 	}
-	return nil
 }

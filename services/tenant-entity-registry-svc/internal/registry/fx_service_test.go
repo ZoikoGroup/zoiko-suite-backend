@@ -26,6 +26,8 @@ type fxFake struct {
 	lastKnown  time.Time
 	lastSet    string
 	lastIngest domain.IngestFXObservationRequest
+	latest     map[string]string // "EUR/USD" -> market date of its latest approved rate
+	lastWindow [2]time.Time
 }
 
 func (f *fxFake) IngestFXObservation(_ context.Context, req domain.IngestFXObservationRequest, actor string) (*registry.FXIngestOutcome, error) {
@@ -43,6 +45,22 @@ func (f *fxFake) GetApprovedFXComponent(_ context.Context, base, quote string, _
 	}
 	return &domain.FXComponent{ObservationID: "obs-" + base + quote, BaseCurrency: base, QuoteCurrency: quote, Rate: r, SourceID: "src",
 		SetID: "set-1", SetVersion: 1, MarketDate: md.Format("2006-01-02")}, nil
+}
+
+// GetLatestApprovedFXComponent answers from latest: "EUR/USD" -> market date, inside the asked window only.
+func (f *fxFake) GetLatestApprovedFXComponent(_ context.Context, base, quote string, _ domain.FXRateType, onOrBefore, notBefore time.Time, set string) (*domain.FXComponent, error) {
+	f.calls++
+	f.lastSet, f.lastWindow = set, [2]time.Time{notBefore, onOrBefore}
+	day, ok := f.latest[base+"/"+quote]
+	if !ok {
+		return nil, nil
+	}
+	d, _ := domain.ParseDate(day)
+	if d.After(onOrBefore) || d.Before(notBefore) {
+		return nil, nil
+	}
+	return &domain.FXComponent{ObservationID: "obs-" + base + quote, BaseCurrency: base, QuoteCurrency: quote, Rate: f.rates[base+"/"+quote],
+		SourceID: "src", SetID: "set-1", SetVersion: 1, MarketDate: day}, nil
 }
 
 type fakeCurrency struct {
@@ -292,4 +310,33 @@ func TestFX_AStoreWithoutRatesIsUnavailable(t *testing.T) {
 	require.ErrorIs(t, err, registry.ErrServiceUnavailable)
 	_, err = bare.GetFXRateSet(tenantCtx("tenant-001"), "x")
 	require.ErrorIs(t, err, registry.ErrServiceUnavailable)
+}
+
+func TestFX_LatestRateIsDirectWithinTheStatedWindow(t *testing.T) {
+	svc, f := fxSvc(t, permitAllAuthZ{}, goodCurrencies())
+	f.latest = map[string]string{"EUR/USD": "2026-06-10", "USD/EUR": "2026-06-12"}
+	q := fxQ("EUR", "USD")
+	q.MarketDate = time.Date(2026, 6, 12, 0, 0, 0, 0, time.UTC)
+
+	r, err := svc.GetLatestFXRate(tenantCtx("tenant-001"), q, 3)
+	require.NoError(t, err)
+	assert.Equal(t, "2026-06-10", r.MarketDate, "the rate's own market date is returned, not the date asked")
+	assert.Equal(t, domain.FXDirect, r.Method)
+	assert.Equal(t, [2]time.Time{q.MarketDate.AddDate(0, 0, -3), q.MarketDate}, f.lastWindow)
+	assert.Equal(t, "DEFAULT", f.lastSet)
+
+	// Outside the window: missing, never an older rate.
+	_, err = svc.GetLatestFXRate(tenantCtx("tenant-001"), q, 1)
+	require.ErrorIs(t, err, registry.ErrRateMissing)
+	// Direct only: the inverse pair exists, and is not used.
+	_, err = svc.GetLatestFXRate(tenantCtx("tenant-001"), fxQ("EUR", "CHF"), 5)
+	require.ErrorIs(t, err, registry.ErrRateMissing)
+
+	for name, n := range map[string]int{"negative": -1, "too long": registry.MaxLatestWindowDays + 1} {
+		_, err := svc.GetLatestFXRate(tenantCtx("tenant-001"), q, n)
+		assert.ErrorIs(t, err, registry.ErrInvalidInput, name)
+	}
+	q.KnownAt = time.Now()
+	_, err = svc.GetLatestFXRate(tenantCtx("tenant-001"), q, 3)
+	assert.ErrorIs(t, err, registry.ErrInvalidInput, "known_at belongs to the historical query")
 }

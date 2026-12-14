@@ -3373,6 +3373,33 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "404": { description: "FX_RATE_MISSING: no approved rate", content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } } }
 
+  /v1/fx/rates:latest:
+    get:
+      operationId: getLatestFxRate
+      summary: REF-03 GetRate within a stated window - the latest approved direct rate on or before market_date
+      description: |
+        For a consumer whose rate policy accepts a rate up to max_age_days old (e.g. general-ledger-svc's SPOT_ON_DATE,
+        3 days): the approved direct rate of the pair and type whose market date is the latest on or before market_date
+        and no earlier than market_date - max_age_days, from the rate sets live now. The returned market_date is the
+        rate's own. Like GetRate, nothing is inverted, crossed or substituted, and the window is the caller's stated
+        policy and is required: there is no default and no silent fallback.
+      tags: [FX]
+      security:
+        - bearerAuth: []
+      parameters:
+        - { name: base, in: query, required: true, schema: { type: string, minLength: 3, maxLength: 3 } }
+        - { name: quote, in: query, required: true, schema: { type: string, minLength: 3, maxLength: 3 } }
+        - { name: rate_type, in: query, required: true, schema: { $ref: "#/components/schemas/FXRateType" } }
+        - { name: market_date, in: query, required: true, schema: { type: string, format: date }, description: "The latest market date accepted." }
+        - { name: max_age_days, in: query, required: true, schema: { type: integer, minimum: 0, maximum: 366 }, description: "How many days before market_date a rate may be dated. 0 = that date only." }
+        - { name: set_name, in: query, schema: { type: string, default: DEFAULT } }
+      responses:
+        "200":
+          description: The latest approved rate in the window, with its own market date and component
+          content: { application/json: { schema: { $ref: "#/components/schemas/FXRate" } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { description: "FX_RATE_MISSING: no approved rate in the window", content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } } }
+
   /v1/fx/rates:history:
     get:
       operationId: getFxHistoricalRate

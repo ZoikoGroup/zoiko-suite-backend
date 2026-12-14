@@ -363,6 +363,39 @@ func (s *PgStore) ApproveTolerancePolicy(ctx context.Context, tenantID, legalEnt
 	return &out, nil
 }
 
+// ResolveTolerancePolicy (XC-10) returns the policy in effect for the entity
+// and metric as of asOf ("" = this database's current date) and the date it
+// resolved for: the latest APPROVED policy whose effective date has arrived,
+// by effective date and then version. A pending policy, or one not yet
+// effective, never resolves. Whether it permits a given context is the
+// caller's decision (the handler), because the answer to "what is in effect"
+// must not change with who is asking.
+func (s *PgStore) ResolveTolerancePolicy(ctx context.Context, tenantID, legalEntityID, metric, asOf string) (*domain.TolerancePolicy, string, error) {
+	var arg any
+	if asOf != "" {
+		arg = asOf
+	}
+	var out domain.TolerancePolicy
+	var resolvedAsOf string
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT to_char(COALESCE($1::date, CURRENT_DATE), 'YYYY-MM-DD')`, arg).Scan(&resolvedAsOf); err != nil {
+			return err
+		}
+		err := scanTol(tx.QueryRow(ctx, `SELECT `+tolColumns+` FROM tolerance_policies
+			WHERE tenant_id = $1 AND legal_entity_id = $2 AND metric = $3
+			  AND approved_by IS NOT NULL AND effective_from <= $4::date
+			ORDER BY effective_from DESC, tolerance_version DESC LIMIT 1`, tenantID, legalEntityID, metric, resolvedAsOf), &out)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrToleranceNotResolved
+		}
+		return err
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return &out, resolvedAsOf, nil
+}
+
 func (s *PgStore) ListTolerancePolicies(ctx context.Context, tenantID, legalEntityID, metric string) ([]domain.TolerancePolicy, error) {
 	var out []domain.TolerancePolicy
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {

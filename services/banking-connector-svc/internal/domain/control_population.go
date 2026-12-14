@@ -9,6 +9,9 @@ import "errors"
 const (
 	PopulationBankTransactions = "bank-transactions"
 	PopulationBankStatements   = "bank-statements"
+	// PopulationBankStatementLines: one record per BNK-03 statement line,
+	// the BANK side bank-reconciliation-svc freezes (BR-11b).
+	PopulationBankStatementLines = "bank-statement-lines"
 
 	// ControlPopulationMaxRecords is the contract's hard cap. Above it the
 	// source answers 422, never a truncated page.
@@ -27,7 +30,11 @@ type ControlPopulationQuery struct {
 	LegalEntityID string
 	// PeriodEnd is the inclusive last day (YYYY-MM-DD) of the period month,
 	// or "" for no date cut-off.
-	PeriodEnd     string
+	PeriodEnd string
+	// DateFrom / DateTo: optional inclusive window (YYYY-MM-DD, "" =
+	// unbounded) over each population's own date, with PeriodEnd (BR-11b).
+	DateFrom      string
+	DateTo        string
 	BankAccountID string
 	// AfterRecordID is the keyset position (exclusive); "" for the first page.
 	AfterRecordID string

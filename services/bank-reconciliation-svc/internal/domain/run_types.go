@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"time"
+
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 )
 
 // ReconciliationRunStatus is the lifecycle of a reconciliation run.
@@ -23,28 +25,32 @@ const (
 )
 
 type ReconciliationRun struct {
-	RunID                  string                  `json:"run_id"`
-	TenantID               string                  `json:"tenant_id"`
-	LegalEntityID          string                  `json:"legal_entity_id"`
-	BankAccountID          string                  `json:"bank_account_id"`
-	StatementDate          string                  `json:"statement_date"`
-	Status                 ReconciliationRunStatus `json:"status"`
-	PolicyID               *string                 `json:"policy_id,omitempty"`
-	PolicyVersion          *int                    `json:"policy_version,omitempty"`
-	MaxUnmatchedCount      int                     `json:"max_unmatched_count"`
-	MaxUnmatchedPct        float64                 `json:"max_unmatched_pct"`
-	MaxUnresolvedAmount    float64                 `json:"max_unresolved_amount"`
-	PolicyCurrency         string                  `json:"policy_currency,omitempty"`
-	PopulationID           *string                 `json:"population_id,omitempty"`
-	PopulationVersion      int                     `json:"population_version"`
-	CertifiedByPrincipalID *string                 `json:"certified_by_principal_id,omitempty"`
-	CertifiedAt            *time.Time              `json:"certified_at,omitempty"`
-	SupersededByRunID      *string                 `json:"superseded_by_run_id,omitempty"`
-	PriorRunID             *string                 `json:"prior_run_id,omitempty"`
-	CreatedByPrincipalID   string                  `json:"created_by_principal_id"`
-	CreatedAt              time.Time               `json:"created_at"`
-	UpdatedAt              time.Time               `json:"updated_at"`
-	CorrelationID          string                  `json:"correlation_id"`
+	RunID               string                  `json:"run_id"`
+	TenantID            string                  `json:"tenant_id"`
+	LegalEntityID       string                  `json:"legal_entity_id"`
+	BankAccountID       string                  `json:"bank_account_id"`
+	StatementDate       string                  `json:"statement_date"`
+	Status              ReconciliationRunStatus `json:"status"`
+	PolicyID            *string                 `json:"policy_id,omitempty"`
+	PolicyVersion       *int                    `json:"policy_version,omitempty"`
+	MaxUnmatchedCount   int                     `json:"max_unmatched_count"`
+	MaxUnmatchedPct     exact.Decimal           `json:"max_unmatched_pct"`
+	MaxUnresolvedAmount exact.Decimal           `json:"max_unresolved_amount"`
+	PolicyCurrency      string                  `json:"policy_currency,omitempty"`
+	// GLCashAccountCode is the general-ledger cash account this bank account
+	// posts to, read for the BOOK side at freeze (BR-02a). Set on start, or
+	// derived at freeze from the statement lines (which must agree).
+	GLCashAccountCode      *string    `json:"gl_cash_account_code,omitempty"`
+	PopulationID           *string    `json:"population_id,omitempty"`
+	PopulationVersion      int        `json:"population_version"`
+	CertifiedByPrincipalID *string    `json:"certified_by_principal_id,omitempty"`
+	CertifiedAt            *time.Time `json:"certified_at,omitempty"`
+	SupersededByRunID      *string    `json:"superseded_by_run_id,omitempty"`
+	PriorRunID             *string    `json:"prior_run_id,omitempty"`
+	CreatedByPrincipalID   string     `json:"created_by_principal_id"`
+	CreatedAt              time.Time  `json:"created_at"`
+	UpdatedAt              time.Time  `json:"updated_at"`
+	CorrelationID          string     `json:"correlation_id"`
 }
 
 type StartRunRequest struct {
@@ -53,84 +59,197 @@ type StartRunRequest struct {
 	BankAccountID string `json:"bank_account_id"`
 	StatementDate string `json:"statement_date"`
 	CorrelationID string `json:"correlation_id"`
+	// GLCashAccountCode is optional; without it the freeze derives the cash
+	// account from the statement lines and refuses if there are none.
+	GLCashAccountCode string `json:"gl_cash_account_code,omitempty"`
 }
 
 type ReconciliationPolicy struct {
-	PolicyID             string    `json:"policy_id"`
-	TenantID             string    `json:"tenant_id"`
-	LegalEntityID        string    `json:"legal_entity_id"`
-	PolicyVersion        int       `json:"policy_version"`
-	MaxUnmatchedCount    int       `json:"max_unmatched_count"`
-	MaxUnmatchedPct      float64   `json:"max_unmatched_pct"`
-	MaxUnresolvedAmount  float64   `json:"max_unresolved_amount"`
-	Currency             string    `json:"currency"`
-	Rationale            string    `json:"rationale"`
-	EffectiveFrom        string    `json:"effective_from"`
-	EffectiveTo          *string   `json:"effective_to,omitempty"`
-	CreatedByPrincipalID string    `json:"created_by_principal_id"`
-	CreatedAt            time.Time `json:"created_at"`
+	PolicyID             string        `json:"policy_id"`
+	TenantID             string        `json:"tenant_id"`
+	LegalEntityID        string        `json:"legal_entity_id"`
+	PolicyVersion        int           `json:"policy_version"`
+	MaxUnmatchedCount    int           `json:"max_unmatched_count"`
+	MaxUnmatchedPct      exact.Decimal `json:"max_unmatched_pct"`
+	MaxUnresolvedAmount  exact.Decimal `json:"max_unresolved_amount"`
+	Currency             string        `json:"currency"`
+	Rationale            string        `json:"rationale"`
+	EffectiveFrom        string        `json:"effective_from"`
+	EffectiveTo          *string       `json:"effective_to,omitempty"`
+	CreatedByPrincipalID string        `json:"created_by_principal_id"`
+	CreatedAt            time.Time     `json:"created_at"`
 }
 
 type CreatePolicyRequest struct {
-	TenantID            string  `json:"tenant_id"`
-	LegalEntityID       string  `json:"legal_entity_id"`
-	MaxUnmatchedCount   int     `json:"max_unmatched_count"`
-	MaxUnmatchedPct     float64 `json:"max_unmatched_pct"`
-	MaxUnresolvedAmount float64 `json:"max_unresolved_amount"`
-	Currency            string  `json:"currency"`
-	Rationale           string  `json:"rationale"`
-	EffectiveFrom       string  `json:"effective_from"`
-	CorrelationID       string  `json:"correlation_id"`
+	TenantID            string        `json:"tenant_id"`
+	LegalEntityID       string        `json:"legal_entity_id"`
+	MaxUnmatchedCount   int           `json:"max_unmatched_count"`
+	MaxUnmatchedPct     exact.Decimal `json:"max_unmatched_pct"`
+	MaxUnresolvedAmount exact.Decimal `json:"max_unresolved_amount"`
+	Currency            string        `json:"currency"`
+	Rationale           string        `json:"rationale"`
+	EffectiveFrom       string        `json:"effective_from"`
+	CorrelationID       string        `json:"correlation_id"`
 }
 
 type ReconciliationPopulation struct {
-	PopulationID        string     `json:"population_id"`
-	RunID               string     `json:"run_id"`
-	TenantID            string     `json:"tenant_id"`
-	LegalEntityID       string     `json:"legal_entity_id"`
-	BankAccountID       string     `json:"bank_account_id"`
-	StatementDate       string     `json:"statement_date"`
-	SnapshotVersion     int        `json:"snapshot_version"`
-	LineCount           int        `json:"line_count"`
-	TotalAmountCents    int64      `json:"total_amount_cents"`
-	BankPopulationHash  string     `json:"bank_population_hash"`
-	FrozenAt            time.Time  `json:"frozen_at"`
-	FrozenByPrincipalID string     `json:"frozen_by_principal_id"`
-	SourceWatermark     *time.Time `json:"source_watermark,omitempty"`
-	PolicyID            *string    `json:"policy_id,omitempty"`
-	CorrelationID       string     `json:"correlation_id"`
+	PopulationID    string `json:"population_id"`
+	RunID           string `json:"run_id"`
+	TenantID        string `json:"tenant_id"`
+	LegalEntityID   string `json:"legal_entity_id"`
+	BankAccountID   string `json:"bank_account_id"`
+	StatementDate   string `json:"statement_date"`
+	SnapshotVersion int    `json:"snapshot_version"`
+	LineCount       int    `json:"line_count"`
+	// TotalAmount is the exact sum of the frozen lines (BR-01). TotalAmountCents
+	// is the legacy field: exact (never rounded) when every line has at most two
+	// decimal places, null otherwise. Populations frozen before BR-01 have only
+	// TotalAmountCents.
+	TotalAmount        *exact.Decimal `json:"total_amount,omitempty"`
+	TotalAmountCents   *int64         `json:"total_amount_cents"`
+	BankPopulationHash string         `json:"bank_population_hash"`
+	// HashVersion names the recipe BankPopulationHash was computed with, so it
+	// can be reproduced: 1 = HashPopulationLinesV1 (cents), 2 = HashPopulationLines.
+	HashVersion int `json:"hash_version"`
+	// PopulationSides is 2 when the BOOK side was frozen with the bank side
+	// (BR-02a), 1 for a bank-only population frozen before it. A one-sided
+	// population can't be certified; the run must be reperformed.
+	PopulationSides     int            `json:"population_sides"`
+	BookCashAccountCode *string        `json:"book_cash_account_code,omitempty"`
+	BookLineCount       *int           `json:"book_line_count,omitempty"`
+	BookTotalAmount     *exact.Decimal `json:"book_total_amount,omitempty"`
+	BookPopulationHash  *string        `json:"book_population_hash,omitempty"`
+	BookWatermark       *string        `json:"book_watermark,omitempty"`
+	BookSource          *string        `json:"book_source,omitempty"`
+
+	// BR-11b: where the BANK side came from. BankSource is "legacy" (this
+	// service's own register) or "BNK-03" (banking-connector-svc's accepted
+	// statement, with its id, watermark, the exact reads and any statement in
+	// the window deliberately excluded).
+	BankSource             string             `json:"bank_source"`
+	BankStatementID        *string            `json:"bank_statement_id,omitempty"`
+	BankSourceWatermark    *string            `json:"bank_source_watermark,omitempty"`
+	BankSourceQuery        *string            `json:"bank_source_query,omitempty"`
+	BankExcludedStatements ExcludedStatements `json:"bank_excluded_statements"`
+	FrozenAt               time.Time          `json:"frozen_at"`
+	FrozenByPrincipalID    string             `json:"frozen_by_principal_id"`
+	SourceWatermark        *time.Time         `json:"source_watermark,omitempty"`
+	PolicyID               *string            `json:"policy_id,omitempty"`
+	CorrelationID          string             `json:"correlation_id"`
 }
 
 type PopulationLineItem struct {
-	PopulationID    string     `json:"population_id"`
-	TenantID        string     `json:"tenant_id"`
-	StatementLineID string     `json:"statement_line_id"`
-	SourceSystem    string     `json:"source_system"`
-	SourceRecordID  string     `json:"source_record_id"`
-	TransactionDate time.Time  `json:"transaction_date"`
-	AmountCents     int64      `json:"amount_cents"`
-	Currency        string     `json:"currency"`
-	BankReference   string     `json:"bank_reference"`
-	LineStatus      string     `json:"line_status"`
-	Included        bool       `json:"included"`
-	RowHash         string     `json:"row_hash"`
-	SourceWatermark *time.Time `json:"source_watermark,omitempty"`
+	PopulationID    string    `json:"population_id"`
+	TenantID        string    `json:"tenant_id"`
+	StatementLineID string    `json:"statement_line_id"`
+	SourceSystem    string    `json:"source_system"`
+	SourceRecordID  string    `json:"source_record_id"`
+	TransactionDate time.Time `json:"transaction_date"`
+	// Amount is exact (BR-01); nil only on lines frozen before BR-01.
+	// AmountCents is legacy: exact when Amount has at most two decimals, else null.
+	Amount          *exact.Decimal `json:"amount,omitempty"`
+	AmountCents     *int64         `json:"amount_cents"`
+	Currency        string         `json:"currency"`
+	BankReference   string         `json:"bank_reference"`
+	LineStatus      string         `json:"line_status"`
+	Included        bool           `json:"included"`
+	RowHash         string         `json:"row_hash"`
+	SourceWatermark *time.Time     `json:"source_watermark,omitempty"`
 }
 
-// HashPopulationLines computes a deterministic SHA-256 hash over the population.
-// Items are sorted by statement_line_id before hashing to ensure
-// canonical order regardless of insertion order.
+// BookItem is one frozen general-ledger posting on the run's cash account in
+// the statement window (BR-02a): one general-ledger-svc journal line, signed
+// like a statement line (positive = money into the account).
+type BookItem struct {
+	RecordID        string        `json:"record_id"` // journal_line_id
+	JournalID       string        `json:"journal_id"`
+	Reference       string        `json:"reference"`
+	AccountCode     string        `json:"account_code"`
+	Amount          exact.Decimal `json:"amount"`
+	Currency        string        `json:"currency"`
+	TransactionDate string        `json:"transaction_date"` // YYYY-MM-DD
+}
+
+// BookPopulation is the BOOK side as read from general-ledger-svc: its items,
+// the source's watermark for that exact query, and the query itself (Source)
+// so the population can be re-read and reproduced.
+type BookPopulation struct {
+	CashAccountCode string
+	Source          string
+	Watermark       string
+	Items           []BookItem
+	// Balance is the cash account's balance at the statement date (BR-02b),
+	// required when the bank side comes from BNK-03 (the balance proof's book
+	// figure); nil in legacy mode, where there are no statement balances.
+	Balance *BookBalance
+}
+
+// BookItemRowHash is one item's evidence hash: every field that identifies
+// and values the posting, the amount as exact canonical text.
+func BookItemRowHash(it BookItem) string {
+	h := sha256.Sum256([]byte(bookItemFields(it)))
+	return hex.EncodeToString(h[:])
+}
+
+func bookItemFields(it BookItem) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s", it.RecordID, it.JournalID, it.Reference, it.AccountCode,
+		it.Amount.String(), it.Currency, it.TransactionDate)
+}
+
+// HashBookItems is the BOOK side's population hash: SHA-256 over every item
+// in record_id order ("<record_id>:<fields>" plus a newline each), so it is
+// independent of the order the source returned them in and reproducible from
+// the stored rows.
+func HashBookItems(items []BookItem) string {
+	sorted := append([]BookItem(nil), items...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].RecordID < sorted[j].RecordID })
+	h := sha256.New()
+	for _, it := range sorted {
+		fmt.Fprintf(h, "%s:%s\n", it.RecordID, bookItemFields(it))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// PopulationHashVersion is the recipe HashPopulationLines implements, recorded
+// on every population frozen with it.
+const PopulationHashVersion = 2
+
+// HashPopulationLines computes a deterministic SHA-256 hash over the
+// population (recipe version 2). Each line contributes its exact canonical
+// amount (exact.Decimal.String()), so a 3-decimal amount is hashed with every
+// digit and nothing passes through float64. Items are sorted by
+// statement_line_id so insertion order doesn't matter.
 func HashPopulationLines(items []PopulationLineItem) string {
+	return hashPopulation(items, func(item PopulationLineItem) string {
+		amount := "0"
+		if item.Amount != nil {
+			amount = item.Amount.String()
+		}
+		return fmt.Sprintf("%s|%s|%s|%s|%v", item.SourceRecordID, amount, item.Currency, item.LineStatus, item.Included)
+	})
+}
+
+// HashPopulationLinesV1 is the recipe used before BR-01 (hash_version 1),
+// kept so a population frozen then can still be reproduced from its stored
+// amount_cents. Never use it for a new population.
+func HashPopulationLinesV1(items []PopulationLineItem) string {
+	return hashPopulation(items, func(item PopulationLineItem) string {
+		var cents int64
+		if item.AmountCents != nil {
+			cents = *item.AmountCents
+		}
+		return fmt.Sprintf("%s|%d|%s|%s|%v", item.SourceRecordID, cents, item.Currency, item.LineStatus, item.Included)
+	})
+}
+
+func hashPopulation(items []PopulationLineItem, fields func(PopulationLineItem) string) string {
 	type hashItem struct {
 		id     string
 		fields string
 	}
 	hs := make([]hashItem, len(items))
 	for i, item := range items {
-		hs[i] = hashItem{
-			id:     item.StatementLineID,
-			fields: fmt.Sprintf("%s|%d|%s|%s|%v", item.SourceRecordID, item.AmountCents, item.Currency, item.LineStatus, item.Included),
-		}
+		hs[i] = hashItem{id: item.StatementLineID, fields: fields(item)}
 	}
 	sort.Slice(hs, func(i, j int) bool { return hs[i].id < hs[j].id })
 	h := sha256.New()
@@ -202,6 +321,27 @@ var (
 	ErrPolicyWouldWidenActiveRun   = errorString("policy cannot be widened while a reconciliation run is active")
 	ErrPopulationNotFound          = errorString("population snapshot not found")
 	ErrMaterialResidualBlocked     = errorString("material unmatched residual exceeds policy threshold")
+
+	// BR-02a, the BOOK side.
+	// ErrCashAccountConflict: the run's statement lines don't agree on one GL
+	// cash account (or disagree with the account the run was started with),
+	// so there is no single book side to reconcile against.
+	ErrCashAccountConflict = errorString("the run's statement lines do not agree on one gl_cash_account_code")
+	// ErrRunCashAccountUnknown: neither the run nor any statement line names
+	// the GL cash account, so the book side can't be read.
+	ErrRunCashAccountUnknown = errorString("the run has no gl_cash_account_code and no statement line names one; start the run with gl_cash_account_code")
+	// ErrBookPopulationRequired: the population was frozen before the book
+	// side existed (bank only). It can't be certified; reperform the run.
+	ErrBookPopulationRequired = errorString("the population was frozen without its book side; reperform the run to freeze both sides")
+	// ErrBookSourceUnavailable / ErrBookSourceInconsistent: general-ledger-svc
+	// could not be read, or answered with a population that can't be trusted
+	// (no watermark, a watermark or totals that changed mid-read, totals that
+	// don't tie to the records). Freezing fails closed on either.
+	ErrBookSourceUnavailable  = errorString("general-ledger-svc book population unavailable")
+	ErrBookSourceInconsistent = errorString("general-ledger-svc book population is inconsistent")
+	// ErrBookSourceForbidden: general-ledger-svc refused the principal who is
+	// freezing the run. They need GL_CONTROL_POPULATION_READ on the entity.
+	ErrBookSourceForbidden = errorString("general-ledger-svc refused the book population read: the principal needs GL_CONTROL_POPULATION_READ for this legal entity")
 	// ErrRunSelfCertificationForbidden is the run-level SoD rule: a
 	// principal who prepared the run — created it, froze its population,
 	// proposed or performed a match in it, or reperformed it — cannot also

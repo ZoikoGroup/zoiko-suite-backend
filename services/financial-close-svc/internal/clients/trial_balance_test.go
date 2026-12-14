@@ -22,9 +22,10 @@ import (
 )
 
 type journal struct {
-	JournalID    string `json:"journal_id"`
-	Status       string `json:"status"`
-	FiscalPeriod string `json:"fiscal_period"`
+	JournalID      string `json:"journal_id"`
+	Status         string `json:"status"`
+	FiscalPeriod   string `json:"fiscal_period"`
+	ApprovalStatus string `json:"approval_status,omitempty"`
 }
 
 type line struct {
@@ -161,6 +162,42 @@ func TestCompileTrialBalance_ServerError_ReturnsErrGLServiceUnavailable(t *testi
 	_, err := newClients(t, srv.URL).CompileTrialBalance(t.Context(), "tenant-1", "le-1", "2026-01", "principal-1")
 	if !errors.Is(err, domain.ErrGLServiceUnavailable) {
 		t.Fatalf("expected ErrGLServiceUnavailable, got %v", err)
+	}
+}
+
+// A refusal is not an outage: it must not be reported as "general-ledger-svc unavailable".
+func TestCompileTrialBalance_Forbidden_ReturnsErrGLAccessDenied(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	_, err := newClients(t, srv.URL).CompileTrialBalance(t.Context(), "tenant-1", "le-1", "2026-01", "principal-1")
+	if !errors.Is(err, domain.ErrGLAccessDenied) {
+		t.Fatalf("expected ErrGLAccessDenied, got %v", err)
+	}
+}
+
+// GL keeps a withdrawn or rejected draft at status PENDING; it will never post, so it must not
+// block the close. A draft still awaiting approval does.
+func TestGetUnpostedJournalsCount_IgnoresWithdrawnAndRejectedDrafts(t *testing.T) {
+	f := &fakeLedger{
+		journals: map[string]journal{
+			"j-wait": {JournalID: "j-wait", Status: "PENDING", FiscalPeriod: "2026-01", ApprovalStatus: "PENDING_APPROVAL"},
+			"j-wd":   {JournalID: "j-wd", Status: "PENDING", FiscalPeriod: "2026-01", ApprovalStatus: "CANCELLED"},
+			"j-rej":  {JournalID: "j-rej", Status: "PENDING", FiscalPeriod: "2026-01", ApprovalStatus: "REJECTED"},
+		},
+		lines: map[string][]line{},
+	}
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+
+	count, err := newClients(t, srv.URL).GetUnpostedJournalsCount(t.Context(), "tenant-1", "le-1", "2026-01")
+	if err != nil {
+		t.Fatalf("GetUnpostedJournalsCount: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("count = %d, want 1 (only the draft awaiting approval)", count)
 	}
 }
 

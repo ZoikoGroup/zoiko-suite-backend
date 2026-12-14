@@ -473,10 +473,10 @@ func (s *PgStore) CreateCloseEvidence(ctx context.Context, evidence *domain.Clos
 		_, err := tx.Exec(ctx, `
 			INSERT INTO close_evidences (
 				evidence_id, tenant_id, fiscal_period_id, trial_balance_hash, signature, generated_at,
-				reliance_manifest, reliance_hash, reliance_signature
-			) VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), NULLIF($8, ''), NULLIF($9, ''))
+				reliance_manifest, reliance_hash, reliance_signature, signing_key_id
+			) VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), NULLIF($8, ''), NULLIF($9, ''), NULLIF($10, ''))
 		`, evidence.EvidenceID, tenantID, evidence.FiscalPeriodID, evidence.TrialBalanceHash, evidence.Signature, evidence.GeneratedAt,
-			evidence.RelianceManifest, evidence.RelianceHash, evidence.RelianceSignature)
+			evidence.RelianceManifest, evidence.RelianceHash, evidence.RelianceSignature, evidence.SigningKeyID)
 		if err != nil {
 			return err
 		}
@@ -2526,7 +2526,7 @@ const financialSnapshotColumns = `
 	snapshot_id, tenant_id, legal_entity_id, purpose, content, source_references,
 	content_hash, signature, has_unresolved_exceptions, status, superseded_by_snapshot_id,
 	created_at, created_by_principal_id, sealed_at, certified_at, certified_by_principal_id,
-	certification_reason, superseded_at`
+	certification_reason, superseded_at, signing_key_id`
 
 func scanFinancialSnapshot(row pgx.Row) (*domain.FinancialSnapshot, error) {
 	var s domain.FinancialSnapshot
@@ -2534,7 +2534,7 @@ func scanFinancialSnapshot(row pgx.Row) (*domain.FinancialSnapshot, error) {
 		&s.SnapshotID, &s.TenantID, &s.LegalEntityID, &s.Purpose, &s.Content, &s.SourceReferences,
 		&s.ContentHash, &s.Signature, &s.HasUnresolvedExceptions, &s.Status, &s.SupersededBySnapshotID,
 		&s.CreatedAt, &s.CreatedByPrincipalID, &s.SealedAt, &s.CertifiedAt, &s.CertifiedByPrincipalID,
-		&s.CertificationReason, &s.SupersededAt,
+		&s.CertificationReason, &s.SupersededAt, &s.SigningKeyID,
 	); err != nil {
 		return nil, err
 	}
@@ -2579,16 +2579,16 @@ func (s *PgStore) GetFinancialSnapshot(ctx context.Context, snapshotID string) (
 	return snap, nil
 }
 
-func (s *PgStore) SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature string, at time.Time) error {
+func (s *PgStore) SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID string, at time.Time) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
-			UPDATE financial_snapshots SET status = $1, content_hash = $2, signature = $3, sealed_at = $4
+			UPDATE financial_snapshots SET status = $1, content_hash = $2, signature = $3, sealed_at = $4, signing_key_id = NULLIF($7, '')
 			WHERE snapshot_id = $5 AND status = $6
-		`, domain.SnapshotStatusSealed, contentHash, signature, at, snapshotID, domain.SnapshotStatusDraft)
+		`, domain.SnapshotStatusSealed, contentHash, signature, at, snapshotID, domain.SnapshotStatusDraft, signingKeyID)
 		if err != nil {
 			return mapPgError(err)
 		}
@@ -3189,7 +3189,7 @@ func (s *PgStore) ListCloseEvidence(ctx context.Context, fiscalPeriodID string) 
 		rows, err := tx.Query(ctx, `
 			SELECT evidence_id::text, tenant_id, fiscal_period_id::text, trial_balance_hash, signature,
 			       generated_at, COALESCE(reliance_manifest, ''), COALESCE(reliance_hash, ''),
-			       COALESCE(reliance_signature, '')
+			       COALESCE(reliance_signature, ''), COALESCE(signing_key_id, '')
 			  FROM close_evidences
 			 WHERE tenant_id = $1 AND fiscal_period_id::text = $2
 			 ORDER BY generated_at, evidence_id`, tenantID, fiscalPeriodID)
@@ -3200,7 +3200,7 @@ func (s *PgStore) ListCloseEvidence(ctx context.Context, fiscalPeriodID string) 
 		for rows.Next() {
 			var e domain.CloseEvidence
 			if err := rows.Scan(&e.EvidenceID, &e.TenantID, &e.FiscalPeriodID, &e.TrialBalanceHash, &e.Signature,
-				&e.GeneratedAt, &e.RelianceManifest, &e.RelianceHash, &e.RelianceSignature); err != nil {
+				&e.GeneratedAt, &e.RelianceManifest, &e.RelianceHash, &e.RelianceSignature, &e.SigningKeyID); err != nil {
 				return err
 			}
 			out = append(out, e)

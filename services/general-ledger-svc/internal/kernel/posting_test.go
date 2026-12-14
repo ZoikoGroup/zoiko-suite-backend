@@ -33,11 +33,11 @@ func TestCheckBalanced(t *testing.T) {
 }
 
 func TestCheckLedgerPrecision(t *testing.T) {
-	ok := &Proposal{Lines: []ProposalLine{{LineNo: 1, AmountFunctional: "120.00"}, {LineNo: 2, AmountFunctional: "7"}, {LineNo: 3, AmountFunctional: "0.500"}}}
+	ok := &Proposal{Lines: []ProposalLine{{LineNo: 1, AmountFunctional: "120.00"}, {LineNo: 2, AmountFunctional: "7"}, {LineNo: 3, AmountFunctional: "0.500"}, {LineNo: 4, AmountFunctional: "1.005"}}} // KWD has three decimals
 	if err := checkLedgerPrecision(ok); err != nil {
 		t.Fatalf("trailing zeros are not precision: %v", err)
 	}
-	bad := &Proposal{Lines: []ProposalLine{{LineNo: 2, AmountFunctional: "1.005"}}}
+	bad := &Proposal{Lines: []ProposalLine{{LineNo: 2, AmountFunctional: "1.0000000000005"}}} // 13 decimals: past the column scale
 	if e, isExc := AsException(checkLedgerPrecision(bad)); !isExc || e.Family != FamData || e.Code != "LEDGER_PRECISION" {
 		t.Fatalf("%v", e)
 	}

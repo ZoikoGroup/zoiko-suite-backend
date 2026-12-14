@@ -82,18 +82,26 @@ func NewShadow(inner close.Client, gate Resolver, m *Metrics, log *zap.Logger, t
 
 // Settings configures Wrap.
 type Settings struct {
-	Mode    string // "off" | "shadow"
-	URL     string
-	Timeout time.Duration
+	Mode           string // "off" | "shadow" | "enforce"
+	URL            string
+	Timeout        time.Duration // shadow call budget
+	EnforceTimeout time.Duration // binding call budget (enforce); 0 = DefaultEnforceTimeout
 }
 
 // Wrap returns inner untouched in off mode (so no gate client, goroutine or
-// metric exists), or a Shadow wrapper in shadow mode.
+// metric exists), a Shadow wrapper in shadow mode, or an Enforcer in enforce mode.
 func Wrap(s Settings, inner close.Client, reg prometheus.Registerer, log *zap.Logger) close.Client {
-	if s.Mode != "shadow" {
-		return inner
+	switch s.Mode {
+	case "shadow":
+		return NewShadow(inner, NewClient(s.URL, s.Timeout), NewMetrics(reg), log, s.Timeout)
+	case "enforce":
+		t := s.EnforceTimeout
+		if t <= 0 {
+			t = DefaultEnforceTimeout
+		}
+		return NewEnforcer(inner, NewClient(s.URL, t), NewMetrics(reg), reg, log, t)
 	}
-	return NewShadow(inner, NewClient(s.URL, s.Timeout), NewMetrics(reg), log, s.Timeout)
+	return inner
 }
 
 func (s *Shadow) CheckPeriodOpen(ctx context.Context, tenantID, legalEntityID, periodName string) error {

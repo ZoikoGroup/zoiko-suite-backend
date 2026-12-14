@@ -310,6 +310,13 @@ Where the spec leaves a choice, the code chooses the safer reading:
   through a pivot (`via`, default USD) and nothing else, and lists every component with its direction and set. The spec's
   "calendar cutoff" and "source timezone" resolution is not built: the source's timezone is recorded, and the market date is
   as the source states it; REF-10 calendars are not consulted.
+- **`GET /v1/fx/rates:latest` (added for general-ledger-svc's FX cutover, step 3d).** Not a spec read surface: it is
+  GetRate over a window the *caller* states (`max_age_days`, required, 0 to 366, never defaulted), for a consumer whose
+  rate policy accepts a rate up to N days old (general-ledger-svc SPOT_ON_DATE: 3 days). It answers the approved direct
+  rate whose market date is the latest in `[market_date - max_age_days, market_date]`, from sets live now, with the rate's
+  own market date, or 404 `FX_RATE_MISSING`. Like GetRate it never inverts, crosses, changes type or set, or reads an
+  unapproved or superseded rate; `known_at` is refused (GetHistoricalRate answers that). Without it, such a consumer would
+  need up to 2 x (N+1) exact-date reads per conversion.
 - **`GET /v1/reference/{set}/{code}` is not built yet.** It is the last wave of ORG-8, over books, dimensions and units.
 
 ### Accounting books (REF-06, ORG-8 wave 2)

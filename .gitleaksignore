@@ -70,3 +70,11 @@ b4634f13b0fe152baeb1971abbf6c1c68a7c8852:services/eventing/integration/integrati
 # It is not a secret; the line now carries `gitleaks:allow`; this covers the
 # commit that introduced it, already pushed.
 1f0357f397b3edc30ec2e43d6afa86dc8eee607a:services/authorization-svc/internal/ledger/ledger_test.go:generic-api-key:18
+
+# PR #274 (satyaprakash-changes): the legacy-HMAC fixture "0123456789abcdef0123456789abcdef" in
+# the signing tests of general-ledger-svc and financial-close-svc (line 110 of each). It is a
+# sequential, obviously fake value that proves the legacy HMAC path verifies and signs only
+# locally; it is not a credential. The lines now carry `gitleaks:allow`; these fingerprints
+# cover the two commits already pushed.
+dfce8f0520258965e6b353ec9e967e9242fea342:services/financial-close-svc/internal/signing/signing_test.go:generic-api-key:110
+a5dde99018093984a541d31f32908f4966151dc5:services/general-ledger-svc/internal/signing/signing_test.go:generic-api-key:110

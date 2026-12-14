@@ -62,13 +62,13 @@ func assertEventsMatchSchemas(t *testing.T, pool *pgxpool.Pool, typePrefix strin
 func newTestJournal(tenantID, legalEntityID string, approval domain.ApprovalStatus) (*domain.JournalHeader, []domain.JournalLine) {
 	d := domain.NewDate(2026, time.August, 1)
 	return &domain.JournalHeader{
-		JournalID: uuid.New().String(), TenantID: tenantID, LegalEntityID: legalEntityID, FiscalPeriod: "2026-08",
-		Status: domain.JournalStatusPending, TransactionDate: d, PostingDate: d, CreatedByPrincipalID: "preparer-1",
-		CorrelationID: uuid.New().String(), ApprovalStatus: approval,
-	}, []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 100},
-		{AccountCode: "2000", CreditAmount: 100},
-	}
+			JournalID: uuid.New().String(), TenantID: tenantID, LegalEntityID: legalEntityID, FiscalPeriod: "2026-08",
+			Status: domain.JournalStatusPending, TransactionDate: d, PostingDate: d, CreatedByPrincipalID: "preparer-1",
+			CorrelationID: uuid.New().String(), ApprovalStatus: approval,
+		}, []domain.JournalLine{
+			{AccountCode: "1000", DebitAmount: domain.MustAmount("100")},
+			{AccountCode: "2000", CreditAmount: domain.MustAmount("100")},
+		}
 }
 
 // Every journal lifecycle event the store emits on real Postgres satisfies its
@@ -109,7 +109,7 @@ func TestPgStore_JournalLifecycleEventsSatisfyPublishedSchemas_RealDB(t *testing
 	rev.Status = domain.JournalStatusFinalized
 	rev.ReversalOfJournalID = &d.JournalID
 	rev.Description = "Reversal"
-	revLines = []domain.JournalLine{{AccountCode: "1000", CreditAmount: 100}, {AccountCode: "2000", DebitAmount: 100}}
+	revLines = []domain.JournalLine{{AccountCode: "1000", CreditAmount: domain.MustAmount("100")}, {AccountCode: "2000", DebitAmount: domain.MustAmount("100")}}
 	_, created, err := s.ReverseJournal(ctx, tenantID, d.JournalID, rev, revLines, "reverser-1")
 	require.NoError(t, err)
 	require.True(t, created)

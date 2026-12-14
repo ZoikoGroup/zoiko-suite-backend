@@ -632,6 +632,36 @@ func (s *PgStore) GetApprovedFXComponent(ctx context.Context, base, quote string
 	return out, err
 }
 
+// GetLatestApprovedFXComponent returns the approved rate of a pair whose market date is the latest in
+// [notBefore, onOrBefore], from the rate sets live now. (nil, nil) when there is none.
+func (s *PgStore) GetLatestApprovedFXComponent(ctx context.Context, base, quote string, typ domain.FXRateType, onOrBefore, notBefore time.Time, setName string) (*domain.FXComponent, error) {
+	tid := domain.TenantFromContext(ctx)
+	var out *domain.FXComponent
+	err := s.withRLS(ctx, tid, func(tx pgx.Tx) error {
+		var c domain.FXComponent
+		var md time.Time
+		err := tx.QueryRow(ctx, `SELECT o.observation_id::text, o.rate::text, o.source_id::text, s.set_id::text, s.set_version, o.market_date
+			FROM fx_rate_set_members m
+			JOIN fx_rate_sets s ON s.tenant_id = m.tenant_id AND s.set_id = m.set_id
+			JOIN fx_observations o ON o.tenant_id = m.tenant_id AND o.observation_id = m.observation_id
+			WHERE m.tenant_id = $1 AND m.base_currency = $2 AND m.quote_currency = $3 AND s.rate_type = $4 AND s.set_name = $5
+			  AND s.market_date <= $6 AND s.market_date >= $7 AND s.status IN ('APPROVED','CLOSED')
+			ORDER BY s.market_date DESC, s.set_version DESC LIMIT 1`,
+			tid, base, quote, string(typ), setName, asOfDate(onOrBefore), asOfDate(notBefore)).
+			Scan(&c.ObservationID, &c.Rate, &c.SourceID, &c.SetID, &c.SetVersion, &md)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		c.BaseCurrency, c.QuoteCurrency, c.Rate, c.MarketDate = base, quote, domain.CanonicalRate(c.Rate), fmtDate(md)
+		out = &c
+		return nil
+	})
+	return out, err
+}
+
 // ListFXRatesBySource lists a source's observations by market date, newest first.
 func (s *PgStore) ListFXRatesBySource(ctx context.Context, sourceID string, from, to time.Time, limit int, after string) ([]domain.FXObservation, string, error) {
 	tid := domain.TenantFromContext(ctx)

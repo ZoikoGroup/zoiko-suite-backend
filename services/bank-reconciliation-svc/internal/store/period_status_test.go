@@ -52,8 +52,11 @@ func TestPeriodReconciliationStatus(t *testing.T) {
 	// Santander: only a November statement — outside the period.
 	seedRun(t, tenant, entity, santander, "2026-11-03", "CERTIFIED", at("2026-11-04"), nil)
 
-	// Noise that must never appear: another entity, another tenant.
-	seedRun(t, tenant, uuid.NewString(), barclays, "2026-10-30", "CERTIFIED", at("2026-11-02"), nil)
+	// Noise that must never appear: another entity, another tenant. The other
+	// entity has its OWN account: since BR-11a (migration 000021) an account
+	// belongs to one legal entity, so another entity's run on Barclays itself
+	// can no longer exist.
+	seedRun(t, tenant, uuid.NewString(), uuid.NewString(), "2026-10-30", "CERTIFIED", at("2026-11-02"), nil)
 	seedRun(t, uuid.NewString(), entity, barclays, "2026-10-31", "CERTIFIED", at("2026-11-02"), nil)
 
 	got, err := testStore.PeriodReconciliationStatus(context.Background(), tenant, entity, "2026-10-01", "2026-10-31")

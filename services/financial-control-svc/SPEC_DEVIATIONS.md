@@ -495,3 +495,53 @@ policies a run pins.
     - an unmapped aggregate fails the migration.
     - Three deliberate breakages were each caught: dropped correlation,
       exception events keyed on the run, and a text-compare policy.
+
+- **B11. A tolerance is consumed through a resolution endpoint, and contexts
+  are enforced there (XC-10 / BR-04a, 2026-12-03).** `GET /controls/v1/
+  tolerance-policies` returns every version, approved or not, and enforces
+  nothing, so a consumer that picked "the highest version" from it applied
+  pending and future-dated policies (reconciliation-intelligence-svc, XC-07),
+  and `permitted_contexts` was stored and returned but read by nothing.
+  - *Resolution.* `GET /controls/v1/tolerance-policies/resolve?legal_entity_id
+    &metric&context[&as_of=YYYY-MM-DD]`, authorized as `FINCTRL_READ` on the
+    entity. Only an APPROVED policy whose `effective_from` has arrived is
+    considered; the latest effective date governs, then the version (a
+    later-numbered version dated earlier does not displace the one in effect,
+    as for DATA-07 rule versions). `as_of` omitted means the database's
+    current date, which the answer reports. 404 `tolerance_not_configured`
+    when nothing is approved and effective; 422 `context_not_permitted` when
+    the policy in effect does not list the context. Unknown or repeated
+    parameters, a malformed context or date, and a tenant parameter are 400
+    (the tenant comes from the verified envelope).
+  - *Contexts.* Explicit and exact: case-sensitive, no wildcard, an empty
+    list permits nothing (user decision 2026-12-03). A context is 3-64
+    upper-case letters, digits and underscores starting with a letter, and
+    policy creation now refuses any permitted context that isn't one (and
+    duplicates), so a typo is caught where it is written. Existing policies
+    with no contexts therefore resolve for none: publish and approve a new
+    version that lists the context (`BANK_RECONCILIATION_MATCHING` for BNK-05
+    matching, `docs/runbooks/br04a-matching-rules-rollout.md`).
+  - *Provenance.* The answer is the policy's own fields (id, version, metric,
+    values, basis, currency, effective date, approver and time, permitted
+    contexts) plus `context`, `as_of` and `policy_digest`: the lower-case hex
+    SHA-256 of a canonical JSON object (the fields in a fixed order,
+    `permitted_contexts` sorted, `approved_at` as UTC RFC 3339 with
+    nanoseconds). The recipe is a contract: bank-reconciliation-svc recomputes
+    it and stores the resolved policy with its digest on the run, so the run
+    can prove which approved tolerance it used without asking this service
+    again. `TestResolutionDigest_Recipe` writes the exact bytes out.
+  - *Not changed.* The list endpoint still returns everything (it is the
+    management view). `CreateRun`'s own internal resolution still ignores
+    contexts (its controls name no context): tracker XC-10 stays partially
+    open. reconciliation-intelligence-svc's selection is XC-07.
+  - *Tests.* `internal/domain/tolerance_resolution_test.go` (recipe byte for
+    byte, every field changes the digest, order and time zone do not, unapproved
+    has none, context rules and name validation, creation validation),
+    `internal/handler/tolerance_resolve_test.go` (contract, context refusal for
+    four kinds of non-permission, 404, every validation, fail-closed paths),
+    `internal/store/tolerance_resolve_integration_test.go` (pending never
+    resolves, effective dates, ordering, scope, provenance, read-only). 11
+    mutation checks, all caught: approval filter, effective-date filter,
+    ordering, tenant filter, context enforcement, unknown parameters,
+    authorization, digest sorting, approver in the digest, time zone, and an
+    empty list permitting.

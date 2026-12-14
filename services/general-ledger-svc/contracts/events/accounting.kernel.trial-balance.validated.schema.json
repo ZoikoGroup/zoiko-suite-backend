@@ -1,0 +1,46 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.accounting.kernel.trial-balance.validated (general-ledger-svc, schema 1.0.0): a trial balance dataset reconciled to the ledger at its watermark and was validated; the scope's earlier validated datasets it superseded are listed (ACC-15 ValidateTrialBalance).",
+  "properties": {
+    "trial_balance_snapshot_id": {
+      "type": "string"
+    },
+    "legal_entity_id": {
+      "type": "string"
+    },
+    "fiscal_period": {
+      "type": "string"
+    },
+    "book_id": {
+      "description": "the book scope; null is every book of the entity"
+    },
+    "ledger_watermark": {
+      "type": "integer"
+    },
+    "ledger_entry_watermark": {
+      "type": "integer"
+    },
+    "total_debit": {
+      "type": "string",
+      "description": "A decimal amount, as a string."
+    },
+    "total_credit": {
+      "type": "string",
+      "description": "A decimal amount, as a string."
+    },
+    "superseded": {
+      "description": "the ids of the earlier validated datasets of the scope this one superseded; null or empty when none"
+    }
+  },
+  "required": [
+    "book_id",
+    "fiscal_period",
+    "ledger_entry_watermark",
+    "ledger_watermark",
+    "legal_entity_id",
+    "superseded",
+    "total_credit",
+    "total_debit",
+    "trial_balance_snapshot_id"
+  ],
+  "type": "object"
+}

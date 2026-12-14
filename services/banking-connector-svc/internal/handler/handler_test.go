@@ -13,6 +13,7 @@ import (
 
 	"zoiko.io/banking-connector-svc/internal/authz"
 	"zoiko.io/banking-connector-svc/internal/domain"
+	"zoiko.io/banking-connector-svc/internal/exact"
 	"zoiko.io/banking-connector-svc/internal/middleware"
 	"zoiko.io/banking-connector-svc/internal/store"
 )
@@ -76,8 +77,8 @@ func TestBankingFlow(t *testing.T) {
 		ConnectionID:    conn.ConnectionID,
 		StatementFormat: domain.FormatISO20022,
 		StatementDate:   time.Now().UTC(),
-		OpeningBalance:  100000.0,
-		ClosingBalance:  125000.0,
+		OpeningBalance:  exact.Must("100000.0"),
+		ClosingBalance:  exact.Must("125000.0"),
 		RawContent:      "<camt.053>xml content</camt.053>",
 	}
 	stmtBytes, _ := json.Marshal(stmtReq)

@@ -15,6 +15,7 @@ import (
 	"zoiko.io/banking-connector-svc/internal/authz"
 	"zoiko.io/banking-connector-svc/internal/domain"
 	"zoiko.io/banking-connector-svc/internal/envelope"
+	"zoiko.io/banking-connector-svc/internal/exact"
 	"zoiko.io/banking-connector-svc/internal/handler"
 	"zoiko.io/banking-connector-svc/internal/middleware"
 	"zoiko.io/banking-connector-svc/internal/store"
@@ -49,7 +50,7 @@ func TestCanonicalTransactionRead_CrossServiceContract(t *testing.T) {
 	}
 	ingested, err := s.IngestStatement(ctx, tenant, domain.IngestStatementLinesRequest{
 		ConnectionID: connID, StatementFormat: domain.FormatBAI2, StatementDate: time.Now(), ContentHash: "hash-c2-contract",
-		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: 125.5, Currency: "USD", Description: "receipt", BankCode: "ACH-CREDIT"}},
+		Lines: []domain.StatementLineIn{{PostedDate: time.Now(), Amount: exact.Must("125.5"), Currency: "USD", Description: "receipt", BankCode: "ACH-CREDIT"}},
 	}, "auditor-1", "")
 	if err != nil {
 		t.Fatalf("ingest: %v", err)

@@ -1317,12 +1317,15 @@ func (s *stubStore) transitionSnapshot(snapshotID, fromStatus, toStatus string) 
 	return nil
 }
 
-func (s *stubStore) SealFinancialSnapshot(_ context.Context, snapshotID, contentHash, signature string, at time.Time) error {
+func (s *stubStore) SealFinancialSnapshot(_ context.Context, snapshotID, contentHash, signature, signingKeyID string, at time.Time) error {
 	if err := s.transitionSnapshot(snapshotID, domain.SnapshotStatusDraft, domain.SnapshotStatusSealed); err != nil {
 		return err
 	}
 	snap := s.snapshots[snapshotID]
 	snap.ContentHash, snap.Signature, snap.SealedAt = &contentHash, &signature, &at
+	if signingKeyID != "" {
+		snap.SigningKeyID = &signingKeyID
+	}
 	return nil
 }
 
@@ -1580,6 +1583,7 @@ type stubClients struct {
 
 	trialBalanceDecimal  *clients.TrialBalanceForSnapshot
 	trialBalDecimalErr   error
+	validatedTBErr       error
 	chartOfAccounts      []clients.ChartOfAccountsEntry
 	chartOfAccountsErr   error
 	chartCalls           int
@@ -1602,6 +1606,14 @@ func (c *stubClients) CompileTrialBalance(_ context.Context, _, _, _, _ string) 
 		return c.trialBalances, nil
 	}
 	return map[string]float64{"1000-Cash": 10000.00}, nil
+}
+
+// CompileValidatedTrialBalance: validatedTBErr, when set, is the validation's answer; otherwise as CompileTrialBalance.
+func (c *stubClients) CompileValidatedTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, principalID string) (map[string]float64, error) {
+	if c.validatedTBErr != nil {
+		return nil, c.validatedTBErr
+	}
+	return c.CompileTrialBalance(ctx, tenantID, legalEntityID, fiscalPeriod, principalID)
 }
 
 func (c *stubClients) CompileTrialBalanceDecimal(_ context.Context, _, _, _, _ string) (*clients.TrialBalanceForSnapshot, error) {
@@ -1954,7 +1966,9 @@ func TestGetPeriodStatus_MissingParams(t *testing.T) {
 	}
 }
 
-func TestGetPeriodStatus_NotFound_DefaultsOpen(t *testing.T) {
+// A period nobody registered is not open (REF-05: no silent fallback): every field says UNREGISTERED, and callers
+// refuse it (general-ledger-svc as period_not_registered).
+func TestGetPeriodStatus_NotFound_IsUnregisteredNotOpen(t *testing.T) {
 	r := newRouter(newStubStore(), &stubAuthZ{}, &stubClients{})
 	rr := doReq(r, http.MethodGet, "/v1/close/periods/status?legal_entity_id=le-1&period_name=2024-Q1", nil, "")
 	if rr.Code != http.StatusOK {
@@ -1962,8 +1976,8 @@ func TestGetPeriodStatus_NotFound_DefaultsOpen(t *testing.T) {
 	}
 	var resp map[string]string
 	_ = json.NewDecoder(rr.Body).Decode(&resp)
-	if resp["close_status"] != "OPEN" {
-		t.Errorf("expected OPEN default got %q", resp["close_status"])
+	if resp["close_status"] != "UNREGISTERED" || resp["period_state"] != "UNREGISTERED" || resp["posting_policy"] != "UNREGISTERED" {
+		t.Errorf("an unregistered period must say so in every field, got %v", resp)
 	}
 }
 
@@ -2032,6 +2046,55 @@ func TestLockPeriod_TrialBalanceCompileFails_FailsClosed(t *testing.T) {
 	}
 	if s.periods["fp-open"].CloseStatus != "CLOSE_REVIEW" {
 		t.Fatalf("period must remain CLOSE_REVIEW when evidence generation failed, got %s", s.periods["fp-open"].CloseStatus)
+	}
+}
+
+// ACC-15 negative path 4: a close certifies only a trial balance that reconciles to the ledger.
+func TestLockPeriod_TrialBalanceMismatch_Returns422AndDoesNotClose(t *testing.T) {
+	s := newStubStore()
+	s.periods["fp-open"] = &domain.FiscalPeriod{
+		FiscalPeriodID: "fp-open",
+		TenantID:       "tenant-abc",
+		LegalEntityID:  "le-1",
+		PeriodName:     "2024-Q1",
+		CloseStatus:    "CLOSE_REVIEW",
+	}
+	r := newRouter(s, &stubAuthZ{}, &stubClients{validatedTBErr: domain.ErrTrialBalanceMismatch})
+	rr := doReq(r, http.MethodPost, "/v1/close/periods/fp-open/lock", nil, "principal-1")
+	if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), "trial_balance_mismatch") {
+		t.Fatalf("expected 422 trial_balance_mismatch, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if s.periods["fp-open"].CloseStatus != "CLOSE_REVIEW" {
+		t.Fatalf("a mismatched trial balance must not close the period, got %s", s.periods["fp-open"].CloseStatus)
+	}
+}
+
+func TestCreateFinancialSnapshotFromTrialBalance_UnvalidatedTrialBalance_Returns422(t *testing.T) {
+	r := newRouter(newStubStore(), &stubAuthZ{}, &stubClients{trialBalDecimalErr: domain.ErrTrialBalanceMismatch})
+	rr := doReq(r, http.MethodPost, "/v1/financial-snapshots/from-trial-balance", domain.CreateFinancialSnapshotFromTrialBalanceRequest{
+		LegalEntityID: "le-1", FiscalPeriod: "2026-01", Purpose: "month_end_close", Currency: "USD",
+	}, "preparer-1")
+	if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), "trial_balance_mismatch") {
+		t.Fatalf("expected 422 trial_balance_mismatch, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestLockPeriod_LedgerDeniesTrialBalance_Returns403(t *testing.T) {
+	s := newStubStore()
+	s.periods["fp-open"] = &domain.FiscalPeriod{
+		FiscalPeriodID: "fp-open",
+		TenantID:       "tenant-abc",
+		LegalEntityID:  "le-1",
+		PeriodName:     "2024-Q1",
+		CloseStatus:    "CLOSE_REVIEW",
+	}
+	r := newRouter(s, &stubAuthZ{}, &stubClients{trialBalErr: domain.ErrGLAccessDenied})
+	rr := doReq(r, http.MethodPost, "/v1/close/periods/fp-open/lock", nil, "principal-1")
+	if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "ledger_access_denied") {
+		t.Fatalf("expected 403 ledger_access_denied, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if s.periods["fp-open"].CloseStatus != "CLOSE_REVIEW" {
+		t.Fatalf("a refused close must not move the period, got %s", s.periods["fp-open"].CloseStatus)
 	}
 }
 

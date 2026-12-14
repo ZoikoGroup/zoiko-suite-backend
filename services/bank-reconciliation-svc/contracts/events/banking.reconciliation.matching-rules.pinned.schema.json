@@ -1,0 +1,32 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.reconciliation.matching-rules.pinned (bank-reconciliation-svc, schema 1.0.0). A DRAFT run was pinned, once and permanently, to the matching rule version in effect on the resolution date and, when the rules reference one, the governed tolerance resolved for that date (ZS-CONTROL-001 invariant 4). The tolerance is copied with its provenance so the run proves which approved policy it used without asking financial-control-svc again. DESIGNED contract (BR-04a, 2026-12-03), not inferred from samples.",
+  "type": "object",
+  "properties": {
+    "run_id": { "type": "string" },
+    "tenant_id": { "type": "string" },
+    "legal_entity_id": { "type": "string" },
+    "rule_set_id": { "type": "string" },
+    "rule_version_id": { "type": "string" },
+    "rule_version": { "type": "number" },
+    "rules_sha256": { "type": "string" },
+    "resolution_date": { "type": "string", "description": "YYYY-MM-DD: the date the rules and tolerance were resolved for (the pin date, not the statement date)." },
+    "pinned_by": { "type": "string" },
+    "tolerance": {
+      "type": "object",
+      "description": "Present only when the rules reference a governed tolerance.",
+      "properties": {
+        "policy_id": { "type": "string" },
+        "policy_version": { "type": "number" },
+        "metric": { "type": "string" },
+        "context": { "type": "string" },
+        "date_tolerance_days": { "type": "number" },
+        "date_basis": { "type": "string", "enum": ["CALENDAR"] },
+        "policy_digest": { "type": "string", "description": "financial-control-svc's resolution digest, recomputed and verified before pinning." },
+        "approved_by": { "type": "string" },
+        "effective_from": { "type": "string" }
+      },
+      "required": ["policy_id", "policy_version", "metric", "context", "date_tolerance_days", "date_basis", "policy_digest", "approved_by", "effective_from"]
+    }
+  },
+  "required": ["run_id", "tenant_id", "legal_entity_id", "rule_set_id", "rule_version_id", "rule_version", "rules_sha256", "resolution_date", "pinned_by"]
+}

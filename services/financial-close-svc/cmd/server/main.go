@@ -34,6 +34,7 @@ import (
 	svcmiddleware "zoiko.io/financial-close-svc/internal/middleware"
 	"zoiko.io/financial-close-svc/internal/mtls"
 	"zoiko.io/financial-close-svc/internal/periodmirror"
+	"zoiko.io/financial-close-svc/internal/signing"
 	"zoiko.io/financial-close-svc/internal/store"
 	"zoiko.io/financial-close-svc/internal/telemetry"
 )
@@ -174,7 +175,7 @@ func main() {
 		log.Warn("unrecognised BANK_RECON_GATE_MODE; treating as enforce (fail closed)")
 	}
 	if cfg.BankReconGateMode == "off" {
-		log.Warn("bank reconciliation close gate is OFF: periods can close without reconciled cash. Use only where no bank feed exists yet.")
+		log.Warn("bank reconciliation close gate is OFF (ENV=local only): periods can close without reconciled cash.")
 	} else {
 		log.Info("bank reconciliation close gate", zap.String("mode", cfg.BankReconGateMode), zap.Int("cutoff_days", cfg.BankReconCutoffDays))
 	}
@@ -234,18 +235,39 @@ func main() {
 	if cfg.PeriodMirrorReopenWindowAdjusted {
 		log.Warn("PERIOD_MIRROR_REOPEN_WINDOW unusable or above the REF-05 maximum; using", zap.Duration("window", cfg.PeriodMirrorReopenWindow))
 	}
+	if cfg.PeriodAuthoritative {
+		log.Warn("REF-05 is the period authority: every soft close, hard close, reclose and reopen is refused unless accounting-period-svc accepts it first")
+	}
 	log.Info("REF-05 period mirror",
 		zap.Bool("enabled", cfg.PeriodMirrorEnabled),
+		zap.Bool("authoritative", cfg.PeriodAuthoritative),
 		zap.String("accounting_period_url", cfg.AccountingPeriodURL),
 		zap.Duration("reopen_window", cfg.PeriodMirrorReopenWindow),
 		zap.Strings("workflow_ref_callers", cfg.WorkflowRefCallers))
 	periodMirror := periodmirror.New(periodmirror.Config{
-		Enabled:      cfg.PeriodMirrorEnabled,
-		BaseURL:      strings.TrimRight(cfg.AccountingPeriodURL, "/"),
-		ReopenWindow: cfg.PeriodMirrorReopenWindow,
+		Enabled:         cfg.PeriodMirrorEnabled,
+		Authoritative:   cfg.PeriodAuthoritative,
+		BaseURL:         strings.TrimRight(cfg.AccountingPeriodURL, "/"),
+		ReopenWindow:    cfg.PeriodMirrorReopenWindow,
+		MaxReopenWindow: config.MaxPeriodMirrorReopenWindow,
 	}, pgStore, nil, periodmirror.NewMetrics(prometheus.DefaultRegisterer), log)
 
-	h := handler.New(pgStore, clientsWrapper, clientsWrapper, []byte(cfg.CloseSigningKey), log).
+	ring, ringErr := loadEvidenceSigner(context.Background(), cfg)
+	switch {
+	case ringErr == nil:
+		log.Info("close evidence is signed", zap.String("active_kid", ring.ActiveKid()), zap.String("algorithm", ring.Algorithm()), zap.Strings("verify_kids", ring.Kids()))
+	case errors.Is(ringErr, signing.ErrNoSigningKey):
+		log.Error("no evidence signing key: closes and snapshot seals are refused until CLOSE_SIGNING_KEYS is set (CLOSE_SIGNING_KEY, HMAC, signs only with ENV=local); existing evidence still verifies",
+			zap.String("env", cfg.Env), zap.Strings("verify_kids", ring.Kids()))
+	default:
+		log.Fatal("evidence signing keys", zap.Error(ringErr))
+	}
+	var signer handler.EvidenceSigner = ring
+	if errors.Is(ringErr, signing.ErrNoSigningKey) {
+		signer = verifyOnlySigner{ring}
+	}
+	h := handler.New(pgStore, clientsWrapper, clientsWrapper, nil, log).
+		WithSigner(signer, cfg.CloseSigningKeyID).
 		WithEvidenceGate(evidencereq.NewClient(cfg.EvidenceRequirementsURL).WithLogger(log)).
 		SetCloseGateEnforced(cfg.CloseGateMode == "enforce").
 		SetWorkflowRefs(pgStore, cfg.WorkflowRefCallers).
@@ -255,6 +277,10 @@ func main() {
 		SetPeriodMirror(periodMirror)
 	if cfg.KernelModeInvalid {
 		log.Warn("unrecognised KERNEL_CLOSE_GATE_MODE or KERNEL_PERIOD_SEAL_MODE; treating as enforce (fail closed)")
+	}
+	if cfg.KernelPeriodSealMode == "off" {
+		log.Warn("KERNEL_PERIOD_SEAL_MODE=off: a hard close does not seal the period in the accounting kernel, so a posting already in " +
+			"flight when the period closes can still commit into it (ACC-15 'posting races close transition'). Use only where the kernel is not deployed.")
 	}
 	log.Info("accounting kernel close integration", zap.String("close_gate", cfg.KernelCloseGateMode), zap.String("period_seal", cfg.KernelPeriodSealMode), zap.Strings("required_reconciliations", cfg.KernelRequiredReconciliations))
 	handler.RegisterRoutes(r, h)

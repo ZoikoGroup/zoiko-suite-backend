@@ -37,6 +37,9 @@ type Store interface {
 	ListRuleVersions(ctx context.Context, tenantID, definitionID string) ([]domain.ControlRuleVersion, error)
 	CreateTolerancePolicy(ctx context.Context, tenantID, actor string, req domain.CreateTolerancePolicyRequest) (*domain.TolerancePolicy, error)
 	ListTolerancePolicies(ctx context.Context, tenantID, legalEntityID, metric string) ([]domain.TolerancePolicy, error)
+	// XC-10: the approved, effective policy for the entity and metric as of a
+	// date ("" = the store's current date), and the date it resolved for.
+	ResolveTolerancePolicy(ctx context.Context, tenantID, legalEntityID, metric, asOf string) (*domain.TolerancePolicy, string, error)
 	CreateMaterialityPolicy(ctx context.Context, tenantID, actor string, req domain.CreateMaterialityPolicyRequest) (*domain.MaterialityPolicy, error)
 	ListMaterialityPolicies(ctx context.Context, tenantID, legalEntityID, reportingBasis string) ([]domain.MaterialityPolicy, error)
 	CreateRun(ctx context.Context, tenantID, actor, correlationID, idempotencyKey string, req domain.CreateRunRequest) (*domain.ControlRun, bool, error)
@@ -127,6 +130,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Route("/tolerance-policies", func(r chi.Router) {
 			r.Post("/", h.CreateTolerancePolicy)
 			r.Get("/", h.ListTolerancePolicies)
+			r.Get("/resolve", h.ResolveTolerancePolicy)
 			r.Post("/{tolerance_id}/approve", h.ApproveTolerancePolicy)
 		})
 		r.Route("/materiality-policies", func(r chi.Router) {
@@ -310,6 +314,73 @@ func (h *Handler) CreateTolerancePolicy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusCreated, p)
+}
+
+// resolveToleranceParams is the complete parameter set of the resolution. A
+// tenant is never a parameter: it comes from the verified envelope.
+var resolveToleranceParams = map[string]bool{"legal_entity_id": true, "metric": true, "context": true, "as_of": true}
+
+// ResolveTolerancePolicy (XC-10) is the one safe way to consume a governed
+// tolerance: GET /controls/v1/tolerance-policies/resolve?legal_entity_id=&
+// metric=&context=[&as_of=YYYY-MM-DD]. Only an APPROVED policy whose effective
+// date has arrived is considered (the latest effective date governs, then the
+// version); it must explicitly permit the context (an empty list permits
+// nothing); the answer carries a digest of exactly what was resolved, which the
+// consumer keeps as evidence. 404 when nothing is approved and effective, 422
+// when the policy in effect does not permit the context. The list endpoint, by
+// contrast, returns every version and enforces nothing.
+func (h *Handler) ResolveTolerancePolicy(w http.ResponseWriter, r *http.Request) {
+	tenantID, principal, ok := h.caller(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	for k, vs := range q {
+		if !resolveToleranceParams[k] {
+			writeError(w, http.StatusBadRequest, "unknown_parameter", k)
+			return
+		}
+		if len(vs) != 1 {
+			writeError(w, http.StatusBadRequest, "invalid_request", k+" must be given at most once")
+			return
+		}
+	}
+	entity, metric, contextName, asOf := q.Get("legal_entity_id"), q.Get("metric"), q.Get("context"), q.Get("as_of")
+	if entity == "" {
+		writeError(w, http.StatusBadRequest, "missing_field", "legal_entity_id")
+		return
+	}
+	if metric == "" {
+		writeError(w, http.StatusBadRequest, "missing_field", "metric")
+		return
+	}
+	if err := domain.ValidateToleranceContext(contextName); err != nil {
+		h.writeErr(w, "resolve tolerance policy", err)
+		return
+	}
+	if asOf != "" {
+		if d, err := time.Parse("2006-01-02", asOf); err != nil || d.Format("2006-01-02") != asOf {
+			writeError(w, http.StatusBadRequest, "invalid_request", "as_of must be a YYYY-MM-DD date")
+			return
+		}
+	}
+	if !h.authorize(w, r, principal, entity, ActionRead) {
+		return
+	}
+	p, resolvedAsOf, err := h.store.ResolveTolerancePolicy(r.Context(), tenantID, entity, metric, asOf)
+	if errors.Is(err, domain.ErrToleranceNotResolved) {
+		writeError(w, http.StatusNotFound, "tolerance_not_configured", err.Error())
+		return
+	}
+	if err != nil {
+		h.writeErr(w, "resolve tolerance policy", err)
+		return
+	}
+	if !p.PermitsContext(contextName) {
+		writeError(w, http.StatusUnprocessableEntity, "context_not_permitted", domain.ErrContextNotPermitted.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, domain.NewResolvedTolerance(*p, contextName, resolvedAsOf))
 }
 
 func (h *Handler) ListTolerancePolicies(w http.ResponseWriter, r *http.Request) {

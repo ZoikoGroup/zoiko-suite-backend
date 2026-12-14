@@ -175,6 +175,10 @@ type Handler struct {
 	// "Security/KMS/Tokenization" dependency) — see WithTokenization.
 	tokenizer            tokenization.Tokenizer
 	tokenizationEnforced bool
+
+	// fxRates (FX_RATE_SOURCE_MODE=registry) is REF-03: exposure is translated at its approved SPOT rate and
+	// treasury's own fx_rates take no new rates. nil reads treasury's own table, as before.
+	fxRates FXRates
 }
 
 func New(store Store, authz AuthZClient, clients Clients, transferClients TransferClients, banking BankingConnector, log *zap.Logger, currency CurrencyClient) *Handler {

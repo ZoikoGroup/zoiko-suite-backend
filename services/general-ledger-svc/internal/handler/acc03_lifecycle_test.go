@@ -68,7 +68,7 @@ func TestJournalLifecycle_DraftSubmitApproveRequestPosting(t *testing.T) {
 // proposal that could never post — not only at ledger-validate time.
 func TestSubmitJournal_UnbalancedLines_Returns422AndStaysDraft(t *testing.T) {
 	s := newStubStore()
-	s.debitTotal, s.creditTotal = 10000, 9000
+	s.debitTotal, s.creditTotal = domain.MustAmount("100.00"), domain.MustAmount("90.00")
 	r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
 	journalID := createDraftJournal(t, r)
 

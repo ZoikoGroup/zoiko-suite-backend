@@ -555,3 +555,21 @@ func TestReopenApprove_RequiresReopenApprovePermission(t *testing.T) {
 		t.Fatalf("got %d, want 403", approve.Code)
 	}
 }
+
+// REF-05 refuses a HARD_CLOSE requested by the soft-close requester; ACC-14 refuses it too, so the
+// two authorities can never disagree about who may certify.
+func TestHardClose_SamePrincipalAsSoftCloser_Refused(t *testing.T) {
+	s := newStubStore()
+	newOpenPeriod(s, "fp-1")
+	r := newGatedRouter(s, &stubAuthZ{}, closeClients())
+	doReq(r, http.MethodPost, "/v1/close/periods/fp-1/soft-close", nil, "controller-1")
+	doReq(r, http.MethodPost, "/v1/close/periods/fp-1/close-review", nil, "controller-2")
+
+	rr := doReq(r, http.MethodPost, "/v1/close/periods/fp-1/hard-close", nil, "controller-1")
+	if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "certifier_not_independent") {
+		t.Fatalf("certifier == soft-closer: want 403 certifier_not_independent, got %d %s", rr.Code, rr.Body.String())
+	}
+	if s.periods["fp-1"].CloseStatus != domain.PeriodCloseReview {
+		t.Fatal("a refused hard-close must not move the period")
+	}
+}

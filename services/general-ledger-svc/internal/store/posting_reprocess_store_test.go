@@ -134,7 +134,7 @@ func TestFindJournalIDsBySourceEvent(t *testing.T) {
 		CurrencyCode: "GBP", ApprovalStatus: domain.ApprovalStatusPostingRequested,
 	}
 	_, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{
-		{AccountCode: "1100", DebitAmount: 5000}, {AccountCode: "4000", CreditAmount: 5000},
+		{AccountCode: "1100", DebitAmount: domain.MustAmount("5000")}, {AccountCode: "4000", CreditAmount: domain.MustAmount("5000")},
 	})
 	require.NoError(t, err)
 

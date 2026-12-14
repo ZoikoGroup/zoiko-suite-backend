@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"zoiko.io/bank-reconciliation-svc/internal/envelope"
+
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 )
 
 var (
@@ -19,13 +21,13 @@ var (
 )
 
 type CanonicalTransaction struct {
-	TransactionID   string  `json:"transaction_id"`
-	TenantID        string  `json:"tenant_id"`
-	StatementLineID string  `json:"statement_line_id"`
-	MappingVersion  int     `json:"mapping_version"`
-	Amount          float64 `json:"amount"`
-	Currency        string  `json:"currency"`
-	Status          string  `json:"status"`
+	TransactionID   string        `json:"transaction_id"`
+	TenantID        string        `json:"tenant_id"`
+	StatementLineID string        `json:"statement_line_id"`
+	MappingVersion  int           `json:"mapping_version"`
+	Amount          exact.Decimal `json:"amount"` // exact (BR-01); never decoded through float64
+	Currency        string        `json:"currency"`
+	Status          string        `json:"status"`
 }
 
 // Client reads BNK-04 canonical transactions from banking-connector-svc.

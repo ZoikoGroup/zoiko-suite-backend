@@ -484,7 +484,7 @@ func TestJournalSealRefusesAnUnbalancedJournal(t *testing.T) {
 		CreatedByPrincipalID: "u", CorrelationID: "unbalanced-1", ApprovalStatus: domain.ApprovalStatusDraft,
 	}
 	// one cent out of balance (standard §40.2 A2)
-	lines := []domain.JournalLine{{AccountCode: "1000", DebitAmount: 100.01}, {AccountCode: "4000", CreditAmount: 100}}
+	lines := []domain.JournalLine{{AccountCode: "1000", DebitAmount: domain.MustAmount("100.01")}, {AccountCode: "4000", CreditAmount: domain.MustAmount("100")}}
 	if _, _, err := e.pg.CreateJournal(ctx, h, lines); err != nil {
 		t.Fatal(err)
 	}

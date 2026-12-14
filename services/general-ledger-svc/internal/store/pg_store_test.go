@@ -53,7 +53,8 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 		recurring_journal_templates, event_posting_links, journal_number_counters,
 		dimension_values, dimension_definitions, posting_rule_set_events, posting_rule_sets, accounting_events, accounting_books,
 		journal_lines, journal_headers,
-		trial_balance_lines, trial_balance_snapshots,
+		shadow_equivalence_lines, shadow_equivalence_reports,
+		trial_balance_events, trial_balance_lines, trial_balance_snapshots,
 		account_change_approvals, account_versions, account_mappings, chart_of_accounts,
 		posting_executions,
 		ledger_entries, ledger_balances,
@@ -164,8 +165,8 @@ func TestPgStore_CreateJournal_And_GetJournal(t *testing.T) {
 		CorrelationID:        "corr-1",
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 100},
-		{AccountCode: "4000", CreditAmount: 100},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("100")},
 	}
 
 	if _, _, err := s.CreateJournal(ctx, h, lines); err != nil {
@@ -219,8 +220,8 @@ func TestPgStore_CreateJournal_RetriedCorrelationID_IsIdempotent(t *testing.T) {
 		}
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 100},
-		{AccountCode: "4000", CreditAmount: 100},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("100")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("100")},
 	}
 
 	h1 := newHeader()
@@ -292,9 +293,9 @@ func TestPgStore_SumLines(t *testing.T) {
 	// if the totals are compared as exact minor units. Sums are returned in
 	// cents for that reason.
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 60.10},
-		{AccountCode: "1001", DebitAmount: 40.20},
-		{AccountCode: "4000", CreditAmount: 100.30},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("60.10")},
+		{AccountCode: "1001", DebitAmount: domain.MustAmount("40.20")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("100.30")},
 	}
 	if _, _, err := s.CreateJournal(ctx, h, lines); err != nil {
 		t.Fatalf("CreateJournal failed: %v", err)
@@ -304,8 +305,8 @@ func TestPgStore_SumLines(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SumLines failed: %v", err)
 	}
-	if debitTotal != 10030 || creditTotal != 10030 {
-		t.Fatalf("expected debit=10030c credit=10030c, got debit=%d credit=%d", debitTotal, creditTotal)
+	if debitTotal != domain.MustAmount("100.30") || creditTotal != domain.MustAmount("100.30") {
+		t.Fatalf("expected debit=100.3 credit=100.3 exactly, got debit=%s credit=%s", debitTotal, creditTotal)
 	}
 	if debitTotal != creditTotal {
 		t.Fatal("a journal that balances in decimal must balance here — this is the float-equality trap")
@@ -333,7 +334,7 @@ func TestPgStore_TransitionJournal_WrongFromStatus_Rejected(t *testing.T) {
 		CreatedByPrincipalID: "test-admin",
 		CorrelationID:        "corr-3",
 	}
-	if _, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{{AccountCode: "1000", DebitAmount: 1}}); err != nil {
+	if _, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{{AccountCode: "1000", DebitAmount: domain.MustAmount("1")}}); err != nil {
 		t.Fatalf("CreateJournal failed: %v", err)
 	}
 
@@ -368,7 +369,7 @@ func TestPgStore_RLS_TenantIsolation(t *testing.T) {
 		FiscalPeriod: "2026-07", Status: domain.JournalStatusPending,
 		Description: "tenant A journal", CreatedByPrincipalID: "admin-a", CorrelationID: "corr-a",
 	}
-	if _, _, err := s.CreateJournal(ctxA, hA, []domain.JournalLine{{AccountCode: "1000", DebitAmount: 1}}); err != nil {
+	if _, _, err := s.CreateJournal(ctxA, hA, []domain.JournalLine{{AccountCode: "1000", DebitAmount: domain.MustAmount("1")}}); err != nil {
 		t.Fatalf("CreateJournal (tenant A) failed: %v", err)
 	}
 
@@ -405,8 +406,8 @@ func newFinalizedJournal(t *testing.T, s *store.PgStore, ctx context.Context, te
 		CorrelationID:        "corr-" + uuid.New().String(),
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 250.75},
-		{AccountCode: "4000", CreditAmount: 250.75},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("250.75")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("250.75")},
 	}
 	if _, _, err := s.CreateJournal(ctx, h, lines); err != nil {
 		t.Fatalf("CreateJournal failed: %v", err)
@@ -458,8 +459,8 @@ func TestPgStore_ReverseJournal_PersistsReversalLink(t *testing.T) {
 	original := newFinalizedJournal(t, s, ctx, tenantID)
 	reversing := newReversingHeader(tenantID, original.JournalID, "corr-rev-"+uuid.New().String(), original)
 	reversingLines := []domain.JournalLine{
-		{AccountCode: "1000", CreditAmount: 250.75},
-		{AccountCode: "4000", DebitAmount: 250.75},
+		{AccountCode: "1000", CreditAmount: domain.MustAmount("250.75")},
+		{AccountCode: "4000", DebitAmount: domain.MustAmount("250.75")},
 	}
 
 	_, created, err := s.ReverseJournal(ctx, tenantID, original.JournalID, reversing, reversingLines, "reversing-admin")
@@ -522,7 +523,7 @@ func TestPgStore_ReverseJournal_PersistsReversalLink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetJournal(original) failed: %v", err)
 	}
-	if len(originalLines) != 2 || originalLines[0].DebitAmount != 250.75 {
+	if len(originalLines) != 2 || originalLines[0].DebitAmount != domain.MustAmount("250.75") {
 		t.Fatalf("the original journal's lines were mutated by a reversal: %+v", originalLines)
 	}
 }
@@ -553,13 +554,13 @@ func TestPgStore_ReverseJournal_NotFinalized_RollsBackBothHalves(t *testing.T) {
 		CreatedByPrincipalID: "test-admin",
 		CorrelationID:        "corr-" + uuid.New().String(),
 	}
-	if _, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{{AccountCode: "1000", DebitAmount: 10}}); err != nil {
+	if _, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{{AccountCode: "1000", DebitAmount: domain.MustAmount("10")}}); err != nil {
 		t.Fatalf("CreateJournal failed: %v", err)
 	}
 
 	reversing := newReversingHeader(tenantID, h.JournalID, "corr-rev-"+uuid.New().String(), h)
 	_, created, err := s.ReverseJournal(ctx, tenantID, h.JournalID, reversing,
-		[]domain.JournalLine{{AccountCode: "1000", CreditAmount: 10}}, "reversing-admin")
+		[]domain.JournalLine{{AccountCode: "1000", CreditAmount: domain.MustAmount("10")}}, "reversing-admin")
 
 	if !errors.Is(err, domain.ErrInvalidTransition) {
 		t.Fatalf("expected ErrInvalidTransition reversing a PENDING journal, got %v", err)
@@ -622,8 +623,8 @@ func TestPgStore_CreateJournal_Retry_ResolvesFullStoredHeader(t *testing.T) {
 		CorrelationID:        correlationID,
 	}
 	lines := []domain.JournalLine{
-		{AccountCode: "1000", DebitAmount: 5},
-		{AccountCode: "4000", CreditAmount: 5},
+		{AccountCode: "1000", DebitAmount: domain.MustAmount("5")},
+		{AccountCode: "4000", CreditAmount: domain.MustAmount("5")},
 	}
 	if _, _, err := s.CreateJournal(ctx, first, lines); err != nil {
 		t.Fatalf("CreateJournal failed: %v", err)
@@ -649,7 +650,7 @@ func TestPgStore_CreateJournal_Retry_ResolvesFullStoredHeader(t *testing.T) {
 		CreatedByPrincipalID: "someone-else",
 		CorrelationID:        correlationID,
 	}
-	retryLines, created, err := s.CreateJournal(ctx, retry, []domain.JournalLine{{AccountCode: "9999", DebitAmount: 999}})
+	retryLines, created, err := s.CreateJournal(ctx, retry, []domain.JournalLine{{AccountCode: "9999", DebitAmount: domain.MustAmount("999")}})
 	if err != nil {
 		t.Fatalf("retried CreateJournal failed: %v", err)
 	}
@@ -709,7 +710,7 @@ func TestPgStore_GetJournalByCorrelationID(t *testing.T) {
 		CreatedByPrincipalID: "test-admin",
 		CorrelationID:        correlationID,
 	}
-	if _, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{{AccountCode: "1000", DebitAmount: 7}}); err != nil {
+	if _, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{{AccountCode: "1000", DebitAmount: domain.MustAmount("7")}}); err != nil {
 		t.Fatalf("CreateJournal failed: %v", err)
 	}
 
@@ -794,7 +795,7 @@ func TestPgStore_ListJournals_RespectsLimit(t *testing.T) {
 			CreatedByPrincipalID: "test-admin",
 			CorrelationID:        "corr-" + uuid.New().String(),
 		}
-		if _, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{{AccountCode: "1000", DebitAmount: 1}}); err != nil {
+		if _, _, err := s.CreateJournal(ctx, h, []domain.JournalLine{{AccountCode: "1000", DebitAmount: domain.MustAmount("1")}}); err != nil {
 			t.Fatalf("CreateJournal failed: %v", err)
 		}
 	}

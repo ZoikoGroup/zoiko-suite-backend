@@ -11,6 +11,8 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"zoiko.io/bank-reconciliation-svc/internal/bankpop"
+	"zoiko.io/bank-reconciliation-svc/internal/bookpop"
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
 )
 
@@ -37,6 +39,13 @@ func (h *Handler) StartRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.BankAccountID == "" || req.StatementDate == "" || req.LegalEntityID == "" {
 		writeError(w, http.StatusBadRequest, "missing_field", "legal_entity_id, bank_account_id, statement_date are required")
+		return
+	}
+	if len(req.GLCashAccountCode) > 64 || (req.GLCashAccountCode != "" && strings.TrimSpace(req.GLCashAccountCode) == "") {
+		writeError(w, http.StatusBadRequest, "invalid_field", "gl_cash_account_code must be 1-64 non-blank characters when given")
+		return
+	}
+	if !h.ensureAccountScope(w, r, tenantID, principalID, req.BankAccountID, req.LegalEntityID) {
 		return
 	}
 
@@ -111,16 +120,91 @@ func (h *Handler) FreezePopulation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pop, created, err := h.store.FreezePopulation(r.Context(), tenantID, runID, principalID, correlationID)
-	if err != nil {
-		switch {
-		case errors.Is(err, domain.ErrRunNotFound):
-			writeError(w, http.StatusNotFound, "run_not_found", "")
-		case errors.Is(err, domain.ErrRunInvalidTransition):
-			writeError(w, http.StatusConflict, "run_invalid_transition", err.Error())
-		default:
-			h.writeStoreErr(w, "FreezePopulation", err)
+	// BR-02a: freeze BOTH sides. An already-frozen run returns its population
+	// unchanged (idempotent retry), with no ledger read. Otherwise the BOOK
+	// side is read from general-ledger-svc first (an HTTP call is never made
+	// inside a database transaction) for the cash account the run resolves
+	// to, then frozen with the bank side; the store re-checks that account.
+	//
+	// BR-11b: in bnk03 mode the BANK side is read from BNK-03 too, and the run
+	// must name its cash account (no register lines exist to derive it from).
+	var book *domain.BookPopulation
+	var bank *domain.BankPopulation
+	if run.PopulationID == nil {
+		if h.book == nil {
+			h.log.Error("FreezePopulation: book source not configured; failing closed")
+			writeError(w, http.StatusServiceUnavailable, "book_source_unavailable", "the book side cannot be read")
+			return
 		}
+		var account string
+		if h.bankSideMode == domain.BankSourceBNK03 {
+			if run.GLCashAccountCode == nil || *run.GLCashAccountCode == "" {
+				h.writeFreezeErr(w, domain.ErrRunCashAccountUnknown)
+				return
+			}
+			account = *run.GLCashAccountCode
+			if h.bank == nil {
+				h.log.Error("FreezePopulation: bnk03 mode but no bank source configured; failing closed")
+				writeError(w, http.StatusServiceUnavailable, "bank_source_unavailable", "the bank side cannot be read")
+				return
+			}
+			b, err := h.bank.Fetch(r.Context(), bankpop.Query{
+				TenantID: tenantID, PrincipalID: principalID, LegalEntityID: run.LegalEntityID,
+				BankAccountID: run.BankAccountID, StatementDate: run.StatementDate, CorrelationID: correlationID,
+			})
+			if err != nil {
+				h.writeFreezeErr(w, err)
+				return
+			}
+			bank = b
+		} else {
+			a, err := h.store.ResolveRunCashAccount(r.Context(), tenantID, runID)
+			if err != nil {
+				h.writeFreezeErr(w, err)
+				return
+			}
+			account = a
+		}
+		var err error
+		book, err = h.book.Fetch(r.Context(), bookpop.Query{
+			TenantID:        tenantID,
+			PrincipalID:     principalID,
+			LegalEntityID:   run.LegalEntityID,
+			CashAccountCode: account,
+			StatementDate:   run.StatementDate,
+			CorrelationID:   correlationID,
+		})
+		if err != nil {
+			h.writeFreezeErr(w, err)
+			return
+		}
+		// BR-02b: a BNK-03 bank side comes with the statement's balances, so
+		// the book side brings the cash account's balance at the statement
+		// date: the two figures the balance proof compares. Legacy mode has
+		// no statement balances, so nothing to compare and nothing is read.
+		if bank != nil {
+			if h.bookBal == nil {
+				h.log.Error("FreezePopulation: bnk03 mode but no book balance source configured; failing closed")
+				writeError(w, http.StatusServiceUnavailable, "book_source_unavailable", "the book balance cannot be read")
+				return
+			}
+			bal, err := h.bookBal.FetchBalance(r.Context(), bookpop.BalanceQuery{
+				TenantID: tenantID, PrincipalID: principalID, LegalEntityID: run.LegalEntityID,
+				CashAccountCode: account, AsOf: run.StatementDate, CorrelationID: correlationID,
+			})
+			if err != nil {
+				h.writeFreezeErr(w, err)
+				return
+			}
+			withBalance := *book
+			withBalance.Balance = bal
+			book = &withBalance
+		}
+	}
+
+	pop, created, err := h.store.FreezePopulation(r.Context(), tenantID, runID, principalID, correlationID, book, bank)
+	if err != nil {
+		h.writeFreezeErr(w, err)
 		return
 	}
 	status := http.StatusCreated
@@ -130,7 +214,73 @@ func (h *Handler) FreezePopulation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, pop)
 }
 
+// writeFreezeErr maps a freeze failure. The BOOK side fails closed: an
+// unreadable or untrustworthy ledger population is 503/502, a ledger refusal
+// of the freezing principal is 403, and a run whose cash account is unknown
+// or contested is 422/409.
+func (h *Handler) writeFreezeErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, domain.ErrRunNotFound):
+		writeError(w, http.StatusNotFound, "run_not_found", "")
+	case errors.Is(err, domain.ErrRunInvalidTransition):
+		writeError(w, http.StatusConflict, "run_invalid_transition", err.Error())
+	case errors.Is(err, domain.ErrRunCashAccountUnknown):
+		writeError(w, http.StatusUnprocessableEntity, "cash_account_unknown", err.Error())
+	case errors.Is(err, domain.ErrCashAccountConflict):
+		writeError(w, http.StatusConflict, "cash_account_conflict", err.Error())
+	// BR-11b: the BANK side (BNK-03 statement rules, then the source itself).
+	case errors.Is(err, domain.ErrStatementMissing):
+		writeError(w, http.StatusUnprocessableEntity, "statement_missing", err.Error())
+	case errors.Is(err, domain.ErrStatementNotAccepted):
+		writeError(w, http.StatusConflict, "statement_not_accepted", err.Error())
+	case errors.Is(err, domain.ErrStatementAmbiguous):
+		writeError(w, http.StatusConflict, "statement_ambiguous", err.Error())
+	case errors.Is(err, domain.ErrBankProjectionConflict):
+		h.log.Error("FreezePopulation: projected line differs from BNK-03", zap.Error(err))
+		writeError(w, http.StatusConflict, "bank_projection_conflict", err.Error())
+	case errors.Is(err, domain.ErrBankSourceForbidden):
+		writeError(w, http.StatusForbidden, "bank_source_forbidden", err.Error())
+	case errors.Is(err, domain.ErrBankSourceInconsistent):
+		h.log.Error("FreezePopulation: bank population inconsistent; failing closed", zap.Error(err))
+		writeError(w, http.StatusBadGateway, "bank_source_inconsistent", err.Error())
+	case errors.Is(err, domain.ErrBankSourceUnavailable):
+		h.log.Error("FreezePopulation: bank population unavailable; failing closed", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "bank_source_unavailable", "")
+	case errors.Is(err, domain.ErrBookSourceForbidden):
+		writeError(w, http.StatusForbidden, "book_source_forbidden", err.Error())
+	case errors.Is(err, domain.ErrBookSourceInconsistent):
+		h.log.Error("FreezePopulation: book population inconsistent; failing closed", zap.Error(err))
+		writeError(w, http.StatusBadGateway, "book_source_inconsistent", err.Error())
+	case errors.Is(err, domain.ErrBookSourceUnavailable):
+		h.log.Error("FreezePopulation: book population unavailable; failing closed", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "book_source_unavailable", "")
+	default:
+		h.writeStoreErr(w, "FreezePopulation", err)
+	}
+}
+
 // ── GET /v1/reconciliation-runs/{run_id}/population ──────────────────────────
+
+// GetRunBalanceProof is the run's balance proof as it stands now (BR-02b):
+// the statement closing balance, the book cash balance at the statement date,
+// the open approved reconciling items and the unexplained difference, with
+// the result CertifyRun would apply. NOT_EVALUATED before the freeze.
+func (h *Handler) GetRunBalanceProof(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	proof, err := h.store.GetBalanceProof(r.Context(), tenantID, chi.URLParam(r, "run_id"))
+	if err != nil {
+		if errors.Is(err, domain.ErrRunNotFound) {
+			writeError(w, http.StatusNotFound, "run_not_found", "")
+			return
+		}
+		h.writeStoreErr(w, "GetRunBalanceProof", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, proof)
+}
 
 func (h *Handler) GetRunPopulation(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := h.requireTenant(w, r)
@@ -191,6 +341,13 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// BR-04a: the matching engine's service identity is not an authorized
+	// owner and never certifies, whatever it has been granted. Refused here
+	// before any other work, and again in the store.
+	if h.engineIdentity != "" && principalID == h.engineIdentity {
+		writeError(w, http.StatusForbidden, "engine_identity_cannot_certify", domain.ErrRunSelfCertificationForbidden.Error())
+		return
+	}
 
 	// Wave 13: the doc's own SoD rule — "closed-period/control exceptions
 	// need authorized remediation" — certification must fail closed on a
@@ -217,6 +374,8 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "run_superseded", err.Error())
 		case errors.Is(err, domain.ErrRunPopulationNotFrozen):
 			writeError(w, http.StatusConflict, "population_not_frozen", err.Error())
+		case errors.Is(err, domain.ErrBookPopulationRequired):
+			writeError(w, http.StatusConflict, "book_population_required", err.Error())
 		case errors.Is(err, domain.ErrRunInvalidTransition):
 			writeError(w, http.StatusConflict, "run_invalid_transition", err.Error())
 		case errors.Is(err, domain.ErrMaterialResidualBlocked):
@@ -225,6 +384,11 @@ func (h *Handler) CertifyRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, "unresolved_exposure_unassessable", err.Error())
 		case errors.Is(err, domain.ErrRunSelfCertificationForbidden):
 			writeError(w, http.StatusConflict, "self_certification_forbidden", err.Error())
+		// BR-02b: the balance proof (ZS-CONTROL-001 §14).
+		case errors.Is(err, domain.ErrBalanceUnexplainedDifference):
+			writeError(w, http.StatusUnprocessableEntity, "balance_unexplained_difference", err.Error())
+		case errors.Is(err, domain.ErrBalanceNotProven):
+			writeError(w, http.StatusUnprocessableEntity, "balance_not_proven", err.Error())
 		default:
 			h.writeStoreErr(w, "CertifyRun", err)
 		}
@@ -352,6 +516,21 @@ func (h *Handler) RunAutomaticMatching(w http.ResponseWriter, r *http.Request) {
 	if run.PopulationID == nil {
 		writeError(w, http.StatusConflict, "population_not_frozen", domain.ErrRunPopulationNotFrozen.Error())
 		return
+	}
+	// BR-04a: this endpoint takes caller-chosen candidates and records them as
+	// the caller's own direct matches, under no rule. A run pinned to matching
+	// rules is matched only by the pinned workflow, so it is refused here; an
+	// unpinned (legacy) run keeps the old behaviour. Fails closed if the pin
+	// cannot be read.
+	if h.rules != nil {
+		if _, err := h.rules.GetRunMatchingPin(r.Context(), tenantID, runID); err == nil {
+			writeError(w, http.StatusConflict, "run_pinned_to_matching_rules",
+				"this run is pinned to matching rules; caller-supplied candidates cannot bypass them")
+			return
+		} else if !errors.Is(err, domain.ErrRunMatchingRulesNotPinned) {
+			h.writeStoreErr(w, "RunAutomaticMatching/GetRunMatchingPin", err)
+			return
+		}
 	}
 
 	unmatched, err := h.store.ListUnmatchedLinesInPopulation(r.Context(), tenantID, *run.PopulationID)

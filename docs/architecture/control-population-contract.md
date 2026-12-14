@@ -143,6 +143,13 @@ Required param `account_codes` (comma list, 1–20 codes). Required param `norma
 = `DEBIT` or `CREDIT`: `amount = debit − credit` for `DEBIT`, `credit − debit` for `CREDIT`
 (so a receivable and a payable both report a positive open balance).
 
+Optional params `date_from` / `date_to` (`YYYY-MM-DD`, inclusive) narrow the population to a
+transaction-date window, together with `period_id`'s cut-off (`date_to` may not be after it, and
+`date_from` may not be after `date_to`; either is a 400). Absent, the population is unchanged: every
+posting up to the cut-off. Added 2026-12-01 for bank-reconciliation-svc's BOOK side (BR-02a), which
+needs one statement date's cash postings rather than the account's whole history; a different window
+is a different population, with its own watermark and declared totals.
+
 | Field | Value |
 |---|---|
 | `record_id` | `journal_line_id` |
@@ -157,7 +164,7 @@ business reference (`invoice_number`) in `source_event_id`. Several ledger lines
 one reference (invoice, credit note, cash application); the control's group matching nets
 them per reference.
 
-### banking-connector-svc — `bank-transactions`, `bank-statements`
+### banking-connector-svc — `bank-transactions`, `bank-statements`, `bank-statement-lines`
 
 `bank-transactions`: one record per canonical bank transaction of the entity (optional param
 `bank_account_id`), dated on/before the cut-off. `record_id` = canonical transaction id,
@@ -166,7 +173,23 @@ booking date, `attributes` = `bank_account_id`, `statement_id`.
 
 `bank-statements`: one record per ingested statement. `record_id` = statement id,
 `reference` = `<bank_account_id>|<statement_date>`, `amount` = closing balance,
-`date` = statement date, `attributes` = `bank_account_id`. Used for statement-day coverage.
+`date` = statement date, `attributes` = `bank_account_id`, `status` (every status is returned,
+never pre-filtered) and, since BR-02b, `opening_balance` (exact text, as stored), so a consumer can
+re-check opening + lines = closing on what it froze. Used for statement-day coverage, and by BNK-05 to tell an empty accepted
+statement from a missing one.
+
+`bank-statement-lines` (BR-11b; requires `bank_account_id`): one record per BNK-03 statement line,
+every statement status. `record_id` = line id, `reference` = the bank's raw reference
+(`line:<line_id>` when the bank gave none), `amount` signed (credits positive), `date` = the
+STATEMENT date (a run reconciles one statement), `attributes` = `bank_account_id`, `statement_id`,
+`statement_status`, `direction`, `line_seq`, `posted_date`, `bank_code` and
+`canonical_transaction_id` (the line's active NORMALIZED transaction, `""` when there is none).
+Lines, not canonical transactions, so a line whose code mapping failed is still counted. The
+watermark moves when a statement in scope changes status (a quarantine), not on a later
+normalization, which changes no bank fact.
+
+All three banking populations accept optional `date_from` / `date_to` (`YYYY-MM-DD`, inclusive,
+on the record `date`; `date_from` after `date_to`, or `date_to` after `period_end`, is a 400).
 
 ## What is stored
 
@@ -205,7 +228,24 @@ change.
 | accounts-receivable-svc | `open-invoices` | `AR_CONTROL_POPULATION_READ` | 1000 / 5000 |
 | accounts-payable-svc | `open-invoices` | `AP_CONTROL_POPULATION_READ` | 1000 / 10000 |
 | general-ledger-svc | `account-postings` | `GL_CONTROL_POPULATION_READ` | 1000 / 5000 |
-| banking-connector-svc | `bank-transactions`, `bank-statements` | `BANKING_CONTROL_POPULATION_READ` | 1000 / 5000 |
+
+**Consumers other than financial-control-svc.** bank-reconciliation-svc reads `account-postings`
+(`account_codes=<the run's GL cash account>`, `normal_balance=DEBIT`, `date_from` = `date_to` = the
+statement date) as the BOOK side of every reconciliation run it freezes (BNK-05, BR-02a), as the
+principal who froze the run, and applies the same caller rules: watermark and `declared_totals`
+required and stable across pages, totals tied to the records received, fail closed otherwise. That
+principal therefore also needs `GL_CONTROL_POPULATION_READ` for the entity.
+| banking-connector-svc | `bank-transactions`, `bank-statements`, `bank-statement-lines` | `BANKING_CONTROL_POPULATION_READ` | 1000 / 5000 |
+
+**bank-reconciliation-svc reads the BANK side from BNK-03 (BR-11b)** when `BANK_SIDE_SOURCE=bnk03`:
+`bank-statements` and `bank-statement-lines` with `legal_entity_id`, `bank_account_id` and
+`date_from` = `date_to` = the run's statement date, as the freezing principal (who then also needs
+`BANKING_CONTROL_POPULATION_READ`), with the same caller rules. It uses the one ACCEPTED statement
+for that day; none is 422, one still RECEIVED/VALIDATING or two ACCEPTED is 409, and QUARANTINED /
+REJECTED statements are recorded as exclusions with their line counts. A line of an unseen
+statement, a status that differs between the two reads, an out-of-scope record or a non-ISO-4217
+currency is an inconsistent source (502). The population records both watermarks
+(`statements=<wm>;lines=<wm>`).
 
 **The source authorizes the human caller, not the control service.** `financial-control-svc`
 forwards the verified `X-Principal-Id` of whoever executed the run, so that principal needs the
@@ -375,6 +415,30 @@ It includes **all** posted ledger entries of the period (originals of reversed j
 reversals both), because that is what the ledger holds. Watermark includes `max(entry_seq)`. It is a
 **read-only** query: it must never call the trial-balance *compile* route, which inserts a snapshot.
 
+### general-ledger-svc — `account-balances` (BR-02b)
+
+Required params `account_codes` (1–20), `normal_balance` (`DEBIT`|`CREDIT`) and `as_of`
+(`YYYY-MM-DD`, inclusive); no `period_id`, `date_from` or `fiscal_period` (a balance is cumulative to
+`as_of` by definition, so any of them is a 400). One record per requested account and currency:
+
+| Field | Value |
+|---|---|
+| `record_id` | `<account_code>:<currency_code>` |
+| `reference` | `account_code` |
+| `amount` | Σ(debit − credit) for `DEBIT`, Σ(credit − debit) for `CREDIT`, over **every** posted ledger entry on that account dated on or before `as_of`, across fiscal periods: the account's balance at the cut-off |
+| `currency` | `currency_code` |
+| `date` | the latest `transaction_date` in the group (≤ `as_of`) |
+| `attributes` | `account_code`, `as_of`, `entry_count`, `max_entry_seq` |
+
+An account with no postings is an empty population (read it as zero); two currencies on one account
+are two records, never netted. Watermark `gl13:n=<records>;entry_seq=<max>;md5=<digest>`, the digest
+covering each record's amount, entry count and max `entry_seq`: a back-dated posting moves it even
+when it nets to zero with its reversal; a posting after `as_of` does not. Read from `ledger_entries`,
+never the `ledger_balances` projection. Consumer: bank-reconciliation-svc's balance proof (book cash
+balance at the statement date): `account_codes=<the run's GL cash account>`, `normal_balance=DEBIT`,
+`as_of=<statement date>`, read as the freezing principal with the same caller rules (and checked: every
+record is that account, that cut-off, one currency each).
+
 ### consolidation-svc — `balance-contributions`
 
 Required param `run_id` (uuid of a consolidation run of this tenant; unknown → 404).
@@ -396,6 +460,7 @@ Required param `run_id` (uuid of a consolidation run of this tenant; unknown →
 | intercompany-accounting-svc | `entry-legs` | `INTERCOMPANY_CONTROL_POPULATION_READ` | 1000 / 5000 |
 | consolidation-svc | `balance-contributions` | `CONSOLIDATION_CONTROL_POPULATION_READ` | 1000 / 5000 |
 | general-ledger-svc | `journal-account-totals`, `trial-balance` | `GL_CONTROL_POPULATION_READ` (existing) | 1000 / 5000 |
+| general-ledger-svc | `account-balances` (BR-02b) | `GL_CONTROL_POPULATION_READ` (existing) | 1000 / 5000 |
 | general-ledger-svc | `journal-balances`, `control-account-postings`, `unposted-events`, `manual-journals` | `GL_CONTROL_POPULATION_READ` (existing) | 1000 / 5000 |
 
 - Both new services validate `legal_entity_id` as `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}` (their columns are VARCHAR).

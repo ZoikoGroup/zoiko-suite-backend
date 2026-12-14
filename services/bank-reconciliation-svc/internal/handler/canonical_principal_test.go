@@ -14,6 +14,7 @@ import (
 	"zoiko.io/bank-reconciliation-svc/internal/banking"
 	"zoiko.io/bank-reconciliation-svc/internal/domain"
 	"zoiko.io/bank-reconciliation-svc/internal/envelope"
+	"zoiko.io/bank-reconciliation-svc/internal/exact"
 	"zoiko.io/bank-reconciliation-svc/internal/handler"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
 )
@@ -56,7 +57,7 @@ func newRouterWithBanking(s *stubStore, bankingClient banking.Client) chi.Router
 	r := chi.NewRouter()
 	r.Use(svcmiddleware.TenantContext())
 	r.Use(envelope.MiddlewareWithMode(envelope.ServicePolicy(), envelope.ModeObserve, nil))
-	h := handler.New(s, &stubAuthZ{}, &stubLedger{}, bankingClient, &stubClose{}, zap.NewNop())
+	h := handler.New(s, &stubAuthZ{}, &stubLedger{}, bankingClient, &stubClose{}, zap.NewNop()).WithAccountRegistry(&stubRegistry{})
 	handler.RegisterRoutes(r, h)
 	return r
 }
@@ -66,10 +67,10 @@ func canonicalFixture(t *testing.T) (*stubStore, *connectorContract, chi.Router)
 	s := newStubStore()
 	s.lines["sl-1"] = &domain.StatementLine{
 		StatementLineID: "sl-1", TenantID: testTenant, LegalEntityID: "e1",
-		Amount: 125.50, CurrencyCode: "USD", Status: domain.StatementLineStatusUnmatched,
+		Amount: exact.Must("125.50"), CurrencyCode: "USD", Status: domain.StatementLineStatusUnmatched,
 	}
 	conn := &connectorContract{txn: banking.CanonicalTransaction{
-		TransactionID: "txn-1", TenantID: testTenant, Amount: 125.50, Currency: "USD", Status: "NORMALIZED",
+		TransactionID: "txn-1", TenantID: testTenant, Amount: exact.Must("125.50"), Currency: "USD", Status: "NORMALIZED",
 	}}
 	srv := httptest.NewServer(conn)
 	t.Cleanup(srv.Close)

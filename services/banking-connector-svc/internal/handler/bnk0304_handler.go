@@ -222,8 +222,34 @@ func (h *BNK0304Handler) ValidateStatement(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	if err := h.bnk0304Store.ValidateStatement(r.Context(), tenantID, id, principalID, r.Header.Get("X-Correlation-ID")); err != nil {
-		if errors.Is(err, domain.ErrStatementBalanceMismatch) {
+	// BR-01b: the account currency's minor units on the statement date, from
+	// currency-registry-svc, resolved before the validating transaction (a
+	// statement's currency and date are immutable). The state is checked first
+	// so a statement that can't be validated never waits on the registry.
+	sc, err := h.bnk0304Store.StatementCurrencyContext(r.Context(), tenantID, id)
+	if err != nil {
+		h.writeStatementErr(w, err)
+		return
+	}
+	if !domain.CanValidateStatement(sc.Status) {
+		h.writeStatementErr(w, domain.ErrInvalidStatementTransition)
+		return
+	}
+	if h.currency == nil {
+		h.logger.Error("ValidateStatement: currency registry not configured; failing closed")
+		writeError(w, http.StatusServiceUnavailable, "currency registry unavailable; the statement was not validated")
+		return
+	}
+	rule, err := h.currency.Rule(r.Context(), sc.Currency, sc.StatementDate)
+	if err != nil {
+		// Never quarantine a good statement because of an outage: it stays
+		// RECEIVED and validation is retried.
+		h.logger.Warn("ValidateStatement: currency registry unavailable", zap.String("currency", sc.Currency), zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "currency registry unavailable; the statement was not validated")
+		return
+	}
+	if err := h.bnk0304Store.ValidateStatement(r.Context(), tenantID, id, principalID, r.Header.Get("X-Correlation-ID"), rule); err != nil {
+		if errors.Is(err, domain.ErrStatementBalanceMismatch) || errors.Is(err, domain.ErrStatementCurrencyInvalid) {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"statement_id": id, "status": domain.StatementQuarantine, "reason": err.Error()})
 			return
 		}

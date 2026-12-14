@@ -11,7 +11,10 @@ import "time"
 // distinct because the spec names it and because a reclosed period's latest
 // evidence comes from a reclose, not the original close.
 const (
-	PeriodOpen             = "OPEN"
+	PeriodOpen = "OPEN"
+	// PeriodUnregistered answers GetPeriodStatus for a period nobody registered: not open (REF-05, "no silent
+	// fallback"). Never stored.
+	PeriodUnregistered     = "UNREGISTERED"
 	PeriodSoftClose        = "SOFT_CLOSE"
 	PeriodCloseReview      = "CLOSE_REVIEW"
 	PeriodHardClosed       = "HARD_CLOSED"
@@ -24,6 +27,8 @@ const (
 const (
 	// PostingOpen: "Normal authorized posting permitted."
 	PostingOpen = "OPEN"
+	// PostingUnregistered: no posting into a period nobody registered.
+	PostingUnregistered = "UNREGISTERED"
 	// PostingRestricted (SOFT_CLOSE): "Restricted posting; exceptions require
 	// elevated approval and reason."
 	PostingRestricted = "RESTRICTED"

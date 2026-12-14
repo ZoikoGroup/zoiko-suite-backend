@@ -39,6 +39,12 @@ type Config struct {
 	// file (every pre-existing caller) unaffected.
 	DocumentVaultServiceURL string
 
+	// CurrencyRegistryURL is currency-registry-svc (REF-02): BNK-03 statement
+	// validation reads the account currency's ISO 4217 minor units on the
+	// statement date from it (BR-01b). Fail closed: unreachable means the
+	// statement is not validated (503), never guessed.
+	CurrencyRegistryURL string
+
 	// TokenizationEnforced/TokenizationServiceURL turn on tokenization of
 	// bank account numbers at write time (Security Standard §14, S3
 	// Restricted; internal/tokenization). Disabled by default, like
@@ -90,6 +96,7 @@ func Load() *Config {
 		TreasuryServiceURL: getEnv("TREASURY_SERVICE_URL", "http://treasury-svc:8103"),
 
 		DocumentVaultServiceURL: getEnv("DOCUMENT_VAULT_SERVICE_URL", "http://document-vault-svc:8094"),
+		CurrencyRegistryURL:     getEnv("CURRENCY_REGISTRY_URL", "http://currency-registry-svc:8172"),
 
 		TokenizationEnforced:    os.Getenv("TOKENIZATION_ENFORCED") == "true",
 		TokenizationServiceURL:  getEnv("TOKENIZATION_SERVICE_URL", "http://key-management-svc:8143"),
