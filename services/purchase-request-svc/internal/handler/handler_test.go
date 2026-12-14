@@ -47,6 +47,9 @@ type stubStore struct {
 	createErr error
 	getErr    error
 	listErr   error
+	// lastFilter / lastSummaryEntity are what the handler passed to the list and summary reads.
+	lastFilter        domain.ListRequestsFilter
+	lastSummaryEntity string
 }
 
 func newStubStore() *stubStore {
@@ -120,6 +123,17 @@ func (s *stubStore) ListRequests(_ context.Context, f domain.ListRequestsFilter)
 		}
 	}
 	return out, nil
+}
+
+func (s *stubStore) ListRequestsPage(ctx context.Context, f domain.ListRequestsFilter) ([]domain.PurchaseRequest, int, error) {
+	s.lastFilter = f
+	l, err := s.ListRequests(ctx, f)
+	return l, len(l), err
+}
+
+func (s *stubStore) SummarizeRequests(_ context.Context, _, le string, thr float64, win int, now time.Time) (*domain.RequestSummary, error) {
+	s.lastSummaryEntity = le
+	return &domain.RequestSummary{Total: len(s.requests), ApprovalThreshold: thr, ExpiryWindowDays: win, AsOf: now}, nil
 }
 
 func (s *stubStore) GetHistory(_ context.Context, requestID string) ([]domain.HistoryEntry, error) {
@@ -250,6 +264,11 @@ type stubSpend struct {
 	outcome string
 	err     error
 	calls   []spendcontrols.CheckInput
+
+	// Preview (dry run) behaviour; previews are counted separately from Check.
+	preview      *spendcontrols.PreviewResult
+	previewErr   error
+	previewCalls int
 }
 
 func (s *stubSpend) Check(_ context.Context, in spendcontrols.CheckInput) (*spendcontrols.Result, error) {
@@ -264,6 +283,11 @@ type stubPO struct {
 	calls   []purchaseorder.DraftInput
 	err     error
 	created purchaseorder.Created
+
+	// StatesByRequest behaviour.
+	states     map[string]purchaseorder.OrderState
+	statesErr  error
+	statesCall int
 }
 
 func (p *stubPO) CreateDraft(_ context.Context, in purchaseorder.DraftInput) (*purchaseorder.Created, error) {

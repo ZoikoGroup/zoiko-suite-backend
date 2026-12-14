@@ -48,7 +48,12 @@ type Audit struct {
 type Store interface {
 	CreateContract(ctx context.Context, c *domain.Contract, a Audit) error
 	GetContract(ctx context.Context, id string) (*domain.Contract, error)
-	ListContracts(ctx context.Context, legalEntityID string) ([]domain.Contract, error)
+	// ListContracts returns one page of contracts matching the filter, newest
+	// first, and the total number matching (ignoring Limit/Offset).
+	ListContracts(ctx context.Context, f domain.ContractFilter) ([]domain.Contract, int, error)
+	// SummarizeContracts returns the KPI aggregate for the tenant, optionally
+	// scoped to one legal entity.
+	SummarizeContracts(ctx context.Context, legalEntityID string, renewalWindowDays int, now time.Time) (*domain.ContractSummary, error)
 	// UpdateContract is LEG-05's named CreateVersion command: it may only act
 	// while the contract is DRAFT or REVIEW — an approved-for-signature
 	// version is immutable (LEG-05 §7.1).
@@ -64,6 +69,22 @@ type Store interface {
 	RenewContract(ctx context.Context, id string, req *domain.RenewContractRequest, a Audit) (*domain.Contract, error)
 	TerminateContract(ctx context.Context, id string, req *domain.TerminateContractRequest, a Audit) (*domain.Contract, error)
 	ListContractVersions(ctx context.Context, contractID string) ([]domain.ContractVersion, error)
+
+	// CreateDeviation records a deviation from standard clause language against a
+	// contract that has not been executed. RecordExecution refuses while any
+	// deviation is neither CLEARED nor WITHDRAWN.
+	CreateDeviation(ctx context.Context, d *domain.Deviation, a Audit) error
+	// DecideDeviation clears, rejects or withdraws a deviation; see PgStore.
+	DecideDeviation(ctx context.Context, contractID, deviationID string, decision domain.DeviationDecision, note string, a Audit) (*domain.Deviation, error)
+	ListDeviations(ctx context.Context, contractID string) ([]domain.Deviation, error)
+
+	// Variations: proposed changes to an EFFECTIVE contract. Requested, approved and
+	// applied are separate facts; only ApplyVariation writes to the contract.
+	CreateVariation(ctx context.Context, req *domain.ProposeVariationRequest, contractID string, a Audit) (*domain.Variation, error)
+	DecideVariation(ctx context.Context, contractID, variationID string, decision domain.VariationDecision, note string, a Audit) (*domain.Variation, error)
+	ApplyVariation(ctx context.Context, contractID, variationID string, a Audit) (*domain.Contract, *domain.Variation, error)
+	ListVariations(ctx context.Context, contractID string) ([]domain.Variation, error)
+	SummariseVariations(ctx context.Context, contractIDs []string) (map[string]domain.VariationSummary, error)
 }
 
 // effectiveDateColumns is the SELECT fragment for the two effective-date
@@ -200,11 +221,14 @@ func (s *PgStore) CreateContract(ctx context.Context, c *domain.Contract, a Audi
 		INSERT INTO contracts
 			(contract_id, tenant_id, legal_entity_id, contract_type, title, description,
 			 counterparty_id, counterparty_name, status, signature_status, version, effective_from, effective_to,
-			 currency, total_value, created_by, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+			 currency, total_value, created_by, created_at, updated_at,
+			 jurisdiction, template_id, auto_renew, renewal_notice_days)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
+		        NULLIF($19,''), NULLIF($20,''), $21, $22)`,
 		c.ContractID, c.TenantID, c.LegalEntityID, string(c.ContractType), c.Title, c.Description,
 		c.CounterpartyID, c.CounterpartyName, string(c.Status), string(c.SignatureStatus), c.Version, c.EffectiveFrom, c.EffectiveTo,
 		c.Currency, c.TotalValue, c.CreatedBy, c.CreatedAt, c.UpdatedAt,
+		c.Jurisdiction, c.TemplateID, c.AutoRenew, c.RenewalNoticeDays,
 	)
 	if err != nil {
 		return fmt.Errorf("insert contract: %w", err)
@@ -241,7 +265,8 @@ func (s *PgStore) GetContract(ctx context.Context, id string) (*domain.Contract,
 		       effective_at, amended_at, amended_by, renewed_at, renewed_by,
 		       terminated_at, terminated_by, termination_note,
 		       currency, total_value, document_vault_id, governance_decision_id, created_by, created_at, updated_at,
-		       execution_recorded_by
+		       execution_recorded_by,
+		       COALESCE(jurisdiction,''), COALESCE(template_id,''), document_hash, auto_renew, renewal_notice_days
 		FROM contracts WHERE contract_id = $1 AND tenant_id = $2`,
 		id, middleware.GetTenantID(ctx),
 	).Scan(
@@ -253,6 +278,7 @@ func (s *PgStore) GetContract(ctx context.Context, id string) (*domain.Contract,
 		&c.TerminatedAt, &c.TerminatedBy, &c.TerminationNote,
 		&c.Currency, &c.TotalValue, &c.DocumentVaultID, &c.GovernanceDecisionID, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
 		&c.ExecutionRecordedBy,
+		&c.Jurisdiction, &c.TemplateID, &c.DocumentHash, &c.AutoRenew, &c.RenewalNoticeDays,
 	)
 	if err != nil {
 		if errorsIs(err, pgx.ErrNoRows) {
@@ -267,16 +293,36 @@ func (s *PgStore) GetContract(ctx context.Context, id string) (*domain.Contract,
 	return &c, nil
 }
 
-// ListContracts returns all contracts for the tenant, optionally filtered by legal entity.
-func (s *PgStore) ListContracts(ctx context.Context, legalEntityID string) ([]domain.Contract, error) {
+// ListContracts returns one page of the tenant's contracts matching f.
+func (s *PgStore) ListContracts(ctx context.Context, f domain.ContractFilter) ([]domain.Contract, int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := s.setRLS(ctx, tx); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+
+	where, args := contractWhere(f, middleware.GetTenantID(ctx))
+
+	var total int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM contracts c WHERE `+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	limit := f.Limit
+	if limit <= 0 {
+		limit = domain.DefaultListLimit
+	}
+	if limit > domain.MaxListLimit {
+		limit = domain.MaxListLimit
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	args = append(args, limit, offset)
 
 	rows, err := tx.Query(ctx, `
 		SELECT contract_id, tenant_id, legal_entity_id, contract_type, title,
@@ -286,14 +332,16 @@ func (s *PgStore) ListContracts(ctx context.Context, legalEntityID string) ([]do
 		       effective_at, amended_at, amended_by, renewed_at, renewed_by,
 		       terminated_at, terminated_by, termination_note,
 		       currency, total_value, document_vault_id, governance_decision_id, created_by, created_at, updated_at,
-		       execution_recorded_by
-		FROM contracts
-		WHERE tenant_id = $2 AND ($1 = '' OR legal_entity_id = $1)
-		ORDER BY created_at DESC`,
-		legalEntityID, middleware.GetTenantID(ctx),
+		       execution_recorded_by,
+		       COALESCE(jurisdiction,''), COALESCE(template_id,''), document_hash, auto_renew, renewal_notice_days
+		FROM contracts c
+		WHERE `+where+fmt.Sprintf(`
+		ORDER BY c.created_at DESC, c.contract_id
+		LIMIT $%d OFFSET $%d`, len(args)-1, len(args)),
+		args...,
 	)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
@@ -310,16 +358,20 @@ func (s *PgStore) ListContracts(ctx context.Context, legalEntityID string) ([]do
 			&c.TerminatedAt, &c.TerminatedBy, &c.TerminationNote,
 			&c.Currency, &c.TotalValue, &c.DocumentVaultID, &c.GovernanceDecisionID, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
 			&c.ExecutionRecordedBy,
+		&c.Jurisdiction, &c.TemplateID, &c.DocumentHash, &c.AutoRenew, &c.RenewalNoticeDays,
 		); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		c.ContractType = domain.ContractType(ctype)
 		c.Status = domain.ContractStatus(status)
 		c.SignatureStatus = domain.SignatureStatus(sigStatus)
 		out = append(out, c)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
 	_ = tx.Commit(ctx)
-	return out, nil
+	return out, total, nil
 }
 
 // UpdateContract is LEG-05's named CreateVersion command. It may only act
@@ -358,11 +410,14 @@ func (s *PgStore) UpdateContract(ctx context.Context, c *domain.Contract, change
 	_, err = tx.Exec(ctx, `
 		UPDATE contracts
 		SET title=$1, description=$2, counterparty_name=$3, effective_to=$4,
-		    currency=$5, total_value=$6, version=$7, updated_at=$8
+		    currency=$5, total_value=$6, version=$7, updated_at=$8,
+		    jurisdiction=NULLIF($11,''), template_id=NULLIF($12,''),
+		    auto_renew=$13, renewal_notice_days=$14
 		WHERE contract_id=$9 AND tenant_id=$10`,
 		c.Title, c.Description, c.CounterpartyName, c.EffectiveTo,
 		c.Currency, c.TotalValue, c.Version, c.UpdatedAt, c.ContractID,
 		middleware.GetTenantID(ctx),
+		c.Jurisdiction, c.TemplateID, c.AutoRenew, c.RenewalNoticeDays,
 	)
 	if err != nil {
 		return fmt.Errorf("update contract: %w", err)
@@ -392,7 +447,8 @@ func (s *PgStore) lockContract(ctx context.Context, tx pgx.Tx, id string) (*doma
 		       effective_at, amended_at, amended_by, renewed_at, renewed_by,
 		       terminated_at, terminated_by, termination_note,
 		       currency, total_value, document_vault_id, governance_decision_id, created_by, created_at, updated_at,
-		       execution_recorded_by
+		       execution_recorded_by,
+		       COALESCE(jurisdiction,''), COALESCE(template_id,''), document_hash, auto_renew, renewal_notice_days
 		FROM contracts WHERE contract_id = $1 AND tenant_id = $2 FOR UPDATE`,
 		id, middleware.GetTenantID(ctx),
 	).Scan(
@@ -404,6 +460,7 @@ func (s *PgStore) lockContract(ctx context.Context, tx pgx.Tx, id string) (*doma
 		&c.TerminatedAt, &c.TerminatedBy, &c.TerminationNote,
 		&c.Currency, &c.TotalValue, &c.DocumentVaultID, &c.GovernanceDecisionID, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
 		&c.ExecutionRecordedBy,
+		&c.Jurisdiction, &c.TemplateID, &c.DocumentHash, &c.AutoRenew, &c.RenewalNoticeDays,
 	)
 	if err != nil {
 		if errorsIs(err, pgx.ErrNoRows) {
@@ -589,6 +646,17 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 	if c.SignatureStatus != domain.SignatureStatusSent && c.SignatureStatus != domain.SignatureStatusPartiallySigned {
 		return nil, domain.ErrSignatureNotSent
 	}
+	// The execution gate's deviation check, repeated here under the contract row
+	// lock. The handler checks it too, to tell the caller why; this is the check
+	// that cannot be raced, because CreateDeviation and DecideDeviation lock the
+	// same row.
+	blocking, err := countBlockingDeviations(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if blocking > 0 {
+		return nil, domain.ErrDeviationsUncleared
+	}
 
 	now := time.Now().UTC()
 	c.Status = domain.ContractStatusEffective
@@ -600,20 +668,30 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 	recordedBy := a.ActorID
 	c.ExecutionRecordedBy = &recordedBy
 	c.DocumentVaultID = req.DocumentVaultID
+	if req.DocumentHash != "" {
+		h := req.DocumentHash
+		c.DocumentHash = &h
+	}
 	c.UpdatedAt = now
 	c.Version++
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE contracts
 		SET status=$1, signature_status=$2, executed_at=$3, effective_at=$4, signed_by=$5,
-		    document_vault_id=$6, version=$7, updated_at=$8, execution_recorded_by=$11
+		    document_vault_id=$6, version=$7, updated_at=$8, execution_recorded_by=$11,
+		    document_hash=$12
 		WHERE contract_id=$9 AND tenant_id=$10`,
 		string(c.Status), string(c.SignatureStatus), c.ExecutedAt, c.EffectiveAt, c.SignedBy,
 		c.DocumentVaultID, c.Version, c.UpdatedAt, id, middleware.GetTenantID(ctx), c.ExecutionRecordedBy,
+		c.DocumentHash,
 	); err != nil {
 		return nil, err
 	}
-	if err := s.snapshotVersion(ctx, tx, c, "Contract executed and effective"); err != nil {
+	summary := "Contract executed and effective"
+	if req.SignatoryPrincipalID != "" {
+		summary += "; signatory " + req.SignatoryPrincipalID + " validated for CONTRACT_SIGN"
+	}
+	if err := s.snapshotVersion(ctx, tx, c, summary); err != nil {
 		return nil, err
 	}
 	if err := s.emit(ctx, tx, "contract.executed", c, a); err != nil {

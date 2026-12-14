@@ -156,6 +156,7 @@ leave_absence:leave-absence
 org_structure:org-structure
 offboarding_severance:offboarding-severance
 workforce_compliance:workforce-compliance
+workforce_console:workforce-console
 contract_lifecycle:contract-lifecycle
 clause_template:clause-template
 obligation_tracking:obligation-tracking
@@ -282,7 +283,7 @@ for db in \
     privacy_decision privacy_purpose_registry privacy_rights privacy_transfer procurement_workflow \
     purchase_order purchase_request retention_registry schema_registry search_indexer secret_vault_integration \
     data_quality data_lineage classification data_ingestion reconciliation_engine source_authority spend_controls supplier_financial_profile supplier_recovery tax_determination tax_rules tenant_entity_registry treasury \
-    vat_gst vendor_due_diligence workflow workflow_history workforce_compliance; do
+    vat_gst vendor_due_diligence workflow workflow_history workforce_compliance workforce_console; do
     if [ "$(psql -tAX --username "$POSTGRES_USER" --dbname postgres \
             -c "SELECT 1 FROM pg_roles WHERE rolname = 'app_${db}'")" = "1" ]; then
         zoiko_app_skipped=$((zoiko_app_skipped + 1))

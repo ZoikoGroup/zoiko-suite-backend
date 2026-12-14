@@ -17,7 +17,7 @@ import (
 // LiabilityChange is what a committed WFP-06 command changed; the builder turns it
 // into outbox events inside the same transaction. Kind is one of RECOGNIZED, DUE,
 // SCHEDULED, SETTLED, ADJUSTED, SUPERSEDED, DISPUTED, DISPUTE_CLEARED,
-// RECONCILIATION_FAILED, EXCEPTION.
+// RECONCILIATION_FAILED, EXCEPTION, EXCEPTION_WAIVED.
 type LiabilityChange struct {
 	Kind      string
 	Liability *domain.PayrollLiability
@@ -236,12 +236,12 @@ type RecognitionOutcome struct {
 }
 
 const excCols = `exception_id::text, tenant_id, legal_entity_id, result_id::text, liability_id::text, code, subject_key, amount::text,
-	detail, state, resolution, resolved_at, created_at`
+	detail, state, resolution, resolved_at, raised_by, waived_by, waived_at, waiver_reason, waiver_evidence_ref, created_at`
 
 func scanException(row pgx.Row) (*domain.LiabilityException, error) {
 	var e domain.LiabilityException
 	err := row.Scan(&e.ExceptionID, &e.TenantID, &e.LegalEntityID, &e.ResultID, &e.LiabilityID, &e.Code, &e.SubjectKey, &e.Amount,
-		&e.Detail, &e.State, &e.Resolution, &e.ResolvedAt, &e.CreatedAt)
+		&e.Detail, &e.State, &e.Resolution, &e.ResolvedAt, &e.RaisedBy, &e.WaivedBy, &e.WaivedAt, &e.WaiverReason, &e.WaiverEvidenceRef, &e.CreatedAt)
 	return &e, err
 }
 
@@ -267,27 +267,32 @@ func listExceptionsTx(ctx context.Context, tx pgx.Tx, where string, args ...any)
 // reconciliation, the employer-not-computed one to the result's flag.
 var managedExceptionCodes = []string{domain.ExcUnmappedClass, domain.ExcClassConflict, domain.ExcMissingExpected, domain.ExcAuthorityInvalid}
 
-func raiseExceptionTx(ctx context.Context, tx pgx.Tx, tenantID, entityID, resultID string, liabilityID *string, d domain.ExceptionDraft, mk LiabilityEventBuilder) error {
+// raiseExceptionTx opens (or re-opens) an exception. raisedBy is the principal of the
+// command raising it ("" when the command carries none); it is the "maker" a waiver must
+// differ from. A WAIVED exception is terminal: raising it again changes nothing, so a
+// governed waiver of a recurring cause (a source flag) is not undone by the next recognition.
+func raiseExceptionTx(ctx context.Context, tx pgx.Tx, tenantID, entityID, resultID string, liabilityID *string, d domain.ExceptionDraft, raisedBy string, mk LiabilityEventBuilder) error {
 	var prior *string
 	err := tx.QueryRow(ctx, `SELECT state FROM wfp_liability_exceptions WHERE tenant_id = $1 AND result_id = $2::uuid AND code = $3 AND subject_key = $4`,
 		tenantID, resultID, d.Code, d.SubjectKey).Scan(&prior)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	if prior != nil && *prior == domain.ExcOpen {
-		return nil // already open: nothing new to report
+	if prior != nil && (*prior == domain.ExcOpen || *prior == domain.ExcWaived) {
+		return nil // already open, or closed by a governed waiver: nothing new to report
 	}
 	var e *domain.LiabilityException
 	if prior == nil {
 		e, err = scanException(tx.QueryRow(ctx, `
-			INSERT INTO wfp_liability_exceptions (exception_id, tenant_id, legal_entity_id, result_id, liability_id, code, subject_key, amount, detail)
-			VALUES ($1::uuid, $2, $3, $4::uuid, $5::uuid, $6, $7, $8::numeric, $9) RETURNING `+excCols,
-			newUUID(), tenantID, entityID, resultID, liabilityID, d.Code, d.SubjectKey, d.Amount, d.Detail))
+			INSERT INTO wfp_liability_exceptions (exception_id, tenant_id, legal_entity_id, result_id, liability_id, code, subject_key, amount, detail, raised_by)
+			VALUES ($1::uuid, $2, $3, $4::uuid, $5::uuid, $6, $7, $8::numeric, $9, NULLIF($10, '')) RETURNING `+excCols,
+			newUUID(), tenantID, entityID, resultID, liabilityID, d.Code, d.SubjectKey, d.Amount, d.Detail, raisedBy))
 	} else { // the cause came back after it was resolved
 		e, err = scanException(tx.QueryRow(ctx, `
-			UPDATE wfp_liability_exceptions SET state = 'OPEN', resolution = NULL, resolved_at = NULL, amount = $5::numeric
+			UPDATE wfp_liability_exceptions SET state = 'OPEN', resolution = NULL, resolved_at = NULL, amount = $5::numeric,
+				raised_by = COALESCE(NULLIF($6, ''), raised_by)
 			WHERE tenant_id = $1 AND result_id = $2::uuid AND code = $3 AND subject_key = $4 RETURNING `+excCols,
-			tenantID, resultID, d.Code, d.SubjectKey, d.Amount))
+			tenantID, resultID, d.Code, d.SubjectKey, d.Amount, raisedBy))
 	}
 	if err != nil {
 		return err
@@ -362,14 +367,14 @@ func (s *PgStore) ApplyRecognition(ctx context.Context, ref *domain.PayrollRunRe
 			if reason != "" {
 				lid := l.LiabilityID
 				ed := domain.ExceptionDraft{Code: domain.ExcAuthorityInvalid, SubjectKey: d.Class.AuthorityCounterpartyID, Detail: reason}
-				if err := raiseExceptionTx(ctx, tx, tenantID, ref.LegalEntityID, res.ResultID, &lid, ed, mk); err != nil {
+				if err := raiseExceptionTx(ctx, tx, tenantID, ref.LegalEntityID, res.ResultID, &lid, ed, actor, mk); err != nil {
 					return err
 				}
 				openKeys = append(openKeys, ed.Code+"|"+ed.SubjectKey)
 			}
 		}
 		for _, d := range plan.Exceptions {
-			if err := raiseExceptionTx(ctx, tx, tenantID, ref.LegalEntityID, res.ResultID, nil, d, mk); err != nil {
+			if err := raiseExceptionTx(ctx, tx, tenantID, ref.LegalEntityID, res.ResultID, nil, d, actor, mk); err != nil {
 				return err
 			}
 			openKeys = append(openKeys, d.Code+"|"+d.SubjectKey)
@@ -530,6 +535,119 @@ func (s *PgStore) ListLiabilityExceptions(ctx context.Context, runRefID, legalEn
 		return e
 	})
 	return out, err
+}
+
+// GetLiabilityException returns one liability exception.
+func (s *PgStore) GetLiabilityException(ctx context.Context, id string) (*domain.LiabilityException, error) {
+	tenantID, err := tenantOf(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out *domain.LiabilityException
+	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		var e error
+		out, e = scanException(tx.QueryRow(ctx, `SELECT `+excCols+` FROM wfp_liability_exceptions
+			WHERE tenant_id = $1 AND exception_id = $2::uuid`, tenantID, id))
+		if errors.Is(e, pgx.ErrNoRows) {
+			return domain.ErrLiabilityExceptionNotFound
+		}
+		return e
+	})
+	return out, err
+}
+
+// exceptionRaiserTx is who raised the exception: raised_by, or for rows raised before it
+// was recorded, the actor on the latest raise event the same transaction enqueued.
+func exceptionRaiserTx(ctx context.Context, tx pgx.Tx, tenantID string, e *domain.LiabilityException) (string, error) {
+	if e.RaisedBy != nil && *e.RaisedBy != "" {
+		return *e.RaisedBy, nil
+	}
+	var actor *string
+	err := tx.QueryRow(ctx, `SELECT payload->>'actor_id' FROM wfp_outbox
+		WHERE tenant_id = $1 AND event_type = $2 AND payload->'payload'->>'source' = 'WFP-06'
+		  AND payload->'payload'->>'exception_id' = $3
+		ORDER BY outbox_id DESC LIMIT 1`, tenantID, domain.EventPayrollReconExceptionCreated, e.ExceptionID).Scan(&actor)
+	if errors.Is(err, pgx.ErrNoRows) || actor == nil {
+		return "", nil
+	}
+	return *actor, err
+}
+
+// mapExceptionGuard turns the exception guard's refusals into domain errors.
+func mapExceptionGuard(err error) error {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return err
+	}
+	switch pgErr.ConstraintName {
+	case "wfp_exc_waiver":
+		return domain.ErrLiabilityWaiverSoD
+	case "wfp_exc_waivable":
+		return domain.ErrLiabilityExceptionNotWaivable
+	}
+	if pgErr.Code == "23000" {
+		switch {
+		case strings.Contains(pgErr.Message, "separation of duties"):
+			return domain.ErrLiabilityWaiverSoD
+		case strings.Contains(pgErr.Message, "terminal"), strings.Contains(pgErr.Message, "only an OPEN"):
+			return domain.ErrLiabilityExceptionClosed
+		}
+	}
+	return err
+}
+
+// WaiveLiabilityException closes an OPEN, waivable exception with a reason and an
+// evidence reference (governed waiver, WFP-06). Maker-checker: the waiver is neither the
+// principal who raised it nor the one who received the payroll result (code, CHECK and
+// trigger). The result must still be ACCEPTED. WAIVED is terminal, the row is frozen,
+// and the close gate shows it as a warning instead of a blocker.
+func (s *PgStore) WaiveLiabilityException(ctx context.Context, id, actor, reason, evidenceRef string, mk LiabilityEventBuilder) (*domain.LiabilityException, error) {
+	tenantID, err := tenantOf(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out *domain.LiabilityException
+	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		cur, err := scanException(tx.QueryRow(ctx, `SELECT `+excCols+` FROM wfp_liability_exceptions
+			WHERE tenant_id = $1 AND exception_id = $2::uuid FOR UPDATE`, tenantID, id))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrLiabilityExceptionNotFound
+		}
+		if err != nil {
+			return err
+		}
+		var receivedBy, outcome, acceptance string
+		if err := tx.QueryRow(ctx, `SELECT res.received_by, res.outcome, r.acceptance_state FROM wfp_payroll_results res
+			JOIN wfp_payroll_run_refs r ON r.run_ref_id = res.run_ref_id
+			WHERE res.tenant_id = $1 AND res.result_id = $2::uuid`, tenantID, cur.ResultID).Scan(&receivedBy, &outcome, &acceptance); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrResultNotFound
+			}
+			return err
+		}
+		raiser, err := exceptionRaiserTx(ctx, tx, tenantID, cur)
+		if err != nil {
+			return err
+		}
+		if err := domain.CheckLiabilityExceptionWaiver(cur, raiser, receivedBy, actor); err != nil {
+			return err
+		}
+		if outcome != domain.ResultAccepted || acceptance != domain.AcceptanceAccepted {
+			return domain.ErrLiabilityResultNotActive
+		}
+		out, err = scanException(tx.QueryRow(ctx, `UPDATE wfp_liability_exceptions
+			SET state = 'WAIVED', resolution = 'WAIVED', resolved_at = now(), waived_by = $3, waived_at = now(),
+			    waiver_reason = $4, waiver_evidence_ref = $5, raised_by = COALESCE(raised_by, $6)
+			WHERE tenant_id = $1 AND exception_id = $2::uuid RETURNING `+excCols, tenantID, id, actor, reason, evidenceRef, raiser))
+		if err != nil {
+			return mapExceptionGuard(err)
+		}
+		return enqueueLiability(ctx, tx, mk, LiabilityChange{Kind: "EXCEPTION_WAIVED", Exception: out})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func checkVersion(cur *domain.PayrollLiability, expected int) error {
@@ -993,7 +1111,7 @@ func (s *PgStore) ReconcileLiabilities(ctx context.Context, runRefID string, mk 
 		return raiseExceptionTx(ctx, tx, tenantID, entityID, resultID, nil, domain.ExceptionDraft{
 			Code: domain.ExcGLMismatch, SubjectKey: bridge.BridgeID,
 			Detail: "recognized liabilities differ from the posted payroll journal: " + strings.Join(bad, "; "),
-		}, mk)
+		}, "", mk) // reconcile carries no principal; LIABILITY_GL_MISMATCH is not waivable anyway
 	})
 	if err != nil {
 		return nil, err
