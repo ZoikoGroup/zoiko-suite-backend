@@ -479,7 +479,9 @@ func (s *PgStore) GetIdentitySummary(ctx context.Context, tenantID string) (*Ide
 			     ON p.principal_id = w.principal_id AND p.tenant_id = w.tenant_id
 			   WHERE w.tenant_id = $1 AND p.status = 'ACTIVE' AND w.status = 'ACTIVE'),
 			  (SELECT COUNT(DISTINCT x.principal_id) FROM (
-			       SELECT principal_id, tenant_id FROM federation_links WHERE tenant_id = $1 AND status = 'ACTIVE'
+			       SELECT fl.principal_id, fl.tenant_id FROM federation_links fl
+			         JOIN federation_connections fc ON fc.connection_id = fl.connection_id
+			        WHERE fl.tenant_id = $1 AND fl.status = 'ACTIVE' AND fc.status IN ('ACTIVE','DEGRADED')
 			       UNION SELECT principal_id, tenant_id FROM federated_identities WHERE tenant_id = $1) x
 			     JOIN principals p ON p.principal_id = x.principal_id AND p.tenant_id = x.tenant_id
 			   WHERE p.status = 'ACTIVE')`, tenantID).Scan(&password, &totp, &passkey, &federated); err != nil {

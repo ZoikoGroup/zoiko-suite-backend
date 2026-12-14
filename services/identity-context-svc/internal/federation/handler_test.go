@@ -259,6 +259,20 @@ func TestLoginRouteAnswersUniformlyAndUncached(t *testing.T) {
 	}
 }
 
+// 14 Dec 2026: resuming federated logins after an incident is a trust decision like suspending them, so
+// every status change carries a reason (the store is never reached without one).
+func TestEveryStatusChangeNeedsAReason(t *testing.T) {
+	h := newHRig(t)
+	for _, verb := range []string{"suspend", "resume", "revoke"} {
+		if w := h.do("POST", "/v1/federation/connections/c-1/"+verb, `{"reason":"  "}`, admin); w.Code != http.StatusBadRequest {
+			t.Errorf("%s without a reason: %d, want 400", verb, w.Code)
+		}
+		if w := h.do("POST", "/v1/federation/connections/c-1/"+verb, `{"reason":"INC-1"}`, admin); w.Code != http.StatusNotFound {
+			t.Errorf("%s with a reason should reach the store (stub 404): %d", verb, w.Code)
+		}
+	}
+}
+
 func (a *adminRepo) SetStatus(context.Context, string, string, string, string, string, string) (*Connection, error) {
 	return nil, ErrNotFound
 }

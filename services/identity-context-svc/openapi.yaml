@@ -4567,6 +4567,10 @@ paths:
     get:
       summary: List the tenant's federation connections
       operationId: listFederationConnections
+      description: >-
+        Each connection carries latest_version_status, its latest version's own status (PENDING_APPROVAL,
+        APPROVED, REJECTED, SUPERSEDED), so a rejected proposal and a change awaiting approval are told apart
+        from the connection's status (14 Dec 2026).
       responses:
         "200": { description: The connections }
 
@@ -4670,8 +4674,10 @@ paths:
     post:
       summary: Return a suspended connection to service
       operationId: resumeFederation
+      description: Body {"reason"} is required, like suspend and revoke (14 Dec 2026).
       responses:
         "200": { description: Resumed }
+        "400": { description: No reason given, content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } } }
         "409": { description: Not suspended, content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } } }
 
   /v1/federation/connections/{connectionId}/revoke:

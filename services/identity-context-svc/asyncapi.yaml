@@ -824,6 +824,7 @@ components:
     FederationRevoked:
       name: identity.federation.revoked
       title: A connection was revoked (final)
+      summary: The connection's ACTIVE links become SUSPENDED in the same transaction (links_suspended counts them); an administrator re-points one to a replacement connection with POST /v1/federation/links (14 Dec 2026).
       payload:
         allOf:
           - $ref: "#/components/schemas/Envelope"
