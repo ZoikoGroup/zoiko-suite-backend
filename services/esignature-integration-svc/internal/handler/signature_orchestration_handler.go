@@ -82,6 +82,7 @@ func RegisterOrchestrationRoutes(r chi.Router, h *OrchestrationHandler) {
 	r.Get("/v1/esignature/envelopes/{id}/participants", h.ListParticipants)
 	r.Post("/v1/esignature/envelopes/{id}/completion-evidence", h.SealCompletionEvidence)
 	r.Get("/v1/esignature/envelopes/{id}/completion-evidence", h.GetCompletionEvidence)
+	r.Get("/v1/esignature/contracts/{contract_id}/signature-status", h.ContractSignatureStatus)
 	r.Post("/v1/esignature/attempts/{attempt_id}/reconcile", h.ReconcileAttempt)
 	r.Post("/v1/esignature/participants/{participant_id}/mark-viewed", h.MarkParticipantViewed)
 	r.Post("/v1/esignature/participants/{participant_id}/mark-signed", h.MarkParticipantSigned)
@@ -566,4 +567,32 @@ func (h *OrchestrationHandler) GetCompletionEvidence(w http.ResponseWriter, r *h
 		return
 	}
 	writeJSON(w, http.StatusOK, ev)
+}
+
+// ContractSignatureStatus serves GET /v1/esignature/contracts/{contract_id}/signature-status
+// ?legal_entity_id=. It is what a contract's execution gate reads to learn whether
+// a signing envelope bound to the contract has actually completed: SIGNED with
+// sealed completion evidence. It reports state only and writes nothing.
+func (h *OrchestrationHandler) ContractSignatureStatus(w http.ResponseWriter, r *http.Request) {
+	contractID := chi.URLParam(r, "contract_id")
+	legalEntityID := r.URL.Query().Get("legal_entity_id")
+	if legalEntityID == "" {
+		writeError(w, http.StatusBadRequest, "legal_entity_id is required")
+		return
+	}
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, legalEntityID, COMPLETION_EVIDENCE_READ); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	st, err := h.store.ContractSignatureStatus(r.Context(), legalEntityID, contractID)
+	if err != nil {
+		h.logger.Error("contract signature status failed", zap.Error(err))
+		writeError(w, http.StatusInternalServerError, "failed to read contract signature status")
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }

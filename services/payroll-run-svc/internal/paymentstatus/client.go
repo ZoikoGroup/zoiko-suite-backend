@@ -5,6 +5,7 @@
 package paymentstatus
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -86,6 +87,51 @@ func (c *Client) VerifySettled(ctx context.Context, tenantID, legalEntityID, pay
 		return nil, domain.ErrPaymentNotSettled
 	}
 	return &Evidence{Status: st.Status, FinalitySource: st.FinalitySource, SourceReference: st.SourceReference}, nil
+}
+
+// ServicePrincipal is the identity payroll-run-svc uses at payment-status-svc. Registration is
+// done as the service, not as the person who submitted the payment, so that person can still be
+// the one who confirms its settlement there (payment-status refuses the record's creator).
+const ServicePrincipal = "payroll-run-svc"
+
+// Register records a handed-off payroll payment with payment-status-svc (BNK-07) so its
+// settlement and finality can be observed, and returns Banking's payment id. The source
+// reference is the instruction id; payment-status deduplicates an unresolved record with the
+// same reference, so a retry returns the same payment. Unreachable or refused is
+// ErrBankingUnavailable: the caller keeps the handoff and retries later.
+func (c *Client) Register(ctx context.Context, tenantID, legalEntityID, providerRequestID, instructionID string) (string, error) {
+	body, err := json.Marshal(map[string]string{
+		"LegalEntityID": legalEntityID, "ProviderRequestID": providerRequestID, "SourceReference": instructionID,
+	})
+	if err != nil {
+		return "", domain.ErrBankingUnavailable
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/bnk07/payments", bytes.NewReader(body))
+	if err != nil {
+		return "", domain.ErrBankingUnavailable
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Tenant-Id", tenantID)
+	req.Header.Set("X-Principal-Id", ServicePrincipal)
+	req.Header.Set("X-Legal-Entity-Id", legalEntityID)
+	req.Header.Set("X-Correlation-ID", uuid.NewString())
+	req.Header.Set("Idempotency-Key", "wfp-payroll-payment-status:"+instructionID)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", domain.ErrBankingUnavailable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return "", domain.ErrBankingUnavailable
+	}
+	var st executionState
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil || st.PaymentID == "" {
+		return "", domain.ErrBankingUnavailable
+	}
+	if st.SourceReference != instructionID || st.LegalEntityID != legalEntityID {
+		return "", domain.ErrPaymentEntityMismatch
+	}
+	return st.PaymentID, nil
 }
 
 // Snapshot is what Banking says about a payment, whatever its state. WFP's reconciliation and

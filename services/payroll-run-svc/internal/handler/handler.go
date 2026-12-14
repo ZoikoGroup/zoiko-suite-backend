@@ -133,6 +133,11 @@ func (h *Handler) InitiateRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if msg := validateRunContext(&req); msg != "" {
+		writeError(w, http.StatusBadRequest, "invalid_run_context", msg)
+		return
+	}
+
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
 		return
@@ -163,10 +168,16 @@ func (h *Handler) InitiateRun(w http.ResponseWriter, r *http.Request) {
 		CorrelationID:  req.CorrelationID,
 		CreatedAt:      now,
 		UpdatedAt:      now,
+
+		JurisdictionCode:         optStr(req.JurisdictionCode),
+		PaymentCurrency:          optStr(req.PaymentCurrency),
+		CountryPackVersion:       optStr(req.CountryPackVersion),
+		CountryPackEffectiveDate: optStr(req.CountryPackEffectiveDate),
+		PayerAccountRef:          optStr(req.PayerAccountRef),
 	}
 
 	// The initiated event is written in the same transaction as the run (outbox).
-	created, err := h.store.CreatePayrollRun(store.WithRunEvent(r.Context(), h.runEvent(events.RunInitiated, getCorrelationID(r), principalID, "")), payrollRun)
+	created, err := h.store.CreatePayrollRun(store.WithRunEvent(store.WithActor(r.Context(), principalID), h.runEvent(events.RunInitiated, getCorrelationID(r), principalID, "")), payrollRun)
 	if err != nil {
 		h.log.Error("failed to create payroll run", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
@@ -439,7 +450,7 @@ func (h *Handler) CalculateRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := h.store.SaveCalculatedResults(store.WithRunEvent(r.Context(), h.runEvent(events.RunCalculated, getCorrelationID(r), principalID, "")), id, totalGross, totalNet, totalTax, totalDeductions, slips, shadowComps); err != nil {
+	if err := h.store.SaveCalculatedResults(store.WithRunEvent(store.WithActor(r.Context(), principalID), h.runEvent(events.RunCalculated, getCorrelationID(r), principalID, "")), id, totalGross, totalNet, totalTax, totalDeductions, slips, shadowComps); err != nil {
 		h.log.Error("failed to save calculated payroll results", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
@@ -656,6 +667,14 @@ func (h *Handler) FinalizeRun(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, domain.ErrRunNotCalculated) {
 			writeError(w, http.StatusBadRequest, "not_calculated", err.Error())
+			return
+		}
+		if errors.Is(err, domain.ErrApprovalsIncomplete) {
+			writeError(w, http.StatusConflict, "APPROVALS_INCOMPLETE", err.Error())
+			return
+		}
+		if errors.Is(err, domain.ErrApprovalRejected) {
+			writeError(w, http.StatusConflict, "CALCULATION_REJECTED", err.Error())
 			return
 		}
 		h.log.Error("failed to finalize payroll run", zap.Error(err))

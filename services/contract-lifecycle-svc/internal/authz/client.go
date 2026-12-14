@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -219,6 +220,123 @@ func (c *Client) checkAllowedLive(ctx context.Context, principalID, legalEntityI
 
 	if res.DecisionOutcome != "GRANTED" {
 		return ErrAuthorizationDenied
+	}
+	return nil
+}
+
+// SignerDeniedError is returned by CheckSignerAuthority when authorization-svc
+// refuses. It names the basis so the gate can tell the caller why — an exceeded
+// authority limit reads differently from a missing CONTRACT_SIGN grant.
+type SignerDeniedError struct {
+	Basis       string
+	ReasonCodes []string
+}
+
+func (e *SignerDeniedError) Error() string {
+	if e.Basis == "" {
+		return ErrAuthorizationDenied.Error()
+	}
+	return ErrAuthorizationDenied.Error() + ": " + e.Basis
+}
+
+// Unwrap lets errors.Is(err, ErrAuthorizationDenied) match.
+func (e *SignerDeniedError) Unwrap() error { return ErrAuthorizationDenied }
+
+// ActionContractSign is the action the named signatory must hold.
+const ActionContractSign = "CONTRACT_SIGN"
+
+// signerAuthorityType names the authority limit a contract signature is judged
+// against. A limit whose authority_type is empty or "*" applies to it as well.
+const signerAuthorityType = "contract.sign"
+
+type signerAuthorizeRequest struct {
+	PrincipalID   string            `json:"principal_id"`
+	LegalEntityID string            `json:"legal_entity_id"`
+	ActionType    string            `json:"action_type"`
+	Attributes    map[string]string `json:"attributes"`
+}
+
+type signerAuthorizeResponse struct {
+	DecisionOutcome string   `json:"decision_outcome"`
+	DecisionBasis   string   `json:"decision_basis"`
+	ReasonCodes     []string `json:"reason_codes"`
+}
+
+// CheckSignerAuthority asks authorization-svc whether signatoryID may sign a
+// contract worth amount in currency for the legal entity: the principal must hold
+// CONTRACT_SIGN there, and the amount is judged against the principal's
+// authority limits. With requireLimit, a principal with no applicable limit is
+// refused (authority_limit_required), so a signatory is never "authorized" by
+// the mere absence of a limit.
+//
+// It is the signatory who is evaluated, not the caller recording the execution.
+// The result is never cached: the amount is part of the decision, and signing
+// is rare enough that a live answer costs nothing that matters.
+//
+// Any failure to get a clear answer returns ErrAuthzServiceUnavailable.
+func (c *Client) CheckSignerAuthority(ctx context.Context, signatoryID, legalEntityID string, amount float64, currency string, requireLimit bool) error {
+	attrs := map[string]string{
+		"amount":         strconv.FormatFloat(amount, 'f', -1, 64),
+		"currency":       currency,
+		"authority_type": signerAuthorityType,
+	}
+	if requireLimit {
+		attrs["authority_limit_required"] = "true"
+	}
+	body, err := json.Marshal(signerAuthorizeRequest{
+		PrincipalID:   signatoryID,
+		LegalEntityID: legalEntityID,
+		ActionType:    ActionContractSign,
+		Attributes:    attrs,
+	})
+	if err != nil {
+		return ErrAuthzServiceUnavailable
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/authorize", bytes.NewReader(body))
+	if err != nil {
+		return ErrAuthzServiceUnavailable
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// Same as CheckAllowed: the evaluated principal is the header's too.
+	// authorization-svc takes the subject from the body.
+	req.Header.Set("X-Principal-Id", signatoryID)
+	req.Header.Set("X-Legal-Entity-Id", legalEntityID)
+	requestID := middleware.GetReqID(ctx)
+	sourceChannel := "system"
+	if env, ok := svcenvelope.FromContext(ctx); ok {
+		if env.TenantID != "" {
+			req.Header.Set("X-Tenant-Id", env.TenantID)
+		}
+		if env.RequestID != "" {
+			requestID = env.RequestID
+		}
+		if env.SourceChannel != "" {
+			sourceChannel = string(env.SourceChannel)
+		}
+		if env.CorrelationID != "" {
+			req.Header.Set("X-Correlation-ID", env.CorrelationID)
+		}
+	}
+	req.Header.Set("X-Request-Id", requestID)
+	req.Header.Set("X-Source-Channel", sourceChannel)
+	req.Header.Set("Idempotency-Key", requestID+":"+ActionContractSign+":"+signatoryID)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return ErrAuthzServiceUnavailable
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return ErrAuthzServiceUnavailable
+	}
+
+	var res signerAuthorizeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return ErrAuthzServiceUnavailable
+	}
+	if res.DecisionOutcome != "GRANTED" {
+		return &SignerDeniedError{Basis: res.DecisionBasis, ReasonCodes: res.ReasonCodes}
 	}
 	return nil
 }

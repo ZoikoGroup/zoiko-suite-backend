@@ -63,6 +63,36 @@ type LegalHold struct {
 	ReleaseApprovedByPrincipalID *string    `json:"release_approved_by_principal_id,omitempty"`
 	CreatedAt                    time.Time  `json:"created_at"`
 	CreatedByPrincipalID         string     `json:"created_by_principal_id"`
+
+	// Case metadata and lifecycle (migration 000005). HoldStatus is the case
+	// lifecycle: DRAFT, APPROVAL_PENDING, ACTIVE, RELEASE_PENDING, RELEASED or
+	// VOIDED. ACTIVE and RELEASE_PENDING block disposal; see BlocksDisposal.
+	MatterRef         *string    `json:"matter_ref,omitempty"`
+	Title             *string    `json:"title,omitempty"`
+	OwnerPrincipalID  *string    `json:"owner_principal_id,omitempty"`
+	ReviewCadenceDays *int       `json:"review_cadence_days,omitempty"`
+	NextReviewAt      *time.Time `json:"next_review_at,omitempty"`
+	LastReviewedAt    *time.Time `json:"last_reviewed_at,omitempty"`
+	// Revision increases on every change to the hold; commands may name the
+	// revision they were read at.
+	Revision                     int        `json:"revision"`
+	// ScopeRevision increases only when what the hold covers is amended.
+	ScopeRevision int `json:"scope_revision"`
+	SubmittedByPrincipalID       *string    `json:"submitted_by_principal_id,omitempty"`
+	SubmittedAt                  *time.Time `json:"submitted_at,omitempty"`
+	ApprovedByPrincipalID        *string    `json:"approved_by_principal_id,omitempty"`
+	ApprovedAt                   *time.Time `json:"approved_at,omitempty"`
+	ActivatedAt                  *time.Time `json:"activated_at,omitempty"`
+	ReleaseRequestedByPrincipalID *string   `json:"release_requested_by_principal_id,omitempty"`
+	ReleaseRequestedAt           *time.Time `json:"release_requested_at,omitempty"`
+	ReleaseReason                *string    `json:"release_reason,omitempty"`
+	VoidedByPrincipalID          *string    `json:"voided_by_principal_id,omitempty"`
+	VoidedAt                     *time.Time `json:"voided_at,omitempty"`
+	VoidReason                   *string    `json:"void_reason,omitempty"`
+
+	// Derived on read, never stored.
+	BlocksDisposition bool   `json:"blocks_disposition"`
+	ReviewState       string `json:"review_state,omitempty"`
 }
 
 // CreateLegalHoldRequest is the wire shape for POST /v1/legal-holds.
@@ -74,6 +104,16 @@ type CreateLegalHoldRequest struct {
 	TenantID          string   `json:"tenant_id,omitempty"`
 	EntityRef         string   `json:"entity_ref,omitempty"`
 	CorrelationID     string   `json:"correlation_id"`
+
+	// MatterRef, Title and OwnerPrincipalID identify the matter. ReviewCadenceDays
+	// schedules reviews. AsDraft creates a DRAFT that protects nothing until it is
+	// submitted and approved by someone else; without it the hold is created ACTIVE,
+	// as it always has been, so an urgent preservation is never held up.
+	MatterRef         string `json:"matter_ref,omitempty"`
+	Title             string `json:"title,omitempty"`
+	OwnerPrincipalID  string `json:"owner_principal_id,omitempty"`
+	ReviewCadenceDays *int   `json:"review_cadence_days,omitempty"`
+	AsDraft           bool   `json:"as_draft,omitempty"`
 }
 
 // ReleaseLegalHoldRequest is the wire shape for

@@ -49,7 +49,8 @@ func enqueue(ctx context.Context, tx pgx.Tx, events []domain.OutboxEvent) error 
 const profileCols = `profile_id, tenant_id, worker_id::text, assignment_id, legal_entity_id, payroll_jurisdiction_id,
 	pay_currency, employment_classification, cost_center, dimensions, payee_ref, payee_ref_status, payee_ref_changed,
 	effective_from::text, effective_to::text, source_system_id, source_version, source_fingerprint, state,
-	quarantine_reason, supersedes_profile_id::text, version, correlation_id, created_by, created_at, updated_at`
+	quarantine_reason, supersedes_profile_id::text, version, correlation_id, created_by, created_at, updated_at,
+	payee_verified_by, payee_verified_at, payee_verification_method, payee_verification_evidence_ref`
 
 func scanProfile(row pgx.Row) (*domain.WorkerFinancialProfile, error) {
 	var p domain.WorkerFinancialProfile
@@ -57,7 +58,8 @@ func scanProfile(row pgx.Row) (*domain.WorkerFinancialProfile, error) {
 	err := row.Scan(&p.ProfileID, &p.TenantID, &p.WorkerID, &p.AssignmentID, &p.LegalEntityID, &p.PayrollJurisdictionID,
 		&p.PayCurrency, &p.EmploymentClassification, &p.CostCenter, &dims, &p.PayeeRef, &p.PayeeRefStatus, &p.PayeeRefChanged,
 		&p.EffectiveFrom, &p.EffectiveTo, &p.SourceSystemID, &p.SourceVersion, &p.SourceFingerprint, &p.State,
-		&p.QuarantineReason, &p.SupersedesProfileID, &p.Version, &p.CorrelationID, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt)
+		&p.QuarantineReason, &p.SupersedesProfileID, &p.Version, &p.CorrelationID, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt,
+		&p.PayeeVerifiedBy, &p.PayeeVerifiedAt, &p.PayeeVerificationMethod, &p.PayeeVerificationEvidenceRef)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrProfileNotFound
 	}
@@ -189,23 +191,58 @@ func insertProfile(ctx context.Context, tx pgx.Tx, p *domain.WorkerFinancialProf
 	if err != nil {
 		return nil, err
 	}
+	// A new row's payee is UNVERIFIED unless applyActive carried a verification
+	// forward (same payee_ref as the profile it follows); a sync never verifies.
 	payeeStatus := domain.PayeeNone
 	if p.PayeeRef != nil {
 		payeeStatus = domain.PayeeUnverified
+		if p.PayeeRefStatus == domain.PayeeVerified {
+			payeeStatus = domain.PayeeVerified
+		}
+	}
+	if payeeStatus != domain.PayeeVerified {
+		clearVerification(p)
 	}
 	return scanProfile(tx.QueryRow(ctx, `
 		INSERT INTO wfp_worker_financial_profiles
 			(profile_id, tenant_id, worker_id, assignment_id, legal_entity_id, payroll_jurisdiction_id, pay_currency,
 			 employment_classification, cost_center, dimensions, payee_ref, payee_ref_status, payee_ref_changed,
 			 effective_from, effective_to, source_system_id, source_version, source_fingerprint, state,
-			 quarantine_reason, supersedes_profile_id, correlation_id, created_by)
+			 quarantine_reason, supersedes_profile_id, correlation_id, created_by,
+			 payee_verified_by, payee_verified_at, payee_verification_method, payee_verification_evidence_ref)
 		VALUES ($1, $2, $3::uuid, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14::date, $15::date,
-		        $16, $17, $18, $19, $20, $21::uuid, $22, $23)
+		        $16, $17, $18, $19, $20, $21::uuid, $22, $23, $24, $25, $26, $27)
 		RETURNING `+profileCols,
 		p.ProfileID, p.TenantID, p.WorkerID, p.AssignmentID, p.LegalEntityID, p.PayrollJurisdictionID, p.PayCurrency,
 		p.EmploymentClassification, p.CostCenter, string(dims), p.PayeeRef, payeeStatus, p.PayeeRefChanged,
 		p.EffectiveFrom, p.EffectiveTo, p.SourceSystemID, p.SourceVersion, p.SourceFingerprint, p.State,
-		p.QuarantineReason, p.SupersedesProfileID, p.CorrelationID, p.CreatedBy))
+		p.QuarantineReason, p.SupersedesProfileID, p.CorrelationID, p.CreatedBy,
+		p.PayeeVerifiedBy, p.PayeeVerifiedAt, p.PayeeVerificationMethod, p.PayeeVerificationEvidenceRef))
+}
+
+func clearVerification(p *domain.WorkerFinancialProfile) {
+	p.PayeeVerifiedBy, p.PayeeVerifiedAt, p.PayeeVerificationMethod, p.PayeeVerificationEvidenceRef = nil, nil, nil, nil
+}
+
+// carryVerification sets p's payee verification from the profile it follows.
+// A verification attests a payee_ref, so it carries only when the payee_ref is
+// unchanged and the prior one was VERIFIED — and never to a row created by the
+// verifier, so maker-checker holds on every row. Otherwise p is UNVERIFIED
+// (or NONE) with no evidence: a changed payee_ref always needs a new verify.
+func carryVerification(p *domain.WorkerFinancialProfile, prior *domain.WorkerFinancialProfile) {
+	clearVerification(p)
+	p.PayeeRefStatus = domain.PayeeNone
+	if p.PayeeRef == nil {
+		return
+	}
+	p.PayeeRefStatus = domain.PayeeUnverified
+	if prior == nil || prior.PayeeRefStatus != domain.PayeeVerified || !sameStrPtr(prior.PayeeRef, p.PayeeRef) ||
+		prior.PayeeVerifiedBy == nil || *prior.PayeeVerifiedBy == p.CreatedBy {
+		return
+	}
+	p.PayeeRefStatus = domain.PayeeVerified
+	p.PayeeVerifiedBy, p.PayeeVerifiedAt = prior.PayeeVerifiedBy, prior.PayeeVerifiedAt
+	p.PayeeVerificationMethod, p.PayeeVerificationEvidenceRef = prior.PayeeVerificationMethod, prior.PayeeVerificationEvidenceRef
 }
 
 func nonNilDims(d map[string]string) map[string]string {
@@ -216,7 +253,8 @@ func nonNilDims(d map[string]string) map[string]string {
 }
 
 // applyActive makes room for p (about to become ACTIVE) and fills in
-// p.SupersedesProfileID and p.PayeeRefChanged. Existing ACTIVE profiles that
+// p.SupersedesProfileID, p.PayeeRefChanged and p's payee status/verification
+// (see carryVerification). Existing ACTIVE profiles that
 // overlap its window are:
 //   - SUPERSEDED, when they start on or after p's start (p replaces them), or
 //   - end-dated at p's start, when they began earlier (history stays valid for
@@ -257,6 +295,7 @@ func applyActive(ctx context.Context, tx pgx.Tx, p *domain.WorkerFinancialProfil
 		id := latest.ProfileID
 		p.SupersedesProfileID = &id
 	}
+	carryVerification(p, latest)
 
 	var superseded []domain.WorkerFinancialProfile
 	for _, prior := range all {
@@ -374,9 +413,12 @@ func (s *PgStore) RevalidateWorkerFinancialProfile(ctx context.Context, id strin
 		}
 		out, err := scanProfile(tx.QueryRow(ctx, `UPDATE wfp_worker_financial_profiles
 			SET state = 'ACTIVE', quarantine_reason = NULL, payee_ref_changed = $3, supersedes_profile_id = $4::uuid,
+			    payee_ref_status = $5, payee_verified_by = $6, payee_verified_at = $7,
+			    payee_verification_method = $8, payee_verification_evidence_ref = $9,
 			    version = version + 1, updated_at = now()
 			WHERE tenant_id = $1 AND profile_id = $2::uuid RETURNING `+profileCols,
-			tenantID, id, cur.PayeeRefChanged, cur.SupersedesProfileID))
+			tenantID, id, cur.PayeeRefChanged, cur.SupersedesProfileID,
+			cur.PayeeRefStatus, cur.PayeeVerifiedBy, cur.PayeeVerifiedAt, cur.PayeeVerificationMethod, cur.PayeeVerificationEvidenceRef))
 		if err != nil {
 			return err
 		}
@@ -431,6 +473,65 @@ func (s *PgStore) DeactivateWorkerFinancialProfile(ctx context.Context, id strin
 		return nil
 	})
 	return out, err
+}
+
+// VerifyPayee records a second principal's verification of an ACTIVE profile's
+// payee_ref (maker-checker). changed is false when the payee was already
+// VERIFIED: the stored profile is returned untouched and no event is written,
+// whatever expected_version was sent, so a retried verify is harmless.
+func (s *PgStore) VerifyPayee(ctx context.Context, id string, expectedVersion int, v domain.PayeeVerification, mk EventBuilder) (out *domain.WorkerFinancialProfile, changed bool, err error) {
+	tenantID, err := tenantOf(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		cur, err := scanProfile(tx.QueryRow(ctx, `SELECT `+profileCols+` FROM wfp_worker_financial_profiles
+			WHERE tenant_id = $1 AND profile_id = $2::uuid FOR UPDATE`, tenantID, id))
+		if err != nil {
+			return err
+		}
+		if cur.PayeeRefStatus == domain.PayeeVerified {
+			out = cur
+			return nil
+		}
+		if cur.Version != expectedVersion {
+			return domain.ErrProfileVersionConflict
+		}
+		if cur.State != domain.ProfileActive {
+			return domain.ErrPayeeNotVerifiable
+		}
+		if cur.PayeeRef == nil {
+			return domain.ErrPayeeRefMissing
+		}
+		if cur.PayeeRefStatus != domain.PayeeUnverified {
+			return domain.ErrPayeeNotVerifiable
+		}
+		if v.VerifiedBy == "" || v.VerifiedBy == cur.CreatedBy {
+			return domain.ErrSelfVerification
+		}
+		out, err = scanProfile(tx.QueryRow(ctx, `UPDATE wfp_worker_financial_profiles
+			SET payee_ref_status = 'VERIFIED', payee_verified_by = $3, payee_verified_at = now(),
+			    payee_verification_method = $4, payee_verification_evidence_ref = $5,
+			    version = version + 1, updated_at = now()
+			WHERE tenant_id = $1 AND profile_id = $2::uuid RETURNING `+profileCols,
+			tenantID, id, v.VerifiedBy, v.Method, v.EvidenceRef))
+		if err != nil {
+			return err
+		}
+		changed = true
+		if mk != nil {
+			evs, err := mk(out, nil)
+			if err != nil {
+				return fmt.Errorf("build events: %w", err)
+			}
+			return enqueue(ctx, tx, evs)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return out, changed, nil
 }
 
 // ── queries ──────────────────────────────────────────────────────────────────

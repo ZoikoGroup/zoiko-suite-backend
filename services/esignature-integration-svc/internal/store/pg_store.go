@@ -63,11 +63,11 @@ func (p *PgStore) CreateEnvelope(ctx context.Context, env *domain.SignatureEnvel
 	env.TenantID = tenantID
 
 	query := `
-		INSERT INTO signature_envelopes (envelope_id, tenant_id, legal_entity_id, provider, document_title, signer_email, signer_name, status, external_ref, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		INSERT INTO signature_envelopes (envelope_id, tenant_id, legal_entity_id, provider, document_title, signer_email, signer_name, status, external_ref, created_at, updated_at, contract_id, document_vault_id, document_hash)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULLIF($12,''), NULLIF($13,''), NULLIF($14,''))
 	`
 	return p.withTenant(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, query, env.EnvelopeID, env.TenantID, env.LegalEntityID, env.Provider, env.DocumentTitle, env.SignerEmail, env.SignerName, env.Status, env.ExternalRef, env.CreatedAt, env.UpdatedAt)
+		_, err := tx.Exec(ctx, query, env.EnvelopeID, env.TenantID, env.LegalEntityID, env.Provider, env.DocumentTitle, env.SignerEmail, env.SignerName, env.Status, env.ExternalRef, env.CreatedAt, env.UpdatedAt, env.ContractID, env.DocumentVaultID, env.DocumentHash)
 		return err
 	})
 }
@@ -82,7 +82,7 @@ func (p *PgStore) CreateEnvelope(ctx context.Context, env *domain.SignatureEnvel
 // cannot confirm that another tenant's envelope_id exists.
 func (p *PgStore) GetEnvelopeByID(ctx context.Context, id string) (*domain.SignatureEnvelope, error) {
 	query := `
-		SELECT envelope_id, tenant_id, legal_entity_id, provider, document_title, signer_email, signer_name, status, COALESCE(external_ref,''), created_at, updated_at
+		SELECT envelope_id, tenant_id, legal_entity_id, provider, document_title, signer_email, signer_name, status, COALESCE(external_ref,''), created_at, updated_at, COALESCE(contract_id,''), COALESCE(document_vault_id,''), COALESCE(document_hash,'')
 		FROM signature_envelopes
 		WHERE envelope_id = $1
 		  AND tenant_id = $2
@@ -90,7 +90,7 @@ func (p *PgStore) GetEnvelopeByID(ctx context.Context, id string) (*domain.Signa
 	var env domain.SignatureEnvelope
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, query, id, middleware.GetTenantID(ctx)).Scan(
-			&env.EnvelopeID, &env.TenantID, &env.LegalEntityID, &env.Provider, &env.DocumentTitle, &env.SignerEmail, &env.SignerName, &env.Status, &env.ExternalRef, &env.CreatedAt, &env.UpdatedAt)
+			&env.EnvelopeID, &env.TenantID, &env.LegalEntityID, &env.Provider, &env.DocumentTitle, &env.SignerEmail, &env.SignerName, &env.Status, &env.ExternalRef, &env.CreatedAt, &env.UpdatedAt, &env.ContractID, &env.DocumentVaultID, &env.DocumentHash)
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -111,7 +111,7 @@ func (p *PgStore) GetEnvelopeByID(ctx context.Context, id string) (*domain.Signa
 // every tenant's envelopes.
 func (p *PgStore) ListEnvelopes(ctx context.Context, legalEntityID string) ([]domain.SignatureEnvelope, error) {
 	query := `
-		SELECT envelope_id, tenant_id, legal_entity_id, provider, document_title, signer_email, signer_name, status, COALESCE(external_ref,''), created_at, updated_at
+		SELECT envelope_id, tenant_id, legal_entity_id, provider, document_title, signer_email, signer_name, status, COALESCE(external_ref,''), created_at, updated_at, COALESCE(contract_id,''), COALESCE(document_vault_id,''), COALESCE(document_hash,'')
 		FROM signature_envelopes
 		WHERE tenant_id = $2
 		  AND ($1 = '' OR legal_entity_id = $1)
@@ -126,7 +126,7 @@ func (p *PgStore) ListEnvelopes(ctx context.Context, legalEntityID string) ([]do
 		defer rows.Close()
 		for rows.Next() {
 			var env domain.SignatureEnvelope
-			if err := rows.Scan(&env.EnvelopeID, &env.TenantID, &env.LegalEntityID, &env.Provider, &env.DocumentTitle, &env.SignerEmail, &env.SignerName, &env.Status, &env.ExternalRef, &env.CreatedAt, &env.UpdatedAt); err != nil {
+			if err := rows.Scan(&env.EnvelopeID, &env.TenantID, &env.LegalEntityID, &env.Provider, &env.DocumentTitle, &env.SignerEmail, &env.SignerName, &env.Status, &env.ExternalRef, &env.CreatedAt, &env.UpdatedAt, &env.ContractID, &env.DocumentVaultID, &env.DocumentHash); err != nil {
 				return err
 			}
 			res = append(res, env)
@@ -137,6 +137,34 @@ func (p *PgStore) ListEnvelopes(ctx context.Context, legalEntityID string) ([]do
 		return nil, err
 	}
 	return res, nil
+}
+
+// ListEnvelopesByContract lists the caller's tenant's envelopes bound to one
+// contract, newest first. The tenant predicate is not optional.
+func (p *PgStore) ListEnvelopesByContract(ctx context.Context, contractID string) ([]domain.SignatureEnvelope, error) {
+	query := `
+		SELECT envelope_id, tenant_id, legal_entity_id, provider, document_title, signer_email, signer_name, status, COALESCE(external_ref,''), created_at, updated_at, COALESCE(contract_id,''), COALESCE(document_vault_id,''), COALESCE(document_hash,'')
+		FROM signature_envelopes
+		WHERE tenant_id = $2 AND contract_id = $1
+		ORDER BY created_at DESC
+	`
+	res := make([]domain.SignatureEnvelope, 0)
+	err := p.withTenant(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, contractID, middleware.GetTenantID(ctx))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var env domain.SignatureEnvelope
+			if err := rows.Scan(&env.EnvelopeID, &env.TenantID, &env.LegalEntityID, &env.Provider, &env.DocumentTitle, &env.SignerEmail, &env.SignerName, &env.Status, &env.ExternalRef, &env.CreatedAt, &env.UpdatedAt, &env.ContractID, &env.DocumentVaultID, &env.DocumentHash); err != nil {
+				return err
+			}
+			res = append(res, env)
+		}
+		return rows.Err()
+	})
+	return res, err
 }
 
 // UpdateEnvelopeStatus transitions an envelope's status, scoped to the
@@ -157,12 +185,12 @@ func (p *PgStore) UpdateEnvelopeStatus(ctx context.Context, id string, req *doma
 		SET status = $1, external_ref = COALESCE(NULLIF($2, ''), external_ref), updated_at = $3
 		WHERE envelope_id = $4
 		  AND tenant_id = $5
-		RETURNING envelope_id, tenant_id, legal_entity_id, provider, document_title, signer_email, signer_name, status, COALESCE(external_ref,''), created_at, updated_at
+		RETURNING envelope_id, tenant_id, legal_entity_id, provider, document_title, signer_email, signer_name, status, COALESCE(external_ref,''), created_at, updated_at, COALESCE(contract_id,''), COALESCE(document_vault_id,''), COALESCE(document_hash,'')
 	`
 	var env domain.SignatureEnvelope
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, query, req.Status, req.ExternalRef, time.Now().UTC(), id, middleware.GetTenantID(ctx)).Scan(
-			&env.EnvelopeID, &env.TenantID, &env.LegalEntityID, &env.Provider, &env.DocumentTitle, &env.SignerEmail, &env.SignerName, &env.Status, &env.ExternalRef, &env.CreatedAt, &env.UpdatedAt)
+			&env.EnvelopeID, &env.TenantID, &env.LegalEntityID, &env.Provider, &env.DocumentTitle, &env.SignerEmail, &env.SignerName, &env.Status, &env.ExternalRef, &env.CreatedAt, &env.UpdatedAt, &env.ContractID, &env.DocumentVaultID, &env.DocumentHash)
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

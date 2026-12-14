@@ -98,16 +98,33 @@ func (s *PgStore) withRLS(ctx context.Context, tenantID string, fn func(tx pgx.T
 
 // scanFull reads a fullColumns row into emp.
 func scanFull(row pgx.Row, emp *domain.Employee) error {
-	return row.Scan(
+	// gender is nullable: an employee created without one has NULL, which a plain
+	// string cannot hold.
+	var gender *string
+	err := row.Scan(
 		&emp.EmployeeID, &emp.TenantID, &emp.LegalEntityID, &emp.EmployeeNumber, &emp.FirstName, &emp.LastName,
 		&emp.Email, &emp.Phone, &emp.JobTitle, &emp.DepartmentID, &emp.ManagerEmployeeID, &emp.WorkerType,
 		&emp.Status, &emp.HireDate, &emp.TerminationDate, &emp.EffectiveFrom, &emp.EffectiveTo,
-		&emp.DateOfBirth, &emp.Gender, &emp.ProfilePictureURL, &emp.PersonalEmail, &emp.WorkEmail,
+		&emp.DateOfBirth, &gender, &emp.ProfilePictureURL, &emp.PersonalEmail, &emp.WorkEmail,
 		&emp.CurrentAddress, &emp.PermanentAddress, &emp.City, &emp.State, &emp.Country, &emp.PostalCode,
 		&emp.Company, &emp.BusinessUnit, &emp.Division, &emp.Team, &emp.DesignationID, &emp.ConfirmationDate,
 		&emp.BasicSalary, &emp.CTC,
 		&emp.CreatedAt, &emp.UpdatedAt,
 	)
+	if gender != nil {
+		emp.Gender = domain.Gender(*gender)
+	}
+	return err
+}
+
+// genderParam writes an unset gender as NULL. The column allows NULL or one of the
+// listed values; an empty string violates employees_gender_check, which made every
+// employee created without a gender fail.
+func genderParam(g domain.Gender) any {
+	if g == "" {
+		return nil
+	}
+	return string(g)
 }
 
 // scanList reads a listColumns row into emp.
@@ -145,7 +162,7 @@ func (s *PgStore) CreateEmployee(ctx context.Context, emp *domain.Employee) erro
 		`, emp.EmployeeID, tenantID, emp.LegalEntityID, emp.EmployeeNumber, emp.FirstName, emp.LastName,
 			emp.Email, emp.Phone, emp.JobTitle, emp.DepartmentID, emp.ManagerEmployeeID, emp.WorkerType,
 			emp.Status, emp.HireDate, emp.TerminationDate, emp.EffectiveFrom, emp.EffectiveTo,
-			emp.DateOfBirth, emp.Gender, emp.ProfilePictureURL, emp.PersonalEmail, emp.WorkEmail,
+			emp.DateOfBirth, genderParam(emp.Gender), emp.ProfilePictureURL, emp.PersonalEmail, emp.WorkEmail,
 			emp.CurrentAddress, emp.PermanentAddress, emp.City, emp.State, emp.Country, emp.PostalCode,
 			emp.Company, emp.BusinessUnit, emp.Division, emp.Team, emp.DesignationID, emp.ConfirmationDate,
 			emp.BasicSalary, emp.CTC,
@@ -276,7 +293,7 @@ func (s *PgStore) UpdateEmployee(ctx context.Context, emp *domain.Employee) erro
 			WHERE employee_id = $28 AND tenant_id = $29
 		`, emp.FirstName, emp.LastName, emp.Phone, emp.JobTitle,
 			emp.DepartmentID, emp.ManagerEmployeeID, emp.WorkerType,
-			emp.DateOfBirth, emp.Gender, emp.ProfilePictureURL,
+			emp.DateOfBirth, genderParam(emp.Gender), emp.ProfilePictureURL,
 			emp.PersonalEmail, emp.WorkEmail,
 			emp.CurrentAddress, emp.PermanentAddress, emp.City,
 			emp.State, emp.Country, emp.PostalCode,

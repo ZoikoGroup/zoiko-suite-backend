@@ -20,7 +20,8 @@ type Store interface {
 	CreateException(ctx context.Context, e *domain.PayrollException) (created bool, err error)
 	GetException(ctx context.Context, exceptionID string) (*domain.PayrollException, error)
 	ListExceptions(ctx context.Context, payrollRunID, employeeID, status, severity string) ([]domain.PayrollException, error)
-	ResolveException(ctx context.Context, exceptionID, notes, resolvedBy, newStatus string) error
+	ResolveException(ctx context.Context, exceptionID, notes, resolvedBy, newStatus string, evidenceRef *string) error
+	AssignException(ctx context.Context, exceptionID, assignee string, dueAt *time.Time) error
 	GetReleaseBlockers(ctx context.Context, payrollRunID string) (*domain.ReleaseBlockerSummary, error)
 }
 
@@ -70,6 +71,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{id}", h.GetException)
 		r.Post("/{id}/resolve", h.ResolveException)
 		r.Post("/{id}/waive", h.WaiveException)
+		r.Post("/{id}/assign", h.AssignException)
 		r.Get("/blockers/{payroll_run_id}", h.GetReleaseBlockers)
 	})
 }
@@ -94,6 +96,12 @@ func (h *Handler) RaiseException(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.CorrelationID == "" {
 		writeError(w, http.StatusBadRequest, "missing_fields", "correlation_id is required")
+		return
+	}
+
+	assignee, dueAt, msg := parseTriage(req.Assignee, req.DueAt)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, "invalid_triage", msg)
 		return
 	}
 
@@ -135,6 +143,8 @@ func (h *Handler) RaiseException(w http.ResponseWriter, r *http.Request) {
 		Status:        "OPEN",
 		CorrelationID: req.CorrelationID,
 		CreatedAt:     time.Now().UTC(),
+		Assignee:      assignee,
+		DueAt:         dueAt,
 	}
 
 	created, err := h.store.CreateException(r.Context(), exc)
@@ -269,7 +279,13 @@ func (h *Handler) handleExceptionResolution(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if err := h.store.ResolveException(r.Context(), id, req.ResolutionNotes, principalID, targetStatus); err != nil {
+	evidence := optTrim(req.EvidenceRef)
+	if evidence != nil && len(*evidence) > 2000 {
+		writeError(w, http.StatusBadRequest, "invalid_evidence", "evidence_ref must be at most 2000 characters")
+		return
+	}
+
+	if err := h.store.ResolveException(r.Context(), id, req.ResolutionNotes, principalID, targetStatus, evidence); err != nil {
 		if errors.Is(err, domain.ErrAlreadyResolved) {
 			writeError(w, http.StatusConflict, "already_resolved", err.Error())
 			return
@@ -284,6 +300,7 @@ func (h *Handler) handleExceptionResolution(w http.ResponseWriter, r *http.Reque
 	exc.ResolutionNotes = &req.ResolutionNotes
 	exc.ResolvedBy = &principalID
 	exc.ResolvedAt = &now
+	exc.EvidenceRef = evidence
 
 	correlationID := getCorrelationID(r)
 	eventLegalEntityID := legalEntityID

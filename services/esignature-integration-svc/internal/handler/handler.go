@@ -89,6 +89,17 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	hash, err := domain.NormalizeDocumentHash(req.DocumentHash)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.DocumentHash = hash
+	if hash != "" && req.DocumentVaultID == "" {
+		writeError(w, http.StatusBadRequest, "document_hash requires document_vault_id")
+		return
+	}
+
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
 		return
@@ -118,6 +129,10 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 		SignerEmail:   req.SignerEmail,
 		SignerName:    req.SignerName,
 		Status:        domain.EnvelopePending,
+
+		ContractID:      req.ContractID,
+		DocumentVaultID: req.DocumentVaultID,
+		DocumentHash:    req.DocumentHash,
 	}
 
 	if err := h.store.CreateEnvelope(r.Context(), env); err != nil {
@@ -173,7 +188,22 @@ func (h *Handler) GetByID(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) ListEnvelopes(w http.ResponseWriter, r *http.Request) {
 	legalEntityID := r.URL.Query().Get("legal_entity_id")
-	envelopes, err := h.store.ListEnvelopes(r.Context(), legalEntityID)
+	var envelopes []domain.SignatureEnvelope
+	var err error
+	if contractID := r.URL.Query().Get("contract_id"); contractID != "" {
+		envelopes, err = h.store.ListEnvelopesByContract(r.Context(), contractID)
+		if err == nil && legalEntityID != "" {
+			kept := envelopes[:0]
+			for _, e := range envelopes {
+				if e.LegalEntityID == legalEntityID {
+					kept = append(kept, e)
+				}
+			}
+			envelopes = kept
+		}
+	} else {
+		envelopes, err = h.store.ListEnvelopes(r.Context(), legalEntityID)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list envelopes")
 		return
