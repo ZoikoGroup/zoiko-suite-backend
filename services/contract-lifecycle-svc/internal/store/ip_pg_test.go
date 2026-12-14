@@ -1,0 +1,263 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/store"
+)
+
+func newIPAsset(t *testing.T, s *store.PgStore, ctx context.Context, status domain.IPStatus, mod func(*domain.IPAsset)) *domain.IPAsset {
+	t.Helper()
+	a := &domain.IPAsset{LegalEntityID: "le-1", IPType: "TRADEMARK", Title: "ZOIKO", Jurisdiction: "EU", Status: status}
+	switch status {
+	case domain.IPRegistered:
+		a.RegistrationNo, a.RegisteredOn, a.ExpiresOn = "R-1", "2020-01-01", "2030-01-01"
+	case domain.IPPending:
+		a.ApplicationNo = "A-1"
+	}
+	if mod != nil {
+		mod(a)
+	}
+	if err := s.CreateIPAsset(ctx, a, store.Audit{ActorID: "ip-1"}); err != nil {
+		t.Fatalf("create asset: %v", err)
+	}
+	return a
+}
+
+func TestIP_RegistrationLifecycleAndDerivedExpiry(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "ip-1"}
+
+	a := newIPAsset(t, s, ctx, domain.IPPending, nil)
+	if a.Status != domain.IPPending || a.RegistryVerified {
+		t.Fatalf("new asset: %+v", a)
+	}
+	reg, err := s.RecordIPRegistration(ctx, a.AssetID, domain.RecordRegistrationRequest{RegistrationNo: "R-9", RegisteredOn: "2025-02-01", ExpiresOn: "2026-01-01"}, "2025-06-01", au)
+	if err != nil || reg.Status != domain.IPRegistered || reg.EffectiveStatus != "REGISTERED" {
+		t.Fatalf("register: %v %+v", err, reg)
+	}
+	// the same row read after its expiry date is EXPIRED, with nothing rewritten
+	late, _ := s.GetIPAsset(ctx, a.AssetID, "2026-01-02")
+	if late.EffectiveStatus != "EXPIRED" || late.Status != domain.IPRegistered {
+		t.Fatalf("after expiry: %+v", late)
+	}
+	if _, err := s.RecordIPRegistration(ctx, a.AssetID, domain.RecordRegistrationRequest{RegistrationNo: "R-10", RegisteredOn: "2025-03-01"}, "2025-06-01", au); !errors.Is(err, domain.ErrIPAssetWrongStatus) {
+		t.Fatalf("registering twice: %v", err)
+	}
+	var n int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox_events WHERE aggregate_type = 'ip_asset' AND aggregate_id = $1`, a.AssetID).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("outbox events = %d (%v), want 2", n, err)
+	}
+}
+
+func TestIP_ListFiltersIncludingDerivedExpired(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	live := newIPAsset(t, s, ctx, domain.IPRegistered, func(a *domain.IPAsset) { a.ExpiresOn = "2026-06-20" })
+	gone := newIPAsset(t, s, ctx, domain.IPRegistered, func(a *domain.IPAsset) { a.ExpiresOn = "2026-05-01" })
+	far := newIPAsset(t, s, ctx, domain.IPRegistered, func(a *domain.IPAsset) { a.ExpiresOn = "2029-01-01" })
+	pend := newIPAsset(t, s, ctx, domain.IPPending, nil)
+	ids := func(f store.IPFilter) map[string]bool {
+		f.LegalEntityID, f.Today = "le-1", "2026-06-01"
+		l, err := s.ListIPAssets(ctx, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]bool{}
+		for _, a := range l {
+			m[a.AssetID] = true
+		}
+		return m
+	}
+	if g := ids(store.IPFilter{Status: "EXPIRED"}); len(g) != 1 || !g[gone.AssetID] {
+		t.Errorf("EXPIRED filter: %v", g)
+	}
+	if g := ids(store.IPFilter{Status: "REGISTERED"}); g[gone.AssetID] || !g[live.AssetID] || !g[far.AssetID] || len(g) != 2 {
+		t.Errorf("REGISTERED filter must exclude the derived-expired: %v", g)
+	}
+	if g := ids(store.IPFilter{ExpiringWithinDays: 30}); len(g) != 1 || !g[live.AssetID] {
+		t.Errorf("expiring in 30 days: %v", g)
+	}
+	if g := ids(store.IPFilter{Status: "PENDING"}); len(g) != 1 || !g[pend.AssetID] {
+		t.Errorf("PENDING: %v", g)
+	}
+	if other, _ := s.ListIPAssets(tenantCtx("tenant-b"), store.IPFilter{LegalEntityID: "le-1", Today: "2026-06-01"}); len(other) != 0 {
+		t.Errorf("tenant-b sees %d assets", len(other))
+	}
+}
+
+func TestIP_RenewalMovesExpiryWithEvidence(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "ip-1"}
+	a := newIPAsset(t, s, ctx, domain.IPRegistered, func(a *domain.IPAsset) { a.ExpiresOn = "2026-09-01" })
+	d, err := s.AddIPDeadline(ctx, a.AssetID, domain.AddIPDeadlineRequest{Kind: "RENEWAL", Title: "Renew EU mark", DueDate: "2026-08-01", Basis: "Art 53 EUTMR"}, au)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		req  domain.CompleteIPDeadlineRequest
+		want error
+	}{
+		{"no new expiry", domain.CompleteIPDeadlineRequest{CompletedOn: "2026-07-01", EvidenceRef: "rcpt-1"}, domain.ErrIPRenewalNeedsExpiry},
+		{"expiry not extended", domain.CompleteIPDeadlineRequest{CompletedOn: "2026-07-01", EvidenceRef: "rcpt-1", NewExpiresOn: "2026-09-01"}, domain.ErrIPExpiryNotExtended},
+	}
+	for _, c := range cases {
+		if _, err := s.CompleteIPDeadline(ctx, a.AssetID, d.DeadlineID, c.req, "2026-07-01", au); !errors.Is(err, c.want) {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+	if got, _ := s.GetIPAsset(ctx, a.AssetID, "2026-07-01"); got.ExpiresOn != "2026-09-01" {
+		t.Fatalf("a refused renewal changed the expiry to %s", got.ExpiresOn)
+	}
+	done, err := s.CompleteIPDeadline(ctx, a.AssetID, d.DeadlineID, domain.CompleteIPDeadlineRequest{CompletedOn: "2026-07-01", EvidenceRef: "rcpt-1", NewExpiresOn: "2036-09-01"}, "2026-07-01", au)
+	if err != nil || done.EffectiveStatus != "COMPLETED" {
+		t.Fatalf("renew: %v %+v", err, done)
+	}
+	got, _ := s.GetIPAsset(ctx, a.AssetID, "2026-07-01")
+	if got.ExpiresOn != "2036-09-01" {
+		t.Fatalf("expiry = %s", got.ExpiresOn)
+	}
+	evs, _ := s.ListIPEvents(ctx, a.AssetID)
+	var kept bool
+	for _, e := range evs {
+		if e.EventType == "ip.deadline_completed" && e.Detail["previous_expires_on"] == "2026-09-01" {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Errorf("the replaced expiry date is not kept in the history: %+v", evs)
+	}
+	if _, err := s.CompleteIPDeadline(ctx, a.AssetID, d.DeadlineID, domain.CompleteIPDeadlineRequest{CompletedOn: "2026-07-02", EvidenceRef: "x", NewExpiresOn: "2040-01-01"}, "2026-07-02", au); !errors.Is(err, domain.ErrIPDeadlineCompleted) {
+		t.Fatalf("completing twice: %v", err)
+	}
+	if err := mustExec(t, pool, `UPDATE ip_asset_deadlines SET due_date = '2030-01-01'`); err == nil {
+		t.Error("database accepted an edited deadline date")
+	}
+}
+
+func TestIP_RegisterWideDeadlinesSkipFinalAssets(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "ip-1"}
+	live := newIPAsset(t, s, ctx, domain.IPRegistered, nil)
+	dead := newIPAsset(t, s, ctx, domain.IPRegistered, nil)
+	for _, c := range []struct {
+		a   *domain.IPAsset
+		due string
+	}{{live, "2026-05-01"}, {live, "2026-06-15"}, {live, "2027-06-15"}, {dead, "2026-06-10"}} {
+		if _, err := s.AddIPDeadline(ctx, c.a.AssetID, domain.AddIPDeadlineRequest{Kind: "MAINTENANCE_FEE", Title: "fee", DueDate: c.due, Basis: "office notice"}, au); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.AbandonIPAsset(ctx, dead.AssetID, domain.AbandonIPAssetRequest{AbandonedOn: "2026-06-02", Reason: "no longer used"}, "2026-06-02", au); err != nil {
+		t.Fatal(err)
+	}
+	all, _ := s.ListRegisterDeadlines(ctx, "le-1", "2026-06-01", 0)
+	if len(all) != 3 || all[0].EffectiveStatus != "OVERDUE" || all[0].AssetTitle == "" {
+		t.Fatalf("register deadlines: %+v", all)
+	}
+	soon, _ := s.ListRegisterDeadlines(ctx, "le-1", "2026-06-01", 30)
+	if len(soon) != 2 {
+		t.Fatalf("within 30 days (overdue included): %d", len(soon))
+	}
+	if _, err := s.AddIPDeadline(ctx, dead.AssetID, domain.AddIPDeadlineRequest{Kind: "OTHER", Title: "t", DueDate: "2027-01-01", Basis: "b"}, au); !errors.Is(err, domain.ErrIPAssetWrongStatus) {
+		t.Fatalf("deadline on an abandoned asset: %v", err)
+	}
+}
+
+func TestIP_LicencesExclusivityAndTermination(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "ip-1"}
+	a := newIPAsset(t, s, ctx, domain.IPRegistered, nil)
+	lic := func(dir, terr string, excl bool, from, to string) domain.AddLicenceRequest {
+		return domain.AddLicenceRequest{Direction: dir, CounterpartyName: "Acme", Territory: terr, Exclusive: excl, StartsOn: from, EndsOn: to}
+	}
+	first, err := s.AddIPLicence(ctx, a.AssetID, lic("OUT", "EU", false, "2026-01-01", "2026-12-31"), "2026-06-01", au)
+	if err != nil || first.EffectiveStatus != "ACTIVE" {
+		t.Fatalf("first licence: %v %+v", err, first)
+	}
+	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("OUT", "eu", true, "2026-06-01", ""), "2026-06-01", au); !errors.Is(err, domain.ErrIPExclusiveConflict) {
+		t.Fatalf("exclusive over a non-exclusive licence in the same territory: %v", err)
+	}
+	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("OUT", "US", true, "2026-06-01", ""), "2026-06-01", au); err != nil {
+		t.Fatalf("exclusive in another territory: %v", err)
+	}
+	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("IN", "EU", true, "2026-06-01", ""), "2026-06-01", au); err != nil {
+		t.Fatalf("an inbound licence is not an outbound exclusivity conflict: %v", err)
+	}
+	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("OUT", "EU", true, "2027-01-01", ""), "2026-06-01", au); err != nil {
+		t.Fatalf("exclusive after the first has ended: %v", err)
+	}
+	term, err := s.TerminateIPLicence(ctx, a.AssetID, first.LicenceID, domain.TerminateLicenceRequest{TerminatedOn: "2026-06-01", Reason: "breach"}, "2026-06-01", au)
+	if err != nil || term.EffectiveStatus != "TERMINATED" || term.TerminatedBy != "ip-1" {
+		t.Fatalf("terminate: %v %+v", err, term)
+	}
+	if _, err := s.TerminateIPLicence(ctx, a.AssetID, first.LicenceID, domain.TerminateLicenceRequest{TerminatedOn: "2026-06-02", Reason: "again"}, "2026-06-02", au); !errors.Is(err, domain.ErrIPLicenceTerminated) {
+		t.Fatalf("terminating twice: %v", err)
+	}
+	if err := mustExec(t, pool, `UPDATE ip_licences SET territory = 'WORLD'`); err == nil {
+		t.Error("database accepted an edit to a licence's terms")
+	}
+	// licence to a contract of another legal entity is refused
+	other := newContract("le-other", "u")
+	if err := s.CreateContract(ctx, other, store.Audit{ActorID: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	r := lic("IN", "JP", false, "2026-06-01", "")
+	r.ContractID = other.ContractID
+	if _, err := s.AddIPLicence(ctx, a.AssetID, r, "2026-06-01", au); !errors.Is(err, domain.ErrContractNotFound) {
+		t.Fatalf("licence linked to another entity's contract: %v", err)
+	}
+	d, _ := s.GetIPAssetDetail(ctx, a.AssetID, "2026-06-01")
+	if d.ActiveLicences != 2 {
+		t.Errorf("active licences = %d, want 2 (US out and EU in; the first is terminated and the 2027 one is only scheduled)", d.ActiveLicences)
+	}
+}
+
+func TestIP_DisposalIsFinal(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "ip-1"}
+	a := newIPAsset(t, s, ctx, domain.IPRegistered, nil)
+	if _, err := s.AddIPLicence(ctx, a.AssetID, domain.AddLicenceRequest{Direction: "OUT", CounterpartyName: "Acme", Territory: "EU", StartsOn: "2026-01-01"}, "2026-06-01", au); err != nil {
+		t.Fatal(err)
+	}
+	out, err := s.AssignIPAsset(ctx, a.AssetID, domain.AssignIPAssetRequest{Assignee: "Buyer Ltd", AssignedOn: "2026-06-01", AssignmentRef: "deed-4"}, "2026-06-01", au)
+	if err != nil || out.Status != domain.IPAssignedOut || out.Assignee != "Buyer Ltd" {
+		t.Fatalf("assign: %v %+v", err, out)
+	}
+	evs, _ := s.ListIPEvents(ctx, a.AssetID)
+	if last := evs[len(evs)-1]; last.EventType != "ip.assigned_out" || last.Detail["licences_not_ended"] != float64(1) {
+		t.Errorf("the licence left running is not recorded: %+v", last)
+	}
+	if _, err := s.AbandonIPAsset(ctx, a.AssetID, domain.AbandonIPAssetRequest{AbandonedOn: "2026-06-02", Reason: "x"}, "2026-06-02", au); !errors.Is(err, domain.ErrIPAssetWrongStatus) {
+		t.Fatalf("abandon after assignment: %v", err)
+	}
+	if _, err := s.AddIPLicence(ctx, a.AssetID, domain.AddLicenceRequest{Direction: "OUT", CounterpartyName: "B", Territory: "US", StartsOn: "2026-06-02"}, "2026-06-02", au); !errors.Is(err, domain.ErrIPAssetWrongStatus) {
+		t.Fatalf("licence on an assigned-out asset: %v", err)
+	}
+	if err := mustExec(t, pool, `UPDATE ip_assets SET title = 'renamed'`); err == nil {
+		t.Error("database accepted an edit to a final asset")
+	}
+	for _, q := range []string{`DELETE FROM ip_events`, `UPDATE ip_events SET actor_id = 'x'`, `DELETE FROM ip_assets`} {
+		if err := mustExec(t, pool, q); err == nil {
+			t.Errorf("database accepted: %s", q)
+		}
+	}
+	if _, err := s.GetIPAsset(tenantCtx("tenant-b"), a.AssetID, "2026-06-01"); !errors.Is(err, domain.ErrIPAssetNotFound) {
+		t.Fatalf("another tenant read the asset: %v", err)
+	}
+}

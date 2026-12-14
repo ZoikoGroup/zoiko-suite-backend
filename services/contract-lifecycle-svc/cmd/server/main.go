@@ -23,6 +23,7 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/expiry"
 	"zoiko.io/contract-lifecycle-svc/internal/esign"
 	"zoiko.io/contract-lifecycle-svc/internal/obligations"
+	"zoiko.io/contract-lifecycle-svc/internal/retention"
 	"zoiko.io/contract-lifecycle-svc/internal/purchaseorders"
 	"zoiko.io/contract-lifecycle-svc/internal/governancelog"
 	"zoiko.io/contract-lifecycle-svc/internal/handler"
@@ -140,6 +141,8 @@ func main() {
 	r.Get("/readyz", health.ReadyzHandler(pool))
 
 	handler.RegisterRoutes(r, h)
+	handler.RegisterMatterRoutes(r, handler.NewMatterHandler(h, pgStore, retention.NewClient(cfg.RetentionRegistryURL)))
+	handler.RegisterIPRoutes(r, handler.NewIPHandler(h, pgStore))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

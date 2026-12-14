@@ -221,6 +221,21 @@ var registeredActionMigrations = []struct {
 		"OFFICER_FILING_RECORD":       "STANDARD",
 		"OFFICER_REGISTER_READ":       "STANDARD",
 	}},
+	{"000075_register_ip_register_actions", "contract-lifecycle-svc", map[string]string{
+		"IP_ASSET_CREATE":  "STANDARD",
+		"IP_ASSET_UPDATE":  "STANDARD",
+		"IP_ASSET_DISPOSE": "HIGH",
+		"IP_ASSET_READ":    "STANDARD",
+	}},
+	{"000074_register_legal_matter_actions", "contract-lifecycle-svc", map[string]string{
+		"LEGAL_MATTER_OPEN":         "STANDARD",
+		"LEGAL_MATTER_UPDATE":       "STANDARD",
+		"LEGAL_MATTER_CLASSIFY":     "HIGH",
+		"LEGAL_MATTER_HOLD_REQUEST": "STANDARD",
+		"LEGAL_MATTER_CLOSE":        "STANDARD",
+		"LEGAL_MATTER_REOPEN":       "HIGH",
+		"LEGAL_MATTER_READ":         "STANDARD",
+	}},
 	{"000072_register_share_register_actions", "corporate-actions-svc", map[string]string{
 		"SHARE_CLASS_CREATE":         "STANDARD",
 		"SHARE_TRANSACTION_PROPOSE":  "STANDARD",
