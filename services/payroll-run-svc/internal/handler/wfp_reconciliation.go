@@ -87,6 +87,14 @@ type WFPReconHandler struct {
 	payments PaymentLookup
 	observer BankingObserver
 	log      *zap.Logger
+	// filings, when set, adds each payroll run's statutory filings to the close gate.
+	filings *FilingGate
+}
+
+// WithFilings adds statutory filings to the close gate (AT-19).
+func (h *WFPReconHandler) WithFilings(fg *FilingGate) *WFPReconHandler {
+	h.filings = fg
+	return h
 }
 
 func NewWFPRecon(st WFPReconStore, authz AuthZClient, payments PaymentLookup, observer BankingObserver, log *zap.Logger) *WFPReconHandler {
@@ -385,7 +393,7 @@ func (h *WFPReconHandler) Waive(w http.ResponseWriter, r *http.Request) {
 
 // CloseGate (WFP-CTRL-030): GET .../close-gate?legal_entity_id=&period_id=.
 func (h *WFPReconHandler) CloseGate(w http.ResponseWriter, r *http.Request) {
-	principal, _, ok := h.identity(w, r)
+	principal, tenant, ok := h.identity(w, r)
 	if !ok {
 		return
 	}
@@ -406,6 +414,7 @@ func (h *WFPReconHandler) CloseGate(w http.ResponseWriter, r *http.Request) {
 		h.writeErr(w, err)
 		return
 	}
+	h.filings.Apply(r.Context(), tenant, g)
 	writeJSON(w, http.StatusOK, g)
 }
 

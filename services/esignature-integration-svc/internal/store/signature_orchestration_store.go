@@ -37,6 +37,17 @@ type SignatureOrchestrationStore interface {
 
 	SealCompletionEvidence(ctx context.Context, envelopeID string, req *domain.SealCompletionEvidenceRequest, principalID string) (*domain.CompletionEvidence, error)
 	GetCompletionEvidence(ctx context.Context, envelopeID string) (*domain.CompletionEvidence, error)
+
+	// ContractSignatureStatus reports every envelope bound to a contract with its
+	// sealed completion evidence, scoped to the tenant and legal entity.
+	ContractSignatureStatus(ctx context.Context, legalEntityID, contractID string) (*domain.ContractSignatureStatus, error)
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 // PgOrchestrationStore implements SignatureOrchestrationStore. It is a
@@ -178,12 +189,14 @@ func (p *PgOrchestrationStore) RetireSignatureProfile(ctx context.Context, id st
 
 const envelopeColumnsFull = `
 	envelope_id, tenant_id, legal_entity_id, provider, document_title, signer_email, signer_name, status,
-	COALESCE(external_ref,''), created_at, updated_at, signature_profile_id, supersedes_envelope_id
+	COALESCE(external_ref,''), created_at, updated_at, signature_profile_id, supersedes_envelope_id,
+	COALESCE(contract_id,''), COALESCE(document_vault_id,''), COALESCE(document_hash,'')
 `
 
 func scanEnvelopeFull(row pgx.Row, e *domain.SignatureEnvelope, profileID, supersedes **string) error {
 	return row.Scan(&e.EnvelopeID, &e.TenantID, &e.LegalEntityID, &e.Provider, &e.DocumentTitle, &e.SignerEmail, &e.SignerName,
-		&e.Status, &e.ExternalRef, &e.CreatedAt, &e.UpdatedAt, profileID, supersedes)
+		&e.Status, &e.ExternalRef, &e.CreatedAt, &e.UpdatedAt, profileID, supersedes,
+		&e.ContractID, &e.DocumentVaultID, &e.DocumentHash)
 }
 
 // BindSignatureProfile attaches a governed signing contract to an
@@ -240,9 +253,9 @@ func (p *PgOrchestrationStore) AmendEnvelope(ctx context.Context, oldEnvelopeID 
 	tenantID := middleware.GetTenantID(ctx)
 	var out domain.SignatureEnvelope
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
-		var status string
-		if err := tx.QueryRow(ctx, `SELECT status FROM signature_envelopes WHERE envelope_id = $1 AND tenant_id = $2 FOR UPDATE`,
-			oldEnvelopeID, tenantID).Scan(&status); err != nil {
+		var status, oldContract, oldVault, oldHash string
+		if err := tx.QueryRow(ctx, `SELECT status, COALESCE(contract_id,''), COALESCE(document_vault_id,''), COALESCE(document_hash,'') FROM signature_envelopes WHERE envelope_id = $1 AND tenant_id = $2 FOR UPDATE`,
+			oldEnvelopeID, tenantID).Scan(&status, &oldContract, &oldVault, &oldHash); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.ErrEnvelopeNotFound
 			}
@@ -259,10 +272,13 @@ func (p *PgOrchestrationStore) AmendEnvelope(ctx context.Context, oldEnvelopeID 
 		now := time.Now().UTC()
 		row := tx.QueryRow(ctx, `
 			INSERT INTO signature_envelopes (envelope_id, tenant_id, legal_entity_id, provider, document_title,
-				signer_email, signer_name, status, created_at, updated_at, supersedes_envelope_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, 'SENT', $8, $8, $9)
+				signer_email, signer_name, status, created_at, updated_at, supersedes_envelope_id,
+				contract_id, document_vault_id, document_hash)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, 'SENT', $8, $8, $9, NULLIF($10,''), NULLIF($11,''), NULLIF($12,''))
 			RETURNING `+envelopeColumnsFull,
 			newID, tenantID, req.LegalEntityID, req.Provider, req.DocumentTitle, req.SignerEmail, req.SignerName, now, oldEnvelopeID,
+			// The replacement keeps the contract link unless the amendment names another.
+			firstNonEmpty(req.ContractID, oldContract), firstNonEmpty(req.DocumentVaultID, oldVault), firstNonEmpty(req.DocumentHash, oldHash),
 		)
 		var pID, supersedes *string
 		return scanEnvelopeFull(row, &out, &pID, &supersedes)
@@ -626,4 +642,41 @@ func isUniqueViolation(err error) bool {
 		return pgErr.SQLState() == "23505"
 	}
 	return false
+}
+
+// ContractSignatureStatus lists the envelopes bound to a contract, each with
+// whether completion evidence is sealed. Completed requires BOTH a SIGNED
+// envelope and sealed evidence; the envelope status alone is not trusted.
+func (p *PgOrchestrationStore) ContractSignatureStatus(ctx context.Context, legalEntityID, contractID string) (*domain.ContractSignatureStatus, error) {
+	out := &domain.ContractSignatureStatus{ContractID: contractID, Envelopes: []domain.ContractEnvelopeStatus{}}
+	err := p.withTenant(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT e.envelope_id, e.provider, e.status, COALESCE(e.document_hash,''),
+			       ce.evidence_id IS NOT NULL, COALESCE(ce.completed_artifact_hash,''), e.updated_at
+			FROM signature_envelopes e
+			LEFT JOIN completion_evidence ce
+			       ON ce.envelope_id = e.envelope_id AND ce.tenant_id = e.tenant_id
+			WHERE e.tenant_id = $1 AND e.legal_entity_id = $2 AND e.contract_id = $3
+			ORDER BY e.created_at DESC`,
+			middleware.GetTenantID(ctx), legalEntityID, contractID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var s domain.ContractEnvelopeStatus
+			if err := rows.Scan(&s.EnvelopeID, &s.Provider, &s.Status, &s.DocumentHash, &s.EvidenceSealed, &s.CompletedArtifactHash, &s.UpdatedAt); err != nil {
+				return err
+			}
+			if s.Status == domain.EnvelopeSigned && s.EvidenceSealed {
+				out.Completed = true
+			}
+			out.Envelopes = append(out.Envelopes, s)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

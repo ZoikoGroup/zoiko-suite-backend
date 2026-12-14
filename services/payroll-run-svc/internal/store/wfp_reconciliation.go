@@ -155,7 +155,7 @@ func loadAcceptedTx(ctx context.Context, tx pgx.Tx, tenantID, runRefID string) (
 // gatherRecon reads everything one reconciliation compares and runs the four assertions.
 // Liabilities and instructions of the result are locked FOR SHARE while it reads, so a
 // concurrent command cannot change them mid-comparison.
-func gatherRecon(ctx context.Context, tx pgx.Tx, tenantID string, a *acceptedResult) (*domain.ReconPopulation, []domain.Assertion, error) {
+func (s *PgStore) gatherRecon(ctx context.Context, tx pgx.Tx, tenantID string, a *acceptedResult) (*domain.ReconPopulation, []domain.Assertion, error) {
 	res := a.Res
 	pop := &domain.ReconPopulation{
 		ResultID: res.ResultID, ResultFingerprint: res.ResultFingerprint, TotalGross: res.TotalGross, TotalNetPay: res.TotalNetPay,
@@ -306,9 +306,9 @@ func gatherRecon(ctx context.Context, tx pgx.Tx, tenantID string, a *acceptedRes
 	}
 
 	assertions := []domain.Assertion{
-		domain.ReconcileResultToGL(expected, posted),
-		domain.ReconcileResultToLiabilities(expected, recognized),
-		domain.ReconcileNetPay(workerNet, pop.Instructions),
+		domain.ReconcileResultToGL(expected, posted, domain.ReconTolerance(s.reconTolerance)),
+		domain.ReconcileResultToLiabilities(expected, recognized, domain.ReconTolerance(s.reconTolerance)),
+		domain.ReconcileNetPay(workerNet, pop.Instructions, domain.ReconTolerance(s.reconTolerance)),
 		domain.ReconcileBankingOutcomes(pop.Instructions),
 	}
 	return pop, assertions, nil
@@ -352,7 +352,7 @@ func (s *PgStore) ExecuteReconciliation(ctx context.Context, runRefID, actor, co
 		if err != nil {
 			return err
 		}
-		pop, assertions, err := gatherRecon(ctx, tx, tenantID, acc)
+		pop, assertions, err := s.gatherRecon(ctx, tx, tenantID, acc)
 		if err != nil {
 			return err
 		}
@@ -488,7 +488,7 @@ func (s *PgStore) CertifyReconRun(ctx context.Context, id, actor string, mk Reco
 		if err != nil {
 			return err
 		}
-		pop, _, err := gatherRecon(ctx, tx, tenantID, acc)
+		pop, _, err := s.gatherRecon(ctx, tx, tenantID, acc)
 		if err != nil {
 			return err
 		}
@@ -804,6 +804,15 @@ func (s *PgStore) RefreshBankingOutcomes(ctx context.Context, limit int, observe
 				return fmt.Errorf("set tenant context: %w", err)
 			}
 			if o := observe(ctx, *in); o != nil {
+				// The refresh registered the payment at payment-status for an instruction that had
+				// none: link it now, once, in the same transaction as the observation.
+				if in.PaymentID == nil && o.PaymentID != nil && *o.PaymentID != "" {
+					linked, lerr := updateInstructionTx(ctx, tx, in.TenantID, in.InstructionID, `payment_id = $3`, *o.PaymentID)
+					if lerr != nil {
+						return fmt.Errorf("link registered payment: %w", lerr)
+					}
+					*in = *linked
+				}
 				rec, added, err := insertObservationTx(ctx, tx, in, o)
 				if err != nil {
 					return err
@@ -910,7 +919,7 @@ func (s *PgStore) CloseGateFor(ctx context.Context, legalEntityID, period string
 	if err != nil {
 		return nil, err
 	}
-	g := &domain.CloseGate{LegalEntityID: legalEntityID, Period: period, Blockers: []domain.GateBlocker{}, Warnings: []domain.GateBlocker{}, Control: domain.CtrlCloseGate}
+	g := &domain.CloseGate{LegalEntityID: legalEntityID, Period: period, Blockers: []domain.GateBlocker{}, Warnings: []domain.GateBlocker{}, Control: domain.CtrlCloseGate, PayrollRuns: []domain.GateRun{}}
 	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT r.run_ref_id::text FROM wfp_payroll_run_refs r
 			JOIN wfp_payroll_results res ON res.run_ref_id = r.run_ref_id AND res.outcome = 'ACCEPTED'
@@ -939,13 +948,18 @@ func (s *PgStore) CloseGateFor(ctx context.Context, legalEntityID, period string
 				return err
 			}
 			resultID := acc.Res.ResultID
+			gr := domain.GateRun{RunRefID: runRefID, ResultID: resultID}
+			if acc.Ref.PayrollRunID != nil {
+				gr.PayrollRunID = *acc.Ref.PayrollRunID
+			}
+			g.PayrollRuns = append(g.PayrollRuns, gr)
 			add := func(code, subject, detail string) {
 				g.Blockers = append(g.Blockers, domain.GateBlocker{Code: code, ResultID: resultID, RunRefID: runRefID, Subject: subject, Detail: detail})
 			}
 			warn := func(code, subject, detail string) {
 				g.Warnings = append(g.Warnings, domain.GateBlocker{Code: code, ResultID: resultID, RunRefID: runRefID, Subject: subject, Detail: detail})
 			}
-			pop, _, err := gatherRecon(ctx, tx, tenantID, acc)
+			pop, _, err := s.gatherRecon(ctx, tx, tenantID, acc)
 			if err != nil {
 				return err
 			}
@@ -1001,6 +1015,25 @@ func (s *PgStore) CloseGateFor(ctx context.Context, legalEntityID, period string
 			}
 			lrows.Close()
 			if err := lrows.Err(); err != nil {
+				return err
+			}
+			// A liability exception closed by a governed waiver no longer blocks, but it is never
+			// silent: the gate lists it as a warning with the waiver and its evidence reference.
+			wrows, err := tx.Query(ctx, `SELECT exception_id::text, code, COALESCE(waived_by, ''), COALESCE(waiver_evidence_ref, ''), COALESCE(waiver_reason, '')
+				FROM wfp_liability_exceptions WHERE tenant_id = $1 AND result_id = $2::uuid AND state = 'WAIVED' ORDER BY created_at`, tenantID, resultID)
+			if err != nil {
+				return err
+			}
+			for wrows.Next() {
+				var id, code, by, ref, reason string
+				if err := wrows.Scan(&id, &code, &by, &ref, &reason); err != nil {
+					wrows.Close()
+					return err
+				}
+				warn(domain.GateWaivedLiabException, id, code+": waived by "+by+" (evidence "+ref+"): "+reason)
+			}
+			wrows.Close()
+			if err := wrows.Err(); err != nil {
 				return err
 			}
 			for _, in := range pop.Instructions {

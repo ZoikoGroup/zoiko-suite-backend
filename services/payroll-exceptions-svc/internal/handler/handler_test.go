@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
@@ -73,7 +74,19 @@ func (s *stubStore) ListExceptions(_ context.Context, payrollRunID, employeeID, 
 	return out, nil
 }
 
-func (s *stubStore) ResolveException(_ context.Context, id, notes, resolvedBy, newStatus string) error {
+func (s *stubStore) AssignException(_ context.Context, id, assignee string, dueAt *time.Time) error {
+	e, ok := s.exceptions[id]
+	if !ok {
+		return domain.ErrExceptionNotFound
+	}
+	if e.Status == "RESOLVED" || e.Status == "WAIVED" {
+		return domain.ErrAlreadyResolved
+	}
+	e.Assignee, e.DueAt, e.Status = &assignee, dueAt, "IN_REVIEW"
+	return nil
+}
+
+func (s *stubStore) ResolveException(_ context.Context, id, notes, resolvedBy, newStatus string, evidenceRef *string) error {
 	e, ok := s.exceptions[id]
 	if !ok {
 		return domain.ErrExceptionNotFound

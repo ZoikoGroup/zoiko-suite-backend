@@ -73,6 +73,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	mountRoutes := func(r chi.Router) {
 		r.Post("/", h.CreateRequest)
 		r.Get("/", h.ListRequestsBySubject)
+		// Before /{requestID}, or these would be read as case ids.
+		r.Get("/register", h.ListRegister)
+		r.Get("/summary", h.RegisterSummary)
 		r.Get("/{requestID}", h.GetRequest)
 		r.Post("/{requestID}/identity-verification", h.RecordIdentityVerification)
 		r.Post("/{requestID}/discovery-manifests", h.AttachDiscoveryManifest)

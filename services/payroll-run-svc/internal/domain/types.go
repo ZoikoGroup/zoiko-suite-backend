@@ -47,6 +47,14 @@ type PayrollRun struct {
 	ProcessedBy                *string    `json:"processed_by,omitempty"`
 	ApprovedBy                 *string    `json:"approved_by,omitempty"`
 	ApprovedAt                 *time.Time `json:"approved_at,omitempty"`
+
+	// Run context for the Payroll Console. Nil when the run was created without it:
+	// the service never infers a jurisdiction, currency or country pack.
+	JurisdictionCode         *string `json:"jurisdiction_code,omitempty"`          // ISO 3166-1 alpha-2, e.g. GB
+	PaymentCurrency          *string `json:"payment_currency,omitempty"`           // ISO 4217, e.g. GBP
+	CountryPackVersion       *string `json:"country_pack_version,omitempty"`       // statutory pack the run was prepared under
+	CountryPackEffectiveDate *string `json:"country_pack_effective_date,omitempty"` // YYYY-MM-DD
+	PayerAccountRef          *string `json:"payer_account_ref,omitempty"`           // treasury account payments are drawn from
 }
 
 type PaySlip struct {
@@ -140,6 +148,13 @@ type InitiatePayrollRunRequest struct {
 	PayDate        string `json:"pay_date"`
 	IsShadowRun    bool   `json:"is_shadow_run"`
 	CorrelationID  string `json:"correlation_id"`
+
+	// Optional run context (all four or none of the pack fields need not be set).
+	JurisdictionCode         string `json:"jurisdiction_code,omitempty"`
+	PaymentCurrency          string `json:"payment_currency,omitempty"`
+	CountryPackVersion       string `json:"country_pack_version,omitempty"`
+	CountryPackEffectiveDate string `json:"country_pack_effective_date,omitempty"`
+	PayerAccountRef          string `json:"payer_account_ref,omitempty"`
 }
 
 type ShadowInputItem struct {

@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 )
 
 type Config struct {
@@ -15,6 +16,10 @@ type Config struct {
 	AuthzMTLSURL             string
 	MTLSManagementServiceURL string
 	JurisdictionRulesURL     string
+	// FilingTypes is the configured set of filing types (FILING_TYPES, comma
+	// separated). Empty accepts any type: which returns an authority expects
+	// is country configuration, not code.
+	FilingTypes []string
 }
 
 func Load() (*Config, error) {
@@ -36,11 +41,22 @@ func Load() (*Config, error) {
 		AuthzMTLSURL:             getEnvOrDefault("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
 		MTLSManagementServiceURL: getEnvOrDefault("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
 		JurisdictionRulesURL:     getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
+		FilingTypes:              splitList(os.Getenv("FILING_TYPES")),
 	}, nil
 }
 
 func (c *Config) DSN() string {
 	return c.DatabaseURL
+}
+
+func splitList(v string) []string {
+	var out []string
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func getEnvOrDefault(key, def string) string {

@@ -58,12 +58,25 @@ type BankingHandoffer interface {
 }
 
 type PaymentDeps struct {
-	Payees      PayeeDestinations
-	Workers     WorkerPayees
-	Payers      PayerAccountVerifier
-	Policy      ApprovalThresholds
-	Banking     BankingHandoffer
+	Payees  PayeeDestinations
+	Workers WorkerPayees
+	Payers  PayerAccountVerifier
+	Policy  ApprovalThresholds
+	Banking BankingHandoffer
+	// Status registers a handed-off payment with payment-status-svc. Optional: when nil, or when
+	// it fails, the background refresh registers it later. A handoff never fails because of it.
+	Status      PaymentRegistrar
 	HighValueSi int // signatures required when policy says APPROVAL_REQUIRED
+}
+
+// PaymentRegistrar records a handed-off payment at payment-status-svc and returns its payment id.
+type PaymentRegistrar interface {
+	Register(ctx context.Context, tenantID, legalEntityID, providerRequestID, instructionID string) (string, error)
+}
+
+// PaymentLinker stores Banking's payment id on the instruction (set once).
+type PaymentLinker interface {
+	LinkInstructionPayment(ctx context.Context, id, paymentID string) (*domain.PaymentInstruction, error)
 }
 
 const (
@@ -684,9 +697,34 @@ func (h *WFPPaymentHandler) Submit(w http.ResponseWriter, r *http.Request) {
 		status := http.StatusAccepted // PREPARED / PENDING_UNKNOWN: Banking has it, the provider handoff is not confirmed
 		if out.State == domain.PayHandedOff {
 			status = http.StatusOK
+			out = h.registerPayment(r, tenant, out, attempt.ProviderRequestID)
 		}
 		writeJSON(w, status, out)
 	}
+}
+
+// registerPayment records a handed-off payment at payment-status-svc and links its payment id, so
+// settlement can be read. Failure is logged and left to the background refresh; it never undoes or
+// fails the handoff, which Banking has already accepted.
+func (h *WFPPaymentHandler) registerPayment(r *http.Request, tenant string, in *domain.PaymentInstruction, providerRequestID string) *domain.PaymentInstruction {
+	if h.deps.Status == nil || in == nil || in.PaymentID != nil {
+		return in
+	}
+	linker, ok := h.store.(PaymentLinker)
+	if !ok {
+		return in
+	}
+	paymentID, err := h.deps.Status.Register(r.Context(), tenant, in.LegalEntityID, providerRequestID, in.InstructionID)
+	if err != nil {
+		h.log.Warn("payment-status registration deferred to refresh", zap.String("instruction_id", in.InstructionID), zap.Error(err))
+		return in
+	}
+	linked, err := linker.LinkInstructionPayment(r.Context(), in.InstructionID, paymentID)
+	if err != nil {
+		h.log.Warn("payment link deferred to refresh", zap.String("instruction_id", in.InstructionID), zap.Error(err))
+		return in
+	}
+	return linked
 }
 
 // Supersede follows a result's supersession: instructions not yet at Banking become SUPERSEDED; one

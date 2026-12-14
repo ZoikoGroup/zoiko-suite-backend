@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
@@ -22,6 +23,7 @@ type stubStore struct {
 	policies     []domain.RetentionPolicy
 	holds        []domain.LegalHold
 	outboxEvents []outbox.Event
+	targets      []domain.HoldTarget
 }
 
 func (s *stubStore) CreateRetentionPolicy(_ context.Context, p *domain.RetentionPolicy, outboxEvents ...outbox.Event) error {
@@ -61,6 +63,7 @@ func (s *stubStore) FindApplicableRetentionPolicy(_ context.Context, recordClass
 }
 
 func (s *stubStore) CreateLegalHold(_ context.Context, h *domain.LegalHold, outboxEvents ...outbox.Event) error {
+	h.Decorate(time.Now().UTC())
 	s.holds = append(s.holds, *h)
 	s.outboxEvents = append(s.outboxEvents, outboxEvents...)
 	return nil
@@ -135,8 +138,11 @@ func (s *stubStore) ReleaseLegalHold(_ context.Context, id, callerTenantID, rele
 	}
 	for i := range s.holds {
 		if s.holds[i].LegalHoldID == id && visibleTo(s.holds[i].TenantID, callerTenantID) {
-			if s.holds[i].HoldStatus != "ACTIVE" {
+			if !domain.BlocksDisposal(s.holds[i].HoldStatus) {
 				return nil, domain.ErrHoldNotActive
+			}
+			if rq := s.holds[i].ReleaseRequestedByPrincipalID; s.holds[i].HoldStatus == domain.HoldStatusReleasePending && rq != nil && (releasedBy == *rq || releaseApprovedBy == *rq) {
+				return nil, domain.ErrHoldSelfDecision
 			}
 			s.holds[i].HoldStatus = "RELEASED"
 			s.holds[i].ReleasedByPrincipalID = &releasedBy
@@ -153,7 +159,7 @@ func (s *stubStore) FindActiveHoldForScope(_ context.Context, recordClass, tenan
 	bestScore := -1
 	for i := range s.holds {
 		h := &s.holds[i]
-		if h.HoldStatus != "ACTIVE" {
+		if !domain.BlocksDisposal(h.HoldStatus) {
 			continue
 		}
 		if !compatibleStr(h.RecordClass, recordClass) || !compatibleStr(h.TenantID, tenantID) || !compatibleStr(h.EntityRef, entityRef) {

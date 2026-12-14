@@ -425,6 +425,7 @@ type RunRefFilter struct {
 	SourceSystemID string
 	SourceRunID    string
 	State          string
+	PayrollRunID   string // the payroll_runs.run_id a result was promoted from
 }
 
 func (s *PgStore) ListPayrollRunRefs(ctx context.Context, f RunRefFilter) ([]domain.PayrollRunRef, error) {
@@ -438,8 +439,9 @@ func (s *PgStore) ListPayrollRunRefs(ctx context.Context, f RunRefFilter) ([]dom
 			WHERE tenant_id = $1
 			  AND ($2 = '' OR legal_entity_id = $2) AND ($3 = '' OR source_system_id = $3)
 			  AND ($4 = '' OR source_run_id = $4) AND ($5 = '' OR acceptance_state = $5)
+			  AND ($6 = '' OR payroll_run_id::text = $6)
 			ORDER BY source_system_id, source_run_id, source_run_version LIMIT 500`,
-			tenantID, f.LegalEntityID, f.SourceSystemID, f.SourceRunID, f.State)
+			tenantID, f.LegalEntityID, f.SourceSystemID, f.SourceRunID, f.State, f.PayrollRunID)
 		if err != nil {
 			return err
 		}

@@ -53,24 +53,47 @@ func (m *mockStore) GetByID(ctx context.Context, id string) (*domain.FilingRequi
 	return f, nil
 }
 
-func (m *mockStore) List(ctx context.Context, legalEntityID, jurisdictionID, filingAuthority, status string) ([]domain.FilingRequirement, error) {
+func (m *mockStore) List(ctx context.Context, f domain.ListFilter) ([]domain.FilingRequirement, error) {
 	var out []domain.FilingRequirement
 	for _, item := range m.items {
-		if legalEntityID != "" && item.LegalEntityID != legalEntityID {
+		if f.LegalEntityID != "" && item.LegalEntityID != f.LegalEntityID {
 			continue
 		}
-		if jurisdictionID != "" && item.JurisdictionID != jurisdictionID {
+		if f.JurisdictionID != "" && item.JurisdictionID != f.JurisdictionID {
 			continue
 		}
-		if filingAuthority != "" && item.FilingAuthority != filingAuthority {
+		if f.FilingAuthority != "" && item.FilingAuthority != f.FilingAuthority {
 			continue
 		}
-		if status != "" && string(item.Status) != status {
+		if f.Status != "" && string(item.Status) != f.Status {
+			continue
+		}
+		if f.SourceType != "" && (item.SourceType == nil || *item.SourceType != f.SourceType) {
+			continue
+		}
+		if f.SourceRef != "" && (item.SourceRef == nil || *item.SourceRef != f.SourceRef) {
 			continue
 		}
 		out = append(out, *item)
 	}
 	return out, nil
+}
+
+func (m *mockStore) Reject(ctx context.Context, id string, req *domain.RejectFilingRequest, meta store.EventMeta) (*domain.FilingRequirement, error) {
+	f, ok := m.items[id]
+	if !ok {
+		return nil, domain.ErrRequirementNotFound
+	}
+	if f.Status != domain.StatusSubmitted {
+		return nil, domain.ErrNotSubmittedForRejection
+	}
+	now := time.Now().UTC()
+	actor := meta.ActorID
+	f.Status = domain.StatusRejected
+	f.RejectionReason = req.RejectionReason
+	f.RejectedAt = &now
+	f.RejectedBy = &actor
+	return f, nil
 }
 
 func (m *mockStore) Update(ctx context.Context, f *domain.FilingRequirement, _ store.EventMeta) error {

@@ -49,6 +49,9 @@ type Config struct {
 	// ProcurementWorkflowServiceURL is procurement-workflow-svc, consulted to verify
 	// an approved procurement case as the approval basis of the legacy direct-issue.
 	ProcurementWorkflowServiceURL string
+	// ContractServiceURL is contract-lifecycle-svc, consulted to verify the contract
+	// an order is placed under.
+	ContractServiceURL string
 
 	// HighValueThreshold: a PO whose total exceeds it needs PO_APPROVE_HIGHVALUE to
 	// approve (0 = disabled).
@@ -116,6 +119,7 @@ func Load() (*Config, error) {
 		PurchaseRequestServiceURL:     env("PURCHASE_REQUEST_SERVICE_URL", "http://purchase-request-svc:8100"),
 		SupplierProfileServiceURL:     env("SUPPLIER_PROFILE_SERVICE_URL", "http://supplier-financial-profile-svc:8156"),
 		ProcurementWorkflowServiceURL: env("PROCUREMENT_WORKFLOW_SERVICE_URL", "http://procurement-workflow-svc:8134"),
+		ContractServiceURL:            env("CONTRACT_SERVICE_URL", "http://contract-lifecycle-svc:8119"),
 		HighValueThreshold:            envFloat("PO_HIGH_VALUE_THRESHOLD", 0),
 		OverTolerancePercent:          envFloat("PO_OVER_TOLERANCE_PERCENT", 0),
 		OTELExporterEndpoint:          env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),

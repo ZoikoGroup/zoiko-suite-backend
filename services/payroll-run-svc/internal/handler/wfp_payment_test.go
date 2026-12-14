@@ -668,3 +668,67 @@ func TestWFP07_ReadsAndTheAdaptersFingerprintLookup(t *testing.T) {
 	st.instr = nil
 	assert.Equal(t, http.StatusNotFound, accDo(g.router, "GET", payBase+"/"+uuid.NewString()+"/fingerprint", nil, "").Code)
 }
+
+type stubRegistrar struct {
+	id    string
+	err   error
+	calls [][2]string // provider request id, instruction id
+}
+
+func (s *stubRegistrar) Register(_ context.Context, _, _, providerRequestID, instructionID string) (string, error) {
+	s.calls = append(s.calls, [2]string{providerRequestID, instructionID})
+	return s.id, s.err
+}
+
+// linkingPayStore adds the payment link the handler uses after a confirmed handoff.
+type linkingPayStore struct {
+	*stubPayStore
+	linked map[string]string
+}
+
+func (s *linkingPayStore) LinkInstructionPayment(_ context.Context, id, paymentID string) (*domain.PaymentInstruction, error) {
+	s.linked[id] = paymentID
+	out := *s.instr
+	out.State = domain.PayHandedOff
+	out.PaymentID = &paymentID
+	return &out, nil
+}
+
+func registrarRig(st handler.WFPPaymentStore, reg *stubRegistrar) chi.Router {
+	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(rw, req.WithContext(middleware.WithTenant(req.Context(), "tenant-abc")))
+		})
+	})
+	handler.RegisterWFPPaymentRoutes(r, handler.NewWFPPayment(st, &stubAuthZ{}, handler.PaymentDeps{
+		Payees: &stubPayees{dest: goodDest()}, Workers: &stubWorkers{ref: "payee-1"}, Payers: &stubPayers{}, Policy: &stubPolicy{},
+		Banking: &stubBank{attempt: &paydeps.Attempt{AttemptID: "att-1", Status: "SUBMITTED", ProviderRequestID: "prov-1"}},
+		Status:  reg, HighValueSi: 2,
+	}, zap.NewNop()))
+	return r
+}
+
+func TestWFP07_AHandedOffPaymentIsRegisteredWithPaymentStatusAndLinked(t *testing.T) {
+	base := payFixture()
+	i := instrFor(base, domain.PayApproved)
+	st := &linkingPayStore{stubPayStore: base, linked: map[string]string{}}
+	reg := &stubRegistrar{id: "pay-1"}
+	rr := accDo(registrarRig(st, reg), "POST", payBase+"/"+i.InstructionID+"/submit", map[string]any{"expected_version": 3}, "p-9")
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	require.Len(t, reg.calls, 1)
+	assert.Equal(t, [2]string{"prov-1", i.InstructionID}, reg.calls[0], "registered under the instruction id with the provider request id")
+	assert.Equal(t, "pay-1", st.linked[i.InstructionID])
+	assert.Contains(t, rr.Body.String(), "pay-1")
+}
+
+func TestWFP07_ARegistrationFailureNeverFailsTheHandoff(t *testing.T) {
+	base := payFixture()
+	i := instrFor(base, domain.PayApproved)
+	st := &linkingPayStore{stubPayStore: base, linked: map[string]string{}}
+	reg := &stubRegistrar{err: domain.ErrBankingUnavailable}
+	rr := accDo(registrarRig(st, reg), "POST", payBase+"/"+i.InstructionID+"/submit", map[string]any{"expected_version": 3}, "p-9")
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	assert.Contains(t, rr.Body.String(), domain.PayHandedOff)
+	assert.Empty(t, st.linked, "nothing linked; the refresh registers it later")
+}

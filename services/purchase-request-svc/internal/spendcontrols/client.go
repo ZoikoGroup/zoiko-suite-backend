@@ -46,6 +46,8 @@ type Result struct {
 // Client is the narrow interface the handler depends on.
 type Client interface {
 	Check(ctx context.Context, in CheckInput) (*Result, error)
+	// Preview is Check without consuming any budget.
+	Preview(ctx context.Context, in CheckInput) (*PreviewResult, error)
 }
 
 // HTTPClient implements Client.
@@ -90,6 +92,74 @@ func (c *HTTPClient) Check(ctx context.Context, in CheckInput) (*Result, error) 
 		return nil, fmt.Errorf("%w: spend-controls-svc returned %d", ErrUnavailable, resp.StatusCode)
 	}
 	var out Result
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("%w: malformed response: %v", ErrUnavailable, err)
+	}
+	if out.Outcome != "ALLOWED" && out.Outcome != "BLOCKED" {
+		return nil, fmt.Errorf("%w: unrecognised decision %q", ErrUnavailable, out.Outcome)
+	}
+	return &out, nil
+}
+
+// ErrRefused is a 4xx answer that is a fact about the request or its policy
+// (for example a currency the policy cannot compare), not an outage.
+type ErrRefused struct {
+	Status int
+	Code   string
+}
+
+func (e *ErrRefused) Error() string {
+	return fmt.Sprintf("spend-controls-svc refused (%d %s)", e.Status, e.Code)
+}
+
+// PreviewResult is a dry-run decision with the figures it was made against.
+type PreviewResult struct {
+	Outcome          string  `json:"decision_outcome"`
+	Basis            string  `json:"decision_basis"`
+	SpendPolicyID    string  `json:"spend_policy_id"`
+	ThresholdAmount  float64 `json:"threshold_amount"`
+	PriorConsumption float64 `json:"prior_consumption"`
+	ProjectedTotal   float64 `json:"projected_total"`
+	CurrencyCode     string  `json:"currency_code"`
+}
+
+// Preview asks what Check would decide, without consuming any budget.
+func (c *HTTPClient) Preview(ctx context.Context, in CheckInput) (*PreviewResult, error) {
+	body, _ := json.Marshal(map[string]any{
+		"legal_entity_id":  in.LegalEntityID,
+		"category":         in.Category,
+		"amount":           in.Amount,
+		"currency_code":    in.CurrencyCode,
+		"source_reference": in.SourceReference,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/spend-checks/preview", bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Tenant-Id", in.TenantID)
+	req.Header.Set("X-Principal-Id", in.PrincipalID)
+	req.Header.Set("X-Legal-Entity-Id", in.LegalEntityID)
+	req.Header.Set("X-Correlation-ID", in.CorrelationID)
+	req.Header.Set("X-Request-Id", uuid.NewString())
+	req.Header.Set("X-Source-Channel", "system")
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusUnprocessableEntity {
+		var e struct {
+			Code string `json:"code"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&e)
+		return nil, &ErrRefused{Status: resp.StatusCode, Code: e.Code}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: spend-controls-svc returned %d", ErrUnavailable, resp.StatusCode)
+	}
+	var out PreviewResult
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, fmt.Errorf("%w: malformed response: %v", ErrUnavailable, err)
 	}

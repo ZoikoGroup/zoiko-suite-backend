@@ -304,7 +304,7 @@ func (h *Handler) ProposePayeeDestination(w http.ResponseWriter, r *http.Request
 	}
 
 	verifiedTenant := svcmiddleware.TenantFromContext(r.Context())
-	party, err := h.party.GetParty(r.Context(), verifiedTenant, req.LegalEntityID, req.PartyRef)
+	party, err := h.party.GetParty(r.Context(), verifiedTenant, principalID, req.LegalEntityID, req.PartyRef)
 	if err != nil {
 		if errors.Is(err, domain.ErrPartyNotFound) {
 			writeError(w, http.StatusBadRequest, domain.ErrPartyNotFound.Error())

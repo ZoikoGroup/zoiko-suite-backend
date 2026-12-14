@@ -394,3 +394,34 @@ func insertBareResult(t *testing.T, pool *pgxpool.Pool, tenant, runRefID, outcom
 		tenant, runRefID, outcome, reasons, fingerprint)
 	require.NoError(t, err)
 }
+
+// ListPayrollRunRefs can find the result promoted from one payroll run, and only that run.
+func TestWFP_RunRef_FilterByPayrollRunID(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.New(pool, "")
+	tenant, ctx := wfpTenant()
+	mkRef := func(r *domain.PayrollRunRef) (domain.OutboxEvent, error) {
+		return evt(tenant, domain.EventPayrollResultReceived, r.RunRefID), nil
+	}
+	m := newManifest("zp", "GB", "v1", "a", "2026-01-01", nil)
+	_, err := s.RegisterRuleManifest(ctx, m, nil)
+	require.NoError(t, err)
+
+	runID := uuid.NewString()
+	linked := newRunRef(tenant, "zp", "RUN-A", 1, m.ManifestID, "2026-09")
+	linked.PayrollRunID = &runID
+	other := newRunRef(tenant, "zp", "RUN-B", 1, m.ManifestID, "2026-09")
+	for _, r := range []*domain.PayrollRunRef{linked, other} {
+		_, err := s.RegisterPayrollRunRef(ctx, r, mkRef)
+		require.NoError(t, err)
+	}
+
+	refs, err := s.ListPayrollRunRefs(ctx, store.RunRefFilter{PayrollRunID: runID})
+	require.NoError(t, err)
+	require.Len(t, refs, 1)
+	assert.Equal(t, linked.RunRefID, refs[0].RunRefID)
+
+	none, err := s.ListPayrollRunRefs(ctx, store.RunRefFilter{PayrollRunID: uuid.NewString()})
+	require.NoError(t, err)
+	assert.Empty(t, none)
+}
