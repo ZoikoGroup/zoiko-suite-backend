@@ -64,7 +64,10 @@ func mountFederation(r chi.Router, fc config.FederationConfig, pc config.Provisi
 	keys.MinRefresh = time.Duration(fc.JWKSMinRefreshSeconds) * time.Second
 
 	svc := federation.NewService(repo, policy, keys, log)
-	login := federation.NewLogin(repo, federation.NewVerifier(keys), repo, issuer, siemClient, log)
+	// LOGIN_MFA=required binds federated logins too: an IdP that asserts no approved second factor is
+	// refused (evidence reason mfa_required) rather than issued a single-factor session (14 Dec 2026).
+	login := federation.NewLogin(repo, federation.NewVerifier(keys), repo, issuer, siemClient, log).
+		RequireMFA(cfg.AuthPlane.LoginMFA == "required")
 	handler := federation.NewHandler(svc, login, authzClient, log)
 
 	stop := func() {}
