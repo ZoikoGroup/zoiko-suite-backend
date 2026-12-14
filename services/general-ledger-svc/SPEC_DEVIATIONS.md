@@ -924,3 +924,27 @@ decisions a reviewer may want to reverse are B1–B19.
   `internal/handler/control_population_account_balances_test.go` (every
   parameter rule, authz action, fail-closed paths); mutation checks on the
   inclusive cut-off and the entity filter.
+- **B21. `RequestCorrection` requires an `Idempotency-Key` and replays a
+  retry (tracker ID-08).** ACC-03 lists RequestCorrection as a command with an
+  Idempotency-Key. The handler built the correcting journal's `correlation_id`
+  as `correction:<original>:<new UUID>`, new on every call, so a retry after a
+  lost response created a second correcting journal: a second draft that could
+  be approved and posted. The key is now `correction:<original>:<Idempotency-Key>`,
+  so a retry resolves through the existing `(tenant_id, correlation_id)` unique
+  index (migration `000002`) to the first correction and is answered 200 with
+  it; the first call is 201. A new key is a new correction, because one journal
+  may legitimately be corrected more than once ("corrections create new
+  journals"); for the same reason there is no unique index on
+  `correction_of_journal_id`. The key is scoped to the journal being corrected,
+  so reusing it on another journal is independent. A missing or blank key is
+  400 `missing_idempotency_key`; a key over 200 characters is 400
+  `invalid_idempotency_key`, because the correlation id is `VARCHAR(255)` and a
+  longer one would fail in the database as a 503. Both refusals happen before
+  any read or write. Not covered: the same key with a different body returns
+  the first correction without comparing them (tracker ID-15). Callers must now
+  send the header; no other service calls this route. Tests:
+  `internal/handler/acc03_lifecycle_test.go` (retry replays with one correction
+  in the store, a new key creates a second, the same key on another journal is
+  independent, missing/blank/over-long key refused with nothing written);
+  mutation checks on the key source, its journal scope, the 200 replay, the
+  empty, blank and length checks.
