@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"errors"
 	"math/big"
 	"net/http"
 	"strings"
@@ -408,19 +407,19 @@ func (h *KernelHandler) InstantiateRulePack(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "invalid_field", "effective_from is a date, YYYY-MM-DD")
 		return
 	}
-	drafts := pack.Drafts(b.Version, from, b.BookType, b.FrameworkID)
-	created := []*kernel.RuleSet{}
-	for _, d := range drafts {
-		got, err := h.svc.CreateRuleSet(r.Context(), tenant, a, d)
-		if err != nil {
-			if errors.Is(err, kernel.ErrExists) {
-				writeJSON(w, http.StatusConflict, map[string]any{"error": "already_exists", "detail": d.Name + " " + d.Version + " already exists", "created": created})
-				return
-			}
-			h.fail(w, err)
-			return
-		}
-		created = append(created, got)
+	// One unit (tracker ID-11): every rule set of the pack is created in one transaction, so a failure leaves none. A retry
+	// reuses the rule sets already there when they are the same and completes a pack an earlier failure left partial; a rule
+	// set of the same name and version with other content refuses the whole pack (409 RULE_SET_VERSION_CONFLICT).
+	sets, created, err := h.svc.InstantiatePack(r.Context(), tenant, a, pack.Drafts(b.Version, from, b.BookType, b.FrameworkID))
+	if err != nil {
+		h.fail(w, err)
+		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"pack": pack.Name, "rule_sets": created})
+	if !created {
+		// every rule set already existed and is the same: a replay
+		w.Header().Set("Idempotent-Replay", "true")
+		writeJSON(w, http.StatusOK, map[string]any{"pack": pack.Name, "rule_sets": sets})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"pack": pack.Name, "rule_sets": sets})
 }

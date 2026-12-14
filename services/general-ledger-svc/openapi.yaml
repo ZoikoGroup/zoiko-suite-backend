@@ -2249,6 +2249,13 @@ paths:
         Creates a pack's rules as DRAFT rule sets. They still need testing, approval by another person and
         activation by a third before anything posts: a pack is a starting point, not a shortcut around governance.
 
+        The pack is one unit, identified by the pack and the version: every rule set is created in one transaction, or none is.
+        A repeat finds the rule sets already recorded under their names and that version and reuses those that are the same
+        rule set (same content, event, book type, framework, jurisdiction and effective dates, whatever their status since),
+        so a retry after a lost response is answered 200 and a retry after an earlier partial failure completes the pack (201).
+        A rule set recorded under the same name and version with other content refuses the whole pack: 409
+        RULE_SET_VERSION_CONFLICT naming the rule set and the field that differs; instantiate under a new version instead.
+
         Needs the authorization action(s): GL_RULE_MANAGE.
       x-authorization-actions: [GL_RULE_MANAGE]
       parameters:
@@ -2263,8 +2270,15 @@ paths:
             schema:
               $ref: '#/components/schemas/instantiateBody'
       responses:
+        '200':
+          description: Every rule set of the pack already existed and is the same; they are returned as they stand now, with Idempotent-Replay true. Nothing was created and no event was raised.
+          headers:
+            Idempotent-Replay: {schema: {type: string, enum: ['true']}}
+          content:
+            application/json:
+              schema: {type: object}
         '201':
-          description: Created.
+          description: Created. At least one rule set of the pack was created; rule sets that already existed and are the same are returned in place.
           content:
             application/json:
               schema: {type: object}

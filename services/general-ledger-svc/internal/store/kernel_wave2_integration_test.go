@@ -542,7 +542,7 @@ func TestRulePackInstantiationIsGovernedAndRepeatable(t *testing.T) {
 		t.Fatalf("%d %v", st, b)
 	}
 	id := b["rule_sets"].([]any)[0].(map[string]any)["posting_rule_set_id"].(string)
-	if st, _ := e.call("POST", "/v1/posting-rule-packs/bank-standard/instantiate", e.tenant, "builder", body); st != 409 {
+	if st, _ := e.call("POST", "/v1/posting-rule-packs/bank-standard/instantiate", e.tenant, "builder", body); st != 200 {
 		t.Fatalf("the same version twice: %d", st)
 	}
 	if st, _ := e.call("POST", "/v1/posting-rule-packs/nope/instantiate", e.tenant, "builder", body); st != 404 {

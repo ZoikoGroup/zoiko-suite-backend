@@ -1035,3 +1035,52 @@ decisions a reviewer may want to reverse are B1–B19.
   snapshots. Those mutants are equivalent in output: rule validation reads
   nothing that can change, and a re-executed snapshot still loses its claim
   and returns the first. The early replay there only saves the work.
+- **B24. Instantiating a rule pack is one unit, and a repeat completes or
+  replays it (tracker ID-11).** `InstantiateRulePack` created each rule set
+  of a pack in its own transaction. It answered the first name and version
+  already present with 409 `already_exists`. A failure part-way through
+  therefore left a partial pack that no retry could complete: every retry
+  stopped at the first rule set, with `created: []`. A retry after a lost
+  response was refused instead of answered.
+
+  The pack is now identified by the pack and version (the
+  `posting_rule_sets_version` unique key, no Idempotency-Key needed). All of
+  its rule sets are created in one transaction, or none is.
+
+  Each insert uses `ON CONFLICT ON CONSTRAINT posting_rule_sets_version DO
+  NOTHING`. A caught unique violation would not work here: it aborts the
+  whole Postgres transaction. A rule set already recorded under the name and
+  version is read back, with an explicit tenant filter, and compared:
+  - The same content hash, domain, event type, book type, framework,
+    jurisdiction, test pack id and effective dates means it is reused and
+    returned as it stands. Status, ids and approvals are not compared, so a
+    retry after the draft was tested or approved still replays.
+  - Anything else refuses the whole pack: 409 AK-DUP
+    `RULE_SET_VERSION_CONFLICT` naming the rule set and the field. The
+    response body changes from the old `already_exists` shape to the Problem
+    body.
+
+  The answer is 200 with `Idempotent-Replay: true` when every rule set
+  already existed, otherwise 201. A concurrent instantiation of the same pack
+  waits on the first one's uncommitted rows. It then reuses them if that one
+  commits, or inserts them itself if it rolls back. `CreateRuleSet` and the
+  pack share one draft preparation and one INSERT statement, so the two
+  paths cannot drift apart.
+
+  Tests:
+  - `internal/store/kernel_rulepack_idempotency_integration_test.go`:
+    - a retry replays (same ids and order, no second event);
+    - a retry completes a partially created pack and reuses the existing
+      rule set;
+    - a conflict on the first or the last rule set writes nothing;
+    - an 8-way race creates one pack;
+    - a deterministic wait on a held, uncommitted rule set, committed then
+      rolled back;
+    - tenant isolation;
+    - a replay through a superuser connection, where RLS does not apply,
+      returns only the tenant's own rule sets.
+  - `internal/kernel/rulepack_instantiate_test.go`: the comparison, field by
+    field.
+  - The existing repeat test now expects 200.
+
+  Mutation checks: 10 of 10 caught.
