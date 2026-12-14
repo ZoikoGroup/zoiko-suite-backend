@@ -1,12 +1,14 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 
+	svcenvelope "zoiko.io/general-ledger-svc/internal/envelope"
 	"zoiko.io/general-ledger-svc/internal/kernel"
 )
 
@@ -24,7 +26,11 @@ func (h *KernelHandler) snapshots(w http.ResponseWriter) (*kernel.SnapshotServic
 		writeError(w, http.StatusNotImplemented, "snapshots_not_configured", "")
 		return nil, false
 	}
-	return &kernel.SnapshotService{Repo: sr, Books: h.repo, Seals: se, Signer: h.signer}, true
+	svc := &kernel.SnapshotService{Repo: sr, Books: h.repo, Seals: se, Signer: h.signer}
+	if kc, ok := h.repo.(kernel.KeyClaims); ok {
+		svc.Claims = kc
+	}
+	return svc, true
 }
 
 // CreateBalanceSnapshot takes, signs and retains the balances of a book. A close snapshot is of a sealed period, at its watermark.
@@ -33,6 +39,11 @@ func (h *KernelHandler) CreateBalanceSnapshot(w http.ResponseWriter, r *http.Req
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	key, ok := requireCommandKey(w, r)
+	if !ok {
+		return
+	}
+	req.IdempotencyKey = key
 	tenant, a, ok := h.guard(w, r, actionSnapshotSign)
 	if !ok {
 		return
@@ -44,6 +55,11 @@ func (h *KernelHandler) CreateBalanceSnapshot(w http.ResponseWriter, r *http.Req
 	snap, err := svc.Create(r.Context(), tenant, a, req)
 	if err != nil {
 		h.fail(w, err)
+		return
+	}
+	if snap.Existing {
+		w.Header().Set("Idempotent-Replay", "true")
+		writeJSON(w, http.StatusOK, snap)
 		return
 	}
 	writeJSON(w, http.StatusCreated, snap)
@@ -195,4 +211,20 @@ func (h *KernelHandler) GetBalanceSnapshotTrace(w http.ResponseWriter, r *http.R
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// requireCommandKey reads the Idempotency-Key of a kernel command that creates a new record on every call (tracker ID-09). It is
+// required: without it a retry after a lost response would create a second run or snapshot. A key longer than the claim column
+// is refused here rather than failing in the database.
+func requireCommandKey(w http.ResponseWriter, r *http.Request) (string, bool) {
+	key := strings.TrimSpace(r.Header.Get(svcenvelope.HeaderIdempotencyKey))
+	if key == "" {
+		writeError(w, http.StatusBadRequest, "missing_idempotency_key", "Idempotency-Key header is required for this command")
+		return "", false
+	}
+	if len(key) > kernel.MaxIdempotencyKey {
+		writeError(w, http.StatusBadRequest, "invalid_idempotency_key", fmt.Sprintf("Idempotency-Key is at most %d characters", kernel.MaxIdempotencyKey))
+		return "", false
+	}
+	return key, true
 }

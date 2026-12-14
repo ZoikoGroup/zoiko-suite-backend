@@ -29,6 +29,9 @@ func (h *KernelHandler) recon(w http.ResponseWriter) (*kernel.ReconService, bool
 		return nil, false
 	}
 	svc := &kernel.ReconService{Repo: rr, Books: h.repo, Signer: h.signer}
+	if kc, ok := h.repo.(kernel.KeyClaims); ok {
+		svc.Claims = kc
+	}
 	if ss, ok := h.repo.(kernel.SnapshotRepo); ok {
 		svc.Snapshots = ss
 	}
@@ -40,6 +43,11 @@ func (h *KernelHandler) RunReconciliation(w http.ResponseWriter, r *http.Request
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	key, ok := requireCommandKey(w, r)
+	if !ok {
+		return
+	}
+	req.IdempotencyKey = key
 	tenant, a, ok := h.guard(w, r, actionReconRun)
 	if !ok {
 		return
@@ -51,6 +59,12 @@ func (h *KernelHandler) RunReconciliation(w http.ResponseWriter, r *http.Request
 	run, err := svc.Run(r.Context(), tenant, a, req)
 	if err != nil {
 		h.fail(w, err)
+		return
+	}
+	if run.Existing {
+		// a replay is not a second reconciliation: it is not counted again
+		w.Header().Set("Idempotent-Replay", "true")
+		writeJSON(w, http.StatusOK, run)
 		return
 	}
 	h.observer().ReconciliationResult(run.Type, run.Status)

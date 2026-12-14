@@ -123,6 +123,13 @@ func newKEnv(t *testing.T) *kenv {
 func (e *kenv) ctx() context.Context { return svcmiddleware.WithTenant(context.Background(), e.tenant) }
 
 func (e *kenv) call(method, path, tenant, principal string, body any) (int, map[string]any) {
+	// A fresh Idempotency-Key per call: every call is a new command, as before keys were required (tracker ID-09). Tests of
+	// replay use callKey.
+	return e.callKey(method, path, tenant, principal, uuid.NewString(), body)
+}
+
+// callKey is call with a chosen Idempotency-Key; "" sends none.
+func (e *kenv) callKey(method, path, tenant, principal, key string, body any) (int, map[string]any) {
 	var rdr *bytes.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -138,6 +145,9 @@ func (e *kenv) call(method, path, tenant, principal string, body any) (int, map[
 	}
 	req.Header.Set("X-Legal-Entity-Id", e.entity)
 	req.Header.Set("X-Correlation-ID", "corr-k")
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		panic(err)

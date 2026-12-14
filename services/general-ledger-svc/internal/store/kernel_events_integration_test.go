@@ -75,7 +75,8 @@ func TestRefusedEventRaisesAccountingEventRejected(t *testing.T) {
 
 	bad := eventBody(e.entity, "se-bad", "120.00", "100.00", "20.00")
 	delete(bad, "idempotency_key")
-	if st, b := e.call("POST", "/v1/accounting-events", e.tenant, "ar-svc", bad); st < 400 || st >= 500 {
+	// no key in the body and none in the header (RegisterEvent falls back to the header's)
+	if st, b := e.callKey("POST", "/v1/accounting-events", e.tenant, "ar-svc", "", bad); st < 400 || st >= 500 {
 		t.Fatalf("an invalid event is refused: %d %v", st, b)
 	}
 	if e.outboxCount(t, evEventRej) != 1 {

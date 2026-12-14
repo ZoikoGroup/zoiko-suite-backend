@@ -948,3 +948,36 @@ decisions a reviewer may want to reverse are B1–B19.
   independent, missing/blank/over-long key refused with nothing written);
   mutation checks on the key source, its journal scope, the 200 replay, the
   empty, blank and length checks.
+- **B22. `RunReconciliation` and `CreateBalanceSnapshot` require an
+  `Idempotency-Key` and replay a retry (tracker ID-09).** ACC-06
+  StartControlRun and ACC-16 CreateFinancialSnapshot are commands with an
+  Idempotency-Key. Both inserted a new row with a fresh UUID per call, so a
+  retry after a lost response created a second run (and, for a break, raised
+  the exception case and its `reconciliation.break-raised` event again) or a
+  second signed snapshot and `balance-snapshot.signed` event. Both now claim
+  the key in `command_idempotency` (migration `000017`), in the transaction
+  that inserts the run or snapshot, with the command name, the new record's id
+  and a SHA-256 of the request; migration `000041` adds the nullable
+  `request_hash` column (the ACC-01/02 claims keep comparing command and
+  entity). A retry with the same key and request is answered 200 with
+  `Idempotent-Replay: true` and the first record, before anything is read,
+  computed or signed again, so a ledger that moved in between does not change
+  the answer. The same key with another request, or a key claimed by another
+  command, is 409 and runs nothing. A missing or blank key is 400
+  `missing_idempotency_key`; one over 255 characters is 400
+  `invalid_idempotency_key`. Concurrent retries: the claim is inserted before
+  the run or snapshot, so the second request waits on the claim's primary key
+  and, once the first commits, writes nothing and replays the winner; if the
+  first rolls back, the second proceeds. A replayed reconciliation is not
+  counted again in the reconciliation metrics, and both commands now count a
+  200 as a duplicate-prevention hit. The key is carried on the HTTP request
+  struct (`json:"-"`), not on the Actor: consolidation takes one snapshot per
+  entity internally with the caller's Actor, and a key carried there would
+  have made every entity's snapshot replay the first. Those internal
+  snapshots stay un-keyed. Tests:
+  `internal/store/kernel_idempotency_integration_test.go` (replay returns the
+  first snapshot after the ledger moved, one row and one event; replayed break
+  raised once; 409 for another request and for another command's key; 400 for
+  missing and over-long keys with nothing written; the claim is
+  tenant-scoped; 8 concurrent retries create one run); every kernel test now
+  sends a fresh key per call through the shared helper.

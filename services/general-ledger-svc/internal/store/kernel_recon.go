@@ -130,6 +130,11 @@ func addCaseEvent(ctx context.Context, t pgx.Tx, tenant, runID, kind, from, to, 
 // InsertRun implements kernel.ReconRepo: the run, the first entry of its history and, for a case, the event that raises it.
 func (r *KernelRepo) InsertRun(ctx context.Context, run *kernel.ReconRun, out *kernel.OutEvent) error {
 	return r.tx(ctx, run.TenantID, func(t pgx.Tx) error {
+		if run.IdempotencyKey != "" {
+			if e := claimCommandKey(ctx, t, run.TenantID, run.IdempotencyKey, kernel.CommandRunReconciliation, run.RunID, run.RequestHash); e != nil {
+				return e
+			}
+		}
 		a, _ := json.Marshal(run.PopulationA)
 		b, _ := json.Marshal(run.PopulationB)
 		ev, _ := json.Marshal(run.Evidence)

@@ -118,6 +118,11 @@ type ReconRun struct {
 	ApprovedAt       *time.Time `json:"approved_at,omitempty"`
 	CreatedBy        string     `json:"created_by"`
 	CreatedAt        time.Time  `json:"created_at"`
+	// Existing is set on a replay: the run an earlier request with the same Idempotency-Key created (tracker ID-09).
+	Existing bool `json:"-"`
+	// IdempotencyKey and RequestHash are claimed in command_idempotency with the run, in one transaction.
+	IdempotencyKey string `json:"-"`
+	RequestHash    string `json:"-"`
 }
 
 // ReconEvent is one entry of a case's history.
@@ -219,6 +224,8 @@ type ReconService struct {
 	// Snapshots and Signer are what a LEDGER_SNAPSHOT run reads and verifies; without them that type is refused.
 	Snapshots SnapshotRepo
 	Signer    Signer
+	// Claims resolves an Idempotency-Key; a request with a key is refused when it is nil.
+	Claims KeyClaims
 }
 
 func (s *ReconService) now() time.Time {
@@ -245,6 +252,8 @@ type RunRequest struct {
 	CounterpartyBookID string `json:"counterparty_book_id,omitempty"`
 	SnapshotID         string `json:"snapshot_id,omitempty"`
 	IncludeUnbooked    bool   `json:"include_unbooked,omitempty"`
+	// IdempotencyKey is the caller's Idempotency-Key header (tracker ID-09), never read from the body.
+	IdempotencyKey string `json:"-"`
 }
 
 func ratFixed(r *big.Rat) string { return r.FloatString(6) }
@@ -262,6 +271,15 @@ func parseAmount(field, s string) (*big.Rat, error) {
 
 // Run performs one reconciliation and records it. The result is a MATCHED run, or a WARNING or BREAK case.
 func (s *ReconService) Run(ctx context.Context, tenant string, a Actor, req RunRequest) (*ReconRun, error) {
+	// A retry with the same Idempotency-Key returns the run it already made: no second run, no second break case. The hash is of the
+	// request as sent, before a snapshot run fills in its scope.
+	var hash string
+	if req.IdempotencyKey != "" {
+		hash = RequestHash(req)
+		if run, ok, err := s.replay(ctx, tenant, req.IdempotencyKey, hash); ok || err != nil {
+			return run, err
+		}
+	}
 	bad := func(f, why string) error { return exc(FamData, "RECON_INVALID", "%s: %s", f, why).with("field", f) }
 	spec, supported := controlOf[req.Type]
 	if !supported && !ownSided(req.Type) {
@@ -442,10 +460,31 @@ func (s *ReconService) Run(ctx context.Context, tenant string, a Actor, req RunR
 			LegalEntityID: run.LegalEntityID, Data: map[string]any{"reconciliation_run_id": run.RunID, "reconciliation_type": run.Type, "status": run.Status, "book_id": run.BookID,
 				"fiscal_period": run.FiscalPeriod, "difference": run.Difference, "currency": run.Currency, "owner": run.Owner, "sla_due_at": due}}
 	}
+	run.IdempotencyKey, run.RequestHash = req.IdempotencyKey, hash
 	if err := s.Repo.InsertRun(ctx, run, out); err != nil {
+		if errors.Is(err, ErrKeyClaimed) {
+			// a concurrent request with the same key committed first: this one wrote nothing and returns that one's run
+			if won, ok, rerr := s.replay(ctx, tenant, req.IdempotencyKey, hash); ok || rerr != nil {
+				return won, rerr
+			}
+		}
 		return nil, err
 	}
 	return run, nil
+}
+
+// replay returns the run an Idempotency-Key already created, if it did.
+func (s *ReconService) replay(ctx context.Context, tenant, key, hash string) (*ReconRun, bool, error) {
+	id, err := claimFor(ctx, s.Claims, tenant, key, CommandRunReconciliation, hash)
+	if err != nil || id == "" {
+		return nil, false, err
+	}
+	run, err := s.Repo.GetRun(ctx, tenant, id)
+	if err != nil {
+		return nil, false, err
+	}
+	run.Existing = true
+	return run, true, nil
 }
 
 // compareGroups compares the subledger's figure for each group with the ledger's, and returns each group's difference with the largest
