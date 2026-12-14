@@ -28,6 +28,7 @@ type stubStore struct {
 	invalidations        map[string]*domain.ConsentInvalidation
 	preferences          []domain.PreferenceAssertion
 	idempotency          map[string]*domain.IdempotencyRecord
+	propagation          map[string]*domain.PropagationTarget // receipt|system
 	executions           int
 
 	// outboxEvents records every event this stub "enqueued" — the event
