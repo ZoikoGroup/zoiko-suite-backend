@@ -207,7 +207,39 @@ var registeredActionMigrations = []struct {
 		"GL_CERTIFICATION_FLAG_VIEW":        "STANDARD",
 		"GL_CERTIFICATION_FLAG_ACKNOWLEDGE": "HIGH",
 	}},
-
+	// 000067 to 000070 were taken in parallel by the bank-reconciliation work (this branch) and by contract-lifecycle,
+	// e-signature and retention (main, PR #275). The runners order and track migrations by full file name, so both sets apply;
+	// a version number shared by two files is not a conflict here.
+	{"000067_register_bankrec_supersession_actions", "bank-reconciliation-svc", map[string]string{
+		"BANKREC_RUN_SUPERSEDE_REQUEST": "HIGH",
+		"BANKREC_RUN_SUPERSEDE_APPROVE": "HIGH",
+	}},
+	{"000069_register_banking_inbound_settlement_actions", "banking-connector-svc", map[string]string{
+		"BANKING_INBOUND_SETTLEMENT_CONFIRM": "HIGH",
+		"BANKING_INBOUND_SETTLEMENT_REVERSE": "HIGH",
+		"BANKING_INBOUND_SETTLEMENT_READ":    "STANDARD",
+	}},
+	{"000070_register_bankrec_idempotency_admin_action", "bank-reconciliation-svc", map[string]string{
+		"BANKREC_IDEMPOTENCY_ADMIN": "HIGH",
+	}},
+	{"000068_register_close_reperform_grant_actions", "financial-close-svc", map[string]string{
+		"PERIOD_REPERFORM_GRANT_ISSUE":   "HIGH",
+		"PERIOD_REPERFORM_GRANT_CONSUME": "HIGH",
+	}},
+	{"000067_register_contract_execution_gate_actions", "contract-lifecycle-svc", map[string]string{
+		"CONTRACT_SIGN":            "STANDARD",
+		"CONTRACT_DEVIATION_RAISE": "STANDARD",
+		"CONTRACT_DEVIATION_CLEAR": "STANDARD",
+	}},
+	{"000070_register_legal_hold_approve", "retention-registry-svc", map[string]string{
+		"LEGAL_HOLD_APPROVE": "STANDARD",
+	}},
+	{"000069_register_contract_variation_actions", "contract-lifecycle-svc", map[string]string{
+		"CONTRACT_VARIATION_PROPOSE": "STANDARD",
+		"CONTRACT_VARIATION_DECIDE":  "STANDARD",
+	}},
+	{"000068_register_completion_evidence_read", "esignature-integration-svc", map[string]string{
+		"COMPLETION_EVIDENCE_READ": "STANDARD",
 	}},
 	{"000060_register_signatory_office_actions", "workflow-svc", map[string]string{
 		"SIGNATORY_SIGN_AS_DIRECTOR":          "HIGH",
