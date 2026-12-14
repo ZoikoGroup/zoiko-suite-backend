@@ -115,3 +115,39 @@ func TestLedger_PG_DerivedStatusLatestPerPairPagingAndIsolation(t *testing.T) {
 		t.Fatalf("tenant B summary: %+v", sb)
 	}
 }
+
+func TestNoticeVersions_PG_FilterPageAndIsolation(t *testing.T) {
+	s, _ := newStore(t)
+	pub := noticeIn(t, s, tenantA, domain.NoticeStatusPublished)
+	noticeIn(t, s, tenantA, domain.NoticeStatusApproved)
+	other := noticeIn(t, s, tenantB, domain.NoticeStatusPublished)
+	ctx := tctx(tenantA)
+
+	all, err := s.ListNoticeVersions(ctx, domain.NoticeVersionFilter{})
+	if err != nil || len(all.Data) != 2 {
+		t.Fatalf("tenant A should see its 2 versions: %v %d", err, len(all.Data))
+	}
+	for _, v := range all.Data {
+		if v.NoticeVersionID == other.NoticeVersionID {
+			t.Fatal("tenant B's notice version leaked")
+		}
+		if v.ContentHash == "" {
+			t.Error("content hash must be returned")
+		}
+	}
+	if p, _ := s.ListNoticeVersions(ctx, domain.NoticeVersionFilter{Status: domain.NoticeStatusPublished}); len(p.Data) != 1 || p.Data[0].NoticeVersionID != pub.NoticeVersionID {
+		t.Fatalf("status filter: %+v", p.Data)
+	}
+	p1, _ := s.ListNoticeVersions(ctx, domain.NoticeVersionFilter{Limit: 1})
+	if len(p1.Data) != 1 || p1.NextCursor == "" {
+		t.Fatalf("page of 1 with a cursor: %+v", p1)
+	}
+	ts, id, err := DecodeLedgerCursor(p1.NextCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, _ := s.ListNoticeVersions(ctx, domain.NoticeVersionFilter{Limit: 1, AfterCreatedAt: &ts, AfterVersionID: id})
+	if len(p2.Data) != 1 || p2.Data[0].NoticeVersionID == p1.Data[0].NoticeVersionID {
+		t.Fatalf("cursor must advance: %+v", p2.Data)
+	}
+}

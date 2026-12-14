@@ -71,3 +71,50 @@ func (h *Handler) LedgerSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, sum)
 }
+
+// ListNoticeVersions handles GET /privacy/notices/versions for the console's Notices tab.
+// Same read grant and tenant scope as the ledger; filters are validated.
+func (h *Handler) ListNoticeVersions(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := h.beginRead(w, r, PrivacyConsentRead); !ok {
+		return
+	}
+	q := r.URL.Query()
+	f := domain.NoticeVersionFilter{
+		Status:   domain.NoticeVersionStatus(strings.ToUpper(strings.TrimSpace(q.Get("status")))),
+		Locale:   strings.TrimSpace(q.Get("locale")),
+		Audience: strings.TrimSpace(q.Get("audience")),
+	}
+	switch f.Status {
+	case "", domain.NoticeStatusDraft, domain.NoticeStatusApproved, domain.NoticeStatusPublished,
+		domain.NoticeStatusSuperseded, domain.NoticeStatusWithdrawn:
+	default:
+		writeError(w, http.StatusBadRequest, "status must be DRAFT, APPROVED, PUBLISHED, SUPERSEDED or WITHDRAWN")
+		return
+	}
+	if len(f.Locale) > 16 || len(f.Audience) > 64 {
+		writeError(w, http.StatusBadRequest, "locale or audience is too long")
+		return
+	}
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 200 {
+			writeError(w, http.StatusBadRequest, "limit must be between 1 and 200")
+			return
+		}
+		f.Limit = n
+	}
+	if c := q.Get("cursor"); c != "" {
+		ts, id, err := store.DecodeLedgerCursor(c)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
+		f.AfterCreatedAt, f.AfterVersionID = &ts, id
+	}
+	page, err := h.store.ListNoticeVersions(r.Context(), f)
+	if err != nil {
+		h.storeFailure(w, "ListNoticeVersions", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
