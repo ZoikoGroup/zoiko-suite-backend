@@ -37,6 +37,7 @@ func registerConsoleRoutes(r chi.Router, h *Handler) {
 	r.Post("/v1/obligations/{obligation_id}/controls", h.LinkControl)
 	r.Post("/v1/obligations/{obligation_id}/controls/{link_id}/end", h.EndControlLink)
 	r.Get("/v1/obligation-clocks", h.ListEntityClocks)
+	r.Get("/v1/obligation-calendar", h.ListCalendar)
 }
 
 func (h *Handler) linksReady(w http.ResponseWriter, r *http.Request) bool {

@@ -898,6 +898,30 @@ paths:
         '400': {$ref: '#/components/responses/Problem'}
         '403': {$ref: '#/components/responses/Problem'}
         '503': {$ref: '#/components/responses/Problem'}
+  /v1/obligation-calendar:
+    get:
+      tags: [clocks]
+      operationId: listCalendar
+      summary: One legal entity's deadline clocks by due instant, with upcoming and overdue views (OBLIGATION_READ on the entity)
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string, format: uuid}}
+        - {name: view, in: query, description: 'Running clocks whose due instant has not passed (upcoming) or has passed (overdue); omit for every clock in the window', schema: {type: string, enum: [upcoming, overdue]}}
+        - {name: clock_class, in: query, schema: {type: string, enum: [HARD_LEGAL, REGULATORY, CONTRACTUAL, INTERNAL_SLA, ADVISORY]}}
+        - {name: from, in: query, description: 'Earliest due instant, inclusive: a date (YYYY-MM-DD, midnight UTC) or an RFC 3339 instant', schema: {type: string}}
+        - {name: to, in: query, description: 'Latest due instant: inclusive of the whole day when a date, exclusive when an instant', schema: {type: string}}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: One page ordered by due instant; a full page carries the next cursor
+          headers:
+            X-Next-Cursor: {description: Opaque cursor for the next page, schema: {type: string}}
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Clock'}}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
   /v1/escalation-policies:
     post:
       tags: [clocks]
