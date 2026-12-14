@@ -609,6 +609,10 @@ func main() {
 	// them as RFC 9457 problem+json like every other error (ZS-API-001 §12).
 	r.Use(apicontract.EnvelopeRefusals)
 	r.Use(svcenvelope.Middleware(envelopePolicy, svcenvelope.DefaultReporter()))
+	// The handlers act for X-Principal-Id / X-Tenant-Id: a presented envelope must agree with them, as
+	// authorization-svc's gate requires (14 Dec 2026). Audiences: the platform envelope and one exchanged
+	// for this service.
+	r.Use(auth.BindHeadersToEnvelope(auth.NewEnvelopeVerifier(keyring, cfg.JWTIssuer, cfg.JWTAudienceInternal, "identity-context-svc")))
 
 	// Replay protection, AFTER the envelope contract.
 	//
