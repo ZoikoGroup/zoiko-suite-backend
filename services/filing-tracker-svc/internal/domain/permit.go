@@ -1,0 +1,328 @@
+package domain
+
+import (
+	"errors"
+	"strings"
+	"time"
+)
+
+// LEG-10 Permits and licences register.
+//
+// The register records the permits an entity needs to operate, who granted each, when it is valid, its renewal,
+// its conditions, and any suspension, revocation or surrender. Whether a permit number exists at the authority is
+// not checked: AuthorityVerified is always false. Standing on a date (EXPIRED, RENEWAL_PENDING) is derived from
+// the dates and never stored.
+
+var (
+	ErrPermitNotFound          = errors.New("permit not found")
+	ErrPermitWrongStatus       = errors.New("permit is not in a status that allows this step")
+	ErrPermitConditionNotFound = errors.New("permit condition not found")
+	ErrPermitConditionMet      = errors.New("permit condition is already met")
+	ErrPermitRenewalNotExtend  = errors.New("a renewal must move the expiry date later")
+	ErrPermitNotRenewable      = errors.New("only a granted permit with an expiry date can be renewed")
+)
+
+type PermitType string
+
+var permitTypes = map[PermitType]bool{"BUSINESS_LICENCE": true, "OPERATING_PERMIT": true, "ENVIRONMENTAL": true,
+	"HEALTH_SAFETY": true, "TAX_REGISTRATION": true, "PROFESSIONAL": true, "DATA_PROTECTION": true, "OTHER": true}
+
+func (t PermitType) Valid() bool { return permitTypes[t] }
+
+type PermitStatus string
+
+const (
+	PermitApplied     PermitStatus = "APPLIED"
+	PermitActive      PermitStatus = "ACTIVE"
+	PermitSuspended   PermitStatus = "SUSPENDED"
+	PermitRevoked     PermitStatus = "REVOKED"
+	PermitSurrendered PermitStatus = "SURRENDERED"
+)
+
+// Final reports whether no further change to the permit is allowed.
+func (s PermitStatus) Final() bool { return s == PermitRevoked || s == PermitSurrendered }
+
+type Permit struct {
+	PermitID              string       `json:"permit_id"`
+	TenantID              string       `json:"tenant_id"`
+	LegalEntityID         string       `json:"legal_entity_id"`
+	PermitType            PermitType   `json:"permit_type"`
+	Title                 string       `json:"title"`
+	Authority             string       `json:"authority"`
+	JurisdictionID        string       `json:"jurisdiction_id"`
+	Scope                 string       `json:"scope,omitempty"`
+	Status                PermitStatus `json:"status"`
+	PermitNo              string       `json:"permit_no,omitempty"`
+	AppliedOn             string       `json:"applied_on,omitempty"`
+	IssuedOn              string       `json:"issued_on,omitempty"`
+	ValidFrom             string       `json:"valid_from,omitempty"`
+	ExpiresOn             string       `json:"expires_on,omitempty"`
+	RenewalAppliedOn      string       `json:"renewal_applied_on,omitempty"`
+	RenewalApplicationRef string       `json:"renewal_application_ref,omitempty"`
+	StatusReason          string       `json:"status_reason,omitempty"`
+	StatusChangedOn       string       `json:"status_changed_on,omitempty"`
+	StatusChangedBy       string       `json:"status_changed_by,omitempty"`
+	CreatedBy             string       `json:"created_by"`
+	CreatedAt             time.Time    `json:"created_at"`
+	UpdatedAt             time.Time    `json:"updated_at"`
+
+	// Derived on read, never stored. EffectiveStatus is the stored status, or EXPIRED for an ACTIVE permit past
+	// its expiry, or RENEWAL_PENDING for an ACTIVE permit whose renewal has been applied for and has not yet been
+	// recorded as granted.
+	EffectiveStatus string `json:"effective_status"`
+	DaysToExpiry    *int   `json:"days_to_expiry,omitempty"`
+	// AuthorityVerified is always false: the permit is carried as given and not checked with the authority.
+	AuthorityVerified bool `json:"authority_verified"`
+}
+
+// Derive sets the fields that depend on today's date.
+func (p *Permit) Derive(today string) {
+	p.EffectiveStatus = string(p.Status)
+	p.AuthorityVerified = false
+	p.DaysToExpiry = nil
+	if p.Status != PermitActive || p.ExpiresOn == "" {
+		return
+	}
+	exp, e1 := time.Parse("2006-01-02", p.ExpiresOn)
+	now, e2 := time.Parse("2006-01-02", today)
+	if e1 != nil || e2 != nil {
+		return
+	}
+	days := int(exp.Sub(now).Hours() / 24)
+	p.DaysToExpiry = &days
+	switch {
+	case p.ExpiresOn < today:
+		p.EffectiveStatus = "EXPIRED"
+	case p.RenewalAppliedOn != "":
+		p.EffectiveStatus = "RENEWAL_PENDING"
+	}
+}
+
+type PermitCondition struct {
+	ConditionID string `json:"condition_id"`
+	PermitID    string `json:"permit_id"`
+	Description string `json:"description"`
+	DueDate     string `json:"due_date,omitempty"`
+	Status      string `json:"status"`
+	// EffectiveStatus is OPEN, OVERDUE (dated, open, past due) or MET.
+	EffectiveStatus string    `json:"effective_status"`
+	MetOn           string    `json:"met_on,omitempty"`
+	MetBy           string    `json:"met_by,omitempty"`
+	EvidenceRef     string    `json:"evidence_ref,omitempty"`
+	CreatedBy       string    `json:"created_by"`
+	CreatedAt       time.Time `json:"created_at"`
+	// PermitTitle is filled on the register-wide condition list.
+	PermitTitle string `json:"permit_title,omitempty"`
+}
+
+func (c *PermitCondition) Derive(today string) {
+	switch {
+	case c.Status == "MET":
+		c.EffectiveStatus = "MET"
+	case c.DueDate != "" && c.DueDate < today:
+		c.EffectiveStatus = "OVERDUE"
+	default:
+		c.EffectiveStatus = "OPEN"
+	}
+}
+
+type PermitEvidence struct {
+	EvidenceID  string    `json:"evidence_id"`
+	PermitID    string    `json:"permit_id"`
+	DocumentRef string    `json:"document_ref"`
+	Description string    `json:"description,omitempty"`
+	AddedBy     string    `json:"added_by"`
+	AddedAt     time.Time `json:"added_at"`
+	// LinkVerified is always false: the reference is not checked against document-vault-svc.
+	LinkVerified bool `json:"link_verified"`
+}
+
+type PermitEvent struct {
+	EventID    string                 `json:"event_id"`
+	PermitID   string                 `json:"permit_id"`
+	EventType  string                 `json:"event_type"`
+	ActorID    string                 `json:"actor_id"`
+	Detail     map[string]interface{} `json:"detail"`
+	OccurredAt time.Time              `json:"occurred_at"`
+}
+
+// PermitSummary counts an entity's permits by derived status and lists what needs attention.
+type PermitSummary struct {
+	ByStatus          map[string]int `json:"by_status"`
+	ExpiringWithin90  int            `json:"expiring_within_90_days"`
+	OverdueConditions int            `json:"overdue_conditions"`
+}
+
+type PermitDetail struct {
+	Permit
+	OpenConditions    int `json:"open_conditions"`
+	OverdueConditions int `json:"overdue_conditions"`
+	EvidenceLinks     int `json:"evidence_links"`
+}
+
+type CreatePermitRequest struct {
+	LegalEntityID  string     `json:"legal_entity_id"`
+	PermitType     PermitType `json:"permit_type"`
+	Title          string     `json:"title"`
+	Authority      string     `json:"authority"`
+	JurisdictionID string     `json:"jurisdiction_id"`
+	Scope          string     `json:"scope,omitempty"`
+	AppliedOn      string     `json:"applied_on,omitempty"`
+}
+
+type RecordIssueRequest struct {
+	PermitNo    string `json:"permit_no"`
+	IssuedOn    string `json:"issued_on"`
+	ValidFrom   string `json:"valid_from,omitempty"`
+	ExpiresOn   string `json:"expires_on,omitempty"`
+	EvidenceRef string `json:"evidence_ref"`
+}
+
+type RenewalApplicationRequest struct {
+	ApplicationRef string `json:"application_ref"`
+	AppliedOn      string `json:"applied_on,omitempty"`
+}
+
+type RenewRequest struct {
+	NewExpiresOn string `json:"new_expires_on"`
+	RenewedOn    string `json:"renewed_on,omitempty"`
+	EvidenceRef  string `json:"evidence_ref"`
+}
+
+type StatusChangeRequest struct {
+	Reason      string `json:"reason"`
+	EffectiveOn string `json:"effective_on,omitempty"`
+	EvidenceRef string `json:"evidence_ref,omitempty"`
+}
+
+type AddConditionRequest struct {
+	Description string `json:"description"`
+	DueDate     string `json:"due_date,omitempty"`
+}
+
+type MeetConditionRequest struct {
+	MetOn       string `json:"met_on,omitempty"`
+	EvidenceRef string `json:"evidence_ref"`
+}
+
+type AddPermitEvidenceRequest struct {
+	DocumentRef string `json:"document_ref"`
+	Description string `json:"description,omitempty"`
+}
+
+func isDate(s string) bool { _, err := time.Parse("2006-01-02", s); return err == nil }
+
+func (r *CreatePermitRequest) Validate() error {
+	r.Title, r.Authority, r.JurisdictionID = strings.TrimSpace(r.Title), strings.TrimSpace(r.Authority), strings.TrimSpace(r.JurisdictionID)
+	switch {
+	case r.LegalEntityID == "":
+		return errors.New("legal_entity_id is required")
+	case !r.PermitType.Valid():
+		return errors.New("permit_type must be BUSINESS_LICENCE, OPERATING_PERMIT, ENVIRONMENTAL, HEALTH_SAFETY, TAX_REGISTRATION, PROFESSIONAL, DATA_PROTECTION or OTHER")
+	case r.Title == "" || len(r.Title) > 200:
+		return errors.New("title is required (at most 200 characters)")
+	case r.Authority == "" || r.JurisdictionID == "":
+		return errors.New("authority and jurisdiction_id are required: a permit names who granted it and where")
+	case r.AppliedOn != "" && !isDate(r.AppliedOn):
+		return errors.New("applied_on must be a date (YYYY-MM-DD)")
+	}
+	return nil
+}
+
+func (r *RecordIssueRequest) Validate() error {
+	r.PermitNo, r.EvidenceRef = strings.TrimSpace(r.PermitNo), strings.TrimSpace(r.EvidenceRef)
+	switch {
+	case r.PermitNo == "":
+		return errors.New("permit_no is required")
+	case r.EvidenceRef == "":
+		return errors.New("evidence_ref is required: a permit is recorded as granted against the permit document")
+	case !isDate(r.IssuedOn):
+		return errors.New("issued_on must be a date (YYYY-MM-DD)")
+	case r.ValidFrom != "" && !isDate(r.ValidFrom):
+		return errors.New("valid_from must be a date (YYYY-MM-DD)")
+	case r.ExpiresOn != "" && !isDate(r.ExpiresOn):
+		return errors.New("expires_on must be a date (YYYY-MM-DD)")
+	}
+	if r.ValidFrom == "" {
+		r.ValidFrom = r.IssuedOn
+	}
+	if r.ExpiresOn != "" && r.ExpiresOn < r.ValidFrom {
+		return errors.New("expires_on cannot be before valid_from")
+	}
+	return nil
+}
+
+func (r *RenewalApplicationRequest) Validate(today string) error {
+	r.ApplicationRef = strings.TrimSpace(r.ApplicationRef)
+	if r.ApplicationRef == "" {
+		return errors.New("application_ref is required")
+	}
+	if r.AppliedOn == "" {
+		r.AppliedOn = today
+	}
+	if !isDate(r.AppliedOn) {
+		return errors.New("applied_on must be a date (YYYY-MM-DD)")
+	}
+	return nil
+}
+
+func (r *RenewRequest) Validate(today string) error {
+	r.EvidenceRef = strings.TrimSpace(r.EvidenceRef)
+	if r.EvidenceRef == "" {
+		return errors.New("evidence_ref is required: a renewal is recorded against the renewed permit or the authority's notice")
+	}
+	if r.RenewedOn == "" {
+		r.RenewedOn = today
+	}
+	if !isDate(r.RenewedOn) || !isDate(r.NewExpiresOn) {
+		return errors.New("renewed_on and new_expires_on must be dates (YYYY-MM-DD)")
+	}
+	return nil
+}
+
+func (r *StatusChangeRequest) Validate(today string) error {
+	r.Reason = strings.TrimSpace(r.Reason)
+	if r.Reason == "" {
+		return errors.New("reason is required")
+	}
+	if r.EffectiveOn == "" {
+		r.EffectiveOn = today
+	}
+	if !isDate(r.EffectiveOn) {
+		return errors.New("effective_on must be a date (YYYY-MM-DD)")
+	}
+	return nil
+}
+
+func (r *AddConditionRequest) Validate() error {
+	r.Description = strings.TrimSpace(r.Description)
+	if r.Description == "" {
+		return errors.New("description is required")
+	}
+	if r.DueDate != "" && !isDate(r.DueDate) {
+		return errors.New("due_date must be a date (YYYY-MM-DD)")
+	}
+	return nil
+}
+
+func (r *MeetConditionRequest) Validate(today string) error {
+	r.EvidenceRef = strings.TrimSpace(r.EvidenceRef)
+	if r.EvidenceRef == "" {
+		return errors.New("evidence_ref is required: a condition is met against evidence, not a tick")
+	}
+	if r.MetOn == "" {
+		r.MetOn = today
+	}
+	if !isDate(r.MetOn) {
+		return errors.New("met_on must be a date (YYYY-MM-DD)")
+	}
+	return nil
+}
+
+func (r *AddPermitEvidenceRequest) Validate() error {
+	r.DocumentRef = strings.TrimSpace(r.DocumentRef)
+	if r.DocumentRef == "" {
+		return errors.New("document_ref is required")
+	}
+	return nil
+}

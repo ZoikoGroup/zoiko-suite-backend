@@ -1,0 +1,416 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"go.uber.org/zap"
+
+	"zoiko.io/filing-tracker-svc/internal/domain"
+	"zoiko.io/filing-tracker-svc/internal/store"
+)
+
+// LEG-10 permission actions, registered in access-control-svc.
+const (
+	ActionPermitCreate       = "PERMIT_CREATE"
+	ActionPermitUpdate       = "PERMIT_UPDATE"
+	ActionPermitStatusChange = "PERMIT_STATUS_CHANGE"
+	ActionPermitTerminate    = "PERMIT_TERMINATE"
+	ActionPermitRead         = "PERMIT_READ"
+)
+
+// PermitHandler serves the permits register routes. It embeds *Handler for authorization helpers and holds its
+// own store interface so the filing Store and its test doubles are untouched.
+type PermitHandler struct {
+	*Handler
+	permits store.PermitStore
+	now     func() time.Time
+}
+
+func NewPermitHandler(h *Handler, ps store.PermitStore) *PermitHandler {
+	return &PermitHandler{Handler: h, permits: ps, now: time.Now}
+}
+
+func (p *PermitHandler) todayStr() string { return p.now().UTC().Format("2006-01-02") }
+
+// RegisterPermitRoutes mounts the permits register routes.
+func RegisterPermitRoutes(r chi.Router, p *PermitHandler) {
+	r.Get("/v1/permit-conditions", p.RegisterConditions)
+	r.Route("/v1/permits", func(r chi.Router) {
+		r.Post("/", p.Create)
+		r.Get("/", p.List)
+		r.Get("/summary", p.Summary)
+		r.Get("/{id}", p.Get)
+		r.Post("/{id}/issue", p.Issue)
+		r.Post("/{id}/renewal-application", p.RenewalApplication)
+		r.Post("/{id}/renew", p.Renew)
+		r.Post("/{id}/suspend", p.statusRoute(ActionPermitStatusChange, store.PermitStore.SuspendPermit))
+		r.Post("/{id}/reinstate", p.statusRoute(ActionPermitStatusChange, store.PermitStore.ReinstatePermit))
+		r.Post("/{id}/revoke", p.statusRoute(ActionPermitTerminate, store.PermitStore.RevokePermit))
+		r.Post("/{id}/surrender", p.statusRoute(ActionPermitTerminate, store.PermitStore.SurrenderPermit))
+		r.Post("/{id}/conditions", p.AddCondition)
+		r.Get("/{id}/conditions", p.ListConditions)
+		r.Post("/{id}/conditions/{condition_id}/meet", p.MeetCondition)
+		r.Post("/{id}/evidence", p.AddEvidence)
+		r.Get("/{id}/evidence", p.ListEvidence)
+		r.Get("/{id}/events", p.Events)
+	})
+}
+
+func (p *PermitHandler) writePermitErr(w http.ResponseWriter, what string, err error) {
+	switch {
+	case errors.Is(err, domain.ErrPermitNotFound), errors.Is(err, domain.ErrPermitConditionNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, domain.ErrPermitWrongStatus), errors.Is(err, domain.ErrPermitConditionMet):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrPermitRenewalNotExtend), errors.Is(err, domain.ErrPermitNotRenewable):
+		writeCoded(w, http.StatusUnprocessableEntity, "invalid_renewal", err.Error())
+	case errors.Is(err, domain.ErrTenantMissing):
+		writeError(w, http.StatusUnauthorized, "tenant scope missing")
+	default:
+		p.logger.Error(what, zap.Error(err))
+		writeError(w, http.StatusInternalServerError, what)
+	}
+}
+
+func decodePermit(w http.ResponseWriter, r *http.Request, v interface{}) bool {
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return false
+	}
+	return true
+}
+
+// guard runs principal → load permit → authorization against the permit's legal entity.
+func (p *PermitHandler) guard(w http.ResponseWriter, r *http.Request, action string) (*domain.Permit, string, bool) {
+	principalID, ok := requirePrincipal(w, r)
+	if !ok {
+		return nil, "", false
+	}
+	pm, err := p.permits.GetPermit(r.Context(), chi.URLParam(r, "id"), p.todayStr())
+	if err != nil {
+		p.writePermitErr(w, "failed to load permit", err)
+		return nil, "", false
+	}
+	if !p.checkAllowed(w, r, principalID, pm.LegalEntityID, action) {
+		return nil, "", false
+	}
+	return pm, principalID, true
+}
+
+func (p *PermitHandler) Create(w http.ResponseWriter, r *http.Request) {
+	var req domain.CreatePermitRequest
+	if !decodePermit(w, r, &req) {
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	principalID, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if !p.checkAllowed(w, r, principalID, req.LegalEntityID, ActionPermitCreate) {
+		return
+	}
+	pm := &domain.Permit{LegalEntityID: req.LegalEntityID, PermitType: req.PermitType, Title: req.Title, Authority: req.Authority,
+		JurisdictionID: req.JurisdictionID, Scope: req.Scope, AppliedOn: req.AppliedOn}
+	if err := p.permits.CreatePermit(r.Context(), pm, eventMeta(r, principalID)); err != nil {
+		p.writePermitErr(w, "failed to add permit", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, pm)
+}
+
+func (p *PermitHandler) List(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	if q.Get("legal_entity_id") == "" {
+		writeError(w, http.StatusBadRequest, "legal_entity_id is required")
+		return
+	}
+	if !p.checkAllowed(w, r, principalID, q.Get("legal_entity_id"), ActionPermitRead) {
+		return
+	}
+	f := store.PermitFilter{LegalEntityID: q.Get("legal_entity_id"), PermitType: q.Get("permit_type"), Status: q.Get("status"),
+		JurisdictionID: q.Get("jurisdiction_id"), Today: p.todayStr()}
+	f.Limit, _ = strconv.Atoi(q.Get("limit"))
+	f.Offset, _ = strconv.Atoi(q.Get("offset"))
+	if v := q.Get("expiring_within_days"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 3650 {
+			writeError(w, http.StatusBadRequest, "expiring_within_days must be between 1 and 3650")
+			return
+		}
+		f.ExpiringWithinDays = n
+	}
+	list, err := p.permits.ListPermits(r.Context(), f)
+	if err != nil {
+		p.writePermitErr(w, "failed to list permits", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"permits": list, "count": len(list)})
+}
+
+func (p *PermitHandler) Summary(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	entity := r.URL.Query().Get("legal_entity_id")
+	if entity == "" {
+		writeError(w, http.StatusBadRequest, "legal_entity_id is required")
+		return
+	}
+	if !p.checkAllowed(w, r, principalID, entity, ActionPermitRead) {
+		return
+	}
+	sum, err := p.permits.PermitSummary(r.Context(), entity, p.todayStr())
+	if err != nil {
+		p.writePermitErr(w, "failed to summarise permits", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (p *PermitHandler) Get(w http.ResponseWriter, r *http.Request) {
+	pm, _, ok := p.guard(w, r, ActionPermitRead)
+	if !ok {
+		return
+	}
+	d, err := p.permits.GetPermitDetail(r.Context(), pm.PermitID, p.todayStr())
+	if err != nil {
+		p.writePermitErr(w, "failed to load permit", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+func (p *PermitHandler) Issue(w http.ResponseWriter, r *http.Request) {
+	var req domain.RecordIssueRequest
+	if !decodePermit(w, r, &req) {
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pm, who, ok := p.guard(w, r, ActionPermitUpdate)
+	if !ok {
+		return
+	}
+	got, err := p.permits.RecordPermitIssue(r.Context(), pm.PermitID, req, p.todayStr(), eventMeta(r, who))
+	if err != nil {
+		p.writePermitErr(w, "failed to record issue", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, got)
+}
+
+func (p *PermitHandler) RenewalApplication(w http.ResponseWriter, r *http.Request) {
+	var req domain.RenewalApplicationRequest
+	if !decodePermit(w, r, &req) {
+		return
+	}
+	if err := req.Validate(p.todayStr()); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pm, who, ok := p.guard(w, r, ActionPermitUpdate)
+	if !ok {
+		return
+	}
+	got, err := p.permits.RecordRenewalApplication(r.Context(), pm.PermitID, req, p.todayStr(), eventMeta(r, who))
+	if err != nil {
+		p.writePermitErr(w, "failed to record renewal application", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, got)
+}
+
+func (p *PermitHandler) Renew(w http.ResponseWriter, r *http.Request) {
+	var req domain.RenewRequest
+	if !decodePermit(w, r, &req) {
+		return
+	}
+	if err := req.Validate(p.todayStr()); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pm, who, ok := p.guard(w, r, ActionPermitUpdate)
+	if !ok {
+		return
+	}
+	got, err := p.permits.RenewPermit(r.Context(), pm.PermitID, req, p.todayStr(), eventMeta(r, who))
+	if err != nil {
+		p.writePermitErr(w, "failed to renew permit", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, got)
+}
+
+// statusRoute builds the handler for a status command (suspend, reinstate, revoke, surrender).
+func (p *PermitHandler) statusRoute(action string, op func(store.PermitStore, context.Context, string, domain.StatusChangeRequest, string, store.EventMeta) (*domain.Permit, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req domain.StatusChangeRequest
+		if !decodePermit(w, r, &req) {
+			return
+		}
+		if err := req.Validate(p.todayStr()); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		pm, who, ok := p.guard(w, r, action)
+		if !ok {
+			return
+		}
+		got, err := op(p.permits, r.Context(), pm.PermitID, req, p.todayStr(), eventMeta(r, who))
+		if err != nil {
+			p.writePermitErr(w, "failed to change permit status", err)
+			return
+		}
+		writeJSON(w, http.StatusOK, got)
+	}
+}
+
+func (p *PermitHandler) AddCondition(w http.ResponseWriter, r *http.Request) {
+	var req domain.AddConditionRequest
+	if !decodePermit(w, r, &req) {
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pm, who, ok := p.guard(w, r, ActionPermitUpdate)
+	if !ok {
+		return
+	}
+	c, err := p.permits.AddPermitCondition(r.Context(), pm.PermitID, req, p.todayStr(), eventMeta(r, who))
+	if err != nil {
+		p.writePermitErr(w, "failed to add condition", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, c)
+}
+
+func (p *PermitHandler) ListConditions(w http.ResponseWriter, r *http.Request) {
+	pm, _, ok := p.guard(w, r, ActionPermitRead)
+	if !ok {
+		return
+	}
+	list, err := p.permits.ListPermitConditions(r.Context(), pm.PermitID, p.todayStr())
+	if err != nil {
+		p.writePermitErr(w, "failed to list conditions", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"conditions": list, "count": len(list)})
+}
+
+func (p *PermitHandler) MeetCondition(w http.ResponseWriter, r *http.Request) {
+	var req domain.MeetConditionRequest
+	if !decodePermit(w, r, &req) {
+		return
+	}
+	if err := req.Validate(p.todayStr()); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pm, who, ok := p.guard(w, r, ActionPermitUpdate)
+	if !ok {
+		return
+	}
+	c, err := p.permits.MeetPermitCondition(r.Context(), pm.PermitID, chi.URLParam(r, "condition_id"), req, p.todayStr(), eventMeta(r, who))
+	if err != nil {
+		p.writePermitErr(w, "failed to record condition as met", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, c)
+}
+
+// RegisterConditions lists the entity's open permit conditions across every live permit.
+func (p *PermitHandler) RegisterConditions(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	entity := r.URL.Query().Get("legal_entity_id")
+	if entity == "" {
+		writeError(w, http.StatusBadRequest, "legal_entity_id is required")
+		return
+	}
+	if !p.checkAllowed(w, r, principalID, entity, ActionPermitRead) {
+		return
+	}
+	days := 0
+	if v := r.URL.Query().Get("within_days"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 3650 {
+			writeError(w, http.StatusBadRequest, "within_days must be between 1 and 3650")
+			return
+		}
+		days = n
+	}
+	list, err := p.permits.ListRegisterConditions(r.Context(), entity, p.todayStr(), days)
+	if err != nil {
+		p.writePermitErr(w, "failed to list conditions", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"conditions": list, "count": len(list)})
+}
+
+func (p *PermitHandler) AddEvidence(w http.ResponseWriter, r *http.Request) {
+	var req domain.AddPermitEvidenceRequest
+	if !decodePermit(w, r, &req) {
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pm, who, ok := p.guard(w, r, ActionPermitUpdate)
+	if !ok {
+		return
+	}
+	e, err := p.permits.AddPermitEvidence(r.Context(), pm.PermitID, req, eventMeta(r, who))
+	if err != nil {
+		p.writePermitErr(w, "failed to link evidence", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, e)
+}
+
+func (p *PermitHandler) ListEvidence(w http.ResponseWriter, r *http.Request) {
+	pm, _, ok := p.guard(w, r, ActionPermitRead)
+	if !ok {
+		return
+	}
+	list, err := p.permits.ListPermitEvidence(r.Context(), pm.PermitID)
+	if err != nil {
+		p.writePermitErr(w, "failed to list evidence", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"evidence": list, "count": len(list)})
+}
+
+func (p *PermitHandler) Events(w http.ResponseWriter, r *http.Request) {
+	pm, _, ok := p.guard(w, r, ActionPermitRead)
+	if !ok {
+		return
+	}
+	list, err := p.permits.ListPermitEvents(r.Context(), pm.PermitID)
+	if err != nil {
+		p.writePermitErr(w, "failed to list history", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"events": list, "count": len(list)})
+}

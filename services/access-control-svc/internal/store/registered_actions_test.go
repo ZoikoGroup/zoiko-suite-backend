@@ -221,6 +221,13 @@ var registeredActionMigrations = []struct {
 		"OFFICER_FILING_RECORD":       "STANDARD",
 		"OFFICER_REGISTER_READ":       "STANDARD",
 	}},
+	{"000076_register_permit_actions", "filing-tracker-svc", map[string]string{
+		"PERMIT_CREATE":        "STANDARD",
+		"PERMIT_UPDATE":        "STANDARD",
+		"PERMIT_STATUS_CHANGE": "STANDARD",
+		"PERMIT_TERMINATE":     "HIGH",
+		"PERMIT_READ":          "STANDARD",
+	}},
 	{"000075_register_ip_register_actions", "contract-lifecycle-svc", map[string]string{
 		"IP_ASSET_CREATE":  "STANDARD",
 		"IP_ASSET_UPDATE":  "STANDARD",

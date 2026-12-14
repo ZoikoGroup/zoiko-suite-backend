@@ -114,6 +114,7 @@ func main() {
 	r.Get("/readyz", health.ReadyzHandler(pool))
 
 	handler.RegisterRoutes(r, h)
+	handler.RegisterPermitRoutes(r, handler.NewPermitHandler(h, pgStore))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
