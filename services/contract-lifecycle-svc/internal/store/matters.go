@@ -417,6 +417,9 @@ func (s *PgStore) CompleteDeadline(ctx context.Context, matterID, deadlineID str
 	if err != nil {
 		return nil, err
 	}
+	if m.Status.Closed() {
+		return nil, domain.ErrMatterWrongStatus
+	}
 	d, err := scanDeadline(tx.QueryRow(ctx, `SELECT `+deadlineColumns+` FROM legal_matter_deadlines
 		WHERE deadline_id = $1 AND matter_id = $2 AND tenant_id = $3 FOR UPDATE`, deadlineID, matterID, m.TenantID), todayUTC())
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -482,6 +485,9 @@ func (s *PgStore) ClassifyPrivilege(ctx context.Context, matterID string, req do
 	m, err := lockMatter(ctx, tx, matterID)
 	if err != nil {
 		return nil, err
+	}
+	if m.Status == domain.MatterArchived {
+		return nil, domain.ErrMatterWrongStatus
 	}
 	if m.PrivilegeClass == req.PrivilegeClass {
 		return m, nil
@@ -560,6 +566,10 @@ func (s *PgStore) BeginHoldRequest(ctx context.Context, matterID string, req dom
 	m, err := lockMatter(ctx, tx, matterID)
 	if err != nil {
 		return nil, err
+	}
+	// An archived matter is read-only. A hold on a closed one is still possible: a closed file can come back into dispute.
+	if m.Status == domain.MatterArchived {
+		return nil, domain.ErrMatterWrongStatus
 	}
 	h := &domain.HoldRequest{RequestID: "hrq-" + uuid.NewString(), MatterID: matterID, Status: "PENDING", Reason: req.Reason,
 		ScopeDescription: req.ScopeDescription, Authority: req.Authority, RequestedBy: a.ActorID}

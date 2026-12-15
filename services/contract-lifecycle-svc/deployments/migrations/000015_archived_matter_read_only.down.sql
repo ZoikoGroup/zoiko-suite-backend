@@ -1,0 +1,7 @@
+DROP TRIGGER IF EXISTS trg_legal_matter_counsel_archived ON legal_matter_counsel;
+DROP TRIGGER IF EXISTS trg_legal_matter_issues_archived ON legal_matter_issues;
+DROP TRIGGER IF EXISTS trg_legal_matter_deadlines_archived ON legal_matter_deadlines;
+DROP TRIGGER IF EXISTS trg_legal_matter_evidence_archived ON legal_matter_evidence;
+DROP TRIGGER IF EXISTS trg_legal_matter_hold_requests_archived ON legal_matter_hold_requests;
+DROP TRIGGER IF EXISTS trg_legal_matter_access_archived ON legal_matter_access;
+DROP FUNCTION IF EXISTS legal_matter_archived_guard();

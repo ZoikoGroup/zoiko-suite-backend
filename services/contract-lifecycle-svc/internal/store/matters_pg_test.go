@@ -478,3 +478,93 @@ func TestMatter_AccessGrantsLetPeopleInAndRevokingTakesThemOut(t *testing.T) {
 		t.Fatalf("tenant-b sees %d of tenant-a's grants", len(other))
 	}
 }
+
+func TestMatter_ArchivedIsReadOnlyInTheServiceAndTheDatabase(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	a := store.Audit{ActorID: "gc-1"}
+	m := openMatter(t, s, ctx, "gc-1", domain.PrivilegePrivileged)
+	dl, err := s.AddDeadline(ctx, m.MatterID, domain.AddDeadlineRequest{Title: "File", DueDate: "2026-07-01", Basis: "order"}, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteDeadline(ctx, m.MatterID, dl.DeadlineID, domain.CompleteDeadlineRequest{CompletedOn: "2026-06-01", EvidenceRef: "doc-1"}, a); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := s.GrantMatterAccess(ctx, m.MatterID, domain.GrantAccessRequest{PrincipalID: "auditor", Role: domain.AccessView, AccessFrom: "2026-01-01", Reason: "audit"}, "2026-06-01", a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CloseMatter(ctx, m.MatterID, domain.CloseMatterRequest{CloseBasis: "settled"}, 0, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ArchiveMatter(ctx, m.MatterID, domain.ReasonRequest{Reason: "put away"}, a); err != nil {
+		t.Fatal(err)
+	}
+
+	refused := func(name string, err error) {
+		t.Helper()
+		if !errors.Is(err, domain.ErrMatterWrongStatus) {
+			t.Errorf("%s on an archived matter: got %v, want ErrMatterWrongStatus", name, err)
+		}
+	}
+	_, err = s.AssignCounsel(ctx, m.MatterID, domain.AssignCounselRequest{Kind: "INTERNAL", DisplayName: "x", AccessFrom: "2026-01-01"}, a)
+	refused("assign counsel", err)
+	_, err = s.AddIssue(ctx, m.MatterID, domain.AddIssueRequest{Title: "x"}, a)
+	refused("add issue", err)
+	_, err = s.AddDeadline(ctx, m.MatterID, domain.AddDeadlineRequest{Title: "x", DueDate: "2027-01-01", Basis: "b"}, a)
+	refused("add deadline", err)
+	_, err = s.CompleteDeadline(ctx, m.MatterID, dl.DeadlineID, domain.CompleteDeadlineRequest{CompletedOn: "2026-06-02", EvidenceRef: "doc-2"}, a)
+	refused("complete deadline", err)
+	_, err = s.AddEvidence(ctx, m.MatterID, domain.AddEvidenceRequest{DocumentRef: "doc-3"}, a)
+	refused("add evidence", err)
+	_, err = s.BeginHoldRequest(ctx, m.MatterID, domain.RequestHoldRequest{Reason: "r", ScopeDescription: "all", Authority: "GC"}, a)
+	refused("request hold", err)
+	_, err = s.RecordSettlement(ctx, m.MatterID, domain.RecordSettlementRequest{SettlementRef: "S", SettledOn: "2026-06-01"}, a)
+	refused("record settlement", err)
+	_, err = s.ClassifyPrivilege(ctx, m.MatterID, domain.ClassifyPrivilegeRequest{PrivilegeClass: domain.PrivilegeStandard, Reason: "x"}, a)
+	refused("change privilege", err)
+	_, err = s.GrantMatterAccess(ctx, m.MatterID, domain.GrantAccessRequest{PrincipalID: "p", Role: domain.AccessView, AccessFrom: "2026-01-01", Reason: "r"}, "2026-06-01", a)
+	refused("grant access", err)
+	_, err = s.CloseMatter(ctx, m.MatterID, domain.CloseMatterRequest{CloseBasis: "again"}, 0, a)
+	refused("close", err)
+	_, err = s.ReopenMatter(ctx, m.MatterID, domain.ReopenMatterRequest{Reason: "x"}, a)
+	refused("reopen", err)
+	_, err = s.PauseMatter(ctx, m.MatterID, domain.ReasonRequest{Reason: "x"}, a)
+	refused("pause", err)
+
+	// The database refuses the same writes if the service were bypassed, each time with the archived-matter reason.
+	for name, q := range map[string]string{
+		"counsel":      `INSERT INTO legal_matter_counsel (counsel_id, tenant_id, matter_id, kind, display_name, access_from, assigned_by) VALUES ('csl-x','tenant-a','` + m.MatterID + `','INTERNAL','x','2026-01-01','u')`,
+		"issue":        `INSERT INTO legal_matter_issues (issue_id, tenant_id, matter_id, title, created_by) VALUES ('iss-x','tenant-a','` + m.MatterID + `','x','u')`,
+		"deadline":     `INSERT INTO legal_matter_deadlines (deadline_id, tenant_id, matter_id, title, due_date, basis, created_by) VALUES ('dl-x','tenant-a','` + m.MatterID + `','x','2027-01-01','b','u')`,
+		"evidence":     `INSERT INTO legal_matter_evidence (evidence_id, tenant_id, matter_id, document_ref, added_by) VALUES ('ev-x','tenant-a','` + m.MatterID + `','d','u')`,
+		"hold request": `INSERT INTO legal_matter_hold_requests (request_id, tenant_id, matter_id, reason, scope_description, authority, requested_by) VALUES ('hr-x','tenant-a','` + m.MatterID + `','r','s','a','u')`,
+		"access grant": `INSERT INTO legal_matter_access (access_id, tenant_id, matter_id, principal_id, role, access_from, reason, granted_by) VALUES ('ac-x','tenant-a','` + m.MatterID + `','p','VIEW','2026-01-01','r','u')`,
+	} {
+		err := mustExec(t, pool, q)
+		if err == nil || !strings.Contains(err.Error(), "archived matter") {
+			t.Errorf("database insert of a %s on an archived matter: %v", name, err)
+		}
+	}
+	// A matter that is not archived still takes the same insert, so the refusals above are the guard and not a typo.
+	other := openMatter(t, s, ctx, "gc-1", domain.PrivilegeStandard)
+	if err := mustExec(t, pool, `INSERT INTO legal_matter_issues (issue_id, tenant_id, matter_id, title, created_by) VALUES ('iss-ok','tenant-a','`+other.MatterID+`','x','u')`); err != nil {
+		t.Fatalf("the same insert on a live matter must work: %v", err)
+	}
+
+	// The two deliberate exceptions: taking access away, and the history of archiving itself.
+	if rev, err := s.RevokeMatterAccess(ctx, m.MatterID, grant.AccessID, domain.ReasonRequest{Reason: "audit finished"}, "2026-06-02", a); err != nil || rev.EffectiveStatus != "REVOKED" {
+		t.Fatalf("revoking access on an archived matter must work: %v %+v", err, rev)
+	}
+	if _, err := s.UnarchiveMatter(ctx, m.MatterID, domain.ReasonRequest{Reason: "needed again"}, a); err != nil {
+		t.Fatalf("unarchive: %v", err)
+	}
+	if _, err := s.AddIssue(ctx, m.MatterID, domain.AddIssueRequest{Title: "x"}, a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Fatalf("a CLOSED matter still takes no new work: %v", err)
+	}
+	if _, err := s.BeginHoldRequest(ctx, m.MatterID, domain.RequestHoldRequest{Reason: "new dispute", ScopeDescription: "all", Authority: "GC"}, a); err != nil {
+		t.Fatalf("a hold on a closed, unarchived matter is still allowed: %v", err)
+	}
+}
