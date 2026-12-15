@@ -35,12 +35,12 @@ func TestPgStore_SettlementWithholdingAndReplay(t *testing.T) {
 	req := domain.CreatePayableRequest{LegalEntityID: le, SourceType: domain.SourceSupplierInvoice, SourceReference: "INV-100",
 		PayeeRef: "sup", OriginalAmount: 100, Currency: "USD", DueDate: time.Now()}
 
-	p, err := s.CreatePayable(ctxA, tenantA, req, "p")
+	p, _, err := s.CreatePayable(ctxA, tenantA, req, "p")
 	if err != nil {
 		t.Fatalf("create A: %v", err)
 	}
-	if _, err := s.CreatePayable(ctxB, tenantB, req, "p"); err != nil {
-		t.Fatalf("same source in another tenant must be allowed now: %v", err)
+	if _, existing, err := s.CreatePayable(ctxB, tenantB, req, "p"); err != nil || existing {
+		t.Fatalf("same source in another tenant must be a new payable: existing=%v err=%v", existing, err)
 	}
 
 	u, applied, err := s.ApplyConfirmedPayment(ctxA, p.PayableID, domain.ApplyConfirmedPaymentRequest{Amount: 90, WithholdingAmount: 10, ProviderPaymentRef: "pay-1", Bnk07PaymentID: "pay-1"}, "p")
@@ -55,7 +55,7 @@ func TestPgStore_SettlementWithholdingAndReplay(t *testing.T) {
 	// float noise: 0.3 paid as 0.1 + 0.2 must fully settle
 	req.SourceReference = "INV-FLOAT"
 	req.OriginalAmount = 0.3
-	f, _ := s.CreatePayable(ctxA, tenantA, req, "p")
+	f, _, _ := s.CreatePayable(ctxA, tenantA, req, "p")
 	if _, _, err := s.ApplyConfirmedPayment(ctxA, f.PayableID, domain.ApplyConfirmedPaymentRequest{Amount: 0.1, WithholdingAmount: 0.2, ProviderPaymentRef: "pay-f", Bnk07PaymentID: "pay-f"}, "p"); err != nil {
 		t.Fatal(err)
 	}

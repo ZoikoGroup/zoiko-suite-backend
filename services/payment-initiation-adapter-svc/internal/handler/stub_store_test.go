@@ -18,6 +18,8 @@ type stubStore struct {
 	byIdempotency     map[string]string // platform-wide, like uq_payment_initiation_attempts_idempotency_key
 	idempotencyTenant map[string]string // idempotency_key -> owning tenant (RLS-visible lookup)
 	events            map[string][]domain.AttemptEvent
+	beginErr          error // tracker PY-02: forces the in-flight claim to fail, as when another caller won it
+	prepareErr        error // tracker PY-01: forces PrepareAttempt to fail, as the store's subject guard does
 
 	// control-population stub state (control_population_test.go)
 	popTenant string
@@ -52,6 +54,9 @@ func (s *stubStore) recordEvent(a *domain.PaymentInitiationAttempt, eventType, d
 }
 
 func (s *stubStore) PrepareAttempt(_ context.Context, tenantID string, req domain.PrepareAttemptRequest, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error) {
+	if s.prepareErr != nil {
+		return nil, s.prepareErr
+	}
 	if _, taken := s.byIdempotency[req.IdempotencyKey]; taken {
 		return nil, domain.ErrDuplicateIdempotencyKey
 	}
@@ -145,7 +150,7 @@ func (s *stubStore) ListPaymentAttempts(ctx context.Context, f domain.ListPaymen
 
 func (s *stubStore) MarkSubmitted(_ context.Context, attemptID, providerRequestID, responseRef, principalID, _ string) (*domain.PaymentInitiationAttempt, error) {
 	a, ok := s.attempts[attemptID]
-	if !ok || !(a.Status == domain.StatusPrepared || a.Status == domain.StatusPendingUnknown) {
+	if !ok || !(a.Status == domain.StatusPrepared || a.Status == domain.StatusPendingUnknown || a.Status == domain.StatusSubmitting) {
 		return nil, domain.ErrInvalidTransition
 	}
 	now := time.Now().UTC()
@@ -160,7 +165,7 @@ func (s *stubStore) MarkSubmitted(_ context.Context, attemptID, providerRequestI
 
 func (s *stubStore) MarkPendingUnknown(_ context.Context, attemptID, principalID, _ string) (*domain.PaymentInitiationAttempt, error) {
 	a, ok := s.attempts[attemptID]
-	if !ok || !(a.Status == domain.StatusPrepared || a.Status == domain.StatusPendingUnknown) {
+	if !ok || !(a.Status == domain.StatusPrepared || a.Status == domain.StatusPendingUnknown || a.Status == domain.StatusSubmitting) {
 		return nil, domain.ErrInvalidTransition
 	}
 	a.Status = domain.StatusPendingUnknown
@@ -171,7 +176,7 @@ func (s *stubStore) MarkPendingUnknown(_ context.Context, attemptID, principalID
 
 func (s *stubStore) MarkRejected(_ context.Context, attemptID, reason, principalID, _ string) (*domain.PaymentInitiationAttempt, error) {
 	a, ok := s.attempts[attemptID]
-	if !ok || !(a.Status == domain.StatusPrepared || a.Status == domain.StatusPendingUnknown) {
+	if !ok || !(a.Status == domain.StatusPrepared || a.Status == domain.StatusPendingUnknown || a.Status == domain.StatusSubmitting) {
 		return nil, domain.ErrInvalidTransition
 	}
 	a.Status = domain.StatusRejectedBeforeSubmission
@@ -194,7 +199,7 @@ func (s *stubStore) CancelAttempt(_ context.Context, attemptID, principalID stri
 
 func (s *stubStore) QuarantineAttempt(_ context.Context, attemptID string, req domain.QuarantineRequest, principalID, _ string) (*domain.PaymentInitiationAttempt, error) {
 	a, ok := s.attempts[attemptID]
-	if !ok || !(a.Status == domain.StatusPrepared || a.Status == domain.StatusPendingUnknown) {
+	if !ok || !(a.Status == domain.StatusPrepared || a.Status == domain.StatusPendingUnknown || a.Status == domain.StatusSubmitting) {
 		return nil, domain.ErrInvalidTransition
 	}
 	a.Status = domain.StatusQuarantined
@@ -233,4 +238,19 @@ func (s *stubStore) QueryPaymentAttempts(_ context.Context, tenantID string, q d
 		return s.popPage, nil
 	}
 	return &domain.ControlPopulationPage{Watermark: "pa1:n=0;md5=x"}, nil
+}
+
+// Tracker PY-02: the stub mirrors the compare-and-set (from the read status to SUBMITTING) and lets the marks record the outcome
+// from SUBMITTING. beginCalls counts claims, so a test can see a second submit refused before the provider.
+func (s *stubStore) BeginLegacySend(_ context.Context, attemptID string, from domain.AttemptStatus, principalID string) (*domain.PaymentInitiationAttempt, error) {
+	if s.beginErr != nil {
+		return nil, s.beginErr
+	}
+	a, ok := s.attempts[attemptID]
+	if !ok || a.Status != from {
+		return nil, domain.ErrInvalidTransition
+	}
+	a.Status = domain.StatusSubmitting
+	s.recordEvent(a, "PROVIDER_SEND_STARTED", "", principalID)
+	return a, nil
 }

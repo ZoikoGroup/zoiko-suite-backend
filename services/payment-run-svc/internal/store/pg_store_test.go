@@ -36,12 +36,12 @@ func TestPgStore_PerPayeeInstructionsAndUnknownLifecycle(t *testing.T) {
 	run, ins, err := s.CreateRun(ctx, tenant, domain.CreateRunRequest{
 		LegalEntityID: le, PayingBankAccountRef: "acct", Currency: "USD", ValueDate: time.Now(), PaymentMethod: "ACH",
 	}, []domain.RunInstruction{
-		{AuthorizationID: authID, AuthorizationFingerprint: "fp", PayeeRef: "a", NetAmount: 150.25, Currency: "USD",
+		{AuthorizationID: authID, AuthorizationFingerprint: "fp", PayeeRef: "a", NetAmount: 150.25, NetAmountText: "150.25", Currency: "USD",
 			Payables: []domain.InstructionPayable{
 				{PayableSource: "AP_INVOICE", SourceReference: "inv-1", GrossAmount: 110, WithholdingAmount: 10, NetAmount: 100},
 				{PayableSource: "AP_INVOICE", SourceReference: "inv-2", GrossAmount: 50.25, NetAmount: 50.25},
 			}},
-		{AuthorizationID: authID, AuthorizationFingerprint: "fp", PayeeRef: "b", NetAmount: 200, Currency: "USD",
+		{AuthorizationID: authID, AuthorizationFingerprint: "fp", PayeeRef: "b", NetAmount: 200, NetAmountText: "200.00", Currency: "USD",
 			Payables: []domain.InstructionPayable{{PayableSource: "EXPENSE_CLAIM", SourceReference: "c-1", GrossAmount: 200, NetAmount: 200}}},
 	}, "p1")
 	if err != nil {
@@ -53,7 +53,7 @@ func TestPgStore_PerPayeeInstructionsAndUnknownLifecycle(t *testing.T) {
 
 	// same authorization+payee in another run is refused
 	if _, _, err := s.CreateRun(ctx, tenant, domain.CreateRunRequest{LegalEntityID: le, PayingBankAccountRef: "acct", Currency: "USD", ValueDate: time.Now(), PaymentMethod: "ACH"},
-		[]domain.RunInstruction{{AuthorizationID: authID, PayeeRef: "a", NetAmount: 1, Currency: "USD"}}, "p1"); err != domain.ErrAuthorizationNotEligible {
+		[]domain.RunInstruction{{AuthorizationID: authID, PayeeRef: "a", NetAmount: 1, NetAmountText: "1.00", Currency: "USD"}}, "p1"); err != domain.ErrAuthorizationNotEligible {
 		t.Fatalf("expected ErrAuthorizationNotEligible, got %v", err)
 	}
 

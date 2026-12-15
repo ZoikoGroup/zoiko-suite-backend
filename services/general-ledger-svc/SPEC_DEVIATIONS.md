@@ -924,3 +924,163 @@ decisions a reviewer may want to reverse are B1–B19.
   `internal/handler/control_population_account_balances_test.go` (every
   parameter rule, authz action, fail-closed paths); mutation checks on the
   inclusive cut-off and the entity filter.
+- **B21. `RequestCorrection` requires an `Idempotency-Key` and replays a
+  retry (tracker ID-08).** ACC-03 lists RequestCorrection as a command with an
+  Idempotency-Key. The handler built the correcting journal's `correlation_id`
+  as `correction:<original>:<new UUID>`, new on every call, so a retry after a
+  lost response created a second correcting journal: a second draft that could
+  be approved and posted. The key is now `correction:<original>:<Idempotency-Key>`,
+  so a retry resolves through the existing `(tenant_id, correlation_id)` unique
+  index (migration `000002`) to the first correction and is answered 200 with
+  it; the first call is 201. A new key is a new correction, because one journal
+  may legitimately be corrected more than once ("corrections create new
+  journals"); for the same reason there is no unique index on
+  `correction_of_journal_id`. The key is scoped to the journal being corrected,
+  so reusing it on another journal is independent. A missing or blank key is
+  400 `missing_idempotency_key`; a key over 200 characters is 400
+  `invalid_idempotency_key`, because the correlation id is `VARCHAR(255)` and a
+  longer one would fail in the database as a 503. Both refusals happen before
+  any read or write. Not covered: the same key with a different body returns
+  the first correction without comparing them (tracker ID-15). Callers must now
+  send the header; no other service calls this route. Tests:
+  `internal/handler/acc03_lifecycle_test.go` (retry replays with one correction
+  in the store, a new key creates a second, the same key on another journal is
+  independent, missing/blank/over-long key refused with nothing written);
+  mutation checks on the key source, its journal scope, the 200 replay, the
+  empty, blank and length checks.
+- **B22. `RunReconciliation` and `CreateBalanceSnapshot` require an
+  `Idempotency-Key` and replay a retry (tracker ID-09).** ACC-06
+  StartControlRun and ACC-16 CreateFinancialSnapshot are commands with an
+  Idempotency-Key. Both inserted a new row with a fresh UUID per call, so a
+  retry after a lost response created a second run (and, for a break, raised
+  the exception case and its `reconciliation.break-raised` event again) or a
+  second signed snapshot and `balance-snapshot.signed` event. Both now claim
+  the key in `command_idempotency` (migration `000017`), in the transaction
+  that inserts the run or snapshot, with the command name, the new record's id
+  and a SHA-256 of the request; migration `000041` adds the nullable
+  `request_hash` column (the ACC-01/02 claims keep comparing command and
+  entity). A retry with the same key and request is answered 200 with
+  `Idempotent-Replay: true` and the first record, before anything is read,
+  computed or signed again, so a ledger that moved in between does not change
+  the answer. The same key with another request, or a key claimed by another
+  command, is 409 and runs nothing. A missing or blank key is 400
+  `missing_idempotency_key`; one over 255 characters is 400
+  `invalid_idempotency_key`. Concurrent retries: the claim is inserted before
+  the run or snapshot, so the second request waits on the claim's primary key
+  and, once the first commits, writes nothing and replays the winner; if the
+  first rolls back, the second proceeds. A replayed reconciliation is not
+  counted again in the reconciliation metrics, and both commands now count a
+  200 as a duplicate-prevention hit. The key is carried on the HTTP request
+  struct (`json:"-"`), not on the Actor: consolidation takes one snapshot per
+  entity internally with the caller's Actor, and a key carried there would
+  have made every entity's snapshot replay the first. Those internal
+  snapshots stay un-keyed. Tests:
+  `internal/store/kernel_idempotency_integration_test.go` (replay returns the
+  first snapshot after the ledger moved, one row and one event; replayed break
+  raised once; 409 for another request and for another command's key; 400 for
+  missing and over-long keys with nothing written; the claim is
+  tenant-scoped; 8 concurrent retries create one run); every kernel test now
+  sends a fresh key per call through the shared helper.
+- **B23. Versioned creates and the FX override request require an
+  `Idempotency-Key` and replay a retry (tracker ID-10).**
+  `CreateAllocationRule` (ACC-09), `CreateReconciliationTolerance`,
+  `RequestFXOverride` and `PutConsolidationMapping` created a new record per
+  call. A retry after a lost response added another version of the same
+  content: another allocation-rule DRAFT for an approver to choose between,
+  another tolerance version, another PENDING override request, or, for a
+  mapping, a new ACTIVE version that superseded the one just written. Each
+  retry also raised its event again. Each command now claims the key in
+  `command_idempotency` in the transaction of its insert, using the B22
+  mechanism, with no new migration. The commands are recorded as
+  `CREATE_ALLOCATION_RULE`, `CREATE_RECON_TOLERANCE`, `REQUEST_FX_OVERRIDE`
+  and `PUT_CONSOL_MAPPING`. A retry with the same key and request gets 200
+  with `Idempotent-Replay: true`. The record is returned as it stands now: a
+  draft approved since shows ACTIVE, a request decided since shows its
+  decision, and a mapping replaced since shows SUPERSEDED. A replayed mapping
+  is not put back in force. The same key with another request, or with
+  another command's key, gets 409. A missing key, or one over 255 characters,
+  gets 400. The mapping's request hash covers the group id from the path, so
+  the same key and body sent for another group is refused, not answered with
+  the first group's mapping. A mapping version has no id of its own, so it
+  is claimed as `<group_id>:<version>`. Its claim is taken after the next
+  version is read, under the existing per-group lock, so a concurrent retry
+  waits there and supersedes nothing. The replay is answered before the
+  request is validated again. So a retry still gets its result after
+  reference data changed (for example a group account deactivated since),
+  while a new request with that data is refused. The FX override route
+  checks the key after its REF-03 retirement check, so a retired route
+  always answers that it is retired. `openapi.yaml` now documents the
+  required header and the 200 replay on these four operations and on the two
+  B22 operations. That had been missing for B22; a test now keeps the
+  document and the handlers in step.
+  Tests:
+  - `internal/store/kernel_idempotency_versioned_integration_test.go`, per
+    command: replay, retry after approval or decision, 409 for another
+    request or another command's key, 400, and the mapping group scope and
+    the retry after a chart change.
+  - The same file holds deterministic concurrent-loser tests for all six
+    keyed commands (B22 and B23). The test holds the claim uncommitted until
+    the request blocks on it, so the loser path is always taken. The
+    8-goroutine race tests only reach it when the requests happen to
+    overlap.
+  - `internal/kernel/idempotency_test.go` holds the claim decision,
+    including another command's claim with an identical request hash.
+  - `internal/handler/openapi_parity_test.go` checks the header
+    documentation.
+
+  Mutation checks: B23 16 of 17 caught, B22 8 of 9. The B22 figure of 9 of 9
+  reported when it was committed came from a broken runner: the test pattern
+  was passed through `cmd.exe`, which split it at `|`, so every run failed.
+  The two survivors remove the early replay for allocation rules and for
+  snapshots. Those mutants are equivalent in output: rule validation reads
+  nothing that can change, and a re-executed snapshot still loses its claim
+  and returns the first. The early replay there only saves the work.
+- **B24. Instantiating a rule pack is one unit, and a repeat completes or
+  replays it (tracker ID-11).** `InstantiateRulePack` created each rule set
+  of a pack in its own transaction. It answered the first name and version
+  already present with 409 `already_exists`. A failure part-way through
+  therefore left a partial pack that no retry could complete: every retry
+  stopped at the first rule set, with `created: []`. A retry after a lost
+  response was refused instead of answered.
+
+  The pack is now identified by the pack and version (the
+  `posting_rule_sets_version` unique key, no Idempotency-Key needed). All of
+  its rule sets are created in one transaction, or none is.
+
+  Each insert uses `ON CONFLICT ON CONSTRAINT posting_rule_sets_version DO
+  NOTHING`. A caught unique violation would not work here: it aborts the
+  whole Postgres transaction. A rule set already recorded under the name and
+  version is read back, with an explicit tenant filter, and compared:
+  - The same content hash, domain, event type, book type, framework,
+    jurisdiction, test pack id and effective dates means it is reused and
+    returned as it stands. Status, ids and approvals are not compared, so a
+    retry after the draft was tested or approved still replays.
+  - Anything else refuses the whole pack: 409 AK-DUP
+    `RULE_SET_VERSION_CONFLICT` naming the rule set and the field. The
+    response body changes from the old `already_exists` shape to the Problem
+    body.
+
+  The answer is 200 with `Idempotent-Replay: true` when every rule set
+  already existed, otherwise 201. A concurrent instantiation of the same pack
+  waits on the first one's uncommitted rows. It then reuses them if that one
+  commits, or inserts them itself if it rolls back. `CreateRuleSet` and the
+  pack share one draft preparation and one INSERT statement, so the two
+  paths cannot drift apart.
+
+  Tests:
+  - `internal/store/kernel_rulepack_idempotency_integration_test.go`:
+    - a retry replays (same ids and order, no second event);
+    - a retry completes a partially created pack and reuses the existing
+      rule set;
+    - a conflict on the first or the last rule set writes nothing;
+    - an 8-way race creates one pack;
+    - a deterministic wait on a held, uncommitted rule set, committed then
+      rolled back;
+    - tenant isolation;
+    - a replay through a superuser connection, where RLS does not apply,
+      returns only the tenant's own rule sets.
+  - `internal/kernel/rulepack_instantiate_test.go`: the comparison, field by
+    field.
+  - The existing repeat test now expects 200.
+
+  Mutation checks: 10 of 10 caught.

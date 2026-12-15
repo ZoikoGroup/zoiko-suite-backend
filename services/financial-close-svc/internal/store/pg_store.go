@@ -78,6 +78,12 @@ func New(pool *pgxpool.Pool, log *zap.Logger, opts ...Option) *PgStore {
 	return s
 }
 
+// tenantOf is the value for the explicit tenant_id predicate every query carries (tracker XC-13). RLS alone is not
+// enough: the runtime may connect as a role that bypasses it. withRLS is the only way this store opens a transaction,
+// and every caller passes it this same context tenant, so the predicate and app.tenant_id always agree. An empty tenant
+// matches no row: a missing tenant fails closed.
+func tenantOf(ctx context.Context) string { return svcmiddleware.TenantFromContext(ctx) }
+
 // withRLS runs a query block under the specified tenant RLS context.
 func (s *PgStore) withRLS(ctx context.Context, tenantID string, fn func(tx pgx.Tx) error) error {
 	tx, err := s.pool.Begin(ctx)
@@ -505,7 +511,14 @@ func (s *PgStore) CreateControlRun(ctx context.Context, run *domain.SubledgerCon
 		return domain.ErrIdentityMissing
 	}
 
-	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return s.insertControlRun(ctx, tx, run, correlationID, actorID) })
+}
+
+// insertControlRun writes one control run (and, for an EXCEPTION, its event and open exception) in tx. Shared by CreateControlRun and
+// the claimed CreateControlRunClaimed.
+func (s *PgStore) insertControlRun(ctx context.Context, tx pgx.Tx, run *domain.SubledgerControlRun, correlationID, actorID string) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	{
 		_, err := tx.Exec(ctx, `
 			INSERT INTO subledger_control_runs (
 				control_run_id, tenant_id, legal_entity_id, fiscal_period, subledger,
@@ -548,7 +561,7 @@ func (s *PgStore) CreateControlRun(ctx context.Context, run *domain.SubledgerCon
 			}
 		}
 		return nil
-	})
+	}
 }
 
 const subledgerControlRunColumns = `
@@ -973,7 +986,7 @@ const accrualScheduleColumns = `
 	total_amount, start_fiscal_period, period_count, debit_account_code,
 	credit_account_code, status, created_at, created_by_principal_id,
 	submitted_at, submitted_by_principal_id, approved_at, approved_by_principal_id,
-	cancelled_at, cancelled_by_principal_id, COALESCE(currency_code, '')`
+	cancelled_at, cancelled_by_principal_id, COALESCE(currency_code, ''), version`
 
 func scanAccrualSchedule(row pgx.Row) (*domain.AccrualSchedule, error) {
 	var sch domain.AccrualSchedule
@@ -982,7 +995,7 @@ func scanAccrualSchedule(row pgx.Row) (*domain.AccrualSchedule, error) {
 		&sch.TotalAmount, &sch.StartFiscalPeriod, &sch.PeriodCount, &sch.DebitAccountCode,
 		&sch.CreditAccountCode, &sch.Status, &sch.CreatedAt, &sch.CreatedByPrincipalID,
 		&sch.SubmittedAt, &sch.SubmittedByPrincipalID, &sch.ApprovedAt, &sch.ApprovedByPrincipalID,
-		&sch.CancelledAt, &sch.CancelledByPrincipalID, &sch.CurrencyCode,
+		&sch.CancelledAt, &sch.CancelledByPrincipalID, &sch.CurrencyCode, &sch.Version,
 	); err != nil {
 		return nil, err
 	}
@@ -1005,10 +1018,13 @@ func (s *PgStore) CreateAccrualSchedule(ctx context.Context, sch *domain.Accrual
 			`, sch.ScheduleID, svcmiddleware.TenantFromContext(ctx), sch.LegalEntityID, sch.Description, sch.PolicyVersion,
 				sch.TotalAmount, sch.StartFiscalPeriod, sch.PeriodCount, sch.DebitAccountCode,
 				sch.CreditAccountCode, sch.Status, sch.CreatedAt, sch.CreatedByPrincipalID, sch.CurrencyCode)
+			if err == nil {
+				sch.Version = 1 // the row was just inserted at version 1 (migration 000032)
+			}
 			return err
 		},
 		func(tx pgx.Tx, id string) error {
-			existing, err := scanAccrualSchedule(tx.QueryRow(ctx, `SELECT `+accrualScheduleColumns+` FROM accrual_schedules WHERE schedule_id = $1`, id))
+			existing, err := scanAccrualSchedule(tx.QueryRow(ctx, `SELECT `+accrualScheduleColumns+` FROM accrual_schedules WHERE tenant_id = $2 AND schedule_id = $1`, id, tenantOf(ctx)))
 			if err != nil {
 				return err
 			}
@@ -1024,7 +1040,7 @@ func (s *PgStore) GetAccrualSchedule(ctx context.Context, scheduleID string) (*d
 	}
 	var sch *domain.AccrualSchedule
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `SELECT `+accrualScheduleColumns+` FROM accrual_schedules WHERE schedule_id = $1`, scheduleID)
+		row := tx.QueryRow(ctx, `SELECT `+accrualScheduleColumns+` FROM accrual_schedules WHERE tenant_id = $2 AND schedule_id = $1`, scheduleID, tenantOf(ctx))
 		var err error
 		sch, err = scanAccrualSchedule(row)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1086,8 +1102,9 @@ func transitionArgs(id, fromStatus, toStatus string, setArgs []any) []any {
 // ApproveAccrualSchedule, CancelAccrualSchedule) can run the guarded UPDATE
 // and the command_idempotency claim in one transaction.
 func (s *PgStore) transitionAccrualStatusTx(ctx context.Context, tx pgx.Tx, scheduleID, fromStatus, toStatus, setClause string, args ...any) error {
-	query := fmt.Sprintf(`UPDATE accrual_schedules SET status = $3%s WHERE schedule_id = $1 AND status = $2`, setClause)
-	tag, err := tx.Exec(ctx, query, transitionArgs(scheduleID, fromStatus, toStatus, args)...)
+	targs := append(transitionArgs(scheduleID, fromStatus, toStatus, args), tenantOf(ctx))
+	query := fmt.Sprintf(`UPDATE accrual_schedules SET status = $3%s WHERE tenant_id = $%d AND schedule_id = $1 AND status = $2`, setClause, len(targs))
+	tag, err := tx.Exec(ctx, query, targs...)
 	if err != nil {
 		return mapPgError(err)
 	}
@@ -1096,7 +1113,7 @@ func (s *PgStore) transitionAccrualStatusTx(ctx context.Context, tx pgx.Tx, sche
 		// fromStatus. Distinguished so the handler can tell "not found"
 		// from "wrong state" rather than reporting both the same way.
 		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM accrual_schedules WHERE schedule_id = $1)`, scheduleID).Scan(&exists); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM accrual_schedules WHERE tenant_id = $2 AND schedule_id = $1)`, scheduleID, tenantOf(ctx)).Scan(&exists); err != nil {
 			return mapPgError(err)
 		}
 		if !exists {
@@ -1126,7 +1143,7 @@ func (s *PgStore) transitionAccrualStatus(ctx context.Context, scheduleID, fromS
 // Submit/Approve/Cancel/Amend: on a replay, *sch is overwritten with the
 // schedule as it now stands, the same contract CreateAccrualSchedule gives.
 func loadAccrualSchedule(ctx context.Context, tx pgx.Tx, sch *domain.AccrualSchedule, id string) error {
-	existing, err := scanAccrualSchedule(tx.QueryRow(ctx, `SELECT `+accrualScheduleColumns+` FROM accrual_schedules WHERE schedule_id = $1`, id))
+	existing, err := scanAccrualSchedule(tx.QueryRow(ctx, `SELECT `+accrualScheduleColumns+` FROM accrual_schedules WHERE tenant_id = $2 AND schedule_id = $1`, id, tenantOf(ctx)))
 	if err != nil {
 		return err
 	}
@@ -1191,17 +1208,20 @@ func (s *PgStore) CompleteAccrualSchedule(ctx context.Context, scheduleID string
 func (s *PgStore) CancelAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, principalID, idempotencyKey, requestHash string, at time.Time) (replay bool, err error) {
 	return s.transitionWithClaim(ctx, idempotencyKey, CommandCancelAccrual, requestHash, targetAccrualSchedule, sch.ScheduleID,
 		func(tx pgx.Tx) error {
+			if err := checkExpectedVersion(ctx, tx, "accrual_schedules", sch.ScheduleID); err != nil {
+				return err
+			}
 			tag, err := tx.Exec(ctx, `
 				UPDATE accrual_schedules SET status = $2, cancelled_at = $3, cancelled_by_principal_id = $4
-				WHERE schedule_id = $1 AND status NOT IN ($5, $6)
+				WHERE tenant_id = $7 AND schedule_id = $1 AND status NOT IN ($5, $6)
 			`, sch.ScheduleID, domain.AccrualStatusCancelled, at, principalID,
-				domain.AccrualStatusCompleted, domain.AccrualStatusCancelled)
+				domain.AccrualStatusCompleted, domain.AccrualStatusCancelled, tenantOf(ctx))
 			if err != nil {
 				return mapPgError(err)
 			}
 			if tag.RowsAffected() == 0 {
 				var exists bool
-				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM accrual_schedules WHERE schedule_id = $1)`, sch.ScheduleID).Scan(&exists); err != nil {
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM accrual_schedules WHERE tenant_id = $2 AND schedule_id = $1)`, sch.ScheduleID, tenantOf(ctx)).Scan(&exists); err != nil {
 					return mapPgError(err)
 				}
 				if !exists {
@@ -1223,10 +1243,13 @@ func (s *PgStore) CancelAccrualSchedule(ctx context.Context, sch *domain.Accrual
 func (s *PgStore) AmendAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, totalAmount float64, periodCount int, idempotencyKey, requestHash string) (replay bool, err error) {
 	return s.transitionWithClaim(ctx, idempotencyKey, CommandAmendAccrual, requestHash, targetAccrualSchedule, sch.ScheduleID,
 		func(tx pgx.Tx) error {
+			if err := checkExpectedVersion(ctx, tx, "accrual_schedules", sch.ScheduleID); err != nil {
+				return err
+			}
 			tag, err := tx.Exec(ctx, `
 				UPDATE accrual_schedules SET total_amount = $1, period_count = $2
-				WHERE schedule_id = $3 AND status IN ($4, $5)
-			`, totalAmount, periodCount, sch.ScheduleID, domain.AccrualStatusApproved, domain.AccrualStatusActive)
+				WHERE tenant_id = $6 AND schedule_id = $3 AND status IN ($4, $5)
+			`, totalAmount, periodCount, sch.ScheduleID, domain.AccrualStatusApproved, domain.AccrualStatusActive, tenantOf(ctx))
 			if err != nil {
 				return mapPgError(err)
 			}
@@ -1278,7 +1301,7 @@ func (s *PgStore) CreateRecognitionInstance(ctx context.Context, inst *domain.Re
 		}
 		if tag.RowsAffected() == 0 {
 			created = false
-			row := tx.QueryRow(ctx, `SELECT `+recognitionInstanceColumns+` FROM accrual_recognition_instances WHERE schedule_id = $1 AND fiscal_period = $2`, inst.ScheduleID, inst.FiscalPeriod)
+			row := tx.QueryRow(ctx, `SELECT `+recognitionInstanceColumns+` FROM accrual_recognition_instances WHERE tenant_id = $3 AND schedule_id = $1 AND fiscal_period = $2`, inst.ScheduleID, inst.FiscalPeriod, tenantOf(ctx))
 			existing, err := scanRecognitionInstance(row)
 			if err != nil {
 				return err
@@ -1305,7 +1328,7 @@ func (s *PgStore) GetRecognitionInstanceByPeriod(ctx context.Context, scheduleID
 	}
 	var inst *domain.RecognitionInstance
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `SELECT `+recognitionInstanceColumns+` FROM accrual_recognition_instances WHERE schedule_id = $1 AND fiscal_period = $2`, scheduleID, fiscalPeriod)
+		row := tx.QueryRow(ctx, `SELECT `+recognitionInstanceColumns+` FROM accrual_recognition_instances WHERE tenant_id = $3 AND schedule_id = $1 AND fiscal_period = $2`, scheduleID, fiscalPeriod, tenantOf(ctx))
 		var err error
 		inst, err = scanRecognitionInstance(row)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1344,7 +1367,7 @@ func (s *PgStore) GetRecognitionReversalByInstance(ctx context.Context, recognit
 	}
 	var rev *domain.RecognitionReversal
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `SELECT `+recognitionReversalColumns+` FROM accrual_recognition_reversals WHERE recognition_instance_id = $1`, recognitionInstanceID)
+		row := tx.QueryRow(ctx, `SELECT `+recognitionReversalColumns+` FROM accrual_recognition_reversals WHERE tenant_id = $2 AND recognition_instance_id = $1`, recognitionInstanceID, tenantOf(ctx))
 		var err error
 		rev, err = scanRecognitionReversal(row)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1383,7 +1406,7 @@ func (s *PgStore) CreateRecognitionReversal(ctx context.Context, rev *domain.Rec
 		}
 		if tag.RowsAffected() == 0 {
 			created = false
-			row := tx.QueryRow(ctx, `SELECT `+recognitionReversalColumns+` FROM accrual_recognition_reversals WHERE recognition_instance_id = $1`, rev.RecognitionInstanceID)
+			row := tx.QueryRow(ctx, `SELECT `+recognitionReversalColumns+` FROM accrual_recognition_reversals WHERE tenant_id = $2 AND recognition_instance_id = $1`, rev.RecognitionInstanceID, tenantOf(ctx))
 			existing, scanErr := scanRecognitionReversal(row)
 			if scanErr != nil {
 				return scanErr
@@ -1407,7 +1430,7 @@ func (s *PgStore) ListRecognitionInstances(ctx context.Context, scheduleID strin
 	}
 	var out []domain.RecognitionInstance
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT `+recognitionInstanceColumns+` FROM accrual_recognition_instances WHERE schedule_id = $1 ORDER BY fiscal_period ASC`, scheduleID)
+		rows, err := tx.Query(ctx, `SELECT `+recognitionInstanceColumns+` FROM accrual_recognition_instances WHERE tenant_id = $2 AND schedule_id = $1 ORDER BY fiscal_period ASC`, scheduleID, tenantOf(ctx))
 		if err != nil {
 			return err
 		}
@@ -1433,7 +1456,7 @@ const prepaymentScheduleColumns = `
 	credit_account_code, status, created_at, created_by_principal_id,
 	approved_at, approved_by_principal_id,
 	terminated_at, terminated_by_principal_id, termination_reason, termination_final_treatment,
-	COALESCE(currency_code, '')`
+	COALESCE(currency_code, ''), version`
 
 func scanPrepaymentSchedule(row pgx.Row) (*domain.PrepaymentSchedule, error) {
 	var sch domain.PrepaymentSchedule
@@ -1443,7 +1466,7 @@ func scanPrepaymentSchedule(row pgx.Row) (*domain.PrepaymentSchedule, error) {
 		&sch.CreditAccountCode, &sch.Status, &sch.CreatedAt, &sch.CreatedByPrincipalID,
 		&sch.ApprovedAt, &sch.ApprovedByPrincipalID,
 		&sch.TerminatedAt, &sch.TerminatedByPrincipalID, &sch.TerminationReason, &sch.TerminationFinalTreatment,
-		&sch.CurrencyCode,
+		&sch.CurrencyCode, &sch.Version,
 	); err != nil {
 		return nil, err
 	}
@@ -1464,10 +1487,13 @@ func (s *PgStore) CreatePrepaymentSchedule(ctx context.Context, sch *domain.Prep
 			`, sch.ScheduleID, svcmiddleware.TenantFromContext(ctx), sch.LegalEntityID, sch.Description,
 				sch.TotalAmount, sch.StartFiscalPeriod, sch.PeriodCount, sch.DebitAccountCode,
 				sch.CreditAccountCode, sch.Status, sch.CreatedAt, sch.CreatedByPrincipalID, sch.CurrencyCode)
+			if err == nil {
+				sch.Version = 1 // the row was just inserted at version 1 (migration 000032)
+			}
 			return err
 		},
 		func(tx pgx.Tx, id string) error {
-			existing, err := scanPrepaymentSchedule(tx.QueryRow(ctx, `SELECT `+prepaymentScheduleColumns+` FROM prepayment_schedules WHERE schedule_id = $1`, id))
+			existing, err := scanPrepaymentSchedule(tx.QueryRow(ctx, `SELECT `+prepaymentScheduleColumns+` FROM prepayment_schedules WHERE tenant_id = $2 AND schedule_id = $1`, id, tenantOf(ctx)))
 			if err != nil {
 				return err
 			}
@@ -1483,7 +1509,7 @@ func (s *PgStore) GetPrepaymentSchedule(ctx context.Context, scheduleID string) 
 	}
 	var sch *domain.PrepaymentSchedule
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `SELECT `+prepaymentScheduleColumns+` FROM prepayment_schedules WHERE schedule_id = $1`, scheduleID)
+		row := tx.QueryRow(ctx, `SELECT `+prepaymentScheduleColumns+` FROM prepayment_schedules WHERE tenant_id = $2 AND schedule_id = $1`, scheduleID, tenantOf(ctx))
 		var err error
 		sch, err = scanPrepaymentSchedule(row)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1529,14 +1555,15 @@ func (s *PgStore) ListPrepaymentSchedules(ctx context.Context, legalEntityID str
 // (ApprovePrepaymentSchedule) can run the guarded UPDATE and the
 // command_idempotency claim in one transaction.
 func (s *PgStore) transitionPrepaymentStatusTx(ctx context.Context, tx pgx.Tx, scheduleID, fromStatus, toStatus, setClause string, args ...any) error {
-	query := fmt.Sprintf(`UPDATE prepayment_schedules SET status = $3%s WHERE schedule_id = $1 AND status = $2`, setClause)
-	tag, err := tx.Exec(ctx, query, transitionArgs(scheduleID, fromStatus, toStatus, args)...)
+	targs := append(transitionArgs(scheduleID, fromStatus, toStatus, args), tenantOf(ctx))
+	query := fmt.Sprintf(`UPDATE prepayment_schedules SET status = $3%s WHERE tenant_id = $%d AND schedule_id = $1 AND status = $2`, setClause, len(targs))
+	tag, err := tx.Exec(ctx, query, targs...)
 	if err != nil {
 		return mapPgError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM prepayment_schedules WHERE schedule_id = $1)`, scheduleID).Scan(&exists); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM prepayment_schedules WHERE tenant_id = $2 AND schedule_id = $1)`, scheduleID, tenantOf(ctx)).Scan(&exists); err != nil {
 			return mapPgError(err)
 		}
 		if !exists {
@@ -1563,7 +1590,7 @@ func (s *PgStore) transitionPrepaymentStatus(ctx context.Context, scheduleID, fr
 // Approve/Modify/Terminate: on a replay, *sch is overwritten with the
 // schedule as it now stands, the same contract CreatePrepaymentSchedule gives.
 func loadPrepaymentSchedule(ctx context.Context, tx pgx.Tx, sch *domain.PrepaymentSchedule, id string) error {
-	existing, err := scanPrepaymentSchedule(tx.QueryRow(ctx, `SELECT `+prepaymentScheduleColumns+` FROM prepayment_schedules WHERE schedule_id = $1`, id))
+	existing, err := scanPrepaymentSchedule(tx.QueryRow(ctx, `SELECT `+prepaymentScheduleColumns+` FROM prepayment_schedules WHERE tenant_id = $2 AND schedule_id = $1`, id, tenantOf(ctx)))
 	if err != nil {
 		return err
 	}
@@ -1610,19 +1637,22 @@ func (s *PgStore) CompletePrepaymentSchedule(ctx context.Context, scheduleID str
 func (s *PgStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, principalID, reason, treatment, idempotencyKey, requestHash string, at time.Time) (replay bool, err error) {
 	return s.transitionWithClaim(ctx, idempotencyKey, CommandTerminatePrepayment, requestHash, targetPrepaymentSchedule, sch.ScheduleID,
 		func(tx pgx.Tx) error {
+			if err := checkExpectedVersion(ctx, tx, "prepayment_schedules", sch.ScheduleID); err != nil {
+				return err
+			}
 			tag, err := tx.Exec(ctx, `
 				UPDATE prepayment_schedules
 				SET status = $2, terminated_at = $3, terminated_by_principal_id = $4,
 				    termination_reason = $5, termination_final_treatment = $6
-				WHERE schedule_id = $1 AND status NOT IN ($7, $8)
+				WHERE tenant_id = $9 AND schedule_id = $1 AND status NOT IN ($7, $8)
 			`, sch.ScheduleID, domain.PrepaymentStatusTerminated, at, principalID, reason, treatment,
-				domain.PrepaymentStatusCompleted, domain.PrepaymentStatusTerminated)
+				domain.PrepaymentStatusCompleted, domain.PrepaymentStatusTerminated, tenantOf(ctx))
 			if err != nil {
 				return mapPgError(err)
 			}
 			if tag.RowsAffected() == 0 {
 				var exists bool
-				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM prepayment_schedules WHERE schedule_id = $1)`, sch.ScheduleID).Scan(&exists); err != nil {
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM prepayment_schedules WHERE tenant_id = $2 AND schedule_id = $1)`, sch.ScheduleID, tenantOf(ctx)).Scan(&exists); err != nil {
 					return mapPgError(err)
 				}
 				if !exists {
@@ -1644,10 +1674,13 @@ func (s *PgStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain.P
 func (s *PgStore) ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, idempotencyKey, requestHash string) (replay bool, err error) {
 	return s.transitionWithClaim(ctx, idempotencyKey, CommandModifyPrepayment, requestHash, targetPrepaymentSchedule, sch.ScheduleID,
 		func(tx pgx.Tx) error {
+			if err := checkExpectedVersion(ctx, tx, "prepayment_schedules", sch.ScheduleID); err != nil {
+				return err
+			}
 			tag, err := tx.Exec(ctx, `
 				UPDATE prepayment_schedules SET total_amount = $1, period_count = $2
-				WHERE schedule_id = $3 AND status IN ($4, $5)
-			`, totalAmount, periodCount, sch.ScheduleID, domain.PrepaymentStatusApproved, domain.PrepaymentStatusActive)
+				WHERE tenant_id = $6 AND schedule_id = $3 AND status IN ($4, $5)
+			`, totalAmount, periodCount, sch.ScheduleID, domain.PrepaymentStatusApproved, domain.PrepaymentStatusActive, tenantOf(ctx))
 			if err != nil {
 				return mapPgError(err)
 			}
@@ -1698,7 +1731,7 @@ func (s *PgStore) CreatePrepaymentRecognition(ctx context.Context, inst *domain.
 		}
 		if tag.RowsAffected() == 0 {
 			created = false
-			row := tx.QueryRow(ctx, `SELECT `+prepaymentRecognitionColumns+` FROM prepayment_recognition_instances WHERE schedule_id = $1 AND fiscal_period = $2`, inst.ScheduleID, inst.FiscalPeriod)
+			row := tx.QueryRow(ctx, `SELECT `+prepaymentRecognitionColumns+` FROM prepayment_recognition_instances WHERE tenant_id = $3 AND schedule_id = $1 AND fiscal_period = $2`, inst.ScheduleID, inst.FiscalPeriod, tenantOf(ctx))
 			existing, err := scanPrepaymentRecognition(row)
 			if err != nil {
 				return err
@@ -1722,7 +1755,7 @@ func (s *PgStore) ListPrepaymentRecognitions(ctx context.Context, scheduleID str
 	}
 	var out []domain.PrepaymentRecognitionInstance
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT `+prepaymentRecognitionColumns+` FROM prepayment_recognition_instances WHERE schedule_id = $1 ORDER BY fiscal_period ASC`, scheduleID)
+		rows, err := tx.Query(ctx, `SELECT `+prepaymentRecognitionColumns+` FROM prepayment_recognition_instances WHERE tenant_id = $2 AND schedule_id = $1 ORDER BY fiscal_period ASC`, scheduleID, tenantOf(ctx))
 		if err != nil {
 			return err
 		}
@@ -1762,7 +1795,10 @@ func scanAllocationRule(row pgx.Row) (*domain.AllocationRule, error) {
 }
 
 func (s *PgStore) loadAllocationDrivers(ctx context.Context, tx pgx.Tx, ruleVersionID string) ([]domain.AllocationDriver, error) {
-	rows, err := tx.Query(ctx, `SELECT recipient_account_code, weight_percentage FROM allocation_rule_drivers WHERE rule_version_id = $1 ORDER BY recipient_account_code`, ruleVersionID)
+	// allocation_rule_drivers has no tenant_id of its own: it is scoped through its parent rule version.
+	rows, err := tx.Query(ctx, `SELECT recipient_account_code, weight_percentage FROM allocation_rule_drivers
+		WHERE rule_version_id = $1 AND rule_version_id IN (SELECT rule_version_id FROM allocation_rules WHERE tenant_id = $2)
+		ORDER BY recipient_account_code`, ruleVersionID, tenantOf(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -1799,7 +1835,7 @@ func (s *PgStore) CreateAllocationRule(ctx context.Context, rule *domain.Allocat
 			return insertAllocationDrivers(ctx, tx, rule.RuleVersionID, rule.Drivers)
 		},
 		func(tx pgx.Tx, id string) error {
-			existing, err := scanAllocationRule(tx.QueryRow(ctx, `SELECT `+allocationRuleColumns+` FROM allocation_rules WHERE rule_version_id = $1`, id))
+			existing, err := scanAllocationRule(tx.QueryRow(ctx, `SELECT `+allocationRuleColumns+` FROM allocation_rules WHERE tenant_id = $2 AND rule_version_id = $1`, id, tenantOf(ctx)))
 			if err != nil {
 				return err
 			}
@@ -1836,7 +1872,7 @@ func (s *PgStore) GetCurrentAllocationRule(ctx context.Context, ruleID string) (
 	}
 	var rule *domain.AllocationRule
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `SELECT `+allocationRuleColumns+` FROM allocation_rules WHERE rule_id = $1 AND effective_to IS NULL`, ruleID)
+		row := tx.QueryRow(ctx, `SELECT `+allocationRuleColumns+` FROM allocation_rules WHERE tenant_id = $2 AND rule_id = $1 AND effective_to IS NULL`, ruleID, tenantOf(ctx))
 		var err error
 		rule, err = scanAllocationRule(row)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1861,7 +1897,7 @@ func (s *PgStore) GetAllocationRuleVersion(ctx context.Context, ruleVersionID st
 	}
 	var rule *domain.AllocationRule
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `SELECT `+allocationRuleColumns+` FROM allocation_rules WHERE rule_version_id = $1`, ruleVersionID)
+		row := tx.QueryRow(ctx, `SELECT `+allocationRuleColumns+` FROM allocation_rules WHERE tenant_id = $2 AND rule_version_id = $1`, ruleVersionID, tenantOf(ctx))
 		var err error
 		rule, err = scanAllocationRule(row)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1923,7 +1959,7 @@ func (s *PgStore) ListAllocationRules(ctx context.Context, legalEntityID string)
 // with the version as it now stands (header plus drivers), the same
 // contract CreateAllocationRule gives.
 func (s *PgStore) loadAllocationRuleVersion(ctx context.Context, tx pgx.Tx, rule *domain.AllocationRule, id string) error {
-	existing, err := scanAllocationRule(tx.QueryRow(ctx, `SELECT `+allocationRuleColumns+` FROM allocation_rules WHERE rule_version_id = $1`, id))
+	existing, err := scanAllocationRule(tx.QueryRow(ctx, `SELECT `+allocationRuleColumns+` FROM allocation_rules WHERE tenant_id = $2 AND rule_version_id = $1`, id, tenantOf(ctx)))
 	if err != nil {
 		return err
 	}
@@ -1941,8 +1977,8 @@ func (s *PgStore) ApproveAllocationRule(ctx context.Context, rule *domain.Alloca
 		func(tx pgx.Tx) error {
 			tag, err := tx.Exec(ctx, `
 				UPDATE allocation_rules SET status = $1, approved_at = $2, approved_by_principal_id = $3
-				WHERE rule_version_id = $4 AND status = $5
-			`, domain.AllocationRuleStatusApproved, at, principalID, rule.RuleVersionID, domain.AllocationRuleStatusDraft)
+				WHERE tenant_id = $6 AND rule_version_id = $4 AND status = $5
+			`, domain.AllocationRuleStatusApproved, at, principalID, rule.RuleVersionID, domain.AllocationRuleStatusDraft, tenantOf(ctx))
 			if err != nil {
 				return mapPgError(err)
 			}
@@ -1965,8 +2001,8 @@ func (s *PgStore) ActivateAllocationRule(ctx context.Context, ruleVersionID stri
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
 			UPDATE allocation_rules SET status = $1
-			WHERE rule_version_id = $2 AND status = $3
-		`, domain.AllocationRuleStatusActive, ruleVersionID, domain.AllocationRuleStatusApproved)
+			WHERE tenant_id = $4 AND rule_version_id = $2 AND status = $3
+		`, domain.AllocationRuleStatusActive, ruleVersionID, domain.AllocationRuleStatusApproved, tenantOf(ctx))
 		return mapPgError(err)
 	})
 }
@@ -1997,10 +2033,10 @@ func (s *PgStore) SupersedeAllocationRule(ctx context.Context, ruleID string, ne
 			var currentVersion int
 			err := tx.QueryRow(ctx, `
 				UPDATE allocation_rules SET status = $1, effective_to = $2
-				WHERE rule_id = $3 AND effective_to IS NULL AND status IN ($4, $5)
+				WHERE tenant_id = $6 AND rule_id = $3 AND effective_to IS NULL AND status IN ($4, $5)
 				RETURNING version
 			`, domain.AllocationRuleStatusSuperseded, supersededAt, ruleID,
-				domain.AllocationRuleStatusApproved, domain.AllocationRuleStatusActive,
+				domain.AllocationRuleStatusApproved, domain.AllocationRuleStatusActive, tenantOf(ctx),
 			).Scan(&currentVersion)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.ErrNoCurrentRuleToSupersede
@@ -2070,7 +2106,7 @@ func (s *PgStore) GetAllocationRunByRuleAndPeriod(ctx context.Context, ruleID, f
 	}
 	var run *domain.AllocationRun
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `SELECT `+allocationRunColumns+` FROM allocation_runs WHERE rule_id = $1 AND fiscal_period = $2`, ruleID, fiscalPeriod)
+		row := tx.QueryRow(ctx, `SELECT `+allocationRunColumns+` FROM allocation_runs WHERE tenant_id = $3 AND rule_id = $1 AND fiscal_period = $2`, ruleID, fiscalPeriod, tenantOf(ctx))
 		var err error
 		run, err = scanAllocationRun(row)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -2091,7 +2127,7 @@ func (s *PgStore) GetAllocationRun(ctx context.Context, runID string) (*domain.A
 	}
 	var run *domain.AllocationRun
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `SELECT `+allocationRunColumns+` FROM allocation_runs WHERE run_id = $1`, runID)
+		row := tx.QueryRow(ctx, `SELECT `+allocationRunColumns+` FROM allocation_runs WHERE tenant_id = $2 AND run_id = $1`, runID, tenantOf(ctx))
 		var err error
 		run, err = scanAllocationRun(row)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -2100,7 +2136,7 @@ func (s *PgStore) GetAllocationRun(ctx context.Context, runID string) (*domain.A
 		if err != nil {
 			return mapPgError(err)
 		}
-		rows, err := tx.Query(ctx, `SELECT result_line_id, run_id, recipient_account_code, allocated_amount FROM allocation_run_result_lines WHERE run_id = $1 ORDER BY recipient_account_code`, runID)
+		rows, err := tx.Query(ctx, `SELECT result_line_id, run_id, recipient_account_code, allocated_amount FROM allocation_run_result_lines WHERE tenant_id = $2 AND run_id = $1 ORDER BY recipient_account_code`, runID, tenantOf(ctx))
 		if err != nil {
 			return err
 		}
@@ -2126,8 +2162,8 @@ func (s *PgStore) MarkAllocationRunCalculated(ctx context.Context, runID string,
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, source_amount = $2, calculated_at = $3 WHERE run_id = $4`,
-			domain.AllocationRunStatusCalculated, sourceAmount, at, runID)
+		_, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, source_amount = $2, calculated_at = $3 WHERE tenant_id = $5 AND run_id = $4`,
+			domain.AllocationRunStatusCalculated, sourceAmount, at, runID, tenantOf(ctx))
 		return mapPgError(err)
 	})
 }
@@ -2143,8 +2179,8 @@ func (s *PgStore) MarkAllocationRunPosted(ctx context.Context, run *domain.Alloc
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, journal_id = $2, posted_at = $3 WHERE run_id = $4`,
-			domain.AllocationRunStatusPosted, journalID, at, run.RunID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, journal_id = $2, posted_at = $3 WHERE tenant_id = $5 AND run_id = $4`,
+			domain.AllocationRunStatusPosted, journalID, at, run.RunID, tenantOf(ctx)); err != nil {
 			return mapPgError(err)
 		}
 		env, err := envelope.New(envelope.Spec{
@@ -2188,8 +2224,8 @@ func (s *PgStore) MarkAllocationRunFailed(ctx context.Context, runID, reason str
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, failure_reason = $2 WHERE run_id = $3`,
-			domain.AllocationRunStatusFailed, reason, runID)
+		_, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, failure_reason = $2 WHERE tenant_id = $4 AND run_id = $3`,
+			domain.AllocationRunStatusFailed, reason, runID, tenantOf(ctx))
 		return mapPgError(err)
 	})
 }
@@ -2360,7 +2396,7 @@ func insertFXRun(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.FX
 
 // loadFXRun reads one run and its items inside tx.
 func loadFXRun(ctx context.Context, tx pgx.Tx, runID string) (*domain.FXRevaluationRun, error) {
-	run, err := scanFXRun(tx.QueryRow(ctx, `SELECT `+fxRunColumns+` FROM fx_revaluation_runs WHERE run_id = $1`, runID))
+	run, err := scanFXRun(tx.QueryRow(ctx, `SELECT `+fxRunColumns+` FROM fx_revaluation_runs WHERE tenant_id = $2 AND run_id = $1`, runID, tenantOf(ctx)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrFXRevaluationRunNotFound
 	}
@@ -2370,8 +2406,8 @@ func loadFXRun(ctx context.Context, tx pgx.Tx, runID string) (*domain.FXRevaluat
 	rows, err := tx.Query(ctx, `
 		SELECT item_id, run_id, account_code, account_type, currency_code,
 		       foreign_amount, book_amount, closing_rate, revalued_amount, adjustment_amount
-		FROM fx_revaluation_items WHERE run_id = $1 ORDER BY account_code
-	`, runID)
+		FROM fx_revaluation_items WHERE tenant_id = $2 AND run_id = $1 ORDER BY account_code
+	`, runID, tenantOf(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -2441,8 +2477,8 @@ func (s *PgStore) ApproveFXRevaluationRun(ctx context.Context, run *domain.FXRev
 		func(tx pgx.Tx) error {
 			tag, err := tx.Exec(ctx, `
 				UPDATE fx_revaluation_runs SET status = $1, approved_at = $2, approved_by_principal_id = $3
-				WHERE run_id = $4 AND status = $5
-			`, domain.FXRevaluationStatusApproved, at, principalID, run.RunID, domain.FXRevaluationStatusReview)
+				WHERE tenant_id = $6 AND run_id = $4 AND status = $5
+			`, domain.FXRevaluationStatusApproved, at, principalID, run.RunID, domain.FXRevaluationStatusReview, tenantOf(ctx))
 			if err != nil {
 				return mapPgError(err)
 			}
@@ -2474,8 +2510,8 @@ func (s *PgStore) MarkFXRevaluationPosted(ctx context.Context, runID, legalEntit
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE fx_revaluation_runs SET status = $1, journal_id = $2, posted_at = $3, posted_by_principal_id = $4
-			WHERE run_id = $5 AND status = $6
-		`, domain.FXRevaluationStatusPosted, journalID, at, principalID, runID, domain.FXRevaluationStatusApproved)
+			WHERE tenant_id = $7 AND run_id = $5 AND status = $6
+		`, domain.FXRevaluationStatusPosted, journalID, at, principalID, runID, domain.FXRevaluationStatusApproved, tenantOf(ctx))
 		if err != nil {
 			return mapPgError(err)
 		}
@@ -2546,7 +2582,61 @@ func (s *PgStore) CreateFinancialSnapshot(ctx context.Context, snap *domain.Fina
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
-	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return insertFinancialSnapshot(ctx, tx, tenantID, snap) })
+}
+
+// snapshotCommand names the claim of one of the two creates (plain and from-trial-balance), so a key used for one is a conflict
+// for the other.
+func snapshotCommand(fromTrialBalance bool) string {
+	if fromTrialBalance {
+		return CommandCreateFinancialSnapshotFromTB
+	}
+	return CommandCreateFinancialSnapshot
+}
+
+// CreateFinancialSnapshotClaimed mints a DRAFT snapshot under the caller's Idempotency-Key (tracker ID-01).
+func (s *PgStore) CreateFinancialSnapshotClaimed(ctx context.Context, snap *domain.FinancialSnapshot, fromTrialBalance bool, idempotencyKey, requestHash string) (bool, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	command := snapshotCommand(fromTrialBalance)
+	return s.createWithClaim(ctx, idempotencyKey, command, requestHash, targetFinancialSnapshot, snap.SnapshotID,
+		func(tx pgx.Tx) error { return insertFinancialSnapshot(ctx, tx, tenantID, snap) },
+		func(tx pgx.Tx, id string) error { return loadFinancialSnapshot(ctx, tx, tenantID, id, snap) })
+}
+
+// ReplayFinancialSnapshot answers a snapshot-create retry before anything is recompiled (the from-trial-balance create calls the ledger):
+// the stored snapshot, nil for an unused key, or a conflict.
+func (s *PgStore) ReplayFinancialSnapshot(ctx context.Context, fromTrialBalance bool, idempotencyKey, requestHash string) (*domain.FinancialSnapshot, error) {
+	command := snapshotCommand(fromTrialBalance)
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return nil, domain.ErrIdentityMissing
+	}
+	var out *domain.FinancialSnapshot
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		claim, err := lookupCommandClaim(ctx, tx, tenantID, idempotencyKey)
+		if err != nil || claim == nil {
+			return err
+		}
+		if claim.Command != command || claim.RequestHash != requestHash {
+			return fmt.Errorf("%w: key %q was used for %s", domain.ErrIdempotencyKeyConflict, idempotencyKey, claim.Command)
+		}
+		out = &domain.FinancialSnapshot{}
+		return loadFinancialSnapshot(ctx, tx, tenantID, claim.TargetID, out)
+	})
+	return out, mapPgError(err)
+}
+
+func loadFinancialSnapshot(ctx context.Context, tx pgx.Tx, tenantID, id string, into *domain.FinancialSnapshot) error {
+	snap, err := scanFinancialSnapshot(tx.QueryRow(ctx, `SELECT `+financialSnapshotColumns+` FROM financial_snapshots WHERE tenant_id = $1 AND snapshot_id = $2`, tenantID, id))
+	if err != nil {
+		return err
+	}
+	*into = *snap
+	return nil
+}
+
+func insertFinancialSnapshot(ctx context.Context, tx pgx.Tx, tenantID string, snap *domain.FinancialSnapshot) error {
+	{
 		_, err := tx.Exec(ctx, `
 			INSERT INTO financial_snapshots (
 				snapshot_id, tenant_id, legal_entity_id, purpose, content, source_references,
@@ -2555,7 +2645,7 @@ func (s *PgStore) CreateFinancialSnapshot(ctx context.Context, snap *domain.Fina
 		`, snap.SnapshotID, tenantID, snap.LegalEntityID, snap.Purpose, snap.Content, snap.SourceReferences,
 			snap.HasUnresolvedExceptions, snap.Status, snap.CreatedAt, snap.CreatedByPrincipalID)
 		return mapPgError(err)
-	})
+	}
 }
 
 func (s *PgStore) GetFinancialSnapshot(ctx context.Context, snapshotID string) (*domain.FinancialSnapshot, error) {
@@ -2565,7 +2655,7 @@ func (s *PgStore) GetFinancialSnapshot(ctx context.Context, snapshotID string) (
 	}
 	var snap *domain.FinancialSnapshot
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `SELECT `+financialSnapshotColumns+` FROM financial_snapshots WHERE snapshot_id = $1`, snapshotID)
+		row := tx.QueryRow(ctx, `SELECT `+financialSnapshotColumns+` FROM financial_snapshots WHERE tenant_id = $1 AND snapshot_id = $2`, tenantID, snapshotID)
 		var err error
 		snap, err = scanFinancialSnapshot(row)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -2587,8 +2677,8 @@ func (s *PgStore) SealFinancialSnapshot(ctx context.Context, snapshotID, content
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE financial_snapshots SET status = $1, content_hash = $2, signature = $3, sealed_at = $4, signing_key_id = NULLIF($7, '')
-			WHERE snapshot_id = $5 AND status = $6
-		`, domain.SnapshotStatusSealed, contentHash, signature, at, snapshotID, domain.SnapshotStatusDraft, signingKeyID)
+			WHERE tenant_id = $8 AND snapshot_id = $5 AND status = $6
+		`, domain.SnapshotStatusSealed, contentHash, signature, at, snapshotID, domain.SnapshotStatusDraft, signingKeyID, tenantOf(ctx))
 		if err != nil {
 			return mapPgError(err)
 		}
@@ -2607,8 +2697,8 @@ func (s *PgStore) CertifyFinancialSnapshot(ctx context.Context, snapshotID, prin
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE financial_snapshots SET status = $1, certified_at = $2, certified_by_principal_id = $3, certification_reason = $4
-			WHERE snapshot_id = $5 AND status = $6
-		`, domain.SnapshotStatusCertified, at, principalID, reason, snapshotID, domain.SnapshotStatusSealed)
+			WHERE tenant_id = $7 AND snapshot_id = $5 AND status = $6
+		`, domain.SnapshotStatusCertified, at, principalID, reason, snapshotID, domain.SnapshotStatusSealed, tenantOf(ctx))
 		if err != nil {
 			return mapPgError(err)
 		}
@@ -2631,8 +2721,8 @@ func (s *PgStore) SupersedeFinancialSnapshot(ctx context.Context, snapshotID, fr
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE financial_snapshots SET status = $1, superseded_by_snapshot_id = $2, superseded_at = $3
-			WHERE snapshot_id = $4 AND status = $5
-		`, domain.SnapshotStatusSuperseded, newSnapshotID, at, snapshotID, fromStatus)
+			WHERE tenant_id = $6 AND snapshot_id = $4 AND status = $5
+		`, domain.SnapshotStatusSuperseded, newSnapshotID, at, snapshotID, fromStatus, tenantOf(ctx))
 		if err != nil {
 			return mapPgError(err)
 		}
@@ -2817,7 +2907,26 @@ func (s *PgStore) CreateTracePathVerification(ctx context.Context, v *domain.Tra
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
-	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return insertTracePathVerification(ctx, tx, tenantID, v) })
+}
+
+// CreateTracePathVerificationClaimed records a verification under the caller's Idempotency-Key (tracker ID-01): a retry with the same
+// key and request returns the first verification (its verdict and time) and records nothing new.
+func (s *PgStore) CreateTracePathVerificationClaimed(ctx context.Context, v *domain.TracePathVerification, idempotencyKey, requestHash string) (bool, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	return s.createWithClaim(ctx, idempotencyKey, CommandVerifyTracePath, requestHash, targetTraceVerification, v.VerificationID,
+		func(tx pgx.Tx) error { return insertTracePathVerification(ctx, tx, tenantID, v) },
+		func(tx pgx.Tx, id string) error {
+			return tx.QueryRow(ctx, `SELECT verification_id::text, tenant_id, legal_entity_id, from_type, from_id, to_type, to_id, verified,
+					verified_at, verified_by_principal_id
+				FROM lineage_trace_verifications WHERE tenant_id = $1 AND verification_id = $2`, tenantID, id).
+				Scan(&v.VerificationID, &v.TenantID, &v.LegalEntityID, &v.FromType, &v.FromID, &v.ToType, &v.ToID, &v.Verified,
+					&v.VerifiedAt, &v.VerifiedByPrincipalID)
+		})
+}
+
+func insertTracePathVerification(ctx context.Context, tx pgx.Tx, tenantID string, v *domain.TracePathVerification) error {
+	{
 		_, err := tx.Exec(ctx, `
 			INSERT INTO lineage_trace_verifications (
 				verification_id, tenant_id, legal_entity_id, from_type, from_id, to_type, to_id,
@@ -2826,7 +2935,7 @@ func (s *PgStore) CreateTracePathVerification(ctx context.Context, v *domain.Tra
 		`, v.VerificationID, tenantID, v.LegalEntityID, v.FromType, v.FromID, v.ToType, v.ToID,
 			v.Verified, v.VerifiedAt, v.VerifiedByPrincipalID)
 		return mapPgError(err)
-	})
+	}
 }
 
 // CreateQuarantinedLineageGap inserts a permanent record of one
@@ -3233,7 +3342,53 @@ func (s *PgStore) CreateReopenRequest(ctx context.Context, req *domain.ReopenReq
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return s.insertReopenRequest(ctx, tx, tenantID, req, correlationID, actorID) })
+	return mapPgError(err)
+}
+
+// CreateReopenRequestClaimed records a reopen request under the caller's Idempotency-Key (tracker ID-01): a retry with the same key
+// and request returns the request the first attempt created (whatever its status is now) instead of 409 reopen_request_pending.
+func (s *PgStore) CreateReopenRequestClaimed(ctx context.Context, req *domain.ReopenRequest, correlationID, actorID, idempotencyKey, requestHash string) (bool, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	return s.createWithClaim(ctx, idempotencyKey, CommandRequestReopen, requestHash, targetReopenRequest, req.RequestID,
+		func(tx pgx.Tx) error { return s.insertReopenRequest(ctx, tx, tenantID, req, correlationID, actorID) },
+		func(tx pgx.Tx, id string) error { return loadReopenRequest(ctx, tx, tenantID, id, req) })
+}
+
+// ReplayReopenRequest answers a RequestReopen retry before the request is re-validated (its reopen window is judged against "now",
+// so a late retry of an accepted request must not be refused): the stored request, nil for an unused key, or a conflict.
+func (s *PgStore) ReplayReopenRequest(ctx context.Context, idempotencyKey, requestHash string) (*domain.ReopenRequest, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return nil, domain.ErrIdentityMissing
+	}
+	var out *domain.ReopenRequest
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		claim, err := lookupCommandClaim(ctx, tx, tenantID, idempotencyKey)
+		if err != nil || claim == nil {
+			return err
+		}
+		if claim.Command != CommandRequestReopen || claim.RequestHash != requestHash {
+			return fmt.Errorf("%w: key %q was used for %s", domain.ErrIdempotencyKeyConflict, idempotencyKey, claim.Command)
+		}
+		out = &domain.ReopenRequest{}
+		return loadReopenRequest(ctx, tx, tenantID, claim.TargetID, out)
+	})
+	return out, mapPgError(err)
+}
+
+func loadReopenRequest(ctx context.Context, tx pgx.Tx, tenantID, id string, into *domain.ReopenRequest) error {
+	r, err := scanReopenRequest(tx.QueryRow(ctx, `SELECT `+reopenRequestColumns+`
+		FROM period_reopen_requests WHERE tenant_id = $1 AND request_id::text = $2`, tenantID, id))
+	if err != nil {
+		return err
+	}
+	*into = *r
+	return nil
+}
+
+func (s *PgStore) insertReopenRequest(ctx context.Context, tx pgx.Tx, tenantID string, req *domain.ReopenRequest, correlationID, actorID string) error {
+	{
 		var status, legalEntityID string
 		err := tx.QueryRow(ctx, `SELECT close_status, legal_entity_id FROM fiscal_periods
 			WHERE fiscal_period_id = $1 AND tenant_id = $2 FOR UPDATE`, req.FiscalPeriodID, tenantID).Scan(&status, &legalEntityID)
@@ -3271,8 +3426,7 @@ func (s *PgStore) CreateReopenRequest(ctx context.Context, req *domain.ReopenReq
 			return err
 		}
 		return nil
-	})
-	return mapPgError(err)
+	}
 }
 
 // GetReopenRequest returns one request, decided or not.

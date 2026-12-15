@@ -48,6 +48,7 @@ const (
 	PassExactKey        PassKind = "EXACT_KEY"         // a stable key: reference + amount + currency
 	PassExactAmountDate PassKind = "EXACT_AMOUNT_DATE" // exact signed amount, currency and date
 	PassDateTolerance   PassKind = "DATE_TOLERANCE"    // exact amount within a governed date tolerance
+	// PassStableIdentity (BR-04e, identity.go) is declared beside its planner.
 )
 
 // PassAction is what a pass may do with a unique candidate on its own.
@@ -77,6 +78,8 @@ func ConfidenceClassFor(kind PassKind) (string, bool) {
 		return ConfidenceExactAmountDate, true
 	case PassDateTolerance:
 		return ConfidenceWithinTolerance, true
+	case PassStableIdentity:
+		return ConfidenceVerifiedIdentity, true
 	}
 	return "", false
 }
@@ -192,7 +195,7 @@ func (r MatchingRules) validate(current bool) error {
 		return invalidRules("a rule set has 1 to %d passes, got %d", maxMatchingPasses, n)
 	}
 	ids := map[string]bool{}
-	matchingPasses, tolerancePasses := 0, 0
+	matchingPasses, tolerancePasses, identityPasses := 0, 0, 0
 	for i, p := range r.Passes {
 		if !passIDRe.MatchString(p.ID) {
 			return invalidRules("pass %d: id %q must be 1 to 32 upper-case letters, digits or underscores, starting with a letter", i+1, p.ID)
@@ -210,9 +213,15 @@ func (r MatchingRules) validate(current bool) error {
 		if p.Kind == PassDateTolerance {
 			tolerancePasses++
 		}
+		if p.Kind == PassStableIdentity {
+			identityPasses++
+		}
 	}
 	if matchingPasses == 0 {
 		return invalidRules("a rule set needs at least one matching pass besides %s", PassDuplicates)
+	}
+	if identityPasses > 1 {
+		return invalidRules("at most one %s pass is allowed", PassStableIdentity)
 	}
 	if tolerancePasses > 1 {
 		return invalidRules("at most one %s pass is allowed (a run pins one tolerance)", PassDateTolerance)
@@ -262,6 +271,15 @@ func (p MatchingPass) validate(current bool) error {
 		}
 		if len(p.Key) != 0 || p.Tolerance != nil {
 			return invalidRules("pass %s: %s takes no key or tolerance", p.ID, PassExactAmountDate)
+		}
+	case PassStableIdentity:
+		// BR-04e: the key is the verified identity chain, not text a rule can name. It takes no key and no tolerance; a
+		// rule set may let it confirm (a unique verified identity with the same amount, currency and date) or propose.
+		if err := validateAction(p); err != nil {
+			return err
+		}
+		if len(p.Key) != 0 || p.Tolerance != nil {
+			return invalidRules("pass %s: %s takes no key or tolerance", p.ID, PassStableIdentity)
 		}
 	case PassDateTolerance:
 		// Invariant 5: a tolerance never establishes a match on its own.

@@ -137,3 +137,26 @@ func TestPgStore_TenantIsolation_ConfirmMatch(t *testing.T) {
 	_, err := testStore.ConfirmMatch(context.Background(), b.tenantID, a.statementLineID, "checker-1")
 	require.Error(t, err, "tenant isolation failure: tenant B was able to confirm tenant A's proposed match")
 }
+
+// D6 (BR-17i): a proposed match nobody has confirmed is not a decision. The legacy statement completion must not call a
+// statement reconciled while a line is PENDING_CONFIRMATION; once the checker confirms it, it counts as decided.
+func TestPgStore_CountUnmatched_PendingConfirmationIsUndecided(t *testing.T) {
+	f := setupIsolationFixture(t, "pending-count")
+	ctx := svcmiddleware.WithTenant(context.Background(), f.tenantID)
+	date := time.Now().UTC().Truncate(24 * time.Hour).Format("2006-01-02")
+
+	n, err := testStore.CountUnmatched(ctx, f.tenantID, f.bankAccountID, date)
+	require.NoError(t, err)
+	require.Equal(t, 1, n, "UNMATCHED counts")
+
+	require.NoError(t, testStore.ProposeMatch(ctx, f.tenantID, f.statementLineID, uuid.New().String(), "maker-1"))
+	n, err = testStore.CountUnmatched(ctx, f.tenantID, f.bankAccountID, date)
+	require.NoError(t, err)
+	require.Equal(t, 1, n, "PENDING_CONFIRMATION still counts: no checker has decided it")
+
+	_, err = testStore.ConfirmMatch(ctx, f.tenantID, f.statementLineID, "checker-1")
+	require.NoError(t, err)
+	n, err = testStore.CountUnmatched(ctx, f.tenantID, f.bankAccountID, date)
+	require.NoError(t, err)
+	require.Zero(t, n, "MATCHED no longer counts")
+}

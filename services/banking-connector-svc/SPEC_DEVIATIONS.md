@@ -739,6 +739,7 @@ listed gap remains; **Missing** = no route or no callable path.
   connection in that currency; the XC-04 identity tests pass a rule at the
   registry's maximum (6) so they keep testing the identity alone. Not
   covered: the legacy header-only route (XC-05) never validates.
+- **B16. Inbound settlement record and the AR-08 receipt hand-off (D5; CTO directive ZS-BNK05-CTO-001; migration `014`; accounts-receivable-svc migration `001300`).** The specifications do not describe the inbound flow, so this follows the directive: Banking confirms settlement and classifies the credit; AR-08 owns the receipt; GL is reached only through the approved accounting contract when a receipt is applied, never from BNK-05. Interpretations a reviewer may reverse: (1) a settlement is recorded only on request (`POST /v1/banking/inbound-settlements`, `BANKING_INBOUND_SETTLEMENT_CONFIRM`), only for a NORMALIZED transaction on an ACCEPTED statement with a positive amount; nothing confirms automatically, which is why there is no separate flag on the Banking side; (2) the unique business settlement key is tenant, account, currency, exact amount, value date and the bank's own reference, falling back to the transaction itself when the bank gave no reference (two equal credits with no reference are not assumed to be one event); a second transaction with the same key is stored as a `DUPLICATE` row that emits no event; (3) a `CUSTOMER_RECEIPT` with no customer reference is `UNIDENTIFIED`, and AR never gives it a customer; (4) reversal is a linked compensating record (one per settlement, append-only, reverser must differ from the confirmer, duplicates not reversible), never an edit; (5) events go through the transactional outbox (`com.zoikosuite.banking.inbound-settlement.confirmed` / `.reversed`, legacy names alongside, schemas under `contracts/events/`); (6) AR consumes them behind `AR_INBOUND_SETTLEMENT_ENABLED` with an inbox keyed by event id, a settlement table unique by id, business key and bank transaction, and a dead-letter table (malformed or still failing after 8 attempts: parked, never dropped; replayable); (7) AR acts only on `CUSTOMER_RECEIPT`, links an existing receipt for the same bank transaction instead of creating a second (blocking it on an amount, currency or entity disagreement), blocks a receipt on reversal, and for already-applied cash raises a control exception instead of unwinding the application; a reversal that overtakes its confirmation is remembered so the confirmation creates no receipt. NOT built, needs owners: the GL posting and the accounting treatment of unapplied / unidentified cash (Accounting sign-off), the triage commands (the `ar08_unidentified_cash` table and aging data exist, nothing moves a row off `OPEN`), role assignment for the three new actions (registered by access-control-svc `000069`, no role template), and D5.2 (reconciliation and the receipt stay independent here). Verification: embedded-Postgres tests in both services (once-only confirmation and event, unidentified and non-receipt classes, final credits only, duplicate bank event, concurrent confirmation, linked reversal, append-only and tenant isolation in Banking; receipt once, unidentified triage, link and mismatch, reversal of unapplied and applied cash, out-of-order, key conflict, malformed and foreign messages, legacy envelope, concurrent delivery, tenant isolation, guards, dead-letter replay in AR) with mutations of the final-ness, credit, duplicate-key, self-reversal, inbox, conflict, classification, applied-detection, out-of-order, customer-guess, triage and mismatch predicates caught. Runbook: `docs/runbooks/d5-inbound-settlement.md`.
 
 ## C. Cross-service contradictions
 
@@ -1285,3 +1286,25 @@ throughout.
   - the route's own grant check removed;
   - the token served on a vault failure;
   - the subrouter mount restored.
+
+## H. A confirmed bank transaction is announced as evidence (tracker PY-06, 2026-12-12)
+
+- **The gap.** BNK-07 must cross-check a payment against bank statement evidence ("Provider request/status <->
+  bank statement/transaction finality cross-check"), but nothing announced when a canonical transaction became
+  evidence. `banking.transaction.normalized` fires before the statement may be accepted, and it carries neither the
+  line's bank reference nor the bank account.
+- **The event.** `com.zoikosuite.banking.canonical-transaction.confirmed` (legacy `banking.transaction.confirmed`,
+  schema under `contracts/events`) says: this NORMALIZED transaction is on an ACCEPTED statement. Its payload is the
+  transaction id, statement, line, connection, legal entity, bank account, transaction date, the exact signed amount as
+  text (negative is money out), currency, the line's raw reference and the mapping version.
+- **Exactly once per transaction.** It is enqueued in the same transaction as whichever step completes the pair:
+  `NormalizeTransaction` on an accepted statement, `AcceptStatement` (one per transaction already normalized on it), or
+  `ReNormalizeTransaction` on an accepted statement (the superseding transaction, same line facts). Normalize and
+  re-normalize take `FOR SHARE` on the statement row and acceptance updates it, so the two are ordered and neither
+  can miss the other. A quarantined (never normalized) line is not announced.
+- **Choices a reviewer may reverse.** (1) A new event rather than enriching `normalized`: a consumer of the confirmed
+  event never has to join normalization and acceptance itself. (2) The amount is a string, not a JSON number like the
+  older events, so no consumer reads it through a float.
+- **Tests.** `TestConfirmedTransaction_AnnouncedWhenBothNormalizedAndAccepted`: nothing before acceptance, one event with
+  every field at acceptance, none for an unmapped line, one at normalize after acceptance, one for a re-normalization;
+  the suite's contract check validates the payload against the schema.

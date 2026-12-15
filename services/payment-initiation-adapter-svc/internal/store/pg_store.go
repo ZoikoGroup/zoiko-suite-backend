@@ -35,6 +35,10 @@ func isUniqueViolation(err error) bool {
 // idempotency_key (same-or-another-tenant replay).
 const unresolvedSourceReferenceIndex = "uq_payment_initiation_attempts_unresolved_source_reference"
 
+// liveAuthorizedSubjectIndex (migration 000010, tracker PY-01): one live attempt per authorized
+// payment — per (tenant, authorization source, authorization id, payee).
+const liveAuthorizedSubjectIndex = "uq_payment_initiation_attempts_live_authorized_subject"
+
 type nullString struct{ dest *string }
 
 func (n *nullString) Scan(src interface{}) error {
@@ -54,6 +58,9 @@ type Store interface {
 	FindByIdempotencyKey(ctx context.Context, idempotencyKey string) (*domain.PaymentInitiationAttempt, error)
 	ListPaymentAttempts(ctx context.Context, f domain.ListPaymentAttemptsFilter) ([]domain.PaymentAttemptSummary, error)
 
+	// BeginLegacySend is the compare-and-set that puts an attempt in flight on the default (non-engine) send path (tracker PY-02):
+	// from (PREPARED, or PENDING_UNKNOWN for a retry) to SUBMITTING. Only its winner calls the provider.
+	BeginLegacySend(ctx context.Context, attemptID string, from domain.AttemptStatus, principalID string) (*domain.PaymentInitiationAttempt, error)
 	MarkSubmitted(ctx context.Context, attemptID, providerRequestID, responseRef, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error)
 	MarkPendingUnknown(ctx context.Context, attemptID, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error)
 	MarkRejected(ctx context.Context, attemptID, reason, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error)
@@ -232,6 +239,23 @@ func (s *PgStore) PrepareAttempt(ctx context.Context, tenantID string, req domai
 			}
 		}
 
+		// Tracker PY-01: one approval pays once. A second live attempt for the same authorized payment
+		// under a new idempotency key AND a new source_reference passes both checks above, so the
+		// authorized subject itself is checked too (and indexed, for concurrency: migration 000010).
+		if req.AuthorizationSource != "" && req.AuthorizationID != "" {
+			existing, err := liveAttemptForSubject(ctx, tx, tenantID, req)
+			if err == nil {
+				a = existing
+				if existing.IdempotencyKey == req.IdempotencyKey {
+					return domain.ErrDuplicateIdempotencyKey
+				}
+				return domain.ErrAuthorizedSubjectInFlight
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+
 		inserted, err := scanAttempt(tx.QueryRow(ctx, `
 			INSERT INTO payment_initiation_attempts (`+attemptInsertColumns+`)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'PREPARED', '', '', '', '', '', NULL, NULL, $16, NOW(), NOW())
@@ -261,6 +285,19 @@ func (s *PgStore) PrepareAttempt(ctx context.Context, tenantID string, req domai
 	if errors.Is(err, domain.ErrUnresolvedAttemptExists) {
 		return a, domain.ErrUnresolvedAttemptExists
 	}
+	if errors.Is(err, domain.ErrAuthorizedSubjectInFlight) || errors.Is(err, domain.ErrDuplicateIdempotencyKey) {
+		return nil, err
+	}
+	if isUniqueViolation(err) && pgConstraint(err) == liveAuthorizedSubjectIndex {
+		// Two concurrent prepares for one authorized payment under different keys: the loser lands
+		// here. The same key is the idempotent replay the handler answers with the original.
+		var winner *domain.PaymentInitiationAttempt
+		findErr := s.withTenant(ctx, func(tx pgx.Tx) (e error) { winner, e = liveAttemptForSubject(ctx, tx, tenantID, req); return })
+		if findErr == nil && winner.IdempotencyKey == req.IdempotencyKey {
+			return nil, domain.ErrDuplicateIdempotencyKey
+		}
+		return nil, domain.ErrAuthorizedSubjectInFlight
+	}
 	if isUniqueViolation(err) {
 		if pgConstraint(err) == unresolvedSourceReferenceIndex {
 			// The pre-insert check and this insert are not atomic without the
@@ -281,6 +318,17 @@ func (s *PgStore) PrepareAttempt(ctx context.Context, tenantID string, req domai
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
 	return a, nil
+}
+
+// liveAttemptForSubject finds the live attempt (the statuses uq_..._live_authorized_subject covers)
+// that already pays req's authorized subject in this tenant.
+func liveAttemptForSubject(ctx context.Context, tx pgx.Tx, tenantID string, req domain.PrepareAttemptRequest) (*domain.PaymentInitiationAttempt, error) {
+	return scanAttempt(tx.QueryRow(ctx, `
+		SELECT `+attemptColumns+` FROM payment_initiation_attempts
+		WHERE COALESCE(tenant_id::text, '') = $1 AND authorization_source = $2 AND authorization_id = $3 AND payee_ref = $4
+		  AND status IN ('PREPARED', 'SUBMITTING', 'PENDING_UNKNOWN', 'SUBMITTED')
+		ORDER BY created_at LIMIT 1`,
+		tenantID, req.AuthorizationSource, req.AuthorizationID, req.PayeeRef))
 }
 
 func (s *PgStore) FindAttempt(ctx context.Context, attemptID string) (*domain.PaymentInitiationAttempt, error) {
@@ -422,6 +470,18 @@ func attemptTenantString(a *domain.PaymentInitiationAttempt) string {
 	return *a.TenantID
 }
 
+// addSubjectData adds what the payment's bank-statement line will be checked against (tracker PY-06):
+// payment-status-svc keeps it so a BNK-04 transaction on an accepted statement can confirm or contradict
+// the payment. amount is the exact column text, a JSON string, never a float. end_to_end_id is the
+// reference sent to the provider as the end-to-end identification (the idempotency key, see
+// providers.canonicalOf), the value a bank statement is expected to echo. payer_account_ref is the
+// treasury-svc bank account id, the same id banking-connector-svc's statements carry.
+func addSubjectData(d map[string]any, a *domain.PaymentInitiationAttempt) {
+	d["amount"] = string(a.Amount)
+	d["payer_account_ref"] = a.PayerAccountRef
+	d["end_to_end_id"] = a.IdempotencyKey
+}
+
 // attemptEventData is the stable payload of the legacy-stub outcome events.
 // The engine path has its own submittedData; both describe the attempt, not
 // provider internals.
@@ -438,10 +498,39 @@ func attemptEventData(a *domain.PaymentInitiationAttempt, extra map[string]any) 
 		"attempt_id": a.AttemptID, "status": a.Status, "idempotency_key": a.IdempotencyKey, "currency": a.Currency,
 		"source_reference": a.SourceReference,
 	}
+	addSubjectData(d, a)
 	for k, v := range extra {
 		d[k] = v
 	}
 	return d
+}
+
+// BeginLegacySend: see Store. It records PROVIDER_SEND_STARTED with the attempt, in the same transaction. A row that is not in
+// from (another caller won, or it already finished) answers ErrInvalidTransition and nothing changes. A process that dies after
+// this, before recording the outcome, leaves the attempt SUBMITTING with in_flight_since set: the sweeper moves it to
+// PENDING_UNKNOWN later and nothing resends it blindly.
+func (s *PgStore) BeginLegacySend(ctx context.Context, attemptID string, from domain.AttemptStatus, principalID string) (*domain.PaymentInitiationAttempt, error) {
+	var a *domain.PaymentInitiationAttempt
+	err := s.withTenant(ctx, func(tx pgx.Tx) error {
+		var err error
+		a, err = scanAttempt(tx.QueryRow(ctx, `
+			UPDATE payment_initiation_attempts SET status = 'SUBMITTING', in_flight_since = NOW(), sent_at = NOW(),
+				send_count = send_count + 1, updated_at = NOW()
+			WHERE attempt_id = $1 AND status = $2 AND status IN ('PREPARED', 'PENDING_UNKNOWN')
+			RETURNING `+attemptColumns, attemptID, string(from)))
+		if err != nil {
+			return err
+		}
+		return s.recordEvent(ctx, tx, a.TenantID, attemptID, "PROVIDER_SEND_STARTED", "send via the default provider adapter", principalID)
+	})
+	if errors.Is(err, pgx.ErrNoRows) || isInvalidUUID(err) {
+		return nil, domain.ErrInvalidTransition
+	}
+	if err != nil {
+		s.log.Error("pg BeginLegacySend failed", zap.Error(err))
+		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+	}
+	return a, nil
 }
 
 func (s *PgStore) MarkSubmitted(ctx context.Context, attemptID, providerRequestID, responseRef, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error) {
@@ -450,8 +539,8 @@ func (s *PgStore) MarkSubmitted(ctx context.Context, attemptID, providerRequestI
 		var err error
 		a, err = scanAttempt(tx.QueryRow(ctx, `
 			UPDATE payment_initiation_attempts SET status = 'SUBMITTED', provider_request_id = $2, provider_response_ref = $3,
-				submitted_at = NOW(), updated_at = NOW()
-			WHERE attempt_id = $1 AND status IN ('PREPARED', 'PENDING_UNKNOWN')
+				submitted_at = NOW(), updated_at = NOW(), in_flight_since = NULL
+			WHERE attempt_id = $1 AND status IN ('PREPARED', 'PENDING_UNKNOWN', 'SUBMITTING')
 			RETURNING `+attemptColumns,
 			attemptID, providerRequestID, responseRef,
 		))
@@ -480,8 +569,8 @@ func (s *PgStore) MarkPendingUnknown(ctx context.Context, attemptID, principalID
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
 		var err error
 		a, err = scanAttempt(tx.QueryRow(ctx, `
-			UPDATE payment_initiation_attempts SET status = 'PENDING_UNKNOWN', updated_at = NOW()
-			WHERE attempt_id = $1 AND status IN ('PREPARED', 'PENDING_UNKNOWN')
+			UPDATE payment_initiation_attempts SET status = 'PENDING_UNKNOWN', updated_at = NOW(), in_flight_since = NULL
+			WHERE attempt_id = $1 AND status IN ('PREPARED', 'PENDING_UNKNOWN', 'SUBMITTING')
 			RETURNING `+attemptColumns,
 			attemptID,
 		))
@@ -509,8 +598,8 @@ func (s *PgStore) MarkRejected(ctx context.Context, attemptID, reason, principal
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
 		var err error
 		a, err = scanAttempt(tx.QueryRow(ctx, `
-			UPDATE payment_initiation_attempts SET status = 'REJECTED_BEFORE_SUBMISSION', rejection_reason = $2, updated_at = NOW()
-			WHERE attempt_id = $1 AND status IN ('PREPARED', 'PENDING_UNKNOWN')
+			UPDATE payment_initiation_attempts SET status = 'REJECTED_BEFORE_SUBMISSION', rejection_reason = $2, updated_at = NOW(), in_flight_since = NULL
+			WHERE attempt_id = $1 AND status IN ('PREPARED', 'PENDING_UNKNOWN', 'SUBMITTING')
 			RETURNING `+attemptColumns,
 			attemptID, reason,
 		))

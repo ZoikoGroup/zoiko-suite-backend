@@ -49,6 +49,7 @@ func (n *nullString) Scan(src interface{}) error {
 // Store is the interface the handler depends on.
 type Store interface {
 	CreateProposal(ctx context.Context, tenantID string, req domain.CreateProposalRequest, principalID string) (*domain.PaymentProposal, error)
+	CreateProposalClaimed(ctx context.Context, tenantID string, req domain.CreateProposalRequest, principalID, idempotencyKey, requestHash string) (*domain.PaymentProposal, bool, error)
 	FindProposal(ctx context.Context, proposalID string) (*domain.PaymentProposal, error)
 
 	AddItem(ctx context.Context, item domain.ProposalItem) (*domain.ProposalItem, error)
@@ -124,27 +125,94 @@ func scanProposal(row pgx.Row) (*domain.PaymentProposal, error) {
 }
 
 func (s *PgStore) CreateProposal(ctx context.Context, tenantID string, req domain.CreateProposalRequest, principalID string) (*domain.PaymentProposal, error) {
-	id := uuid.New().String()
 	var p *domain.PaymentProposal
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
 		var err error
-		p, err = scanProposal(tx.QueryRow(ctx, `
-			INSERT INTO payment_proposals (`+proposalColumns+`)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, 'DRAFT', 0, 0, 0, NULL, NULL, '', $8, NOW(), NOW())
-			RETURNING `+proposalColumns,
-			id, strPtrOrNil(tenantID), req.LegalEntityID, req.PayingBankAccountRef, req.Currency, req.PaymentDate,
-			req.PaymentMethod, principalID,
-		))
-		if err != nil {
-			return err
-		}
-		return s.recordEvent(ctx, tx, p.TenantID, id, domain.EventProposalCreated, "", principalID)
+		p, err = s.insertProposal(ctx, tx, tenantID, req, principalID)
+		return err
 	})
 	if err != nil {
 		s.log.Error("pg CreateProposal failed", zap.Error(err))
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
 	return p, nil
+}
+
+// insertProposal writes one DRAFT proposal and its created event in tx.
+func (s *PgStore) insertProposal(ctx context.Context, tx pgx.Tx, tenantID string, req domain.CreateProposalRequest, principalID string) (*domain.PaymentProposal, error) {
+	id := uuid.New().String()
+	p, err := scanProposal(tx.QueryRow(ctx, `
+		INSERT INTO payment_proposals (`+proposalColumns+`)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 'DRAFT', 0, 0, 0, NULL, NULL, '', $8, NOW(), NOW())
+		RETURNING `+proposalColumns,
+		id, strPtrOrNil(tenantID), req.LegalEntityID, req.PayingBankAccountRef, req.Currency, req.PaymentDate,
+		req.PaymentMethod, principalID,
+	))
+	if err != nil {
+		return nil, err
+	}
+	return p, s.recordEvent(ctx, tx, p.TenantID, id, domain.EventProposalCreated, "", principalID)
+}
+
+const commandCreateProposal = "CreateProposal"
+
+// CreateProposalClaimed is CreateProposal under an Idempotency-Key (tracker ID-05). In ONE transaction it either finds the key
+// and returns the proposal the first use created (replay=true), or inserts the proposal and the claim together. The same key
+// with a different request is ErrIdempotencyKeyConflict. Two first attempts racing on one key collide on the claim's primary
+// key; the loser's transaction rolls back whole (no orphan proposal, no orphan event) and it retries once, which then finds
+// the winner's claim and replays it.
+func (s *PgStore) CreateProposalClaimed(ctx context.Context, tenantID string, req domain.CreateProposalRequest, principalID, idempotencyKey, requestHash string) (*domain.PaymentProposal, bool, error) {
+	if idempotencyKey == "" {
+		return nil, false, domain.ErrIdempotencyKeyRequired
+	}
+	if tenantID == "" {
+		return nil, false, domain.ErrTenantRequired
+	}
+	attempt := func() (*domain.PaymentProposal, bool, error) {
+		var p *domain.PaymentProposal
+		replay := false
+		err := s.withTenant(ctx, func(tx pgx.Tx) error {
+			var command, hash, proposalID string
+			err := tx.QueryRow(ctx, `SELECT command, request_hash, payment_proposal_id::text FROM command_idempotency
+				WHERE tenant_id = $1 AND idempotency_key = $2`, tenantID, idempotencyKey).Scan(&command, &hash, &proposalID)
+			switch {
+			case err == nil:
+				if command != commandCreateProposal || hash != requestHash {
+					return domain.ErrIdempotencyKeyConflict
+				}
+				replay = true
+				p, err = scanProposal(tx.QueryRow(ctx, `SELECT `+proposalColumns+` FROM payment_proposals
+					WHERE tenant_id = $1 AND proposal_id = $2`, tenantID, proposalID))
+				return err
+			case !errors.Is(err, pgx.ErrNoRows):
+				return err
+			}
+			p, err = s.insertProposal(ctx, tx, tenantID, req, principalID)
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `INSERT INTO command_idempotency (tenant_id, idempotency_key, command, request_hash, payment_proposal_id)
+				VALUES ($1, $2, $3, $4, $5)`, tenantID, idempotencyKey, commandCreateProposal, requestHash, p.ProposalID)
+			return err
+		})
+		return p, replay, err
+	}
+	p, replay, err := attempt()
+	if isUniqueViolation(err) {
+		// Lost the race for this key to a concurrent first attempt: our whole transaction rolled back; replay the winner.
+		p, replay, err = attempt()
+	}
+	switch {
+	case errors.Is(err, domain.ErrIdempotencyKeyConflict):
+		return nil, false, err
+	case isInvalidUUID(err):
+		// A tenant that is not a UUID can never own a proposal: a caller error, not an outage.
+		return nil, false, domain.ErrTenantRequired
+	case err != nil:
+		s.log.Error("pg CreateProposalClaimed failed", zap.Error(err))
+		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+	}
+	return p, replay, nil
 }
 
 func (s *PgStore) FindProposal(ctx context.Context, proposalID string) (*domain.PaymentProposal, error) {

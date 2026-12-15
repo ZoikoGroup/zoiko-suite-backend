@@ -87,6 +87,11 @@ type Tolerance struct {
 	EffectiveFrom      time.Time `json:"effective_from"`
 	CreatedBy          string    `json:"created_by"`
 	CreatedAt          time.Time `json:"created_at"`
+	// IdempotencyKey is the caller's Idempotency-Key header (tracker ID-10); with RequestHash it is claimed in command_idempotency
+	// with the version, in one transaction. Existing is set on a replay.
+	IdempotencyKey string `json:"-"`
+	RequestHash    string `json:"-"`
+	Existing       bool   `json:"-"`
 }
 
 // ReconRun is a reconciliation run and, when it did not match, the case that follows from it.
@@ -118,6 +123,11 @@ type ReconRun struct {
 	ApprovedAt       *time.Time `json:"approved_at,omitempty"`
 	CreatedBy        string     `json:"created_by"`
 	CreatedAt        time.Time  `json:"created_at"`
+	// Existing is set on a replay: the run an earlier request with the same Idempotency-Key created (tracker ID-09).
+	Existing bool `json:"-"`
+	// IdempotencyKey and RequestHash are claimed in command_idempotency with the run, in one transaction.
+	IdempotencyKey string `json:"-"`
+	RequestHash    string `json:"-"`
 }
 
 // ReconEvent is one entry of a case's history.
@@ -178,6 +188,7 @@ type ReconRepo interface {
 	IntercompanyPosition(ctx context.Context, tenant, entity, bookCode, counterparty string, asOf time.Time, upToSeq int64) (LedgerPosition, error)
 	PickTolerance(ctx context.Context, tenant, reconType, entity string, asOf time.Time) (*Tolerance, error)
 	InsertTolerance(ctx context.Context, t *Tolerance, out OutEvent) error
+	GetTolerance(ctx context.Context, tenant, id string) (*Tolerance, error)
 	ListTolerances(ctx context.Context, tenant, reconType string) ([]Tolerance, error)
 	InsertRun(ctx context.Context, r *ReconRun, out *OutEvent) error
 	GetRun(ctx context.Context, tenant, id string) (*ReconRun, error)
@@ -219,6 +230,8 @@ type ReconService struct {
 	// Snapshots and Signer are what a LEDGER_SNAPSHOT run reads and verifies; without them that type is refused.
 	Snapshots SnapshotRepo
 	Signer    Signer
+	// Claims resolves an Idempotency-Key; a request with a key is refused when it is nil.
+	Claims KeyClaims
 }
 
 func (s *ReconService) now() time.Time {
@@ -245,6 +258,8 @@ type RunRequest struct {
 	CounterpartyBookID string `json:"counterparty_book_id,omitempty"`
 	SnapshotID         string `json:"snapshot_id,omitempty"`
 	IncludeUnbooked    bool   `json:"include_unbooked,omitempty"`
+	// IdempotencyKey is the caller's Idempotency-Key header (tracker ID-09), never read from the body.
+	IdempotencyKey string `json:"-"`
 }
 
 func ratFixed(r *big.Rat) string { return r.FloatString(6) }
@@ -262,6 +277,15 @@ func parseAmount(field, s string) (*big.Rat, error) {
 
 // Run performs one reconciliation and records it. The result is a MATCHED run, or a WARNING or BREAK case.
 func (s *ReconService) Run(ctx context.Context, tenant string, a Actor, req RunRequest) (*ReconRun, error) {
+	// A retry with the same Idempotency-Key returns the run it already made: no second run, no second break case. The hash is of the
+	// request as sent, before a snapshot run fills in its scope.
+	var hash string
+	if req.IdempotencyKey != "" {
+		hash = RequestHash(req)
+		if run, ok, err := s.replay(ctx, tenant, req.IdempotencyKey, hash); ok || err != nil {
+			return run, err
+		}
+	}
 	bad := func(f, why string) error { return exc(FamData, "RECON_INVALID", "%s: %s", f, why).with("field", f) }
 	spec, supported := controlOf[req.Type]
 	if !supported && !ownSided(req.Type) {
@@ -442,10 +466,40 @@ func (s *ReconService) Run(ctx context.Context, tenant string, a Actor, req RunR
 			LegalEntityID: run.LegalEntityID, Data: map[string]any{"reconciliation_run_id": run.RunID, "reconciliation_type": run.Type, "status": run.Status, "book_id": run.BookID,
 				"fiscal_period": run.FiscalPeriod, "difference": run.Difference, "currency": run.Currency, "owner": run.Owner, "sla_due_at": due}}
 	}
+	run.IdempotencyKey, run.RequestHash = req.IdempotencyKey, hash
 	if err := s.Repo.InsertRun(ctx, run, out); err != nil {
+		if errors.Is(err, ErrKeyClaimed) {
+			// a concurrent request with the same key committed first: this one wrote nothing and returns that one's run
+			if won, ok, rerr := s.replay(ctx, tenant, req.IdempotencyKey, hash); ok || rerr != nil {
+				return won, rerr
+			}
+		}
 		return nil, err
 	}
 	return run, nil
+}
+
+// replayTolerance returns the tolerance version an Idempotency-Key already created, if it did.
+func (s *ReconService) replayTolerance(ctx context.Context, tenant, key, hash string) (*Tolerance, bool, error) {
+	t, ok, err := replayClaimed(ctx, s.Claims, tenant, key, CommandCreateReconTolerance, hash, func(id string) (*Tolerance, error) { return s.Repo.GetTolerance(ctx, tenant, id) })
+	if ok {
+		t.Existing = true
+	}
+	return t, ok, err
+}
+
+// replay returns the run an Idempotency-Key already created, if it did.
+func (s *ReconService) replay(ctx context.Context, tenant, key, hash string) (*ReconRun, bool, error) {
+	id, err := claimFor(ctx, s.Claims, tenant, key, CommandRunReconciliation, hash)
+	if err != nil || id == "" {
+		return nil, false, err
+	}
+	run, err := s.Repo.GetRun(ctx, tenant, id)
+	if err != nil {
+		return nil, false, err
+	}
+	run.Existing = true
+	return run, true, nil
 }
 
 // compareGroups compares the subledger's figure for each group with the ledger's, and returns each group's difference with the largest
@@ -620,6 +674,15 @@ func (s *ReconService) Verify(ctx context.Context, tenant, id string) (map[strin
 
 // CreateTolerance adds a new version of a tolerance rule.
 func (s *ReconService) CreateTolerance(ctx context.Context, tenant string, a Actor, t Tolerance) (*Tolerance, error) {
+	// A retry with the same Idempotency-Key returns the version it already made, not another version of the same thresholds. The
+	// hash is of the request as sent, before it is normalised.
+	var hash string
+	if t.IdempotencyKey != "" {
+		hash = RequestHash(t)
+		if got, ok, err := s.replayTolerance(ctx, tenant, t.IdempotencyKey, hash); ok || err != nil {
+			return got, err
+		}
+	}
 	if _, ok := controlOf[t.ReconciliationType]; !ok && !ownSided(t.ReconciliationType) {
 		return nil, exc(FamData, "RECON_INVALID", "reconciliation_type: %s", reconTypeList)
 	}
@@ -640,6 +703,7 @@ func (s *ReconService) CreateTolerance(ctx context.Context, tenant string, a Act
 		return nil, exc(FamData, "RECON_INVALID", "0 <= match_amount <= warning_amount")
 	}
 	t.ToleranceRuleID, t.TenantID, t.CreatedBy, t.CreatedAt = uuid.NewString(), tenant, a.PrincipalID, s.now()
+	t.RequestHash = hash
 	t.MatchAmount, t.WarningAmount = ratFixed(m), ratFixed(w)
 	t.EffectiveFrom = today(t.EffectiveFrom)
 	if t.EffectiveFrom.IsZero() || t.EffectiveFrom.Year() < 2000 {
@@ -648,6 +712,12 @@ func (s *ReconService) CreateTolerance(ctx context.Context, tenant string, a Act
 	err = s.Repo.InsertTolerance(ctx, &t, OutEvent{Fact: "reconciliation.tolerance-set", AggregateType: "reconciliation-tolerance", AggregateID: t.ToleranceRuleID, Actor: a.PrincipalID,
 		CorrelationID: a.CorrelationID, Data: map[string]any{"tolerance_rule_id": t.ToleranceRuleID, "reconciliation_type": t.ReconciliationType, "legal_entity_id": t.LegalEntityID,
 			"match_amount": t.MatchAmount, "warning_amount": t.WarningAmount, "effective_from": t.EffectiveFrom.Format("2006-01-02")}})
+	if errors.Is(err, ErrKeyClaimed) {
+		// a concurrent request with the same key committed first: this one wrote nothing and returns that one's version
+		if won, ok, rerr := s.replayTolerance(ctx, tenant, t.IdempotencyKey, hash); ok || rerr != nil {
+			return won, rerr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

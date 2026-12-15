@@ -31,7 +31,11 @@ func (h *KernelHandler) consol(w http.ResponseWriter, tenant string) (*kernel.Co
 	if !ok3 {
 		return nil, false
 	}
-	return &kernel.ConsolService{Repo: cr, Books: h.repo, Snaps: snaps, Seals: se, Rates: src, Dir: kernel.TenantDirectory{Tenant: tenant, Ref: h.ref, Units: h.units, FX: src}, Gate: h.gate}, true
+	svc := &kernel.ConsolService{Repo: cr, Books: h.repo, Snaps: snaps, Seals: se, Rates: src, Dir: kernel.TenantDirectory{Tenant: tenant, Ref: h.ref, Units: h.units, FX: src}, Gate: h.gate}
+	if kc, ok := h.repo.(kernel.KeyClaims); ok {
+		svc.Claims = kc
+	}
+	return svc, true
 }
 
 func (h *KernelHandler) CreateConsolidationGroup(w http.ResponseWriter, r *http.Request) {
@@ -146,6 +150,11 @@ func (h *KernelHandler) PutConsolidationMapping(w http.ResponseWriter, r *http.R
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	key, ok := requireCommandKey(w, r)
+	if !ok {
+		return
+	}
+	req.IdempotencyKey = key
 	tenant, a, ok := h.guard(w, r, actionConsolManage)
 	if !ok {
 		return
@@ -159,7 +168,7 @@ func (h *KernelHandler) PutConsolidationMapping(w http.ResponseWriter, r *http.R
 		h.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, m)
+	writeCreatedOrReplay(w, m, m.Existing)
 }
 
 func (h *KernelHandler) ListConsolidationMappings(w http.ResponseWriter, r *http.Request) {

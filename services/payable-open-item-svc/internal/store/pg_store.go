@@ -22,13 +22,8 @@ func isInvalidUUID(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "22P02"
 }
 
-func isUniqueViolation(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23505"
-}
-
 type Store interface {
-	CreatePayable(ctx context.Context, tenantID string, req domain.CreatePayableRequest, principalID string) (*domain.PayableOpenItem, error)
+	CreatePayable(ctx context.Context, tenantID string, req domain.CreatePayableRequest, principalID string) (*domain.PayableOpenItem, bool, error)
 	FindPayable(ctx context.Context, payableID string) (*domain.PayableOpenItem, error)
 	FindBySource(ctx context.Context, sourceType domain.SourceType, sourceReference string) (*domain.PayableOpenItem, error)
 	ListOpenPayables(ctx context.Context, legalEntityID string) ([]domain.PayableOpenItem, error)
@@ -89,13 +84,6 @@ func scanPayable(row pgx.Row) (*domain.PayableOpenItem, error) {
 	return p, nil
 }
 
-func nullableTenant(tenantID string) *string {
-	if tenantID == "" {
-		return nil
-	}
-	return &tenantID
-}
-
 // recordApplication inserts one settlement application. It reports
 // inserted=false when the idempotency reference was already recorded. ON
 // CONFLICT DO NOTHING (rather than catching the unique violation) keeps the
@@ -113,28 +101,46 @@ func (s *PgStore) recordApplication(ctx context.Context, tx pgx.Tx, tenantID *st
 	return tag.RowsAffected() == 1, nil
 }
 
-func (s *PgStore) CreatePayable(ctx context.Context, tenantID string, req domain.CreatePayableRequest, principalID string) (*domain.PayableOpenItem, error) {
+// CreatePayable records the payable for one approved source, or, when this tenant already has one for the same
+// (source_type, source_reference), returns that one with existing=true (tracker ID-06). Both happen in ONE transaction:
+// ON CONFLICT DO NOTHING keeps it usable after a collision, and a concurrent first attempt for the same source waits on
+// the unique index and then reads the winner's committed row. Whether the existing payable answers THIS request is the
+// caller's decision (domain.PayableOpenItem.MatchesCreate). A tenant is required: without one the row would be stored
+// with tenant_id NULL, which the RLS policy shows to every tenant.
+func (s *PgStore) CreatePayable(ctx context.Context, tenantID string, req domain.CreatePayableRequest, principalID string) (*domain.PayableOpenItem, bool, error) {
+	if tenantID == "" {
+		return nil, false, domain.ErrTenantRequired
+	}
 	payableID := uuid.New().String()
 	var p *domain.PayableOpenItem
+	existing := false
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
 		var err error
 		p, err = scanPayable(tx.QueryRow(ctx, `
 			INSERT INTO payable_open_items (`+payableColumns+`)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, 'OPEN', FALSE, '', FALSE, '', NULL, NULL, $10, NOW(), NOW())
+			ON CONFLICT DO NOTHING
 			RETURNING `+payableColumns,
-			payableID, nullableTenant(tenantID), req.LegalEntityID, req.SourceType, req.SourceReference, req.PayeeRef,
+			payableID, tenantID, req.LegalEntityID, req.SourceType, req.SourceReference, req.PayeeRef,
 			req.OriginalAmount, req.Currency, req.DueDate, principalID,
 		))
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		existing = true
+		p, err = scanPayable(tx.QueryRow(ctx, `SELECT `+payableColumns+` FROM payable_open_items
+			WHERE tenant_id = $1 AND source_type = $2 AND source_reference = $3`, tenantID, req.SourceType, req.SourceReference))
 		return err
 	})
-	if isUniqueViolation(err) {
-		return nil, domain.ErrDuplicateSource
+	if isInvalidUUID(err) {
+		// A tenant that is not a UUID can never own a payable: a caller error, not an outage.
+		return nil, false, domain.ErrTenantRequired
 	}
 	if err != nil {
 		s.log.Error("pg CreatePayable failed", zap.Error(err))
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
-	return p, nil
+	return p, existing, nil
 }
 
 func (s *PgStore) FindPayable(ctx context.Context, payableID string) (*domain.PayableOpenItem, error) {
@@ -158,7 +164,11 @@ func (s *PgStore) FindBySource(ctx context.Context, sourceType domain.SourceType
 	var p *domain.PayableOpenItem
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
 		var err error
-		p, err = scanPayable(tx.QueryRow(ctx, `SELECT `+payableColumns+` FROM payable_open_items WHERE source_type = $1 AND source_reference = $2`, sourceType, sourceReference))
+		// Explicit tenant filter, mirroring the RLS policy (the runtime connects as a superuser, which bypasses RLS):
+		// the caller's own row, else a legacy NULL-tenant one. Never another tenant's payable for the same reference.
+		p, err = scanPayable(tx.QueryRow(ctx, `SELECT `+payableColumns+` FROM payable_open_items
+			WHERE source_type = $1 AND source_reference = $2 AND (tenant_id IS NULL OR tenant_id::text = $3)
+			ORDER BY tenant_id NULLS LAST LIMIT 1`, sourceType, sourceReference, middleware.TenantFromContext(ctx)))
 		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {

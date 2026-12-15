@@ -117,14 +117,17 @@ func TestAutoDB_AutomaticGroupMustMatchTheRunsPin(t *testing.T) {
 
 func TestAutoDB_AutomaticGroupOnlyOnARunThatCanStillChange(t *testing.T) {
 	f := newAutoFx(t)
-	for _, status := range []string{"CERTIFIED", "SUPERSEDED", "FAILED", "DRAFT"} {
+	// A run that can still change accepts an automatic group.
+	require.NoError(t, f.exec(`UPDATE reconciliation_runs SET status = 'EXCEPTIONS_OPEN' WHERE run_id = $1`, f.run))
+	require.NoError(t, f.insert(f.auto()))
+	// BR-17a (migration 000026): CERTIFIED only moves to SUPERSEDED and SUPERSEDED is terminal, so the
+	// statuses are walked in an order the lifecycle allows, ending on the two that may not be left.
+	for _, status := range []string{"DRAFT", "FAILED", "CERTIFIED", "SUPERSEDED"} {
 		t.Run(status, func(t *testing.T) {
 			require.NoError(t, f.exec(`UPDATE reconciliation_runs SET status = $2 WHERE run_id = $1`, f.run, status))
 			requireDBRefuses(t, f.insert(f.auto()), "cannot be recorded on a")
 		})
 	}
-	require.NoError(t, f.exec(`UPDATE reconciliation_runs SET status = 'EXCEPTIONS_OPEN' WHERE run_id = $1`, f.run))
-	require.NoError(t, f.insert(f.auto()))
 }
 
 func TestAutoDB_AutomaticGroupInTheRunsEntityOnly(t *testing.T) {

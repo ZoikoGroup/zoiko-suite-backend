@@ -612,13 +612,12 @@ instead of the original result, or a duplicate append-only row:
 | Migration validate/approve/certify | validate: still 422 (A11 residual, see B14); approve/certify: original result (B14, claimed); commit: original (status), now also retries reconciliation |
 | Period soft-close / close-review | original result (B15, claimed) |
 | Period hard-close / reclose | 422 `period_already_locked` if already at the target state (corrected from this table's prior "200 with current state" claim, which did not match the code; not claimed this pass — see B15) |
-| Reopen request | 409 `reopen_request_pending` |
-| RunSubledgerControl | a second append-only run |
-| VerifyTracePath | a second verification record |
-| Mirror replay | header required but never stored |
+| Reopen request | original result (B23, claimed; 409 `reopen_request_pending` only for another caller's pending request) |
+| RunSubledgerControl | original result (B21, claimed; answered before anything is recomputed) |
+| VerifyTracePath | original result (B22, claimed: the first verdict) |
+| Mirror replay | idempotent by reconciliation, no claim needed (B25) |
 
-`expected_version` is not implemented on any command. ACC-16's snapshot
-creates have no claim either (outside this survey).
+`expected_version` is required on Amend/Cancel (ACC-07) and Modify/Terminate (ACC-08) since B26; the other commands rely on their status guard (B26 says why). ACC-16's two snapshot creates claim a key since B24.
 
 ### A12. Most ACC-06..18 domain events are not emitted — partially closed 2026-11-06
 
@@ -1285,3 +1284,102 @@ currency, and the platform has nothing to backfill it from.
     `internal/handler/acc16_verify_integrity_test.go`
     (`TestSnapshotSigning_KeyIDsAndRotation`, including revocation),
     `internal/store/snapshot_signing_key_pg_test.go`.
+
+- **B19. Period reperform grants for BNK-05 BR-17h (ACC-14; CTO directive ZS-BNK05-CTO-001 D3; migration `000027`).** Built per the
+  directive's disposition, pending Finance Controls, Accounting and financial-close owner sign-off; default off
+  (`FINCLOSE_REPERFORM_GRANTS`). The directive asks for a short-lived, single-use grant scoped to tenant, entity, book, period,
+  account, action and run/certificate, tied to the period revision, consumed atomically, failing closed. Built: issue, get,
+  revoke and consume (`POST /v1/close/periods/{id}/reperform-grants`, `/v1/close/reperform-grants/{id}/...`), an append-only table
+  whose trigger enforces expiry, the period revision and the lifecycle against raw SQL, and outbox events with schemas.
+  Interpretations a reviewer may reverse: (1) the "period revision" is the count of `period_state_transitions` rows (append-only,
+  so it only grows), not a new column; a lapsed reopen window writes no transition, so consume also re-checks that the period
+  accepts ordinary activity now. (2) Only OPEN or reopened-inside-its-window periods issue a grant (`OrdinaryPostingAllowed`);
+  SOFT_CLOSE and CLOSE_REVIEW refuse. (3) "Book" and "certificate" are not separate scope fields: the run id names its one
+  certificate, and this service has no book concept for a bank reconciliation. (4) The grant's issuer must differ from the
+  amendment's requester and approver (the consumer sends both); the directive asks for independence without saying from whom.
+  (5) TTL default 15 minutes, maximum one hour: my choice. Not built: no use of the grant by anything but bank-reconciliation-svc;
+  the REF-05 authority mode is not consulted (see the runbook). Tests: embedded-Postgres store tests with a mutation check on each
+  consume predicate (revision, state, issuer independence, expiry), handler tests, a rollback and re-apply test. Runbook:
+  `docs/runbooks/acc14-reperform-grants.md`.
+- **B20. Close blocks on open bank-reconciliation amendments and unresolved downstream reviews (BNK-05 CTO directive ZS-BNK05-CTO-001 D3.3/D3.4).**
+  Adds `amendment_pending` and `review_required_run_ids` to the mirrored period-status account digest; `bankReconciliationIssues` emits
+  `bank_reconciliation_amendment_pending` / `bank_reconciliation_review_required` and withholds the account from reliance proofs, so close
+  fails closed even when a later day's certificate exists. Absent fields (older bank-reconciliation-svc) read as false, i.e. no new blocker.
+  Not built: reading the effective-certificate pointer itself. Tests: `TestClose_AmendmentPendingBlocks`, `TestClose_ReviewRequiredBlocks`.
+- **B21. RunSubledgerControl claims an Idempotency-Key (tracker ID-01, closes A11's RunSubledgerControl row; migration `000028`).**
+  A retry after a lost response appended a second control run, so a period's control evidence could show two runs (and, for an
+  EXCEPTION, two open exceptions and two `subledger-control-exception` events) for one act. The command now requires `Idempotency-Key`
+  (400 `idempotency_key_required`). Interpretations a reviewer may reverse: (1) the key is checked BEFORE the subledger total and trial
+  balance are recomputed (`ReplayControlRun`), so a retry returns the recorded run (200) even when general-ledger-svc or the subledger
+  service is unreachable at retry time, and the answer is the original finding, not a recomputation; (2) the run, its exception and its
+  event are written with the claim in one transaction (`CreateControlRunClaimed`, the house `createWithClaim`), so concurrent first
+  attempts with one key record one run; (3) the same key with another request body is 409 `idempotency_key_conflict`; (4) the request
+  fingerprint is the decoded request re-encoded, as for every other claimed command. No external caller of the route exists in the
+  repository (checked: no service or console page calls it), so requiring the key breaks nobody. Still open from A11: VerifyTracePath,
+  the mirror replay header, the reopen request, HardClose/Reclose (deliberately excluded, see B15), ACC-16 snapshot creates, and
+  `expected_version` on every stateful command. Tests: `internal/store/control_run_idempotency_test.go` (real Postgres: replay returns
+  the stored run, one run, one exception and one event; other request and no key refused; six concurrent attempts under one key record
+  one run; another tenant does not see the claim), `internal/handler/control_run_idempotency_test.go` (retry answered while both
+  dependencies fail, conflict, no key), with mutations of the pre-computation replay and the conflict check caught.
+- **B22. VerifyTracePath claims an Idempotency-Key (tracker ID-01, closes A11's VerifyTracePath row; migration `000029`).** A retry
+  recorded a second verification of the same check. The command now requires `Idempotency-Key`; a retry with the same key and request
+  returns the FIRST verification (its id, verdict and time) even if the lineage changed in between, and records nothing; another request
+  under the same key is 409. A later, deliberate re-verification uses a new key and is a new record, which is the point of keeping
+  verifications append-only. No caller of the route exists in the repository. Tests: `TestTraceVerificationClaim_RetryReturnsTheFirstVerdict`
+  (real Postgres), `TestVerifyTracePath_RetryUnderSameKeyReturnsTheFirstVerification` (handler).
+- **B23. RequestReopen claims an Idempotency-Key (tracker ID-01, closes A11's reopen-request row; migration `000030`).** A retry
+  after a lost response was answered 409 `reopen_request_pending` by the first attempt's own request, so a client could not tell
+  "mine exists" from "someone else's does". The command now requires `Idempotency-Key`; the request fingerprint folds in the period id
+  from the URL. Interpretations a reviewer may reverse: (1) the key is looked up after authorization (a replay is still only the
+  caller's to see) and BEFORE the reopen window is judged against "now", so a late retry of a request that was accepted returns it
+  rather than failing window validation (not covered by a test: the handler has no injectable clock); (2) the replay returns the
+  request as it stands now (for example APPROVED), the same way every other claimed command reloads its resource; (3) a different key
+  while a request is pending is still the real 409, one pending request per period. Tests: `TestReopenRequestClaim_RetryReturnsTheOriginalRequest`
+  (real Postgres: replay, replay after approval, conflict, one request, one event) and `TestRequestReopen_RetryUnderSameKeyReturnsTheOriginalRequest` (handler).
+- **B24. The ACC-16 snapshot creates claim an Idempotency-Key, and a snapshot read carries an explicit tenant filter (tracker ID-01;
+  migration `000031`).** A retry minted a second DRAFT snapshot. Both creates (plain and from-trial-balance) now require
+  `Idempotency-Key` under their own command names, so a key used for one is a conflict for the other. The key is checked before the
+  trial balance is recompiled, so a from-trial-balance retry returns the first draft even while general-ledger-svc is unreachable.
+  While here: `GetFinancialSnapshot` read by id alone and relied on row-level security, which the doctrine forbids (the service may
+  connect as a role that bypasses it); it now filters by tenant explicitly, and a test reads another tenant's snapshot through a
+  superuser pool and gets not-found. Tests: `TestFinancialSnapshotClaim_RetryReturnsTheFirstDraft` (real Postgres) and
+  `TestFinancialSnapshotCreates_RetryUnderSameKeyReturnsTheFirstDraft` (handler).
+- **B25. The period mirror replay is idempotent by reconciliation; no claim is added (tracker ID-01, closes A11's mirror row by analysis).**
+  `POST /v1/close/periods/{id}:mirror-to-period-service` resolves the period's current state in accounting-period-svc and sends only
+  the transitions that are missing, each with `expected_version` and its own downstream `Idempotency-Key` (`close-mirror-<ref>`). A
+  retry therefore finds the earlier transitions already applied and sends nothing for them, so storing the caller's key would replay
+  a result the reconciliation already reproduces. The header stays required (the platform contract) but is deliberately not stored.
+  If a reviewer wants a stored claim anyway, the target would be the period and the answer the resolution, as for StartSoftClose (B15).
+- **B26. expected_version on the commands that change an approved or active schedule (tracker ID-01, closes A11's expected_version
+  half; migration `000032`).** ZS-ACC §22: "expected_version | Required for mutable pre-posting state transitions". Interpretations a
+  reviewer may reverse: (1) it is required where a stale read can actually lose an update: ACC-07 Amend/Cancel and ACC-08
+  Modify/Terminate act on an APPROVED/ACTIVE schedule whose CONTENT can change while its status does not (an approved schedule can be
+  amended again), so two amenders who read the same schedule both succeeded and the second silently overwrote the first; (2) it is NOT
+  added to submit/approve/supersede, the FX and allocation transitions or the period transitions: each moves a status the command
+  guards on (`UPDATE ... WHERE status = ...`) and no content of those aggregates changes while they wait, so a version would duplicate
+  the guard (the same reasoning as consolidation-svc B11 and intercompany-accounting-svc B14); (3) the version is the database's: a
+  `version` column advanced by a BEFORE UPDATE trigger on every change, returned on every schedule read, which a caller cannot set or
+  hold still; (4) the caller sends it as `If-Match` ("3", W/"3" or 3); none is 428 `expected_version_required`, another is 412
+  `stale_version` and changes nothing; (5) the check runs inside the command's own transaction with the schedule locked, AFTER an
+  Idempotency-Key replay is answered, so a retry is never refused because the version moved since the first attempt; (6) a create
+  reports version 1. No external caller of these four routes exists in the repository. Tests: real Postgres
+  (`TestScheduleExpectedVersion_StaleRefusedAndRacesHaveOneWinner`: version after create/submit/approve, none refused, stale refused,
+  two concurrent amenders who read the same version have exactly one winner, a caller cannot set the counter; existing lifecycle tests
+  updated to name the version), handler (`TestScheduleCommands_ExpectedVersion`: 428, 412 with nothing changed, success advances the
+  version, replay after the version moved, the lost update refused), with mutations of the stale comparison and the requirement caught.
+- **B27. Every store query carries an explicit tenant predicate (tracker XC-13).** Doctrine: Postgres RLS (FORCE) AND an explicit
+  `tenant_id` filter in every query, because the runtime may connect as a role that bypasses RLS. Before this change 41 statements
+  selected or updated by id alone (accrual schedules, recognitions and reversals; prepayment schedules and recognitions; allocation
+  rules, runs and result lines; FX revaluation runs and items; snapshot seal, certify and supersede) plus the two dynamic status
+  transitions, so a connection that bypasses RLS let tenant B read tenant A's records by id and seal and certify A's snapshot. Choices a
+  reviewer may reverse: (1) the predicate's value is `tenantOf(ctx)`, the same context tenant `withRLS` writes to `app.tenant_id`, and
+  `withRLS` is the only way the store opens a transaction, so the predicate and the RLS setting cannot disagree; (2) an empty tenant
+  matches no row: a missing tenant fails closed as not found rather than being an error class of its own; (3) `allocation_drivers`
+  has no `tenant_id` column, so its read is scoped through the parent rule (`rule_version_id IN (SELECT ... FROM allocation_rules
+  WHERE tenant_id = $2)`) instead of adding a column and a migration; (4) two statements keep no predicate on purpose: the drivers
+  INSERT (its rule version was just written in the same tenant-checked transaction) and `period_revision_of($1, $2)`, which already
+  takes the tenant. No SQL exists outside `internal/store`. Tests: real Postgres through the test pool, which bypasses RLS as a
+  superuser runtime would (`TestXC13_*` in `tenant_isolation_xc13_pg_test.go`: per aggregate, tenant B cannot read, list or transition
+  A's accrual schedule, prepayment schedule, allocation rule and run, FX run, nor seal or certify A's snapshot, and A's
+  record is unchanged afterwards). All five failed against the previous store and pass now; the full suite, plain and
+  integration-tagged, passes.

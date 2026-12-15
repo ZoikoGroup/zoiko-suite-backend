@@ -51,6 +51,8 @@ type ReconciliationRun struct {
 	CreatedAt              time.Time  `json:"created_at"`
 	UpdatedAt              time.Time  `json:"updated_at"`
 	CorrelationID          string     `json:"correlation_id"`
+	// Version is the aggregate version the ETag carries (ZS-API-001 §10): advanced by the database on every change.
+	Version int64 `json:"version"`
 }
 
 type StartRunRequest struct {
@@ -284,13 +286,25 @@ type AutoMatchResult struct {
 	StatementLineID string `json:"statement_line_id"`
 	Matched         bool   `json:"matched"`
 	Reason          string `json:"reason,omitempty"`
+	// Replayed: this candidate was already applied by an earlier attempt of the same batch (same Idempotency-Key);
+	// nothing was allocated again.
+	Replayed bool `json:"replayed,omitempty"`
+	// Retryable: the candidate was not decided because a dependency (the ledger, the banking connector, the
+	// database) was unavailable. Resubmitting the same batch with the same key decides it.
+	Retryable bool `json:"retryable,omitempty"`
 }
 
 type RunAutomaticMatchingResponse struct {
-	RunID        string            `json:"run_id"`
+	RunID string `json:"run_id"`
+	// OperationID is the batch's deterministic identity: SHA-256 of tenant, principal, route template and
+	// Idempotency-Key. The same batch retried carries the same id.
+	OperationID  string            `json:"operation_id,omitempty"`
 	MatchedCount int               `json:"matched_count"`
 	SkippedCount int               `json:"skipped_count"`
 	Results      []AutoMatchResult `json:"results"`
+	// Incomplete: at least one candidate is Retryable, so this summary is not stored as the batch's result and the
+	// same key may be resubmitted to finish the batch.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 // CheckCertifierIndependence applies the run-level segregation-of-duties rule:
@@ -307,6 +321,34 @@ func CheckCertifierIndependence(actor string, preparers []string) error {
 	}
 	return nil
 }
+
+// ErrCertifiedEvidenceImmutable: BR-17a (migration 000026). The write would change a statement
+// line, match group, allocation or item that belongs to a CERTIFIED run. The database raises it,
+// so it fires for any writer; the fix is to supersede the run, never to retry.
+var ErrCertifiedEvidenceImmutable = errorString("the record belongs to a certified reconciliation run and can't be changed; supersede the run to correct it")
+
+// ErrStaleProposal: BR-17g (migration 000028). An automatic match proposal belongs to a run that can no
+// longer change (superseded, failed, certified), so it can't be confirmed. Reject it; the current run proposes again.
+var ErrStaleProposal = errorString("the automatic proposal belongs to a run that can no longer change; reject it and let the current run propose again")
+
+// ErrEvidenceInsertGuard: BR-17d (migration 000030). A population or certificate row was written from a transaction
+// that does not hold the exclusive account locks, or for a run in the wrong state. The service never does this; it
+// means a raw writer or a bug, and retrying cannot help.
+var ErrEvidenceInsertGuard = errorString("the write is not allowed for the run's state or without the account locks")
+
+// ErrStaleVersion: BR-13 (migration 000032). The caller's expected version (If-Match) is not the aggregate's
+// current version: something changed after they read it. Nothing was written; they must re-read and decide again.
+// HTTP 412 stale_version (ZS-API-001 §10).
+var ErrStaleVersion = errorString("the resource changed since it was read; re-read it and try again")
+
+// ErrReconciliationBusy: BR-17c (migration 000029). Another transaction holds the exclusive account lock (a run for this
+// account is being started, frozen, certified or superseded), or this one waited too long for it. Nothing was written;
+// retrying shortly succeeds. SQLSTATE 55P03.
+var ErrReconciliationBusy = errorString("a reconciliation for this bank account is in progress; retry shortly")
+
+// ErrRunPolicyFrozen: BR-17g (migration 000028). The database refused a change to the policy a run is judged
+// against because the run has left DRAFT.
+var ErrRunPolicyFrozen = errorString("the run's policy can't be changed once the run has left DRAFT")
 
 // Sentinel errors for the run model.
 var (
@@ -382,6 +424,24 @@ type AccountReconciliationStatus struct {
 	BankAccountID   string           `json:"bank_account_id"`
 	LatestCertified *RunStatusDigest `json:"latest_certified,omitempty"`
 	LatestRun       *RunStatusDigest `json:"latest_run,omitempty"`
+	// AmendmentPending (CTO directive D3.3): a governed supersession of a certified run of this account is in progress
+	// (its successor is not yet certified). Close must not treat the account as reconciled.
+	AmendmentPending bool `json:"amendment_pending,omitempty"`
+	// ReviewRequiredRunIDs (D3.4): runs of this account in the period with an OPEN review requirement caused by a
+	// supersession. Close completion stays blocked until each is resolved.
+	ReviewRequiredRunIDs []string `json:"review_required_run_ids,omitempty"`
+	// EffectiveCertificates (D3.3): the effective-certificate pointer of each account-day in the period.
+	EffectiveCertificates []EffectiveCertificateDigest `json:"effective_certificates,omitempty"`
+}
+
+// EffectiveCertificateDigest is one account-day's pointer: EFFECTIVE proves the day; AMENDMENT_PENDING names the prior
+// certificate as issued while SuccessorRunID is being reperformed, and the day is not proven.
+type EffectiveCertificateDigest struct {
+	StatementDate  string  `json:"statement_date"`
+	RunID          string  `json:"run_id"`
+	CertificateID  string  `json:"certificate_id"`
+	State          string  `json:"state"`
+	SuccessorRunID *string `json:"successor_run_id,omitempty"`
 }
 
 // RunStatusDigest is the part of a run period close reports and pins.

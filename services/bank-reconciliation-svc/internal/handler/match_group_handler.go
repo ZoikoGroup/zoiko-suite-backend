@@ -29,6 +29,7 @@ func (h *Handler) GetMatchGroup(w http.ResponseWriter, r *http.Request) {
 		h.writeStoreErr(w, "GetMatchGroup", err)
 		return
 	}
+	setETag(w, g.Version)
 	writeJSON(w, http.StatusOK, g)
 }
 

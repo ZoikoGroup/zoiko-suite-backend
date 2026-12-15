@@ -3014,6 +3014,22 @@ func (h *Handler) RequestCorrection(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Tracker ID-08 (SPEC_DEVIATIONS B21): the correction's correlation id is
+	// built from the client's Idempotency-Key, so a retry after a lost response
+	// resolves to the first correction (the (tenant_id, correlation_id) unique
+	// index) instead of creating a second correcting journal. A new key is a new
+	// correction: one journal may legitimately be corrected more than once.
+	idempotencyKey := strings.TrimSpace(r.Header.Get(svcenvelope.HeaderIdempotencyKey))
+	if idempotencyKey == "" {
+		writeError(w, http.StatusBadRequest, "missing_idempotency_key", "Idempotency-Key header is required for a correction")
+		return
+	}
+	// correlation_id is VARCHAR(255): "correction:" + a 36-character journal id
+	// + ":" leaves room for 207; a longer key would fail in the database as a 503.
+	if len(idempotencyKey) > maxCorrectionIdempotencyKey {
+		writeError(w, http.StatusBadRequest, "invalid_idempotency_key", fmt.Sprintf("Idempotency-Key is at most %d characters", maxCorrectionIdempotencyKey))
+		return
+	}
 
 	original, _, err := h.store.GetJournal(r.Context(), originalID)
 	if err != nil {
@@ -3052,7 +3068,7 @@ func (h *Handler) RequestCorrection(w http.ResponseWriter, r *http.Request) {
 		JournalType: original.JournalType, TransactionDate: original.TransactionDate, PostingDate: original.PostingDate,
 		CurrencyCode: original.CurrencyCode, BookID: original.BookID, ReportingBasis: original.ReportingBasis,
 		Description: "Correction of " + originalID + ": " + req.Reason, CreatedByPrincipalID: principalID,
-		CorrelationID:         "correction:" + originalID + ":" + uuid.NewString(),
+		CorrelationID:         "correction:" + originalID + ":" + idempotencyKey,
 		CorrectionOfJournalID: &correctionOf,
 		// "Corrections create new journals" — a correction is a brand-new
 		// proposal, starting DRAFT and going through the full ACC-03
@@ -3067,13 +3083,24 @@ func (h *Handler) RequestCorrection(w http.ResponseWriter, r *http.Request) {
 			Dimensions: l.Dimensions,
 		}
 	}
-	if _, _, err := h.store.CreateJournal(r.Context(), newHeader, lines); err != nil {
+	_, created, err := h.store.CreateJournal(r.Context(), newHeader, lines)
+	if err != nil {
 		h.log.Error("RequestCorrection: failed to create correcting journal", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
 		return
 	}
+	// created=false: this key already made a correction of this journal. The
+	// store resolved newHeader to that correction; return it, not a second one.
+	if !created {
+		writeJSON(w, http.StatusOK, newHeader)
+		return
+	}
 	writeJSON(w, http.StatusCreated, newHeader)
 }
+
+// maxCorrectionIdempotencyKey keeps "correction:<journal id>:<key>" within
+// journal_headers.correlation_id VARCHAR(255).
+const maxCorrectionIdempotencyKey = 200
 
 // GetAvailableActions answers ACC-03's own GetAvailableActions query,
 // derived directly from ValidApprovalTransitions — the same rulebook

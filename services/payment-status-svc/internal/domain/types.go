@@ -406,4 +406,30 @@ const (
 	// this instruction may simply not have run yet — rather than as a final
 	// refusal.
 	ErrUnresolvedPaymentNotFound = sentinel("no unresolved payment execution state found for this source reference")
+	// ErrInvalidSubject: an event's payment subject or statement transaction cannot be stored as
+	// given (not a UUID tenant or legal entity, not a decimal amount, a required field empty).
+	// Redelivery will never fix it (tracker PY-06).
+	ErrInvalidSubject = sentinel("payment subject or statement transaction is invalid")
 )
+
+// SettlementAlias is the read-only identity fact BNK-05 consumes (D4.1/D4.2):
+// a SETTLED, conflict-free payment's recorded settlement evidence, resolvable
+// by the bank or provider reference it carries. SourceReference is the
+// instruction reference the payment was recorded under. It is a lookup result,
+// never an authority to settle anything.
+type SettlementAlias struct {
+	PaymentID         string `json:"payment_id"`
+	LegalEntityID     string `json:"legal_entity_id"`
+	SourceReference   string `json:"source_reference"`
+	ProviderReference string `json:"provider_reference,omitempty"`
+	BankReference     string `json:"bank_reference,omitempty"`
+	EvidenceID        string `json:"evidence_id"`
+	EvidenceHash      string `json:"evidence_hash,omitempty"`
+	MappingVersion    string `json:"mapping_version"`
+}
+
+// SettlementAliasLookupRequest names one reference within one legal entity.
+type SettlementAliasLookupRequest struct {
+	LegalEntityID string `json:"legal_entity_id"`
+	Reference     string `json:"reference"`
+}

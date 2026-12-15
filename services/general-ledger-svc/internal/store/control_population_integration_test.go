@@ -320,3 +320,23 @@ func TestControlPopulation_DateWindow(t *testing.T) {
 		t.Fatal("two different windows reported the same watermark")
 	}
 }
+
+// BR-04c: a candidate window needs to judge each posting: the journal's status
+// and (for a reversing journal) what it reverses ride along as attributes,
+// without changing the population's watermark.
+func TestAccountPostings_CarryJournalStatusAttribute(t *testing.T) {
+	f := newCPFixture(t)
+	src := "evt-1"
+	jid := f.post(t, &src, domain.NewDate(2026, 11, 10), "1000", "4000", 25)
+	before := f.query(t, []string{"1000"}, "DEBIT", "", 10, "")
+	if len(before.Records) != 1 {
+		t.Fatalf("want 1 record, got %d", len(before.Records))
+	}
+	a := before.Records[0].Attributes
+	if a["journal_id"] != jid || a["journal_status"] != "FINALIZED" {
+		t.Fatalf("attributes %v", a)
+	}
+	if _, has := a["reversal_of_journal_id"]; has {
+		t.Fatalf("a plain journal reverses nothing: %v", a)
+	}
+}

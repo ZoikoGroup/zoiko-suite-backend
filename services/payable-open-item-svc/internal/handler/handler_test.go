@@ -132,9 +132,10 @@ func TestCreatePayableFromApprovedSource_DuplicateSource_Idempotent(t *testing.T
 	r := newTestRouter(newStubStore(), &stubPublisher{}, &stubAuthz{})
 	first := createPayable(t, r, "claim-2", 300)
 
+	// A true retry resends the same request, due date included (tracker ID-06: a different due date is a conflict).
 	req := domain.CreatePayableRequest{
 		LegalEntityID: testLegalEntity, SourceType: domain.SourceExpenseClaim, SourceReference: "claim-2",
-		PayeeRef: "payee-claim-2", OriginalAmount: 300, Currency: "USD", DueDate: time.Now().UTC().Add(24 * time.Hour),
+		PayeeRef: "payee-claim-2", OriginalAmount: 300, Currency: "USD", DueDate: first.DueDate,
 	}
 	w := doRequest(r, http.MethodPost, "/ap08/payables/", req, testTenant)
 	if w.Code != http.StatusOK {

@@ -71,10 +71,11 @@ func main() {
 	// internal/provideradapter's package doc.
 	provider := provideradapter.NewStubProviderAdapter()
 	treasuryClient := clients.NewTreasuryHTTPClient(cfg.TreasuryServiceURL)
-	authorizationClient := clients.NewAuthorizationHTTPClient(cfg.AuthorizationServiceURL)
+	authorizationClient := clients.NewAuthorizationHTTPClient(cfg.AuthorizationServiceURL, cfg.PaymentProposalServiceURL)
 
 	h := handler.New(pgStore, authzClient, provider, treasuryClient, authorizationClient, logger).
 		WithPayroll(clients.NewPayrollHTTPClient(cfg.PayrollRunServiceURL)).
+		WithReceivables(clients.NewReceivablesHTTPClient(cfg.AccountsReceivableServiceURL)).
 		WithCurrency(currency.New(cfg.CurrencyRegistryURL))
 
 	// Background work (the outbox relay, the in-flight sweeper) lives for the life of the process, not for
@@ -90,6 +91,10 @@ func main() {
 		h = h.WithProviders(engine)
 		go runSweeper(bg, engine, cfg.Providers.SweepInterval, logger)
 		logger.Info("provider adapters enabled")
+	} else {
+		// Tracker PY-02: the default send path also puts attempts in flight (SUBMITTING) before calling the provider, so the same
+		// sweeper must release one whose process died mid-call to PENDING_UNKNOWN, or it would stay in flight forever.
+		go runLegacySweeper(bg, pgStore, cfg.Providers.StaleAfter, cfg.Providers.SweepInterval, logger)
 	}
 
 	brokers := strings.Split(cfg.KafkaBrokers, ",")

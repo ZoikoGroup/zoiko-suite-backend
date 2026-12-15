@@ -144,5 +144,8 @@ type EngineMatch struct {
 	PassID        string
 	Confidence    string
 	LineIDs       []string
-	Refs          []MatchGroupRef // journals of the run's frozen book population
+	Refs          []MatchGroupRef // journals of the run's frozen book population (or, FromWindow, of its candidate window)
+	// FromWindow marks a date-tolerance match whose counterpart is a posting of the run's frozen candidate window (BR-04c).
+	// Only a DATE_TOLERANCE pass may set it, and a DATE_TOLERANCE pass may only set it.
+	FromWindow bool
 }

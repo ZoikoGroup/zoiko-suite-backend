@@ -113,18 +113,6 @@ func (h *Handler) RequestReopen(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_fields", string(domain.ErrReopenReasonRequired))
 		return
 	}
-	now := time.Now().UTC()
-	if !req.ReopenUntil.After(now) || req.ReopenUntil.Sub(now) > domain.MaxReopenWindow {
-		writeError(w, http.StatusBadRequest, "invalid_reopen_window", string(domain.ErrReopenWindowInvalid))
-		return
-	}
-	// While accounting-period-svc is the period authority it must also grant the reopen, and it will not
-	// grant one past its own maximum window. Refusing here beats an approval that can never succeed.
-	if limit := h.authorityReopenLimit(); limit > 0 && req.ReopenUntil.Sub(now) > limit {
-		writeError(w, http.StatusBadRequest, "invalid_reopen_window",
-			fmt.Sprintf("reopen_until must be no more than %s away while accounting-period-svc is the period authority", limit))
-		return
-	}
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
 		return
@@ -142,13 +130,46 @@ func (h *Handler) RequestReopen(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// Tracker ID-01 (A11): the key is checked after authorization (a replay is still the caller's to see) and BEFORE the window is
+	// judged against now, so a late retry of an accepted request returns it instead of failing validation or answering 409 pending.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(struct {
+		PeriodID string                       `json:"fiscal_period_id"`
+		Body     domain.RequestReopenRequest `json:"body"`
+	}{id, req})
+	if prior, err := h.store.ReplayReopenRequest(r.Context(), idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			h.writeStoreErr(w, err, "period_not_found")
+		}
+		return
+	} else if prior != nil {
+		writeCreateResult(w, true, prior)
+		return
+	}
+	now := time.Now().UTC()
+	if !req.ReopenUntil.After(now) || req.ReopenUntil.Sub(now) > domain.MaxReopenWindow {
+		writeError(w, http.StatusBadRequest, "invalid_reopen_window", string(domain.ErrReopenWindowInvalid))
+		return
+	}
+	// While accounting-period-svc is the period authority it must also grant the reopen, and it will not
+	// grant one past its own maximum window. Refusing here beats an approval that can never succeed.
+	if limit := h.authorityReopenLimit(); limit > 0 && req.ReopenUntil.Sub(now) > limit {
+		writeError(w, http.StatusBadRequest, "invalid_reopen_window",
+			fmt.Sprintf("reopen_until must be no more than %s away while accounting-period-svc is the period authority", limit))
+		return
+	}
 	rr := &domain.ReopenRequest{
 		RequestID: uuid.NewString(), TenantID: tenantID, FiscalPeriodID: id, RequestedByPrincipalID: principalID,
 		Reason: req.Reason, ReopenUntil: req.ReopenUntil.UTC(), Status: domain.ReopenPending, CreatedAt: now,
 	}
 	correlationID := correlationIDOf(r)
-	if err := h.store.CreateReopenRequest(r.Context(), rr, correlationID, principalID); err != nil {
+	replay, err := h.store.CreateReopenRequestClaimed(r.Context(), rr, correlationID, principalID, idemKey, idemFP)
+	if err != nil {
 		switch {
+		case writeClaimErr(w, err):
 		case errors.Is(err, domain.ErrReopenRequestPending):
 			writeError(w, http.StatusConflict, "reopen_request_pending", string(domain.ErrReopenRequestPending))
 		case errors.Is(err, domain.ErrInvalidPeriodTransition):
@@ -159,7 +180,7 @@ func (h *Handler) RequestReopen(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, http.StatusCreated, rr)
+	writeCreateResult(w, replay, rr)
 }
 
 // ApproveReopen — POST /v1/close/reopen-requests/{request_id}/approve: a

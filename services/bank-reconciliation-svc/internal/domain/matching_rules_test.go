@@ -108,6 +108,11 @@ func TestParseMatchingRules_RefusesInvalidDocuments(t *testing.T) {
 		"tolerance empty metric":             wrap(`{"id":"D","kind":"DATE_TOLERANCE","action":"PROPOSE","tolerance":{"source":"financial-control-svc","metric":"","context":"BANK_RECONCILIATION_MATCHING"}}`),
 		"tolerance bad metric":               wrap(`{"id":"D","kind":"DATE_TOLERANCE","action":"PROPOSE","tolerance":{"source":"financial-control-svc","metric":"lower","context":"BANK_RECONCILIATION_MATCHING"}}`),
 		"inline tolerance value":             wrap(`{"id":"D","kind":"DATE_TOLERANCE","action":"PROPOSE","tolerance":{"source":"financial-control-svc","metric":"M_ONE","context":"BANK_RECONCILIATION_MATCHING","days":30}}`),
+		"identity without action":            wrap(`{"id":"I","kind":"STABLE_IDENTITY"}`),
+		"identity bad action":                wrap(`{"id":"I","kind":"STABLE_IDENTITY","action":"AUTO"}`),
+		"identity with key":                  wrap(`{"id":"I","kind":"STABLE_IDENTITY","action":"CONFIRM","key":["amount"]}`),
+		"identity with tolerance":            wrap(`{"id":"I","kind":"STABLE_IDENTITY","action":"CONFIRM",` + tol + `}`),
+		"two identity passes":                wrap(`{"id":"I1","kind":"STABLE_IDENTITY","action":"CONFIRM"},{"id":"I2","kind":"STABLE_IDENTITY","action":"PROPOSE"}`),
 		"two tolerance passes": wrap(`{"id":"D1","kind":"DATE_TOLERANCE","action":"PROPOSE",` + tol + `},` +
 			`{"id":"D2","kind":"DATE_TOLERANCE","action":"PROPOSE",` + tol + `}`),
 	}
@@ -178,7 +183,7 @@ func TestMatchingRules_DigestIsAboutMeaningNotFormatting(t *testing.T) {
 
 func TestConfidenceClassFor(t *testing.T) {
 	for kind, want := range map[domain.PassKind]string{
-		domain.PassExactKey: "EXACT_KEY", domain.PassExactAmountDate: "EXACT_AMOUNT_DATE", domain.PassDateTolerance: "WITHIN_TOLERANCE"} {
+		domain.PassExactKey: "EXACT_KEY", domain.PassExactAmountDate: "EXACT_AMOUNT_DATE", domain.PassDateTolerance: "WITHIN_TOLERANCE", domain.PassStableIdentity: "VERIFIED_IDENTITY"} {
 		if got, ok := domain.ConfidenceClassFor(kind); !ok || got != want {
 			t.Errorf("%s: got %q %v, want %q", kind, got, ok, want)
 		}
@@ -240,5 +245,20 @@ func TestPinnedTolerance_DigestSensitivity(t *testing.T) {
 	p.ApprovedAt = p.ApprovedAt.In(time.FixedZone("IST", 5*3600+1800))
 	if p.ComputeDigest() != base {
 		t.Error("approved_at is an instant: its time zone must not change the digest")
+	}
+}
+
+func TestParseMatchingRules_StableIdentityPassIsValid(t *testing.T) {
+	for _, action := range []string{"CONFIRM", "PROPOSE"} {
+		r, err := domain.ParseMatchingRules([]byte(`{"schema":1,"passes":[{"id":"IDENT","kind":"STABLE_IDENTITY","action":"` + action + `"}],"ambiguity":"LEAVE_UNMATCHED"}`))
+		if err != nil {
+			t.Fatalf("%s: %v", action, err)
+		}
+		if got := r.Passes[0].EffectiveAction(); string(got) != action {
+			t.Fatalf("effective action %q, want %q", got, action)
+		}
+		if r.UsesTolerance() {
+			t.Fatal("an identity pass needs no governed tolerance")
+		}
 	}
 }

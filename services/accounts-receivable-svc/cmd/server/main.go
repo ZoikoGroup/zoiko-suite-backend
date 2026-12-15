@@ -246,6 +246,7 @@ func main() {
 	ar08m := ar08.New(kitDeps, ar08.NewHTTPReceiptSource(cfg.BankingConnectorURL), ar07m, ar07m,
 		ar04.NewHTTPPeriodGate(cfg.AccountingPeriodURL))
 	ar08m.Register(r)
+	ar08.NewTriage(kitDeps, ar01m).Register(r) // D5.3 unidentified-cash triage
 
 	// AR-10 Refund / Write-Off. Refunds draw on unapplied cash reserved on an
 	// AR-08 receipt and settle ONLY when payment-status-svc reports SETTLED (AR
@@ -351,6 +352,7 @@ func main() {
 	postingDispatcher.Register(kit.SourceRefund, ar10m)
 	postingDispatcher.Register(kit.SourceWriteOff, ar10m)
 	go postingDispatcher.Start(relayCtx)
+	defer startInboundSettlement(relayCtx, kitDeps, cfg.Kafka.Brokers, cfg.Kafka.GroupID, log)()
 
 	// Legacy /v1/invoices create and pay are deprecated in favour of AR-04 / AR-08.
 	// They stay on by default; AR_LEGACY_INVOICE_API=false retires them (410), and

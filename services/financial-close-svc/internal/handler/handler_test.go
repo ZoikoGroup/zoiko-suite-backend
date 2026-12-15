@@ -37,6 +37,10 @@ type stubStore struct {
 	reopenRequests []*domain.ReopenRequest
 
 	controlRuns         []domain.SubledgerControlRun
+	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
+	traceClaims         map[string][2]string // tracker ID-01, VerifyTracePath
+	reopenClaims        map[string][2]string // tracker ID-01, RequestReopen
+	snapshotClaims      map[string][3]string // tracker ID-01: key -> {command, request hash, snapshot id}
 	controlExceptions   map[string]*domain.ControlException // control_exception_id -> row
 	closeRequirements   []*domain.CloseRequirement
 	listRequirementsErr error
@@ -735,7 +739,7 @@ func (s *stubStore) CompleteAccrualSchedule(_ context.Context, scheduleID string
 	return s.transitionAccrual(scheduleID, domain.AccrualStatusActive, domain.AccrualStatusCompleted)
 }
 
-func (s *stubStore) CancelAccrualSchedule(_ context.Context, sch *domain.AccrualSchedule, principalID, key, hash string, at time.Time) (bool, error) {
+func (s *stubStore) CancelAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, principalID, key, hash string, at time.Time) (bool, error) {
 	if id, replay, err := s.lookupClaim(key, "CancelAccrual", hash); err != nil || replay {
 		if replay {
 			*sch = *s.schedules[id]
@@ -746,17 +750,21 @@ func (s *stubStore) CancelAccrualSchedule(_ context.Context, sch *domain.Accrual
 	if !ok {
 		return false, domain.ErrAccrualNotFound
 	}
+	if err := stubExpectedVersion(ctx, existing.Version); err != nil {
+		return false, err
+	}
 	if existing.Status == domain.AccrualStatusCompleted || existing.Status == domain.AccrualStatusCancelled {
 		return false, domain.ErrInvalidAccrualTransition
 	}
 	existing.Status = domain.AccrualStatusCancelled
 	existing.CancelledAt, existing.CancelledByPrincipalID = &at, &principalID
+	existing.Version = stubVersionOf(existing.Version) + 1
 	*sch = *existing
 	s.recordClaim(key, "CancelAccrual", hash, sch.ScheduleID)
 	return false, nil
 }
 
-func (s *stubStore) AmendAccrualSchedule(_ context.Context, sch *domain.AccrualSchedule, totalAmount float64, periodCount int, key, hash string) (bool, error) {
+func (s *stubStore) AmendAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, totalAmount float64, periodCount int, key, hash string) (bool, error) {
 	if id, replay, err := s.lookupClaim(key, "AmendFutureSchedule", hash); err != nil || replay {
 		if replay {
 			*sch = *s.schedules[id]
@@ -770,10 +778,14 @@ func (s *stubStore) AmendAccrualSchedule(_ context.Context, sch *domain.AccrualS
 	if !ok {
 		return false, domain.ErrAccrualNotFound
 	}
+	if err := stubExpectedVersion(ctx, existing.Version); err != nil {
+		return false, err
+	}
 	if existing.Status != domain.AccrualStatusApproved && existing.Status != domain.AccrualStatusActive {
 		return false, domain.ErrInvalidAccrualTransition
 	}
 	existing.TotalAmount, existing.PeriodCount = totalAmount, periodCount
+	existing.Version = stubVersionOf(existing.Version) + 1
 	*sch = *existing
 	s.recordClaim(key, "AmendFutureSchedule", hash, sch.ScheduleID)
 	return false, nil
@@ -920,7 +932,7 @@ func (s *stubStore) CompletePrepaymentSchedule(_ context.Context, scheduleID str
 	return s.transitionPrepayment(scheduleID, domain.PrepaymentStatusActive, domain.PrepaymentStatusCompleted)
 }
 
-func (s *stubStore) TerminatePrepaymentSchedule(_ context.Context, sch *domain.PrepaymentSchedule, principalID, reason, treatment, key, hash string, at time.Time) (bool, error) {
+func (s *stubStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, principalID, reason, treatment, key, hash string, at time.Time) (bool, error) {
 	if id, replay, err := s.lookupClaim(key, "TerminatePrepayment", hash); err != nil || replay {
 		if replay {
 			*sch = *s.prepaymentSchedules[id]
@@ -931,18 +943,22 @@ func (s *stubStore) TerminatePrepaymentSchedule(_ context.Context, sch *domain.P
 	if !ok {
 		return false, domain.ErrPrepaymentNotFound
 	}
+	if err := stubExpectedVersion(ctx, existing.Version); err != nil {
+		return false, err
+	}
 	if existing.Status == domain.PrepaymentStatusCompleted || existing.Status == domain.PrepaymentStatusTerminated {
 		return false, domain.ErrInvalidPrepaymentTransition
 	}
 	existing.Status = domain.PrepaymentStatusTerminated
 	existing.TerminatedAt, existing.TerminatedByPrincipalID = &at, &principalID
 	existing.TerminationReason, existing.TerminationFinalTreatment = &reason, &treatment
+	existing.Version = stubVersionOf(existing.Version) + 1
 	*sch = *existing
 	s.recordClaim(key, "TerminatePrepayment", hash, sch.ScheduleID)
 	return false, nil
 }
 
-func (s *stubStore) ModifyFuturePrepaymentSchedule(_ context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, key, hash string) (bool, error) {
+func (s *stubStore) ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, key, hash string) (bool, error) {
 	if id, replay, err := s.lookupClaim(key, "ModifyPrepayment", hash); err != nil || replay {
 		if replay {
 			*sch = *s.prepaymentSchedules[id]
@@ -956,10 +972,14 @@ func (s *stubStore) ModifyFuturePrepaymentSchedule(_ context.Context, sch *domai
 	if !ok {
 		return false, domain.ErrPrepaymentNotFound
 	}
+	if err := stubExpectedVersion(ctx, existing.Version); err != nil {
+		return false, err
+	}
 	if existing.Status != domain.PrepaymentStatusApproved && existing.Status != domain.PrepaymentStatusActive {
 		return false, domain.ErrInvalidPrepaymentTransition
 	}
 	existing.TotalAmount, existing.PeriodCount = totalAmount, periodCount
+	existing.Version = stubVersionOf(existing.Version) + 1
 	*sch = *existing
 	s.recordClaim(key, "ModifyPrepayment", hash, sch.ScheduleID)
 	return false, nil
@@ -1849,6 +1869,9 @@ func doReqKeyed(r chi.Router, method, path string, body any, principalID, tenant
 	}
 	if idempotencyKey != "" {
 		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	if method == http.MethodPost && req.Header.Get("If-Match") == "" {
+		req.Header.Set("If-Match", `"1"`) // tracker ID-01: commands on an existing schedule name the version they read
 	}
 	rr := httptest.NewRecorder()
 	r.ServeHTTP(rr, req)
@@ -2950,7 +2973,7 @@ func TestCancelFutureAccrual_RetryAfterSuccess_Replays(t *testing.T) {
 
 	// A genuinely new attempt (a different key) against the now-CANCELLED
 	// schedule must still be refused.
-	again := doReqKeyed(r, http.MethodPost, "/v1/accruals/sch-1/cancel", nil, "preparer-1", testTenantID, uuid.NewString())
+	again := doReqIfMatch(r, http.MethodPost, "/v1/accruals/sch-1/cancel", nil, "preparer-1", testTenantID, uuid.NewString(), `"2"`) // the schedule's current version: the refusal is the status, not staleness
 	if again.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("new cancel attempt on an already-cancelled schedule: want 422, got %d %s", again.Code, again.Body.String())
 	}
@@ -3250,7 +3273,7 @@ func TestTerminatePrepayment_RetryAfterSuccess_Replays(t *testing.T) {
 
 	// A genuinely new attempt (a different key) against the now-TERMINATED
 	// schedule must still be refused.
-	again := doReqKeyed(r, http.MethodPost, "/v1/prepayments/ppy-1/terminate", termReq, "preparer-1", testTenantID, uuid.NewString())
+	again := doReqIfMatch(r, http.MethodPost, "/v1/prepayments/ppy-1/terminate", termReq, "preparer-1", testTenantID, uuid.NewString(), `"2"`) // the schedule's current version: the refusal is the status, not staleness
 	if again.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("new terminate attempt on an already-terminated schedule: want 422, got %d %s", again.Code, again.Body.String())
 	}
@@ -4385,4 +4408,176 @@ type recordingAuthZ struct {
 
 func (a *recordingAuthZ) CheckAllowed(_ context.Context, principalID, legalEntityID, actionType string) error {
 	return a.onCheck(principalID, legalEntityID, actionType)
+}
+
+// Tracker ID-01: the claimed control-run create, mirroring the real store's rule (same key + same request = the original run).
+func (s *stubStore) CreateControlRunClaimed(ctx context.Context, run *domain.SubledgerControlRun, correlationID, actorID, key, hash string) (bool, error) {
+	if c, ok := s.controlRunClaims[key]; ok {
+		if c[0] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		*run = *s.findControlRun(c[1])
+		return true, nil
+	}
+	if err := s.CreateControlRun(ctx, run, correlationID, actorID); err != nil {
+		return false, err
+	}
+	if s.controlRunClaims == nil {
+		s.controlRunClaims = map[string][2]string{}
+	}
+	s.controlRunClaims[key] = [2]string{hash, run.ControlRunID}
+	return false, nil
+}
+
+func (s *stubStore) ReplayControlRun(_ context.Context, key, hash string) (*domain.SubledgerControlRun, error) {
+	c, ok := s.controlRunClaims[key]
+	if !ok {
+		return nil, nil
+	}
+	if c[0] != hash {
+		return nil, domain.ErrIdempotencyKeyConflict
+	}
+	return s.findControlRun(c[1]), nil
+}
+
+// Tracker ID-01: the claimed trace verification, mirroring the real store's rule.
+func (s *stubStore) CreateTracePathVerificationClaimed(ctx context.Context, v *domain.TracePathVerification, key, hash string) (bool, error) {
+	if s.traceClaims == nil {
+		s.traceClaims = map[string][2]string{}
+	}
+	if c, ok := s.traceClaims[key]; ok {
+		if c[0] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		for _, x := range s.tracePathVerifications {
+			if x.VerificationID == c[1] {
+				*v = x
+			}
+		}
+		return true, nil
+	}
+	if err := s.CreateTracePathVerification(ctx, v); err != nil {
+		return false, err
+	}
+	s.traceClaims[key] = [2]string{hash, v.VerificationID}
+	return false, nil
+}
+
+// Tracker ID-01: the claimed reopen request, mirroring the real store's rule.
+func (s *stubStore) findReopen(id string) *domain.ReopenRequest {
+	for _, r := range s.reopenRequests {
+		if r.RequestID == id {
+			cp := *r
+			return &cp
+		}
+	}
+	return nil
+}
+
+func (s *stubStore) CreateReopenRequestClaimed(ctx context.Context, req *domain.ReopenRequest, correlationID, actorID, key, hash string) (bool, error) {
+	if s.reopenClaims == nil {
+		s.reopenClaims = map[string][2]string{}
+	}
+	if c, ok := s.reopenClaims[key]; ok {
+		if c[0] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		*req = *s.findReopen(c[1])
+		return true, nil
+	}
+	if err := s.CreateReopenRequest(ctx, req, correlationID, actorID); err != nil {
+		return false, err
+	}
+	s.reopenClaims[key] = [2]string{hash, req.RequestID}
+	return false, nil
+}
+
+func (s *stubStore) ReplayReopenRequest(_ context.Context, key, hash string) (*domain.ReopenRequest, error) {
+	c, ok := s.reopenClaims[key]
+	if !ok {
+		return nil, nil
+	}
+	if c[0] != hash {
+		return nil, domain.ErrIdempotencyKeyConflict
+	}
+	return s.findReopen(c[1]), nil
+}
+
+// Tracker ID-01: the claimed snapshot creates, mirroring the real store's rule (command + request must both match).
+func snapCmd(tb bool) string {
+	if tb {
+		return "tb"
+	}
+	return "plain"
+}
+
+func (s *stubStore) CreateFinancialSnapshotClaimed(ctx context.Context, snap *domain.FinancialSnapshot, tb bool, key, hash string) (bool, error) {
+	if s.snapshotClaims == nil {
+		s.snapshotClaims = map[string][3]string{}
+	}
+	if c, ok := s.snapshotClaims[key]; ok {
+		if c[0] != snapCmd(tb) || c[1] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		*snap = *s.snapshots[c[2]]
+		return true, nil
+	}
+	if err := s.CreateFinancialSnapshot(ctx, snap); err != nil {
+		return false, err
+	}
+	s.snapshotClaims[key] = [3]string{snapCmd(tb), hash, snap.SnapshotID}
+	return false, nil
+}
+
+func (s *stubStore) ReplayFinancialSnapshot(_ context.Context, tb bool, key, hash string) (*domain.FinancialSnapshot, error) {
+	c, ok := s.snapshotClaims[key]
+	if !ok {
+		return nil, nil
+	}
+	if c[0] != snapCmd(tb) || c[1] != hash {
+		return nil, domain.ErrIdempotencyKeyConflict
+	}
+	cp := *s.snapshots[c[2]]
+	return &cp, nil
+}
+
+// stubExpectedVersion mirrors the real store's expected_version check (tracker ID-01): no If-Match is 428, another version is 412.
+// A stub schedule with no version set is at version 1, as a freshly created real one is.
+func stubVersionOf(v int64) int64 {
+	if v == 0 {
+		return 1
+	}
+	return v
+}
+
+func stubExpectedVersion(ctx context.Context, have int64) error {
+	want, ok := domain.ExpectedVersion(ctx)
+	if !ok {
+		return domain.ErrExpectedVersionRequired
+	}
+	if want != stubVersionOf(have) {
+		return domain.ErrStaleVersion
+	}
+	return nil
+}
+
+// doReqIfMatch is doReqKeyed with an explicit If-Match (tracker ID-01 expected_version).
+func doReqIfMatch(r chi.Router, method, path string, body any, principalID, tenantID, idempotencyKey, ifMatch string) *httptest.ResponseRecorder {
+	var buf bytes.Buffer
+	if body != nil {
+		_ = json.NewEncoder(&buf).Encode(body)
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Principal-Id", principalID)
+	req.Header.Set("X-Tenant-Id", tenantID)
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	if ifMatch != "" {
+		req.Header.Set("If-Match", ifMatch)
+	}
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+	return rr
 }

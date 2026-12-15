@@ -1,0 +1,90 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.banking.inbound-settlement.confirmed (banking-connector-svc, schema 1.0.0): Banking confirmed an inbound credit as settled (CTO directive D5.4, semantic name Banking.InboundSettlementConfirmed.v1). Banking owns schema and finality. settlement_key is the unique business key (a re-ingested or repeated bank event never confirms twice). classification says what the credit is; only CUSTOMER_RECEIPT is for AR-08, and identified=false means no customer reference (Treasury triage; never a fictitious customer). No counterparty name and no account number: a payer reference only. Amount is exact and positive; direction is always CREDIT.",
+  "properties": {
+    "settlement_id": {
+      "type": "string"
+    },
+    "settlement_key": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "legal_entity_id": {
+      "type": "string"
+    },
+    "bank_account_id": {
+      "type": "string"
+    },
+    "transaction_id": {
+      "type": "string"
+    },
+    "transaction_version": {
+      "type": "integer"
+    },
+    "direction": {
+      "enum": [
+        "CREDIT"
+      ],
+      "type": "string"
+    },
+    "amount": {
+      "type": "number"
+    },
+    "currency": {
+      "type": "string"
+    },
+    "value_date": {
+      "format": "date",
+      "type": "string"
+    },
+    "booking_date": {
+      "format": "date",
+      "type": "string"
+    },
+    "confirmed_at": {
+      "format": "date-time",
+      "type": "string"
+    },
+    "provider_alias": {
+      "type": "string"
+    },
+    "classification": {
+      "enum": [
+        "CUSTOMER_RECEIPT",
+        "TRANSFER",
+        "FINANCING",
+        "INTEREST",
+        "REFUND",
+        "OTHER"
+      ],
+      "type": "string"
+    },
+    "identified": {
+      "type": "boolean"
+    },
+    "customer_reference": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "settlement_id",
+    "settlement_key",
+    "tenant_id",
+    "legal_entity_id",
+    "bank_account_id",
+    "transaction_id",
+    "transaction_version",
+    "direction",
+    "amount",
+    "currency",
+    "value_date",
+    "booking_date",
+    "confirmed_at",
+    "provider_alias",
+    "classification",
+    "identified",
+    "customer_reference"
+  ],
+  "type": "object"
+}

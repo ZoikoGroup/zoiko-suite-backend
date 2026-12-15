@@ -246,7 +246,7 @@ func TestRequestCorrection_OnlyFromPostedJournal(t *testing.T) {
 
 	req := validCreateReq()
 	correctionReq := domain.RequestCorrectionRequest{Reason: "wrong amount", Description: "correction", Lines: req.Lines}
-	rec := doRequest(r, http.MethodPost, "/v1/journals/"+journalID+"/correct", correctionReq, "preparer-1")
+	rec := doIdempotentRequest(r, http.MethodPost, "/v1/journals/"+journalID+"/correct", correctionReq, "preparer-1", "corr-key-1")
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -270,7 +270,7 @@ func TestRequestCorrection_FromPostedJournal_CreatesNewDraftWithCorrectionChain(
 
 	req := validCreateReq()
 	correctionReq := domain.RequestCorrectionRequest{Reason: "wrong amount", Description: "correction", Lines: req.Lines}
-	rec := doRequest(r, http.MethodPost, "/v1/journals/"+journalID+"/correct", correctionReq, "preparer-1")
+	rec := doIdempotentRequest(r, http.MethodPost, "/v1/journals/"+journalID+"/correct", correctionReq, "preparer-1", "corr-key-1")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -366,5 +366,158 @@ func TestApproveJournal_UsesDistinctAuthorizationActionFromSubmit(t *testing.T) 
 	doRequest(r, http.MethodPost, "/v1/journals/"+journalID+"/approve", nil, "approver-1")
 	if len(authz.seen) == 0 || authz.seen[0] != "GL_JOURNAL_APPROVE" {
 		t.Fatalf("expected GL_JOURNAL_APPROVE, got %v", authz.seen)
+	}
+}
+
+// ── ID-08: a retried correction must not create a second correcting journal ──
+
+// postedJournal creates a journal and drives it to POSTED: only a posted
+// journal can be corrected. correlationID must differ per journal in one test:
+// validCreateReq's fixed "corr-1" would replay the first journal.
+func postedJournal(t *testing.T, r chi.Router, correlationID string) string {
+	t.Helper()
+	req := validCreateReq()
+	req.CorrelationID = correlationID
+	rec := doRequest(r, http.MethodPost, "/v1/journals/", req, "preparer-1")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var created domain.JournalWithLines
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	journalID := created.JournalID
+	submitAndApprove(t, r, journalID)
+	doRequest(r, http.MethodPost, "/v1/journals/"+journalID+"/request-posting", nil, "approver-1")
+	if rec := doRequest(r, http.MethodPost, "/v1/journals/"+journalID+"/validate", nil, "svc-ap"); rec.Code != http.StatusOK {
+		t.Fatalf("validate failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doRequest(r, http.MethodPost, "/v1/postings/journals", domain.PostApprovedJournalRequest{JournalID: journalID}, "svc-ap"); rec.Code != http.StatusOK {
+		t.Fatalf("post failed: %d %s", rec.Code, rec.Body.String())
+	}
+	return journalID
+}
+
+// correctionsOf counts the journals in the store that correct originalID. The
+// store count, not the response code, proves whether a duplicate exists.
+func correctionsOf(s *stubStore, originalID string) int {
+	n := 0
+	for _, j := range s.journals {
+		if j.CorrectionOfJournalID != nil && *j.CorrectionOfJournalID == originalID {
+			n++
+		}
+	}
+	return n
+}
+
+func correctionBody() domain.RequestCorrectionRequest {
+	return domain.RequestCorrectionRequest{Reason: "wrong amount", Description: "correction", Lines: validCreateReq().Lines}
+}
+
+func decodeHeader(t *testing.T, body []byte) domain.JournalHeader {
+	t.Helper()
+	var h domain.JournalHeader
+	if err := json.Unmarshal(body, &h); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return h
+}
+
+// A retry (same Idempotency-Key) returns the first correction, 200, and the
+// store still holds exactly one.
+func TestRequestCorrection_RetryWithSameKey_ReturnsFirstCorrection(t *testing.T) {
+	s := newStubStore()
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
+	journalID := postedJournal(t, r, "corr-1")
+	path := "/v1/journals/" + journalID + "/correct"
+
+	first := doIdempotentRequest(r, http.MethodPost, path, correctionBody(), "preparer-1", "corr-key-1")
+	second := doIdempotentRequest(r, http.MethodPost, path, correctionBody(), "preparer-1", "corr-key-1")
+
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first: expected 201, got %d: %s", first.Code, first.Body.String())
+	}
+	if second.Code != http.StatusOK {
+		t.Fatalf("retry: expected 200 (replay), got %d: %s", second.Code, second.Body.String())
+	}
+	a, b := decodeHeader(t, first.Body.Bytes()), decodeHeader(t, second.Body.Bytes())
+	if a.JournalID != b.JournalID {
+		t.Errorf("the retry returned a different journal: %s vs %s", a.JournalID, b.JournalID)
+	}
+	if n := correctionsOf(s, journalID); n != 1 {
+		t.Errorf("expected exactly 1 correcting journal, found %d", n)
+	}
+}
+
+// A new key is a new correction: several corrections of one journal are
+// legitimate ("corrections create new journals").
+func TestRequestCorrection_NewKey_CreatesAnotherCorrection(t *testing.T) {
+	s := newStubStore()
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
+	journalID := postedJournal(t, r, "corr-1")
+	path := "/v1/journals/" + journalID + "/correct"
+
+	first := doIdempotentRequest(r, http.MethodPost, path, correctionBody(), "preparer-1", "corr-key-1")
+	second := doIdempotentRequest(r, http.MethodPost, path, correctionBody(), "preparer-1", "corr-key-2")
+
+	if first.Code != http.StatusCreated || second.Code != http.StatusCreated {
+		t.Fatalf("expected 201 twice, got %d and %d", first.Code, second.Code)
+	}
+	if decodeHeader(t, first.Body.Bytes()).JournalID == decodeHeader(t, second.Body.Bytes()).JournalID {
+		t.Error("two keys must give two corrections")
+	}
+	if n := correctionsOf(s, journalID); n != 2 {
+		t.Errorf("expected 2 correcting journals, found %d", n)
+	}
+}
+
+// The same key used to correct two different journals gives two corrections:
+// the key is scoped to the journal being corrected.
+func TestRequestCorrection_SameKeyOnAnotherJournal_IsIndependent(t *testing.T) {
+	s := newStubStore()
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
+	j1 := postedJournal(t, r, "corr-1")
+	j2 := postedJournal(t, r, "corr-2")
+
+	a := doIdempotentRequest(r, http.MethodPost, "/v1/journals/"+j1+"/correct", correctionBody(), "preparer-1", "corr-key-1")
+	b := doIdempotentRequest(r, http.MethodPost, "/v1/journals/"+j2+"/correct", correctionBody(), "preparer-1", "corr-key-1")
+
+	if a.Code != http.StatusCreated || b.Code != http.StatusCreated {
+		t.Fatalf("expected 201 twice, got %d and %d: %s", a.Code, b.Code, b.Body.String())
+	}
+	if correctionsOf(s, j1) != 1 || correctionsOf(s, j2) != 1 {
+		t.Errorf("expected one correction each, got %d and %d", correctionsOf(s, j1), correctionsOf(s, j2))
+	}
+}
+
+// No key, a blank key or one too long for the correlation id is refused with
+// 400 before anything is written.
+func TestRequestCorrection_KeyRequiredAndBounded(t *testing.T) {
+	long := make([]byte, 201)
+	for i := range long {
+		long[i] = 'k'
+	}
+	for name, send := range map[string]func(r chi.Router, path string) int{
+		"missing": func(r chi.Router, path string) int {
+			return doRequest(r, http.MethodPost, path, correctionBody(), "preparer-1").Code
+		},
+		"blank": func(r chi.Router, path string) int {
+			return doIdempotentRequest(r, http.MethodPost, path, correctionBody(), "preparer-1", "   ").Code
+		},
+		"too long": func(r chi.Router, path string) int {
+			return doIdempotentRequest(r, http.MethodPost, path, correctionBody(), "preparer-1", string(long)).Code
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStubStore()
+			r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
+			journalID := postedJournal(t, r, "corr-1")
+			if code := send(r, "/v1/journals/"+journalID+"/correct"); code != http.StatusBadRequest {
+				t.Errorf("expected 400, got %d", code)
+			}
+			if n := correctionsOf(s, journalID); n != 0 {
+				t.Errorf("a refused request must write nothing, found %d corrections", n)
+			}
+		})
 	}
 }
