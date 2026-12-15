@@ -42,11 +42,17 @@ const (
 	// PermitWithdrawn is an application the entity withdrew before the authority decided it. Final, and reachable
 	// only from APPLIED: a granted permit that is given up is surrendered.
 	PermitWithdrawn PermitStatus = "WITHDRAWN"
+	// PermitPending is an application submitted to the authority and awaiting its decision, with the authority's own
+	// reference. APPLIED is the application still being prepared.
+	PermitPending PermitStatus = "PENDING"
+	// PermitExpired is expiry recorded against the authority's evidence. Final. It is the authority's word: an
+	// ACTIVE permit past its date is only reported as expired, and says so (ExpiryBasis).
+	PermitExpired PermitStatus = "EXPIRED"
 )
 
 // Final reports whether no further change to the permit is allowed.
 func (s PermitStatus) Final() bool {
-	return s == PermitRevoked || s == PermitSurrendered || s == PermitWithdrawn
+	return s == PermitRevoked || s == PermitSurrendered || s == PermitWithdrawn || s == PermitExpired
 }
 
 type Permit struct {
@@ -69,6 +75,8 @@ type Permit struct {
 	StatusReason          string       `json:"status_reason,omitempty"`
 	StatusChangedOn       string       `json:"status_changed_on,omitempty"`
 	StatusChangedBy       string       `json:"status_changed_by,omitempty"`
+	SubmittedOn           string       `json:"submitted_on,omitempty"`
+	SubmissionRef         string       `json:"submission_ref,omitempty"`
 	CreatedBy             string       `json:"created_by"`
 	CreatedAt             time.Time    `json:"created_at"`
 	UpdatedAt             time.Time    `json:"updated_at"`
@@ -78,6 +86,10 @@ type Permit struct {
 	// recorded as granted.
 	EffectiveStatus string `json:"effective_status"`
 	DaysToExpiry    *int   `json:"days_to_expiry,omitempty"`
+	// ExpiryBasis says what an EXPIRED reading rests on: AUTHORITY_EVIDENCE when expiry was recorded against the
+	// authority's evidence, DATE_ONLY when it is only the stored expiry date having passed. A calculation is not the
+	// authority's decision (spec 12.1), so the two are never presented alike.
+	ExpiryBasis string `json:"expiry_basis,omitempty"`
 	// AuthorityVerified is always false: the permit is carried as given and not checked with the authority.
 	AuthorityVerified bool `json:"authority_verified"`
 }
@@ -87,6 +99,11 @@ func (p *Permit) Derive(today string) {
 	p.EffectiveStatus = string(p.Status)
 	p.AuthorityVerified = false
 	p.DaysToExpiry = nil
+	p.ExpiryBasis = ""
+	if p.Status == PermitExpired {
+		p.ExpiryBasis = "AUTHORITY_EVIDENCE"
+		return
+	}
 	if p.Status != PermitActive || p.ExpiresOn == "" {
 		return
 	}
@@ -100,6 +117,7 @@ func (p *Permit) Derive(today string) {
 	switch {
 	case p.ExpiresOn < today:
 		p.EffectiveStatus = "EXPIRED"
+		p.ExpiryBasis = "DATE_ONLY"
 	case p.RenewalAppliedOn != "":
 		p.EffectiveStatus = "RENEWAL_PENDING"
 	}
@@ -245,6 +263,57 @@ type RecordIssueRequest struct {
 	ValidFrom   string `json:"valid_from,omitempty"`
 	ExpiresOn   string `json:"expires_on,omitempty"`
 	EvidenceRef string `json:"evidence_ref"`
+}
+
+// SubmitApplicationRequest moves an application from preparation to the authority: PENDING, with the authority's own
+// reference for it.
+type SubmitApplicationRequest struct {
+	SubmissionRef string `json:"submission_ref"`
+	SubmittedOn   string `json:"submitted_on,omitempty"`
+}
+
+// RecordExpiryRequest records that the authority treats the permit as expired. It rests on the authority's evidence.
+type RecordExpiryRequest struct {
+	ExpiredOn   string `json:"expired_on"`
+	EvidenceRef string `json:"evidence_ref"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+func (r *SubmitApplicationRequest) Validate(today string) error {
+	r.SubmissionRef = strings.TrimSpace(r.SubmissionRef)
+	if r.SubmissionRef == "" {
+		return errors.New("submission_ref is required: the authority's reference for the application")
+	}
+	if r.SubmittedOn == "" {
+		r.SubmittedOn = today
+	}
+	if !isDate(r.SubmittedOn) {
+		return errors.New("submitted_on must be a date (YYYY-MM-DD)")
+	}
+	if r.SubmittedOn > today {
+		return errors.New("submitted_on cannot be in the future")
+	}
+	return nil
+}
+
+func (r *RecordExpiryRequest) Validate(today string) error {
+	r.EvidenceRef, r.Reason = strings.TrimSpace(r.EvidenceRef), strings.TrimSpace(r.Reason)
+	if r.EvidenceRef == "" {
+		return errors.New("evidence_ref is required: expiry is recorded against the authority's evidence, not the date alone")
+	}
+	if r.ExpiredOn == "" {
+		r.ExpiredOn = today
+	}
+	if !isDate(r.ExpiredOn) {
+		return errors.New("expired_on must be a date (YYYY-MM-DD)")
+	}
+	if r.ExpiredOn > today {
+		return errors.New("expired_on cannot be in the future")
+	}
+	if r.Reason == "" {
+		r.Reason = "Expiry recorded against the authority's evidence"
+	}
+	return nil
 }
 
 type RenewalApplicationRequest struct {

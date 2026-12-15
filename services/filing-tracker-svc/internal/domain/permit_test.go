@@ -94,3 +94,54 @@ func TestPermitRequests(t *testing.T) {
 		t.Error("renewal application without a reference")
 	}
 }
+
+func TestSubmitApplicationAndRecordExpiryValidation(t *testing.T) {
+	today := "2026-06-01"
+	s := SubmitApplicationRequest{SubmissionRef: " EA/1 "}
+	if err := s.Validate(today); err != nil || s.SubmissionRef != "EA/1" || s.SubmittedOn != today {
+		t.Fatalf("valid submit: %v %+v", err, s)
+	}
+	for name, r := range map[string]SubmitApplicationRequest{
+		"no authority reference": {SubmittedOn: today},
+		"bad date":               {SubmissionRef: "r", SubmittedOn: "June"},
+		"in the future":          {SubmissionRef: "r", SubmittedOn: "2026-07-01"},
+	} {
+		if r.Validate(today) == nil {
+			t.Errorf("submit %s must be refused", name)
+		}
+	}
+	e := RecordExpiryRequest{EvidenceRef: "notice-1"}
+	if err := e.Validate(today); err != nil || e.ExpiredOn != today || e.Reason == "" {
+		t.Fatalf("valid expiry: %v %+v", err, e)
+	}
+	for name, r := range map[string]RecordExpiryRequest{
+		"no evidence":   {ExpiredOn: today},
+		"in the future": {EvidenceRef: "n", ExpiredOn: "2026-07-01"},
+		"bad date":      {EvidenceRef: "n", ExpiredOn: "June"},
+	} {
+		if r.Validate(today) == nil {
+			t.Errorf("expiry %s must be refused", name)
+		}
+	}
+}
+
+func TestExpiryBasisSaysWhetherExpiryIsTheAuthoritysOrOnlyTheDate(t *testing.T) {
+	past := Permit{Status: PermitActive, ExpiresOn: "2026-01-01"}
+	past.Derive("2026-06-01")
+	if past.EffectiveStatus != "EXPIRED" || past.ExpiryBasis != "DATE_ONLY" {
+		t.Fatalf("an active permit past its date: %+v", past)
+	}
+	recorded := Permit{Status: PermitExpired, ExpiresOn: "2030-01-01"}
+	recorded.Derive("2026-06-01")
+	if recorded.EffectiveStatus != "EXPIRED" || recorded.ExpiryBasis != "AUTHORITY_EVIDENCE" || recorded.DaysToExpiry != nil {
+		t.Fatalf("an authority-recorded expiry: %+v", recorded)
+	}
+	live := Permit{Status: PermitActive, ExpiresOn: "2030-01-01"}
+	live.Derive("2026-06-01")
+	if live.ExpiryBasis != "" {
+		t.Fatalf("a live permit has no expiry basis: %+v", live)
+	}
+	if !PermitExpired.Final() || PermitPending.Final() {
+		t.Fatal("expired is final, pending is not")
+	}
+}

@@ -204,3 +204,41 @@ func TestPermit_WithdrawAndScopeRoutes(t *testing.T) {
 		t.Errorf("denied scope add: %d called=%v", w.Code, f.called)
 	}
 }
+
+func (f *fakePermitStore) SubmitPermitApplication(_ context.Context, _ string, _ domain.SubmitApplicationRequest, _ string, _ store.EventMeta) (*domain.Permit, error) {
+	f.called = append(f.called, "submit")
+	return f.permit, nil
+}
+func (f *fakePermitStore) RecordPermitExpiry(_ context.Context, _ string, _ domain.RecordExpiryRequest, _ string, _ store.EventMeta) (*domain.Permit, error) {
+	f.called = append(f.called, "expiry")
+	return f.permit, nil
+}
+
+func TestPermit_SubmitAndRecordExpiryRoutes(t *testing.T) {
+	f := &fakePermitStore{permit: &domain.Permit{PermitID: "prm-1", LegalEntityID: "le-1", Status: domain.PermitApplied}}
+	az := &recordingAuthz{}
+	h := permitRig(f, az)
+	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/submit", "p1", `{"submission_ref":"EA/1"}`); w.Code != http.StatusOK {
+		t.Fatalf("submit: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/submit", "p1", `{}`); w.Code != http.StatusBadRequest {
+		t.Errorf("submit without the authority's reference: %d, want 400", w.Code)
+	}
+	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/expiry", "p1", `{"evidence_ref":"notice-1"}`); w.Code != http.StatusOK {
+		t.Fatalf("expiry: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/expiry", "p1", `{"reason":"x"}`); w.Code != http.StatusBadRequest {
+		t.Errorf("expiry without the authority's evidence: %d, want 400", w.Code)
+	}
+	want := []string{ActionPermitStatusChange, ActionPermitTerminate}
+	for i, a := range want {
+		if i >= len(az.actions) || az.actions[i] != a {
+			t.Fatalf("actions %v, want %v: recording a final expiry needs the HIGH-risk terminate action", az.actions, want)
+		}
+	}
+	f.called = nil
+	deny := permitRig(f, &recordingAuthz{err: authz.ErrAuthorizationDenied})
+	if w := do(t, deny, http.MethodPost, "/v1/permits/prm-1/expiry", "p1", `{"evidence_ref":"n"}`); w.Code != http.StatusForbidden || len(f.called) != 0 {
+		t.Errorf("denied expiry: %d called=%v", w.Code, f.called)
+	}
+}

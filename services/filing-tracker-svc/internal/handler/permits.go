@@ -53,6 +53,8 @@ func RegisterPermitRoutes(r chi.Router, p *PermitHandler) {
 		r.Post("/{id}/reinstate", p.statusRoute(ActionPermitStatusChange, store.PermitStore.ReinstatePermit))
 		r.Post("/{id}/revoke", p.statusRoute(ActionPermitTerminate, store.PermitStore.RevokePermit))
 		r.Post("/{id}/surrender", p.statusRoute(ActionPermitTerminate, store.PermitStore.SurrenderPermit))
+		r.Post("/{id}/submit", p.Submit)
+		r.Post("/{id}/expiry", p.RecordExpiry)
 		r.Post("/{id}/withdraw", p.statusRoute(ActionPermitStatusChange, store.PermitStore.WithdrawPermit))
 		r.Post("/{id}/scope", p.AddScope)
 		r.Get("/{id}/scope", p.ListScope)
@@ -284,6 +286,50 @@ func (p *PermitHandler) statusRoute(action string, op func(store.PermitStore, co
 		}
 		writeJSON(w, http.StatusOK, got)
 	}
+}
+
+// Submit moves an application to the authority: PERMIT_STATUS_CHANGE.
+func (p *PermitHandler) Submit(w http.ResponseWriter, r *http.Request) {
+	var req domain.SubmitApplicationRequest
+	if !decodePermit(w, r, &req) {
+		return
+	}
+	if err := req.Validate(p.todayStr()); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pm, who, ok := p.guard(w, r, ActionPermitStatusChange)
+	if !ok {
+		return
+	}
+	got, err := p.permits.SubmitPermitApplication(r.Context(), pm.PermitID, req, p.todayStr(), eventMeta(r, who))
+	if err != nil {
+		p.writePermitErr(w, "failed to submit the application", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, got)
+}
+
+// RecordExpiry records expiry against the authority's evidence. It is final, so it needs the HIGH-risk terminate action.
+func (p *PermitHandler) RecordExpiry(w http.ResponseWriter, r *http.Request) {
+	var req domain.RecordExpiryRequest
+	if !decodePermit(w, r, &req) {
+		return
+	}
+	if err := req.Validate(p.todayStr()); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pm, who, ok := p.guard(w, r, ActionPermitTerminate)
+	if !ok {
+		return
+	}
+	got, err := p.permits.RecordPermitExpiry(r.Context(), pm.PermitID, req, p.todayStr(), eventMeta(r, who))
+	if err != nil {
+		p.writePermitErr(w, "failed to record the expiry", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, got)
 }
 
 func (p *PermitHandler) AddScope(w http.ResponseWriter, r *http.Request) {

@@ -334,3 +334,114 @@ func TestPermit_ScopeItemsAreAddedAndEndedNeverEdited(t *testing.T) {
 		t.Fatalf("another tenant adding scope: %v", err)
 	}
 }
+
+func TestPermit_SubmitMovesAnApplicationToPendingAndGrantWorksFromEither(t *testing.T) {
+	pool := freshTestDB(t)
+	s := store.NewPgStore(pool)
+	ctx := middleware.WithTenant(context.Background(), "tenant-a")
+
+	p := newPermit(t, s, ctx, false, "")
+	if p.Status != domain.PermitApplied {
+		t.Fatalf("a new permit is an application in preparation: %+v", p)
+	}
+	pending, err := s.SubmitPermitApplication(ctx, p.PermitID, domain.SubmitApplicationRequest{SubmissionRef: "EA/2026/778", SubmittedOn: "2026-05-20"}, "2026-06-01", pm)
+	if err != nil || pending.Status != domain.PermitPending || pending.SubmissionRef != "EA/2026/778" || pending.SubmittedOn != "2026-05-20" {
+		t.Fatalf("submit: %v %+v", err, pending)
+	}
+	if _, err := s.SubmitPermitApplication(ctx, p.PermitID, domain.SubmitApplicationRequest{SubmissionRef: "again", SubmittedOn: "2026-05-21"}, "2026-06-01", pm); !errors.Is(err, domain.ErrPermitWrongStatus) {
+		t.Fatalf("submitting twice: %v", err)
+	}
+	// a pending application can still take conditions and scope, but is not yet something to renew or suspend
+	if _, err := s.AddPermitCondition(ctx, p.PermitID, domain.AddConditionRequest{Description: "Pre-grant survey"}, "2026-06-01", pm); err != nil {
+		t.Fatalf("condition on a pending application: %v", err)
+	}
+	if _, err := s.SuspendPermit(ctx, p.PermitID, domain.StatusChangeRequest{Reason: "x", EffectiveOn: "2026-06-01"}, "2026-06-01", pm); !errors.Is(err, domain.ErrPermitWrongStatus) {
+		t.Fatalf("suspending an application: %v", err)
+	}
+	granted, err := s.RecordPermitIssue(ctx, p.PermitID, domain.RecordIssueRequest{PermitNo: "EP-1", IssuedOn: "2026-06-01", ValidFrom: "2026-06-01", ExpiresOn: "2031-06-01", EvidenceRef: "doc-1"}, "2026-06-01", pm)
+	if err != nil || granted.Status != domain.PermitActive || granted.SubmissionRef != "EA/2026/778" {
+		t.Fatalf("grant from pending keeps the submission on record: %v %+v", err, granted)
+	}
+
+	// grant straight from APPLIED still works, and either state can be withdrawn
+	direct := newPermit(t, s, ctx, false, "")
+	if _, err := s.RecordPermitIssue(ctx, direct.PermitID, domain.RecordIssueRequest{PermitNo: "EP-2", IssuedOn: "2026-06-01", ValidFrom: "2026-06-01", EvidenceRef: "doc-2"}, "2026-06-01", pm); err != nil {
+		t.Fatalf("grant from APPLIED: %v", err)
+	}
+	a1 := newPermit(t, s, ctx, false, "")
+	if w, err := s.WithdrawPermit(ctx, a1.PermitID, domain.StatusChangeRequest{Reason: "no longer needed", EffectiveOn: "2026-06-01"}, "2026-06-01", pm); err != nil || w.Status != domain.PermitWithdrawn {
+		t.Fatalf("withdraw an application in preparation: %v", err)
+	}
+	a2 := newPermit(t, s, ctx, false, "")
+	if _, err := s.SubmitPermitApplication(ctx, a2.PermitID, domain.SubmitApplicationRequest{SubmissionRef: "R2", SubmittedOn: "2026-06-01"}, "2026-06-01", pm); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := s.WithdrawPermit(ctx, a2.PermitID, domain.StatusChangeRequest{Reason: "withdrawn from the authority", EffectiveOn: "2026-06-01"}, "2026-06-01", pm); err != nil || w.Status != domain.PermitWithdrawn {
+		t.Fatalf("withdraw a pending application: %v", err)
+	}
+	// the database refuses a PENDING row with no authority reference
+	if err := execTenant(t, pool, `UPDATE permits SET status = 'PENDING', submission_ref = NULL WHERE permit_id = '`+newPermit(t, s, ctx, false, "").PermitID+`'`); err == nil {
+		t.Error("database accepted a pending application with no authority reference")
+	}
+}
+
+func TestPermit_ExpiryIsRecordedAgainstTheAuthoritysEvidenceAndIsFinal(t *testing.T) {
+	pool := freshTestDB(t)
+	s := store.NewPgStore(pool)
+	ctx := middleware.WithTenant(context.Background(), "tenant-a")
+	p := newPermit(t, s, ctx, true, "2026-12-31")
+
+	// past its date, the permit is reported as expired, and says that is only the date
+	late, _ := s.GetPermit(ctx, p.PermitID, "2027-01-05")
+	if late.EffectiveStatus != "EXPIRED" || late.Status != domain.PermitActive || late.ExpiryBasis != "DATE_ONLY" {
+		t.Fatalf("date-derived expiry must say it is date only: %+v", late)
+	}
+	// only a granted permit can expire
+	appl := newPermit(t, s, ctx, false, "")
+	if _, err := s.RecordPermitExpiry(ctx, appl.PermitID, domain.RecordExpiryRequest{ExpiredOn: "2027-01-05", EvidenceRef: "e", Reason: "r"}, "2027-01-05", pm); !errors.Is(err, domain.ErrPermitWrongStatus) {
+		t.Fatalf("expiry of an application: %v", err)
+	}
+	exp, err := s.RecordPermitExpiry(ctx, p.PermitID, domain.RecordExpiryRequest{ExpiredOn: "2027-01-02", EvidenceRef: "authority-notice-9", Reason: "Authority notice of lapse"}, "2027-01-05", pm)
+	if err != nil || exp.Status != domain.PermitExpired || exp.EffectiveStatus != "EXPIRED" || exp.ExpiryBasis != "AUTHORITY_EVIDENCE" || exp.StatusChangedBy != "legal-1" {
+		t.Fatalf("record expiry: %v %+v", err, exp)
+	}
+	if ev, _ := s.ListPermitEvidence(ctx, p.PermitID); len(ev) != 2 || ev[1].DocumentRef != "authority-notice-9" || ev[1].LinkVerified {
+		t.Fatalf("the authority's evidence is not on the record as unverified: %+v", ev)
+	}
+	// final: nothing more can be done to it
+	if _, err := s.RenewPermit(ctx, p.PermitID, domain.RenewRequest{NewExpiresOn: "2032-01-01", EvidenceRef: "e"}, "2027-01-06", pm); err == nil {
+		t.Fatal("renewing an expired permit must be refused")
+	}
+	if _, err := s.SuspendPermit(ctx, p.PermitID, domain.StatusChangeRequest{Reason: "x", EffectiveOn: "2027-01-06"}, "2027-01-06", pm); !errors.Is(err, domain.ErrPermitWrongStatus) {
+		t.Fatalf("suspending an expired permit: %v", err)
+	}
+	if _, err := s.RecordPermitExpiry(ctx, p.PermitID, domain.RecordExpiryRequest{ExpiredOn: "2027-01-06", EvidenceRef: "e", Reason: "again"}, "2027-01-06", pm); !errors.Is(err, domain.ErrPermitWrongStatus) {
+		t.Fatalf("recording expiry twice: %v", err)
+	}
+	if _, err := s.AddPermitCondition(ctx, p.PermitID, domain.AddConditionRequest{Description: "x"}, "2027-01-06", pm); !errors.Is(err, domain.ErrPermitWrongStatus) {
+		t.Fatalf("a condition on an expired permit: %v", err)
+	}
+	if err := execTenant(t, pool, `UPDATE permits SET status = 'ACTIVE' WHERE permit_id = '`+p.PermitID+`'`); err == nil {
+		t.Error("database accepted reopening an expired permit")
+	}
+	// an authority can end a permit before its stored date; a permit whose stored date has passed but is not recorded is still ACTIVE
+	early := newPermit(t, s, ctx, true, "2030-01-01")
+	if e, err := s.RecordPermitExpiry(ctx, early.PermitID, domain.RecordExpiryRequest{ExpiredOn: "2027-01-01", EvidenceRef: "n", Reason: "lapsed early"}, "2027-01-05", pm); err != nil || e.Status != domain.PermitExpired {
+		t.Fatalf("an authority-recorded expiry before the stored date: %v", err)
+	}
+	// the EXPIRED filter finds both the authority-recorded and the date-derived ones
+	dateOnly := newPermit(t, s, ctx, true, "2026-06-30")
+	list, _ := s.ListPermits(ctx, store.PermitFilter{LegalEntityID: "le-1", Status: "EXPIRED", Today: "2027-01-05", Limit: 50})
+	ids := map[string]bool{}
+	for _, x := range list {
+		ids[x.PermitID] = true
+	}
+	if !ids[p.PermitID] || !ids[early.PermitID] || !ids[dateOnly.PermitID] || ids[appl.PermitID] {
+		t.Fatalf("EXPIRED filter: %v", ids)
+	}
+	// an expired permit is not an expiry still to watch
+	sum, _ := s.PermitSummary(ctx, "le-1", "2027-01-05")
+	if sum.ExpiringWithin90 != 0 {
+		t.Fatalf("summary: %+v", sum)
+	}
+}

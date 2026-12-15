@@ -46,6 +46,10 @@ type PermitStore interface {
 	AddPermitScopeItem(ctx context.Context, id string, r domain.AddScopeItemRequest, today string, meta EventMeta) (*domain.PermitScopeItem, error)
 	EndPermitScopeItem(ctx context.Context, id, scopeID string, r domain.EndScopeItemRequest, today string, meta EventMeta) (*domain.PermitScopeItem, error)
 	ListPermitScope(ctx context.Context, id string) ([]domain.PermitScopeItem, error)
+	// SubmitPermitApplication moves an APPLIED permit to PENDING: submitted to the authority, with its reference.
+	SubmitPermitApplication(ctx context.Context, id string, r domain.SubmitApplicationRequest, today string, meta EventMeta) (*domain.Permit, error)
+	// RecordPermitExpiry records expiry against the authority's evidence. It is final.
+	RecordPermitExpiry(ctx context.Context, id string, r domain.RecordExpiryRequest, today string, meta EventMeta) (*domain.Permit, error)
 	AddPermitCondition(ctx context.Context, id string, r domain.AddConditionRequest, today string, meta EventMeta) (*domain.PermitCondition, error)
 	MeetPermitCondition(ctx context.Context, id, conditionID string, r domain.MeetConditionRequest, today string, meta EventMeta) (*domain.PermitCondition, error)
 	ListPermitConditions(ctx context.Context, id, today string) ([]domain.PermitCondition, error)
@@ -63,14 +67,15 @@ const permitColumns = `permit_id, tenant_id, legal_entity_id, permit_type, title
 	COALESCE(permit_no,''), COALESCE(TO_CHAR(applied_on,'YYYY-MM-DD'),''), COALESCE(TO_CHAR(issued_on,'YYYY-MM-DD'),''),
 	COALESCE(TO_CHAR(valid_from,'YYYY-MM-DD'),''), COALESCE(TO_CHAR(expires_on,'YYYY-MM-DD'),''),
 	COALESCE(TO_CHAR(renewal_applied_on,'YYYY-MM-DD'),''), COALESCE(renewal_application_ref,''), COALESCE(status_reason,''),
-	COALESCE(TO_CHAR(status_changed_on,'YYYY-MM-DD'),''), COALESCE(status_changed_by,''), created_by, created_at, updated_at`
+	COALESCE(TO_CHAR(status_changed_on,'YYYY-MM-DD'),''), COALESCE(status_changed_by,''),
+	COALESCE(TO_CHAR(submitted_on,'YYYY-MM-DD'),''), COALESCE(submission_ref,''), created_by, created_at, updated_at`
 
 func scanPermit(r pgx.Row, today string) (*domain.Permit, error) {
 	var p domain.Permit
 	var typ, st string
 	if err := r.Scan(&p.PermitID, &p.TenantID, &p.LegalEntityID, &typ, &p.Title, &p.Authority, &p.JurisdictionID, &p.Scope, &st,
 		&p.PermitNo, &p.AppliedOn, &p.IssuedOn, &p.ValidFrom, &p.ExpiresOn, &p.RenewalAppliedOn, &p.RenewalApplicationRef,
-		&p.StatusReason, &p.StatusChangedOn, &p.StatusChangedBy, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		&p.StatusReason, &p.StatusChangedOn, &p.StatusChangedBy, &p.SubmittedOn, &p.SubmissionRef, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return nil, err
 	}
 	p.PermitType, p.Status = domain.PermitType(typ), domain.PermitStatus(st)
@@ -207,7 +212,7 @@ func (s *PgStore) ListPermits(ctx context.Context, f PermitFilter) ([]domain.Per
 	rows, err := tx.Query(ctx, `SELECT `+permitColumns+` FROM permits
 		WHERE tenant_id = $1 AND legal_entity_id = $2 AND ($3 = '' OR permit_type = $3) AND ($4 = '' OR jurisdiction_id = $4)
 		  AND ($5 = '' OR CASE $5
-		        WHEN 'EXPIRED' THEN status = 'ACTIVE' AND expires_on < $6::date
+		        WHEN 'EXPIRED' THEN status = 'EXPIRED' OR (status = 'ACTIVE' AND expires_on < $6::date)
 		        WHEN 'RENEWAL_PENDING' THEN status = 'ACTIVE' AND renewal_applied_on IS NOT NULL AND (expires_on IS NULL OR expires_on >= $6::date)
 		        WHEN 'ACTIVE' THEN status = 'ACTIVE' AND renewal_applied_on IS NULL AND (expires_on IS NULL OR expires_on >= $6::date)
 		        ELSE status = $5 END)
@@ -286,7 +291,7 @@ func (s *PgStore) change(ctx context.Context, id, today string, meta EventMeta,
 
 func (s *PgStore) RecordPermitIssue(ctx context.Context, id string, r domain.RecordIssueRequest, today string, meta EventMeta) (*domain.Permit, error) {
 	return s.change(ctx, id, today, meta, func(ctx context.Context, tx pgx.Tx, p *domain.Permit) (string, map[string]interface{}, error) {
-		if p.Status != domain.PermitApplied {
+		if p.Status != domain.PermitApplied && p.Status != domain.PermitPending {
 			return "", nil, domain.ErrPermitWrongStatus
 		}
 		if _, err := tx.Exec(ctx, `UPDATE permits SET status = 'ACTIVE', permit_no = $3, issued_on = $4::date, valid_from = $5::date,
@@ -367,8 +372,41 @@ func (s *PgStore) SurrenderPermit(ctx context.Context, id string, r domain.Statu
 	return s.statusChange(ctx, id, r, today, meta, domain.PermitSurrendered, []domain.PermitStatus{domain.PermitActive, domain.PermitSuspended}, "permit.surrendered")
 }
 
+func (s *PgStore) SubmitPermitApplication(ctx context.Context, id string, r domain.SubmitApplicationRequest, today string, meta EventMeta) (*domain.Permit, error) {
+	return s.change(ctx, id, today, meta, func(ctx context.Context, tx pgx.Tx, p *domain.Permit) (string, map[string]interface{}, error) {
+		if p.Status != domain.PermitApplied {
+			return "", nil, domain.ErrPermitWrongStatus
+		}
+		if _, err := tx.Exec(ctx, `UPDATE permits SET status = 'PENDING', submitted_on = $3::date, submission_ref = $4, updated_at = now()
+			WHERE permit_id = $1 AND tenant_id = $2`, p.PermitID, p.TenantID, r.SubmittedOn, r.SubmissionRef); err != nil {
+			return "", nil, err
+		}
+		return "permit.submitted", map[string]interface{}{"submission_ref": r.SubmissionRef, "submitted_on": r.SubmittedOn}, nil
+	})
+}
+
+// RecordPermitExpiry records that the authority treats a granted permit as expired. Only a granted permit can expire,
+// and the record needs the authority's evidence: a date passing is reported, but is not the authority's decision.
+func (s *PgStore) RecordPermitExpiry(ctx context.Context, id string, r domain.RecordExpiryRequest, today string, meta EventMeta) (*domain.Permit, error) {
+	return s.change(ctx, id, today, meta, func(ctx context.Context, tx pgx.Tx, p *domain.Permit) (string, map[string]interface{}, error) {
+		if p.Status != domain.PermitActive && p.Status != domain.PermitSuspended {
+			return "", nil, domain.ErrPermitWrongStatus
+		}
+		if _, err := tx.Exec(ctx, `UPDATE permits SET status = 'EXPIRED', status_reason = $3, status_changed_on = $4::date, status_changed_by = $5, updated_at = now()
+			WHERE permit_id = $1 AND tenant_id = $2`, p.PermitID, p.TenantID, r.Reason, r.ExpiredOn, meta.ActorID); err != nil {
+			return "", nil, err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO permit_evidence (evidence_id, tenant_id, permit_id, document_ref, description, added_by)
+			VALUES ($1,$2,$3,$4,'Authority evidence recorded with the expiry',$5)`, "pre-"+uuid.NewString(), p.TenantID, p.PermitID, r.EvidenceRef, meta.ActorID); err != nil {
+			return "", nil, err
+		}
+		return "permit.expired", map[string]interface{}{"expired_on": r.ExpiredOn, "reason": r.Reason, "evidence_ref": r.EvidenceRef,
+			"stored_expires_on": p.ExpiresOn}, nil
+	})
+}
+
 func (s *PgStore) WithdrawPermit(ctx context.Context, id string, r domain.StatusChangeRequest, today string, meta EventMeta) (*domain.Permit, error) {
-	return s.statusChange(ctx, id, r, today, meta, domain.PermitWithdrawn, []domain.PermitStatus{domain.PermitApplied}, "permit.withdrawn")
+	return s.statusChange(ctx, id, r, today, meta, domain.PermitWithdrawn, []domain.PermitStatus{domain.PermitApplied, domain.PermitPending}, "permit.withdrawn")
 }
 
 const scopeColumns = `scope_id, permit_id, kind, value, detail, added_by, added_at, COALESCE(TO_CHAR(ended_on,'YYYY-MM-DD'),''), COALESCE(ended_by,''), COALESCE(end_reason,'')`
