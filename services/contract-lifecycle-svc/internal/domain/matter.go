@@ -36,6 +36,8 @@ func (t MatterType) Valid() bool { return matterTypes[t] }
 type MatterStatus string
 
 const (
+	// MatterIntake is a matter someone has asked legal to take on, not yet accepted.
+	MatterIntake   MatterStatus = "INTAKE"
 	MatterOpen     MatterStatus = "OPEN"
 	MatterActive   MatterStatus = "ACTIVE"
 	MatterSettling MatterStatus = "SETTLING"
@@ -258,6 +260,8 @@ type OpenMatterRequest struct {
 	PrivilegeClass PrivilegeClass `json:"privilege_class,omitempty"`
 	IntakeRef      string         `json:"intake_ref,omitempty"`
 	ContractID     string         `json:"contract_id,omitempty"`
+	// AsIntake opens the matter as an intake request, to be accepted or declined, instead of straight to OPEN.
+	AsIntake bool `json:"as_intake,omitempty"`
 }
 
 type AssignCounselRequest struct {

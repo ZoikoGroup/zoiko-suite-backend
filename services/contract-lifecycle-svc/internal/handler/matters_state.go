@@ -22,6 +22,8 @@ func NewMatterStateHandler(base *MatterHandler, st store.MatterStateStore) *Matt
 }
 
 func RegisterMatterStateRoutes(r chi.Router, h *MatterStateHandler) {
+	r.Post("/v1/legal-matters/{id}/accept-intake", h.reasonRoute(actionMatterOpen, "failed to accept matter intake", store.MatterStateStore.AcceptIntake))
+	r.Post("/v1/legal-matters/{id}/decline-intake", h.reasonRoute(actionMatterClose, "failed to decline matter intake", store.MatterStateStore.DeclineIntake))
 	r.Post("/v1/legal-matters/{id}/pause", h.reasonRoute(actionMatterUpdate, "failed to pause matter", store.MatterStateStore.PauseMatter))
 	r.Post("/v1/legal-matters/{id}/resume", h.reasonRoute(actionMatterUpdate, "failed to resume matter", store.MatterStateStore.ResumeMatter))
 	r.Post("/v1/legal-matters/{id}/archive", h.reasonRoute(actionMatterClose, "failed to archive matter", store.MatterStateStore.ArchiveMatter))

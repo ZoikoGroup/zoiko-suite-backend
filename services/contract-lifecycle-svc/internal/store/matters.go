@@ -150,11 +150,15 @@ func (s *PgStore) OpenMatter(ctx context.Context, m *domain.Matter, a Audit) err
 			return domain.ErrContractNotFound
 		}
 	}
+	status := string(domain.MatterOpen)
+	if m.Status == domain.MatterIntake {
+		status = string(domain.MatterIntake)
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO legal_matters (matter_id, tenant_id, legal_entity_id, matter_type, title, description,
-		forum, jurisdiction, privilege_class, intake_ref, contract_id, opened_by)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),NULLIF($11,''),$12)`,
+		forum, jurisdiction, privilege_class, intake_ref, contract_id, opened_by, status)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),NULLIF($11,''),$12,$13)`,
 		m.MatterID, m.TenantID, m.LegalEntityID, string(m.MatterType), m.Title, m.Description, m.Forum, m.Jurisdiction,
-		string(m.PrivilegeClass), m.IntakeRef, m.ContractID, a.ActorID); err != nil {
+		string(m.PrivilegeClass), m.IntakeRef, m.ContractID, a.ActorID, status); err != nil {
 		return fmt.Errorf("insert matter: %w", err)
 	}
 	got, err := reloadMatter(ctx, tx, m)
@@ -162,7 +166,7 @@ func (s *PgStore) OpenMatter(ctx context.Context, m *domain.Matter, a Audit) err
 		return err
 	}
 	if err := matterEmit(ctx, tx, got, "matter.opened", a, map[string]interface{}{
-		"matter_type": got.MatterType, "privilege_class": got.PrivilegeClass}); err != nil {
+		"matter_type": got.MatterType, "privilege_class": got.PrivilegeClass, "status": got.Status}); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -664,7 +668,7 @@ func (s *PgStore) RecordSettlement(ctx context.Context, matterID string, req dom
 	}
 	// A paused matter is resumed before a settlement is recorded: the settlement moves it to SETTLING, and the
 	// pause records the status it resumes to.
-	if m.Status.Closed() || m.Status == domain.MatterOnHold {
+	if m.Status.Closed() || m.Status == domain.MatterOnHold || m.Status == domain.MatterIntake {
 		return nil, domain.ErrMatterWrongStatus
 	}
 	if _, err := tx.Exec(ctx, `UPDATE legal_matters SET status = 'SETTLING', settlement_ref = $3, settlement_amount = $4,
@@ -693,7 +697,8 @@ func (s *PgStore) CloseMatter(ctx context.Context, matterID string, req domain.C
 	if err != nil {
 		return nil, err
 	}
-	if m.Status.Closed() {
+	// A matter still at intake is accepted or declined, never closed directly.
+	if m.Status.Closed() || m.Status == domain.MatterIntake {
 		return nil, domain.ErrMatterWrongStatus
 	}
 	var open, holds int

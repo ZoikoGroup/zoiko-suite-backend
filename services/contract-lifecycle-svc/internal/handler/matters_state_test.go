@@ -129,3 +129,28 @@ func TestMatterState_ValidationAndErrorMapping(t *testing.T) {
 		t.Errorf("listing the access list as a stranger: %d, want 404", w.Code)
 	}
 }
+
+func TestMatterState_IntakeRoutesNeedTheOpenAndCloseActions(t *testing.T) {
+	ar := &actionRecorder{}
+	h := stateRig(privileged(), &fakeMatterStore{}, &fakeStateStore{}, ar)
+	call(h, "gc", http.MethodPost, "/v1/legal-matters/mtr-1/accept-intake", map[string]string{"reason": "in scope"})
+	call(h, "gc", http.MethodPost, "/v1/legal-matters/mtr-1/decline-intake", map[string]string{"reason": "out of scope"})
+	want := []string{actionMatterOpen, actionMatterClose}
+	for i, a := range want {
+		if i >= len(ar.actions) || ar.actions[i] != a {
+			t.Fatalf("actions %v, want %v", ar.actions, want)
+		}
+	}
+	if w := call(h, "gc", http.MethodPost, "/v1/legal-matters/mtr-1/decline-intake", map[string]string{}); w.Code != http.StatusBadRequest {
+		t.Errorf("declining without a reason: %d, want 400", w.Code)
+	}
+}
+
+func (f *fakeStateStore) AcceptIntake(_ context.Context, id string, _ domain.ReasonRequest, _ store.Audit) (*domain.Matter, error) {
+	f.called = append(f.called, "accept-intake")
+	return &domain.Matter{MatterID: id, Status: domain.MatterOpen}, nil
+}
+func (f *fakeStateStore) DeclineIntake(_ context.Context, id string, _ domain.ReasonRequest, _ store.Audit) (*domain.Matter, error) {
+	f.called = append(f.called, "decline-intake")
+	return &domain.Matter{MatterID: id, Status: domain.MatterClosed}, nil
+}

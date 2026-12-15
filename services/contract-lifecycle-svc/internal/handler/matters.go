@@ -176,6 +176,9 @@ func (m *MatterHandler) Open(w http.ResponseWriter, r *http.Request) {
 	}
 	mt := &domain.Matter{LegalEntityID: req.LegalEntityID, MatterType: req.MatterType, Title: req.Title, Description: req.Description,
 		Forum: req.Forum, Jurisdiction: req.Jurisdiction, PrivilegeClass: req.PrivilegeClass, IntakeRef: req.IntakeRef, ContractID: req.ContractID}
+	if req.AsIntake {
+		mt.Status = domain.MatterIntake
+	}
 	if err := m.ms.OpenMatter(r.Context(), mt, auditOf(r, principalID)); err != nil {
 		if errors.Is(err, domain.ErrContractNotFound) {
 			writeError(w, http.StatusBadRequest, "contract_id does not name a contract of this legal entity")

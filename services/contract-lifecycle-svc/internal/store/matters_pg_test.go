@@ -568,3 +568,66 @@ func TestMatter_ArchivedIsReadOnlyInTheServiceAndTheDatabase(t *testing.T) {
 		t.Fatalf("a hold on a closed, unarchived matter is still allowed: %v", err)
 	}
 }
+
+func TestMatter_IntakeIsAcceptedOrDeclinedAndNothingElseMovesIt(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	a := store.Audit{ActorID: "gc-1"}
+	newIntake := func() *domain.Matter {
+		m := &domain.Matter{LegalEntityID: "le-1", MatterType: domain.MatterType("COMMERCIAL"), Title: "Vendor dispute", PrivilegeClass: domain.PrivilegeStandard, Status: domain.MatterIntake}
+		if err := s.OpenMatter(ctx, m, a); err != nil {
+			t.Fatalf("open as intake: %v", err)
+		}
+		if m.Status != domain.MatterIntake {
+			t.Fatalf("opened as %s, want INTAKE", m.Status)
+		}
+		return m
+	}
+	m := newIntake()
+	if _, err := s.AddIssue(ctx, m.MatterID, domain.AddIssueRequest{Title: "Scope of the claim"}, a); err != nil {
+		t.Fatalf("an intake matter takes issues: %v", err)
+	}
+	if _, err := s.AssignCounsel(ctx, m.MatterID, domain.AssignCounselRequest{Kind: "INTERNAL", DisplayName: "GC", AccessFrom: "2026-01-01"}, a); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetMatter(ctx, m.MatterID); got.Status != domain.MatterIntake {
+		t.Fatalf("assigning counsel took an intake matter to %s; it must stay INTAKE until accepted", got.Status)
+	}
+	if _, err := s.PauseMatter(ctx, m.MatterID, domain.ReasonRequest{Reason: "r"}, a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Errorf("pausing an intake matter: %v", err)
+	}
+	if _, err := s.RecordSettlement(ctx, m.MatterID, domain.RecordSettlementRequest{SettlementRef: "s", SettledOn: "2026-02-01"}, a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Errorf("settling an intake matter: %v", err)
+	}
+	if _, err := s.CloseMatter(ctx, m.MatterID, domain.CloseMatterRequest{CloseBasis: "x"}, 0, a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Errorf("closing an intake matter directly: %v", err)
+	}
+	accepted, err := s.AcceptIntake(ctx, m.MatterID, domain.ReasonRequest{Reason: "in scope for legal"}, a)
+	if err != nil || accepted.Status != domain.MatterOpen {
+		t.Fatalf("accept: %v %+v", err, accepted)
+	}
+	if _, err := s.AcceptIntake(ctx, m.MatterID, domain.ReasonRequest{Reason: "again"}, a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Errorf("accepting twice: %v", err)
+	}
+	if _, err := s.DeclineIntake(ctx, m.MatterID, domain.ReasonRequest{Reason: "late"}, a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Errorf("declining an accepted matter: %v", err)
+	}
+
+	d := newIntake()
+	declined, err := s.DeclineIntake(ctx, d.MatterID, domain.ReasonRequest{Reason: "not a legal matter"}, a)
+	if err != nil || declined.Status != domain.MatterClosed || !strings.Contains(declined.CloseBasis, "not a legal matter") {
+		t.Fatalf("decline: %v %+v", err, declined)
+	}
+	events, err := s.ListMatterEvents(ctx, d.MatterID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for _, e := range events {
+		kinds = append(kinds, e.EventType)
+	}
+	if got := strings.Join(kinds, ","); got != "matter.opened,matter.intake_declined" {
+		t.Errorf("history %q", got)
+	}
+}

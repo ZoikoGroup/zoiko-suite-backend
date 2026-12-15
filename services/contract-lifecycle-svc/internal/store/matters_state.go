@@ -22,11 +22,57 @@ type MatterStateStore interface {
 	ArchiveMatter(ctx context.Context, matterID string, req domain.ReasonRequest, a Audit) (*domain.Matter, error)
 	// UnarchiveMatter returns an ARCHIVED matter to CLOSED.
 	UnarchiveMatter(ctx context.Context, matterID string, req domain.ReasonRequest, a Audit) (*domain.Matter, error)
+	// AcceptIntake moves an INTAKE matter to OPEN.
+	AcceptIntake(ctx context.Context, matterID string, req domain.ReasonRequest, a Audit) (*domain.Matter, error)
+	// DeclineIntake closes an INTAKE matter; the reason is kept as its close basis.
+	DeclineIntake(ctx context.Context, matterID string, req domain.ReasonRequest, a Audit) (*domain.Matter, error)
 	GrantMatterAccess(ctx context.Context, matterID string, req domain.GrantAccessRequest, today string, a Audit) (*domain.AccessGrant, error)
 	RevokeMatterAccess(ctx context.Context, matterID, accessID string, req domain.ReasonRequest, today string, a Audit) (*domain.AccessGrant, error)
 }
 
 var _ MatterStateStore = (*PgStore)(nil)
+
+func (s *PgStore) AcceptIntake(ctx context.Context, matterID string, req domain.ReasonRequest, a Audit) (*domain.Matter, error) {
+	return s.leaveIntake(ctx, matterID, req, a, true)
+}
+
+func (s *PgStore) DeclineIntake(ctx context.Context, matterID string, req domain.ReasonRequest, a Audit) (*domain.Matter, error) {
+	return s.leaveIntake(ctx, matterID, req, a, false)
+}
+
+func (s *PgStore) leaveIntake(ctx context.Context, matterID string, req domain.ReasonRequest, a Audit, accept bool) (*domain.Matter, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	m, err := lockMatter(ctx, tx, matterID)
+	if err != nil {
+		return nil, err
+	}
+	if m.Status != domain.MatterIntake {
+		return nil, domain.ErrMatterWrongStatus
+	}
+	event := "matter.intake_accepted"
+	if accept {
+		_, err = tx.Exec(ctx, `UPDATE legal_matters SET status = 'OPEN', updated_at = now() WHERE matter_id = $1 AND tenant_id = $2`, matterID, m.TenantID)
+	} else {
+		event = "matter.intake_declined"
+		_, err = tx.Exec(ctx, `UPDATE legal_matters SET status = 'CLOSED', closed_by = $3, closed_at = now(), close_basis = $4,
+			updated_at = now() WHERE matter_id = $1 AND tenant_id = $2`, matterID, m.TenantID, a.ActorID, "Declined at intake: "+req.Reason)
+	}
+	if err != nil {
+		return nil, err
+	}
+	got, err := reloadMatter(ctx, tx, m)
+	if err != nil {
+		return nil, err
+	}
+	if err := matterEmit(ctx, tx, got, event, a, map[string]interface{}{"reason": req.Reason}); err != nil {
+		return nil, err
+	}
+	return got, tx.Commit(ctx)
+}
 
 func (s *PgStore) PauseMatter(ctx context.Context, matterID string, req domain.ReasonRequest, a Audit) (*domain.Matter, error) {
 	tx, err := s.beginTenant(ctx)
