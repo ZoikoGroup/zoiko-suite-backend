@@ -227,7 +227,7 @@ func (s *PgStore) UpdateComplianceStatus(ctx context.Context, complianceStatusID
 	}
 
 	if params.ExpectedVersion > 0 && currentVersion != params.ExpectedVersion {
-		return nil, fmt.Errorf("version mismatch: expected %d, got %d", params.ExpectedVersion, currentVersion)
+		return nil, fmt.Errorf("%w: expected %d, got %d", domain.ErrVersionMismatch, params.ExpectedVersion, currentVersion)
 	}
 
 	_, err = tx.Exec(ctx, `

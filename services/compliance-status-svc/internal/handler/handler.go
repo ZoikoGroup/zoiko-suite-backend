@@ -341,6 +341,11 @@ func (h *Handler) UpdateComplianceStatus(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusNotFound, "compliance status not found")
 			return
 		}
+		// A stale expected_version is the caller's conflict, not a server error.
+		if errors.Is(err, domain.ErrVersionMismatch) {
+			writeError(w, http.StatusConflict, "version mismatch: the status changed since it was read; read it again")
+			return
+		}
 		h.logger.Error("update compliance status failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "failed to update compliance status")
 		return
