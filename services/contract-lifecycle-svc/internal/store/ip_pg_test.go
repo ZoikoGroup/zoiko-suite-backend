@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
 	"zoiko.io/contract-lifecycle-svc/internal/store"
 )
@@ -17,6 +19,9 @@ func newIPAsset(t *testing.T, s *store.PgStore, ctx context.Context, status doma
 		a.RegistrationNo, a.RegisteredOn, a.ExpiresOn = "R-1", "2020-01-01", "2030-01-01"
 	case domain.IPPending:
 		a.ApplicationNo = "A-1"
+	}
+	if status == domain.IPRegistered || status == domain.IPPending {
+		a.SourceEvidenceRef = "office-doc-1" // a registration or application is recorded against the office's document
 	}
 	if mod != nil {
 		mod(a)
@@ -37,7 +42,7 @@ func TestIP_RegistrationLifecycleAndDerivedExpiry(t *testing.T) {
 	if a.Status != domain.IPPending || a.RegistryVerified {
 		t.Fatalf("new asset: %+v", a)
 	}
-	reg, err := s.RecordIPRegistration(ctx, a.AssetID, domain.RecordRegistrationRequest{RegistrationNo: "R-9", RegisteredOn: "2025-02-01", ExpiresOn: "2026-01-01"}, "2025-06-01", au)
+	reg, err := s.RecordIPRegistration(ctx, a.AssetID, domain.RecordRegistrationRequest{RegistrationNo: "R-9", RegisteredOn: "2025-02-01", ExpiresOn: "2026-01-01", EvidenceRef: "cert-9"}, "2025-06-01", au)
 	if err != nil || reg.Status != domain.IPRegistered || reg.EffectiveStatus != "REGISTERED" {
 		t.Fatalf("register: %v %+v", err, reg)
 	}
@@ -46,7 +51,7 @@ func TestIP_RegistrationLifecycleAndDerivedExpiry(t *testing.T) {
 	if late.EffectiveStatus != "EXPIRED" || late.Status != domain.IPRegistered {
 		t.Fatalf("after expiry: %+v", late)
 	}
-	if _, err := s.RecordIPRegistration(ctx, a.AssetID, domain.RecordRegistrationRequest{RegistrationNo: "R-10", RegisteredOn: "2025-03-01"}, "2025-06-01", au); !errors.Is(err, domain.ErrIPAssetWrongStatus) {
+	if _, err := s.RecordIPRegistration(ctx, a.AssetID, domain.RecordRegistrationRequest{RegistrationNo: "R-10", RegisteredOn: "2025-03-01", EvidenceRef: "cert-10"}, "2025-06-01", au); !errors.Is(err, domain.ErrIPAssetWrongStatus) {
 		t.Fatalf("registering twice: %v", err)
 	}
 	var n int
@@ -235,7 +240,8 @@ func TestIP_DisposalIsFinal(t *testing.T) {
 	if _, err := s.AddIPLicence(ctx, a.AssetID, domain.AddLicenceRequest{Direction: "OUT", CounterpartyName: "Acme", Territory: "EU", StartsOn: "2026-01-01", EndsOn: "2029-12-31"}, "2026-06-01", au); err != nil {
 		t.Fatal(err)
 	}
-	out, err := s.AssignIPAsset(ctx, a.AssetID, domain.AssignIPAssetRequest{Assignee: "Buyer Ltd", AssignedOn: "2026-06-01", AssignmentRef: "deed-4"}, "2026-06-01", au)
+	inst := executedContract(t, pool, s, ctx)
+	out, err := s.AssignIPAsset(ctx, a.AssetID, domain.AssignIPAssetRequest{Assignee: "Buyer Ltd", AssignedOn: "2026-06-01", ContractID: inst.ContractID, AssignmentRef: "deed-4"}, "2026-06-01", au)
 	if err != nil || out.Status != domain.IPAssignedOut || out.Assignee != "Buyer Ltd" {
 		t.Fatalf("assign: %v %+v", err, out)
 	}
@@ -415,5 +421,139 @@ func TestIP_RegisterFeesFilterAndSkipFinalAssets(t *testing.T) {
 	}
 	if other, _ := s.ListRegisterFees(tenantCtx("tenant-b"), "le-1", "", "2026-06-02"); len(other) != 0 {
 		t.Errorf("tenant-b sees %d of tenant-a's fees", len(other))
+	}
+}
+
+// executedContract makes a contract of le-1 that has been executed: only an executed contract is an instrument.
+func executedContract(t *testing.T, pool *pgxpool.Pool, s *store.PgStore, ctx context.Context) *domain.Contract {
+	t.Helper()
+	c := newContract("le-1", "u")
+	if err := s.CreateContract(ctx, c, store.Audit{ActorID: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	execCommitted(t, pool, "UPDATE contracts SET status = 'EXECUTED', executed_at = now() WHERE contract_id = '"+c.ContractID+"'")
+	return c
+}
+
+// execCommitted runs a statement in tenant-a and commits it. mustExec never commits: it exists to prove refusals.
+func execCommitted(t *testing.T, pool *pgxpool.Pool, sql string) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', 'tenant-a', true)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, sql); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIP_ApplicationAndRegistrationNeedTheOfficesDocument(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "ip-1"}
+
+	// created with a registration number and no document: refused, and nothing is stored
+	bare := &domain.IPAsset{LegalEntityID: "le-1", IPType: "TRADEMARK", Title: "ZOIKO", Status: domain.IPRegistered, RegistrationNo: "R-1", RegisteredOn: "2020-01-01", ExpiresOn: "2030-01-01"}
+	if err := s.CreateIPAsset(ctx, bare, au); !errors.Is(err, domain.ErrIPEvidenceRequired) {
+		t.Fatalf("a registration with no office document: %v", err)
+	}
+	pend := &domain.IPAsset{LegalEntityID: "le-1", IPType: "PATENT", Title: "P", Status: domain.IPPending, ApplicationNo: "A-1"}
+	if err := s.CreateIPAsset(ctx, pend, au); !errors.Is(err, domain.ErrIPEvidenceRequired) {
+		t.Fatalf("an application with no office document: %v", err)
+	}
+	if list, _ := s.ListIPAssets(ctx, store.IPFilter{LegalEntityID: "le-1", Today: "2026-06-01"}); len(list) != 0 {
+		t.Fatalf("a refused creation left %d assets behind", len(list))
+	}
+	// with the document, the asset and its evidence land together, and the link is not shown as verified
+	pend.SourceEvidenceRef = "filing-receipt-7"
+	if err := s.CreateIPAsset(ctx, pend, au); err != nil {
+		t.Fatal(err)
+	}
+	ev, _ := s.ListIPEvidence(ctx, pend.AssetID)
+	if len(ev) != 1 || ev[0].DocumentRef != "filing-receipt-7" || ev[0].LinkVerified {
+		t.Fatalf("the office document is not recorded as unverified evidence: %+v", ev)
+	}
+	// a registration needs a certificate as well; a refused one changes nothing
+	if _, err := s.RecordIPRegistration(ctx, pend.AssetID, domain.RecordRegistrationRequest{RegistrationNo: "R-2", RegisteredOn: "2026-03-01", ExpiresOn: "2036-03-01"}, "2026-06-01", au); !errors.Is(err, domain.ErrIPEvidenceRequired) {
+		t.Fatalf("a registration with no certificate: %v", err)
+	}
+	if got, _ := s.GetIPAsset(ctx, pend.AssetID, "2026-06-01"); got.Status != domain.IPPending || got.RegistrationNo != "" {
+		t.Fatalf("a refused registration changed the asset: %+v", got)
+	}
+	reg, err := s.RecordIPRegistration(ctx, pend.AssetID, domain.RecordRegistrationRequest{RegistrationNo: "R-2", RegisteredOn: "2026-03-01", ExpiresOn: "2036-03-01", EvidenceRef: "cert-2"}, "2026-06-01", au)
+	if err != nil || reg.Status != domain.IPRegistered {
+		t.Fatalf("registration with its certificate: %v %+v", err, reg)
+	}
+	if ev, _ := s.ListIPEvidence(ctx, pend.AssetID); len(ev) != 2 {
+		t.Fatalf("the certificate was not added to the evidence: %+v", ev)
+	}
+	// an asset with no filing needs no document
+	if err := s.CreateIPAsset(ctx, &domain.IPAsset{LegalEntityID: "le-1", IPType: "COPYRIGHT", Title: "Manual", Status: domain.IPUnregistered}, au); err != nil {
+		t.Fatalf("an unregistered asset needs no office document: %v", err)
+	}
+}
+
+func TestIP_AssignmentAndLicenceNeedAnExecutedInstrument(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "ip-1"}
+	a := newIPAsset(t, s, ctx, domain.IPRegistered, nil)
+
+	draft := newContract("le-1", "u")
+	if err := s.CreateContract(ctx, draft, store.Audit{ActorID: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	foreign := newContract("le-other", "u")
+	if err := s.CreateContract(ctx, foreign, store.Audit{ActorID: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	asg := func(id string) domain.AssignIPAssetRequest {
+		return domain.AssignIPAssetRequest{Assignee: "Buyer Ltd", AssignedOn: "2026-06-01", ContractID: id}
+	}
+	if _, err := s.AssignIPAsset(ctx, a.AssetID, asg(draft.ContractID), "2026-06-01", au); !errors.Is(err, domain.ErrIPInstrumentNotExecuted) {
+		t.Fatalf("assignment on a contract that was only drafted: %v", err)
+	}
+	if _, err := s.AssignIPAsset(ctx, a.AssetID, asg(foreign.ContractID), "2026-06-01", au); !errors.Is(err, domain.ErrContractNotFound) {
+		t.Fatalf("assignment on another entity's contract: %v", err)
+	}
+	if _, err := s.AssignIPAsset(ctx, a.AssetID, asg("ctr-nope"), "2026-06-01", au); !errors.Is(err, domain.ErrContractNotFound) {
+		t.Fatalf("assignment on a contract that does not exist: %v", err)
+	}
+	if got, _ := s.GetIPAsset(ctx, a.AssetID, "2026-06-01"); got.Status != domain.IPRegistered || got.Assignee != "" {
+		t.Fatalf("a refused assignment changed the owner: %+v", got)
+	}
+
+	// a licence may name no contract, but if it names one the contract must have been executed
+	lic := domain.AddLicenceRequest{Direction: "OUT", CounterpartyName: "Beta", Territory: "EU", StartsOn: "2026-01-01", EndsOn: "2029-12-31"}
+	if _, err := s.AddIPLicence(ctx, a.AssetID, lic, "2026-06-01", au); err != nil {
+		t.Fatalf("a licence with no contract is allowed: %v", err)
+	}
+	lic.Territory, lic.ContractID = "US", draft.ContractID
+	if _, err := s.AddIPLicence(ctx, a.AssetID, lic, "2026-06-01", au); !errors.Is(err, domain.ErrIPInstrumentNotExecuted) {
+		t.Fatalf("a licence on a drafted contract: %v", err)
+	}
+	inst := executedContract(t, pool, s, ctx)
+	lic.ContractID = inst.ContractID
+	if _, err := s.AddIPLicence(ctx, a.AssetID, lic, "2026-06-01", au); err != nil {
+		t.Fatalf("a licence on an executed contract: %v", err)
+	}
+
+	out, err := s.AssignIPAsset(ctx, a.AssetID, asg(inst.ContractID), "2026-06-01", au)
+	if err != nil || out.Status != domain.IPAssignedOut || out.AssignmentContractID != inst.ContractID {
+		t.Fatalf("assignment on the executed contract: %v %+v", err, out)
+	}
+	evs, _ := s.ListIPEvents(ctx, a.AssetID)
+	if last := evs[len(evs)-1]; last.EventType != "ip.assigned_out" || last.Detail["contract_id"] != inst.ContractID {
+		t.Errorf("the instrument is not in the history: %+v", last)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -55,14 +56,14 @@ const ipAssetColumns = `asset_id, tenant_id, legal_entity_id, ip_type, title, de
 	COALESCE(application_no,''), COALESCE(TO_CHAR(filed_on,'YYYY-MM-DD'),''), COALESCE(registration_no,''),
 	COALESCE(TO_CHAR(registered_on,'YYYY-MM-DD'),''), COALESCE(TO_CHAR(expires_on,'YYYY-MM-DD'),''),
 	COALESCE(TO_CHAR(abandoned_on,'YYYY-MM-DD'),''), COALESCE(abandon_reason,''), COALESCE(assignee,''),
-	COALESCE(TO_CHAR(assigned_on,'YYYY-MM-DD'),''), COALESCE(assignment_ref,''), created_by, created_at, updated_at`
+	COALESCE(TO_CHAR(assigned_on,'YYYY-MM-DD'),''), COALESCE(assignment_ref,''), COALESCE(assignment_contract_id,''), created_by, created_at, updated_at`
 
 func scanIPAsset(r pgx.Row, today string) (*domain.IPAsset, error) {
 	var a domain.IPAsset
 	var typ, st string
 	if err := r.Scan(&a.AssetID, &a.TenantID, &a.LegalEntityID, &typ, &a.Title, &a.Description, &a.Jurisdiction, &st,
 		&a.ApplicationNo, &a.FiledOn, &a.RegistrationNo, &a.RegisteredOn, &a.ExpiresOn, &a.AbandonedOn, &a.AbandonReason,
-		&a.Assignee, &a.AssignedOn, &a.AssignmentRef, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		&a.Assignee, &a.AssignedOn, &a.AssignmentRef, &a.AssignmentContractID, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt); err != nil {
 		return nil, err
 	}
 	a.IPType, a.Status = domain.IPType(typ), domain.IPStatus(st)
@@ -111,12 +112,42 @@ func ipEmit(ctx context.Context, tx pgx.Tx, a *domain.IPAsset, eventType string,
 	return nil
 }
 
+// requireExecutedContract confirms a contract of this entity exists and has been executed. An instrument that was
+// only drafted, reviewed or approved is not an executed instrument.
+func requireExecutedContract(ctx context.Context, tx pgx.Tx, a *domain.IPAsset, contractID string) error {
+	var executed bool
+	err := tx.QueryRow(ctx, `SELECT executed_at IS NOT NULL FROM contracts WHERE contract_id = $1 AND tenant_id = $2 AND legal_entity_id = $3`,
+		contractID, a.TenantID, a.LegalEntityID).Scan(&executed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.ErrContractNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if !executed {
+		return domain.ErrIPInstrumentNotExecuted
+	}
+	return nil
+}
+
+// insertSourceEvidence records the office document an application or registration rests on, unverified, in the
+// transaction of the change itself.
+func insertSourceEvidence(ctx context.Context, tx pgx.Tx, a *domain.IPAsset, ref, description string, au Audit) error {
+	_, err := tx.Exec(ctx, `INSERT INTO ip_evidence (evidence_id, tenant_id, asset_id, document_ref, description, added_by) VALUES ($1,$2,$3,$4,$5,$6)`,
+		"ipe-"+uuid.NewString(), a.TenantID, a.AssetID, ref, description, au.ActorID)
+	return err
+}
+
 func (s *PgStore) CreateIPAsset(ctx context.Context, a *domain.IPAsset, au Audit) error {
 	tx, err := s.beginTenant(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// An application or a registration is recorded against the office's own document, never on a bare number.
+	if (a.ApplicationNo != "" || a.RegistrationNo != "") && strings.TrimSpace(a.SourceEvidenceRef) == "" {
+		return domain.ErrIPEvidenceRequired
+	}
 	a.AssetID, a.TenantID = "ipa-"+uuid.NewString(), middleware.GetTenantID(ctx)
 	if _, err := tx.Exec(ctx, `INSERT INTO ip_assets (asset_id, tenant_id, legal_entity_id, ip_type, title, description, jurisdiction, status,
 		application_no, filed_on, registration_no, registered_on, expires_on, created_by)
@@ -124,6 +155,11 @@ func (s *PgStore) CreateIPAsset(ctx context.Context, a *domain.IPAsset, au Audit
 		a.AssetID, a.TenantID, a.LegalEntityID, string(a.IPType), a.Title, a.Description, a.Jurisdiction, string(a.Status),
 		a.ApplicationNo, a.FiledOn, a.RegistrationNo, a.RegisteredOn, a.ExpiresOn, au.ActorID); err != nil {
 		return fmt.Errorf("insert ip asset: %w", err)
+	}
+	if strings.TrimSpace(a.SourceEvidenceRef) != "" {
+		if err := insertSourceEvidence(ctx, tx, a, strings.TrimSpace(a.SourceEvidenceRef), "Office document recorded with the application or registration", au); err != nil {
+			return err
+		}
 	}
 	got, err := reloadIPAsset(ctx, tx, a, todayUTC())
 	if err != nil {
@@ -221,6 +257,12 @@ func (s *PgStore) RecordIPRegistration(ctx context.Context, id string, r domain.
 	if a.Status != domain.IPPending && a.Status != domain.IPUnregistered {
 		return nil, domain.ErrIPAssetWrongStatus
 	}
+	if strings.TrimSpace(r.EvidenceRef) == "" {
+		return nil, domain.ErrIPEvidenceRequired
+	}
+	if err := insertSourceEvidence(ctx, tx, a, strings.TrimSpace(r.EvidenceRef), "Registration document recorded with the registration", au); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE ip_assets SET status = 'REGISTERED', registration_no = $3, registered_on = $4::date,
 		expires_on = NULLIF($5,'')::date, updated_at = now() WHERE asset_id = $1 AND tenant_id = $2`,
 		id, a.TenantID, r.RegistrationNo, r.RegisteredOn, r.ExpiresOn); err != nil {
@@ -231,7 +273,7 @@ func (s *PgStore) RecordIPRegistration(ctx context.Context, id string, r domain.
 		return nil, err
 	}
 	if err := ipEmit(ctx, tx, got, "ip.registered", au, map[string]interface{}{"from": a.Status, "registration_no": r.RegistrationNo,
-		"registered_on": r.RegisteredOn, "expires_on": r.ExpiresOn}); err != nil {
+		"registered_on": r.RegisteredOn, "expires_on": r.ExpiresOn, "evidence_ref": r.EvidenceRef}); err != nil {
 		return nil, err
 	}
 	return got, tx.Commit(ctx)
@@ -413,14 +455,11 @@ func (s *PgStore) AddIPLicence(ctx context.Context, id string, r domain.AddLicen
 	if a.Status.Final() {
 		return nil, domain.ErrIPAssetWrongStatus
 	}
+	// A licence that names a contract names an executed one. A licence with no contract is allowed: the spec says
+	// "where applicable".
 	if r.ContractID != "" {
-		var n int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM contracts WHERE contract_id = $1 AND tenant_id = $2 AND legal_entity_id = $3`,
-			r.ContractID, a.TenantID, a.LegalEntityID).Scan(&n); err != nil {
+		if err := requireExecutedContract(ctx, tx, a, r.ContractID); err != nil {
 			return nil, err
-		}
-		if n == 0 {
-			return nil, domain.ErrContractNotFound
 		}
 	}
 	if err := r.CheckAgainstAssetExpiry(a.ExpiresOn); err != nil {
@@ -536,11 +575,15 @@ func (s *PgStore) AssignIPAsset(ctx context.Context, id string, r domain.AssignI
 	if a.Status.Final() {
 		return nil, domain.ErrIPAssetWrongStatus
 	}
+	// The assignment needs its executed instrument (spec T35).
+	if err := requireExecutedContract(ctx, tx, a, r.ContractID); err != nil {
+		return nil, err
+	}
 	var live int
 	_ = tx.QueryRow(ctx, `SELECT count(*) FROM ip_licences WHERE asset_id = $1 AND tenant_id = $2 AND terminated_on IS NULL
 		AND (ends_on IS NULL OR ends_on >= $3::date)`, id, a.TenantID, today).Scan(&live)
-	if _, err := tx.Exec(ctx, `UPDATE ip_assets SET status = 'ASSIGNED_OUT', assignee = $3, assigned_on = $4::date, assignment_ref = $5, updated_at = now()
-		WHERE asset_id = $1 AND tenant_id = $2`, id, a.TenantID, r.Assignee, r.AssignedOn, r.AssignmentRef); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE ip_assets SET status = 'ASSIGNED_OUT', assignee = $3, assigned_on = $4::date, assignment_ref = $5, assignment_contract_id = $6, updated_at = now()
+		WHERE asset_id = $1 AND tenant_id = $2`, id, a.TenantID, r.Assignee, r.AssignedOn, r.AssignmentRef, r.ContractID); err != nil {
 		return nil, err
 	}
 	got, err := reloadIPAsset(ctx, tx, a, today)
@@ -549,7 +592,7 @@ func (s *PgStore) AssignIPAsset(ctx context.Context, id string, r domain.AssignI
 	}
 	// Licences are left as they are: they may run with the asset. The count is recorded so it is not a surprise.
 	if err := ipEmit(ctx, tx, got, "ip.assigned_out", au, map[string]interface{}{"from": a.Status, "assignee": r.Assignee,
-		"assigned_on": r.AssignedOn, "assignment_ref": r.AssignmentRef, "licences_not_ended": live}); err != nil {
+		"assigned_on": r.AssignedOn, "assignment_ref": r.AssignmentRef, "contract_id": r.ContractID, "licences_not_ended": live}); err != nil {
 		return nil, err
 	}
 	return got, tx.Commit(ctx)

@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,8 +70,8 @@ func TestIP_CreateInfersStatusFromWhatIsGiven(t *testing.T) {
 		want domain.IPStatus
 	}{
 		{"nothing filed", domain.CreateIPAssetRequest{LegalEntityID: "le", IPType: "COPYRIGHT", Title: "Manual"}, domain.IPUnregistered},
-		{"application only", domain.CreateIPAssetRequest{LegalEntityID: "le", IPType: "PATENT", Title: "P", ApplicationNo: "A1"}, domain.IPPending},
-		{"registered", domain.CreateIPAssetRequest{LegalEntityID: "le", IPType: "TRADEMARK", Title: "T", RegistrationNo: "R1", RegisteredOn: "2025-01-01"}, domain.IPRegistered},
+		{"application only", domain.CreateIPAssetRequest{LegalEntityID: "le", IPType: "PATENT", Title: "P", ApplicationNo: "A1", EvidenceRef: "doc"}, domain.IPPending},
+		{"registered", domain.CreateIPAssetRequest{LegalEntityID: "le", IPType: "TRADEMARK", Title: "T", RegistrationNo: "R1", RegisteredOn: "2025-01-01", EvidenceRef: "doc"}, domain.IPRegistered},
 	}
 	for _, c := range cases {
 		f := &fakeIPStore{}
@@ -82,6 +83,16 @@ func TestIP_CreateInfersStatusFromWhatIsGiven(t *testing.T) {
 	f := &fakeIPStore{}
 	if w := call(ipRig(f, nil), "ip-1", http.MethodPost, "/v1/ip-assets", domain.CreateIPAssetRequest{LegalEntityID: "le", IPType: "PATENT", Title: "x", RegistrationNo: "R"}); w.Code != http.StatusBadRequest || f.created != nil {
 		t.Errorf("a registration number with no date was accepted: %d", w.Code)
+	}
+	for name, body := range map[string]domain.CreateIPAssetRequest{
+		"registration without the office document": {LegalEntityID: "le", IPType: "TRADEMARK", Title: "T", RegistrationNo: "R1", RegisteredOn: "2025-01-01"},
+		"application without the office document":  {LegalEntityID: "le", IPType: "PATENT", Title: "P", ApplicationNo: "A1"},
+	} {
+		f := &fakeIPStore{}
+		w := call(ipRig(f, nil), "ip-1", http.MethodPost, "/v1/ip-assets", body)
+		if w.Code != http.StatusBadRequest || f.created != nil || !strings.Contains(w.Body.String(), "evidence") {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body.String())
+		}
 	}
 }
 
@@ -95,7 +106,7 @@ func TestIP_PermissionsAndPrincipal(t *testing.T) {
 	} {
 		body := interface{}(nil)
 		if c.method == http.MethodPost {
-			body = domain.AssignIPAssetRequest{Assignee: "x", AssignedOn: "2026-01-01", AssignmentRef: "d"}
+			body = domain.AssignIPAssetRequest{Assignee: "x", AssignedOn: "2026-01-01", ContractID: "ctr-1"}
 		}
 		if w := call(deny, "ip-1", c.method, c.path, body); w.Code != http.StatusForbidden {
 			t.Errorf("%s %s denied: %d", c.method, c.path, w.Code)
@@ -114,9 +125,9 @@ func TestIP_PermissionsAndPrincipal(t *testing.T) {
 		t.Errorf("authorization down must fail closed: %d", w.Code)
 	}
 	if w := call(ipRig(f, nil), "ip-1", http.MethodPost, "/v1/ip-assets/ipa-1/assign", domain.AssignIPAssetRequest{Assignee: "x"}); w.Code != http.StatusBadRequest || f.disposed {
-		t.Errorf("assignment without the deed reference: %d", w.Code)
+		t.Errorf("assignment without an executed instrument named: %d", w.Code)
 	}
-	if w := call(ipRig(f, nil), "ip-1", http.MethodPost, "/v1/ip-assets/ipa-1/assign", domain.AssignIPAssetRequest{Assignee: "x", AssignedOn: "2026-01-01", AssignmentRef: "d"}); w.Code != http.StatusOK || !f.disposed {
+	if w := call(ipRig(f, nil), "ip-1", http.MethodPost, "/v1/ip-assets/ipa-1/assign", domain.AssignIPAssetRequest{Assignee: "x", AssignedOn: "2026-01-01", ContractID: "ctr-1"}); w.Code != http.StatusOK || !f.disposed {
 		t.Errorf("valid assignment: %d", w.Code)
 	}
 }

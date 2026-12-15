@@ -23,8 +23,12 @@ var (
 	ErrIPExclusiveConflict = errors.New("an exclusive outbound licence cannot overlap another outbound licence for the same territory")
 	// ErrIPLicenceBeyondExpiry refuses a licence that would outlive the asset it licenses.
 	ErrIPLicenceBeyondExpiry = errors.New("a licence cannot outlive its asset: it must end on or before the asset expiry date")
-	ErrIPExpiryNotExtended   = errors.New("a renewal must move the expiry date later")
-	ErrIPRenewalNeedsExpiry  = errors.New("renewal deadline: new_expires_on is required")
+	// ErrIPEvidenceRequired: an application or registration is recorded against the office's own document (LEG-CTRL-023).
+	ErrIPEvidenceRequired = errors.New("an application or registration needs its source evidence from the office: evidence_ref is required")
+	// ErrIPInstrumentNotExecuted: an assignment or licence that names a contract needs one that has been executed.
+	ErrIPInstrumentNotExecuted = errors.New("the contract named as the instrument has not been executed")
+	ErrIPExpiryNotExtended     = errors.New("a renewal must move the expiry date later")
+	ErrIPRenewalNeedsExpiry    = errors.New("renewal deadline: new_expires_on is required")
 )
 
 type IPType string
@@ -48,27 +52,33 @@ const (
 func (s IPStatus) Final() bool { return s == IPAbandoned || s == IPAssignedOut }
 
 type IPAsset struct {
-	AssetID        string    `json:"asset_id"`
-	TenantID       string    `json:"tenant_id"`
-	LegalEntityID  string    `json:"legal_entity_id"`
-	IPType         IPType    `json:"ip_type"`
-	Title          string    `json:"title"`
-	Description    string    `json:"description,omitempty"`
-	Jurisdiction   string    `json:"jurisdiction,omitempty"`
-	Status         IPStatus  `json:"status"`
-	ApplicationNo  string    `json:"application_no,omitempty"`
-	FiledOn        string    `json:"filed_on,omitempty"`
-	RegistrationNo string    `json:"registration_no,omitempty"`
-	RegisteredOn   string    `json:"registered_on,omitempty"`
-	ExpiresOn      string    `json:"expires_on,omitempty"`
-	AbandonedOn    string    `json:"abandoned_on,omitempty"`
-	AbandonReason  string    `json:"abandon_reason,omitempty"`
-	Assignee       string    `json:"assignee,omitempty"`
-	AssignedOn     string    `json:"assigned_on,omitempty"`
-	AssignmentRef  string    `json:"assignment_ref,omitempty"`
-	CreatedBy      string    `json:"created_by"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	AssetID        string   `json:"asset_id"`
+	TenantID       string   `json:"tenant_id"`
+	LegalEntityID  string   `json:"legal_entity_id"`
+	IPType         IPType   `json:"ip_type"`
+	Title          string   `json:"title"`
+	Description    string   `json:"description,omitempty"`
+	Jurisdiction   string   `json:"jurisdiction,omitempty"`
+	Status         IPStatus `json:"status"`
+	ApplicationNo  string   `json:"application_no,omitempty"`
+	FiledOn        string   `json:"filed_on,omitempty"`
+	RegistrationNo string   `json:"registration_no,omitempty"`
+	RegisteredOn   string   `json:"registered_on,omitempty"`
+	ExpiresOn      string   `json:"expires_on,omitempty"`
+	AbandonedOn    string   `json:"abandoned_on,omitempty"`
+	AbandonReason  string   `json:"abandon_reason,omitempty"`
+	Assignee       string   `json:"assignee,omitempty"`
+	AssignedOn     string   `json:"assigned_on,omitempty"`
+	AssignmentRef  string   `json:"assignment_ref,omitempty"`
+	// AssignmentContractID is the executed contract that is the assignment instrument. Empty on an asset assigned
+	// before it was required.
+	AssignmentContractID string `json:"assignment_contract_id,omitempty"`
+	// SourceEvidenceRef is the office document for an application or registration given at creation. It is stored as
+	// evidence in the same transaction and is not part of the asset itself.
+	SourceEvidenceRef string    `json:"-"`
+	CreatedBy         string    `json:"created_by"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 
 	// Derived on read, never stored.
 	EffectiveStatus string `json:"effective_status"`
@@ -216,6 +226,8 @@ type CreateIPAssetRequest struct {
 	RegistrationNo string `json:"registration_no,omitempty"`
 	RegisteredOn   string `json:"registered_on,omitempty"`
 	ExpiresOn      string `json:"expires_on,omitempty"`
+	// EvidenceRef is the office document for the application or registration given. Required with either.
+	EvidenceRef string `json:"evidence_ref,omitempty"`
 }
 
 // InitialStatus is REGISTERED when registration details are given, PENDING when only an application is, and
@@ -234,6 +246,8 @@ type RecordRegistrationRequest struct {
 	RegistrationNo string `json:"registration_no"`
 	RegisteredOn   string `json:"registered_on"`
 	ExpiresOn      string `json:"expires_on,omitempty"`
+	// EvidenceRef is the registration certificate or office notice. Required: a registration is not recorded on a bare number.
+	EvidenceRef string `json:"evidence_ref"`
 }
 
 type AddIPDeadlineRequest struct {
@@ -267,9 +281,12 @@ type TerminateLicenceRequest struct {
 }
 
 type AssignIPAssetRequest struct {
-	Assignee      string `json:"assignee"`
-	AssignedOn    string `json:"assigned_on"`
-	AssignmentRef string `json:"assignment_ref"`
+	Assignee   string `json:"assignee"`
+	AssignedOn string `json:"assigned_on"`
+	// ContractID is the executed contract that is the assignment instrument. Required (spec T35).
+	ContractID string `json:"contract_id"`
+	// AssignmentRef optionally identifies the deed within it.
+	AssignmentRef string `json:"assignment_ref,omitempty"`
 }
 
 type AbandonIPAssetRequest struct {
@@ -310,6 +327,10 @@ func (r *CreateIPAssetRequest) Validate() error {
 	if r.ExpiresOn != "" && r.RegistrationNo == "" {
 		return errors.New("expires_on applies to a registered asset: give the registration details too")
 	}
+	r.EvidenceRef = strings.TrimSpace(r.EvidenceRef)
+	if (r.ApplicationNo != "" || r.RegistrationNo != "") && r.EvidenceRef == "" {
+		return ErrIPEvidenceRequired
+	}
 	return nil
 }
 
@@ -324,6 +345,10 @@ func (r *RecordRegistrationRequest) Validate() error {
 		return errors.New("expires_on must be a date (YYYY-MM-DD)")
 	case r.ExpiresOn != "" && r.ExpiresOn < r.RegisteredOn:
 		return errors.New("expires_on cannot be before registered_on")
+	}
+	r.EvidenceRef = strings.TrimSpace(r.EvidenceRef)
+	if r.EvidenceRef == "" {
+		return ErrIPEvidenceRequired
 	}
 	return nil
 }
@@ -400,9 +425,9 @@ func (r *TerminateLicenceRequest) Validate(today string) error {
 }
 
 func (r *AssignIPAssetRequest) Validate() error {
-	r.Assignee, r.AssignmentRef = strings.TrimSpace(r.Assignee), strings.TrimSpace(r.AssignmentRef)
-	if r.Assignee == "" || r.AssignmentRef == "" {
-		return errors.New("assignee and assignment_ref are required (the assignment deed)")
+	r.Assignee, r.AssignmentRef, r.ContractID = strings.TrimSpace(r.Assignee), strings.TrimSpace(r.AssignmentRef), strings.TrimSpace(r.ContractID)
+	if r.Assignee == "" || r.ContractID == "" {
+		return errors.New("assignee and contract_id are required: an assignment needs its executed instrument")
 	}
 	if !isDate(r.AssignedOn) {
 		return errors.New("assigned_on must be a date (YYYY-MM-DD)")

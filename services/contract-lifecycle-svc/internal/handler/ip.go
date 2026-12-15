@@ -64,6 +64,10 @@ func (p *IPHandler) writeIPErr(w http.ResponseWriter, what string, err error) {
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, domain.ErrIPExclusiveConflict):
 		writeCoded(w, http.StatusConflict, "exclusive_conflict", err.Error())
+	case errors.Is(err, domain.ErrIPEvidenceRequired):
+		writeCoded(w, http.StatusBadRequest, "evidence_required", err.Error())
+	case errors.Is(err, domain.ErrIPInstrumentNotExecuted):
+		writeCoded(w, http.StatusUnprocessableEntity, "instrument_not_executed", err.Error())
 	case errors.Is(err, domain.ErrIPLicenceBeyondExpiry):
 		writeCoded(w, http.StatusUnprocessableEntity, "licence_beyond_expiry", err.Error())
 	case errors.Is(err, domain.ErrIPExpiryNotExtended), errors.Is(err, domain.ErrIPRenewalNeedsExpiry):
@@ -112,7 +116,8 @@ func (p *IPHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	a := &domain.IPAsset{LegalEntityID: req.LegalEntityID, IPType: req.IPType, Title: req.Title, Description: req.Description,
 		Jurisdiction: req.Jurisdiction, Status: req.InitialStatus(), ApplicationNo: req.ApplicationNo, FiledOn: req.FiledOn,
-		RegistrationNo: req.RegistrationNo, RegisteredOn: req.RegisteredOn, ExpiresOn: req.ExpiresOn}
+		RegistrationNo: req.RegistrationNo, RegisteredOn: req.RegisteredOn, ExpiresOn: req.ExpiresOn,
+		SourceEvidenceRef: req.EvidenceRef}
 	if err := p.ips.CreateIPAsset(r.Context(), a, auditOf(r, principalID)); err != nil {
 		p.writeIPErr(w, "failed to add IP asset", err)
 		return

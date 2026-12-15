@@ -79,7 +79,7 @@ func TestCreateIPAssetRequest(t *testing.T) {
 		t.Error("application only should be PENDING")
 	}
 	reg := ok(base)
-	reg.RegistrationNo, reg.RegisteredOn, reg.ExpiresOn = "R-1", "2025-01-01", "2035-01-01"
+	reg.RegistrationNo, reg.RegisteredOn, reg.ExpiresOn, reg.EvidenceRef = "R-1", "2025-01-01", "2035-01-01", "cert-1"
 	if err := reg.Validate(); err != nil || reg.InitialStatus() != IPRegistered {
 		t.Errorf("registered: %v", err)
 	}
