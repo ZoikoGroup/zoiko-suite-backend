@@ -104,7 +104,9 @@ func main() {
 
 	handler.RegisterRoutes(r, h)
 	// LEG-03 share / ownership register, served by this service beside the corporate actions.
-	handler.RegisterShareRegisterRoutes(r, handler.NewShareRegister(h, pgStore))
+	shareH := handler.NewShareRegister(h, pgStore)
+	handler.RegisterShareRegisterRoutes(r, shareH)
+	handler.RegisterBeneficialOwnerRoutes(r, handler.NewBeneficialOwner(shareH, pgStore))
 	// LEG-02 director / officer register.
 	handler.RegisterOfficerRegisterRoutes(r, handler.NewOfficerRegister(h, pgStore))
 
