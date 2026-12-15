@@ -13,6 +13,7 @@ import (
 	"zoiko.io/corporate-actions-svc/internal/authz"
 	"zoiko.io/corporate-actions-svc/internal/boardresolutions"
 	"zoiko.io/corporate-actions-svc/internal/domain"
+	"zoiko.io/corporate-actions-svc/internal/events"
 	"zoiko.io/corporate-actions-svc/internal/store"
 )
 
@@ -25,6 +26,7 @@ type fakeShares struct {
 	effectE  error
 	snapE    error
 	txn      *domain.ShareTransaction
+	snaps    []domain.OwnershipSnapshot
 }
 
 func (f *fakeShares) CreateShareTransaction(_ context.Context, t *domain.ShareTransaction) error {
@@ -46,6 +48,9 @@ func (f *fakeShares) EffectShareTransaction(_ context.Context, _, _ string) (*do
 }
 func (f *fakeShares) CertifySnapshot(_ context.Context, _, _, _ string) (*domain.OwnershipSnapshot, error) {
 	return nil, f.snapE
+}
+func (f *fakeShares) ListSnapshots(_ context.Context, _ string) ([]domain.OwnershipSnapshot, error) {
+	return f.snaps, nil
 }
 func (f *fakeShares) CapTable(_ context.Context, entity, asOf string) (*domain.CapTable, error) {
 	return &domain.CapTable{LegalEntityID: entity, AsOf: asOf, HolderIdentity: "UNVERIFIED", Classes: []domain.ClassCapTable{
@@ -253,4 +258,36 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+type recordingPublisher struct{ events []events.PublishParams }
+
+func (p *recordingPublisher) Publish(_ context.Context, e events.PublishParams) error {
+	p.events = append(p.events, e)
+	return nil
+}
+
+func TestEffectShareTransaction_AnnouncesTheSnapshotsItMadeStale(t *testing.T) {
+	txn := &domain.ShareTransaction{TxnID: "stx-1", LegalEntityID: "le-1", TxnType: domain.ShareTxnIssue, EffectiveDate: "2026-03-01", Status: domain.ShareTxnEffective}
+	fs := &fakeShares{txn: txn, snaps: []domain.OwnershipSnapshot{
+		{SnapshotID: "ows-stale", LegalEntityID: "le-1", AsOf: "2026-06-30", Current: false, Drift: []string{"ORD: 350 issued when certified, 400 now"}},
+		{SnapshotID: "ows-current", LegalEntityID: "le-1", AsOf: "2026-06-30", Current: true},
+		{SnapshotID: "ows-before", LegalEntityID: "le-1", AsOf: "2026-02-01", Current: false}, // stale for another reason, not this transaction
+	}}
+	pub := &recordingPublisher{}
+	base := New(newStubStore(), pub, &recordingAuthz{}, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop())
+	r := chi.NewRouter()
+	RegisterShareRegisterRoutes(r, NewShareRegister(base, fs))
+	if w := do(r, "POST", "/v1/share-transactions/stx-1/effect", nil); w.Code != http.StatusOK {
+		t.Fatalf("effect: %d %s", w.Code, w.Body)
+	}
+	var invalidated []string
+	for _, e := range pub.events {
+		if e.EventType == "ownership_snapshot.invalidated" {
+			invalidated = append(invalidated, e.ActionID)
+		}
+	}
+	if len(invalidated) != 1 || invalidated[0] != "ows-stale" {
+		t.Fatalf("only the snapshot this transaction made stale is announced: %v", invalidated)
+	}
 }

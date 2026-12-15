@@ -301,3 +301,59 @@ func TestShareRegister_TenantIsolation(t *testing.T) {
 		t.Fatalf("duplicate class code: %v", err)
 	}
 }
+
+func TestShareRegister_SnapshotGoesStaleWhenTheRegisterChangesForItsDate(t *testing.T) {
+	f := newShareFixture(t, 1000)
+	f.run(t, domain.ShareTxnIssue, 300, "", "alice", "2026-01-10")
+	snap, err := f.s.CertifySnapshot(f.ctx, "le-1", "2026-06-30", "certifier")
+	if err != nil || !snap.Current || len(snap.Drift) != 0 {
+		t.Fatalf("a snapshot is current when certified: %v %+v", err, snap)
+	}
+	state := func() *domain.OwnershipSnapshot {
+		t.Helper()
+		got, err := f.s.GetSnapshot(f.ctx, snap.SnapshotID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	// a later issue and a new, empty class change nothing about 30 June
+	f.run(t, domain.ShareTxnIssue, 100, "", "bob", "2026-07-10")
+	if err := f.s.CreateShareClass(f.ctx, &domain.ShareClass{LegalEntityID: "le-1", ClassCode: "PREF", Name: "Preference", AuthorizedQuantity: 500, CreatedBy: "secretary"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(); !got.Current || len(got.Drift) != 0 {
+		t.Fatalf("a later transaction and an empty class must not stale the snapshot: %+v", got.Drift)
+	}
+	// a back-dated issue takes effect for a date inside the certified one
+	f.run(t, domain.ShareTxnIssue, 50, "", "carol", "2026-03-01")
+	got := state()
+	if got.Current || len(got.Drift) != 2 {
+		t.Fatalf("a back-dated issue must make the snapshot stale, with the reasons: current=%v drift=%v", got.Current, got.Drift)
+	}
+	if got.CapTable.Classes[0].IssuedQuantity != 300 || got.ContentHash != snap.ContentHash {
+		t.Fatalf("the certified content itself must not move: %+v", got.CapTable.Classes[0])
+	}
+	// the list shows the same, and a fresh certification of the same date is current while the old one stays stale
+	fresh, err := f.s.CertifySnapshot(f.ctx, "le-1", "2026-06-30", "certifier")
+	if err != nil || !fresh.Current {
+		t.Fatalf("recertifying: %v %+v", err, fresh)
+	}
+	list, _ := f.s.ListSnapshots(f.ctx, "le-1")
+	current := map[string]bool{}
+	for _, s := range list {
+		current[s.SnapshotID] = s.Current
+	}
+	if len(list) != 2 || current[snap.SnapshotID] || !current[fresh.SnapshotID] {
+		t.Fatalf("list currency: %v", current)
+	}
+	// a snapshot for a date before the back-dated transaction is untouched
+	early, err := f.s.CertifySnapshot(f.ctx, "le-1", "2026-02-01", "certifier")
+	if err != nil || !early.Current {
+		t.Fatal(err)
+	}
+	f.run(t, domain.ShareTxnIssue, 10, "", "dave", "2026-03-15")
+	if e, _ := f.s.GetSnapshot(f.ctx, early.SnapshotID); !e.Current {
+		t.Fatalf("a transaction after the snapshot date must not stale it: %v", e.Drift)
+	}
+}

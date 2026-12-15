@@ -521,6 +521,7 @@ func (s *PgStore) CertifySnapshot(ctx context.Context, legalEntityID, asOf, prin
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	snap.Current = true // certified just now from the register as it stands
 	return snap, nil
 }
 
@@ -539,6 +540,26 @@ func scanSnapshot(r rowScanner) (*domain.OwnershipSnapshot, error) {
 	return &snap, nil
 }
 
+// markCurrency fills Current and Drift by recomputing the cap table for the snapshot's date. Recomputations are
+// shared between snapshots of the same entity and date.
+func markCurrency(ctx context.Context, tx pgx.Tx, snaps []*domain.OwnershipSnapshot) error {
+	cache := map[string]*domain.CapTable{}
+	for _, sn := range snaps {
+		key := sn.LegalEntityID + "|" + sn.AsOf
+		ct, ok := cache[key]
+		if !ok {
+			var err error
+			if ct, err = capTableTx(ctx, tx, sn.LegalEntityID, sn.AsOf); err != nil {
+				return err
+			}
+			cache[key] = ct
+		}
+		sn.Drift = domain.SnapshotDrift(sn.CapTable, *ct)
+		sn.Current = len(sn.Drift) == 0
+	}
+	return nil
+}
+
 func (s *PgStore) GetSnapshot(ctx context.Context, id string) (*domain.OwnershipSnapshot, error) {
 	tx, err := s.beginTenant(ctx)
 	if err != nil {
@@ -550,7 +571,13 @@ func (s *PgStore) GetSnapshot(ctx context.Context, id string) (*domain.Ownership
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrSnapshotNotFound
 	}
-	return snap, err
+	if err != nil {
+		return nil, err
+	}
+	if err := markCurrency(ctx, tx, []*domain.OwnershipSnapshot{snap}); err != nil {
+		return nil, err
+	}
+	return snap, nil
 }
 
 func (s *PgStore) ListSnapshots(ctx context.Context, legalEntityID string) ([]domain.OwnershipSnapshot, error) {
@@ -566,13 +593,24 @@ func (s *PgStore) ListSnapshots(ctx context.Context, legalEntityID string) ([]do
 		return nil, err
 	}
 	defer rows.Close()
-	out := []domain.OwnershipSnapshot{}
+	var ptrs []*domain.OwnershipSnapshot
 	for rows.Next() {
 		snap, err := scanSnapshot(rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, *snap)
+		ptrs = append(ptrs, snap)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	if err := markCurrency(ctx, tx, ptrs); err != nil {
+		return nil, err
+	}
+	out := make([]domain.OwnershipSnapshot, 0, len(ptrs))
+	for _, p := range ptrs {
+		out = append(out, *p)
+	}
+	return out, nil
 }

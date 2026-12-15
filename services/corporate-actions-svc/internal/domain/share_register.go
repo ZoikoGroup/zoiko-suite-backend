@@ -320,6 +320,11 @@ type OwnershipSnapshot struct {
 	ContentHash   string    `json:"content_hash"`
 	CertifiedBy   string    `json:"certified_by"`
 	CertifiedAt   time.Time `json:"certified_at"`
+	// Current is derived on every read, never stored: false when the register has since changed for this date, so
+	// the certification no longer describes it. Drift says how. A snapshot that is not current must be certified
+	// again before anything relies on it.
+	Current bool     `json:"current"`
+	Drift   []string `json:"drift,omitempty"`
 }
 
 type CertifySnapshotRequest struct {
@@ -333,4 +338,60 @@ type ShareTransactionFilter struct {
 	HolderID      string
 	Status        string
 	TxnType       string
+}
+
+// SnapshotDrift lists how the register now differs from a certified cap table for the same date. An empty result
+// means the certification still describes the register. Only ownership positions count: the authorised quantity of
+// a class, or a new class with nothing issued as of the date, change no one's holding and are not drift.
+//
+// A certified snapshot is immutable, so it cannot be "edited" to follow the register. When the register changes for
+// a date a snapshot covers (a back-dated transaction, a reversal), the snapshot stays as certified but is no longer
+// current, and anything that relied on it must be certified again (spec T08).
+func SnapshotDrift(certified, current CapTable) []string {
+	var out []string
+	now := map[string]ClassCapTable{}
+	for _, c := range current.Classes {
+		now[c.ShareClassID] = c
+	}
+	seen := map[string]bool{}
+	for _, c := range certified.Classes {
+		seen[c.ShareClassID] = true
+		cur, ok := now[c.ShareClassID]
+		if !ok {
+			out = append(out, fmt.Sprintf("%s: the class is no longer in the register", c.ClassCode))
+			continue
+		}
+		if cur.IssuedQuantity != c.IssuedQuantity {
+			out = append(out, fmt.Sprintf("%s: %d issued when certified, %d now", c.ClassCode, c.IssuedQuantity, cur.IssuedQuantity))
+		}
+		was := map[string]int64{}
+		for _, h := range c.Holders {
+			was[h.HolderID] = h.Quantity
+		}
+		is := map[string]int64{}
+		for _, h := range cur.Holders {
+			is[h.HolderID] = h.Quantity
+		}
+		holders := make([]string, 0, len(was)+len(is))
+		for h := range was {
+			holders = append(holders, h)
+		}
+		for h := range is {
+			if _, ok := was[h]; !ok {
+				holders = append(holders, h)
+			}
+		}
+		sort.Strings(holders)
+		for _, h := range holders {
+			if was[h] != is[h] {
+				out = append(out, fmt.Sprintf("%s: %s held %d when certified, %d now", c.ClassCode, h, was[h], is[h]))
+			}
+		}
+	}
+	for _, c := range current.Classes {
+		if !seen[c.ShareClassID] && c.IssuedQuantity > 0 {
+			out = append(out, fmt.Sprintf("%s: %d shares are issued as of this date in a class the certification does not show", c.ClassCode, c.IssuedQuantity))
+		}
+	}
+	return out
 }

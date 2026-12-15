@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -89,5 +90,47 @@ func TestBuildClassCapTable_PercentagesAndReconciliation(t *testing.T) {
 	sup.Status = ShareTxnSuperseded
 	if sup.Counts() {
 		t.Fatal("a superseded row was counted")
+	}
+}
+
+func capTableOf(classes ...ClassCapTable) CapTable {
+	return CapTable{LegalEntityID: "le-1", AsOf: "2026-06-30", Classes: classes}
+}
+
+func ordClass(issued int64, holders ...HolderPosition) ClassCapTable {
+	return ClassCapTable{ShareClassID: "c1", ClassCode: "ORD", AuthorizedQuantity: 1000, IssuedQuantity: issued, Holders: holders}
+}
+
+func TestSnapshotDrift_ReportsOnlyChangesToOwnershipPositions(t *testing.T) {
+	cert := capTableOf(ordClass(300, HolderPosition{HolderID: "alice", Quantity: 300}))
+	if d := SnapshotDrift(cert, cert); len(d) != 0 {
+		t.Fatalf("an unchanged register has no drift: %v", d)
+	}
+	// authorised capital moves, and a new class with nothing issued appears: no one's holding changed
+	cur := capTableOf(func() ClassCapTable {
+		c := ordClass(300, HolderPosition{HolderID: "alice", Quantity: 300})
+		c.AuthorizedQuantity = 5000
+		return c
+	}(),
+		ClassCapTable{ShareClassID: "c2", ClassCode: "PREF", IssuedQuantity: 0})
+	if d := SnapshotDrift(cert, cur); len(d) != 0 {
+		t.Fatalf("a new empty class or a changed authorised quantity is not drift: %v", d)
+	}
+	// a back-dated issue to a new holder
+	cur = capTableOf(ordClass(400, HolderPosition{HolderID: "alice", Quantity: 300}, HolderPosition{HolderID: "bob", Quantity: 100}))
+	d := SnapshotDrift(cert, cur)
+	if len(d) != 2 || !strings.Contains(d[0], "400 now") || !strings.Contains(d[1], "bob held 0 when certified, 100 now") {
+		t.Fatalf("a back-dated issue: %v", d)
+	}
+	// a holder who sold out, and a holder whose position moved
+	cur = capTableOf(ordClass(300, HolderPosition{HolderID: "carol", Quantity: 300}))
+	d = SnapshotDrift(cert, cur)
+	if len(d) != 2 || !strings.Contains(d[0], "alice held 300 when certified, 0 now") || !strings.Contains(d[1], "carol held 0 when certified, 300 now") {
+		t.Fatalf("holders changed: %v", d)
+	}
+	// a class that now has shares as of the date but is not in the certification
+	cur = capTableOf(ordClass(300, HolderPosition{HolderID: "alice", Quantity: 300}), ClassCapTable{ShareClassID: "c2", ClassCode: "PREF", IssuedQuantity: 50})
+	if d := SnapshotDrift(cert, cur); len(d) != 1 || !strings.Contains(d[0], "PREF") {
+		t.Fatalf("a class with shares that the certification does not show: %v", d)
 	}
 }

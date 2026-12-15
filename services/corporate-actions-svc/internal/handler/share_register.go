@@ -308,7 +308,28 @@ func (h *ShareRegisterHandler) EffectShareTransaction(w http.ResponseWriter, r *
 		eventType = "share_transaction.reversed"
 	}
 	h.emit(r, eventType, t.TxnID, t.LegalEntityID, principalID, t)
+	h.announceStaleSnapshots(r, t, principalID)
 	writeJSON(w, http.StatusOK, t)
+}
+
+// announceStaleSnapshots tells consumers which certified snapshots a transaction has just made out of date. A
+// snapshot is immutable, so it is not changed; it is no longer current, and anything that relied on it must be
+// certified again (spec T08). It is best effort: the transaction has already taken effect, and the same fact is
+// visible on every read of the snapshot.
+func (h *ShareRegisterHandler) announceStaleSnapshots(r *http.Request, t *domain.ShareTransaction, principalID string) {
+	snaps, err := h.shares.ListSnapshots(r.Context(), t.LegalEntityID)
+	if err != nil {
+		h.logger.Warn("could not check certified snapshots after a share transaction took effect", zap.Error(err))
+		return
+	}
+	for _, sn := range snaps {
+		if sn.Current || sn.AsOf < t.EffectiveDate {
+			continue
+		}
+		h.emit(r, "ownership_snapshot.invalidated", sn.SnapshotID, sn.LegalEntityID, principalID, map[string]interface{}{
+			"snapshot_id": sn.SnapshotID, "as_of": sn.AsOf, "caused_by_txn_id": t.TxnID, "drift": sn.Drift,
+		})
+	}
 }
 
 func (h *ShareRegisterHandler) RegisterShareTransaction(w http.ResponseWriter, r *http.Request) {
