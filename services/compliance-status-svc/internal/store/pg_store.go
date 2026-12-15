@@ -117,16 +117,13 @@ func (s *PgStore) FindComplianceStatusByID(ctx context.Context, complianceStatus
 		return nil, err
 	}
 
-	var cs *domain.ComplianceStatus
-	err = tx.QueryRow(ctx, `
+	// scanComplianceStatus allocates the record: scanning into a nil
+	// *ComplianceStatus here panicked on every read, create and update.
+	cs, err := scanComplianceStatus(tx.QueryRow(ctx, `
 		SELECT `+complianceStatusColumns+`
 		FROM compliance_status WHERE compliance_status_id = $1 AND tenant_id = $2`,
 		complianceStatusID, middleware.GetTenantID(ctx),
-	).Scan(
-		&cs.ComplianceStatusID, &cs.TenantID, &cs.LegalEntityID, &cs.DomainCode,
-		&cs.StatusCode, &cs.StatusReason, &cs.EvaluatedAt, &cs.EvidenceSufficiencyState,
-		&cs.CreatedAt, &cs.CreatedByPrincipalID, &cs.UpdatedAt, &cs.Version,
-	)
+	))
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, domain.ErrComplianceStatusNotFound
