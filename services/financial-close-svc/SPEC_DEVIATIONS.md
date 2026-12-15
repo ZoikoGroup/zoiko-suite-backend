@@ -1389,3 +1389,23 @@ currency, and the platform has nothing to backfill it from.
   now gets the same dataset rather than a second one; but it accepted only 201 and would have read the replay as
   `ErrGLServiceUnavailable`. It now accepts 200 and 201 alike. Test: `TestCompileTrialBalance_AReplayedCompileIsAccepted`
   (failed before the change).
+- **B29. Kernel seal calls carry a key of their own and check the seal they get back (general-ledger tracker ID-14).**
+  general-ledger-svc now binds REOPEN and RESEAL of a period seal to the Idempotency-Key (its B27): a resend with the same key
+  changes nothing and is answered with the seal as it now stands. The client used to put a fresh UUID on every call, so no resend
+  could be recognised. `ApplyKernelPeriodSeal` now takes the caller's key:
+  - the reopen of an approved request is keyed `reopen-request:<request id>`, so a retried approval cannot reopen twice;
+  - the close's SEAL or RESEAL is keyed `period-close:<attempt>:<action>`, and the lifting of a failed close's seal is keyed
+    `close-aborted:<attempt>`. The attempt is a fresh UUID per close request, not the correlation ID. A caller that retries a failed
+    close under the same correlation must seal again: a key bound to the correlation would replay the first attempt's RESEAL, which
+    that attempt itself lifted, answer REOPENED, and the retry could never close.
+  A 200 or 201 is now checked against the state the action leads to: SEALED for SEAL and RESEAL (also after the fallback from
+  RESEAL to SEAL), REOPENED for REOPEN. Any other state, or none, is `ErrGLServiceUnavailable`, never "done". A replayed REOPEN
+  answered SEALED (the period was sealed again since) therefore stops the approval instead of reporting a reopen that is not there.
+  Not changed, and worth a row of its own: any 409 on SEAL or RESEAL (after the fallback) is still read as "nothing to do", and a
+  REOPEN 409 as "never sealed". With per-attempt keys the kernel's key conflict cannot arise from this service, but a 409 does not
+  say which case it is.
+  Tests: `TestKernelSealCarriesTheCallersKeyAndChecksTheOutcome` (client against a stub kernel: the caller's key on every resend,
+  a wrong or missing state is an error for each action, the RESEAL→SEAL fallback is checked as a SEAL), `TestARetriedCloseSealsUnderANewKey`,
+  and key assertions in the existing close, reopen, re-close and abort tests. Mutation checks: 6 of 6 caught (the kernel's own key
+  sent instead of the caller's, the outcome not checked, REOPEN checked against SEALED, the close and the abort keyed by the
+  correlation, the reopen keyed at random).

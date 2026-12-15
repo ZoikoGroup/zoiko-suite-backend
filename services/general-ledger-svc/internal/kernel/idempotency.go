@@ -25,6 +25,8 @@ const (
 	CommandCreateReconTolerance    = "CREATE_RECON_TOLERANCE"
 	CommandRequestFXOverride       = "REQUEST_FX_OVERRIDE"
 	CommandPutConsolidationMapping = "PUT_CONSOL_MAPPING"
+	CommandReopenPeriod            = "REOPEN_PERIOD"
+	CommandResealPeriod            = "RESEAL_PERIOD"
 )
 
 // KeyClaim is what an Idempotency-Key was recorded under.

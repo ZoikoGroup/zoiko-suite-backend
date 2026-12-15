@@ -128,11 +128,12 @@ func TestKernelOpenAPIOperationsStateTheirContract(t *testing.T) {
 	}
 }
 
-// commandKeyOperations are the operations whose handler calls requireCommandKey (tracker ID-09, ID-10): a request without an
+// commandKeyOperations are the operations whose handler calls requireCommandKey (tracker ID-09, ID-10, ID-14): a request without an
 // Idempotency-Key header is refused, so the document must say the header is required and that a retry is answered 200.
 var commandKeyOperations = []string{
 	"CreateBalanceSnapshot", "RunReconciliation", // ID-09
 	"CreateAllocationRule", "CreateReconciliationTolerance", "RequestFXOverride", "PutConsolidationMapping", // ID-10
+	"ApplyPeriodSeal", // ID-14
 }
 
 func TestKernelOpenAPIDocumentsTheRequiredIdempotencyKey(t *testing.T) {

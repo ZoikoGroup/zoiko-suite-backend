@@ -714,6 +714,9 @@ components:
       name: PeriodReopened
       title: com.zoikosuite.accounting.kernel.period.reopened
       summary: 'A sealed period was reopened under named authority.'
+      description: |
+        Raised once per reopen. The reopen is bound to its Idempotency-Key (tracker ID-14): a retried request, even one delivered
+        after the period was sealed again, replays and raises nothing.
       payload:
         allOf:
           - $ref: '#/components/schemas/Envelope'
@@ -732,6 +735,9 @@ components:
       name: PeriodResealed
       title: com.zoikosuite.accounting.kernel.period.resealed
       summary: 'A reopened period was sealed again.'
+      description: |
+        Raised once per re-seal. The re-seal is bound to its Idempotency-Key (tracker ID-14): a retried request, even one delivered
+        after a new reopen, replays and raises nothing.
       payload:
         allOf:
           - $ref: '#/components/schemas/Envelope'

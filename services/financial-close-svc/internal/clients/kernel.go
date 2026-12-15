@@ -57,20 +57,32 @@ func (c *Clients) GetKernelCloseEvidence(ctx context.Context, tenantID, principa
 // ApplyKernelPeriodSeal seals a period in the kernel (hard close), reopens its seal under named authority, or seals it again after a
 // reopen. changed is false when the kernel had nothing to do: a period sealed already, or one that was never sealed (closed before
 // the kernel kept seals) being reopened. Anything else that is not a success is an error.
-func (c *Clients) ApplyKernelPeriodSeal(ctx context.Context, tenantID, principalID, legalEntityID, fiscalPeriod, action, authorityRef, reason string) (changed bool, err error) {
-	changed, status, err := c.sealOnce(ctx, tenantID, principalID, legalEntityID, fiscalPeriod, action, authorityRef, reason)
+//
+// idempotencyKey names this one command (tracker ID-14): the kernel binds a REOPEN or RESEAL to it, so a resend with the same key
+// changes nothing and is answered with the seal as it now stands. That answer is checked: a success whose seal is not in the state
+// the action leads to (a REOPEN answered SEALED, because the period was sealed again since) is not reported as done.
+func (c *Clients) ApplyKernelPeriodSeal(ctx context.Context, tenantID, principalID, legalEntityID, fiscalPeriod, action, authorityRef, reason, idempotencyKey string) (changed bool, err error) {
+	changed, status, state, err := c.sealOnce(ctx, tenantID, principalID, legalEntityID, fiscalPeriod, action, authorityRef, reason, idempotencyKey)
 	if err != nil {
 		return false, err
 	}
 	if status == http.StatusConflict && action == "RESEAL" {
 		// the period was closed before the kernel kept seals, so there is no reopened seal to close again: seal it
-		changed, status, err = c.sealOnce(ctx, tenantID, principalID, legalEntityID, fiscalPeriod, "SEAL", "", "")
+		action = "SEAL"
+		changed, status, state, err = c.sealOnce(ctx, tenantID, principalID, legalEntityID, fiscalPeriod, action, "", "", idempotencyKey)
 		if err != nil {
 			return false, err
 		}
 	}
 	switch status {
 	case http.StatusOK, http.StatusCreated:
+		want := "SEALED"
+		if action == "REOPEN" {
+			want = "REOPENED"
+		}
+		if state != want {
+			return false, fmt.Errorf("%w: the kernel answered %s with a seal that is %q, not %s", domain.ErrGLServiceUnavailable, action, state, want)
+		}
 		return changed, nil
 	case http.StatusConflict:
 		return false, nil
@@ -79,24 +91,28 @@ func (c *Clients) ApplyKernelPeriodSeal(ctx context.Context, tenantID, principal
 	}
 }
 
-func (c *Clients) sealOnce(ctx context.Context, tenantID, principalID, legalEntityID, fiscalPeriod, action, authorityRef, reason string) (changed bool, status int, err error) {
+func (c *Clients) sealOnce(ctx context.Context, tenantID, principalID, legalEntityID, fiscalPeriod, action, authorityRef, reason, idempotencyKey string) (changed bool, status int, state string, err error) {
 	body, _ := json.Marshal(map[string]string{"legal_entity_id": legalEntityID, "fiscal_period": fiscalPeriod, "action": action, "authority_ref": authorityRef, "reason": reason})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.ledgerURL+"/v1/period-seals", bytes.NewReader(body))
 	if err != nil {
-		return false, 0, err
+		return false, 0, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	c.kernelHeaders(req, tenantID, principalID, legalEntityID)
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey) // the caller's, so a resend of this command is recognised as one
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return false, 0, domain.ErrGLServiceUnavailable
+		return false, 0, "", domain.ErrGLServiceUnavailable
 	}
 	defer resp.Body.Close()
 	var out struct {
-		Existing bool `json:"existing"`
+		Existing bool   `json:"existing"`
+		Status   string `json:"status"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
-	return !out.Existing, resp.StatusCode, nil
+	return !out.Existing, resp.StatusCode, out.Status, nil
 }
 
 func (c *Clients) kernelHeaders(req *http.Request, tenantID, principalID, legalEntityID string) {

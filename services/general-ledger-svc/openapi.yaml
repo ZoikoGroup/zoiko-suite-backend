@@ -2149,8 +2149,16 @@ paths:
         Seals a period (hard close), reopens it under named authority, or seals it again after the reopen. Once sealed,
         no posting transaction writes into the period; the period close service calls this as part of its own state change.
 
+        Every action needs an Idempotency-Key. REOPEN and RESEAL are bound to it (tracker ID-14): a retry with the same key and
+        the same request changes nothing and answers the seal as it now stands, with Idempotent-Replay true, even when the period
+        has moved on since (a REOPEN delivered after the re-seal does not reopen it, a RESEAL delivered after a new reopen does not
+        seal it). The same key with another action, period, authority or reason is 409 state_conflict. SEAL is idempotent by state
+        (sealing a sealed period answers 200 with existing true) and claims no key.
+
         Needs the authorization action(s): GL_PERIOD_SEAL, GL_PERIOD_REOPEN.
       x-authorization-actions: [GL_PERIOD_SEAL, GL_PERIOD_REOPEN]
+      parameters:
+        - $ref: '#/components/parameters/CommandIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -2159,7 +2167,16 @@ paths:
               $ref: '#/components/schemas/sealBody'
       responses:
         '200':
-          description: The result.
+          description: |
+            The period reopened or sealed again; a SEAL of an already sealed period (existing true); or a retried REOPEN or RESEAL
+            answered with the seal as it now stands and the header Idempotent-Replay true.
+          headers:
+            Idempotent-Replay: {schema: {type: string, enum: ['true']}}
+          content:
+            application/json:
+              schema: {type: object}
+        '201':
+          description: The period sealed for the first time.
           content:
             application/json:
               schema: {type: object}

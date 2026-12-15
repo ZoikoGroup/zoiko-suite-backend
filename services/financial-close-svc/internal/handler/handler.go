@@ -441,7 +441,8 @@ type Handler struct {
 // KernelClose is what the period close asks of the accounting kernel.
 type KernelClose interface {
 	GetKernelCloseEvidence(ctx context.Context, tenantID, principalID, legalEntityID, fiscalPeriod string, require []string) (*domain.KernelCloseEvidence, error)
-	ApplyKernelPeriodSeal(ctx context.Context, tenantID, principalID, legalEntityID, fiscalPeriod, action, authorityRef, reason string) (changed bool, err error)
+	// idempotencyKey names the one command: a resend of it with the same key changes nothing in the kernel (tracker ID-14).
+	ApplyKernelPeriodSeal(ctx context.Context, tenantID, principalID, legalEntityID, fiscalPeriod, action, authorityRef, reason, idempotencyKey string) (changed bool, err error)
 }
 
 // SetKernelClose wires the accounting kernel into the close. gate makes the kernel's close evidence a readiness input (open
@@ -1160,13 +1161,18 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 	// Seal the period in the accounting kernel before anything is compiled from it: from here no posting can reach the period, so the
 	// trial balance taken next is of a ledger that can no longer move under it. A seal that cannot be taken stops the close (fail
 	// closed). If a later step fails, the seal this request took is lifted again, under an authority that says why.
+	//
+	// The seal and its lifting are keyed by this attempt, not by the correlation ID: a caller that retries a failed close under the
+	// same correlation must seal again, and a key bound to the correlation would only replay the earlier attempt's outcome (a RESEAL
+	// replayed after that attempt's own seal was lifted answers REOPENED, and the retry could never close).
 	sealedHere, closed := false, false
+	attempt := uuid.NewString()
 	if h.kernel != nil && h.kernelSeal {
 		action := "SEAL"
 		if mode.reperform {
 			action = "RESEAL"
 		}
-		changed, err := h.kernel.ApplyKernelPeriodSeal(r.Context(), tenantID, principalID, fp.LegalEntityID, fp.PeriodName, action, "", "")
+		changed, err := h.kernel.ApplyKernelPeriodSeal(r.Context(), tenantID, principalID, fp.LegalEntityID, fp.PeriodName, action, "", "", "period-close:"+attempt+":"+action)
 		if err != nil {
 			h.log.Error("failed to seal the period in the accounting kernel", zap.String("period_id", id), zap.Error(err))
 			writeError(w, http.StatusServiceUnavailable, "close_failed", "cannot seal the period in the accounting kernel: "+err.Error())
@@ -1178,7 +1184,7 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 		if sealedHere && !closed {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if _, err := h.kernel.ApplyKernelPeriodSeal(ctx, tenantID, principalID, fp.LegalEntityID, fp.PeriodName, "REOPEN", "close-aborted:"+correlationID, "the close did not complete"); err != nil {
+			if _, err := h.kernel.ApplyKernelPeriodSeal(ctx, tenantID, principalID, fp.LegalEntityID, fp.PeriodName, "REOPEN", "close-aborted:"+correlationID, "the close did not complete", "close-aborted:"+attempt); err != nil {
 				h.log.Error("the close failed and the kernel seal it took could not be lifted: the period is sealed in the kernel but not closed here",
 					zap.String("period_id", id), zap.Error(err))
 			}

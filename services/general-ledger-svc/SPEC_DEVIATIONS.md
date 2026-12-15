@@ -1195,3 +1195,67 @@ decisions a reviewer may want to reverse are B1–B19.
   the hash comparison (the test's other-command claim now carries the same
   hash), and a `40001` branch for the claim proved unreachable (Postgres
   reports 23505) and was removed rather than kept untested.
+
+- **B27. REOPEN and RESEAL of a period seal are bound to their
+  Idempotency-Key (tracker ID-14).** `POST /v1/period-seals` was safe by
+  state alone: SEAL of a sealed period answers `existing`, REOPEN needs
+  SEALED and RESEAL needs REOPENED. The state check cannot tell a retry
+  from a new request, though. A REOPEN retried after the period was sealed
+  again found SEALED and reopened it a second time, and a RESEAL retried
+  after a new reopen sealed that reopen too. The kernel spec says an
+  infrastructure retry must never create an additional accounting
+  consequence, and R2R ACC-14 lists "closed period reopened implicitly" as
+  an anti-pattern.
+
+  Every action now requires the key: 400 `missing_idempotency_key` or
+  `invalid_idempotency_key` (the shared `requireCommandKey`). REOPEN and
+  RESEAL claim it in `command_idempotency` with command `REOPEN_PERIOD` or
+  `RESEAL_PERIOD`, the entity `<legal entity>:<period>` and a hash of
+  entity, period, action, authority and reason. The claim is written in the
+  same transaction as the state change, under the period's advisory lock.
+  - The look-up runs under that lock, before the state check. A claimed key
+    with the same request answers 200 with `Idempotent-Replay: true` and the
+    seal as it now stands, whatever the state. No seal event, no outbox
+    event. So a late REOPEN answers SEALED and a late RESEAL answers
+    REOPENED, and neither changes anything.
+  - The same key for another action, authority, reason or period, or a key
+    another command claimed: 409 `state_conflict`, nothing written.
+  - The lock serialises one period only. The same key used at the same
+    moment on another period is held by an uncommitted claim. The claim
+    insert waits for it: if the holder commits, the unique violation is a
+    409; if it rolls back, the request goes ahead.
+  - SEAL claims nothing. It is already idempotent by state, and a SEAL
+    after a reopen is refused by state (RESEAL is the action for that).
+
+  Choices a reviewer may reverse:
+  - A replay answers the seal as it now stands, not the seal the first
+    request produced. The kernel keeps the seal's history, not every
+    response, and the current state is what the caller must act on.
+    financial-close-svc checks it (its B29).
+  - The envelope middleware already required the key on material writes
+    (INV-08), so no well-formed caller sent none. The handler check makes it
+    explicit and gives the documented 400 codes.
+
+  Tests: `internal/store/kernel_seal_idempotency_integration_test.go` (real
+  Postgres, through the HTTP handler):
+  - a retried REOPEN and RESEAL replay with the header and raise nothing;
+  - a REOPEN delivered after the re-seal does not reopen, and a RESEAL
+    delivered after a new reopen does not seal;
+  - another authority, reason, action or period, or another command's key
+    with the same hash, is 409 with nothing written;
+  - every action without a key is 400 with nothing written;
+  - an 8-way concurrent REOPEN reopens once;
+  - a deterministic wait on a key held for another period, committed then
+    rolled back;
+  - tenant isolation through a superuser connection.
+  `openapi_parity_test.go` lists `ApplyPeriodSeal` among the operations
+  that require the key and document the 200 replay.
+
+  Mutation checks: 11 of 11 caught. Among them, each of the two `claim()`
+  calls removed, the look-up removed, the hash or the command not
+  compared, the reason left out of the hash, the replay not marked (no
+  header), the look-up's tenant filter dropped, a held key not taken as a
+  conflict, and the key not required. The command comparison first
+  survived: the action is part of the hash, so another action's key fails
+  the hash anyway. A key another command claimed with the same hash now
+  pins it.
