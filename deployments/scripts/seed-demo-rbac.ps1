@@ -1131,6 +1131,16 @@ $BUNDLES = @(
         Actions = @("SIEM_EXPORTER_CREATE", "SIEM_EXPORTER_READ", "SIEM_EVENT_READ")
     },
     @{
+        # 15 Dec 2026 (access-control 000078): the console's Gateway
+        # Authentication page and its verify tool explain how the edge decides
+        # (trusted headers, edge strip, when checks fail open), so they are for
+        # platform and security operators only. The console asks for this
+        # action before rendering either; gateway-auth-svc's probes stay public.
+        Code    = "GATEWAY_DIAGNOSTICS"
+        Service = "console (gateway-auth-svc diagnostics)"
+        Actions = @("GATEWAY_DIAGNOSTICS_READ")
+    },
+    @{
         # retention-registry-svc. LEGAL_HOLD_RELEASE is deliberately in the same
         # bundle as LEGAL_HOLD_CREATE for the demo principal only because this
         # seeds a DEVELOPMENT stack -- in a real deployment engaging a freeze and
