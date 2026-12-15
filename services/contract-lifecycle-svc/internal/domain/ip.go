@@ -46,10 +46,17 @@ const (
 	IPRegistered   IPStatus = "REGISTERED"
 	IPAbandoned    IPStatus = "ABANDONED"
 	IPAssignedOut  IPStatus = "ASSIGNED_OUT"
+	// IPExpired is expiry recorded against the office's evidence. Final. An asset only past its date is reported as
+	// expired, and says so (ExpiryBasis).
+	IPExpired IPStatus = "EXPIRED"
+	// IPCancelled is a right the office has cancelled or invalidated. Final.
+	IPCancelled IPStatus = "CANCELLED"
 )
 
 // Final reports whether no further change to the asset is allowed.
-func (s IPStatus) Final() bool { return s == IPAbandoned || s == IPAssignedOut }
+func (s IPStatus) Final() bool {
+	return s == IPAbandoned || s == IPAssignedOut || s == IPExpired || s == IPCancelled
+}
 
 type IPAsset struct {
 	AssetID        string   `json:"asset_id"`
@@ -73,6 +80,12 @@ type IPAsset struct {
 	// AssignmentContractID is the executed contract that is the assignment instrument. Empty on an asset assigned
 	// before it was required.
 	AssignmentContractID string `json:"assignment_contract_id,omitempty"`
+	// OfficeEndedOn and OfficeEndReason are set when the office expired or cancelled the right (EXPIRED, CANCELLED).
+	OfficeEndedOn   string `json:"office_ended_on,omitempty"`
+	OfficeEndReason string `json:"office_end_reason,omitempty"`
+	// ExpiryBasis says what an EXPIRED reading rests on: AUTHORITY_EVIDENCE (the office's record) or DATE_ONLY (the
+	// stored expiry date has passed and nothing from the office says so). A calculation is not the office's word.
+	ExpiryBasis string `json:"expiry_basis,omitempty"`
 	// SourceEvidenceRef is the office document for an application or registration given at creation. It is stored as
 	// evidence in the same transaction and is not part of the asset itself.
 	SourceEvidenceRef string    `json:"-"`
@@ -93,6 +106,11 @@ func (a *IPAsset) Derive(today string) {
 	a.EffectiveStatus = string(a.Status)
 	a.RegistryVerified = false
 	a.DaysToExpiry = nil
+	a.ExpiryBasis = ""
+	if a.Status == IPExpired {
+		a.ExpiryBasis = "AUTHORITY_EVIDENCE"
+		return
+	}
 	if a.ExpiresOn == "" {
 		return
 	}
@@ -106,6 +124,7 @@ func (a *IPAsset) Derive(today string) {
 		a.DaysToExpiry = &days
 		if a.ExpiresOn < today {
 			a.EffectiveStatus = "EXPIRED"
+			a.ExpiryBasis = "DATE_ONLY"
 		}
 	}
 }
@@ -248,6 +267,60 @@ type RecordRegistrationRequest struct {
 	ExpiresOn      string `json:"expires_on,omitempty"`
 	// EvidenceRef is the registration certificate or office notice. Required: a registration is not recorded on a bare number.
 	EvidenceRef string `json:"evidence_ref"`
+}
+
+// RecordIPExpiryRequest records that the office treats a registered right as expired, against its evidence.
+type RecordIPExpiryRequest struct {
+	ExpiredOn   string `json:"expired_on"`
+	EvidenceRef string `json:"evidence_ref"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// CancelIPRightRequest records that the office cancelled or invalidated the right, against its evidence.
+type CancelIPRightRequest struct {
+	CancelledOn string `json:"cancelled_on"`
+	EvidenceRef string `json:"evidence_ref"`
+	Reason      string `json:"reason"`
+}
+
+func (r *RecordIPExpiryRequest) Validate(today string) error {
+	r.EvidenceRef, r.Reason = strings.TrimSpace(r.EvidenceRef), strings.TrimSpace(r.Reason)
+	if r.EvidenceRef == "" {
+		return ErrIPEvidenceRequired
+	}
+	if r.ExpiredOn == "" {
+		r.ExpiredOn = today
+	}
+	if !isDate(r.ExpiredOn) {
+		return errors.New("expired_on must be a date (YYYY-MM-DD)")
+	}
+	if r.ExpiredOn > today {
+		return errors.New("expired_on cannot be in the future")
+	}
+	if r.Reason == "" {
+		r.Reason = "Expiry recorded against the office's evidence"
+	}
+	return nil
+}
+
+func (r *CancelIPRightRequest) Validate(today string) error {
+	r.EvidenceRef, r.Reason = strings.TrimSpace(r.EvidenceRef), strings.TrimSpace(r.Reason)
+	if r.EvidenceRef == "" {
+		return ErrIPEvidenceRequired
+	}
+	if r.Reason == "" {
+		return errors.New("reason is required: why the office cancelled the right")
+	}
+	if r.CancelledOn == "" {
+		r.CancelledOn = today
+	}
+	if !isDate(r.CancelledOn) {
+		return errors.New("cancelled_on must be a date (YYYY-MM-DD)")
+	}
+	if r.CancelledOn > today {
+		return errors.New("cancelled_on cannot be in the future")
+	}
+	return nil
 }
 
 type AddIPDeadlineRequest struct {

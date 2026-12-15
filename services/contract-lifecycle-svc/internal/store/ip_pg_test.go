@@ -557,3 +557,77 @@ func TestIP_AssignmentAndLicenceNeedAnExecutedInstrument(t *testing.T) {
 		t.Errorf("the instrument is not in the history: %+v", last)
 	}
 }
+
+func TestIP_ExpiryAndCancellationAreRecordedAgainstTheOfficesEvidenceAndAreFinal(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "ip-1"}
+	a := newIPAsset(t, s, ctx, domain.IPRegistered, func(a *domain.IPAsset) { a.ExpiresOn = "2026-12-31" })
+	if _, err := s.AddIPDeadline(ctx, a.AssetID, domain.AddIPDeadlineRequest{Kind: "RENEWAL", Title: "Renew", DueDate: "2026-11-30", Basis: "statute"}, au); err != nil {
+		t.Fatal(err)
+	}
+
+	// past its date it is reported as expired, and says that is only the date
+	late, _ := s.GetIPAsset(ctx, a.AssetID, "2027-01-05")
+	if late.EffectiveStatus != "EXPIRED" || late.Status != domain.IPRegistered || late.ExpiryBasis != "DATE_ONLY" {
+		t.Fatalf("date-derived expiry must say it is date only: %+v", late)
+	}
+	// the office's expiry needs the office's evidence
+	if _, err := s.RecordIPExpiry(ctx, a.AssetID, domain.RecordIPExpiryRequest{ExpiredOn: "2027-01-02", Reason: "lapsed"}, "2027-01-05", au); !errors.Is(err, domain.ErrIPEvidenceRequired) {
+		t.Fatalf("expiry without evidence: %v", err)
+	}
+	exp, err := s.RecordIPExpiry(ctx, a.AssetID, domain.RecordIPExpiryRequest{ExpiredOn: "2027-01-02", EvidenceRef: "office-notice-3", Reason: "Notice of lapse"}, "2027-01-05", au)
+	if err != nil || exp.Status != domain.IPExpired || exp.ExpiryBasis != "AUTHORITY_EVIDENCE" || exp.OfficeEndedOn != "2027-01-02" || exp.OfficeEndReason == "" {
+		t.Fatalf("record expiry: %v %+v", err, exp)
+	}
+	if ev, _ := s.ListIPEvidence(ctx, a.AssetID); len(ev) != 2 || ev[1].DocumentRef != "office-notice-3" || ev[1].LinkVerified {
+		t.Fatalf("the office's evidence is not on the record as unverified: %+v", ev)
+	}
+	// final: nothing new can be done to it, and its open deadline no longer appears as something to do
+	if _, err := s.RecordIPExpiry(ctx, a.AssetID, domain.RecordIPExpiryRequest{ExpiredOn: "2027-01-03", EvidenceRef: "e", Reason: "again"}, "2027-01-05", au); !errors.Is(err, domain.ErrIPAssetWrongStatus) {
+		t.Fatalf("expiry twice: %v", err)
+	}
+	if _, err := s.AddIPDeadline(ctx, a.AssetID, domain.AddIPDeadlineRequest{Kind: "OTHER", Title: "x", DueDate: "2027-02-01", Basis: "b"}, au); !errors.Is(err, domain.ErrIPAssetWrongStatus) {
+		t.Fatalf("a deadline on an expired asset: %v", err)
+	}
+	if _, err := s.CancelIPRight(ctx, a.AssetID, domain.CancelIPRightRequest{CancelledOn: "2027-01-04", EvidenceRef: "e", Reason: "r"}, "2027-01-05", au); !errors.Is(err, domain.ErrIPAssetWrongStatus) {
+		t.Fatalf("cancelling an expired asset: %v", err)
+	}
+	if reg, _ := s.ListRegisterDeadlines(ctx, "le-1", "2027-01-05", 0); len(reg) != 0 {
+		t.Fatalf("an expired asset's open deadline is still listed: %+v", reg)
+	}
+	if err := mustExec(t, pool, `UPDATE ip_assets SET status = 'REGISTERED' WHERE status = 'EXPIRED'`); err == nil {
+		t.Error("database accepted reopening an expired asset")
+	}
+	// only a registered right expires
+	pend := newIPAsset(t, s, ctx, domain.IPPending, nil)
+	if _, err := s.RecordIPExpiry(ctx, pend.AssetID, domain.RecordIPExpiryRequest{ExpiredOn: "2027-01-02", EvidenceRef: "e", Reason: "r"}, "2027-01-05", au); !errors.Is(err, domain.ErrIPAssetWrongStatus) {
+		t.Fatalf("expiry of an application: %v", err)
+	}
+
+	// cancellation: a pending application or a registered right, with evidence and a reason; never an unregistered idea
+	if _, err := s.CancelIPRight(ctx, pend.AssetID, domain.CancelIPRightRequest{CancelledOn: "2027-01-04", EvidenceRef: "refusal-letter", Reason: "Application refused"}, "2027-01-05", au); err != nil {
+		t.Fatalf("cancelling a pending application: %v", err)
+	}
+	reg2 := newIPAsset(t, s, ctx, domain.IPRegistered, nil)
+	c, err := s.CancelIPRight(ctx, reg2.AssetID, domain.CancelIPRightRequest{CancelledOn: "2027-01-04", EvidenceRef: "invalidity-decision", Reason: "Invalidated by the office"}, "2027-01-05", au)
+	if err != nil || c.Status != domain.IPCancelled || c.OfficeEndReason != "Invalidated by the office" {
+		t.Fatalf("cancelling a registered right: %v %+v", err, c)
+	}
+	idea := newIPAsset(t, s, ctx, domain.IPUnregistered, nil)
+	if _, err := s.CancelIPRight(ctx, idea.AssetID, domain.CancelIPRightRequest{CancelledOn: "2027-01-04", EvidenceRef: "e", Reason: "r"}, "2027-01-05", au); !errors.Is(err, domain.ErrIPAssetWrongStatus) {
+		t.Fatalf("cancelling an unregistered idea: %v", err)
+	}
+
+	// the EXPIRED filter finds the office-recorded one and the date-derived one
+	dateOnly := newIPAsset(t, s, ctx, domain.IPRegistered, func(a *domain.IPAsset) { a.ExpiresOn = "2026-06-30" })
+	list, _ := s.ListIPAssets(ctx, store.IPFilter{LegalEntityID: "le-1", Status: "EXPIRED", Today: "2027-01-05"})
+	ids := map[string]bool{}
+	for _, x := range list {
+		ids[x.AssetID] = true
+	}
+	if !ids[a.AssetID] || !ids[dateOnly.AssetID] || ids[reg2.AssetID] {
+		t.Fatalf("EXPIRED filter: %v", ids)
+	}
+}

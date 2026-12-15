@@ -50,6 +50,8 @@ func RegisterIPRoutes(r chi.Router, p *IPHandler) {
 		r.Post("/{id}/licences/{licence_id}/terminate", p.TerminateLicence)
 		r.Post("/{id}/assign", p.Assign)
 		r.Post("/{id}/abandon", p.Abandon)
+		r.Post("/{id}/expiry", p.RecordExpiry)
+		r.Post("/{id}/cancel", p.Cancel)
 		r.Post("/{id}/evidence", p.AddEvidence)
 		r.Get("/{id}/evidence", p.ListEvidence)
 		r.Get("/{id}/events", p.Events)
@@ -95,6 +97,59 @@ func (p *IPHandler) guard(w http.ResponseWriter, r *http.Request, action string)
 		return nil, "", false
 	}
 	return a, principalID, true
+}
+
+// writeIPValidation answers a request that failed validation: 400, with the evidence rule keeping its own code.
+func (p *IPHandler) writeIPValidation(w http.ResponseWriter, err error) {
+	if errors.Is(err, domain.ErrIPEvidenceRequired) {
+		writeCoded(w, http.StatusBadRequest, "evidence_required", err.Error())
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
+}
+
+// RecordExpiry records expiry against the office's evidence. It is final, so it needs the HIGH-risk dispose action.
+func (p *IPHandler) RecordExpiry(w http.ResponseWriter, r *http.Request) {
+	var req domain.RecordIPExpiryRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if err := req.Validate(p.today()); err != nil {
+		p.writeIPValidation(w, err)
+		return
+	}
+	a, who, ok := p.guard(w, r, actionIPDispose)
+	if !ok {
+		return
+	}
+	got, err := p.ips.RecordIPExpiry(r.Context(), a.AssetID, req, p.today(), auditOf(r, who))
+	if err != nil {
+		p.writeIPErr(w, "failed to record the expiry", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, got)
+}
+
+// Cancel records that the office cancelled the right. Final: the dispose action.
+func (p *IPHandler) Cancel(w http.ResponseWriter, r *http.Request) {
+	var req domain.CancelIPRightRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if err := req.Validate(p.today()); err != nil {
+		p.writeIPValidation(w, err)
+		return
+	}
+	a, who, ok := p.guard(w, r, actionIPDispose)
+	if !ok {
+		return
+	}
+	got, err := p.ips.CancelIPRight(r.Context(), a.AssetID, req, p.today(), auditOf(r, who))
+	if err != nil {
+		p.writeIPErr(w, "failed to record the cancellation", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, got)
 }
 
 func (p *IPHandler) Create(w http.ResponseWriter, r *http.Request) {

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -22,6 +23,7 @@ type fakeIPStore struct {
 	filter   store.IPFilter
 	days     int
 	disposed bool
+	ended    []string
 }
 
 func (f *fakeIPStore) GetIPAsset(context.Context, string, string) (*domain.IPAsset, error) {
@@ -150,5 +152,44 @@ func TestIP_ListParameters(t *testing.T) {
 	}
 	if w := call(h, "ip-1", http.MethodGet, "/v1/ip-deadlines", nil); w.Code != http.StatusBadRequest {
 		t.Errorf("deadlines without an entity: %d", w.Code)
+	}
+}
+
+func (f *fakeIPStore) RecordIPExpiry(context.Context, string, domain.RecordIPExpiryRequest, string, store.Audit) (*domain.IPAsset, error) {
+	f.ended = append(f.ended, "expiry")
+	return f.asset, nil
+}
+func (f *fakeIPStore) CancelIPRight(context.Context, string, domain.CancelIPRightRequest, string, store.Audit) (*domain.IPAsset, error) {
+	f.ended = append(f.ended, "cancel")
+	return f.asset, nil
+}
+
+func TestIP_ExpiryAndCancellationRoutes(t *testing.T) {
+	f := &fakeIPStore{asset: &domain.IPAsset{AssetID: "ipa-1", LegalEntityID: "le", Status: domain.IPRegistered}}
+	h := ipRig(f, nil)
+	if w := call(h, "ip-1", http.MethodPost, "/v1/ip-assets/ipa-1/expiry", map[string]string{"evidence_ref": "notice"}); w.Code != http.StatusOK {
+		t.Fatalf("expiry: %d %s", w.Code, w.Body)
+	}
+	if w := call(h, "ip-1", http.MethodPost, "/v1/ip-assets/ipa-1/cancel", map[string]string{"evidence_ref": "decision", "reason": "invalidated"}); w.Code != http.StatusOK {
+		t.Fatalf("cancel: %d %s", w.Code, w.Body)
+	}
+	for name, c := range map[string]struct{ path, body string }{
+		"expiry without evidence":     {"/v1/ip-assets/ipa-1/expiry", `{"reason":"x"}`},
+		"expiry in the future":        {"/v1/ip-assets/ipa-1/expiry", `{"evidence_ref":"e","expired_on":"2999-01-01"}`},
+		"cancellation without reason": {"/v1/ip-assets/ipa-1/cancel", `{"evidence_ref":"e"}`},
+	} {
+		w := call(h, "ip-1", http.MethodPost, c.path, json.RawMessage(c.body))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d, want 400: %s", name, w.Code, w.Body)
+		}
+	}
+	if len(f.ended) != 2 {
+		t.Fatalf("refused requests reached the store: %v", f.ended)
+	}
+	deny := ipRig(f, &stubAuthzClient{deny: true})
+	for _, p := range []string{"expiry", "cancel"} {
+		if w := call(deny, "ip-1", http.MethodPost, "/v1/ip-assets/ipa-1/"+p, map[string]string{"evidence_ref": "e", "reason": "r"}); w.Code != http.StatusForbidden {
+			t.Errorf("%s denied: %d, want 403", p, w.Code)
+		}
 	}
 }

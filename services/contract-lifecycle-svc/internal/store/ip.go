@@ -44,6 +44,10 @@ type IPStore interface {
 	TerminateIPLicence(ctx context.Context, id, licenceID string, r domain.TerminateLicenceRequest, today string, au Audit) (*domain.IPLicence, error)
 	ListIPLicences(ctx context.Context, id, today string) ([]domain.IPLicence, error)
 	AssignIPAsset(ctx context.Context, id string, r domain.AssignIPAssetRequest, today string, au Audit) (*domain.IPAsset, error)
+	// RecordIPExpiry records expiry of a registered right against the office's evidence. Final.
+	RecordIPExpiry(ctx context.Context, id string, r domain.RecordIPExpiryRequest, today string, au Audit) (*domain.IPAsset, error)
+	// CancelIPRight records that the office cancelled a registered or pending right, against its evidence. Final.
+	CancelIPRight(ctx context.Context, id string, r domain.CancelIPRightRequest, today string, au Audit) (*domain.IPAsset, error)
 	AbandonIPAsset(ctx context.Context, id string, r domain.AbandonIPAssetRequest, today string, au Audit) (*domain.IPAsset, error)
 	AddIPEvidence(ctx context.Context, id string, r domain.AddIPEvidenceRequest, au Audit) (*domain.IPEvidence, error)
 	ListIPEvidence(ctx context.Context, id string) ([]domain.IPEvidence, error)
@@ -56,14 +60,15 @@ const ipAssetColumns = `asset_id, tenant_id, legal_entity_id, ip_type, title, de
 	COALESCE(application_no,''), COALESCE(TO_CHAR(filed_on,'YYYY-MM-DD'),''), COALESCE(registration_no,''),
 	COALESCE(TO_CHAR(registered_on,'YYYY-MM-DD'),''), COALESCE(TO_CHAR(expires_on,'YYYY-MM-DD'),''),
 	COALESCE(TO_CHAR(abandoned_on,'YYYY-MM-DD'),''), COALESCE(abandon_reason,''), COALESCE(assignee,''),
-	COALESCE(TO_CHAR(assigned_on,'YYYY-MM-DD'),''), COALESCE(assignment_ref,''), COALESCE(assignment_contract_id,''), created_by, created_at, updated_at`
+	COALESCE(TO_CHAR(assigned_on,'YYYY-MM-DD'),''), COALESCE(assignment_ref,''), COALESCE(assignment_contract_id,''),
+	COALESCE(TO_CHAR(office_ended_on,'YYYY-MM-DD'),''), COALESCE(office_end_reason,''), created_by, created_at, updated_at`
 
 func scanIPAsset(r pgx.Row, today string) (*domain.IPAsset, error) {
 	var a domain.IPAsset
 	var typ, st string
 	if err := r.Scan(&a.AssetID, &a.TenantID, &a.LegalEntityID, &typ, &a.Title, &a.Description, &a.Jurisdiction, &st,
 		&a.ApplicationNo, &a.FiledOn, &a.RegistrationNo, &a.RegisteredOn, &a.ExpiresOn, &a.AbandonedOn, &a.AbandonReason,
-		&a.Assignee, &a.AssignedOn, &a.AssignmentRef, &a.AssignmentContractID, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		&a.Assignee, &a.AssignedOn, &a.AssignmentRef, &a.AssignmentContractID, &a.OfficeEndedOn, &a.OfficeEndReason, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt); err != nil {
 		return nil, err
 	}
 	a.IPType, a.Status = domain.IPType(typ), domain.IPStatus(st)
@@ -224,7 +229,7 @@ func (s *PgStore) ListIPAssets(ctx context.Context, f IPFilter) ([]domain.IPAsse
 	defer func() { _ = tx.Rollback(ctx) }()
 	rows, err := tx.Query(ctx, `SELECT `+ipAssetColumns+` FROM ip_assets
 		WHERE tenant_id = $1 AND legal_entity_id = $2 AND ($3 = '' OR ip_type = $3) AND ($4 = '' OR jurisdiction = $4)
-		  AND ($5 = '' OR ($5 = 'EXPIRED' AND status = 'REGISTERED' AND expires_on < $6::date)
+		  AND ($5 = '' OR ($5 = 'EXPIRED' AND (status = 'EXPIRED' OR (status = 'REGISTERED' AND expires_on < $6::date)))
 		              OR ($5 <> 'EXPIRED' AND status = $5 AND NOT ($5 = 'REGISTERED' AND expires_on < $6::date)))
 		  AND ($7 = 0 OR (status = 'REGISTERED' AND expires_on BETWEEN $6::date AND $6::date + $7))
 		ORDER BY expires_on NULLS LAST, created_at DESC, asset_id LIMIT $8 OFFSET $9`,
@@ -408,7 +413,7 @@ func (s *PgStore) ListRegisterDeadlines(ctx context.Context, legalEntityID, toda
 	rows, err := tx.Query(ctx, `SELECT d.deadline_id, d.asset_id, d.kind, d.title, TO_CHAR(d.due_date,'YYYY-MM-DD'), d.basis, d.status,
 		COALESCE(TO_CHAR(d.completed_on,'YYYY-MM-DD'),''), COALESCE(d.completed_by,''), COALESCE(d.evidence_ref,''), d.created_by, d.created_at, a.title
 		FROM ip_asset_deadlines d JOIN ip_assets a ON a.asset_id = d.asset_id AND a.tenant_id = d.tenant_id
-		WHERE d.tenant_id = $1 AND a.legal_entity_id = $2 AND d.status = 'OPEN' AND a.status NOT IN ('ABANDONED','ASSIGNED_OUT')
+		WHERE d.tenant_id = $1 AND a.legal_entity_id = $2 AND d.status = 'OPEN' AND a.status NOT IN ('ABANDONED','ASSIGNED_OUT','EXPIRED','CANCELLED')
 		  AND ($4 = 0 OR d.due_date <= $3::date + $4)
 		ORDER BY d.due_date, d.deadline_id`, middleware.GetTenantID(ctx), legalEntityID, today, withinDays)
 	if err != nil {
@@ -593,6 +598,58 @@ func (s *PgStore) AssignIPAsset(ctx context.Context, id string, r domain.AssignI
 	// Licences are left as they are: they may run with the asset. The count is recorded so it is not a surprise.
 	if err := ipEmit(ctx, tx, got, "ip.assigned_out", au, map[string]interface{}{"from": a.Status, "assignee": r.Assignee,
 		"assigned_on": r.AssignedOn, "assignment_ref": r.AssignmentRef, "contract_id": r.ContractID, "licences_not_ended": live}); err != nil {
+		return nil, err
+	}
+	return got, tx.Commit(ctx)
+}
+
+// RecordIPExpiry records that the office treats a registered right as expired. Only a registered right can expire,
+// and it needs the office's evidence: the date passing is reported, but it is not the office's decision.
+func (s *PgStore) RecordIPExpiry(ctx context.Context, id string, r domain.RecordIPExpiryRequest, today string, au Audit) (*domain.IPAsset, error) {
+	return s.endByOffice(ctx, id, today, au, domain.IPExpired, "ip.expired", []domain.IPStatus{domain.IPRegistered}, r.ExpiredOn, r.Reason, r.EvidenceRef,
+		"Office evidence recorded with the expiry")
+}
+
+// CancelIPRight records that the office cancelled or invalidated a right. The platform does not decide that.
+func (s *PgStore) CancelIPRight(ctx context.Context, id string, r domain.CancelIPRightRequest, today string, au Audit) (*domain.IPAsset, error) {
+	return s.endByOffice(ctx, id, today, au, domain.IPCancelled, "ip.cancelled", []domain.IPStatus{domain.IPRegistered, domain.IPPending}, r.CancelledOn, r.Reason, r.EvidenceRef,
+		"Office evidence recorded with the cancellation")
+}
+
+func (s *PgStore) endByOffice(ctx context.Context, id, today string, au Audit, to domain.IPStatus, event string, from []domain.IPStatus,
+	on, reason, evidenceRef, evidenceNote string) (*domain.IPAsset, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	a, err := lockIPAsset(ctx, tx, id, today)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	for _, f := range from {
+		ok = ok || a.Status == f
+	}
+	if !ok {
+		return nil, domain.ErrIPAssetWrongStatus
+	}
+	if strings.TrimSpace(evidenceRef) == "" {
+		return nil, domain.ErrIPEvidenceRequired
+	}
+	if err := insertSourceEvidence(ctx, tx, a, strings.TrimSpace(evidenceRef), evidenceNote, au); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE ip_assets SET status = $3, office_ended_on = $4::date, office_end_reason = $5, updated_at = now()
+		WHERE asset_id = $1 AND tenant_id = $2`, id, a.TenantID, string(to), on, reason); err != nil {
+		return nil, err
+	}
+	got, err := reloadIPAsset(ctx, tx, a, today)
+	if err != nil {
+		return nil, err
+	}
+	if err := ipEmit(ctx, tx, got, event, au, map[string]interface{}{"from": a.Status, "on": on, "reason": reason, "evidence_ref": evidenceRef,
+		"stored_expires_on": a.ExpiresOn}); err != nil {
 		return nil, err
 	}
 	return got, tx.Commit(ctx)

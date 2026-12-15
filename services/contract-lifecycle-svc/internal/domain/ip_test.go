@@ -1,6 +1,9 @@
 package domain
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestIPAsset_DeriveExpiry(t *testing.T) {
 	cases := []struct {
@@ -117,5 +120,55 @@ func TestIPRequests(t *testing.T) {
 	tr := TerminateLicenceRequest{Reason: "breach"}
 	if err := tr.Validate("2026-01-01"); err != nil || tr.TerminatedOn != "2026-01-01" {
 		t.Errorf("terminate default date: %v %q", err, tr.TerminatedOn)
+	}
+}
+
+func TestRecordIPExpiryAndCancelValidation(t *testing.T) {
+	today := "2026-06-01"
+	e := RecordIPExpiryRequest{EvidenceRef: "notice"}
+	if err := e.Validate(today); err != nil || e.ExpiredOn != today || e.Reason == "" {
+		t.Fatalf("valid expiry: %v %+v", err, e)
+	}
+	if err := (&RecordIPExpiryRequest{ExpiredOn: today}).Validate(today); !errors.Is(err, ErrIPEvidenceRequired) {
+		t.Errorf("expiry without evidence: %v", err)
+	}
+	if (&RecordIPExpiryRequest{EvidenceRef: "n", ExpiredOn: "2026-07-01"}).Validate(today) == nil {
+		t.Error("expiry in the future must be refused")
+	}
+	c := CancelIPRightRequest{EvidenceRef: "decision", Reason: "invalidated"}
+	if err := c.Validate(today); err != nil || c.CancelledOn != today {
+		t.Fatalf("valid cancellation: %v %+v", err, c)
+	}
+	for name, r := range map[string]CancelIPRightRequest{
+		"no evidence":   {Reason: "r"},
+		"no reason":     {EvidenceRef: "e"},
+		"in the future": {EvidenceRef: "e", Reason: "r", CancelledOn: "2026-07-01"},
+	} {
+		if r.Validate(today) == nil {
+			t.Errorf("cancellation %s must be refused", name)
+		}
+	}
+}
+
+func TestIPExpiryBasisAndFinality(t *testing.T) {
+	past := IPAsset{Status: IPRegistered, ExpiresOn: "2026-01-01"}
+	past.Derive("2026-06-01")
+	if past.EffectiveStatus != "EXPIRED" || past.ExpiryBasis != "DATE_ONLY" {
+		t.Fatalf("a registered asset past its date: %+v", past)
+	}
+	rec := IPAsset{Status: IPExpired, ExpiresOn: "2030-01-01"}
+	rec.Derive("2026-06-01")
+	if rec.EffectiveStatus != "EXPIRED" || rec.ExpiryBasis != "AUTHORITY_EVIDENCE" || rec.DaysToExpiry != nil {
+		t.Fatalf("an office-recorded expiry: %+v", rec)
+	}
+	live := IPAsset{Status: IPRegistered, ExpiresOn: "2030-01-01"}
+	live.Derive("2026-06-01")
+	if live.ExpiryBasis != "" {
+		t.Fatalf("a live asset has no expiry basis: %+v", live)
+	}
+	for s, want := range map[IPStatus]bool{IPExpired: true, IPCancelled: true, IPAbandoned: true, IPAssignedOut: true, IPRegistered: false, IPPending: false} {
+		if s.Final() != want {
+			t.Errorf("%s.Final() = %v, want %v", s, s.Final(), want)
+		}
 	}
 }

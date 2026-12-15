@@ -111,7 +111,7 @@ func (s *PgStore) ListRegisterFees(ctx context.Context, legalEntityID, status, t
 		COALESCE(f.deadline_id,''), f.status, COALESCE(TO_CHAR(f.paid_on,'YYYY-MM-DD'),''), COALESCE(f.paid_by,''), COALESCE(f.payment_ref,''),
 		COALESCE(f.waived_by,''), COALESCE(f.waive_reason,''), f.created_by, f.created_at, a.title
 		FROM ip_asset_fees f JOIN ip_assets a ON a.asset_id = f.asset_id AND a.tenant_id = f.tenant_id
-		WHERE f.tenant_id = $1 AND a.legal_entity_id = $2 AND a.status NOT IN ('ABANDONED','ASSIGNED_OUT')
+		WHERE f.tenant_id = $1 AND a.legal_entity_id = $2 AND a.status NOT IN ('ABANDONED','ASSIGNED_OUT','EXPIRED','CANCELLED')
 		  AND ($3 = '' OR CASE $3
 		        WHEN 'OVERDUE' THEN f.status = 'DUE' AND f.due_date < $4::date
 		        WHEN 'DUE' THEN f.status = 'DUE' AND f.due_date >= $4::date
