@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -443,5 +444,80 @@ func TestPermit_ExpiryIsRecordedAgainstTheAuthoritysEvidenceAndIsFinal(t *testin
 	sum, _ := s.PermitSummary(ctx, "le-1", "2027-01-05")
 	if sum.ExpiringWithin90 != 0 {
 		t.Fatalf("summary: %+v", sum)
+	}
+}
+
+func permitNotices(t *testing.T, s *store.PgStore, ctx context.Context, id string) []string {
+	t.Helper()
+	evs, err := s.ListPermitEvents(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range evs {
+		if e.EventType == "permit.renewal_due" || e.EventType == "permit.expired" {
+			out = append(out, e.EventType)
+		}
+	}
+	return out
+}
+
+func TestPermit_DateSweepAnnouncesRenewalDueAndExpiryOnceAndChangesNoStatus(t *testing.T) {
+	pool := freshTestDB(t)
+	s := store.NewPgStore(pool)
+	ctxA := middleware.WithTenant(context.Background(), "tenant-a")
+	ctxB := middleware.WithTenant(context.Background(), "tenant-b")
+	day := func(v string) time.Time { d, _ := time.Parse("2006-01-02", v); return d }
+
+	a := newPermit(t, s, ctxA, true, "2026-07-01")
+	b := newPermit(t, s, ctxB, true, "2026-07-01")
+	far := newPermit(t, s, ctxA, true, "2028-01-01")
+	lodged := newPermit(t, s, ctxA, true, "2026-07-01")
+	if _, err := s.RecordRenewalApplication(ctxA, lodged.PermitID, domain.RenewalApplicationRequest{ApplicationRef: "RA-1", AppliedOn: "2026-05-01"}, "2026-06-01", pm); err != nil {
+		t.Fatal(err)
+	}
+
+	// 52 days before expiry: due for renewal, in both tenants, but not the far one and not the one already renewing.
+	n, err := s.SweepPermitDates(context.Background(), day("2026-05-10"), 100)
+	if err != nil || n != 2 {
+		t.Fatalf("first sweep wrote %d (%v), want 2: one per tenant", n, err)
+	}
+	if got := permitNotices(t, s, ctxA, a.PermitID); len(got) != 1 || got[0] != "permit.renewal_due" {
+		t.Fatalf("tenant-a notices: %v", got)
+	}
+	if got := permitNotices(t, s, ctxB, b.PermitID); len(got) != 1 {
+		t.Fatalf("tenant-b notices: %v", got)
+	}
+	for _, id := range []string{far.PermitID, lodged.PermitID} {
+		if got := permitNotices(t, s, ctxA, id); len(got) != 0 {
+			t.Fatalf("permit %s was announced: %v", id, got)
+		}
+	}
+	if n, _ := s.SweepPermitDates(context.Background(), day("2026-05-11"), 100); n != 0 {
+		t.Fatalf("a second sweep repeated the notice: %d", n)
+	}
+
+	// after the date: expired by date, once; the stored status is untouched
+	n, err = s.SweepPermitDates(context.Background(), day("2026-07-05"), 100)
+	if err != nil || n < 2 {
+		t.Fatalf("expiry sweep wrote %d (%v)", n, err)
+	}
+	if n, _ := s.SweepPermitDates(context.Background(), day("2026-07-06"), 100); n != 0 {
+		t.Fatalf("expiry notice repeated: %d", n)
+	}
+	got := permitNotices(t, s, ctxA, a.PermitID)
+	if len(got) != 2 || got[1] != "permit.expired" {
+		t.Fatalf("notices after expiry: %v", got)
+	}
+	if p, _ := s.GetPermit(ctxA, a.PermitID, "2026-07-05"); p.Status != domain.PermitActive {
+		t.Fatalf("the sweep changed the stored status to %s", p.Status)
+	}
+
+	// renewed to a later date: announced again for the new date
+	if _, err := s.RenewPermit(ctxA, a.PermitID, domain.RenewRequest{NewExpiresOn: "2026-09-01", RenewedOn: "2026-07-06", EvidenceRef: "e"}, "2026-07-06", pm); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.SweepPermitDates(context.Background(), day("2026-07-10"), 100); n == 0 {
+		t.Fatalf("a renewed permit was not announced for its new expiry date")
 	}
 }

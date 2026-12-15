@@ -25,6 +25,7 @@ import (
 	"zoiko.io/filing-tracker-svc/internal/middleware"
 	"zoiko.io/filing-tracker-svc/internal/mtls"
 	"zoiko.io/filing-tracker-svc/internal/outbox"
+	"zoiko.io/filing-tracker-svc/internal/sweep"
 	"zoiko.io/filing-tracker-svc/internal/store"
 	"zoiko.io/filing-tracker-svc/internal/telemetry"
 )
@@ -90,6 +91,8 @@ func main() {
 	defer stopRelay()
 	if pool != nil {
 		go outbox.NewRelay(pool, publisher, 0, 0, logger).Start(relayCtx)
+		// Announces permit renewal-due and date-expired notices. Events only: it never changes a status.
+		go sweep.New(pgStore, logger).Run(relayCtx)
 	}
 
 	r := chi.NewRouter()
