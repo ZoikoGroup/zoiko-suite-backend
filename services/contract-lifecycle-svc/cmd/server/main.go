@@ -142,7 +142,9 @@ func main() {
 
 	handler.RegisterRoutes(r, h)
 	handler.RegisterMatterRoutes(r, handler.NewMatterHandler(h, pgStore, retention.NewClient(cfg.RetentionRegistryURL)))
-	handler.RegisterIPRoutes(r, handler.NewIPHandler(h, pgStore))
+	ipH := handler.NewIPHandler(h, pgStore)
+	handler.RegisterIPRoutes(r, ipH)
+	handler.RegisterIPFeeRoutes(r, handler.NewIPFeeHandler(ipH, pgStore))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

@@ -188,16 +188,16 @@ func TestIP_LicencesExclusivityAndTermination(t *testing.T) {
 	if err != nil || first.EffectiveStatus != "ACTIVE" {
 		t.Fatalf("first licence: %v %+v", err, first)
 	}
-	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("OUT", "eu", true, "2026-06-01", ""), "2026-06-01", au); !errors.Is(err, domain.ErrIPExclusiveConflict) {
+	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("OUT", "eu", true, "2026-06-01", "2029-12-31"), "2026-06-01", au); !errors.Is(err, domain.ErrIPExclusiveConflict) {
 		t.Fatalf("exclusive over a non-exclusive licence in the same territory: %v", err)
 	}
-	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("OUT", "US", true, "2026-06-01", ""), "2026-06-01", au); err != nil {
+	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("OUT", "US", true, "2026-06-01", "2029-12-31"), "2026-06-01", au); err != nil {
 		t.Fatalf("exclusive in another territory: %v", err)
 	}
-	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("IN", "EU", true, "2026-06-01", ""), "2026-06-01", au); err != nil {
+	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("IN", "EU", true, "2026-06-01", "2029-12-31"), "2026-06-01", au); err != nil {
 		t.Fatalf("an inbound licence is not an outbound exclusivity conflict: %v", err)
 	}
-	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("OUT", "EU", true, "2027-01-01", ""), "2026-06-01", au); err != nil {
+	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("OUT", "EU", true, "2027-01-01", "2029-12-31"), "2026-06-01", au); err != nil {
 		t.Fatalf("exclusive after the first has ended: %v", err)
 	}
 	term, err := s.TerminateIPLicence(ctx, a.AssetID, first.LicenceID, domain.TerminateLicenceRequest{TerminatedOn: "2026-06-01", Reason: "breach"}, "2026-06-01", au)
@@ -232,7 +232,7 @@ func TestIP_DisposalIsFinal(t *testing.T) {
 	ctx := tenantCtx("tenant-a")
 	au := store.Audit{ActorID: "ip-1"}
 	a := newIPAsset(t, s, ctx, domain.IPRegistered, nil)
-	if _, err := s.AddIPLicence(ctx, a.AssetID, domain.AddLicenceRequest{Direction: "OUT", CounterpartyName: "Acme", Territory: "EU", StartsOn: "2026-01-01"}, "2026-06-01", au); err != nil {
+	if _, err := s.AddIPLicence(ctx, a.AssetID, domain.AddLicenceRequest{Direction: "OUT", CounterpartyName: "Acme", Territory: "EU", StartsOn: "2026-01-01", EndsOn: "2029-12-31"}, "2026-06-01", au); err != nil {
 		t.Fatal(err)
 	}
 	out, err := s.AssignIPAsset(ctx, a.AssetID, domain.AssignIPAssetRequest{Assignee: "Buyer Ltd", AssignedOn: "2026-06-01", AssignmentRef: "deed-4"}, "2026-06-01", au)
@@ -259,5 +259,161 @@ func TestIP_DisposalIsFinal(t *testing.T) {
 	}
 	if _, err := s.GetIPAsset(tenantCtx("tenant-b"), a.AssetID, "2026-06-01"); !errors.Is(err, domain.ErrIPAssetNotFound) {
 		t.Fatalf("another tenant read the asset: %v", err)
+	}
+}
+
+func TestIP_LicenceCannotOutliveItsAsset(t *testing.T) {
+	s := store.NewPgStore(openTestPool(t))
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "ip-1"}
+	a := newIPAsset(t, s, ctx, domain.IPRegistered, func(a *domain.IPAsset) { a.ExpiresOn = "2027-06-30" })
+	lic := func(to string) domain.AddLicenceRequest {
+		return domain.AddLicenceRequest{Direction: "OUT", CounterpartyName: "Acme", Territory: "EU", StartsOn: "2026-07-01", EndsOn: to}
+	}
+	for name, to := range map[string]string{"open ended": "", "one day past expiry": "2027-07-01"} {
+		if _, err := s.AddIPLicence(ctx, a.AssetID, lic(to), "2026-06-01", au); !errors.Is(err, domain.ErrIPLicenceBeyondExpiry) {
+			t.Errorf("%s: got %v, want ErrIPLicenceBeyondExpiry", name, err)
+		}
+	}
+	if _, err := s.AddIPLicence(ctx, a.AssetID, lic("2027-06-30"), "2026-06-01", au); err != nil {
+		t.Fatalf("a licence ending on the expiry date is allowed: %v", err)
+	}
+	// Renewing moves the expiry later; a longer licence is then possible.
+	dl, err := s.AddIPDeadline(ctx, a.AssetID, domain.AddIPDeadlineRequest{Kind: "RENEWAL", Title: "Renew", DueDate: "2027-05-01", Basis: "statute"}, au)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteIPDeadline(ctx, a.AssetID, dl.DeadlineID, domain.CompleteIPDeadlineRequest{CompletedOn: "2027-04-01", EvidenceRef: "rcpt-1", NewExpiresOn: "2037-06-30"}, "2027-04-01", au); err != nil {
+		t.Fatal(err)
+	}
+	r := lic("2030-01-01")
+	r.Territory = "US"
+	if _, err := s.AddIPLicence(ctx, a.AssetID, r, "2027-04-02", au); err != nil {
+		t.Fatalf("after the renewal a licence to 2030 fits: %v", err)
+	}
+	// An asset with no expiry date has nothing to check against.
+	trade := newIPAsset(t, s, ctx, domain.IPUnregistered, nil)
+	if _, err := s.AddIPLicence(ctx, trade.AssetID, lic(""), "2026-06-01", au); err != nil {
+		t.Fatalf("a licence on an asset with no expiry is accepted: %v", err)
+	}
+}
+
+func TestIP_FeesLifecycleEvidenceAndFinality(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "ip-1"}
+	a := newIPAsset(t, s, ctx, domain.IPRegistered, nil)
+	dl, err := s.AddIPDeadline(ctx, a.AssetID, domain.AddIPDeadlineRequest{Kind: "RENEWAL", Title: "Renew", DueDate: "2026-07-01", Basis: "statute"}, au)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fee, err := s.AddIPFee(ctx, a.AssetID, domain.AddIPFeeRequest{FeeType: "RENEWAL", Description: "Year 6", Amount: "450.00", Currency: "GBP", DueDate: "2026-07-01", DeadlineID: dl.DeadlineID}, "2026-06-01", au)
+	if err != nil || fee.EffectiveStatus != "DUE" || fee.Amount != "450.00" || fee.PaymentVerified {
+		t.Fatalf("add: %v %+v", err, fee)
+	}
+	if _, err := s.AddIPFee(ctx, a.AssetID, domain.AddIPFeeRequest{FeeType: "OTHER", Description: "x", Amount: "1.00", Currency: "GBP", DueDate: "2026-07-01", DeadlineID: "ipd-nope"}, "2026-06-01", au); !errors.Is(err, domain.ErrIPDeadlineNotFound) {
+		t.Fatalf("a fee naming a deadline that is not the asset's: %v", err)
+	}
+	late, _ := s.ListIPFees(ctx, a.AssetID, "2026-08-01")
+	if len(late) != 1 || late[0].EffectiveStatus != "OVERDUE" {
+		t.Fatalf("a past-due fee is OVERDUE on read: %+v", late)
+	}
+	paid, err := s.PayIPFee(ctx, a.AssetID, fee.FeeID, domain.PayIPFeeRequest{PaidOn: "2026-06-20", PaymentRef: "rcpt-77"}, "2026-06-20", au)
+	if err != nil || paid.Status != "PAID" || paid.PaidBy != "ip-1" || paid.PaymentVerified {
+		t.Fatalf("pay: %v %+v", err, paid)
+	}
+	if _, err := s.PayIPFee(ctx, a.AssetID, fee.FeeID, domain.PayIPFeeRequest{PaidOn: "2026-06-21", PaymentRef: "again"}, "2026-06-21", au); !errors.Is(err, domain.ErrIPFeeSettled) {
+		t.Fatalf("paying twice: %v", err)
+	}
+	if _, err := s.WaiveIPFee(ctx, a.AssetID, fee.FeeID, domain.WaiveIPFeeRequest{Reason: "x"}, "2026-06-21", au); !errors.Is(err, domain.ErrIPFeeSettled) {
+		t.Fatalf("waiving a paid fee: %v", err)
+	}
+	if _, err := s.PayIPFee(ctx, a.AssetID, "ipf-nope", domain.PayIPFeeRequest{PaidOn: "2026-06-21", PaymentRef: "r"}, "2026-06-21", au); !errors.Is(err, domain.ErrIPFeeNotFound) {
+		t.Fatalf("unknown fee: %v", err)
+	}
+	w, err := s.AddIPFee(ctx, a.AssetID, domain.AddIPFeeRequest{FeeType: "ANNUITY", Description: "Year 7", Amount: "99.99", Currency: "EUR", DueDate: "2027-07-01"}, "2026-06-21", au)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waived, err := s.WaiveIPFee(ctx, a.AssetID, w.FeeID, domain.WaiveIPFeeRequest{Reason: "office fee waiver granted"}, "2026-06-21", au)
+	if err != nil || waived.Status != "WAIVED" || waived.WaivedBy != "ip-1" {
+		t.Fatalf("waive: %v %+v", err, waived)
+	}
+	evs, _ := s.ListIPEvents(ctx, a.AssetID)
+	var types []string
+	for _, e := range evs {
+		types = append(types, e.EventType)
+	}
+	for _, want := range []string{"ip.fee_added", "ip.fee_paid", "ip.fee_waived"} {
+		found := false
+		for _, g := range types {
+			found = found || g == want
+		}
+		if !found {
+			t.Errorf("event %s not recorded: %v", want, types)
+		}
+	}
+	for name, q := range map[string]string{
+		"edit the amount":   `UPDATE ip_asset_fees SET amount = 1`,
+		"delete":            `DELETE FROM ip_asset_fees`,
+		"reopen a paid fee": `UPDATE ip_asset_fees SET status = 'DUE' WHERE status = 'PAID'`,
+	} {
+		if err := mustExec(t, pool, q); err == nil {
+			t.Errorf("database accepted: %s", name)
+		}
+	}
+}
+
+func TestIP_RegisterFeesFilterAndSkipFinalAssets(t *testing.T) {
+	s := store.NewPgStore(openTestPool(t))
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "ip-1"}
+	live := newIPAsset(t, s, ctx, domain.IPRegistered, nil)
+	gone := newIPAsset(t, s, ctx, domain.IPRegistered, nil)
+	add := func(id, due string) *domain.IPFee {
+		f, err := s.AddIPFee(ctx, id, domain.AddIPFeeRequest{FeeType: "MAINTENANCE", Description: "m", Amount: "10.00", Currency: "GBP", DueDate: due}, "2026-06-01", au)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	past, future, onGone := add(live.AssetID, "2026-05-01"), add(live.AssetID, "2026-09-01"), add(gone.AssetID, "2026-05-01")
+	_ = onGone
+	if _, err := s.PayIPFee(ctx, live.AssetID, past.FeeID, domain.PayIPFeeRequest{PaidOn: "2026-06-01", PaymentRef: "r"}, "2026-06-01", au); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AbandonIPAsset(ctx, gone.AssetID, domain.AbandonIPAssetRequest{AbandonedOn: "2026-06-01", Reason: "not renewing"}, "2026-06-01", au); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddIPFee(ctx, gone.AssetID, domain.AddIPFeeRequest{FeeType: "OTHER", Description: "x", Amount: "1.00", Currency: "GBP", DueDate: "2026-09-01"}, "2026-06-02", au); !errors.Is(err, domain.ErrIPAssetWrongStatus) {
+		t.Fatalf("a fee on an abandoned asset: %v", err)
+	}
+	count := func(status string) int {
+		l, err := s.ListRegisterFees(ctx, "le-1", status, "2026-06-02")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range l {
+			if f.AssetTitle == "" || f.AssetID == gone.AssetID {
+				t.Errorf("register fee list: asset title missing or an abandoned asset's fee included: %+v", f)
+			}
+		}
+		return len(l)
+	}
+	if got := count(""); got != 2 {
+		t.Errorf("all fees on live assets: %d, want 2 (the abandoned asset's is excluded)", got)
+	}
+	if got := count("DUE"); got != 1 {
+		t.Errorf("DUE: %d, want 1 (%s)", got, future.FeeID)
+	}
+	if got := count("PAID"); got != 1 {
+		t.Errorf("PAID: %d, want 1", got)
+	}
+	if got := count("OVERDUE"); got != 0 {
+		t.Errorf("OVERDUE: %d, want 0 (the past-due fee was paid)", got)
+	}
+	if other, _ := s.ListRegisterFees(tenantCtx("tenant-b"), "le-1", "", "2026-06-02"); len(other) != 0 {
+		t.Errorf("tenant-b sees %d of tenant-a's fees", len(other))
 	}
 }

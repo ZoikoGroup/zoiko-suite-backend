@@ -423,6 +423,9 @@ func (s *PgStore) AddIPLicence(ctx context.Context, id string, r domain.AddLicen
 			return nil, domain.ErrContractNotFound
 		}
 	}
+	if err := r.CheckAgainstAssetExpiry(a.ExpiresOn); err != nil {
+		return nil, err
+	}
 	nl := domain.IPLicence{StartsOn: r.StartsOn, EndsOn: r.EndsOn, Exclusive: r.Exclusive}
 	if r.Direction == "OUT" {
 		// An exclusive outbound licence excludes every other outbound licence for the territory over the same period.

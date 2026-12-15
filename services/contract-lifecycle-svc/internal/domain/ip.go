@@ -14,15 +14,17 @@ import (
 // is derived from its dates and never stored.
 
 var (
-	ErrIPAssetNotFound      = errors.New("IP asset not found")
-	ErrIPAssetWrongStatus   = errors.New("IP asset is not in a status that allows this step")
-	ErrIPDeadlineNotFound   = errors.New("IP deadline not found")
-	ErrIPDeadlineCompleted  = errors.New("IP deadline is already completed")
-	ErrIPLicenceNotFound    = errors.New("IP licence not found")
-	ErrIPLicenceTerminated  = errors.New("IP licence is already terminated")
-	ErrIPExclusiveConflict  = errors.New("an exclusive outbound licence cannot overlap another outbound licence for the same territory")
-	ErrIPExpiryNotExtended  = errors.New("a renewal must move the expiry date later")
-	ErrIPRenewalNeedsExpiry = errors.New("renewal deadline: new_expires_on is required")
+	ErrIPAssetNotFound     = errors.New("IP asset not found")
+	ErrIPAssetWrongStatus  = errors.New("IP asset is not in a status that allows this step")
+	ErrIPDeadlineNotFound  = errors.New("IP deadline not found")
+	ErrIPDeadlineCompleted = errors.New("IP deadline is already completed")
+	ErrIPLicenceNotFound   = errors.New("IP licence not found")
+	ErrIPLicenceTerminated = errors.New("IP licence is already terminated")
+	ErrIPExclusiveConflict = errors.New("an exclusive outbound licence cannot overlap another outbound licence for the same territory")
+	// ErrIPLicenceBeyondExpiry refuses a licence that would outlive the asset it licenses.
+	ErrIPLicenceBeyondExpiry = errors.New("a licence cannot outlive its asset: it must end on or before the asset expiry date")
+	ErrIPExpiryNotExtended   = errors.New("a renewal must move the expiry date later")
+	ErrIPRenewalNeedsExpiry  = errors.New("renewal deadline: new_expires_on is required")
 )
 
 type IPType string
@@ -365,6 +367,20 @@ func (r *AddLicenceRequest) Validate() error {
 		return errors.New("starts_on and ends_on must be dates (YYYY-MM-DD)")
 	case r.EndsOn != "" && r.EndsOn < r.StartsOn:
 		return errors.New("ends_on cannot be before starts_on")
+	}
+	return nil
+}
+
+// CheckAgainstAssetExpiry refuses a licence that would outlive its asset. An asset with a known expiry date
+// (a registered one) needs a licence with an end date on or before it; an open-ended licence would outlive it by
+// definition. An asset with no expiry date has nothing to check against, so any licence is accepted. The renewal
+// that moves the expiry later is what makes room for a longer licence: grant it after the renewal is recorded.
+func (r *AddLicenceRequest) CheckAgainstAssetExpiry(assetExpiresOn string) error {
+	if assetExpiresOn == "" {
+		return nil
+	}
+	if r.EndsOn == "" || r.EndsOn > assetExpiresOn {
+		return ErrIPLicenceBeyondExpiry
 	}
 	return nil
 }

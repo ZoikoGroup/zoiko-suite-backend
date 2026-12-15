@@ -64,6 +64,8 @@ func (p *IPHandler) writeIPErr(w http.ResponseWriter, what string, err error) {
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, domain.ErrIPExclusiveConflict):
 		writeCoded(w, http.StatusConflict, "exclusive_conflict", err.Error())
+	case errors.Is(err, domain.ErrIPLicenceBeyondExpiry):
+		writeCoded(w, http.StatusUnprocessableEntity, "licence_beyond_expiry", err.Error())
 	case errors.Is(err, domain.ErrIPExpiryNotExtended), errors.Is(err, domain.ErrIPRenewalNeedsExpiry):
 		writeCoded(w, http.StatusUnprocessableEntity, "invalid_renewal", err.Error())
 	case errors.Is(err, domain.ErrContractNotFound):
