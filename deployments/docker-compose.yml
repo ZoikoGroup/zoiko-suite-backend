@@ -869,15 +869,21 @@ services:
       IDENTITY_JWKS_URL: "http://identity-svc:8080/.well-known/jwks.json"
       EXPECTED_ISSUER: "identity-context-svc"
       EXPECTED_AUDIENCE: "zoiko-internal"
-      # carta-svc and siem-integration-svc live in docker-compose.phase6.yml
-      # (a Phase 6 Trust & Intelligence addition) — reachable here only when
-      # that file is brought up alongside this one, e.g.
-      # `docker compose -f docker-compose.yml -f docker-compose.phase6.yml up`.
-      # Both clients degrade to a documented no-op when unreachable (see
-      # internal/carta and internal/siem doc comments), so gateway-auth-svc
-      # still starts and verifies tokens correctly when phase6 isn't running.
+      # carta-svc is a service in this file (container carta-svc, DB carta);
+      # siem-integration-svc lives in docker-compose.phase6.yml. SIEM
+      # streaming is best-effort and degrades to a no-op. carta-svc does NOT:
+      # configured but not answering, every material WRITE through the gateway
+      # is refused 503 carta_unavailable (AU-23, fails closed) and reads pass
+      # unscored. After GATEWAY_DEPENDENCY_BREAKER_FAILURES consecutive
+      # failures (default 3) the gateway skips carta-svc and
+      # commercial-account-svc for the cooldown (default 30 s) instead of
+      # waiting 2 s per request (03 §17.7; gateway walkthrough 15 Dec 2026).
       CARTA_SERVICE_URL: "http://carta-svc:8142"
       SIEM_SERVICE_URL: "http://siem-integration-svc:8141"
+      # Failed-authentication throttle per client address (invalid or
+      # incomplete envelopes): 1/s refill, burst 20. The code default is off.
+      GATEWAY_AUTH_FAILURE_RATE_PER_SECOND: "1"
+      GATEWAY_AUTH_FAILURE_BURST: "20"
       # GOV-01 tenant context resolution (ZS-SVC-A-001 §4). The gateway reads
       # the tenant/legal-entity master here to establish that the tenant may
       # transact and that the entity in the token is its own, then forwards the
@@ -1201,7 +1207,7 @@ services:
       # initiating subject. X-Support-Context-Id, X-Assurance-Level and
       # X-Source-Channel(-Basis) are set from the signed envelope (13 Oct, S1-B1).
       # Must match gatewayAuthResponseHeaders in gtrm/compiler/emit.go.
-      - "traefik.http.middlewares.gateway-auth.forwardauth.authResponseHeaders=X-Principal-Id,X-Tenant-Id,X-Legal-Entity-Id,X-Correlation-Id,X-Jurisdiction-Context,X-Timezone,X-Residency-Policy-Id,X-Tenant-Context-Stale,X-Workload-Id,X-Support-Context-Id,X-Source-Channel,X-Source-Channel-Basis,X-Assurance-Level,X-Authn-Age-Seconds,X-Audience,X-Token-Audience,X-Initiating-Subject-Id,X-On-Behalf-Of,X-Identity-Envelope"
+      - "traefik.http.middlewares.gateway-auth.forwardauth.authResponseHeaders=X-Principal-Id,X-Tenant-Id,X-Legal-Entity-Id,X-Correlation-Id,X-Jurisdiction-Context,X-Timezone,X-Residency-Policy-Id,X-Tenant-Context-Stale,X-Workload-Id,X-Support-Context-Id,X-Source-Channel,X-Source-Channel-Basis,X-Assurance-Level,X-Authn-Age-Seconds,X-Audience,X-Token-Audience,X-Initiating-Subject-Id,X-On-Behalf-Of,X-Identity-Envelope,X-Commercial-Plan,X-Org-Unit-Id"
       - "traefik.http.routers.jurisdiction.middlewares=gateway-auth,jurisdiction-strip"
 
   # ── 4. governance-decision-log-svc (Port: 8083) ──────────────────────────────

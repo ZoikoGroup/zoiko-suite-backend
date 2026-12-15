@@ -182,11 +182,21 @@ paths:
               schema: { $ref: "#/components/schemas/Problem" }
         "503":
           description: |
-            `tenant_context_unresolved` — the tenant registry could not be
-            reached, so no decision exists.
+            Nothing could be decided, so nothing was refused or allowed:
+            `tenant_context_unresolved` / `residency_unresolved` (tenant
+            registry unreachable), `session_status_unavailable`
+            (identity-context-svc could not say whether the session stands),
+            `carta_unavailable` (a write while carta-svc gives no assessment;
+            reads pass unscored), `token_exchange_unavailable` (a route that
+            needs its own audience could not get one) and `overloaded` (load
+            shedding).
 
             A `403` here would tell the caller it had been refused when in
-            fact nothing could be determined. Carries `Retry-After`.
+            fact nothing could be determined. Every one carries `Retry-After`
+            (15 Dec 2026: carta_unavailable, session_status_unavailable and the
+            exchange failure did not). While the gateway is skipping carta-svc
+            after repeated failures (circuit breaker), `carta_unavailable`
+            answers at once and `Retry-After` is the rest of the cooldown.
           headers:
             X-Auth-Denial-Reason:
               $ref: "#/components/headers/DenialReason"
@@ -439,6 +449,9 @@ components:
           - rate_limited
           - step_up_required
           - carta_unavailable
+          - session_revoked
+          - session_status_unavailable
+          - token_exchange_unavailable
           - overloaded
           - version_unsupported
           - request_too_large

@@ -295,6 +295,23 @@ groups:
             The gateway cannot verify anything. Every gated route in the estate
             is refusing traffic. RUNBOOK section 4.6.
 
+      - alert: GatewayAuthDependencyBreakerOpen
+        # 15 Dec 2026: the gateway skips carta-svc or commercial-account-svc
+        # after repeated failures instead of waiting 2 s per request. For
+        # carta-svc that means every material write is refused 503
+        # carta_unavailable (AU-23 fails closed) for as long as it stays open;
+        # for commercial-account-svc the plan headers are omitted.
+        expr: gateway_auth_dependency_breaker_state{service="gateway-auth-svc",state="open"} == 1
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "gateway-auth-svc is skipping {{ $labels.dependency }} (circuit breaker open for 2m)"
+          description: >-
+            {{ $labels.dependency }} has not answered for several attempts in a
+            row. While carta-svc is open every write through the edge is
+            refused. RUNBOOK section 4.7.
+
   # secret-vault-integration-svc
   # ---------------------------------------------------------------------------
   #

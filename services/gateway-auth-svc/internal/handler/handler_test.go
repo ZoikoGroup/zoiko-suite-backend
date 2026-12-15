@@ -511,7 +511,7 @@ func TestVerify_UnknownRouteFailsClosed(t *testing.T) {
 
 	// Should fail closed with 503 because exchange is required but not configured
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
-	assert.Equal(t, "overloaded", rec.Header().Get("X-Auth-Denial-Reason"))
+	assert.Equal(t, "token_exchange_unavailable", rec.Header().Get("X-Auth-Denial-Reason"), "an exchange failure is not load shedding")
 }
 
 // TestVerify_ExchangeFailureIs503NotPassThrough proves that when the token
@@ -564,7 +564,7 @@ func TestVerify_ExchangeFailureIs503NotPassThrough(t *testing.T) {
 
 	// Should fail closed with 503
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
-	assert.Equal(t, "overloaded", rec.Header().Get("X-Auth-Denial-Reason"))
+	assert.Equal(t, "token_exchange_unavailable", rec.Header().Get("X-Auth-Denial-Reason"), "an exchange failure is not load shedding")
 	// The exchanged token should NOT be set
 	assert.Empty(t, rec.Header().Get("X-Identity-Envelope"))
 	// The target audience should NOT be set
