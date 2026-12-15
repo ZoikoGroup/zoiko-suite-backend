@@ -53,6 +53,10 @@ func RegisterPermitRoutes(r chi.Router, p *PermitHandler) {
 		r.Post("/{id}/reinstate", p.statusRoute(ActionPermitStatusChange, store.PermitStore.ReinstatePermit))
 		r.Post("/{id}/revoke", p.statusRoute(ActionPermitTerminate, store.PermitStore.RevokePermit))
 		r.Post("/{id}/surrender", p.statusRoute(ActionPermitTerminate, store.PermitStore.SurrenderPermit))
+		r.Post("/{id}/withdraw", p.statusRoute(ActionPermitStatusChange, store.PermitStore.WithdrawPermit))
+		r.Post("/{id}/scope", p.AddScope)
+		r.Get("/{id}/scope", p.ListScope)
+		r.Post("/{id}/scope/{scope_id}/end", p.EndScope)
 		r.Post("/{id}/conditions", p.AddCondition)
 		r.Get("/{id}/conditions", p.ListConditions)
 		r.Post("/{id}/conditions/{condition_id}/meet", p.MeetCondition)
@@ -64,9 +68,9 @@ func RegisterPermitRoutes(r chi.Router, p *PermitHandler) {
 
 func (p *PermitHandler) writePermitErr(w http.ResponseWriter, what string, err error) {
 	switch {
-	case errors.Is(err, domain.ErrPermitNotFound), errors.Is(err, domain.ErrPermitConditionNotFound):
+	case errors.Is(err, domain.ErrPermitNotFound), errors.Is(err, domain.ErrPermitConditionNotFound), errors.Is(err, domain.ErrPermitScopeNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, domain.ErrPermitWrongStatus), errors.Is(err, domain.ErrPermitConditionMet):
+	case errors.Is(err, domain.ErrPermitWrongStatus), errors.Is(err, domain.ErrPermitConditionMet), errors.Is(err, domain.ErrPermitScopeEnded):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, domain.ErrPermitRenewalNotExtend), errors.Is(err, domain.ErrPermitNotRenewable):
 		writeCoded(w, http.StatusUnprocessableEntity, "invalid_renewal", err.Error())
@@ -280,6 +284,62 @@ func (p *PermitHandler) statusRoute(action string, op func(store.PermitStore, co
 		}
 		writeJSON(w, http.StatusOK, got)
 	}
+}
+
+func (p *PermitHandler) AddScope(w http.ResponseWriter, r *http.Request) {
+	var req domain.AddScopeItemRequest
+	if !decodePermit(w, r, &req) {
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pm, who, ok := p.guard(w, r, ActionPermitUpdate)
+	if !ok {
+		return
+	}
+	item, err := p.permits.AddPermitScopeItem(r.Context(), pm.PermitID, req, p.todayStr(), eventMeta(r, who))
+	if err != nil {
+		p.writePermitErr(w, "failed to add scope item", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, item)
+}
+
+func (p *PermitHandler) ListScope(w http.ResponseWriter, r *http.Request) {
+	pm, _, ok := p.guard(w, r, ActionPermitRead)
+	if !ok {
+		return
+	}
+	list, err := p.permits.ListPermitScope(r.Context(), pm.PermitID)
+	if err != nil {
+		p.writePermitErr(w, "failed to list scope", err)
+		return
+	}
+	// The scope is as stated to the register; it is not checked with the authority.
+	writeJSON(w, http.StatusOK, map[string]interface{}{"scope": list, "count": len(list), "authority_verified": false})
+}
+
+func (p *PermitHandler) EndScope(w http.ResponseWriter, r *http.Request) {
+	var req domain.EndScopeItemRequest
+	if !decodePermit(w, r, &req) {
+		return
+	}
+	if err := req.Validate(p.todayStr()); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pm, who, ok := p.guard(w, r, ActionPermitUpdate)
+	if !ok {
+		return
+	}
+	item, err := p.permits.EndPermitScopeItem(r.Context(), pm.PermitID, chi.URLParam(r, "scope_id"), req, p.todayStr(), eventMeta(r, who))
+	if err != nil {
+		p.writePermitErr(w, "failed to end scope item", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
 }
 
 func (p *PermitHandler) AddCondition(w http.ResponseWriter, r *http.Request) {

@@ -41,6 +41,11 @@ type PermitStore interface {
 	ReinstatePermit(ctx context.Context, id string, r domain.StatusChangeRequest, today string, meta EventMeta) (*domain.Permit, error)
 	RevokePermit(ctx context.Context, id string, r domain.StatusChangeRequest, today string, meta EventMeta) (*domain.Permit, error)
 	SurrenderPermit(ctx context.Context, id string, r domain.StatusChangeRequest, today string, meta EventMeta) (*domain.Permit, error)
+	// WithdrawPermit withdraws an application the authority has not yet decided. Only an APPLIED permit can be withdrawn.
+	WithdrawPermit(ctx context.Context, id string, r domain.StatusChangeRequest, today string, meta EventMeta) (*domain.Permit, error)
+	AddPermitScopeItem(ctx context.Context, id string, r domain.AddScopeItemRequest, today string, meta EventMeta) (*domain.PermitScopeItem, error)
+	EndPermitScopeItem(ctx context.Context, id, scopeID string, r domain.EndScopeItemRequest, today string, meta EventMeta) (*domain.PermitScopeItem, error)
+	ListPermitScope(ctx context.Context, id string) ([]domain.PermitScopeItem, error)
 	AddPermitCondition(ctx context.Context, id string, r domain.AddConditionRequest, today string, meta EventMeta) (*domain.PermitCondition, error)
 	MeetPermitCondition(ctx context.Context, id, conditionID string, r domain.MeetConditionRequest, today string, meta EventMeta) (*domain.PermitCondition, error)
 	ListPermitConditions(ctx context.Context, id, today string) ([]domain.PermitCondition, error)
@@ -360,6 +365,108 @@ func (s *PgStore) RevokePermit(ctx context.Context, id string, r domain.StatusCh
 }
 func (s *PgStore) SurrenderPermit(ctx context.Context, id string, r domain.StatusChangeRequest, today string, meta EventMeta) (*domain.Permit, error) {
 	return s.statusChange(ctx, id, r, today, meta, domain.PermitSurrendered, []domain.PermitStatus{domain.PermitActive, domain.PermitSuspended}, "permit.surrendered")
+}
+
+func (s *PgStore) WithdrawPermit(ctx context.Context, id string, r domain.StatusChangeRequest, today string, meta EventMeta) (*domain.Permit, error) {
+	return s.statusChange(ctx, id, r, today, meta, domain.PermitWithdrawn, []domain.PermitStatus{domain.PermitApplied}, "permit.withdrawn")
+}
+
+const scopeColumns = `scope_id, permit_id, kind, value, detail, added_by, added_at, COALESCE(TO_CHAR(ended_on,'YYYY-MM-DD'),''), COALESCE(ended_by,''), COALESCE(end_reason,'')`
+
+func scanScope(r pgx.Row) (*domain.PermitScopeItem, error) {
+	var i domain.PermitScopeItem
+	if err := r.Scan(&i.ScopeID, &i.PermitID, &i.Kind, &i.Value, &i.Detail, &i.AddedBy, &i.AddedAt, &i.EndedOn, &i.EndedBy, &i.EndReason); err != nil {
+		return nil, err
+	}
+	i.Derive()
+	return &i, nil
+}
+
+func (s *PgStore) AddPermitScopeItem(ctx context.Context, id string, r domain.AddScopeItemRequest, today string, meta EventMeta) (*domain.PermitScopeItem, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	p, err := lockPermit(ctx, tx, id, today)
+	if err != nil {
+		return nil, err
+	}
+	if p.Status.Final() {
+		return nil, domain.ErrPermitWrongStatus
+	}
+	sid := "psc-" + uuid.NewString()
+	if _, err := tx.Exec(ctx, `INSERT INTO permit_scope_items (scope_id, tenant_id, permit_id, kind, value, detail, added_by) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		sid, p.TenantID, id, r.Kind, r.Value, r.Detail, meta.ActorID); err != nil {
+		return nil, err
+	}
+	item, err := scanScope(tx.QueryRow(ctx, `SELECT `+scopeColumns+` FROM permit_scope_items WHERE scope_id = $1 AND tenant_id = $2`, sid, p.TenantID))
+	if err != nil {
+		return nil, err
+	}
+	if err := permitEmit(ctx, tx, p, "permit.scope_added", meta, map[string]interface{}{"scope_id": sid, "kind": r.Kind, "value": r.Value}); err != nil {
+		return nil, err
+	}
+	return item, tx.Commit(ctx)
+}
+
+func (s *PgStore) EndPermitScopeItem(ctx context.Context, id, scopeID string, r domain.EndScopeItemRequest, today string, meta EventMeta) (*domain.PermitScopeItem, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	p, err := lockPermit(ctx, tx, id, today)
+	if err != nil {
+		return nil, err
+	}
+	cur, err := scanScope(tx.QueryRow(ctx, `SELECT `+scopeColumns+` FROM permit_scope_items WHERE scope_id = $1 AND permit_id = $2 AND tenant_id = $3 FOR UPDATE`, scopeID, id, p.TenantID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrPermitScopeNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if cur.EndedOn != "" {
+		return nil, domain.ErrPermitScopeEnded
+	}
+	if p.Status.Final() {
+		return nil, domain.ErrPermitWrongStatus
+	}
+	if _, err := tx.Exec(ctx, `UPDATE permit_scope_items SET ended_on = $4::date, ended_by = $5, end_reason = $6 WHERE scope_id = $1 AND permit_id = $2 AND tenant_id = $3`,
+		scopeID, id, p.TenantID, r.EndedOn, meta.ActorID, r.Reason); err != nil {
+		return nil, err
+	}
+	out, err := scanScope(tx.QueryRow(ctx, `SELECT `+scopeColumns+` FROM permit_scope_items WHERE scope_id = $1 AND tenant_id = $2`, scopeID, p.TenantID))
+	if err != nil {
+		return nil, err
+	}
+	if err := permitEmit(ctx, tx, p, "permit.scope_ended", meta, map[string]interface{}{"scope_id": scopeID, "kind": cur.Kind, "value": cur.Value, "ended_on": r.EndedOn, "reason": r.Reason}); err != nil {
+		return nil, err
+	}
+	return out, tx.Commit(ctx)
+}
+
+func (s *PgStore) ListPermitScope(ctx context.Context, id string) ([]domain.PermitScopeItem, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `SELECT `+scopeColumns+` FROM permit_scope_items WHERE permit_id = $1 AND tenant_id = $2 ORDER BY added_at, scope_id`, id, middleware.GetTenantID(ctx))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []domain.PermitScopeItem{}
+	for rows.Next() {
+		i, err := scanScope(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *i)
+	}
+	return out, rows.Err()
 }
 
 const conditionColumns = `condition_id, permit_id, description, COALESCE(TO_CHAR(due_date,'YYYY-MM-DD'),''), status,

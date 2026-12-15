@@ -256,3 +256,81 @@ func execTenant(t *testing.T, pool *pgxpool.Pool, sql string) error {
 	_, err = tx.Exec(ctx, sql)
 	return err
 }
+
+func TestPermit_WithdrawnIsAnApplicationOnlyAndFinal(t *testing.T) {
+	pool := freshTestDB(t)
+	s := store.NewPgStore(pool)
+	ctx := middleware.WithTenant(context.Background(), "tenant-a")
+
+	applied := newPermit(t, s, ctx, false, "")
+	got, err := s.WithdrawPermit(ctx, applied.PermitID, domain.StatusChangeRequest{Reason: "no longer needed", EffectiveOn: "2026-06-01"}, "2026-06-01", pm)
+	if err != nil || got.Status != domain.PermitWithdrawn || got.StatusReason != "no longer needed" || got.StatusChangedBy != "legal-1" {
+		t.Fatalf("withdraw: %v %+v", err, got)
+	}
+	// final: no grant, no further change, no new conditions or scope
+	if _, err := s.RecordPermitIssue(ctx, applied.PermitID, domain.RecordIssueRequest{PermitNo: "X", IssuedOn: "2026-06-02", EvidenceRef: "d"}, "2026-06-02", pm); !errors.Is(err, domain.ErrPermitWrongStatus) {
+		t.Fatalf("granting a withdrawn application: %v", err)
+	}
+	if _, err := s.AddPermitCondition(ctx, applied.PermitID, domain.AddConditionRequest{Description: "x"}, "2026-06-02", pm); !errors.Is(err, domain.ErrPermitWrongStatus) {
+		t.Fatalf("condition on a withdrawn application: %v", err)
+	}
+	if _, err := s.AddPermitScopeItem(ctx, applied.PermitID, domain.AddScopeItemRequest{Kind: "SITE", Value: "Plant 1"}, "2026-06-02", pm); !errors.Is(err, domain.ErrPermitWrongStatus) {
+		t.Fatalf("scope on a withdrawn application: %v", err)
+	}
+	if err := execTenant(t, pool, `UPDATE permits SET status = 'APPLIED' WHERE permit_id = '`+applied.PermitID+`'`); err == nil {
+		t.Error("database accepted reopening a withdrawn application")
+	}
+	// a granted permit cannot be withdrawn: it is surrendered
+	granted := newPermit(t, s, ctx, true, "2030-01-01")
+	if _, err := s.WithdrawPermit(ctx, granted.PermitID, domain.StatusChangeRequest{Reason: "x", EffectiveOn: "2026-06-01"}, "2026-06-01", pm); !errors.Is(err, domain.ErrPermitWrongStatus) {
+		t.Fatalf("withdrawing a granted permit: %v", err)
+	}
+	// a withdrawn application is not an expiry to watch or an attention item
+	sum, _ := s.PermitSummary(ctx, "le-1", "2026-06-01")
+	if sum.ByStatus["WITHDRAWN"] != 1 || sum.ExpiringWithin90 != 0 {
+		t.Errorf("summary: %+v", sum)
+	}
+}
+
+func TestPermit_ScopeItemsAreAddedAndEndedNeverEdited(t *testing.T) {
+	pool := freshTestDB(t)
+	s := store.NewPgStore(pool)
+	ctx := middleware.WithTenant(context.Background(), "tenant-a")
+	p := newPermit(t, s, ctx, true, "2030-01-01")
+
+	site, err := s.AddPermitScopeItem(ctx, p.PermitID, domain.AddScopeItemRequest{Kind: "SITE", Value: "Plant 1, Leeds", Detail: "main works"}, "2026-06-01", pm)
+	if err != nil || site.EffectiveStatus != "ACTIVE" || site.AddedBy != "legal-1" {
+		t.Fatalf("add: %v %+v", err, site)
+	}
+	if _, err := s.AddPermitScopeItem(ctx, p.PermitID, domain.AddScopeItemRequest{Kind: "ACTIVITY", Value: "Storage of solvents"}, "2026-06-01", pm); err != nil {
+		t.Fatal(err)
+	}
+	ended, err := s.EndPermitScopeItem(ctx, p.PermitID, site.ScopeID, domain.EndScopeItemRequest{EndedOn: "2026-06-01", Reason: "plant closed"}, "2026-06-01", pm)
+	if err != nil || ended.EffectiveStatus != "ENDED" || ended.EndReason != "plant closed" {
+		t.Fatalf("end: %v %+v", err, ended)
+	}
+	if _, err := s.EndPermitScopeItem(ctx, p.PermitID, site.ScopeID, domain.EndScopeItemRequest{EndedOn: "2026-06-02", Reason: "again"}, "2026-06-02", pm); !errors.Is(err, domain.ErrPermitScopeEnded) {
+		t.Fatalf("ending twice: %v", err)
+	}
+	if _, err := s.EndPermitScopeItem(ctx, p.PermitID, "psc-nope", domain.EndScopeItemRequest{EndedOn: "2026-06-02", Reason: "x"}, "2026-06-02", pm); !errors.Is(err, domain.ErrPermitScopeNotFound) {
+		t.Fatalf("unknown item: %v", err)
+	}
+	list, _ := s.ListPermitScope(ctx, p.PermitID)
+	if len(list) != 2 || list[0].EffectiveStatus != "ENDED" || list[1].EffectiveStatus != "ACTIVE" {
+		t.Fatalf("history is kept, ended item still listed: %+v", list)
+	}
+	for name, q := range map[string]string{
+		"edit a value": `UPDATE permit_scope_items SET value = 'Plant 9'`,
+		"delete":       `DELETE FROM permit_scope_items`,
+		"unend":        `UPDATE permit_scope_items SET ended_on = NULL, ended_by = NULL, end_reason = NULL WHERE ended_on IS NOT NULL`,
+	} {
+		if err := execTenant(t, pool, q); err == nil {
+			t.Errorf("database accepted: %s", name)
+		}
+	}
+	// scope on another tenant's permit is not reachable
+	other := middleware.WithTenant(context.Background(), "tenant-b")
+	if _, err := s.AddPermitScopeItem(other, p.PermitID, domain.AddScopeItemRequest{Kind: "SITE", Value: "x"}, "2026-06-01", pm); !errors.Is(err, domain.ErrPermitNotFound) {
+		t.Fatalf("another tenant adding scope: %v", err)
+	}
+}

@@ -18,6 +18,8 @@ var (
 	ErrPermitWrongStatus       = errors.New("permit is not in a status that allows this step")
 	ErrPermitConditionNotFound = errors.New("permit condition not found")
 	ErrPermitConditionMet      = errors.New("permit condition is already met")
+	ErrPermitScopeNotFound     = errors.New("permit scope item not found")
+	ErrPermitScopeEnded        = errors.New("permit scope item has already ended")
 	ErrPermitRenewalNotExtend  = errors.New("a renewal must move the expiry date later")
 	ErrPermitNotRenewable      = errors.New("only a granted permit with an expiry date can be renewed")
 )
@@ -37,10 +39,15 @@ const (
 	PermitSuspended   PermitStatus = "SUSPENDED"
 	PermitRevoked     PermitStatus = "REVOKED"
 	PermitSurrendered PermitStatus = "SURRENDERED"
+	// PermitWithdrawn is an application the entity withdrew before the authority decided it. Final, and reachable
+	// only from APPLIED: a granted permit that is given up is surrendered.
+	PermitWithdrawn PermitStatus = "WITHDRAWN"
 )
 
 // Final reports whether no further change to the permit is allowed.
-func (s PermitStatus) Final() bool { return s == PermitRevoked || s == PermitSurrendered }
+func (s PermitStatus) Final() bool {
+	return s == PermitRevoked || s == PermitSurrendered || s == PermitWithdrawn
+}
 
 type Permit struct {
 	PermitID              string       `json:"permit_id"`
@@ -124,6 +131,68 @@ func (c *PermitCondition) Derive(today string) {
 	default:
 		c.EffectiveStatus = "OPEN"
 	}
+}
+
+// PermitScopeItem is one fact about what a permit covers: a site, an activity, a product or an area. The
+// permits.scope text is carried as given; items are the structured form. An item is ended, never edited.
+type PermitScopeItem struct {
+	ScopeID   string    `json:"scope_id"`
+	PermitID  string    `json:"permit_id"`
+	Kind      string    `json:"kind"`
+	Value     string    `json:"value"`
+	Detail    string    `json:"detail,omitempty"`
+	AddedBy   string    `json:"added_by"`
+	AddedAt   time.Time `json:"added_at"`
+	EndedOn   string    `json:"ended_on,omitempty"`
+	EndedBy   string    `json:"ended_by,omitempty"`
+	EndReason string    `json:"end_reason,omitempty"`
+	// EffectiveStatus is ACTIVE or ENDED. Scope is as stated to the register: it is not checked with the authority.
+	EffectiveStatus string `json:"effective_status"`
+}
+
+func (i *PermitScopeItem) Derive() {
+	i.EffectiveStatus = "ACTIVE"
+	if i.EndedOn != "" {
+		i.EffectiveStatus = "ENDED"
+	}
+}
+
+var permitScopeKinds = map[string]bool{"SITE": true, "ACTIVITY": true, "PRODUCT": true, "AREA": true, "OTHER": true}
+
+type AddScopeItemRequest struct {
+	Kind   string `json:"kind"`
+	Value  string `json:"value"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type EndScopeItemRequest struct {
+	EndedOn string `json:"ended_on,omitempty"`
+	Reason  string `json:"reason"`
+}
+
+func (r *AddScopeItemRequest) Validate() error {
+	r.Value, r.Detail = strings.TrimSpace(r.Value), strings.TrimSpace(r.Detail)
+	if !permitScopeKinds[r.Kind] {
+		return errors.New("kind must be SITE, ACTIVITY, PRODUCT, AREA or OTHER")
+	}
+	if r.Value == "" {
+		return errors.New("value is required")
+	}
+	return nil
+}
+
+func (r *EndScopeItemRequest) Validate(today string) error {
+	r.Reason = strings.TrimSpace(r.Reason)
+	if r.Reason == "" {
+		return errors.New("reason is required: scope ends for a stated reason")
+	}
+	if r.EndedOn == "" {
+		r.EndedOn = today
+	}
+	if !isDate(r.EndedOn) {
+		return errors.New("ended_on must be a date (YYYY-MM-DD)")
+	}
+	return nil
 }
 
 type PermitEvidence struct {

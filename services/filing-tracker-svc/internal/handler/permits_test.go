@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -145,5 +146,61 @@ func TestPermit_ListParameters(t *testing.T) {
 	}
 	if w := do(t, h, http.MethodGet, "/v1/permit-conditions", "p1", ""); w.Code != http.StatusBadRequest {
 		t.Errorf("conditions without an entity: %d", w.Code)
+	}
+}
+
+func (f *fakePermitStore) WithdrawPermit(_ context.Context, _ string, _ domain.StatusChangeRequest, _ string, _ store.EventMeta) (*domain.Permit, error) {
+	f.called = append(f.called, "withdraw")
+	return f.permit, nil
+}
+func (f *fakePermitStore) AddPermitScopeItem(_ context.Context, _ string, r domain.AddScopeItemRequest, _ string, _ store.EventMeta) (*domain.PermitScopeItem, error) {
+	f.called = append(f.called, "scope-add:"+r.Kind)
+	return &domain.PermitScopeItem{ScopeID: "psc-1", Kind: r.Kind, Value: r.Value}, nil
+}
+func (f *fakePermitStore) EndPermitScopeItem(_ context.Context, _, _ string, _ domain.EndScopeItemRequest, _ string, _ store.EventMeta) (*domain.PermitScopeItem, error) {
+	return nil, domain.ErrPermitScopeEnded
+}
+func (f *fakePermitStore) ListPermitScope(context.Context, string) ([]domain.PermitScopeItem, error) {
+	return []domain.PermitScopeItem{{ScopeID: "psc-1", Kind: "SITE", Value: "Plant 1"}}, nil
+}
+
+func TestPermit_WithdrawAndScopeRoutes(t *testing.T) {
+	f := &fakePermitStore{permit: &domain.Permit{PermitID: "prm-1", LegalEntityID: "le-1", Status: domain.PermitApplied}}
+	az := &recordingAuthz{}
+	h := permitRig(f, az)
+	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/withdraw", "p1", `{"reason":"no longer needed"}`); w.Code != http.StatusOK {
+		t.Fatalf("withdraw: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/withdraw", "p1", `{}`); w.Code != http.StatusBadRequest {
+		t.Errorf("withdraw without a reason: %d, want 400", w.Code)
+	}
+	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/scope", "p1", `{"kind":"SITE","value":"Plant 1"}`); w.Code != http.StatusCreated {
+		t.Fatalf("add scope: %d %s", w.Code, w.Body.String())
+	}
+	for name, body := range map[string]string{"unknown kind": `{"kind":"PLANET","value":"x"}`, "no value": `{"kind":"SITE","value":" "}`} {
+		if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/scope", "p1", body); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d, want 400", name, w.Code)
+		}
+	}
+	if w := do(t, h, http.MethodGet, "/v1/permits/prm-1/scope", "p1", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"authority_verified":false`) {
+		t.Errorf("list scope: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/scope/psc-1/end", "p1", `{"reason":"closed"}`); w.Code != http.StatusConflict {
+		t.Errorf("ending an ended item: %d, want 409", w.Code)
+	}
+	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/scope/psc-1/end", "p1", `{}`); w.Code != http.StatusBadRequest {
+		t.Errorf("ending scope without a reason: %d, want 400", w.Code)
+	}
+	want := []string{ActionPermitStatusChange, ActionPermitUpdate, ActionPermitRead, ActionPermitUpdate}
+	got := az.actions
+	for i, a := range want {
+		if i >= len(got) || got[i] != a {
+			t.Fatalf("actions %v: withdraw needs the status action and scope changes the update action, reads the read action", got)
+		}
+	}
+	deny := permitRig(f, &recordingAuthz{err: authz.ErrAuthorizationDenied})
+	f.called = nil
+	if w := do(t, deny, http.MethodPost, "/v1/permits/prm-1/scope", "p1", `{"kind":"SITE","value":"x"}`); w.Code != http.StatusForbidden || len(f.called) != 0 {
+		t.Errorf("denied scope add: %d called=%v", w.Code, f.called)
 	}
 }
