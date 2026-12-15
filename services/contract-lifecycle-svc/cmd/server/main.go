@@ -117,6 +117,8 @@ func main() {
 		go outbox.NewRelay(pool, publisher, 1500*time.Millisecond, 50, logger).Start(relayCtx)
 		// Moves EFFECTIVE, non-renewing contracts past their end date to EXPIRED.
 		go expiry.New(pgStore, logger).Run(relayCtx)
+		// Announces IP renewal-due and date-expired notices. Events only: it never changes a status.
+		go expiry.NewIPDates(pgStore, logger).Run(relayCtx)
 	}
 
 	r := chi.NewRouter()

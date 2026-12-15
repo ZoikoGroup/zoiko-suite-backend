@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -629,5 +630,65 @@ func TestIP_ExpiryAndCancellationAreRecordedAgainstTheOfficesEvidenceAndAreFinal
 	}
 	if !ids[a.AssetID] || !ids[dateOnly.AssetID] || ids[reg2.AssetID] {
 		t.Fatalf("EXPIRED filter: %v", ids)
+	}
+}
+
+func ipNotices(t *testing.T, s *store.PgStore, ctx context.Context, id string) []string {
+	t.Helper()
+	evs, err := s.ListIPEvents(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range evs {
+		if e.EventType == "ip.renewal_due" || e.EventType == "ip.expired" {
+			out = append(out, e.EventType)
+		}
+	}
+	return out
+}
+
+func TestIP_DateSweepAnnouncesRenewalDueAndExpiryOnceAndChangesNoStatus(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctxA, ctxB := tenantCtx("tenant-a"), tenantCtx("tenant-b")
+	day := func(v string) time.Time { d, _ := time.Parse("2006-01-02", v); return d }
+	soon := func(a *domain.IPAsset) { a.ExpiresOn = "2026-07-01" }
+
+	a := newIPAsset(t, s, ctxA, domain.IPRegistered, soon)
+	b := newIPAsset(t, s, ctxB, domain.IPRegistered, soon)
+	far := newIPAsset(t, s, ctxA, domain.IPRegistered, nil) // expires 2030
+	pending := newIPAsset(t, s, ctxA, domain.IPPending, nil)
+
+	n, err := s.SweepIPDates(context.Background(), day("2026-05-10"), 100)
+	if err != nil || n != 2 {
+		t.Fatalf("first sweep wrote %d (%v), want 2: one per tenant", n, err)
+	}
+	if got := ipNotices(t, s, ctxA, a.AssetID); len(got) != 1 || got[0] != "ip.renewal_due" {
+		t.Fatalf("tenant-a notices: %v", got)
+	}
+	if got := ipNotices(t, s, ctxB, b.AssetID); len(got) != 1 {
+		t.Fatalf("tenant-b notices: %v", got)
+	}
+	for _, id := range []string{far.AssetID, pending.AssetID} {
+		if got := ipNotices(t, s, ctxA, id); len(got) != 0 {
+			t.Fatalf("asset %s was announced: %v", id, got)
+		}
+	}
+	if n, _ := s.SweepIPDates(context.Background(), day("2026-05-11"), 100); n != 0 {
+		t.Fatalf("a second sweep repeated the notice: %d", n)
+	}
+
+	if n, err := s.SweepIPDates(context.Background(), day("2026-07-05"), 100); err != nil || n != 2 {
+		t.Fatalf("expiry sweep wrote %d (%v), want 2", n, err)
+	}
+	if n, _ := s.SweepIPDates(context.Background(), day("2026-07-06"), 100); n != 0 {
+		t.Fatalf("expiry notice repeated: %d", n)
+	}
+	if got := ipNotices(t, s, ctxA, a.AssetID); len(got) != 2 || got[1] != "ip.expired" {
+		t.Fatalf("notices after expiry: %v", got)
+	}
+	if got, _ := s.GetIPAsset(ctxA, a.AssetID, "2026-07-05"); got.Status != domain.IPRegistered {
+		t.Fatalf("the sweep changed the stored status to %s", got.Status)
 	}
 }
