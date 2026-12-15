@@ -266,3 +266,215 @@ func TestMatter_SettlementAndPrivilegeChange(t *testing.T) {
 		t.Fatalf("another tenant read the matter: %v", err)
 	}
 }
+
+func TestMatter_RegisterDeadlinesFollowTheAccessList(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	a := store.Audit{ActorID: "gc-1"}
+	std := openMatter(t, s, ctx, "gc-1", domain.PrivilegeStandard)
+	priv := openMatter(t, s, ctx, "gc-1", domain.PrivilegePrivileged)
+	for _, m := range []*domain.Matter{std, priv} {
+		if _, err := s.AddDeadline(ctx, m.MatterID, domain.AddDeadlineRequest{Title: "File defence " + m.MatterID, DueDate: "2026-03-10", Basis: "court order"}, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	titles := func(who string, within int) []string {
+		l, err := s.ListRegisterMatterDeadlines(ctx, "le-1", who, "2026-03-01", within)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, d := range l {
+			if d.MatterTitle == "" {
+				t.Errorf("a register deadline carries its matter title: %+v", d)
+			}
+			out = append(out, d.MatterID)
+		}
+		return out
+	}
+	if got := titles("gc-1", 0); len(got) != 2 {
+		t.Errorf("the opener sees both matters' deadlines, got %v", got)
+	}
+	if got := titles("stranger", 0); len(got) != 1 || got[0] != std.MatterID {
+		t.Errorf("a stranger sees only the standard matter's deadline, got %v", got)
+	}
+	if got := titles("gc-1", 5); len(got) != 0 {
+		t.Errorf("nothing falls due within 5 days of 2026-03-01, got %v", got)
+	}
+	if got := titles("gc-1", 10); len(got) != 2 {
+		t.Errorf("both fall due within 10 days, got %v", got)
+	}
+	if other, _ := s.ListRegisterMatterDeadlines(tenantCtx("tenant-b"), "le-1", "gc-1", "2026-03-01", 0); len(other) != 0 {
+		t.Errorf("tenant-b sees %d of tenant-a's deadlines", len(other))
+	}
+}
+
+func TestMatter_PauseResumeKeepsTheStatusAndStopsOverdue(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	a := store.Audit{ActorID: "gc-1"}
+	m := openMatter(t, s, ctx, "gc-1", domain.PrivilegeStandard)
+	if _, err := s.AddDeadline(ctx, m.MatterID, domain.AddDeadlineRequest{Title: "File defence", DueDate: "2026-03-10", Basis: "order"}, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResumeMatter(ctx, m.MatterID, domain.ReasonRequest{Reason: "x"}, a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Fatalf("resuming a matter that is not paused: %v", err)
+	}
+	if _, err := s.AssignCounsel(ctx, m.MatterID, domain.AssignCounselRequest{Kind: "INTERNAL", DisplayName: "GC", AccessFrom: "2026-01-01"}, a); err != nil {
+		t.Fatal(err)
+	}
+	paused, err := s.PauseMatter(ctx, m.MatterID, domain.ReasonRequest{Reason: "stay pending appeal"}, a)
+	if err != nil || paused.Status != domain.MatterOnHold || paused.ResumeStatus != domain.MatterActive || paused.HeldBy != "gc-1" || paused.HoldReason == "" {
+		t.Fatalf("pause: %v %+v", err, paused)
+	}
+	if _, err := s.PauseMatter(ctx, m.MatterID, domain.ReasonRequest{Reason: "again"}, a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Fatalf("pausing twice: %v", err)
+	}
+	// still editable while paused
+	if _, err := s.AddIssue(ctx, m.MatterID, domain.AddIssueRequest{Title: "Jurisdiction"}, a); err != nil {
+		t.Fatalf("a paused matter stays editable: %v", err)
+	}
+	// a settlement is recorded after resuming, not while paused
+	if _, err := s.RecordSettlement(ctx, m.MatterID, domain.RecordSettlementRequest{SettlementRef: "S1", SettledOn: "2026-03-01"}, a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Fatalf("settlement on a paused matter: %v", err)
+	}
+	dl, _ := s.ListDeadlines(ctx, m.MatterID, "2026-04-01")
+	if len(dl) != 1 || dl[0].EffectiveStatus != "ON_HOLD" || dl[0].DueDate != "2026-03-10" {
+		t.Fatalf("a paused matter's open deadline is ON_HOLD, date untouched: %+v", dl)
+	}
+	if reg, _ := s.ListRegisterMatterDeadlines(ctx, "le-1", "gc-1", "2026-04-01", 0); len(reg) != 1 || reg[0].EffectiveStatus != "ON_HOLD" {
+		t.Fatalf("register-wide: %+v", reg)
+	}
+	if d, _ := s.GetMatterDetail(ctx, m.MatterID, "2026-04-01"); d.OverdueDeadlines != 0 || d.OpenDeadlines != 1 {
+		t.Fatalf("overdue count on a paused matter: %+v", d)
+	}
+	resumed, err := s.ResumeMatter(ctx, m.MatterID, domain.ReasonRequest{Reason: "appeal decided"}, a)
+	if err != nil || resumed.Status != domain.MatterActive || resumed.HeldAt != nil || resumed.ResumeStatus != "" {
+		t.Fatalf("resume goes back to the status it was paused from: %v %+v", err, resumed)
+	}
+	if dl, _ := s.ListDeadlines(ctx, m.MatterID, "2026-04-01"); dl[0].EffectiveStatus != "OVERDUE" {
+		t.Fatalf("after resuming the deadline counts as overdue again: %+v", dl)
+	}
+	evs, _ := s.ListMatterEvents(ctx, m.MatterID)
+	var kinds []string
+	for _, e := range evs {
+		kinds = append(kinds, e.EventType)
+	}
+	if !strings.Contains(strings.Join(kinds, ","), "matter.paused") || !strings.Contains(strings.Join(kinds, ","), "matter.resumed") {
+		t.Errorf("pause and resume are in the history: %v", kinds)
+	}
+}
+
+func TestMatter_CloseFromPausedAndArchiveIsReadOnly(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	a := store.Audit{ActorID: "gc-1"}
+	m := openMatter(t, s, ctx, "gc-1", domain.PrivilegeStandard)
+	if _, err := s.ArchiveMatter(ctx, m.MatterID, domain.ReasonRequest{Reason: "x"}, a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Fatalf("only a closed matter can be archived: %v", err)
+	}
+	if _, err := s.PauseMatter(ctx, m.MatterID, domain.ReasonRequest{Reason: "standstill"}, a); err != nil {
+		t.Fatal(err)
+	}
+	closed, err := s.CloseMatter(ctx, m.MatterID, domain.CloseMatterRequest{CloseBasis: "withdrawn"}, 0, a)
+	if err != nil || closed.Status != domain.MatterClosed || closed.HeldAt != nil || closed.ResumeStatus != "" {
+		t.Fatalf("a paused matter closes when the usual checks pass, and the pause is cleared: %v %+v", err, closed)
+	}
+	arch, err := s.ArchiveMatter(ctx, m.MatterID, domain.ReasonRequest{Reason: "file put away"}, a)
+	if err != nil || arch.Status != domain.MatterArchived || arch.ArchivedBy != "gc-1" || arch.CloseBasis == "" {
+		t.Fatalf("archive: %v %+v", err, arch)
+	}
+	if _, err := s.ReopenMatter(ctx, m.MatterID, domain.ReopenMatterRequest{Reason: "x"}, a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Fatalf("an archived matter cannot be reopened directly: %v", err)
+	}
+	if _, err := s.AddIssue(ctx, m.MatterID, domain.AddIssueRequest{Title: "late"}, a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Fatalf("an archived matter is read-only: %v", err)
+	}
+	if _, err := s.GrantMatterAccess(ctx, m.MatterID, domain.GrantAccessRequest{PrincipalID: "p", Role: domain.AccessView, AccessFrom: "2026-01-01", Reason: "r"}, "2026-06-01", a); !errors.Is(err, domain.ErrMatterWrongStatus) {
+		t.Fatalf("no new access on an archived matter: %v", err)
+	}
+	if err := mustExec(t, pool, `UPDATE legal_matters SET status = 'ACTIVE' WHERE status = 'ARCHIVED'`); err == nil {
+		t.Error("database accepted moving an archived matter anywhere but CLOSED")
+	}
+	// default list hides it; an explicit status shows it
+	def, _ := s.ListMatters(ctx, "le-1", "", "gc-1", "2026-06-01", 50, 0)
+	arc, _ := s.ListMatters(ctx, "le-1", "ARCHIVED", "gc-1", "2026-06-01", 50, 0)
+	if len(def) != 0 || len(arc) != 1 {
+		t.Fatalf("default list %d (want 0), ARCHIVED list %d (want 1)", len(def), len(arc))
+	}
+	back, err := s.UnarchiveMatter(ctx, m.MatterID, domain.ReasonRequest{Reason: "needed again"}, a)
+	if err != nil || back.Status != domain.MatterClosed || back.ArchivedAt != nil {
+		t.Fatalf("unarchive: %v %+v", err, back)
+	}
+	if _, err := s.ReopenMatter(ctx, m.MatterID, domain.ReopenMatterRequest{Reason: "new facts"}, a); err != nil {
+		t.Fatalf("after unarchiving the matter can be reopened: %v", err)
+	}
+}
+
+func TestMatter_AccessGrantsLetPeopleInAndRevokingTakesThemOut(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	a := store.Audit{ActorID: "gc-1"}
+	priv := openMatter(t, s, ctx, "gc-1", domain.PrivilegePrivileged)
+	if _, err := s.AddDeadline(ctx, priv.MatterID, domain.AddDeadlineRequest{Title: "File", DueDate: "2026-07-01", Basis: "order"}, a); err != nil {
+		t.Fatal(err)
+	}
+	sees := func(who string) (matters, deadlines int) {
+		ms, _ := s.ListMatters(ctx, "le-1", "", who, "2026-06-01", 50, 0)
+		ds, _ := s.ListRegisterMatterDeadlines(ctx, "le-1", who, "2026-06-01", 0)
+		return len(ms), len(ds)
+	}
+	if m, d := sees("auditor"); m != 0 || d != 0 {
+		t.Fatalf("before a grant the auditor sees %d matters and %d deadlines", m, d)
+	}
+	g, err := s.GrantMatterAccess(ctx, priv.MatterID, domain.GrantAccessRequest{PrincipalID: "auditor", Role: domain.AccessView, AccessFrom: "2026-05-01", AccessUntil: "2026-12-31", Reason: "annual audit"}, "2026-06-01", a)
+	if err != nil || g.EffectiveStatus != "ACTIVE" || g.GrantedBy != "gc-1" {
+		t.Fatalf("grant: %v %+v", err, g)
+	}
+	if m, d := sees("auditor"); m != 1 || d != 1 {
+		t.Fatalf("with a grant the auditor sees %d matters and %d deadlines, want 1 and 1", m, d)
+	}
+	if m, _ := sees("stranger"); m != 0 {
+		t.Fatalf("someone else's grant opens nothing for a stranger: %d", m)
+	}
+	grants, _ := s.ListMatterAccess(ctx, priv.MatterID, "2026-06-01")
+	if len(grants) != 1 || grants[0].Role != domain.AccessView {
+		t.Fatalf("list: %+v", grants)
+	}
+	rev, err := s.RevokeMatterAccess(ctx, priv.MatterID, g.AccessID, domain.ReasonRequest{Reason: "audit finished"}, "2026-06-02", a)
+	if err != nil || rev.EffectiveStatus != "REVOKED" || rev.RevokedBy != "gc-1" {
+		t.Fatalf("revoke: %v %+v", err, rev)
+	}
+	if m, d := sees("auditor"); m != 0 || d != 0 {
+		t.Fatalf("after revoking the auditor sees %d matters and %d deadlines", m, d)
+	}
+	if _, err := s.RevokeMatterAccess(ctx, priv.MatterID, g.AccessID, domain.ReasonRequest{Reason: "again"}, "2026-06-02", a); !errors.Is(err, domain.ErrMatterAccessRevoked) {
+		t.Fatalf("revoking twice: %v", err)
+	}
+	if _, err := s.RevokeMatterAccess(ctx, priv.MatterID, "acc-nope", domain.ReasonRequest{Reason: "x"}, "2026-06-02", a); !errors.Is(err, domain.ErrMatterAccessNotFound) {
+		t.Fatalf("unknown grant: %v", err)
+	}
+	for name, q := range map[string]string{
+		"edit a role": `UPDATE legal_matter_access SET role = 'EDIT'`,
+		"delete":      `DELETE FROM legal_matter_access`,
+		"unrevoke":    `UPDATE legal_matter_access SET revoked_at = NULL, revoked_by = NULL, revoke_reason = NULL`,
+	} {
+		if err := mustExec(t, pool, q); err == nil {
+			t.Errorf("database accepted: %s", name)
+		}
+	}
+	// a grant that has ended on its own stops working without anyone revoking it
+	if _, err := s.GrantMatterAccess(ctx, priv.MatterID, domain.GrantAccessRequest{PrincipalID: "temp", Role: domain.AccessEdit, AccessFrom: "2026-01-01", AccessUntil: "2026-03-01", Reason: "short job"}, "2026-06-01", a); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := sees("temp"); m != 0 {
+		t.Fatalf("an expired grant still lets someone in: %d", m)
+	}
+	if other, _ := s.ListMatterAccess(tenantCtx("tenant-b"), priv.MatterID, "2026-06-01"); len(other) != 0 {
+		t.Fatalf("tenant-b sees %d of tenant-a's grants", len(other))
+	}
+}

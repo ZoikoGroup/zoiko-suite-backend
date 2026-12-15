@@ -25,7 +25,13 @@ type MatterStore interface {
 	// ListMatters returns the entity's matters. Restricted matters are returned only when principalID is on their
 	// access list; the rest are left out, with no count of them.
 	ListMatters(ctx context.Context, legalEntityID, status, principalID, today string, limit, offset int) ([]domain.Matter, error)
+	// ListRegisterMatterDeadlines lists the entity's open deadlines on matters the principal may see, soonest first,
+	// optionally only those due within withinDays. A restricted matter's deadlines are returned only to its access
+	// list: to everyone else they are neither returned nor counted.
+	ListRegisterMatterDeadlines(ctx context.Context, legalEntityID, principalID, today string, withinDays int) ([]domain.MatterDeadline, error)
 	ListCounsel(ctx context.Context, matterID string) ([]domain.Counsel, error)
+	// ListMatterAccess lists the explicit access grants on a matter, revoked ones included.
+	ListMatterAccess(ctx context.Context, matterID, today string) ([]domain.AccessGrant, error)
 	AssignCounsel(ctx context.Context, matterID string, req domain.AssignCounselRequest, a Audit) (*domain.Counsel, error)
 	AddIssue(ctx context.Context, matterID string, req domain.AddIssueRequest, a Audit) (*domain.MatterIssue, error)
 	ListIssues(ctx context.Context, matterID string) ([]domain.MatterIssue, error)
@@ -52,18 +58,22 @@ const matterColumns = `matter_id, tenant_id, legal_entity_id, matter_type, title
 	privilege_class, COALESCE(intake_ref,''), COALESCE(contract_id,''), opened_by, opened_at,
 	COALESCE(settlement_ref,''), settlement_amount::float8, COALESCE(settlement_currency,''),
 	COALESCE(TO_CHAR(settlement_date,'YYYY-MM-DD'),''), COALESCE(settlement_by,''),
-	COALESCE(closed_by,''), closed_at, COALESCE(close_basis,''), reopen_count, created_at, updated_at`
+	COALESCE(closed_by,''), closed_at, COALESCE(close_basis,''), reopen_count,
+	COALESCE(hold_reason,''), COALESCE(held_by,''), held_at, COALESCE(resume_status,''),
+	COALESCE(archived_by,''), archived_at, COALESCE(archive_reason,''), created_at, updated_at`
 
 func scanMatter(r pgx.Row) (*domain.Matter, error) {
 	var m domain.Matter
-	var typ, status, priv string
+	var typ, status, priv, resume string
 	if err := r.Scan(&m.MatterID, &m.TenantID, &m.LegalEntityID, &typ, &m.Title, &m.Description, &m.Forum, &m.Jurisdiction,
 		&status, &priv, &m.IntakeRef, &m.ContractID, &m.OpenedBy, &m.OpenedAt, &m.SettlementRef, &m.SettlementAmount,
 		&m.SettlementCurrency, &m.SettlementDate, &m.SettlementBy, &m.ClosedBy, &m.ClosedAt, &m.CloseBasis,
-		&m.ReopenCount, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		&m.ReopenCount, &m.HoldReason, &m.HeldBy, &m.HeldAt, &resume, &m.ArchivedBy, &m.ArchivedAt, &m.ArchiveReason,
+		&m.CreatedAt, &m.UpdatedAt); err != nil {
 		return nil, err
 	}
 	m.MatterType, m.Status, m.PrivilegeClass = domain.MatterType(typ), domain.MatterStatus(status), domain.PrivilegeClass(priv)
+	m.ResumeStatus = domain.MatterStatus(resume)
 	return &m, nil
 }
 
@@ -195,7 +205,7 @@ func (s *PgStore) GetMatterDetail(ctx context.Context, id, today string) (*domai
 		(SELECT count(*) FROM legal_matter_counsel WHERE matter_id = $1 AND tenant_id = $2),
 		(SELECT count(*) FROM legal_matter_issues WHERE matter_id = $1 AND tenant_id = $2),
 		(SELECT count(*) FROM legal_matter_deadlines WHERE matter_id = $1 AND tenant_id = $2 AND status = 'OPEN'),
-		(SELECT count(*) FROM legal_matter_deadlines WHERE matter_id = $1 AND tenant_id = $2 AND status = 'OPEN' AND due_date < $3::date),
+		(SELECT count(*) FROM legal_matter_deadlines WHERE matter_id = $1 AND tenant_id = $2 AND status = 'OPEN' AND due_date < $3::date AND NOT EXISTS (SELECT 1 FROM legal_matters pm WHERE pm.matter_id = $1 AND pm.tenant_id = $2 AND pm.status = 'ON_HOLD')),
 		(SELECT count(*) FROM legal_matter_hold_requests WHERE matter_id = $1 AND tenant_id = $2),
 		(SELECT count(*) FROM legal_matter_evidence WHERE matter_id = $1 AND tenant_id = $2)`, id, tenant, today).
 		Scan(&d.CounselCount, &d.IssueCount, &d.OpenDeadlines, &d.OverdueDeadlines, &d.HoldRequestCount, &d.EvidenceLinkCount)
@@ -217,8 +227,10 @@ func (s *PgStore) ListMatters(ctx context.Context, legalEntityID, status, princi
 	// A restricted matter is listed only to a principal on its access list: whoever opened it, or counsel acting
 	// as that principal inside their window. The rest are not returned and not counted.
 	rows, err := tx.Query(ctx, `SELECT `+matterColumns+` FROM legal_matters m
-		WHERE tenant_id = $1 AND legal_entity_id = $2 AND ($3 = '' OR status = $3)
+		WHERE tenant_id = $1 AND legal_entity_id = $2 AND (($3 = '' AND status <> 'ARCHIVED') OR status = $3)
 		  AND (privilege_class = 'STANDARD' OR opened_by = $4 OR EXISTS (
+		        SELECT 1 FROM legal_matter_access g WHERE g.matter_id = m.matter_id AND g.tenant_id = m.tenant_id
+		          AND g.principal_id = $4 AND g.revoked_at IS NULL AND g.access_from <= $5::date AND (g.access_until IS NULL OR g.access_until >= $5::date)) OR EXISTS (
 		        SELECT 1 FROM legal_matter_counsel c WHERE c.matter_id = m.matter_id AND c.tenant_id = m.tenant_id
 		          AND c.principal_id = $4 AND c.access_from <= $5::date AND (c.access_until IS NULL OR c.access_until >= $5::date)))
 		ORDER BY opened_at DESC, matter_id LIMIT $6 OFFSET $7`,
@@ -274,7 +286,7 @@ func (s *PgStore) AssignCounsel(ctx context.Context, matterID string, req domain
 	if err != nil {
 		return nil, err
 	}
-	if m.Status == domain.MatterClosed {
+	if m.Status.Closed() {
 		return nil, domain.ErrMatterWrongStatus
 	}
 	c := &domain.Counsel{CounselID: "csl-" + uuid.NewString(), MatterID: matterID, Kind: req.Kind, DisplayName: req.DisplayName,
@@ -311,7 +323,7 @@ func (s *PgStore) AddIssue(ctx context.Context, matterID string, req domain.AddI
 	if err != nil {
 		return nil, err
 	}
-	if m.Status == domain.MatterClosed {
+	if m.Status.Closed() {
 		return nil, domain.ErrMatterWrongStatus
 	}
 	i := &domain.MatterIssue{IssueID: "iss-" + uuid.NewString(), MatterID: matterID, Title: req.Title, Description: req.Description, CreatedBy: a.ActorID}
@@ -374,7 +386,7 @@ func (s *PgStore) AddDeadline(ctx context.Context, matterID string, req domain.A
 	if err != nil {
 		return nil, err
 	}
-	if m.Status == domain.MatterClosed {
+	if m.Status.Closed() {
 		return nil, domain.ErrMatterWrongStatus
 	}
 	id := "dln-" + uuid.NewString()
@@ -439,6 +451,10 @@ func (s *PgStore) ListDeadlines(ctx context.Context, matterID, today string) ([]
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	var onHold bool
+	if err := tx.QueryRow(ctx, `SELECT status = 'ON_HOLD' FROM legal_matters WHERE matter_id = $1 AND tenant_id = $2`, matterID, middleware.GetTenantID(ctx)).Scan(&onHold); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
 	rows, err := tx.Query(ctx, `SELECT `+deadlineColumns+` FROM legal_matter_deadlines WHERE matter_id = $1 AND tenant_id = $2
 		ORDER BY due_date, deadline_id`, matterID, middleware.GetTenantID(ctx))
 	if err != nil {
@@ -451,6 +467,7 @@ func (s *PgStore) ListDeadlines(ctx context.Context, matterID, today string) ([]
 		if err != nil {
 			return nil, err
 		}
+		d.DeriveFor(today, onHold)
 		out = append(out, *d)
 	}
 	return out, rows.Err()
@@ -492,7 +509,7 @@ func (s *PgStore) AddEvidence(ctx context.Context, matterID string, req domain.A
 	if err != nil {
 		return nil, err
 	}
-	if m.Status == domain.MatterClosed {
+	if m.Status.Closed() {
 		return nil, domain.ErrMatterWrongStatus
 	}
 	e := &domain.MatterEvidence{EvidenceID: "evd-" + uuid.NewString(), MatterID: matterID, DocumentRef: req.DocumentRef,
@@ -635,7 +652,9 @@ func (s *PgStore) RecordSettlement(ctx context.Context, matterID string, req dom
 	if err != nil {
 		return nil, err
 	}
-	if m.Status == domain.MatterClosed {
+	// A paused matter is resumed before a settlement is recorded: the settlement moves it to SETTLING, and the
+	// pause records the status it resumes to.
+	if m.Status.Closed() || m.Status == domain.MatterOnHold {
 		return nil, domain.ErrMatterWrongStatus
 	}
 	if _, err := tx.Exec(ctx, `UPDATE legal_matters SET status = 'SETTLING', settlement_ref = $3, settlement_amount = $4,
@@ -664,7 +683,7 @@ func (s *PgStore) CloseMatter(ctx context.Context, matterID string, req domain.C
 	if err != nil {
 		return nil, err
 	}
-	if m.Status == domain.MatterClosed {
+	if m.Status.Closed() {
 		return nil, domain.ErrMatterWrongStatus
 	}
 	var open, holds int
@@ -680,7 +699,7 @@ func (s *PgStore) CloseMatter(ctx context.Context, matterID string, req domain.C
 		return nil, fmt.Errorf("%w: %d deadline(s) are still open", domain.ErrMatterCloseBlocked, open)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE legal_matters SET status = 'CLOSED', closed_by = $3, closed_at = now(), close_basis = $4,
-		updated_at = now() WHERE matter_id = $1 AND tenant_id = $2`, matterID, m.TenantID, a.ActorID, req.CloseBasis); err != nil {
+		hold_reason = NULL, held_by = NULL, held_at = NULL, resume_status = NULL, updated_at = now() WHERE matter_id = $1 AND tenant_id = $2`, matterID, m.TenantID, a.ActorID, req.CloseBasis); err != nil {
 		return nil, err
 	}
 	got, err := reloadMatter(ctx, tx, m)
@@ -743,6 +762,42 @@ func (s *PgStore) ListMatterEvents(ctx context.Context, matterID string) ([]doma
 		}
 		_ = json.Unmarshal(detail, &e.Detail)
 		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *PgStore) ListRegisterMatterDeadlines(ctx context.Context, legalEntityID, principalID, today string, withinDays int) ([]domain.MatterDeadline, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `SELECT d.deadline_id, d.matter_id, d.title, TO_CHAR(d.due_date,'YYYY-MM-DD'), d.basis, COALESCE(d.owner_principal_id,''),
+		d.status, COALESCE(TO_CHAR(d.completed_on,'YYYY-MM-DD'),''), COALESCE(d.completed_by,''), COALESCE(d.evidence_ref,''),
+		d.created_by, d.created_at, m.title, m.status = 'ON_HOLD'
+		FROM legal_matter_deadlines d JOIN legal_matters m ON m.matter_id = d.matter_id AND m.tenant_id = d.tenant_id
+		WHERE d.tenant_id = $1 AND m.legal_entity_id = $2 AND d.status = 'OPEN' AND m.status NOT IN ('CLOSED','ARCHIVED')
+		  AND ($6 = 0 OR d.due_date <= $5::date + $6)
+		  AND (m.privilege_class = 'STANDARD' OR m.opened_by = $3 OR EXISTS (
+		        SELECT 1 FROM legal_matter_access g WHERE g.matter_id = m.matter_id AND g.tenant_id = m.tenant_id
+		          AND g.principal_id = $3 AND g.revoked_at IS NULL AND g.access_from <= $4::date AND (g.access_until IS NULL OR g.access_until >= $4::date)) OR EXISTS (
+		        SELECT 1 FROM legal_matter_counsel c WHERE c.matter_id = m.matter_id AND c.tenant_id = m.tenant_id
+		          AND c.principal_id = $3 AND c.access_from <= $4::date AND (c.access_until IS NULL OR c.access_until >= $4::date)))
+		ORDER BY d.due_date, d.deadline_id`, middleware.GetTenantID(ctx), legalEntityID, principalID, today, today, withinDays)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []domain.MatterDeadline{}
+	for rows.Next() {
+		var d domain.MatterDeadline
+		var onHold bool
+		if err := rows.Scan(&d.DeadlineID, &d.MatterID, &d.Title, &d.DueDate, &d.Basis, &d.OwnerPrincipalID, &d.Status, &d.CompletedOn,
+			&d.CompletedBy, &d.EvidenceRef, &d.CreatedBy, &d.CreatedAt, &d.MatterTitle, &onHold); err != nil {
+			return nil, err
+		}
+		d.DeriveFor(today, onHold)
+		out = append(out, d)
 	}
 	return out, rows.Err()
 }

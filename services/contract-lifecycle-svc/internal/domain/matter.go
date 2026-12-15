@@ -40,7 +40,14 @@ const (
 	MatterActive   MatterStatus = "ACTIVE"
 	MatterSettling MatterStatus = "SETTLING"
 	MatterClosed   MatterStatus = "CLOSED"
+	// MatterOnHold is a matter paused by a stay or standstill. It stays readable and editable.
+	MatterOnHold MatterStatus = "ON_HOLD"
+	// MatterArchived is a closed matter put away: read-only, and out of the default list.
+	MatterArchived MatterStatus = "ARCHIVED"
 )
+
+// Closed reports whether the matter is closed or archived, so nothing more may be added to it.
+func (s MatterStatus) Closed() bool { return s == MatterClosed || s == MatterArchived }
 
 type PrivilegeClass string
 
@@ -85,8 +92,19 @@ type Matter struct {
 	ClosedAt    *time.Time `json:"closed_at,omitempty"`
 	CloseBasis  string     `json:"close_basis,omitempty"`
 	ReopenCount int        `json:"reopen_count"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+
+	// Set while ON_HOLD: why it was paused, by whom, and the status it resumes to.
+	HoldReason   string       `json:"hold_reason,omitempty"`
+	HeldBy       string       `json:"held_by,omitempty"`
+	HeldAt       *time.Time   `json:"held_at,omitempty"`
+	ResumeStatus MatterStatus `json:"resume_status,omitempty"`
+	// Set while ARCHIVED.
+	ArchivedBy    string     `json:"archived_by,omitempty"`
+	ArchivedAt    *time.Time `json:"archived_at,omitempty"`
+	ArchiveReason string     `json:"archive_reason,omitempty"`
+
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type Counsel struct {
@@ -110,7 +128,7 @@ func (c Counsel) ActiveOn(date string) bool {
 // OnAccessList reports whether a principal is on the matter's access list on a date: whoever opened the matter,
 // or counsel acting as that principal inside their access window. It is judged separately from any ordinary
 // role: a privileged matter is invisible to a principal who is not on the list, whatever else they may do.
-func (m Matter) OnAccessList(principalID string, counsel []Counsel, date string) bool {
+func (m Matter) OnAccessList(principalID string, counsel []Counsel, date string, grants ...AccessGrant) bool {
 	if principalID == "" {
 		return false
 	}
@@ -122,12 +140,17 @@ func (m Matter) OnAccessList(principalID string, counsel []Counsel, date string)
 			return true
 		}
 	}
+	for _, g := range grants {
+		if g.PrincipalID == principalID && g.ActiveOn(date) {
+			return true
+		}
+	}
 	return false
 }
 
 // CanSee reports whether a principal may see the matter at all.
-func (m Matter) CanSee(principalID string, counsel []Counsel, date string) bool {
-	return !m.PrivilegeClass.Restricted() || m.OnAccessList(principalID, counsel, date)
+func (m Matter) CanSee(principalID string, counsel []Counsel, date string, grants ...AccessGrant) bool {
+	return !m.PrivilegeClass.Restricted() || m.OnAccessList(principalID, counsel, date, grants...)
 }
 
 type MatterIssue struct {
@@ -154,6 +177,17 @@ type MatterDeadline struct {
 	EvidenceRef     string    `json:"evidence_ref,omitempty"`
 	CreatedBy       string    `json:"created_by"`
 	CreatedAt       time.Time `json:"created_at"`
+	// MatterTitle is filled on the register-wide deadline list.
+	MatterTitle string `json:"matter_title,omitempty"`
+}
+
+// DeriveFor is Derive for a deadline whose matter may be paused: an open deadline on an ON_HOLD matter is shown as
+// ON_HOLD, not overdue, because the pause stops the date being counted against the team. The date is untouched.
+func (d *MatterDeadline) DeriveFor(today string, matterOnHold bool) {
+	d.Derive(today)
+	if matterOnHold && d.Status != "COMPLETED" {
+		d.EffectiveStatus = "ON_HOLD"
+	}
 }
 
 func (d *MatterDeadline) Derive(today string) {

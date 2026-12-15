@@ -27,6 +27,10 @@ type fakeMatterStore struct {
 	closedWith   int
 	closeCalled  bool
 	finished     []string
+	grants       []domain.AccessGrant
+	// ListRegisterMatterDeadlines records what the handler passed.
+	gotPrincipal string
+	gotWithin    int
 }
 
 func (f *fakeMatterStore) GetMatter(context.Context, string) (*domain.Matter, error) {
@@ -256,4 +260,32 @@ func TestMatter_PrincipalRequiredAndHoldStatusIsLive(t *testing.T) {
 	if len(out.Holds) != 2 || out.Holds[0].HoldStatus != "ACTIVE" || out.Holds[1].HoldStatus != "" && out.Holds[1].HoldStatus != "UNAVAILABLE" {
 		t.Errorf("hold statuses: %+v", out.Holds)
 	}
+}
+
+func (f *fakeMatterStore) ListRegisterMatterDeadlines(_ context.Context, _, principal, _ string, within int) ([]domain.MatterDeadline, error) {
+	f.gotPrincipal, f.gotWithin = principal, within
+	return []domain.MatterDeadline{{DeadlineID: "d1", MatterID: "mtr-1", MatterTitle: "Acme v Zoiko", DueDate: "2026-03-10"}}, nil
+}
+
+func TestMatter_RegisterDeadlinesPassTheCallerAndNeedTheReadAction(t *testing.T) {
+	ds := &fakeMatterStore{}
+	h := matterRig(nil, ds, nil, nil)
+	w := call(h, "gc", http.MethodGet, "/v1/legal-matter-deadlines?legal_entity_id=le-1&within_days=30", nil)
+	if w.Code != http.StatusOK || ds.gotPrincipal != "gc" || ds.gotWithin != 30 {
+		t.Fatalf("status %d principal %q within %d: %s", w.Code, ds.gotPrincipal, ds.gotWithin, w.Body)
+	}
+	if w := call(h, "gc", http.MethodGet, "/v1/legal-matter-deadlines", nil); w.Code != http.StatusBadRequest {
+		t.Errorf("missing entity: %d, want 400", w.Code)
+	}
+	if w := call(h, "gc", http.MethodGet, "/v1/legal-matter-deadlines?legal_entity_id=le-1&within_days=0", nil); w.Code != http.StatusBadRequest {
+		t.Errorf("within_days 0: %d, want 400", w.Code)
+	}
+	denied := matterRig(nil, &fakeMatterStore{}, nil, &stubAuthzClient{deny: true})
+	if w := call(denied, "gc", http.MethodGet, "/v1/legal-matter-deadlines?legal_entity_id=le-1", nil); w.Code != http.StatusForbidden {
+		t.Errorf("denied: %d, want 403", w.Code)
+	}
+}
+
+func (f *fakeMatterStore) ListMatterAccess(context.Context, string, string) ([]domain.AccessGrant, error) {
+	return f.grants, nil
 }

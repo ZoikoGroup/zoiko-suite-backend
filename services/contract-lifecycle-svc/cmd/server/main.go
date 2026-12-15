@@ -141,7 +141,9 @@ func main() {
 	r.Get("/readyz", health.ReadyzHandler(pool))
 
 	handler.RegisterRoutes(r, h)
-	handler.RegisterMatterRoutes(r, handler.NewMatterHandler(h, pgStore, retention.NewClient(cfg.RetentionRegistryURL)))
+	matterH := handler.NewMatterHandler(h, pgStore, retention.NewClient(cfg.RetentionRegistryURL))
+	handler.RegisterMatterRoutes(r, matterH)
+	handler.RegisterMatterStateRoutes(r, handler.NewMatterStateHandler(matterH, pgStore))
 	ipH := handler.NewIPHandler(h, pgStore)
 	handler.RegisterIPRoutes(r, ipH)
 	handler.RegisterIPFeeRoutes(r, handler.NewIPFeeHandler(ipH, pgStore))

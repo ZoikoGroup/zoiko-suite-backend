@@ -51,6 +51,7 @@ func (m *MatterHandler) today() string { return m.now().UTC().Format("2006-01-02
 
 // RegisterMatterRoutes mounts the legal matter routes.
 func RegisterMatterRoutes(r chi.Router, m *MatterHandler) {
+	r.Get("/v1/legal-matter-deadlines", m.RegisterDeadlines)
 	r.Route("/v1/legal-matters", func(r chi.Router) {
 		r.Post("/", m.Open)
 		r.Get("/", m.List)
@@ -80,7 +81,9 @@ func (m *MatterHandler) writeMatterErr(w http.ResponseWriter, what string, err e
 		writeError(w, http.StatusNotFound, "legal matter not found")
 	case errors.Is(err, domain.ErrDeadlineNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, domain.ErrMatterWrongStatus), errors.Is(err, domain.ErrDeadlineCompleted), errors.Is(err, domain.ErrMatterChanged):
+	case errors.Is(err, domain.ErrMatterAccessNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, domain.ErrMatterWrongStatus), errors.Is(err, domain.ErrDeadlineCompleted), errors.Is(err, domain.ErrMatterChanged), errors.Is(err, domain.ErrMatterAccessRevoked):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, domain.ErrMatterCloseBlocked):
 		writeCoded(w, http.StatusUnprocessableEntity, "close_blocked", err.Error())
@@ -94,7 +97,7 @@ func (m *MatterHandler) writeMatterErr(w http.ResponseWriter, what string, err e
 // access loads a matter and applies the visibility rule. A restricted matter answers 404, exactly as a missing
 // one does, to a principal not on its access list. strict additionally requires list membership for a STANDARD
 // matter (evidence is never open to the whole role).
-func (m *MatterHandler) access(w http.ResponseWriter, r *http.Request, principalID string, strict bool) (*domain.Matter, bool) {
+func (m *MatterHandler) access(w http.ResponseWriter, r *http.Request, principalID string, strict, edit bool) (*domain.Matter, bool) {
 	id := chi.URLParam(r, "id")
 	mt, err := m.ms.GetMatter(r.Context(), id)
 	if err != nil {
@@ -107,12 +110,22 @@ func (m *MatterHandler) access(w http.ResponseWriter, r *http.Request, principal
 			m.writeMatterErr(w, "failed to load legal matter", err)
 			return nil, false
 		}
-		if !mt.OnAccessList(principalID, counsel, m.today()) {
+		grants, err := m.ms.ListMatterAccess(r.Context(), id, m.today())
+		if err != nil {
+			m.writeMatterErr(w, "failed to load legal matter", err)
+			return nil, false
+		}
+		if !mt.OnAccessList(principalID, counsel, m.today(), grants...) {
 			if mt.PrivilegeClass.Restricted() {
 				writeError(w, http.StatusNotFound, "legal matter not found")
 			} else {
 				writeError(w, http.StatusForbidden, "not on this matter's access list")
 			}
+			return nil, false
+		}
+		// A VIEW grant lets a principal read a restricted matter and nothing more.
+		if edit && mt.PrivilegeClass.Restricted() && !mt.CanEdit(principalID, counsel, m.today(), grants...) {
+			writeError(w, http.StatusForbidden, domain.ErrMatterViewOnly.Error())
 			return nil, false
 		}
 	}
@@ -125,7 +138,7 @@ func (m *MatterHandler) guard(w http.ResponseWriter, r *http.Request, action str
 	if !ok {
 		return nil, "", false
 	}
-	mt, ok := m.access(w, r, principalID, strict)
+	mt, ok := m.access(w, r, principalID, strict, action != actionMatterRead)
 	if !ok {
 		return nil, "", false
 	}
@@ -196,6 +209,39 @@ func (m *MatterHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"matters": list, "count": len(list)})
+}
+
+// RegisterDeadlines lists the open deadlines across the matters the caller may see. LEGAL_MATTER_READ on the entity;
+// restricted matters are included only for their access list.
+func (m *MatterHandler) RegisterDeadlines(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := m.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	entity := r.URL.Query().Get("legal_entity_id")
+	if entity == "" {
+		writeError(w, http.StatusBadRequest, "legal_entity_id is required")
+		return
+	}
+	if err := m.authz.CheckAllowed(r.Context(), principalID, entity, actionMatterRead); err != nil {
+		m.writeAuthzErr(w, err)
+		return
+	}
+	days := 0
+	if v := r.URL.Query().Get("within_days"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 3650 {
+			writeError(w, http.StatusBadRequest, "within_days must be between 1 and 3650")
+			return
+		}
+		days = n
+	}
+	list, err := m.ms.ListRegisterMatterDeadlines(r.Context(), entity, principalID, m.today(), days)
+	if err != nil {
+		m.writeMatterErr(w, "failed to list matter deadlines", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"deadlines": list, "count": len(list)})
 }
 
 func (m *MatterHandler) Get(w http.ResponseWriter, r *http.Request) {
