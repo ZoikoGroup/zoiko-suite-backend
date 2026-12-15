@@ -23,12 +23,14 @@ func newOfficerFixture(t *testing.T) *officerFixture {
 	ctx := context.Background()
 	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS officer_filings, officer_appointment_events, officer_appointments CASCADE; DROP FUNCTION IF EXISTS officer_register_guard();`)
 	_, filename, _, _ := runtime.Caller(0)
-	sql, err := os.ReadFile(filepath.Join(filepath.Dir(filename), "../../deployments/migrations/000005_officer_register.up.sql"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, string(sql)); err != nil {
-		t.Fatalf("apply migration: %v", err)
+	for _, m := range []string{"000005_officer_register.up.sql", "000007_officer_term_sweep.up.sql"} {
+		sql, err := os.ReadFile(filepath.Join(filepath.Dir(filename), "../../deployments/migrations", m))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, string(sql)); err != nil {
+			t.Fatalf("apply migration %s: %v", m, err)
+		}
 	}
 	return &officerFixture{s: store.NewPgStore(pool), ctx: tenantCtx("tenant-a")}
 }

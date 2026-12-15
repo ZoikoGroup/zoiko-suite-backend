@@ -23,6 +23,7 @@ import (
 	"zoiko.io/corporate-actions-svc/internal/evidencereq"
 	"zoiko.io/corporate-actions-svc/internal/handler"
 	"zoiko.io/corporate-actions-svc/internal/health"
+	"zoiko.io/corporate-actions-svc/internal/officersweep"
 	"zoiko.io/corporate-actions-svc/internal/idempotency"
 	"zoiko.io/corporate-actions-svc/internal/middleware"
 	"zoiko.io/corporate-actions-svc/internal/mtls"
@@ -107,6 +108,10 @@ func main() {
 	shareH := handler.NewShareRegister(h, pgStore)
 	handler.RegisterShareRegisterRoutes(r, shareH)
 	handler.RegisterBeneficialOwnerRoutes(r, handler.NewBeneficialOwner(shareH, pgStore))
+	// Announces officer terms that have ended. Events only: it never changes an appointment's status.
+	if pool != nil {
+		go officersweep.New(pgStore, publisher, logger).Run(context.Background())
+	}
 	// LEG-02 director / officer register.
 	handler.RegisterOfficerRegisterRoutes(r, handler.NewOfficerRegister(h, pgStore))
 
