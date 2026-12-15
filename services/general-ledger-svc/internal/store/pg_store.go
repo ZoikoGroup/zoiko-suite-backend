@@ -3089,12 +3089,18 @@ func (s *PgStore) MarkPostingExecutionCommitted(ctx context.Context, tenantID, e
 // MarkPostingExecutionFailed records a failed or quarantined outcome —
 // never left silently in an intermediate status, per the spec's own
 // state model ("no partial committed state").
+//
+// COMMITTED is terminal and is never overwritten (ID-12): a reprocess that
+// lost a race to another one, or a stale replay claim that wakes after a
+// takeover committed, would otherwise record FAILED against a posted journal.
+// Such a write is a no-op, not an error: the caller's failure is real, but it
+// is not this execution's outcome any more.
 func (s *PgStore) MarkPostingExecutionFailed(ctx context.Context, tenantID, executionID, status, reason string) error {
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
 			UPDATE posting_executions SET status = $1, failure_reason = $2
-			WHERE tenant_id = $3 AND execution_id = $4
-		`, status, reason, tenantID, executionID)
+			WHERE tenant_id = $3 AND execution_id = $4 AND status <> $5
+		`, status, reason, tenantID, executionID, domain.PostingExecutionStatusCommitted)
 		return mapPgError(err)
 	})
 }

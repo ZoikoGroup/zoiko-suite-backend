@@ -1084,3 +1084,47 @@ decisions a reviewer may want to reverse are B1–B19.
   - The existing repeat test now expects 200.
 
   Mutation checks: 10 of 10 caught.
+
+- **B25. A reprocess that loses a race answers with the winner's result and
+  never fails a committed execution (tracker ID-12).** `ReprocessFailedPosting`
+  retries the commit of a FAILED execution whose journal exists. The journal
+  transitions are guarded (`WHERE status = from`), so two concurrent
+  reprocesses cannot post it twice. But the loser's refused transition went to
+  `failExecution`, and `MarkPostingExecutionFailed` had no status guard: it
+  wrote FAILED over the winner's COMMITTED and answered 503. The ledger held a
+  posted journal while its execution read as failed, holding up period close,
+  until someone reprocessed again.
+
+  Two changes:
+  - `MarkPostingExecutionFailed` never updates a COMMITTED execution; the
+    write is a no-op. ACC-04's state model has COMMITTED as terminal ("no
+    partial committed state"). This also covers the replay path, whose claim
+    can be taken over after `ReprocessClaimTimeout`: a stalled first claimant
+    that fails after the takeover committed no longer overwrites it.
+  - When the transition is refused with `ErrInvalidTransition`, the handler
+    re-reads the journal. FINALIZED means the other request won: the handler
+    answers 200 with the stored execution, keeping the winner's
+    `committed_at`, or records the commit itself when the winner had not yet
+    (crashed between the two writes). Any other state means the other
+    request is still running: 409 `reprocess_in_progress`, the code the
+    replay path already uses, and the execution is left as it was.
+
+  Every other failure still marks the execution FAILED or QUARANTINED, as
+  before.
+
+  Tests:
+  - `internal/handler/posting_engine_test.go`: the loser of a race, from a
+    VALIDATED and from a PENDING journal; a winner that finalized but did not
+    record its commit; a winner still running (409, execution untouched); a
+    plain store failure still fails the execution. The stub's
+    `MarkPostingExecutionFailed` mirrors the store guard, and a
+    `beforeTransition` hook stages the concurrent request by replacing the
+    stored rows, so the handler keeps the stale copy it read.
+  - `internal/store/posting_reprocess_store_test.go` (real Postgres):
+    COMMITTED is kept against FAILED and QUARANTINED, with its journal and
+    commit time; a claimed (VALIDATING) execution still fails; another tenant
+    naming the execution id changes nothing.
+
+  Mutation checks: 8 of 8 caught. Dropping the tenant filter from this
+  UPDATE was not caught by any test before ID-12; the tenant-scope test
+  closes that.

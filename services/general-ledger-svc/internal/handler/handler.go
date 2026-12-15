@@ -4084,9 +4084,15 @@ func (h *Handler) ReprocessFailedPosting(w http.ResponseWriter, r *http.Request)
 	}
 	if header.Status == domain.JournalStatusPending {
 		if err := h.commitJournal(r.Context(), header, principalID); err != nil {
-			h.failExecution(r.Context(), tenantID, executionID, err)
-			h.writePeriodErr(w, err)
-			return
+			if errors.Is(err, domain.ErrInvalidTransition) {
+				if !h.finishedByAnotherReprocess(w, r, header.JournalID) {
+					return
+				}
+			} else {
+				h.failExecution(r.Context(), tenantID, executionID, err)
+				h.writePeriodErr(w, err)
+				return
+			}
 		}
 	} else if header.Status == domain.JournalStatusValidated {
 		if err := h.closeClient.CheckPeriodOpenAt(r.Context(), header.TenantID, periodRefOf(header)); err != nil {
@@ -4104,16 +4110,31 @@ func (h *Handler) ReprocessFailedPosting(w http.ResponseWriter, r *http.Request)
 		}
 		if err := h.store.TransitionJournal(r.Context(), header.TenantID, header.JournalID,
 			domain.JournalStatusValidated, domain.JournalStatusFinalized, principalID); err != nil {
-			h.failExecution(r.Context(), tenantID, executionID, err)
-			writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
-			return
-		}
-		if err := h.store.MarkJournalPosted(r.Context(), header.TenantID, header.JournalID); err != nil {
+			if !errors.Is(err, domain.ErrInvalidTransition) {
+				h.failExecution(r.Context(), tenantID, executionID, err)
+				writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
+				return
+			}
+			if !h.finishedByAnotherReprocess(w, r, header.JournalID) {
+				return
+			}
+		} else if err := h.store.MarkJournalPosted(r.Context(), header.TenantID, header.JournalID); err != nil {
 			h.log.Error("journal finalized on reprocess but ApprovalStatus could not be advanced to POSTED",
 				zap.String("journal_id", header.JournalID), zap.Error(err))
 		}
 	}
 
+	// A concurrent reprocess may already have recorded the commit (ID-12): answer
+	// with that record rather than restamping it, so the winner's committed_at stands.
+	current, err := h.store.GetPostingExecution(r.Context(), tenantID, executionID)
+	if err != nil {
+		h.writePostingExecutionErr(w, err)
+		return
+	}
+	if current.Status == domain.PostingExecutionStatusCommitted {
+		writeJSON(w, http.StatusOK, current)
+		return
+	}
 	now := time.Now().UTC()
 	if err := h.store.MarkPostingExecutionCommitted(r.Context(), tenantID, executionID, *exec.JournalID, now); err != nil {
 		h.log.Error("journal committed on reprocess but the posting execution could not be marked COMMITTED", zap.Error(err))
@@ -4122,6 +4143,26 @@ func (h *Handler) ReprocessFailedPosting(w http.ResponseWriter, r *http.Request)
 	}
 	exec.Status, exec.CommittedAt = domain.PostingExecutionStatusCommitted, &now
 	writeJSON(w, http.StatusOK, exec)
+}
+
+// finishedByAnotherReprocess is called when this reprocess's journal transition
+// was refused with ErrInvalidTransition: another request moved the journal
+// between this one's read and its write (ID-12). True when that request
+// finalized it, so this one answers with the committed result. Otherwise it has
+// answered 409 and leaves the execution as it was: the other request decides
+// the outcome, and failing the execution here would write over it.
+func (h *Handler) finishedByAnotherReprocess(w http.ResponseWriter, r *http.Request, journalID string) bool {
+	header, _, err := h.store.GetJournal(r.Context(), journalID)
+	if err != nil || header == nil {
+		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
+		return false
+	}
+	if header.Status == domain.JournalStatusFinalized {
+		return true
+	}
+	writeError(w, http.StatusConflict, "reprocess_in_progress",
+		"another reprocess of this execution moved its journal to "+string(header.Status)+"; read the execution and retry")
+	return false
 }
 
 func (h *Handler) GetPostingExecution(w http.ResponseWriter, r *http.Request) {

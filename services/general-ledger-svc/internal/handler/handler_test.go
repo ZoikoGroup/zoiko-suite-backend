@@ -40,6 +40,10 @@ type stubStore struct {
 	reverseErr    error
 	sumErr        error
 
+	// beforeTransition runs before a journal transition, so a test can stage what a
+	// concurrent request did between the handler's read and its write.
+	beforeTransition func()
+
 	// Minor units (cents), matching the real store — the balance invariant is
 	// decided by exact integer equality, not a float comparison.
 	debitTotal  domain.Amount
@@ -199,6 +203,9 @@ func (s *stubStore) ListJournals(_ context.Context, filter domain.ListJournalsFi
 }
 
 func (s *stubStore) TransitionJournal(_ context.Context, _, journalID string, from, to domain.JournalStatus, actor string) error {
+	if s.beforeTransition != nil {
+		s.beforeTransition()
+	}
 	if s.transitionErr != nil {
 		return s.transitionErr
 	}
@@ -924,6 +931,9 @@ func (s *stubStore) MarkPostingExecutionFailed(_ context.Context, tenantID, exec
 	e, ok := s.postingExecutions[executionID]
 	if !ok {
 		return domain.ErrPostingExecutionNotFound
+	}
+	if e.Status == domain.PostingExecutionStatusCommitted {
+		return nil // mirrors the store: COMMITTED is terminal
 	}
 	e.Status, e.FailureReason = status, &reason
 	return nil
