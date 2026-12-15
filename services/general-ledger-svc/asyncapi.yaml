@@ -608,6 +608,7 @@ components:
       name: TrialBalanceGenerated
       title: com.zoikosuite.accounting.kernel.trial-balance.generated
       summary: 'A trial balance dataset was generated at an explicit ledger watermark.'
+      description: 'Raised once per Idempotency-Key of POST /v1/trial-balance/compile: a replayed compile returns the stored dataset and raises nothing (tracker ID-13).'
       payload:
         allOf:
           - $ref: '#/components/schemas/Envelope'

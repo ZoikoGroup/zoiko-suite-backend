@@ -9,6 +9,8 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -71,11 +73,74 @@ func tbScopeLockKey(tenantID, legalEntityID, fiscalPeriod, bookID string) string
 
 func strPtr(s string) *string { return &s }
 
-// CompileTrialBalance generates a dataset (ACC-15 GenerateTrialBalance). bookID "" is every book of the entity. The
-// journal watermark (MAX journal_seq of the journals included), the ledger watermark (MAX ledger entry_seq of the
-// scope), the lines and the totals are read in one REPEATABLE READ snapshot and written with the dataset; a
-// trial-balance.generated event is raised in the same transaction.
-func (s *PgStore) CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, bookID, principalID string) (*domain.TrialBalanceSnapshot, error) {
+// commandCompileTrialBalance is the command_idempotency.command of ACC-15 GenerateTrialBalance (tracker ID-13).
+const commandCompileTrialBalance = "COMPILE_TRIAL_BALANCE"
+
+// errCompileKeyClaimed is a compile whose key a concurrent compile claimed first; nothing was written.
+var errCompileKeyClaimed = errors.New("trial-balance compile key claimed by a concurrent request")
+
+// compileRequestHash identifies the request a key was claimed for: the same key may only replay the same scope.
+func compileRequestHash(legalEntityID, fiscalPeriod, bookID string) string {
+	sum := sha256.Sum256([]byte(legalEntityID + "\x00" + fiscalPeriod + "\x00" + bookID))
+	return hex.EncodeToString(sum[:])
+}
+
+// CompileTrialBalance generates a dataset (ACC-15 GenerateTrialBalance) under an Idempotency-Key (tracker ID-13).
+// A key already used for the same scope returns that dataset as it now stands (validated or superseded since,
+// perhaps, but with the lines, totals and watermarks it was compiled with), reporting true, and writes no second
+// dataset or event. The same key for another scope or another command is ErrIdempotencyKeyConflict.
+//
+// The key is looked up first, so the usual retry never opens the REPEATABLE READ transaction. A compile that loses a
+// race for the key finds it claimed inside that transaction, which is then rolled back; the winner's dataset is
+// read in a new transaction, since the failed one can neither read nor see it.
+func (s *PgStore) CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, bookID, principalID, idempotencyKey string) (*domain.TrialBalanceSnapshot, bool, error) {
+	if idempotencyKey == "" {
+		return nil, false, errors.New("CompileTrialBalance: an Idempotency-Key is required")
+	}
+	hash := compileRequestHash(legalEntityID, fiscalPeriod, bookID)
+	if snap, replayed, err := s.replayCompile(ctx, tenantID, idempotencyKey, hash); replayed || err != nil {
+		return snap, replayed, err
+	}
+	snap, err := s.compileTrialBalance(ctx, tenantID, legalEntityID, fiscalPeriod, bookID, principalID, idempotencyKey, hash)
+	if errors.Is(err, errCompileKeyClaimed) {
+		snap, replayed, err := s.replayCompile(ctx, tenantID, idempotencyKey, hash)
+		if err == nil && !replayed {
+			err = fmt.Errorf("CompileTrialBalance: key %q was claimed but is not recorded", idempotencyKey)
+		}
+		return snap, replayed, err
+	}
+	return snap, false, err
+}
+
+// replayCompile returns the dataset a claimed key compiled; false when the key is unclaimed in the tenant.
+func (s *PgStore) replayCompile(ctx context.Context, tenantID, idempotencyKey, requestHash string) (*domain.TrialBalanceSnapshot, bool, error) {
+	var command, snapshotID, storedHash string
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT command, account_code, COALESCE(request_hash, '') FROM command_idempotency
+			WHERE tenant_id = $1 AND idempotency_key = $2`, tenantID, idempotencyKey).Scan(&command, &snapshotID, &storedHash)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, mapPgError(err)
+	}
+	if command != commandCompileTrialBalance || storedHash != requestHash {
+		return nil, false, domain.ErrIdempotencyKeyConflict
+	}
+	snap, err := s.GetTrialBalance(ctx, tenantID, snapshotID)
+	if err != nil {
+		return nil, false, err
+	}
+	return snap, true, nil
+}
+
+// compileTrialBalance compiles and records a dataset under a key not yet claimed. bookID "" is every book of the
+// entity. The journal watermark (MAX journal_seq of the journals included), the ledger watermark (MAX ledger
+// entry_seq of the scope), the lines and the totals are read in one REPEATABLE READ snapshot and written with the
+// dataset; a trial-balance.generated event is raised in the same transaction.
+func (s *PgStore) compileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, bookID, principalID, idempotencyKey, requestHash string) (*domain.TrialBalanceSnapshot, error) {
 	snap := &domain.TrialBalanceSnapshot{
 		TrialBalanceSnapshotID: uuid.NewString(),
 		TenantID:               tenantID,
@@ -92,6 +157,19 @@ func (s *PgStore) CompileTrialBalance(ctx context.Context, tenantID, legalEntity
 	snap.BookID = book
 
 	err := s.withRLSSnapshot(ctx, tenantID, func(tx pgx.Tx) error {
+		// The key is claimed first, in the dataset's own transaction. A concurrent compile with the same key waits
+		// here on the primary key and, once the first commits, fails with a unique violation and nothing written.
+		// A plain INSERT reports it as 23505 under REPEATABLE READ too (only ON CONFLICT would turn it into a
+		// serialization failure); the held-claim integration test pins that.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO command_idempotency (tenant_id, idempotency_key, command, account_code, request_hash)
+			VALUES ($1, $2, $3, $4, $5)`,
+			tenantID, idempotencyKey, commandCompileTrialBalance, snap.TrialBalanceSnapshotID, requestHash); err != nil {
+			if pgCode(err) == "23505" {
+				return errCompileKeyClaimed
+			}
+			return mapPgError(err)
+		}
 		if err := tx.QueryRow(ctx, `
 			SELECT COALESCE(MAX(journal_seq), 0)
 			FROM journal_headers

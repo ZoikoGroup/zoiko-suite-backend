@@ -65,7 +65,7 @@ func TestShadowLedgerRoutes(t *testing.T) {
 	a := &stubAuthZ{}
 	r := newRouter(s, &stubPublisher{}, a)
 	createFinalizedJournal(t, r, validCreateReq())
-	rec := doRequest(r, http.MethodPost, "/v1/trial-balance/compile", domain.CompileTrialBalanceRequest{LegalEntityID: "e1", FiscalPeriod: "2026-07"}, "principal-1")
+	rec := doIdempotentRequest(r, http.MethodPost, "/v1/trial-balance/compile", domain.CompileTrialBalanceRequest{LegalEntityID: "e1", FiscalPeriod: "2026-07"}, "principal-1", "tb-key-1")
 	var tb domain.TrialBalanceSnapshot
 	_ = json.Unmarshal(rec.Body.Bytes(), &tb)
 

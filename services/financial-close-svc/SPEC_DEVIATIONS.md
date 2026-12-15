@@ -1383,3 +1383,9 @@ currency, and the platform has nothing to backfill it from.
   A's accrual schedule, prepayment schedule, allocation rule and run, FX run, nor seal or certify A's snapshot, and A's
   record is unchanged afterwards). All five failed against the previous store and pass now; the full suite, plain and
   integration-tagged, passes.
+- **B28. A replayed trial-balance compile is a success (general-ledger tracker ID-13).** general-ledger-svc now claims the
+  Idempotency-Key of `POST /v1/trial-balance/compile` (its B26) and answers a retry with 200, `Idempotent-Replay: true` and the
+  dataset that key compiled. The client already sent `<request id>:compile-trial-balance:<period>`, so a retried close request
+  now gets the same dataset rather than a second one; but it accepted only 201 and would have read the replay as
+  `ErrGLServiceUnavailable`. It now accepts 200 and 201 alike. Test: `TestCompileTrialBalance_AReplayedCompileIsAccepted`
+  (failed before the change).

@@ -50,7 +50,7 @@ type Store interface {
 
 	// CompileTrialBalance is ACC-15's real, durable trial-balance capability
 	// — see migration 000006's doc comment.
-	CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, bookID, principalID string) (*domain.TrialBalanceSnapshot, error)
+	CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, bookID, principalID, idempotencyKey string) (*domain.TrialBalanceSnapshot, bool, error)
 	GetTrialBalance(ctx context.Context, tenantID, snapshotID string) (*domain.TrialBalanceSnapshot, error)
 	// ValidateTrialBalance reconciles a dataset to the ledger at its watermark (ACC-15); on a mismatch it returns the
 	// dataset with its recorded validation and domain.ErrTrialBalanceMismatch.
@@ -1013,13 +1013,23 @@ func (h *Handler) CompileTrialBalance(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// ACC-15 GenerateTrialBalance is a command with an Idempotency-Key (tracker ID-13): each compile writes a dataset and
+	// raises trial-balance.generated, so a retry must be told apart from a new request.
+	key, ok := requireCommandKey(w, r)
+	if !ok {
+		return
+	}
 
 	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionCompileTrialBalance); err != nil {
 		h.writeAuthzErr(w, err)
 		return
 	}
 
-	snap, err := h.store.CompileTrialBalance(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, strings.TrimSpace(req.BookID), principalID)
+	snap, replayed, err := h.store.CompileTrialBalance(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, strings.TrimSpace(req.BookID), principalID, key)
+	if errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+		writeError(w, http.StatusConflict, "idempotency_key_conflict", err.Error())
+		return
+	}
 	if err != nil {
 		h.log.Error("CompileTrialBalance: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
@@ -1028,7 +1038,7 @@ func (h *Handler) CompileTrialBalance(w http.ResponseWriter, r *http.Request) {
 	if snap.Lines == nil {
 		snap.Lines = []domain.TrialBalanceLine{}
 	}
-	writeJSON(w, http.StatusCreated, snap)
+	writeCreatedOrReplay(w, snap, replayed)
 }
 
 // ── POST /v1/trial-balance/{snapshot_id}/validate ───────────────────────────

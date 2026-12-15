@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"zoiko.io/general-ledger-svc/internal/domain"
 	"zoiko.io/general-ledger-svc/internal/shadowledger"
 )
@@ -22,7 +24,7 @@ func TestShadowLedgerEquivalenceReports_RealDB(t *testing.T) {
 	d := domain.NewDate(2026, 9, 3)
 	f.journal(t, "2026-09", "USD", d, dr("1200", 100.10), cr("4000", 100.10))
 
-	tb, err := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-09", "", "preparer-1")
+	tb, _, err := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-09", "", "preparer-1", uuid.NewString())
 	if err != nil {
 		t.Fatal(err)
 	}

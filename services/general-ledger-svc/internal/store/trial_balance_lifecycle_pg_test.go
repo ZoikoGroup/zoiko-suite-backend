@@ -22,7 +22,7 @@ func TestTrialBalanceLifecycle_RealDB(t *testing.T) {
 	d := domain.NewDate(2026, 9, 3)
 	f.journal(t, "2026-09", "USD", d, dr("1200", 100.10), cr("4000", 100.10))
 
-	a, err := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-09", "", "preparer-1")
+	a, _, err := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-09", "", "preparer-1", uuid.NewString())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestTrialBalanceLifecycle_RealDB(t *testing.T) {
 
 	// A newer watermark supersedes the earlier validated dataset of the scope.
 	f.journal(t, "2026-09", "USD", d, dr("1200", 5), cr("4000", 5))
-	b, err := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-09", "", "preparer-1")
+	b, _, err := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-09", "", "preparer-1", uuid.NewString())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,9 +61,9 @@ func TestTrialBalanceLifecycle_RealDB(t *testing.T) {
 	}
 
 	// An older dataset is not validated over a newer validated one.
-	c, _ := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-09", "", "preparer-1")
+	c, _, _ := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-09", "", "preparer-1", uuid.NewString())
 	time.Sleep(5 * time.Millisecond)
-	dd, _ := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-09", "", "preparer-1")
+	dd, _, _ := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-09", "", "preparer-1", uuid.NewString())
 	if _, err := f.s.ValidateTrialBalance(f.ctx, f.tenant, dd.TrialBalanceSnapshotID, "controller-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestTrialBalanceLifecycle_RealDB(t *testing.T) {
 	}
 
 	// Book scope: journals without a book are not in book X's dataset.
-	x, err := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-09", "X", "preparer-1")
+	x, _, err := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-09", "X", "preparer-1", uuid.NewString())
 	if err != nil || len(x.Lines) != 0 || x.BookID == nil || *x.BookID != "X" {
 		t.Fatalf("book scope: %+v %v", x, err)
 	}
@@ -86,7 +86,7 @@ func TestTrialBalanceLifecycle_RealDB(t *testing.T) {
 		uuid.NewString(), f.tenant, f.entity, uuid.NewString(), uuid.NewString()); err != nil {
 		t.Fatal(err)
 	}
-	e, _ := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-10", "", "preparer-1")
+	e, _, _ := f.s.CompileTrialBalance(f.ctx, f.tenant, f.entity, "2026-10", "", "preparer-1", uuid.NewString())
 	ve, err := f.s.ValidateTrialBalance(f.ctx, f.tenant, e.TrialBalanceSnapshotID, "controller-1")
 	if !errors.Is(err, domain.ErrTrialBalanceMismatch) || ve == nil || ve.Validation.Matched || len(ve.Validation.Differences) != 1 ||
 		ve.Validation.Differences[0].AccountCode != "1200" || ve.Validation.Differences[0].DifferenceNet != "-4.00" {

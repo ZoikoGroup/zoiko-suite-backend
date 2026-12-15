@@ -631,7 +631,9 @@ func (c *Clients) compileTrialBalance(ctx context.Context, tenantID, legalEntity
 			zap.String("fiscal_period", fiscalPeriod), zap.String("principal_id", principalID))
 		return nil, domain.ErrGLAccessDenied
 	}
-	if resp.StatusCode != http.StatusCreated {
+	// 200 is general-ledger-svc replaying the dataset this Idempotency-Key already compiled (its tracker ID-13): the
+	// same success as 201.
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		c.log.Error("general-ledger-svc refused to compile trial balance",
 			zap.Int("status", resp.StatusCode), zap.String("fiscal_period", fiscalPeriod))
 		return nil, domain.ErrGLServiceUnavailable

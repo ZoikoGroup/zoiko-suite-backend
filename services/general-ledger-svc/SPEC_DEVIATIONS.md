@@ -1128,3 +1128,70 @@ decisions a reviewer may want to reverse are B1–B19.
   Mutation checks: 8 of 8 caught. Dropping the tenant filter from this
   UPDATE was not caught by any test before ID-12; the tenant-scope test
   closes that.
+
+- **B26. Compiling a trial balance claims the Idempotency-Key; a retry
+  returns the dataset the key compiled (tracker ID-13).** ACC-15
+  GenerateTrialBalance is a command with an Idempotency-Key, but
+  `POST /v1/trial-balance/compile` never read it. Every call stored a new
+  dataset under a fresh id and raised `trial-balance.generated`. A retry
+  after a lost response therefore left two datasets, possibly with
+  different figures if postings landed in between, and consumers saw two
+  events for one request.
+
+  The key is now required: 400 `missing_idempotency_key` when absent or
+  blank, 400 `invalid_idempotency_key` over 255 characters (the shared
+  `requireCommandKey`). It is claimed in `command_idempotency` as the first
+  statement of the dataset's REPEATABLE READ transaction, with command
+  `COMPILE_TRIAL_BALANCE`, the dataset id and a SHA-256 hash of legal
+  entity, fiscal period and book.
+  - The same key and scope: 200 with `Idempotent-Replay: true` and the
+    stored dataset, with no second dataset or event.
+  - The same key for another scope, or a key another command claimed: 409
+    `idempotency_key_conflict`, nothing written.
+  - A concurrent compile with the same key waits on the claim. If the first
+    commits it gets a unique violation (23505; a plain INSERT reports it so
+    under REPEATABLE READ too, which the held-claim test pins) and replays
+    the first dataset from a new transaction. If the first rolls back it
+    compiles itself.
+
+  Choices a reviewer may reverse:
+  - A replay returns the dataset as it now stands. Its lines, totals and
+    watermarks are those it was compiled with, even if the ledger has moved
+    on; its status may since be VALIDATED or SUPERSEDED. A retry repeats the
+    request, it does not recompile. A fresh trial balance needs a new key.
+    So a retried close whose dataset was superseded meanwhile gets that
+    dataset, and validating it is refused (409), which is the right answer
+    for stale evidence.
+  - The key is looked up before the transaction is opened, so the usual
+    retry never takes the REPEATABLE READ snapshot. That look-up is an
+    optimisation: without it the claim would still catch the retry
+    (mutation M1 below is equivalent).
+
+  financial-close-svc, the only caller, already sent
+  `<request id>:compile-trial-balance:<period>`, which repeats with the
+  inbound request it serves. Its client accepted only 201 and now accepts
+  the 200 replay too (its B28).
+
+  Tests:
+  - `internal/store/trial_balance_idempotency_integration_test.go` (real
+    Postgres):
+    - a retry after new postings returns the first dataset unchanged and a
+      new key compiles afresh;
+    - a replay after validation and after supersession;
+    - the same key for another period, book or entity, and another
+      command's key with the same hash, are refused with nothing written;
+    - an 8-way race compiles once;
+    - a deterministic wait on a held, uncommitted claim, committed then
+      rolled back;
+    - tenant isolation with the same key and the same request, through the
+      superuser test pool.
+  - `internal/handler/handler_test.go`: key required (missing, blank, too
+    long), the key passed down, 201 for a first compile, 200 with
+    `Idempotent-Replay` for a replay, 409 for a conflict. The existing
+    compile tests send a key.
+
+  Mutation checks: 10 of 11 caught; the survivor is the equivalent early
+  look-up. A first run caught 8 of 12: the command comparison was masked by
+  the hash comparison (the test's other-command claim now carries the same
+  hash), and a `40001` branch for the claim proved unreachable (Postgres
+  reports 23505) and was removed rather than kept untested.
