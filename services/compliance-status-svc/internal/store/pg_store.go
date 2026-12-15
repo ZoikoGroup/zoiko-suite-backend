@@ -75,7 +75,18 @@ func (s *PgStore) CreateComplianceStatus(ctx context.Context, params domain.Crea
 		complianceStatusID = uuid.New().String()
 	}
 
-	_, err := s.pool.Exec(ctx, `
+	// In the caller's tenant, under RLS. A bare pool.Exec ran without
+	// app.tenant_id, so the FORCE'd tenant policy's WITH CHECK refused every
+	// insert (500).
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.setRLS(ctx, tx); err != nil {
+		return nil, err
+	}
+	_, err = tx.Exec(ctx, `
 		INSERT INTO compliance_status (
 			compliance_status_id, tenant_id, legal_entity_id, domain_code, status_code,
 			status_reason, evaluated_at, evidence_sufficiency_state,
@@ -87,6 +98,9 @@ func (s *PgStore) CreateComplianceStatus(ctx context.Context, params domain.Crea
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert compliance status: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 
 	return s.FindComplianceStatusByID(ctx, complianceStatusID)
@@ -162,7 +176,18 @@ func (s *PgStore) ListComplianceStatuses(ctx context.Context, filter domain.List
 	query += fmt.Sprintf(" OFFSET $%d", argIdx)
 	args = append(args, filter.Offset)
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	// Under RLS in the caller's tenant: a bare pool.Query ran without
+	// app.tenant_id and the FORCE'd policy hid every row.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.setRLS(ctx, tx); err != nil {
+		return nil, err
+	}
+
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
