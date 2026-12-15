@@ -101,11 +101,11 @@ func TestTemplatesSeedTheArchetypes(t *testing.T) {
 			// 000021, 000022 and 000023 published versions 2, 3 and 4 of the
 			// read-only archetype (governance-platform, accounting-kernel and
 			// migration reads); 000050 published version 2 of the IAM access
-			// administrator (adds iam.assignment.read). 000067 published
+			// administrator (adds iam.assignment.read). 000072 published
 			// version 3 of it (adds iam.role.read, iam.access_review.read) and
 			// version 2 of the security access approver (adds
-			// iam.assignment.read, iam.role.read). 000069 published version 5
-			// of the read-only archetype (the three IAM reads, RG-5) and 000070
+			// iam.assignment.read, iam.role.read). 000074 published version 5
+			// of the read-only archetype (the three IAM reads, RG-5) and 000075
 			// version 6 (ENTITY_READ, MASTER_DATA_READ, RG-2). Every other
 			// archetype is at 1.
 			want := 1
@@ -351,7 +351,7 @@ func TestMigrationCutoverActionsAreSplitAcrossThreeTemplates(t *testing.T) {
 	require.Contains(t, byCode["VIEWER_AUDITOR_READ_ONLY"], "GL_CONSOLIDATION_READ", "version 4 keeps what version 3 granted")
 }
 
-// RG-5 (000069): the read-only archetype reads the access catalogue, the
+// RG-5 (000074): the read-only archetype reads the access catalogue, the
 // assignments and the review campaigns, keeps every action of version 4, and
 // still holds nothing that writes.
 func TestAuditorTemplateReadsTheAccessCatalogue(t *testing.T) {
@@ -467,7 +467,7 @@ func TestR5_EvidenceManifestActionsAreInTemplates(t *testing.T) {
 	}
 }
 
-// RG-2 (000070): the entity directory and the master data each have a small
+// RG-2 (000075): the entity directory and the master data each have a small
 // companion template, and the read-only archetype v6 adds both reads to v5.
 func TestEntityAndMasterDataReaderTemplates(t *testing.T) {
 	s := store.New(appPool)

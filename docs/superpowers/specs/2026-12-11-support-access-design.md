@@ -58,7 +58,7 @@ The grant ends in one of four ways: Priya ends it, Arjun stops, an admin revokes
 4. **Support layer:** a session with a subject grants only when `data_subject_id == subject_principal_id`. The read-only and export denials apply as today.
 
 ### access-control-svc and demo seed
-- **Migration 000072:** registers `IDENTITY_SUPPORT_SESSION_WORK` (MEDIUM) and the template `SUPPORT_AGENT` v1.
+- **Migration 000077:** registers `IDENTITY_SUPPORT_SESSION_WORK` (MEDIUM) and the template `SUPPORT_AGENT` v1.
 - **`seed-demo-rbac.ps1`:** creates the authorization role `SUPPORT_AGENT` with that bundle. The admin then assigns it to Arjun in the Authorization console.
 
 ### Console

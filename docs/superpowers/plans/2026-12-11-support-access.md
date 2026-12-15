@@ -28,7 +28,7 @@
 - **Migration numbers:**
   - identity `000028`
   - authorization `000049`
-  - access-control `000072`
+  - access-control `000077`
 - **Migrations:** each is checked up, down, up on a scratch database. The store suites run as a NOBYPASSRLS role on a scratch database, which is dropped afterwards.
 - **Commits:** each task commits on `shashi-changes`, with the attribution line. No push without asking.
 
@@ -231,10 +231,10 @@
 - [ ] Run the full authz unit suite, the store suite on scratch, and vet. Expect PASS.
 - [ ] Commit.
 
-### Task 8: access-control 000072 and the demo seed
+### Task 8: access-control 000077 and the demo seed
 
 **Files:**
-- Create: `services/access-control-svc/deployments/migrations/000072_register_support_agent.{up,down}.sql`
+- Create: `services/access-control-svc/deployments/migrations/000077_register_support_agent.{up,down}.sql`
 - Modify: `deployments/scripts/seed-demo-rbac.ps1`
 
 **What it does:**

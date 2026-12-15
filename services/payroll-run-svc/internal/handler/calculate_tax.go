@@ -141,7 +141,7 @@ func (h *Handler) computeTaxes(ctx context.Context, tenantID, principalID string
 				return
 			}
 			juris := wc.PayrollJurisdictions[0]
-			res, err := h.tax.Calculate(ctx, payrolltax.Caller{TenantID: tenantID, PrincipalID: principalID}, payrolltax.Request{
+			res, err := h.tax.Calculate(ctx, payrolltax.Caller{TenantID: tenantID, PrincipalID: principalID, LegalEntityID: run.LegalEntityID}, payrolltax.Request{
 				PayrollRunID: run.RunID, EmployeeID: t.emp.EmployeeID, JurisdictionCode: juris, GrossTaxableAmount: t.taxable,
 				Currency: t.currency, CorrelationID: domain.TaxCorrelationID(run.RunID, t.emp.EmployeeID, t.taxable, juris, t.currency),
 			})

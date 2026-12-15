@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -17,6 +18,15 @@ import (
 
 type PgStore struct {
 	pool *pgxpool.Pool
+
+	// requiredRunApprovals is how many independent signers a run's current calculation
+	// snapshot needs before it can be finalized (PAYROLL_RUN_REQUIRED_APPROVALS). Zero
+	// disables the check, which only tests that predate run approval use.
+	requiredRunApprovals int
+
+	// reconTolerance is the approved absolute tolerance for reconciliation amounts (owner
+	// decision D03). Nil is an exact comparison.
+	reconTolerance *big.Rat
 
 	// schema is applied as a transaction-local search_path on every withRLS
 	// transaction. Empty means the server default, which is what a
@@ -96,16 +106,18 @@ func (s *PgStore) CreatePayrollRun(ctx context.Context, r *domain.PayrollRun) (c
 				total_net_pay, total_tax_deductions, total_other_deductions, employee_count,
 				correlation_id, created_at, updated_at,
 				total_employer_contributions, total_employee_contributions, total_tds,
-				total_pf, total_esi, total_pt, batch_id, processed_by
+				total_pf, total_esi, total_pt, batch_id, processed_by,
+				jurisdiction_code, payment_currency, country_pack_version, country_pack_effective_date, payer_account_ref
 			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-				$18, $19, $20, $21, $22, $23, $24, $25)
+				$18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
 			ON CONFLICT (tenant_id, correlation_id) WHERE correlation_id != '' DO NOTHING
 		`, r.RunID, tenantID, r.LegalEntityID, r.RunNumber, r.PayPeriodStart,
 			r.PayPeriodEnd, r.PayDate, r.Status, r.IsShadowRun, r.TotalGrossPay,
 			r.TotalNetPay, r.TotalTaxDeductions, r.TotalOtherDeductions, r.EmployeeCount,
 			r.CorrelationID, r.CreatedAt, r.UpdatedAt,
 			r.TotalEmployerContributions, r.TotalEmployeeContributions, r.TotalTDS,
-			r.TotalPF, r.TotalESI, r.TotalPT, r.BatchID, r.ProcessedBy)
+			r.TotalPF, r.TotalESI, r.TotalPT, r.BatchID, r.ProcessedBy,
+			r.JurisdictionCode, r.PaymentCurrency, r.CountryPackVersion, r.CountryPackEffectiveDate, r.PayerAccountRef)
 		if err != nil {
 			return err
 		}
@@ -117,7 +129,9 @@ func (s *PgStore) CreatePayrollRun(ctx context.Context, r *domain.PayrollRun) (c
 				       governance_decision_id, snapshot_hash,
 				       total_employer_contributions, total_employee_contributions, total_tds,
 				       total_pf, total_esi, total_pt, batch_id, processed_by,
-				       approved_by, approved_at
+				       approved_by, approved_at,
+				       jurisdiction_code, payment_currency, country_pack_version,
+				       country_pack_effective_date::text, payer_account_ref
 				FROM payroll_runs WHERE tenant_id = $1 AND correlation_id = $2
 			`, tenantID, r.CorrelationID)
 			if err := row.Scan(
@@ -128,6 +142,7 @@ func (s *PgStore) CreatePayrollRun(ctx context.Context, r *domain.PayrollRun) (c
 				&r.TotalEmployerContributions, &r.TotalEmployeeContributions, &r.TotalTDS,
 				&r.TotalPF, &r.TotalESI, &r.TotalPT, &r.BatchID, &r.ProcessedBy,
 				&r.ApprovedBy, &r.ApprovedAt,
+				&r.JurisdictionCode, &r.PaymentCurrency, &r.CountryPackVersion, &r.CountryPackEffectiveDate, &r.PayerAccountRef,
 			); err != nil {
 				return err
 			}
@@ -135,6 +150,12 @@ func (s *PgStore) CreatePayrollRun(ctx context.Context, r *domain.PayrollRun) (c
 			return nil
 		}
 		created = true
+		if actor := ActorFromContext(ctx); actor != "" {
+			if _, err := tx.Exec(ctx, `UPDATE payroll_runs SET initiated_by = $1 WHERE run_id = $2 AND tenant_id = $3`,
+				actor, r.RunID, tenantID); err != nil {
+				return err
+			}
+		}
 		return enqueueRunEvent(ctx, tx, tenantID, r.RunID)
 	})
 	return created, err
@@ -155,7 +176,9 @@ func (s *PgStore) GetPayrollRun(ctx context.Context, id string) (*domain.Payroll
 			       created_at, updated_at, finalized_at, governance_decision_id, snapshot_hash,
 			       total_employer_contributions, total_employee_contributions, total_tds,
 			       total_pf, total_esi, total_pt, batch_id, processed_by,
-			       approved_by, approved_at
+			       approved_by, approved_at,
+			       jurisdiction_code, payment_currency, country_pack_version,
+			       country_pack_effective_date::text, payer_account_ref
 			FROM payroll_runs
 			WHERE run_id = $1 AND tenant_id = $2
 		`, id, tenantID).Scan(
@@ -166,6 +189,7 @@ func (s *PgStore) GetPayrollRun(ctx context.Context, id string) (*domain.Payroll
 			&r.TotalEmployerContributions, &r.TotalEmployeeContributions, &r.TotalTDS,
 			&r.TotalPF, &r.TotalESI, &r.TotalPT, &r.BatchID, &r.ProcessedBy,
 			&r.ApprovedBy, &r.ApprovedAt,
+			&r.JurisdictionCode, &r.PaymentCurrency, &r.CountryPackVersion, &r.CountryPackEffectiveDate, &r.PayerAccountRef,
 		)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -192,7 +216,9 @@ func (s *PgStore) ListPayrollRuns(ctx context.Context, legalEntityID, status str
 			       created_at, updated_at, finalized_at, governance_decision_id, snapshot_hash,
 			       total_employer_contributions, total_employee_contributions, total_tds,
 			       total_pf, total_esi, total_pt, batch_id, processed_by,
-			       approved_by, approved_at
+			       approved_by, approved_at,
+			       jurisdiction_code, payment_currency, country_pack_version,
+			       country_pack_effective_date::text, payer_account_ref
 			FROM payroll_runs
 			WHERE tenant_id = $1
 		`
@@ -228,6 +254,7 @@ func (s *PgStore) ListPayrollRuns(ctx context.Context, legalEntityID, status str
 				&r.TotalEmployerContributions, &r.TotalEmployeeContributions, &r.TotalTDS,
 				&r.TotalPF, &r.TotalESI, &r.TotalPT, &r.BatchID, &r.ProcessedBy,
 				&r.ApprovedBy, &r.ApprovedAt,
+				&r.JurisdictionCode, &r.PaymentCurrency, &r.CountryPackVersion, &r.CountryPackEffectiveDate, &r.PayerAccountRef,
 			); err != nil {
 				return err
 			}
@@ -250,7 +277,10 @@ func (s *PgStore) SaveCalculatedResults(ctx context.Context, runID string, total
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		// 1. Check run status (must not be COMPLETED)
 		var status string
-		err := tx.QueryRow(ctx, "SELECT status FROM payroll_runs WHERE run_id = $1 AND tenant_id = $2 FOR UPDATE", runID, tenantID).Scan(&status)
+		var calcVersion int
+		var currency *string
+		err := tx.QueryRow(ctx, "SELECT status, calculation_version, payment_currency FROM payroll_runs WHERE run_id = $1 AND tenant_id = $2 FOR UPDATE",
+			runID, tenantID).Scan(&status, &calcVersion, &currency)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.ErrPayrollRunNotFound
 		}
@@ -334,7 +364,24 @@ func (s *PgStore) SaveCalculatedResults(ctx context.Context, runID string, total
 			}
 		}
 
-		// 5. Update run summary totals
+		// 5. Update run summary totals and the calculation snapshot. Every calculation is a
+		// new snapshot (version + 1, hash of the totals and every slip), which voids any
+		// signature collected on the previous one.
+		digest := make([]domain.SlipDigestInput, 0, len(slips))
+		for _, sl := range slips {
+			digest = append(digest, domain.SlipDigestInput{EmployeeID: sl.EmployeeID, Gross: sl.GrossPay, Tax: sl.TaxWithheld,
+				Deductions: sl.BenefitsDeductions, Net: sl.NetPay, Currency: sl.Currency})
+		}
+		cur := ""
+		if currency != nil {
+			cur = *currency
+		}
+		nextVersion := calcVersion + 1
+		calcHash := domain.CalculationHash(runID, nextVersion, cur, totalGross, totalNet, totalTax, totalDeductions, len(slips), digest)
+		var calculatedBy *string
+		if actor := ActorFromContext(ctx); actor != "" {
+			calculatedBy = &actor
+		}
 		_, err = tx.Exec(ctx, `
 			UPDATE payroll_runs
 			SET status = 'CALCULATED',
@@ -343,9 +390,12 @@ func (s *PgStore) SaveCalculatedResults(ctx context.Context, runID string, total
 			    total_tax_deductions = $3,
 			    total_other_deductions = $4,
 			    employee_count = $5,
-			    updated_at = $6
+			    updated_at = $6,
+			    calculation_version = $9,
+			    calculation_hash = $10,
+			    processed_by = COALESCE($11, processed_by)
 			WHERE run_id = $7 AND tenant_id = $8
-		`, totalGross, totalNet, totalTax, totalDeductions, len(slips), time.Now().UTC(), runID, tenantID)
+		`, totalGross, totalNet, totalTax, totalDeductions, len(slips), time.Now().UTC(), runID, tenantID, nextVersion, calcHash, calculatedBy)
 		if err != nil {
 			return err
 		}
@@ -519,6 +569,11 @@ func (s *PgStore) FinalizePayrollRun(ctx context.Context, runID string, governan
 		}
 		if status != "CALCULATED" {
 			return domain.ErrRunNotCalculated
+		}
+		if s.requiredRunApprovals > 0 {
+			if err := requireRunApprovalsTx(ctx, tx, tenantID, runID, s.requiredRunApprovals); err != nil {
+				return err
+			}
 		}
 
 		now := time.Now().UTC()

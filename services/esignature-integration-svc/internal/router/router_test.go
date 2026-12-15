@@ -143,6 +143,10 @@ func (notFoundOrch) GetCompletionEvidence(context.Context, string) (*domain.Comp
 	return nil, errors.New("completion evidence not found")
 }
 
+func (notFoundOrch) ContractSignatureStatus(context.Context, string, string) (*domain.ContractSignatureStatus, error) {
+	return nil, errNF
+}
+
 var _ store.SignatureOrchestrationStore = notFoundOrch{}
 
 type okProvider struct{}

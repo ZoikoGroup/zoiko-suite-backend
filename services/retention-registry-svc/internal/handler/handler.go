@@ -178,8 +178,26 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/legal-holds", func(r chi.Router) {
 		r.Post("/", h.CreateLegalHold)
 		r.Get("/", h.ListLegalHolds)
+		// Before /{id}, or "summary" would be read as a hold id.
+		r.Get("/summary", h.HoldSummary)
 		r.Get("/{id}", h.GetLegalHold)
+		r.Get("/{id}/events", h.ListHoldEvents)
 		r.Post("/{id}/release", h.ReleaseLegalHold)
+
+		// Lifecycle. A draft protects nothing until a different principal approves it;
+		// a release that has been requested keeps protecting until it is made.
+		r.Post("/{id}/submit", h.holdCommand(domain.CmdSubmit, LegalHoldCreate, "legal_hold.submitted"))
+		r.Post("/{id}/approve", h.holdCommand(domain.CmdApprove, LegalHoldApprove, "legal_hold.engaged"))
+		r.Post("/{id}/void", h.holdCommand(domain.CmdVoid, LegalHoldCreate, "legal_hold.voided"))
+		r.Post("/{id}/release-request", h.holdCommand(domain.CmdRequestRelease, LegalHoldRelease, "legal_hold.release_requested"))
+		r.Post("/{id}/release-reject", h.holdCommand(domain.CmdRejectRelease, LegalHoldRelease, "legal_hold.release_rejected"))
+		r.Post("/{id}/review", h.ReviewLegalHold)
+
+		// Preservation targets, their receipts, and amendment of what a hold says.
+		r.Post("/{id}/amend", h.AmendLegalHold)
+		r.Get("/{id}/targets", h.ListHoldTargets)
+		r.Post("/{id}/targets", h.AddHoldTarget)
+		r.Post("/{id}/targets/{target_id}/receipt", h.RecordTargetReceipt)
 	})
 	r.Get("/v1/retention/resolve", h.Resolve)
 }
@@ -313,7 +331,18 @@ func (h *Handler) CreateLegalHold(w http.ResponseWriter, r *http.Request) {
 		correlationID = env.CorrelationID
 	}
 
+	if req.ReviewCadenceDays != nil && (*req.ReviewCadenceDays < 1 || *req.ReviewCadenceDays > 3650) {
+		writeError(w, http.StatusBadRequest, "review_cadence_days must be between 1 and 3650")
+		return
+	}
+
 	now := time.Now().UTC()
+	status, eventType := domain.HoldStatusActive, "legal_hold.engaged"
+	if req.AsDraft {
+		// A draft protects nothing, so it must not announce a hold. Consumers that act
+		// on legal_hold.engaged act when the hold is approved, not before.
+		status, eventType = domain.HoldStatusDraft, "legal_hold.draft_created"
+	}
 	hld := &domain.LegalHold{
 		LegalHoldID:          uuid.NewString(),
 		ScopeDescription:     req.ScopeDescription,
@@ -322,19 +351,32 @@ func (h *Handler) CreateLegalHold(w http.ResponseWriter, r *http.Request) {
 		RecordClass:          strPtrOrNil(req.RecordClass),
 		TenantID:             strPtrOrNil(req.TenantID),
 		EntityRef:            strPtrOrNil(req.EntityRef),
-		HoldStatus:           "ACTIVE",
+		HoldStatus:           status,
 		StartedAt:            now,
 		CreatedAt:            now,
 		CreatedByPrincipalID: principalID,
+		MatterRef:            strPtrOrNil(strings.TrimSpace(req.MatterRef)),
+		Title:                strPtrOrNil(strings.TrimSpace(req.Title)),
+		OwnerPrincipalID:     strPtrOrNil(strings.TrimSpace(req.OwnerPrincipalID)),
+		ReviewCadenceDays:    req.ReviewCadenceDays,
+		Revision:             1,
+		ScopeRevision:        1,
+	}
+	if status == domain.HoldStatusActive {
+		hld.ActivatedAt = &now
+		if req.ReviewCadenceDays != nil {
+			next := now.AddDate(0, 0, *req.ReviewCadenceDays)
+			hld.NextReviewAt = &next
+		}
 	}
 
 	outboxEvt := outbox.Event{
 		AggregateType: "LegalHold",
 		AggregateID:   hld.LegalHoldID,
-		EventType:     "legal_hold.engaged",
+		EventType:     eventType,
 		Payload: events.Event{
 			EventID:       "evt-" + uuid.New().String(),
-			EventType:     "legal_hold.engaged",
+			EventType:     eventType,
 			EventVersion:  "1.0",
 			SchemaVersion: "1.0",
 			SourceService: "retention-registry-svc",
@@ -677,6 +719,8 @@ func (h *Handler) ReleaseLegalHold(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "legal hold not found")
 		case errors.Is(err, domain.ErrHoldNotActive):
 			writeError(w, http.StatusConflict, "legal hold is not currently active")
+		case errors.Is(err, domain.ErrHoldSelfDecision):
+			writeError(w, http.StatusForbidden, "maker-checker violation: the principal who requested this release cannot make it")
 		default:
 			h.logger.Error("release legal hold failed", zap.Error(err))
 			writeError(w, http.StatusInternalServerError, "failed to release legal hold")

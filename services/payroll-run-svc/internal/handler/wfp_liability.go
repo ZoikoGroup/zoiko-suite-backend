@@ -39,11 +39,13 @@ type WFPLiabilityStore interface {
 	ClearLiabilityDispute(ctx context.Context, id string, expectedVersion int, mk store.LiabilityEventBuilder) (*domain.PayrollLiability, error)
 	SupersedeLiabilitiesForRun(ctx context.Context, runRefID string, mk store.LiabilityEventBuilder) (*store.SupersedeOutcome, error)
 	ReconcileLiabilities(ctx context.Context, runRefID string, mk store.LiabilityEventBuilder) (*store.LiabilityReconciliation, error)
+	GetLiabilityException(ctx context.Context, id string) (*domain.LiabilityException, error)
+	WaiveLiabilityException(ctx context.Context, id, actor, reason, evidenceRef string, mk store.LiabilityEventBuilder) (*domain.LiabilityException, error)
 }
 
 // AuthorityValidator checks a liability authority in counterparty-management-svc.
 type AuthorityValidator interface {
-	ValidateAuthority(ctx context.Context, tenantID, legalEntityID, counterpartyID string) error
+	ValidateAuthority(ctx context.Context, tenantID, principalID, legalEntityID, counterpartyID string) error
 }
 
 // SettlementVerifier asks Banking whether a payment SETTLED.
@@ -62,6 +64,8 @@ const (
 	actionLiabSupersede = "WFP_LIABILITY_SUPERSEDE"
 	actionLiabReconcile = "WFP_LIABILITY_RECONCILE"
 	actionLiabSweep     = "WFP_LIABILITY_SWEEP"
+	// Governed waiver of a liability exception (maker-checker; see domain.CheckLiabilityExceptionWaiver).
+	actionLiabExcWaive = "WFP_LIABILITY_EXCEPTION_WAIVE"
 )
 
 type WFPLiabilityHandler struct {
@@ -85,6 +89,7 @@ func RegisterWFPLiabilityRoutes(r chi.Router, h *WFPLiabilityHandler) {
 		r.Post("/supersede", h.Supersede)
 		r.Post("/reconcile", h.Reconcile)
 		r.Get("/exceptions", h.Exceptions)
+		r.Post("/exceptions/{exception_id}/waive", h.WaiveException)
 		r.Get("/classes", h.ListClasses)
 		r.Post("/classes", h.RegisterClass)
 		r.Get("/{id}", h.Get)
@@ -127,8 +132,14 @@ func (h *WFPLiabilityHandler) authorize(w http.ResponseWriter, r *http.Request, 
 func (h *WFPLiabilityHandler) writeErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, domain.ErrLiabilityNotFound), errors.Is(err, domain.ErrRunRefNotFound), errors.Is(err, domain.ErrResultNotFound),
-		errors.Is(err, domain.ErrLiabilityClassNotFound):
+		errors.Is(err, domain.ErrLiabilityClassNotFound), errors.Is(err, domain.ErrLiabilityExceptionNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, domain.ErrLiabilityWaiverSoD), errors.Is(err, domain.ErrLiabilityWaiverRaiserUnknown):
+		writeError(w, http.StatusForbidden, "SOD_VIOLATION", err.Error())
+	case errors.Is(err, domain.ErrLiabilityExceptionClosed):
+		writeError(w, http.StatusConflict, "INVALID_STATE", err.Error())
+	case errors.Is(err, domain.ErrLiabilityExceptionNotWaivable):
+		writeError(w, http.StatusUnprocessableEntity, "NOT_WAIVABLE", err.Error())
 	case errors.Is(err, domain.ErrLiabilityVersionConflict):
 		writeError(w, http.StatusConflict, "VERSION_CONFLICT", err.Error())
 	case errors.Is(err, domain.ErrLiabilityState), errors.Is(err, domain.ErrLiabilityNeedsReview), errors.Is(err, domain.ErrLiabilityResultNotActive),
@@ -220,7 +231,7 @@ func (h *WFPLiabilityHandler) RegisterClass(w http.ResponseWriter, r *http.Reque
 	if !h.authorize(w, r, principal, req.LegalEntityID, actionLiabClass) {
 		return
 	}
-	if err := h.authorities.ValidateAuthority(r.Context(), tenant, req.LegalEntityID, req.AuthorityCounterpartyID); err != nil {
+	if err := h.authorities.ValidateAuthority(r.Context(), tenant, principal, req.LegalEntityID, req.AuthorityCounterpartyID); err != nil {
 		h.writeErr(w, err)
 		return
 	}
@@ -297,7 +308,7 @@ func (h *WFPLiabilityHandler) Recognize(w http.ResponseWriter, r *http.Request) 
 		if _, done := review[id]; done {
 			continue
 		}
-		switch verr := h.authorities.ValidateAuthority(r.Context(), tenant, ref.LegalEntityID, id); {
+		switch verr := h.authorities.ValidateAuthority(r.Context(), tenant, principal, ref.LegalEntityID, id); {
 		case verr == nil:
 			review[id] = ""
 		case errors.Is(verr, domain.ErrAuthorityInvalid):
@@ -420,6 +431,48 @@ func (h *WFPLiabilityHandler) Exceptions(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": out, "count": len(out)})
+}
+
+// WaiveException is the governed waiver of a liability exception: an OPEN exception whose
+// code is on the domain allow-list is closed as WAIVED with a reason and an evidence
+// reference, authorized against the exception's own legal entity, by a principal who
+// neither raised it nor received the payroll result (maker-checker, mirroring the Wave 8
+// reconciliation waiver). The waiver stays on the record, emits
+// payroll_liability_exception_waived, and the close gate lists it as a warning.
+func (h *WFPLiabilityHandler) WaiveException(w http.ResponseWriter, r *http.Request) {
+	var req domain.WaiveLiabilityExceptionRequest
+	if err := decodeStrict(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, "missing_fields", err.Error())
+		return
+	}
+	principal, _, ok := h.identity(w, r)
+	if !ok {
+		return
+	}
+	id := chi.URLParam(r, "exception_id")
+	if _, err := uuid.Parse(id); err != nil {
+		writeError(w, http.StatusBadRequest, "validation_failed", "exception_id must be a UUID")
+		return
+	}
+	e, err := h.store.GetLiabilityException(r.Context(), id)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	if !h.authorize(w, r, principal, e.LegalEntityID, actionLiabExcWaive) {
+		return
+	}
+	out, err := h.store.WaiveLiabilityException(r.Context(), e.ExceptionID, principal, strings.TrimSpace(req.Reason),
+		strings.TrimSpace(req.EvidenceRef), h.events(r, principal))
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ── commands on one liability ────────────────────────────────────────────────

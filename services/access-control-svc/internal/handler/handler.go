@@ -135,7 +135,7 @@ type PermissionTaxonomy interface {
 // tells a service from a person by the gate's X-Identity-Basis.
 const actionRoleManage = telemetry.ActionRoleManage
 
-// The read actions (access-control migration 000067 catalogues the ones the
+// The read actions (access-control migration 000072 catalogues the ones the
 // taxonomy lacked). One per kind of register, so reading the catalogue does
 // not imply reading who asked for which role.
 const (

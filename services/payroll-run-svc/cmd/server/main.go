@@ -17,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/riandyrn/otelchi"
 	"github.com/segmentio/kafka-go"
@@ -32,6 +33,8 @@ import (
 	"zoiko.io/payroll-run-svc/internal/domain"
 	"zoiko.io/payroll-run-svc/internal/employee"
 	svcenvelope "zoiko.io/payroll-run-svc/internal/envelope"
+	"zoiko.io/payroll-run-svc/internal/filings"
+	"zoiko.io/payroll-run-svc/internal/fxrates"
 	"zoiko.io/payroll-run-svc/internal/handler"
 	"zoiko.io/payroll-run-svc/internal/health"
 	"zoiko.io/payroll-run-svc/internal/inputpull"
@@ -47,6 +50,7 @@ import (
 	"zoiko.io/payroll-run-svc/internal/sweeps"
 	"zoiko.io/payroll-run-svc/internal/telemetry"
 	"zoiko.io/payroll-run-svc/internal/workerctx"
+	"zoiko.io/payroll-run-svc/internal/workforcehandoff"
 )
 
 // platformScopeID mirrors authorization-svc's own constant of the same
@@ -155,9 +159,42 @@ func (a *httpAuthzClient) checkAllowedLive(ctx context.Context, principalID, leg
 		"action_type":     actionType,
 	})
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/v1/authorize", bytes.NewReader(reqBody))
+	req, err := a.newAuthorizeRequest(ctx, principalID, legalEntityID, actionType, reqBody)
 	if err != nil {
 		return err
+	}
+
+	resp, err := a.client.Do(req)
+	if err != nil {
+		a.log.Error("failed to call authorization-svc", zap.Error(err))
+		return domain.ErrAuthzServiceUnavailable
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return domain.ErrAuthzServiceUnavailable
+	}
+
+	// authorization-svc's /v1/authorize always responds 200, and signals the
+	// actual decision via decision_outcome: "GRANTED" | "DENIED" — there is
+	// no "allowed" boolean field in its response.
+	var res struct {
+		DecisionOutcome string `json:"decision_outcome"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return err
+	}
+	if res.DecisionOutcome != "GRANTED" {
+		return domain.ErrAuthorizationDenied
+	}
+	return nil
+}
+
+// newAuthorizeRequest builds a POST /v1/authorize carrying the caller's request envelope.
+func (a *httpAuthzClient) newAuthorizeRequest(ctx context.Context, principalID, legalEntityID, actionType string, reqBody []byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/v1/authorize", bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
@@ -208,31 +245,50 @@ func (a *httpAuthzClient) checkAllowedLive(ctx context.Context, principalID, leg
 	// several actions, and each is a separate decision to record — a key of the
 	// request alone would make the second look like a replay of the first.
 	req.Header.Set("Idempotency-Key", requestID+":"+actionType)
+	return req, nil
+}
 
+// DecideSigner asks authorization-svc whether the principal may sign a payroll run for this
+// amount: its grant, delegated authority, authority limit for the amount and currency (a
+// missing limit is DENIED: authority_limit_required), and the own-object rule against the
+// run's preparer. Never cached: every signature is its own recorded decision.
+func (a *httpAuthzClient) DecideSigner(ctx context.Context, principalID, legalEntityID string, c handler.SignerCheck) (*handler.SignerDecision, error) {
+	attrs := map[string]string{
+		"amount": c.Amount, "currency": c.Currency, "authority_limit_required": "true",
+		"authority_type": c.AuthorityType, "preparer_id": c.PreparerID, "requestor_id": c.RequestorID,
+	}
+	body := map[string]any{
+		"principal_id": principalID, "legal_entity_id": legalEntityID, "action_type": c.Action, "attributes": attrs,
+	}
+	if c.ResourceOwner != "" {
+		body["resource_owner_principal_id"] = c.ResourceOwner
+	}
+	reqBody, _ := json.Marshal(body)
+	req, err := a.newAuthorizeRequest(ctx, principalID, legalEntityID, c.Action, reqBody)
+	if err != nil {
+		return nil, domain.ErrAuthzServiceUnavailable
+	}
 	resp, err := a.client.Do(req)
 	if err != nil {
 		a.log.Error("failed to call authorization-svc", zap.Error(err))
-		return domain.ErrAuthzServiceUnavailable
+		return nil, domain.ErrAuthzServiceUnavailable
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		return domain.ErrAuthzServiceUnavailable
+		return nil, domain.ErrAuthzServiceUnavailable
 	}
-
-	// authorization-svc's /v1/authorize always responds 200, and signals the
-	// actual decision via decision_outcome: "GRANTED" | "DENIED" — there is
-	// no "allowed" boolean field in its response.
 	var res struct {
-		DecisionOutcome string `json:"decision_outcome"`
+		DecisionOutcome  string   `json:"decision_outcome"`
+		DecisionBasis    string   `json:"decision_basis"`
+		AccessDecisionID string   `json:"access_decision_id"`
+		PolicySetVersion string   `json:"policy_set_version"`
+		ReasonCodes      []string `json:"reason_codes"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return err
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil || res.DecisionOutcome == "" {
+		return nil, domain.ErrAuthzServiceUnavailable
 	}
-	if res.DecisionOutcome != "GRANTED" {
-		return domain.ErrAuthorizationDenied
-	}
-	return nil
+	return &handler.SignerDecision{Outcome: res.DecisionOutcome, Basis: res.DecisionBasis, AccessDecisionID: res.AccessDecisionID,
+		PolicySetVersion: res.PolicySetVersion, ReasonCodes: res.ReasonCodes}, nil
 }
 
 func main() {
@@ -302,6 +358,13 @@ func main() {
 
 	// ── 4. Store, Kafka producer, clients ─────────────────────────────────────
 	pgStore := store.New(pool, cfg.DB.Schema)
+	pgStore.SetRequiredRunApprovals(cfg.RequiredRunApprovals)
+	// Reconciliation tolerance (owner decision D03): exact unless the owner approves one.
+	reconTol, err := domain.ParseReconTolerance(cfg.ReconTolerance)
+	if err != nil {
+		log.Fatal("PAYROLL_RECON_TOLERANCE refused", zap.Error(err))
+	}
+	pgStore.SetReconTolerance(reconTol)
 
 	// AllowAutoTopicCreation is required even though the broker itself has
 	// auto.create.topics.enable=true: segmentio/kafka-go's Writer defaults
@@ -400,6 +463,7 @@ func main() {
 		Payees: paydeps.NewPayeeMaster(cfg.PayeeBankingURL, wfpHTTP), Workers: paydeps.NewWorkerPayee(cfg.EmployeeMasterURL, wfpHTTP),
 		Payers: paydeps.NewPayerAccounts(cfg.TreasuryURL, wfpHTTP), Policy: paydeps.NewApprovalPolicy(cfg.PolicyURL, wfpHTTP),
 		Banking: paydeps.NewBankingHandoff(cfg.PaymentAdapterURL, &http.Client{Timeout: 15 * time.Second}), HighValueSi: cfg.HighValueSignatures,
+		Status: paymentstatus.NewClient(cfg.PaymentStatusURL, wfpHTTP),
 	}, log))
 
 	// Wave 8: reconciliation, exceptions, the close gate, Banking outcome evidence and the correction
@@ -408,7 +472,22 @@ func main() {
 	paymentLookup := paymentstatus.NewClient(cfg.PaymentStatusURL, wfpHTTP)
 	refresher := bankingrefresh.New(pgStore, bankingClient, paymentLookup, cfg.BankingRefreshPrincipalID,
 		time.Duration(cfg.BankingRefreshIntervalSecs)*time.Second, 10, log)
-	handler.RegisterWFPReconRoutes(r, handler.NewWFPRecon(pgStore, authzClient, paymentLookup, refresher, log))
+	// Statutory filings (spec F09, AT-18/19): read from filing-tracker-svc, which owns them;
+	// every close gate includes them and fails closed when they cannot be read.
+	filingClient := filings.NewClient(cfg.FilingTrackerURL, wfpHTTP)
+	filingGate := &handler.FilingGate{Reader: filingClient, Require: cfg.CloseRequiresFiling, Log: log}
+	handler.RegisterWFPReconRoutes(r, handler.NewWFPRecon(pgStore, authzClient, paymentLookup, refresher, log).WithFilings(filingGate))
+	handler.RegisterReadinessRoutes(r, handler.NewReadiness(pgStore, authzClient, log).WithFilings(filingGate))
+	handler.RegisterRunFilingsRoutes(r, handler.NewRunFilings(pgStore, authzClient, filingClient, log))
+	// Reporting-currency translation (spec F10, D06): rates come from the tenant registry; the
+	// policy is configuration only and is empty until the owner decides it.
+	handler.RegisterRunTranslationRoutes(r, handler.NewRunTranslation(pgStore, authzClient, fxrates.NewClient(cfg.TenantRegistryURL, wfpHTTP),
+		domain.FXPolicy{ReportingCurrency: cfg.ReportingCurrency, RateType: cfg.FXRateType, DateBasis: cfg.FXDateBasis, SetName: cfg.FXSetName, Via: cfg.FXVia}, log))
+	handler.RegisterEngineBoundaryRoutes(r, handler.NewEngineBoundary(handler.EngineBoundary{TaxMode: cfg.PayrollTaxMode, TaxCertified: cfg.PayrollTaxEngineCertified,
+		ReconTolerance: cfg.ReconTolerance, RequiredApprovals: cfg.RequiredRunApprovals}, authzClient, log))
+	handler.RegisterRunAuditRoutes(r, handler.NewRunAudit(pgStore, authzClient, log))
+	handler.RegisterRunApprovalRoutes(r, handler.NewRunApproval(pgStore, authzClient, authzClient, log))
+	handler.RegisterCoverageRoutes(r, handler.NewCoverage(pgStore, authzClient, log))
 
 	// WFP events are written to wfp_outbox in the transaction that changes state
 	// and delivered here, so a broker outage delays them and never loses them.
@@ -429,6 +508,21 @@ func main() {
 	}
 	if cfg.LiabilityDueSweepIntervalSecs > 0 {
 		go sweeps.NewDueSweeper(pgStore, time.Duration(cfg.LiabilityDueSweepIntervalSecs)*time.Second, log).Start(relayCtx)
+	}
+
+	// HR to Payroll handoff (spec J06, AT-14; owner decision D01): consume workforce-console-svc's
+	// handoff requests, check the worker, and answer. Stops with the relay.
+	if cfg.WorkforceHandoffEnabled {
+		go workforcehandoff.Run(relayCtx,
+			workforcehandoff.NewKafkaSource(cfg.Kafka.Brokers, cfg.WorkforceHandoffTopic, cfg.WorkforceHandoffGroupID),
+			&workforcehandoff.Processor{
+				Workers:   workerctx.NewClient(cfg.EmployeeMasterURL, wfpHTTP),
+				Acker:     workforcehandoff.NewAckClient(cfg.WorkforceConsoleURL, cfg.WorkforceHandoffPrincipalID, nil),
+				Principal: cfg.WorkforceHandoffPrincipalID,
+				Log:       log,
+				// Served on /metrics with the service's other metrics.
+				Metrics: workforcehandoff.NewMetrics(prometheus.DefaultRegisterer),
+			}, 2*time.Second, time.Minute)
 	}
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────

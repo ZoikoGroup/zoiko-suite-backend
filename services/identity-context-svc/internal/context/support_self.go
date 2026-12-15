@@ -27,7 +27,7 @@ import (
 
 // ActionSupportSessionWork is what makes a principal a support agent: only a
 // holder can be chosen as a helper (IDENTITY_SUPPORT_SESSION_WORK,
-// access-control 000072, role SUPPORT_AGENT).
+// access-control 000077, role SUPPORT_AGENT).
 const ActionSupportSessionWork = "IDENTITY_SUPPORT_SESSION_WORK"
 
 // The reasons End records, so a reviewer can tell who stopped the access.

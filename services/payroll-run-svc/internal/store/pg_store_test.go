@@ -166,3 +166,72 @@ func TestPgStore_RLS_TenantIsolation(t *testing.T) {
 		t.Fatal("ISOLATION FAILURE: tenant B was able to read tenant A's payroll run")
 	}
 }
+
+// A run keeps the jurisdiction, currency and country pack it was created with,
+// and a run created without them reads back nil (never an empty string), in
+// Get, List and the idempotent-replay path.
+func TestPgStore_RunContext_RoundTrips(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.New(pool, "")
+
+	tenantID := uuid.New().String()
+	ctx := middleware.WithTenant(context.Background(), tenantID)
+
+	gb, gbp, pack, eff := "GB", "GBP", "UK-2026.1", "2026-04-06"
+	with := newTestRun(tenantID, "corr-ctx-1")
+	with.JurisdictionCode, with.PaymentCurrency = &gb, &gbp
+	with.CountryPackVersion, with.CountryPackEffectiveDate = &pack, &eff
+	acct := "acct-1"
+	with.PayerAccountRef = &acct
+	without := newTestRun(tenantID, "corr-ctx-2")
+
+	for _, r := range []*domain.PayrollRun{with, without} {
+		if _, err := s.CreatePayrollRun(ctx, r); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+	}
+
+	got, err := s.GetPayrollRun(ctx, with.RunID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.JurisdictionCode == nil || *got.JurisdictionCode != "GB" ||
+		got.PaymentCurrency == nil || *got.PaymentCurrency != "GBP" ||
+		got.CountryPackVersion == nil || *got.CountryPackVersion != pack ||
+		got.CountryPackEffectiveDate == nil || *got.CountryPackEffectiveDate != eff ||
+		got.PayerAccountRef == nil || *got.PayerAccountRef != acct {
+		t.Fatalf("run context did not round-trip: %+v", got)
+	}
+
+	bare, err := s.GetPayrollRun(ctx, without.RunID)
+	if err != nil {
+		t.Fatalf("get bare: %v", err)
+	}
+	if bare.JurisdictionCode != nil || bare.PaymentCurrency != nil ||
+		bare.CountryPackVersion != nil || bare.CountryPackEffectiveDate != nil || bare.PayerAccountRef != nil {
+		t.Fatalf("absent context must read back nil: %+v", bare)
+	}
+
+	list, err := s.ListPayrollRuns(ctx, "", "", nil)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	found := false
+	for _, r := range list {
+		if r.RunID == with.RunID {
+			found = r.PaymentCurrency != nil && *r.PaymentCurrency == "GBP"
+		}
+	}
+	if !found {
+		t.Fatal("list did not return the run context")
+	}
+
+	replay := newTestRun(tenantID, "corr-ctx-1")
+	created, err := s.CreatePayrollRun(ctx, replay)
+	if err != nil || created {
+		t.Fatalf("replay: created=%v err=%v", created, err)
+	}
+	if replay.CountryPackVersion == nil || *replay.CountryPackVersion != pack {
+		t.Fatalf("replay must return the original run context: %+v", replay)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"testing"
 	"time"
 
@@ -38,16 +39,20 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 
 	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS payroll_exceptions CASCADE;`)
 
-	for _, migration := range []string{
-		"000001_initial_schema.up.sql",
-		"000002_add_idempotency.up.sql",
-	} {
-		sql, err := os.ReadFile(filepath.Join(base, "../../deployments/migrations", migration))
+	// Every *.up.sql by glob: a named list silently stops applying migrations the
+	// moment one is added.
+	migrations, err := filepath.Glob(filepath.Join(base, "../../deployments/migrations", "*.up.sql"))
+	if err != nil || len(migrations) == 0 {
+		t.Fatalf("no migrations found: %v", err)
+	}
+	sort.Strings(migrations)
+	for _, migration := range migrations {
+		sql, err := os.ReadFile(migration)
 		if err != nil {
-			t.Fatalf("failed to read migration %s: %v", migration, err)
+			t.Fatalf("failed to read migration %s: %v", filepath.Base(migration), err)
 		}
 		if _, err := pool.Exec(ctx, string(sql)); err != nil {
-			t.Fatalf("failed to apply migration %s: %v", migration, err)
+			t.Fatalf("failed to apply migration %s: %v", filepath.Base(migration), err)
 		}
 	}
 
@@ -125,10 +130,10 @@ func TestPgStore_ResolveException_AtomicTransition(t *testing.T) {
 		t.Fatalf("CreateException failed: %v", err)
 	}
 
-	if err := s.ResolveException(ctx, exc.ExceptionID, "fixed", "payroll-admin", "RESOLVED"); err != nil {
+	if err := s.ResolveException(ctx, exc.ExceptionID, "fixed", "payroll-admin", "RESOLVED", nil); err != nil {
 		t.Fatalf("first ResolveException failed: %v", err)
 	}
-	if err := s.ResolveException(ctx, exc.ExceptionID, "fixed again", "payroll-admin", "WAIVED"); err != domain.ErrAlreadyResolved {
+	if err := s.ResolveException(ctx, exc.ExceptionID, "fixed again", "payroll-admin", "WAIVED", nil); err != domain.ErrAlreadyResolved {
 		t.Fatalf("expected ErrAlreadyResolved on double-resolve, got %v", err)
 	}
 
@@ -167,5 +172,62 @@ func TestPgStore_RLS_TenantIsolation(t *testing.T) {
 
 	if _, err := s.GetException(ctxB, excA.ExceptionID); err != domain.ErrExceptionNotFound {
 		t.Fatalf("expected ErrExceptionNotFound when tenant B looks up tenant A's exception, got %v", err)
+	}
+}
+
+// Assignee, deadline and evidence round-trip through Create, Assign, Resolve, Get and List.
+func TestPgStore_Triage_RoundTrips(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.New(pool)
+	tenantID := uuid.New().String()
+	ctx := middleware.WithTenant(context.Background(), tenantID)
+
+	bare := newTestException(tenantID, "corr-triage-bare")
+	if _, err := s.CreateException(ctx, bare); err != nil {
+		t.Fatalf("create bare: %v", err)
+	}
+	got, err := s.GetException(ctx, bare.ExceptionID)
+	if err != nil || got.Assignee != nil || got.DueAt != nil || got.EvidenceRef != nil {
+		t.Fatalf("absent triage must read back nil: %+v %v", got, err)
+	}
+
+	due := time.Date(2026, 12, 10, 23, 59, 59, 0, time.UTC)
+	who := "payroll-lead"
+	withTriage := newTestException(tenantID, "corr-triage-set")
+	withTriage.Assignee, withTriage.DueAt = &who, &due
+	if _, err := s.CreateException(ctx, withTriage); err != nil {
+		t.Fatalf("create with triage: %v", err)
+	}
+	got, _ = s.GetException(ctx, withTriage.ExceptionID)
+	if got.Assignee == nil || *got.Assignee != who || got.DueAt == nil || !got.DueAt.Equal(due) {
+		t.Fatalf("triage at creation did not round-trip: %+v", got)
+	}
+
+	newDue := due.Add(48 * time.Hour)
+	if err := s.AssignException(ctx, bare.ExceptionID, "alice", &newDue); err != nil {
+		t.Fatalf("assign: %v", err)
+	}
+	got, _ = s.GetException(ctx, bare.ExceptionID)
+	if got.Status != "IN_REVIEW" || got.Assignee == nil || *got.Assignee != "alice" {
+		t.Fatalf("assign: %+v", got)
+	}
+
+	ev := "TICKET-9"
+	if err := s.ResolveException(ctx, bare.ExceptionID, "done", "admin", "RESOLVED", &ev); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if err := s.AssignException(ctx, bare.ExceptionID, "bob", nil); err != domain.ErrAlreadyResolved {
+		t.Fatalf("assigning a resolved exception must fail, got %v", err)
+	}
+
+	list, err := s.ListExceptions(ctx, "", "", "RESOLVED", "")
+	if err != nil || len(list) != 1 || list[0].EvidenceRef == nil || *list[0].EvidenceRef != ev {
+		t.Fatalf("list must return evidence: %+v %v", list, err)
+	}
+
+	replay := newTestException(tenantID, "corr-triage-set")
+	created, err := s.CreateException(ctx, replay)
+	if err != nil || created || replay.Assignee == nil || *replay.Assignee != who {
+		t.Fatalf("replay must return the original triage: created=%v err=%v %+v", created, err, replay.Assignee)
 	}
 }

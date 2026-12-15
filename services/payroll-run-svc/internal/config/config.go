@@ -35,11 +35,32 @@ type Config struct {
 	PaymentStatusURL string
 
 	// WFP-07 payment instruction dependencies (all fail closed).
-	PayeeBankingURL      string
-	TreasuryURL          string
-	PolicyURL            string
-	PaymentAdapterURL    string
-	HighValueSignatures  int
+	PayeeBankingURL     string
+	TreasuryURL         string
+	PolicyURL           string
+	PaymentAdapterURL   string
+	HighValueSignatures int
+	// RequiredRunApprovals is how many independent signers approve a payroll run's calculation
+	// snapshot before it can be finalized (owner decision D04: 2).
+	RequiredRunApprovals int
+	// FilingTrackerURL is filing-tracker-svc, which owns statutory filings and the
+	// authority's answer. CloseRequiresFiling makes a payroll run with no registered
+	// filing block the close gate (default true: nothing here can say a run owes no
+	// return, spec decision D07); false reports it as a warning instead.
+	FilingTrackerURL    string
+	CloseRequiresFiling bool
+	// Reporting-currency translation (spec F10, owner decision D06). None of these has a default:
+	// until the owner sets the reporting currency, rate type and date basis, the run's
+	// translation reports NOT_CONFIGURED. Rates are read from the tenant registry (REF-03).
+	TenantRegistryURL string
+	// ReconTolerance is the approved absolute reconciliation tolerance (owner decision D03).
+	// Empty is an exact comparison.
+	ReconTolerance       string
+	ReportingCurrency    string
+	FXRateType           string
+	FXDateBasis          string
+	FXSetName            string
+	FXVia                string
 	GLPostingPrincipalID string
 	AccountingBook       string
 	PostingIntervalSecs  int
@@ -55,6 +76,14 @@ type Config struct {
 	BankingRefreshIntervalSecs    int
 	BankingRefreshPrincipalID     string
 	LiabilityDueSweepIntervalSecs int
+
+	// Workforce handoff (HR to Payroll, owner decision D01): Payroll consumes handoff requests from
+	// workforce-console-svc's event topic and answers them over HTTP as its own service identity.
+	WorkforceConsoleURL         string
+	WorkforceHandoffEnabled     bool
+	WorkforceHandoffTopic       string
+	WorkforceHandoffGroupID     string
+	WorkforceHandoffPrincipalID string
 
 	// DefaultTaxRate is applied to a payslip's taxable amount when no
 	// jurisdiction rule is available. A placeholder until payroll-tax-svc
@@ -196,12 +225,27 @@ func Load() (*Config, error) {
 		RetentionRegistryURL:          env("RETENTION_REGISTRY_URL", "http://retention-registry-svc:8148"),
 		PaymentAdapterURL:             env("PAYMENT_INITIATION_ADAPTER_URL", "http://payment-initiation-adapter-svc:8162"),
 		HighValueSignatures:           envInt("PAYROLL_PAYMENT_HIGH_VALUE_SIGNATURES", 2),
+		RequiredRunApprovals:          envInt("PAYROLL_RUN_REQUIRED_APPROVALS", 2),
+		FilingTrackerURL:              env("FILING_TRACKER_URL", "http://filing-tracker-svc:8131"),
+		CloseRequiresFiling:           env("PAYROLL_CLOSE_REQUIRES_FILING", "true") != "false",
+		ReconTolerance:                strings.TrimSpace(env("PAYROLL_RECON_TOLERANCE", "")),
+		TenantRegistryURL:             env("TENANT_REGISTRY_URL", "http://tenant-entity-registry-svc:8081"),
+		ReportingCurrency:             strings.ToUpper(strings.TrimSpace(env("PAYROLL_REPORTING_CURRENCY", ""))),
+		FXRateType:                    strings.ToUpper(strings.TrimSpace(env("PAYROLL_FX_RATE_TYPE", ""))),
+		FXDateBasis:                   strings.ToUpper(strings.TrimSpace(env("PAYROLL_FX_DATE_BASIS", ""))),
+		FXSetName:                     strings.TrimSpace(env("PAYROLL_FX_SET_NAME", "")),
+		FXVia:                         strings.ToUpper(strings.TrimSpace(env("PAYROLL_FX_VIA", ""))),
 		GLPostingPrincipalID:          env("GL_POSTING_PRINCIPAL_ID", "payroll-run-svc"),
 		AccountingBook:                env("PAYROLL_ACCOUNTING_BOOK", "PRIMARY"),
 		PostingIntervalSecs:           envInt("PAYROLL_POSTING_INTERVAL_SECONDS", 5),
 		BankingRefreshIntervalSecs:    envInt("BANKING_REFRESH_INTERVAL_SECONDS", 30),
 		BankingRefreshPrincipalID:     env("BANKING_REFRESH_PRINCIPAL_ID", "payroll-run-svc"),
 		LiabilityDueSweepIntervalSecs: envInt("LIABILITY_DUE_SWEEP_INTERVAL_SECONDS", 3600),
+		WorkforceConsoleURL:           env("WORKFORCE_CONSOLE_URL", "http://workforce-console-svc:8193"),
+		WorkforceHandoffEnabled:       env("WORKFORCE_HANDOFF_ENABLED", "true") != "false",
+		WorkforceHandoffTopic:         env("WORKFORCE_HANDOFF_TOPIC", "zoiko.workforce-console.events"),
+		WorkforceHandoffGroupID:       env("WORKFORCE_HANDOFF_GROUP_ID", "payroll-run-svc-workforce-handoff"),
+		WorkforceHandoffPrincipalID:   env("WORKFORCE_HANDOFF_PRINCIPAL_ID", "payroll-run-svc"),
 		DefaultTaxRate:                envFloat("PAYROLL_DEFAULT_TAX_RATE", 0.20),
 		AuthZServiceURL:               env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
 

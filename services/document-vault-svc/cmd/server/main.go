@@ -171,6 +171,7 @@ func main() {
 	handler.RegisterVersionRoutes(r, h, pgStore)
 	handler.RegisterUploadReservationRoutes(r, h, pgStore)
 	handler.RegisterRetentionRoutes(r, h, pgStore)
+	handler.RegisterDispositionQueueRoutes(r, h, pgStore)
 	handler.RegisterPreservationRoutes(r, h, pgStore)
 
 	// ReadHeaderTimeout is the one that is easy to miss, and the reason all four

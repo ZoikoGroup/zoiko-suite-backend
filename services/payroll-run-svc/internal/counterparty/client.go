@@ -38,13 +38,15 @@ type party struct {
 // ValidateAuthority confirms the counterparty exists, belongs to the legal entity and
 // is ACTIVE. domain.ErrAuthorityInvalid means the service answered and the authority
 // is not usable; domain.ErrAuthorityUnavailable means it could not be established.
-func (c *Client) ValidateAuthority(ctx context.Context, tenantID, legalEntityID, counterpartyID string) error {
+func (c *Client) ValidateAuthority(ctx context.Context, tenantID, principalID, legalEntityID, counterpartyID string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/counterparties/"+url.PathEscape(counterpartyID), nil)
 	if err != nil {
 		return domain.ErrAuthorityUnavailable
 	}
 	id := uuid.NewString()
 	req.Header.Set("X-Tenant-Id", tenantID)
+	// counterparty-management-svc refuses a read with no actor (401); the caller is forwarded.
+	req.Header.Set("X-Principal-Id", principalID)
 	req.Header.Set("X-Legal-Entity-Id", legalEntityID)
 	req.Header.Set("X-Request-Id", id)
 	req.Header.Set("X-Correlation-ID", id)

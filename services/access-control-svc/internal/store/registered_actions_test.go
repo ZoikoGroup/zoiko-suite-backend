@@ -207,16 +207,34 @@ var registeredActionMigrations = []struct {
 		"GL_CERTIFICATION_FLAG_VIEW":        "STANDARD",
 		"GL_CERTIFICATION_FLAG_ACKNOWLEDGE": "HIGH",
 	}},
-	{"000067_register_read_actions", "access-control-svc", map[string]string{
+	{"000072_register_read_actions", "access-control-svc", map[string]string{
 		"iam.role.read":          "STANDARD",
 		"iam.access_review.read": "STANDARD",
 	}},
-	{"000068_register_tenant_read_action", "tenant-entity-registry-svc", map[string]string{
+	{"000073_register_tenant_read_action", "tenant-entity-registry-svc", map[string]string{
 		"TENANT_READ": "STANDARD",
 	}},
-	{"000070_register_entity_and_master_data_read", "tenant-entity-registry-svc", map[string]string{
+	{"000075_register_entity_and_master_data_read", "tenant-entity-registry-svc", map[string]string{
 		"ENTITY_READ":      "STANDARD",
 		"MASTER_DATA_READ": "STANDARD",
+	}},
+	{"000067_register_contract_execution_gate_actions", "contract-lifecycle-svc", map[string]string{
+		"CONTRACT_SIGN":            "STANDARD",
+		"CONTRACT_DEVIATION_RAISE": "STANDARD",
+		"CONTRACT_DEVIATION_CLEAR": "STANDARD",
+	}},
+	{"000071_register_privacy_propagation_record", "privacy-consent-svc", map[string]string{
+		"PRIVACY_PROPAGATION_RECORD": "STANDARD",
+	}},
+	{"000070_register_legal_hold_approve", "retention-registry-svc", map[string]string{
+		"LEGAL_HOLD_APPROVE": "STANDARD",
+	}},
+	{"000069_register_contract_variation_actions", "contract-lifecycle-svc", map[string]string{
+		"CONTRACT_VARIATION_PROPOSE": "STANDARD",
+		"CONTRACT_VARIATION_DECIDE":  "STANDARD",
+	}},
+	{"000068_register_completion_evidence_read", "esignature-integration-svc", map[string]string{
+		"COMPLETION_EVIDENCE_READ": "STANDARD",
 	}},
 	{"000060_register_signatory_office_actions", "workflow-svc", map[string]string{
 		"SIGNATORY_SIGN_AS_DIRECTOR":          "HIGH",
@@ -240,11 +258,11 @@ var registeredActionMigrations = []struct {
 // templatePublishers are the migrations, in this list, that publish role
 // templates carrying actions earlier migrations registered (rule R5).
 // 000062 publishes OBLIGATION_MANAGER v4, which inherits v3's actions
-// (000047's EVIDENCE_MANIFEST_READ among them). 000069 publishes
-// VIEWER_AUDITOR_READ_ONLY v5, which carries 000067's iam.role.read and
-// iam.access_review.read; 000070 publishes v6, which keeps them.
+// (000047's EVIDENCE_MANIFEST_READ among them). 000074 publishes
+// VIEWER_AUDITOR_READ_ONLY v5, which carries 000072's iam.role.read and
+// iam.access_review.read; 000075 publishes v6, which keeps them.
 var templatePublishers = []string{"000052_jurisdiction_rules_templates", "000062_register_obligation_clock_actions",
-	"000069_auditor_reads_access_catalogue", "000070_register_entity_and_master_data_read"}
+	"000074_auditor_reads_access_catalogue", "000075_register_entity_and_master_data_read"}
 
 // newPermCatalog is the permission catalogue used by alias tests. It is a
 // function, not a package-level var: a var would be initialised before
