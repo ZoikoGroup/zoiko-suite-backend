@@ -833,7 +833,7 @@ Errors carry the GCP §16 stable class in `code`. A conflict between two equally
 **Inbound APIs** *(recorded 12 Oct 2026 from the implemented, audited surface; full contract in `services/governance-decision-log-svc/openapi.yaml`)*
 
 - `POST /v1/decisions` — append a decision (idempotent on `Idempotency-Key` and on `decision_id` within the tenant)
-- `GET /v1/decisions` — query by actor, entity, action, rule basis and time range
+- `GET /v1/decisions` — query by actor, entity, action, rule basis and time range *(15 Dec 2026: `rule_basis` matches any part of the basis, case-insensitive, with `%` and `_` literal; `actor`, `entity` and `action` stay exact. The console turns a person's name into their principal ID and a worded action into its code before it asks)*
 - `GET /v1/decisions/{decision_id}` — read one decision (contract activation verifies its grant decision through this)
 - `POST /v1/decisions/{decision_id}/replay` — re-evaluate a decision against the exact policy version it used and record a replay manifest (GCP §2 invariant #11)
 - `GET /v1/decisions/{decision_id}/replay-manifests` — replay history of one decision
@@ -847,6 +847,8 @@ Errors carry the GCP §16 stable class in `code`. A conflict between two equally
  Every governance decision must be queryable by audit, actor, entity, action, rule basis, and time range.
 
 *Writers (recorded 25 Nov 2026, DL-0): policy-svc, workflow-svc, authorization-svc (`DENY` / `REQUIRE_APPROVAL` only), jurisdiction-rules-svc, obligations-svc and evidence-requirements-svc append through the :8450 mTLS listener as their service principals (`svc-<name>`, `GOVERNANCE_DECISION_RECORD` by authorization-svc migrations 000043 and 000046), each from a transactional outbox; the person who caused the decision is in `evaluation_context.on_behalf_of`. Only service identities hold `GOVERNANCE_DECISION_RECORD` (D-DL-2); people read, verify and export. Outcome words and domain keywords of the new writers: migration 000020. Catalogue: `services/governance-decision-log-svc/CONTEXT.md` "Writers".*
+
+*Probe checks (15 Dec 2026, walkthrough F1): a ledger read is authorized on the decision's entity first, then on the platform scope. The entity check is now sent to `POST /v1/authorize` with `"probe": true`; authorization-svc records it in `access_decision_log` like any decision but does not relay its `DENY` to this ledger, because on its own it refuses nothing. The platform check, the last alternative, is sent plainly, so a refused read still reaches the ledger once. Before this, every read by a tenant-wide reader wrote a false `DENY`, and every console reload wrote more. authorization-svc honours the flag only from a client certificate the mTLS listener verified and that is listed in `AUTHZ_PROBE_WORKLOADS` (default `governance-decision-log-svc`); from anyone else the flag is ignored and the denial is relayed. Physical surface: `authorizeRequest.Probe` and `RecordAccessDecisionParams.SkipLedgerRelay` (authorization-svc), `authz.Client.ProbeAllowed` and `authorizeReadOf` (governance-decision-log-svc).*
 
 # **09 · IDENTITY, SCOPE ****&**** FOUNDATION SERVICES**
 

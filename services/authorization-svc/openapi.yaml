@@ -3568,6 +3568,7 @@ components:
         resource_type: { type: string }
         resource_id: { type: string }
         resource_version: { type: string }
+        probe: { type: boolean, description: "One of several alternatives the caller tries in turn (15 Dec 2026). The decision is recorded in access_decision_log, but a DENY is not relayed to the governance ledger. Honoured only from a verified workload in AUTHZ_PROBE_WORKLOADS (default governance-decision-log-svc); ignored from any other caller." }
 
     CanonicalDecisionRequest:
       type: object

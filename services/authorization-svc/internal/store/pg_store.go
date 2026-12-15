@@ -2647,8 +2647,9 @@ func (s *PgStore) RecordAccessDecision(ctx context.Context, params domain.Record
 			return scanErr
 		}
 		// DL-3: a DENY or REQUIRE_APPROVAL is also queued for the governance
-		// ledger, in this transaction.
-		if s.ledger != nil {
+		// ledger, in this transaction — unless it is a probe, which stays in
+		// access_decision_log only (15 Dec 2026, F1).
+		if s.ledger != nil && !params.SkipLedgerRelay {
 			rec, buildErr := s.ledger(*d)
 			if buildErr != nil {
 				return buildErr

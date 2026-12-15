@@ -276,6 +276,8 @@ func main() {
 	// from a request that has long since been answered.
 	defer siemClient.Close()
 	h := handler.New(authzStore, publisher, jurisdictionValidator, siemClient, cfg.PlatformScopeEntityID, cfg.EnforceTenantOnAuthorize, log)
+	h.SetProbeWorkloads(cfg.ProbeWorkloads)
+	log.Info("probe checks honoured from", zap.Strings("workloads", cfg.ProbeWorkloads))
 	// Decision events go through the transactional outbox (migration 000020):
 	// written with the decision, published by the relay below, so a Kafka
 	// outage delays authorization.denied and sod.violation.detected rather than

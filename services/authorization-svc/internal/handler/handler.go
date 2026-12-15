@@ -22,6 +22,7 @@ import (
 	"zoiko.io/authorization-svc/internal/jurisdiction"
 	"zoiko.io/authorization-svc/internal/registry"
 	"zoiko.io/authorization-svc/internal/siem"
+	"zoiko.io/authorization-svc/internal/workload"
 )
 
 // AuthorizationStore is the narrow interface the handler depends on.
@@ -216,6 +217,37 @@ type Handler struct {
 	// metrics is the §26 decision telemetry; nil records nothing. See
 	// SetMetrics.
 	metrics DecisionMetrics
+	// probeWorkloads are the verified workloads whose authorizeRequest.Probe
+	// is honoured. See SetProbeWorkloads.
+	probeWorkloads map[string]bool
+}
+
+// SetProbeWorkloads names the services allowed to send probe checks: their
+// DENY stays in access_decision_log and is not relayed to the governance
+// ledger. A name counts only as the Subject CN of a client certificate the
+// mTLS listener verified, never as a claimed X-Workload-Id.
+func (h *Handler) SetProbeWorkloads(names []string) {
+	h.probeWorkloads = make(map[string]bool, len(names))
+	for _, n := range names {
+		if n = strings.TrimSpace(n); n != "" {
+			h.probeWorkloads[n] = true
+		}
+	}
+}
+
+// probeHonoured reports whether r's probe flag counts: set, and sent by a
+// verified workload on the allow-list.
+func (h *Handler) probeHonoured(r *http.Request, probe bool) bool {
+	if !probe {
+		return false
+	}
+	id := workload.VerifiedIdentity(r)
+	if id != "" && h.probeWorkloads[id] {
+		return true
+	}
+	h.log.Warn("probe flag ignored: the caller is not a verified probe workload, so a DENY is relayed as usual",
+		zap.String("verified_workload", id), zap.String("claimed_workload", r.Header.Get(workload.HeaderWorkloadID)))
+	return false
 }
 
 // SetEntityRegistry lets resolveTenantScope check, with
@@ -2491,6 +2523,22 @@ type authorizeRequest struct {
 	ResourceType    string `json:"resource_type,omitempty"`
 	ResourceID      string `json:"resource_id,omitempty"`
 	ResourceVersion string `json:"resource_version,omitempty"`
+
+	// Probe marks this check as one of several alternatives the caller tries
+	// in turn: governance-decision-log-svc asks first about the decision's own
+	// entity and, if that is refused, about the platform scope. A probe is
+	// evaluated and recorded in access_decision_log like any check, but its
+	// DENY is not relayed to the governance ledger: on its own it refuses
+	// nothing, since the next alternative may permit the action. The caller
+	// sends its last alternative without the flag, so a refusal of the action
+	// still reaches the ledger, once. Without this every read by a tenant-wide
+	// reader wrote a false DENY into the ledger (walkthrough F1, 15 Dec 2026).
+	//
+	// Honoured only from a workload the mTLS handshake verified and that is
+	// in AUTHZ_PROBE_WORKLOADS; from anyone else it is ignored and the DENY is
+	// relayed as usual, so the flag cannot be used to keep a refusal out of
+	// the ledger.
+	Probe bool `json:"probe,omitempty"`
 }
 
 // PlatformScopeSentinel is the legal_entity_id a caller sends to have a
@@ -2956,6 +3004,7 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 		CorrelationID:       correlationID,
 		InitiatingSubjectID: req.InitiatingSubjectID,
 		SkipAvailable:       true,
+		LedgerProbe:         h.probeHonoured(r, req.Probe),
 	}
 	res, err := h.evaluateCore(r.Context(), in, evaluationEntityID)
 	if err != nil {
@@ -3020,7 +3069,8 @@ func (h *Handler) recordDecision(w http.ResponseWriter, r *http.Request, in eval
 	defer func() { h.observeRecorded(in, res, recorded) }()
 	expires := time.Now().UTC().Add(decisionTTL)
 	params := domain.RecordAccessDecisionParams{
-		PrincipalID: in.PrincipalID,
+		SkipLedgerRelay: in.LedgerProbe,
+		PrincipalID:     in.PrincipalID,
 		// The RESOLVED entity, not the PLATFORM sentinel — legal_entity_id is
 		// UUID NOT NULL, and the evidence must name the scope evaluated.
 		LegalEntityID:    evaluationEntityID,

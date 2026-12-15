@@ -817,6 +817,12 @@ type RecordAccessDecisionParams struct {
 	ActionType    string
 	Outcome       string
 
+	// SkipLedgerRelay: record the decision in access_decision_log as always,
+	// but do not queue it for the governance ledger. Set only for a probe —
+	// one of several alternatives a verified caller tries in turn, whose DENY
+	// is not a refusal of the caller's action (see authorizeRequest.Probe).
+	SkipLedgerRelay bool
+
 	// Evidence (000023). All optional: the admin-gate checks record only the
 	// core fields. PolicySetVersion is not here — the store reads it in the
 	// insert's own transaction, so it is the version actually in force.

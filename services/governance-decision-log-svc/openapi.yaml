@@ -148,7 +148,7 @@ paths:
         - {name: actor, in: query, schema: {type: string}, description: actor_id}
         - {name: entity, in: query, schema: {type: string}, description: 'legal_entity_id; the read is then authorized on that entity'}
         - {name: action, in: query, schema: {type: string}, description: action_type}
-        - {name: rule_basis, in: query, schema: {type: string}}
+        - {name: rule_basis, in: query, schema: {type: string}, description: 'Any part of rule_basis, case-insensitive (% and _ are literal).'}
         - {name: from, in: query, schema: {type: string, format: date-time}, description: 'decided_at lower bound (inclusive)'}
         - {name: to, in: query, schema: {type: string, format: date-time}, description: 'decided_at upper bound (inclusive)'}
         - {name: domain, in: query, schema: {type: string}, description: 'decision_domains code, e.g. FINANCE_TAX'}

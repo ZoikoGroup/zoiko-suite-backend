@@ -51,6 +51,10 @@ type evalContext struct {
 	// SkipAvailable: evaluate the one requested action only. /v1/authorize and
 	// the per-action evaluations computeAvailableActions makes set it.
 	SkipAvailable bool
+
+	// LedgerProbe: a probe check from a verified probe workload; its DENY is
+	// recorded but not relayed to the governance ledger (authorizeRequest.Probe).
+	LedgerProbe bool
 }
 
 // boundWorkloadFinder is the store capability that says whether a principal

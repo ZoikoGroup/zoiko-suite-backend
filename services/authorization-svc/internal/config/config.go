@@ -170,6 +170,13 @@ type Config struct {
 	// list admits any certificate the platform CA issued.
 	PEPAllowList []string
 
+	// ProbeWorkloads names the services (client certificate CN) whose
+	// /v1/authorize "probe" flag is honoured: a probe's DENY stays in
+	// access_decision_log and is not relayed to the governance ledger
+	// (AUTHZ_PROBE_WORKLOADS, default governance-decision-log-svc, which tries
+	// a decision's entity before the platform scope for every ledger read).
+	ProbeWorkloads []string
+
 	// StepUp* are the server's step-up policy (Governance audit N-07; see
 	// handler.StepUpPolicy). StepUpActions adds exact action names to the
 	// built-in "reopen" set; StepUpMaxAuthnAgeSeconds is the oldest
@@ -607,6 +614,7 @@ func Load() (*Config, error) {
 		EntityRegistryMTLSURL:    env("AUTHZ_ENTITY_REGISTRY_MTLS_URL", ""),
 		EvaluationMTLS:           strings.ToLower(env("AUTHZ_EVALUATION_MTLS", defaultEvaluationMTLS(envName))),
 		PEPAllowList:             splitTopics(env("AUTHZ_PEP_ALLOWLIST", "")),
+		ProbeWorkloads:           splitTopics(env("AUTHZ_PROBE_WORKLOADS", "governance-decision-log-svc")),
 		StepUpActions:            splitTopics(env("AUTHZ_STEP_UP_ACTIONS", "")),
 		StepUpMaxAuthnAgeSeconds: envInt("AUTHZ_STEP_UP_MAX_AUTHN_AGE_SECONDS", 300),
 		StepUpUnknownAge:         strings.ToLower(env("AUTHZ_STEP_UP_UNKNOWN_AGE", "step_up")),
