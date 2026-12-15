@@ -1,6 +1,7 @@
 # gateway-auth-svc — progress and feature matrix
 
 Status: GW-1 complete (2026-11-04). INT-01 minimum acceptance tests implemented and passing.
+Walked live feature by feature on 2026-12-15 and every fault fixed the same day (GW-10 below; RELEASE_CERTIFICATE re-certified).
 
 The ForwardAuth callout behind Traefik (:8092). No database. Every state is
 in-memory on this replica; the admin read surface states its scope.
@@ -61,7 +62,9 @@ duties, D1-5, and the audit rows AU-01/04/12/23/27.
 | GW-4 | Admin read surface enabled in compose | GATEWAY_ADMIN_ADDR :8192 | admin_test + compose probe | none: RUNBOOK (console reads removed, see Decisions) | DONE (GW-4) |
 | GW-5 | Audience exchange + rollout mode | ForwardTo/Exchanger | TestVerify_ExchangeFailureIs503NotPassThrough | none | DONE (GW-5) |
 | GW-FE-1 | Console reads of the per-replica admin API | — | — | — | REMOVED (decision, see Decisions taken) |
-| GW-FE-2 | Console diagnostic page: health and session KPIs, /verify pipeline, header order, denial reasons, verify, signing keys | /verify, /healthz, /readyz, identity JWKS | render check (frontend, live + mocked) | /admin/gateway | DONE (revised) |
+| GW-FE-2 | Console diagnostic page: health and session KPIs, /verify pipeline, header order, denial reasons, verify, signing keys | /verify, /healthz, /readyz, identity JWKS | console `gateway.spec.ts` 13 passing (15 Dec) | /admin/gateway | DONE — operators only since 15 Dec (`GATEWAY_DIAGNOSTICS_READ`) |
+| GW-10a | Edge strips and overwrites `X-Commercial-Plan` / `X-Org-Unit-Id`; compiled GTRM artefact matches the compiler | GTRM compiler + compiled-traefik.yml + compose labels | TestCompiledArtefactMatchesTheMap, TestEdgeContract_ForwardAuthListsMatchVerify; live echo through Traefik | none | DONE (15 Dec) |
+| GW-10b | Circuit breaker for carta-svc and commercial-account-svc (03 §17.7) | internal/breaker; `gateway_auth_dependency_breaker_state`; alert GatewayAuthDependencyBreakerOpen | breaker_test (6), TestBreakerStopsCallingAFailingCarta, TestBreakerSkipsAFailingCommercialService, TestVerify_CartaUnavailableSaysWhenToRetry | none | DONE (15 Dec) |
 
 ## Decisions taken
 
@@ -167,6 +170,8 @@ best-effort client that calls commercial-account-svc:
 **Headers stripped at edge:** both headers must appear in GTRM strip lists
 (`gtrm-edge-strip`), compose `authResponseHeaders`, and GTRM
 `authResponseHeaders`. The gateway sets them; the edge strips client copies.
+*Correction 15 Dec 2026: they were in none of the three lists until GW-10a, so
+a client's forged copy reached the services that trust them.*
 
 **Tests:** `TestClient_GetCommercialPlan_Success`, `TestClient_GetCommercialPlan_AccountNotFound`,
 `TestClient_GetCommercialPlan_ServiceUnavailable`, `TestClient_GetCommercialPlan_NoSubscription`,
@@ -247,3 +252,43 @@ They were deleted together with the `gatewayAdmin` service URL. See the Console 
 - Down path (gateway and JWKS unreachable): PASS.
 - Up path (mocked `:8092` and `:8080`): PASS, including search, stage filter, reason drawer and keys drawer.
 - Screenshot at 1600 px.
+
+## GW-10 — Walkthrough fixes (2026-12-15)
+
+The user walked all 12 features on the local stack (console by hand; edge,
+throttles, admin surface and CARTA by script). Faults found, all fixed and
+re-proven live the same day:
+
+- **GW-10a (high) edge header hole.** `X-Commercial-Plan` and `X-Org-Unit-Id`
+  were on neither GTRM list nor the compose label list, and
+  `compiled-traefik.yml` (13 Oct) was never regenerated after GW-5, so a
+  client's forged plan, org unit or `X-Identity-Envelope` reached the backend
+  through Traefik (echo backend). Added to `untrustedInboundHeaders` and
+  `gatewayAuthResponseHeaders`, recompiled, compose updated. New compiler test
+  `TestCompiledArtefactMatchesTheMap` (fails on any drift); the gateway's edge
+  contract test now names the four conditional headers it used to miss.
+- **GW-10b breaker.** Every allowed request took 3.7–4.0 s while carta-svc and
+  commercial-account-svc were down (2 s timeout each, no breaker). New
+  `internal/breaker` (threshold 3, cooldown 30 s, one probe when half-open;
+  `GATEWAY_DEPENDENCY_BREAKER_*`), state logged and exported, alert
+  `GatewayAuthDependencyBreakerOpen` (RUNBOOK 4.7). Live: 4–5 ms after the
+  third failure; carta_unavailable answers at once with Retry-After = cooldown.
+- **GW-10c version gate** reads the second path segment behind a service prefix
+  (`/policy-svc/v2/...` was admitted).
+- **GW-10d** Retry-After on carta_unavailable, session_status_unavailable and
+  the exchange failure, which now has its own outcome
+  `token_exchange_unavailable` (was `overloaded`). openapi DenialReason enum
+  completed (also lacked session_revoked / session_status_unavailable).
+- **GW-10e CARTA inputs.** Scored action is the forwarded method (writes were
+  recorded as GET); off-hours in the tenant's timezone (tenant resolved before
+  carta; tzdata embedded); `CARTA_RESOURCE_SENSITIVITY` must be LOW, MEDIUM,
+  HIGH or RESTRICTED (CRITICAL was documented and scored as nothing). With
+  placeholder device/location inputs carta-svc still cannot block
+  (SPEC_DEVIATIONS §15).
+- **GW-10f failed-auth throttle** keyed on the client address without its port,
+  counted once, Retry-After ≥ 1, enabled in compose (1/s, burst 20).
+- **Console:** page operators only (`GATEWAY_DIAGNOSTICS_READ`, access-control
+  000078, bundle GATEWAY_DIAGNOSTICS in seed-demo-rbac.ps1); 503 reads "not
+  decided"; gateway-down callout; stage order Tenant → Risk; 10-row register.
+- **E2E rewritten** (`deployments/scripts/e2e-gateway-auth-deps.py`): 36 / 0 / 1.
+  `scripts/audit.sh`: 62 / 0 (two stale checks corrected). Suite: 181 tests.

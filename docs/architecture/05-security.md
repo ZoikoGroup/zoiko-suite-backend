@@ -760,6 +760,8 @@ Every ingress path must enforce:
 
 - correlation ID injection
 
+*Implementation note (added 15 Dec 2026, gateway-auth-svc walkthrough): the edge is Traefik ForwardAuth to `gateway-auth-svc /verify`. Which headers a backend may trust is two lists in the GTRM compiler (`deployments/gtrm/compiler/emit.go`): `untrustedInboundHeaders` (blanked by `gtrm-edge-strip` before anything else) and `gatewayAuthResponseHeaders` (Traefik deletes the client's copy and copies the gateway's). Any header a service trusts as edge-set must be on both — `X-Commercial-Plan` and `X-Org-Unit-Id` were on neither until 15 Dec, so a forged plan reached configuration-feature-flag-svc. `compiled-traefik.yml` must be recompiled after any list change; `TestCompiledArtefactMatchesTheMap` fails on drift. `/verify` order: admission (size, version in the first or, behind a service prefix, second path segment, rate) → envelope → tenant quota → session (AU-01) → hostname/tenant binding → GOV-01 tenant context → CARTA (forwarded method, tenant-timezone hour) → residency (writes) → commercial lookup. Optional dependencies (carta-svc, commercial-account-svc) sit behind a circuit breaker (`internal/breaker`, §17.7 of 03): open after 3 consecutive failures for 30 s, metric `gateway_auth_dependency_breaker_state`; while carta-svc is open every material write is refused `503 carta_unavailable` with `Retry-After`. Every retryable refusal carries `Retry-After`; refusals name themselves in `X-Auth-Denial-Reason` (openapi DenialReason enum).*
+
 ## **10.2 Input Security**
 
 All APIs must defend against:

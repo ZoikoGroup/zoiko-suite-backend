@@ -156,9 +156,9 @@ This document records deliberate deviations from the original spec (ZS-SVC-M-001
 
 **Spec requirement:** Dependency E2E `deployments/scripts/e2e-gateway-auth-deps.py` on pattern of `e2e-authorization-deps.py`.
 
-**Deviation:** The original script (pre-GW-6a) had `skip()` calls that counted as passes, wrong OAuth client, wrong commercial URL, and exit code issues. Rewritten as part of GW-6a (this session).
+**Deviation:** The original script had `skip()` calls that counted as passes, wrong OAuth client, wrong commercial URL, and exit code issues. An earlier entry here said it had been rewritten; it had not (still 4 FAIL with bogus passes and exit 0 on 15 Dec 2026). Rewritten 15 Dec 2026 from the gateway walkthrough: a SKIP never counts, the exit status is the failure count, and each check crosses one edge (JWKS over mTLS, sign-in, `/verify` headers and refusals, version gate, registry jurisdiction, revocation within TTL, carta-svc up *or* down + breaker, commercial breaker, AU-04 and failed-auth throttles, admin surface, Traefik GTRM host and the echo-route header check).
 
-**Status:** Rewritten — tracker GW-6a.
+**Status:** Done 15 Dec 2026 — 30 passed / 0 failed / 2 skipped (carta up, no edge) and 36 / 0 / 1 (carta down, edge + echo harness up).
 
 **Reference:** AUTH-PLANE plan G-2; tracker GW-6a.
 
@@ -168,11 +168,41 @@ This document records deliberate deviations from the original spec (ZS-SVC-M-001
 
 **Spec requirement:** SPEC_DEVIATIONS.md, re-certified RELEASE_CERTIFICATE.md, live `scripts/audit.sh`.
 
-**Deviation:** This document (SPEC_DEVIATIONS.md) is created as part of GW-6b. RELEASE_CERTIFICATE.md will be re-certified after live audit. `scripts/audit.sh` will be run against the live stack.
+**Deviation:** This document exists; `scripts/audit.sh` was run live on 15 Dec 2026 (62 passed, 0 failed; Prometheus and console sections skipped, the console spec run separately 13 passed / 1 skipped). Two stale audit checks were corrected (exchange-failure series only with configured audiences; console spec path). RELEASE_CERTIFICATE.md re-certified the same day.
 
-**Status:** In progress — tracker GW-6b.
+**Status:** Done 15 Dec 2026.
 
 **Reference:** AUTH-PLANE plan G-3, G-4; tracker GW-6b.
+
+---
+
+## 15. CARTA inputs are placeholders, so the risk engine cannot block (D1-5c)
+
+**Spec requirement:** Continuous risk assessment on every gated request (Doc 05 §3.11); ISOLATE/DENY block, STEP_UP_MFA asks for a second factor.
+
+**Deviation:** Two of carta-svc's inputs have no data source on the platform: device trust (sent as a neutral 50) and known location (sent as true). With those fixed, the lowest score the gateway can produce is 65 (RESTRICTED −20, off-hours −15), so carta-svc answers at worst STEP_UP_MFA and never ISOLATE or DENY (walkthrough 15 Dec 2026, carta-svc called directly and via a stub). The gateway's handling of every outcome is implemented and tested (401 step_up_required with the RFC 9470 challenge, 403 carta_blocked for ISOLATE/DENY/empty/unknown, fail closed on writes).
+
+**Status:** 🧭 Blocked on a device-posture and known-locations source (full-architecture-gap-analysis #16). Also fixed 15 Dec 2026: `CARTA_RESOURCE_SENSITIVITY` takes carta-svc's own values (CRITICAL used to be documented and scored as nothing); the scored action is the forwarded method; off-hours is the tenant's timezone.
+
+---
+
+## 16. Pipeline order: tenant context before the risk assessment (15 Dec 2026)
+
+**Spec requirement:** none on the order between GOV-01 resolution and CARTA.
+
+**Deviation:** `/verify` now resolves the tenant context before calling carta-svc (was after). carta-svc scores off-hours, and the tenant's timezone is known only from the registry; it also stops a refused tenant from spending a carta-svc call. The residency gate on writes still runs after the risk score. When both fail, the tenant refusal now wins (403/503 tenant_context_*), which is the more specific answer.
+
+**Status:** Implemented — `TestVerify_CartaScoresTheForwardedMethodInTheTenantsTimezone`, `TestVerify_RefusedTenantIsNotScored`.
+
+---
+
+## 17. Edge header lists for the commercial headers (S3-D1)
+
+**Spec requirement:** `X-Commercial-Plan` and `X-Org-Unit-Id` are edge-set; client copies stripped.
+
+**Deviation:** progress.md GW-3 said both were added to the GTRM strip list and both authResponseHeaders lists. They were in none, so a client's forged plan or org unit reached configuration-feature-flag-svc (its only trusted plan source) and authorization-svc through the edge, and the compiled Traefik file had not been regenerated since 13 Oct (GW-5's `X-Identity-Envelope` was missing too). Fixed 15 Dec 2026: GTRM compiler lists, recompiled artefact, compose label list; `TestCompiledArtefactMatchesTheMap` (compiler) and the widened `TestEdgeContract_ForwardAuthListsMatchVerify` now fail on either regression. Proven live through Traefik with an echo backend.
+
+**Status:** ✅ Fixed. The live half (the gateway setting real values) still needs commercial-account-svc (§6).
 
 ---
 
@@ -192,9 +222,12 @@ This document records deliberate deviations from the original spec (ZS-SVC-M-001
 | Login rate limit bucket | GW-2, AU-04 | GW-2 | ✅ Implemented |
 | Admin token from file | GW-4 | GW-4 | ✅ Implemented |
 | Audience exchange rollout | GW-5, IAM-1, AU-12 | GW-5, G-1 | ✅ Implemented |
-| E2E script rewrite | G-2 | GW-6a | ✅ Rewritten |
-| SPEC_DEVIATIONS + audit | G-3, G-4 | GW-6b | In progress |
+| E2E script rewrite | G-2 | GW-6a | ✅ Rewritten 15 Dec (36/0/1) |
+| SPEC_DEVIATIONS + audit | G-3, G-4 | GW-6b | ✅ Done 15 Dec (audit 62/0) |
+| CARTA placeholder inputs | Doc 05 §3.11 | D1-5.F04 | 🧭 Blocked (posture data) |
+| Tenant before risk | — | — | ✅ Implemented 15 Dec |
+| Commercial headers at the edge | S3-D1 | D1-5.F10 | ✅ Fixed 15 Dec |
 
 ---
 
-**Next review:** After GW-6b completes (live audit, RELEASE_CERTIFICATE re-certification).
+**Next review:** when a device-posture source exists (§15), commercial-account-svc runs (§6), or S5-B2 starts the audience rollout (§12).

@@ -73,7 +73,7 @@ Stages (from the AUTH-PLANE plan): **S0** baseline + feature matrix · **S1** ba
 | D1-2 | tenant-entity-registry-svc :8081 | 🟡 | 25 | 2 | 11 | 13 | 0 | 0 | 1 | 0 | ✔ · ✔ · ✔ 20 pkgs (23 Nov on a scratch DB: 713 pass / 0 fail / 1 skip, store 233/0/0; the `integration`-tagged `tenant_isolation_test.go` did not compile; fixed 24 Nov (96849218): tagged store suite 249 pass / 0 fail) | S0–S6 complete 19 Nov; 23 Nov verifier: 10 🔵 → 2 ✅ (F12, F20), 8 🟡 | v2.0 (TER-FE-1) · 42/79 | TER-FE-2,3 |
 | D1-3 | configuration-feature-flag-svc :8086 | 🟡 | 19 | 0 | 8 | 6 | 1 | 4 | 0 | 0 | ✔ · ✔ · ✔ 6 pkgs (23 Nov with store: 183/0/0) | 23 Nov verifier: F14 🔵 → 🟡 | legacy · 6/26 | CFG-0 |
 | D1-4 | secret-vault-integration-svc :8087 | 🟡 | 16 | 1 | 7 | 3 | 0 | 3 | 3 | 0 | ✔ · ✔ · ✔ 9 pkgs (23 Nov with store: 174/0/1, the skip a Unix file-mode test) | 23 Nov verifier: F05 🔵 → ✅ | legacy · 11/16 | SV-0 |
-| D1-5 | gateway-auth-svc :8092 | 🟡 | 20 | 0 | 8 | 7 | 0 | 2 | 1 | 2 | ✔ · ✔ · ✔ 9 pkgs | S0 ✔, S1 partial, S5 ✔; S2–S4, S6 open (verifier: hold) | v2.0 · 0/0 | FE-H, GW-6a |
+| D1-5 | gateway-auth-svc :8092 | 🟡 | 9 | 11 | 0 | 2 | 0 | 0 | 3 | 4 | ✔ · ✔ · ✔ 11 pkgs (15 Dec: 181 tests; audit 62/0; e2e 36/0/1) | Walked live 15 Dec, all faults fixed; open rows wait on decisions or other services | v2.0 · operators only | none in this service (S5-B2 rollout, posture data) |
 | D1-6 | search-indexer-svc :8096 | 🟡 | 16 | 0 | 9 | 2 | 0 | 3 | 1 | 1 | ✔ · ✔ · ✔ 13 pkgs | none | legacy · 16/20 | SI-0 |
 | D1-7 | notification-svc :8133 | 🟡 | 24 | 0 | 9 | 8 | 0 | 7 | 0 | 0 | ✔ · ✔ · ✔ 25 pkgs (23 Nov with store: 733/0/0) | 23 Nov verifier: F15–F17, F21 🔵 → 🟡 | legacy · 6/91 | NT-0 |
 | D1-8 | delegated-authority-svc :8136 | 🟡 | 12 | 0 | 7 | 1 | 2 | 2 | 0 | 0 | ✔ · ✔ · ✔ 7 pkgs | none | legacy · 4/9 | DA-0 |
@@ -326,6 +326,7 @@ These services answer "who are you, which organisation are you in, and what is s
 | D1-1.F34 | Unique migration numbers | 🔵 | Built: IC-19 complete (duplicates renumbered: 000012→000021, 000013→000022, 000016→000023, 000017→000024, 000018→000025, 000020→000026); suite applies cleanly · Verifier 23 Nov 2026: prefixes are unique (`TestDuplicateMigrationPrefix` pass), `migrate.py status --db identity_context` 26/26 with no mismatch, scratch up/down/up clean. But the store suite is red (769 pass / 3 fail): two migration tests still open the pre-renumbering files `000012_totp_second_factor.down.sql` and `000016_role_assignment_suspension.down.sql` · Fixed 23 Nov 2026 (9ff73c23): the two migration tests open the renumbered files; store suite green: full suite with DB 780 pass / 0 fail / 0 skip (24 Nov). Awaiting verifier. | Point `TestMigration000012_ShapeAndDown_Integration` and `TestPgStore_Migration000016DownIsRefusedWhileAnAssignmentIsSuspended` at 000021 / 000023 |
 | D1-1.F35 | Self-service support access: the helper picker (`GET /v1/me/support-agents`) | 🟡 | Built and verified live 11 Dec 2026 (design `docs/superpowers/specs/2026-12-11-support-access-design.md`; e2e `deployments/scripts/e2e-support-access.py` 28/28; console spec `playwright.support.config.ts` 1/1). Open: the picker asks authorization-svc once per active person and considers at most 200, which does not scale to a real tenant | Add a "holders of an action" query to authorization-svc and use it here |
 | D1-1.F36 | Support access to business records (expense claims, approvals and the like) | ❌ | 11 Dec 2026: a support grant reads identity records only. authorization-svc honours `support_context_id` + `data_subject_id` on `/v1/authorize`, but no business service sends them yet | Per service: name the record's owner as `data_subject_id` and forward the grant on reads |
+| D1-1.F37 | Sign-in survives a short tenant-registry outage | ❌ | Gateway walkthrough 15 Dec 2026: with tenant-entity-registry-svc stopped, `/v1/context/resolve` answers 503, so the console's envelope renewal fails and every user is signed out within ~5 min (and nobody can sign in). The gateway serves reads from a bounded stale context for 120 s; identity has no equivalent | A bounded stale-context grace for renewals of an existing session (never for a new sign-in), or a documented decision that resolve fails closed |
 
 **Tasks**
 
@@ -653,60 +654,29 @@ The page exists. What is missing:
 
 | Item | Value |
 |---|---|
-| Spec | ZS-SVC-M-001 INT-01 §4.1; Security §8; GOV-01 ingress; AU-01/04/12/23/27 |
-| Latest score | 22/22 Security §8 + GOV-01 ingress rows (not re-scored) |
-| Status | AUTH-PLANE GW-0…GW-6 ran 4 Nov; verifier result **hold**: findings G-1…G-4 (Identity audit → "gateway-auth-svc status, 4 November 2026") |
-| Suite | 9 packages ok (4 Nov and 6 Nov) |
-| Console | `/admin/gateway` v2.0 diagnostic page (deviation recorded 4 Nov) |
+| Spec | ZS-SVC-M-001 INT-01 §4.1; Security §8 / §10.1; GOV-01 ingress; AU-01/04/12/23/27 |
+| Status | **Walked live 15 Dec 2026, all 12 features** (console by the user; edge, throttles, admin surface, CARTA by script). Every fault found was fixed and re-proven the same day (progress.md GW-10, RELEASE_CERTIFICATE re-certified 15 Dec). Rows F01–F03, F05–F07, F11, F13–F15, F19 and tasks GW-5 (code), GW-6a, GW-6b, GW-7 (live AU-04), GW-8, GW-9, GW-FE-3 are done and removed. |
+| Suite | 181 tests, 11 packages (15 Dec); GTRM compiler 32 incl. drift test |
+| Live | `scripts/audit.sh` 62 / 0; `deployments/scripts/e2e-gateway-auth-deps.py` (rewritten) 36 / 0 / 1; console `gateway.spec.ts` 13 / 0 / 1 |
+| Console | `/admin/gateway`, operators only since 15 Dec (`GATEWAY_DIAGNOSTICS_READ`, access-control 000078) |
 
-**Features**
+**Open rows** (none is a code defect in this service; each waits on a decision, the platform or another service)
 
 | ID | Feature | Status | Evidence | What is needed |
 |---|---|---|---|---|
-| D1-5.F01 | ForwardAuth `/verify`: envelope against identity-context JWKS, issuer and audience pinned, incomplete claims refused | 🟡 | Reconfirm (was ✅): Identity audit gateway rows (22/22) | VC-1 |
-| D1-5.F02 | Hostname ↔ tenant binding (NP-2), tenant-context resolution, fail closed | 🟡 | Reconfirm (was ✅): Identity audit gateway rows | VC-1 |
-| D1-5.F03 | Sets 8 server-resolved headers, strips forged identity headers (split policy) | 🟡 | Reconfirm (was ✅): Identity audit gateway rows | VC-1 |
-| D1-5.F04 | CARTA risk check on every request; modes fail closed on writes, open on reads (S5-D2, AU-23); SIEM denial stream; `X-Auth-Denial-Reason` | 🟡 | Reconfirm (was ✅): AU-23; Identity audit | VC-1 |
-| D1-5.F05 | Assurance headers: `X-Assurance-Level`, `X-Authn-Age-Seconds`, verified source channel, support-context id | 🟡 | Reconfirm (was ✅): Identity audit | VC-1 |
-| D1-5.F06 | mTLS to identity-context and tenant-entity-registry (SEC-INV-05) | 🟡 | Reconfirm (was ✅): Identity audit | VC-1 |
-| D1-5.F07 | INT-01 minimum acceptance tests and residency gate | 🟡 | Reconfirm (was ✅): `TestINT01_*` (8); `d3cfc988`, `aebdf04e` | VC-1 |
-| D1-5.F08 | Trusted-hop client IP (S5-D3): `GATEWAY_TRUSTED_PROXY_CIDRS`, `_DEPTH` | 🟡 | `TestClientIP_*` pass; not proven live; production CIDRs are platform's decision | GW-7 |
-| D1-5.F09 | Edge login throttling (AU-04) on `/v1/authenticate*`, `/v1/account/*`, `/oauth2/login*`, `/oauth2/token` | 🟡 | `TestAU04_*` pass; the live probe (25 failed logins → 429) was not run; routing identity-context's auth routes through Traefik is unverified | GW-7 |
-| D1-5.F10 | Edge-set `X-Commercial-Plan` / `X-Org-Unit-Id` (S3-D1) | 🟡 | `internal/commercial` client with `TestClient_*`; the S3D1 tests named in progress.md do not exist; live half needs commercial-account-svc | GW-8 |
-| D1-5.F11 | Admin read surface on `:8192` (token file): `GET /internal/v1/gateway/decisions/{id}`, `/denied`, `/usage/{tenantID}`, `/rate-limit/{scope}/{key}`, `/routes/versions` | 🟡 | The three new reads (all-outcome decisions, all-tenant usage, policy) were not built; compose mounts the `gateway_admin_token` **volume** where the code expects a token **file** | GW-9 |
-| D1-5.F12 | IAM-1 / AU-12 per-service audience: `/verify` exchanges the envelope for the route's audience; unknown route fails closed | ❌ | G-1: the exchanger is only wired into the gateway's own carta/commercial calls; no route → audience map; the four named tests do not exist; the exchange client is registered nowhere | GW-5 |
-| D1-5.F13 | Dependency E2E `deployments/scripts/e2e-gateway-auth-deps.py` | 🟡 | G-2: raises `TypeError` at check 5; wrong OAuth client; wrong commercial URL; three checks pass without testing; exits 1 not the failure count | GW-6a |
-| D1-5.F14 | Contract and docs: SPEC_DEVIATIONS (S5-D1 placement, AU-27, S5-B2), re-certified RELEASE_CERTIFICATE, live `scripts/audit.sh` | ❌ | G-3: SPEC_DEVIATIONS does not exist; no re-certification; no live run | GW-6b |
-| D1-5.F15 | Feature matrix in `progress.md` matches reality | 🟡 | G-4: rows INT01-07, S3-D1, AU-12, GW-5, S5-B2 claim tests or probes that do not exist | GW-6b |
-| D1-5.F16 | Production internet-edge controls: DDoS, WAF, bot/abuse, TLS policy, request-size limits (S5-D1) | 🧭 | Platform decision (e.g. Cloud Armor in front of the GCP LB) | Decision |
+| D1-5.F04 | CARTA can block | 🧭 | Gateway handling of every outcome proven (stub carta, 15 Dec). carta-svc's device-trust and known-location inputs have no source, so the gateway sends 50 / true and the lowest reachable score is 65: STEP_UP_MFA at worst, never ISOLATE/DENY (SPEC_DEVIATIONS §15) | A device-posture and known-locations source (gap analysis #16) |
+| D1-5.F08 | Trusted-hop client IP in production (S5-D3) | 🧭 | `TestClientIP_*`; live: a trusted Docker peer's `X-Forwarded-For` keys the quotas (throttle probes, 15 Dec) | Production LB CIDRs and depth (platform) |
+| D1-5.F09 | identity-context-svc's public auth routes behind the edge | ⛔ | AU-04 proven live at `/verify` (25 sign-in attempts → 429 from the 11th, 15 Dec); the GTRM map routes tenant hosts only | Route `/v1/authenticate*`, `/oauth2/*` through Traefik (platform routing) |
+| D1-5.F10 | Real `X-Commercial-Plan` / `X-Org-Unit-Id` values | ⛔ | Edge now strips and overwrites both (15 Dec, live echo through Traefik); breaker when the service is down | commercial-account-svc running with accounts |
+| D1-5.F12 | Per-service audience at `/verify` (IAM-1 / AU-12) | 🟡 | Code and tests done (`TestVerify_ExchangesForRouteAudience`, `_UnknownRouteFailsClosed`, `_ExchangeFailureIs503NotPassThrough`); no `GATEWAY_AUDIENCE_ROUTES` and no gateway OAuth client configured | Rollout under S5-B2: register the client, generate the route map, then `IDENTITY_ACCEPT_LEGACY_AUDIENCE=false` per service |
+| D1-5.F16 | Production internet-edge controls (S5-D1) | 🧭 | Platform decision (e.g. Cloud Armor in front of the GCP LB) | Decision |
 | D1-5.F17 | Console → service calls go through the edge, or every service verifies the envelope (S5-B2, R-3) | 🟡 | About 100 services still trust `X-Principal-Id` on direct calls | X5 (cross-cutting) |
 | D1-5.F18 | Per-service mTLS enrolment (M-01) and Traefik `serversTransport` client certificates | ⛔ | Infrastructure (SEC-6) | Platform |
-| D1-5.F19 | Console `/admin/gateway` v2.0 diagnostic page | 🟡 | Reconfirm (was ✅): progress.md GW-FE-2; deviation note in AUTH-PLANE plan | VC-1 |
 | D1-5.F20 | Sender-constrained tokens per client class (AU-27) | 🧭 | Security decision (D-7) | Decision |
 
-**Tasks** (order from the 4 Nov status: G-2 → G-1 → G-3 → G-4)
+Handed on from the walkthrough: identity-context-svc signs every console user out within about 5 minutes of a tenant-registry outage (no grace on `/v1/context/resolve`) — row D1-1.F37.
 
-- [ ] **GW-6a · Rewrite the E2E (G-2)** on the pattern of `e2e-authorization-deps.py`: password login with the confidential client → resolve → envelope; `skip()` never counts as a pass; exit code = failures; one check per edge: identity-context JWKS over mTLS, invalidate → `/verify` 401 within TTL, step-up → `X-Assurance-Level: MFA`; registry binding and mismatch 403; CARTA STEP_UP_MFA → 401, carta stopped → write 503 / read 200; SIEM denial streamed; Traefik replaces every forged header; authorization-svc receives the age header; throttle 429; audience (after GW-5). Undo writes.
-- [ ] **GW-5 · IAM-1 per-service audience (G-1)**, as specified in Part B4 (GW-5): `GATEWAY_AUDIENCE_ROUTES` generated by `deployments/scripts/gen-gateway-routes.mjs`; cache per (session, audience) until `exp − 30 s`; unknown protected route fails closed; exchange failure → 503, never pass-through; count failures in a metric. Register the gateway's OAuth client in identity-context (`deployments/identity/oidc-clients.local.json`, `OIDC_EXCHANGE_AUDIENCES`), secret from a compose secret.
-  - Tests: `TestVerify_ExchangesForRouteAudience`, `TestVerify_UnknownRouteFailsClosed`, `TestVerify_ExchangeFailureIs503NotPassThrough`, identity-envelope `TestIAM01_EnvelopeForPolicyRefusedByWorkflow`.
-  - Rollout: once the E2E shows each gated service receives its own audience, set `IDENTITY_ACCEPT_LEGACY_AUDIENCE=false` per service.
-- [ ] **GW-7 · Live proof for S5-D3 and AU-04:** route identity-context's public auth routes through Traefik; 25 rapid failed logins → 429 before the 25th; an untrusted peer's `X-Forwarded-For` ignored. Record output in `progress.md`.
-- [ ] **GW-8 · S3-D1 tests:** `TestS3D1_ForgedPlanHeaderReplaced`, `TestS3D1_PlanUnavailableOmitsHeaderNeverGuesses`, `TestS3D1_OrgUnitFromEnvelopeOnly`; GTRM `gtrm-edge-strip` and compose `authResponseHeaders` updated; live half BLOCKED until commercial-account-svc runs.
-- [ ] **GW-9 · Admin surface:** fix the compose token mount (an init container writes a ≥24-char token file into the volume, `chown 65532`, `chmod 0400`; mount the volume as a directory; `GATEWAY_ADMIN_TOKEN_FILE=/run/secrets/gateway_admin/token`). Build or formally drop the three reads in `RUNBOOK.md` (the console does not use them).
-- [ ] **GW-6b · Contract and docs (G-3, G-4):** `SPEC_DEVIATIONS.md` (S5-D1 placement, AU-27, S5-B2, GW-FE deviation); re-certify `RELEASE_CERTIFICATE.md`; correct every matrix row to its real status; rebuild image; `scripts/audit.sh` live; run the new E2E and keep its output.
-
-**Console (frontend)** — `app/admin/gateway` (v2.0 diagnostic page, 4 Nov; the per-replica admin surface is deliberately not read, see D1-5.F11). No API client gaps.
-
-**Tasks**
-- [ ] **GW-FE-3 · UI E2E** `tests/e2e/console/gateway.spec.ts` against the live gateway after GW-5…GW-9. Cover:
-  - "Verify my session" shows the assurance level and authn age;
-  - after a step-up the page shows MFA;
-  - signing keys listed;
-  - with the gateway stopped, the page shows "unavailable".
-
-**Blocked and decisions:** S5-D1, AU-27, M-01 / S4-B1, commercial-account-svc live.
-
-**Hand-back:** then continue the auth plane with access-control-svc (D1-9).
+**Hand-back:** continue the auth plane with access-control-svc (D1-9).
 
 ---
 
