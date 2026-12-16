@@ -67,8 +67,8 @@ func (s *PgStore) TermDueAppointment(ctx context.Context, d TermDue, now time.Ti
 }
 
 // RecordTermNotice writes the TERM_EXPIRED history row for a due appointment, once. It returns false when the row was
-// already there or the appointment is no longer due. Call it after the event has been published, so a failure in
-// between repeats the event rather than losing it.
+// already there or the appointment is no longer due. The sweep attaches the event to ctx (store.WithDrafts); it
+// is written to the outbox in this same transaction, so the notice and the event are recorded together or not at all.
 func (s *PgStore) RecordTermNotice(ctx context.Context, d TermDue, now time.Time) (bool, error) {
 	ctx = middleware.WithTenant(ctx, d.TenantID)
 	tx, err := s.beginTenant(ctx)
@@ -96,6 +96,9 @@ func (s *PgStore) RecordTermNotice(ctx context.Context, d TermDue, now time.Time
 	}
 	if err := officerEvent(ctx, tx, a.AppointmentID, TermNoticeEvent, OfficerSweepActor, map[string]interface{}{
 		"term_end": a.TermEnd, "basis": "SCHEDULED_TERM_END"}); err != nil {
+		return false, err
+	}
+	if err := s.flushEvents(ctx, tx, a); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {

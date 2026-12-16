@@ -1,6 +1,6 @@
 // Package officersweep announces officer appointments whose scheduled end of term has passed, and, for an entity that
-// has set a term-notice lead, those whose term is about to end. It publishes an event and records that it did; it never
-// changes an appointment's status.
+// has set a term-notice lead, those whose term is about to end. It records that it did and the event it raises is written
+// to the transactional outbox in the same transaction as that record; it never changes an appointment's status.
 package officersweep
 
 import (
@@ -10,7 +10,6 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/corporate-actions-svc/internal/domain"
-	"zoiko.io/corporate-actions-svc/internal/events"
 	"zoiko.io/corporate-actions-svc/internal/store"
 )
 
@@ -36,18 +35,17 @@ const Interval = time.Hour
 const batch = 200
 
 type Sweeper struct {
-	store     Store
-	publisher events.Publisher
-	log       *zap.Logger
-	interval  time.Duration
-	now       func() time.Time
+	store    Store
+	log      *zap.Logger
+	interval time.Duration
+	now      func() time.Time
 }
 
-func New(st Store, pub events.Publisher, log *zap.Logger) *Sweeper {
+func New(st Store, log *zap.Logger) *Sweeper {
 	if log == nil {
 		log = zap.NewNop()
 	}
-	return &Sweeper{store: st, publisher: pub, log: log, interval: Interval, now: time.Now}
+	return &Sweeper{store: st, log: log, interval: Interval, now: time.Now}
 }
 
 // Run sweeps until ctx is cancelled.
@@ -70,7 +68,7 @@ func (s *Sweeper) SweepOnce(ctx context.Context) int {
 }
 
 // sweepEnding announces appointments whose scheduled end is within their entity's lead, once per end date. The event
-// is published before the notice is recorded, for the same reason as sweepEnded.
+// is written to the outbox with the notice, in one transaction.
 func (s *Sweeper) sweepEnding(ctx context.Context) int {
 	total := 0
 	for {
@@ -91,15 +89,12 @@ func (s *Sweeper) sweepEnding(ctx context.Context) int {
 			if a == nil {
 				continue
 			}
-			if err := s.publisher.Publish(ctx, events.PublishParams{
-				EventType: EndingEventType, ActionID: a.AppointmentID, TenantID: a.TenantID, LegalEntityID: a.LegalEntityID,
+			evCtx := store.WithDrafts(ctx, store.EventDraft{
+				EventType: EndingEventType, AggregateType: "office_appointment", AggregateID: a.AppointmentID, LegalEntityID: a.LegalEntityID,
 				ActorID: store.OfficerSweepActor, Payload: map[string]interface{}{"appointment": a, "term_end": a.TermEnd,
 					"basis": "SCHEDULED_TERM_END", "lead_days": lead, "lead_source": "PROFILE"},
-			}); err != nil {
-				s.log.Error("officer term-ending sweep: publish", zap.String("appointment_id", d.AppointmentID), zap.Error(err))
-				return total + n
-			}
-			ok, err := s.store.RecordTermEndingNotice(ctx, d, s.now())
+			})
+			ok, err := s.store.RecordTermEndingNotice(evCtx, d, s.now())
 			if err != nil {
 				s.log.Error("officer term-ending sweep: record notice", zap.String("appointment_id", d.AppointmentID), zap.Error(err))
 				return total + n
@@ -116,8 +111,8 @@ func (s *Sweeper) sweepEnding(ctx context.Context) int {
 }
 
 // sweepEnded announces every appointment whose term has ended, a batch at a time, and returns how many it announced.
-// The event is published before the notice is recorded: a failure in between repeats the event on the next pass
-// instead of losing it. A failure stops this pass; the next one retries.
+// The event is written to the outbox in the same transaction as the notice, so it is neither lost nor repeated. A
+// failure stops this pass; the next one retries.
 func (s *Sweeper) sweepEnded(ctx context.Context) int {
 	total := 0
 	for {
@@ -138,14 +133,11 @@ func (s *Sweeper) sweepEnded(ctx context.Context) int {
 			if a == nil {
 				continue
 			}
-			if err := s.publisher.Publish(ctx, events.PublishParams{
-				EventType: EventType, ActionID: a.AppointmentID, TenantID: a.TenantID, LegalEntityID: a.LegalEntityID,
+			evCtx := store.WithDrafts(ctx, store.EventDraft{
+				EventType: EventType, AggregateType: "office_appointment", AggregateID: a.AppointmentID, LegalEntityID: a.LegalEntityID,
 				ActorID: store.OfficerSweepActor, Payload: map[string]interface{}{"appointment": a, "term_end": a.TermEnd, "basis": "SCHEDULED_TERM_END"},
-			}); err != nil {
-				s.log.Error("officer term sweep: publish", zap.String("appointment_id", d.AppointmentID), zap.Error(err))
-				return total + n
-			}
-			ok, err := s.store.RecordTermNotice(ctx, d, s.now())
+			})
+			ok, err := s.store.RecordTermNotice(evCtx, d, s.now())
 			if err != nil {
 				s.log.Error("officer term sweep: record notice", zap.String("appointment_id", d.AppointmentID), zap.Error(err))
 				return total + n

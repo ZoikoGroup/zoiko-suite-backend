@@ -101,6 +101,9 @@ func (s *PgStore) CreateAction(ctx context.Context, a *domain.CorporateAction) e
 		return fmt.Errorf("insert corporate action: %w", err)
 	}
 
+	if err := s.flushEvents(ctx, tx, a); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -211,6 +214,9 @@ func (s *PgStore) UpdateAction(ctx context.Context, a *domain.CorporateAction) e
 		return fmt.Errorf("update corporate action: %w", err)
 	}
 
+	if err := s.flushEvents(ctx, tx, a); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -275,6 +281,9 @@ func (s *PgStore) ExecuteAction(ctx context.Context, id string, req *domain.Exec
 		return nil, err
 	}
 
+	if err := s.flushEvents(ctx, tx, &a); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}

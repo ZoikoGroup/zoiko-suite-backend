@@ -27,8 +27,12 @@ import (
 	"zoiko.io/corporate-actions-svc/internal/middleware"
 	"zoiko.io/corporate-actions-svc/internal/mtls"
 	"zoiko.io/corporate-actions-svc/internal/officersweep"
+	"zoiko.io/corporate-actions-svc/internal/outbox"
+	"zoiko.io/corporate-actions-svc/internal/recordchecks"
+	"zoiko.io/corporate-actions-svc/internal/retention"
 	"zoiko.io/corporate-actions-svc/internal/store"
 	"zoiko.io/corporate-actions-svc/internal/telemetry"
+	"zoiko.io/corporate-actions-svc/internal/vault"
 )
 
 func main() {
@@ -80,7 +84,7 @@ func main() {
 	evidenceReqClient := evidencereq.NewClient(cfg.EvidenceReqURL).WithLogger(logger)
 
 	resolutionClient := boardresolutions.NewClient(cfg.BoardResolutionsURL)
-	h := handler.New(pgStore, publisher, authzClient, evidenceReqClient, resolutionClient, logger)
+	h := handler.New(pgStore, authzClient, evidenceReqClient, resolutionClient, logger)
 
 	r := chi.NewRouter()
 	r.Use(chimiddleware.RequestID)
@@ -108,16 +112,23 @@ func main() {
 	shareH := handler.NewShareRegister(h, pgStore)
 	handler.RegisterShareRegisterRoutes(r, shareH)
 	handler.RegisterBeneficialOwnerRoutes(r, handler.NewBeneficialOwner(shareH, pgStore))
-	// Announces officer terms that have ended. Events only: it never changes an appointment's status.
+	// Transactional outbox relay: delivers the events each store write committed into outbox_events, retrying until
+	// Kafka accepts them. A row that keeps failing is parked in the table for an operator.
+	relayCtx, stopRelay := context.WithCancel(context.Background())
+	defer stopRelay()
 	if pool != nil {
-		go officersweep.New(pgStore, publisher, logger).Run(context.Background())
+		go outbox.NewRelay(pool, publisher, 1500*time.Millisecond, 50, logger).Start(relayCtx)
+		// Announces officer terms that have ended or are about to. Events only: it never changes an appointment's status.
+		go officersweep.New(pgStore, logger).Run(relayCtx)
 	}
 	// LEG-02 director / officer register.
 	officerH := handler.NewOfficerRegister(h, pgStore)
 	handler.RegisterOfficerRegisterRoutes(r, officerH)
 	handler.RegisterOfficerLeadRoutes(r, handler.NewOfficerLeadHandler(officerH, pgStore))
 	// LEG-01 corporate record.
-	handler.RegisterCorporateRecordRoutes(r, handler.NewCorporateRecordHandler(h, pgStore))
+	// The document and legal-hold checks ask document-vault-svc and retention-registry-svc; unset URLs read NOT_CONFIGURED.
+	recordH := handler.NewCorporateRecordHandler(h, pgStore).WithChecks(recordchecks.New(vault.NewClient(cfg.DocumentVaultURL), retention.NewClient(cfg.RetentionRegistryURL)))
+	handler.RegisterCorporateRecordRoutes(r, recordH)
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
@@ -139,6 +150,7 @@ func main() {
 	<-stop
 
 	logger.Info("shutting down corporate-actions-svc gracefully...")
+	stopRelay()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 

@@ -48,7 +48,7 @@ func (f *fakeOfficers) ListHeldAsOf(_ context.Context, _, cat, _ string) ([]doma
 }
 
 func officerRouter(fo *fakeOfficers, az *recordingAuthz, rv ResolutionVerifier) http.Handler {
-	base := New(newStubStore(), &stubPublisher{}, az, &stubEvidenceReq{}, rv, zap.NewNop())
+	base := New(newStubStore(), az, &stubEvidenceReq{}, rv, zap.NewNop())
 	r := chi.NewRouter()
 	RegisterOfficerRegisterRoutes(r, NewOfficerRegister(base, fo))
 	return r

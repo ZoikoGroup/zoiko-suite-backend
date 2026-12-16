@@ -2,7 +2,6 @@ package officersweep
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -28,29 +27,29 @@ func (e *endingStore) ListTermsEnding(context.Context, time.Time, int) ([]store.
 func (e *endingStore) TermEndingAppointment(_ context.Context, d store.TermDue, _ time.Time) (*domain.OfficerAppointment, int, error) {
 	return &domain.OfficerAppointment{AppointmentID: d.AppointmentID, TenantID: d.TenantID, TermEnd: "2026-06-30"}, 30, nil
 }
-func (e *endingStore) RecordTermEndingNotice(_ context.Context, d store.TermDue, _ time.Time) (bool, error) {
+func (e *endingStore) RecordTermEndingNotice(ctx context.Context, d store.TermDue, _ time.Time) (bool, error) {
+	for _, ev := range store.Drafts(ctx, nil) {
+		*e.log = append(*e.log, "event:"+ev.EventType+":"+ev.AggregateID)
+		if p, ok := ev.Payload.(map[string]interface{}); !ok || p["lead_days"] != 30 || p["lead_source"] != "PROFILE" {
+			*e.log = append(*e.log, "bad-payload")
+		}
+	}
 	*e.log = append(*e.log, "record-ending:"+d.AppointmentID)
 	e.seen[d.AppointmentID] = true
 	return true, nil
 }
 
-func TestSweep_TermEndingPublishesItsOwnEventBeforeItRecords(t *testing.T) {
+func TestSweep_TermEndingRaisesItsOwnEventWithItsRecord(t *testing.T) {
 	var log []string
 	st := &endingStore{fakeStore: fakeStore{log: &log, noted: map[string]bool{}}, ending: []store.TermDue{{TenantID: "t", AppointmentID: "o1"}}, seen: map[string]bool{}}
-	s := New(st, &fakePub{log: &log}, nil)
+	s := New(st, nil)
 	if n := s.SweepOnce(context.Background()); n != 1 {
 		t.Fatalf("announced %d, want 1", n)
 	}
-	if len(log) != 2 || log[0] != "publish:office_appointment.term_ending:o1" || log[1] != "record-ending:o1" {
-		t.Fatalf("order %v, want the term_ending event then its record", log)
+	if len(log) != 2 || log[0] != "event:office_appointment.term_ending:o1" || log[1] != "record-ending:o1" {
+		t.Fatalf("log %v, want the term_ending event (with its lead) written with its record", log)
 	}
 	if n := s.SweepOnce(context.Background()); n != 0 {
 		t.Fatalf("repeated: %d", n)
-	}
-
-	var log2 []string
-	st2 := &endingStore{fakeStore: fakeStore{log: &log2, noted: map[string]bool{}}, ending: []store.TermDue{{TenantID: "t", AppointmentID: "o2"}}, seen: map[string]bool{}}
-	if n := New(st2, &fakePub{log: &log2, err: errors.New("broker down")}, nil).SweepOnce(context.Background()); n != 0 || len(log2) != 0 {
-		t.Fatalf("a failed publish was recorded: n=%d %v", n, log2)
 	}
 }

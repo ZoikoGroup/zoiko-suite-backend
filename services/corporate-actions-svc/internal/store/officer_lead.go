@@ -203,6 +203,9 @@ func (s *PgStore) RecordTermEndingNotice(ctx context.Context, d TermDue, now tim
 		"term_end": a.TermEnd, "basis": "SCHEDULED_TERM_END", "lead_days": lead, "lead_source": "PROFILE"}); err != nil {
 		return false, err
 	}
+	if err := s.flushEvents(ctx, tx, a); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}

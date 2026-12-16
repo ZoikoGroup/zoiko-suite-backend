@@ -8,13 +8,16 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"zoiko.io/corporate-actions-svc/internal/domain"
 	"zoiko.io/corporate-actions-svc/internal/store"
 )
 
 type officerFixture struct {
-	s   *store.PgStore
-	ctx context.Context
+	s    *store.PgStore
+	ctx  context.Context
+	pool *pgxpool.Pool
 }
 
 func newOfficerFixture(t *testing.T) *officerFixture {
@@ -32,7 +35,7 @@ func newOfficerFixture(t *testing.T) *officerFixture {
 			t.Fatalf("apply migration %s: %v", m, err)
 		}
 	}
-	return &officerFixture{s: store.NewPgStore(pool), ctx: tenantCtx("tenant-a")}
+	return &officerFixture{s: store.NewPgStore(pool), ctx: tenantCtx("tenant-a"), pool: pool}
 }
 
 func (f *officerFixture) propose(t *testing.T, person string, cat domain.OfficeCategory, title, start, end string) *domain.OfficerAppointment {

@@ -16,6 +16,10 @@ type Config struct {
 	// BoardResolutionsURL is board-resolutions-svc, used to verify that a
 	// resolution_id attached to a corporate action exists and is PASSED.
 	BoardResolutionsURL string
+	// DocumentVaultURL and RetentionRegistryURL are document-vault-svc and retention-registry-svc, used by the document and
+	// legal-hold checks on corporate records. They have NO default: unset, the checks read NOT_CHECKED (NOT_CONFIGURED).
+	DocumentVaultURL     string
+	RetentionRegistryURL string
 
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
@@ -44,6 +48,8 @@ func Load() (*Config, error) {
 		JurisdictionRulesURL: getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
 		EvidenceReqURL:       getEnvOrDefault("EVIDENCE_REQ_URL", "http://evidence-requirements-svc:8130"),
 		BoardResolutionsURL:  getEnvOrDefault("BOARD_RESOLUTIONS_URL", "http://board-resolutions-svc:8122"),
+		DocumentVaultURL:     os.Getenv("DOCUMENT_VAULT_URL"),
+		RetentionRegistryURL: os.Getenv("RETENTION_REGISTRY_URL"),
 
 		AuthzMTLSEnabled:         getEnvOrDefault("AUTHZ_MTLS_ENABLED", "false") == "true",
 		AuthzMTLSURL:             getEnvOrDefault("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),

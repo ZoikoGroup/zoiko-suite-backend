@@ -61,6 +61,9 @@ func (s *PgStore) DeclareBeneficialOwner(ctx context.Context, b *domain.Benefici
 	if err != nil {
 		return fmt.Errorf("insert beneficial owner: %w", err)
 	}
+	if err := s.flushEvents(ctx, tx, b); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -145,7 +148,13 @@ func (s *PgStore) boTransition(ctx context.Context, id string, from []domain.Ben
 	if err != nil {
 		return nil, err
 	}
-	return out, tx.Commit(ctx)
+	if err := s.flushEvents(ctx, tx, out); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ConfirmBeneficialOwner needs an evidence reference and a principal other than the one who declared it.

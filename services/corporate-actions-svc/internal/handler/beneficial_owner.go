@@ -71,11 +71,11 @@ func (h *BeneficialOwnerHandler) Declare(w http.ResponseWriter, r *http.Request)
 	b := &domain.BeneficialOwner{LegalEntityID: req.LegalEntityID, OwnerType: req.OwnerType, OwnerName: strings.TrimSpace(req.OwnerName),
 		SourceHolderID: req.SourceHolderID, OwnershipPercentage: req.OwnershipPercentage, ControlType: req.ControlType,
 		Basis: req.Basis, DeclaredBy: principalID}
-	if err := h.owners.DeclareBeneficialOwner(r.Context(), b); err != nil {
+	ctx := announce(r.Context(), r, principalID, "beneficial_owner.declared", pickBeneficialOwner)
+	if err := h.owners.DeclareBeneficialOwner(ctx, b); err != nil {
 		h.boErr(w, err, "failed to declare beneficial owner")
 		return
 	}
-	h.emit(r, "beneficial_owner.declared", b.UboID, b.LegalEntityID, principalID, b)
 	writeJSON(w, http.StatusCreated, b)
 }
 
@@ -125,12 +125,12 @@ func (h *BeneficialOwnerHandler) Confirm(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	b, err := h.owners.ConfirmBeneficialOwner(r.Context(), cur.UboID, principalID, strings.TrimSpace(req.EvidenceRef))
+	ctx := announce(r.Context(), r, principalID, "beneficial_owner.confirmed", pickBeneficialOwner)
+	b, err := h.owners.ConfirmBeneficialOwner(ctx, cur.UboID, principalID, strings.TrimSpace(req.EvidenceRef))
 	if err != nil {
 		h.boErr(w, err, "failed to confirm beneficial owner")
 		return
 	}
-	h.emit(r, "beneficial_owner.confirmed", b.UboID, b.LegalEntityID, principalID, b)
 	writeJSON(w, http.StatusOK, b)
 }
 
@@ -155,12 +155,12 @@ func (h *BeneficialOwnerHandler) Cease(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	b, err := h.owners.CeaseBeneficialOwner(r.Context(), cur.UboID, principalID, req.CeasedOn, strings.TrimSpace(req.Reason))
+	ctx := announce(r.Context(), r, principalID, "beneficial_owner.ceased", pickBeneficialOwner)
+	b, err := h.owners.CeaseBeneficialOwner(ctx, cur.UboID, principalID, req.CeasedOn, strings.TrimSpace(req.Reason))
 	if err != nil {
 		h.boErr(w, err, "failed to cease beneficial owner")
 		return
 	}
-	h.emit(r, "beneficial_owner.ceased", b.UboID, b.LegalEntityID, principalID, b)
 	writeJSON(w, http.StatusOK, b)
 }
 

@@ -35,7 +35,7 @@ func (f *fakeOwners) ConfirmBeneficialOwner(_ context.Context, _, _, _ string) (
 }
 
 func boRouter(fo *fakeOwners, az *recordingAuthz) http.Handler {
-	base := New(newStubStore(), &stubPublisher{}, az, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop())
+	base := New(newStubStore(), az, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop())
 	r := chi.NewRouter()
 	RegisterBeneficialOwnerRoutes(r, NewBeneficialOwner(NewShareRegister(base, &fakeShares{}), fo))
 	return r

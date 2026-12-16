@@ -1,20 +1,33 @@
+// Package events defines this service's event envelope and delivers it to Kafka.
+//
+// Events are NOT published from the request path. The store builds the
+// envelope (NewEvent) and writes it to the transactional outbox
+// (internal/outbox) in the same transaction as the state change; the outbox
+// Relay calls PublishOutbox to deliver it, retrying on failure. The previous
+// publish after commit ignored the broker's answer, so an outage silently lost
+// the only notice of a committed change.
 package events
 
 import (
 	"context"
-	"encoding/json"
+	"fmt"
 	"time"
 
-	"github.com/google/uuid"
 	kafka "github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 )
+
+// SourceService is the source_service stamped on every event.
+const SourceService = "corporate-actions-svc"
 
 // Event is this platform's event contract (Doc 03 §19): every published
 // event must carry event name, event version, timestamp, tenant ID, legal
 // entity ID, jurisdiction context, actor ID, correlation ID, source
 // service, and payload schema version. Jurisdiction is correctly omitted:
-// domain.CorporateAction has no jurisdiction field to source it from.
+// the records this service holds carry no jurisdiction field to source it from.
+//
+// The envelope is unchanged from the fire-and-forget publisher; action_id
+// remains the aggregate id (the Kafka key) whatever the aggregate is.
 type Event struct {
 	EventID       string      `json:"event_id"`
 	EventType     string      `json:"event_type"`
@@ -42,9 +55,24 @@ type PublishParams struct {
 	Payload       interface{}
 }
 
-// Publisher is the interface for emitting domain events.
-type Publisher interface {
-	Publish(ctx context.Context, params PublishParams) error
+// NewEvent builds the envelope for one event. eventID must be unique per
+// event; the outbox row id is used, so the id is stable across delivery
+// retries (a fresh id per attempt would defeat consumer de-duplication).
+func NewEvent(eventID string, p PublishParams) Event {
+	return Event{
+		EventID:       eventID,
+		EventType:     p.EventType,
+		EventVersion:  "1.0",
+		SchemaVersion: "1.0",
+		SourceService: SourceService,
+		ActionID:      p.ActionID,
+		TenantID:      p.TenantID,
+		LegalEntityID: p.LegalEntityID,
+		ActorID:       p.ActorID,
+		CorrelationID: p.CorrelationID,
+		OccurredAt:    time.Now().UTC(),
+		Payload:       p.Payload,
+	}
 }
 
 // MessageWriter is the one method KafkaPublisher needs from *kafka.Writer.
@@ -54,6 +82,7 @@ type MessageWriter interface {
 	WriteMessages(ctx context.Context, msgs ...kafka.Message) error
 }
 
+// KafkaPublisher delivers outbox rows to a Kafka topic.
 type KafkaPublisher struct {
 	writer MessageWriter
 	topic  string
@@ -71,38 +100,26 @@ func NewKafkaPublisher(brokers []string, topic string, logger *zap.Logger) *Kafk
 }
 
 // NewKafkaPublisherWithWriter is NewKafkaPublisher but with a
-// caller-supplied MessageWriter — used by tests to substitute a fake.
+// caller-supplied MessageWriter, used by tests to substitute a fake.
 func NewKafkaPublisherWithWriter(writer MessageWriter, topic string, logger *zap.Logger) *KafkaPublisher {
 	return &KafkaPublisher{writer: writer, topic: topic, logger: logger}
 }
 
-func (p *KafkaPublisher) Publish(ctx context.Context, params PublishParams) error {
-	evt := Event{
-		// A fresh UUID per publish, not a deterministic string — see
-		// docs/architecture/known-gaps.md's event_id collision writeup.
-		EventID:       "evt-" + uuid.New().String(),
-		EventType:     params.EventType,
-		EventVersion:  "1.0",
-		SchemaVersion: "1.0",
-		SourceService: "corporate-actions-svc",
-		ActionID:      params.ActionID,
-		TenantID:      params.TenantID,
-		LegalEntityID: params.LegalEntityID,
-		ActorID:       params.ActorID,
-		CorrelationID: params.CorrelationID,
-		OccurredAt:    time.Now().UTC(),
-		Payload:       params.Payload,
-	}
-	data, err := json.Marshal(evt)
-	if err != nil {
-		return err
-	}
-	err = p.writer.WriteMessages(ctx, kafka.Message{
-		Key:   []byte(params.ActionID),
-		Value: data,
+// PublishOutbox publishes one already-built envelope, keyed by the aggregate
+// id as before. The stable outbox event id travels as the X-Event-ID header
+// across every retry so consumers can de-duplicate at-least-once delivery.
+// A failure is RETURNED (the relay keeps the row and retries); it is never
+// swallowed.
+func (p *KafkaPublisher) PublishOutbox(ctx context.Context, outboxEventID, aggregateID string, payload []byte) error {
+	err := p.writer.WriteMessages(ctx, kafka.Message{
+		Key:     []byte(aggregateID),
+		Value:   payload,
+		Headers: []kafka.Header{{Key: "X-Event-ID", Value: []byte(outboxEventID)}},
 	})
 	if err != nil {
-		p.logger.Warn("kafka publish failed — event dropped", zap.String("event_type", params.EventType), zap.Error(err))
+		p.logger.Warn("outbox kafka write failed",
+			zap.String("outbox_event_id", outboxEventID), zap.String("topic", p.topic), zap.Error(err))
+		return fmt.Errorf("kafka write: %w", err)
 	}
 	return nil
 }

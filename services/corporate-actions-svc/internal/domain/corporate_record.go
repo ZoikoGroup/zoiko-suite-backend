@@ -98,16 +98,39 @@ type CorporateRecord struct {
 	SupersededRecordedAt *time.Time             `json:"superseded_recorded_at,omitempty"`
 	CreatedAt            time.Time              `json:"created_at"`
 	UpdatedAt            time.Time              `json:"updated_at"`
-	// What was not checked: the entity identity belongs to ORG-03 and is not verified here, the document is not
-	// fetched from a vault, and no legal hold service is consulted.
-	EntityIdentity string `json:"entity_identity"`
-	DocumentCheck  string `json:"document_check"`
-	LegalHold      string `json:"legal_hold"`
+	// What was checked, and against whom. The entity identity belongs to ORG-03 and is not verified here
+	// (UNVERIFIED). document_check is the latest answer of document-vault-svc and legal_hold the latest of
+	// retention-registry-svc, each NOT_CHECKED (with its reason) until a check has been made, and never inferred.
+	EntityIdentity     string     `json:"entity_identity"`
+	DocumentCheck      string     `json:"document_check"`
+	DocumentReason     string     `json:"document_check_reason,omitempty"`
+	DocumentCheckedAt  *time.Time `json:"document_checked_at,omitempty"`
+	LegalHold          string     `json:"legal_hold"`
+	LegalHoldReason    string     `json:"legal_hold_reason,omitempty"`
+	LegalHoldCheckedAt *time.Time `json:"legal_hold_checked_at,omitempty"`
 }
 
-// Mark fills the unverified-input markers.
+// Mark fills the unverified-input markers a record is born with; the document and legal-hold checks replace theirs when
+// one has been made (see ApplyChecks).
 func (r *CorporateRecord) Mark() {
-	r.EntityIdentity, r.DocumentCheck, r.LegalHold = "UNVERIFIED", "NOT_CHECKED", "NOT_CHECKED"
+	r.EntityIdentity, r.DocumentCheck, r.LegalHold = "UNVERIFIED", CheckNotChecked, CheckNotChecked
+}
+
+// CheckSummary is the latest answer of one kind of check, as the store reads it.
+type CheckSummary struct {
+	Result    string    `json:"result"`
+	Reason    string    `json:"reason"`
+	CheckedAt time.Time `json:"checked_at"`
+}
+
+// ApplyChecks sets the document and legal-hold markers from the latest recorded checks (nil = none made yet).
+func (r *CorporateRecord) ApplyChecks(document, hold *CheckSummary) {
+	if document != nil {
+		r.DocumentCheck, r.DocumentReason, r.DocumentCheckedAt = document.Result, document.Reason, &document.CheckedAt
+	}
+	if hold != nil {
+		r.LegalHold, r.LegalHoldReason, r.LegalHoldCheckedAt = hold.Result, hold.Reason, &hold.CheckedAt
+	}
 }
 
 type RecordEvent struct {
@@ -137,17 +160,22 @@ type RecordDetail struct {
 	Record  CorporateRecord `json:"record"`
 	Events  []RecordEvent   `json:"events"`
 	Filings []RecordFiling  `json:"filings"`
+	// Checks is every check that was run against the record, oldest first: what was asked and what the owning service said.
+	Checks []RecordCheck `json:"checks"`
 	// RegistryAdapter says no registry adapter is connected: filings are recorded receipts, not verified.
 	RegistryAdapter string `json:"registry_adapter"`
 }
 
 // DigestCheck is the result of comparing a supplied digest with the stored one. The document itself is never read.
 type DigestCheck struct {
-	RecordID       string `json:"record_id"`
-	Result         string `json:"result"` // MATCH, MISMATCH or NO_DIGEST_STORED
-	DocumentCheck  string `json:"document_check"`
-	StoredDigest   string `json:"stored_digest,omitempty"`
-	SuppliedDigest string `json:"supplied_digest"`
+	RecordID string `json:"record_id"`
+	Result   string `json:"result"` // MATCH, MISMATCH or NO_DIGEST_STORED
+	// DocumentCheck is the vault comparison made now: VERIFIED, MISMATCH, NOT_FOUND or NOT_CHECKED (with the reason).
+	DocumentCheck       string `json:"document_check"`
+	DocumentCheckReason string `json:"document_check_reason,omitempty"`
+	VaultContentHash    string `json:"vault_content_hash,omitempty"`
+	StoredDigest        string `json:"stored_digest,omitempty"`
+	SuppliedDigest      string `json:"supplied_digest"`
 }
 
 var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)

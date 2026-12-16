@@ -120,6 +120,9 @@ func (s *PgStore) CreateShareClass(ctx context.Context, c *domain.ShareClass) er
 		}
 		return fmt.Errorf("insert share class: %w", err)
 	}
+	if err := s.flushEvents(ctx, tx, c); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -189,6 +192,9 @@ func (s *PgStore) CreateShareTransaction(ctx context.Context, t *domain.ShareTra
 	if err := insertShareTxn(ctx, tx, t); err != nil {
 		return err
 	}
+	if err := s.flushEvents(ctx, tx, t); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -226,6 +232,11 @@ func (s *PgStore) GetShareTransaction(ctx context.Context, id string) (*domain.S
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	return getShareTxnTx(ctx, tx, id)
+}
+
+// getShareTxnTx reads one share transaction inside the caller's transaction, so a mutation can announce the state it just wrote.
+func getShareTxnTx(ctx context.Context, tx pgx.Tx, id string) (*domain.ShareTransaction, error) {
 	t, err := scanShareTxn(tx.QueryRow(ctx, `SELECT `+shareTxnColumns+` FROM share_transactions
 		WHERE txn_id = $1 AND tenant_id = $2`, id, middleware.GetTenantID(ctx)))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -301,10 +312,17 @@ func (s *PgStore) ApproveShareTransaction(ctx context.Context, id, principalID s
 		updated_at = now() WHERE txn_id = $1 AND tenant_id = $2`, id, middleware.GetTenantID(ctx), principalID); err != nil {
 		return nil, err
 	}
+	out, err := getShareTxnTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, out); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetShareTransaction(ctx, id)
+	return out, nil
 }
 
 // loadCounted returns the transactions that currently affect one class's positions.
@@ -380,10 +398,26 @@ func (s *PgStore) EffectShareTransaction(ctx context.Context, id, principalID st
 		updated_at = now() WHERE txn_id = $1 AND tenant_id = $2`, id, middleware.GetTenantID(ctx), principalID); err != nil {
 		return nil, err
 	}
+	out, err := getShareTxnTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, out); err != nil {
+		return nil, err
+	}
+	// Certified snapshots this transaction has just made out of date are announced with it, in the same
+	// transaction: a snapshot is immutable, so it is not changed, but it is no longer current (spec T08).
+	snaps, err := listSnapshotsTx(ctx, tx, out.LegalEntityID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, StaleSnapshots{Txn: out, Snapshots: staleSince(snaps, out)}); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetShareTransaction(ctx, id)
+	return out, nil
 }
 
 func (s *PgStore) RegisterShareTransaction(ctx context.Context, id, principalID, registerRef string) (*domain.ShareTransaction, error) {
@@ -404,10 +438,17 @@ func (s *PgStore) RegisterShareTransaction(ctx context.Context, id, principalID,
 		id, middleware.GetTenantID(ctx), principalID, registerRef); err != nil {
 		return nil, err
 	}
+	out, err := getShareTxnTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, out); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetShareTransaction(ctx, id)
+	return out, nil
 }
 
 // ReverseShareTransaction files a correction: a new PROPOSED transaction that, once approved and effective,
@@ -435,6 +476,9 @@ func (s *PgStore) ReverseShareTransaction(ctx context.Context, id, principalID, 
 		ReversalReason: reason, CreatedBy: principalID,
 	}
 	if err := insertShareTxn(ctx, tx, rev); err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, rev); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -518,10 +562,13 @@ func (s *PgStore) CertifySnapshot(ctx context.Context, legalEntityID, asOf, prin
 		snap.SnapshotID, snap.TenantID, legalEntityID, asOf, body, hash, principalID).Scan(&snap.CertifiedAt); err != nil {
 		return nil, fmt.Errorf("insert ownership snapshot: %w", err)
 	}
+	snap.Current = true // certified just now from the register as it stands
+	if err := s.flushEvents(ctx, tx, snap); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	snap.Current = true // certified just now from the register as it stands
 	return snap, nil
 }
 
@@ -586,6 +633,11 @@ func (s *PgStore) ListSnapshots(ctx context.Context, legalEntityID string) ([]do
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	return listSnapshotsTx(ctx, tx, legalEntityID)
+}
+
+// listSnapshotsTx lists certified snapshots with their currency marked, inside the caller's transaction.
+func listSnapshotsTx(ctx context.Context, tx pgx.Tx, legalEntityID string) ([]domain.OwnershipSnapshot, error) {
 	rows, err := tx.Query(ctx, `SELECT `+snapshotColumns+` FROM ownership_snapshots
 		WHERE tenant_id = $1 AND ($2 = '' OR legal_entity_id = $2) ORDER BY as_of DESC, certified_at DESC LIMIT 200`,
 		middleware.GetTenantID(ctx), legalEntityID)
@@ -613,4 +665,24 @@ func (s *PgStore) ListSnapshots(ctx context.Context, legalEntityID string) ([]do
 		out = append(out, *p)
 	}
 	return out, nil
+}
+
+// StaleSnapshots is what EffectShareTransaction offers the event builders besides the transaction itself: the
+// certified snapshots that taking it into effect made out of date.
+type StaleSnapshots struct {
+	Txn       *domain.ShareTransaction
+	Snapshots []domain.OwnershipSnapshot
+}
+
+// staleSince keeps the snapshots a transaction made stale: not current, and dated on or after its effective date.
+// A snapshot that is stale for another reason (an earlier date) is not this transaction's doing.
+func staleSince(snaps []domain.OwnershipSnapshot, t *domain.ShareTransaction) []domain.OwnershipSnapshot {
+	var out []domain.OwnershipSnapshot
+	for _, sn := range snaps {
+		if sn.Current || sn.AsOf < t.EffectiveDate {
+			continue
+		}
+		out = append(out, sn)
+	}
+	return out
 }

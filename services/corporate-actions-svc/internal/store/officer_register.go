@@ -103,6 +103,9 @@ func (s *PgStore) ProposeAppointment(ctx context.Context, a *domain.OfficerAppoi
 	if err != nil {
 		return err
 	}
+	if err := s.flushEvents(ctx, tx, got); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -116,6 +119,11 @@ func (s *PgStore) GetAppointment(ctx context.Context, id string) (*domain.Office
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	return getAppointmentTx(ctx, tx, id)
+}
+
+// getAppointmentTx reads one appointment inside the caller's transaction, so a mutation can announce the state it just wrote.
+func getAppointmentTx(ctx context.Context, tx pgx.Tx, id string) (*domain.OfficerAppointment, error) {
 	a, err := scanOfficer(tx.QueryRow(ctx, `SELECT `+officerColumns+` FROM officer_appointments
 		WHERE appointment_id = $1 AND tenant_id = $2`, id, middleware.GetTenantID(ctx)))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -216,10 +224,17 @@ func (s *PgStore) ApproveAppointment(ctx context.Context, id, principalID, resol
 	if err := officerEvent(ctx, tx, id, "APPROVED", principalID, map[string]interface{}{"resolution_id": resolutionID}); err != nil {
 		return nil, err
 	}
+	out, err := getAppointmentTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, out); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetAppointment(ctx, id)
+	return out, nil
 }
 
 // RecordAppointment records the appointment as made. Concurrent appointments in one legal entity are serialised so
@@ -271,10 +286,17 @@ func (s *PgStore) RecordAppointment(ctx context.Context, id, principalID, consen
 		"consent_ref": consentRef, "resolution_id": a.ResolutionID, "term_start": a.TermStart}); err != nil {
 		return nil, err
 	}
+	out, err := getAppointmentTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, out); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetAppointment(ctx, id)
+	return out, nil
 }
 
 // endOffice records how an office ended. The tenure stays: only the end date and its basis are added.
@@ -305,10 +327,17 @@ func (s *PgStore) endOffice(ctx context.Context, id, principalID, date, basis, n
 		"ended_on": date, "reason": reason, "resolution_id": resolutionID, "evidence_ref": evidenceRef}); err != nil {
 		return nil, err
 	}
+	out, err := getAppointmentTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, out); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetAppointment(ctx, id)
+	return out, nil
 }
 
 func (s *PgStore) RecordResignation(ctx context.Context, id, principalID string, req domain.RecordResignationRequest) (*domain.OfficerAppointment, error) {
@@ -352,6 +381,9 @@ func (s *PgStore) RecordFiling(ctx context.Context, id, principalID string, req 
 	}
 	if err := officerEvent(ctx, tx, id, "FILING_RECORDED", principalID, map[string]interface{}{
 		"filing_type": f.FilingType, "receipt_ref": f.ReceiptRef, "filed_on": f.FiledOn}); err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, f); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,8 +13,6 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/corporate-actions-svc/internal/domain"
-	"zoiko.io/corporate-actions-svc/internal/events"
-	"zoiko.io/corporate-actions-svc/internal/middleware"
 	"zoiko.io/corporate-actions-svc/internal/store"
 )
 
@@ -82,13 +81,6 @@ func (h *ShareRegisterHandler) shareErr(w http.ResponseWriter, err error, what s
 	}
 }
 
-func (h *ShareRegisterHandler) emit(r *http.Request, eventType, id, entityID, principalID string, payload interface{}) {
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: eventType, ActionID: id, TenantID: middleware.GetTenantID(r.Context()),
-		LegalEntityID: entityID, ActorID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: payload,
-	})
-}
-
 // authorize requires a principal and the named action for the legal entity.
 func (h *ShareRegisterHandler) authorize(w http.ResponseWriter, r *http.Request, entityID, action string) (string, bool) {
 	principalID, ok := h.requirePrincipal(w, r)
@@ -132,11 +124,11 @@ func (h *ShareRegisterHandler) CreateShareClass(w http.ResponseWriter, r *http.R
 		NominalValue: req.NominalValue, Currency: req.Currency, AuthorizedQuantity: req.AuthorizedQuantity,
 		VotingRights: req.VotingRights == nil || *req.VotingRights, CreatedBy: principalID,
 	}
-	if err := h.shares.CreateShareClass(r.Context(), c); err != nil {
+	ctx := announce(r.Context(), r, principalID, "share_class.created", pickShareClass)
+	if err := h.shares.CreateShareClass(ctx, c); err != nil {
 		h.shareErr(w, err, "failed to create share class")
 		return
 	}
-	h.emit(r, "share_class.created", c.ShareClassID, c.LegalEntityID, principalID, c)
 	writeJSON(w, http.StatusCreated, c)
 }
 
@@ -197,11 +189,11 @@ func (h *ShareRegisterHandler) ProposeShareTransaction(w http.ResponseWriter, r 
 		ResolutionID: req.ResolutionID, ConsiderationRef: req.ConsiderationRef, InstrumentRef: req.InstrumentRef,
 		CreatedBy: principalID,
 	}
-	if err := h.shares.CreateShareTransaction(r.Context(), t); err != nil {
+	ctx := announce(r.Context(), r, principalID, "share_transaction.proposed", pickShareTxn)
+	if err := h.shares.CreateShareTransaction(ctx, t); err != nil {
 		h.shareErr(w, err, "failed to propose share transaction")
 		return
 	}
-	h.emit(r, "share_transaction.proposed", t.TxnID, t.LegalEntityID, principalID, t)
 	writeJSON(w, http.StatusCreated, t)
 }
 
@@ -247,7 +239,7 @@ func (h *ShareRegisterHandler) ListShareTransactions(w http.ResponseWriter, r *h
 
 // step runs one lifecycle step: load the transaction, authorise against its legal entity, run it, and publish.
 func (h *ShareRegisterHandler) step(w http.ResponseWriter, r *http.Request, action, eventType, failMsg string,
-	run func(id, principalID string) (*domain.ShareTransaction, error)) {
+	run func(ctx context.Context, id, principalID string) (*domain.ShareTransaction, error)) {
 	id := chi.URLParam(r, "id")
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
@@ -262,21 +254,22 @@ func (h *ShareRegisterHandler) step(w http.ResponseWriter, r *http.Request, acti
 		h.writeAuthzErr(w, err)
 		return
 	}
-	t, err := run(id, principalID)
+	ctx := r.Context()
+	if eventType != "" {
+		ctx = announce(ctx, r, principalID, eventType, pickShareTxn)
+	}
+	t, err := run(ctx, id, principalID)
 	if err != nil {
 		h.shareErr(w, err, failMsg)
 		return
-	}
-	if eventType != "" {
-		h.emit(r, eventType, t.TxnID, t.LegalEntityID, principalID, t)
 	}
 	writeJSON(w, http.StatusOK, t)
 }
 
 func (h *ShareRegisterHandler) ApproveShareTransaction(w http.ResponseWriter, r *http.Request) {
 	h.step(w, r, actionShareTxnApprove, "share_transaction.approved", "failed to approve share transaction",
-		func(id, p string) (*domain.ShareTransaction, error) {
-			return h.shares.ApproveShareTransaction(r.Context(), id, p)
+		func(ctx context.Context, id, p string) (*domain.ShareTransaction, error) {
+			return h.shares.ApproveShareTransaction(ctx, id, p)
 		})
 }
 
@@ -296,40 +289,35 @@ func (h *ShareRegisterHandler) EffectShareTransaction(w http.ResponseWriter, r *
 		h.writeAuthzErr(w, err)
 		return
 	}
-	t, err := h.shares.EffectShareTransaction(r.Context(), id, principalID)
+	// The event is named for what took effect, which is known only from the committed transaction. The snapshots it
+	// made stale are worked out in the same transaction and announced with it.
+	corr := r.Header.Get("X-Correlation-ID")
+	ctx := store.WithEvents(r.Context(), func(t *domain.ShareTransaction) []store.EventDraft {
+		eventType := map[domain.ShareTxnType]string{
+			domain.ShareTxnIssue: "shares.issued", domain.ShareTxnTransfer: "shares.transferred", domain.ShareTxnCancel: "shares.cancelled",
+		}[t.TxnType]
+		if t.ReversesTxnID != "" {
+			eventType = "share_transaction.reversed"
+		}
+		return []store.EventDraft{{EventType: eventType, AggregateID: t.TxnID, LegalEntityID: t.LegalEntityID,
+			ActorID: principalID, CorrelationID: corr, Payload: t}}
+	})
+	ctx = store.WithEvents(ctx, func(st store.StaleSnapshots) []store.EventDraft {
+		var drafts []store.EventDraft
+		for _, sn := range st.Snapshots {
+			drafts = append(drafts, store.EventDraft{EventType: "ownership_snapshot.invalidated", AggregateID: sn.SnapshotID,
+				LegalEntityID: sn.LegalEntityID, ActorID: principalID, CorrelationID: corr, Payload: map[string]interface{}{
+					"snapshot_id": sn.SnapshotID, "as_of": sn.AsOf, "caused_by_txn_id": st.Txn.TxnID, "drift": sn.Drift,
+				}})
+		}
+		return drafts
+	})
+	t, err := h.shares.EffectShareTransaction(ctx, id, principalID)
 	if err != nil {
 		h.shareErr(w, err, "failed to take share transaction into effect")
 		return
 	}
-	eventType := map[domain.ShareTxnType]string{
-		domain.ShareTxnIssue: "shares.issued", domain.ShareTxnTransfer: "shares.transferred", domain.ShareTxnCancel: "shares.cancelled",
-	}[t.TxnType]
-	if t.ReversesTxnID != "" {
-		eventType = "share_transaction.reversed"
-	}
-	h.emit(r, eventType, t.TxnID, t.LegalEntityID, principalID, t)
-	h.announceStaleSnapshots(r, t, principalID)
 	writeJSON(w, http.StatusOK, t)
-}
-
-// announceStaleSnapshots tells consumers which certified snapshots a transaction has just made out of date. A
-// snapshot is immutable, so it is not changed; it is no longer current, and anything that relied on it must be
-// certified again (spec T08). It is best effort: the transaction has already taken effect, and the same fact is
-// visible on every read of the snapshot.
-func (h *ShareRegisterHandler) announceStaleSnapshots(r *http.Request, t *domain.ShareTransaction, principalID string) {
-	snaps, err := h.shares.ListSnapshots(r.Context(), t.LegalEntityID)
-	if err != nil {
-		h.logger.Warn("could not check certified snapshots after a share transaction took effect", zap.Error(err))
-		return
-	}
-	for _, sn := range snaps {
-		if sn.Current || sn.AsOf < t.EffectiveDate {
-			continue
-		}
-		h.emit(r, "ownership_snapshot.invalidated", sn.SnapshotID, sn.LegalEntityID, principalID, map[string]interface{}{
-			"snapshot_id": sn.SnapshotID, "as_of": sn.AsOf, "caused_by_txn_id": t.TxnID, "drift": sn.Drift,
-		})
-	}
 }
 
 func (h *ShareRegisterHandler) RegisterShareTransaction(w http.ResponseWriter, r *http.Request) {
@@ -342,8 +330,8 @@ func (h *ShareRegisterHandler) RegisterShareTransaction(w http.ResponseWriter, r
 		return
 	}
 	h.step(w, r, actionShareTxnRegister, "share_transaction.registered", "failed to register share transaction",
-		func(id, p string) (*domain.ShareTransaction, error) {
-			return h.shares.RegisterShareTransaction(r.Context(), id, p, strings.TrimSpace(req.RegisterRef))
+		func(ctx context.Context, id, p string) (*domain.ShareTransaction, error) {
+			return h.shares.RegisterShareTransaction(ctx, id, p, strings.TrimSpace(req.RegisterRef))
 		})
 }
 
@@ -370,12 +358,12 @@ func (h *ShareRegisterHandler) ReverseShareTransaction(w http.ResponseWriter, r 
 		h.writeAuthzErr(w, err)
 		return
 	}
-	rev, err := h.shares.ReverseShareTransaction(r.Context(), id, principalID, strings.TrimSpace(req.Reason))
+	ctx := announce(r.Context(), r, principalID, "share_transaction.reversal_proposed", pickShareTxn)
+	rev, err := h.shares.ReverseShareTransaction(ctx, id, principalID, strings.TrimSpace(req.Reason))
 	if err != nil {
 		h.shareErr(w, err, "failed to file the reversal")
 		return
 	}
-	h.emit(r, "share_transaction.reversal_proposed", rev.TxnID, rev.LegalEntityID, principalID, rev)
 	writeJSON(w, http.StatusCreated, rev)
 }
 
@@ -474,12 +462,12 @@ func (h *ShareRegisterHandler) CertifySnapshot(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	snap, err := h.shares.CertifySnapshot(r.Context(), req.LegalEntityID, req.AsOf, principalID)
+	ctx := announce(r.Context(), r, principalID, "ownership_snapshot.certified", pickSnapshot)
+	snap, err := h.shares.CertifySnapshot(ctx, req.LegalEntityID, req.AsOf, principalID)
 	if err != nil {
 		h.shareErr(w, err, "failed to certify the ownership snapshot")
 		return
 	}
-	h.emit(r, "ownership_snapshot.certified", snap.SnapshotID, snap.LegalEntityID, principalID, snap)
 	writeJSON(w, http.StatusCreated, snap)
 }
 

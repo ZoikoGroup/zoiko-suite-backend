@@ -9,8 +9,6 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/corporate-actions-svc/internal/domain"
-	"zoiko.io/corporate-actions-svc/internal/events"
-	"zoiko.io/corporate-actions-svc/internal/middleware"
 	"zoiko.io/corporate-actions-svc/internal/store"
 )
 
@@ -66,13 +64,6 @@ func (h *OfficerRegisterHandler) officerErr(w http.ResponseWriter, err error, wh
 	}
 }
 
-func (h *OfficerRegisterHandler) emit(r *http.Request, eventType, id, entityID, principalID string, payload interface{}) {
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: eventType, ActionID: id, TenantID: middleware.GetTenantID(r.Context()),
-		LegalEntityID: entityID, ActorID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: payload,
-	})
-}
-
 func (h *OfficerRegisterHandler) authorize(w http.ResponseWriter, r *http.Request, entityID, action string) (string, bool) {
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
@@ -124,11 +115,11 @@ func (h *OfficerRegisterHandler) ProposeAppointment(w http.ResponseWriter, r *ht
 		OfficeTitle: req.OfficeTitle, TermStart: req.TermStart, TermEnd: req.TermEnd, ResolutionID: req.ResolutionID,
 		CreatedBy: principalID,
 	}
-	if err := h.officers.ProposeAppointment(r.Context(), a); err != nil {
+	ctx := announce(r.Context(), r, principalID, "office_appointment.proposed", pickAppointment)
+	if err := h.officers.ProposeAppointment(ctx, a); err != nil {
 		h.officerErr(w, err, "failed to propose the appointment")
 		return
 	}
-	h.emit(r, "office_appointment.proposed", a.AppointmentID, a.LegalEntityID, principalID, a)
 	writeJSON(w, http.StatusCreated, a)
 }
 
@@ -149,12 +140,12 @@ func (h *OfficerRegisterHandler) ApproveAppointment(w http.ResponseWriter, r *ht
 	if basis != "" && !h.verifyResolution(w, r, principalID, basis, existing.LegalEntityID) {
 		return
 	}
-	a, err := h.officers.ApproveAppointment(r.Context(), existing.AppointmentID, principalID, req.ResolutionID)
+	ctx := announce(r.Context(), r, principalID, "office_appointment.approved", pickAppointment)
+	a, err := h.officers.ApproveAppointment(ctx, existing.AppointmentID, principalID, req.ResolutionID)
 	if err != nil {
 		h.officerErr(w, err, "failed to approve the appointment")
 		return
 	}
-	h.emit(r, "office_appointment.approved", a.AppointmentID, a.LegalEntityID, principalID, a)
 	writeJSON(w, http.StatusOK, a)
 }
 
@@ -171,12 +162,12 @@ func (h *OfficerRegisterHandler) RecordAppointment(w http.ResponseWriter, r *htt
 	if !ok {
 		return
 	}
-	a, err := h.officers.RecordAppointment(r.Context(), existing.AppointmentID, principalID, req.ConsentRef)
+	ctx := announce(r.Context(), r, principalID, "office_appointment.recorded", pickAppointment)
+	a, err := h.officers.RecordAppointment(ctx, existing.AppointmentID, principalID, req.ConsentRef)
 	if err != nil {
 		h.officerErr(w, err, "failed to record the appointment")
 		return
 	}
-	h.emit(r, "office_appointment.recorded", a.AppointmentID, a.LegalEntityID, principalID, a)
 	writeJSON(w, http.StatusOK, a)
 }
 
@@ -193,12 +184,12 @@ func (h *OfficerRegisterHandler) RecordResignation(w http.ResponseWriter, r *htt
 	if !ok {
 		return
 	}
-	a, err := h.officers.RecordResignation(r.Context(), existing.AppointmentID, principalID, req)
+	ctx := announce(r.Context(), r, principalID, "officer.resigned", pickAppointment)
+	a, err := h.officers.RecordResignation(ctx, existing.AppointmentID, principalID, req)
 	if err != nil {
 		h.officerErr(w, err, "failed to record the resignation")
 		return
 	}
-	h.emit(r, "officer.resigned", a.AppointmentID, a.LegalEntityID, principalID, a)
 	writeJSON(w, http.StatusOK, a)
 }
 
@@ -218,12 +209,12 @@ func (h *OfficerRegisterHandler) RemoveOfficer(w http.ResponseWriter, r *http.Re
 	if !h.verifyResolution(w, r, principalID, req.ResolutionID, existing.LegalEntityID) {
 		return
 	}
-	a, err := h.officers.RemoveOfficer(r.Context(), existing.AppointmentID, principalID, req)
+	ctx := announce(r.Context(), r, principalID, "officer.removed", pickAppointment)
+	a, err := h.officers.RemoveOfficer(ctx, existing.AppointmentID, principalID, req)
 	if err != nil {
 		h.officerErr(w, err, "failed to record the removal")
 		return
 	}
-	h.emit(r, "officer.removed", a.AppointmentID, a.LegalEntityID, principalID, a)
 	writeJSON(w, http.StatusOK, a)
 }
 
@@ -240,12 +231,12 @@ func (h *OfficerRegisterHandler) RecordFiling(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	f, err := h.officers.RecordFiling(r.Context(), existing.AppointmentID, principalID, req)
+	ctx := announce(r.Context(), r, principalID, "office_filing.recorded", pickOfficerFiling(existing.LegalEntityID))
+	f, err := h.officers.RecordFiling(ctx, existing.AppointmentID, principalID, req)
 	if err != nil {
 		h.officerErr(w, err, "failed to record the filing")
 		return
 	}
-	h.emit(r, "office_filing.recorded", f.FilingID, existing.LegalEntityID, principalID, f)
 	writeJSON(w, http.StatusCreated, f)
 }
 

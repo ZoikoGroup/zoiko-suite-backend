@@ -24,14 +24,16 @@ func newRecordFixture(t *testing.T) *recordFixture {
 	t.Helper()
 	pool := openTestPool(t)
 	ctx := context.Background()
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS corporate_record_filings, corporate_record_events, corporate_records CASCADE; DROP FUNCTION IF EXISTS corporate_record_guard();`)
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS corporate_record_checks, corporate_record_filings, corporate_record_events, corporate_records CASCADE; DROP FUNCTION IF EXISTS corporate_record_guard();`)
 	_, filename, _, _ := runtime.Caller(0)
-	sql, err := os.ReadFile(filepath.Join(filepath.Dir(filename), "../../deployments/migrations/000009_corporate_record.up.sql"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, string(sql)); err != nil {
-		t.Fatalf("apply migration: %v", err)
+	for _, m := range []string{"000009_corporate_record.up.sql", "000011_corporate_record_checks.up.sql"} {
+		sql, err := os.ReadFile(filepath.Join(filepath.Dir(filename), "../../deployments/migrations", m))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, string(sql)); err != nil {
+			t.Fatalf("apply migration %s: %v", m, err)
+		}
 	}
 	return &recordFixture{pool: pool, s: store.NewPgStore(pool), ctx: tenantCtx("tenant-a")}
 }
@@ -222,5 +224,80 @@ func TestCorporateRecord_TenantIsolation(t *testing.T) {
 	}
 	if list, _ := f.s.ListRecordBook(tenantCtx("tenant-b"), domain.RecordFilter{LegalEntityID: "le-1"}, 50, 0); len(list) != 0 {
 		t.Fatalf("other tenant list: %+v", list)
+	}
+}
+
+func (f *recordFixture) check(t *testing.T, id, kind, result, reason, trigger string) *domain.RecordCheck {
+	t.Helper()
+	c := &domain.RecordCheck{RecordID: id, Kind: kind, Result: result, Reason: reason, Trigger: trigger, CheckedBy: "maker",
+		Detail: map[string]interface{}{"k": "v"}}
+	if err := f.s.RecordCheck(f.ctx, c); err != nil {
+		t.Fatalf("record %s %s: %v", kind, result, err)
+	}
+	return c
+}
+
+// A record reads NOT_CHECKED until a check is recorded, then shows the LATEST answer of each kind with its reason and
+// time; the earlier answers stay in the history.
+func TestCorporateRecord_ChecksReplaceTheMarkersAndStayInTheHistory(t *testing.T) {
+	f := newRecordFixture(t)
+	rec := f.create(t, domain.RecordConstitutional, "articles", false)
+	got, _ := f.s.GetRecord(f.ctx, rec.RecordID)
+	if got.DocumentCheck != domain.CheckNotChecked || got.LegalHold != domain.CheckNotChecked || got.EntityIdentity != "UNVERIFIED" ||
+		got.DocumentCheckedAt != nil || got.LegalHoldCheckedAt != nil {
+		t.Fatalf("before any check: %+v", got)
+	}
+
+	f.check(t, rec.RecordID, domain.CheckDocument, domain.CheckNotChecked, domain.ReasonUnavailable, domain.TriggerCreate)
+	f.check(t, rec.RecordID, domain.CheckDocument, domain.CheckVerified, "", domain.TriggerCreate)
+	f.check(t, rec.RecordID, domain.CheckLegalHold, domain.CheckBlocked, "", domain.TriggerWithdraw)
+	f.check(t, rec.RecordID, domain.CheckLegalHold, domain.CheckNotChecked, domain.ReasonNotConfigured, domain.TriggerWithdraw)
+
+	got, _ = f.s.GetRecord(f.ctx, rec.RecordID)
+	if got.DocumentCheck != domain.CheckVerified || got.DocumentCheckedAt == nil {
+		t.Fatalf("document marker must be the latest answer: %+v", got)
+	}
+	if got.LegalHold != domain.CheckNotChecked || got.LegalHoldReason != domain.ReasonNotConfigured {
+		t.Fatalf("legal-hold marker must be the latest answer, with its reason: %q %q", got.LegalHold, got.LegalHoldReason)
+	}
+	book, _ := f.s.ListRecordBook(f.ctx, domain.RecordFilter{LegalEntityID: "le-1"}, 10, 0)
+	if len(book) != 1 || book[0].DocumentCheck != domain.CheckVerified {
+		t.Fatalf("the record book must carry the same markers: %+v", book)
+	}
+	detail, err := f.s.GetRecordDetail(f.ctx, rec.RecordID)
+	if err != nil || len(detail.Checks) != 4 || detail.Checks[0].Result != domain.CheckNotChecked || detail.Checks[0].Reason != domain.ReasonUnavailable ||
+		detail.Checks[2].Detail["k"] != "v" {
+		t.Fatalf("history: %v %+v", err, detail.Checks)
+	}
+}
+
+// What a check may say is bounded by the database: a pass cannot be recorded for the wrong kind, an unanswered check
+// must say why, history cannot be edited, and another tenant sees none of it.
+func TestCorporateRecord_ChecksAreBoundedAppendOnlyAndTenantScoped(t *testing.T) {
+	f := newRecordFixture(t)
+	rec := f.create(t, domain.RecordConstitutional, "articles", false)
+	bad := []domain.RecordCheck{
+		{RecordID: rec.RecordID, Kind: domain.CheckLegalHold, Result: domain.CheckVerified, Trigger: domain.TriggerWithdraw, CheckedBy: "m"},
+		{RecordID: rec.RecordID, Kind: domain.CheckDocument, Result: domain.CheckClear, Trigger: domain.TriggerCreate, CheckedBy: "m"},
+		{RecordID: rec.RecordID, Kind: domain.CheckDocument, Result: domain.CheckNotChecked, Trigger: domain.TriggerCreate, CheckedBy: "m"},
+		{RecordID: rec.RecordID, Kind: domain.CheckDocument, Result: domain.CheckVerified, Trigger: "SOMETIME", CheckedBy: "m"},
+	}
+	for i := range bad {
+		if err := f.s.RecordCheck(f.ctx, &bad[i]); err == nil {
+			t.Errorf("case %d was accepted: %+v", i, bad[i])
+		}
+	}
+	c := f.check(t, rec.RecordID, domain.CheckDocument, domain.CheckVerified, "", domain.TriggerCreate)
+	if _, err := f.pool.Exec(context.Background(), `UPDATE corporate_record_checks SET result = 'MISMATCH' WHERE check_id = $1`, c.CheckID); err == nil {
+		t.Error("a recorded check was edited")
+	}
+	if _, err := f.pool.Exec(context.Background(), `DELETE FROM corporate_record_checks WHERE check_id = $1`, c.CheckID); err == nil {
+		t.Error("a recorded check was deleted")
+	}
+	if list, _ := f.s.ListChecks(tenantCtx("tenant-b"), rec.RecordID); len(list) != 0 {
+		t.Errorf("another tenant read the checks: %v", list)
+	}
+	if err := f.s.RecordCheck(tenantCtx("tenant-b"), &domain.RecordCheck{RecordID: rec.RecordID, Kind: domain.CheckDocument, Result: domain.CheckVerified, Trigger: domain.TriggerCreate, CheckedBy: "m"}); err == nil {
+		t.Error("another tenant recorded a check against this record")
 	}
 }

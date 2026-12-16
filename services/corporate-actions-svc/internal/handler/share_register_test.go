@@ -13,7 +13,6 @@ import (
 	"zoiko.io/corporate-actions-svc/internal/authz"
 	"zoiko.io/corporate-actions-svc/internal/boardresolutions"
 	"zoiko.io/corporate-actions-svc/internal/domain"
-	"zoiko.io/corporate-actions-svc/internal/events"
 	"zoiko.io/corporate-actions-svc/internal/store"
 )
 
@@ -27,6 +26,7 @@ type fakeShares struct {
 	snapE    error
 	txn      *domain.ShareTransaction
 	snaps    []domain.OwnershipSnapshot
+	drafts   []store.EventDraft
 }
 
 func (f *fakeShares) CreateShareTransaction(_ context.Context, t *domain.ShareTransaction) error {
@@ -43,8 +43,13 @@ func (f *fakeShares) GetShareTransaction(_ context.Context, _ string) (*domain.S
 func (f *fakeShares) ApproveShareTransaction(_ context.Context, _, _ string) (*domain.ShareTransaction, error) {
 	return f.txn, f.approveE
 }
-func (f *fakeShares) EffectShareTransaction(_ context.Context, _, _ string) (*domain.ShareTransaction, error) {
-	return f.txn, f.effectE
+func (f *fakeShares) EffectShareTransaction(ctx context.Context, _, _ string) (*domain.ShareTransaction, error) {
+	if f.effectE != nil {
+		return nil, f.effectE
+	}
+	// Like the Postgres store, ask what the caller attached for the transaction and for the snapshots it made stale.
+	f.drafts = append(store.Drafts(ctx, f.txn), store.Drafts(ctx, store.StaleSnapshots{Txn: f.txn, Snapshots: f.snaps})...)
+	return f.txn, nil
 }
 func (f *fakeShares) CertifySnapshot(_ context.Context, _, _, _ string) (*domain.OwnershipSnapshot, error) {
 	return nil, f.snapE
@@ -74,7 +79,7 @@ func (a *recordingAuthz) CheckAllowed(_ context.Context, _, _, action string) er
 
 func shareRouter(fs *fakeShares, az *recordingAuthz, rv ResolutionVerifier) http.Handler {
 	logger := zap.NewNop()
-	base := New(newStubStore(), &stubPublisher{}, az, &stubEvidenceReq{}, rv, logger)
+	base := New(newStubStore(), az, &stubEvidenceReq{}, rv, logger)
 	r := chi.NewRouter()
 	RegisterShareRegisterRoutes(r, NewShareRegister(base, fs))
 	return r
@@ -260,34 +265,28 @@ func contains(s, sub string) bool {
 	return false
 }
 
-type recordingPublisher struct{ events []events.PublishParams }
-
-func (p *recordingPublisher) Publish(_ context.Context, e events.PublishParams) error {
-	p.events = append(p.events, e)
-	return nil
-}
-
-func TestEffectShareTransaction_AnnouncesTheSnapshotsItMadeStale(t *testing.T) {
+// Taking a transaction into effect asks the store to announce the transaction and each snapshot the store found stale
+// (the store decides which, in the same transaction; see the store tests). The handler names the events and what they carry.
+func TestEffectShareTransaction_AsksTheStoreToAnnounceTheTransactionAndItsStaleSnapshots(t *testing.T) {
 	txn := &domain.ShareTransaction{TxnID: "stx-1", LegalEntityID: "le-1", TxnType: domain.ShareTxnIssue, EffectiveDate: "2026-03-01", Status: domain.ShareTxnEffective}
 	fs := &fakeShares{txn: txn, snaps: []domain.OwnershipSnapshot{
-		{SnapshotID: "ows-stale", LegalEntityID: "le-1", AsOf: "2026-06-30", Current: false, Drift: []string{"ORD: 350 issued when certified, 400 now"}},
-		{SnapshotID: "ows-current", LegalEntityID: "le-1", AsOf: "2026-06-30", Current: true},
-		{SnapshotID: "ows-before", LegalEntityID: "le-1", AsOf: "2026-02-01", Current: false}, // stale for another reason, not this transaction
+		{SnapshotID: "ows-stale", LegalEntityID: "le-1", AsOf: "2026-06-30", Drift: []string{"ORD: 350 issued when certified, 400 now"}},
 	}}
-	pub := &recordingPublisher{}
-	base := New(newStubStore(), pub, &recordingAuthz{}, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop())
+	base := New(newStubStore(), &recordingAuthz{}, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop())
 	r := chi.NewRouter()
 	RegisterShareRegisterRoutes(r, NewShareRegister(base, fs))
 	if w := do(r, "POST", "/v1/share-transactions/stx-1/effect", nil); w.Code != http.StatusOK {
 		t.Fatalf("effect: %d %s", w.Code, w.Body)
 	}
-	var invalidated []string
-	for _, e := range pub.events {
-		if e.EventType == "ownership_snapshot.invalidated" {
-			invalidated = append(invalidated, e.ActionID)
-		}
+	if len(fs.drafts) != 2 {
+		t.Fatalf("want the transaction event and one invalidation, got %+v", fs.drafts)
 	}
-	if len(invalidated) != 1 || invalidated[0] != "ows-stale" {
-		t.Fatalf("only the snapshot this transaction made stale is announced: %v", invalidated)
+	if fs.drafts[0].EventType != "shares.issued" || fs.drafts[0].AggregateID != "stx-1" || fs.drafts[0].LegalEntityID != "le-1" {
+		t.Fatalf("transaction event: %+v", fs.drafts[0])
+	}
+	inv := fs.drafts[1]
+	p, _ := inv.Payload.(map[string]interface{})
+	if inv.EventType != "ownership_snapshot.invalidated" || inv.AggregateID != "ows-stale" || p["caused_by_txn_id"] != "stx-1" {
+		t.Fatalf("invalidation event: %+v", inv)
 	}
 }

@@ -20,9 +20,26 @@ type fakeRecords struct {
 	created  *domain.CorporateRecord
 	stepErr  error
 	asOfArgs []string
+	checks   []domain.RecordCheck
+	steps    []string // the mutating calls that reached the store
+}
+
+func (f *fakeRecords) RecordCheck(_ context.Context, c *domain.RecordCheck) error {
+	c.CheckID = "chk-1"
+	f.checks = append(f.checks, *c)
+	return nil
+}
+func (f *fakeRecords) WithdrawRecord(_ context.Context, _, _, _ string) (*domain.CorporateRecord, error) {
+	f.steps = append(f.steps, "withdraw")
+	return f.rec, f.stepErr
+}
+func (f *fakeRecords) ArchiveRecord(_ context.Context, _, _ string) (*domain.CorporateRecord, error) {
+	f.steps = append(f.steps, "archive")
+	return f.rec, f.stepErr
 }
 
 func (f *fakeRecords) CreateRecord(_ context.Context, c *domain.CorporateRecord) error {
+	c.Mark()
 	c.RecordID = "crec-1"
 	f.created = c
 	return nil
@@ -40,6 +57,7 @@ func (f *fakeRecords) MakeEffective(_ context.Context, _, _, _ string) (*domain.
 	return f.rec, f.stepErr
 }
 func (f *fakeRecords) SupersedeRecord(_ context.Context, _, _ string, _ domain.SupersedeRecordRequest) (*domain.CorporateRecord, error) {
+	f.steps = append(f.steps, "supersede")
 	return f.rec, f.stepErr
 }
 func (f *fakeRecords) GetAsOfRecord(_ context.Context, _, _, _, asOf, basis string) ([]domain.CorporateRecord, error) {
@@ -48,7 +66,7 @@ func (f *fakeRecords) GetAsOfRecord(_ context.Context, _, _, _, asOf, basis stri
 }
 
 func recordRouter(fr *fakeRecords, az *recordingAuthz, rv ResolutionVerifier) http.Handler {
-	base := New(newStubStore(), &stubPublisher{}, az, &stubEvidenceReq{}, rv, zap.NewNop())
+	base := New(newStubStore(), az, &stubEvidenceReq{}, rv, zap.NewNop())
 	r := chi.NewRouter()
 	RegisterCorporateRecordRoutes(r, NewCorporateRecordHandler(base, fr))
 	return r
@@ -113,7 +131,7 @@ func TestCorporateRecord_StepErrorMappingAndReads(t *testing.T) {
 	var res domain.DigestCheck
 	rr := do(h, "GET", "/v1/corporate-records/crec-1/verify-digest?digest=bb", nil)
 	_ = json.Unmarshal(rr.Body.Bytes(), &res)
-	if rr.Code != http.StatusOK || res.Result != "MISMATCH" || res.DocumentCheck != "NOT_CHECKED" {
+	if rr.Code != http.StatusOK || res.Result != "MISMATCH" || res.DocumentCheck != "NOT_CHECKED" || res.DocumentCheckReason != "NOT_A_VAULT_REFERENCE" {
 		t.Fatalf("verify digest: %d %+v", rr.Code, res)
 	}
 	if rr := do(h, "GET", "/v1/corporate-records/crec-1/verify-digest", nil); rr.Code != http.StatusBadRequest {

@@ -31,24 +31,38 @@ type CorporateRecordStore interface {
 	ArchiveRecord(ctx context.Context, id, principalID string) (*domain.CorporateRecord, error)
 	GetRecordDetail(ctx context.Context, id string) (*domain.RecordDetail, error)
 	ListFilingHistory(ctx context.Context, id string) ([]domain.RecordFiling, error)
+	// RecordCheck appends the result of a check run against the record (append-only).
+	RecordCheck(ctx context.Context, c *domain.RecordCheck) error
+	ListChecks(ctx context.Context, id string) ([]domain.RecordCheck, error)
 }
 
 var _ CorporateRecordStore = (*PgStore)(nil)
 
-const recordColumns = `record_id, tenant_id, legal_entity_id, record_type, series_key, title, particulars,
+// latestCheck is the scalar subquery for the latest recorded check of one kind on the record being selected ('{}' when
+// none has been made). Every record read uses it, so the document and legal-hold markers are always what was last
+// recorded, never an assumption. Every query of corporate_records that selects recordColumns must not alias the table.
+func latestCheck(kind string) string {
+	return `COALESCE((SELECT jsonb_build_object('result', k.result, 'reason', k.reason, 'checked_at', k.checked_at)
+		FROM corporate_record_checks k WHERE k.record_id = corporate_records.record_id AND k.tenant_id = corporate_records.tenant_id
+		  AND k.check_kind = '` + kind + `' ORDER BY k.checked_at DESC, k.check_id DESC LIMIT 1), '{}'::jsonb)`
+}
+
+var recordColumns = `record_id, tenant_id, legal_entity_id, record_type, series_key, title, particulars,
 	COALESCE(document_ref,''), COALESCE(digest_sha256,''), COALESCE(parent_record_id,''), COALESCE(resolution_id,''),
 	filing_required, status, COALESCE(TO_CHAR(effective_from,'YYYY-MM-DD'),''), COALESCE(TO_CHAR(effective_to,'YYYY-MM-DD'),''),
 	COALESCE(supersedes_record_id,''), COALESCE(superseded_by_record_id,''), COALESCE(withdrawn_reason,''),
-	created_by, COALESCE(approved_by,''), approved_at, effective_recorded_at, superseded_recorded_at, created_at, updated_at`
+	created_by, COALESCE(approved_by,''), approved_at, effective_recorded_at, superseded_recorded_at, created_at, updated_at,
+	` + latestCheck(domain.CheckDocument) + `, ` + latestCheck(domain.CheckLegalHold)
 
 func scanRecord(r rowScanner) (*domain.CorporateRecord, error) {
 	var c domain.CorporateRecord
 	var typ, status string
-	var particulars []byte
+	var particulars, docCheck, holdCheck []byte
 	if err := r.Scan(&c.RecordID, &c.TenantID, &c.LegalEntityID, &typ, &c.SeriesKey, &c.Title, &particulars,
 		&c.DocumentRef, &c.DigestSHA256, &c.ParentRecord, &c.ResolutionID, &c.FilingRequired, &status,
 		&c.EffectiveFrom, &c.EffectiveTo, &c.Supersedes, &c.SupersededBy, &c.WithdrawnReason, &c.CreatedBy,
-		&c.ApprovedBy, &c.ApprovedAt, &c.EffectiveRecordedAt, &c.SupersededRecordedAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		&c.ApprovedBy, &c.ApprovedAt, &c.EffectiveRecordedAt, &c.SupersededRecordedAt, &c.CreatedAt, &c.UpdatedAt,
+		&docCheck, &holdCheck); err != nil {
 		return nil, err
 	}
 	c.RecordType, c.Status = domain.RecordType(typ), domain.RecordStatus(status)
@@ -59,7 +73,17 @@ func scanRecord(r rowScanner) (*domain.CorporateRecord, error) {
 		c.Particulars = nil
 	}
 	c.Mark()
+	c.ApplyChecks(parseCheck(docCheck), parseCheck(holdCheck))
 	return &c, nil
+}
+
+// parseCheck reads latestCheck's JSON; nil when no check of that kind has been made.
+func parseCheck(b []byte) *domain.CheckSummary {
+	var s domain.CheckSummary
+	if len(b) == 0 || json.Unmarshal(b, &s) != nil || s.Result == "" {
+		return nil
+	}
+	return &s
 }
 
 func lockRecord(ctx context.Context, tx pgx.Tx, id string) (*domain.CorporateRecord, error) {
@@ -130,6 +154,9 @@ func (s *PgStore) CreateRecord(ctx context.Context, c *domain.CorporateRecord) e
 	if err != nil {
 		return err
 	}
+	if err := s.flushEvents(ctx, tx, got); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -143,6 +170,11 @@ func (s *PgStore) GetRecord(ctx context.Context, id string) (*domain.CorporateRe
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	return getRecordTx(ctx, tx, id)
+}
+
+// getRecordTx reads one record inside the caller's transaction, so a mutation can announce the state it just wrote.
+func getRecordTx(ctx context.Context, tx pgx.Tx, id string) (*domain.CorporateRecord, error) {
 	c, err := scanRecord(tx.QueryRow(ctx, `SELECT `+recordColumns+` FROM corporate_records WHERE record_id = $1 AND tenant_id = $2`,
 		id, middleware.GetTenantID(ctx)))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -229,10 +261,17 @@ func (s *PgStore) ApproveRecord(ctx context.Context, id, principalID string) (*d
 	if err := recordEvent(ctx, tx, id, "APPROVED", principalID, nil); err != nil {
 		return nil, err
 	}
+	out, err := getRecordTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, out); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetRecord(ctx, id)
+	return out, nil
 }
 
 func insertFiling(ctx context.Context, tx pgx.Tx, c *domain.CorporateRecord, kind, outcome, ref, on, reason, answers, principalID string) (*domain.RecordFiling, error) {
@@ -275,7 +314,13 @@ func (s *PgStore) RecordFilingSubmission(ctx context.Context, id, principalID st
 		"filing_id": f.FilingID, "outcome": f.Outcome, "registry_ref": req.RegistryRef, "submitted_on": req.SubmittedOn}); err != nil {
 		return nil, err
 	}
-	return f, tx.Commit(ctx)
+	if err := s.flushEvents(ctx, tx, f); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return f, nil
 }
 
 // LinkRegistryAcknowledgement records the registry's answer to the latest submission. Acceptance moves the record
@@ -314,7 +359,13 @@ func (s *PgStore) LinkRegistryAcknowledgement(ctx context.Context, id, principal
 		"filing_id": f.FilingID, "answers_filing_id": answers, "registry_ref": req.RegistryRef, "decided_on": req.DecidedOn, "reason": req.Reason}); err != nil {
 		return nil, err
 	}
-	return f, tx.Commit(ctx)
+	if err := s.flushEvents(ctx, tx, f); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return f, nil
 }
 
 // canTakeEffect: a record that needs no filing is ready once approved; one that does is ready once accepted.
@@ -366,10 +417,17 @@ func (s *PgStore) MakeEffective(ctx context.Context, id, principalID, effectiveF
 	if err := recordEvent(ctx, tx, id, "EFFECTIVE", principalID, map[string]interface{}{"effective_from": effectiveFrom}); err != nil {
 		return nil, err
 	}
+	out, err := getRecordTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, out); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetRecord(ctx, id)
+	return out, nil
 }
 
 // SupersedeRecord replaces an in-force record with a ready successor of the same series. Both change together, the
@@ -427,10 +485,17 @@ func (s *PgStore) SupersedeRecord(ctx context.Context, id, principalID string, r
 		"effective_from": req.EffectiveFrom, "supersedes_record_id": old.RecordID}); err != nil {
 		return nil, err
 	}
+	out, err := getRecordTx(ctx, tx, old.RecordID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, out); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetRecord(ctx, old.RecordID)
+	return out, nil
 }
 
 // WithdrawRecord withdraws a record that never took effect. One in force is superseded, not withdrawn.
@@ -456,10 +521,17 @@ func (s *PgStore) WithdrawRecord(ctx context.Context, id, principalID, reason st
 	if err := recordEvent(ctx, tx, id, "WITHDRAWN", principalID, map[string]interface{}{"reason": reason, "from_status": string(c.Status)}); err != nil {
 		return nil, err
 	}
+	out, err := getRecordTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, out); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetRecord(ctx, id)
+	return out, nil
 }
 
 // ArchiveRecord shelves a record that is no longer in force. Nothing is deleted.
@@ -483,10 +555,17 @@ func (s *PgStore) ArchiveRecord(ctx context.Context, id, principalID string) (*d
 	if err := recordEvent(ctx, tx, id, "ARCHIVED", principalID, map[string]interface{}{"from_status": string(c.Status)}); err != nil {
 		return nil, err
 	}
+	out, err := getRecordTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.flushEvents(ctx, tx, out); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetRecord(ctx, id)
+	return out, nil
 }
 
 func (s *PgStore) ListFilingHistory(ctx context.Context, id string) ([]domain.RecordFiling, error) {
@@ -552,5 +631,62 @@ func (s *PgStore) GetRecordDetail(ctx context.Context, id string) (*domain.Recor
 	if out.Filings, err = listFilings(ctx, tx, id); err != nil {
 		return nil, err
 	}
+	if out.Checks, err = listChecks(ctx, tx, id); err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+// RecordCheck appends the result of a check to the record's history. It never changes the record.
+func (s *PgStore) RecordCheck(ctx context.Context, c *domain.RecordCheck) error {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if c.CheckID == "" {
+		c.CheckID = "chk-" + uuid.New().String()
+	}
+	detail, err := json.Marshal(c.Detail)
+	if err != nil {
+		return err
+	}
+	if len(c.Detail) == 0 {
+		detail = []byte(`{}`)
+	}
+	if err := tx.QueryRow(ctx, `INSERT INTO corporate_record_checks (check_id, tenant_id, record_id, check_kind, result, reason, detail, trigger_action, checked_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING checked_at`,
+		c.CheckID, middleware.GetTenantID(ctx), c.RecordID, c.Kind, c.Result, c.Reason, detail, c.Trigger, c.CheckedBy).Scan(&c.CheckedAt); err != nil {
+		return fmt.Errorf("insert record check: %w", err)
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *PgStore) ListChecks(ctx context.Context, id string) ([]domain.RecordCheck, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	return listChecks(ctx, tx, id)
+}
+
+func listChecks(ctx context.Context, tx pgx.Tx, id string) ([]domain.RecordCheck, error) {
+	rows, err := tx.Query(ctx, `SELECT check_id, record_id, check_kind, result, reason, detail, trigger_action, checked_by, checked_at
+		FROM corporate_record_checks WHERE record_id = $1 AND tenant_id = $2 ORDER BY checked_at, check_id`, id, middleware.GetTenantID(ctx))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []domain.RecordCheck{}
+	for rows.Next() {
+		var c domain.RecordCheck
+		var detail []byte
+		if err := rows.Scan(&c.CheckID, &c.RecordID, &c.Kind, &c.Result, &c.Reason, &detail, &c.Trigger, &c.CheckedBy, &c.CheckedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(detail, &c.Detail)
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }

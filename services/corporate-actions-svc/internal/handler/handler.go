@@ -13,7 +13,6 @@ import (
 	"zoiko.io/corporate-actions-svc/internal/authz"
 	"zoiko.io/corporate-actions-svc/internal/boardresolutions"
 	"zoiko.io/corporate-actions-svc/internal/domain"
-	"zoiko.io/corporate-actions-svc/internal/events"
 	"zoiko.io/corporate-actions-svc/internal/evidencereq"
 	"zoiko.io/corporate-actions-svc/internal/middleware"
 	"zoiko.io/corporate-actions-svc/internal/store"
@@ -40,7 +39,6 @@ const (
 
 type Handler struct {
 	store       store.Store
-	publisher   events.Publisher
 	authz       AuthZClient
 	evidenceReq EvidenceReqClient
 	resolutions ResolutionVerifier
@@ -53,8 +51,8 @@ type ResolutionVerifier interface {
 	VerifyPassedResolution(ctx context.Context, caller boardresolutions.Caller, resolutionID, legalEntityID string) error
 }
 
-func New(st store.Store, pub events.Publisher, az AuthZClient, er EvidenceReqClient, rv ResolutionVerifier, logger *zap.Logger) *Handler {
-	return &Handler{store: st, publisher: pub, authz: az, evidenceReq: er, resolutions: rv, logger: logger}
+func New(st store.Store, az AuthZClient, er EvidenceReqClient, rv ResolutionVerifier, logger *zap.Logger) *Handler {
+	return &Handler{store: st, authz: az, evidenceReq: er, resolutions: rv, logger: logger}
 }
 
 // verifyResolution refuses a resolution_id that board-resolutions-svc cannot
@@ -179,16 +177,12 @@ func (h *Handler) CreateAction(w http.ResponseWriter, r *http.Request) {
 		CreatedBy:       principalID, // always the authenticated caller, never the body value
 	}
 
-	if err := h.store.CreateAction(r.Context(), a); err != nil {
+	ctx := announce(r.Context(), r, principalID, "corporate_action.created", pickAction)
+	if err := h.store.CreateAction(ctx, a); err != nil {
 		h.logger.Error("create corporate action failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "failed to create corporate action")
 		return
 	}
-
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: "corporate_action.created", ActionID: a.ActionID, TenantID: tenantID,
-		LegalEntityID: a.LegalEntityID, ActorID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: a,
-	})
 	writeJSON(w, http.StatusCreated, a)
 }
 
@@ -232,7 +226,6 @@ func (h *Handler) ListActions(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) UpdateAction(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	tenantID := middleware.GetTenantID(r.Context())
 
 	existing, err := h.store.GetAction(r.Context(), id)
 	if err != nil {
@@ -300,15 +293,11 @@ func (h *Handler) UpdateAction(w http.ResponseWriter, r *http.Request) {
 		existing.EffectiveTo = req.EffectiveTo
 	}
 
-	if err := h.store.UpdateAction(r.Context(), existing); err != nil {
+	ctx := announce(r.Context(), r, principalID, "corporate_action.updated", pickAction)
+	if err := h.store.UpdateAction(ctx, existing); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update corporate action")
 		return
 	}
-
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: "corporate_action.updated", ActionID: id, TenantID: tenantID,
-		LegalEntityID: existing.LegalEntityID, ActorID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: existing,
-	})
 	writeJSON(w, http.StatusOK, existing)
 }
 
@@ -383,7 +372,8 @@ func (h *Handler) ExecuteAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a, err := h.store.ExecuteAction(r.Context(), id, &req)
+	ctx := announceCorr(r.Context(), correlationID, principalID, "corporate_action.executed", pickAction)
+	a, err := h.store.ExecuteAction(ctx, id, &req)
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrCorporateActionNotFound):
@@ -396,10 +386,6 @@ func (h *Handler) ExecuteAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: "corporate_action.executed", ActionID: id, TenantID: tenantID,
-		LegalEntityID: existing.LegalEntityID, ActorID: principalID, CorrelationID: correlationID, Payload: a,
-	})
 	writeJSON(w, http.StatusOK, a)
 }
 
