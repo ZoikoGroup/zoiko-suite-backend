@@ -282,6 +282,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Post("/v1/decisions/{decision_id}/replay", h.ReplayDecision)
 	r.Get("/v1/decisions/{decision_id}/replay-manifests", h.ListReplayManifests)
 	r.Get("/v1/replay-manifests", h.ListAllReplayManifests)
+	// What the caller may do here (probe checks only; 16 Dec 2026).
+	r.Get("/v1/access", h.GetAccess)
 
 	// G-07 Evidence ledger routes
 	r.Get("/v1/evidence/chain/verify", h.VerifyChain)
