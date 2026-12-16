@@ -42,7 +42,7 @@ type tr02Fixture struct {
 }
 
 // newTR02Fixture: two USD accounts of one tenant; the source holds
-// `available` as of yesterday, unless available is "".
+// `available` as of an hour ago (fresh, TR-03), unless available is "".
 func newTR02Fixture(t *testing.T, available domain.Decimal) *tr02Fixture {
 	t.Helper()
 	cleanTables(t)
@@ -56,7 +56,7 @@ func newTR02Fixture(t *testing.T, available domain.Decimal) *tr02Fixture {
 		}
 	}
 	if available != "" {
-		fundAccount(t, ctx, tenantID, src.BankAccountID, available, time.Now().UTC().Add(-24*time.Hour))
+		fundAccount(t, ctx, tenantID, src.BankAccountID, available, time.Now().UTC().Add(-time.Hour))
 	}
 	return &tr02Fixture{ctx: ctx, tenantID: tenantID, src: src.BankAccountID, tgt: tgt.BankAccountID, legalEntityID: src.LegalEntityID}
 }

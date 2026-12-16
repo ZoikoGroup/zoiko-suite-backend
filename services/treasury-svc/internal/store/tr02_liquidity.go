@@ -54,6 +54,9 @@ func lockSourceAccountLiquidity(ctx context.Context, tx pgx.Tx, tenantID, source
 //   - ErrLiquidityUncertain: the account is not this tenant's, the
 //     transfer is not in the account's currency (there is no FX leg), or
 //     no balance is on file for the account.
+//   - ErrCashSourceStale (TR-03): the latest balance is older than
+//     domain.BankBalanceStalenessThreshold, measured against the
+//     database clock at the start of the transaction.
 //   - ErrInsufficientLiquidity: available < reserved + amount.
 //   - ErrMinimumBalanceBreach: what would remain is below the legal
 //     entity's configured minimum for the currency.
@@ -74,18 +77,30 @@ func checkTransferLiquidity(ctx context.Context, tx pgx.Tx, tenantID, sourceAcco
 	}
 
 	var available domain.Decimal
-	var asOf time.Time
+	var asOf, now time.Time
 	err = tx.QueryRow(ctx, `
-		SELECT available_balance::text, as_of_timestamp FROM cash_balances
+		SELECT available_balance::text, as_of_timestamp, now() FROM cash_balances
 		WHERE tenant_id = $1 AND bank_account_id = $2
 		ORDER BY as_of_timestamp DESC, created_at DESC, balance_id DESC
 		LIMIT 1`,
-		tenantID, sourceAccountID).Scan(&available, &asOf)
+		tenantID, sourceAccountID).Scan(&available, &asOf, &now)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("%w: no balance is on file for the source account", domain.ErrLiquidityUncertain)
 	}
 	if err != nil {
 		return err
+	}
+	// TR-03 (A17). ZS-SVC-E-001 BNK-08: a stale source "may block treasury
+	// decisions by policy; never silently carry forward old bank balance as
+	// current". ZS-SVC-SPEC-001 SVC-NEG-14: a "critical command never relies
+	// on stale projection as authority". A transfer is decided on a balance
+	// no older than the threshold BNK-08 already uses for positions, so the
+	// service has one definition of stale. The threshold's value awaits
+	// Treasury/CFO/SRE approval (ZS-SVC-E-001 §16); see
+	// docs/architecture/treasury-open-decisions.md T1.
+	if now.Sub(asOf) > domain.BankBalanceStalenessThreshold {
+		return fmt.Errorf("%w: the latest balance is as of %s, older than %s",
+			domain.ErrCashSourceStale, asOf.UTC().Format(time.RFC3339), domain.BankBalanceStalenessThreshold)
 	}
 
 	var reserved domain.Decimal

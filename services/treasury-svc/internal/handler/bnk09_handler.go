@@ -72,6 +72,8 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_resolution", err.Error())
 	case errors.Is(err, domain.ErrLiquidityUncertain):
 		writeError(w, http.StatusPreconditionFailed, "liquidity_uncertain", err.Error())
+	case errors.Is(err, domain.ErrCashSourceStale):
+		writeError(w, http.StatusPreconditionFailed, "cash_source_stale", err.Error())
 	case errors.Is(err, domain.ErrInsufficientLiquidity):
 		writeError(w, http.StatusPreconditionFailed, "insufficient_liquidity", err.Error())
 	case errors.Is(err, domain.ErrMinimumBalanceBreach):

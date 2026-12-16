@@ -366,6 +366,11 @@ var (
 	// the transfer is not in the account's currency.
 	ErrInsufficientLiquidity = errorString("action blocked: available cash does not cover this transfer and the account's other transfers in flight")
 	ErrLiquidityUncertain    = errorString("action blocked: the source account's available cash cannot be established")
+	// TR-03 (A17): ZS-SVC-E-001's CASH_SOURCE_STALE. The source account's
+	// latest bank balance is older than BankBalanceStalenessThreshold, the
+	// same freshness rule BNK-08 applies to cash positions, so it cannot
+	// stand as the account's cash now.
+	ErrCashSourceStale = errorString("action blocked: the source account's latest bank balance is older than the freshness threshold")
 
 	// ErrInvalidTransition is BNK-01's own CAS-mismatch sentinel — the
 	// account exists but isn't in a state that permits the attempted

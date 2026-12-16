@@ -345,6 +345,11 @@ listed below; **Missing** = no route.
 - **A17. Stale positions do not block treasury decisions.** The failure line
   says a stale view "may block treasury decisions by policy". BNK-09 does not
   consult BNK-08. Policy-dependent, so recorded and not built.
+  *Closed for BNK-09 (2026-12-16, tracker TR-03; see B18).* A transfer is
+  refused with `cash_source_stale` when the source account's latest balance
+  is older than BNK-08's own threshold. The threshold's value, how age is
+  measured, calendars, other decisions and any override are owner decisions:
+  `docs/architecture/treasury-open-decisions.md` T1 to T7.
 
 The negative path "Cash position used to overwrite ledger balance" is met:
 nothing in BNK-08 writes `cash_balances`, the ledger, or any other service's
@@ -923,11 +928,12 @@ These BNK-10 rules are met and verified in the code:
   - Migration 000016 indexes the two reads the check makes under the lock:
     latest balance, and transfers by source account and status.
 
-  Deliberately conservative: a statement is dated at midnight of its
-  statement date. A transfer completed that day is therefore counted until a
-  later-dated statement arrives, even when the statement already shows it.
-  This can refuse a transfer for up to a day; it cannot overdraw. How fresh
-  the balance must be is TR-03 (A17); intraday positions are TR-04.
+  Deliberately conservative: a balance's as-of time is its statement's
+  `statement_date` as BNK-03 accepted it, and a date-only statement may be
+  dated at the start of its day (treasury-open-decisions T2). A transfer
+  completed that day is then counted until a later-dated statement arrives,
+  even when the statement already shows it. This can refuse a transfer for up
+  to a day; it cannot overdraw. How fresh the balance must be is TR-03 (B18).
 
   Tests:
   - `internal/store/tr02_liquidity_test.go` (Postgres): no balance, wrong
@@ -945,6 +951,45 @@ These BNK-10 rules are met and verified in the code:
   Existing data: transfers already in flight are counted from now on. One
   that was approved beyond the balance is refused at execute rather than
   sent.
+
+- **B18. A transfer is refused on a stale balance (tracker TR-03,
+  2026-12-16).** ZS-SVC-E-001 BNK-08: a stale source "may block treasury
+  decisions by policy; never silently carry forward old bank balance as
+  current". BNK-09: "uncertain liquidity … blocks completion". ZS-SVC-SPEC-001
+  SVC-NEG-14: a "critical command never relies on stale projection as
+  authority". Before, a transfer was decided on the latest balance however
+  old it was; a statement from last month counted as today's cash.
+
+  Now the liquidity check (B17) also refuses, with 412 `cash_source_stale`
+  (§4's `CASH_SOURCE_STALE`), when the latest balance is older than
+  `domain.BankBalanceStalenessThreshold`.
+  - This is the threshold BNK-08 already uses for positions and effective
+    cash, so there is one definition of stale.
+  - Age is the database clock at the start of the transaction minus the
+    statement's `statement_date`, never its arrival time.
+  - The check runs on create (not a draft), submit, resubmit, and the
+    recheck before BNK-06. Not after submission.
+  - No override, no switch.
+
+  Open, for Treasury/CFO/SRE (§16 "Cash position freshness/confidence
+  thresholds"): `docs/architecture/treasury-open-decisions.md`.
+  - The 24-hour value is an engineering default (T1). With daily
+    statements it refuses transfers overnight and at weekends (T3).
+  - What `statement_date` means for date-only formats (T2).
+  - Other decisions to block (T4), an override (T5), intraday sources (T6),
+    and future-dated statements (T7).
+
+  Tests:
+  - `internal/store/tr03_cash_source_stale_test.go` (Postgres): a minute
+    either side of the threshold; only the latest balance counts; every step
+    that commits cash refuses, a draft does not, and statuses are unchanged;
+  - `internal/handler/tr03_cash_source_stale_test.go`: 412
+    `cash_source_stale` on create and execute, no payment sent.
+
+  The TR-02 fixtures now fund an hour ago instead of a day ago.
+
+  Mutation checks: 5 of 5 caught, including measuring age from arrival
+  rather than the statement date.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
