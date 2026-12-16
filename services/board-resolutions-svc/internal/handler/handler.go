@@ -163,6 +163,8 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, what string, err error) {
 		writeError(w, http.StatusBadRequest, "a submitted field is not a valid value")
 	case errors.Is(err, domain.ErrMeetingNotFound):
 		writeError(w, http.StatusNotFound, "board meeting not found")
+	case errors.Is(err, domain.ErrMeetingClosed):
+		writeError(w, http.StatusConflict, domain.ErrMeetingClosed.Error())
 	case errors.Is(err, domain.ErrResolutionNotFound):
 		writeError(w, http.StatusNotFound, "board resolution not found")
 	case errors.Is(err, domain.ErrResolutionAlreadyFinalized):
@@ -208,6 +210,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/", h.CreateMeeting)
 		r.Get("/", h.ListMeetings)
 		r.Get("/{id}", h.GetMeeting)
+		registerMeetingTransitionRoutes(r, h)
 	})
 
 	r.Route("/v1/resolutions", func(r chi.Router) {

@@ -45,12 +45,13 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	_, filename, _, _ := runtime.Caller(0)
 	base := filepath.Dir(filename)
 
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS board_resolution_votes, board_resolution_voter_roster, board_resolutions, board_meetings CASCADE;`)
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS board_meeting_transitions, board_resolution_votes, board_resolution_voter_roster, board_resolutions, board_meetings CASCADE;`)
 
 	for _, name := range []string{
 		"000001_initial_schema.up.sql",
 		"000002_force_rls_and_constraints.up.sql",
 		"000003_quorum_and_vote_ledger.up.sql",
+		"000005_meeting_transitions.up.sql",
 	} {
 		sql, err := os.ReadFile(filepath.Join(base, "../../deployments/migrations", name))
 		if err != nil {

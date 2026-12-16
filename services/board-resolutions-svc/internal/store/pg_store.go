@@ -19,6 +19,7 @@ type Store interface {
 	CreateMeeting(ctx context.Context, m *domain.BoardMeeting) error
 	GetMeeting(ctx context.Context, id string) (*domain.BoardMeeting, error)
 	ListMeetings(ctx context.Context, f domain.MeetingFilter) ([]domain.BoardMeeting, error)
+	MeetingTransitionStore
 
 	CreateResolution(ctx context.Context, r *domain.BoardResolution) error
 	GetResolution(ctx context.Context, id string) (*domain.BoardResolution, error)
@@ -301,15 +302,19 @@ func (s *PgStore) CreateResolution(ctx context.Context, r *domain.BoardResolutio
 	// to nothing — and then listing that meeting's resolutions silently
 	// omitted it, because the join it implies was never real.
 	if r.MeetingID != "" {
-		var exists bool
+		var meetingStatus string
 		if err := tx.QueryRow(ctx,
-			`SELECT EXISTS (SELECT 1 FROM board_meetings WHERE meeting_id = $1 AND tenant_id = $2)`,
+			`SELECT status FROM board_meetings WHERE meeting_id = $1 AND tenant_id = $2`,
 			r.MeetingID, tenantID,
-		).Scan(&exists); err != nil {
+		).Scan(&meetingStatus); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrMeetingNotFound
+			}
 			return mapPgError(err)
 		}
-		if !exists {
-			return domain.ErrMeetingNotFound
+		// A cancelled or completed meeting takes no new resolutions.
+		if domain.MeetingStatus(meetingStatus).IsClosed() {
+			return domain.ErrMeetingClosed
 		}
 	}
 
