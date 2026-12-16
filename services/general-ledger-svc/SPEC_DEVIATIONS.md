@@ -586,6 +586,13 @@ decisions a reviewer may want to reverse are B1–B19.
   - *Tests:* `internal/shadowledger/shadowledger_test.go`,
     `internal/handler/shadow_ledger_test.go`,
     `internal/store/shadow_ledger_pg_test.go` (real Postgres, `-tags integration`).
+  - *Verified 2026-12-16 (tracker SL-01; see B30).* Four defects fixed:
+    - the success rate covered only the listed page;
+    - the legacy extract was not kept, so the report could not be re-derived;
+    - a replay of the same figures under another source label returned the
+      other report;
+    - identifiers could make the hashes ambiguous, and an over-long account
+      code gave a 503.
 
 ## B. Interpretations and additions (decisions a reviewer may want to reverse)
 
@@ -1400,3 +1407,102 @@ decisions a reviewer may want to reverse are B1–B19.
 
   Not covered: a raw SQL write that bypasses the store (A14), and a period
   closed in accounting-period-svc without the seal (tracker XC-14).
+
+- **B30. Shadow Ledger verified against the Blueprint and DQC-03 (tracker
+  SL-01, 2026-12-16; A22).**
+
+  Blueprint Phase 3 asks for Equivalence Reports. ZS-SVC-Z-001 DQC-03 says
+  what a reconciliation result must carry:
+  - the population, currency, period, tolerance and sign convention stated;
+  - the canonical serialization pinned for every hash (INV-24);
+  - populations that can be reproduced (INV-25);
+  - a re-run never overwrites the earlier run (INV-23).
+
+  Confirmed sound, unchanged:
+  - the comparison is exact decimal, with an explicit tolerance and its
+    boundary inclusive;
+  - an account present on one side only is MATCHED only within tolerance
+    of zero;
+  - several legacy accounts may map to one ZoikoSuite account;
+  - a re-run is a new report, and both tables are append-only;
+  - only a VALIDATED dataset is compared;
+  - PDC-I-23 holds: nothing is written to the ledger;
+  - RLS is FORCE and every query filters on `tenant_id`;
+  - the event matches its schema.
+
+  Fixed:
+  1. **The success rate described one page.** The listing summarised the
+     reports it returned. `?limit=1` gave a rate over a single report, and
+     periods past the page dropped out of the metric. The store now
+     computes it in SQL over every report in scope (entity, and period when
+     given), counting the latest report of each period and book once.
+     `shadowledger.Summarize` remains the rule it states, and a test holds
+     the SQL equal to it.
+  2. **The report could not be re-derived.** Only the per-account rows
+     were kept. Where legacy accounts were summed, their own amounts were
+     lost, and `lines_hash` matched nothing stored. Migration 000043 adds
+     `shadow_equivalence_legacy_lines`:
+     - the extract as compared (trimmed identifiers, exact canonical
+       amounts), one row per legacy account;
+     - append-only, FORCE RLS;
+     - returned as `legacy_lines` on a single report and on a replay.
+
+     A test recomputes `lines_hash` and `report_hash` from the stored
+     report, and re-performs the comparison from the stored extract and
+     dataset.
+  3. **A relabelled replay returned another report.** The same dataset,
+     extract hash, lines and tolerance under another `source_system` or
+     `source_extract_ref` were answered 200 with the earlier report, so
+     the evidence named the wrong source. Now 409 `shadow_report_conflict`
+     (the ID-15 rule: one key, one request).
+  4. **Identifiers could make the hashes ambiguous.** The hashes join
+     fields with `|`, legacy accounts with `,` and lines with a newline.
+     Two different extracts (`X|1`→`1000` and `X`→`1|1000`) had the same
+     `lines_hash`. An identifier carrying `|`, `,` or a control character
+     is now refused (422 `invalid_legacy_extract`), so every accepted
+     extract hashes unambiguously and stored hashes stay valid. An
+     `account_code` over 64 characters (the column) is refused the same
+     way; it used to fail in the database as a 503.
+
+  The racing of two identical requests was already right (the dataset's
+  advisory lock, with the unique index behind it); it is now proven
+  deterministically.
+
+  Tests:
+  - `internal/store/shadow_ledger_sl01_integration_test.go`;
+  - `internal/shadowledger/shadowledger_test.go` (the collision example,
+    canonical lines, summary);
+  - `internal/handler/shadow_ledger_test.go` (409, refused identifiers,
+    the store's summary passed through).
+
+  Mutation checks: 13 of 13 caught.
+
+  Contract changes:
+  - the stricter identifier rule (`|`, `,` and control characters refused;
+    `account_code` at most 64 characters);
+  - the 409;
+  - `legacy_lines` in responses;
+  - the summary's scope.
+
+  These routes are not in `openapi.yaml`, which documents the kernel
+  routes only. The event is unchanged.
+
+  Not covered (recorded, not changed):
+  - **The basis is the dataset's.** A ZoikoSuite dataset is ONE fiscal
+    period's net movement in the book's functional currency, debit
+    positive. The legacy lines must be the same: a legacy closing-balance
+    trial balance compares as NOT_EQUIVALENT on every balance-sheet
+    account. A closing-balance comparison needs a cumulative dataset, which
+    is a later step.
+  - **All-books datasets.** A dataset compiled for every book
+    (`book_id` empty) sums them. Compared with one book's legacy figures
+    it is not like-for-like.
+  - **The extract hash is the caller's statement.** GL never sees the file
+    and cannot check `source_extract_hash`.
+  - **No algorithm version is stored.** The hashes are SHA-256 over the
+    serialization in `LinesHash` / `ReportHash`. Changing that
+    serialization needs a version column first.
+  - **Older reports cannot be re-derived.** A report made before 000043
+    has no `legacy_lines`.
+  - **TRUNCATE is not blocked.** The row triggers do not stop it, as with
+    the other evidence tables.

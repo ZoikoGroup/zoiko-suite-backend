@@ -25,7 +25,7 @@ const (
 type ShadowLedgerStore interface {
 	CreateShadowEquivalenceReport(ctx context.Context, tenantID string, req shadowledger.Request, tolerance string, principalID string) (*shadowledger.Report, bool, error)
 	GetShadowEquivalenceReport(ctx context.Context, tenantID, reportID string) (*shadowledger.Report, error)
-	ListShadowEquivalenceReports(ctx context.Context, tenantID, legalEntityID, fiscalPeriod string, limit int) ([]shadowledger.Report, error)
+	ListShadowEquivalenceReports(ctx context.Context, tenantID, legalEntityID, fiscalPeriod string, limit int) ([]shadowledger.Report, shadowledger.Summary, error)
 }
 
 // shadowReportList is the listing with the success rate.
@@ -43,8 +43,8 @@ func (h *Handler) shadowStore(w http.ResponseWriter) (ShadowLedgerStore, bool) {
 }
 
 // CreateShadowEquivalenceReport is POST /v1/shadow-ledger/equivalence-reports: 201 with a new report, 200 with the
-// report already made for the same dataset, extract and tolerance; 422 for an invalid extract or an unvalidated
-// dataset.
+// report already made for the same dataset, extract and tolerance; 409 when those figures were already compared under
+// another source_system or source_extract_ref; 422 for an invalid extract or an unvalidated dataset.
 func (h *Handler) CreateShadowEquivalenceReport(w http.ResponseWriter, r *http.Request) {
 	var req shadowledger.Request
 	if !decodeJSON(w, r, &req) {
@@ -79,6 +79,9 @@ func (h *Handler) CreateShadowEquivalenceReport(w http.ResponseWriter, r *http.R
 	switch {
 	case errors.Is(err, domain.ErrShadowTrialBalanceNotValidated):
 		writeError(w, http.StatusUnprocessableEntity, "trial_balance_not_validated", err.Error())
+		return
+	case errors.Is(err, domain.ErrShadowReportConflict):
+		writeError(w, http.StatusConflict, "shadow_report_conflict", err.Error())
 		return
 	case !h.trialBalanceFound(w, err):
 		return
@@ -122,7 +125,8 @@ func (h *Handler) GetShadowEquivalenceReport(w http.ResponseWriter, r *http.Requ
 }
 
 // ListShadowEquivalenceReports is GET /v1/shadow-ledger/equivalence-reports?legal_entity_id=&fiscal_period=&limit=,
-// newest first, with the shadow-equivalence success rate over the latest report of each period and book.
+// newest first, with the shadow-equivalence success rate over the latest report of each period and book in the whole
+// scope (entity, and period when given), whatever the page size.
 func (h *Handler) ListShadowEquivalenceReports(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	entity := q.Get("legal_entity_id")
@@ -147,11 +151,11 @@ func (h *Handler) ListShadowEquivalenceReports(w http.ResponseWriter, r *http.Re
 		return
 	}
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	reps, err := ss.ListShadowEquivalenceReports(r.Context(), tenantID, entity, q.Get("fiscal_period"), limit)
+	reps, sum, err := ss.ListShadowEquivalenceReports(r.Context(), tenantID, entity, q.Get("fiscal_period"), limit)
 	if err != nil {
 		h.log.Error("shadow ledger: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
 		return
 	}
-	writeJSON(w, http.StatusOK, shadowReportList{Reports: reps, Summary: shadowledger.Summarize(reps)})
+	writeJSON(w, http.StatusOK, shadowReportList{Reports: reps, Summary: sum})
 }

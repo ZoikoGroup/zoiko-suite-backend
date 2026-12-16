@@ -1393,6 +1393,10 @@ var (
 	ErrShadowTrialBalanceNotValidated = errorString("an equivalence report compares a legacy trial balance with a VALIDATED trial balance dataset only")
 	// ErrShadowReportNotFound: no equivalence report with that id for the tenant.
 	ErrShadowReportNotFound = errorString("shadow equivalence report not found")
+	// ErrShadowReportConflict: the dataset, extract hash, lines and tolerance were already compared, but the request
+	// names the extract differently (source_system or source_extract_ref). Replaying the earlier report would attribute
+	// it to the wrong source (tracker SL-01).
+	ErrShadowReportConflict = errorString("these figures were already compared as a different source extract")
 
 	ErrAccountNotFound       = errorString("account not found")
 	ErrAccountAlreadyExists  = errorString("an account with this code already exists")

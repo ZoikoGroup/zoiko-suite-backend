@@ -72,11 +72,11 @@ func TestShadowLedgerEquivalenceReports_RealDB(t *testing.T) {
 	}
 
 	// the success rate counts the latest report of the period once
-	list, err := f.s.ListShadowEquivalenceReports(f.ctx, f.tenant, f.entity, "", 0)
+	list, sum, err := f.s.ListShadowEquivalenceReports(f.ctx, f.tenant, f.entity, "", 0)
 	if err != nil || len(list) != 2 || list[0].ReportID != ne.ReportID {
 		t.Fatalf("list: %+v %v", list, err)
 	}
-	if sum := shadowledger.Summarize(list); sum.Scopes != 1 || sum.EquivalentCount != 0 || sum.SuccessRate != "0.0000" {
+	if sum.Scopes != 1 || sum.EquivalentCount != 0 || sum.SuccessRate != "0.0000" {
 		t.Fatalf("summary: %+v", sum)
 	}
 

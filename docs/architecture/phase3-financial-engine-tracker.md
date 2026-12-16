@@ -54,7 +54,7 @@ given)
 | E4 | Treasury view available at entity level | **Not met:** balances are 0.00 placeholders | P3 |
 | E5 | Reconciliation event model stable | **Partly met** (2026-12-07): bank and book sides are frozen and balance-proofed (BR-02, BR-11b Done), but certified evidence is not yet immutable (BR-17a) | P1 (BR-17a to BR-17i) |
 | E6 | Period-close controls functional | Mostly met | P4 |
-| E7 | Shadow-mode finance equivalence reporting operational | Built 2026-11-30, not verified | P8 |
+| E7 | Shadow-mode finance equivalence reporting operational | Met at trial-balance level (2026-12-16, SL-01): verified, four defects fixed; journal-level equivalence and closing-balance comparison are later steps | P8 |
 
 ---
 
@@ -209,7 +209,7 @@ Each row is an audit: produce the file, then add the gaps it finds as new rows.
 
 | ID | Source | Issue | Status | Commit / note |
 |---|---|---|---|---|
-| SL-01 | general-ledger-svc#A22 | Shadow Ledger and Equivalence Reports were built 2026-11-30 (migration 000040) with no independent verification. Verify against Blueprint §07 Phase 3 "Shadow Ledger". | Not Started | |
+| SL-01 | general-ledger-svc#A22 | Shadow Ledger and Equivalence Reports were built 2026-11-30 (migration 000040) with no independent verification. Verify against Blueprint §07 Phase 3 "Shadow Ledger". | Done | 2026-12-16. Verified against the Blueprint and ZS-SVC-Z-001 DQC-03 (GL B30). Comparison, append-only evidence, PDC-I-23 and tenant isolation were sound. Fixed: the success rate covered only the listed page; the legacy extract was not kept, so a report could not be re-derived (migration 000043 keeps it, and `lines_hash`/`report_hash` now recompute from storage); the same figures under another source label returned the other report (now 409); `|`, `,` and control characters in identifiers made the hashes ambiguous, and an over-long account code gave a 503 (both now 422). Concurrent identical requests proven to make one report. Mutation checks 13/13. Not covered: one-period movement basis only, all-books datasets, no stored hash version. |
 
 ---
 
@@ -330,3 +330,4 @@ Found while mapping the payment workflow (2026-12-05). `payment-initiation-adapt
 | 2026-12-15 | ID-14 Done: general-ledger ApplyPeriodSeal requires the Idempotency-Key and binds REOPEN and RESEAL to it; a retry replays the seal as it now stands (200 `Idempotent-Replay`), so a REOPEN delivered after the re-seal no longer reopens and a RESEAL delivered after a new reopen no longer seals (B27); financial-close-svc sends a stable key per command and checks the seal state it gets back (its B29). |
 | 2026-12-16 | ID-15 Done: general-ledger CreateJournal and CopyJournal record a request hash with the journal (migration 000042); a repeated correlation_id replays only the same request (200 `Idempotent-Replay`, also after the period closed) and another request is 409 instead of being told it succeeded (B28). The ID-07 audit rows ID-08 to ID-15 are all done. |
 | 2026-12-16 | PC-01 Done: the kernel period seal fences every GL ledger writer against a concurrent close (reconfirmed, with a deterministic test for the journal post and reversal paths, GL B29); financial-close keeps the seal once REF-05 has accepted a hard close (B30). Rows XC-14 (replayed REF-05 workflow ref) and XC-15 (close-svc reads any 409 on a seal as nothing to do) added. |
+| 2026-12-16 | SL-01 Done: Shadow Ledger verified (GL B30); success rate over the whole scope, legacy extract kept (migration 000043), relabelled replay 409, ambiguous identifiers refused. E7 met at trial-balance level. |
