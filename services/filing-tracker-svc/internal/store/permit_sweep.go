@@ -12,9 +12,6 @@ import (
 // PermitSweepActor is recorded as the actor of every notice the sweep writes.
 const PermitSweepActor = "system:permit-date-sweep"
 
-// RenewalLeadDays is how far ahead of its expiry date a permit is announced as due for renewal.
-const RenewalLeadDays = 90
-
 const (
 	eventRenewalDue = "permit.renewal_due"
 	eventExpired    = "permit.expired"
@@ -24,8 +21,9 @@ type dueNotice struct{ tenantID, permitID, kind string }
 
 // SweepPermitDates emits up to limit notices and returns how many it wrote.
 //
-//   - permit.renewal_due: an ACTIVE permit with no renewal application lodged whose expiry date is within
-//     RenewalLeadDays. Once per expiry date.
+//   - permit.renewal_due: an ACTIVE permit with no renewal application lodged whose expiry date is within its
+//     lead time: the legal entity's profile for the permit's jurisdiction, else the entity-wide profile, else
+//     DefaultRenewalLeadDays (the notice says which). Once per expiry date.
 //   - permit.expired: an ACTIVE or SUSPENDED permit whose expiry date has passed, with basis DATE_ONLY. Once per
 //     expiry date. It is a calculation, not the authority's decision, and it does not change the permit's status;
 //     recording the authority's own expiry (RecordPermitExpiry) is a separate, final event.
@@ -33,7 +31,6 @@ type dueNotice struct{ tenantID, permitID, kind string }
 // A permit renewed to a later date is announced again for the new date.
 func (s *PgStore) SweepPermitDates(ctx context.Context, now time.Time, limit int) (int, error) {
 	today := now.UTC().Format("2006-01-02")
-	horizon := now.UTC().AddDate(0, 0, RenewalLeadDays).Format("2006-01-02")
 	var due []dueNotice
 	if err := func() error {
 		tx, err := s.pool.Begin(ctx)
@@ -47,7 +44,13 @@ func (s *PgStore) SweepPermitDates(ctx context.Context, now time.Time, limit int
 		rows, err := tx.Query(ctx, `
 			SELECT tenant_id, permit_id, kind FROM (
 			  SELECT p.tenant_id, p.permit_id, p.expires_on, 'renewal_due' AS kind FROM permits p
-			   WHERE p.status = 'ACTIVE' AND p.renewal_applied_on IS NULL AND p.expires_on BETWEEN $1::date AND $2::date
+			   CROSS JOIN LATERAL (SELECT COALESCE(
+			       (SELECT lp.renewal_lead_days FROM permit_lead_profiles lp WHERE lp.tenant_id = p.tenant_id AND lp.legal_entity_id = p.legal_entity_id
+			         AND lp.jurisdiction_id = p.jurisdiction_id ORDER BY lp.version DESC LIMIT 1),
+			       (SELECT lp.renewal_lead_days FROM permit_lead_profiles lp WHERE lp.tenant_id = p.tenant_id AND lp.legal_entity_id = p.legal_entity_id
+			         AND lp.jurisdiction_id = '*' ORDER BY lp.version DESC LIMIT 1),
+			       $2::int) AS days) l
+			   WHERE p.status = 'ACTIVE' AND p.renewal_applied_on IS NULL AND p.expires_on BETWEEN $1::date AND $1::date + l.days
 			     AND NOT EXISTS (SELECT 1 FROM permit_events e WHERE e.tenant_id = p.tenant_id AND e.permit_id = p.permit_id
 			           AND e.event_type = 'permit.renewal_due' AND e.detail->>'expires_on' = TO_CHAR(p.expires_on,'YYYY-MM-DD'))
 			  UNION ALL
@@ -56,7 +59,7 @@ func (s *PgStore) SweepPermitDates(ctx context.Context, now time.Time, limit int
 			     AND NOT EXISTS (SELECT 1 FROM permit_events e WHERE e.tenant_id = p.tenant_id AND e.permit_id = p.permit_id
 			           AND e.event_type = 'permit.expired' AND e.detail->>'basis' = 'DATE_ONLY'
 			           AND e.detail->>'expires_on' = TO_CHAR(p.expires_on,'YYYY-MM-DD'))
-			) d ORDER BY expires_on LIMIT $3`, today, horizon, limit)
+			) d ORDER BY expires_on LIMIT $3`, today, domain.DefaultRenewalLeadDays, limit)
 		if err != nil {
 			return err
 		}
@@ -75,7 +78,7 @@ func (s *PgStore) SweepPermitDates(ctx context.Context, now time.Time, limit int
 
 	written := 0
 	for _, d := range due {
-		ok, err := s.noticeOne(middleware.WithTenant(ctx, d.tenantID), d, today, horizon)
+		ok, err := s.noticeOne(middleware.WithTenant(ctx, d.tenantID), d, today)
 		if err != nil {
 			return written, fmt.Errorf("notice for permit %s: %w", d.permitID, err)
 		}
@@ -88,7 +91,7 @@ func (s *PgStore) SweepPermitDates(ctx context.Context, now time.Time, limit int
 
 // noticeOne writes one notice in its own tenant's transaction. It re-checks the permit under FOR UPDATE, so a renewal,
 // a recorded expiry or a status change that landed after the scan wins, and returns false when nothing is due.
-func (s *PgStore) noticeOne(ctx context.Context, d dueNotice, today, horizon string) (bool, error) {
+func (s *PgStore) noticeOne(ctx context.Context, d dueNotice, today string) (bool, error) {
 	tx, err := s.beginTenant(ctx)
 	if err != nil {
 		return false, err
@@ -101,6 +104,11 @@ func (s *PgStore) noticeOne(ctx context.Context, d dueNotice, today, horizon str
 		}
 		return false, err
 	}
+	lead, leadSource, err := leadFor(ctx, tx, p.TenantID, p.LegalEntityID, p.JurisdictionID)
+	if err != nil {
+		return false, err
+	}
+	horizon := parseDay(today).AddDate(0, 0, lead).Format("2006-01-02")
 	var event string
 	switch {
 	case d.kind == "renewal_due" && p.Status == domain.PermitActive && p.RenewalAppliedOn == "" && p.ExpiresOn >= today && p.ExpiresOn <= horizon:
@@ -122,7 +130,8 @@ func (s *PgStore) noticeOne(ctx context.Context, d dueNotice, today, horizon str
 	detail := map[string]interface{}{"expires_on": p.ExpiresOn}
 	if event == eventRenewalDue {
 		detail["days_to_expiry"] = *p.DaysToExpiry
-		detail["lead_days"] = RenewalLeadDays
+		detail["lead_days"] = lead
+		detail["lead_source"] = leadSource
 	} else {
 		detail["basis"] = "DATE_ONLY"
 	}
@@ -133,4 +142,10 @@ func (s *PgStore) noticeOne(ctx context.Context, d dueNotice, today, horizon str
 		return false, err
 	}
 	return true, nil
+}
+
+// now2 parses a YYYY-MM-DD day the sweep already formatted; it cannot fail on that input.
+func parseDay(day string) time.Time {
+	t, _ := time.Parse("2006-01-02", day)
+	return t
 }

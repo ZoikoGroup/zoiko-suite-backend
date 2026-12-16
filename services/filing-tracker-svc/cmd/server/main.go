@@ -118,6 +118,7 @@ func main() {
 
 	handler.RegisterRoutes(r, h)
 	handler.RegisterPermitRoutes(r, handler.NewPermitHandler(h, pgStore))
+	handler.RegisterLeadRoutes(r, handler.NewLeadHandler(h, pgStore))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
