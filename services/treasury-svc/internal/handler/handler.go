@@ -48,6 +48,7 @@ type Store interface {
 	CancelBeforeSubmission(ctx context.Context, p domain.CancelBeforeSubmissionParams) (*domain.TreasuryTransfer, error)
 	MarkTransferReturned(ctx context.Context, p domain.MarkTransferReturnedParams) (*domain.TreasuryTransfer, error)
 	ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveTreasuryTransferParams) (*domain.TreasuryTransfer, error)
+	CheckTransferLiquidity(ctx context.Context, tenantID, transferID string) error
 
 	// BNK-10 — see internal/store/bnk10_store.go's own doc comments.
 	RecordFXRate(ctx context.Context, p domain.RecordFXRateParams) (*domain.FXRate, error)

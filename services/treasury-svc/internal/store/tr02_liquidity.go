@@ -1,0 +1,151 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"zoiko.io/treasury-svc/internal/domain"
+)
+
+// TR-02 (A27). BNK-09: "Insufficient/uncertain liquidity … blocks
+// completion." The decision is made here, inside the transaction that puts
+// the transfer's amount in flight, not in the handler on a balance read in
+// an earlier transaction, so that two transfers from one account cannot
+// both pass on the same cash.
+//
+// A transfer's amount is "in flight" — reserved against the source
+// account's available balance — from the moment it awaits approval until
+// the bank statement that shows it arrives:
+//
+//   - PENDING_APPROVAL, APPROVED, AUTHORIZED: not yet sent, but committed
+//     to unless rejected or cancelled.
+//   - SUBMITTED, LEDGER_POSTED, INTERCOMPANY_PAIRED: sent to the bank.
+//   - COMPLETED after the latest balance's as-of time: the balance on file
+//     cannot show it yet.
+//
+// DRAFT, REJECTED, CANCELLED and RETURNED reserve nothing. Counting a
+// completed transfer the statement already shows (a statement is dated at
+// midnight of its statement date) is deliberate: it over-reserves for at
+// most a day, and an over-reservation refuses a transfer, never overdraws
+// an account.
+const liquidityReservingStatuses = `'PENDING_APPROVAL','APPROVED','AUTHORIZED','SUBMITTED','LEDGER_POSTED','INTERCOMPANY_PAIRED'`
+
+// lockSourceAccountLiquidity serialises every liquidity decision on one
+// source account for the rest of the caller's transaction. The key is
+// tenant-qualified: account ids are UUIDs, but nothing else here relies on
+// that.
+func lockSourceAccountLiquidity(ctx context.Context, tx pgx.Tx, tenantID, sourceAccountID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+		"treasury-liquidity:"+tenantID+":"+sourceAccountID)
+	return err
+}
+
+// checkTransferLiquidity refuses a transfer the source account cannot
+// cover. The caller must already hold lockSourceAccountLiquidity for the
+// account. excludeTransferID is the transfer being decided when it already
+// has a row (submit, resubmit, execute); "" when it has none yet (create).
+//
+// Refusals, in the order they are checked:
+//   - ErrLiquidityUncertain: the account is not this tenant's, the
+//     transfer is not in the account's currency (there is no FX leg), or
+//     no balance is on file for the account.
+//   - ErrInsufficientLiquidity: available < reserved + amount.
+//   - ErrMinimumBalanceBreach: what would remain is below the legal
+//     entity's configured minimum for the currency.
+func checkTransferLiquidity(ctx context.Context, tx pgx.Tx, tenantID, sourceAccountID, currencyCode string, amount domain.Decimal, excludeTransferID string) error {
+	var legalEntityID, accountCurrency string
+	err := tx.QueryRow(ctx, `
+		SELECT legal_entity_id, currency_code FROM bank_accounts
+		WHERE tenant_id = $1 AND bank_account_id = $2`,
+		tenantID, sourceAccountID).Scan(&legalEntityID, &accountCurrency)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: the source account is not on file", domain.ErrLiquidityUncertain)
+	}
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(strings.TrimSpace(accountCurrency), strings.TrimSpace(currencyCode)) {
+		return fmt.Errorf("%w: the transfer is in %q but the source account holds %q", domain.ErrLiquidityUncertain, currencyCode, accountCurrency)
+	}
+
+	var available domain.Decimal
+	var asOf time.Time
+	err = tx.QueryRow(ctx, `
+		SELECT available_balance::text, as_of_timestamp FROM cash_balances
+		WHERE tenant_id = $1 AND bank_account_id = $2
+		ORDER BY as_of_timestamp DESC, created_at DESC, balance_id DESC
+		LIMIT 1`,
+		tenantID, sourceAccountID).Scan(&available, &asOf)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: no balance is on file for the source account", domain.ErrLiquidityUncertain)
+	}
+	if err != nil {
+		return err
+	}
+
+	var reserved domain.Decimal
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(SUM(amount), 0)::text FROM treasury_transfers
+		WHERE tenant_id = $1 AND source_bank_account_id = $2
+		  AND transfer_id::text <> $3
+		  AND upper(currency_code) = upper($4)
+		  AND (status IN (`+liquidityReservingStatuses+`)
+		       OR (status = 'COMPLETED' AND updated_at > $5))`,
+		tenantID, sourceAccountID, excludeTransferID, accountCurrency, asOf).Scan(&reserved); err != nil {
+		return err
+	}
+
+	var minimum domain.Decimal = "0"
+	err = tx.QueryRow(ctx, `
+		SELECT minimum_required_balance::text FROM liquidity_thresholds
+		WHERE tenant_id = $1 AND legal_entity_id = $2 AND upper(currency_code) = upper($3)
+		ORDER BY created_at DESC
+		LIMIT 1`,
+		tenantID, legalEntityID, accountCurrency).Scan(&minimum)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+
+	remaining, err := domain.NetDecimals(available, reserved, amount)
+	if err != nil {
+		return err
+	}
+	if cmp, err := remaining.Cmp("0"); err != nil {
+		return err
+	} else if cmp < 0 {
+		return fmt.Errorf("%w: available %s, in flight %s, this transfer %s",
+			domain.ErrInsufficientLiquidity, available.MoneyText(), reserved.MoneyText(), amount.MoneyText())
+	}
+	if cmp, err := remaining.Cmp(minimum); err != nil {
+		return err
+	} else if cmp < 0 {
+		return fmt.Errorf("%w: %s would remain, the minimum is %s",
+			domain.ErrMinimumBalanceBreach, remaining.MoneyText(), minimum.MoneyText())
+	}
+	return nil
+}
+
+// CheckTransferLiquidity re-decides an existing transfer's liquidity just
+// before it is sent to the bank: the balance on file, or the account's
+// other transfers, may have changed since it was approved. The transfer's
+// own amount is counted once — it is excluded from the in-flight sum.
+func (s *PgStore) CheckTransferLiquidity(ctx context.Context, tenantID, transferID string) error {
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		var t domain.TreasuryTransfer
+		if err := scanTreasuryTransfer(tx.QueryRow(ctx, `SELECT `+treasuryTransferColumns+` FROM treasury_transfers WHERE transfer_id=$1 AND tenant_id=$2`, transferID, tenantID), &t); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrTransferNotFound
+			}
+			return err
+		}
+		if err := lockSourceAccountLiquidity(ctx, tx, tenantID, t.SourceBankAccountID); err != nil {
+			return err
+		}
+		return checkTransferLiquidity(ctx, tx, tenantID, t.SourceBankAccountID, t.CurrencyCode, t.Amount, t.TransferID)
+	})
+}

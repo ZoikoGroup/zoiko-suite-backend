@@ -104,6 +104,13 @@ func protectedFieldHashMatches(amount domain.Decimal, currencyCode, srcAcctID, t
 // CreateTreasuryTransfer is BNK-09's maker entry point. Idempotent on
 // (tenant_id, correlation_id): a retried create returns the original
 // transfer rather than creating a second one.
+//
+// TR-02: a transfer created for approval puts its amount in flight, so the
+// source account's liquidity is decided here, under the account's
+// liquidity lock (see checkTransferLiquidity). A retry is answered before
+// the check: the original already holds its reservation, and counting it
+// twice would refuse the retry of a transfer that was accepted. A draft
+// reserves nothing and is not checked until it is submitted.
 func (s *PgStore) CreateTreasuryTransfer(ctx context.Context, p domain.CreateTreasuryTransferParams) (*domain.TreasuryTransfer, bool, error) {
 	created := false
 	var t domain.TreasuryTransfer
@@ -113,6 +120,23 @@ func (s *PgStore) CreateTreasuryTransfer(ctx context.Context, p domain.CreateTre
 		initialStatus = domain.TransferDraft
 	}
 	err := s.withRLS(ctx, p.TenantID, func(tx pgx.Tx) error {
+		if !p.SaveAsDraft {
+			if err := lockSourceAccountLiquidity(ctx, tx, p.TenantID, p.SourceBankAccountID); err != nil {
+				return err
+			}
+			if p.CorrelationID != "" {
+				err := scanTreasuryTransfer(tx.QueryRow(ctx, `SELECT `+treasuryTransferColumns+` FROM treasury_transfers WHERE tenant_id=$1 AND correlation_id=$2`, p.TenantID, p.CorrelationID), &t)
+				if err == nil {
+					return nil
+				}
+				if !errors.Is(err, pgx.ErrNoRows) {
+					return err
+				}
+			}
+			if err := checkTransferLiquidity(ctx, tx, p.TenantID, p.SourceBankAccountID, p.CurrencyCode, p.Amount, ""); err != nil {
+				return err
+			}
+		}
 		row := tx.QueryRow(ctx, `
 			INSERT INTO treasury_transfers (
 				tenant_id, source_bank_account_id, target_bank_account_id, amount, currency_code, correlation_id, is_cross_entity,
@@ -454,6 +478,10 @@ func (s *PgStore) AmendTreasuryTransfer(ctx context.Context, p domain.AmendTreas
 // command — distinct from MarkTransferSubmitted, which records BNK-06
 // accepting the payment attempt much later in the lifecycle. Only the
 // maker may submit their own draft.
+//
+// TR-02: submitting puts the draft's amount in flight, so liquidity is
+// decided in the same transaction, on the values the UPDATE returns — the
+// row lock it takes keeps an amend from changing them under the check.
 func (s *PgStore) SubmitTransferForApproval(ctx context.Context, p domain.SubmitTransferForApprovalParams) (*domain.TreasuryTransfer, error) {
 	existing, err := s.GetTreasuryTransfer(ctx, p.TenantID, p.TransferID)
 	if err != nil {
@@ -469,7 +497,13 @@ func (s *PgStore) SubmitTransferForApproval(ctx context.Context, p domain.Submit
 			WHERE transfer_id=$1 AND tenant_id=$2 AND status='DRAFT'
 			RETURNING `+treasuryTransferColumns,
 			p.TransferID, p.TenantID, domain.TransferPendingApproval)
-		return scanTreasuryTransfer(row, &t)
+		if err := scanTreasuryTransfer(row, &t); err != nil {
+			return err
+		}
+		if err := lockSourceAccountLiquidity(ctx, tx, p.TenantID, t.SourceBankAccountID); err != nil {
+			return err
+		}
+		return checkTransferLiquidity(ctx, tx, p.TenantID, t.SourceBankAccountID, t.CurrencyCode, t.Amount, t.TransferID)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, s.notFoundOrInvalidTransfer(ctx, p.TenantID, p.TransferID)
@@ -585,6 +619,16 @@ func (s *PgStore) ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveT
 		}
 		if err := scanTreasuryTransfer(row, &t); err != nil {
 			return err
+		}
+		// TR-02: a resubmitted transfer is back in flight; a RETURNED one
+		// reserved nothing, so its liquidity is decided again.
+		if p.Resolution == domain.ResolutionResubmit {
+			if err := lockSourceAccountLiquidity(ctx, tx, p.TenantID, t.SourceBankAccountID); err != nil {
+				return err
+			}
+			if err := checkTransferLiquidity(ctx, tx, p.TenantID, t.SourceBankAccountID, t.CurrencyCode, t.Amount, t.TransferID); err != nil {
+				return err
+			}
 		}
 		// Enqueue treasury_transfer.cancelled event only for CANCEL resolution
 		if p.Resolution == domain.ResolutionCancel {

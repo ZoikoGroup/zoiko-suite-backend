@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -36,6 +37,9 @@ func seedTransferPair(t *testing.T, ctx context.Context, tenantID string) (src, 
 	if _, err := s.CreateBankAccount(ctx, tgtAcct); err != nil {
 		t.Fatalf("create target account: %v", err)
 	}
+	// TR-02: a transfer for approval needs a balance on file to be
+	// reserved against. These tests are not about liquidity: fund amply.
+	fundAccount(t, ctx, tenantID, srcAcct.BankAccountID, "9000000000000000", time.Now().UTC().Add(-time.Hour))
 	return srcAcct.BankAccountID, tgtAcct.BankAccountID
 }
 

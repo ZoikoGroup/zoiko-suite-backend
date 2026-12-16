@@ -110,6 +110,7 @@ func TestMain(m *testing.M) {
 		"000013_bnk01_history_reason_columns.up.sql",
 		"000014_eventing_inbox.up.sql",
 		"000015_add_bnk01_identifier_tokens.up.sql",
+		"000016_transfer_liquidity_indexes.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
@@ -206,6 +207,7 @@ func TestPgStore_CreateTreasuryTransfer_RetriedCorrelationID_DoesNotCreateASecon
 	if _, err := s.CreateBankAccount(ctx, tgt); err != nil {
 		t.Fatalf("failed to create target account: %v", err)
 	}
+	fundAccount(t, ctx, src.TenantID, src.BankAccountID, "1000000000", time.Now().UTC().Add(-time.Hour)) // TR-02
 
 	params := domain.CreateTreasuryTransferParams{
 		TenantID: tenantID, SourceBankAccountID: src.BankAccountID, TargetBankAccountID: tgt.BankAccountID,
@@ -315,6 +317,7 @@ func TestPgStore_CreateTreasuryTransfer_Isolation(t *testing.T) {
 	if _, err := s.CreateBankAccount(ctxA, acctA2); err != nil {
 		t.Fatalf("failed to create target account A2: %v", err)
 	}
+	fundAccount(t, ctxA, acctA1.TenantID, acctA1.BankAccountID, "1000000000", time.Now().UTC().Add(-time.Hour)) // TR-02
 
 	created, _, err := s.CreateTreasuryTransfer(ctxA, domain.CreateTreasuryTransferParams{
 		TenantID: tenantA, SourceBankAccountID: acctA1.BankAccountID, TargetBankAccountID: acctA2.BankAccountID,

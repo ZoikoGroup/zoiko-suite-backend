@@ -359,6 +359,14 @@ var (
 	ErrARServiceUnavailable    = errorString("accounts-receivable-svc unavailable")
 	ErrObligationsUnavailable  = errorString("obligations-svc unavailable")
 
+	// TR-02 (A27): BNK-09's "insufficient/uncertain liquidity blocks
+	// completion". Insufficient: the latest available balance does not
+	// cover this transfer plus the account's other transfers in flight.
+	// Uncertain: there is no balance on file for the source account, or
+	// the transfer is not in the account's currency.
+	ErrInsufficientLiquidity = errorString("action blocked: available cash does not cover this transfer and the account's other transfers in flight")
+	ErrLiquidityUncertain    = errorString("action blocked: the source account's available cash cannot be established")
+
 	// ErrInvalidTransition is BNK-01's own CAS-mismatch sentinel — the
 	// account exists but isn't in a state that permits the attempted
 	// command (e.g. suspending a DRAFT account, or amending a CLOSED one).

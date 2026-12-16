@@ -70,6 +70,12 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, "only_maker_may_modify", err.Error())
 	case errors.Is(err, domain.ErrInvalidResolution):
 		writeError(w, http.StatusBadRequest, "invalid_resolution", err.Error())
+	case errors.Is(err, domain.ErrLiquidityUncertain):
+		writeError(w, http.StatusPreconditionFailed, "liquidity_uncertain", err.Error())
+	case errors.Is(err, domain.ErrInsufficientLiquidity):
+		writeError(w, http.StatusPreconditionFailed, "insufficient_liquidity", err.Error())
+	case errors.Is(err, domain.ErrMinimumBalanceBreach):
+		writeError(w, http.StatusPreconditionFailed, "minimum_balance_breach", err.Error())
 	default:
 		h.log.Error("treasury transfer operation failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "transfer_operation_failed", err.Error())
@@ -224,43 +230,11 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Fail CLOSED on liquidity threshold errors, same as the old
-	// InitiateTransfer — every other cross-service check in this
-	// codebase fails closed on store error.
-	bal, balErr := h.store.GetLatestCashBalance(r.Context(), req.SourceBankAccountID)
-	if balErr != nil {
-		h.log.Error("failed to read cash balance for threshold check — failing closed", zap.Error(balErr))
-		writeError(w, http.StatusServiceUnavailable, "balance_check_failed", "cannot verify balance before transfer")
-		return
-	}
-	if bal != nil {
-		threshold, threshErr := h.store.GetLiquidityThreshold(r.Context(), srcAcct.LegalEntityID, req.CurrencyCode)
-		if threshErr != nil {
-			h.log.Error("failed to read liquidity threshold — failing closed", zap.Error(threshErr))
-			writeError(w, http.StatusServiceUnavailable, "threshold_check_failed", "cannot verify liquidity threshold before transfer")
-			return
-		}
-		if threshold != nil {
-			remaining, calcErr := domain.NetDecimals(bal.AvailableBalance, req.Amount)
-			if calcErr != nil {
-				h.log.Error("threshold check: exact decimal arithmetic failed", zap.Error(calcErr))
-				writeError(w, http.StatusInternalServerError, "invalid_amount", calcErr.Error())
-				return
-			}
-			cmp, cmpErr := remaining.Cmp(threshold.MinimumRequiredBalance)
-			if cmpErr != nil {
-				h.log.Error("threshold check: exact decimal comparison failed", zap.Error(cmpErr))
-				writeError(w, http.StatusInternalServerError, "invalid_amount", cmpErr.Error())
-				return
-			}
-			if cmp < 0 {
-				h.log.Warn("transfer blocked: threshold breach on source account", zap.String("account_id", req.SourceBankAccountID))
-				writeError(w, http.StatusPreconditionFailed, "minimum_balance_breach", string(domain.ErrMinimumBalanceBreach))
-				return
-			}
-		}
-	}
-
+	// TR-02: liquidity — the latest balance on file against this transfer,
+	// the account's other transfers in flight and the entity's minimum — is
+	// decided by the store, in the transaction that creates the transfer
+	// (see store.checkTransferLiquidity). A draft is not checked until it
+	// is submitted.
 	transfer, created, err := h.store.CreateTreasuryTransfer(r.Context(), domain.CreateTreasuryTransferParams{
 		TenantID: srcAcct.TenantID, SourceBankAccountID: req.SourceBankAccountID, TargetBankAccountID: req.TargetBankAccountID,
 		Amount: req.Amount, CurrencyCode: req.CurrencyCode, IsCrossEntity: isCrossEntity,
@@ -579,6 +553,14 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		// blocks the payment from leaving. After submission it does not:
 		// the money has moved, and the ledger steps must still record it.
 		if !h.accountUsableForTransfer(w, r, srcAcct, "source") || !h.accountUsableForTransfer(w, r, tgtAcct, "target") {
+			return
+		}
+		// TR-02: liquidity is decided again before the payment leaves. The
+		// balance on file and the account's other transfers may have
+		// changed since this one was approved; after submission they no
+		// longer matter, the money has moved.
+		if err := h.store.CheckTransferLiquidity(r.Context(), tenantID, transfer.TransferID); err != nil {
+			h.writeTransferErr(w, err)
 			return
 		}
 		// Wave 11b: computed from the transfer's live APPROVED/AUTHORIZED

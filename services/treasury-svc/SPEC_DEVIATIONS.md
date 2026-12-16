@@ -120,7 +120,7 @@ listed below; **Missing** = no route.
 
 | Spec command / query | Route | Status |
 |---|---|---|
-| CreateTreasuryTransfer | `POST /transfers` | Done — after A25 also requires ACTIVE accounts; no value date/purpose/FX (A26) |
+| CreateTreasuryTransfer | `POST /transfers` | Done — after A25 also requires ACTIVE accounts; liquidity decided in the create transaction (B17); no value date/purpose/FX (A26) |
 | AmendTreasuryTransfer | `POST /transfers/{id}/amend` | Done after A19 |
 | SubmitTransfer | `POST /transfers/{id}/submit-for-approval` | Done (DRAFT → PENDING_APPROVAL) |
 | ApproveTreasuryTransfer | `POST /transfers/{id}/approve` | Done after A20 |
@@ -262,7 +262,8 @@ listed below; **Missing** = no route.
   - Every cash position sums zeros.
   - Every balance is older than 24 hours one day after the account is
     registered, so the position is stale and cannot be published.
-  - BNK-09's liquidity-threshold check also reads this placeholder (A27).
+  - BNK-09's liquidity-threshold check also reads this placeholder (A27;
+    closed by B17).
 
   Nothing ingests BNK-03 statement balances or BNK-07 settlement movements.
   *Why not fixed:* this is an integration (consume BNK-03 balance events into
@@ -485,6 +486,10 @@ trigger.
   0.00 placeholder. With a threshold set, every transfer is refused; without
   one, there is no liquidity check at all. "Insufficient/uncertain liquidity
   … blocks completion" is not really met.
+  *Closed (2026-12-16, tracker TR-02; see B17).* Liquidity is decided in the
+  store, in the transaction that puts a transfer in flight, against the
+  latest statement balance, the account's other transfers in flight and the
+  entity's minimum, and again before the payment leaves.
 - **A28. Thin events and evidence.** Recorded here rather than numbered
   separately:
   - Transfer events carry an empty `legal_entity_id`.
@@ -880,6 +885,66 @@ These BNK-10 rules are met and verified in the code:
   float. It differs only when the statement had more than about 15
   significant digits or a fifth decimal, and the account's next statement
   supersedes it.
+
+- **B17. A transfer is refused unless the source account can cover it
+  (tracker TR-02, 2026-12-16).** BNK-09: "Insufficient/uncertain liquidity …
+  blocks completion." Before, the handler read the latest balance and
+  checked only `balance − amount ≥ minimum`, and only when a minimum was
+  configured. Five defects, each red first:
+  - **No balance on file meant no check.** The transfer went through.
+  - **No minimum meant no check.** `balance ≥ amount` was never tested.
+  - **Transfers in flight were not counted.** Ten approved transfers of 60
+    each all passed against a balance of 100.
+  - **Two creates could spend the same cash.** The check and the insert
+    were in different transactions.
+  - **Nothing was checked after create.** Not on submitting a draft, not on
+    resubmitting a returned transfer, not before the payment left.
+
+  Now, in `internal/store/tr02_liquidity.go`:
+  - The decision is made inside the transaction that puts the amount in
+    flight: create (not a draft), submit for approval, and resubmit. It
+    runs under a per-account advisory lock, so two transfers from one
+    account are decided one after the other.
+  - In flight means PENDING_APPROVAL, APPROVED, AUTHORIZED, SUBMITTED,
+    LEDGER_POSTED and INTERCOMPANY_PAIRED. It also means COMPLETED after the
+    as-of time of the latest balance, which cannot show it yet. DRAFT,
+    REJECTED, CANCELLED and RETURNED reserve nothing.
+  - It requires `available − in flight − amount ≥ 0` (412
+    `insufficient_liquidity`), and then `≥` the entity's minimum for the
+    currency, if one is set (412 `minimum_balance_breach`).
+  - It refuses as uncertain (412 `liquidity_uncertain`) when no balance is on
+    file or when the transfer is not in the source account's currency. There
+    is no FX leg (A26), so nothing could pay it.
+  - Execute checks again before sending to BNK-06, counting the transfer
+    itself once. Once submitted, the money has moved and nothing is
+    rechecked.
+  - A retried create returns the original transfer before the check. The
+    original already holds its reservation.
+  - Migration 000016 indexes the two reads the check makes under the lock:
+    latest balance, and transfers by source account and status.
+
+  Deliberately conservative: a statement is dated at midnight of its
+  statement date. A transfer completed that day is therefore counted until a
+  later-dated statement arrives, even when the statement already shows it.
+  This can refuse a transfer for up to a day; it cannot overdraw. How fresh
+  the balance must be is TR-03 (A17); intraday positions are TR-04.
+
+  Tests:
+  - `internal/store/tr02_liquidity_test.go` (Postgres): no balance, wrong
+    currency, cent boundaries, every status that reserves and every one that
+    does not, the minimum, a retried create, resubmit, the execute recheck;
+  - a deterministic race: two creates held at their INSERT by a SHARE table
+    lock, exactly one accepted;
+  - `internal/handler/tr02_liquidity_test.go`: execute refuses with no
+    payment sent, and does not recheck after submission.
+
+  Existing store tests now fund their source accounts.
+
+  Mutation checks: 15 of 15 caught, including removing the lock.
+
+  Existing data: transfers already in flight are counted from now on. One
+  that was approved beyond the balance is refused at execute rather than
+  sent.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

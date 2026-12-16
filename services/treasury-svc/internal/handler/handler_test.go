@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +43,11 @@ type mockStore struct {
 	fxExposures   map[string]*domain.FXExposureSnapshot
 
 	pop popStub // control-population stub state (control_population_test.go)
+
+	// TR-02: what the store decides about a transfer's liquidity, and the
+	// transfers it was asked about.
+	liquidityErr    error
+	liquidityChecks []string
 }
 
 func newMockStore() *mockStore {
@@ -472,6 +478,11 @@ func (m *mockStore) MarkTransferReturned(ctx context.Context, p domain.MarkTrans
 	t.Status = domain.TransferReturned
 	t.ReturnReason = p.Reason
 	return t, nil
+}
+
+func (m *mockStore) CheckTransferLiquidity(ctx context.Context, tenantID, transferID string) error {
+	m.liquidityChecks = append(m.liquidityChecks, transferID)
+	return m.liquidityErr
 }
 
 func (m *mockStore) ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveTreasuryTransferParams) (*domain.TreasuryTransfer, error) {
@@ -1558,7 +1569,11 @@ func TestHandler_CreateTreasuryTransfer_SuccessAndThreshold(t *testing.T) {
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
-	// 1. Attempt transfer of 400 USD — leaves 100 which is below threshold of 200
+	// 1. Attempt transfer of 400 USD — leaves 100 which is below threshold of 200.
+	// TR-02: the store decides this, in the transaction that creates the
+	// transfer (proven against Postgres in store/tr02_liquidity_test.go);
+	// here the handler must turn its refusal into a 412 and create nothing.
+	s.transferErr = fmt.Errorf("%w: 100.00 would remain, the minimum is 200.00", domain.ErrMinimumBalanceBreach)
 	body1 := []byte(`{
 		"source_bank_account_id": "src-1",
 		"target_bank_account_id": "tgt-2",
@@ -1573,9 +1588,13 @@ func TestHandler_CreateTreasuryTransfer_SuccessAndThreshold(t *testing.T) {
 	rr1 := httptest.NewRecorder()
 	r.ServeHTTP(rr1, req1.WithContext(svcmiddleware.WithTenant(req1.Context(), "tenant-abc")))
 
-	if rr1.Code != http.StatusPreconditionFailed {
-		t.Fatalf("expected status 412 Precondition Failed, got %d. Body: %s", rr1.Code, rr1.Body.String())
+	if rr1.Code != http.StatusPreconditionFailed || !strings.Contains(rr1.Body.String(), `"minimum_balance_breach"`) {
+		t.Fatalf("expected status 412 minimum_balance_breach, got %d. Body: %s", rr1.Code, rr1.Body.String())
 	}
+	if len(s.transfers) != 0 {
+		t.Fatalf("a refused transfer was created: %v", s.transfers)
+	}
+	s.transferErr = nil
 
 	// 2. Attempt transfer of 100 USD — leaves 400 which is safe
 	body2 := []byte(`{
