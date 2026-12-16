@@ -61,14 +61,16 @@ const ipAssetColumns = `asset_id, tenant_id, legal_entity_id, ip_type, title, de
 	COALESCE(TO_CHAR(registered_on,'YYYY-MM-DD'),''), COALESCE(TO_CHAR(expires_on,'YYYY-MM-DD'),''),
 	COALESCE(TO_CHAR(abandoned_on,'YYYY-MM-DD'),''), COALESCE(abandon_reason,''), COALESCE(assignee,''),
 	COALESCE(TO_CHAR(assigned_on,'YYYY-MM-DD'),''), COALESCE(assignment_ref,''), COALESCE(assignment_contract_id,''),
-	COALESCE(TO_CHAR(office_ended_on,'YYYY-MM-DD'),''), COALESCE(office_end_reason,''), created_by, created_at, updated_at`
+	COALESCE(TO_CHAR(office_ended_on,'YYYY-MM-DD'),''), COALESCE(office_end_reason,''), created_by, created_at, updated_at,
+	COALESCE(TO_CHAR(priority_date,'YYYY-MM-DD'),''), COALESCE(priority_country,''), COALESCE(priority_application_no,'')`
 
 func scanIPAsset(r pgx.Row, today string) (*domain.IPAsset, error) {
 	var a domain.IPAsset
 	var typ, st string
 	if err := r.Scan(&a.AssetID, &a.TenantID, &a.LegalEntityID, &typ, &a.Title, &a.Description, &a.Jurisdiction, &st,
 		&a.ApplicationNo, &a.FiledOn, &a.RegistrationNo, &a.RegisteredOn, &a.ExpiresOn, &a.AbandonedOn, &a.AbandonReason,
-		&a.Assignee, &a.AssignedOn, &a.AssignmentRef, &a.AssignmentContractID, &a.OfficeEndedOn, &a.OfficeEndReason, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		&a.Assignee, &a.AssignedOn, &a.AssignmentRef, &a.AssignmentContractID, &a.OfficeEndedOn, &a.OfficeEndReason, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt,
+		&a.PriorityDate, &a.PriorityCountry, &a.PriorityApplicationNo); err != nil {
 		return nil, err
 	}
 	a.IPType, a.Status = domain.IPType(typ), domain.IPStatus(st)
@@ -210,9 +212,22 @@ func (s *PgStore) GetIPAssetDetail(ctx context.Context, id, today string) (*doma
 		(SELECT count(*) FROM ip_asset_deadlines WHERE asset_id = $1 AND tenant_id = $2 AND status = 'OPEN' AND due_date < $3::date),
 		(SELECT count(*) FROM ip_licences WHERE asset_id = $1 AND tenant_id = $2 AND starts_on <= $3::date
 		    AND (ends_on IS NULL OR ends_on >= $3::date) AND (terminated_on IS NULL OR terminated_on > $3::date)),
-		(SELECT count(*) FROM ip_evidence WHERE asset_id = $1 AND tenant_id = $2)`, id, middleware.GetTenantID(ctx), today).
-		Scan(&d.OpenDeadlines, &d.OverdueDeadlines, &d.ActiveLicences, &d.EvidenceLinks)
-	return d, err
+		(SELECT count(*) FROM ip_evidence WHERE asset_id = $1 AND tenant_id = $2),
+		(SELECT count(*) FROM ip_ownership WHERE asset_id = $1 AND tenant_id = $2),
+		(SELECT count(*) FROM ip_asset_classes WHERE asset_id = $1 AND tenant_id = $2 AND status = 'ACTIVE'),
+		(SELECT count(*) FROM ip_asset_territories WHERE asset_id = $1 AND tenant_id = $2),
+		(SELECT count(*) FROM ip_encumbrances WHERE asset_id = $1 AND tenant_id = $2 AND status = 'ACTIVE')`, id, middleware.GetTenantID(ctx), today).
+		Scan(&d.OpenDeadlines, &d.OverdueDeadlines, &d.ActiveLicences, &d.EvidenceLinks, &d.OwnershipChanges, &d.ActiveClasses, &d.Territories, &d.ActiveEncumbrances)
+	if err != nil {
+		return nil, err
+	}
+	owners, err := listOwnership(ctx, tx, id, d.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	co := domain.CurrentOwner(a, owners)
+	d.CurrentOwner = &co
+	return d, nil
 }
 
 func (s *PgStore) ListIPAssets(ctx context.Context, f IPFilter) ([]domain.IPAsset, error) {
@@ -584,11 +599,18 @@ func (s *PgStore) AssignIPAsset(ctx context.Context, id string, r domain.AssignI
 	if err := requireExecutedContract(ctx, tx, a, r.ContractID); err != nil {
 		return nil, err
 	}
+	if err := requireNoActiveEncumbrance(ctx, tx, a); err != nil {
+		return nil, err
+	}
 	var live int
 	_ = tx.QueryRow(ctx, `SELECT count(*) FROM ip_licences WHERE asset_id = $1 AND tenant_id = $2 AND terminated_on IS NULL
 		AND (ends_on IS NULL OR ends_on >= $3::date)`, id, a.TenantID, today).Scan(&live)
 	if _, err := tx.Exec(ctx, `UPDATE ip_assets SET status = 'ASSIGNED_OUT', assignee = $3, assigned_on = $4::date, assignment_ref = $5, assignment_contract_id = $6, updated_at = now()
 		WHERE asset_id = $1 AND tenant_id = $2`, id, a.TenantID, r.Assignee, r.AssignedOn, r.AssignmentRef, r.ContractID); err != nil {
+		return nil, err
+	}
+	// The assignment is also an ownership change: the history shows the assignee as owner from that day.
+	if err := appendAssignmentOwnership(ctx, tx, a, r, au); err != nil {
 		return nil, err
 	}
 	got, err := reloadIPAsset(ctx, tx, a, today)
@@ -667,6 +689,9 @@ func (s *PgStore) AbandonIPAsset(ctx context.Context, id string, r domain.Abando
 	}
 	if a.Status.Final() {
 		return nil, domain.ErrIPAssetWrongStatus
+	}
+	if err := requireNoActiveEncumbrance(ctx, tx, a); err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE ip_assets SET status = 'ABANDONED', abandoned_on = $3::date, abandon_reason = $4, updated_at = now()
 		WHERE asset_id = $1 AND tenant_id = $2`, id, a.TenantID, r.AbandonedOn, r.Reason); err != nil {

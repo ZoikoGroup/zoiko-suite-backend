@@ -150,6 +150,7 @@ func main() {
 	handler.RegisterIPRoutes(r, ipH)
 	handler.RegisterIPLeadRoutes(r, handler.NewIPLeadHandler(h, pgStore))
 	handler.RegisterIPFeeRoutes(r, handler.NewIPFeeHandler(ipH, pgStore))
+	handler.RegisterIPModelRoutes(r, handler.NewIPModelHandler(ipH, pgStore))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

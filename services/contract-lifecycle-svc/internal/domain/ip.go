@@ -86,6 +86,12 @@ type IPAsset struct {
 	// ExpiryBasis says what an EXPIRED reading rests on: AUTHORITY_EVIDENCE (the office's record) or DATE_ONLY (the
 	// stored expiry date has passed and nothing from the office says so). A calculation is not the office's word.
 	ExpiryBasis string `json:"expiry_basis,omitempty"`
+	// Priority is the earlier filing this right claims priority from. Recorded once, against the office document.
+	PriorityDate          string `json:"priority_date,omitempty"`
+	PriorityCountry       string `json:"priority_country,omitempty"`
+	PriorityApplicationNo string `json:"priority_application_no,omitempty"`
+	// PriorityPeriodCheck is NOT_CHECKED whenever a priority claim is set: the period it must fall in is not applied.
+	PriorityPeriodCheck string `json:"priority_period_check,omitempty"`
 	// SourceEvidenceRef is the office document for an application or registration given at creation. It is stored as
 	// evidence in the same transaction and is not part of the asset itself.
 	SourceEvidenceRef string    `json:"-"`
@@ -107,6 +113,10 @@ func (a *IPAsset) Derive(today string) {
 	a.RegistryVerified = false
 	a.DaysToExpiry = nil
 	a.ExpiryBasis = ""
+	a.PriorityPeriodCheck = ""
+	if a.PriorityDate != "" {
+		a.PriorityPeriodCheck = PriorityPeriodNotChecked
+	}
 	if a.Status == IPExpired {
 		a.ExpiryBasis = "AUTHORITY_EVIDENCE"
 		return
@@ -232,6 +242,13 @@ type IPAssetDetail struct {
 	OverdueDeadlines int `json:"overdue_deadlines"`
 	ActiveLicences   int `json:"active_licences"`
 	EvidenceLinks    int `json:"evidence_links"`
+	// The IP model counts: ownership changes recorded, live classes, territories, and active encumbrances.
+	OwnershipChanges   int `json:"ownership_changes"`
+	ActiveClasses      int `json:"active_classes"`
+	Territories        int `json:"territories"`
+	ActiveEncumbrances int `json:"active_encumbrances"`
+	// CurrentOwner is the owner of record, or the owning legal entity when no change has been recorded.
+	CurrentOwner *IPCurrentOwner `json:"current_owner,omitempty"`
 }
 
 type CreateIPAssetRequest struct {

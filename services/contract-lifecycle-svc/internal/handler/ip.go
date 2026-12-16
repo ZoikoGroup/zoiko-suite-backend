@@ -59,6 +59,9 @@ func RegisterIPRoutes(r chi.Router, p *IPHandler) {
 }
 
 func (p *IPHandler) writeIPErr(w http.ResponseWriter, what string, err error) {
+	if writeIPModelErr(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrIPAssetNotFound), errors.Is(err, domain.ErrIPDeadlineNotFound), errors.Is(err, domain.ErrIPLicenceNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
