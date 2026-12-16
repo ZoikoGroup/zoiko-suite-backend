@@ -154,6 +154,10 @@ func (s *stubStore) CreateJournal(_ context.Context, h *domain.JournalHeader, li
 	if h.CorrelationID != "" {
 		if existingID, ok := s.byCorrelation[h.CorrelationID]; ok {
 			existing := s.journals[existingID]
+			// as the real store: a create request is answered only with its own journal (tracker ID-15)
+			if h.RequestHash != nil && !existing.AnswersCreate(*h.RequestHash) {
+				return nil, false, domain.ErrIdempotencyKeyConflict
+			}
 			*h = *existing
 			return s.lines[existingID], false, nil
 		}

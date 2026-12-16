@@ -284,6 +284,11 @@ type JournalHeader struct {
 	// ReconciliationCaseID names the reconciliation case a reconciliation adjustment settles (standard §17): a bank or
 	// subledger adjustment is never a free-standing correction.
 	ReconciliationCaseID *string `json:"reconciliation_case_id,omitempty"`
+
+	// RequestHash is the fingerprint of the CreateJournal or CopyJournal request that created the journal (tracker ID-15), so a
+	// repeat of its correlation_id can be told apart from another request reusing it. Nil for journals created before
+	// migration 000042 and by every other path. Never serialised.
+	RequestHash *string `json:"-"`
 }
 
 // JournalLine is one debit or credit line within a journal. Exactly one of

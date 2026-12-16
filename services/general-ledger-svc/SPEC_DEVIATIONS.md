@@ -1259,3 +1259,100 @@ decisions a reviewer may want to reverse are B1–B19.
   survived: the action is part of the hash, so another action's key fails
   the hash anyway. A key another command claimed with the same hash now
   pins it.
+
+- **B28. A repeated correlation_id on CreateJournal or CopyJournal is
+  replayed only for the same request (tracker ID-15).** correlation_id is
+  the idempotency key of both commands: the partial unique index on
+  `(tenant_id, correlation_id)` makes a repeat return the first journal
+  rather than create a second. It returned the first journal whatever the
+  repeat said, though. A client that reused a correlation_id for a
+  different journal (other lines, amounts, period or entity) got 200 and
+  believed its journal was stored. Nothing was duplicated, but the
+  mistake was hidden. The kernel spec (§29) scopes the command idempotency
+  key to tenant and operation, and the ID-06 rule is that a key reused for
+  another request is refused.
+
+  Migration `000042` adds `journal_headers.request_hash` (nullable
+  `CHAR(64)`).
+  - The handler hashes what the caller sent: the command, the journal
+    copied, the body, and the envelope values that shape the journal
+    (`X-Book-Id`, reporting basis, evidence refs). A copy is hashed over
+    its own body, not the journal it copies, so a draft source amended
+    between a copy and its retry does not turn the retry into a conflict.
+  - The hash leaves out the three admission overrides
+    (`override_control_account_restriction`, `override_soft_close`,
+    `soft_close_override_reason`). They decide whether the journal is let
+    in now, not what it says, and a caller derives them from the period's
+    state at send time. financial-close-svc's `closeJournalMeta` sets the
+    soft-close override only while the period is in SOFT_CLOSE, so a retry
+    after the move to CLOSE_REVIEW would otherwise be refused for its own
+    journal. `close_journal_designation` stays in the hash: it is stored
+    and must agree with the journal type.
+  - The hash is stored with the journal.
+  - A repeat is looked up after authentication and authorization but
+    before the period, account and control checks. The same request
+    answers 200 with `Idempotent-Replay: true` and the journal as it now
+    stands. Another request is 409 `idempotency_key_conflict`, nothing
+    written.
+  - Because the look-up comes first, a retry is answered with its journal
+    even after the period closed or an account changed. Before, it got 412
+    `period_locked` for a journal that existed.
+  - A concurrent repeat that waited on the unique index is checked the
+    same way in `insertJournal`: `domain.ErrIdempotencyKeyConflict` → 409.
+
+  A journal without a hash predates the migration or was written by
+  another path. `domain.JournalHeader.AnswersCreate` decides:
+  - a plain create from before the migration is still replayed, as it
+    always was, because its request was never fingerprinted;
+  - a reversal, correction, recurring instance, or event or kernel posting
+    (any of `reversal_of_journal_id`, `correction_of_journal_id`,
+    `recurring_template_id`, `posting_execution_id`,
+    `source_accounting_event_id`, `source_event_id` set) is never a create
+    request's journal: 409.
+
+  The other paths record no hash and keep their own replay unchanged.
+
+  Callers checked: financial-close-svc is the only service that posts to
+  `POST /v1/journals`. Its correlation_id is the schedule and fiscal period
+  and its dates are the period's end, so its retries repeat the request.
+  A retry whose amount changed (an amended schedule) is now refused (409,
+  which its client reports as `ErrJournalPostingFailed`) instead of being
+  answered with a journal for the old amount. That is the point of the
+  change. accounts-receivable-svc posts through `/v1/postings/events`, and
+  the other ledger clients only read.
+
+  Choices a reviewer may reverse:
+  - A legacy create that carried a `source_event_id` is refused on a repeat
+    instead of replayed. It cannot be told apart from an event posting. It
+    matters only for a retry that straddles the deploy.
+  - The replay returns the journal as it now stands (a draft since amended
+    shows the amendment), the same rule as B26 and B27.
+
+  Tests:
+  - `internal/handler/journal_idempotency_test.go`:
+    - a retry replays with the header;
+    - another amount, account, description, period or entity is 409, and
+      so is another `X-Book-Id`;
+    - a retry after the period closed still replays, while a new journal
+      there is still refused;
+    - a lost race is 409;
+    - a copy retry replays even after the source's lines were amended,
+      while another copy body, a copy of another journal, or a create
+      reusing a copy's correlation_id is 409;
+    - a retry with other admission overrides replays, for a create and a
+      copy;
+    - every kind of journal without a hash.
+  - `internal/store/journal_request_hash_store_test.go` (real Postgres):
+    - the hash round-trips;
+    - same request replays, another is refused, and a path recording no
+      hash still replays;
+    - legacy plain create replays and event posting is refused;
+    - an 8-way race over two different requests creates one journal,
+      replays the same request and refuses the other;
+    - tenant isolation through the superuser test pool.
+
+  Mutation checks: 13 of 14 caught. The survivor, the command left out of
+  the hash, is equivalent: the copied journal's id is in the hash and is
+  set exactly for a copy. A first run let the copy-hashed-over-the-source
+  mutation survive, because the test amended a field the copy body
+  overrides. It now amends the source's lines.
