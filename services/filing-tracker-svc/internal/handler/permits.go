@@ -126,7 +126,8 @@ func (p *PermitHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pm := &domain.Permit{LegalEntityID: req.LegalEntityID, PermitType: req.PermitType, Title: req.Title, Authority: req.Authority,
-		JurisdictionID: req.JurisdictionID, Scope: req.Scope, AppliedOn: req.AppliedOn}
+		JurisdictionID: req.JurisdictionID, Scope: req.Scope, AppliedOn: req.AppliedOn,
+		JurisdictionCheck: p.checkJurisdiction(r.Context(), principalID, req.JurisdictionID)}
 	if err := p.permits.CreatePermit(r.Context(), pm, eventMeta(r, principalID)); err != nil {
 		p.writePermitErr(w, "failed to add permit", err)
 		return

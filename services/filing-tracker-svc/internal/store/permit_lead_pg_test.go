@@ -144,3 +144,56 @@ func TestPermitLead_JurisdictionProfileBeatsEntityProfileAndDefaultIsLabelled(t 
 		t.Fatal("second permit was announced")
 	}
 }
+
+func TestPermitLead_JurisdictionCheckIsStoredAndHistoryIsNotRewritten(t *testing.T) {
+	pool := freshTestDB(t)
+	s := store.NewPgStore(pool)
+	ctx := middleware.WithTenant(context.Background(), "tenant-a")
+
+	old, err := s.SetPermitLeadProfile(ctx, domain.SetLeadProfileRequest{LegalEntityID: "le-1", JurisdictionID: "GB", RenewalLeadDays: 100, Reason: "before checks"}, "legal-1")
+	if err != nil || old.JurisdictionCheck != "NOT_CHECKED" {
+		t.Fatalf("unchecked: %+v %v", old, err)
+	}
+	for i, c := range []string{"VERIFIED", "UNKNOWN_TO_RULES_SERVICE", "RETIRED", "AMBIGUOUS"} {
+		got, err := s.SetPermitLeadProfile(ctx, domain.SetLeadProfileRequest{LegalEntityID: "le-1", JurisdictionID: "J" + string(rune('A'+i)), RenewalLeadDays: 30, Reason: "r", JurisdictionCheck: c}, "legal-1")
+		if err != nil || got.JurisdictionCheck != c {
+			t.Fatalf("%s: %+v %v", c, got, err)
+		}
+	}
+	wild, err := s.SetPermitLeadProfile(ctx, domain.SetLeadProfileRequest{LegalEntityID: "le-1", JurisdictionID: "*", RenewalLeadDays: 30, Reason: "r", JurisdictionCheck: "NOT_APPLICABLE"}, "legal-1")
+	if err != nil || wild.JurisdictionCheck != "NOT_APPLICABLE" {
+		t.Fatalf("wildcard: %+v %v", wild, err)
+	}
+	if _, err := s.SetPermitLeadProfile(ctx, domain.SetLeadProfileRequest{LegalEntityID: "le-1", JurisdictionID: "JZ", RenewalLeadDays: 30, Reason: "r", JurisdictionCheck: "MAYBE"}, "legal-1"); err == nil {
+		t.Error("a made-up check value was stored")
+	}
+	hist, _ := s.ListPermitLeadProfiles(ctx, "le-1", true)
+	if len(hist) != 6 {
+		t.Fatalf("history has %d rows", len(hist))
+	}
+	for _, h := range hist {
+		if h.ProfileID == old.ProfileID && h.JurisdictionCheck != "NOT_CHECKED" {
+			t.Errorf("a row written before the check existed was rewritten: %+v", h)
+		}
+	}
+}
+
+func TestPermit_JurisdictionCheckIsStoredWithThePermit(t *testing.T) {
+	pool := freshTestDB(t)
+	s := store.NewPgStore(pool)
+	ctx := middleware.WithTenant(context.Background(), "tenant-a")
+	for in, want := range map[string]string{"": "NOT_CHECKED", "VERIFIED": "VERIFIED", "UNKNOWN_TO_RULES_SERVICE": "UNKNOWN_TO_RULES_SERVICE"} {
+		p := &domain.Permit{LegalEntityID: "le-1", PermitType: "OPERATING_PERMIT", Title: "Site", Authority: "Council", JurisdictionID: "GB", JurisdictionCheck: in}
+		if err := s.CreatePermit(ctx, p, pm); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.GetPermit(ctx, p.PermitID, "2026-06-01")
+		if err != nil || got.JurisdictionCheck != want {
+			t.Errorf("%q: stored %q, want %q (%v)", in, got.JurisdictionCheck, want, err)
+		}
+	}
+	bad := &domain.Permit{LegalEntityID: "le-1", PermitType: "OPERATING_PERMIT", Title: "Site", Authority: "Council", JurisdictionID: "GB", JurisdictionCheck: "MAYBE"}
+	if err := s.CreatePermit(ctx, bad, pm); err == nil {
+		t.Error("a made-up check value was stored")
+	}
+}

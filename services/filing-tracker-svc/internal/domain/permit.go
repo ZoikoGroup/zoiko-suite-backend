@@ -63,6 +63,7 @@ type Permit struct {
 	Title                 string       `json:"title"`
 	Authority             string       `json:"authority"`
 	JurisdictionID        string       `json:"jurisdiction_id"`
+	JurisdictionCheck     string       `json:"jurisdiction_check"`
 	Scope                 string       `json:"scope,omitempty"`
 	Status                PermitStatus `json:"status"`
 	PermitNo              string       `json:"permit_no,omitempty"`

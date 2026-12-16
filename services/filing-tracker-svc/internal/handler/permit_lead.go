@@ -45,6 +45,7 @@ func (l *LeadHandler) Set(w http.ResponseWriter, r *http.Request) {
 	if !l.checkAllowed(w, r, principalID, req.LegalEntityID, ActionPermitUpdate) {
 		return
 	}
+	req.JurisdictionCheck = l.checkJurisdiction(r.Context(), principalID, req.JurisdictionID)
 	got, err := l.leads.SetPermitLeadProfile(r.Context(), req, principalID)
 	if err != nil {
 		l.writeErr(w, "failed to set the lead profile", err)

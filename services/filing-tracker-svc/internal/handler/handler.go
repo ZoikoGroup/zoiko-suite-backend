@@ -14,6 +14,7 @@ import (
 
 	"zoiko.io/filing-tracker-svc/internal/authz"
 	"zoiko.io/filing-tracker-svc/internal/domain"
+	"zoiko.io/filing-tracker-svc/internal/jurisdictions"
 	"zoiko.io/filing-tracker-svc/internal/middleware"
 	"zoiko.io/filing-tracker-svc/internal/store"
 )
@@ -61,6 +62,8 @@ type Handler struct {
 	// is country configuration, never decided here; empty accepts any type.
 	filingTypes map[string]bool
 	today       func() string
+	// jurisdictions answers jurisdiction code checks; nil leaves codes NOT_CHECKED.
+	jurisdictions jurisdictions.Checker
 }
 
 func New(st store.Store, az AuthzClient, logger *zap.Logger) *Handler {

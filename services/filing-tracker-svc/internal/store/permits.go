@@ -68,14 +68,14 @@ const permitColumns = `permit_id, tenant_id, legal_entity_id, permit_type, title
 	COALESCE(TO_CHAR(valid_from,'YYYY-MM-DD'),''), COALESCE(TO_CHAR(expires_on,'YYYY-MM-DD'),''),
 	COALESCE(TO_CHAR(renewal_applied_on,'YYYY-MM-DD'),''), COALESCE(renewal_application_ref,''), COALESCE(status_reason,''),
 	COALESCE(TO_CHAR(status_changed_on,'YYYY-MM-DD'),''), COALESCE(status_changed_by,''),
-	COALESCE(TO_CHAR(submitted_on,'YYYY-MM-DD'),''), COALESCE(submission_ref,''), created_by, created_at, updated_at`
+	COALESCE(TO_CHAR(submitted_on,'YYYY-MM-DD'),''), COALESCE(submission_ref,''), created_by, created_at, updated_at, jurisdiction_check`
 
 func scanPermit(r pgx.Row, today string) (*domain.Permit, error) {
 	var p domain.Permit
 	var typ, st string
 	if err := r.Scan(&p.PermitID, &p.TenantID, &p.LegalEntityID, &typ, &p.Title, &p.Authority, &p.JurisdictionID, &p.Scope, &st,
 		&p.PermitNo, &p.AppliedOn, &p.IssuedOn, &p.ValidFrom, &p.ExpiresOn, &p.RenewalAppliedOn, &p.RenewalApplicationRef,
-		&p.StatusReason, &p.StatusChangedOn, &p.StatusChangedBy, &p.SubmittedOn, &p.SubmissionRef, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		&p.StatusReason, &p.StatusChangedOn, &p.StatusChangedBy, &p.SubmittedOn, &p.SubmissionRef, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt, &p.JurisdictionCheck); err != nil {
 		return nil, err
 	}
 	p.PermitType, p.Status = domain.PermitType(typ), domain.PermitStatus(st)
@@ -146,8 +146,8 @@ func (s *PgStore) CreatePermit(ctx context.Context, p *domain.Permit, meta Event
 	defer func() { _ = tx.Rollback(ctx) }()
 	p.PermitID, p.TenantID = "prm-"+uuid.NewString(), middleware.GetTenantID(ctx)
 	if _, err := tx.Exec(ctx, `INSERT INTO permits (permit_id, tenant_id, legal_entity_id, permit_type, title, authority, jurisdiction_id, scope,
-		applied_on, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,'')::date,$10)`,
-		p.PermitID, p.TenantID, p.LegalEntityID, string(p.PermitType), p.Title, p.Authority, p.JurisdictionID, p.Scope, p.AppliedOn, meta.ActorID); err != nil {
+		applied_on, created_by, jurisdiction_check) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,'')::date,$10,$11)`,
+		p.PermitID, p.TenantID, p.LegalEntityID, string(p.PermitType), p.Title, p.Authority, p.JurisdictionID, p.Scope, p.AppliedOn, meta.ActorID, leadCheckOrDefault(p.JurisdictionCheck)); err != nil {
 		return fmt.Errorf("insert permit: %w", err)
 	}
 	got, err := reloadPermit(ctx, tx, p, todayUTC())

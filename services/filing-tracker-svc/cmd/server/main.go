@@ -22,6 +22,7 @@ import (
 	"zoiko.io/filing-tracker-svc/internal/handler"
 	"zoiko.io/filing-tracker-svc/internal/health"
 	"zoiko.io/filing-tracker-svc/internal/idempotency"
+	"zoiko.io/filing-tracker-svc/internal/jurisdictions"
 	"zoiko.io/filing-tracker-svc/internal/middleware"
 	"zoiko.io/filing-tracker-svc/internal/mtls"
 	"zoiko.io/filing-tracker-svc/internal/outbox"
@@ -80,7 +81,8 @@ func main() {
 		authzClient = authz.NewClient(cfg.AuthzServiceURL)
 	}
 
-	h := handler.New(pgStore, authzClient, logger).WithFilingTypes(cfg.FilingTypes)
+	h := handler.New(pgStore, authzClient, logger).WithFilingTypes(cfg.FilingTypes).
+		WithJurisdictions(jurisdictions.NewClient(cfg.JurisdictionRulesURL))
 	if len(cfg.FilingTypes) > 0 {
 		logger.Info("filing types restricted by configuration", zap.Strings("filing_types", cfg.FilingTypes))
 	}
