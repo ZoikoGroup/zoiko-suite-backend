@@ -163,6 +163,8 @@ func setupTestDB(t *testing.T, pool *pgxpool.Pool) {
 		"000049_support_session_grant.up.sql",
 		// 000050: svc-identity-context may grant and revoke the assignments a SCIM mapping names (14 Dec 2026).
 		"000050_identity_provisioning_assignment_grant.up.sql",
+		// 000051: identical refusals in one bucket share one ledger record (16 Dec 2026).
+		"000051_decision_log_outbox_collapse.up.sql",
 	}
 	// Migrations have been missed from this list before. Refuse to run
 	// against a schema the list does not fully describe.

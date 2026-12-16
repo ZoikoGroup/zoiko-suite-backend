@@ -1867,6 +1867,9 @@ services:
       # Unset URL: records wait in the outbox (evidence fails safe).
       GOVERNANCE_DECISION_LOG_MTLS_URL: "${AUTHZ_DECISION_LOG_MTLS_URL:-https://governance-decision-log-svc:8450}"
       LEDGER_PRINCIPAL_ID: "${AUTHZ_LEDGER_PRINCIPAL_ID:-svc-authorization}"
+      # 000051 (16 Dec 2026): identical DENYs in one window are one ledger record
+      # with an attempt count; 0 = one record per refusal.
+      AUTHZ_LEDGER_DENY_COLLAPSE_WINDOW: "${AUTHZ_LEDGER_DENY_COLLAPSE_WINDOW:-5m}"
       # Deliveries per second; a burst waits in the outbox instead of competing with decisions.
       LEDGER_RELAY_MAX_PER_SECOND: "${AUTHZ_LEDGER_RELAY_MAX_PER_SECOND:-20}"
     volumes:

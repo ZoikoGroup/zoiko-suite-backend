@@ -187,6 +187,9 @@ type PgStore struct {
 	// ledger, when set, builds the governance-ledger record of a decision
 	// (nil = nothing to relay); see SetDecisionLedger.
 	ledger func(domain.AccessDecisionLog) (*decisionledger.Record, error)
+	// denyCollapse, when > 0, merges identical DENYs of one bucket into one
+	// ledger record (000051, SetDenyCollapseWindow).
+	denyCollapse time.Duration
 }
 
 // SetDecisionLedger makes RecordAccessDecision write the governance-ledger
@@ -2655,7 +2658,11 @@ func (s *PgStore) RecordAccessDecision(ctx context.Context, params domain.Record
 				return buildErr
 			}
 			if rec != nil {
-				if err := decisionledger.Enqueue(ctx, tx, *rec); err != nil {
+				enqueue := func() error { return decisionledger.Enqueue(ctx, tx, *rec) }
+				if s.denyCollapse > 0 && rec.Outcome == domain.CanonicalDecisionDeny {
+					enqueue = func() error { return enqueueCollapsed(ctx, tx, *rec, d.PrincipalID, s.denyCollapse) }
+				}
+				if err := enqueue(); err != nil {
 					return err
 				}
 			}

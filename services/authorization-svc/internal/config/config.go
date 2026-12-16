@@ -59,6 +59,13 @@ type Config struct {
 	// LedgerRetention: delivered outbox rows older than this are purged
 	// (the ledger holds them); 0 keeps them.
 	LedgerRetention time.Duration
+	// LedgerDenyCollapseWindow (AUTHZ_LEDGER_DENY_COLLAPSE_WINDOW, a Go
+	// duration, default 5m; 0 = off): identical DENYs — same tenant,
+	// principal, action and legal entity — inside one window are relayed as
+	// one ledger record with an attempt count (000051, 16 Dec 2026). Every
+	// check stays in access_decision_log. A refusal reaches the ledger up to
+	// one window (+30 s) late.
+	LedgerDenyCollapseWindow time.Duration
 	// MTLSRevocationCheck is "require" (default) or "off": whether the mTLS
 	// listener refuses client certificates on mtls-management-svc's CRL, and
 	// refuses every client certificate while it holds no current CRL
@@ -568,6 +575,7 @@ func Load() (*Config, error) {
 		LedgerRelayInterval:      time.Duration(envInt("LEDGER_RELAY_INTERVAL_MS", 2000)) * time.Millisecond,
 		LedgerRelayMaxPerSecond:  envInt("LEDGER_RELAY_MAX_PER_SECOND", 20),
 		LedgerRetention:          time.Duration(envInt("LEDGER_RETENTION_HOURS", 168)) * time.Hour,
+		LedgerDenyCollapseWindow: envDurationOr("AUTHZ_LEDGER_DENY_COLLAPSE_WINDOW", 5*time.Minute),
 		MTLSRevocationCheck:      strings.ToLower(env("MTLS_REVOCATION_CHECK", "require")),
 		MTLSCRLURL:               env("MTLS_CRL_URL", strings.TrimRight(env("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"), "/")+"/v1/mtls/crl"),
 		MTLSCRLRefreshSeconds:    envInt("MTLS_CRL_REFRESH_SECONDS", 30),
@@ -693,6 +701,23 @@ func splitTopics(raw string) []string {
 		return nil
 	}
 	return out
+}
+
+// envDurationOr reads a Go duration ("5m", "90s", "0"); unset or invalid
+// gives def.
+func envDurationOr(key string, def time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	if v == "0" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return def
+	}
+	return d
 }
 
 func envInt(key string, def int) int {

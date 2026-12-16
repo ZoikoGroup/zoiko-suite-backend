@@ -361,6 +361,8 @@ func main() {
 	go decisionledger.RunSampler(relayCtx, ledgerQueue, ledgerMetrics, 15*time.Second, cfg.LedgerRetention, log)
 	if cfg.LedgerPrincipalID != "" {
 		pgStore.SetDecisionLedger(ledger.Builder(cfg.LedgerPrincipalID, cfg.PlatformScopeEntityID))
+		pgStore.SetDenyCollapseWindow(cfg.LedgerDenyCollapseWindow)
+		log.Info("ledger: identical denials collapse per window", zap.Duration("window", cfg.LedgerDenyCollapseWindow))
 	} else {
 		log.Warn("LEDGER_PRINCIPAL_ID unset — denials are not relayed to the governance decision log")
 	}
