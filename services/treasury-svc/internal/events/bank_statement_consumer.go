@@ -123,18 +123,20 @@ type envelopeWire struct {
 
 // bankStatementAcceptedPayload mirrors banking-connector-svc's
 // domain.BankStatementAcceptedEvent exactly (internal/domain/bnk0304.go
-// there) — the event's own data payload.
+// there) — the event's own data payload. The balances are exact decimals
+// there (exact.Decimal, a bare JSON number of the statement's own digits) and
+// are read exactly here, never through float64 (tracker XC-06).
 type bankStatementAcceptedPayload struct {
-	StatementID    string    `json:"statement_id"`
-	ConnectionID   string    `json:"connection_id"`
-	TenantID       string    `json:"tenant_id"`
-	LegalEntityID  string    `json:"legal_entity_id"`
-	BankAccountID  string    `json:"bank_account_id"`
-	ClosingBalance float64   `json:"closing_balance"`
-	OpeningBalance float64   `json:"opening_balance"`
-	Currency       string    `json:"currency"`
-	StatementDate  time.Time `json:"statement_date"`
-	AcceptedAt     time.Time `json:"accepted_at"`
+	StatementID    string         `json:"statement_id"`
+	ConnectionID   string         `json:"connection_id"`
+	TenantID       string         `json:"tenant_id"`
+	LegalEntityID  string         `json:"legal_entity_id"`
+	BankAccountID  string         `json:"bank_account_id"`
+	ClosingBalance domain.Decimal `json:"closing_balance"`
+	OpeningBalance domain.Decimal `json:"opening_balance"`
+	Currency       string         `json:"currency"`
+	StatementDate  time.Time      `json:"statement_date"`
+	AcceptedAt     time.Time      `json:"accepted_at"`
 }
 
 // Run consumes until ctx is cancelled. A broker that is absent or
@@ -238,15 +240,17 @@ func (c *BankStatementConsumer) Handle(ctx context.Context, raw []byte) error {
 		return nil
 	}
 
+	// A payload that cannot be read (an amount that is not a decimal, say) is quarantined through the inbox, not
+	// dropped: the event is recorded and held for repair (tracker XC-06).
 	var payload bankStatementAcceptedPayload
-	if err := json.Unmarshal(env.Data, &payload); err != nil {
-		c.log.Error("bank-statement-accepted consumer: undecodable payload — dropped", zap.Error(err))
-		return nil
-	}
+	decodeErr := json.Unmarshal(env.Data, &payload)
 	correlationID := first(env.CorrelationID, env.LegacyCorr)
 
 	for attempt := 1; attempt <= maxInProcessAttempts; attempt++ {
 		res, err := c.proc.Process(ctx, msg, func(hctx context.Context, tx pgx.Tx, _ inbox.Receipt) (string, error) {
+			if decodeErr != nil {
+				return "", inbox.Poison(fmt.Errorf("undecodable payload: %w", decodeErr))
+			}
 			return c.apply(hctx, tx, msg.TenantID, payload)
 		})
 		switch {
@@ -328,6 +332,14 @@ func (c *BankStatementConsumer) apply(ctx context.Context, tx pgx.Tx, envelopeTe
 		return "", inbox.Poison(fmt.Errorf("statement %s is in %s, but bank account %s is held in %s",
 			p.StatementID, p.Currency, p.BankAccountID, acct.CurrencyCode))
 	}
+	// The closing balance is recorded exactly or not at all: NUMERIC(20,4) would round a fifth decimal on insert, and
+	// a statement with no closing balance is not a zero balance (tracker XC-06).
+	if p.ClosingBalance == "" {
+		return "", inbox.Poison(fmt.Errorf("statement %s carries no closing balance", p.StatementID))
+	}
+	if _, err := domain.ValidateMoney(p.ClosingBalance); err != nil {
+		return "", inbox.Poison(fmt.Errorf("statement %s closing balance %s cannot be held exactly: %w", p.StatementID, p.ClosingBalance, err))
+	}
 	bal := newCashBalance(p)
 	if err := c.balances.CreateCashBalanceInTx(ctx, tx, bal); err != nil {
 		return "", fmt.Errorf("write real bank balance: %w", err)
@@ -363,7 +375,7 @@ func (c *BankStatementConsumer) recalculate(ctx context.Context, p bankStatement
 // separate available-vs-ledger split, so there is no second real number
 // to put in AvailableBalance instead of repeating it.
 func newCashBalance(p bankStatementAcceptedPayload) *domain.CashBalance {
-	closing := domain.Decimal(fmt.Sprintf("%.4f", p.ClosingBalance))
+	closing := p.ClosingBalance
 	return &domain.CashBalance{
 		BalanceID:        uuid.New().String(),
 		TenantID:         p.TenantID,

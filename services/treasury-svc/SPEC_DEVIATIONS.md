@@ -843,10 +843,43 @@ These BNK-10 rules are met and verified in the code:
   Mutation checks: 8 of 8 caught.
 
   Not covered:
-  - the closing balance is still decoded as `float64` (tracker XC-06);
   - BNK-03 carries one closing balance, so ledger and available balance are
     the same figure;
   - BNK-07 settlement movements between statements are not applied.
+- **B16. The statement's closing balance is read and recorded exactly
+  (tracker XC-06, 2026-12-16).** banking-connector-svc sends balances as
+  exact decimals (its XC-04). This consumer decoded them as `float64` and
+  wrote `fmt "%.4f"` of the float, so `98765432109876.53` was recorded as
+  `98765432109876.5312`. ZS-DATA-001 D06 forbids binary floating point for
+  money. Three more defects were found the same way, all red first:
+  - **A fifth decimal was rounded.** The NUMERIC(20,4) column rounded it on
+    insert.
+  - **A missing balance became zero.** A statement without a closing
+    balance was recorded as a 0.0000 balance.
+  - **A bad payload left no trace.** A payload whose amount was not a
+    decimal was dropped before the inbox, with nothing recorded.
+
+  Now:
+  - the payload's balances are `domain.Decimal`: a JSON number or a numeric
+    string, read exactly;
+  - a closing balance that NUMERIC(20,4) cannot hold exactly (a fifth
+    decimal, 10^16 or more), a missing or null one, or an undecodable payload
+    is quarantined through the inbox for repair;
+  - the recorded amount is the statement's own digits.
+
+  Tests:
+  - `internal/events/bank_statement_consumer_test.go`
+    (`TheClosingBalanceIsRecordedExactlyOrNotAtAll`, red against the float
+    consumer);
+  - `internal/store/tr01_bank_balance_test.go`
+    (`TestXC06_AClosingBalanceIsRecordedExactly`, through the real column).
+
+  Mutation checks: 3 of 3 caught.
+
+  Existing rows: a balance recorded before this change went through the
+  float. It differs only when the statement had more than about 15
+  significant digits or a fifth decimal, and the account's next statement
+  supersedes it.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

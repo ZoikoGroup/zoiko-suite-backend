@@ -131,3 +131,41 @@ func TestTR01_AnAcceptedStatementBecomesTheAccountsBalance(t *testing.T) {
 		t.Fatalf("the batch read agrees: %+v %v", m[acct.BankAccountID], err)
 	}
 }
+
+// Tracker XC-06: the statement's closing balance reaches the column exactly. Through float64 this value became
+// 98765432109876.5312.
+func TestXC06_AClosingBalanceIsRecordedExactly(t *testing.T) {
+	cleanTables(t)
+	ctx := context.Background()
+	tenant, entity := uuid.NewString(), uuid.NewString()
+	acct := newTestAccount(tenant, entity)
+	if _, err := testStore.CreateBankAccount(svcmiddleware.WithTenant(ctx, tenant), acct); err != nil {
+		t.Fatal(err)
+	}
+	ib, err := inbox.New(testStore, events.ConsumerName, inbox.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ib.SetRegion("uk")
+	c := events.NewBankStatementConsumer(zap.NewNop(), testStore, nil, ib)
+	if err := c.Handle(ctx, tr01Event(t, uuid.NewString(), tenant, entity, acct.BankAccountID, "USD", "98765432109876.53", "2026-12-01")); err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if err := testStore.InTx(ctx, tenant, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT ledger_balance::text FROM cash_balances WHERE tenant_id = $1 AND bank_account_id::text = $2`, tenant, acct.BankAccountID).Scan(&stored)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if stored != "98765432109876.5300" {
+		t.Fatalf("stored %s", stored)
+	}
+	// a fifth decimal is not rounded into the column: held for repair, nothing stored
+	id := uuid.NewString()
+	if err := c.Handle(ctx, tr01Event(t, id, tenant, entity, acct.BankAccountID, "USD", "1.00001", "2026-12-02")); err != nil {
+		t.Fatal(err)
+	}
+	if st := tr01InboxState(t, tenant, id); st != inbox.StateQuarantine || tr01Balances(t, tenant, acct.BankAccountID) != 1 {
+		t.Fatalf("a balance the column cannot hold: %q, %d balances", st, tr01Balances(t, tenant, acct.BankAccountID))
+	}
+}

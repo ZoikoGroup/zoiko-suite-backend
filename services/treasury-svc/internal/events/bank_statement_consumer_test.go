@@ -151,7 +151,7 @@ func TestBankStatementConsumer_Handle_WritesRealBalance(t *testing.T) {
 	if bal.BankAccountID != "acct-1" || bal.TenantID != "tenant-a" {
 		t.Errorf("bank_account_id/tenant_id: %s %s", bal.BankAccountID, bal.TenantID)
 	}
-	if bal.LedgerBalance != "12345.6700" || bal.AvailableBalance != "12345.6700" {
+	if bal.LedgerBalance != "12345.67" || bal.AvailableBalance != "12345.67" {
 		t.Errorf("expected the real closing balance, got ledger=%s available=%s", bal.LedgerBalance, bal.AvailableBalance)
 	}
 	wantAsOf, _ := time.Parse(time.RFC3339, "2026-11-01T00:00:00Z")
@@ -289,5 +289,64 @@ func TestBankStatementConsumer_Handle_AStatementThatIsNotTheAccountsIsQuarantine
 	_ = newConsumer(balances, &fakeRecalculator{}, proc).Handle(context.Background(), acceptedEvent(t, "evt-d", "tenant-a", okPayload))
 	if proc.attempts["evt-d"] != 2 || len(balances.written) != 0 {
 		t.Fatalf("retried until the budget ran out: %d attempts", proc.attempts["evt-d"])
+	}
+}
+
+// Tracker XC-06. banking-connector-svc sends the closing balance as an exact decimal (XC-04). This consumer read it as a
+// float64 and wrote fmt "%.4f" of it: 98,765,432,109,876.53 became ...876.5312. A balance with a fifth decimal was
+// rounded by the NUMERIC(20,4) column, a statement without a closing balance was recorded as a zero balance, and a
+// payload whose amount was not a number was dropped without a trace. Now the balance is read exactly and recorded
+// exactly, or the event is quarantined for repair.
+func TestBankStatementConsumer_Handle_TheClosingBalanceIsRecordedExactlyOrNotAtAll(t *testing.T) {
+	with := func(v interface{}) map[string]interface{} {
+		p := map[string]interface{}{}
+		for k, vv := range okPayload {
+			p[k] = vv
+		}
+		if v == nil {
+			delete(p, "closing_balance")
+		} else {
+			p["closing_balance"] = v
+		}
+		return p
+	}
+	for name, c := range map[string]struct {
+		amount interface{}
+		want   string
+	}{
+		"beyond float64's digits": {json.Number("98765432109876.53"), "98765432109876.53"},
+		"overdrawn":               {json.Number("-0.0001"), "-0.0001"},
+		"as a string":             {"250.10", "250.1"},
+		"trailing zeros":          {json.Number("7.50000000"), "7.5"},
+	} {
+		balances := &fakeBalanceWriter{}
+		proc := newFakeProcessor(3)
+		if err := newConsumer(balances, &fakeRecalculator{}, proc).Handle(context.Background(), acceptedEvent(t, "evt-ok", "tenant-a", with(c.amount))); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(balances.written) != 1 || string(balances.written[0].LedgerBalance) != c.want || string(balances.written[0].AvailableBalance) != c.want {
+			t.Errorf("%s: recorded %+v, want %s", name, balances.written, c.want)
+		}
+	}
+	for name, amount := range map[string]interface{}{
+		"a fifth decimal":      json.Number("100.00001"),
+		"past NUMERIC(20,4)":   json.Number("10000000000000000"),
+		"no closing balance":   nil,
+		"null closing balance": json.RawMessage("null"),
+		"not a number":         "twelve",
+		"a fraction":           "1/3",
+	} {
+		balances := &fakeBalanceWriter{}
+		recalc := &fakeRecalculator{}
+		proc := newFakeProcessor(3)
+		if err := newConsumer(balances, recalc, proc).Handle(context.Background(), acceptedEvent(t, "evt-bad", "tenant-a", with(amount))); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(balances.written) != 0 || recalc.calls != 0 {
+			t.Errorf("%s: nothing may be recorded, got %+v", name, balances.written)
+		}
+		if proc.state["evt-bad"] != inbox.StateQuarantine {
+			t.Errorf("%s: held for repair, not dropped: %q", name, proc.state["evt-bad"])
+		}
 	}
 }
