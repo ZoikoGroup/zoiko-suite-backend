@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,6 +46,10 @@ const (
 	legacyBankStatementAcceptedType = "banking.statement.accepted"
 )
 
+// noBankAccountRef is the result of a statement of a connection with no treasury bank account: processed, nothing
+// recorded, no position to recalculate.
+const noBankAccountRef = "no-bank-account"
+
 // ConsumerName is the stable inbox consumer name — renaming it forgets
 // every receipt, so a redelivery after a rename would be reprocessed.
 const ConsumerName = "treasury-svc.bank-statement-accepted"
@@ -59,6 +64,9 @@ const systemActorID = "system:treasury-svc:bank-statement-accepted-consumer"
 // the real cash_balances row that replaces the dead 0.00 placeholder.
 type CashBalanceWriter interface {
 	CreateCashBalanceInTx(ctx context.Context, tx pgx.Tx, bal *domain.CashBalance) error
+	// BankAccountInTx reads the BNK-01 account the statement names, in the same transaction; nil when the tenant has no
+	// such account.
+	BankAccountInTx(ctx context.Context, tx pgx.Tx, tenantID, bankAccountID string) (*domain.BankAccount, error)
 }
 
 // Recalculator is the best-effort, outside-the-inbox-transaction step:
@@ -239,12 +247,12 @@ func (c *BankStatementConsumer) Handle(ctx context.Context, raw []byte) error {
 
 	for attempt := 1; attempt <= maxInProcessAttempts; attempt++ {
 		res, err := c.proc.Process(ctx, msg, func(hctx context.Context, tx pgx.Tx, _ inbox.Receipt) (string, error) {
-			return c.apply(hctx, tx, payload)
+			return c.apply(hctx, tx, msg.TenantID, payload)
 		})
 		switch {
 		case err == nil:
 			c.logOutcome(msg, res)
-			if res.Outcome == inbox.Processed {
+			if res.Outcome == inbox.Processed && res.ResultRef != noBankAccountRef {
 				// Best-effort recalculation: outside the inbox transaction
 				// (it is not itself an inbox-safe effect — it calls out to
 				// accounts-payable-svc/obligations-svc), and its failure
@@ -290,9 +298,35 @@ func (c *BankStatementConsumer) logOutcome(msg inbox.Message, res inbox.Result) 
 // StatementDate — never time.Now() — because freshness
 // (domain.CashPositionStale) must be judged against when the SOURCE data
 // is from, not when this consumer happened to process it.
-func (c *BankStatementConsumer) apply(ctx context.Context, tx pgx.Tx, p bankStatementAcceptedPayload) (string, error) {
-	if p.BankAccountID == "" || p.TenantID == "" {
-		return "", inbox.Poison(errors.New("event names no bank_account_id/tenant_id"))
+//
+// The statement becomes the account's balance only if it is the account's (tracker TR-01): the account must exist for
+// the tenant, under the statement's legal entity, in the statement's currency. Anything else is quarantined for repair
+// (fail closed, evidence kept): a balance in another currency would be summed into the position as if it were the
+// account's own, and one under another entity would move that entity's cash.
+func (c *BankStatementConsumer) apply(ctx context.Context, tx pgx.Tx, envelopeTenant string, p bankStatementAcceptedPayload) (string, error) {
+	if p.TenantID == "" || p.TenantID != envelopeTenant {
+		return "", inbox.Poison(fmt.Errorf("payload tenant %q is not the event's tenant %q", p.TenantID, envelopeTenant))
+	}
+	if p.BankAccountID == "" {
+		// BNK-02: a connection need not be linked to a BNK-01 account. Its statements are bank evidence, but not a
+		// treasury account's balance: nothing to record, and nothing to repair.
+		c.log.Info("bank-statement-accepted consumer: statement of a connection with no treasury bank account — no balance recorded",
+			zap.String("statement_id", p.StatementID), zap.String("connection_id", p.ConnectionID))
+		return noBankAccountRef, nil
+	}
+	acct, err := c.balances.BankAccountInTx(ctx, tx, p.TenantID, p.BankAccountID)
+	if err != nil {
+		return "", fmt.Errorf("read bank account: %w", err)
+	}
+	switch {
+	case acct == nil:
+		return "", inbox.Poison(fmt.Errorf("bank account %s is not registered in treasury for this tenant", p.BankAccountID))
+	case acct.LegalEntityID != p.LegalEntityID:
+		return "", inbox.Poison(fmt.Errorf("statement %s names legal entity %s, but bank account %s belongs to %s",
+			p.StatementID, p.LegalEntityID, p.BankAccountID, acct.LegalEntityID))
+	case !strings.EqualFold(acct.CurrencyCode, p.Currency):
+		return "", inbox.Poison(fmt.Errorf("statement %s is in %s, but bank account %s is held in %s",
+			p.StatementID, p.Currency, p.BankAccountID, acct.CurrencyCode))
 	}
 	bal := newCashBalance(p)
 	if err := c.balances.CreateCashBalanceInTx(ctx, tx, bal); err != nil {

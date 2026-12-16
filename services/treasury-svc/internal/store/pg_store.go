@@ -436,6 +436,21 @@ func (s *PgStore) CreateCashBalanceInTx(ctx context.Context, tx pgx.Tx, bal *dom
 	return err
 }
 
+// BankAccountInTx reads one bank account inside a transaction the caller owns (the BankStatementAccepted consumer's
+// inbox transaction), with the explicit tenant filter as well as RLS. nil when the tenant has no such account.
+func (s *PgStore) BankAccountInTx(ctx context.Context, tx pgx.Tx, tenantID, bankAccountID string) (*domain.BankAccount, error) {
+	var acct domain.BankAccount
+	err := scanBankAccount(tx.QueryRow(ctx, `SELECT `+bankAccountColumns+`
+		FROM bank_accounts WHERE bank_account_id::text = $1 AND tenant_id::text = $2`, bankAccountID, tenantID), &acct)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &acct, nil
+}
+
 // GetLatestCashBalance retrieves the latest cash balance snapshot for a bank account.
 func (s *PgStore) GetLatestCashBalance(ctx context.Context, bankAccountID string) (*domain.CashBalance, error) {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
@@ -450,7 +465,7 @@ func (s *PgStore) GetLatestCashBalance(ctx context.Context, bankAccountID string
 			       available_balance::text, as_of_timestamp, correlation_id, created_at
 			FROM cash_balances
 			WHERE bank_account_id = $1 AND tenant_id = $2
-			ORDER BY as_of_timestamp DESC
+			ORDER BY as_of_timestamp DESC, created_at DESC, balance_id DESC
 			LIMIT 1
 		`, bankAccountID, tenantID)
 		return row.Scan(
@@ -487,7 +502,7 @@ func (s *PgStore) GetLatestCashBalances(ctx context.Context, bankAccountIDs []st
 			       available_balance::text, as_of_timestamp, correlation_id, created_at
 			FROM cash_balances
 			WHERE tenant_id = $1 AND bank_account_id = ANY($2::uuid[])
-			ORDER BY bank_account_id, as_of_timestamp DESC
+			ORDER BY bank_account_id, as_of_timestamp DESC, created_at DESC, balance_id DESC
 		`, tenantID, bankAccountIDs)
 		if err != nil {
 			return err

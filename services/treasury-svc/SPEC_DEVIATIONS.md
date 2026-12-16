@@ -267,6 +267,10 @@ listed below; **Missing** = no route.
   Nothing ingests BNK-03 statement balances or BNK-07 settlement movements.
   *Why not fixed:* this is an integration (consume BNK-03 balance events into
   `cash_balances`), not a local patch.
+  *Closed (a50505df; reconfirmed and completed 2026-12-16, tracker TR-01; see
+  B15).* The integration exists: `BankStatementConsumer` writes each accepted
+  statement's closing balance, and registration no longer writes the 0.00
+  placeholder. TR-01 added the checks it lacked.
 - **A10. Staleness was frozen at calculation, so a published position was
   served as current forever — closed in this pass (29baaaaf).** The spec
   says "stale is derived from source freshness, not operator choice" and
@@ -800,6 +804,49 @@ These BNK-10 rules are met and verified in the code:
   - 8c90c0be (BNK-01: A1, A4)
   - 29baaaaf (BNK-08: A10–A13, A35)
   - aaaab68c (BNK-10: A29, A30, A32)
+- **B15. An accepted bank statement is an account's balance only if it is
+  that account's (tracker TR-01, 2026-12-16).** BNK-08 takes its bank
+  balances from BNK-03. Reconfirmed that this source is real:
+  - banking-connector-svc emits `bank-statement.accepted` on its events
+    topic, which is treasury's default topic;
+  - `BankStatementConsumer` records the closing balance through the shared
+    inbox, once per event, as of the statement date;
+  - account registration no longer writes the 0.00 placeholder;
+  - the connection's `bank_account_id` is checked against BNK-01 when it is
+    linked, so the ids are treasury's.
+
+  Fixed (red first):
+  - **Wrong currency or entity.** A statement in another currency than the
+    account, or under another legal entity, was recorded as the account's
+    balance and summed into that entity's position as the account's own
+    money. The consumer now reads the account in the inbox transaction. It
+    quarantines for repair (fail closed, evidence kept) a statement whose
+    account is unknown to the tenant, is in another currency, belongs to
+    another entity, or whose payload tenant is not the event's. Currency
+    codes are compared case-insensitively.
+  - **Unlinked connections.** A statement of a connection with no BNK-01
+    account (BNK-02 allows this) was quarantined as a poison event. It is
+    bank evidence, not a treasury balance: it is now processed, with nothing
+    recorded and no recalculation.
+  - **Ties on the same date.** Two statements of one date gave an arbitrary
+    "latest" balance. The latest is now decided by statement date, then
+    arrival (`created_at`), then id, in both the single and the batch read.
+    An older statement arriving late still does not replace a newer one.
+
+  Tests:
+  - `internal/events/bank_statement_consumer_test.go`;
+  - `internal/store/tr01_bank_balance_test.go`: the real consumer, inbox
+    and store on Postgres, covering one balance per event however often it
+    is delivered, quarantine and no write for each mismatch, and the
+    same-date and late-arrival ordering.
+
+  Mutation checks: 8 of 8 caught.
+
+  Not covered:
+  - the closing balance is still decoded as `float64` (tracker XC-06);
+  - BNK-03 carries one closing balance, so ledger and available balance are
+    the same figure;
+  - BNK-07 settlement movements between statements are not applied.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

@@ -132,7 +132,7 @@ would bake the error into the new code.
 
 | ID | Source | Issue | Status | Commit / note |
 |---|---|---|---|---|
-| TR-01 | treasury-svc#A9 | No real bank-balance source. The only writer of `cash_balances` is a 0.00 placeholder written at account registration, so every cash position sums zeros. Must consume BNK-03 statement balances. | Not Started | |
+| TR-01 | treasury-svc#A9 | No real bank-balance source. The only writer of `cash_balances` is a 0.00 placeholder written at account registration, so every cash position sums zeros. Must consume BNK-03 statement balances. | Done | 2026-12-16. Reconfirmed: built in a50505df. The `bank-statement.accepted` consumer records each closing balance through the inbox, registration no longer writes the placeholder, and the topic matches the producer. Completed (treasury B15): a statement in another currency, under another entity, for an account unknown to the tenant, or with a mismatched tenant was recorded as the account's balance; it is now quarantined. A statement of a connection with no account was quarantined; it is now a no-op. Same-date statements gave an arbitrary latest balance; it is now statement date, then arrival. Real consumer, inbox and store test on Postgres; mutation checks 8/8. The float decode stays with XC-06. |
 | TR-02 | treasury-svc#A27 | Transfer liquidity is checked against that placeholder balance. | Not Started | Depends on TR-01 |
 | TR-03 | treasury-svc#A17 | Stale cash positions don't block treasury decisions. | Not Started | |
 | TR-04 | treasury-svc#A16 | `CashPositionBecameStale` fires only at calculation time, not when a position ages. | Not Started | |
@@ -332,3 +332,4 @@ Found while mapping the payment workflow (2026-12-05). `payment-initiation-adapt
 | 2026-12-16 | PC-01 Done: the kernel period seal fences every GL ledger writer against a concurrent close (reconfirmed, with a deterministic test for the journal post and reversal paths, GL B29); financial-close keeps the seal once REF-05 has accepted a hard close (B30). Rows XC-14 (replayed REF-05 workflow ref) and XC-15 (close-svc reads any 409 on a seal as nothing to do) added. |
 | 2026-12-16 | SL-01 Done: Shadow Ledger verified (GL B30); success rate over the whole scope, legacy extract kept (migration 000043), relabelled replay 409, ambiguous identifiers refused. E7 met at trial-balance level. |
 | 2026-12-16 | XC-15 Done: a retried close seals a period its aborted attempt reopened (financial-close B31); GL separates `idempotency_key_conflict` from `state_conflict` on kernel commands (GL B31). |
+| 2026-12-16 | TR-01 Done: the BNK-03 bank-balance source was already built (a50505df). It now records a statement only as its own account's balance (treasury B15). |

@@ -22,6 +22,24 @@ import (
 
 type fakeBalanceWriter struct {
 	written []domain.CashBalance
+	// accounts are the tenant's BNK-01 accounts by id; nil means the default account acct-1 (tenant-a, entity-a, USD)
+	accounts map[string]*domain.BankAccount
+	readErr  error
+}
+
+func (f *fakeBalanceWriter) BankAccountInTx(_ context.Context, _ pgx.Tx, tenantID, id string) (*domain.BankAccount, error) {
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
+	accts := f.accounts
+	if accts == nil {
+		accts = map[string]*domain.BankAccount{"acct-1": {BankAccountID: "acct-1", TenantID: "tenant-a", LegalEntityID: "entity-a", CurrencyCode: "USD"}}
+	}
+	a := accts[id]
+	if a == nil || a.TenantID != tenantID {
+		return nil, nil
+	}
+	return a, nil
 }
 
 func (f *fakeBalanceWriter) CreateCashBalanceInTx(_ context.Context, _ pgx.Tx, bal *domain.CashBalance) error {
@@ -194,18 +212,82 @@ func TestBankStatementConsumer_Handle_RecalculationFailureDoesNotFailDelivery(t 
 	}
 }
 
-func TestBankStatementConsumer_Handle_MissingBankAccountIDIsPoisoned(t *testing.T) {
+// Tracker TR-01: a connection need not be linked to a BNK-01 account (BNK-02). Its accepted statement is not a treasury
+// balance: processed with nothing recorded and no recalculation, not quarantined as if it needed repair.
+func TestBankStatementConsumer_Handle_StatementWithNoBankAccountRecordsNothing(t *testing.T) {
 	balances := &fakeBalanceWriter{}
 	recalc := &fakeRecalculator{}
 	proc := newFakeProcessor(3)
-	bad := map[string]interface{}{"tenant_id": "tenant-a", "statement_id": "stmt-2"}
-	if err := newConsumer(balances, recalc, proc).Handle(context.Background(), acceptedEvent(t, "evt-3", "tenant-a", bad)); err != nil {
+	noAccount := map[string]interface{}{"tenant_id": "tenant-a", "statement_id": "stmt-2", "connection_id": "conn-9", "currency": "USD", "closing_balance": 5}
+	if err := newConsumer(balances, recalc, proc).Handle(context.Background(), acceptedEvent(t, "evt-3", "tenant-a", noAccount)); err != nil {
 		t.Fatal(err)
 	}
-	if len(balances.written) != 0 {
-		t.Fatalf("a payload with no bank_account_id must never be written")
+	if len(balances.written) != 0 || recalc.calls != 0 {
+		t.Fatalf("nothing recorded, nothing recalculated: %d written, %d recalcs", len(balances.written), recalc.calls)
 	}
-	if proc.state["evt-3"] != inbox.StateQuarantine {
-		t.Errorf("expected the delivery to be quarantined, got state %q", proc.state["evt-3"])
+	if proc.state["evt-3"] != inbox.StateCompleted {
+		t.Errorf("processed, not held for repair: %q", proc.state["evt-3"])
+	}
+}
+
+// Tracker TR-01: a statement becomes a bank account's balance only if it is that account's. Otherwise it is quarantined
+// for repair and nothing is written: a balance in another currency would be summed into the position as the account's
+// own, one under another entity would move that entity's cash.
+func TestBankStatementConsumer_Handle_AStatementThatIsNotTheAccountsIsQuarantined(t *testing.T) {
+	with := func(k string, v interface{}) map[string]interface{} {
+		p := map[string]interface{}{}
+		for kk, vv := range okPayload {
+			p[kk] = vv
+		}
+		p[k] = v
+		return p
+	}
+	for name, c := range map[string]struct {
+		payload map[string]interface{}
+		tenant  string
+	}{
+		"another currency":         {with("currency", "EUR"), "tenant-a"},
+		"another legal entity":     {with("legal_entity_id", "entity-b"), "tenant-a"},
+		"an unregistered account":  {with("bank_account_id", "acct-unknown"), "tenant-a"},
+		"another tenant's payload": {with("tenant_id", "tenant-b"), "tenant-a"},
+		"no tenant in the payload": {with("tenant_id", ""), "tenant-a"},
+	} {
+		balances := &fakeBalanceWriter{}
+		recalc := &fakeRecalculator{}
+		proc := newFakeProcessor(3)
+		if err := newConsumer(balances, recalc, proc).Handle(context.Background(), acceptedEvent(t, "evt-q", c.tenant, c.payload)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(balances.written) != 0 || recalc.calls != 0 {
+			t.Errorf("%s: written %d, recalculated %d", name, len(balances.written), recalc.calls)
+		}
+		if proc.state["evt-q"] != inbox.StateQuarantine || proc.attempts["evt-q"] != 1 {
+			t.Errorf("%s: quarantined at once, got %q after %d attempts", name, proc.state["evt-q"], proc.attempts["evt-q"])
+		}
+	}
+	// a payload naming another tenant's real account, delivered under this tenant, is refused before any read decides it
+	other := with("tenant_id", "tenant-b")
+	other["bank_account_id"] = "acct-b"
+	balances := &fakeBalanceWriter{accounts: map[string]*domain.BankAccount{
+		"acct-b": {BankAccountID: "acct-b", TenantID: "tenant-b", LegalEntityID: "entity-a", CurrencyCode: "USD"}}}
+	proc := newFakeProcessor(3)
+	if err := newConsumer(balances, &fakeRecalculator{}, proc).Handle(context.Background(), acceptedEvent(t, "evt-x", "tenant-a", other)); err != nil {
+		t.Fatal(err)
+	}
+	if len(balances.written) != 0 || proc.state["evt-x"] != inbox.StateQuarantine {
+		t.Fatalf("another tenant's account under this tenant's event: written %d, %q", len(balances.written), proc.state["evt-x"])
+	}
+	// the currency code is compared as a code, not as a spelling
+	balances = &fakeBalanceWriter{}
+	proc = newFakeProcessor(3)
+	if err := newConsumer(balances, &fakeRecalculator{}, proc).Handle(context.Background(), acceptedEvent(t, "evt-l", "tenant-a", with("currency", "usd"))); err != nil || len(balances.written) != 1 {
+		t.Fatalf("usd is USD: %v %d", err, len(balances.written))
+	}
+	// a store that cannot be read is a retryable failure, not a verdict on the statement
+	balances = &fakeBalanceWriter{readErr: errors.New("db down")}
+	proc = newFakeProcessor(2)
+	_ = newConsumer(balances, &fakeRecalculator{}, proc).Handle(context.Background(), acceptedEvent(t, "evt-d", "tenant-a", okPayload))
+	if proc.attempts["evt-d"] != 2 || len(balances.written) != 0 {
+		t.Fatalf("retried until the budget ran out: %d attempts", proc.attempts["evt-d"])
 	}
 }
