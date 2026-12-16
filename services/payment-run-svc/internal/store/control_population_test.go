@@ -114,7 +114,7 @@ func TestUnappliedSupplierPayments_UnsettledInstructionsAreNotInScope(t *testing
 	run, _, err := s.CreateRun(ctx, tenant, domain.CreateRunRequest{
 		LegalEntityID: entity, PayingBankAccountRef: "acct", Currency: "USD", ValueDate: time.Now(), PaymentMethod: "ACH",
 	}, []domain.RunInstruction{{
-		AuthorizationID: "auth-" + uuid.NewString(), AuthorizationFingerprint: "fp", PayeeRef: "payee", NetAmount: 50, Currency: "USD",
+		AuthorizationID: "auth-" + uuid.NewString(), AuthorizationFingerprint: "fp", PayeeRef: "payee", NetAmount: 50, NetAmountText: "50.00", Currency: "USD",
 		Payables: []domain.InstructionPayable{{PayableSource: "AP_INVOICE", SourceReference: "inv-" + uuid.NewString(), GrossAmount: 50, NetAmount: 50}},
 	}}, "p1")
 	if err != nil || run == nil {
@@ -139,7 +139,7 @@ func TestUnappliedSupplierPayments_KeysetPagingIsCompleteWithOneWatermark(t *tes
 	for i := 0; i < 5; i++ {
 		instructions = append(instructions, domain.RunInstruction{
 			AuthorizationID: "auth-" + uuid.NewString(), AuthorizationFingerprint: "fp", PayeeRef: "payee-" + uuid.NewString(),
-			NetAmount: 10, Currency: "USD",
+			NetAmount: 10, NetAmountText: "10.00", Currency: "USD",
 			Payables: []domain.InstructionPayable{{PayableSource: "AP_INVOICE", SourceReference: "inv-" + uuid.NewString(), GrossAmount: 10, NetAmount: 10}},
 		})
 	}

@@ -1913,12 +1913,22 @@ func TestHandler_GetTreasuryTransferFingerprint_IsStableAndReDerivable(t *testin
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
 	var resp struct {
-		TransferID  string `json:"transfer_id"`
-		Status      string `json:"status"`
-		Fingerprint string `json:"fingerprint"`
+		TransferID          string `json:"transfer_id"`
+		Status              string `json:"status"`
+		Fingerprint         string `json:"fingerprint"`
+		SourceBankAccountID string `json:"source_bank_account_id"`
+		TargetBankAccountID string `json:"target_bank_account_id"`
+		Amount              string `json:"amount"`
+		CurrencyCode        string `json:"currency_code"`
 	}
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode: %v", err)
+	}
+	// Tracker PY-01: the protected subject the fingerprint covers is returned with it, exact, so the
+	// adapter can bind the attempt to it.
+	if resp.SourceBankAccountID != "src-1" || resp.TargetBankAccountID != "tgt-2" || resp.CurrencyCode != "USD" ||
+		resp.Amount != s.transfers["t1"].Amount.MoneyText() || resp.Amount == "" {
+		t.Fatalf("subject not returned exactly: %+v", resp)
 	}
 	want := domain.TransferFingerprint(s.transfers["t1"])
 	if resp.Fingerprint != want || resp.Fingerprint == "" {

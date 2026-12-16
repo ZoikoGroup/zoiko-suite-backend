@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 type FiscalPeriod struct {
 	FiscalPeriodID     string     `json:"fiscal_period_id"`
@@ -232,6 +235,8 @@ type AccrualSchedule struct {
 	ApprovedByPrincipalID  *string    `json:"approved_by_principal_id,omitempty"`
 	CancelledAt            *time.Time `json:"cancelled_at,omitempty"`
 	CancelledByPrincipalID *string    `json:"cancelled_by_principal_id,omitempty"`
+	// Version is advanced by the database on every change (migration 000032); send it as If-Match to amend, modify, cancel or terminate.
+	Version int64 `json:"version"`
 }
 
 type CreateAccrualRequest struct {
@@ -338,6 +343,8 @@ type PrepaymentSchedule struct {
 	TerminatedByPrincipalID   *string    `json:"terminated_by_principal_id,omitempty"`
 	TerminationReason         *string    `json:"termination_reason,omitempty"`
 	TerminationFinalTreatment *string    `json:"termination_final_treatment,omitempty"`
+	// Version is advanced by the database on every change (migration 000032); send it as If-Match to amend, modify, cancel or terminate.
+	Version int64 `json:"version"`
 }
 
 type CreatePrepaymentRequest struct {
@@ -1292,6 +1299,11 @@ var (
 	ErrIdempotencyKeyRequired = errorString("Idempotency-Key header is required for this command")
 	ErrIdempotencyKeyConflict = errorString("Idempotency-Key was already used for a different command or request body")
 
+	// ErrExpectedVersionRequired / ErrStaleVersion back expected_version on the commands that change an approved or active
+	// schedule (tracker ID-01, migration 000032): the caller names the version it read in If-Match; another version is refused.
+	ErrExpectedVersionRequired = errorString("If-Match with the schedule's version is required for this command")
+	ErrStaleVersion            = errorString("the schedule changed since it was read; read it again and retry with its current version")
+
 	// ErrCurrencyCodeMissing, ErrInvalidCurrencyCode, ErrCurrencyCodeImmutable
 	// and ErrPostingDateUnresolvable back SPEC_DEVIATIONS A13: general-ledger-svc
 	// requires ACC-03's journal_type, dates and currency on every journal, so a
@@ -1493,4 +1505,23 @@ type BankAccountReconStatus struct {
 	BankAccountID   string              `json:"bank_account_id"`
 	LatestCertified *BankReconRunDigest `json:"latest_certified,omitempty"`
 	LatestRun       *BankReconRunDigest `json:"latest_run,omitempty"`
+
+	// AmendmentPending: a governed supersession of an in-period certificate is
+	// open (BR-17h/D3.3). ReviewRequiredRunIDs: downstream runs whose review
+	// requirement is unresolved (BR-17h/D3.4). Either blocks close sign-off.
+	AmendmentPending     bool     `json:"amendment_pending,omitempty"`
+	ReviewRequiredRunIDs []string `json:"review_required_run_ids,omitempty"`
+}
+
+type expectedVersionKey struct{}
+
+// WithExpectedVersion carries the version the caller read (If-Match) to the store.
+func WithExpectedVersion(ctx context.Context, v int64) context.Context {
+	return context.WithValue(ctx, expectedVersionKey{}, v)
+}
+
+// ExpectedVersion returns the version the caller read, if it sent one.
+func ExpectedVersion(ctx context.Context) (int64, bool) {
+	v, ok := ctx.Value(expectedVersionKey{}).(int64)
+	return v, ok
 }

@@ -16,7 +16,8 @@ func attemptKey(refundID string) string { return "ar10-refund-" + refundID + "-1
 
 func (m *Module) prepareInput(rf *Refund, now time.Time) PrepareInput {
 	return PrepareInput{LegalEntityID: rf.LegalEntityID, SourceReference: rf.RefundID, IdempotencyKey: rf.AttemptIdempotencyKey, PayerAccountRef: rf.PayerAccountRef,
-		PayeeRef: rf.DestinationRef, Amount: rf.Amount, Currency: rf.Currency, PaymentReference: "REFUND-" + rf.RefundID, ExecutionDate: now}
+		PayeeRef: rf.DestinationRef, Amount: rf.Amount, Currency: rf.Currency, PaymentReference: "REFUND-" + rf.RefundID, ExecutionDate: now,
+		ApprovedHash: rf.ApprovedHash}
 }
 
 func (m *Module) gatewayErr(err error) error {

@@ -56,6 +56,11 @@ func (r *KernelRepo) Balances(ctx context.Context, tenant, entity, bookCode stri
 // InsertSnapshot implements kernel.SnapshotRepo.
 func (r *KernelRepo) InsertSnapshot(ctx context.Context, s *kernel.BalanceSnapshot, out kernel.OutEvent) error {
 	return r.tx(ctx, s.TenantID, func(t pgx.Tx) error {
+		if s.IdempotencyKey != "" {
+			if e := claimCommandKey(ctx, t, s.TenantID, s.IdempotencyKey, kernel.CommandCreateBalanceSnapshot, s.SnapshotID, s.RequestHash); e != nil {
+				return e
+			}
+		}
 		lines, _ := json.Marshal(s.Lines)
 		if _, e := t.Exec(ctx, `INSERT INTO balance_snapshots (snapshot_id, tenant_id, legal_entity_id, accounting_book_id, fiscal_period, as_of, purpose, ledger_watermark, lines, account_count,
 				total_debit, total_credit, content_hash, signature, key_id, signed_by, created_at)

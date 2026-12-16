@@ -241,6 +241,9 @@ func (s sentinel) Error() string { return string(s) }
 
 const (
 	ErrProposalNotFound          = sentinel("payment proposal not found")
+	ErrIdempotencyKeyRequired    = sentinel("Idempotency-Key header is required")
+	ErrIdempotencyKeyConflict    = sentinel("Idempotency-Key was already used for a different command or request body")
+	ErrTenantRequired            = sentinel("a verified tenant is required for this command")
 	ErrInvalidTransition         = sentinel("invalid payment proposal state transition")
 	ErrItemNotFound              = sentinel("proposal item not found")
 	ErrPayableAlreadyInProposal  = sentinel("payable is already an active item on another proposal")

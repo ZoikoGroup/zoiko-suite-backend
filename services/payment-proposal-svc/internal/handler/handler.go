@@ -3,9 +3,12 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -144,11 +147,32 @@ func (h *Handler) CreateProposal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tracker ID-05: a retried create must return the first proposal, not make a second. Checked AFTER authorization, so a
+	// replay is only ever shown to a caller who may create proposals for this legal entity.
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idemKey == "" || len(idemKey) > 255 {
+		writeError(w, http.StatusBadRequest, "Idempotency-Key header is required (at most 255 characters)")
+		return
+	}
+
 	verifiedTenant := svcmiddleware.TenantFromContext(r.Context())
-	p, err := h.store.CreateProposal(r.Context(), verifiedTenant, req, principalID)
-	if err != nil {
+	p, replay, err := h.store.CreateProposalClaimed(r.Context(), verifiedTenant, req, principalID, idemKey, requestFingerprint(req))
+	switch {
+	case errors.Is(err, domain.ErrIdempotencyKeyConflict):
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	case errors.Is(err, domain.ErrTenantRequired):
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	case err != nil:
 		h.log.Error("CreateProposal: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		return
+	}
+	if replay {
+		// The first attempt already announced this proposal; a retry must not announce it twice.
+		w.Header().Set("Idempotent-Replay", "true")
+		writeJSON(w, http.StatusOK, p)
 		return
 	}
 
@@ -157,6 +181,14 @@ func (h *Handler) CreateProposal(w http.ResponseWriter, r *http.Request) {
 		ActorID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: p,
 	})
 	writeJSON(w, http.StatusCreated, p)
+}
+
+// requestFingerprint is sha256 of the decoded request re-encoded: the same request always gives the same hash, so a retry
+// can be told apart from a different request that reuses the key.
+func requestFingerprint(v any) string {
+	b, _ := json.Marshal(v)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func (h *Handler) GetProposal(w http.ResponseWriter, r *http.Request) {

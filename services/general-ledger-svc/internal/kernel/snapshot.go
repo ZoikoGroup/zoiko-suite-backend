@@ -57,6 +57,12 @@ type BalanceSnapshot struct {
 	KeyID           string         `json:"key_id"`
 	SignedBy        string         `json:"signed_by"`
 	CreatedAt       time.Time      `json:"created_at"`
+	// Existing is set on a replay: the snapshot an earlier request with the same Idempotency-Key created (tracker ID-09).
+	Existing bool `json:"-"`
+	// IdempotencyKey and RequestHash are claimed in command_idempotency with the snapshot, in one transaction; empty for a
+	// snapshot taken without a key (consolidation's own snapshots).
+	IdempotencyKey string `json:"-"`
+	RequestHash    string `json:"-"`
 }
 
 // Signer signs and verifies snapshot hashes. A kernel without one cannot produce a signed snapshot, and says so. Sign
@@ -108,6 +114,8 @@ type SnapshotService struct {
 	Seals  SealRepo
 	Signer Signer
 	Clock  func() time.Time
+	// Claims resolves an Idempotency-Key; a request with a key is refused when it is nil.
+	Claims KeyClaims
 }
 
 func (s *SnapshotService) now() time.Time {
@@ -123,6 +131,9 @@ type SnapshotRequest struct {
 	FiscalPeriod string `json:"fiscal_period"`
 	AsOf         string `json:"as_of,omitempty"`
 	Purpose      string `json:"purpose,omitempty"`
+	// IdempotencyKey is the caller's Idempotency-Key header (tracker ID-09), never read from the body. Internal callers leave it
+	// empty and are not deduplicated by it.
+	IdempotencyKey string `json:"-"`
 }
 
 func periodBounds(period string) (start, end time.Time, ok bool) {
@@ -155,6 +166,14 @@ func totals(lines []SnapshotLine) (dr, cr *big.Rat) {
 // Create takes, signs and retains a snapshot. A close or re-close snapshot is taken at the watermark the period was sealed at and
 // needs the period to be sealed.
 func (s *SnapshotService) Create(ctx context.Context, tenant string, a Actor, req SnapshotRequest) (*BalanceSnapshot, error) {
+	// A retry with the same Idempotency-Key returns the snapshot it already made, before anything is read or signed again.
+	var hash string
+	if req.IdempotencyKey != "" {
+		hash = RequestHash(req)
+		if snap, ok, err := s.replay(ctx, tenant, req.IdempotencyKey, hash); ok || err != nil {
+			return snap, err
+		}
+	}
 	bad := func(f, why string) error { return exc(FamData, "SNAPSHOT_INVALID", "%s: %s", f, why).with("field", f) }
 	if s.Signer == nil {
 		return nil, exc(FamExt, "SIGNING_NOT_CONFIGURED", "no snapshot signing key is configured: a snapshot cannot be signed")
@@ -211,12 +230,33 @@ func (s *SnapshotService) Create(ctx context.Context, tenant string, a Actor, re
 		return nil, exc(FamExt, "SIGNING_UNAVAILABLE", "the snapshot could not be signed and was not kept: %v", err)
 	}
 	snap.Signature, snap.KeyID = sig, kid
+	snap.IdempotencyKey, snap.RequestHash = req.IdempotencyKey, hash
 	if err := s.Repo.InsertSnapshot(ctx, snap, OutEvent{Fact: "balance-snapshot.signed", AggregateType: "balance-snapshot", AggregateID: snap.SnapshotID, Actor: a.PrincipalID, CorrelationID: a.CorrelationID,
 		LegalEntityID: snap.LegalEntityID, Data: map[string]any{"snapshot_id": snap.SnapshotID, "book_id": snap.BookID, "fiscal_period": snap.FiscalPeriod, "purpose": purpose, "ledger_watermark": wm,
 			"content_hash": snap.ContentHash, "key_id": snap.KeyID, "total_debit": snap.TotalDebit}}); err != nil {
+		if errors.Is(err, ErrKeyClaimed) {
+			// a concurrent request with the same key committed first: this one wrote nothing and returns that one's snapshot
+			if won, ok, rerr := s.replay(ctx, tenant, req.IdempotencyKey, hash); ok || rerr != nil {
+				return won, rerr
+			}
+		}
 		return nil, err
 	}
 	return snap, nil
+}
+
+// replay returns the snapshot an Idempotency-Key already created, if it did.
+func (s *SnapshotService) replay(ctx context.Context, tenant, key, hash string) (*BalanceSnapshot, bool, error) {
+	id, err := claimFor(ctx, s.Claims, tenant, key, CommandCreateBalanceSnapshot, hash)
+	if err != nil || id == "" {
+		return nil, false, err
+	}
+	snap, err := s.Repo.GetSnapshot(ctx, tenant, id)
+	if err != nil {
+		return nil, false, err
+	}
+	snap.Existing = true
+	return snap, true, nil
 }
 
 // Verify recomputes a snapshot from the ledger at its watermark and checks its signature.

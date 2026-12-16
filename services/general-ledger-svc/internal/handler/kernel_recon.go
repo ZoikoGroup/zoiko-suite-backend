@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"errors"
 	"math/big"
 	"net/http"
 	"strings"
@@ -29,6 +28,9 @@ func (h *KernelHandler) recon(w http.ResponseWriter) (*kernel.ReconService, bool
 		return nil, false
 	}
 	svc := &kernel.ReconService{Repo: rr, Books: h.repo, Signer: h.signer}
+	if kc, ok := h.repo.(kernel.KeyClaims); ok {
+		svc.Claims = kc
+	}
 	if ss, ok := h.repo.(kernel.SnapshotRepo); ok {
 		svc.Snapshots = ss
 	}
@@ -40,6 +42,11 @@ func (h *KernelHandler) RunReconciliation(w http.ResponseWriter, r *http.Request
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	key, ok := requireCommandKey(w, r)
+	if !ok {
+		return
+	}
+	req.IdempotencyKey = key
 	tenant, a, ok := h.guard(w, r, actionReconRun)
 	if !ok {
 		return
@@ -51,6 +58,12 @@ func (h *KernelHandler) RunReconciliation(w http.ResponseWriter, r *http.Request
 	run, err := svc.Run(r.Context(), tenant, a, req)
 	if err != nil {
 		h.fail(w, err)
+		return
+	}
+	if run.Existing {
+		// a replay is not a second reconciliation: it is not counted again
+		w.Header().Set("Idempotent-Replay", "true")
+		writeJSON(w, http.StatusOK, run)
 		return
 	}
 	h.observer().ReconciliationResult(run.Type, run.Status)
@@ -247,7 +260,12 @@ func (h *KernelHandler) CreateReconciliationTolerance(w http.ResponseWriter, r *
 	if !ok {
 		return
 	}
-	t := kernel.Tolerance{ReconciliationType: strings.ToUpper(b.ReconciliationType), LegalEntityID: b.LegalEntityID, MatchAmount: b.MatchAmount, WarningAmount: b.WarningAmount}
+	key, ok := requireCommandKey(w, r)
+	if !ok {
+		return
+	}
+	t := kernel.Tolerance{ReconciliationType: strings.ToUpper(b.ReconciliationType), LegalEntityID: b.LegalEntityID, MatchAmount: b.MatchAmount, WarningAmount: b.WarningAmount,
+		IdempotencyKey: key}
 	if b.EffectiveFrom != "" {
 		d, err := time.Parse("2006-01-02", b.EffectiveFrom)
 		if err != nil {
@@ -261,7 +279,7 @@ func (h *KernelHandler) CreateReconciliationTolerance(w http.ResponseWriter, r *
 		h.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, got)
+	writeCreatedOrReplay(w, got, got.Existing)
 }
 
 func (h *KernelHandler) ListReconciliationTolerances(w http.ResponseWriter, r *http.Request) {
@@ -389,19 +407,19 @@ func (h *KernelHandler) InstantiateRulePack(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "invalid_field", "effective_from is a date, YYYY-MM-DD")
 		return
 	}
-	drafts := pack.Drafts(b.Version, from, b.BookType, b.FrameworkID)
-	created := []*kernel.RuleSet{}
-	for _, d := range drafts {
-		got, err := h.svc.CreateRuleSet(r.Context(), tenant, a, d)
-		if err != nil {
-			if errors.Is(err, kernel.ErrExists) {
-				writeJSON(w, http.StatusConflict, map[string]any{"error": "already_exists", "detail": d.Name + " " + d.Version + " already exists", "created": created})
-				return
-			}
-			h.fail(w, err)
-			return
-		}
-		created = append(created, got)
+	// One unit (tracker ID-11): every rule set of the pack is created in one transaction, so a failure leaves none. A retry
+	// reuses the rule sets already there when they are the same and completes a pack an earlier failure left partial; a rule
+	// set of the same name and version with other content refuses the whole pack (409 RULE_SET_VERSION_CONFLICT).
+	sets, created, err := h.svc.InstantiatePack(r.Context(), tenant, a, pack.Drafts(b.Version, from, b.BookType, b.FrameworkID))
+	if err != nil {
+		h.fail(w, err)
+		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"pack": pack.Name, "rule_sets": created})
+	if !created {
+		// every rule set already existed and is the same: a replay
+		w.Header().Set("Idempotent-Replay", "true")
+		writeJSON(w, http.StatusOK, map[string]any{"pack": pack.Name, "rule_sets": sets})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"pack": pack.Name, "rule_sets": sets})
 }

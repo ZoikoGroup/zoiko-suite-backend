@@ -351,10 +351,12 @@ func (s *PgStore) FinishSend(ctx context.Context, attemptID string, o providers.
 // correlate this attempt against its own (tenant_id, source_reference) keyed
 // row.
 func submittedData(a *domain.PaymentInitiationAttempt, o providers.SendOutcome) map[string]any {
-	return map[string]any{
+	d := map[string]any{
 		"attempt_id": a.AttemptID, "status": a.Status, "provider_ref": o.ProviderRef, "provider_status": o.Provider,
 		"idempotency_key": a.IdempotencyKey, "currency": a.Currency, "source_reference": a.SourceReference,
 	}
+	addSubjectData(d, a)
+	return d
 }
 
 func (s *PgStore) logOnly(ctx context.Context, attemptID string, t providers.TransportEntry, actor string) error {
@@ -483,7 +485,10 @@ func (s *PgStore) SweepStale(ctx context.Context, staleBefore time.Time, actor s
 				return err
 			}
 			return s.enqueueEvent(ctx, tx, "com.zoikosuite.banking.payment-initiation-attempt.ambiguous", "PAYMENT_SUBMISSION_AMBIGUOUS",
-				"payment-initiation-attempt", r.id, r.tenant, a.LegalEntityID, actor, "", map[string]any{"attempt_id": r.id, "reason": "interrupted"})
+				// The same payload as every other ambiguous event: without source_reference payment-status-svc
+				// could not find the payment this is about (it refused the old {attempt_id, reason} payload as
+				// malformed), and without the subject it could not check a statement line against it (PY-06).
+				"payment-initiation-attempt", r.id, r.tenant, a.LegalEntityID, actor, "", attemptEventData(a, map[string]any{"reason": "interrupted"}))
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue // resolved by its own call in the meantime

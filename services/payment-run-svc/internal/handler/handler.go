@@ -3,12 +3,15 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -196,11 +199,23 @@ func instructionsForAuthorization(run domain.CreateRunRequest, a *paymentauthori
 		return nil, domain.ErrAuthorizedSubjectMismatch
 	}
 
+	// Amounts arrive from AP-09 and AP-10 as float64. Each must be an exact
+	// cent value, or it is refused rather than rounded: rounding would pay
+	// something other than what was authorized (PY-07).
+	authorizedCents, ok := domain.CentsFromFloat(a.NetAmount)
+	if !ok {
+		return nil, domain.ErrAmountNotExact
+	}
 	byPayee := map[string]*domain.RunInstruction{}
+	payeeCents := map[string]int64{}
 	var payees []string
 	var totalCents int64
 	for _, it := range p.Items {
-		if it.PayeeRef == "" || it.Currency != run.Currency || toCents(it.NetAmount) <= 0 {
+		itemCents, exact := domain.CentsFromFloat(it.NetAmount)
+		if !exact {
+			return nil, domain.ErrAmountNotExact
+		}
+		if it.PayeeRef == "" || it.Currency != run.Currency || itemCents <= 0 {
 			return nil, domain.ErrAuthorizedSubjectMismatch
 		}
 		ins, ok := byPayee[it.PayeeRef]
@@ -212,14 +227,16 @@ func instructionsForAuthorization(run domain.CreateRunRequest, a *paymentauthori
 			byPayee[it.PayeeRef] = ins
 			payees = append(payees, it.PayeeRef)
 		}
-		ins.NetAmount = float64(toCents(ins.NetAmount)+toCents(it.NetAmount)) / 100
+		payeeCents[it.PayeeRef] += itemCents
+		ins.NetAmount = float64(payeeCents[it.PayeeRef]) / 100
+		ins.NetAmountText = domain.FormatCents(payeeCents[it.PayeeRef])
 		ins.Payables = append(ins.Payables, domain.InstructionPayable{
 			PayableSource: it.PayableSource, SourceReference: it.PayableID,
 			GrossAmount: it.GrossAmount, WithholdingAmount: it.WithholdingAmount, NetAmount: it.NetAmount,
 		})
-		totalCents += toCents(it.NetAmount)
+		totalCents += itemCents
 	}
-	if totalCents != toCents(a.NetAmount) {
+	if totalCents != authorizedCents {
 		return nil, domain.ErrAuthorizedSubjectMismatch
 	}
 
@@ -259,7 +276,24 @@ func (h *Handler) CreateRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tracker ID-06: a retry after a lost response must get the run the first attempt created, not a 409 saying its
+	// own authorizations are "already used by another run". Checked after authorization, so a replay is only shown to
+	// a caller who may create runs for this legal entity.
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idemKey == "" || len(idemKey) > 255 {
+		writeError(w, http.StatusBadRequest, "Idempotency-Key header is required (at most 255 characters)")
+		return
+	}
 	verifiedTenant := svcmiddleware.TenantFromContext(r.Context())
+	hash := createRunFingerprint(req)
+
+	// Answered BEFORE the authorization and proposal lookups: they may be down, and the authorization the first
+	// attempt used no longer reads as free.
+	if run, ins, found, err := h.store.ReplayCreateRun(r.Context(), verifiedTenant, idemKey, hash); err != nil || found {
+		h.writeCreateRunResult(w, run, ins, found, err)
+		return
+	}
+
 	var instructions []domain.RunInstruction
 	seen := map[string]bool{}
 	for _, authID := range req.AuthorizationIDs {
@@ -279,24 +313,59 @@ func (h *Handler) CreateRun(w http.ResponseWriter, r *http.Request) {
 		}
 		built, err := instructionsForAuthorization(req, a, proposal)
 		if err != nil {
-			writeError(w, http.StatusConflict, "authorization "+authID+": "+err.Error())
+			status := http.StatusConflict
+			if errors.Is(err, domain.ErrAmountNotExact) {
+				status = http.StatusUnprocessableEntity // the amount itself cannot be paid exactly (PY-07)
+			}
+			writeError(w, status, "authorization "+authID+": "+err.Error())
 			return
 		}
 		instructions = append(instructions, built...)
 	}
 
-	run, createdInstructions, err := h.store.CreateRun(r.Context(), verifiedTenant, req, instructions, principalID)
-	if err != nil {
-		if errors.Is(err, domain.ErrAuthorizationNotEligible) {
-			writeError(w, http.StatusConflict, "one of these authorizations is already used by another run")
-			return
-		}
+	run, createdInstructions, replay, err := h.store.CreateRunClaimed(r.Context(), verifiedTenant, req, instructions, principalID, idemKey, hash)
+	h.writeCreateRunResult(w, run, createdInstructions, replay, err)
+}
+
+// writeCreateRunResult answers CreateRun: 201 for a new run, 200 with Idempotent-Replay for a retry (nothing is
+// recorded or announced again), 409 for a key reused with another request or an authorization used by another run.
+func (h *Handler) writeCreateRunResult(w http.ResponseWriter, run *domain.PaymentRun, instructions []domain.RunInstruction, replay bool, err error) {
+	switch {
+	case errors.Is(err, domain.ErrIdempotencyKeyConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrAuthorizationNotEligible):
+		writeError(w, http.StatusConflict, "one of these authorizations is already used by another run")
+	case errors.Is(err, domain.ErrTenantRequired):
+		writeError(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, domain.ErrAmountNotExact):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+	case err != nil:
 		h.log.Error("CreateRun: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store unavailable")
-		return
+	case replay:
+		w.Header().Set("Idempotent-Replay", "true")
+		writeJSON(w, http.StatusOK, map[string]interface{}{"run": run, "instructions": instructions})
+	default:
+		writeJSON(w, http.StatusCreated, map[string]interface{}{"run": run, "instructions": instructions})
 	}
+}
 
-	writeJSON(w, http.StatusCreated, map[string]interface{}{"run": run, "instructions": createdInstructions})
+// createRunFingerprint is sha256 of the request with its authorization ids sorted and de-duplicated: the handler builds
+// the same run from [a, b], [b, a] and [a, a, b], so they are the same request.
+func createRunFingerprint(req domain.CreateRunRequest) string {
+	ids := map[string]bool{}
+	var sorted []string
+	for _, id := range req.AuthorizationIDs {
+		if !ids[id] {
+			ids[id] = true
+			sorted = append(sorted, id)
+		}
+	}
+	sort.Strings(sorted)
+	req.AuthorizationIDs = sorted
+	b, _ := json.Marshal(req)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
@@ -553,12 +622,18 @@ func (h *Handler) handOff(ctx context.Context, tenantID, principalID, correlatio
 
 	var attempt *provideradapter.Attempt
 	if ins.ProviderAttemptID == "" {
+		// The column's own text is what Banking receives (PY-07). It is
+		// checked again here so a malformed value can never be sent;
+		// returning an error leaves the instruction PENDING, nothing sent.
+		if cents, err := domain.ParseCents(ins.NetAmountText); err != nil || cents <= 0 {
+			return fmt.Errorf("instruction %s: %w", ins.InstructionID, domain.ErrAmountNotExact)
+		}
 		a, err := h.provider.Prepare(ctx, tenantID, principalID, provideradapter.PrepareRequest{
 			LegalEntityID:   run.LegalEntityID,
 			SourceReference: ins.InstructionID,
 			PayerAccountRef: run.PayingBankAccountRef,
 			PayeeRef:        ins.PayeeRef,
-			Amount:          ins.NetAmount,
+			Amount:          ins.NetAmountText,
 			Currency:        ins.Currency,
 			ExecutionDate:   run.ValueDate,
 			// The fingerprint captured from AP-10 at CreateRun, plus which

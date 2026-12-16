@@ -75,6 +75,8 @@ type MatchGroup struct {
 	Source                string           `json:"source"`
 	LegacyIssue           *string          `json:"legacy_issue,omitempty"`
 	CorrelationID         *string          `json:"correlation_id,omitempty"`
+	// Version is the aggregate version the ETag carries (ZS-API-001 §10): advanced by the database on every change.
+	Version int64 `json:"version"`
 	// BR-04a: the identity of an automatic match. ProposedBy is the human
 	// preparer, DecidedBy the human checker (nil for a match the rules
 	// confirmed themselves); ExecutedBy is the engine service identity.

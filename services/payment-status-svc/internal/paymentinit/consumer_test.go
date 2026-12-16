@@ -20,10 +20,23 @@ type fakeRow struct {
 }
 
 type fakeStore struct {
-	mu    sync.Mutex
-	rows  map[string]*fakeRow // tenantID + "\x00" + sourceReference
-	calls int
-	err   error
+	mu       sync.Mutex
+	rows     map[string]*fakeRow // tenantID + "\x00" + sourceReference
+	calls    int
+	err      error
+	subjects []domain.AttemptSubject
+	// subjectErr is RecordAttemptSubject's own failure, independent of err.
+	subjectErr error
+}
+
+func (f *fakeStore) RecordAttemptSubject(_ context.Context, sub domain.AttemptSubject) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.subjectErr != nil {
+		return f.subjectErr
+	}
+	f.subjects = append(f.subjects, sub)
+	return nil
 }
 
 func newFakeStore(rows ...*fakeRow) *fakeStore {

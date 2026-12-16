@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,6 +47,9 @@ type Store interface {
 	StartSoftCloseTransition(ctx context.Context, id string, u domain.PeriodUpdate, fact, legacyType, correlationID, actorID, idempotencyKey, requestHash string) (*domain.FiscalPeriod, bool, error)
 	EnterCloseReviewTransition(ctx context.Context, id string, u domain.PeriodUpdate, fact, legacyType, correlationID, actorID, idempotencyKey, requestHash string) (*domain.FiscalPeriod, bool, error)
 	CreateReopenRequest(ctx context.Context, req *domain.ReopenRequest, correlationID, actorID string) error
+	// Tracker ID-01: the claimed reopen request and its pre-validation replay lookup.
+	CreateReopenRequestClaimed(ctx context.Context, req *domain.ReopenRequest, correlationID, actorID, idempotencyKey, requestHash string) (bool, error)
+	ReplayReopenRequest(ctx context.Context, idempotencyKey, requestHash string) (*domain.ReopenRequest, error)
 	GetReopenRequest(ctx context.Context, requestID string) (*domain.ReopenRequest, error)
 	ApproveReopenRequest(ctx context.Context, requestID, approverID, reason string, at time.Time, correlationID, actorID string) (*domain.ReopenRequest, *domain.FiscalPeriod, error)
 	RejectReopenRequest(ctx context.Context, requestID, deciderID, reason string, at time.Time, correlationID, actorID string) (*domain.ReopenRequest, error)
@@ -60,6 +64,9 @@ type Store interface {
 	// result — append-only, see migration 000004's doc comment.
 	// If the run's status is EXCEPTION, enqueues a period.subledger_control_exception event.
 	CreateControlRun(ctx context.Context, run *domain.SubledgerControlRun, correlationID, actorID string) error
+	// Tracker ID-01: the claimed variant RunSubledgerControl uses, and the pre-computation replay lookup.
+	CreateControlRunClaimed(ctx context.Context, run *domain.SubledgerControlRun, correlationID, actorID, idempotencyKey, requestHash string) (bool, error)
+	ReplayControlRun(ctx context.Context, idempotencyKey, requestHash string) (*domain.SubledgerControlRun, error)
 	ListControlRuns(ctx context.Context, legalEntityID, fiscalPeriod string) ([]domain.SubledgerControlRun, error)
 
 	// ACC-06 governance (migration 000025, SPEC_DEVIATIONS A1): the
@@ -168,6 +175,9 @@ type Store interface {
 	// ACC-16 (Signed Financial Snapshot) — see domain.FinancialSnapshot's
 	// doc comment for the authority boundary these implement.
 	CreateFinancialSnapshot(ctx context.Context, snap *domain.FinancialSnapshot) error
+	// Tracker ID-01: the claimed snapshot creates and their pre-computation replay lookup.
+	CreateFinancialSnapshotClaimed(ctx context.Context, snap *domain.FinancialSnapshot, fromTrialBalance bool, idempotencyKey, requestHash string) (bool, error)
+	ReplayFinancialSnapshot(ctx context.Context, fromTrialBalance bool, idempotencyKey, requestHash string) (*domain.FinancialSnapshot, error)
 	GetFinancialSnapshot(ctx context.Context, snapshotID string) (*domain.FinancialSnapshot, error)
 	SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID string, at time.Time) error
 	CertifyFinancialSnapshot(ctx context.Context, snapshotID, principalID, reason string, at time.Time) error
@@ -187,6 +197,8 @@ type Store interface {
 	// own doc comments in internal/store.
 	ListLineageEdgesToAsOf(ctx context.Context, toType, toID string, asOf time.Time) ([]domain.LineageEdge, error)
 	CreateTracePathVerification(ctx context.Context, v *domain.TracePathVerification) error
+	// Tracker ID-01: the claimed variant VerifyTracePath uses.
+	CreateTracePathVerificationClaimed(ctx context.Context, v *domain.TracePathVerification, idempotencyKey, requestHash string) (bool, error)
 	CreateQuarantinedLineageGap(ctx context.Context, g *domain.QuarantinedLineageGap) error
 	ListQuarantinedLineageGaps(ctx context.Context, legalEntityID string) ([]domain.QuarantinedLineageGap, error)
 	ListPostedJournalRefs(ctx context.Context, legalEntityID string) ([]domain.PostedJournalRef, error)
@@ -420,6 +432,8 @@ type Handler struct {
 	kernelSeal         bool
 	kernelRequire      []string
 	mirror             PeriodMirror
+	// grants: ACC-14 reperform grants for BNK-05 (SetReperformGrants); nil = off.
+	grants ReperformGrantStore
 	workflowRefs       WorkflowRefReader
 	workflowRefCallers map[string]struct{}
 }
@@ -518,6 +532,7 @@ func evidenceRefsFromHeader(raw string) []string {
 }
 
 func RegisterRoutes(r chi.Router, h *Handler) {
+	registerReperformGrantRoutes(r, h)
 	r.Route("/v1/close/reopen-requests", func(r chi.Router) {
 		r.Post("/{request_id}/approve", h.ApproveReopen)
 		r.Post("/{request_id}/reject", h.RejectReopen)
@@ -542,6 +557,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/lock", h.HardClosePeriod)
 		r.Post("/{id}/reclose", h.ReclosePeriod)
 		r.Post("/{id}/reopen-requests", h.RequestReopen)
+		r.Post("/{id}/reperform-grants", h.IssueReperformGrant)
 		r.Post("/{id}/reopen", h.RetiredReopen)
 		r.Get("/{id}/history", h.GetCloseHistory)
 		r.Get("/{id}/available-actions", h.GetAvailableCloseActions)
@@ -1409,6 +1425,24 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tracker ID-01 (A11): a retry with the same Idempotency-Key and request returns the run the first attempt recorded, before
+	// anything is recomputed, so it neither appends a second run nor depends on the ledger/subledger services answering again.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(req)
+	if prior, err := h.store.ReplayControlRun(r.Context(), idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			h.log.Error("RunSubledgerControl: claim lookup failed", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	} else if prior != nil {
+		writeCreateResult(w, true, prior)
+		return
+	}
+
 	// DEPRECIATION_COMPLETENESS repurposes this run's own generic
 	// "actual total vs expected total, MATCHED/EXCEPTION" shape for a
 	// coverage check rather than a GL balance tie-out — the AST/INV/PRJ
@@ -1426,7 +1460,7 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 			h.writeSubledgerControlErr(w, err, "asset-management-svc")
 			return
 		}
-		h.recordAndRespondControlRun(w, r, correlationID, principalID, tenantID, req, "N/A (completeness check — no GL account)", float64(covered), float64(eligible))
+		h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, "N/A (completeness check — no GL account)", float64(covered), float64(eligible))
 		return
 	}
 
@@ -1447,7 +1481,7 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 			h.writeSubledgerControlErr(w, err, "inventory-management-svc")
 			return
 		}
-		h.recordAndRespondControlRun(w, r, correlationID, principalID, tenantID, req, "N/A (integrity check — no GL account)", float64(negativeCount), 0)
+		h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, "N/A (integrity check — no GL account)", float64(negativeCount), 0)
 		return
 	}
 
@@ -1461,7 +1495,7 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 			h.writeSubledgerControlErr(w, err, "inventory-management-svc")
 			return
 		}
-		h.recordAndRespondControlRun(w, r, correlationID, principalID, tenantID, req, "N/A (integrity check — no GL account)", float64(unapprovedCount), 0)
+		h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, "N/A (integrity check — no GL account)", float64(unapprovedCount), 0)
 		return
 	}
 
@@ -1516,7 +1550,7 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.recordAndRespondControlRun(w, r, correlationID, principalID, tenantID, req, controlAccountCode, subledgerTotal, glBalance)
+	h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, controlAccountCode, subledgerTotal, glBalance)
 }
 
 // recordAndRespondControlRun is the shared tail every subledger type
@@ -1524,7 +1558,7 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 // exception if one occurred, respond. Factored out once
 // DEPRECIATION_COMPLETENESS needed to reach this same tail without the
 // GL-comparison steps above it.
-func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Request, correlationID, principalID, tenantID string, req domain.RunSubledgerControlRequest, controlAccountCode string, subledgerTotal, glBalance float64) {
+func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Request, idemKey, idemFP, correlationID, principalID, tenantID string, req domain.RunSubledgerControlRequest, controlAccountCode string, subledgerTotal, glBalance float64) {
 	difference := subledgerTotal - glBalance
 	status := "MATCHED"
 	if difference > matchToleranceAmount || difference < -matchToleranceAmount {
@@ -1547,13 +1581,17 @@ func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Requ
 		RunByPrincipalID:       principalID,
 	}
 
-	if err := h.store.CreateControlRun(r.Context(), run, correlationID, principalID); err != nil {
+	replay, err := h.store.CreateControlRunClaimed(r.Context(), run, correlationID, principalID, idemKey, idemFP)
+	if err != nil {
+		if writeClaimErr(w, err) {
+			return
+		}
 		h.log.Error("failed to record subledger control run", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, run)
+	writeCreateResult(w, replay, run)
 }
 
 // ── GET /v1/subledger-control/runs ────────────────────────────────────────────────
@@ -2399,7 +2437,7 @@ func (h *Handler) AmendFutureSchedule(w http.ResponseWriter, r *http.Request) {
 		ScheduleID string
 		Req        domain.AmendFutureScheduleRequest
 	}{id, req})
-	if _, err := h.store.AmendAccrualSchedule(r.Context(), sch, req.TotalAmount, req.PeriodCount, idempotencyKey, requestHash); err != nil {
+	if _, err := h.store.AmendAccrualSchedule(withIfMatch(r), sch, req.TotalAmount, req.PeriodCount, idempotencyKey, requestHash); err != nil {
 		h.writeAccrualStoreErr(w, err)
 		return
 	}
@@ -2435,7 +2473,7 @@ func (h *Handler) CancelFutureAccrual(w http.ResponseWriter, r *http.Request) {
 	// claim lookup ever runs.
 	now := time.Now().UTC()
 	requestHash := requestFingerprint(struct{ ScheduleID string }{id})
-	if _, err := h.store.CancelAccrualSchedule(r.Context(), sch, principalID, idempotencyKey, requestHash, now); err != nil {
+	if _, err := h.store.CancelAccrualSchedule(withIfMatch(r), sch, principalID, idempotencyKey, requestHash, now); err != nil {
 		h.writeAccrualStoreErr(w, err)
 		return
 	}
@@ -2718,6 +2756,10 @@ func (h *Handler) ReverseAccrualRecognition(w http.ResponseWriter, r *http.Reque
 // a store outage), everything else is 503.
 func (h *Handler) writeAccrualStoreErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, domain.ErrStaleVersion):
+		writeError(w, http.StatusPreconditionFailed, "stale_version", string(domain.ErrStaleVersion))
+	case errors.Is(err, domain.ErrExpectedVersionRequired):
+		writeError(w, http.StatusPreconditionRequired, "expected_version_required", string(domain.ErrExpectedVersionRequired))
 	case errors.Is(err, domain.ErrAccrualNotFound):
 		writeError(w, http.StatusNotFound, "accrual_not_found", "")
 	case errors.Is(err, domain.ErrInvalidAccrualTransition):
@@ -2952,7 +2994,7 @@ func (h *Handler) ModifyPrepayment(w http.ResponseWriter, r *http.Request) {
 		ScheduleID string
 		Req        domain.ModifyFutureScheduleRequest
 	}{id, req})
-	if _, err := h.store.ModifyFuturePrepaymentSchedule(r.Context(), sch, req.TotalAmount, req.PeriodCount, idempotencyKey, requestHash); err != nil {
+	if _, err := h.store.ModifyFuturePrepaymentSchedule(withIfMatch(r), sch, req.TotalAmount, req.PeriodCount, idempotencyKey, requestHash); err != nil {
 		h.writePrepaymentStoreErr(w, err)
 		return
 	}
@@ -3277,7 +3319,7 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 		ScheduleID string
 		Req        domain.TerminatePrepaymentRequest
 	}{id, req})
-	if _, err := h.store.TerminatePrepaymentSchedule(r.Context(), sch, principalID, req.Reason, req.FinalBalanceTreatment, idempotencyKey, requestHash, now); err != nil {
+	if _, err := h.store.TerminatePrepaymentSchedule(withIfMatch(r), sch, principalID, req.Reason, req.FinalBalanceTreatment, idempotencyKey, requestHash, now); err != nil {
 		h.writePrepaymentStoreErr(w, err)
 		return
 	}
@@ -3286,6 +3328,10 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) writePrepaymentStoreErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, domain.ErrStaleVersion):
+		writeError(w, http.StatusPreconditionFailed, "stale_version", string(domain.ErrStaleVersion))
+	case errors.Is(err, domain.ErrExpectedVersionRequired):
+		writeError(w, http.StatusPreconditionRequired, "expected_version_required", string(domain.ErrExpectedVersionRequired))
 	case errors.Is(err, domain.ErrPrepaymentNotFound):
 		writeError(w, http.StatusNotFound, "prepayment_not_found", "")
 	case errors.Is(err, domain.ErrInvalidPrepaymentTransition):
@@ -4385,6 +4431,21 @@ func (h *Handler) CreateFinancialSnapshot(w http.ResponseWriter, r *http.Request
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// Tracker ID-01 (A11): a retry under the same Idempotency-Key returns the first DRAFT, before anything is recompiled.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(req)
+	if prior, err := h.store.ReplayFinancialSnapshot(r.Context(), false, idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	} else if prior != nil {
+		writeCreateResult(w, true, prior)
+		return
+	}
 
 	snap := &domain.FinancialSnapshot{
 		SnapshotID:              uuid.NewString(),
@@ -4398,12 +4459,16 @@ func (h *Handler) CreateFinancialSnapshot(w http.ResponseWriter, r *http.Request
 		CreatedAt:               time.Now().UTC(),
 		CreatedByPrincipalID:    principalID,
 	}
-	if err := h.store.CreateFinancialSnapshot(r.Context(), snap); err != nil {
+	replay, err := h.store.CreateFinancialSnapshotClaimed(r.Context(), snap, false, idemKey, idemFP)
+	if err != nil {
+		if writeClaimErr(w, err) {
+			return
+		}
 		h.log.Error("failed to create financial snapshot", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, snap)
+	writeCreateResult(w, replay, snap)
 }
 
 // CreateFinancialSnapshotFromTrialBalance is the ACC-15->ACC-16 glue command:
@@ -4432,6 +4497,21 @@ func (h *Handler) CreateFinancialSnapshotFromTrialBalance(w http.ResponseWriter,
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionSnapshotCreate); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	// Tracker ID-01 (A11): a retry under the same Idempotency-Key returns the first DRAFT, before anything is recompiled.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(req)
+	if prior, err := h.store.ReplayFinancialSnapshot(r.Context(), true, idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	} else if prior != nil {
+		writeCreateResult(w, true, prior)
 		return
 	}
 
@@ -4504,12 +4584,16 @@ func (h *Handler) CreateFinancialSnapshotFromTrialBalance(w http.ResponseWriter,
 		CreatedAt:            time.Now().UTC(),
 		CreatedByPrincipalID: principalID,
 	}
-	if err := h.store.CreateFinancialSnapshot(r.Context(), snap); err != nil {
+	replay, err := h.store.CreateFinancialSnapshotClaimed(r.Context(), snap, true, idemKey, idemFP)
+	if err != nil {
+		if writeClaimErr(w, err) {
+			return
+		}
 		h.log.Error("failed to create financial snapshot", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, snap)
+	writeCreateResult(w, replay, snap)
 }
 
 // SealSnapshot computes the content hash and HMAC signature over the
@@ -5052,6 +5136,11 @@ func (h *Handler) VerifyTracePath(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// Tracker ID-01 (A11): one verification per Idempotency-Key; a retry returns the first verdict.
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
 
 	edges, err := h.store.ListLineageEdgesTo(r.Context(), toType, req.ToID)
 	if err != nil {
@@ -5076,7 +5165,10 @@ func (h *Handler) VerifyTracePath(w http.ResponseWriter, r *http.Request) {
 		FromType: req.FromType, FromID: req.FromID, ToType: toType, ToID: req.ToID,
 		Verified: verified, VerifiedAt: time.Now().UTC(), VerifiedByPrincipalID: principalID,
 	}
-	if err := h.store.CreateTracePathVerification(r.Context(), result); err != nil {
+	if _, err := h.store.CreateTracePathVerificationClaimed(r.Context(), result, idemKey, requestFingerprint(req)); err != nil {
+		if writeClaimErr(w, err) {
+			return
+		}
 		h.log.Error("VerifyTracePath: failed to record verification result", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
@@ -5529,6 +5621,14 @@ func bankReconciliationIssues(accounts []domain.BankAccountRef, recon []domain.B
 		if st.LatestRun != nil && (st.LatestCertified == nil || st.LatestRun.RunID != st.LatestCertified.RunID) {
 			attempt = fmt.Sprintf("; the %s run is %s", st.LatestRun.StatementDate, st.LatestRun.Status)
 		}
+		if st.AmendmentPending {
+			issues = append(issues, fmt.Sprintf("bank_reconciliation_amendment_pending: a supersession of a certified reconciliation for %s is awaiting completion; the successor must be certified before close", name))
+			continue
+		}
+		if len(st.ReviewRequiredRunIDs) > 0 {
+			issues = append(issues, fmt.Sprintf("bank_reconciliation_review_required: %d downstream reconciliation %s for %s must be reviewed after a supersession (%s)", len(st.ReviewRequiredRunIDs), plural(len(st.ReviewRequiredRunIDs), "run", "runs"), name, strings.Join(st.ReviewRequiredRunIDs, ", ")))
+			continue
+		}
 		if st.LatestCertified == nil {
 			if st.LatestRun == nil {
 				issues = append(issues, fmt.Sprintf("bank_reconciliation_missing: %s has no reconciliation run for %s", name, fp.PeriodName))
@@ -5923,6 +6023,19 @@ func derefString(s *string) string {
 // aggregate must carry (ZS-SVC-B-001 §22: "Mandatory for I2–I4 accounting
 // writes"). Without one a retried create after a lost response is a second
 // accrual, schedule, rule or revaluation run.
+// withIfMatch returns the request context carrying the schedule version the caller sent as If-Match ("3", W/"3" or 3), for
+// expected_version (tracker ID-01). A missing or unreadable header carries nothing, and the store then answers 428: the check is made
+// inside the command's transaction, after an Idempotency-Key replay is answered, so a retry is never refused for an old version.
+func withIfMatch(r *http.Request) context.Context {
+	v := strings.TrimSpace(r.Header.Get("If-Match"))
+	v = strings.Trim(strings.TrimPrefix(v, "W/"), "\"")
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 1 {
+		return r.Context()
+	}
+	return domain.WithExpectedVersion(r.Context(), n)
+}
+
 func requireIdempotencyKey(w http.ResponseWriter, r *http.Request) (string, bool) {
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if key == "" {

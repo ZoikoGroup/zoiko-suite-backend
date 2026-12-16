@@ -81,6 +81,7 @@ func RegisterRoutes(r chi.Router, h *Handler, tenantMiddleware func(http.Handler
 	r.Group(func(r chi.Router) {
 		r.Use(tenantMiddleware)
 		r.Get("/bnk07/callback-receipts", h.ListCallbackReceipts)
+		r.Post("/bnk07/settlement-aliases/lookup", h.LookupSettlementAliases)
 	})
 }
 
@@ -731,4 +732,41 @@ func (h *Handler) writeFinalityResult(w http.ResponseWriter, operation string, u
 		"evidence": evidence,
 		"replayed": replay,
 	})
+}
+
+// LookupSettlementAliases is the read-only settlement-alias lookup BNK-05
+// consumes for stable financial identity (D4.1/D4.2). It authorizes
+// PAYMENT_STATUS_READ on the requested legal entity and returns only SETTLED,
+// conflict-free payments whose settlement evidence carries the reference. Zero
+// or several matches are both valid answers; the caller fails closed on
+// anything but exactly one.
+func (h *Handler) LookupSettlementAliases(w http.ResponseWriter, r *http.Request) {
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var req domain.SettlementAliasLookupRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	req.Reference = strings.TrimSpace(req.Reference)
+	if req.LegalEntityID == "" || req.Reference == "" {
+		writeError(w, http.StatusBadRequest, "legal_entity_id and reference are required")
+		return
+	}
+	if len(req.Reference) > 200 {
+		writeError(w, http.StatusBadRequest, "reference must be at most 200 characters")
+		return
+	}
+	if !h.authorize(w, r, principalID, req.LegalEntityID, PaymentStatusRead) {
+		return
+	}
+	aliases, err := h.store.LookupSettlementAliases(r.Context(), req.LegalEntityID, req.Reference)
+	if err != nil {
+		h.log.Error("LookupSettlementAliases: store unavailable", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"data": aliases, "count": len(aliases)})
 }

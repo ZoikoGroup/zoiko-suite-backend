@@ -350,6 +350,15 @@
         "reopened": {
           "$ref": "#/components/messages/period.reopened"
         },
+        "reperform-grant-consumed": {
+          "$ref": "#/components/messages/period.reperform-grant-consumed"
+        },
+        "reperform-grant-issued": {
+          "$ref": "#/components/messages/period.reperform-grant-issued"
+        },
+        "reperform-grant-revoked": {
+          "$ref": "#/components/messages/period.reperform-grant-revoked"
+        },
         "soft-closed": {
           "$ref": "#/components/messages/period.soft-closed"
         },
@@ -1533,6 +1542,42 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.period.reopened",
         "x-zoiko-origin": "spec"
       },
+      "period.reperform-grant-consumed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Bank Reconciliation Service (governed supersession, ACC-14); audit (D3.2, CTO directive ZS-BNK05-CTO-001). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.period.reperform-grant-consumed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Period reperform grant: reperform-grant-consumed.",
+        "title": "period reperform-grant-consumed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.period.reperform-grant-consumed",
+        "x-zoiko-origin": "extension"
+      },
+      "period.reperform-grant-issued": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Bank Reconciliation Service (governed supersession, ACC-14); audit (D3.2, CTO directive ZS-BNK05-CTO-001). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.period.reperform-grant-issued",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Period reperform grant: reperform-grant-issued.",
+        "title": "period reperform-grant-issued",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.period.reperform-grant-issued",
+        "x-zoiko-origin": "extension"
+      },
+      "period.reperform-grant-revoked": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Bank Reconciliation Service (governed supersession, ACC-14); audit (D3.2, CTO directive ZS-BNK05-CTO-001). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.period.reperform-grant-revoked",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Period reperform grant: reperform-grant-revoked.",
+        "title": "period reperform-grant-revoked",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.period.reperform-grant-revoked",
+        "x-zoiko-origin": "extension"
+      },
       "period.soft-closed": {
         "contentType": "application/json",
         "description": "Producer: Period Service. Primary consumers / intent: Posting guards/close workflow. Family: Accounting Kernel. Origin: ZS-EVENT-001 section 19.",
@@ -2292,6 +2337,15 @@
         },
         {
           "$ref": "#/channels/period/messages/reopened"
+        },
+        {
+          "$ref": "#/channels/period/messages/reperform-grant-consumed"
+        },
+        {
+          "$ref": "#/channels/period/messages/reperform-grant-issued"
+        },
+        {
+          "$ref": "#/channels/period/messages/reperform-grant-revoked"
         },
         {
           "$ref": "#/channels/period/messages/soft-closed"

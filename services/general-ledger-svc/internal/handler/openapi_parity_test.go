@@ -127,3 +127,41 @@ func TestKernelOpenAPIOperationsStateTheirContract(t *testing.T) {
 		}
 	}
 }
+
+// commandKeyOperations are the operations whose handler calls requireCommandKey (tracker ID-09, ID-10): a request without an
+// Idempotency-Key header is refused, so the document must say the header is required and that a retry is answered 200.
+var commandKeyOperations = []string{
+	"CreateBalanceSnapshot", "RunReconciliation", // ID-09
+	"CreateAllocationRule", "CreateReconciliationTolerance", "RequestFXOverride", "PutConsolidationMapping", // ID-10
+}
+
+func TestKernelOpenAPIDocumentsTheRequiredIdempotencyKey(t *testing.T) {
+	doc := loadKernelSpec(t)
+	want := map[string]bool{}
+	for _, id := range commandKeyOperations {
+		want[id] = true
+	}
+	seen := map[string]bool{}
+	for path, item := range doc.Paths.Map() {
+		for method, op := range item.Operations() {
+			required := false
+			for _, p := range op.Parameters {
+				required = required || (p.Value != nil && p.Value.In == "header" && p.Value.Name == "Idempotency-Key" && p.Value.Required)
+			}
+			if required != want[op.OperationID] {
+				t.Errorf("%s %s (%s): documents a required Idempotency-Key = %v, handler requires it = %v", method, path, op.OperationID, required, want[op.OperationID])
+			}
+			if want[op.OperationID] {
+				seen[op.OperationID] = true
+				if op.Responses.Value("200") == nil {
+					t.Errorf("%s: a retry is answered 200, which is not documented", op.OperationID)
+				}
+			}
+		}
+	}
+	for id := range want {
+		if !seen[id] {
+			t.Errorf("operation %s is not in openapi.yaml", id)
+		}
+	}
+}

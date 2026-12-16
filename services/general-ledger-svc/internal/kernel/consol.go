@@ -104,6 +104,11 @@ type ConsolMapping struct {
 	ICRoles    map[string]string `json:"ic_roles"`
 	CreatedBy  string            `json:"created_by"`
 	CreatedAt  time.Time         `json:"created_at"`
+	// IdempotencyKey and RequestHash are claimed in command_idempotency with the version, in one transaction (tracker ID-10).
+	// Existing is set on a replay.
+	IdempotencyKey string `json:"-"`
+	RequestHash    string `json:"-"`
+	Existing       bool   `json:"-"`
 }
 
 // ICPosition is what one entity's book holds on one intercompany account with one counterparty in one transaction currency, as of a

@@ -127,7 +127,7 @@ func TestPgStore_TransitionsWithSetClause_ApplyAgainstRealDB(t *testing.T) {
 	if _, err := s.CreateAccrualSchedule(ctx, sch, uuid.NewString(), testRequestHash); err != nil {
 		t.Fatalf("CreateAccrualSchedule: %v", err)
 	}
-	if _, err := s.CancelAccrualSchedule(ctx, sch, "canceller-1", uuid.NewString(), testRequestHash, now); err != nil {
+	if _, err := s.CancelAccrualSchedule(domain.WithExpectedVersion(ctx, sch.Version), sch, "canceller-1", uuid.NewString(), testRequestHash, now); err != nil {
 		t.Fatalf("CancelAccrualSchedule: %v", err)
 	}
 	got, err := s.GetAccrualSchedule(ctx, sch.ScheduleID)
@@ -136,7 +136,7 @@ func TestPgStore_TransitionsWithSetClause_ApplyAgainstRealDB(t *testing.T) {
 	}
 	// A second cancel attempt under a NEW key (not a replay of the first) must
 	// still be refused: the schedule is already CANCELLED.
-	if _, err := s.CancelAccrualSchedule(ctx, sch, "canceller-1", uuid.NewString(), testRequestHash, now); !errors.Is(err, domain.ErrInvalidAccrualTransition) {
+	if _, err := s.CancelAccrualSchedule(domain.WithExpectedVersion(ctx, sch.Version), sch, "canceller-1", uuid.NewString(), testRequestHash, now); !errors.Is(err, domain.ErrInvalidAccrualTransition) {
 		t.Fatalf("second cancel of an already-cancelled schedule: want ErrInvalidAccrualTransition, got %v", err)
 	}
 
@@ -149,7 +149,7 @@ func TestPgStore_TransitionsWithSetClause_ApplyAgainstRealDB(t *testing.T) {
 	if _, err := s.CreatePrepaymentSchedule(ctx, ppy, uuid.NewString(), testRequestHash); err != nil {
 		t.Fatalf("CreatePrepaymentSchedule: %v", err)
 	}
-	if _, err := s.TerminatePrepaymentSchedule(ctx, ppy, "terminator-1", "contract ended",
+	if _, err := s.TerminatePrepaymentSchedule(domain.WithExpectedVersion(ctx, ppy.Version), ppy, "terminator-1", "contract ended",
 		domain.TerminationTreatmentWriteOff, uuid.NewString(), testRequestHash, now); err != nil {
 		t.Fatalf("TerminatePrepaymentSchedule: %v", err)
 	}

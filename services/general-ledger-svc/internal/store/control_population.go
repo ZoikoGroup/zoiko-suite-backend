@@ -30,10 +30,18 @@ const accountPostingsScope = `
 	       le.currency_code                                       AS currency,
 	       le.transaction_date                                    AS txn_date,
 	       le.account_code, le.journal_id, le.fiscal_period, le.book_id,
-	       le.entry_seq, COALESCE(jh.journal_seq, 0)              AS journal_seq
+	       le.entry_seq, COALESCE(jh.journal_seq, 0)              AS journal_seq,
+	       jh.status                                              AS journal_status,
+	       jh.reversal_of_journal_id                              AS reversal_of,
+	       jh.posted_at                                           AS posted_at,
+	       ae.source_system                                       AS origin_system,
+	       ae.source_object_type                                  AS origin_type,
+	       ae.source_object_id                                    AS origin_id
 	FROM ledger_entries le
 	LEFT JOIN journal_headers jh
 	       ON jh.tenant_id = le.tenant_id AND jh.journal_id = le.journal_id
+	LEFT JOIN accounting_events ae
+	       ON ae.tenant_id = jh.tenant_id AND ae.accounting_event_id = jh.source_accounting_event_id
 	WHERE le.tenant_id = $1::uuid
 	  AND le.legal_entity_id = $2::uuid
 	  AND le.account_code = ANY($3::text[])
@@ -133,7 +141,10 @@ func (s *PgStore) QueryAccountPostings(ctx context.Context, tenantID string, q d
 		WITH scope AS (`+accountPostingsScope+`)
 		SELECT record_id::text, reference, amount::text, currency,
 		       to_char(txn_date, 'YYYY-MM-DD'),
-		       account_code, journal_id::text, fiscal_period, book_id
+		       account_code, journal_id::text, fiscal_period, book_id,
+		       COALESCE(journal_status, ''), COALESCE(reversal_of::text, ''),
+		       COALESCE(to_char(posted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), ''),
+		       COALESCE(origin_system, ''), COALESCE(origin_type, ''), COALESCE(origin_id, '')
 		FROM scope
 		WHERE ($8::uuid IS NULL OR record_id > $8::uuid)
 		ORDER BY record_id ASC
@@ -145,9 +156,10 @@ func (s *PgStore) QueryAccountPostings(ctx context.Context, tenantID string, q d
 	defer rows.Close()
 	for rows.Next() {
 		var r domain.ControlPopulationRecord
-		var account, journalID, fiscalPeriod, bookID string
+		var account, journalID, fiscalPeriod, bookID, journalStatus, reversalOf, postedAt, originSystem, originType, originID string
 		if err := rows.Scan(&r.RecordID, &r.Reference, &r.Amount, &r.Currency, &r.Date,
-			&account, &journalID, &fiscalPeriod, &bookID); err != nil {
+			&account, &journalID, &fiscalPeriod, &bookID, &journalStatus, &reversalOf, &postedAt,
+			&originSystem, &originType, &originID); err != nil {
 			return nil, mapPgError(err)
 		}
 		r.Attributes = map[string]string{
@@ -155,6 +167,24 @@ func (s *PgStore) QueryAccountPostings(ctx context.Context, tenantID string, q d
 			"journal_id":    journalID,
 			"fiscal_period": fiscalPeriod,
 			"book_id":       bookID,
+		}
+		// BR-04c: what a consumer needs to judge a candidate posting. Additive, and not part of the
+		// watermark digest, so every existing consumer's hash is unchanged. Empty values are omitted.
+		if journalStatus != "" {
+			r.Attributes["journal_status"] = journalStatus
+		}
+		if reversalOf != "" {
+			r.Attributes["reversal_of_journal_id"] = reversalOf
+		}
+		if postedAt != "" {
+			r.Attributes["posted_at"] = postedAt
+		}
+		// BR-04 D4.1/D4.2: the recorded origin of the posting (the accounting event's source object), the
+		// identity a bank reference can be tied to. Empty when the journal was not posted from an accounting event.
+		if originType != "" && originID != "" {
+			r.Attributes["origin_system"] = originSystem
+			r.Attributes["origin_object_type"] = originType
+			r.Attributes["origin_object_id"] = originID
 		}
 		page.Records = append(page.Records, r)
 	}

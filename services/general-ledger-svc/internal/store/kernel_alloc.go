@@ -31,6 +31,11 @@ func scanAllocRule(row pgx.Row, r *kernel.AllocRule) error {
 // InsertAllocRule implements kernel.AllocRepo: the next version of the code, as a draft.
 func (r *KernelRepo) InsertAllocRule(ctx context.Context, tenant string, x *kernel.AllocRule, out kernel.OutEvent) (*kernel.AllocRule, error) {
 	err := r.tx(ctx, tenant, func(t pgx.Tx) error {
+		if x.IdempotencyKey != "" {
+			if e := claimCommandKey(ctx, t, tenant, x.IdempotencyKey, kernel.CommandCreateAllocationRule, x.RuleID, x.RequestHash); e != nil {
+				return e
+			}
+		}
 		if _, e := t.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "allocrule:"+tenant+":"+x.RuleCode); e != nil {
 			return e
 		}

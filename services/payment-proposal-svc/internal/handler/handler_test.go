@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	authzpkg "zoiko.io/payment-proposal-svc/internal/authz"
@@ -157,6 +158,12 @@ func newTestRouter(st *stubStore, pub *stubPublisher, az *stubAuthz, payables *s
 }
 
 func doRequestAs(r http.Handler, method, path string, body interface{}, tenantID, principalID string) *httptest.ResponseRecorder {
+	return doRequestHeaders(r, method, path, body, tenantID, principalID, nil)
+}
+
+// doRequestHeaders sends extra headers. A well-behaved client sends an Idempotency-Key on every POST (tracker ID-05), so one
+// is generated unless headers names it; naming it with "" sends the request with no key at all.
+func doRequestHeaders(r http.Handler, method, path string, body interface{}, tenantID, principalID string, headers map[string]string) *httptest.ResponseRecorder {
 	var buf bytes.Buffer
 	if body != nil {
 		_ = json.NewEncoder(&buf).Encode(body)
@@ -166,6 +173,14 @@ func doRequestAs(r http.Handler, method, path string, body interface{}, tenantID
 	req.Header.Set("X-Principal-Id", principalID)
 	if tenantID != "" {
 		req.Header.Set("X-Tenant-Id", tenantID)
+	}
+	if _, named := headers["Idempotency-Key"]; method == http.MethodPost && !named {
+		req.Header.Set("Idempotency-Key", uuid.NewString())
+	}
+	for k, v := range headers {
+		if v != "" {
+			req.Header.Set(k, v)
+		}
 	}
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)

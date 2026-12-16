@@ -47,7 +47,11 @@ func (h *KernelHandler) fxSvc(w http.ResponseWriter) (*kernel.FXService, bool) {
 		writeError(w, http.StatusNotImplemented, "fx_not_configured", "")
 		return nil, false
 	}
-	return &kernel.FXService{Repo: fr}, true
+	svc := &kernel.FXService{Repo: fr}
+	if kc, ok := h.repo.(kernel.KeyClaims); ok {
+		svc.Claims = kc
+	}
+	return svc, true
 }
 
 type fxRateBody struct {
@@ -168,6 +172,11 @@ func (h *KernelHandler) RequestFXOverride(w http.ResponseWriter, r *http.Request
 	if !ok || h.fxStoreRetired(w) {
 		return
 	}
+	// the key is checked after the retirement check, so a retired route always answers that it is retired
+	key, ok := requireCommandKey(w, r)
+	if !ok {
+		return
+	}
 	svc, ok := h.fxSvc(w)
 	if !ok {
 		return
@@ -178,12 +187,12 @@ func (h *KernelHandler) RequestFXOverride(w http.ResponseWriter, r *http.Request
 		return
 	}
 	got, err := svc.RequestOverride(r.Context(), tenant, a, kernel.FXOverride{Base: strings.ToUpper(b.Base), Quote: strings.ToUpper(b.Quote), Rate: b.Rate, RateType: strings.ToUpper(b.RateType),
-		EffectiveAt: at, RateDate: b.RateDate, Reason: b.Reason})
+		EffectiveAt: at, RateDate: b.RateDate, Reason: b.Reason, IdempotencyKey: key})
 	if err != nil {
 		h.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, got)
+	writeCreatedOrReplay(w, got, got.Existing)
 }
 
 func (h *KernelHandler) ListFXOverrides(w http.ResponseWriter, r *http.Request) {

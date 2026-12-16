@@ -218,6 +218,25 @@ var registeredActionMigrations = []struct {
 		"ENTITY_READ":      "STANDARD",
 		"MASTER_DATA_READ": "STANDARD",
 	}},
+	// 000067 to 000070 were taken in parallel by the bank-reconciliation work (this branch) and by contract-lifecycle,
+	// e-signature and retention (main, PR #275). The runners order and track migrations by full file name, so both sets apply;
+	// a version number shared by two files is not a conflict here.
+	{"000067_register_bankrec_supersession_actions", "bank-reconciliation-svc", map[string]string{
+		"BANKREC_RUN_SUPERSEDE_REQUEST": "HIGH",
+		"BANKREC_RUN_SUPERSEDE_APPROVE": "HIGH",
+	}},
+	{"000069_register_banking_inbound_settlement_actions", "banking-connector-svc", map[string]string{
+		"BANKING_INBOUND_SETTLEMENT_CONFIRM": "HIGH",
+		"BANKING_INBOUND_SETTLEMENT_REVERSE": "HIGH",
+		"BANKING_INBOUND_SETTLEMENT_READ":    "STANDARD",
+	}},
+	{"000070_register_bankrec_idempotency_admin_action", "bank-reconciliation-svc", map[string]string{
+		"BANKREC_IDEMPOTENCY_ADMIN": "HIGH",
+	}},
+	{"000068_register_close_reperform_grant_actions", "financial-close-svc", map[string]string{
+		"PERIOD_REPERFORM_GRANT_ISSUE":   "HIGH",
+		"PERIOD_REPERFORM_GRANT_CONSUME": "HIGH",
+	}},
 	{"000067_register_contract_execution_gate_actions", "contract-lifecycle-svc", map[string]string{
 		"CONTRACT_SIGN":            "STANDARD",
 		"CONTRACT_DEVIATION_RAISE": "STANDARD",

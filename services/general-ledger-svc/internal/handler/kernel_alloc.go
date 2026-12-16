@@ -23,7 +23,11 @@ func (h *KernelHandler) alloc(w http.ResponseWriter, tenant string) (*kernel.All
 		return nil, false
 	}
 	src := h.fxSource(tenant)
-	return &kernel.AllocService{Repo: ar, Books: h.repo, Dir: kernel.TenantDirectory{Tenant: tenant, Ref: h.ref, Units: h.units, FX: src}, Gate: h.gate}, true
+	svc := &kernel.AllocService{Repo: ar, Books: h.repo, Dir: kernel.TenantDirectory{Tenant: tenant, Ref: h.ref, Units: h.units, FX: src}, Gate: h.gate}
+	if kc, ok := h.repo.(kernel.KeyClaims); ok {
+		svc.Claims = kc
+	}
+	return svc, true
 }
 
 func (h *KernelHandler) CreateAllocationRule(w http.ResponseWriter, r *http.Request) {
@@ -31,6 +35,11 @@ func (h *KernelHandler) CreateAllocationRule(w http.ResponseWriter, r *http.Requ
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	key, ok := requireCommandKey(w, r)
+	if !ok {
+		return
+	}
+	req.IdempotencyKey = key
 	tenant, a, ok := h.guard(w, r, actionAllocManage)
 	if !ok {
 		return
@@ -44,7 +53,7 @@ func (h *KernelHandler) CreateAllocationRule(w http.ResponseWriter, r *http.Requ
 		h.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, rule)
+	writeCreatedOrReplay(w, rule, rule.Existing)
 }
 
 func (h *KernelHandler) ListAllocationRules(w http.ResponseWriter, r *http.Request) {

@@ -138,6 +138,11 @@ func scanOverride(row pgx.Row, o *kernel.FXOverride) error {
 // InsertOverride implements kernel.FXRepo.
 func (r *KernelRepo) InsertOverride(ctx context.Context, o *kernel.FXOverride, out kernel.OutEvent) error {
 	return r.tx(ctx, o.TenantID, func(t pgx.Tx) error {
+		if o.IdempotencyKey != "" {
+			if e := claimCommandKey(ctx, t, o.TenantID, o.IdempotencyKey, kernel.CommandRequestFXOverride, o.RequestID, o.RequestHash); e != nil {
+				return e
+			}
+		}
 		if _, e := t.Exec(ctx, `INSERT INTO fx_rate_override_requests (request_id, tenant_id, base_currency, quote_currency, rate, rate_type, effective_at, rate_date, source, source_rate_id, reason, requested_by, requested_at)
 			VALUES ($1::uuid, $2::uuid, $3, $4, $5::numeric, $6, $7, $8::date, $9, $10, $11, $12, $13)`,
 			o.RequestID, o.TenantID, o.Base, o.Quote, o.Rate, o.RateType, o.EffectiveAt, o.RateDate, o.Source, o.SourceRate, o.Reason, o.RequestedBy, o.RequestedAt); e != nil {

@@ -310,10 +310,17 @@ func (h *Handler) GetTreasuryTransferFingerprint(w http.ResponseWriter, r *http.
 		h.writeTransferErr(w, err)
 		return
 	}
+	// The protected subject goes with the fingerprint (tracker PY-01): payment-initiation-adapter-svc
+	// binds the attempt to exactly these fields. They are the ones the fingerprint is computed from,
+	// read in the same request, so they are the approved ones whenever the fingerprint matches.
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"transfer_id": transfer.TransferID,
-		"status":      transfer.Status,
-		"fingerprint": domain.TransferFingerprint(transfer),
+		"transfer_id":            transfer.TransferID,
+		"status":                 transfer.Status,
+		"fingerprint":            domain.TransferFingerprint(transfer),
+		"source_bank_account_id": transfer.SourceBankAccountID,
+		"target_bank_account_id": transfer.TargetBankAccountID,
+		"amount":                 transfer.Amount.MoneyText(),
+		"currency_code":          transfer.CurrencyCode,
 	})
 }
 

@@ -102,6 +102,17 @@ jobs:
           - treasury-svc
           - financial-close-svc
           - bank-reconciliation-svc
+          # BNK-02 to BNK-04 and the D5 inbound settlement record. It was in no workflow, so nothing built, vetted or tested it on a PR
+          # (tracker XC-11). Its store suite starts its own embedded Postgres, see the step further down.
+          - banking-connector-svc
+          # The rest of tracker XC-11: finance services that were in no workflow. The four payment services' store tests need a
+          # migrated database (step "migrate and test" below); financial-control and reconciliation-intelligence start an embedded one.
+          - financial-control-svc
+          - reconciliation-intelligence-svc
+          - payment-proposal-svc
+          - payment-authorization-svc
+          - payment-run-svc
+          - payable-open-item-svc
           - intercompany-accounting-svc
           - consolidation-svc
           - invoice-approval-svc
@@ -347,6 +358,40 @@ jobs:
           done
           exit 1
 
+      # Store suites whose TestMain starts its own embedded Postgres when TEST_DATABASE_URL is unset (that is how they run locally), so
+      # this step deliberately does NOT set it. Binaries come from Maven Central; retry a transient "no version found".
+      - name: Integration test — store suite with embedded Postgres (banking-connector, financial-control, reconciliation-intelligence)
+        if: matrix.service == 'banking-connector-svc' || matrix.service == 'financial-control-svc' || matrix.service == 'reconciliation-intelligence-svc'
+        working-directory: services/${{ matrix.service }}
+        run: |
+          for attempt in 1 2 3; do
+            if go test -v -tags=integration -count=1 -timeout=900s ./internal/store/; then
+              exit 0
+            fi
+            echo "::warning::integration attempt ${attempt} failed"
+            sleep $((attempt * 30))
+          done
+          exit 1
+
+
+      # The payment services' store tests expect a fully migrated database and skip without TEST_DATABASE_URL, so until now they
+      # never ran anywhere. Apply the service's own up migrations, in order, to the job's Postgres container and run them.
+      - name: Migrate and test — store suite against the service's migrations (payment services)
+        if: matrix.service == 'payment-proposal-svc' || matrix.service == 'payment-authorization-svc' || matrix.service == 'payment-run-svc' || matrix.service == 'payable-open-item-svc'
+        working-directory: services/${{ matrix.service }}
+        env:
+          PGPASSWORD: secretpassword
+          TEST_DATABASE_URL: "postgres://postgres:secretpassword@localhost:5432/testdb?sslmode=disable"
+        run: |
+          timeout=60
+          while ! pg_isready -U postgres -d testdb -h localhost -p 5432 >/dev/null 2>&1; do
+            timeout=$((timeout-1)); [ $timeout -le 0 ] && { echo "Postgres did not become ready in time"; exit 1; }; sleep 1
+          done
+          for f in $(ls deployments/migrations/*.up.sql | sort); do
+            echo "applying $f"
+            psql -v ON_ERROR_STOP=1 -q -h localhost -U postgres -d testdb -f "$f"
+          done
+          go test -v -count=1 -timeout=600s ./internal/store/
 
   # ─── Suivo public assistant: supply chain (Doc 06 §12, §24; Doc 08 §07) ────
   # Reachable dependency and standard-library vulnerabilities fail the build

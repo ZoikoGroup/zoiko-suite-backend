@@ -190,6 +190,13 @@ func (r *KernelRepo) InsertMapping(ctx context.Context, tenant string, m *kernel
 		if e := t.QueryRow(ctx, `SELECT COALESCE(max(version), 0) + 1 FROM consolidation_mappings WHERE tenant_id = $1::uuid AND group_id = $2::uuid`, tenant, m.GroupID).Scan(&m.Version); e != nil {
 			return e
 		}
+		// The version is the claimed id, so the claim follows the version read; the group lock above already serialises a concurrent
+		// retry, which reaches this insert after the first commits and gets kernel.ErrKeyClaimed with nothing superseded.
+		if m.IdempotencyKey != "" {
+			if e := claimCommandKey(ctx, t, tenant, m.IdempotencyKey, kernel.CommandPutConsolidationMapping, kernel.MappingClaimID(m.GroupID, m.Version), m.RequestHash); e != nil {
+				return e
+			}
+		}
 		if _, e := t.Exec(ctx, `UPDATE consolidation_mappings SET status = 'SUPERSEDED' WHERE tenant_id = $1::uuid AND group_id = $2::uuid AND status = 'ACTIVE'`, tenant, m.GroupID); e != nil {
 			return e
 		}
@@ -213,6 +220,21 @@ func (r *KernelRepo) ActiveMapping(ctx context.Context, tenant, groupID string) 
 	var m kernel.ConsolMapping
 	err := r.tx(ctx, tenant, func(t pgx.Tx) error {
 		return scanMapping(t.QueryRow(ctx, `SELECT `+mappingCols+` FROM consolidation_mappings WHERE tenant_id = $1::uuid AND group_id = $2::uuid AND status = 'ACTIVE'`, tenant, groupID), &m)
+	})
+	if err != nil {
+		return nil, kernelErr(err)
+	}
+	return &m, nil
+}
+
+// GetMapping implements kernel.ConsolRepo: one version of a group's mapping.
+func (r *KernelRepo) GetMapping(ctx context.Context, tenant, groupID string, version int) (*kernel.ConsolMapping, error) {
+	if _, err := uuid.Parse(groupID); err != nil {
+		return nil, kernel.ErrNotFound
+	}
+	var m kernel.ConsolMapping
+	err := r.tx(ctx, tenant, func(t pgx.Tx) error {
+		return scanMapping(t.QueryRow(ctx, `SELECT `+mappingCols+` FROM consolidation_mappings WHERE tenant_id = $1::uuid AND group_id = $2::uuid AND version = $3`, tenant, groupID, version), &m)
 	})
 	if err != nil {
 		return nil, kernelErr(err)

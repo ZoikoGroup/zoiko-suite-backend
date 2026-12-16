@@ -28,8 +28,8 @@ func (p *recordingProvider) Submit(ctx context.Context, req provideradapter.Subm
 	return p.StubProviderAdapter.Submit(ctx, req)
 }
 
-func newRouterWithProvider(st *stubStore, provider provideradapter.Client) chi.Router {
-	h := handler.New(st, &stubAuthz{}, provider, &stubTreasury{}, &stubAuthorization{}, zap.NewNop()).WithCurrency(&stubCurrency{})
+func newRouterWithProvider(st *stubStore, provider provideradapter.Client, authorization *stubAuthorization) chi.Router {
+	h := handler.New(st, &stubAuthz{}, provider, &stubTreasury{}, authorization, zap.NewNop()).WithCurrency(&stubCurrency{})
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContext())
 	handler.RegisterRoutes(r, h)
@@ -47,8 +47,8 @@ func (c *stubCurrencyByCode) MinorUnits(_ context.Context, code string, _ time.T
 	return 2, nil
 }
 
-func realCurrencyRouter(st *stubStore) chi.Router {
-	h := handler.New(st, &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, &stubAuthorization{}, zap.NewNop()).
+func realCurrencyRouter(st *stubStore, authorization *stubAuthorization) chi.Router {
+	h := handler.New(st, &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, authorization, zap.NewNop()).
 		WithCurrency(&stubCurrencyByCode{units: map[string]int{"JPY": 0, "USD": 2, "GBP": 2, "BHD": 3}})
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContext())
@@ -61,6 +61,7 @@ func prepareBodyCurrency(key, amount, currency string) map[string]any {
 		"LegalEntityID": testLegalEntity, "SourceReference": "run-" + key, "PayerAccountRef": "payer-acct-1",
 		"PayeeRef": "payee-1", "Amount": json.RawMessage(amount), "Currency": currency,
 		"ExecutionDate": time.Now().UTC().Add(24 * time.Hour), "PayerAccountVerified": true, "IdempotencyKey": key,
+		"AuthorizationSource": domain.AuthorizationSourcePaymentAuthorization, "AuthorizationID": "auth-1", "AuthorizationFingerprint": "fp-abc",
 	}
 }
 
@@ -72,7 +73,7 @@ func prepareBodyCurrency(key, amount, currency string) map[string]any {
 // USD/GBP (the common case) is unaffected.
 func TestPrepareAttempt_RefusesAmountExceedingCurrencyPrecision_JPY(t *testing.T) {
 	st := newStubStore()
-	r := realCurrencyRouter(st)
+	r := realCurrencyRouter(st, authorizing("100.5", "JPY"))
 	w := doRequest(r, http.MethodPost, "/bnk06/attempts/", prepareBodyCurrency("jpy-frac", `100.5`, "JPY"), testTenant)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("JPY amount with a fractional part: %d %s, want 400", w.Code, w.Body)
@@ -84,7 +85,7 @@ func TestPrepareAttempt_RefusesAmountExceedingCurrencyPrecision_JPY(t *testing.T
 
 func TestPrepareAttempt_AcceptsAmountAtCurrencyPrecision_BHD(t *testing.T) {
 	st := newStubStore()
-	r := realCurrencyRouter(st)
+	r := realCurrencyRouter(st, authorizing("100.123", "BHD"))
 	w := doRequest(r, http.MethodPost, "/bnk06/attempts/", prepareBodyCurrency("bhd-3dp", `100.123`, "BHD"), testTenant)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("BHD amount with 3 decimal places (BHD's real minor-unit count): %d %s, want 201", w.Code, w.Body)
@@ -98,7 +99,7 @@ func TestPrepareAttempt_AcceptsAmountAtCurrencyPrecision_BHD(t *testing.T) {
 
 func TestPrepareAttempt_AcceptsOrdinaryUSDAmount_NoRegression(t *testing.T) {
 	st := newStubStore()
-	r := realCurrencyRouter(st)
+	r := realCurrencyRouter(st, authorizing("10.01", "USD"))
 	w := doRequest(r, http.MethodPost, "/bnk06/attempts/", prepareBodyCurrency("usd-ordinary", `10.01`, "USD"), testTenant)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("ordinary 2-decimal USD amount: %d %s, want 201 (no regression)", w.Code, w.Body)
@@ -121,6 +122,10 @@ type callerPrepareBody struct {
 	PaymentReference     string
 	PayerAccountVerified bool
 	IdempotencyKey       string
+	// Every caller now names the record that authorized the payment (tracker PY-01).
+	AuthorizationSource      string
+	AuthorizationID          string
+	AuthorizationFingerprint string
 }
 
 // A6: callers that send Amount as a float64 keep working unchanged. The
@@ -141,9 +146,10 @@ func TestPrepareAttempt_FloatSendingCallersKeepWorking(t *testing.T) {
 	for i, c := range cases {
 		st := newStubStore()
 		provider := &recordingProvider{StubProviderAdapter: provideradapter.NewStubProviderAdapter()}
-		r := newRouterWithProvider(st, provider)
+		r := newRouterWithProvider(st, provider, authorizing(c.wire, "USD"))
 
 		body := callerPrepareBody{
+			AuthorizationSource: domain.AuthorizationSourcePaymentAuthorization, AuthorizationID: "auth-1", AuthorizationFingerprint: "fp-abc",
 			LegalEntityID: testLegalEntity, SourceReference: "run-instruction-float", PayerAccountRef: "payer-acct-1",
 			PayeeRef: "payee-1", Amount: c.amount, Currency: "USD", ExecutionDate: time.Now().UTC().Add(24 * time.Hour),
 			PaymentReference: "invoice-payment", PayerAccountVerified: true, IdempotencyKey: "idem-float-" + c.wire,
@@ -186,12 +192,13 @@ func TestPrepareAttempt_FloatSendingCallersKeepWorking(t *testing.T) {
 // currency-precision reason (USD only allows 2 decimal places) rather than
 // a column-precision one (the column itself now holds 4).
 func TestPrepareAttempt_AmountIsExactOrRefused(t *testing.T) {
-	post := func(st *stubStore, key, amount string) int {
-		r := newTestRouter(st, &stubAuthz{}, provideradapter.NewStubProviderAdapter())
+	post := func(st *stubStore, key, amount string, authorized string) int {
+		r := newTestRouterFull(st, &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, authorizing(authorized, "USD"))
 		body := map[string]any{
 			"LegalEntityID": testLegalEntity, "SourceReference": "run-" + key, "PayerAccountRef": "payer-acct-1",
 			"PayeeRef": "payee-1", "Amount": json.RawMessage(amount), "Currency": "USD",
 			"ExecutionDate": time.Now().UTC().Add(24 * time.Hour), "PayerAccountVerified": true, "IdempotencyKey": key,
+			"AuthorizationSource": domain.AuthorizationSourcePaymentAuthorization, "AuthorizationID": "auth-1", "AuthorizationFingerprint": "fp-abc",
 		}
 		return doRequest(r, http.MethodPost, "/bnk06/attempts/", body, testTenant).Code
 	}
@@ -209,7 +216,7 @@ func TestPrepareAttempt_AmountIsExactOrRefused(t *testing.T) {
 		"exponent rounding below cent": `1e-3`, // 0.001: fits the column but exceeds USD's 2-decimal precision
 	} {
 		st := newStubStore()
-		if code := post(st, "idem-"+strings.ReplaceAll(name, " ", "-"), amount); code != http.StatusBadRequest {
+		if code := post(st, "idem-"+strings.ReplaceAll(name, " ", "-"), amount, "500"); code != http.StatusBadRequest {
 			t.Errorf("%s (%s): %d, want 400", name, amount, code)
 		}
 		if len(st.attempts) != 0 {
@@ -224,7 +231,7 @@ func TestPrepareAttempt_AmountIsExactOrRefused(t *testing.T) {
 		`99999999999999.99`: "99999999999999.9900", // 14 integer digits: at the column's capacity
 	} {
 		st := newStubStore()
-		if code := post(st, "idem-ok-"+amount, amount); code != http.StatusCreated {
+		if code := post(st, "idem-ok-"+amount, amount, stored); code != http.StatusCreated {
 			t.Fatalf("%s: %d, want 201", amount, code)
 		}
 		for _, a := range st.attempts {

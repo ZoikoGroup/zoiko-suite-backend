@@ -56,6 +56,9 @@ type Handler struct {
 	// payroll verifies AuthorizationSourcePayroll attempts (WFP-07). Nil means that source is not
 	// accepted: it is refused, never trusted.
 	payroll clients.PayrollClient
+	// receivables verifies AuthorizationSourceReceivables attempts (AR-10 refunds). Nil means that
+	// source is refused, never trusted.
+	receivables clients.ReceivablesClient
 	// engine drives live provider adapters (INT-07). Nil means every attempt uses the legacy stub.
 	engine *providers.Engine
 	log    *zap.Logger
@@ -68,6 +71,12 @@ type Handler struct {
 // WithPayroll enables the PAYROLL_RUN_SVC authorization source.
 func (h *Handler) WithPayroll(p clients.PayrollClient) *Handler {
 	h.payroll = p
+	return h
+}
+
+// WithReceivables enables the ACCOUNTS_RECEIVABLE_SVC authorization source.
+func (h *Handler) WithReceivables(c clients.ReceivablesClient) *Handler {
+	h.receivables = c
 	return h
 }
 
@@ -216,64 +225,9 @@ func (h *Handler) PrepareAttempt(w http.ResponseWriter, r *http.Request) {
 
 	verifiedTenant := svcmiddleware.TenantFromContext(r.Context())
 
-	// Wave 11a/11b: for an attempt declaring a recognized AuthorizationSource,
-	// AuthorizationFingerprint is no longer trusted as given — it's
-	// independently re-verified against that source's own live record.
-	// Empty remains exempted (backward compatibility with any caller that
-	// predates this field); any other, unrecognized value is refused
-	// rather than silently trusted — see the AuthorizationSource* doc
-	// comment in internal/domain/types.go.
-	switch req.AuthorizationSource {
-	case domain.AuthorizationSourcePaymentAuthorization:
-		if req.AuthorizationFingerprint == "" || req.AuthorizationID == "" {
-			writeError(w, http.StatusBadRequest, domain.ErrAuthorizationFingerprintRequired.Error())
-			return
-		}
-		if err := h.authorization.VerifyFingerprint(r.Context(), verifiedTenant, req.AuthorizationID, req.AuthorizationFingerprint); err != nil {
-			if errors.Is(err, domain.ErrAuthorizationFingerprintMismatch) {
-				writeError(w, http.StatusUnprocessableEntity, domain.ErrAuthorizationFingerprintMismatch.Error())
-				return
-			}
-			h.log.Error("PrepareAttempt: payment-authorization-svc fingerprint verification failed — failing closed", zap.Error(err))
-			writeError(w, http.StatusServiceUnavailable, "authorization service unavailable")
-			return
-		}
-	case domain.AuthorizationSourceTreasury:
-		if req.AuthorizationFingerprint == "" || req.AuthorizationID == "" {
-			writeError(w, http.StatusBadRequest, domain.ErrAuthorizationFingerprintRequired.Error())
-			return
-		}
-		if err := h.treasury.VerifyTransferFingerprint(r.Context(), verifiedTenant, req.AuthorizationID, req.AuthorizationFingerprint); err != nil {
-			if errors.Is(err, domain.ErrTreasuryFingerprintMismatch) {
-				writeError(w, http.StatusUnprocessableEntity, domain.ErrTreasuryFingerprintMismatch.Error())
-				return
-			}
-			h.log.Error("PrepareAttempt: treasury-svc transfer fingerprint verification failed — failing closed", zap.Error(err))
-			writeError(w, http.StatusServiceUnavailable, "treasury service unavailable")
-			return
-		}
-	case domain.AuthorizationSourcePayroll:
-		if h.payroll == nil {
-			writeError(w, http.StatusBadRequest, domain.ErrUnrecognizedAuthorizationSource.Error())
-			return
-		}
-		if req.AuthorizationFingerprint == "" || req.AuthorizationID == "" {
-			writeError(w, http.StatusBadRequest, domain.ErrAuthorizationFingerprintRequired.Error())
-			return
-		}
-		if err := h.payroll.VerifyInstructionFingerprint(r.Context(), verifiedTenant, req.AuthorizationID, req.AuthorizationFingerprint); err != nil {
-			if errors.Is(err, domain.ErrPayrollFingerprintMismatch) {
-				writeError(w, http.StatusUnprocessableEntity, domain.ErrPayrollFingerprintMismatch.Error())
-				return
-			}
-			h.log.Error("PrepareAttempt: payroll-run-svc instruction fingerprint verification failed — failing closed", zap.Error(err))
-			writeError(w, http.StatusServiceUnavailable, "payroll service unavailable")
-			return
-		}
-	case "":
-		// Exempted — no currently-integrated caller sends empty.
-	default:
-		writeError(w, http.StatusBadRequest, domain.ErrUnrecognizedAuthorizationSource.Error())
+	// Tracker PY-01 (SPEC_DEVIATIONS A2): the attempt must be exactly the payment its upstream
+	// approved, not just carry a live approval's fingerprint.
+	if !h.verifyAuthorizedSubject(w, r, req, verifiedTenant, principalID) {
 		return
 	}
 
@@ -283,9 +237,9 @@ func (h *Handler) PrepareAttempt(w http.ResponseWriter, r *http.Request) {
 	// (422) if the account doesn't resolve, isn't ACTIVE, or ownership
 	// was never verified. Negative path "payment from a suspended/
 	// unverified account" is what this closes.
-	if err := h.treasury.VerifyPayerAccount(r.Context(), verifiedTenant, req.PayerAccountRef, principalID, r.Header.Get("X-Correlation-ID")); err != nil {
+	if err := h.treasury.VerifyPayerAccount(r.Context(), verifiedTenant, req.LegalEntityID, req.PayerAccountRef, principalID, r.Header.Get("X-Correlation-ID")); err != nil {
 		if errors.Is(err, clients.ErrPayerAccountNotEligible) {
-			writeError(w, http.StatusUnprocessableEntity, "payer account is not ACTIVE and ownership-verified")
+			writeError(w, http.StatusUnprocessableEntity, "payer account is not ACTIVE, ownership-verified and owned by this legal entity")
 			return
 		}
 		h.log.Error("PrepareAttempt: treasury-svc payer account verification failed — failing closed", zap.Error(err))
@@ -326,6 +280,12 @@ func (h *Handler) PrepareAttempt(w http.ResponseWriter, r *http.Request) {
 			// with a fresh idempotency_key for the same instruction, not a
 			// caller mistake.
 			writeJSON(w, http.StatusOK, created)
+			return
+		}
+		if errors.Is(err, domain.ErrAuthorizedSubjectInFlight) {
+			// Tracker PY-01: a different instruction (new key, new source_reference) for a payment
+			// another live attempt already pays. Refused, never returned as that other attempt.
+			writeError(w, http.StatusConflict, domain.ErrAuthorizedSubjectInFlight.Error())
 			return
 		}
 		h.log.Error("PrepareAttempt: store unavailable", zap.Error(err))
@@ -475,11 +435,28 @@ func (h *Handler) SubmitAttempt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
+	updated, err := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
+	if errors.Is(err, domain.ErrInvalidTransition) {
+		// Tracker PY-02: another caller put this attempt in flight (or finished it) between our read and our claim. Nothing was sent.
+		writeError(w, http.StatusConflict, "a submission of this attempt is already in flight or has finished")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "the attempt could not be put in flight; nothing was sent")
+		return
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
-func (h *Handler) submitToProvider(ctx context.Context, a *domain.PaymentInitiationAttempt, principalID, correlationID string) *domain.PaymentInitiationAttempt {
+// submitToProvider sends one attempt on the default (non-engine) path. Tracker PY-02: it first moves the attempt to SUBMITTING by
+// compare-and-set from the status the caller read, so of two concurrent submits (or retries) exactly one reaches the provider, and a
+// crash between the provider's answer and the recorded outcome leaves a durable in-flight row the sweeper releases to
+// PENDING_UNKNOWN instead of a PREPARED row that would be sent again. Every send of an attempt carries the attempt's own
+// IdempotencyKey, so a provider that dedupes on it never executes a retry twice.
+func (h *Handler) submitToProvider(ctx context.Context, a *domain.PaymentInitiationAttempt, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error) {
+	if _, err := h.store.BeginLegacySend(ctx, a.AttemptID, a.Status, principalID); err != nil {
+		return nil, err
+	}
 	result, err := h.provider.Submit(ctx, provideradapter.SubmitRequest{
 		IdempotencyKey: a.IdempotencyKey, PayerAccountRef: a.PayerAccountRef, PayeeRef: a.PayeeRef,
 		Amount: string(a.Amount), Currency: a.Currency, PaymentReference: a.PaymentReference,
@@ -489,9 +466,9 @@ func (h *Handler) submitToProvider(ctx context.Context, a *domain.PaymentInitiat
 		updated, err := h.store.MarkPendingUnknown(ctx, a.AttemptID, principalID, correlationID)
 		if err != nil {
 			h.log.Error("failed to record PENDING_UNKNOWN", zap.Error(err))
-			return a
+			return a, nil
 		}
-		return updated
+		return updated, nil
 	}
 
 	var updated *domain.PaymentInitiationAttempt
@@ -507,9 +484,9 @@ func (h *Handler) submitToProvider(ctx context.Context, a *domain.PaymentInitiat
 	}
 	if err != nil {
 		h.log.Error("failed to record submission outcome", zap.Error(err))
-		return a
+		return a, nil
 	}
-	return updated
+	return updated, nil
 }
 
 // RetrySameAttempt reuses the SAME AttemptID/IdempotencyKey — there is no
@@ -537,7 +514,16 @@ func (h *Handler) RetrySameAttempt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
+	updated, err := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
+	if errors.Is(err, domain.ErrInvalidTransition) {
+		// Tracker PY-02: another caller put this attempt in flight (or finished it) between our read and our claim. Nothing was sent.
+		writeError(w, http.StatusConflict, "a submission of this attempt is already in flight or has finished")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "the attempt could not be put in flight; nothing was sent")
+		return
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 

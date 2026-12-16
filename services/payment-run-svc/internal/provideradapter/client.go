@@ -51,11 +51,13 @@ type Client interface {
 }
 
 type PrepareRequest struct {
-	LegalEntityID        string
-	SourceReference      string
-	PayerAccountRef      string
-	PayeeRef             string
-	Amount               float64
+	LegalEntityID   string
+	SourceReference string
+	PayerAccountRef string
+	PayeeRef        string
+	// Amount is exact decimal text ("1250.40"), sent as a JSON string,
+	// which BNK-06 reads without a float64 in between (PY-07).
+	Amount               string
 	Currency             string
 	ExecutionDate        time.Time
 	PayerAccountVerified bool
@@ -82,7 +84,7 @@ type prepareRequestBody struct {
 	SourceReference          string    `json:"SourceReference"`
 	PayerAccountRef          string    `json:"PayerAccountRef"`
 	PayeeRef                 string    `json:"PayeeRef"`
-	Amount                   float64   `json:"Amount"`
+	Amount                   string    `json:"Amount"`
 	Currency                 string    `json:"Currency"`
 	ExecutionDate            time.Time `json:"ExecutionDate"`
 	PayerAccountVerified     bool      `json:"PayerAccountVerified"`

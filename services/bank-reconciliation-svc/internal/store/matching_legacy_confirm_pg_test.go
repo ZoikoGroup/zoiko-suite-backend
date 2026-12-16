@@ -114,7 +114,9 @@ func TestLegacyConfirm_CallerCannotBypassTheGuard(t *testing.T) {
 		fields = append(fields, typ.Field(i).Name)
 	}
 	sort.Strings(fields)
-	require.Equal(t, []string{"Confidence", "LineIDs", "PassID", "Refs", "RuleVersionID", "RulesSHA256"}, fields,
+	// FromWindow (BR-04c, reviewed) only selects where the counterpart is read from; it is refused unless it agrees with the
+	// pinned pass kind in both directions, so it cannot turn any pass into a confirming one.
+	require.Equal(t, []string{"Confidence", "FromWindow", "LineIDs", "PassID", "Refs", "RuleVersionID", "RulesSHA256"}, fields,
 		"a new EngineMatch field must be reviewed: none may carry an action, status, method or decider")
 
 	e := newEFXFrom(t, legacyApprovedSet)

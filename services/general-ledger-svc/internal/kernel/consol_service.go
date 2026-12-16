@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,6 +39,7 @@ type ConsolRepo interface {
 	// InsertMapping writes the next version and supersedes the one in force, atomically.
 	InsertMapping(ctx context.Context, tenant string, m *ConsolMapping, out OutEvent) (*ConsolMapping, error)
 	ActiveMapping(ctx context.Context, tenant, groupID string) (*ConsolMapping, error)
+	GetMapping(ctx context.Context, tenant, groupID string, version int) (*ConsolMapping, error)
 	ListMappings(ctx context.Context, tenant, groupID string) ([]ConsolMapping, error)
 
 	InsertAdjustment(ctx context.Context, tenant string, a *ConsolAdjustment, out OutEvent) error
@@ -75,6 +77,8 @@ type ConsolService struct {
 	Dir   Directory
 	Gate  PeriodGate
 	Clock func() time.Time
+	// Claims resolves an Idempotency-Key; a request with a key is refused when it is nil.
+	Claims KeyClaims
 }
 
 func (s *ConsolService) now() time.Time {
@@ -253,10 +257,28 @@ func (s *ConsolService) EndMember(ctx context.Context, tenant string, a Actor, g
 type MappingRequest struct {
 	AccountMap map[string]string `json:"account_map"`
 	ICRoles    map[string]string `json:"ic_roles,omitempty"`
+	// IdempotencyKey is the caller's Idempotency-Key header (tracker ID-10), never read from the body.
+	IdempotencyKey string `json:"-"`
 }
+
+// MappingClaimID is the id a mapping version is claimed under in command_idempotency: the group and the version.
+func MappingClaimID(groupID string, version int) string { return groupID + ":" + strconv.Itoa(version) }
 
 // PutMapping creates the next mapping version and makes it the one in force. Past runs keep the version they used.
 func (s *ConsolService) PutMapping(ctx context.Context, tenant string, a Actor, groupID string, req MappingRequest) (*ConsolMapping, error) {
+	// A retry with the same Idempotency-Key returns the version it already made. Without it a retry superseded the version it had
+	// just written with a copy of itself and raised the event again. The group is part of the request: the same key on another
+	// group is another request.
+	var hash string
+	if req.IdempotencyKey != "" {
+		hash = RequestHash(struct {
+			GroupID string         `json:"group_id"`
+			Req     MappingRequest `json:"mapping"`
+		}{groupID, req})
+		if m, ok, err := s.replayMapping(ctx, tenant, req.IdempotencyKey, hash); ok || err != nil {
+			return m, err
+		}
+	}
 	g, err := s.Repo.GetGroup(ctx, tenant, groupID)
 	if err != nil {
 		return nil, err
@@ -298,9 +320,34 @@ func (s *ConsolService) PutMapping(ctx context.Context, tenant string, a Actor, 
 	if req.ICRoles == nil {
 		req.ICRoles = map[string]string{}
 	}
-	m := &ConsolMapping{GroupID: g.GroupID, Status: "ACTIVE", AccountMap: req.AccountMap, ICRoles: req.ICRoles, CreatedBy: a.PrincipalID, CreatedAt: s.now()}
-	return s.Repo.InsertMapping(ctx, tenant, m, OutEvent{Fact: "consolidation-mapping.versioned", AggregateType: "consolidation-group", AggregateID: g.GroupID, Actor: a.PrincipalID,
+	m := &ConsolMapping{GroupID: g.GroupID, Status: "ACTIVE", AccountMap: req.AccountMap, ICRoles: req.ICRoles, CreatedBy: a.PrincipalID, CreatedAt: s.now(),
+		IdempotencyKey: req.IdempotencyKey, RequestHash: hash}
+	got, err := s.Repo.InsertMapping(ctx, tenant, m, OutEvent{Fact: "consolidation-mapping.versioned", AggregateType: "consolidation-group", AggregateID: g.GroupID, Actor: a.PrincipalID,
 		CorrelationID: a.CorrelationID, LegalEntityID: g.ParentEntityID, Data: map[string]any{"group_id": g.GroupID, "accounts": len(req.AccountMap), "ic_roles": len(req.ICRoles)}})
+	if errors.Is(err, ErrKeyClaimed) {
+		// a concurrent request with the same key committed first: this one wrote nothing and returns that one's version
+		if won, ok, rerr := s.replayMapping(ctx, tenant, req.IdempotencyKey, hash); ok || rerr != nil {
+			return won, rerr
+		}
+	}
+	return got, err
+}
+
+// replayMapping returns the mapping version an Idempotency-Key already created, if it did, as it stands now: a retry after a later
+// version was put shows this one SUPERSEDED.
+func (s *ConsolService) replayMapping(ctx context.Context, tenant, key, hash string) (*ConsolMapping, bool, error) {
+	m, ok, err := replayClaimed(ctx, s.Claims, tenant, key, CommandPutConsolidationMapping, hash, func(id string) (*ConsolMapping, error) {
+		group, v, found := strings.Cut(id, ":")
+		version, perr := strconv.Atoi(v)
+		if !found || perr != nil {
+			return nil, exc(FamExt, "IDEMPOTENCY_UNAVAILABLE", "the Idempotency-Key was recorded with an unreadable mapping id %q", id)
+		}
+		return s.Repo.GetMapping(ctx, tenant, group, version)
+	})
+	if ok {
+		m.Existing = true
+	}
+	return m, ok, err
 }
 
 // activeMembers returns the memberships in force at the date and the exceptions for memberships that changed inside the period: an

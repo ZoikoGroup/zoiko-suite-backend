@@ -1,0 +1,30 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.accounting.period.reperform-grant-revoked (financial-close-svc, schema 1.0.0). ACC-14 / BNK-05 BR-17h, CTO directive ZS-BNK05-CTO-001 D3 (owner sign-off pending). Emitted only when FINCLOSE_REPERFORM_GRANTS is on.",
+  "properties": {
+    "grant_id": { "type": "string" },
+    "tenant_id": { "type": "string" },
+    "legal_entity_id": { "type": "string" },
+    "fiscal_period_id": { "type": "string" },
+    "bank_account_id": { "type": "string" },
+    "run_id": { "type": "string" },
+    "action": { "type": "string" },
+    "period_revision": { "type": "integer" },
+    "status": { "type": "string", "enum": ["ISSUED", "CONSUMED", "REVOKED"] },
+    "expires_at": { "format": "date-time", "type": "string" },
+    "timestamp": { "format": "date-time", "type": "string" }
+  },
+  "required": [
+    "grant_id",
+    "tenant_id",
+    "legal_entity_id",
+    "fiscal_period_id",
+    "bank_account_id",
+    "run_id",
+    "action",
+    "period_revision",
+    "status",
+    "expires_at",
+    "timestamp"
+  ],
+  "type": "object"
+}

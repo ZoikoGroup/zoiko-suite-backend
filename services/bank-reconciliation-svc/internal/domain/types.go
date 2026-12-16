@@ -90,6 +90,9 @@ type StatementLine struct {
 	ProposedByPrincipalID *string    `json:"proposed_by_principal_id,omitempty"`
 	ProposedAt            *time.Time `json:"proposed_at,omitempty"`
 
+	// Version is the optimistic-concurrency counter (migration 000034), the ETag of the line.
+	Version int64 `json:"version"`
+
 	// ProposedJournalIDs is ProposedJournalID's many-to-one form (A2b part
 	// 2): set instead of it while the line is PENDING_CONFIRMATION against
 	// two or more journals together. The two fields are mutually exclusive.
@@ -323,7 +326,7 @@ var (
 
 	// ErrStatementIncomplete means at least one line for the given bank
 	// account + statement date is still UNMATCHED.
-	ErrStatementIncomplete = errorString("statement has unresolved (UNMATCHED) lines")
+	ErrStatementIncomplete = errorString("statement has unresolved (UNMATCHED or PENDING_CONFIRMATION) lines")
 
 	// ErrTenantScopeMissing is returned when a request carries no verified
 	// tenant scope. Distinguished from "not found" so it answers 401 rather

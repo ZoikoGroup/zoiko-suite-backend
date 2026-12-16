@@ -74,6 +74,11 @@ type AllocRule struct {
 	ApprovedAt    *time.Time   `json:"approved_at,omitempty"`
 	RetiredBy     string       `json:"retired_by,omitempty"`
 	RetiredAt     *time.Time   `json:"retired_at,omitempty"`
+	// Existing is set on a replay: the draft an earlier request with the same Idempotency-Key created (tracker ID-10).
+	Existing bool `json:"-"`
+	// IdempotencyKey and RequestHash are claimed in command_idempotency with the draft, in one transaction.
+	IdempotencyKey string `json:"-"`
+	RequestHash    string `json:"-"`
 }
 
 // PoolLine is the net debit balance of one source account in the period.
@@ -209,6 +214,8 @@ type AllocService struct {
 	Dir   Directory
 	Gate  PeriodGate
 	Clock func() time.Time
+	// Claims resolves an Idempotency-Key; a request with a key is refused when it is nil.
+	Claims KeyClaims
 }
 
 func (s *AllocService) now() time.Time {
@@ -227,6 +234,8 @@ type AllocRuleRequest struct {
 	RuleCode      string       `json:"rule_code"`
 	EffectiveFrom string       `json:"effective_from"`
 	Content       AllocContent `json:"content"`
+	// IdempotencyKey is the caller's Idempotency-Key header (tracker ID-10), never read from the body.
+	IdempotencyKey string `json:"-"`
 }
 
 // Validate checks the content of a rule.
@@ -295,6 +304,15 @@ func (c *AllocContent) hash() string {
 
 // CreateRule creates the next draft version of a rule code.
 func (s *AllocService) CreateRule(ctx context.Context, tenant string, a Actor, req AllocRuleRequest) (*AllocRule, error) {
+	// A retry with the same Idempotency-Key returns the draft it already made: no second version of the same content for an approver
+	// to choose between, no second event.
+	var hash string
+	if req.IdempotencyKey != "" {
+		hash = RequestHash(req)
+		if r, ok, err := s.replayRule(ctx, tenant, req.IdempotencyKey, hash); ok || err != nil {
+			return r, err
+		}
+	}
 	if !codeRE.MatchString(req.RuleCode) {
 		return nil, allocBad("rule_code", "1-63 letters, digits, dot, dash or underscore")
 	}
@@ -306,9 +324,25 @@ func (s *AllocService) CreateRule(ctx context.Context, tenant string, a Actor, r
 		return nil, err
 	}
 	r := &AllocRule{RuleID: uuid.NewString(), RuleCode: req.RuleCode, Status: AllocDraft, Content: req.Content, ContentHash: req.Content.hash(), EffectiveFrom: from.Format("2006-01-02"),
-		CreatedBy: a.PrincipalID, CreatedAt: s.now()}
-	return s.Repo.InsertAllocRule(ctx, tenant, r, OutEvent{Fact: "allocation-rule.created", AggregateType: "allocation-rule", AggregateID: r.RuleID, Actor: a.PrincipalID, CorrelationID: a.CorrelationID,
+		CreatedBy: a.PrincipalID, CreatedAt: s.now(), IdempotencyKey: req.IdempotencyKey, RequestHash: hash}
+	got, err := s.Repo.InsertAllocRule(ctx, tenant, r, OutEvent{Fact: "allocation-rule.created", AggregateType: "allocation-rule", AggregateID: r.RuleID, Actor: a.PrincipalID, CorrelationID: a.CorrelationID,
 		Data: map[string]any{"allocation_rule_id": r.RuleID, "rule_code": r.RuleCode, "content_hash": r.ContentHash}})
+	if errors.Is(err, ErrKeyClaimed) {
+		// a concurrent request with the same key committed first: this one wrote nothing and returns that one's draft
+		if won, ok, rerr := s.replayRule(ctx, tenant, req.IdempotencyKey, hash); ok || rerr != nil {
+			return won, rerr
+		}
+	}
+	return got, err
+}
+
+// replayRule returns the draft an Idempotency-Key already created, if it did.
+func (s *AllocService) replayRule(ctx context.Context, tenant, key, hash string) (*AllocRule, bool, error) {
+	r, ok, err := replayClaimed(ctx, s.Claims, tenant, key, CommandCreateAllocationRule, hash, func(id string) (*AllocRule, error) { return s.Repo.GetAllocRule(ctx, tenant, id) })
+	if ok {
+		r.Existing = true
+	}
+	return r, ok, err
 }
 
 // ApproveRule activates a draft; someone other than its author must do it. The version it replaces is retired.
