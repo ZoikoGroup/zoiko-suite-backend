@@ -40,6 +40,7 @@ import (
 	svcenvelope "zoiko.io/obligations-svc/internal/envelope"
 	"zoiko.io/obligations-svc/internal/events"
 	"zoiko.io/obligations-svc/internal/evidencereq"
+	"zoiko.io/obligations-svc/internal/feed"
 	"zoiko.io/obligations-svc/internal/handler"
 	"zoiko.io/obligations-svc/internal/health"
 	"zoiko.io/obligations-svc/internal/jurisdiction"
@@ -297,6 +298,22 @@ func main() {
 		WithPolicyControls(policyControls)
 	handler.RegisterRoutes(r, h)
 	handler.RegisterApplicabilityRoutes(r, h)
+
+	// LEG-12 register feed: permit, IP and officer events reach the calendar only through a configured rule and a
+	// jurisdiction rule jurisdiction-rules-svc certifies; otherwise they leave a visible gap (migration 000019).
+	feedIntake := feed.New(pgStore, h.NewFeedEvaluator(cfg.ServicePrincipal), cfg.ServicePrincipal, log)
+	h.WithRegisterFeed(pgStore, feedIntake)
+	handler.RegisterRegisterFeedRoutes(r, h)
+	if len(cfg.RegisterFeedTopics) > 0 {
+		feedReader := kafka.NewReader(kafka.ReaderConfig{
+			Brokers: cfg.Kafka.Brokers, GroupID: cfg.Kafka.GroupID + "-register-feed", GroupTopics: cfg.RegisterFeedTopics,
+			MinBytes: 1, MaxBytes: 10e6, MaxWait: time.Second,
+		})
+		go feedIntake.Run(clockCtx, feedReader)
+		log.Info("register feed consumer started", zap.Strings("topics", cfg.RegisterFeedTopics))
+	} else {
+		log.Warn("KAFKA_REGISTER_TOPICS unset: register events do not reach the obligation calendar (LEG-12 feed off)")
+	}
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────
 	healthH := health.New(pool, log)

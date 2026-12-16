@@ -142,6 +142,13 @@ func (c *HTTPCalculator) Calculate(ctx context.Context, in CalculationRequest, i
 		case http.StatusBadRequest:
 			return fmt.Errorf("%w: jurisdiction-rules-svc refused the facts: %s", domain.ErrInvalidField, truncate(raw))
 		default:
+			if resp.StatusCode == http.StatusServiceUnavailable && bytes.Contains(raw, []byte("pack_unverified")) {
+				// jurisdiction-rules-svc holds rules but cannot verify the released pack they come from. Still a
+				// failed-closed refusal (it satisfies ErrJurisdictionServiceUnavailable), but one a caller can tell
+				// apart from an outage: the rule exists and is not certified.
+				c.log.Warn("jurisdiction-rules-svc could not verify the pack for a due-date calculation; failing closed")
+				return fmt.Errorf("%w: %w", domain.ErrJurisdictionServiceUnavailable, domain.ErrRulePackNotCertified)
+			}
 			c.log.Error("unexpected answer from jurisdiction-rules-svc calculation; failing closed", zap.Int("status", resp.StatusCode))
 			return domain.ErrJurisdictionServiceUnavailable
 		}

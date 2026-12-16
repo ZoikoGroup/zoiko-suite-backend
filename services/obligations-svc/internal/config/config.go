@@ -68,6 +68,11 @@ type Config struct {
 	// disables the consumer.
 	CalendarTopic string
 
+	// RegisterFeedTopics are the register services' event topics (zoiko.filing-tracker.events, zoiko.contract.events,
+	// zoiko.corporate-actions.events) the LEG-12 register feed consumes, comma separated. Empty disables the feed:
+	// register events then never reach the calendar.
+	RegisterFeedTopics []string
+
 	// ClockSweepInterval is how often the clock sweep persists computed
 	// moves and fires due milestones. Reads never wait for it (R-INV-26).
 	ClockSweepIntervalSeconds int
@@ -149,6 +154,7 @@ func Load() (*Config, error) {
 		OTELExporterEndpoint:      env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
 		WorkflowURL:               os.Getenv("WORKFLOW_SERVICE_URL"),
 		CalendarTopic:             os.Getenv("KAFKA_CALENDAR_TOPIC"),
+		RegisterFeedTopics:        splitList(os.Getenv("KAFKA_REGISTER_TOPICS")),
 		ClockSweepIntervalSeconds: envInt("CLOCK_SWEEP_INTERVAL_SECONDS", 60),
 		ServicePrincipal:          env("SERVICE_PRINCIPAL_ID", "svc-obligations"),
 		DecisionLogMTLSURL:        env("GOVERNANCE_DECISION_LOG_MTLS_URL", ""),
@@ -188,4 +194,15 @@ func envInt(key string, def int) int {
 		return def
 	}
 	return n
+}
+
+// splitList splits a comma-separated list, dropping blanks.
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

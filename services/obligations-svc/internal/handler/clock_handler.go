@@ -283,6 +283,10 @@ func (h *Handler) calculate(w http.ResponseWriter, r *http.Request, req jurisdic
 	case errors.Is(err, domain.ErrConflict):
 		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "idempotency_key_conflict", "detail": err.Error()})
 		return nil, false
+	case errors.Is(err, domain.ErrRulePackNotCertified):
+		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "rule_pack_not_certified",
+			"detail": "jurisdiction-rules-svc could not verify the released pack the rule comes from; no due date is certified"})
+		return nil, false
 	default:
 		h.log.Error("due-date calculation failed; failing closed", zap.Error(err))
 		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "jurisdiction_service_unavailable"})

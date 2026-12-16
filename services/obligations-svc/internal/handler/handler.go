@@ -82,6 +82,7 @@ type Handler struct {
 	links                 ControlLinkStore
 	log                   *zap.Logger
 	clocks                *clockDeps
+	feed                  *feedDeps
 }
 
 // New constructs a Handler. The legal-entity registry check is off until

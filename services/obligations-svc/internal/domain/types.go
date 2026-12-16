@@ -460,6 +460,11 @@ var ErrJurisdictionNotFound = errorString("jurisdiction not found")
 // cannot be reached to validate JurisdictionID.
 var ErrJurisdictionServiceUnavailable = errorString("jurisdiction-rules-svc unavailable")
 
+// ErrRulePackNotCertified accompanies ErrJurisdictionServiceUnavailable when jurisdiction-rules-svc answered that it
+// could not verify the released pack a rule would come from (pack_unverified): the rule is not certified, which is
+// not the same as the service being down.
+var ErrRulePackNotCertified = errorString("jurisdiction rule pack is not verified")
+
 // ErrTenantMissing is returned when a request carries no X-Tenant-Id. It is an
 // unscoped request, refused rather than defaulted to some shared bucket.
 var ErrTenantMissing = errorString("tenant scope missing")
