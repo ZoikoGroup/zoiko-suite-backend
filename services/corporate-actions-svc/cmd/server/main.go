@@ -23,10 +23,10 @@ import (
 	"zoiko.io/corporate-actions-svc/internal/evidencereq"
 	"zoiko.io/corporate-actions-svc/internal/handler"
 	"zoiko.io/corporate-actions-svc/internal/health"
-	"zoiko.io/corporate-actions-svc/internal/officersweep"
 	"zoiko.io/corporate-actions-svc/internal/idempotency"
 	"zoiko.io/corporate-actions-svc/internal/middleware"
 	"zoiko.io/corporate-actions-svc/internal/mtls"
+	"zoiko.io/corporate-actions-svc/internal/officersweep"
 	"zoiko.io/corporate-actions-svc/internal/store"
 	"zoiko.io/corporate-actions-svc/internal/telemetry"
 )
@@ -116,6 +116,8 @@ func main() {
 	officerH := handler.NewOfficerRegister(h, pgStore)
 	handler.RegisterOfficerRegisterRoutes(r, officerH)
 	handler.RegisterOfficerLeadRoutes(r, handler.NewOfficerLeadHandler(officerH, pgStore))
+	// LEG-01 corporate record.
+	handler.RegisterCorporateRecordRoutes(r, handler.NewCorporateRecordHandler(h, pgStore))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
