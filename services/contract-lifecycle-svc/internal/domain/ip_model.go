@@ -49,6 +49,8 @@ type RecordIPPriorityRequest struct {
 	PriorityApplicationNo string `json:"priority_application_no"`
 	// EvidenceRef is the office's priority document or filing receipt.
 	EvidenceRef string `json:"evidence_ref"`
+	// CountryCheck is what jurisdiction-rules-svc said about PriorityCountry; the handler sets it, never the caller.
+	CountryCheck string `json:"-"`
 }
 
 var countryRe = regexp.MustCompile(`^[A-Z]{2}$`)
@@ -274,6 +276,8 @@ type AddIPTerritoryRequest struct {
 	StatusOn    string `json:"status_on,omitempty"`
 	ReferenceNo string `json:"reference_no,omitempty"`
 	EvidenceRef string `json:"evidence_ref,omitempty"`
+	// CodeCheck is what jurisdiction-rules-svc said about Territory; the handler sets it, never the caller.
+	CodeCheck string `json:"-"`
 }
 
 type RecordIPTerritoryStatusRequest struct {

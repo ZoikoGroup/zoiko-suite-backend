@@ -91,6 +91,7 @@ func (m *IPModelHandler) RecordPriority(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	req.CountryCheck = m.checkJurisdiction(r.Context(), who, req.PriorityCountry)
 	out, err := m.model.RecordIPPriority(r.Context(), a.AssetID, req, m.today(), auditOf(r, who))
 	if err != nil {
 		m.fail(w, "failed to record priority", err)
@@ -203,6 +204,7 @@ func (m *IPModelHandler) AddTerritory(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	req.CodeCheck = m.checkJurisdiction(r.Context(), who, req.Territory)
 	out, err := m.model.AddIPTerritory(r.Context(), a.AssetID, req, m.today(), auditOf(r, who))
 	if err != nil {
 		m.fail(w, "failed to add territory", err)

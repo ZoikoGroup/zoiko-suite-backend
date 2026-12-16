@@ -54,7 +54,7 @@ func (s *PgStore) SetIPLeadProfile(ctx context.Context, r domain.SetIPLeadProfil
 	got, err := scanIPLead(tx.QueryRow(ctx, `INSERT INTO ip_lead_profiles
 		(profile_id, tenant_id, legal_entity_id, jurisdiction_id, version, renewal_lead_days, reason, jurisdiction_check, set_by)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING `+ipLeadColumns,
-		"plp-"+uuid.NewString(), tenant, r.LegalEntityID, r.JurisdictionID, next, r.RenewalLeadDays, r.Reason, domain.IPJurisdictionNotChecked, actor))
+		"plp-"+uuid.NewString(), tenant, r.LegalEntityID, r.JurisdictionID, next, r.RenewalLeadDays, r.Reason, checkOrNotChecked(r.JurisdictionCheck), actor))
 	if err != nil {
 		return nil, err
 	}

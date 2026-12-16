@@ -12,6 +12,7 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/authz"
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
 	"zoiko.io/contract-lifecycle-svc/internal/governancelog"
+	"zoiko.io/contract-lifecycle-svc/internal/jurisdictions"
 	"zoiko.io/contract-lifecycle-svc/internal/middleware"
 	"zoiko.io/contract-lifecycle-svc/internal/store"
 )
@@ -66,6 +67,8 @@ type Handler struct {
 	purchaseOrders PurchaseOrderReader
 	// requireVariation refuses direct amendment; see WithRequireApprovedVariation.
 	requireVariation bool
+	// jurisdictions answers jurisdiction code checks; nil leaves codes NOT_CHECKED.
+	jurisdictions jurisdictions.Checker
 }
 
 // New creates a new Handler. Events are not published from here: each store

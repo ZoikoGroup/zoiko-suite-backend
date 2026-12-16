@@ -78,8 +78,9 @@ func (s *PgStore) RecordIPPriority(ctx context.Context, assetID string, r domain
 		if err := insertSourceEvidence(ctx, tx, a, r.EvidenceRef, "Office document for the priority claim", au); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE ip_assets SET priority_date = $3::date, priority_country = $4, priority_application_no = $5, updated_at = now()
-			WHERE asset_id = $1 AND tenant_id = $2`, assetID, a.TenantID, r.PriorityDate, r.PriorityCountry, r.PriorityApplicationNo); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE ip_assets SET priority_date = $3::date, priority_country = $4, priority_application_no = $5,
+			priority_country_check = $6, updated_at = now()
+			WHERE asset_id = $1 AND tenant_id = $2`, assetID, a.TenantID, r.PriorityDate, r.PriorityCountry, r.PriorityApplicationNo, checkOrNotChecked(r.CountryCheck)); err != nil {
 			return err
 		}
 		got, err := reloadIPAsset(ctx, tx, a, today)
@@ -89,7 +90,7 @@ func (s *PgStore) RecordIPPriority(ctx context.Context, assetID string, r domain
 		out = got
 		return ipEmit(ctx, tx, got, "ip.priority_recorded", au, map[string]interface{}{"priority_date": r.PriorityDate,
 			"priority_country": r.PriorityCountry, "priority_application_no": r.PriorityApplicationNo, "evidence_ref": r.EvidenceRef,
-			"priority_period_check": domain.PriorityPeriodNotChecked})
+			"priority_period_check": domain.PriorityPeriodNotChecked, "priority_country_check": checkOrNotChecked(r.CountryCheck)})
 	})
 	return out, err
 }
@@ -344,9 +345,9 @@ func (s *PgStore) AddIPTerritory(ctx context.Context, assetID string, r domain.A
 				return err
 			}
 		}
-		t, err := scanTerritory(tx.QueryRow(ctx, `INSERT INTO ip_asset_territories (territory_id, tenant_id, asset_id, territory, status, status_on, reference_no, created_by)
-			VALUES ($1,$2,$3,$4,$5,NULLIF($6,'')::date,NULLIF($7,''),$8) RETURNING `+territoryColumns,
-			"ipt-"+uuid.NewString(), a.TenantID, assetID, r.Territory, r.Status, r.StatusOn, r.ReferenceNo, au.ActorID))
+		t, err := scanTerritory(tx.QueryRow(ctx, `INSERT INTO ip_asset_territories (territory_id, tenant_id, asset_id, territory, status, status_on, reference_no, created_by, code_check)
+			VALUES ($1,$2,$3,$4,$5,NULLIF($6,'')::date,NULLIF($7,''),$8,$9) RETURNING `+territoryColumns,
+			"ipt-"+uuid.NewString(), a.TenantID, assetID, r.Territory, r.Status, r.StatusOn, r.ReferenceNo, au.ActorID, checkOrNotChecked(r.CodeCheck)))
 		if err != nil {
 			return err
 		}
@@ -581,4 +582,12 @@ func asFactErr(err error) error {
 		return err
 	}
 	return domain.InvalidIPFact(err.Error())
+}
+
+// checkOrNotChecked is the stored jurisdiction check: what the handler recorded, else NOT_CHECKED.
+func checkOrNotChecked(c string) string {
+	if c == "" {
+		return domain.NotChecked
+	}
+	return c
 }

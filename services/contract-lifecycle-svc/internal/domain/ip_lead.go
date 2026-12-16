@@ -47,6 +47,8 @@ type SetIPLeadProfileRequest struct {
 	JurisdictionID  string `json:"jurisdiction_id"`
 	RenewalLeadDays int    `json:"renewal_lead_days"`
 	Reason          string `json:"reason"`
+	// JurisdictionCheck is what jurisdiction-rules-svc said about JurisdictionID; the handler sets it, never the caller.
+	JurisdictionCheck string `json:"-"`
 }
 
 // Validate normalises the request in place.

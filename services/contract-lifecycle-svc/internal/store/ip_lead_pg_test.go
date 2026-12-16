@@ -140,3 +140,36 @@ func TestIPLead_JurisdictionProfileBeatsEntityProfileAndDefaultIsLabelled(t *tes
 		t.Fatal("second asset was announced")
 	}
 }
+
+func TestIPLead_JurisdictionCheckIsStoredAndHistoryIsNotRewritten(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+
+	old, err := s.SetIPLeadProfile(ctx, domain.SetIPLeadProfileRequest{LegalEntityID: "le-1", JurisdictionID: "GB", RenewalLeadDays: 100, Reason: "before checks"}, "ip-1")
+	if err != nil || old.JurisdictionCheck != "NOT_CHECKED" {
+		t.Fatalf("unchecked: %+v %v", old, err)
+	}
+	for i, c := range []string{"VERIFIED", "UNKNOWN_TO_RULES_SERVICE", "RETIRED", "AMBIGUOUS"} {
+		got, err := s.SetIPLeadProfile(ctx, domain.SetIPLeadProfileRequest{LegalEntityID: "le-1", JurisdictionID: "J" + string(rune('A'+i)), RenewalLeadDays: 30, Reason: "r", JurisdictionCheck: c}, "ip-1")
+		if err != nil || got.JurisdictionCheck != c {
+			t.Fatalf("%s: %+v %v", c, got, err)
+		}
+	}
+	wild, err := s.SetIPLeadProfile(ctx, domain.SetIPLeadProfileRequest{LegalEntityID: "le-1", JurisdictionID: "*", RenewalLeadDays: 30, Reason: "r", JurisdictionCheck: "NOT_APPLICABLE"}, "ip-1")
+	if err != nil || wild.JurisdictionCheck != "NOT_APPLICABLE" {
+		t.Fatalf("wildcard: %+v %v", wild, err)
+	}
+	if _, err := s.SetIPLeadProfile(ctx, domain.SetIPLeadProfileRequest{LegalEntityID: "le-1", JurisdictionID: "JZ", RenewalLeadDays: 30, Reason: "r", JurisdictionCheck: "MAYBE"}, "ip-1"); err == nil {
+		t.Error("a made-up check value was stored")
+	}
+	hist, _ := s.ListIPLeadProfiles(ctx, "le-1", true)
+	if len(hist) != 6 {
+		t.Fatalf("history has %d rows", len(hist))
+	}
+	for _, h := range hist {
+		if h.ProfileID == old.ProfileID && h.JurisdictionCheck != "NOT_CHECKED" {
+			t.Errorf("a row written before the check existed was rewritten: %+v", h)
+		}
+	}
+}

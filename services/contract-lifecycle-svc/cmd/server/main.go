@@ -22,6 +22,7 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/events"
 	"zoiko.io/contract-lifecycle-svc/internal/expiry"
 	"zoiko.io/contract-lifecycle-svc/internal/esign"
+	"zoiko.io/contract-lifecycle-svc/internal/jurisdictions"
 	"zoiko.io/contract-lifecycle-svc/internal/obligations"
 	"zoiko.io/contract-lifecycle-svc/internal/retention"
 	"zoiko.io/contract-lifecycle-svc/internal/purchaseorders"
@@ -106,6 +107,7 @@ func main() {
 		WithSignerAuthority(authzClient, cfg.SignerRequireAuthorityLimit).
 		WithSignatureEvidence(esign.NewClient(cfg.ESignatureServiceURL), cfg.RequireCompletedSignature).
 		WithObligations(obligations.NewClient(cfg.ObligationServiceURL)).
+		WithJurisdictions(jurisdictions.NewClient(cfg.JurisdictionRulesURL)).
 		WithPurchaseOrders(purchaseorders.NewClient(cfg.PurchaseOrderServiceURL)).
 		WithRequireApprovedVariation(cfg.RequireApprovedVariation)
 

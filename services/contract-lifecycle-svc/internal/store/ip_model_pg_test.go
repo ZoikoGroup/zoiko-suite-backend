@@ -330,3 +330,66 @@ func TestIPModel_RegisterEncumbrancesAndOutboxAreTenantScoped(t *testing.T) {
 		t.Error("an encumbrance naming a contract that does not exist was accepted")
 	}
 }
+
+func TestIPModel_JurisdictionChecksAreStoredForPriorityCountryAndTerritory(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "ip-1"}
+
+	tm := newIPAsset(t, s, ctx, domain.IPPending, func(a *domain.IPAsset) { a.FiledOn = "2024-06-01" })
+	if tm.PriorityCountryCheck != "NOT_CHECKED" {
+		t.Fatalf("a new asset starts NOT_CHECKED, got %q", tm.PriorityCountryCheck)
+	}
+	got, err := s.RecordIPPriority(ctx, tm.AssetID, domain.RecordIPPriorityRequest{PriorityDate: "2024-01-10", PriorityCountry: "GB", PriorityApplicationNo: "GB-1", EvidenceRef: "d", CountryCheck: "VERIFIED"}, "2026-06-01", au)
+	if err != nil || got.PriorityCountryCheck != "VERIFIED" {
+		t.Fatalf("priority: %v %+v", err, got)
+	}
+	reread, err := s.GetIPAsset(ctx, tm.AssetID, "2026-06-01")
+	if err != nil || reread.PriorityCountryCheck != "VERIFIED" {
+		t.Errorf("not persisted: %v %+v", err, reread)
+	}
+	var detail string
+	for _, e := range eventTypesDetail(t, s, ctx, tm.AssetID, "ip.priority_recorded") {
+		detail = e
+	}
+	if detail != "VERIFIED" {
+		t.Errorf("the recorded event does not carry the check: %q", detail)
+	}
+
+	for i, c := range []string{"", "VERIFIED", "UNKNOWN_TO_RULES_SERVICE", "RETIRED", "AMBIGUOUS"} {
+		want := c
+		if want == "" {
+			want = "NOT_CHECKED"
+		}
+		a := newIPAsset(t, s, ctx, domain.IPPending, nil)
+		tr, err := s.AddIPTerritory(ctx, a.AssetID, domain.AddIPTerritoryRequest{Territory: "T" + string(rune('A'+i)), CodeCheck: c}, "2026-06-01", au)
+		if err != nil || tr.CodeCheck != want {
+			t.Errorf("%q: %v %+v", c, err, tr)
+		}
+	}
+	a := newIPAsset(t, s, ctx, domain.IPPending, nil)
+	if _, err := s.AddIPTerritory(ctx, a.AssetID, domain.AddIPTerritoryRequest{Territory: "TZ", CodeCheck: "MAYBE"}, "2026-06-01", au); err == nil {
+		t.Error("a made-up check value was stored")
+	}
+	if err := mustExec(t, pool, `UPDATE ip_assets SET priority_country_check = 'MAYBE' WHERE asset_id = '`+tm.AssetID+`'`); err == nil {
+		t.Error("database accepted a made-up priority_country_check")
+	}
+}
+
+// eventTypesDetail returns the priority_country_check carried by each event of the given type.
+func eventTypesDetail(t *testing.T, s *store.PgStore, ctx context.Context, id, typ string) []string {
+	t.Helper()
+	evs, err := s.ListIPEvents(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range evs {
+		if e.EventType == typ {
+			v, _ := e.Detail["priority_country_check"].(string)
+			out = append(out, v)
+		}
+	}
+	return out
+}

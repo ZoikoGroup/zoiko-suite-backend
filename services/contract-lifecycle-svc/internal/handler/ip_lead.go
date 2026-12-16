@@ -45,6 +45,7 @@ func (l *IPLeadHandler) Set(w http.ResponseWriter, r *http.Request) {
 		l.writeAuthzErr(w, err)
 		return
 	}
+	req.JurisdictionCheck = l.checkJurisdiction(r.Context(), principalID, req.JurisdictionID)
 	got, err := l.leads.SetIPLeadProfile(r.Context(), req, principalID)
 	if err != nil {
 		l.writeLeadErr(w, "failed to set the lead profile", err)

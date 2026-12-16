@@ -90,6 +90,9 @@ type IPAsset struct {
 	PriorityDate          string `json:"priority_date,omitempty"`
 	PriorityCountry       string `json:"priority_country,omitempty"`
 	PriorityApplicationNo string `json:"priority_application_no,omitempty"`
+	// PriorityCountryCheck says whether jurisdiction-rules-svc knows PriorityCountry: VERIFIED, UNKNOWN_TO_RULES_SERVICE,
+	// RETIRED, AMBIGUOUS or NOT_CHECKED (not asked, or no usable answer).
+	PriorityCountryCheck string `json:"priority_country_check,omitempty"`
 	// PriorityPeriodCheck is NOT_CHECKED whenever a priority claim is set: the period it must fall in is not applied.
 	PriorityPeriodCheck string `json:"priority_period_check,omitempty"`
 	// SourceEvidenceRef is the office document for an application or registration given at creation. It is stored as
