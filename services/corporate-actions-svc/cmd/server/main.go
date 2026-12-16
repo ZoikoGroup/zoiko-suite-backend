@@ -129,6 +129,8 @@ func main() {
 	// The document and legal-hold checks ask document-vault-svc and retention-registry-svc; unset URLs read NOT_CONFIGURED.
 	recordH := handler.NewCorporateRecordHandler(h, pgStore).WithChecks(recordchecks.New(vault.NewClient(cfg.DocumentVaultURL), retention.NewClient(cfg.RetentionRegistryURL)))
 	handler.RegisterCorporateRecordRoutes(r, recordH)
+	// Parked outbox events: list them and requeue one once the cause is fixed (audited append-only).
+	handler.RegisterOutboxAdminRoutes(r, handler.NewOutboxAdminHandler(h, pgStore))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

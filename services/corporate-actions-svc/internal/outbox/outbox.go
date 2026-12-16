@@ -186,7 +186,9 @@ func (r *Relay) RelayOnce(ctx context.Context) int {
 	delivered := 0
 	for _, p := range batch {
 		if pubErr := r.publisher.PublishOutbox(ctx, p.id, p.aggregateID, p.payload); pubErr != nil {
-			if _, err := tx.Exec(ctx, `UPDATE outbox_events SET publish_attempts = publish_attempts + 1, last_error = $2 WHERE outbox_event_id = $1`, p.id, pubErr.Error()); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE outbox_events SET publish_attempts = publish_attempts + 1, last_error = $2,
+				parked_at = CASE WHEN publish_attempts + 1 >= $3 THEN clock_timestamp() ELSE parked_at END
+				WHERE outbox_event_id = $1`, p.id, pubErr.Error(), MaxPublishAttempts); err != nil {
 				r.log.Error("outbox relay: record failed attempt", zap.String("outbox_event_id", p.id), zap.Error(err))
 				return 0
 			}

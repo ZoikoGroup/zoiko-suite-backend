@@ -21,14 +21,16 @@ import (
 func applyOutbox(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	ctx := context.Background()
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS outbox_events CASCADE`)
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS outbox_requeues, outbox_events CASCADE; DROP FUNCTION IF EXISTS corp_outbox_requeue_immutable()`)
 	_, filename, _, _ := runtime.Caller(0)
-	sql, err := os.ReadFile(filepath.Join(filepath.Dir(filename), "../../deployments/migrations/000010_outbox_events.up.sql"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, string(sql)); err != nil {
-		t.Fatalf("apply outbox migration: %v", err)
+	for _, name := range []string{"000010_outbox_events.up.sql", "000012_outbox_requeues.up.sql"} {
+		sql, err := os.ReadFile(filepath.Join(filepath.Dir(filename), "../../deployments/migrations", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, string(sql)); err != nil {
+			t.Fatalf("apply %s: %v", name, err)
+		}
 	}
 }
 
