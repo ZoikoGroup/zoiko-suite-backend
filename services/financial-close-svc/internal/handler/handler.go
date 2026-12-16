@@ -1165,7 +1165,11 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 	// The seal and its lifting are keyed by this attempt, not by the correlation ID: a caller that retries a failed close under the
 	// same correlation must seal again, and a key bound to the correlation would only replay the earlier attempt's outcome (a RESEAL
 	// replayed after that attempt's own seal was lifted answers REOPENED, and the retry could never close).
-	sealedHere, closed := false, false
+	//
+	// The seal also stays once the period authority (REF-05) has accepted the close, even if a later local step fails: the
+	// authority then says the period is closed, and lifting the seal would leave GL open to postings for a period its
+	// authority has closed (tracker PC-01). A retry of the same command completes the close locally.
+	sealedHere, closed, authorityClosed := false, false, false
 	attempt := uuid.NewString()
 	if h.kernel != nil && h.kernelSeal {
 		action := "SEAL"
@@ -1181,6 +1185,11 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 		sealedHere = changed
 	}
 	defer func() {
+		if sealedHere && !closed && authorityClosed {
+			h.log.Error("the period authority closed the period but the local close did not complete: the kernel seal stays, retry the close to finish it",
+				zap.String("period_id", id))
+			return
+		}
 		if sealedHere && !closed {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -1252,6 +1261,7 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 			writeAuthorityErr(w, err)
 			return
 		}
+		authorityClosed = true
 	}
 
 	// Update DB record lock state. The transition re-checks the state under a

@@ -229,6 +229,11 @@ decisions a reviewer may want to reverse are B1–B19.
   permissive. Migration 000027's down migration refuses while any row still
   carries a designation, so the evidence cannot be erased while a journal
   depends on it.
+  *Race closed (tracker PC-01, 2026-12-16; see B29).* The posting-vs-close
+  race this entry is about is fenced by the kernel period seal (2026-11-28):
+  every ledger writer reads the seal under the period's advisory lock inside
+  its own transaction. What stays open is the narrower point in the title: a
+  raw SQL write that bypasses the store has no trigger to stop it.
 - **A15. `QueryLedger` had no cursor and returned float amounts — both closed
   (2026-10-30, 2026-11-01).** ACC-05's read contract is a bounded list.
   - *No cursor — closed 2026-10-30.* `GET /v1/ledger/entries` now takes
@@ -1356,3 +1361,42 @@ decisions a reviewer may want to reverse are B1–B19.
   set exactly for a copy. A first run let the copy-hashed-over-the-source
   mutation survive, because the test amended a field the copy body
   overrides. It now amends the source's lines.
+
+- **B29. The period seal fences every ledger writer against a concurrent
+  close (tracker PC-01, reconfirmed 2026-12-16; closes A14's race).** ACC-15
+  negative path "posting races close transition" and ACC-04 "closed period
+  race during commit". GL's period checks are remote reads made before the
+  posting transaction. The fence is the kernel seal: `assertPeriodOpen`
+  takes the period's advisory lock shared and reads `period_seals` under
+  it, and `POST /v1/period-seals` takes the same lock exclusively. So a
+  posting either commits before the seal's watermark is taken, or waits
+  and then sees the seal.
+
+  Reconfirmed against the code: `appendLedgerEntries` is the only writer of
+  `ledger_entries`, and each of its four callers checks the seal in the
+  same transaction, before writing:
+  - `TransitionJournal` to FINALIZED (create/post/approved-post);
+  - `ReverseJournal`;
+  - kernel posting;
+  - system journal.
+
+  financial-close-svc seals the period before compiling the trial balance
+  (`KERNEL_PERIOD_SEAL_MODE=enforce`, the default, also in docker-compose
+  and the Kubernetes manifest).
+
+  Before this, only the kernel posting path was tested against a seal
+  landing mid-flight (`TestNoPostingSlipsIntoAPeriodAfterItsWatermark`, a
+  timing-based burst). `TestPC01_AnInFlightJournalPostAndReversalWaitForTheSeal`
+  now pins the manual journal post and the reversal deterministically:
+  - a seal is held in progress (the lock taken exclusively and the SEALED
+    row written, not committed);
+  - the test waits until both requests are blocked on the lock;
+  - committed, both are refused 412 `period_locked`, with nothing in the
+    ledger and the journal left VALIDATED;
+  - rolled back, both post.
+
+  Mutation checks: 3 of 3 caught (the journal post skipping the seal, the
+  reversal skipping it, the seal check taking no lock).
+
+  Not covered: a raw SQL write that bypasses the store (A14), and a period
+  closed in accounting-period-svc without the seal (tracker XC-14).

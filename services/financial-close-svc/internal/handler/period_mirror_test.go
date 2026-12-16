@@ -240,6 +240,8 @@ type mirrorOpts struct {
 	perRequest    time.Duration
 	total         time.Duration
 	ref05State    string
+	// kernel, when set, turns the kernel period seal on (PC-01)
+	kernel *stubKernel
 }
 
 func newMirrorEnv(t *testing.T, o mirrorOpts) *mirrorEnv {
@@ -261,6 +263,9 @@ func newMirrorEnv(t *testing.T, o mirrorOpts) *mirrorEnv {
 	r.Use(middleware.TenantContext())
 	h := handler.New(store, authz, clients, testSigningKey, zap.NewNop()).
 		SetWorkflowRefs(store, []string{"accounting-period-svc"})
+	if o.kernel != nil {
+		h.SetKernelClose(o.kernel, false, true, nil)
+	}
 	handler.RegisterRoutes(r, h)
 	fcs := httptest.NewServer(r)
 	t.Cleanup(fcs.Close)

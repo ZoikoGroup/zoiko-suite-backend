@@ -357,6 +357,11 @@ needs GL to check period state transactionally, for example a period-version
 token re-checked at commit, or a local period mirror read under a row lock.
 That is a general-ledger-svc change.
 
+*Closed (tracker PC-01, reconfirmed 2026-12-16).* The race is fenced by the kernel period seal
+(SPEC_DEVIATIONS_REF05.md, "Hard close fences in-flight postings"; general-ledger B29): a close seals the
+period in GL before it compiles the trial balance, every GL ledger writer reads the seal under the period's
+lock, and `KERNEL_PERIOD_SEAL_MODE` defaults to `enforce`. One hole in it is closed by B30.
+
 ### A6. ACC-14 does not separate the close certifier from the preparers — partially closed 2026-11-06
 
 §17:
@@ -1409,3 +1414,15 @@ currency, and the platform has nothing to backfill it from.
   and key assertions in the existing close, reopen, re-close and abort tests. Mutation checks: 6 of 6 caught (the kernel's own key
   sent instead of the caller's, the outcome not checked, REOPEN checked against SEALED, the close and the abort keyed by the
   correlation, the reopen keyed at random).
+- **B30. A hard close the period authority accepted keeps its kernel seal (tracker PC-01).** In authoritative
+  mode (`PERIOD_SERVICE_MIRROR=authoritative`) the close seals the period in GL, then commands REF-05's HARD_CLOSE,
+  then records the close locally. If the local step failed after REF-05 accepted, the deferred block lifted the
+  seal. REF-05 then said HARD_CLOSED while GL took postings again, the race PC-01 is about, until someone retried.
+  The seal now stays once REF-05 has accepted (logged at error level). A retry completes the close, as the
+  existing comment intended. A close REF-05 refuses still lifts its seal: the period is closed nowhere.
+  Tests: `TestAuthority_HardClose_LocalFailureAfterREF05Accepted_KeepsTheKernelSeal` (failed before:
+  `SEAL,REOPEN`; checks the retry completes and nothing lifts the seal) and
+  `TestAuthority_HardClose_RefusedByREF05_LiftsTheKernelSeal`.
+  Not covered: `close_workflow_refs` are append-only and stay APPROVED. REF-05 was not seen to refuse a ref
+  it has already been shown, so a HARD_CLOSE ref from a close REF-05 refused might be replayed to REF-05
+  directly, closing the period there without a GL seal. Tracker XC-14, to confirm first.
