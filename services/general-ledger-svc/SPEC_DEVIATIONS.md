@@ -1506,3 +1506,21 @@ decisions a reviewer may want to reverse are B1–B19.
     has no `legacy_lines`.
   - **TRUNCATE is not blocked.** The row triggers do not stop it, as with
     the other evidence tables.
+
+- **B31. A key conflict on a kernel command is 409 `idempotency_key_conflict`,
+  not `state_conflict` (tracker XC-15).** The kernel answered both "this
+  Idempotency-Key was used for another request" and "the record is not in a
+  state that allows this" with 409 `state_conflict`. financial-close-svc
+  reads `state_conflict` on a period seal as a statement about the seal
+  (SEAL refused = the seal was reopened; REOPEN refused = not sealed). A key
+  conflict read that way would be taken for a seal state it is not.
+
+  The kernel now answers a key conflict with `idempotency_key_conflict`, the
+  code the journal and trial-balance routes already use. This applies to
+  every kernel command bound to a key (period seals, allocation rules,
+  reconciliation tolerances, consolidation). No service matched on the old
+  code. `openapi.yaml` states both codes for `POST /v1/period-seals` and
+  for the command Idempotency-Key.
+
+  `kernel_seal_idempotency_integration_test.go` now asserts the code on
+  every key conflict, and `state_conflict` on SEAL of a reopened period.

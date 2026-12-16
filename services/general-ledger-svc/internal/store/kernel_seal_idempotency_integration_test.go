@@ -136,14 +136,19 @@ func TestSealIdempotency_TheSameKeyForAnotherRequestIsRefused(t *testing.T) {
 		"another reason":    {"REOPEN", "AUTH-1", "other"},
 		"another action":    {"RESEAL", "", ""},
 	} {
-		if st, b := e.sealKey(key, c[0], c[1], c[2]); st != 409 {
-			t.Errorf("%s: expected 409, got %d %v", name, st, b)
+		if st, b := e.sealKey(key, c[0], c[1], c[2]); st != 409 || b["error"] != "idempotency_key_conflict" {
+			t.Errorf("%s: expected 409 idempotency_key_conflict, got %d %v", name, st, b)
 		}
+	}
+	// XC-15: a refusal by state carries its own code, so a caller can tell "the key was another request" from "the seal is
+	// not in a state that allows this" (SEAL of a reopened period)
+	if st, b := e.sealKey(uuid.NewString(), "SEAL", "", ""); st != 409 || b["error"] != "state_conflict" {
+		t.Errorf("SEAL of a reopened period: expected 409 state_conflict, got %d %v", st, b)
 	}
 	if st, _ := e.sealKeyIn(uuid.NewString(), "2026-04", "SEAL", "", ""); st != 201 {
 		t.Fatal("seal 2026-04")
 	}
-	if st, b := e.sealKeyIn(key, "2026-04", "REOPEN", "AUTH-1", "r"); st != 409 {
+	if st, b := e.sealKeyIn(key, "2026-04", "REOPEN", "AUTH-1", "r"); st != 409 || b["error"] != "idempotency_key_conflict" {
 		t.Errorf("another period: expected 409, got %d %v", st, b)
 	}
 	if e.sealState(t) != "REOPENED" || e.sealEvents(t, "REOPEN") != 1 || e.sealEvents(t, "RESEAL") != 0 {

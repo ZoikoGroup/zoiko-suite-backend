@@ -1409,6 +1409,8 @@ currency, and the platform has nothing to backfill it from.
   Not changed, and worth a row of its own: any 409 on SEAL or RESEAL (after the fallback) is still read as "nothing to do", and a
   REOPEN 409 as "never sealed". With per-attempt keys the kernel's key conflict cannot arise from this service, but a 409 does not
   say which case it is.
+  *Closed by B31 (tracker XC-15).* The 409 that mattered was not a key conflict. A retried close sends SEAL to a seal its
+  aborted attempt reopened, and GL refuses that with `state_conflict`.
   Tests: `TestKernelSealCarriesTheCallersKeyAndChecksTheOutcome` (client against a stub kernel: the caller's key on every resend,
   a wrong or missing state is an error for each action, the RESEAL→SEAL fallback is checked as a SEAL), `TestARetriedCloseSealsUnderANewKey`,
   and key assertions in the existing close, reopen, re-close and abort tests. Mutation checks: 6 of 6 caught (the kernel's own key
@@ -1426,3 +1428,39 @@ currency, and the platform has nothing to backfill it from.
   Not covered: `close_workflow_refs` are append-only and stay APPROVED. REF-05 was not seen to refuse a ref
   it has already been shown, so a HARD_CLOSE ref from a close REF-05 refused might be replayed to REF-05
   directly, closing the period there without a GL seal. Tracker XC-14, to confirm first.
+- **B31. A retried close seals a period its aborted attempt reopened (tracker XC-15).** A hard close that fails after it
+  sealed the period in GL lifts its seal, so GL's seal is REOPENED. The retry sends SEAL, and GL refuses SEAL of a
+  reopened seal with 409 `state_conflict`. `ApplyKernelPeriodSeal` read every 409 as "nothing to do", so the retry
+  completed: the period was HARD_CLOSED here while GL accepted postings into it. That is the race PC-01 closed (ACC-15
+  "posting races close transition"), back through an ordinary retry, and aborted closes are common (a trial-balance
+  mismatch, an evidence upload or GL being briefly unavailable).
+
+  A 409 is now read by its code and is never a success on its own:
+  - `state_conflict` on SEAL means the seal was reopened: the client seals it again with RESEAL, under the attempt's
+    key, and checks that the answer is SEALED;
+  - `state_conflict` on RESEAL means there is no reopened seal: SEAL, as before;
+  - `state_conflict` on REOPEN means the period is not sealed: nothing to reopen, as before.
+
+  One switch only: if the other action is refused too, the seal moved under the request and the close stops. Any
+  other 409 is an error and the close fails closed: `idempotency_key_conflict` (a key used for another request, now a
+  separate code in GL, general-ledger B31), an unknown code, or no code at all.
+
+  The RESEAL is this attempt's own seal. If the retry fails as well, it lifts the seal again, and a later attempt can
+  still close.
+
+  Tests:
+  - `internal/handler/kernel_seal_retry_test.go` drives close, abort and retry through the real client against a
+    ledger that keeps state, as GL's store does. It failed before the fix: HARD_CLOSED with GL's seal REOPENED.
+  - `internal/clients/kernel_test.go`: RESEAL after a refused SEAL; every other 409 is an error.
+
+  Mutation checks: 6 of 6 caught.
+
+  Deploy order does not matter. Against a GL that still sends `state_conflict` for a key conflict, a key conflict
+  on SEAL cannot happen (SEAL claims no key). On RESEAL it falls back to SEAL as before, and if that is refused too the
+  close now stops. On REOPEN it reads as "not sealed", as before.
+
+  The closing principal needs `GL_PERIOD_REOPEN` to RESEAL. The aborted-close lift already needs it; without it the
+  retry fails closed (503).
+
+  Tracker XC-15 first rated this low risk, on the grounds that close-svc keys are per attempt. That was wrong: the
+  conflict that matters is the seal's state, not the key.
