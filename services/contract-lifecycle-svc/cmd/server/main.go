@@ -148,6 +148,7 @@ func main() {
 	handler.RegisterMatterStateRoutes(r, handler.NewMatterStateHandler(matterH, pgStore))
 	ipH := handler.NewIPHandler(h, pgStore)
 	handler.RegisterIPRoutes(r, ipH)
+	handler.RegisterIPLeadRoutes(r, handler.NewIPLeadHandler(h, pgStore))
 	handler.RegisterIPFeeRoutes(r, handler.NewIPFeeHandler(ipH, pgStore))
 
 	srv := &http.Server{
