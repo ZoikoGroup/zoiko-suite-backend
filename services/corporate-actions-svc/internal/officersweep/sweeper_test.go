@@ -29,6 +29,15 @@ func (f *fakeStore) ListTermsDue(context.Context, time.Time, int) ([]store.TermD
 func (f *fakeStore) TermDueAppointment(_ context.Context, d store.TermDue, _ time.Time) (*domain.OfficerAppointment, error) {
 	return &domain.OfficerAppointment{AppointmentID: d.AppointmentID, TenantID: d.TenantID, TermEnd: "2026-06-30"}, nil
 }
+func (f *fakeStore) ListTermsEnding(context.Context, time.Time, int) ([]store.TermDue, error) {
+	return nil, nil
+}
+func (f *fakeStore) TermEndingAppointment(context.Context, store.TermDue, time.Time) (*domain.OfficerAppointment, int, error) {
+	return nil, 0, nil
+}
+func (f *fakeStore) RecordTermEndingNotice(context.Context, store.TermDue, time.Time) (bool, error) {
+	return false, nil
+}
 func (f *fakeStore) RecordTermNotice(_ context.Context, d store.TermDue, _ time.Time) (bool, error) {
 	*f.log = append(*f.log, "record:"+d.AppointmentID)
 	f.noted[d.AppointmentID] = true

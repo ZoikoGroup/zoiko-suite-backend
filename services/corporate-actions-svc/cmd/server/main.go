@@ -113,7 +113,9 @@ func main() {
 		go officersweep.New(pgStore, publisher, logger).Run(context.Background())
 	}
 	// LEG-02 director / officer register.
-	handler.RegisterOfficerRegisterRoutes(r, handler.NewOfficerRegister(h, pgStore))
+	officerH := handler.NewOfficerRegister(h, pgStore)
+	handler.RegisterOfficerRegisterRoutes(r, officerH)
+	handler.RegisterOfficerLeadRoutes(r, handler.NewOfficerLeadHandler(officerH, pgStore))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

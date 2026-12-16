@@ -21,9 +21,9 @@ func newOfficerFixture(t *testing.T) *officerFixture {
 	t.Helper()
 	pool := openTestPool(t)
 	ctx := context.Background()
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS officer_filings, officer_appointment_events, officer_appointments CASCADE; DROP FUNCTION IF EXISTS officer_register_guard();`)
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS officer_term_lead_profiles, officer_filings, officer_appointment_events, officer_appointments CASCADE; DROP FUNCTION IF EXISTS officer_register_guard();`)
 	_, filename, _, _ := runtime.Caller(0)
-	for _, m := range []string{"000005_officer_register.up.sql", "000007_officer_term_sweep.up.sql"} {
+	for _, m := range []string{"000005_officer_register.up.sql", "000007_officer_term_sweep.up.sql", "000008_officer_term_lead_profiles.up.sql"} {
 		sql, err := os.ReadFile(filepath.Join(filepath.Dir(filename), "../../deployments/migrations", m))
 		if err != nil {
 			t.Fatal(err)
