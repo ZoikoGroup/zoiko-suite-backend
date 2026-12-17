@@ -97,6 +97,7 @@ listed below; **Missing** = no route.
 | RotateAccountIdentifierToken | `POST /accounts/{id}/rotate-token` | Done — trigger enforces `token_version + 1`; masked form enforced (B25) |
 | GetBankAccount | `GET /accounts/{id}` | Done |
 | GetBankAccountMasked | `GET /accounts/{id}/masked` | Done (separate, lower permission) |
+| (sensitive read) | `GET /accounts/{id}/account-number` | Done — `BANK_ACCOUNT_SENSITIVE_READ` with purpose, step-up/JIT, recorded (A5, B26) |
 | GetBankAccountAsOf | `GET /accounts/{id}/as-of` | Done — append-only history |
 | GetOwnershipEvidence | `GET /accounts/{id}/ownership-evidence` | Done |
 | ListConnectionOptions | `GET /accounts/{id}/connection-options` | Done — live from banking-connector-svc, fails closed |
@@ -223,6 +224,11 @@ listed below; **Missing** = no route.
   gate. If tokenized raw identifiers are ever stored, the SoD line
   "sensitive identifier access requires purpose + step-up/JIT policy" applies
   and is unimplemented.
+  *Closed (TR-14, 2026-12-17, B26):* tokenization (TOKENIZATION_ENFORCED) and
+  `GET /accounts/{id}/account-number` were added since this was written, gated
+  by TOKEN_DETOKENIZE only. That read now needs BNK-01's own permission, a
+  purpose, a step-up or just-in-time decision from authorization-svc, and is
+  recorded before the number is returned.
 - **A6. Thin evidence for status changes. — Closed (migration 000013), one
   sub-item intentional.**
   - The §7 evidence line asks for "prior/new values, source, verifier,
@@ -1328,6 +1334,53 @@ These BNK-10 rules are met and verified in the code:
   unchanged rewrites allowed, the new history row masked). The not-enforced
   tokenization end-to-end test now expects the masked form. Mutation checks:
   17 of 17 caught.
+
+- **B26. Reading a real account number needs a purpose, step-up or JIT, and
+  is recorded (TR-14, 2026-12-17).** BNK-01: permission
+  "bank.account.sensitive.read"; SoD "sensitive identifier access requires
+  purpose + step-up/JIT policy"; NFR "sensitive-data retrieval low volume and
+  separately monitored".
+  - **Permission.** `GET /accounts/{id}/account-number` asks for
+    `BANK_ACCOUNT_SENSITIVE_READ` (access-control migration 000073, HIGH)
+    instead of TOKEN_DETOKENIZE. key-management-svc still requires
+    TOKEN_DETOKENIZE of the same principal to detokenize, so a reader holds
+    both: one says who may read BNK-01 account numbers, the other who may use
+    the vault.
+  - **Purpose.** `X-Purpose-Context` is required (400 `purpose_required`,
+    at most 500 characters, trimmed). The platform envelope already calls it
+    "required for governed sensitive access"; it went unchecked on reads.
+  - **Step-up and JIT.** The decision goes to authorization-svc's
+    `/v1/authorize`, never from the 5-second decision cache, with
+    `step_up_required`, the purpose, the account as the resource, the
+    gateway's `X-Authn-Age-Seconds` and `X-Assurance-Level`, and an approved
+    just-in-time session from `X-Privileged-Session-Id`. authorization-svc
+    applies its step-up policy (default: a login older than 300 seconds, or
+    of unknown age, steps up). `STEP_UP` is 403 `step_up_required` with the
+    reason codes and decision id; any other non-grant is 403; an
+    unreachable authorization-svc, or an authorization client that cannot
+    make this decision, is 503. `X-Privileged-Session-Id` is a header this
+    service defines; no platform convention for forwarding a JIT session
+    existed.
+  - **Evidence.** After the vault answers and before the response, a
+    `bank_account.sensitive_read` event records the reader, purpose,
+    decision id, session and correlation id, never the number (schema
+    `contracts/events/treasury.bank-account.sensitive-read.schema.json`).
+    If it cannot be written, nothing is returned (503). Refusals are
+    recorded by authorization-svc's decision log, not here.
+  - **Rollout.** Grant `BANK_ACCOUNT_SENSITIVE_READ` to whoever reads
+    treasury account numbers (they already hold TOKEN_DETOKENIZE); callers
+    send `X-Purpose-Context`; the gateway's authentication-age headers must
+    reach this service for step-up to pass. The demo RBAC seed's
+    BANK_DETAIL_READER role does not have the new action.
+
+  Tests: `internal/handler/tr14_sensitive_read_test.go` (the decision's
+  context, the evidence, each refusal revealing nothing and recording
+  nothing, an authorization client without the sensitive-read decision),
+  `internal/authz/tr14_sensitive_read_test.go` (request body and headers,
+  no caching, step-up, failing closed), the tokenization end-to-end test
+  (real store: one evidence event with the purpose and without the number),
+  and access-control's registered-actions test. Mutation checks: 16 of 16
+  caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

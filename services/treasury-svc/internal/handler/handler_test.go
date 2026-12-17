@@ -48,6 +48,9 @@ type mockStore struct {
 	// transfers it was asked about.
 	liquidityErr    error
 	liquidityChecks []string
+
+	sensitiveReads   []domain.SensitiveReadEvidence // TR-14
+	sensitiveReadErr error
 }
 
 func newMockStore() *mockStore {
@@ -82,6 +85,14 @@ func (m *mockStore) CreateBankAccount(ctx context.Context, acct *domain.BankAcco
 }
 
 // ── BNK-01 ───────────────────────────────────────────────────────────────────
+
+func (m *mockStore) RecordBankAccountSensitiveRead(ctx context.Context, e domain.SensitiveReadEvidence) error {
+	if m.sensitiveReadErr != nil {
+		return m.sensitiveReadErr
+	}
+	m.sensitiveReads = append(m.sensitiveReads, e)
+	return nil
+}
 
 func (m *mockStore) VerifyBankAccountOwnership(ctx context.Context, p domain.VerifyOwnershipParams) (*domain.OwnershipEvidence, error) {
 	if m.bnk01Err != nil {
@@ -934,6 +945,24 @@ type mockAuthz struct {
 	// entities records the legalEntityID of every CheckAllowed call, in
 	// order, so a test can assert which legal entities a route checked.
 	entities []string
+	// stepUp answers STEP_UP to a sensitive read; sensitive records the
+	// last sensitive-read check (TR-14).
+	stepUp    bool
+	sensitive *domain.SensitiveReadCheck
+}
+
+func (m *mockAuthz) DecideSensitiveRead(ctx context.Context, chk domain.SensitiveReadCheck) (*domain.SensitiveReadDecision, error) {
+	m.lastAction = chk.ActionType
+	m.sensitive = &chk
+	switch {
+	case m.err != nil:
+		return nil, m.err
+	case m.stepUp:
+		return &domain.SensitiveReadDecision{Outcome: domain.SensitiveReadStepUp, AccessDecisionID: "dec-step-up", ReasonCodes: []string{"STEP_UP_REQUIRED"}}, nil
+	case !m.allowed:
+		return &domain.SensitiveReadDecision{Outcome: "DENIED", AccessDecisionID: "dec-denied"}, nil
+	}
+	return &domain.SensitiveReadDecision{Outcome: domain.SensitiveReadGranted, AccessDecisionID: "dec-granted"}, nil
 }
 
 func (m *mockAuthz) CheckAllowed(ctx context.Context, principalID, legalEntityID, actionType string) error {

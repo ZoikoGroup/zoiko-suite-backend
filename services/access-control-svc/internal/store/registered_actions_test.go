@@ -237,6 +237,9 @@ var registeredActionMigrations = []struct {
 	{"000072_register_treasury_fx_scenario_run", "treasury-svc", map[string]string{
 		"TREASURY_FX_SCENARIO_RUN": "STANDARD",
 	}},
+	{"000073_register_bank_account_sensitive_read", "treasury-svc", map[string]string{
+		"BANK_ACCOUNT_SENSITIVE_READ": "HIGH",
+	}},
 	{"000070_register_legal_hold_approve", "retention-registry-svc", map[string]string{
 		"LEGAL_HOLD_APPROVE": "STANDARD",
 	}},

@@ -5,6 +5,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -25,14 +26,33 @@ const (
 	actionCloseAccount      = "BANK_ACCOUNT_CLOSE"
 	actionViewAccountMasked = "BANK_ACCOUNT_VIEW_MASKED"
 
-	// actionTokenDetokenize gates the full, unmasked account number
-	// (GetBankAccountNumber below) — the same grant key-management-svc
-	// itself checks before detokenizing (SEC-T15's "additional scoped
-	// approval"), checked here too, exactly banking-connector-svc's and
-	// payee-banking-identity-svc's identical TOKEN_DETOKENIZE constant. One
-	// grant, one meaning across this whole platform: "may see raw bank
-	// details."
-	actionTokenDetokenize = "TOKEN_DETOKENIZE"
+	// actionSensitiveRead is BNK-01's own permission for the full, unmasked
+	// account number, "bank.account.sensitive.read" (TR-14; access-control
+	// migration 000073), decided with purpose and step-up/JIT. It replaced
+	// TOKEN_DETOKENIZE here; key-management-svc still requires
+	// TOKEN_DETOKENIZE of the same principal before it detokenizes
+	// (SEC-T15's "additional scoped approval"), so a reader needs both.
+	actionSensitiveRead = "BANK_ACCOUNT_SENSITIVE_READ"
+)
+
+// SensitiveReadAuthorizer decides a sensitive read with its purpose,
+// step-up and just-in-time context (TR-14). authz.HTTPClient implements it;
+// an AuthZClient that does not is refused (503), never treated as a plain
+// permission check.
+type SensitiveReadAuthorizer interface {
+	DecideSensitiveRead(ctx context.Context, chk domain.SensitiveReadCheck) (*domain.SensitiveReadDecision, error)
+}
+
+// Headers of a sensitive read (TR-14). X-Purpose-Context is the platform
+// envelope's "required for governed sensitive access"; the gateway sets the
+// authentication age and assurance; X-Privileged-Session-Id names an
+// approved just-in-time session.
+const (
+	headerPurposeContext      = "X-Purpose-Context"
+	headerAuthnAge            = "X-Authn-Age-Seconds"
+	headerAssuranceLevel      = "X-Assurance-Level"
+	headerPrivilegedSessionID = "X-Privileged-Session-Id"
+	maxPurposeLength          = 500
 )
 
 func (h *Handler) fetchAccountForAuth(w http.ResponseWriter, r *http.Request, accountID string) (*domain.BankAccount, bool) {
@@ -257,11 +277,17 @@ type accountNumberResponse struct {
 // real account number, mirroring banking-connector-svc's
 // GetConnectionAccountNumber exactly:
 //
-//  1. A principal is required, and must hold TOKEN_DETOKENIZE at the
-//     account's own legal entity (from the row, never the caller).
+//  1. A principal and a purpose (X-Purpose-Context) are required. TR-14:
+//     authorization-svc decides BANK_ACCOUNT_SENSITIVE_READ at the
+//     account's own legal entity (from the row, never the caller), with the
+//     purpose, the forwarded authentication age (step-up) and any
+//     just-in-time session; the decision is never cached. STEP_UP is 403
+//     step_up_required.
+//
 //  2. A tokenized account is detokenized through key-management-svc under
 //     that same principal, so the vault's own TOKEN_DETOKENIZE check,
 //     tenant binding (SEC-T29) and audit event (SEC-INV-15) all apply.
+//
 //  3. A non-tokenized account (registered, or last rotated, before
 //     TOKENIZATION_ENFORCED) has no real value to return — unlike
 //     banking-connector-svc's legacy rows, RegisterBankAccountRequest's
@@ -270,6 +296,10 @@ type accountNumberResponse struct {
 //     refuses with 409, not a stale masked string presented as the real
 //     number.
 //
+//  4. TR-14: the read is recorded (bank_account.sensitive_read: reader,
+//     purpose, decision, session; never the number) before the number is
+//     returned. If it cannot be recorded, nothing is returned (503).
+//
 // Fails closed: a vault refusal is 403, an unreachable/unconfigured vault is
 // 503. The token itself is never returned in place of the number.
 func (h *Handler) GetBankAccountNumber(w http.ResponseWriter, r *http.Request) {
@@ -277,13 +307,44 @@ func (h *Handler) GetBankAccountNumber(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	purpose := strings.TrimSpace(r.Header.Get(headerPurposeContext))
+	if purpose == "" || len(purpose) > maxPurposeLength {
+		writeError(w, http.StatusBadRequest, "purpose_required",
+			"X-Purpose-Context (at most 500 characters) is required to read an account number")
+		return
+	}
 	accountID := chi.URLParam(r, "accountID")
 	acct, ok := h.fetchAccountForAuth(w, r, accountID)
 	if !ok {
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, acct.LegalEntityID, actionTokenDetokenize); err != nil {
+	sensitive, ok := h.authz.(SensitiveReadAuthorizer)
+	if !ok {
+		h.log.Error("GetBankAccountNumber: the authorization client cannot decide a sensitive read — failing closed")
+		writeError(w, http.StatusServiceUnavailable, "authz_unavailable", string(domain.ErrAuthzServiceUnavailable))
+		return
+	}
+	tenantID := svcmiddleware.TenantFromContext(r.Context())
+	sessionID := strings.TrimSpace(r.Header.Get(headerPrivilegedSessionID))
+	decision, err := sensitive.DecideSensitiveRead(r.Context(), domain.SensitiveReadCheck{
+		TenantID: tenantID, PrincipalID: principalID, LegalEntityID: acct.LegalEntityID,
+		ActionType: actionSensitiveRead, BankAccountID: acct.BankAccountID, Purpose: purpose,
+		AuthnAgeSeconds: r.Header.Get(headerAuthnAge), AssuranceLevel: r.Header.Get(headerAssuranceLevel),
+		PrivilegedSessionID: sessionID, CorrelationID: r.Header.Get("X-Correlation-ID"),
+	})
+	if err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	switch decision.Outcome {
+	case domain.SensitiveReadGranted:
+	case domain.SensitiveReadStepUp:
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "step_up_required",
+			"message":      "reading an account number needs a recent step-up authentication",
+			"reason_codes": decision.ReasonCodes, "access_decision_id": decision.AccessDecisionID})
+		return
+	default:
+		h.writeAuthzErr(w, domain.ErrAuthorizationDenied)
 		return
 	}
 	if !acct.Tokenized() {
@@ -310,6 +371,16 @@ func (h *Handler) GetBankAccountNumber(w http.ResponseWriter, r *http.Request) {
 		}
 		h.log.Error("GetBankAccountNumber: detokenize failed", zap.String("bank_account_id", acct.BankAccountID), zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "tokenization_service_unavailable", err.Error())
+		return
+	}
+	if err := h.store.RecordBankAccountSensitiveRead(r.Context(), domain.SensitiveReadEvidence{
+		TenantID: tenantID, LegalEntityID: acct.LegalEntityID, BankAccountID: acct.BankAccountID,
+		PrincipalID: principalID, Purpose: purpose, AccessDecisionID: decision.AccessDecisionID,
+		PrivilegedSessionID: sessionID, CorrelationID: r.Header.Get("X-Correlation-ID"),
+	}); err != nil {
+		h.log.Error("GetBankAccountNumber: the read could not be recorded — nothing revealed",
+			zap.String("bank_account_id", acct.BankAccountID), zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "store_error", "the read could not be recorded")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

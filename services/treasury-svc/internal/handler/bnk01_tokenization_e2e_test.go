@@ -187,6 +187,10 @@ type allowAllAuthz struct{}
 
 func (allowAllAuthz) CheckAllowed(context.Context, string, string, string) error { return nil }
 
+func (allowAllAuthz) DecideSensitiveRead(context.Context, domain.SensitiveReadCheck) (*domain.SensitiveReadDecision, error) {
+	return &domain.SensitiveReadDecision{Outcome: domain.SensitiveReadGranted, AccessDecisionID: "e2e-decision"}, nil
+}
+
 func doReq(r http.Handler, method, path string, body any, tenant, principal string) *httptest.ResponseRecorder {
 	var buf strings.Reader
 	if body != nil {
@@ -198,6 +202,7 @@ func doReq(r http.Handler, method, path string, body any, tenant, principal stri
 	req.Header.Set("X-Tenant-Id", tenant)
 	req.Header.Set("X-Principal-Id", principal)
 	req.Header.Set("X-Correlation-ID", "corr-"+uuid.NewString())
+	req.Header.Set("X-Purpose-Context", "e2e: payment file check") // TR-14: an account-number read states its purpose
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	return w
@@ -282,6 +287,14 @@ func TestE2E_TokenizationEnforced_RealAccountNumberNeverStored(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &revealed)
 	if revealed.AccountNumber != rawAccountNumber {
 		t.Fatalf("expected the real account number back, got %q", revealed.AccountNumber)
+	}
+	// TR-14: the read is recorded, with its purpose, and never the number.
+	var reads int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM eventing_outbox WHERE event_type = 'com.zoikosuite.treasury.bank-account.sensitive-read'
+		AND convert_from(payload, 'UTF8') LIKE '%payment file check%' AND convert_from(payload, 'UTF8') NOT LIKE '%'||$1||'%'`,
+		rawAccountNumber).Scan(&reads); err != nil || reads != 1 {
+		t.Fatalf("sensitive-read evidence: %v, %d events", err, reads)
 	}
 
 	// 5. Privileged route, UNAUTHORIZED principal (not in vaultServer's

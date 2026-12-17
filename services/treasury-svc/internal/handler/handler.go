@@ -82,6 +82,8 @@ type Store interface {
 	ReactivateBankAccount(ctx context.Context, p domain.ReactivateAccountParams) (*domain.BankAccount, error)
 	CloseBankAccount(ctx context.Context, p domain.CloseAccountParams) (*domain.BankAccount, error)
 	RotateAccountIdentifierToken(ctx context.Context, p domain.RotateAccountTokenParams) (*domain.BankAccount, error)
+	// RecordBankAccountSensitiveRead records one real account number revealed (TR-14).
+	RecordBankAccountSensitiveRead(ctx context.Context, e domain.SensitiveReadEvidence) error
 	GetBankAccountAsOf(ctx context.Context, tenantID, bankAccountID string, asOf time.Time) (*domain.AccountHistoryEntry, error)
 
 	// ZS-CONTROL-001 control populations — see internal/store/control_population.go.

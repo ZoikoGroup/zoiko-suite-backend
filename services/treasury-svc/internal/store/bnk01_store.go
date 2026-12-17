@@ -473,3 +473,28 @@ func (s *PgStore) withRLSGetAccount(ctx context.Context, tenantID, bankAccountID
 	}
 	return &acct, nil
 }
+
+// RecordBankAccountSensitiveRead records that a real account number was
+// revealed (TR-14; BNK-01 NFR "sensitive-data retrieval low volume and
+// separately monitored"; evidence "actor/approver and reason"): a
+// bank_account.sensitive_read event naming the reader, the purpose, the
+// authorization decision and any just-in-time session. The number is never
+// in it. The caller reveals nothing unless this succeeds.
+func (s *PgStore) RecordBankAccountSensitiveRead(ctx context.Context, e domain.SensitiveReadEvidence) error {
+	err := s.withRLS(ctx, e.TenantID, func(tx pgx.Tx) error {
+		return s.enqueueBankAccountEvent(ctx, tx, "sensitive-read", "bank_account.sensitive_read", e.TenantID, e.LegalEntityID, e.BankAccountID, e.PrincipalID, e.CorrelationID, map[string]any{
+			"bank_account_id":       e.BankAccountID,
+			"tenant_id":             e.TenantID,
+			"legal_entity_id":       e.LegalEntityID,
+			"read_by_principal_id":  e.PrincipalID,
+			"purpose":               e.Purpose,
+			"access_decision_id":    e.AccessDecisionID,
+			"privileged_session_id": e.PrivilegedSessionID,
+		})
+	})
+	if err != nil {
+		s.log.Error("pg RecordBankAccountSensitiveRead failed", zap.Error(err))
+		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+	}
+	return nil
+}

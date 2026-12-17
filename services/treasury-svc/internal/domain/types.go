@@ -459,3 +459,55 @@ type ForecastIntervalDetail struct {
 	ExpectedOutflows  Decimal `json:"expected_outflows"`
 	ForecastedBalance Decimal `json:"forecasted_balance"`
 }
+
+// SensitiveReadCheck is what treasury-svc asks authorization-svc before it
+// reveals an account's real number (TR-14; BNK-01 "sensitive identifier
+// access requires purpose + step-up/JIT policy"). The decision is never
+// cached: each read is its own recorded decision.
+type SensitiveReadCheck struct {
+	TenantID      string
+	PrincipalID   string
+	LegalEntityID string
+	ActionType    string
+	BankAccountID string
+	// Purpose is the caller's X-Purpose-Context, required.
+	Purpose string
+	// AuthnAgeSeconds and AssuranceLevel are the gateway's
+	// X-Authn-Age-Seconds and X-Assurance-Level, forwarded as received so
+	// authorization-svc can decide step-up. Empty is an unknown age, which
+	// authorization-svc steps up by default.
+	AuthnAgeSeconds string
+	AssuranceLevel  string
+	// PrivilegedSessionID is an approved just-in-time session
+	// (X-Privileged-Session-Id), for a principal with no standing grant.
+	PrivilegedSessionID string
+	CorrelationID       string
+}
+
+// SensitiveReadDecision is authorization-svc's answer to a
+// SensitiveReadCheck.
+type SensitiveReadDecision struct {
+	Outcome          string // GRANTED, STEP_UP or a denial
+	AccessDecisionID string
+	ReasonCodes      []string
+}
+
+// Sensitive read outcomes from authorization-svc's decision_outcome.
+const (
+	SensitiveReadGranted = "GRANTED"
+	SensitiveReadStepUp  = "STEP_UP"
+)
+
+// SensitiveReadEvidence is the record of one real account number revealed
+// (TR-14; BNK-01 NFR "sensitive-data retrieval low volume and separately
+// monitored"). It never holds the number.
+type SensitiveReadEvidence struct {
+	TenantID            string
+	LegalEntityID       string
+	BankAccountID       string
+	PrincipalID         string
+	Purpose             string
+	AccessDecisionID    string
+	PrivilegedSessionID string
+	CorrelationID       string
+}
