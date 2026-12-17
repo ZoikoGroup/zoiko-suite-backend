@@ -31,6 +31,7 @@ tags:
   - name: applicability
   - name: definitions
   - name: clocks
+  - name: register-feed
   - name: probes
 paths:
   /v1/obligations:
@@ -922,6 +923,158 @@ paths:
         '400': {$ref: '#/components/responses/Problem'}
         '403': {$ref: '#/components/responses/Problem'}
         '503': {$ref: '#/components/responses/Problem'}
+  /v1/register-feed/rules:
+    post:
+      tags: [register-feed]
+      operationId: createRegisterFeedRule
+      summary: Map a register event type to a jurisdiction obligation code (OBLIGATION_DEFINITION_MANAGE on PLATFORM; migration 000019)
+      description: |
+        A rule says which register events (permits, IP, officer appointments, matters) may start an obligation clock and
+        which jurisdiction obligation rule the date is calculated by. No route sends a due date: a due date exists only
+        as the answer of jurisdiction-rules-svc. Answers 503 `register_feed_unavailable` when the feed is not wired.
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateFeedRule'}
+      responses:
+        '201':
+          description: Created
+          headers:
+            Location: {$ref: '#/components/headers/Location'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FeedRule'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '422': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+    get:
+      tags: [register-feed]
+      operationId: listRegisterFeedRules
+      summary: List register-feed rules, active unless include_retired=true (OBLIGATION_DEFINITION_READ on PLATFORM)
+      parameters:
+        - {name: event_type, in: query, schema: {type: string}}
+        - {name: include_retired, in: query, schema: {type: boolean, default: false}}
+      responses:
+        '200':
+          description: Rules
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rules: {type: array, items: {$ref: '#/components/schemas/FeedRule'}}
+                  count: {type: integer}
+        '403': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/register-feed/rules/{rule_id}/retire:
+    parameters: [{name: rule_id, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [register-feed]
+      operationId: retireRegisterFeedRule
+      summary: Retire a rule; the intake rows it produced stay (OBLIGATION_DEFINITION_MANAGE on PLATFORM)
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: {type: string}
+      responses:
+        '200': {description: Retired, content: {application/json: {schema: {$ref: '#/components/schemas/FeedRule'}}}}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/register-feed/intake:
+    get:
+      tags: [register-feed]
+      operationId: listRegisterFeedIntake
+      summary: What became of each register event of one entity (OBLIGATION_READ on the entity)
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string, format: uuid}}
+        - {name: outcome, in: query, schema: {$ref: '#/components/schemas/FeedOutcome'}}
+        - {name: gaps_only, in: query, description: 'true lists only outcomes that are neither CLOCK_STARTED nor SUPERSEDED', schema: {type: boolean, default: false}}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Intake rows
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  intake: {type: array, items: {$ref: '#/components/schemas/FeedIntake'}}
+                  count: {type: integer}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/obligation-calendar/register-feed:
+    get:
+      tags: [register-feed, clocks]
+      operationId: listCalendarRegisterFeedGaps
+      summary: The calendar's gaps - register events that are not deadlines yet, with why, and per-outcome counts (OBLIGATION_READ on the entity)
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string, format: uuid}}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Gaps and outcome counts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  legal_entity_id: {type: string, format: uuid}
+                  gaps: {type: array, items: {$ref: '#/components/schemas/FeedIntake'}}
+                  gap_count: {type: integer}
+                  outcome_counts: {type: object, additionalProperties: {type: integer}}
+                  note: {type: string}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/register-feed:reevaluate:
+    post:
+      tags: [register-feed]
+      operationId: reevaluateRegisterFeed
+      summary: Evaluate the re-evaluable gaps of one entity again, e.g. after a rule or jurisdiction content arrived (OBLIGATION_CLOCK_CREATE on the entity)
+      description: Starts a clock only when jurisdiction-rules-svc now certifies a due date.
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [legal_entity_id]
+              properties:
+                legal_entity_id: {type: string, format: uuid}
+                limit: {type: integer, minimum: 1, maximum: 200, default: 100, description: 'Values outside 1-200 are replaced by 100'}
+      responses:
+        '200':
+          description: Counts of what the pass did
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  examined: {type: integer}
+                  clocks_started: {type: integer}
+                  still_gap: {type: integer}
+                  superseded: {type: integer}
+                  skipped: {type: integer}
+                  failed: {type: integer}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
   /v1/escalation-policies:
     post:
       tags: [clocks]
@@ -1492,3 +1645,67 @@ components:
       properties:
         obligation: {$ref: '#/components/schemas/Obligation'}
         clock: {$ref: '#/components/schemas/Clock'}
+    FeedOutcome:
+      type: string
+      description: CLOCK_STARTED is the only outcome that makes a clock; every other outcome except SUPERSEDED is a gap the calendar shows.
+      enum: [CLOCK_STARTED, NO_MAPPING, NO_JURISDICTION, NO_ANCHOR, BASIS_NOT_AUTHORITATIVE, NO_RULE, RULE_NOT_CERTIFIED, CALCULATION_REFUSED, EVALUATION_REFUSED, SUPERSEDED]
+    CreateFeedRule:
+      type: object
+      required: [source_service, event_type, anchor_path, anchor_kind, rule_obligation_code, obligation_definition_id, clock_class, reason]
+      properties:
+        source_service: {type: string, description: 'for example filing-tracker-svc'}
+        event_type: {type: string, description: 'for example permit.issued'}
+        jurisdiction_code: {type: string, default: '*', description: '"*" matches the jurisdiction the event names'}
+        jurisdiction_path: {type: string}
+        anchor_path: {type: string, description: The field of the event the date comes from}
+        anchor_kind: {type: string, enum: [EVENT_DATE, REGISTRATION_DATE, ANNIVERSARY_DATE, PERIOD_END]}
+        rule_obligation_code: {type: string, description: The code of the jurisdiction obligation rule; not invented here}
+        obligation_definition_id: {type: string, format: uuid, description: An ACTIVE catalogue definition}
+        clock_class: {type: string, enum: [HARD_LEGAL, REGULATORY, CONTRACTUAL, INTERNAL_SLA, ADVISORY]}
+        due_soon_days: {type: [integer, 'null'], minimum: 0, maximum: 366}
+        reason: {type: string}
+    FeedRule:
+      type: object
+      properties:
+        rule_id: {type: string}
+        tenant_id: {type: string}
+        source_service: {type: string}
+        event_type: {type: string}
+        jurisdiction_code: {type: string}
+        jurisdiction_path: {type: string}
+        anchor_path: {type: string}
+        anchor_kind: {type: string, enum: [EVENT_DATE, REGISTRATION_DATE, ANNIVERSARY_DATE, PERIOD_END]}
+        rule_obligation_code: {type: string}
+        obligation_definition_id: {type: string}
+        clock_class: {type: string}
+        due_soon_days: {type: integer}
+        reason: {type: string}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+        retired_at: {type: string, format: date-time}
+        retired_by: {type: string}
+        retire_reason: {type: string}
+    FeedIntake:
+      type: object
+      properties:
+        intake_id: {type: string}
+        tenant_id: {type: string}
+        source_event_id: {type: string}
+        source_service: {type: string}
+        event_type: {type: string}
+        source_object_type: {type: string}
+        source_object_id: {type: string}
+        legal_entity_id: {type: string}
+        jurisdiction_code: {type: string}
+        rule_id: {type: string}
+        anchor_date: {type: string}
+        event_basis: {type: string, description: 'DATE_ONLY is a date calculation by the register itself and never starts a certified clock'}
+        outcome: {$ref: '#/components/schemas/FeedOutcome'}
+        detail: {type: object, additionalProperties: true}
+        calculation_outcome: {type: string}
+        decision_id: {type: string}
+        obligation_id: {type: string}
+        clock_id: {type: string}
+        attempts: {type: integer}
+        first_seen_at: {type: string, format: date-time}
+        evaluated_at: {type: string, format: date-time}
