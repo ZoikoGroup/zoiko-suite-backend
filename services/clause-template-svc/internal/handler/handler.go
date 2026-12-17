@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"strings"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,6 +41,8 @@ type AuthZClient interface {
 
 type Handler struct {
 	store  store.Store
+	// ext serves the LEG-06 completion routes; nil leaves them unregistered.
+	ext store.LibraryExtStore
 	authz  AuthZClient
 	logger *zap.Logger
 }
@@ -268,6 +271,21 @@ func (h *Handler) ApproveClause(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
 		return
 	}
+	// AI-authored language is approved only on a human legal reviewer's explicit confirmation, which the store
+	// records against the approver. The approver is always the authenticated principal.
+	if existing.AuthoredByAI {
+		var body struct {
+			HumanLegalReviewConfirmed bool `json:"human_legal_review_confirmed"`
+		}
+		if r.ContentLength != 0 {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		if !body.HumanLegalReviewConfirmed {
+			writeCoded(w, http.StatusUnprocessableEntity, "human_review_required", domain.ErrHumanReviewRequired.Error()+
+				": send human_legal_review_confirmed=true once a person has reviewed the text")
+			return
+		}
+	}
 
 	c, err := h.store.ApproveClause(auditCtx(r, principalID), id, principalID)
 	if err != nil {
@@ -416,6 +434,12 @@ func (h *Handler) CreateDeviationRule(w http.ResponseWriter, r *http.Request) {
 		RiskClassification: req.RiskClassification,
 		Description:        req.Description,
 		ProposedBy:         principalID,
+	}
+	if v := strings.TrimSpace(req.FallbackText); v != "" {
+		d.FallbackText = &v
+	}
+	if v := strings.TrimSpace(req.ApprovalRequirement); v != "" {
+		d.ApprovalRequirement = &v
 	}
 	if err := h.store.CreateDeviationRule(auditCtx(r, principalID), d); err != nil {
 		h.writeLifecycleErr(w, "failed to create deviation rule", err)
@@ -641,6 +665,20 @@ func (h *Handler) ApproveTemplate(w http.ResponseWriter, r *http.Request) {
 	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionTemplateApprove); err != nil {
 		h.writeAuthzErr(w, err)
 		return
+	}
+
+	// A template whose clauses are not in force cannot be assembled from: refuse to approve it.
+	if h.ext != nil {
+		problems, err := h.ext.TemplateClauseProblems(r.Context(), id, today())
+		if err != nil {
+			h.writeLifecycleErr(w, "failed to check the template's clauses", err)
+			return
+		}
+		if len(problems) > 0 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": domain.ErrTemplateClauses.Error(),
+				"code": "template_clauses_not_in_force", "clauses": problems})
+			return
+		}
 	}
 
 	t, err := h.store.ApproveTemplate(auditCtx(r, principalID), id, principalID)
