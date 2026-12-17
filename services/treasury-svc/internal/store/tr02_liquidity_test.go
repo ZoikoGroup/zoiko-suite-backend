@@ -182,7 +182,9 @@ func TestTR02_WhatReservesAndWhatDoesNot(t *testing.T) {
 	}
 
 	// A newer balance that already shows the completed transfer releases it.
-	fundAccount(t, f.ctx, f.tenantID, f.src, "100", now.Add(time.Minute))
+	// It is dated by the database clock, after the completed transfer and
+	// not in the future (a future-dated balance is never eligible, T7).
+	fundAccount(t, f.ctx, f.tenantID, f.src, "100", dbNow(t))
 	if _, err := f.create("10", false); err != nil {
 		t.Fatalf("the newer balance shows the completed transfer: %v", err)
 	}

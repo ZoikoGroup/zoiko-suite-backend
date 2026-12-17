@@ -121,3 +121,72 @@ func TestTR03_EveryStepThatCommitsCashRefusesAStaleBalance(t *testing.T) {
 		}
 	}
 }
+
+// ZS-TR-CTO-001 T7: a balance dated in the future is never eligible, even a
+// few seconds ahead, and an older fresh balance is not used in its place.
+// It stays refused until a later-observed balance is on file.
+func TestTR03_AFutureDatedBalanceIsNeverEligible(t *testing.T) {
+	for _, ahead := range []time.Duration{5 * time.Second, time.Hour, 400 * 24 * time.Hour} {
+		f := newTR02Fixture(t, "1000") // a fresh balance an hour ago
+		fundAccount(t, f.ctx, f.tenantID, f.src, "1000", dbNow(t).Add(ahead))
+		_, err := f.create("10", false)
+		mustRefuse(t, err, domain.ErrLiquidityUncertain, "a balance dated "+ahead.String()+" ahead")
+		if n := f.transferCount(t); n != 0 {
+			t.Fatalf("a refused create wrote %d transfers", n)
+		}
+	}
+}
+
+// ZS-TR-CTO-001: "use fresh database/authoritative time at final
+// enforcement rather than an indefinitely frozen transaction-start
+// timestamp". The create's transaction starts, then waits on the account's
+// liquidity lock while the balance crosses its expiry. Measured from the
+// transaction start the balance would still be fresh; measured when the
+// check runs it is stale.
+func TestTR03_FreshnessIsMeasuredWhenTheCheckRunsNotWhenTheTransactionBegan(t *testing.T) {
+	f := newTR02Fixture(t, "")
+	ctx := context.Background()
+	fundAccount(t, f.ctx, f.tenantID, f.src, "1000", dbNow(t).Add(-domain.BankBalanceStalenessThreshold+2*time.Second))
+
+	holder, err := testPool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer holder.Release()
+	key := "treasury-liquidity:" + f.tenantID + ":" + f.src
+	if _, err := holder.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, key); err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+	unlocked := false
+	unlock := func() {
+		if !unlocked {
+			unlocked = true
+			_, _ = holder.Exec(ctx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, key)
+		}
+	}
+	defer unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.create("10", false)
+		done <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var waiting int
+		if err := testPool.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).Scan(&waiting); err != nil {
+			t.Fatalf("pg_locks: %v", err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the create never waited on the liquidity lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(3 * time.Second) // the balance expires while the create waits
+	unlock()
+
+	mustRefuse(t, <-done, domain.ErrCashSourceStale, "a balance that expired while the check waited")
+}

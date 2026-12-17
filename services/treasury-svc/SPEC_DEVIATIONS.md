@@ -991,6 +991,37 @@ These BNK-10 rules are met and verified in the code:
   Mutation checks: 5 of 5 caught, including measuring age from arrival
   rather than the statement date.
 
+- **B19. Freshness follows the CTO's recommendation ZS-TR-CTO-001
+  (TR-03 follow-up, 2026-12-17).** The directive answers
+  `docs/architecture/treasury-open-decisions.md` T1 to T7 as
+  recommendations; owner ratification is pending, so the interim 24-hour
+  guard stays. Three gaps in B18 it names, each red first:
+  - **Equality at expiry.** "Eligible only while as_of ≤ now < as_of + cap;
+    equality at expiry blocks." B18 allowed a balance exactly 24 hours old;
+    it is now stale. BNK-08's position staleness (`CashPositionStale`)
+    still uses "older than"; a commitment is the stricter decision.
+  - **A frozen clock.** "Use fresh database/authoritative time at final
+    enforcement rather than an indefinitely frozen transaction-start
+    timestamp." B18 used `now()`, the transaction start, although the check
+    can wait on the account's lock. It now uses `clock_timestamp()`.
+  - **A future-dated balance (T7, a P0 in the directive).** It counted as
+    fresh, and stayed the latest balance. Now any balance dated after the
+    clock refuses with `liquidity_uncertain` ("never authorize on a future
+    observation"), and no older balance is used in its place ("block
+    rather than silently falling back"). The BNK-03 quarantine (beyond 120
+    seconds) and the audit of existing rows are BNK-03 work, not built.
+
+  The rule is `domain.BalanceEligibleForCommitment(asOf, now)`.
+
+  Tests:
+  - `internal/domain/tr03_balance_eligibility_test.go`: one nanosecond
+    either side of expiry and of now, and time zones;
+  - `internal/store/tr03_cash_source_stale_test.go`: a balance 5 seconds, 1
+    hour and 400 days ahead with a fresh older one on file; a create that
+    waits on the lock while its balance expires.
+
+  Mutation checks: 4 of 4 caught.
+
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
 REF-03 rate reads can go to the registry's mTLS listener with this service's own

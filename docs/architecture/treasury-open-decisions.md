@@ -1,6 +1,6 @@
 # Treasury (BNK-08/BNK-09): decisions the specifications leave open
 
-Status: draft for decision, 2026-12-16. Prepared from the treasury-svc build (`services/treasury-svc`), tracker rows
+Status: CTO recommendations received 2026-12-17 (ZS-TR-CTO-001); owner ratification pending. Drafted 2026-12-16. Prepared from the treasury-svc build (`services/treasury-svc`), tracker rows
 TR-02 and TR-03 (`docs/architecture/phase3-financial-engine-tracker.md`).
 
 Each item says what the original specifications settle and what they leave open. It then gives the options and the
@@ -8,6 +8,22 @@ engineering proposal (a proposal, not a decision), what is built today while the
 Nothing here edits the original specifications; if an answer changes them, raise it through their owners.
 
 Reply format: for each item, record the decision, the decider and the date on its "Decision" line.
+
+**Update 2026-12-17:** the CTO directive ZS-TR-CTO-001 (`docs/architecture/ZoikoSuite_Treasury_CTO_Decision_Directive.docx`,
+16 Dec 2026) answers T1 to T7 as recommendations "for named owner ratification; not production approval". Each section
+below now carries the recommendation and its build status. The "Decision" lines stay blank until the named owners
+sign, and no relaxed threshold, new source or payment route is authorised before then. The directive also says to keep
+the current fail-closed guard and that "submission to BNK-06" is not execution or settlement (TR-05).
+
+| # | CTO recommendation (summary) | Ratification pending | Built now |
+|---|---|---|---|
+| T1 | Per-account, per-source-class policy with a hard age cap; 24 h stays only as an interim restrictive guard | Treasury, CFO, SRE | 24 h guard; equality at expiry blocks; age measured when the check runs |
+| T2 | BNK-03 normalises each balance to an observation time in UTC using a certified bank profile; unknown cutoff or time zone is not authoritative | Treasury, Accounting | nothing (BNK-03 change) |
+| T3 | Versioned bank-reporting and payment-rail calendars; age does not pause for weekends or holidays | Treasury, Operations, SRE | nothing; the 24 h guard does not pause |
+| T4 | Target: one shared liquidity control for every outbound commitment, staged from BNK-09 | Treasury, CFO, AP, Payroll, Tax, Banking | BNK-09 only |
+| T5 | No override of any kind | Treasury, CFO, Security, Compliance | no override |
+| T6 | camt.052 and bank balance APIs as future sources; conservative effective available cash; held → dispatching → submitted → settled | Treasury, SRE, Banking, Accounting | nothing beyond TR-02's reservation |
+| T7 | Quarantine in BNK-03 (beyond 120 s); treasury never authorises on a future observation, no fallback | Treasury, Accounting, SRE | treasury refusal built (B19); BNK-03 quarantine not built |
 
 | # | Decision | Decider (ZS-SVC-E-001 §16) | Blocks |
 |---|---|---|---|
@@ -46,8 +62,10 @@ So a treasury transfer must not be decided on a stale balance. TR-03 builds that
 - The refusal applies at every step that commits cash: create (except a draft), submit for approval, resubmit after a
   return, and the recheck just before the payment is sent to BNK-06. Once sent, nothing is rechecked; the money has
   moved.
-- Age is the database clock at the start of the transaction minus the balance's as-of time, which is the statement's
-  `statement_date` as BNK-03 accepted it.
+- Age is the database clock at the moment of the check (`clock_timestamp()`, not the transaction start; the check can
+  wait on the account's lock) minus the balance's as-of time, which is the statement's `statement_date` as BNK-03
+  accepted it. A balance exactly the threshold old is stale (B19).
+- A balance dated after now is never eligible: `liquidity_uncertain`, with no fallback to an older balance (B19).
 - There is no override and no switch to turn the check off.
 
 What is not settled is listed below. ZS-SVC-E-001 §16 (Controlled Pre-Production Decisions) names it: "Cash position
@@ -81,6 +99,18 @@ optional per-account override and evidence of who approved it, read at decision 
 **Needs from the decider.** The value or values, the scope (tenant, entity, account, currency) and who may change them
 (maker-checker?).
 
+**CTO recommendation (ZS-TR-CTO-001, 16 Dec 2026).** Option (c) strengthened by (d): a per-account, per-source-class
+cadence and delivery deadline, bounded by an independent hard age cap. Proposed pilot caps: live/on-demand balance 5
+minutes; scheduled intraday 75 minutes; daily closing statement 36 hours with no weekend extension; weekly, monthly or
+unclassified feeds are not eligible to authorise a payment. Policy lookup tenant → entity → account → source
+class/currency; missing or ambiguous policy denies; no caller-supplied thresholds; maker-checker on policy changes.
+Eligible only while `as_of ≤ now < min(as_of + cap, next expected delivery + grace)`; equality at expiry blocks. Keep
+the 24-hour value only as an interim restrictive guard.
+
+**Build status (2026-12-17).** The interim 24-hour guard is kept. Equality at expiry now blocks, and age is measured
+with the database clock at the moment of the check (B19). The policy store, source classes and delivery deadlines are
+not built; they wait on ratification.
+
 Decision: ____________  Decided by: ____________  Date: ______
 
 ---
@@ -110,6 +140,15 @@ date-only statement (the bank's or the account's) is also unstated.
 **Engineering proposal.** (b). It belongs to "Accepted statement formats and statement cadence — Treasury/Accounting
 approval" (§16), and it changes BNK-03, not treasury.
 
+**CTO recommendation.** Option (b), by bank profile rather than a universal 00:00 or 23:59. BNK-03 keeps the raw
+values and adds a versioned canonical `balance_as_of_utc`, its precision, the bank business date and the cutoff profile.
+MT940 date-only balances use the bank-confirmed closing cutoff in the account's reporting time zone; camt uses the
+balance observation time, not the message creation time. An unknown cutoff or time zone is non-authoritative. Age is
+measured from the observation, never receipt or acceptance. Existing `statement_date` values are not reinterpreted
+silently; backfill only from original evidence.
+
+**Build status.** Not built; a BNK-03 change. treasury-svc already measures from `statement_date`, never arrival.
+
 Decision: ____________  Decided by: ____________  Date: ______
 
 ---
@@ -128,6 +167,13 @@ bank's calendar. Or give each account its own threshold by cadence (T1 (c)).
 thresholds (T1 (c)).
 
 **Needs from the decider.** Is moving cash outside business days in scope? Which calendar source is authoritative?
+
+**CTO recommendation.** Versioned bank-reporting calendars for expected deliveries, separate payment-rail calendars
+for execution, kept by Operations. Elapsed age does not pause over weekends or holidays: a Friday 18:00 balance with a
+36-hour cap stops payments on Sunday 06:00. Weekend payments only on explicitly enabled 24/7 rails with fresh evidence.
+Missing, expired or conflicting calendars block the affected execution path.
+
+**Build status.** No calendars. The 24-hour guard does not pause, which matches the recommendation.
 
 Decision: ____________  Decided by: ____________  Date: ______
 
@@ -154,6 +200,15 @@ Effective cash (`/effective-cash`) already returns 503 on a stale balance.
 
 **Engineering proposal.** (a) now. Decide on (b) with the AP and Payroll owners; it is a contract between services.
 
+**CTO recommendation.** Option (b) as the target, staged from (a). Every outbound commitment uses a common
+authoritative liquidity control; no warn-only path. BNK-09: drafts allowed, commitment points and dispatch gated.
+AP-09, payroll and tax: drafts, calculations and statutory reports stay available; funding commitment and payment
+release are blocked when uncertain, with batch reservations per payer account and currency. BNK-08 keeps its
+publication refusal and 503. BNK-10 stays read-only analysis.
+
+**Build status.** BNK-09 only (TR-02, TR-03). The shared reserve/revalidate/release contract for AP, payroll and tax
+is not built.
+
 Decision: ____________  Decided by: ____________  Date: ______
 
 ---
@@ -175,6 +230,13 @@ and break-glass patterns that could support one, but adding an override is a con
 **Engineering proposal.** (a) until owners approve (b) or (c). If either is approved, the exception is recorded on the
 transfer and is visible in BNK-08 freshness.
 
+**CTO recommendation.** Option (a). No role, break-glass entitlement, feature flag or manual override may authorise
+a payment on stale or uncertain balance evidence. Recovery is a bank balance refresh or re-ingestion, through the
+Treasury/Operations incident process. A manual balance source (c) may come later only as a separately approved source
+with bank-authenticated evidence and maker-checker; a screenshot alone is not enough.
+
+**Build status.** As recommended: no override exists.
+
 Decision: ____________  Decided by: ____________  Date: ______
 
 ---
@@ -189,18 +251,36 @@ statements. They would also change what "fresh" means.
 **Engineering proposal.** Out of scope for TR-03. Decide whether intraday reports are a balance source (Treasury) and
 the freshness SLO for them (SRE). TR-04 (the stale event when a position ages) waits on T1 and T2 for its threshold.
 
+**CTO recommendation.** Accept bank-qualified camt.052 and authenticated balance APIs as future source classes;
+BNK-07 settlement events update exposure, not freshness. Store booked, available, restricted and projected cash
+separately. Authorisation capacity = qualified available balance − active reservations − dispatched debits not yet in
+that balance − required buffers; anything uncertain denies. Reserve atomically under one account-level lock. Model
+held → dispatching → submitted/accepted → settled; submission is not settlement. TR-04 proceeds after T1 and T2 are
+ratified.
+
+**Build status.** TR-02 reserves atomically under an account lock and counts transfers in flight. Source classes,
+balance types, buffers and the dispatch states are not built.
+
 Decision: ____________  Decided by: ____________  Date: ______
 
 ---
 
 ## T7. A statement dated in the future
 
-**What is built.** None of this is validated today. A balance whose `statement_date` is later than now counts as fresh.
-It also stays the account's latest balance, because balances are ordered by statement date, until a statement dated
-even later arrives.
+**What was built when this was asked.** Nothing validated it. A balance whose `statement_date` is later than now
+counted as fresh. It also stayed the account's latest balance, because balances are ordered by statement date, until a
+statement dated even later arrived.
 
 **Engineering proposal.** BNK-03 refuses a statement dated more than a small clock tolerance into the future (a BNK-03
 change). Treasury would also refuse to decide on one (`liquidity_uncertain`). Accounting to confirm there is no
 legitimate forward-dated statement.
+
+**CTO recommendation.** A P0 defect. BNK-03 quarantines a balance observed more than 120 seconds in the future and
+alerts. Treasury independently never authorises on a future observation: `liquidity_uncertain`, and no silent fallback
+to an older balance. Existing records are audited and quarantined without deletion, positions rebuilt, and unsent
+grants that depended on them invalidated.
+
+**Build status (2026-12-17).** The treasury refusal is built (B19): any balance dated after the database clock refuses
+the transfer, with no fallback. The BNK-03 quarantine and the audit of existing records are not built.
 
 Decision: ____________  Decided by: ____________  Date: ______
