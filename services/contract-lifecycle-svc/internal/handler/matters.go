@@ -41,10 +41,18 @@ type MatterHandler struct {
 	ms    store.MatterStore
 	holds HoldRegistry
 	now   func() time.Time
+	// closeBlockers is what refuses a closure; see domain.CloseBlockers.
+	closeBlockers domain.CloseBlockers
 }
 
 func NewMatterHandler(h *Handler, ms store.MatterStore, holds HoldRegistry) *MatterHandler {
-	return &MatterHandler{Handler: h, ms: ms, holds: holds, now: time.Now}
+	return &MatterHandler{Handler: h, ms: ms, holds: holds, now: time.Now, closeBlockers: domain.DefaultCloseBlockers()}
+}
+
+// WithCloseBlockers sets what refuses the closing of a matter.
+func (m *MatterHandler) WithCloseBlockers(b domain.CloseBlockers) *MatterHandler {
+	m.closeBlockers = b
+	return m
 }
 
 func (m *MatterHandler) today() string { return m.now().UTC().Format("2006-01-02") }
@@ -81,9 +89,11 @@ func (m *MatterHandler) writeMatterErr(w http.ResponseWriter, what string, err e
 		writeError(w, http.StatusNotFound, "legal matter not found")
 	case errors.Is(err, domain.ErrDeadlineNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, domain.ErrMatterAccessNotFound):
+	case errors.Is(err, domain.ErrMatterAccessNotFound), errors.Is(err, domain.ErrMatterPartyNotFound),
+		errors.Is(err, domain.ErrWorkstreamNotFound), errors.Is(err, domain.ErrSpendLinkNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, domain.ErrMatterWrongStatus), errors.Is(err, domain.ErrDeadlineCompleted), errors.Is(err, domain.ErrMatterChanged), errors.Is(err, domain.ErrMatterAccessRevoked):
+	case errors.Is(err, domain.ErrMatterWrongStatus), errors.Is(err, domain.ErrDeadlineCompleted), errors.Is(err, domain.ErrMatterChanged), errors.Is(err, domain.ErrMatterAccessRevoked),
+		errors.Is(err, domain.ErrMatterPartyEnded), errors.Is(err, domain.ErrWorkstreamStep), errors.Is(err, domain.ErrSpendLinkEnded):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, domain.ErrMatterCloseBlocked):
 		writeCoded(w, http.StatusUnprocessableEntity, "close_blocked", err.Error())
@@ -123,8 +133,9 @@ func (m *MatterHandler) access(w http.ResponseWriter, r *http.Request, principal
 			}
 			return nil, false
 		}
-		// A VIEW grant lets a principal read a restricted matter and nothing more.
-		if edit && mt.PrivilegeClass.Restricted() && !mt.CanEdit(principalID, counsel, m.today(), grants...) {
+		// A VIEW grant lets a principal read and nothing more. That holds for a restricted matter and for the
+		// parts of a STANDARD matter that are open only to the list (strict).
+		if edit && !mt.CanEdit(principalID, counsel, m.today(), grants...) {
 			writeError(w, http.StatusForbidden, domain.ErrMatterViewOnly.Error())
 			return nil, false
 		}
@@ -539,7 +550,8 @@ func (m *MatterHandler) Settle(w http.ResponseWriter, r *http.Request) {
 }
 
 // Close refuses while any hold requested for the matter is still pending, a draft or active, and fails closed
-// when a hold's status cannot be read. It never touches a hold.
+// when a hold's status cannot be read. It never touches a hold, and no setting relaxes that. The refusal on open
+// deadlines is the default; LEGAL_MATTER_CLOSE_BLOCKERS configures it and the workstream check.
 func (m *MatterHandler) Close(w http.ResponseWriter, r *http.Request) {
 	var req domain.CloseMatterRequest
 	if !decode(w, r, &req) {
@@ -580,7 +592,7 @@ func (m *MatterHandler) Close(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	got, err := m.ms.CloseMatter(r.Context(), mt.MatterID, req, len(reqs), auditOf(r, principalID))
+	got, err := m.ms.CloseMatter(store.WithCloseBlockers(r.Context(), m.closeBlockers), mt.MatterID, req, len(reqs), auditOf(r, principalID))
 	if err != nil {
 		m.writeMatterErr(w, "failed to close legal matter", err)
 		return

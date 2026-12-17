@@ -149,9 +149,11 @@ func main() {
 
 	handler.RegisterRoutes(r, h)
 	handler.RegisterLifecycleExtRoutes(r, h)
-	matterH := handler.NewMatterHandler(h, pgStore, retention.NewClient(cfg.RetentionRegistryURL))
+	matterH := handler.NewMatterHandler(h, pgStore, retention.NewClient(cfg.RetentionRegistryURL)).
+		WithCloseBlockers(cfg.MatterCloseBlockers)
 	handler.RegisterMatterRoutes(r, matterH)
 	handler.RegisterMatterStateRoutes(r, handler.NewMatterStateHandler(matterH, pgStore))
+	handler.RegisterMatterWorkRoutes(r, handler.NewMatterWorkHandler(matterH, pgStore))
 	ipH := handler.NewIPHandler(h, pgStore)
 	handler.RegisterIPRoutes(r, ipH)
 	handler.RegisterIPLeadRoutes(r, handler.NewIPLeadHandler(h, pgStore))

@@ -39,7 +39,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	_, filename, _, _ := runtime.Caller(0)
 	base := filepath.Dir(filename)
 
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS contract_clauses, contract_reviews, contract_review_policies, contract_novations, contract_parties, contract_approval_trail, ip_encumbrances, ip_asset_territories, ip_asset_classes, ip_ownership, ip_lead_profiles, legal_matter_access, ip_asset_fees, ip_events, ip_evidence, ip_licences, ip_asset_deadlines, ip_assets, legal_matter_events, legal_matter_hold_requests, legal_matter_evidence, legal_matter_deadlines, legal_matter_issues, legal_matter_counsel, legal_matters, contract_variations, contract_deviations, contract_versions, contracts, outbox_events, idempotency_keys CASCADE;`)
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS legal_matter_workstream_history, legal_matter_workstream_notes, legal_matter_workstreams, legal_matter_spend_links, legal_matter_parties, contract_clauses, contract_reviews, contract_review_policies, contract_novations, contract_parties, contract_approval_trail, ip_encumbrances, ip_asset_territories, ip_asset_classes, ip_ownership, ip_lead_profiles, legal_matter_access, ip_asset_fees, ip_events, ip_evidence, ip_licences, ip_asset_deadlines, ip_assets, legal_matter_events, legal_matter_hold_requests, legal_matter_evidence, legal_matter_deadlines, legal_matter_issues, legal_matter_counsel, legal_matters, contract_variations, contract_deviations, contract_versions, contracts, outbox_events, idempotency_keys CASCADE;`)
 
 	// Every forward migration, in order — the same set init-db.sh applies.
 	ups, err := filepath.Glob(filepath.Join(base, "../../deployments/migrations", "*.up.sql"))

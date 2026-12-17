@@ -720,8 +720,19 @@ func (s *PgStore) CloseMatter(ctx context.Context, matterID string, req domain.C
 	if holds != expectedHoldRequests {
 		return nil, domain.ErrMatterChanged
 	}
-	if open > 0 {
+	blockers := closeBlockers(ctx)
+	if open > 0 && blockers.Deadlines {
 		return nil, fmt.Errorf("%w: %d deadline(s) are still open", domain.ErrMatterCloseBlocked, open)
+	}
+	if blockers.Workstreams {
+		var unfinished int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM legal_matter_workstreams WHERE matter_id = $1 AND tenant_id = $2
+			AND status NOT IN ('COMPLETED','ABANDONED')`, matterID, m.TenantID).Scan(&unfinished); err != nil {
+			return nil, err
+		}
+		if unfinished > 0 {
+			return nil, fmt.Errorf("%w: %d workstream(s) are unfinished", domain.ErrMatterCloseBlocked, unfinished)
+		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE legal_matters SET status = 'CLOSED', closed_by = $3, closed_at = now(), close_basis = $4,
 		hold_reason = NULL, held_by = NULL, held_at = NULL, resume_status = NULL, updated_at = now() WHERE matter_id = $1 AND tenant_id = $2`, matterID, m.TenantID, a.ActorID, req.CloseBasis); err != nil {

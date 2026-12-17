@@ -164,6 +164,21 @@ func TestMatter_EvidenceNeedsTheListEvenWhenStandard(t *testing.T) {
 	}
 }
 
+// A VIEW grant opens the evidence of a STANDARD matter for reading, and never for linking more.
+func TestMatter_ViewGrantCannotLinkEvidence(t *testing.T) {
+	m := privileged()
+	m.PrivilegeClass = domain.PrivilegeStandard
+	fs := &fakeMatterStore{grants: []domain.AccessGrant{{PrincipalID: "auditor", Role: domain.AccessView, AccessFrom: "2000-01-01"}}}
+	h := matterRig(m, fs, nil, nil)
+	if w := call(h, "auditor", http.MethodGet, "/v1/legal-matters/mtr-1/evidence", nil); w.Code != http.StatusOK {
+		t.Errorf("evidence read with a VIEW grant: %d", w.Code)
+	}
+	body := domain.AddEvidenceRequest{DocumentRef: "doc-1", Description: "Letter"}
+	if w := call(h, "auditor", http.MethodPost, "/v1/legal-matters/mtr-1/evidence", body); w.Code != http.StatusForbidden {
+		t.Errorf("evidence write with a VIEW grant: %d %s, want 403", w.Code, w.Body)
+	}
+}
+
 func TestMatter_CloseChecksHoldsLive(t *testing.T) {
 	reqs := []domain.HoldRequest{{RequestID: "r1", Status: "CREATED", HoldID: "h1"}, {RequestID: "r2", Status: "FAILED"}}
 	cases := []struct {

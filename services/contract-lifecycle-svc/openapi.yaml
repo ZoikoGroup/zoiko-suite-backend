@@ -68,6 +68,8 @@ tags:
     description: IP priority, ownership, classes, territories and encumbrances
   - name: ip-lead-profiles
     description: Per-jurisdiction renewal lead time profiles
+  - name: matter-work
+    description: LEG-09 parties, strategy workstreams and legal spend links
   - name: legal-matters
     description: Legal matter register (LEG-09)
   - name: matter-access
@@ -1987,7 +1989,8 @@ paths:
       summary: Close the matter (-> CLOSED)
       description: |
         422 `close_blocked` while a deadline is open or a hold request is pending or its hold is neither
-        RELEASED nor VOIDED; 503 `hold_status_unknown` when a hold's status could not be read; 409 when a hold
+        RELEASED nor VOIDED. That is the default: LEGAL_MATTER_CLOSE_BLOCKERS lists what blocks (deadlines,
+        workstreams, or none; an outstanding hold always blocks); 503 `hold_status_unknown` when a hold's status could not be read; 409 when a hold
         request appeared while the closure was checked (retry).
       x-required-action: LEGAL_MATTER_CLOSE
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
@@ -2193,6 +2196,162 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/parties:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [matter-work]
+      operationId: addMatterParty
+      summary: Add a party reference (identity UNVERIFIED)
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AddMatterPartyRequest'}}}}
+      responses:
+        '201': {description: Done, content: {application/json: {schema: {$ref: '#/components/schemas/MatterParty'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [matter-work]
+      operationId: listMatterParties
+      summary: Parties of the matter, ended ones included
+      x-required-action: LEGAL_MATTER_READ
+      responses:
+        '200': {description: Done, content: {application/json: {schema: {type: object, properties: {parties: {type: array, items: {$ref: '#/components/schemas/MatterParty'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/parties/{party_id}/end:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}, {$ref: '#/components/parameters/PartyID'}]
+    post:
+      tags: [matter-work]
+      operationId: endMatterParty
+      summary: End a party, recording why (409 once ended)
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/EndMatterPartyRequest'}}}}
+      responses:
+        '200': {description: Done, content: {application/json: {schema: {$ref: '#/components/schemas/MatterParty'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/workstreams:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [matter-work]
+      operationId: addMatterWorkstream
+      summary: Add a strategy workstream (PLANNED)
+      description: 'Restricted: only the matter access list may read or write it, whatever the privilege class, and a VIEW grant cannot write (403; 404 for a restricted matter off the list).'
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AddWorkstreamRequest'}}}}
+      responses:
+        '201': {description: Done, content: {application/json: {schema: {$ref: '#/components/schemas/Workstream'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [matter-work]
+      operationId: listMatterWorkstreams
+      summary: Workstreams with their notes and status history
+      description: 'Restricted: only the matter access list may read or write it, whatever the privilege class, and a VIEW grant cannot write (403; 404 for a restricted matter off the list).'
+      x-required-action: LEGAL_MATTER_READ
+      responses:
+        '200': {description: Done, content: {application/json: {schema: {type: object, properties: {workstreams: {type: array, items: {$ref: '#/components/schemas/Workstream'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/workstreams/{workstream_id}/status:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}, {$ref: '#/components/parameters/WorkstreamID'}]
+    post:
+      tags: [matter-work]
+      operationId: changeMatterWorkstreamStatus
+      summary: Move a workstream (409 for a step it does not allow)
+      description: 'Restricted: only the matter access list may read or write it, whatever the privilege class, and a VIEW grant cannot write (403; 404 for a restricted matter off the list).'
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/WorkstreamStatusRequest'}}}}
+      responses:
+        '200': {description: Done, content: {application/json: {schema: {$ref: '#/components/schemas/Workstream'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/workstreams/{workstream_id}/notes:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}, {$ref: '#/components/parameters/WorkstreamID'}]
+    post:
+      tags: [matter-work]
+      operationId: addMatterWorkstreamNote
+      summary: Add a note to a workstream
+      description: 'Restricted: only the matter access list may read or write it, whatever the privilege class, and a VIEW grant cannot write (403; 404 for a restricted matter off the list).'
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/WorkstreamNoteRequest'}}}}
+      responses:
+        '201': {description: Done, content: {application/json: {schema: {$ref: '#/components/schemas/Workstream'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/spend-links:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [matter-work]
+      operationId: addMatterSpendLink
+      summary: Link a budget, purchase order or AP invoice (NOT_CHECKED; nothing is approved)
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AddSpendLinkRequest'}}}}
+      responses:
+        '201': {description: Done, content: {application/json: {schema: {$ref: '#/components/schemas/SpendLink'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [matter-work]
+      operationId: listMatterSpendLinks
+      summary: Spend links of the matter, ended ones included
+      x-required-action: LEGAL_MATTER_READ
+      responses:
+        '200': {description: Done, content: {application/json: {schema: {type: object, properties: {spend_links: {type: array, items: {$ref: '#/components/schemas/SpendLink'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/spend-links/{link_id}/end:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}, {$ref: '#/components/parameters/LinkID'}]
+    post:
+      tags: [matter-work]
+      operationId: endMatterSpendLink
+      summary: End a spend link, recording why (409 once ended)
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatterEndReason'}}}}
+      responses:
+        '200': {description: Done, content: {application/json: {schema: {$ref: '#/components/schemas/SpendLink'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
 components:
   securitySchemes:
     identityEnvelope:
@@ -2222,6 +2381,7 @@ components:
     EncumbranceID: {name: encumbrance_id, in: path, required: true, schema: {type: string}}
     MatterID: {name: id, in: path, required: true, schema: {type: string}}
     AccessID: {name: access_id, in: path, required: true, schema: {type: string}}
+    WorkstreamID: {name: workstream_id, in: path, required: true, schema: {type: string}}
     Limit: {name: limit, in: query, schema: {type: integer, minimum: 0}}
     Offset: {name: offset, in: query, schema: {type: integer, minimum: 0}}
     PolicyLegalEntityQuery: {name: legal_entity_id, in: query, required: true, description: The entity the CONTRACT_REVIEW_POLICY_MANAGE permission is checked on, schema: {type: string}}
@@ -2296,6 +2456,98 @@ components:
       description: authorization-svc, the governance decision log or another fail-closed dependency is unreachable
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
   schemas:
+    AddMatterPartyRequest:
+      type: object
+      required: [party_type, role, display_name]
+      properties:
+        party_type: {type: string, enum: [ORGANISATION, INDIVIDUAL]}
+        role: {type: string, enum: [CLIENT, COUNTERPARTY, CLAIMANT, DEFENDANT, RESPONDENT, APPLICANT, REGULATOR, WITNESS, THIRD_PARTY, OTHER]}
+        display_name: {type: string, maxLength: 200}
+        party_ref: {type: string}
+    EndMatterPartyRequest:
+      type: object
+      required: [reason]
+      properties:
+        ended_on: {type: string, format: date}
+        reason: {type: string}
+    MatterParty:
+      type: object
+      properties:
+        party_id: {type: string}
+        matter_id: {type: string}
+        party_type: {type: string, enum: [ORGANISATION, INDIVIDUAL]}
+        role: {type: string, enum: [CLIENT, COUNTERPARTY, CLAIMANT, DEFENDANT, RESPONDENT, APPLICANT, REGULATOR, WITNESS, THIRD_PARTY, OTHER]}
+        display_name: {type: string}
+        party_ref: {type: string}
+        identity_verification: {type: string, enum: [UNVERIFIED]}
+        added_by: {type: string}
+        added_at: {type: string, format: date-time}
+        ended_on: {type: string, format: date}
+        ended_by: {type: string}
+        ended_at: {type: string, format: date-time}
+        end_reason: {type: string}
+    AddWorkstreamRequest:
+      type: object
+      required: [title, owner_principal_id]
+      properties:
+        title: {type: string, maxLength: 200}
+        strategy: {type: string}
+        owner_principal_id: {type: string}
+    WorkstreamStatusRequest:
+      type: object
+      required: [status, reason]
+      properties:
+        status: {type: string, enum: [ACTIVE, BLOCKED, COMPLETED, ABANDONED]}
+        reason: {type: string}
+    WorkstreamNoteRequest:
+      type: object
+      required: [body]
+      properties:
+        body: {type: string}
+    Workstream:
+      type: object
+      properties:
+        workstream_id: {type: string}
+        matter_id: {type: string}
+        title: {type: string}
+        strategy: {type: string}
+        owner_principal_id: {type: string}
+        status: {type: string, enum: [PLANNED, ACTIVE, BLOCKED, COMPLETED, ABANDONED]}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        notes: {type: array, items: {type: object, properties: {note_id: {type: string}, body: {type: string}, added_by: {type: string}, added_at: {type: string, format: date-time}}}}
+        history: {type: array, items: {type: object, properties: {from_status: {type: string}, to_status: {type: string}, reason: {type: string}, changed_by: {type: string}, changed_at: {type: string, format: date-time}}}}
+    AddSpendLinkRequest:
+      type: object
+      required: [kind, reference, amount, currency]
+      properties:
+        kind: {type: string, enum: [BUDGET, PURCHASE_ORDER, AP_INVOICE]}
+        reference: {type: string}
+        amount: {type: string, description: 'Positive, at most two decimal places'}
+        currency: {type: string, description: Three-letter code}
+        description: {type: string}
+    MatterEndReason:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+    SpendLink:
+      type: object
+      properties:
+        link_id: {type: string}
+        matter_id: {type: string}
+        kind: {type: string, enum: [BUDGET, PURCHASE_ORDER, AP_INVOICE]}
+        reference: {type: string}
+        amount: {type: string}
+        currency: {type: string}
+        description: {type: string}
+        verification: {type: string, enum: [NOT_CHECKED]}
+        added_by: {type: string}
+        added_at: {type: string, format: date-time}
+        ended_by: {type: string}
+        ended_at: {type: string, format: date-time}
+        end_reason: {type: string}
     Error:
       type: object
       required: [error]

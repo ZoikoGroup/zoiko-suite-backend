@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"os"
+
+	"zoiko.io/contract-lifecycle-svc/internal/domain"
 )
 
 type Config struct {
@@ -59,6 +61,10 @@ type Config struct {
 	// CONTRACT_REQUIRE_COMPLETED_SIGNATURE=true once a provider is live.
 	RequireApprovedVariation  bool
 	RequireCompletedSignature bool
+
+	// MatterCloseBlockers is what refuses closing a legal matter: LEGAL_MATTER_CLOSE_BLOCKERS, a list of
+	// deadlines, holds, workstreams, or none. Unset keeps deadlines; holds always block.
+	MatterCloseBlockers domain.CloseBlockers
 }
 
 func Load() (*Config, error) {
@@ -70,7 +76,12 @@ func Load() (*Config, error) {
 	if dbURL == "" {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
+	closeBlockers, err := domain.ParseCloseBlockers(os.Getenv("LEGAL_MATTER_CLOSE_BLOCKERS"))
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
+		MatterCloseBlockers: closeBlockers,
 		Port:                 port,
 		DatabaseURL:          dbURL,
 		KafkaBrokers:         getEnvOrDefault("KAFKA_BROKERS", "kafka:9092"),
