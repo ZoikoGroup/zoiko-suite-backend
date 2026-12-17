@@ -184,6 +184,12 @@ func (s *PgStore) RecordAuthFailure(
 	lockDuration time.Duration,
 ) (locked bool, attempts int, err error) {
 	now := time.Now().UTC()
+	// A zero (or negative) duration is a lock with no end: only an
+	// administrator lifts it (UnlockPasswordCredential).
+	lockUntil := now.Add(lockDuration)
+	if lockDuration <= 0 {
+		lockUntil = domain.LockedUntilUnlocked
+	}
 	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		// A lock whose window has already passed is treated as absent, so the
 		// counter restarts from this attempt rather than resuming a run the
@@ -223,7 +229,7 @@ func (s *PgStore) RecordAuthFailure(
 			FROM computed
 			WHERE c.credential_id = computed.credential_id AND c.tenant_id = $5
 			RETURNING c.failed_attempt_count, (c.locked_until IS NOT NULL)
-		`, now, maxAttempts, now.Add(lockDuration), credentialID, tenantID)
+		`, now, maxAttempts, lockUntil, credentialID, tenantID)
 
 		if scanErr := row.Scan(&attempts, &locked); scanErr != nil {
 			return fmt.Errorf("record failed attempt: %w", scanErr)
@@ -256,6 +262,36 @@ func (s *PgStore) RecordAuthDenied(
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		return s.appendDecision(ctx, tx, principalID, tenantID, "AUTHENTICATE", "DENIED", basis, correlationID, now)
 	})
+}
+
+// UnlockPasswordCredential lifts a live lock on principalID's ACTIVE password
+// and clears its failure count, appending the decision (PASSWORD_UNLOCK,
+// ALLOWED, basis) in the same transaction. It reports false, and writes
+// nothing, when the password was not locked.
+func (s *PgStore) UnlockPasswordCredential(
+	ctx context.Context,
+	principalID, tenantID, basis, correlationID string,
+) (bool, error) {
+	now := time.Now().UTC()
+	unlocked := false
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE principal_credentials
+			SET failed_attempt_count = 0, locked_until = NULL, updated_at = $1
+			WHERE principal_id = $2 AND tenant_id = $3
+			  AND credential_type = $4 AND status = 'ACTIVE'
+			  AND locked_until IS NOT NULL AND locked_until > $1
+		`, now, principalID, tenantID, domain.CredentialTypePassword)
+		if err != nil {
+			return fmt.Errorf("unlock password: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return nil
+		}
+		unlocked = true
+		return s.appendDecision(ctx, tx, principalID, tenantID, "PASSWORD_UNLOCK", "ALLOWED", basis, correlationID, now)
+	})
+	return unlocked, err
 }
 
 // UpsertPasswordCredential sets a principal's password, retiring any existing

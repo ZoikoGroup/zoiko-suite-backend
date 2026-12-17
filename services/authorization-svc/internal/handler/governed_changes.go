@@ -139,6 +139,15 @@ func (h *Handler) resolveSessions(ctx context.Context, in evalContext) (requestS
 			out.breakGlass = bg
 		}
 	}
+	if in.SupportSessionID == "" && in.SupportContextID != "" {
+		ss, err := h.findSupportSessionByGrant(ctx, in.SupportContextID, in.TenantID)
+		if err != nil && !errors.Is(err, domain.ErrSupportSessionNotFound) {
+			return out, fmt.Errorf("support session lookup by grant: %w", err)
+		}
+		if err == nil && ss != nil && ss.SupportOperatorID == in.PrincipalID && ss.Status == domain.SupportSessionStatusActive && now.Before(ss.ExpiresAt) {
+			out.support = ss
+		}
+	}
 	if in.SupportSessionID != "" {
 		ss, err := h.store.FindSupportSessionByID(ctx, in.SupportSessionID, in.TenantID)
 		if err != nil && !errors.Is(err, domain.ErrSupportSessionNotFound) {
@@ -149,6 +158,20 @@ func (h *Handler) resolveSessions(ctx context.Context, in evalContext) (requestS
 		}
 	}
 	return out, nil
+}
+
+// supportGrantFinder is the optional store capability behind support_context_id
+// (000049); a store without it knows no grant-made sessions.
+type supportGrantFinder interface {
+	FindSupportSessionByContextID(ctx context.Context, supportContextID, tenantID string) (*domain.SupportSession, error)
+}
+
+func (h *Handler) findSupportSessionByGrant(ctx context.Context, supportContextID, tenantID string) (*domain.SupportSession, error) {
+	f, ok := h.store.(supportGrantFinder)
+	if !ok {
+		return nil, domain.ErrSupportSessionNotFound
+	}
+	return f.FindSupportSessionByContextID(ctx, supportContextID, tenantID)
 }
 
 // tagSessionEvidence names the session on the decision. Break-glass ranks

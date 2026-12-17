@@ -8,6 +8,8 @@ import (
 	"time"
 
 	idenv "zoiko.io/identity-envelope"
+
+	"zoiko.io/gateway-auth-svc/internal/breaker"
 )
 
 var (
@@ -19,6 +21,10 @@ type Client struct {
 	baseURL  string
 	http     *http.Client
 	exchanger *idenv.Exchanger
+	// brk skips commercial-account-svc while it is not answering: the lookup
+	// is best-effort, so an outage must cost no request the 2 s timeout
+	// (03 §17.7). The headers are omitted then, as on any failed lookup.
+	brk *breaker.Breaker
 }
 
 type CommercialAccount struct {
@@ -42,7 +48,35 @@ func New(baseURL string) *Client {
 	return &Client{
 		baseURL: baseURL,
 		http:    &http.Client{Timeout: 2 * time.Second},
+		brk:     breaker.New(3, 30*time.Second),
 	}
+}
+
+// WithBreaker sets the breaker's threshold and cooldown
+// (GATEWAY_DEPENDENCY_BREAKER_*).
+func (c *Client) WithBreaker(failures int, cooldown time.Duration) *Client {
+	if c != nil {
+		c.brk = breaker.New(failures, cooldown)
+	}
+	return c
+}
+
+// Breaker is the client's circuit breaker (nil when the lookup is off).
+func (c *Client) Breaker() *breaker.Breaker {
+	if c == nil {
+		return nil
+	}
+	return c.brk
+}
+
+// observe feeds one call's outcome to the breaker: a transport error or 5xx
+// is the service failing; any other answer (200, 404, other 4xx) means it is up.
+func (c *Client) observe(resp *http.Response, err error) {
+	if err != nil || resp.StatusCode >= 500 {
+		c.brk.Failure()
+		return
+	}
+	c.brk.Success()
 }
 
 func NewWithExchanger(baseURL string, ex *idenv.Exchanger) *Client {
@@ -57,6 +91,11 @@ func (c *Client) Enabled() bool { return c != nil }
 
 func (c *Client) GetCommercialPlan(ctx context.Context, tenantID string) (plan, orgUnit string, err error) {
 	if c == nil {
+		return "", "", ErrUnavailable
+	}
+	// Open breaker: the service has just failed repeatedly; omit the headers
+	// at once instead of waiting out the timeout on this request too.
+	if !c.brk.Allow() {
 		return "", "", ErrUnavailable
 	}
 
@@ -94,6 +133,7 @@ func (c *Client) getCommercialAccountByOrganization(ctx context.Context, organiz
 	}
 
 	resp, err := c.http.Do(req)
+	c.observe(resp, err)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
@@ -128,6 +168,7 @@ func (c *Client) getActiveSubscription(ctx context.Context, commercialAccountID 
 	}
 
 	resp, err := c.http.Do(req)
+	c.observe(resp, err)
 	if err != nil {
 		return nil, ErrUnavailable
 	}

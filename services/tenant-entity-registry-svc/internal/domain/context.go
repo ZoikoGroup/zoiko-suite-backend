@@ -54,3 +54,28 @@ func LegalEntityFromContext(ctx context.Context) string {
 	}
 	return ""
 }
+
+type readerKey struct{}
+
+// Reader is what the identity gate verified about the caller: its
+// X-Identity-Basis (verified_envelope, mtls_peer or asserted) and the workload
+// it named. A guarded read uses it to tell a person, whose grants are checked,
+// from a service reading on its own account (idenv.ClassifyReader).
+type Reader struct {
+	Basis    string
+	Workload string
+}
+
+// WithReader records what the gate verified about the caller.
+func WithReader(ctx context.Context, basis, workload string) context.Context {
+	return context.WithValue(ctx, readerKey{}, Reader{Basis: basis, Workload: workload})
+}
+
+// ReaderFromContext returns what the gate verified; the zero Reader when
+// nothing was recorded.
+func ReaderFromContext(ctx context.Context) Reader {
+	if rd, ok := ctx.Value(readerKey{}).(Reader); ok {
+		return rd
+	}
+	return Reader{}
+}

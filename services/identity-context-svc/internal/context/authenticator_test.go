@@ -47,6 +47,9 @@ type mockCredentialStore struct {
 	// lockAfter makes RecordAuthFailure report a lock once the running count
 	// reaches maxAttempts, mirroring the SQL the real store executes.
 	failureCount int
+	// lockDurations is the lock length each RecordAuthFailure was asked for;
+	// zero means "until an administrator unlocks".
+	lockDurations []time.Duration
 }
 
 func (m *mockCredentialStore) FindActiveCredentialByEmail(_ context.Context, _, _ string) (*domain.Principal, *domain.PrincipalCredential, error) {
@@ -63,8 +66,9 @@ func (m *mockCredentialStore) RecordAuthSuccess(_ context.Context, _, principalI
 	return m.successErr
 }
 
-func (m *mockCredentialStore) RecordAuthFailure(_ context.Context, _, principalID, _, correlationID string, maxAttempts int, _ time.Duration) (bool, int, error) {
+func (m *mockCredentialStore) RecordAuthFailure(_ context.Context, _, principalID, _, correlationID string, maxAttempts int, lockDuration time.Duration) (bool, int, error) {
 	m.failureCount++
+	m.lockDurations = append(m.lockDurations, lockDuration)
 	m.failureCalls = append(m.failureCalls, authCall{
 		principalID: principalID, correlationID: correlationID,
 	})
@@ -378,6 +382,92 @@ func TestAuthenticate_LockedAccountDoesNotExtendItsOwnLock(t *testing.T) {
 	require.Len(t, store.deniedCalls, 1)
 	require.Equal(t, "account_locked", store.deniedCalls[0].basis,
 		"the real reason belongs in the evidence log even though it is not on the wire")
+}
+
+// ── Warning before the lock (11 Dec 2026) ────────────────────────────────────
+//
+// A wrong password tells the sign-in page how many tries are left, and a lock
+// says it is a lock, so the person is warned before the 5th try and is told
+// to contact an administrator after it. The wire message stays
+// "invalid credentials" for /v1/authenticate; the detail travels as a
+// *domain.PasswordRefusal for the hosted login to word.
+
+func refusalOf(t *testing.T, err error) *domain.PasswordRefusal {
+	t.Helper()
+	require.ErrorIs(t, err, identityctx.ErrInvalidCredentials)
+	require.Equal(t, "invalid credentials", err.Error())
+	var r *domain.PasswordRefusal
+	require.True(t, errors.As(err, &r), "a wrong password must report the tries left")
+	return r
+}
+
+func TestVerifyPassword_WrongPasswordsCountDownToTheLock(t *testing.T) {
+	h := testHasher(t)
+	store := activeCredential(t, h, testPassword)
+	auth := identityctx.NewAuthenticator(zap.NewNop(), store, h, &mockTokenIssuer{}, newMockAuthEvents(), nil,
+		identityctx.LockoutPolicy{MaxFailedAttempts: 5, UntilUnlocked: true})
+
+	for want := 4; want >= 1; want-- {
+		_, err := auth.VerifyPassword(context.Background(), testTenantID, testEmail, "wrong", "corr")
+		r := refusalOf(t, err)
+		require.False(t, r.Locked)
+		require.Equal(t, want, r.AttemptsLeft)
+	}
+	_, err := auth.VerifyPassword(context.Background(), testTenantID, testEmail, "wrong", "corr")
+	r := refusalOf(t, err)
+	require.True(t, r.Locked, "the 5th wrong password locks the account")
+	require.Zero(t, r.AttemptsLeft)
+}
+
+func TestVerifyPassword_LockedAccountRefusesTheRightPasswordAsLocked(t *testing.T) {
+	h := testHasher(t)
+	store := activeCredential(t, h, testPassword)
+	until := domain.LockedUntilUnlocked
+	store.credential.LockedUntil = &until
+	auth := identityctx.NewAuthenticator(zap.NewNop(), store, h, &mockTokenIssuer{}, newMockAuthEvents(), nil,
+		identityctx.LockoutPolicy{MaxFailedAttempts: 5, UntilUnlocked: true})
+
+	_, err := auth.VerifyPassword(context.Background(), testTenantID, testEmail, testPassword, "corr")
+	require.True(t, refusalOf(t, err).Locked, "there is no 6th try: the right password is refused too")
+	require.Empty(t, store.successCalls)
+}
+
+func TestVerifyPassword_UnknownEmailGivesAPlainRefusal(t *testing.T) {
+	h := testHasher(t)
+	for name, lookupErr := range map[string]error{
+		"no such principal":              domain.ErrPrincipalNotFound,
+		"principal without a credential": domain.ErrCredentialNotFound,
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &mockCredentialStore{lookupErr: lookupErr, principal: &domain.Principal{PrincipalID: "p-1"}}
+			auth := identityctx.NewAuthenticator(zap.NewNop(), store, h, &mockTokenIssuer{}, newMockAuthEvents(), nil,
+				identityctx.LockoutPolicy{MaxFailedAttempts: 5, UntilUnlocked: true})
+			_, err := auth.VerifyPassword(context.Background(), testTenantID, "nobody@zoikosuite.com", "wrong", "corr")
+			require.ErrorIs(t, err, identityctx.ErrInvalidCredentials)
+			var r *domain.PasswordRefusal
+			require.False(t, errors.As(err, &r), "an unknown email gets no countdown and no lock")
+		})
+	}
+}
+
+// UntilUnlocked asks the store for a lock with no end (duration 0); the timed
+// policy still asks for its window.
+func TestVerifyPassword_LockPolicyDecidesTheLockLength(t *testing.T) {
+	h := testHasher(t)
+	for name, tc := range map[string]struct {
+		policy identityctx.LockoutPolicy
+		want   time.Duration
+	}{
+		"until an administrator unlocks": {identityctx.LockoutPolicy{MaxFailedAttempts: 5, LockDuration: 15 * time.Minute, UntilUnlocked: true}, 0},
+		"timed":                          {identityctx.LockoutPolicy{MaxFailedAttempts: 5, LockDuration: 15 * time.Minute}, 15 * time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := activeCredential(t, h, testPassword)
+			auth := identityctx.NewAuthenticator(zap.NewNop(), store, h, &mockTokenIssuer{}, newMockAuthEvents(), nil, tc.policy)
+			_, _ = auth.VerifyPassword(context.Background(), testTenantID, testEmail, "wrong", "corr")
+			require.Equal(t, []time.Duration{tc.want}, store.lockDurations)
+		})
+	}
 }
 
 // An expired lock is not a lock. Checking the timestamp rather than a boolean

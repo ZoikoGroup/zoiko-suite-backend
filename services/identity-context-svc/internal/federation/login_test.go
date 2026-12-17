@@ -31,18 +31,21 @@ type fakeIssuer struct {
 	mu     sync.Mutex
 	issued []struct {
 		subject, tenant string
-		mfa             bool
+		mfa, federated  bool
 	}
 }
 
-func (f *fakeIssuer) Issue(subject, tenant string, mfa bool) (string, error) {
+func (f *fakeIssuer) record(subject, tenant string, mfa, federated bool) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.issued = append(f.issued, struct {
 		subject, tenant string
-		mfa             bool
-	}{subject, tenant, mfa})
+		mfa, federated  bool
+	}{subject, tenant, mfa, federated})
 	return "bearer-for-" + subject, nil
+}
+func (f *fakeIssuer) IssueFederated(subject, tenant string, mfa bool) (string, error) {
+	return f.record(subject, tenant, mfa, true)
 }
 func (f *fakeIssuer) TTLSeconds() int { return 300 }
 
@@ -285,6 +288,59 @@ func TestMFAFlowsOnlyFromApprovedValues(t *testing.T) {
 	}
 	if !r.issuer.issued[0].mfa || !r.repo.logins[0].MFAAsserted {
 		t.Fatal("an approved second factor is carried to the token and the evidence")
+	}
+}
+
+// 14 Dec 2026: with LOGIN_MFA=required, a federated login whose IdP asserts no approved second factor is
+// refused as evidence, never issued a single-factor session (the password path would demand the code).
+func TestRequiredMFARefusesAnAssertionWithoutASecondFactor(t *testing.T) {
+	r := newLoginRig(t)
+	r.repo.ver.Config.MFAAMRValues = []string{"mfa"}
+	r.login.RequireMFA(true)
+	c := r.idp.claims()
+	c["amr"] = []string{"pwd"}
+	if _, err := r.login.Authenticate(context.Background(), r.req(r.idp.mint(t, c))); !errors.Is(err, ErrLoginRejected) {
+		t.Fatalf("want ErrLoginRejected, got %v", err)
+	}
+	if len(r.issuer.issued) != 0 {
+		t.Fatal("no token may be issued without the required second factor")
+	}
+	if len(r.repo.denied) != 1 || r.repo.denied[0].Reason != "mfa_required" || r.repo.denied[0].PrincipalID != "p-1" {
+		t.Fatalf("the refusal is evidence with reason mfa_required: %+v", r.repo.denied)
+	}
+
+	c2 := r.idp.claims()
+	c2["amr"] = []string{"pwd", "mfa"}
+	if _, err := r.login.Authenticate(context.Background(), r.req(r.idp.mint(t, c2))); err != nil {
+		t.Fatalf("an approved second factor still signs in: %v", err)
+	}
+}
+
+// 14 Dec 2026: a token the tenant's IdP really signed, but for another audience, is an authentic
+// assertion presented to the wrong place: that attempt is evidence. Only an unproven signature writes nothing.
+func TestAuthenticTokenWithBadClaimsIsEvidence(t *testing.T) {
+	r := newLoginRig(t)
+	c := r.idp.claims()
+	c["aud"] = "some-other-app"
+	if _, err := r.login.Authenticate(context.Background(), r.req(r.idp.mint(t, c))); !errors.Is(err, ErrLoginRejected) {
+		t.Fatalf("want ErrLoginRejected, got %v", err)
+	}
+	if len(r.repo.denied) != 1 || r.repo.denied[0].Reason != "audience_mismatch" || r.repo.denied[0].KeyID == "" {
+		t.Fatalf("a wrong-audience authentic token is DENIED evidence: %+v", r.repo.denied)
+	}
+	if len(r.issuer.issued) != 0 {
+		t.Fatal("no token for the wrong audience")
+	}
+}
+
+// 14 Dec 2026: the token a federated login receives says it was federated ("fed"), never "pwd".
+func TestFederatedLoginIssuesAFederatedToken(t *testing.T) {
+	r := newLoginRig(t)
+	if _, err := r.login.Authenticate(context.Background(), r.req(r.idp.mint(t, r.idp.claims()))); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.issuer.issued) != 1 || !r.issuer.issued[0].federated {
+		t.Fatalf("the login must use the federated issuance: %+v", r.issuer.issued)
 	}
 }
 

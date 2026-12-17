@@ -271,6 +271,33 @@ It must name `/readyz`. It used to name `/healthz`, which answers 200 whenever
 the process is up — so the container reported healthy while refusing every
 request in the estate.
 
+### 4.7 `GatewayAuthDependencyBreakerOpen`
+
+> The gateway has skipped carta-svc or commercial-account-svc for 2 minutes. **Page.**
+
+After `GATEWAY_DEPENDENCY_BREAKER_FAILURES` consecutive failures (default 3:
+transport error, timeout, 5xx) the gateway stops calling that dependency for
+`GATEWAY_DEPENDENCY_BREAKER_COOLDOWN_SECONDS` (default 30), then lets one probe
+through. Before 15 Dec 2026 there was no breaker, and every request waited out
+a 2 s timeout per dead dependency (3.7–4.0 s per allowed request with both down).
+
+What it means for traffic:
+
+- **carta-svc open:** every material write through the edge is refused
+  `503 carta_unavailable` at once, with `Retry-After` = the rest of the
+  cooldown (AU-23 fails closed). Reads pass unscored.
+- **commercial-account-svc open:** `X-Commercial-Plan` / `X-Org-Unit-Id` are
+  omitted (never guessed); configuration-feature-flag-svc then sees no plan.
+
+```bash
+curl -s localhost:8092/metrics | grep gateway_auth_dependency_breaker_state | grep ' 1$'
+docker logs gateway-auth-svc 2>&1 | grep -E 'dependency (not answering|breaker state changed)' | tail
+curl -s -o /dev/null -w '%{http_code}\n' carta-svc:8142/healthz   # from the deployments network
+```
+
+The breaker closes itself on the first successful probe after the dependency
+recovers (`state changed ... closed` in the log). There is nothing to reset.
+
 ---
 
 ## 5. Configuration that changes behaviour
@@ -282,7 +309,10 @@ request in the estate.
 | `JWKS_CACHE_TTL_SECONDS` | How long a key-rotation lag lasts. Default 300. |
 | `TENANT_REGISTRY_URL` | **Unset disables GOV-01 resolution entirely.** Tenant operability and cross-tenant entity ownership stop being checked and everything passes. The startup log says which mode it is in — check it. |
 | `TENANT_CONTEXT_STALE_GRACE_SECONDS` | How long reads survive a registry outage. Default 120. Writes are never served from stale context regardless. |
-| `CARTA_SERVICE_URL` | Unset → no risk scoring. Degrades to "not scored", never to a forced deny. |
+| `CARTA_SERVICE_URL` | Unset → no risk scoring at all. **Set but carta-svc down → every material write is refused** `503 carta_unavailable` (AU-23); reads pass unscored. |
+| `CARTA_RESOURCE_SENSITIVITY` | carta-svc's values only: `LOW`, `MEDIUM` (default), `HIGH`, `RESTRICTED`; anything else refuses to start. With the gateway's placeholder device/location inputs, carta-svc can answer at worst STEP_UP_MFA (HIGH or RESTRICTED, tenant's off-hours); it cannot block until real posture data exists (SPEC_DEVIATIONS §15). |
+| `GATEWAY_DEPENDENCY_BREAKER_FAILURES` / `_COOLDOWN_SECONDS` | Breaker for carta-svc and commercial-account-svc (4.7). Defaults 3 / 30. |
+| `GATEWAY_AUTH_FAILURE_RATE_PER_SECOND` / `_BURST` | Throttle on invalid or incomplete envelopes per client address. Code default **off**; compose sets 1 / 20. |
 | `SIEM_SERVICE_URL` | Unset → security events are logged but **not streamed**, including 4.2. |
 
 ```bash

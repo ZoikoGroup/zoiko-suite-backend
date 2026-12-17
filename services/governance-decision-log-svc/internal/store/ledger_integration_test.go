@@ -243,7 +243,9 @@ func TestList_RegisterFacetsTotalsSearchAndCursor(t *testing.T) {
 		d.Tags = []string{"Vendor", "Renewal"}
 	})
 	mk("f-1", "VENDOR_CONTRACT_RENEWAL", "APPROVED", func(d *domain.GovernanceDecision) { d.CausationID = strp("p-1") })
-	mk("d-1", "DATA_ACCESS_EXCEPTION", "DENIED", nil)
+	mk("d-1", "DATA_ACCESS_EXCEPTION", "DENIED", func(d *domain.GovernanceDecision) {
+		d.RuleBasis = "workflow:E2E_TASKS_INBOX access_decision:6c8b5f8f basis:rbac:role=CHECKER"
+	})
 	mk("x-1", "SOMETHING_ODD", "MAYBE", nil)
 	mk("e-1", "POLICY_UPDATE", "ESCALATED", func(d *domain.GovernanceDecision) { d.Domain = "AI_GOVERNANCE" })
 
@@ -274,6 +276,12 @@ func TestList_RegisterFacetsTotalsSearchAndCursor(t *testing.T) {
 	check("follow-ups", store.ListParams{CausationID: "p-1"}, "f-1")
 	check("free text", store.ListParams{Query: "renewal"}, "p-1", "f-1")
 	check("free text treats % literally", store.ListParams{Query: "%"})
+	// rule_basis is matched as any part of the basis, in any case: bases are
+	// long composite strings nobody types whole (walkthrough, 15 Dec 2026).
+	check("rule basis: the whole basis", store.ListParams{RuleBasis: "policy-v3-sod"}, "p-1", "f-1", "x-1", "e-1")
+	check("rule basis: any part, any case", store.ListParams{RuleBasis: "e2e_tasks_inbox"}, "d-1")
+	check("rule basis treats % and _ literally", store.ListParams{RuleBasis: "policy%sod"})
+	check("rule basis treats _ literally", store.ListParams{RuleBasis: "policy_v3"})
 	check("display reference", store.ListParams{Query: parent.DisplayRef}, "p-1")
 
 	got, _ := s.FindByID(ctx, "tenant-1", "p-1")

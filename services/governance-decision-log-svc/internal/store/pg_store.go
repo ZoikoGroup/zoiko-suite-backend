@@ -457,8 +457,11 @@ func whereClause(p ListParams) (string, []any) {
 	if p.ActionType != "" {
 		add("g.action_type = $%d", p.ActionType)
 	}
-	if p.RuleBasis != "" {
-		add("g.rule_basis = $%d", p.RuleBasis)
+	if rb := strings.TrimSpace(p.RuleBasis); rb != "" {
+		// Any part of the basis, in any case. A rule basis is a long composite
+		// ("workflow:<def> access_decision:<id> basis:rbac:role=…"), so an exact
+		// match only ever found a basis copied whole (walkthrough, 15 Dec 2026).
+		add("g.rule_basis ILIKE $%d", "%"+escapeLike(rb)+"%")
 	}
 	if !p.From.IsZero() {
 		add("g.decided_at >= $%d", p.From)

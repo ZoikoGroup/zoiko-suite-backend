@@ -77,6 +77,12 @@ type AuthPlaneConfig struct {
 	ActivationLinkPath  string
 	PasswordResetPath   string
 	DeprovisionOnDelete bool
+	// DevCredentialLinksReadable exposes the development link store (the
+	// activation and reset links a local stack would have emailed) on
+	// GET /v1/dev/credential-links/{principalID}, so a local end-to-end run
+	// can follow them. Off unless set; refused outside local/development,
+	// and it needs the development store (no NOTIFICATION_SERVICE_URL).
+	DevCredentialLinksReadable bool
 
 	// ── Federation (AU-07) ───────────────────────────────────────────────────
 
@@ -134,6 +140,8 @@ func loadAuthPlane(cfg *Config) error {
 		PasswordResetPath:   env("PASSWORD_RESET_LINK_PATH", "/reset-password"),
 		DeprovisionOnDelete: envBool("SCIM_DELETE_DISABLES", true),
 
+		DevCredentialLinksReadable: envBool("DEV_CREDENTIAL_LINKS_READABLE", false),
+
 		FederationSecretsDir: env("FEDERATION_SECRETS_DIR", ""),
 
 		WebAuthnRPName: env("WEBAUTHN_RP_NAME", "ZoikoSuite"),
@@ -184,6 +192,9 @@ func loadAuthPlane(cfg *Config) error {
 	}
 	if prod && a.BreachCheck == "off" {
 		return errors.New("PASSWORD_BREACH_CHECK=off is refused outside local/development (ZS-SEC-001 §10.1)")
+	}
+	if a.DevCredentialLinksReadable && cfg.Environment != "local" && cfg.Environment != "development" {
+		return fmt.Errorf("DEV_CREDENTIAL_LINKS_READABLE is refused in %s: a credential link is read only by the person it was sent to", cfg.Environment)
 	}
 	if a.PasswordMinLength < 8 {
 		return errors.New("PASSWORD_MIN_LENGTH must be at least 8 (NIST SP 800-63B-4 §3.1.1.2)")

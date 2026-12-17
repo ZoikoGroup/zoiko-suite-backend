@@ -133,9 +133,10 @@ func (s *Service) Suspend(ctx context.Context, tenantID, actor, correlationID, c
 	return s.transition(ctx, tenantID, actor, correlationID, connectionID, ConnSuspended, reason, true)
 }
 
-// Resume returns a suspended connection to service.
+// Resume returns a suspended connection to service. Readmitting logins after an incident is a trust
+// decision, so it carries a reason like the suspension did.
 func (s *Service) Resume(ctx context.Context, tenantID, actor, correlationID, connectionID, reason string) (*Connection, error) {
-	return s.transition(ctx, tenantID, actor, correlationID, connectionID, ConnActive, reason, false)
+	return s.transition(ctx, tenantID, actor, correlationID, connectionID, ConnActive, reason, true)
 }
 
 // Revoke ends a connection permanently.
