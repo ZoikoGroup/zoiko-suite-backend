@@ -88,7 +88,7 @@ listed below; **Missing** = no route.
 | Spec command / query | Route | Status |
 |---|---|---|
 | CreateBankAccount | `POST /accounts` (`RegisterBankAccount`) | Partial — creates `PENDING_VERIFICATION`, ACTIVE once ownership is verified (A2, B23); masking not enforced (A3) |
-| VerifyBankAccountOwnership | `POST /accounts/{id}/verify-ownership` | Done — creator cannot verify; evidence append-only; activates a DRAFT or PENDING_VERIFICATION account (B23) |
+| VerifyBankAccountOwnership | `POST /accounts/{id}/verify-ownership` | Done — creator cannot verify, re-verification included; no recorded creator: refused (B24); evidence append-only; activates a DRAFT or PENDING_VERIFICATION account (B23) |
 | AmendBankAccountMetadata | `POST /accounts/{id}/amend-metadata` | Done after A4 |
 | ChangeOperationalUse | `POST /accounts/{id}/change-operational-use` | Done |
 | SuspendBankAccount | `POST /accounts/{id}/suspend` | Done — reason not in history/event (A6) |
@@ -248,6 +248,11 @@ listed below; **Missing** = no route.
   can verify them. Re-verification (superseding evidence) is single-actor:
   any non-creator with `BANK_ACCOUNT_VERIFY` can replace the standing
   evidence, with no second approval.
+  *Closed (TR-12, 2026-12-17, B24):* an account with no recorded creator
+  cannot be verified (409 `account_creator_unknown`), the creator cannot
+  verify or re-verify it, and the database refuses both (migration 000020).
+  Re-verification by another independent principal stays a single step: see
+  B24.
 - **A8. Other contract gaps.**
   - No expected-version/ETag on account mutations. CAS is on status only
     (§4 concurrency).
@@ -1241,6 +1246,42 @@ These BNK-10 rules are met and verified in the code:
   account holding only superseded evidence) and the handler create test.
   Store fixtures that need an ACTIVE account now verify it. Mutation
   checks: 9 of 9 caught.
+
+- **B24. The verifier of an account's ownership is independent of its
+  creator, every time (TR-12, 2026-12-17).** BNK-01 SoD: "Creator cannot
+  approve own high-risk ownership change where maker-checker applies".
+  - **No recorded creator.** An account registered before migration 000003
+    has an empty creator, so no verifier can be shown to be independent of
+    it. Verifying it is refused: 409 `account_creator_unknown`. Its evidence
+    from before TR-12 stays; FIN-CTRL-044's `bank-account-ownership`
+    population now reports such a verified account as `CREATOR_UNKNOWN`, so
+    a reviewer sees it. The remedy is the one BNK-01 already uses for entity
+    ownership: close the account and register it again.
+  - **Creator.** The creator cannot verify, first time or later; the
+    comparison ignores surrounding whitespace on both sides, as the
+    population's `SELF_VERIFIED` test already did. The store repeats the
+    checks on the locked account row, so a direct store caller is held to
+    them too.
+  - **Database.** Migration 000020 refuses an evidence row whose verifier is
+    the creator, is blank, or whose account has no creator or is in another
+    tenant. It also makes `created_by_principal_id` immutable: migration
+    000006's comment said 000003 did, but 000003's trigger never checked it,
+    so a raw UPDATE could have blanked the creator to pass the rule above.
+  - **Re-verification stays one step.** Replacing the standing evidence is
+    the same independent check as the first verification: the account, its
+    entity and its identifier do not change (entity ownership is immutable,
+    the identifier changes only by rotation), and the evidence is versioned
+    with its verifier. A second approval for evidence replacement would be a
+    new two-step command the spec does not list; if policy wants it, it is a
+    product decision, not a gap in this rule.
+
+  Tests: `internal/store/tr12_verifier_independence_test.go` (Postgres: the
+  creator with and without whitespace, refusal leaving no evidence and the
+  status unchanged, re-verification, a pending and an active account with no
+  creator, the database refusing each dependent verifier and a creator
+  change), the control-population test (`CREATOR_UNKNOWN`, first match
+  ordering) and `internal/handler/tr12_verifier_independence_test.go`.
+  Store fixtures now name a creator. Mutation checks: 15 of 15 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

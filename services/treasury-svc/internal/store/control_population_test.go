@@ -129,12 +129,16 @@ func TestControlPopulation_BankAccountOwnership_GapsAndPrivacy(t *testing.T) {
 	legacyActivate(t, unverified)
 	good := create("ACTIVE", "maker-1") // independently verified
 	verify(good, "checker-1")
-	self := create("ACTIVE", "maker-1") // verified by whoever created it
-	verify(self, "maker-1")
+	self := create("ACTIVE", "maker-1") // verified by whoever created it (possible only before TR-12)
+	legacyEvidence(t, tenant, self, "maker-1")
 	pending := create("PENDING_VERIFICATION", "maker-1") // not in use yet: no gap
-	reverified := create("ACTIVE", "maker-1")            // first evidence by the creator, superseded by an independent one
-	verify(reverified, "maker-1")
+	reverified := create("ACTIVE", "maker-1")            // evidence by the creator, superseded by an independent one
+	legacyEvidence(t, tenant, reverified, "maker-1")
 	verify(reverified, "checker-2")
+	noCreator := create("ACTIVE", "maker-1") // verified, but registered before the creator was recorded
+	legacyBlankCreator(t, noCreator)
+	noCreatorUnverified := create("PENDING_VERIFICATION", "") // no creator and no evidence: unverified wins
+	legacyActivate(t, noCreatorUnverified)
 	// accounts of another entity and another tenant are never in scope
 	foreign := newTestAccount(tenant, "le-other")
 	foreign.CorrelationID = uuid.NewString()
@@ -146,8 +150,8 @@ func TestControlPopulation_BankAccountOwnership_GapsAndPrivacy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Records) != 5 || page.DeclaredTotals.RowCount != 5 {
-		t.Fatalf("every status of this entity's accounts is reported (5), got %d", len(page.Records))
+	if len(page.Records) != 7 || page.DeclaredTotals.RowCount != 7 {
+		t.Fatalf("every status of this entity's accounts is reported (7), got %d", len(page.Records))
 	}
 	gap := map[string]string{}
 	for _, r := range page.Records {
@@ -162,7 +166,8 @@ func TestControlPopulation_BankAccountOwnership_GapsAndPrivacy(t *testing.T) {
 			}
 		}
 	}
-	want := map[string]string{unverified: "OWNERSHIP_UNVERIFIED", good: "", self: "SELF_VERIFIED", pending: "", reverified: ""}
+	want := map[string]string{unverified: "OWNERSHIP_UNVERIFIED", good: "", self: "SELF_VERIFIED", pending: "", reverified: "",
+		noCreator: "CREATOR_UNKNOWN", noCreatorUnverified: "OWNERSHIP_UNVERIFIED"}
 	for id, w := range want {
 		if gap[id] != w {
 			t.Errorf("account %s: gap %q, want %q", id, gap[id], w)
@@ -201,7 +206,7 @@ func TestControlPopulation_BankAccountOwnership_GapsAndPrivacy(t *testing.T) {
 		}
 		after = p.NextRecordID
 	}
-	if len(ids) != 5 || len(marks) != 1 || !sort.StringsAreSorted(ids) {
+	if len(ids) != 7 || len(marks) != 1 || !sort.StringsAreSorted(ids) {
 		t.Fatalf("ids %v, %d watermarks", ids, len(marks))
 	}
 }

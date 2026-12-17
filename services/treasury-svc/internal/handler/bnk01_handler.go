@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -54,6 +55,10 @@ func (h *Handler) writeBankAccountErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "bank_account_not_found", "")
 	case errors.Is(err, domain.ErrInvalidTransition):
 		writeError(w, http.StatusConflict, "invalid_transition", string(domain.ErrInvalidTransition))
+	case errors.Is(err, domain.ErrSelfVerificationForbidden):
+		writeError(w, http.StatusForbidden, "self_verification_forbidden", string(domain.ErrSelfVerificationForbidden))
+	case errors.Is(err, domain.ErrAccountCreatorUnknown):
+		writeError(w, http.StatusConflict, "account_creator_unknown", string(domain.ErrAccountCreatorUnknown))
 	default:
 		h.log.Error("bank account operation failed", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_error", err.Error())
@@ -84,8 +89,15 @@ func (h *Handler) VerifyBankAccountOwnership(w http.ResponseWriter, r *http.Requ
 	if !ok {
 		return
 	}
-	if acct.CreatedByPrincipalID != "" && acct.CreatedByPrincipalID == principalID {
-		writeError(w, http.StatusForbidden, "self_verification_forbidden", string(domain.ErrSelfVerificationForbidden))
+	// TR-12: an account with no recorded creator cannot be verified, since
+	// no verifier can be shown independent of it. The store repeats both
+	// checks on the locked row.
+	switch creator := strings.TrimSpace(acct.CreatedByPrincipalID); {
+	case creator == "":
+		h.writeBankAccountErr(w, domain.ErrAccountCreatorUnknown)
+		return
+	case creator == strings.TrimSpace(principalID):
+		h.writeBankAccountErr(w, domain.ErrSelfVerificationForbidden)
 		return
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, acct.LegalEntityID, actionVerifyOwnership); err != nil {

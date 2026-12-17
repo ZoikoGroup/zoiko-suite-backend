@@ -114,6 +114,7 @@ func TestMain(m *testing.M) {
 		"000017_transfer_settlement_evidence.up.sql",
 		"000018_transfer_payment_generation.up.sql",
 		"000019_bank_account_activation_requires_ownership.up.sql",
+		"000020_bank_account_verifier_independence.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
@@ -187,6 +188,8 @@ func newTestAccount(tenantID, legalEntityID string) *domain.BankAccount {
 		BankIdentifier:      "SWIFT-TEST",
 		CurrencyCode:        "USD",
 		AccountStatus:       "ACTIVE",
+
+		CreatedByPrincipalID: "fixture-creator", // TR-12: verification needs a known creator
 	}
 }
 

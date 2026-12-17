@@ -766,8 +766,9 @@ tested, not its authority.
 `period_id`): one record per bank account of the entity, every status. `record_id` = `reference` = `bank_account_id`,
 `amount` 0, `currency` `XXX`, `date` = creation date. `attributes`: `account_status`, `account_currency`, `account_type`,
 `ownership_verified`, `verified_by`, `created_by` and `ownership_gap`, computed in SQL, first match wins:
-`OWNERSHIP_UNVERIFIED` (ACTIVE or SUSPENDED with no current, non-superseded ownership evidence) or `SELF_VERIFIED` (the
-current evidence was recorded by the principal who created the account); empty otherwise, including DRAFT,
+`OWNERSHIP_UNVERIFIED` (ACTIVE or SUSPENDED with no current, non-superseded ownership evidence), `CREATOR_UNKNOWN`
+(verified, but the account has no recorded creator, so the verifier's independence cannot be shown; treasury TR-12) or
+`SELF_VERIFIED` (the current evidence was recorded by the principal who created the account); empty otherwise, including DRAFT,
 PENDING_VERIFICATION and CLOSED accounts. Strict privacy: no account number, bank identifier, branch or name is exposed.
 Watermark `tr2:n=<count>;md5=<digest>`. **Not covered:** the account-to-ledger-cash-account link, because nothing maps a
 bank account to its GL cash account.

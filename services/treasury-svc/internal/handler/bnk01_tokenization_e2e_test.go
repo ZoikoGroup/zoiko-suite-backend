@@ -112,6 +112,7 @@ func e2eDatabase(t *testing.T) (*pgxpool.Pool, func()) {
 		"000017_transfer_settlement_evidence.up.sql",
 		"000018_transfer_payment_generation.up.sql",
 		"000019_bank_account_activation_requires_ownership.up.sql",
+		"000020_bank_account_verifier_independence.up.sql",
 	} {
 		sqlBytes, err := os.ReadFile(filepath.Join(filepath.Dir(here), "../../deployments/migrations", migration))
 		if err != nil {

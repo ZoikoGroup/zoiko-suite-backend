@@ -30,6 +30,9 @@ func createBankAccount(t *testing.T, st *store.PgStore, ctx context.Context, acc
 	wantActive := acct.AccountStatus == domain.BankAccountActive
 	if wantActive {
 		acct.AccountStatus = domain.BankAccountPendingVerification
+		if acct.CreatedByPrincipalID == "" {
+			acct.CreatedByPrincipalID = "fixture-creator" // TR-12: a verifiable account has a known creator
+		}
 	}
 	created, err := st.CreateBankAccount(ctx, acct)
 	if err != nil || !created || !wantActive {

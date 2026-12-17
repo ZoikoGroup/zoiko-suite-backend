@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,7 +26,9 @@ import (
 // orthogonal and versioned." TR-11: an account still in DRAFT or
 // PENDING_VERIFICATION becomes ACTIVE in the same transaction ("Draft →
 // PendingVerification → Active"); a SUSPENDED or ACTIVE one keeps its
-// status. A CLOSED account cannot be verified.
+// status. A CLOSED account cannot be verified. TR-12: the verifier is
+// never the account's creator, and an account with no recorded creator
+// cannot be verified at all.
 func (s *PgStore) VerifyBankAccountOwnership(ctx context.Context, p domain.VerifyOwnershipParams) (*domain.OwnershipEvidence, error) {
 	var evidence *domain.OwnershipEvidence
 	acct := &domain.BankAccount{}
@@ -40,6 +43,17 @@ func (s *PgStore) VerifyBankAccountOwnership(ctx context.Context, p domain.Verif
 		}
 		if acct.AccountStatus == domain.BankAccountClosed {
 			return domain.ErrInvalidTransition
+		}
+		// TR-12, BNK-01 SoD: "Creator cannot approve own high-risk ownership
+		// change". Checked here, on the locked row, for every verification,
+		// re-verification included; migration 000020 refuses the same in the
+		// database.
+		creator := strings.TrimSpace(acct.CreatedByPrincipalID)
+		if creator == "" {
+			return domain.ErrAccountCreatorUnknown
+		}
+		if creator == strings.TrimSpace(p.VerifiedByPrincipalID) {
+			return domain.ErrSelfVerificationForbidden
 		}
 		previousStatus := acct.AccountStatus
 
@@ -87,8 +101,8 @@ func (s *PgStore) VerifyBankAccountOwnership(ctx context.Context, p domain.Verif
 	if errors.Is(err, domain.ErrBankAccountNotFound) {
 		return nil, domain.ErrBankAccountNotFound
 	}
-	if errors.Is(err, domain.ErrInvalidTransition) {
-		return nil, domain.ErrInvalidTransition
+	if errors.Is(err, domain.ErrInvalidTransition) || errors.Is(err, domain.ErrAccountCreatorUnknown) || errors.Is(err, domain.ErrSelfVerificationForbidden) {
+		return nil, err
 	}
 	if err != nil {
 		s.log.Error("pg VerifyBankAccountOwnership failed", zap.Error(err))

@@ -406,6 +406,12 @@ var (
 	// principal who registered a bank account cannot also be the one who
 	// verifies its ownership — mirrors BNK-09's ErrTransferSelfApproval.
 	ErrSelfVerificationForbidden = errorString("the principal who created this bank account cannot also verify its ownership")
+
+	// ErrAccountCreatorUnknown (TR-12): an account created before migration
+	// 000003 has no recorded creator, so no verifier can be shown to be
+	// independent of it. Its ownership is not verified; close it and
+	// register it again.
+	ErrAccountCreatorUnknown = errorString("this bank account has no recorded creator, so its ownership cannot be independently verified")
 )
 
 type ExpectedCashFlow struct {
