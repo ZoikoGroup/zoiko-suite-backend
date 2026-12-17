@@ -28,7 +28,7 @@ func NewIPModelHandler(base *IPHandler, model store.IPModelStore) *IPModelHandle
 
 func RegisterIPModelRoutes(r chi.Router, m *IPModelHandler) {
 	r.Get("/v1/ip-encumbrances", m.RegisterEncumbrances)
-	r.Post("/v1/ip-assets/{id}/priority", m.RecordPriority)
+	r.Post("/v1/ip-assets/{id}/priority", withExpectedVersion(m.RecordPriority))
 	r.Get("/v1/ip-assets/{id}/ownership", m.ListOwnership)
 	r.Post("/v1/ip-assets/{id}/ownership", m.RecordOwnership)
 	r.Get("/v1/ip-assets/{id}/classes", m.ListClasses)

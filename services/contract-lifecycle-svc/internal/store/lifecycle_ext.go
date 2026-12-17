@@ -217,7 +217,7 @@ func (s *PgStore) InvalidateApproval(ctx context.Context, id, reason string, a A
 	if err := s.invalidateApprovalTx(ctx, tx, c, a, reason); err != nil {
 		return nil, err
 	}
-	return c, tx.Commit(ctx)
+	return c, s.commitContract(ctx, tx, c)
 }
 
 // ArchiveContract moves a TERMINATED or EXPIRED contract to ARCHIVED. Obligations, IP and retention duties that
@@ -251,7 +251,7 @@ func (s *PgStore) ArchiveContract(ctx context.Context, id, reason string, a Audi
 	if err := s.trail(ctx, tx, c, domain.TrailArchived, a, "", "", reason); err != nil {
 		return nil, err
 	}
-	return c, tx.Commit(ctx)
+	return c, s.commitContract(ctx, tx, c)
 }
 
 // ---- reads ----
@@ -596,7 +596,7 @@ func (s *PgStore) Novate(ctx context.Context, contractID string, r domain.Novate
 	if err := s.emit(ctx, tx, "contract.novated", c, a); err != nil {
 		return nil, nil, err
 	}
-	return c, n, tx.Commit(ctx)
+	return c, n, s.commitContract(ctx, tx, c)
 }
 
 func (s *PgStore) ListNovations(ctx context.Context, contractID string) ([]domain.Novation, error) {

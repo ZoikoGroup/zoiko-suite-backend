@@ -141,6 +141,7 @@ type Contract struct {
 	CreatedBy         string  `json:"created_by"`
 	CreatedAt            time.Time  `json:"created_at"`
 	UpdatedAt            time.Time  `json:"updated_at"`
+	RowVersion int64 `json:"row_version"`
 }
 
 // ContractVersion is an immutable snapshot of a contract at a point in time.

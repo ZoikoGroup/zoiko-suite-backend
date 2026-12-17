@@ -91,14 +91,14 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/summary", h.ContractSummary)
 		r.Get("/commercial", h.ListCommercial)
 		r.Get("/{id}", h.GetContract)
-		r.Put("/{id}", h.UpdateContract)
-		r.Post("/{id}/submit-review", h.SubmitReview)
-		r.Post("/{id}/approve", h.ApproveContract)
-		r.Post("/{id}/send-for-signature", h.SendForSignature)
-		r.Post("/{id}/record-execution", h.RecordExecution)
-		r.Post("/{id}/amend", h.AmendContract)
-		r.Post("/{id}/renew", h.RenewContract)
-		r.Post("/{id}/terminate", h.TerminateContract)
+		r.Put("/{id}", withExpectedVersion(h.UpdateContract))
+		r.Post("/{id}/submit-review", withExpectedVersion(h.SubmitReview))
+		r.Post("/{id}/approve", withExpectedVersion(h.ApproveContract))
+		r.Post("/{id}/send-for-signature", withExpectedVersion(h.SendForSignature))
+		r.Post("/{id}/record-execution", withExpectedVersion(h.RecordExecution))
+		r.Post("/{id}/amend", withExpectedVersion(h.AmendContract))
+		r.Post("/{id}/renew", withExpectedVersion(h.RenewContract))
+		r.Post("/{id}/terminate", withExpectedVersion(h.TerminateContract))
 		r.Get("/{id}/versions", h.ListContractVersions)
 
 		// Execution gate and the deviations that feed it.
@@ -115,7 +115,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/variations/{variation_id}/approve", h.decideVariation(domain.VariationDecisionApprove))
 		r.Post("/{id}/variations/{variation_id}/reject", h.decideVariation(domain.VariationDecisionReject))
 		r.Post("/{id}/variations/{variation_id}/withdraw", h.decideVariation(domain.VariationDecisionWithdraw))
-		r.Post("/{id}/variations/{variation_id}/apply", h.ApplyVariation)
+		r.Post("/{id}/variations/{variation_id}/apply", withExpectedVersion(h.ApplyVariation))
 
 		if h.ext != nil {
 			registerLifecycleExt(r, h)
@@ -655,6 +655,9 @@ func (h *Handler) writeAuthzErr(w http.ResponseWriter, err error) {
 // writeLifecycleErr maps a store lifecycle-transition failure to the status
 // it deserves, shared by every command that advances status.
 func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err error) {
+	if writeVersionConflict(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrTenantMissing):
 		writeError(w, http.StatusUnauthorized, "tenant scope missing")

@@ -60,7 +60,7 @@ const matterColumns = `matter_id, tenant_id, legal_entity_id, matter_type, title
 	COALESCE(TO_CHAR(settlement_date,'YYYY-MM-DD'),''), COALESCE(settlement_by,''),
 	COALESCE(closed_by,''), closed_at, COALESCE(close_basis,''), reopen_count,
 	COALESCE(hold_reason,''), COALESCE(held_by,''), held_at, COALESCE(resume_status,''),
-	COALESCE(archived_by,''), archived_at, COALESCE(archive_reason,''), created_at, updated_at`
+	COALESCE(archived_by,''), archived_at, COALESCE(archive_reason,''), created_at, updated_at, row_version`
 
 func scanMatter(r pgx.Row) (*domain.Matter, error) {
 	var m domain.Matter
@@ -69,7 +69,7 @@ func scanMatter(r pgx.Row) (*domain.Matter, error) {
 		&status, &priv, &m.IntakeRef, &m.ContractID, &m.OpenedBy, &m.OpenedAt, &m.SettlementRef, &m.SettlementAmount,
 		&m.SettlementCurrency, &m.SettlementDate, &m.SettlementBy, &m.ClosedBy, &m.ClosedAt, &m.CloseBasis,
 		&m.ReopenCount, &m.HoldReason, &m.HeldBy, &m.HeldAt, &resume, &m.ArchivedBy, &m.ArchivedAt, &m.ArchiveReason,
-		&m.CreatedAt, &m.UpdatedAt); err != nil {
+		&m.CreatedAt, &m.UpdatedAt, &m.RowVersion); err != nil {
 		return nil, err
 	}
 	m.MatterType, m.Status, m.PrivilegeClass = domain.MatterType(typ), domain.MatterStatus(status), domain.PrivilegeClass(priv)
@@ -123,6 +123,11 @@ func lockMatter(ctx context.Context, tx pgx.Tx, id string) (*domain.Matter, erro
 		WHERE matter_id = $1 AND tenant_id = $2 FOR UPDATE`, id, middleware.GetTenantID(ctx)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrMatterNotFound
+	}
+	if err == nil {
+		if verr := checkExpectedVersion(ctx, m.RowVersion); verr != nil {
+			return nil, verr
+		}
 	}
 	return m, err
 }
@@ -502,6 +507,11 @@ func (s *PgStore) ClassifyPrivilege(ctx context.Context, matterID string, req do
 		return nil, err
 	}
 	m.PrivilegeClass = req.PrivilegeClass
+	if got, rerr := reloadMatter(ctx, tx, m); rerr != nil {
+		return nil, rerr
+	} else {
+		m = got
+	}
 	if err := matterEmit(ctx, tx, m, "matter.privilege_class_changed", a, map[string]interface{}{
 		"from": from, "to": req.PrivilegeClass, "reason": req.Reason}); err != nil {
 		return nil, err

@@ -62,7 +62,7 @@ const ipAssetColumns = `asset_id, tenant_id, legal_entity_id, ip_type, title, de
 	COALESCE(TO_CHAR(abandoned_on,'YYYY-MM-DD'),''), COALESCE(abandon_reason,''), COALESCE(assignee,''),
 	COALESCE(TO_CHAR(assigned_on,'YYYY-MM-DD'),''), COALESCE(assignment_ref,''), COALESCE(assignment_contract_id,''),
 	COALESCE(TO_CHAR(office_ended_on,'YYYY-MM-DD'),''), COALESCE(office_end_reason,''), created_by, created_at, updated_at,
-	COALESCE(TO_CHAR(priority_date,'YYYY-MM-DD'),''), COALESCE(priority_country,''), COALESCE(priority_application_no,''), priority_country_check`
+	COALESCE(TO_CHAR(priority_date,'YYYY-MM-DD'),''), COALESCE(priority_country,''), COALESCE(priority_application_no,''), priority_country_check, row_version`
 
 func scanIPAsset(r pgx.Row, today string) (*domain.IPAsset, error) {
 	var a domain.IPAsset
@@ -70,7 +70,7 @@ func scanIPAsset(r pgx.Row, today string) (*domain.IPAsset, error) {
 	if err := r.Scan(&a.AssetID, &a.TenantID, &a.LegalEntityID, &typ, &a.Title, &a.Description, &a.Jurisdiction, &st,
 		&a.ApplicationNo, &a.FiledOn, &a.RegistrationNo, &a.RegisteredOn, &a.ExpiresOn, &a.AbandonedOn, &a.AbandonReason,
 		&a.Assignee, &a.AssignedOn, &a.AssignmentRef, &a.AssignmentContractID, &a.OfficeEndedOn, &a.OfficeEndReason, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt,
-		&a.PriorityDate, &a.PriorityCountry, &a.PriorityApplicationNo, &a.PriorityCountryCheck); err != nil {
+		&a.PriorityDate, &a.PriorityCountry, &a.PriorityApplicationNo, &a.PriorityCountryCheck, &a.RowVersion); err != nil {
 		return nil, err
 	}
 	a.IPType, a.Status = domain.IPType(typ), domain.IPStatus(st)
@@ -83,6 +83,11 @@ func lockIPAsset(ctx context.Context, tx pgx.Tx, id, today string) (*domain.IPAs
 		id, middleware.GetTenantID(ctx)), today)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrIPAssetNotFound
+	}
+	if err == nil {
+		if verr := checkExpectedVersion(ctx, a.RowVersion); verr != nil {
+			return nil, verr
+		}
 	}
 	return a, err
 }

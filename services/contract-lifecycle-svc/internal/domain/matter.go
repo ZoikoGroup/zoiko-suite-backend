@@ -107,6 +107,7 @@ type Matter struct {
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+	RowVersion int64 `json:"row_version"`
 }
 
 type Counsel struct {

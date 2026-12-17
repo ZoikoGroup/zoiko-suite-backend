@@ -270,7 +270,7 @@ func (s *PgStore) ApplyVariation(ctx context.Context, contractID, variationID st
 	if err := s.emitVariation(ctx, tx, "contract.variation.applied", v, a); err != nil {
 		return nil, nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commitContract(ctx, tx, c); err != nil {
 		return nil, nil, err
 	}
 	return c, v, nil

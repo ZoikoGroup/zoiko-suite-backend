@@ -1,0 +1,3205 @@
+openapi: 3.1.0
+info:
+  title: contract-lifecycle-svc
+  version: 1.0.0
+  description: |
+    Contract Lifecycle Service (legal domain). Owns four aggregates: contracts (LEG-05: DRAFT, REVIEW,
+    APPROVED, EXECUTED, EFFECTIVE, TERMINATED, EXPIRED, ARCHIVED, with signature status as an orthogonal
+    dimension), IP assets (the IP register), legal matters, and contract variations. Every route below exists in
+    the service router; routes of the contract-lifecycle completion set (`/approval-trail`, `/reviews`,
+    `/parties`, `/clauses`, `/novate`, ...) are mounted only when the lifecycle extension store is wired, which
+    the production server always does.
+
+    Identity: the gateway verifies the caller's identity envelope and sets `X-Tenant-Id` (required on every
+    route except the probes; absent => 401 `missing_tenant_scope`) and `X-Principal-Id` (required by every
+    route that reads or writes; absent => 401). The actor of a write is the authenticated principal; a body
+    actor field (`created_by`, `amended_by`, ...) that names someone else is refused 403 `actor_mismatch`.
+    Writes also carry `Idempotency-Key` and `X-Legal-Entity-Id` (platform input envelope, default mode
+    write-strict; a missing one is 400 `envelope_incomplete`). A retried write with the same key and body
+    replays the first answer.
+
+    Authorization: each route names the action it asks authorization-svc about in `x-required-action`
+    (checked fail-closed: a denial is 403, an unreachable service is 503). `none` means the route checks only
+    that a principal is present.
+
+    Errors are `{"error": "<message>"}` with an optional stable `"code"`; see the Error schema.
+
+    Optimistic concurrency (optional): contracts, legal matters and IP assets carry `row_version` (integer,
+    starts at 1, bumped by the database on every UPDATE of the row). The state-changing routes listed with the
+    ExpectedVersion header parameter accept an optional `expected_version` (integer >= 1) in the JSON body or
+    the `X-Expected-Version` header. Absent => behaviour exactly as before. Present and different from the
+    current `row_version` => 409 `version_conflict` carrying the current `row_version`, checked under the row
+    lock before anything changes. Present but not an integer >= 1 (or header and body disagree) => 400
+    `invalid_expected_version`. Successful responses that return the aggregate carry the new `row_version`.
+    This is not the contract's `version` (the clause/content version) and not the variation's
+    `expected_contract_version`.
+
+    Marker values: where the service has not verified or cannot reach a dependency it says so with a documented
+    string instead of guessing: `NOT_CHECKED` (jurisdiction, clause, priority-period, class-scheme, ownership
+    and office-register checks), `UNVERIFIED` (executed-artifact `integrity`: the hash is caller-supplied and
+    the vault is not re-read), `NOT_CONNECTED` / `UNAVAILABLE` / `READ` (executed-artifact
+    `signature_evidence_status`), `NOT_EVALUATED` (execution-gate check status when no signatory was named) and
+    `UNAVAILABLE` (a gate or delivery dependency could not be read). `NOT_CONFIGURED` is not emitted by this
+    service; an unconfigured dependency surfaces as `NOT_CHECKED`, `NOT_CONNECTED` or `UNAVAILABLE`.
+
+    Events (transactional outbox, written in the same transaction as the change): contract.* (created,
+    updated, submitted_for_review, approved, signature_sent, executed, amended, renewed, terminated, novated,
+    archived, approval_invalidated, variation.*), ip.* (asset_added, registered, deadline_added, ...,
+    priority_recorded, owner_changed, fee_*, encumbrance_*), matter.* (opened, counsel_assigned, closed,
+    paused, archived, access_granted, ...).
+servers:
+  - url: http://localhost:8087
+security:
+  - identityEnvelope: []
+tags:
+  - name: contracts
+    description: LEG-05 contract lifecycle commands and register
+  - name: contract-deviations
+    description: Deviations from standard clause language that gate execution
+  - name: contract-variations
+    description: Propose, decide and apply variations to an effective contract
+  - name: contract-completion
+    description: LEG-05 completion routes (trail, reviews, parties, novation, clauses, executed artifact)
+  - name: ip-assets
+    description: IP register (LEG-11) assets, deadlines, licences, disposals and evidence
+  - name: ip-fees
+    description: IP fee register
+  - name: ip-model
+    description: IP priority, ownership, classes, territories and encumbrances
+  - name: ip-lead-profiles
+    description: Per-jurisdiction renewal lead time profiles
+  - name: legal-matters
+    description: Legal matter register (LEG-09)
+  - name: matter-access
+    description: Matter pause, archive, intake decision and explicit access list
+paths:
+  /v1/contracts:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    post:
+      tags: [contracts]
+      operationId: createContract
+      summary: Create a contract in DRAFT
+      x-required-action: CONTRACT_CREATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateContractRequest'}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Contract'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [contracts]
+      operationId: listContracts
+      summary: List contracts (filtered, paged)
+      x-required-action: none
+      parameters: [{$ref: '#/components/parameters/ContractFilterLegalEntity'}, {$ref: '#/components/parameters/ContractFilterQ'}, {$ref: '#/components/parameters/ContractFilterStatus'}, {$ref: '#/components/parameters/ContractFilterSignature'}, {$ref: '#/components/parameters/ContractFilterType'}, {$ref: '#/components/parameters/ContractFilterJurisdiction'}, {$ref: '#/components/parameters/ContractFilterRenewal'}, {$ref: '#/components/parameters/ContractFilterDeviations'}, {$ref: '#/components/parameters/Limit'}, {$ref: '#/components/parameters/Offset'}]
+      responses:
+        '200':
+          description: One page, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  contracts: {type: array, items: {$ref: '#/components/schemas/Contract'}}
+                  total: {type: integer, description: Matches ignoring limit/offset}
+                  limit: {type: integer}
+                  offset: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/contracts/summary:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    get:
+      tags: [contracts]
+      operationId: contractSummary
+      summary: KPI aggregate for the tenant, optionally one legal entity
+      x-required-action: none
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: renewal_window_days, in: query, schema: {type: integer, minimum: 0}}
+      responses:
+        '200': {description: The summary, content: {application/json: {schema: {$ref: '#/components/schemas/ContractSummary'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/contracts/commercial:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    get:
+      tags: [contracts]
+      operationId: listCommercialRegister
+      summary: Commercial register (EXECUTED and EFFECTIVE by default) with renewal, delivery, variation and supplier positions
+      description: |
+        Each row embeds the contract and its derived positions. A dependency that is not configured or cannot be
+        read is reported as `UNAVAILABLE` (delivery) or `available: false` (supplier, variations), never as zero.
+      x-required-action: none
+      parameters: [{$ref: '#/components/parameters/ContractFilterLegalEntity'}, {$ref: '#/components/parameters/ContractFilterQ'}, {$ref: '#/components/parameters/ContractFilterStatus'}, {$ref: '#/components/parameters/ContractFilterSignature'}, {$ref: '#/components/parameters/ContractFilterType'}, {$ref: '#/components/parameters/ContractFilterJurisdiction'}, {$ref: '#/components/parameters/ContractFilterRenewal'}, {$ref: '#/components/parameters/ContractFilterDeviations'}, {$ref: '#/components/parameters/Limit'}, {$ref: '#/components/parameters/Offset'}]
+      responses:
+        '200':
+          description: One page of register rows
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/CommercialRow'}}
+                  total: {type: integer}
+                  limit: {type: integer}
+                  offset: {type: integer}
+                  as_of: {type: string, format: date-time}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/contracts/{id}:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contracts]
+      operationId: getContract
+      summary: Get a contract (carries row_version)
+      x-required-action: none
+      responses:
+        '200': {description: The contract, content: {application/json: {schema: {$ref: '#/components/schemas/Contract'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    put:
+      tags: [contracts]
+      operationId: updateContract
+      summary: Update a DRAFT or REVIEW contract (creates a new content version)
+      x-required-action: CONTRACT_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateContractRequest'}
+      responses:
+        '200': {description: Updated; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Contract'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/versions:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contracts]
+      operationId: listContractVersions
+      summary: Immutable content snapshots, oldest first
+      x-required-action: none
+      responses:
+        '200':
+          description: The versions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  versions: {type: array, items: {$ref: '#/components/schemas/ContractVersion'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/contracts/{id}/submit-review:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    post:
+      tags: [contracts]
+      operationId: submitContractReview
+      summary: DRAFT -> REVIEW
+      x-required-action: CONTRACT_SUBMIT_REVIEW
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/OptionalExpectedVersion'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Contract'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/approve:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    post:
+      tags: [contracts]
+      operationId: approveContract
+      summary: REVIEW -> APPROVED (needs a GRANTED governance decision and a second person)
+      description: |
+        The approver must not be the submitter (403). The cited governance decision must be GRANTED for this
+        legal entity and action (400 when not found, 403 when not granted, 503 when the log is unreachable).
+        `document_hash` (sha-256, hex) seals the approved document digest and needs `document_vault_id`
+        (400 `document_hash_needs_vault`); a malformed hash is 400 `invalid_document_hash`.
+      x-required-action: CONTRACT_APPROVE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ApproveContractRequest'}
+      responses:
+        '200': {description: Approved; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Contract'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '501': {description: 'sealing_unavailable: the lifecycle extension is not wired, so a document digest cannot be sealed', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/send-for-signature:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    post:
+      tags: [contracts]
+      operationId: sendContractForSignature
+      summary: Set signature status SENT on an APPROVED contract (lifecycle status unchanged)
+      x-required-action: CONTRACT_SEND_FOR_SIGNATURE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/OptionalExpectedVersion'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Contract'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/record-execution:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    post:
+      tags: [contracts]
+      operationId: recordContractExecution
+      summary: Record execution (APPROVED -> EXECUTED/EFFECTIVE) once the execution gate passes
+      description: |
+        Refused 409 when the contract is not APPROVED or signature was not sent; then the execution gate
+        judges deviations, signatory authority and (when configured) completed e-signature: 422
+        `execution_blocked` when a check was made and refused, 503 `execution_gate_unavailable` when a check
+        could not be made. Both carry the full `readiness` verdict. A document digest that differs from the
+        digest sealed at approval invalidates the approval and is 409 `document_digest_changed`; a sealed
+        approval with no presented digest is 422 `document_digest_required`.
+      x-required-action: CONTRACT_RECORD_EXECUTION
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordExecutionRequest'}
+      responses:
+        '200': {description: Executed; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Contract'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/GateRefusal'}
+        '503': {$ref: '#/components/responses/GateRefusal'}
+  /v1/contracts/{id}/amend:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    post:
+      tags: [contracts]
+      operationId: amendContract
+      summary: Directly amend an EFFECTIVE contract (422 variation_required when direct amendment is disabled)
+      x-required-action: CONTRACT_AMEND
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AmendContractRequest'}
+      responses:
+        '200': {description: Amended; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Contract'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/renew:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    post:
+      tags: [contracts]
+      operationId: renewContract
+      summary: Extend the end date of an EFFECTIVE contract
+      x-required-action: CONTRACT_RENEW
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RenewContractRequest'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Contract'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/terminate:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    post:
+      tags: [contracts]
+      operationId: terminateContract
+      summary: Terminate a contract
+      x-required-action: CONTRACT_TERMINATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TerminateContractRequest'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Contract'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/execution-readiness:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contracts]
+      operationId: getExecutionReadiness
+      summary: Evaluate every execution-gate check without changing anything
+      description: Without `signatory_principal_id` the signatory-authority check is `NOT_EVALUATED`. Evaluating a signatory asks authorization-svc for a decision about them.
+      x-required-action: none
+      parameters:
+        - {name: signatory_principal_id, in: query, schema: {type: string}}
+        - {name: document_hash, in: query, description: 'sha-256 hex; must equal the hash sealed in the completed signing evidence', schema: {type: string}}
+      responses:
+        '200': {description: The verdict, content: {application/json: {schema: {$ref: '#/components/schemas/ExecutionReadiness'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/contracts/{id}/deviations:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    post:
+      tags: [contract-deviations]
+      operationId: raiseDeviation
+      summary: Raise a deviation; blocks execution until cleared by someone else
+      x-required-action: CONTRACT_DEVIATION_RAISE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RaiseDeviationRequest'}
+      responses:
+        '201': {description: Raised, content: {application/json: {schema: {$ref: '#/components/schemas/Deviation'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [contract-deviations]
+      operationId: listDeviations
+      summary: Every deviation raised against the contract
+      x-required-action: none
+      responses:
+        '200':
+          description: The deviations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deviations: {type: array, items: {$ref: '#/components/schemas/Deviation'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/contracts/{id}/deviations/{deviation_id}/clear:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}, {$ref: '#/components/parameters/DeviationID'}]
+    post:
+      tags: [contract-deviations]
+      operationId: clearDeviation
+      summary: Clear an open deviation (not by its raiser)
+      x-required-action: CONTRACT_DEVIATION_CLEAR
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/DecideNote'}
+      responses:
+        '200': {description: Decided, content: {application/json: {schema: {$ref: '#/components/schemas/Deviation'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/deviations/{deviation_id}/reject:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}, {$ref: '#/components/parameters/DeviationID'}]
+    post:
+      tags: [contract-deviations]
+      operationId: rejectDeviation
+      summary: Reject an open deviation (not by its raiser); execution stays blocked
+      x-required-action: CONTRACT_DEVIATION_CLEAR
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/DecideNote'}
+      responses:
+        '200': {description: Decided, content: {application/json: {schema: {$ref: '#/components/schemas/Deviation'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/deviations/{deviation_id}/withdraw:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}, {$ref: '#/components/parameters/DeviationID'}]
+    post:
+      tags: [contract-deviations]
+      operationId: withdrawDeviation
+      summary: Withdraw an open deviation (its raiser only)
+      x-required-action: CONTRACT_DEVIATION_RAISE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/DecideNote'}
+      responses:
+        '200': {description: Decided, content: {application/json: {schema: {$ref: '#/components/schemas/Deviation'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/variations:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    post:
+      tags: [contract-variations]
+      operationId: proposeVariation
+      summary: Propose a variation to an EFFECTIVE contract
+      description: '`expected_contract_version` is the contract content `version` the patch was written against (a different concept from `expected_version`/`row_version`).'
+      x-required-action: CONTRACT_VARIATION_PROPOSE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProposeVariationRequest'}
+      responses:
+        '201': {description: Proposed, content: {application/json: {schema: {$ref: '#/components/schemas/Variation'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [contract-variations]
+      operationId: listVariations
+      summary: Every variation proposed against the contract
+      x-required-action: none
+      responses:
+        '200':
+          description: The variations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  variations: {type: array, items: {$ref: '#/components/schemas/Variation'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/contracts/{id}/variations/{variation_id}/approve:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}, {$ref: '#/components/parameters/VariationID'}]
+    post:
+      tags: [contract-variations]
+      operationId: approveVariation
+      summary: Approve a proposed variation (not by its proposer)
+      x-required-action: CONTRACT_VARIATION_DECIDE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/DecideNote'}
+      responses:
+        '200': {description: Decided, content: {application/json: {schema: {$ref: '#/components/schemas/Variation'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/variations/{variation_id}/reject:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}, {$ref: '#/components/parameters/VariationID'}]
+    post:
+      tags: [contract-variations]
+      operationId: rejectVariation
+      summary: Reject a proposed variation (not by its proposer)
+      x-required-action: CONTRACT_VARIATION_DECIDE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/DecideNote'}
+      responses:
+        '200': {description: Decided, content: {application/json: {schema: {$ref: '#/components/schemas/Variation'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/variations/{variation_id}/withdraw:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}, {$ref: '#/components/parameters/VariationID'}]
+    post:
+      tags: [contract-variations]
+      operationId: withdrawVariation
+      summary: Withdraw a proposed variation (its proposer only)
+      x-required-action: CONTRACT_VARIATION_PROPOSE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/DecideNote'}
+      responses:
+        '200': {description: Decided, content: {application/json: {schema: {$ref: '#/components/schemas/Variation'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/variations/{variation_id}/apply:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}, {$ref: '#/components/parameters/VariationID'}]
+    post:
+      tags: [contract-variations]
+      operationId: applyVariation
+      summary: Apply an approved variation to the contract (the only variation step that writes the contract)
+      description: 409 when the variation is not approved, the contract is not EFFECTIVE, or the contract changed since the variation was proposed (stale base version).
+      x-required-action: CONTRACT_AMEND
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                applied_by: {type: string, description: Must equal the authenticated principal when present}
+                expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+      responses:
+        '200':
+          description: Applied; the contract carries the new row_version
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  contract: {$ref: '#/components/schemas/Contract'}
+                  variation: {$ref: '#/components/schemas/Variation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/approval-trail:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contract-completion]
+      operationId: getApprovalTrail
+      summary: Append-only approval trail (submitted, approved, invalidated, signature sent, executed, archived) with reviews
+      x-required-action: none
+      responses:
+        '200': {description: The trail, content: {application/json: {schema: {$ref: '#/components/schemas/ApprovalTrail'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/contracts/{id}/versions/compare:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contract-completion]
+      operationId: compareContractVersions
+      summary: Field-by-field comparison of two content versions
+      x-required-action: none
+      parameters:
+        - {name: from, in: query, required: true, schema: {type: integer, minimum: 1}}
+        - {name: to, in: query, required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        '200': {description: The comparison, content: {application/json: {schema: {$ref: '#/components/schemas/VersionComparison'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/contracts/{id}/executed-artifact:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contract-completion]
+      operationId: getExecutedArtifact
+      summary: The executed record, its digests and the e-signature service's evidence
+      description: |
+        `integrity` is always `UNVERIFIED` (the hash is caller-supplied; the vault is not re-read).
+        `signature_evidence_status` is `NOT_CONNECTED` (no e-signature client), `UNAVAILABLE` (it could not be
+        reached) or `READ`. 409 `not executed` until the contract has been executed.
+      x-required-action: none
+      responses:
+        '200': {description: The artifact, content: {application/json: {schema: {$ref: '#/components/schemas/ExecutedArtifact'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /v1/contracts/{id}/invalidate-approval:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    post:
+      tags: [contract-completion]
+      operationId: invalidateContractApproval
+      summary: Send an APPROVED contract back to review, recording why
+      x-required-action: CONTRACT_APPROVAL_INVALIDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ContractReason'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Contract'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/archive:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    post:
+      tags: [contract-completion]
+      operationId: archiveContract
+      summary: Archive a closed-out contract, recording why
+      x-required-action: CONTRACT_ARCHIVE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ContractReason'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Contract'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/novate:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    post:
+      tags: [contract-completion]
+      operationId: novateContract
+      summary: Record a novation (change of counterparty or assignment) on an executed contract
+      x-required-action: CONTRACT_NOVATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NovateRequest'}
+      responses:
+        '200':
+          description: Recorded; the contract carries the new row_version
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  contract: {$ref: '#/components/schemas/Contract'}
+                  novation: {$ref: '#/components/schemas/Novation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/novations:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contract-completion]
+      operationId: listNovations
+      summary: Novations recorded on the contract
+      x-required-action: none
+      responses:
+        '200':
+          description: The novations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  novations: {type: array, items: {$ref: '#/components/schemas/Novation'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/contracts/{id}/parties:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contract-completion]
+      operationId: listParties
+      summary: Parties to the contract (the entity and counterparty from the record, plus registered parties)
+      description: '`identity_check` is `NOT_CHECKED` for parties taken from the contract record.'
+      x-required-action: none
+      responses:
+        '200':
+          description: The parties
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  parties: {type: array, items: {$ref: '#/components/schemas/ContractParty'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [contract-completion]
+      operationId: addParty
+      summary: Add a party to the contract
+      x-required-action: CONTRACT_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddPartyRequest'}
+      responses:
+        '201': {description: Added, content: {application/json: {schema: {$ref: '#/components/schemas/ContractParty'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/parties/{party_id}/end:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}, {$ref: '#/components/parameters/PartyID'}]
+    post:
+      tags: [contract-completion]
+      operationId: endParty
+      summary: End a registered party's involvement (409 when already ended)
+      x-required-action: CONTRACT_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EndPartyRequest'}
+      responses:
+        '200': {description: Ended, content: {application/json: {schema: {$ref: '#/components/schemas/ContractParty'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/reviews:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contract-completion]
+      operationId: getReviewRequirements
+      summary: Reviews required by policy for this contract version, satisfied and outstanding
+      x-required-action: none
+      responses:
+        '200': {description: The requirements, content: {application/json: {schema: {$ref: '#/components/schemas/ReviewRequirements'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [contract-completion]
+      operationId: requestReview
+      summary: Request a review of the current contract version (409 duplicate when one is already requested)
+      x-required-action: CONTRACT_SUBMIT_REVIEW
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RequestReviewRequest'}
+      responses:
+        '201': {description: Requested, content: {application/json: {schema: {$ref: '#/components/schemas/ContractReview'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/reviews/{review_id}/decide:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}, {$ref: '#/components/parameters/ReviewID'}]
+    post:
+      tags: [contract-completion]
+      operationId: decideReview
+      summary: Decide a requested review (not by its requester)
+      x-required-action: CONTRACT_REVIEW_DECIDE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DecideReviewRequest'}
+      responses:
+        '200': {description: Decided, content: {application/json: {schema: {$ref: '#/components/schemas/ContractReview'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/clauses:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contract-completion]
+      operationId: listClauseLinks
+      summary: Clauses linked to the contract
+      x-required-action: none
+      parameters:
+        - {name: include_removed, in: query, schema: {type: boolean, default: false}}
+      responses:
+        '200':
+          description: The links
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  clauses: {type: array, items: {$ref: '#/components/schemas/ContractClause'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [contract-completion]
+      operationId: linkClause
+      summary: Link a clause (its state is read from clause-template-svc and stored; NOT_CHECKED when it could not be asked)
+      description: 422 `clause_not_usable` when the clause service answered that the clause is not usable; 409 `duplicate` when already linked.
+      x-required-action: CONTRACT_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LinkClauseRequest'}
+      responses:
+        '201': {description: Linked, content: {application/json: {schema: {$ref: '#/components/schemas/ContractClause'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/clauses/{link_id}/remove:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}, {$ref: '#/components/parameters/LinkID'}]
+    post:
+      tags: [contract-completion]
+      operationId: removeClauseLink
+      summary: Remove a clause link, recording why (409 once the contract is approved)
+      x-required-action: CONTRACT_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ContractReason'}
+      responses:
+        '200': {description: Removed, content: {application/json: {schema: {$ref: '#/components/schemas/ContractClause'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contract-review-policies:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    get:
+      tags: [contract-completion]
+      operationId: listReviewPolicies
+      summary: Review policies (which reviews a contract needs by type and value)
+      x-required-action: none
+      parameters:
+        - {name: include_retired, in: query, schema: {type: boolean, default: false}}
+      responses:
+        '200':
+          description: The policies
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  policies: {type: array, items: {$ref: '#/components/schemas/ReviewPolicy'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+    post:
+      tags: [contract-completion]
+      operationId: createReviewPolicy
+      summary: Create a review policy
+      x-required-action: CONTRACT_REVIEW_POLICY_MANAGE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/PolicyLegalEntityQuery'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateReviewPolicyRequest'}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/ReviewPolicy'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contract-review-policies/{policy_id}/retire:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/PolicyID'}]
+    post:
+      tags: [contract-completion]
+      operationId: retireReviewPolicy
+      summary: Retire a review policy (409 when already retired)
+      x-required-action: CONTRACT_REVIEW_POLICY_MANAGE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/PolicyLegalEntityQuery'}]
+      responses:
+        '200': {description: Retired, content: {application/json: {schema: {$ref: '#/components/schemas/ReviewPolicy'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contract-clauses:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    get:
+      tags: [contract-completion]
+      operationId: listClauseUsage
+      summary: Contracts that use a clause
+      x-required-action: none
+      parameters:
+        - {name: clause_id, in: query, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: The usage
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  clause_id: {type: string}
+                  usage: {type: array, items: {$ref: '#/components/schemas/ClauseUsage'}}
+                  total: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/ip-deadlines:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    get:
+      tags: [ip-assets]
+      operationId: listIPRegisterDeadlines
+      summary: Open IP deadlines across the legal entity's assets
+      x-required-action: IP_ASSET_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: within_days, in: query, schema: {type: integer, minimum: 1, maximum: 3650}}
+      responses:
+        '200':
+          description: The deadlines
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deadlines: {type: array, items: {type: object, additionalProperties: true}}
+                  count: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    post:
+      tags: [ip-assets]
+      operationId: createIPAsset
+      summary: Add an IP asset to the register
+      x-required-action: IP_ASSET_CREATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateIPAssetRequest'}
+      responses:
+        '201': {description: Added, content: {application/json: {schema: {$ref: '#/components/schemas/IPAsset'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [ip-assets]
+      operationId: listIPAssets
+      summary: List the legal entity's IP assets
+      x-required-action: IP_ASSET_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: ip_type, in: query, schema: {$ref: '#/components/schemas/IPType'}}
+        - {name: status, in: query, description: 'A stored status, or EXPIRED for assets whose expiry date has passed', schema: {type: string}}
+        - {name: jurisdiction, in: query, schema: {type: string}}
+        - {name: expiring_within_days, in: query, schema: {type: integer, minimum: 1, maximum: 3650}}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Offset'}
+      responses:
+        '200':
+          description: The assets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  assets: {type: array, items: {$ref: '#/components/schemas/IPAsset'}}
+                  count: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    get:
+      tags: [ip-assets]
+      operationId: getIPAsset
+      summary: One asset with counts of its deadlines, licences, evidence and model rows (carries row_version)
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200': {description: The asset, content: {application/json: {schema: {$ref: '#/components/schemas/IPAssetDetail'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/registration:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-assets]
+      operationId: recordIPRegistration
+      summary: Record the office's registration of a PENDING or UNREGISTERED asset (evidence required)
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordRegistrationRequest'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/IPAsset'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/deadlines:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-assets]
+      operationId: addIPDeadline
+      summary: Add a deadline (renewal, response, maintenance, ...) to an asset
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddIPDeadlineRequest'}
+      responses:
+        '201': {description: Added, content: {application/json: {schema: {$ref: '#/components/schemas/IPDeadline'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [ip-assets]
+      operationId: listIPDeadlines
+      summary: The asset's deadlines
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200': {description: The deadlines, content: {application/json: {schema: {type: object, properties: {deadlines: {type: array, items: {$ref: '#/components/schemas/IPDeadline'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/deadlines/{deadline_id}/complete:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}, {$ref: '#/components/parameters/DeadlineID'}]
+    post:
+      tags: [ip-assets]
+      operationId: completeIPDeadline
+      summary: Complete a deadline with evidence (a renewal deadline also moves the expiry date)
+      description: 422 `invalid_renewal` when a renewal does not move the expiry later or omits `new_expires_on`.
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CompleteIPDeadlineRequest'}
+      responses:
+        '200': {description: Completed, content: {application/json: {schema: {$ref: '#/components/schemas/IPDeadline'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/licences:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-assets]
+      operationId: addIPLicence
+      summary: Record a licence in or out
+      description: 409 `exclusive_conflict` when an exclusive licence overlaps another in the same territory; 422 `instrument_not_executed` when the named contract is not executed; 422 `licence_beyond_expiry` when it outlasts the asset's expiry.
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddLicenceRequest'}
+      responses:
+        '201': {description: Recorded, content: {application/json: {schema: {$ref: '#/components/schemas/IPLicence'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [ip-assets]
+      operationId: listIPLicences
+      summary: The asset's licences
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200': {description: The licences, content: {application/json: {schema: {type: object, properties: {licences: {type: array, items: {$ref: '#/components/schemas/IPLicence'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/licences/{licence_id}/terminate:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}, {$ref: '#/components/parameters/LicenceID'}]
+    post:
+      tags: [ip-assets]
+      operationId: terminateIPLicence
+      summary: Terminate a licence (409 when already terminated)
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TerminateLicenceRequest'}
+      responses:
+        '200': {description: Terminated, content: {application/json: {schema: {$ref: '#/components/schemas/IPLicence'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/assign:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-assets]
+      operationId: assignIPAsset
+      summary: Assign the asset out under an executed instrument (-> ASSIGNED_OUT)
+      description: 409 `encumbered` while an active encumbrance exists; 422 `instrument_not_executed` when the contract is not executed.
+      x-required-action: IP_ASSET_DISPOSE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AssignIPAssetRequest'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/IPAsset'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/abandon:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-assets]
+      operationId: abandonIPAsset
+      summary: Abandon the asset (-> ABANDONED)
+      x-required-action: IP_ASSET_DISPOSE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AbandonIPAssetRequest'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/IPAsset'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/expiry:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-assets]
+      operationId: recordIPExpiry
+      summary: Record that the office ended the right by expiry (-> EXPIRED; evidence required)
+      x-required-action: IP_ASSET_DISPOSE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordIPExpiryRequest'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/IPAsset'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/cancel:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-assets]
+      operationId: cancelIPRight
+      summary: Record that the office cancelled the right (-> CANCELLED; evidence required)
+      x-required-action: IP_ASSET_DISPOSE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CancelIPRightRequest'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/IPAsset'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/evidence:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-assets]
+      operationId: addIPEvidence
+      summary: Link a document as evidence for the asset
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddIPEvidenceRequest'}
+      responses:
+        '201': {description: Linked, content: {application/json: {schema: {$ref: '#/components/schemas/IPEvidence'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [ip-assets]
+      operationId: listIPEvidence
+      summary: Evidence linked to the asset
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200': {description: The evidence, content: {application/json: {schema: {type: object, properties: {evidence: {type: array, items: {$ref: '#/components/schemas/IPEvidence'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/events:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    get:
+      tags: [ip-assets]
+      operationId: listIPEvents
+      summary: Append-only history of the asset
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200': {description: The history, content: {application/json: {schema: {type: object, properties: {events: {type: array, items: {type: object, additionalProperties: true}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-fees:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    get:
+      tags: [ip-fees]
+      operationId: listIPRegisterFees
+      summary: Fees across the legal entity's assets, with outstanding totals per currency
+      x-required-action: IP_ASSET_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string, enum: [DUE, OVERDUE, PAID, WAIVED]}}
+      responses:
+        '200': {description: The fees, content: {application/json: {schema: {$ref: '#/components/schemas/IPFeeList'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/fees:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-fees]
+      operationId: addIPFee
+      summary: Add a fee to an asset
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddIPFeeRequest'}
+      responses:
+        '201': {description: Added, content: {application/json: {schema: {$ref: '#/components/schemas/IPFee'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [ip-fees]
+      operationId: listIPFees
+      summary: The asset's fees, with outstanding totals per currency
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200': {description: The fees, content: {application/json: {schema: {$ref: '#/components/schemas/IPFeeList'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/fees/{fee_id}/pay:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}, {$ref: '#/components/parameters/FeeID'}]
+    post:
+      tags: [ip-fees]
+      operationId: payIPFee
+      summary: Record that a fee was paid (409 once settled)
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PayIPFeeRequest'}
+      responses:
+        '200': {description: Settled, content: {application/json: {schema: {$ref: '#/components/schemas/IPFee'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/fees/{fee_id}/waive:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}, {$ref: '#/components/parameters/FeeID'}]
+    post:
+      tags: [ip-fees]
+      operationId: waiveIPFee
+      summary: Waive a fee, recording why (409 once settled)
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WaiveIPFeeRequest'}
+      responses:
+        '200': {description: Settled, content: {application/json: {schema: {$ref: '#/components/schemas/IPFee'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-lead-profiles:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    post:
+      tags: [ip-lead-profiles]
+      operationId: setIPLeadProfile
+      summary: Set the renewal lead time for a legal entity and jurisdiction (supersedes the current profile)
+      description: '`jurisdiction_check` on the stored profile is `NOT_CHECKED` when jurisdiction-rules-svc is not configured or unreachable.'
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SetIPLeadProfileRequest'}
+      responses:
+        '201': {description: Set, content: {application/json: {schema: {$ref: '#/components/schemas/IPLeadProfile'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {description: The profile could not be stored, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [ip-lead-profiles]
+      operationId: listIPLeadProfiles
+      summary: The entity's lead profiles, with the service default that applies when none covers an asset
+      x-required-action: IP_ASSET_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: history, in: query, description: Include superseded profiles, schema: {type: boolean, default: false}}
+      responses:
+        '200':
+          description: The profiles
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  profiles: {type: array, items: {$ref: '#/components/schemas/IPLeadProfile'}}
+                  count: {type: integer}
+                  default_renewal_lead_days: {type: integer}
+                  default_applies_when: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-encumbrances:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    get:
+      tags: [ip-model]
+      operationId: listIPRegisterEncumbrances
+      summary: Encumbrances across the legal entity's assets
+      x-required-action: IP_ASSET_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string, enum: [ACTIVE, RELEASED]}}
+      responses:
+        '200': {description: The encumbrances, content: {application/json: {schema: {type: object, properties: {encumbrances: {type: array, items: {$ref: '#/components/schemas/IPEncumbrance'}}, count: {type: integer}}}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/priority:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-model]
+      operationId: recordIPPriority
+      summary: Record the asset's priority claim (once; evidence required)
+      description: |
+        409 `priority_already_set`; 422 `priority_not_applicable` for asset types with no priority claim.
+        `priority_country_check` is the jurisdiction check of the priority country (`NOT_CHECKED` when not
+        asked) and `priority_period_check` is always `NOT_CHECKED`: the priority period is not applied.
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordIPPriorityRequest'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/IPAsset'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/ownership:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    get:
+      tags: [ip-model]
+      operationId: listIPOwnership
+      summary: Chain of ownership and the current owner
+      description: '`office_record_check` on each row is always `NOT_CHECKED`: the owner of record at the office is not compared.'
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200': {description: The chain, content: {application/json: {schema: {type: object, properties: {ownership: {type: array, items: {$ref: '#/components/schemas/IPOwnership'}}, count: {type: integer}, current_owner: {type: [object, 'null'], additionalProperties: true}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      tags: [ip-model]
+      operationId: recordIPOwnership
+      summary: Record a change of owner (evidence required)
+      description: 422 `ownership_out_of_order` when the date precedes the latest change; 422 `invalid_ownership` for an unchanged owner or a missing original owner.
+      x-required-action: IP_ASSET_DISPOSE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordIPOwnershipRequest'}
+      responses:
+        '201': {description: Recorded, content: {application/json: {schema: {$ref: '#/components/schemas/IPOwnership'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/classes:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    get:
+      tags: [ip-model]
+      operationId: listIPClasses
+      summary: Classification codes of the asset
+      description: '`scheme_check` is always `NOT_CHECKED`: the code is checked for form, not against the classification itself.'
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200': {description: The classes, content: {application/json: {schema: {type: object, properties: {classes: {type: array, items: {$ref: '#/components/schemas/IPClass'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      tags: [ip-model]
+      operationId: addIPClass
+      summary: Add a classification code (409 duplicate)
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddIPClassRequest'}
+      responses:
+        '201': {description: Added, content: {application/json: {schema: {$ref: '#/components/schemas/IPClass'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/classes/{class_id}/withdraw:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}, {$ref: '#/components/parameters/ClassID'}]
+    post:
+      tags: [ip-model]
+      operationId: withdrawIPClass
+      summary: Withdraw a classification code (409 once withdrawn)
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WithdrawIPClassRequest'}
+      responses:
+        '200': {description: Withdrawn, content: {application/json: {schema: {$ref: '#/components/schemas/IPClass'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/territories:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    get:
+      tags: [ip-model]
+      operationId: listIPTerritories
+      summary: Territories the asset is protected or pending in
+      description: '`code_check` is the jurisdiction check of the territory code (`NOT_CHECKED` when not asked); `office_register_check` is always `NOT_CHECKED`.'
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200': {description: The territories, content: {application/json: {schema: {type: object, properties: {territories: {type: array, items: {$ref: '#/components/schemas/IPTerritory'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      tags: [ip-model]
+      operationId: addIPTerritory
+      summary: Add a territory (409 duplicate)
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddIPTerritoryRequest'}
+      responses:
+        '201': {description: Added, content: {application/json: {schema: {$ref: '#/components/schemas/IPTerritory'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/territories/{territory_id}/status:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}, {$ref: '#/components/parameters/TerritoryID'}]
+    post:
+      tags: [ip-model]
+      operationId: recordIPTerritoryStatus
+      summary: Record a territory's status change (evidence required; 409 on a final or illegal transition)
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordIPTerritoryStatusRequest'}
+      responses:
+        '200': {description: Recorded, content: {application/json: {schema: {$ref: '#/components/schemas/IPTerritory'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/encumbrances:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    get:
+      tags: [ip-model]
+      operationId: listIPEncumbrances
+      summary: Security interests and other encumbrances on the asset
+      description: '`office_register_check` is always `NOT_CHECKED`.'
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200': {description: The encumbrances, content: {application/json: {schema: {type: object, properties: {encumbrances: {type: array, items: {$ref: '#/components/schemas/IPEncumbrance'}}, count: {type: integer}, active: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      tags: [ip-model]
+      operationId: addIPEncumbrance
+      summary: Record an encumbrance (evidence required); an active one blocks assignment
+      x-required-action: IP_ASSET_DISPOSE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddIPEncumbranceRequest'}
+      responses:
+        '201': {description: Recorded, content: {application/json: {schema: {$ref: '#/components/schemas/IPEncumbrance'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/encumbrances/{encumbrance_id}/release:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}, {$ref: '#/components/parameters/EncumbranceID'}]
+    post:
+      tags: [ip-model]
+      operationId: releaseIPEncumbrance
+      summary: Release an encumbrance (evidence required; 409 once released)
+      x-required-action: IP_ASSET_DISPOSE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReleaseIPEncumbranceRequest'}
+      responses:
+        '200': {description: Released, content: {application/json: {schema: {$ref: '#/components/schemas/IPEncumbrance'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matter-deadlines:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    get:
+      tags: [legal-matters]
+      operationId: listMatterRegisterDeadlines
+      summary: Open deadlines across the matters the caller may see
+      x-required-action: LEGAL_MATTER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: within_days, in: query, schema: {type: integer, minimum: 1, maximum: 3650}}
+      responses:
+        '200': {description: The deadlines, content: {application/json: {schema: {type: object, properties: {deadlines: {type: array, items: {type: object, additionalProperties: true}}, count: {type: integer}}}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    post:
+      tags: [legal-matters]
+      operationId: openMatter
+      summary: Open a legal matter (or log an intake request with as_intake)
+      x-required-action: LEGAL_MATTER_OPEN
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/OpenMatterRequest'}
+      responses:
+        '201': {description: Opened, content: {application/json: {schema: {$ref: '#/components/schemas/Matter'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [legal-matters]
+      operationId: listMatters
+      summary: List the legal entity's matters the caller may see (restricted matters only to their access list)
+      x-required-action: LEGAL_MATTER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/MatterStatus'}}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Offset'}
+      responses:
+        '200':
+          description: The matters
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  matters: {type: array, items: {$ref: '#/components/schemas/Matter'}}
+                  count: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    get:
+      tags: [legal-matters]
+      operationId: getMatter
+      summary: One matter with counts of its counsel, issues, deadlines, holds and evidence (carries row_version)
+      description: A restricted matter answers 404 to a principal not on its access list, exactly as a missing one does.
+      x-required-action: LEGAL_MATTER_READ
+      responses:
+        '200': {description: The matter, content: {application/json: {schema: {$ref: '#/components/schemas/MatterDetail'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/counsel:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [legal-matters]
+      operationId: assignCounsel
+      summary: Assign counsel (the first assignment moves an OPEN matter to ACTIVE)
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AssignCounselRequest'}
+      responses:
+        '201': {description: Assigned, content: {application/json: {schema: {$ref: '#/components/schemas/MatterCounsel'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [legal-matters]
+      operationId: listCounsel
+      summary: Counsel assigned to the matter
+      x-required-action: LEGAL_MATTER_READ
+      responses:
+        '200': {description: The counsel, content: {application/json: {schema: {type: object, properties: {counsel: {type: array, items: {$ref: '#/components/schemas/MatterCounsel'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/issues:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [legal-matters]
+      operationId: addMatterIssue
+      summary: Add an issue
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddIssueRequest'}
+      responses:
+        '201': {description: Added, content: {application/json: {schema: {$ref: '#/components/schemas/MatterIssue'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [legal-matters]
+      operationId: listMatterIssues
+      summary: Issues on the matter
+      x-required-action: LEGAL_MATTER_READ
+      responses:
+        '200': {description: The issues, content: {application/json: {schema: {type: object, properties: {issues: {type: array, items: {$ref: '#/components/schemas/MatterIssue'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/deadlines:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [legal-matters]
+      operationId: addMatterDeadline
+      summary: Add a deadline (open deadlines block closing)
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddMatterDeadlineRequest'}
+      responses:
+        '201': {description: Added, content: {application/json: {schema: {$ref: '#/components/schemas/MatterDeadline'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [legal-matters]
+      operationId: listMatterDeadlines
+      summary: Deadlines on the matter
+      x-required-action: LEGAL_MATTER_READ
+      responses:
+        '200': {description: The deadlines, content: {application/json: {schema: {type: object, properties: {deadlines: {type: array, items: {$ref: '#/components/schemas/MatterDeadline'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/deadlines/{deadline_id}/complete:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}, {$ref: '#/components/parameters/DeadlineID'}]
+    post:
+      tags: [legal-matters]
+      operationId: completeMatterDeadline
+      summary: Complete a deadline with evidence (409 once completed)
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CompleteMatterDeadlineRequest'}
+      responses:
+        '200': {description: Completed, content: {application/json: {schema: {$ref: '#/components/schemas/MatterDeadline'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/privilege:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [legal-matters]
+      operationId: classifyMatterPrivilege
+      summary: Change the matter's privilege class (an unchanged class is a no-op)
+      x-required-action: LEGAL_MATTER_CLASSIFY
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ClassifyPrivilegeRequest'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Matter'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/evidence:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [legal-matters]
+      operationId: addMatterEvidence
+      summary: Link a document as evidence (caller must be on the matter's access list)
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddMatterEvidenceRequest'}
+      responses:
+        '201': {description: Linked, content: {application/json: {schema: {$ref: '#/components/schemas/MatterEvidence'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [legal-matters]
+      operationId: listMatterEvidence
+      summary: Evidence linked to the matter (caller must be on the matter's access list)
+      x-required-action: LEGAL_MATTER_READ
+      responses:
+        '200': {description: The evidence, content: {application/json: {schema: {type: object, properties: {evidence: {type: array, items: {$ref: '#/components/schemas/MatterEvidence'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/hold-requests:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [legal-matters]
+      operationId: requestMatterHold
+      summary: Ask the retention registry to create a DRAFT legal hold for the matter
+      description: |
+        The request is recorded, then the registry is called. 201 with the created hold request; 502 when the
+        registry refused or failed (the failed request is kept, body carries `hold_request`); 503
+        `retention_not_configured` when no registry is wired; 409 on a CLOSED matter.
+      x-required-action: LEGAL_MATTER_HOLD_REQUEST
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RequestHoldRequest'}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/HoldRequest'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '502': {description: The retention registry did not create the hold, content: {application/json: {schema: {type: object, properties: {error: {type: string}, hold_request: {$ref: '#/components/schemas/HoldRequest'}}}}}}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [legal-matters]
+      operationId: listMatterHoldRequests
+      summary: Hold requests with each hold's live status from the retention registry
+      description: '`hold_status` is the registry''s status, or `UNAVAILABLE` when it could not be read.'
+      x-required-action: LEGAL_MATTER_READ
+      responses:
+        '200': {description: The hold requests, content: {application/json: {schema: {type: object, properties: {hold_requests: {type: array, items: {$ref: '#/components/schemas/HoldRequest'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/settlement:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [legal-matters]
+      operationId: recordMatterSettlement
+      summary: Record a settlement (-> SETTLING)
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordSettlementRequest'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Matter'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/close:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [legal-matters]
+      operationId: closeMatter
+      summary: Close the matter (-> CLOSED)
+      description: |
+        422 `close_blocked` while a deadline is open or a hold request is pending or its hold is neither
+        RELEASED nor VOIDED; 503 `hold_status_unknown` when a hold's status could not be read; 409 when a hold
+        request appeared while the closure was checked (retry).
+      x-required-action: LEGAL_MATTER_CLOSE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CloseMatterRequest'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Matter'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/reopen:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [legal-matters]
+      operationId: reopenMatter
+      summary: Reopen a CLOSED matter, recording why
+      x-required-action: LEGAL_MATTER_REOPEN
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/MatterReason'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Matter'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/events:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    get:
+      tags: [legal-matters]
+      operationId: listMatterEvents
+      summary: Append-only history of the matter
+      x-required-action: LEGAL_MATTER_READ
+      responses:
+        '200': {description: The history, content: {application/json: {schema: {type: object, properties: {events: {type: array, items: {type: object, additionalProperties: true}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/accept-intake:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [matter-access]
+      operationId: acceptMatterIntake
+      summary: Accept an INTAKE matter (-> OPEN)
+      x-required-action: LEGAL_MATTER_OPEN
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/MatterReason'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Matter'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/decline-intake:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [matter-access]
+      operationId: declineMatterIntake
+      summary: Decline an INTAKE matter (-> CLOSED)
+      x-required-action: LEGAL_MATTER_CLOSE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/MatterReason'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Matter'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/pause:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [matter-access]
+      operationId: pauseMatter
+      summary: Pause an OPEN, ACTIVE or SETTLING matter (-> ON_HOLD, remembering the status to resume to)
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/MatterReason'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Matter'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/resume:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [matter-access]
+      operationId: resumeMatter
+      summary: Resume an ON_HOLD matter to the status it was paused from
+      x-required-action: LEGAL_MATTER_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/MatterReason'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Matter'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/archive:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [matter-access]
+      operationId: archiveMatter
+      summary: Archive a CLOSED matter (read-only in the service and the database)
+      x-required-action: LEGAL_MATTER_CLOSE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/MatterReason'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Matter'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/unarchive:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [matter-access]
+      operationId: unarchiveMatter
+      summary: Return an ARCHIVED matter to CLOSED
+      x-required-action: LEGAL_MATTER_REOPEN
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/MatterReason'}
+      responses:
+        '200': {description: Done; carries the new row_version, content: {application/json: {schema: {$ref: '#/components/schemas/Matter'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/access:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    post:
+      tags: [matter-access]
+      operationId: grantMatterAccess
+      summary: Add a principal to the matter's access list (VIEW or EDIT, optionally time-boxed)
+      x-required-action: LEGAL_MATTER_CLASSIFY
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GrantAccessRequest'}
+      responses:
+        '201': {description: Granted, content: {application/json: {schema: {$ref: '#/components/schemas/MatterAccess'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [matter-access]
+      operationId: listMatterAccess
+      summary: Who may see the matter (only someone already on the list may read it)
+      x-required-action: LEGAL_MATTER_READ
+      responses:
+        '200': {description: The access list, content: {application/json: {schema: {type: object, properties: {access: {type: array, items: {$ref: '#/components/schemas/MatterAccess'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/access/{access_id}/revoke:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}, {$ref: '#/components/parameters/AccessID'}]
+    post:
+      tags: [matter-access]
+      operationId: revokeMatterAccess
+      summary: Revoke an access grant, recording why (409 once revoked)
+      x-required-action: LEGAL_MATTER_CLASSIFY
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/MatterReason'}
+      responses:
+        '200': {description: Revoked, content: {application/json: {schema: {$ref: '#/components/schemas/MatterAccess'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+components:
+  securitySchemes:
+    identityEnvelope:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: The gateway verifies identity-context-svc's signed envelope and sets X-Tenant-Id and X-Principal-Id; the service trusts those headers.
+  parameters:
+    TenantID: {name: X-Tenant-Id, in: header, required: true, description: Verified tenant scope; absent => 401 missing_tenant_scope, schema: {type: string}}
+    PrincipalID: {name: X-Principal-Id, in: header, required: true, description: Authenticated principal; absent => 401. The actor of every write, schema: {type: string}}
+    IdempotencyKey: {name: Idempotency-Key, in: header, required: true, description: Required on writes; a retry with the same key and body replays the first answer, schema: {type: string}}
+    LegalEntityHeader: {name: X-Legal-Entity-Id, in: header, required: true, description: Required on writes by the platform input envelope, schema: {type: string}}
+    ExpectedVersionHeader: {name: X-Expected-Version, in: header, required: false, description: 'Optional optimistic-concurrency precondition: the row_version the caller read (integer >= 1). The same value may be sent as expected_version in the JSON body; if both are sent they must agree. Mismatch => 409 version_conflict; malformed => 400 invalid_expected_version', schema: {$ref: '#/components/schemas/ExpectedVersion'}}
+    ContractID: {name: id, in: path, required: true, schema: {type: string}}
+    DeviationID: {name: deviation_id, in: path, required: true, schema: {type: string}}
+    VariationID: {name: variation_id, in: path, required: true, schema: {type: string}}
+    PartyID: {name: party_id, in: path, required: true, schema: {type: string}}
+    ReviewID: {name: review_id, in: path, required: true, schema: {type: string}}
+    LinkID: {name: link_id, in: path, required: true, schema: {type: string}}
+    PolicyID: {name: policy_id, in: path, required: true, schema: {type: string}}
+    AssetID: {name: id, in: path, required: true, schema: {type: string}}
+    DeadlineID: {name: deadline_id, in: path, required: true, schema: {type: string}}
+    LicenceID: {name: licence_id, in: path, required: true, schema: {type: string}}
+    FeeID: {name: fee_id, in: path, required: true, schema: {type: string}}
+    ClassID: {name: class_id, in: path, required: true, schema: {type: string}}
+    TerritoryID: {name: territory_id, in: path, required: true, schema: {type: string}}
+    EncumbranceID: {name: encumbrance_id, in: path, required: true, schema: {type: string}}
+    MatterID: {name: id, in: path, required: true, schema: {type: string}}
+    AccessID: {name: access_id, in: path, required: true, schema: {type: string}}
+    Limit: {name: limit, in: query, schema: {type: integer, minimum: 0}}
+    Offset: {name: offset, in: query, schema: {type: integer, minimum: 0}}
+    PolicyLegalEntityQuery: {name: legal_entity_id, in: query, required: true, description: The entity the CONTRACT_REVIEW_POLICY_MANAGE permission is checked on, schema: {type: string}}
+    ContractFilterLegalEntity: {name: legal_entity_id, in: query, schema: {type: string}}
+    ContractFilterQ: {name: q, in: query, description: Free-text match, schema: {type: string}}
+    ContractFilterStatus: {name: status, in: query, description: Comma-separated ContractStatus values; an unknown one is 400 invalid_status, schema: {type: string}}
+    ContractFilterSignature: {name: signature_status, in: query, description: Comma-separated SignatureStatus values, schema: {type: string}}
+    ContractFilterType: {name: contract_type, in: query, schema: {$ref: '#/components/schemas/ContractType'}}
+    ContractFilterJurisdiction: {name: jurisdiction, in: query, schema: {type: string}}
+    ContractFilterRenewal: {name: renewal_within_days, in: query, schema: {type: integer, minimum: 0}}
+    ContractFilterDeviations: {name: has_open_deviations, in: query, schema: {type: boolean}}
+  requestBodies:
+    OptionalExpectedVersion:
+      required: false
+      description: Optional body carrying only the concurrency precondition
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ExpectedVersionBody'}
+    DecideNote:
+      required: false
+      description: Optional note; an empty body is accepted
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/DecideRequest'}
+    ContractReason:
+      required: true
+      content:
+        application/json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/ContractReasonRequest'}
+              - {$ref: '#/components/schemas/ExpectedVersionBody'}
+    MatterReason:
+      required: true
+      content:
+        application/json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/ReasonRequest'}
+              - {$ref: '#/components/schemas/ExpectedVersionBody'}
+  responses:
+    BadRequest:
+      description: Validation failed (invalid body, missing field, invalid_expected_version, ...)
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    Unauthorized:
+      description: X-Tenant-Id or X-Principal-Id missing
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    Forbidden:
+      description: 'Authorization denied, actor_mismatch, segregation of duties, or not on the matter''s access list'
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    NotFound:
+      description: Not found for this tenant (a restricted matter reads as not found to someone not on its access list)
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    Conflict:
+      description: The aggregate is not in a status that allows the step, or the step was already taken
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    ConflictOrVersion:
+      description: 'Wrong status (plain error), a refused precondition (code document_digest_changed, duplicate, ...), or version_conflict when expected_version differs from the current row_version; nothing was changed'
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - {$ref: '#/components/schemas/Error'}
+              - {$ref: '#/components/schemas/VersionConflict'}
+    Unprocessable:
+      description: A rule refused the step (variation_required, close_blocked, instrument_not_executed, invalid_renewal, ...); see code
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    GateRefusal:
+      description: 'Execution gate refused: 422 execution_blocked (a check was made and refused) or 503 execution_gate_unavailable (a check could not be made); body carries the full readiness'
+      content: {application/json: {schema: {$ref: '#/components/schemas/GateRefusal'}}}
+    Unavailable:
+      description: authorization-svc, the governance decision log or another fail-closed dependency is unreachable
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+        code: {type: string, description: Stable machine-readable code when the refusal has one}
+    VersionConflict:
+      type: object
+      required: [error, code, row_version]
+      properties:
+        error: {type: string}
+        code: {type: string, enum: [version_conflict]}
+        row_version: {type: integer, minimum: 1, description: The aggregate's current row_version, read under the row lock}
+    ExpectedVersion:
+      type: integer
+      minimum: 1
+      description: The row_version the caller read. Optional wherever accepted.
+    ExpectedVersionBody:
+      type: object
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    GateRefusal:
+      type: object
+      properties:
+        error: {type: string}
+        code: {type: string, enum: [execution_blocked, execution_gate_unavailable]}
+        readiness: {$ref: '#/components/schemas/ExecutionReadiness'}
+    ContractType: {type: string, enum: [VENDOR, EMPLOYMENT, NDA, MSA, SLA, PARTNERSHIP, OTHER]}
+    ContractStatus: {type: string, enum: [DRAFT, REVIEW, APPROVED, EXECUTED, EFFECTIVE, TERMINATED, EXPIRED, ARCHIVED]}
+    SignatureStatus: {type: string, enum: [NOT_REQUESTED, SENT, PARTIALLY_SIGNED, COMPLETED, DECLINED, EXPIRED, PENDING_UNKNOWN, VOIDED]}
+    MatterStatus: {type: string, enum: [INTAKE, OPEN, ACTIVE, SETTLING, CLOSED, ON_HOLD, ARCHIVED]}
+    PrivilegeClass: {type: string, enum: [STANDARD, CONFIDENTIAL, PRIVILEGED]}
+    MatterType: {type: string, enum: [LITIGATION, REGULATORY, EMPLOYMENT, IP, COMMERCIAL, ADVISORY, OTHER]}
+    IPType: {type: string, enum: [PATENT, TRADEMARK, COPYRIGHT, DESIGN, DOMAIN, TRADE_SECRET, OTHER]}
+    IPStatus: {type: string, enum: [UNREGISTERED, PENDING, REGISTERED, ABANDONED, ASSIGNED_OUT, EXPIRED, CANCELLED]}
+    CheckMarker:
+      type: string
+      description: 'What the service could verify. NOT_CHECKED means it was not asked or no usable answer came back; the others are the dependency''s own answer where one exists.'
+      examples: [NOT_CHECKED]
+    Contract:
+      type: object
+      properties:
+        contract_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        contract_type: {$ref: '#/components/schemas/ContractType'}
+        title: {type: string}
+        description: {type: string}
+        counterparty_id: {type: string}
+        counterparty_name: {type: string}
+        status: {$ref: '#/components/schemas/ContractStatus'}
+        signature_status: {$ref: '#/components/schemas/SignatureStatus'}
+        version: {type: integer, description: Content version (a new one per update); not the concurrency token}
+        row_version: {type: integer, minimum: 1, description: Concurrency token for expected_version; bumped on every update of the row}
+        effective_from: {type: string, format: date}
+        effective_to: {type: [string, 'null'], format: date}
+        submitted_at: {type: [string, 'null'], format: date-time}
+        submitted_by: {type: [string, 'null']}
+        approved_at: {type: [string, 'null'], format: date-time}
+        approved_by: {type: [string, 'null']}
+        signature_sent_at: {type: [string, 'null'], format: date-time}
+        executed_at: {type: [string, 'null'], format: date-time}
+        signed_by: {type: [string, 'null']}
+        execution_recorded_by: {type: [string, 'null']}
+        effective_at: {type: [string, 'null'], format: date-time}
+        amended_at: {type: [string, 'null'], format: date-time}
+        amended_by: {type: [string, 'null']}
+        renewed_at: {type: [string, 'null'], format: date-time}
+        renewed_by: {type: [string, 'null']}
+        terminated_at: {type: [string, 'null'], format: date-time}
+        terminated_by: {type: [string, 'null']}
+        termination_note: {type: [string, 'null']}
+        currency: {type: string}
+        total_value: {type: number}
+        document_vault_id: {type: [string, 'null']}
+        governance_decision_id: {type: [string, 'null']}
+        jurisdiction: {type: string}
+        template_id: {type: string}
+        document_hash: {type: [string, 'null'], description: sha-256 hex sealed at approval}
+        auto_renew: {type: boolean}
+        renewal_notice_days: {type: [integer, 'null']}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    ContractVersion:
+      type: object
+      properties:
+        version_id: {type: string}
+        contract_id: {type: string}
+        tenant_id: {type: string}
+        version_number: {type: integer}
+        status: {$ref: '#/components/schemas/ContractStatus'}
+        title: {type: string}
+        description: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: [string, 'null'], format: date}
+        change_summary: {type: string}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+      additionalProperties: true
+    ContractSummary: {type: object, additionalProperties: true, description: KPI aggregate (totals by status, renewals due within the window, value), properties: {total: {type: integer}, renewal_window_days: {type: integer}, as_of: {type: string, format: date-time}}}
+    CommercialRow:
+      type: object
+      properties:
+        contract: {$ref: '#/components/schemas/Contract'}
+        renewal:
+          type: object
+          properties:
+            state: {type: string, enum: [CLOSED, OPEN_ENDED, UPCOMING, NOTICE_PASSED, PAST_END], description: Renewal state; the full set is in the service's RenewalState}
+            end_date: {type: [string, 'null']}
+            auto_renew: {type: boolean}
+            notice_days: {type: [integer, 'null']}
+            notice_deadline: {type: [string, 'null']}
+            days_to_end: {type: [integer, 'null']}
+            days_to_notice: {type: [integer, 'null']}
+            basis: {type: string}
+          additionalProperties: true
+        delivery:
+          type: object
+          properties:
+            state: {type: string, enum: [NO_COMMITMENTS, ON_TRACK, AT_RISK, EXCEPTION, COMPLETE, UNAVAILABLE]}
+            total_obligations: {type: integer}
+            open_obligations: {type: integer}
+            overdue_obligations: {type: integer}
+            next_due_date: {type: [string, 'null']}
+            highest_open_risk: {type: string}
+            basis: {type: string}
+            detail: {type: string}
+        variations:
+          type: object
+          properties:
+            available: {type: boolean}
+            proposed: {type: integer}
+            approved_awaiting_application: {type: integer}
+            latest_status: {type: string}
+        supplier:
+          type: object
+          properties:
+            available: {type: boolean}
+            detail: {type: string}
+          additionalProperties: true
+        exceptions:
+          type: array
+          items: {type: object, additionalProperties: true, properties: {code: {type: string, enum: [RENEWAL_PAST_END, RENEWAL_NOTICE_PASSED, DELIVERY_EXCEPTION, DELIVERY_AT_RISK, VARIATION_AWAITING_DECISION, VARIATION_APPROVED_NOT_APPLIED]}}}
+        next_action: {type: [object, 'null'], additionalProperties: true}
+    CreateContractRequest:
+      type: object
+      required: [legal_entity_id, title, counterparty_id, effective_from]
+      properties:
+        legal_entity_id: {type: string}
+        contract_type: {$ref: '#/components/schemas/ContractType'}
+        title: {type: string}
+        description: {type: string}
+        counterparty_id: {type: string}
+        counterparty_name: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: [string, 'null'], format: date}
+        currency: {type: string}
+        total_value: {type: number}
+        created_by: {type: string, description: Must equal the authenticated principal when present}
+        jurisdiction: {type: string, description: A jurisdiction code; normalised, 400 invalid_jurisdiction when malformed}
+        template_id: {type: string}
+        auto_renew: {type: boolean}
+        renewal_notice_days: {type: [integer, 'null'], description: 400 invalid_renewal_notice_days when out of range}
+    UpdateContractRequest:
+      type: object
+      properties:
+        title: {type: string}
+        description: {type: string}
+        counterparty_name: {type: string}
+        effective_to: {type: [string, 'null'], format: date}
+        currency: {type: string}
+        total_value: {type: number}
+        change_summary: {type: string}
+        updated_by: {type: string}
+        jurisdiction: {type: string}
+        template_id: {type: string}
+        auto_renew: {type: boolean}
+        renewal_notice_days: {type: [integer, 'null']}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ApproveContractRequest:
+      type: object
+      required: [governance_decision_id]
+      properties:
+        approved_by: {type: string}
+        governance_decision_id: {type: string}
+        document_vault_id: {type: string}
+        document_hash: {type: string, description: sha-256 hex; seals the approved digest and needs document_vault_id}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    RecordExecutionRequest:
+      type: object
+      required: [signed_by, signatory_principal_id]
+      properties:
+        signed_by: {type: string}
+        signatory_principal_id: {type: string, description: The platform principal signing for the entity; their authority is checked by the execution gate}
+        document_vault_id: {type: [string, 'null']}
+        document_hash: {type: string, description: sha-256 hex of the executed document; compared with the digest sealed at approval}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    AmendContractRequest:
+      type: object
+      properties:
+        amended_by: {type: string}
+        title: {type: string}
+        description: {type: string}
+        counterparty_name: {type: string}
+        total_value: {type: number}
+        change_summary: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    RenewContractRequest:
+      type: object
+      required: [new_effective_to]
+      properties:
+        renewed_by: {type: string}
+        new_effective_to: {type: string, format: date}
+        change_summary: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    TerminateContractRequest:
+      type: object
+      properties:
+        terminated_by: {type: string}
+        termination_note: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ExecutionCheck:
+      type: object
+      properties:
+        code: {type: string, description: 'contract_approved, signature_sent, deviations_cleared, signatory_authority or signature_completed'}
+        status: {type: string, enum: [PASS, BLOCKED, UNAVAILABLE, NOT_EVALUATED]}
+        detail: {type: string}
+        advisory: {type: boolean, description: An advisory check is reported but never blocks}
+    ExecutionReadiness:
+      type: object
+      properties:
+        contract_id: {type: string}
+        signatory_principal_id: {type: string}
+        ready: {type: boolean}
+        checks: {type: array, items: {$ref: '#/components/schemas/ExecutionCheck'}}
+    RaiseDeviationRequest:
+      type: object
+      required: [description]
+      properties:
+        clause_id: {type: [string, 'null']}
+        deviation_rule_id: {type: [string, 'null']}
+        description: {type: string}
+        risk_level: {type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL], default: MEDIUM}
+        raised_by: {type: string}
+    DecideRequest:
+      type: object
+      properties:
+        note: {type: string}
+        decided_by: {type: string, description: Must equal the authenticated principal when present}
+    Deviation:
+      type: object
+      properties:
+        deviation_id: {type: string}
+        contract_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        clause_id: {type: [string, 'null']}
+        deviation_rule_id: {type: [string, 'null']}
+        description: {type: string}
+        risk_level: {type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL]}
+        status: {type: string, enum: [OPEN, CLEARED, REJECTED, WITHDRAWN]}
+        raised_by: {type: string}
+        raised_at: {type: string, format: date-time}
+        decided_by: {type: [string, 'null']}
+        decided_at: {type: [string, 'null'], format: date-time}
+        decision_note: {type: [string, 'null']}
+    ProposeVariationRequest:
+      type: object
+      required: [reason]
+      properties:
+        proposed_by: {type: string}
+        reason: {type: string}
+        title: {type: [string, 'null']}
+        description: {type: [string, 'null']}
+        counterparty_name: {type: [string, 'null']}
+        total_value: {type: [number, 'null']}
+        expected_contract_version: {type: [integer, 'null'], description: The contract content version the patch was written against}
+    Variation:
+      type: object
+      properties:
+        variation_id: {type: string}
+        contract_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        reason: {type: string}
+        base_version: {type: integer}
+        proposed_title: {type: [string, 'null']}
+        proposed_description: {type: [string, 'null']}
+        proposed_counterparty_name: {type: [string, 'null']}
+        proposed_total_value: {type: [number, 'null']}
+        patch_hash: {type: string}
+        status: {type: string, enum: [PROPOSED, APPROVED, REJECTED, WITHDRAWN, APPLIED]}
+        proposed_by: {type: string}
+        proposed_at: {type: string, format: date-time}
+        decided_by: {type: [string, 'null']}
+        decided_at: {type: [string, 'null'], format: date-time}
+        decision_note: {type: [string, 'null']}
+        applied_by: {type: [string, 'null']}
+        applied_at: {type: [string, 'null'], format: date-time}
+        applied_contract_version: {type: [integer, 'null']}
+    ContractReasonRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+        by: {type: string, description: Must equal the authenticated principal when present}
+    ApprovalTrailEntry:
+      type: object
+      properties:
+        trail_id: {type: string}
+        contract_id: {type: string}
+        event: {type: string, enum: [SUBMITTED, APPROVED, APPROVAL_INVALIDATED, SENT_FOR_SIGNATURE, EXECUTED, ARCHIVED]}
+        actor_id: {type: string}
+        contract_version: {type: [integer, 'null']}
+        governance_decision_id: {type: [string, 'null']}
+        document_hash: {type: [string, 'null']}
+        reason: {type: string}
+        created_at: {type: string, format: date-time}
+    ApprovalTrail:
+      type: object
+      properties:
+        contract_id: {type: string}
+        trail: {type: array, items: {$ref: '#/components/schemas/ApprovalTrailEntry'}}
+        reviews: {type: array, items: {$ref: '#/components/schemas/ContractReview'}}
+    VersionComparison:
+      type: object
+      properties:
+        contract_id: {type: string}
+        from_version: {type: integer}
+        to_version: {type: integer}
+        changes: {type: array, items: {type: object, properties: {field: {type: string}, from: {}, to: {}, status: {type: string}}}}
+        identical: {type: boolean}
+    ExecutedArtifact:
+      type: object
+      properties:
+        contract_id: {type: string}
+        status: {type: string}
+        executed_at: {type: string, format: date-time}
+        signed_by: {type: [string, 'null']}
+        execution_recorded_by: {type: [string, 'null']}
+        document_vault_id: {type: [string, 'null']}
+        document_hash: {type: [string, 'null']}
+        approved_document_hash: {type: [string, 'null']}
+        digest_match: {type: [boolean, 'null']}
+        integrity: {type: string, enum: [UNVERIFIED], description: Always UNVERIFIED; the hash is caller-supplied and the vault is not re-read}
+        signature_evidence: {description: The e-signature service's answer when READ, otherwise null}
+        signature_evidence_status: {type: string, enum: [NOT_CONNECTED, UNAVAILABLE, READ]}
+        contract_version: {type: integer}
+    NovateRequest:
+      type: object
+      required: [kind, to_counterparty_id, to_counterparty_name, effective_on, reason, consent_evidence_ref]
+      properties:
+        kind: {type: string}
+        to_counterparty_id: {type: string}
+        to_counterparty_name: {type: string}
+        effective_on: {type: string, format: date}
+        reason: {type: string}
+        consent_evidence_ref: {type: string}
+        document_vault_id: {type: string}
+        recorded_by: {type: string, description: Must equal the authenticated principal when present}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    Novation:
+      type: object
+      properties:
+        novation_id: {type: string}
+        contract_id: {type: string}
+        kind: {type: string}
+        from_counterparty_id: {type: string}
+        from_counterparty_name: {type: string}
+        to_counterparty_id: {type: string}
+        to_counterparty_name: {type: string}
+        effective_on: {type: string, format: date}
+        reason: {type: string}
+        consent_evidence_ref: {type: string}
+        document_vault_id: {type: [string, 'null']}
+        contract_version: {type: integer}
+        recorded_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+    AddPartyRequest:
+      type: object
+      required: [role, name]
+      properties:
+        role: {type: string}
+        name: {type: string}
+        party_ref: {type: string}
+        notes: {type: string}
+    EndPartyRequest:
+      type: object
+      required: [ended_on, reason]
+      properties:
+        ended_on: {type: string, format: date}
+        reason: {type: string}
+    ContractParty:
+      type: object
+      properties:
+        party_id: {type: string}
+        contract_id: {type: string}
+        role: {type: string}
+        name: {type: string}
+        party_ref: {type: [string, 'null']}
+        identity_check: {type: string, description: 'NOT_CHECKED for parties taken from the contract record'}
+        source: {type: string, enum: [CONTRACT_RECORD, PARTY_REGISTER]}
+        notes: {type: string}
+        created_by: {type: string}
+        created_at: {type: [string, 'null'], format: date-time}
+        ended_on: {type: [string, 'null']}
+        ended_by: {type: [string, 'null']}
+        ended_reason: {type: [string, 'null']}
+    CreateReviewPolicyRequest:
+      type: object
+      required: [review_kind]
+      properties:
+        contract_type: {type: string}
+        min_value: {type: [number, 'null']}
+        review_kind: {type: string}
+    ReviewPolicy:
+      type: object
+      properties:
+        policy_id: {type: string}
+        contract_type: {type: [string, 'null']}
+        min_value: {type: [number, 'null']}
+        review_kind: {type: string}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+        retired_at: {type: [string, 'null'], format: date-time}
+        retired_by: {type: [string, 'null']}
+    RequestReviewRequest:
+      type: object
+      required: [review_kind]
+      properties:
+        review_kind: {type: string}
+        requested_by: {type: string, description: Must equal the authenticated principal when present}
+    DecideReviewRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision: {type: string, enum: [APPROVED, CHANGES_REQUIRED]}
+        note: {type: string}
+        decided_by: {type: string, description: Must equal the authenticated principal when present}
+    ContractReview:
+      type: object
+      properties:
+        review_id: {type: string}
+        contract_id: {type: string}
+        review_kind: {type: string}
+        contract_version: {type: integer}
+        status: {type: string}
+        requested_by: {type: string}
+        requested_at: {type: string, format: date-time}
+        decided_by: {type: [string, 'null']}
+        decided_at: {type: [string, 'null'], format: date-time}
+        decision_note: {type: [string, 'null']}
+    ReviewRequirements:
+      type: object
+      properties:
+        contract_id: {type: string}
+        contract_version: {type: integer}
+        required: {type: array, items: {type: string}}
+        satisfied: {type: array, items: {type: string}}
+        outstanding: {type: array, items: {type: string}}
+        reviews: {type: array, items: {$ref: '#/components/schemas/ContractReview'}}
+        policies: {type: array, items: {$ref: '#/components/schemas/ReviewPolicy'}}
+    LinkClauseRequest:
+      type: object
+      required: [clause_id]
+      properties:
+        clause_id: {type: string}
+        position: {type: integer}
+    ContractClause:
+      type: object
+      properties:
+        link_id: {type: string}
+        contract_id: {type: string}
+        clause_id: {type: string}
+        clause_check: {type: string, description: 'NOT_CHECKED when clause-template-svc was not asked or not reachable; otherwise ACTIVE, NOT_ACTIVE or NOT_FOUND'}
+        clause_version: {type: [integer, 'null']}
+        clause_status: {type: [string, 'null']}
+        clause_text_hash: {type: [string, 'null']}
+        position: {type: integer}
+        linked_by: {type: string}
+        linked_at: {type: string, format: date-time}
+        removed_at: {type: [string, 'null'], format: date-time}
+        removed_by: {type: [string, 'null']}
+        removal_reason: {type: [string, 'null']}
+    ClauseUsage:
+      type: object
+      additionalProperties: true
+      properties:
+        contract_id: {type: string}
+        contract_title: {type: string}
+        contract_status: {type: string}
+    IPAsset:
+      type: object
+      properties:
+        asset_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        ip_type: {$ref: '#/components/schemas/IPType'}
+        title: {type: string}
+        description: {type: string}
+        jurisdiction: {type: string}
+        status: {$ref: '#/components/schemas/IPStatus'}
+        application_no: {type: string}
+        filed_on: {type: string}
+        registration_no: {type: string}
+        registered_on: {type: string}
+        expires_on: {type: string}
+        abandoned_on: {type: string}
+        abandon_reason: {type: string}
+        assignee: {type: string}
+        assigned_on: {type: string}
+        assignment_ref: {type: string}
+        assignment_contract_id: {type: string}
+        office_ended_on: {type: string}
+        office_end_reason: {type: string}
+        expiry_basis: {type: string}
+        priority_date: {type: string}
+        priority_country: {type: string}
+        priority_application_no: {type: string}
+        priority_country_check: {type: string, description: 'NOT_CHECKED unless jurisdiction-rules-svc answered (ACTIVE, RETIRED, AMBIGUOUS, ...)'}
+        priority_period_check: {type: string, enum: [NOT_CHECKED], description: Always NOT_CHECKED when a priority claim is set; the period is not applied}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        row_version: {type: integer, minimum: 1, description: Concurrency token for expected_version}
+        effective_status: {type: string, description: 'The stored status, or EXPIRED once expires_on has passed (derived at read time, nothing rewritten)'}
+        days_to_expiry: {type: [integer, 'null']}
+        registry_verified: {type: boolean}
+    IPAssetDetail:
+      allOf:
+        - {$ref: '#/components/schemas/IPAsset'}
+        - type: object
+          properties:
+            open_deadlines: {type: integer}
+            overdue_deadlines: {type: integer}
+            active_licences: {type: integer}
+            evidence_links: {type: integer}
+            ownership_changes: {type: integer}
+            active_classes: {type: integer}
+            territories: {type: integer}
+            active_encumbrances: {type: integer}
+            current_owner: {type: [object, 'null'], additionalProperties: true}
+    CreateIPAssetRequest:
+      type: object
+      required: [legal_entity_id, ip_type, title]
+      properties:
+        legal_entity_id: {type: string}
+        ip_type: {$ref: '#/components/schemas/IPType'}
+        title: {type: string}
+        description: {type: string}
+        jurisdiction: {type: string}
+        application_no: {type: string}
+        filed_on: {type: string, format: date}
+        registration_no: {type: string}
+        registered_on: {type: string, format: date}
+        expires_on: {type: string, format: date}
+        evidence_ref: {type: string, description: The office document; required when an application or registration number is given}
+    RecordRegistrationRequest:
+      type: object
+      required: [registration_no, registered_on, evidence_ref]
+      properties:
+        registration_no: {type: string}
+        registered_on: {type: string, format: date}
+        expires_on: {type: string, format: date}
+        evidence_ref: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    RecordIPExpiryRequest:
+      type: object
+      required: [expired_on, evidence_ref]
+      properties:
+        expired_on: {type: string, format: date}
+        evidence_ref: {type: string}
+        reason: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    CancelIPRightRequest:
+      type: object
+      required: [cancelled_on, evidence_ref, reason]
+      properties:
+        cancelled_on: {type: string, format: date}
+        evidence_ref: {type: string}
+        reason: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    AssignIPAssetRequest:
+      type: object
+      required: [assignee, assigned_on, contract_id]
+      properties:
+        assignee: {type: string}
+        assigned_on: {type: string, format: date}
+        contract_id: {type: string, description: An executed contract of the same legal entity}
+        assignment_ref: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    AbandonIPAssetRequest:
+      type: object
+      required: [reason]
+      properties:
+        abandoned_on: {type: string, format: date}
+        reason: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    AddIPDeadlineRequest:
+      type: object
+      required: [kind, title, due_date, basis]
+      properties:
+        kind: {type: string}
+        title: {type: string}
+        due_date: {type: string, format: date}
+        basis: {type: string}
+    CompleteIPDeadlineRequest:
+      type: object
+      required: [evidence_ref]
+      properties:
+        completed_on: {type: string, format: date}
+        evidence_ref: {type: string}
+        new_expires_on: {type: string, format: date, description: Required when completing a renewal deadline}
+    IPDeadline: {type: object, additionalProperties: true, properties: {deadline_id: {type: string}, asset_id: {type: string}, kind: {type: string}, title: {type: string}, due_date: {type: string}, basis: {type: string}, status: {type: string}, completed_on: {type: string}, evidence_ref: {type: string}}}
+    AddLicenceRequest:
+      type: object
+      required: [direction, counterparty_name, territory, starts_on]
+      properties:
+        direction: {type: string, enum: ['IN', 'OUT']}
+        counterparty_name: {type: string}
+        contract_id: {type: string}
+        territory: {type: string}
+        field_of_use: {type: string}
+        exclusive: {type: boolean}
+        starts_on: {type: string, format: date}
+        ends_on: {type: string, format: date}
+    TerminateLicenceRequest:
+      type: object
+      required: [reason]
+      properties:
+        terminated_on: {type: string, format: date}
+        reason: {type: string}
+    IPLicence: {type: object, additionalProperties: true, properties: {licence_id: {type: string}, asset_id: {type: string}, direction: {type: string}, counterparty_name: {type: string}, territory: {type: string}, exclusive: {type: boolean}, starts_on: {type: string}, ends_on: {type: string}, status: {type: string}}}
+    AddIPEvidenceRequest:
+      type: object
+      required: [document_ref]
+      properties:
+        document_ref: {type: string}
+        description: {type: string}
+    IPEvidence: {type: object, additionalProperties: true, properties: {evidence_id: {type: string}, asset_id: {type: string}, document_ref: {type: string}, description: {type: string}}}
+    AddIPFeeRequest:
+      type: object
+      required: [fee_type, description, amount, currency, due_date]
+      properties:
+        fee_type: {type: string, enum: [FILING, REGISTRATION, RENEWAL, MAINTENANCE, ANNUITY, OTHER]}
+        description: {type: string}
+        amount: {type: string, description: Decimal string}
+        currency: {type: string}
+        due_date: {type: string, format: date}
+        deadline_id: {type: string}
+    PayIPFeeRequest:
+      type: object
+      required: [payment_ref]
+      properties:
+        paid_on: {type: string, format: date}
+        payment_ref: {type: string}
+    WaiveIPFeeRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+    IPFee: {type: object, additionalProperties: true, properties: {fee_id: {type: string}, asset_id: {type: string}, fee_type: {type: string}, amount: {type: string}, currency: {type: string}, due_date: {type: string}, status: {type: string, enum: [DUE, OVERDUE, PAID, WAIVED]}}}
+    IPFeeList:
+      type: object
+      properties:
+        fees: {type: array, items: {$ref: '#/components/schemas/IPFee'}}
+        count: {type: integer}
+        outstanding_by_currency: {type: object, additionalProperties: true}
+    SetIPLeadProfileRequest:
+      type: object
+      required: [legal_entity_id, jurisdiction_id, renewal_lead_days, reason]
+      properties:
+        legal_entity_id: {type: string}
+        jurisdiction_id: {type: string}
+        renewal_lead_days: {type: integer}
+        reason: {type: string}
+    IPLeadProfile: {type: object, additionalProperties: true, properties: {legal_entity_id: {type: string}, jurisdiction_id: {type: string}, renewal_lead_days: {type: integer}, jurisdiction_check: {type: string, description: NOT_CHECKED when the jurisdiction code was not verified}}}
+    RecordIPPriorityRequest:
+      type: object
+      required: [priority_date, priority_country, priority_application_no, evidence_ref]
+      properties:
+        priority_date: {type: string, format: date}
+        priority_country: {type: string}
+        priority_application_no: {type: string}
+        evidence_ref: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    RecordIPOwnershipRequest:
+      type: object
+      required: [owner_name, basis, effective_from, evidence_ref]
+      properties:
+        owner_name: {type: string}
+        owner_legal_entity_id: {type: string}
+        basis: {type: string}
+        effective_from: {type: string, format: date}
+        contract_id: {type: string}
+        evidence_ref: {type: string}
+    IPOwnership: {type: object, additionalProperties: true, properties: {ownership_id: {type: string}, asset_id: {type: string}, owner_name: {type: string}, basis: {type: string}, effective_from: {type: string}, office_record_check: {type: string, enum: [NOT_CHECKED]}}}
+    AddIPClassRequest:
+      type: object
+      required: [scheme, class_code, description]
+      properties:
+        scheme: {type: string}
+        class_code: {type: string}
+        description: {type: string}
+    WithdrawIPClassRequest:
+      type: object
+      required: [reason]
+      properties:
+        withdrawn_on: {type: string, format: date}
+        reason: {type: string}
+    IPClass: {type: object, additionalProperties: true, properties: {class_id: {type: string}, asset_id: {type: string}, scheme: {type: string}, class_code: {type: string}, status: {type: string}, scheme_check: {type: string, enum: [NOT_CHECKED]}}}
+    AddIPTerritoryRequest:
+      type: object
+      required: [territory]
+      properties:
+        territory: {type: string}
+        status: {type: string}
+        status_on: {type: string, format: date}
+        reference_no: {type: string}
+        evidence_ref: {type: string}
+    RecordIPTerritoryStatusRequest:
+      type: object
+      required: [status, evidence_ref]
+      properties:
+        status: {type: string}
+        status_on: {type: string, format: date}
+        reference_no: {type: string}
+        evidence_ref: {type: string}
+    IPTerritory: {type: object, additionalProperties: true, properties: {territory_id: {type: string}, asset_id: {type: string}, territory: {type: string}, status: {type: string}, code_check: {type: string, description: NOT_CHECKED when the territory code was not verified}, office_register_check: {type: string, enum: [NOT_CHECKED]}}}
+    AddIPEncumbranceRequest:
+      type: object
+      required: [kind, holder_name, granted_on, evidence_ref]
+      properties:
+        kind: {type: string}
+        holder_name: {type: string}
+        description: {type: string}
+        granted_on: {type: string, format: date}
+        contract_id: {type: string}
+        evidence_ref: {type: string}
+    ReleaseIPEncumbranceRequest:
+      type: object
+      required: [reason, evidence_ref]
+      properties:
+        released_on: {type: string, format: date}
+        reason: {type: string}
+        evidence_ref: {type: string}
+    IPEncumbrance: {type: object, additionalProperties: true, properties: {encumbrance_id: {type: string}, asset_id: {type: string}, kind: {type: string}, holder_name: {type: string}, status: {type: string, enum: [ACTIVE, RELEASED]}, office_register_check: {type: string, enum: [NOT_CHECKED]}}}
+    Matter:
+      type: object
+      properties:
+        matter_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        matter_type: {$ref: '#/components/schemas/MatterType'}
+        title: {type: string}
+        description: {type: string}
+        forum: {type: string}
+        jurisdiction: {type: string}
+        status: {$ref: '#/components/schemas/MatterStatus'}
+        privilege_class: {$ref: '#/components/schemas/PrivilegeClass'}
+        intake_ref: {type: string}
+        contract_id: {type: string}
+        opened_by: {type: string}
+        opened_at: {type: string, format: date-time}
+        settlement_ref: {type: string}
+        settlement_amount: {type: [number, 'null']}
+        settlement_currency: {type: string}
+        settlement_date: {type: string}
+        settlement_by: {type: string}
+        closed_by: {type: string}
+        closed_at: {type: [string, 'null'], format: date-time}
+        close_basis: {type: string}
+        reopen_count: {type: integer}
+        hold_reason: {type: string}
+        held_by: {type: string}
+        held_at: {type: [string, 'null'], format: date-time}
+        resume_status: {type: string}
+        archived_by: {type: string}
+        archived_at: {type: [string, 'null'], format: date-time}
+        archive_reason: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        row_version: {type: integer, minimum: 1, description: Concurrency token for expected_version}
+    MatterDetail:
+      allOf:
+        - {$ref: '#/components/schemas/Matter'}
+        - type: object
+          properties:
+            counsel_count: {type: integer}
+            issue_count: {type: integer}
+            open_deadlines: {type: integer}
+            overdue_deadlines: {type: integer}
+            hold_request_count: {type: integer}
+            evidence_link_count: {type: integer}
+    OpenMatterRequest:
+      type: object
+      required: [legal_entity_id, matter_type, title]
+      properties:
+        legal_entity_id: {type: string}
+        matter_type: {$ref: '#/components/schemas/MatterType'}
+        title: {type: string}
+        description: {type: string}
+        forum: {type: string}
+        jurisdiction: {type: string}
+        privilege_class: {$ref: '#/components/schemas/PrivilegeClass'}
+        intake_ref: {type: string}
+        contract_id: {type: string, description: A contract of the same legal entity; 400 otherwise}
+        as_intake: {type: boolean, description: Log the matter as an INTAKE request to accept or decline}
+    AssignCounselRequest:
+      type: object
+      required: [kind, display_name]
+      properties:
+        kind: {type: string, enum: [INTERNAL, EXTERNAL]}
+        display_name: {type: string}
+        principal_id: {type: string}
+        access_from: {type: string, format: date}
+        access_until: {type: string, format: date}
+        scope: {type: string}
+    MatterCounsel: {type: object, additionalProperties: true, properties: {counsel_id: {type: string}, matter_id: {type: string}, kind: {type: string}, display_name: {type: string}, principal_id: {type: string}}}
+    AddIssueRequest:
+      type: object
+      required: [title]
+      properties:
+        title: {type: string}
+        description: {type: string}
+    MatterIssue: {type: object, additionalProperties: true, properties: {issue_id: {type: string}, matter_id: {type: string}, title: {type: string}, description: {type: string}}}
+    AddMatterDeadlineRequest:
+      type: object
+      required: [title, due_date, basis]
+      properties:
+        title: {type: string}
+        due_date: {type: string, format: date}
+        basis: {type: string}
+        owner_principal_id: {type: string}
+    CompleteMatterDeadlineRequest:
+      type: object
+      required: [evidence_ref]
+      properties:
+        completed_on: {type: string, format: date}
+        evidence_ref: {type: string}
+    MatterDeadline: {type: object, additionalProperties: true, properties: {deadline_id: {type: string}, matter_id: {type: string}, title: {type: string}, due_date: {type: string}, basis: {type: string}, status: {type: string}, completed_on: {type: string}, evidence_ref: {type: string}}}
+    ClassifyPrivilegeRequest:
+      type: object
+      required: [privilege_class, reason]
+      properties:
+        privilege_class: {$ref: '#/components/schemas/PrivilegeClass'}
+        reason: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    AddMatterEvidenceRequest:
+      type: object
+      required: [document_ref]
+      properties:
+        document_ref: {type: string}
+        description: {type: string}
+    MatterEvidence: {type: object, additionalProperties: true, properties: {evidence_id: {type: string}, matter_id: {type: string}, document_ref: {type: string}, description: {type: string}}}
+    RequestHoldRequest:
+      type: object
+      required: [reason, scope_description, authority]
+      properties:
+        reason: {type: string}
+        scope_description: {type: string}
+        authority: {type: string}
+    HoldRequest:
+      type: object
+      properties:
+        request_id: {type: string}
+        matter_id: {type: string}
+        hold_id: {type: string}
+        status: {type: string, description: 'PENDING, CREATED or FAILED'}
+        reason: {type: string}
+        scope_description: {type: string}
+        authority: {type: string}
+        failure: {type: string}
+        requested_by: {type: string}
+        requested_at: {type: string, format: date-time}
+        hold_status: {type: string, description: 'The retention registry''s status of the hold (DRAFT on creation); UNAVAILABLE when it could not be read'}
+    RecordSettlementRequest:
+      type: object
+      required: [settlement_ref, settled_on]
+      properties:
+        settlement_ref: {type: string}
+        amount: {type: [number, 'null']}
+        currency: {type: string}
+        settled_on: {type: string, format: date}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    CloseMatterRequest:
+      type: object
+      required: [close_basis]
+      properties:
+        close_basis: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ReasonRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+    GrantAccessRequest:
+      type: object
+      required: [principal_id, role, reason]
+      properties:
+        principal_id: {type: string}
+        role: {type: string, enum: [VIEW, EDIT]}
+        access_from: {type: string, format: date}
+        access_until: {type: string, format: date}
+        reason: {type: string}
+    MatterAccess: {type: object, additionalProperties: true, properties: {access_id: {type: string}, matter_id: {type: string}, principal_id: {type: string}, role: {type: string, enum: [VIEW, EDIT]}, access_from: {type: string}, access_until: {type: string}, revoked_at: {type: [string, 'null']}}}
