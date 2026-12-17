@@ -84,8 +84,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Post("/v1/esignature/envelopes", h.CreateEnvelope)
 	r.Get("/v1/esignature/envelopes", h.ListEnvelopes)
 	r.Get("/v1/esignature/envelopes/{id}", h.GetByID)
-	r.Post("/v1/esignature/envelopes/{id}/status", h.UpdateStatus)
-	r.Patch("/v1/esignature/envelopes/{id}/status", h.UpdateStatus)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/status", h.UpdateStatus)
+	r.With(ExpectedVersion).Patch("/v1/esignature/envelopes/{id}/status", h.UpdateStatus)
 }
 
 func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
@@ -347,6 +347,9 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, domain.ErrEnvelopeNotFound) {
 			writeError(w, http.StatusNotFound, "envelope not found")
+			return
+		}
+		if writeVersionConflict(w, err) {
 			return
 		}
 		if errors.Is(err, domain.ErrInvalidEnvelopeTransition) {

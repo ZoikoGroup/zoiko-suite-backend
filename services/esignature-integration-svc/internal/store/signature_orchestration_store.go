@@ -198,13 +198,13 @@ func (p *PgOrchestrationStore) RetireSignatureProfile(ctx context.Context, id st
 const envelopeColumnsFull = `
 	envelope_id, tenant_id, legal_entity_id, provider, document_title, signer_email, signer_name, status,
 	COALESCE(external_ref,''), created_at, updated_at, signature_profile_id, supersedes_envelope_id,
-	COALESCE(contract_id,''), COALESCE(document_vault_id,''), COALESCE(document_hash,'')
+	COALESCE(contract_id,''), COALESCE(document_vault_id,''), COALESCE(document_hash,''), row_version
 `
 
 func scanEnvelopeFull(row pgx.Row, e *domain.SignatureEnvelope, profileID, supersedes **string) error {
 	return row.Scan(&e.EnvelopeID, &e.TenantID, &e.LegalEntityID, &e.Provider, &e.DocumentTitle, &e.SignerEmail, &e.SignerName,
 		&e.Status, &e.ExternalRef, &e.CreatedAt, &e.UpdatedAt, profileID, supersedes,
-		&e.ContractID, &e.DocumentVaultID, &e.DocumentHash)
+		&e.ContractID, &e.DocumentVaultID, &e.DocumentHash, &e.RowVersion)
 }
 
 // BindSignatureProfile attaches a governed signing contract to an
@@ -214,11 +214,15 @@ func (p *PgOrchestrationStore) BindSignatureProfile(ctx context.Context, envelop
 	var out domain.SignatureEnvelope
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
 		var existingProfileID *string
-		if err := tx.QueryRow(ctx, `SELECT signature_profile_id FROM signature_envelopes WHERE envelope_id = $1 AND tenant_id = $2 FOR UPDATE`,
-			envelopeID, tenantID).Scan(&existingProfileID); err != nil {
+		var rowVersion int64
+		if err := tx.QueryRow(ctx, `SELECT signature_profile_id, row_version FROM signature_envelopes WHERE envelope_id = $1 AND tenant_id = $2 FOR UPDATE`,
+			envelopeID, tenantID).Scan(&existingProfileID, &rowVersion); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.ErrEnvelopeNotFound
 			}
+			return err
+		}
+		if err := checkExpectedVersion(ctx, rowVersion); err != nil {
 			return err
 		}
 		if existingProfileID != nil {
@@ -262,11 +266,15 @@ func (p *PgOrchestrationStore) AmendEnvelope(ctx context.Context, oldEnvelopeID 
 	var out domain.SignatureEnvelope
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
 		var status, oldContract, oldVault, oldHash string
-		if err := tx.QueryRow(ctx, `SELECT status, COALESCE(contract_id,''), COALESCE(document_vault_id,''), COALESCE(document_hash,'') FROM signature_envelopes WHERE envelope_id = $1 AND tenant_id = $2 FOR UPDATE`,
-			oldEnvelopeID, tenantID).Scan(&status, &oldContract, &oldVault, &oldHash); err != nil {
+		var rowVersion int64
+		if err := tx.QueryRow(ctx, `SELECT status, COALESCE(contract_id,''), COALESCE(document_vault_id,''), COALESCE(document_hash,''), row_version FROM signature_envelopes WHERE envelope_id = $1 AND tenant_id = $2 FOR UPDATE`,
+			oldEnvelopeID, tenantID).Scan(&status, &oldContract, &oldVault, &oldHash, &rowVersion); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.ErrEnvelopeNotFound
 			}
+			return err
+		}
+		if err := checkExpectedVersion(ctx, rowVersion); err != nil {
 			return err
 		}
 		if status == "SIGNED" || status == "VOIDED" {
@@ -429,13 +437,13 @@ const participantColumns = `
 	participant_id, tenant_id, envelope_id, email, name, role, participant_state,
 	invited_at, viewed_at, signed_at, declined_at, COALESCE(decline_reason,''),
 	authority_status, COALESCE(authority_evidence_ref,''), COALESCE(authority_validated_by,''), authority_validated_at,
-	COALESCE(added_by_principal_id,'')
+	COALESCE(added_by_principal_id,''), row_version
 `
 
 func scanParticipant(row pgx.Row, pt *domain.Participant) error {
 	return row.Scan(&pt.ParticipantID, &pt.TenantID, &pt.EnvelopeID, &pt.Email, &pt.Name, &pt.Role, &pt.ParticipantState,
 		&pt.InvitedAt, &pt.ViewedAt, &pt.SignedAt, &pt.DeclinedAt, &pt.DeclineReason,
-		&pt.AuthorityStatus, &pt.AuthorityEvidenceRef, &pt.AuthorityValidatedBy, &pt.AuthorityValidatedAt, &pt.AddedByPrincipalID)
+		&pt.AuthorityStatus, &pt.AuthorityEvidenceRef, &pt.AuthorityValidatedBy, &pt.AuthorityValidatedAt, &pt.AddedByPrincipalID, &pt.RowVersion)
 }
 
 func (p *PgOrchestrationStore) AddParticipant(ctx context.Context, envelopeID string, req *domain.AddParticipantRequest) (*domain.Participant, error) {
@@ -453,11 +461,15 @@ func (p *PgOrchestrationStore) AddParticipant(ctx context.Context, envelopeID st
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
 		// The signer set is digest-bound at send; after that it cannot change.
 		var bound bool
-		if err := tx.QueryRow(ctx, `SELECT signer_set_digest IS NOT NULL FROM signature_envelopes WHERE envelope_id = $1 AND tenant_id = $2`,
-			envelopeID, tenantID).Scan(&bound); err != nil {
+		var rowVersion int64
+		if err := tx.QueryRow(ctx, `SELECT signer_set_digest IS NOT NULL, row_version FROM signature_envelopes WHERE envelope_id = $1 AND tenant_id = $2 FOR UPDATE`,
+			envelopeID, tenantID).Scan(&bound, &rowVersion); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.ErrEnvelopeNotFound
 			}
+			return err
+		}
+		if err := checkExpectedVersion(ctx, rowVersion); err != nil {
 			return err
 		}
 		if bound {
@@ -498,6 +510,9 @@ func (p *PgOrchestrationStore) MarkParticipantViewed(ctx context.Context, partic
 		if err != nil {
 			return err
 		}
+		if err := checkExpectedVersion(ctx, pt.RowVersion); err != nil {
+			return err
+		}
 		if pt.ParticipantState != domain.ParticipantInvited {
 			return domain.ErrParticipantNotViewable
 		}
@@ -519,6 +534,9 @@ func (p *PgOrchestrationStore) MarkParticipantSigned(ctx context.Context, partic
 		if err != nil {
 			return err
 		}
+		if err := checkExpectedVersion(ctx, pt.RowVersion); err != nil {
+			return err
+		}
 		if pt.ParticipantState != domain.ParticipantViewed {
 			return domain.ErrParticipantNotSignable
 		}
@@ -538,6 +556,9 @@ func (p *PgOrchestrationStore) DeclineParticipant(ctx context.Context, participa
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
 		pt, err := loadParticipantForUpdate(ctx, tx, tenantID, participantID)
 		if err != nil {
+			return err
+		}
+		if err := checkExpectedVersion(ctx, pt.RowVersion); err != nil {
 			return err
 		}
 		if pt.ParticipantState != domain.ParticipantInvited && pt.ParticipantState != domain.ParticipantViewed {

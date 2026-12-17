@@ -55,6 +55,7 @@ func openAdminPool(t *testing.T) *pgxpool.Pool {
 		DROP FUNCTION IF EXISTS reject_provider_attempt_invalid_transition() CASCADE;
 		DROP FUNCTION IF EXISTS reject_signature_envelope_invalid_transition() CASCADE;
 		DROP FUNCTION IF EXISTS reject_signature_profile_mutation() CASCADE;
+		DROP FUNCTION IF EXISTS bump_row_version() CASCADE;
 	`)
 
 	// Every migration in filename order, never one hardcoded name — a

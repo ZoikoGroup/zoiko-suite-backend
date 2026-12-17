@@ -72,11 +72,11 @@ func (p *PgGovernanceStore) withTenant(ctx context.Context, fn func(pgx.Tx) erro
 }
 
 const govEnvelopeColumns = `envelope_id, tenant_id, legal_entity_id, provider, document_title, signer_email, signer_name,
-	status, COALESCE(external_ref,''), created_at, updated_at, COALESCE(contract_id,''), COALESCE(document_vault_id,''), COALESCE(document_hash,'')`
+	status, COALESCE(external_ref,''), created_at, updated_at, COALESCE(contract_id,''), COALESCE(document_vault_id,''), COALESCE(document_hash,''), row_version`
 
 func scanGovEnvelope(row pgx.Row, e *domain.SignatureEnvelope) error {
 	return row.Scan(&e.EnvelopeID, &e.TenantID, &e.LegalEntityID, &e.Provider, &e.DocumentTitle, &e.SignerEmail, &e.SignerName,
-		&e.Status, &e.ExternalRef, &e.CreatedAt, &e.UpdatedAt, &e.ContractID, &e.DocumentVaultID, &e.DocumentHash)
+		&e.Status, &e.ExternalRef, &e.CreatedAt, &e.UpdatedAt, &e.ContractID, &e.DocumentVaultID, &e.DocumentHash, &e.RowVersion)
 }
 
 func loadEnvelope(ctx context.Context, tx pgx.Tx, tenantID, id string, forUpdate bool) (*domain.SignatureEnvelope, error) {
@@ -212,6 +212,9 @@ func (p *PgGovernanceStore) BeginAttempt(ctx context.Context, envelopeID string,
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
 		env, err := loadEnvelope(ctx, tx, tenantID, envelopeID, true)
 		if err != nil {
+			return err
+		}
+		if err := checkExpectedVersion(ctx, env.RowVersion); err != nil {
 			return err
 		}
 		unknown, err := unknownAttempts(ctx, tx, tenantID, envelopeID)
@@ -509,6 +512,9 @@ func (p *PgGovernanceStore) ResolveUnknown(ctx context.Context, envelopeID strin
 		if err != nil {
 			return err
 		}
+		if err := checkExpectedVersion(ctx, env.RowVersion); err != nil {
+			return err
+		}
 		unknown, err := unknownAttempts(ctx, tx, tenantID, envelopeID)
 		if err != nil {
 			return err
@@ -597,6 +603,9 @@ func (p *PgGovernanceStore) CheckIntegrity(ctx context.Context, envelopeID, curr
 		if err != nil {
 			return err
 		}
+		if err := checkExpectedVersion(ctx, env.RowVersion); err != nil {
+			return err
+		}
 		out.Status = env.Status
 		var bound *string
 		if err := tx.QueryRow(ctx, `SELECT signer_set_digest FROM signature_envelopes WHERE envelope_id = $1`, envelopeID).Scan(&bound); err != nil {
@@ -656,6 +665,9 @@ func (p *PgGovernanceStore) ValidateAuthority(ctx context.Context, participantID
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
 		pt, err := loadParticipantForUpdate(ctx, tx, tenantID, participantID)
 		if err != nil {
+			return err
+		}
+		if err := checkExpectedVersion(ctx, pt.RowVersion); err != nil {
 			return err
 		}
 		env, err := loadEnvelope(ctx, tx, tenantID, pt.EnvelopeID, false)

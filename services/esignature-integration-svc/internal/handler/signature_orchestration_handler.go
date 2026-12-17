@@ -115,19 +115,19 @@ func RegisterOrchestrationRoutes(r chi.Router, h *OrchestrationHandler) {
 	r.Get("/v1/esignature/profiles/{id}", h.GetProfile)
 	r.Post("/v1/esignature/profiles/{id}/activate", h.ActivateProfile)
 	r.Post("/v1/esignature/profiles/{id}/retire", h.RetireProfile)
-	r.Post("/v1/esignature/envelopes/{id}/bind-profile", h.BindProfile)
-	r.Post("/v1/esignature/envelopes/{id}/amend", h.AmendEnvelope)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/bind-profile", h.BindProfile)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/amend", h.AmendEnvelope)
 	r.Post("/v1/esignature/envelopes/{id}/attempts", h.RecordProviderAttempt)
 	r.Get("/v1/esignature/envelopes/{id}/attempts", h.ListProviderAttempts)
-	r.Post("/v1/esignature/envelopes/{id}/participants", h.AddParticipant)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/participants", h.AddParticipant)
 	r.Get("/v1/esignature/envelopes/{id}/participants", h.ListParticipants)
 	r.Post("/v1/esignature/envelopes/{id}/completion-evidence", h.SealCompletionEvidence)
 	r.Get("/v1/esignature/envelopes/{id}/completion-evidence", h.GetCompletionEvidence)
 	r.Get("/v1/esignature/contracts/{contract_id}/signature-status", h.ContractSignatureStatus)
 	r.Post("/v1/esignature/attempts/{attempt_id}/reconcile", h.ReconcileAttempt)
-	r.Post("/v1/esignature/participants/{participant_id}/mark-viewed", h.MarkParticipantViewed)
-	r.Post("/v1/esignature/participants/{participant_id}/mark-signed", h.MarkParticipantSigned)
-	r.Post("/v1/esignature/participants/{participant_id}/decline", h.DeclineParticipant)
+	r.With(ExpectedVersion).Post("/v1/esignature/participants/{participant_id}/mark-viewed", h.MarkParticipantViewed)
+	r.With(ExpectedVersion).Post("/v1/esignature/participants/{participant_id}/mark-signed", h.MarkParticipantSigned)
+	r.With(ExpectedVersion).Post("/v1/esignature/participants/{participant_id}/decline", h.DeclineParticipant)
 }
 
 func (h *OrchestrationHandler) requirePrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -165,6 +165,9 @@ func (h *OrchestrationHandler) envelopeLegalEntity(w http.ResponseWriter, r *htt
 }
 
 func (h *OrchestrationHandler) handleOrchestrationError(w http.ResponseWriter, err error) {
+	if writeVersionConflict(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrSignatureProfileNotFound), errors.Is(err, domain.ErrEnvelopeNotFound),
 		errors.Is(err, domain.ErrProviderAttemptNotFound), errors.Is(err, domain.ErrParticipantNotFound):

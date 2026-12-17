@@ -37,6 +37,7 @@ func (m *MemoryStore) CreateEnvelope(ctx context.Context, env *domain.SignatureE
 	env.UpdatedAt = now
 	// Attribution comes from the verified context, never the caller's payload.
 	env.TenantID = middleware.GetTenantID(ctx)
+	env.RowVersion = 1
 	m.envelopes[env.EnvelopeID] = env
 	return nil
 }
@@ -99,10 +100,14 @@ func (m *MemoryStore) UpdateEnvelopeStatus(ctx context.Context, id string, req *
 	if !ok || env.TenantID != middleware.GetTenantID(ctx) {
 		return nil, domain.ErrEnvelopeNotFound
 	}
+	if err := checkExpectedVersion(ctx, env.RowVersion); err != nil {
+		return nil, err
+	}
 	env.Status = req.Status
 	if req.ExternalRef != "" {
 		env.ExternalRef = req.ExternalRef
 	}
 	env.UpdatedAt = time.Now().UTC()
+	env.RowVersion++
 	return env, nil
 }

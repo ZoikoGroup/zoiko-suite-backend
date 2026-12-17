@@ -70,19 +70,19 @@ func (h *GovernanceHandler) WithApproval(c *approval.Client) *GovernanceHandler 
 }
 
 func RegisterGovernanceRoutes(r chi.Router, h *GovernanceHandler) {
-	r.Post("/v1/esignature/envelopes/{id}/send", h.Send)
-	r.Post("/v1/esignature/envelopes/{id}/void", h.Void)
-	r.Post("/v1/esignature/envelopes/{id}/refresh-status", h.RefreshStatus)
-	r.Post("/v1/esignature/envelopes/{id}/resolve-unknown", h.ResolveUnknown)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/send", h.Send)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/void", h.Void)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/refresh-status", h.RefreshStatus)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/resolve-unknown", h.ResolveUnknown)
 	r.Post("/v1/esignature/envelopes/{id}/verify-artifact", h.VerifyArtifact)
-	r.Post("/v1/esignature/envelopes/{id}/integrity-check", h.IntegrityCheck)
+	r.With(ExpectedVersion).Post("/v1/esignature/envelopes/{id}/integrity-check", h.IntegrityCheck)
 	r.Get("/v1/esignature/envelopes/{id}/signers", h.GetSignerStatus)
 	r.Get("/v1/esignature/envelopes/{id}/audit-trail", h.GetAuditTrail)
 	r.Get("/v1/esignature/envelopes/{id}/governance", h.GetGovernance)
 	r.Get("/v1/esignature/envelopes/{id}/certificate-validation", h.GetCertificateValidation)
 	r.Post("/v1/esignature/envelopes/{id}/certificate-validation", h.RecordCertificateValidation)
 	r.Get("/v1/esignature/envelopes/{id}/signed-artifact", h.GetSignedArtifact)
-	r.Post("/v1/esignature/participants/{participant_id}/validate-authority", h.ValidateAuthority)
+	r.With(ExpectedVersion).Post("/v1/esignature/participants/{participant_id}/validate-authority", h.ValidateAuthority)
 }
 
 // ── shared plumbing ──────────────────────────────────────────────────────────
@@ -123,6 +123,9 @@ func (h *GovernanceHandler) publish(r *http.Request, eventType string, env *doma
 }
 
 func (h *GovernanceHandler) writeErr(w http.ResponseWriter, err error) {
+	if writeVersionConflict(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrEnvelopeNotFound), errors.Is(err, domain.ErrParticipantNotFound),
 		errors.Is(err, domain.ErrProviderAttemptNotFound):

@@ -194,6 +194,8 @@ type Participant struct {
 	AuthorityValidatedBy  string     `json:"authority_validated_by,omitempty"`
 	AuthorityValidatedAt  *time.Time `json:"authority_validated_at,omitempty"`
 	AddedByPrincipalID    string     `json:"added_by_principal_id,omitempty"`
+	// RowVersion increments on every update; send it back as expected_version.
+	RowVersion int64 `json:"row_version"`
 }
 
 type AddParticipantRequest struct {
