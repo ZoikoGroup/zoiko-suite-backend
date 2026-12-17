@@ -324,13 +324,18 @@ func (h *Handler) RegisterBankAccount(w http.ResponseWriter, r *http.Request) {
 
 	// BNK-01's real masking/tokenization of the account identifier
 	// (Security/KMS/Tokenization dependency). While TOKENIZATION_ENFORCED is
-	// false (the default), this is a no-op: maskedAccountNumber is exactly
-	// req.MaskedAccountNumber, accountNumberToken stays empty, and nothing
-	// below this block changes from before. Only when enforced does this
-	// service require the REAL value (req.AccountNumber), tokenize it via
-	// key-management-svc, and derive the stored masked form server-side —
+	// false (the default), accountNumberToken stays empty and the masked
+	// value is maskedWithoutTokenization's: derived from a real number if
+	// one is sent (which is then dropped), otherwise the caller's value,
+	// accepted only in the masked form (TR-13). When enforced, this service
+	// requires the REAL value (req.AccountNumber), tokenizes it via
+	// key-management-svc, and derives the stored masked form server-side —
 	// never from caller input.
-	maskedAccountNumber := req.MaskedAccountNumber
+	maskedAccountNumber, masked := maskedWithoutTokenization(req.AccountNumber, req.MaskedAccountNumber)
+	if !masked && !h.tokenizationEnforced {
+		writeNotMasked(w, "masked_account_number")
+		return
+	}
 	var accountNumberToken string
 	if h.tokenizationEnforced {
 		if req.AccountNumber == "" {

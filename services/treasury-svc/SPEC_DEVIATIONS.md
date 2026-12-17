@@ -87,14 +87,14 @@ listed below; **Missing** = no route.
 
 | Spec command / query | Route | Status |
 |---|---|---|
-| CreateBankAccount | `POST /accounts` (`RegisterBankAccount`) | Partial — creates `PENDING_VERIFICATION`, ACTIVE once ownership is verified (A2, B23); masking not enforced (A3) |
+| CreateBankAccount | `POST /accounts` (`RegisterBankAccount`) | Partial — creates `PENDING_VERIFICATION`, ACTIVE once ownership is verified (A2, B23); masked form enforced (A3, B25) |
 | VerifyBankAccountOwnership | `POST /accounts/{id}/verify-ownership` | Done — creator cannot verify, re-verification included; no recorded creator: refused (B24); evidence append-only; activates a DRAFT or PENDING_VERIFICATION account (B23) |
 | AmendBankAccountMetadata | `POST /accounts/{id}/amend-metadata` | Done after A4 |
 | ChangeOperationalUse | `POST /accounts/{id}/change-operational-use` | Done |
 | SuspendBankAccount | `POST /accounts/{id}/suspend` | Done — reason not in history/event (A6) |
 | ReactivateBankAccount | `POST /accounts/{id}/reactivate` | Done |
 | CloseBankAccount | `POST /accounts/{id}/close` | Done — reason not in history/event (A6) |
-| RotateAccountIdentifierToken | `POST /accounts/{id}/rotate-token` | Done — trigger enforces `token_version + 1` |
+| RotateAccountIdentifierToken | `POST /accounts/{id}/rotate-token` | Done — trigger enforces `token_version + 1`; masked form enforced (B25) |
 | GetBankAccount | `GET /accounts/{id}` | Done |
 | GetBankAccountMasked | `GET /accounts/{id}/masked` | Done (separate, lower permission) |
 | GetBankAccountAsOf | `GET /accounts/{id}/as-of` | Done — append-only history |
@@ -198,6 +198,12 @@ listed below; **Missing** = no route.
   *Why not fixed:* rejecting "unmasked" input needs a defined mask/token
   format. A digit-count rule would also reject legitimate opaque tokens. This
   needs a ZS-SEC-001 tokenization decision, not a heuristic.
+  *Closed (TR-13, 2026-12-17, B25):* the tokenized path (TOKENIZATION_ENFORCED)
+  already derived the mask from the real number. The platform's own
+  `MaskAccountNumber`, shared with banking-connector-svc and
+  payee-banking-identity-svc, defines the masked form ("*" then at most 4
+  characters), so the untokenized path now accepts only that form, and every
+  read masks a value stored before.
 - **A4. Amend failed or blanked fields unless every field was resent — closed
   in this pass (8c90c0be).** The store wrote all five fields as sent, but
   migration 000003's trigger lets `bank_identifier` change only with
@@ -1282,6 +1288,46 @@ These BNK-10 rules are met and verified in the code:
   change), the control-population test (`CREATOR_UNKNOWN`, first match
   ordering) and `internal/handler/tr12_verifier_independence_test.go`.
   Store fixtures now name a creator. Mutation checks: 15 of 15 caught.
+
+- **B25. The masked account number is masked, with or without tokenization
+  (TR-13, 2026-12-17).** BNK-01: "sensitive values are never exposed in
+  ordinary list/log/search APIs"; negative path "Sensitive account number
+  returned in list API".
+  - **The form.** One or more `*` followed by at most 4 characters, the
+    shape `MaskAccountNumber` produces (`domain.IsMaskedAccountNumber`).
+    Other mask characters (`XXXX1234`), separators (`****-1234`) or a fifth
+    visible character are refused: any of them could carry a real number,
+    and one form keeps every reader's display the same. Surrounding spaces
+    are trimmed. Empty stays allowed (the field was always optional and
+    exposes nothing).
+  - **Untokenized create and rotate.** `masked_account_number` /
+    `new_masked_account_number` in another form is 400
+    `account_number_not_masked`. A caller may send the real number
+    (`account_number` / `new_account_number`) instead: it is masked here
+    and dropped, never stored, as tokenization would. The tokenized path is
+    unchanged.
+  - **Database.** Migration 000021 refuses a masked number in another form
+    on insert or when the value changes. A row written before is not
+    checked, so its other commands (suspend, amend, close) keep working.
+  - **Stored before TR-13.** Every read masks a value not in the masked
+    form: account reads, the list, `masked`, `as-of`, cash-position lines
+    (they use the list). History rows written from now on, which snapshot the
+    account as read, hold the masked value. Values already in the database
+    (the account row, earlier history rows) are not rewritten: history is
+    append-only evidence. Whether to purge any real numbers found there is a
+    records decision for the data owner; this service no longer returns them.
+    No event payload carries the masked number.
+
+  Tests: `internal/domain/tr13_masked_account_number_test.go` (the form,
+  characters not bytes, display of stored values),
+  `internal/handler/tr13_masked_account_number_test.go` (create and rotate:
+  masked, trimmed, empty, real number in either field, other mask forms),
+  `internal/store/tr13_masked_account_number_test.go` (Postgres: the
+  database refusing each form on create and rotation; a legacy real number
+  masked by get, list, as-of and suspend, its unrelated commands and
+  unchanged rewrites allowed, the new history row masked). The not-enforced
+  tokenization end-to-end test now expects the masked form. Mutation checks:
+  17 of 17 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

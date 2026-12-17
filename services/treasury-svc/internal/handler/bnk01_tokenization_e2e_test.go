@@ -113,6 +113,7 @@ func e2eDatabase(t *testing.T) (*pgxpool.Pool, func()) {
 		"000018_transfer_payment_generation.up.sql",
 		"000019_bank_account_activation_requires_ownership.up.sql",
 		"000020_bank_account_verifier_independence.up.sql",
+		"000021_bank_account_masked_number_format.up.sql",
 	} {
 		sqlBytes, err := os.ReadFile(filepath.Join(filepath.Dir(here), "../../deployments/migrations", migration))
 		if err != nil {
@@ -329,8 +330,17 @@ func TestE2E_TokenizationNotEnforced_PreservesExactOldBehavior(t *testing.T) {
 	r := newRouter(st, deadTokenizer, false)
 
 	tenant, entity := uuid.NewString(), "le-e2e-legacy"
+	// TR-13: the caller's value is kept only in the masked form; more than
+	// 4 visible characters could be a real number and is refused.
 	w := doReq(r, http.MethodPost, "/v1/treasury/accounts", domain.RegisterBankAccountRequest{
 		LegalEntityID: entity, AccountName: "Legacy Checking", MaskedAccountNumber: "****LEGACY",
+		BankIdentifier: "SWIFT-TEST", CurrencyCode: "USD",
+	}, tenant, "registrar")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("an unmasked value: %d %s", w.Code, w.Body.String())
+	}
+	w = doReq(r, http.MethodPost, "/v1/treasury/accounts", domain.RegisterBankAccountRequest{
+		LegalEntityID: entity, AccountName: "Legacy Checking", MaskedAccountNumber: "****LGCY",
 		BankIdentifier: "SWIFT-TEST", CurrencyCode: "USD",
 	}, tenant, "registrar")
 	if w.Code != http.StatusCreated {
@@ -338,7 +348,7 @@ func TestE2E_TokenizationNotEnforced_PreservesExactOldBehavior(t *testing.T) {
 	}
 	var created domain.BankAccount
 	_ = json.Unmarshal(w.Body.Bytes(), &created)
-	if created.MaskedAccountNumber != "****LEGACY" {
+	if created.MaskedAccountNumber != "****LGCY" {
 		t.Fatalf("expected the exact caller-supplied masked value, got %q", created.MaskedAccountNumber)
 	}
 

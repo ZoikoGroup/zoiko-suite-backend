@@ -619,9 +619,34 @@ type rotateTokenRequest struct {
 	// NewAccountNumber is the REAL new account number. Required, and used
 	// instead of NewMaskedAccountNumber above, only when
 	// TOKENIZATION_ENFORCED=true — same honest-contract reasoning as
-	// RegisterBankAccountRequest.AccountNumber (handler.go). Ignored while
-	// tokenization is not enforced.
+	// RegisterBankAccountRequest.AccountNumber (handler.go). While
+	// tokenization is not enforced it may be sent instead of
+	// NewMaskedAccountNumber: the masked form is derived from it and the
+	// value itself is dropped (TR-13).
 	NewAccountNumber string `json:"new_account_number,omitempty"`
+}
+
+// maskedWithoutTokenization is the masked account number to store while
+// tokenization is not enforced (TR-13; BNK-01 "sensitive values are never
+// exposed in ordinary list/log/search APIs"). A real number, when sent, is
+// masked here and never stored; a caller's masked value is accepted only in
+// the masked form (domain.IsMaskedAccountNumber). ok is false for anything
+// else: it could be a real number.
+func maskedWithoutTokenization(accountNumber, masked string) (string, bool) {
+	if raw := strings.TrimSpace(accountNumber); raw != "" {
+		return domain.MaskAccountNumber(raw), true
+	}
+	masked = strings.TrimSpace(masked)
+	if masked == "" || domain.IsMaskedAccountNumber(masked) {
+		return masked, true
+	}
+	return "", false
+}
+
+// writeNotMasked is the 400 for a masked account number that is not masked.
+func writeNotMasked(w http.ResponseWriter, field string) {
+	writeError(w, http.StatusBadRequest, "account_number_not_masked",
+		field+" must be masked: \"*\" characters followed by at most the last 4 characters (for example ****1234)")
 }
 
 func (h *Handler) RotateAccountIdentifierToken(w http.ResponseWriter, r *http.Request) {
@@ -635,8 +660,11 @@ func (h *Handler) RotateAccountIdentifierToken(w http.ResponseWriter, r *http.Re
 			writeError(w, http.StatusBadRequest, "missing_field", "new_account_number is required when tokenization is enforced")
 			return
 		}
-	} else if req.NewMaskedAccountNumber == "" {
+	} else if strings.TrimSpace(req.NewMaskedAccountNumber) == "" && strings.TrimSpace(req.NewAccountNumber) == "" {
 		writeError(w, http.StatusBadRequest, "missing_field", "new_masked_account_number is required")
+		return
+	} else if _, ok := maskedWithoutTokenization(req.NewAccountNumber, req.NewMaskedAccountNumber); !ok {
+		writeNotMasked(w, "new_masked_account_number")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -662,13 +690,13 @@ func (h *Handler) RotateAccountIdentifierToken(w http.ResponseWriter, r *http.Re
 	}
 
 	// Same real masking/tokenization treatment as RegisterBankAccount
-	// (handler.go): a no-op while TOKENIZATION_ENFORCED is false (the new
-	// masked value is exactly req.NewMaskedAccountNumber, as before); when
+	// (handler.go): while TOKENIZATION_ENFORCED is false the new masked
+	// value is maskedWithoutTokenization's (TR-13); when
 	// enforced, the REAL new value is tokenized via key-management-svc and
 	// the stored masked form is derived from it server-side. acct's own
 	// LegalEntityID (already fetched above, never the caller's) scopes the
 	// vault call.
-	newMaskedAccountNumber := req.NewMaskedAccountNumber
+	newMaskedAccountNumber, _ := maskedWithoutTokenization(req.NewAccountNumber, req.NewMaskedAccountNumber) // validated above
 	var newAccountNumberToken string
 	if h.tokenizationEnforced {
 		if h.tokenizer == nil {

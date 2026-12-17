@@ -3,6 +3,7 @@ package domain
 import (
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // BankAccount represents a registered bank account — BNK-01's own
@@ -70,6 +71,26 @@ func MaskAccountNumber(s string) string {
 		return strings.Repeat("*", len(s))
 	}
 	return strings.Repeat("*", len(s)-4) + s[len(s)-4:]
+}
+
+// IsMaskedAccountNumber reports whether s is in the masked display form
+// (TR-13): one or more "*" followed by at most 4 visible characters, the
+// shape MaskAccountNumber produces. Any other value could be a real account
+// number and is never stored or shown as the masked form.
+func IsMaskedAccountNumber(s string) bool {
+	visible := strings.TrimLeft(s, "*")
+	return len(visible) < len(s) && !strings.Contains(visible, "*") && utf8.RuneCountInString(visible) <= 4
+}
+
+// DisplayMaskedAccountNumber is the value every read returns as the masked
+// account number (TR-13): an empty or masked value as stored, anything else
+// (written before TR-13, when the caller's value was stored as sent) masked
+// now, so a real number stored then is not shown.
+func DisplayMaskedAccountNumber(s string) string {
+	if s == "" || IsMaskedAccountNumber(s) {
+		return s
+	}
+	return MaskAccountNumber(strings.TrimSpace(s))
 }
 
 // BNK-01 operational-status lifecycle: "Draft → PendingVerification →
@@ -256,9 +277,10 @@ type RegisterBankAccountRequest struct {
 	// chose to send and this service merely stored as-is; once enforcement
 	// is on, a real value is what the contract actually needs, so it gets
 	// its own, honestly-named field rather than overloading a field called
-	// "masked" with a real number. Ignored while tokenization is not
-	// enforced — MaskedAccountNumber is the field callers use in that mode,
-	// completely unchanged from before.
+	// "masked" with a real number. While tokenization is not enforced it
+	// may be sent instead of MaskedAccountNumber: the masked form is derived
+	// from it and the value itself is dropped. MaskedAccountNumber, in that
+	// mode, is accepted only in the masked form (TR-13).
 	AccountNumber string `json:"account_number,omitempty"`
 
 	BranchRef               string `json:"branch_ref,omitempty"`

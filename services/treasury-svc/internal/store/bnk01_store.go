@@ -156,9 +156,13 @@ func (s *PgStore) GetBankAccountAsOf(ctx context.Context, tenantID, bankAccountI
 			ORDER BY effective_at DESC
 			LIMIT 1`,
 			bankAccountID, tenantID, asOf)
-		return row.Scan(&e.HistoryID, &e.BankAccountID, &e.TenantID, &e.AccountName, &e.MaskedAccountNumber, &e.BankIdentifier,
+		if err := row.Scan(&e.HistoryID, &e.BankAccountID, &e.TenantID, &e.AccountName, &e.MaskedAccountNumber, &e.BankIdentifier,
 			&e.AccountStatus, &e.BranchRef, &e.Country, &e.AccountType, &e.RequestedOperationalUse, &e.TokenVersion,
-			&e.ChangedByPrincipalID, &e.SuspendReason, &e.CloseReason, &e.EffectiveAt, &e.SupersededBy)
+			&e.ChangedByPrincipalID, &e.SuspendReason, &e.CloseReason, &e.EffectiveAt, &e.SupersededBy); err != nil {
+			return err
+		}
+		e.MaskedAccountNumber = domain.DisplayMaskedAccountNumber(e.MaskedAccountNumber) // TR-13, as scanBankAccount
+		return nil
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil

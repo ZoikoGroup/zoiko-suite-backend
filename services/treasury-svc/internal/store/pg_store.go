@@ -195,12 +195,20 @@ const bankAccountColumns = `
 	COALESCE((SELECT t.account_number_token FROM bank_account_identifier_tokens t
 		WHERE t.bank_account_id = bank_accounts.bank_account_id AND t.superseded_by IS NULL), '')`
 
+// scanBankAccount reads one bankAccountColumns row. TR-13: a masked
+// account number stored before masking was enforced, as the caller sent
+// it, is masked here, so no read (and nothing written from what was read)
+// carries a real number.
 func scanBankAccount(row pgx.Row, acct *domain.BankAccount) error {
-	return row.Scan(&acct.BankAccountID, &acct.TenantID, &acct.LegalEntityID, &acct.AccountName,
+	if err := row.Scan(&acct.BankAccountID, &acct.TenantID, &acct.LegalEntityID, &acct.AccountName,
 		&acct.MaskedAccountNumber, &acct.BankIdentifier, &acct.CurrencyCode, &acct.AccountStatus,
 		&acct.BranchRef, &acct.Country, &acct.AccountType, &acct.RequestedOperationalUse, &acct.TokenVersion,
 		&acct.CreatedByPrincipalID, &acct.SuspendReason, &acct.CloseReason, &acct.CreatedAt, &acct.UpdatedAt,
-		&acct.AccountNumberToken)
+		&acct.AccountNumberToken); err != nil {
+		return err
+	}
+	acct.MaskedAccountNumber = domain.DisplayMaskedAccountNumber(acct.MaskedAccountNumber)
+	return nil
 }
 
 // insertIdentifierToken writes acct's CURRENT token row (migration 000015)

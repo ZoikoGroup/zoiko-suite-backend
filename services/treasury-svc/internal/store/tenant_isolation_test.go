@@ -115,6 +115,7 @@ func TestMain(m *testing.M) {
 		"000018_transfer_payment_generation.up.sql",
 		"000019_bank_account_activation_requires_ownership.up.sql",
 		"000020_bank_account_verifier_independence.up.sql",
+		"000021_bank_account_masked_number_format.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
