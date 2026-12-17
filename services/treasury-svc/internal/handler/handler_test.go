@@ -51,6 +51,8 @@ type mockStore struct {
 
 	sensitiveReads   []domain.SensitiveReadEvidence // TR-14
 	sensitiveReadErr error
+
+	subjectErr error // TR-15: what VerifyTransferSubject reports
 }
 
 func newMockStore() *mockStore {
@@ -306,6 +308,7 @@ func (m *mockStore) CreateTreasuryTransfer(ctx context.Context, p domain.CreateT
 		TransferID: id, TenantID: p.TenantID, SourceBankAccountID: p.SourceBankAccountID, TargetBankAccountID: p.TargetBankAccountID,
 		Amount: p.Amount, CurrencyCode: p.CurrencyCode, CorrelationID: p.CorrelationID, IsCrossEntity: p.IsCrossEntity,
 		Status: initialStatus, MakerPrincipalID: p.MakerPrincipalID,
+		ValueDate: p.ValueDate, Purpose: p.Purpose,
 	}
 	m.transfers[id] = t
 	if p.CorrelationID != "" {
@@ -332,6 +335,9 @@ func (m *mockStore) ApproveTreasuryTransfer(ctx context.Context, p domain.Approv
 	}
 	if !domain.CanApproveTransfer(t.Status) {
 		return nil, domain.ErrInvalidTransferTransition
+	}
+	if domain.ValueDatePassed(t.ValueDate, time.Now()) { // as the store does (TR-15)
+		return nil, domain.ErrValueDatePassed
 	}
 	t.Status = domain.TransferApproved
 	t.CheckerPrincipalID = p.CheckerPrincipalID
@@ -449,6 +455,7 @@ func (m *mockStore) AmendTreasuryTransfer(ctx context.Context, p domain.AmendTre
 	t.Amount = p.Amount
 	t.CurrencyCode = p.CurrencyCode
 	t.IsCrossEntity = p.IsCrossEntity
+	t.ValueDate, t.Purpose = p.ValueDate, p.Purpose
 	return t, nil
 }
 
@@ -494,6 +501,10 @@ func (m *mockStore) MarkTransferReturned(ctx context.Context, p domain.MarkTrans
 	t.Status = domain.TransferReturned
 	t.ReturnReason = p.Reason
 	return t, nil
+}
+
+func (m *mockStore) VerifyTransferSubject(t *domain.TreasuryTransfer) error {
+	return m.subjectErr
 }
 
 func (m *mockStore) CheckTransferLiquidity(ctx context.Context, tenantID, transferID string) error {
@@ -1072,7 +1083,7 @@ func (m *mockClients) GetLiquidityForecastData(ctx context.Context, tenantID, le
 // HTTP-layer behavior (threshold checks, idempotency, validation).
 type mockTransferClients struct{}
 
-func (m *mockTransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, transferID, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string) (string, error) {
+func (m *mockTransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, transferID, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string, executionDate time.Time) (string, error) {
 	return "attempt-stub", nil
 }
 
@@ -1618,6 +1629,8 @@ func TestHandler_CreateTreasuryTransfer_SuccessAndThreshold(t *testing.T) {
 		"target_bank_account_id": "tgt-2",
 		"amount": 400.0,
 		"currency_code": "USD",
+		"value_date": "2099-12-31",
+		"purpose": "test transfer",
 		"correlation_id": "corr-transfer-1"
 	}`)
 	req1 := httptest.NewRequest(http.MethodPost, "/v1/treasury/transfers", bytes.NewReader(body1))
@@ -1641,6 +1654,8 @@ func TestHandler_CreateTreasuryTransfer_SuccessAndThreshold(t *testing.T) {
 		"target_bank_account_id": "tgt-2",
 		"amount": 100.0,
 		"currency_code": "USD",
+		"value_date": "2099-12-31",
+		"purpose": "test transfer",
 		"correlation_id": "corr-transfer-2"
 	}`)
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/treasury/transfers", bytes.NewReader(body2))
@@ -1680,7 +1695,9 @@ func TestHandler_CreateTreasuryTransfer_MissingCorrelationID_Rejected(t *testing
 		"source_bank_account_id": "src-1",
 		"target_bank_account_id": "tgt-2",
 		"amount": 100.0,
-		"currency_code": "USD"
+		"currency_code": "USD",
+		"value_date": "2099-12-31",
+		"purpose": "test transfer"
 	}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/treasury/transfers", bytes.NewReader(body))
 	req.Header.Set("X-Tenant-Id", "tenant-abc")
@@ -1714,6 +1731,8 @@ func TestHandler_CreateTreasuryTransfer_RetriedCorrelationID_DoesNotCreateASecon
 		"target_bank_account_id": "tgt-2",
 		"amount": 100.0,
 		"currency_code": "USD",
+		"value_date": "2099-12-31",
+		"purpose": "test transfer",
 		"correlation_id": "corr-retry-1"
 	}`)
 
@@ -1806,14 +1825,14 @@ func TestHandler_AmendTreasuryTransfer_DraftOnly_OnlyMaker(t *testing.T) {
 
 	// A non-maker cannot amend.
 	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/amend",
-		domain.InitiateTransferRequest{SourceBankAccountID: "src", TargetBankAccountID: "tgt", Amount: "50", CurrencyCode: "USD"}, "not-the-maker")
+		domain.InitiateTransferRequest{SourceBankAccountID: "src", TargetBankAccountID: "tgt", Amount: "50", CurrencyCode: "USD", ValueDate: "2099-12-31", Purpose: "test transfer"}, "not-the-maker")
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 amending as a non-maker, got %d: %s", rr.Code, rr.Body.String())
 	}
 
 	// The maker can amend while DRAFT.
 	rr = doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/amend",
-		domain.InitiateTransferRequest{SourceBankAccountID: "src", TargetBankAccountID: "tgt", Amount: "50", CurrencyCode: "USD"}, "maker-1")
+		domain.InitiateTransferRequest{SourceBankAccountID: "src", TargetBankAccountID: "tgt", Amount: "50", CurrencyCode: "USD", ValueDate: "2099-12-31", Purpose: "test transfer"}, "maker-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 amending as the maker, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -2015,11 +2034,13 @@ func TestHandler_GetTreasuryTransferFingerprint_IsStableAndReDerivable(t *testin
 // independently re-derive for the same APPROVED transfer state.
 type capturingTransferClients struct {
 	mockTransferClients
-	lastFingerprint string
+	lastFingerprint   string
+	lastExecutionDate time.Time // TR-15
 }
 
-func (c *capturingTransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, transferID, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string) (string, error) {
+func (c *capturingTransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, transferID, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string, executionDate time.Time) (string, error) {
 	c.lastFingerprint = fingerprint
+	c.lastExecutionDate = executionDate
 	return "attempt-stub", nil
 }
 
@@ -2148,7 +2169,7 @@ func TestHandler_CreateTreasuryTransfer_PublishesCreatedEvent(t *testing.T) {
 	s.cashBalances["src-1"] = &domain.CashBalance{BankAccountID: "src-1", AvailableBalance: "1000"}
 	r := newWave12Router(s)
 
-	body := []byte(`{"source_bank_account_id":"src-1","target_bank_account_id":"tgt-2","amount":50,"currency_code":"USD","correlation_id":"corr-created-evt"}`)
+	body := []byte(`{"source_bank_account_id":"src-1","target_bank_account_id":"tgt-2","amount":50,"currency_code":"USD","value_date":"2099-12-31","purpose":"test transfer","correlation_id":"corr-created-evt"}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/treasury/transfers", bytes.NewReader(body))
 	req.Header.Set("X-Tenant-Id", "tenant-abc")
 	req.Header.Set("X-Principal-Id", "maker-1")

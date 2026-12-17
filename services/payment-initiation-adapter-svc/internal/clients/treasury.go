@@ -68,6 +68,9 @@ type liveTreasuryTransferFingerprint struct {
 	TargetBankAccountID string `json:"target_bank_account_id"`
 	Amount              string `json:"amount"`
 	CurrencyCode        string `json:"currency_code"`
+	// ValueDate (treasury TR-15) is the approved value date, YYYY-MM-DD,
+	// or empty for a transfer created before treasury bound one.
+	ValueDate string `json:"value_date"`
 }
 
 type TreasuryHTTPClient struct {
@@ -150,8 +153,16 @@ func (c *TreasuryHTTPClient) AuthorizedTransferSubject(ctx context.Context, tena
 	if live.SourceBankAccountID == "" || live.TargetBankAccountID == "" || live.Amount == "" || live.CurrencyCode == "" {
 		return nil, ErrTransferFingerprintUnavailable
 	}
+	// Treasury TR-15: the approved value date binds the execution date. A
+	// value that is not a date is an unreadable answer, never "no date".
+	if live.ValueDate != "" {
+		if _, err := time.Parse(time.DateOnly, live.ValueDate); err != nil {
+			return nil, ErrTransferFingerprintUnavailable
+		}
+	}
 	return &domain.AuthorizedSubject{
 		PayerAccountRef: live.SourceBankAccountID, PayeeRef: live.TargetBankAccountID,
 		Amount: domain.Decimal(live.Amount), Currency: live.CurrencyCode,
+		ExecutionDate: live.ValueDate,
 	}, nil
 }

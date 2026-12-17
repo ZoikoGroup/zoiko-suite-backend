@@ -431,7 +431,9 @@ A later pass closed A6.
   execution date. AP: the AP-10 authorization (APPROVED/CONSUMED, fingerprint equal) and then its AP-09 proposal from
   payment-proposal-svc (FROZEN, live fingerprint equal to the authorization's, same legal entity); the amount is the exact sum of the
   payee's active items in the proposal, and a payee that is not in the proposal is a mismatch. Treasury: the transfer fingerprint
-  endpoint now also returns source/target account, amount and currency. Payroll: the instruction fingerprint endpoint returns a
+  endpoint now also returns source/target account, amount and currency, and (treasury TR-15, 2026-12-17) `value_date`: when
+  present it is the approved execution date and is bound like payroll's; it is empty only for a transfer created before
+  treasury bound one, and a value that is not a date is 503. Payroll: the instruction fingerprint endpoint returns a
   `subject` only while the instruction still re-derives its approved fingerprint. AR: the new query
   `getRefundPaymentSubject` returns the subject only while the refund still re-derives its approved binding hash, and only
   SUBMITTED or UNKNOWN refunds are accepted (AR moves the refund to SUBMITTED under its row lock before it prepares; UNKNOWN is its

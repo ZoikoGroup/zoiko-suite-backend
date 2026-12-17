@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // BNK-09 Treasury Transfer: a real maker-checker flow replacing the old
@@ -146,6 +147,12 @@ type TreasuryTransfer struct {
 	PriorPaymentOpen  bool      `json:"prior_payment_open,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
+
+	// TR-15: the value date (YYYY-MM-DD) and purpose the approval binds
+	// (§2 invariant 21). Empty on a transfer created before TR-15, which
+	// executes on submission.
+	ValueDate string `json:"value_date,omitempty"`
+	Purpose   string `json:"purpose,omitempty"`
 }
 
 // PaymentFinality is what payment-status-svc (BNK-07) reports about the
@@ -230,6 +237,7 @@ type CreateTreasuryTransferParams struct {
 	TenantID, SourceBankAccountID, TargetBankAccountID string
 	Amount                                             Decimal
 	CurrencyCode                                       string
+	ValueDate, Purpose                                 string // TR-15, validated by ValidateTransferSubject
 	IsCrossEntity                                      bool
 	CorrelationID                                      string
 	MakerPrincipalID                                   string
@@ -268,6 +276,7 @@ type AmendTreasuryTransferParams struct {
 	SourceBankAccountID, TargetBankAccountID string
 	Amount                                   Decimal
 	CurrencyCode                             string
+	ValueDate, Purpose                       string // TR-15, validated by ValidateTransferSubject
 	IsCrossEntity                            bool
 	ActorPrincipalID                         string
 }
@@ -338,6 +347,62 @@ var (
 	ErrInvalidResolution          = errorString("resolution must be RESUBMIT or CANCEL")
 )
 
+// TR-15 (A26): the value date and purpose of a transfer. ZS-SVC-E-001 BNK-09
+// required inputs include "value date; purpose"; §2 invariant 21 binds them
+// into the authorization.
+var (
+	ErrValueDateInvalid = errorString("value_date must be a date, YYYY-MM-DD")
+	// ErrValueDatePassed: a value date before today (UTC) at create, amend
+	// or execution. An approved transfer whose value date has passed is not
+	// sent; it is amended (as a draft) or cancelled and created again.
+	ErrValueDatePassed = errorString("value_date has passed")
+	ErrPurposeRequired = errorString("purpose is required, at most 500 characters")
+	// ErrCrossCurrencyTransfer: the transfer's currency is not the currency
+	// of both accounts. Cross-currency transfers need a requested FX/rate
+	// basis and an FX quote (BNK-09), which this service does not have yet,
+	// so they are refused rather than sent as a same-currency payment.
+	ErrCrossCurrencyTransfer = errorString("the transfer currency must be the currency of both accounts; cross-currency transfers are not supported")
+)
+
+// MaxTransferPurposeLength is the purpose column's limit (migration 000022).
+const MaxTransferPurposeLength = 500
+
+// ValidateTransferSubject checks a new or amended transfer's value date and
+// purpose and returns them normalized: the date as YYYY-MM-DD, the purpose
+// trimmed. today is the current UTC date; a value date before it is refused.
+// There is no upper bound: the bank or provider refuses a date it cannot
+// execute, and cut-off calendars are launch configuration (BNK spec).
+func ValidateTransferSubject(valueDate, purpose string, today time.Time) (string, string, error) {
+	d, err := time.Parse(time.DateOnly, strings.TrimSpace(valueDate))
+	if err != nil {
+		return "", "", ErrValueDateInvalid
+	}
+	if d.Before(UTCDate(today)) {
+		return "", "", ErrValueDatePassed
+	}
+	purpose = strings.TrimSpace(purpose)
+	if purpose == "" || utf8.RuneCountInString(purpose) > MaxTransferPurposeLength {
+		return "", "", ErrPurposeRequired
+	}
+	return d.Format(time.DateOnly), purpose, nil
+}
+
+// UTCDate is t's calendar date in UTC, at midnight.
+func UTCDate(t time.Time) time.Time {
+	y, m, d := t.UTC().Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+// ValueDatePassed reports whether a transfer's value date is before today
+// (UTC). A transfer without one (created before TR-15) has none to pass.
+func ValueDatePassed(valueDate string, now time.Time) bool {
+	if valueDate == "" {
+		return false
+	}
+	d, err := time.Parse(time.DateOnly, valueDate)
+	return err != nil || d.Before(UTCDate(now))
+}
+
 // TransferFingerprint (Wave 11b) is treasury-svc's own analogue of
 // payment-proposal-svc's GetFingerprint (payment-proposal-svc/internal/
 // handler/handler.go:663-684): a live, re-derivable hash of "the approved
@@ -372,9 +437,17 @@ var (
 // before this deploy keeps executing without re-verification. A repeated
 // PrepareAttempt carrying an old fingerprint fails closed rather than
 // silently accepting a different value, which is the safe direction.
+//
+// TR-15: the value date and purpose are part of it (§2 invariant 21), the
+// purpose last because it is free text. A transfer created before TR-15 has
+// neither and keeps its earlier fingerprint, so a payment prepared just
+// before the deploy still verifies just after it.
 func TransferFingerprint(t *TreasuryTransfer) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s",
 		t.TransferID, t.Status, t.Amount.MoneyText(), t.CurrencyCode, t.SourceBankAccountID, t.TargetBankAccountID, t.CheckerPrincipalID)
+	if t.ValueDate != "" || t.Purpose != "" {
+		fmt.Fprintf(h, "|%s|%s", t.ValueDate, t.Purpose)
+	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }

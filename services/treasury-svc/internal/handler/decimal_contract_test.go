@@ -26,12 +26,12 @@ func seedTransferAccounts(s *mockStore) {
 
 func transferBody(amount string) json.RawMessage {
 	return json.RawMessage(`{"source_bank_account_id":"src-dec","target_bank_account_id":"tgt-dec","amount":` +
-		amount + `,"currency_code":"USD","correlation_id":"corr-decimal"}`)
+		amount + `,"currency_code":"USD","value_date":"2099-12-31","purpose":"test transfer","correlation_id":"corr-decimal"}`)
 }
 
 func transferBodyCurrency(amount, currencyCode string) json.RawMessage {
 	return json.RawMessage(`{"source_bank_account_id":"src-dec","target_bank_account_id":"tgt-dec","amount":` +
-		amount + `,"currency_code":"` + currencyCode + `","correlation_id":"corr-decimal-ccy"}`)
+		amount + `,"currency_code":"` + currencyCode + `","value_date":"2099-12-31","purpose":"test transfer","correlation_id":"corr-decimal-ccy"}`)
 }
 
 // newTransferRouterWithCurrency is newTransferRouter plus a caller-supplied

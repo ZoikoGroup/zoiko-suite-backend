@@ -94,12 +94,15 @@ type paymentInitiationAttempt struct {
 // /transfers/{paymentKey}/fingerprint) and, prefixed, the source reference
 // BNK-07 reports back, so a resubmission is a new payment while a retry of
 // the same submission gets the same attempt back.
-func (c *TransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, paymentKey, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string) (string, error) {
+//
+// TR-15: executionDate is the transfer's approved value date (or today for
+// a transfer created before TR-15); BNK-06 binds the attempt to it.
+func (c *TransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, paymentKey, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string, executionDate time.Time) (string, error) {
 	body, err := json.Marshal(prepareAttemptRequest{
 		LegalEntityID: legalEntityID, SourceReference: "treasury-transfer:" + paymentKey,
 		AuthorizationFingerprint: fingerprint, AuthorizationID: paymentKey, AuthorizationSource: authorizationSourceTreasury,
 		PayerAccountRef: payerAccountRef, PayeeRef: payeeRef, Amount: amount, Currency: currency,
-		ExecutionDate: time.Now().UTC(), PaymentReference: "Treasury transfer " + paymentKey,
+		ExecutionDate: executionDate, PaymentReference: "Treasury transfer " + paymentKey,
 		PayerAccountVerified: true, IdempotencyKey: paymentKey,
 	})
 	if err != nil {

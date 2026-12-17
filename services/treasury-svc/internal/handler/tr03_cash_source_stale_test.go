@@ -35,7 +35,7 @@ func TestTR03_AStaleSourceBalanceIsCashSourceStale(t *testing.T) {
 	s.transferErr = stale
 	rr = doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers", map[string]any{
 		"source_bank_account_id": "acct-src-t1", "target_bank_account_id": "acct-tgt-t1",
-		"amount": "10", "currency_code": "USD", "correlation_id": "tr03-create",
+		"amount": "10", "currency_code": "USD", "correlation_id": "tr03-create", "value_date": "2099-12-31", "purpose": "test transfer",
 	}, "maker-1")
 	if rr.Code != http.StatusPreconditionFailed || !strings.Contains(rr.Body.String(), `"cash_source_stale"`) {
 		t.Fatalf("create: %d %s, want 412 cash_source_stale", rr.Code, rr.Body.String())

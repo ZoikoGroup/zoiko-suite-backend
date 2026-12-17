@@ -113,10 +113,49 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusPreconditionFailed, "insufficient_liquidity", err.Error())
 	case errors.Is(err, domain.ErrMinimumBalanceBreach):
 		writeError(w, http.StatusPreconditionFailed, "minimum_balance_breach", err.Error())
+	case errors.Is(err, domain.ErrValueDatePassed):
+		writeError(w, http.StatusConflict, "value_date_passed", err.Error())
+	case errors.Is(err, domain.ErrCrossCurrencyTransfer):
+		writeError(w, http.StatusUnprocessableEntity, "cross_currency_not_supported", err.Error())
 	default:
 		h.log.Error("treasury transfer operation failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "transfer_operation_failed", err.Error())
 	}
+}
+
+// validTransferSubject (TR-15, A26) checks a create or amend request's
+// value date and purpose and returns them normalized. A malformed or past
+// value date and a missing or over-long purpose are the request's fault:
+// 400, never a transfer without them.
+func validTransferSubject(w http.ResponseWriter, req domain.InitiateTransferRequest) (valueDate, purpose string, ok bool) {
+	valueDate, purpose, err := domain.ValidateTransferSubject(req.ValueDate, req.Purpose, time.Now())
+	switch {
+	case err == nil:
+		return valueDate, purpose, true
+	case errors.Is(err, domain.ErrValueDatePassed):
+		writeError(w, http.StatusBadRequest, "value_date_passed", err.Error())
+	case errors.Is(err, domain.ErrPurposeRequired):
+		writeError(w, http.StatusBadRequest, "purpose_required", err.Error())
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_value_date", err.Error())
+	}
+	return "", "", false
+}
+
+// transferCurrencyMatchesAccounts (TR-15, A26) refuses a transfer whose
+// currency is not the currency of both its accounts. BNK-09 lists a
+// "requested FX/rate basis" among a transfer's inputs; this service has no
+// FX quote or conversion step for a transfer, so a cross-currency movement
+// would otherwise reach BNK-06 as a same-currency payment from an account
+// that does not hold that currency. Exact comparison: the account's code is
+// the one the bank holds it in.
+func (h *Handler) transferCurrencyMatchesAccounts(w http.ResponseWriter, currencyCode string, src, tgt *domain.BankAccount) bool {
+	if currencyCode != src.CurrencyCode || currencyCode != tgt.CurrencyCode {
+		h.writeTransferErr(w, fmt.Errorf("%w (transfer %q, source account %q, target account %q)",
+			domain.ErrCrossCurrencyTransfer, currencyCode, src.CurrencyCode, tgt.CurrencyCode))
+		return false
+	}
+	return true
 }
 
 // transferAccounts loads a transfer's source and target bank accounts.
@@ -245,6 +284,10 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "missing_field", "correlation_id")
 		return
 	}
+	valueDate, purpose, ok := validTransferSubject(w, req)
+	if !ok {
+		return
+	}
 
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
@@ -266,6 +309,9 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 	if !h.accountUsableForTransfer(w, r, srcAcct, "source") || !h.accountUsableForTransfer(w, r, tgtAcct, "target") {
 		return
 	}
+	if !h.transferCurrencyMatchesAccounts(w, req.CurrencyCode, srcAcct, tgtAcct) {
+		return
+	}
 
 	// TR-02: liquidity — the latest balance on file against this transfer,
 	// the account's other transfers in flight and the entity's minimum — is
@@ -276,6 +322,7 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 		TenantID: srcAcct.TenantID, SourceBankAccountID: req.SourceBankAccountID, TargetBankAccountID: req.TargetBankAccountID,
 		Amount: req.Amount, CurrencyCode: req.CurrencyCode, IsCrossEntity: isCrossEntity,
 		CorrelationID: correlationID, MakerPrincipalID: principalID, SaveAsDraft: req.SaveAsDraft,
+		ValueDate: valueDate, Purpose: purpose,
 	})
 	if err != nil {
 		h.writeTransferErr(w, err)
@@ -344,6 +391,11 @@ func (h *Handler) GetTreasuryTransferFingerprint(w http.ResponseWriter, r *http.
 		"target_bank_account_id": transfer.TargetBankAccountID,
 		"amount":                 transfer.Amount.MoneyText(),
 		"currency_code":          transfer.CurrencyCode,
+		// TR-15: the value date (YYYY-MM-DD; empty for a transfer created
+		// before TR-15) is the date BNK-06 must execute on, and the purpose
+		// is part of what was approved.
+		"value_date": transfer.ValueDate,
+		"purpose":    transfer.Purpose,
 	})
 }
 
@@ -598,6 +650,23 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 	}
 
 	if transfer.Status == domain.TransferApproved || transfer.Status == domain.TransferAuthorized {
+		// TR-15 (A26): the subject approval bound must still be the one
+		// being sent (§2 invariant 21). Amend is DRAFT-only, so a change
+		// after approval can only be a write that bypassed the service.
+		if err := h.store.VerifyTransferSubject(transfer); err != nil {
+			h.writeTransferErr(w, err)
+			return
+		}
+		// A value date that has passed is not moved forward silently: the
+		// approval was for that date. The maker cancels the transfer and
+		// raises a new one.
+		if domain.ValueDatePassed(transfer.ValueDate, time.Now()) {
+			h.writeTransferErr(w, domain.ErrValueDatePassed)
+			return
+		}
+		if !h.transferCurrencyMatchesAccounts(w, transfer.CurrencyCode, srcAcct, tgtAcct) {
+			return
+		}
 		// An account suspended, closed or left unverified after approval
 		// blocks the payment from leaving. After submission it does not:
 		// the money has moved, and the ledger steps must still record it.
@@ -634,7 +703,8 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			return
 		}
 		attemptID, err := h.transferClients.SubmitTreasuryPayment(r.Context(), tenantID, principalID, correlationID,
-			srcAcct.LegalEntityID, domain.TransferPaymentKey(transfer.TransferID, transfer.PaymentGeneration), transfer.SourceBankAccountID, transfer.TargetBankAccountID, fingerprint, transfer.Amount, transfer.CurrencyCode)
+			srcAcct.LegalEntityID, domain.TransferPaymentKey(transfer.TransferID, transfer.PaymentGeneration), transfer.SourceBankAccountID, transfer.TargetBankAccountID, fingerprint, transfer.Amount, transfer.CurrencyCode,
+			transferExecutionDate(transfer, time.Now()))
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
@@ -732,6 +802,10 @@ func (h *Handler) AmendTreasuryTransfer(w http.ResponseWriter, r *http.Request) 
 	if !h.validateCurrencyPrecision(w, r, amendAmountRat, req.CurrencyCode) {
 		return
 	}
+	valueDate, purpose, ok := validTransferSubject(w, req)
+	if !ok {
+		return
+	}
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
 		return
@@ -749,11 +823,15 @@ func (h *Handler) AmendTreasuryTransfer(w http.ResponseWriter, r *http.Request) 
 	if !h.accountUsableForTransfer(w, r, srcAcct, "source") || !h.accountUsableForTransfer(w, r, tgtAcct, "target") {
 		return
 	}
+	if !h.transferCurrencyMatchesAccounts(w, req.CurrencyCode, srcAcct, tgtAcct) {
+		return
+	}
 	updated, err := h.store.AmendTreasuryTransfer(r.Context(), domain.AmendTreasuryTransferParams{
 		TenantID: tenantID, TransferID: transferID, SourceBankAccountID: req.SourceBankAccountID,
 		TargetBankAccountID: req.TargetBankAccountID, Amount: req.Amount, CurrencyCode: req.CurrencyCode,
 		IsCrossEntity:    srcAcct.LegalEntityID != tgtAcct.LegalEntityID,
 		ActorPrincipalID: principalID,
+		ValueDate:        valueDate, Purpose: purpose,
 	})
 	if err != nil {
 		h.writeTransferErr(w, err)
@@ -880,4 +958,15 @@ func (h *Handler) ResolveTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// transferExecutionDate (TR-15, A26) is the date BNK-06 is asked to
+// execute the payment on: the approved value date, or today (UTC) for a
+// transfer created before TR-15, which never had one and executed on
+// submission. ExecuteTreasuryTransfer has already refused a passed date.
+func transferExecutionDate(t *domain.TreasuryTransfer, now time.Time) time.Time {
+	if d, err := time.Parse(time.DateOnly, t.ValueDate); err == nil {
+		return d
+	}
+	return now.UTC()
 }

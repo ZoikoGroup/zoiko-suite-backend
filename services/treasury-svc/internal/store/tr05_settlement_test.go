@@ -48,6 +48,7 @@ func (x *tr05) submitted(crossEntity bool) *domain.TreasuryTransfer {
 	x.t.Helper()
 	x.n++
 	tr, _, err := testStore.CreateTreasuryTransfer(x.ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: x.tenantID, SourceBankAccountID: x.src, TargetBankAccountID: x.tgt, Amount: "100", CurrencyCode: "USD",
 		IsCrossEntity: crossEntity, CorrelationID: uuid.NewString(), MakerPrincipalID: "maker-1",
 	})

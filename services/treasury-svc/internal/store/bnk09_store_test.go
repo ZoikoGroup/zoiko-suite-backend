@@ -56,6 +56,7 @@ func TestPgStore_AuthorizeTreasuryTransfer_CrossEntityOnly(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "50", CurrencyCode: "USD", IsCrossEntity: false, CorrelationID: "corr-auth-same-entity", MakerPrincipalID: "maker-1",
 	})
@@ -82,6 +83,7 @@ func TestPgStore_AuthorizeTreasuryTransfer_RejectsSelfAuthorization(t *testing.T
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "300", CurrencyCode: "USD", IsCrossEntity: true, CorrelationID: "corr-auth-self", MakerPrincipalID: "maker-1",
 	})
@@ -122,6 +124,7 @@ func TestPgStore_ListTransfers_FiltersByLegalEntityAndStatus(t *testing.T) {
 
 	srcA, tgtA := seedTransferPair(t, ctx, tenantID)
 	transferA, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: srcA, TargetBankAccountID: tgtA,
 		Amount: "10", CurrencyCode: "USD", CorrelationID: "corr-list-a", MakerPrincipalID: "maker-1",
 	})
@@ -135,6 +138,7 @@ func TestPgStore_ListTransfers_FiltersByLegalEntityAndStatus(t *testing.T) {
 
 	srcB, tgtB := seedTransferPair(t, ctx, tenantID)
 	if _, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: srcB, TargetBankAccountID: tgtB,
 		Amount: "20", CurrencyCode: "USD", CorrelationID: "corr-list-b", MakerPrincipalID: "maker-2",
 	}); err != nil {
@@ -187,6 +191,7 @@ func TestPgStore_ApproveTreasuryTransfer_RejectsSelfApproval(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "100", CurrencyCode: "USD", CorrelationID: "corr-self-approve", MakerPrincipalID: "maker-1",
 	})
@@ -230,6 +235,7 @@ func TestPgStore_ApproveTreasuryTransfer_RejectsProtectedFieldTampering(t *testi
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "100", CurrencyCode: "USD", CorrelationID: "corr-tamper", MakerPrincipalID: "maker-1",
 	})
@@ -265,6 +271,7 @@ func TestPgStore_ApproveTreasuryTransfer_AcceptsPreA34Hash(t *testing.T) {
 
 	const amount = domain.Decimal("596267352650.6170")
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: amount, CurrencyCode: "USD", CorrelationID: "corr-legacy-hash", MakerPrincipalID: "maker-1",
 	})
@@ -277,7 +284,8 @@ func TestPgStore_ApproveTreasuryTransfer_AcceptsPreA34Hash(t *testing.T) {
 	if legacy == transfer.ProtectedFieldHash {
 		t.Fatal("test fixture no longer distinguishes the legacy and exact hashes")
 	}
-	if _, err := testPool.Exec(ctx, `UPDATE treasury_transfers SET protected_field_hash = $2 WHERE transfer_id = $1`, transfer.TransferID, legacy); err != nil {
+	// A row that old has no value date or purpose either (TR-15).
+	if _, err := testPool.Exec(ctx, `UPDATE treasury_transfers SET protected_field_hash = $2, value_date = NULL, purpose = '' WHERE transfer_id = $1`, transfer.TransferID, legacy); err != nil {
 		t.Fatalf("write legacy hash: %v", err)
 	}
 
@@ -300,6 +308,7 @@ func TestPgStore_TreasuryTransfer_CompletedIsImmutable(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "50", CurrencyCode: "USD", CorrelationID: "corr-terminal", MakerPrincipalID: "maker-1",
 	})
@@ -354,6 +363,7 @@ func TestPgStore_TreasuryTransfer_SameEntitySkipsIntercompanySteps(t *testing.T)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "75", CurrencyCode: "USD", IsCrossEntity: false, CorrelationID: "corr-same-entity", MakerPrincipalID: "maker-1",
 	})
@@ -398,6 +408,7 @@ func TestPgStore_TreasuryTransfer_DraftLifecycle_FullWalk(t *testing.T) {
 
 	// 1. Create as DRAFT.
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "50000", CurrencyCode: "USD", CorrelationID: "corr-draft-1", MakerPrincipalID: "maker-1", SaveAsDraft: true,
 	})
@@ -407,6 +418,7 @@ func TestPgStore_TreasuryTransfer_DraftLifecycle_FullWalk(t *testing.T) {
 
 	// 2. Amend while DRAFT — the maker corrects the amount.
 	amended, err := s.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, TransferID: transfer.TransferID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "45000", CurrencyCode: "USD", ActorPrincipalID: "maker-1",
 	})
@@ -416,6 +428,7 @@ func TestPgStore_TreasuryTransfer_DraftLifecycle_FullWalk(t *testing.T) {
 
 	// Negative control: a different principal cannot amend the maker's draft.
 	if _, err := s.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, TransferID: transfer.TransferID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "1", CurrencyCode: "USD", ActorPrincipalID: "someone-else",
 	}); err != domain.ErrOnlyMakerMayModifyTransfer {
@@ -432,6 +445,7 @@ func TestPgStore_TreasuryTransfer_DraftLifecycle_FullWalk(t *testing.T) {
 
 	// Negative control: amending after leaving DRAFT must be refused.
 	if _, err := s.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, TransferID: transfer.TransferID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "1", CurrencyCode: "USD", ActorPrincipalID: "maker-1",
 	}); err != domain.ErrInvalidTransferTransition {
@@ -458,6 +472,7 @@ func TestPgStore_TreasuryTransfer_DraftLifecycle_FullWalk(t *testing.T) {
 	// 5. Positive control on a SEPARATE, still-DRAFT transfer: cancel is
 	// allowed before any submission.
 	draft2, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src2, TargetBankAccountID: tgt2,
 		Amount: "100", CurrencyCode: "USD", CorrelationID: "corr-draft-2", MakerPrincipalID: "maker-2", SaveAsDraft: true,
 	})
@@ -483,6 +498,7 @@ func TestPgStore_TreasuryTransfer_CancelBeforeSubmission_OnlyMaker(t *testing.T)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "10", CurrencyCode: "USD", CorrelationID: "corr-only-maker", MakerPrincipalID: "maker-1",
 	})
@@ -507,6 +523,7 @@ func TestPgStore_TreasuryTransfer_CancelledIsImmutable(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "10", CurrencyCode: "USD", CorrelationID: "corr-cancel-immutable", MakerPrincipalID: "maker-1",
 	})
@@ -549,6 +566,7 @@ func TestPgStore_TreasuryTransfer_ReturnedThenResolved_Resubmit(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "200", CurrencyCode: "USD", CorrelationID: "corr-returned-1", MakerPrincipalID: "maker-1",
 	})
@@ -566,6 +584,7 @@ func TestPgStore_TreasuryTransfer_ReturnedThenResolved_Resubmit(t *testing.T) {
 	// use a fresh PENDING_APPROVAL transfer to prove this without
 	// disturbing the one under test.
 	other, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "1", CurrencyCode: "USD", CorrelationID: "corr-not-yet-submitted", MakerPrincipalID: "maker-1",
 	})
@@ -614,6 +633,7 @@ func TestPgStore_TreasuryTransfer_ReturnedThenResolved_Cancel(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "200", CurrencyCode: "USD", CorrelationID: "corr-returned-2", MakerPrincipalID: "maker-1",
 	})
@@ -660,6 +680,7 @@ func TestPgStore_TreasuryTransfer_CrossEntitySagaIsResumable(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "300", CurrencyCode: "USD", IsCrossEntity: true, CorrelationID: "corr-cross-entity", MakerPrincipalID: "maker-1",
 	})
@@ -719,6 +740,7 @@ func approvedAndAuthorizedCrossEntity(t *testing.T, ctx context.Context, tenantI
 	s := testStore
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "300", CurrencyCode: "USD", IsCrossEntity: true, CorrelationID: correlationID, MakerPrincipalID: "maker-1",
 	})
@@ -764,6 +786,7 @@ func TestPgStore_CrossEntityTransfer_NotSubmittedWithoutAuthorization(t *testing
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "300", CurrencyCode: "USD", IsCrossEntity: true, CorrelationID: "corr-cross-unauthorized", MakerPrincipalID: "maker-1",
 	})
@@ -805,6 +828,7 @@ func TestPgStore_AmendTreasuryTransfer_StoresReclassification(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	draft, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "10", CurrencyCode: "USD", CorrelationID: "corr-amend-reclassify", MakerPrincipalID: "maker-1", SaveAsDraft: true,
 	})
@@ -812,6 +836,7 @@ func TestPgStore_AmendTreasuryTransfer_StoresReclassification(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	amended, err := s.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, TransferID: draft.TransferID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "10", CurrencyCode: "USD", IsCrossEntity: true, ActorPrincipalID: "maker-1",
 	})

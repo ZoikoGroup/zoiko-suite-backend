@@ -160,6 +160,30 @@ func TestAuthorizedTransferSubject(t *testing.T) {
 	}
 }
 
+// Treasury TR-15: the transfer's approved value date binds the execution
+// date; a transfer from before TR-15 has none and is not date-bound; an
+// unreadable date is an unavailable answer, not "no date".
+func TestAuthorizedTransferSubject_ValueDate(t *testing.T) {
+	ctx := context.Background()
+	base := `{"transfer_id":"tr-1","status":"APPROVED","fingerprint":"sha256:x","source_bank_account_id":"src","target_bank_account_id":"tgt","amount":"250.5","currency_code":"USD"`
+	got, err := treasuryServer(t, 200, base+`,"value_date":"2099-12-31","purpose":"payroll funding"}`).AuthorizedTransferSubject(ctx, "t-1", "tr-1", "sha256:x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ExecutionDate != "2099-12-31" {
+		t.Fatalf("execution date = %q, want the approved value date 2099-12-31", got.ExecutionDate)
+	}
+	got, err = treasuryServer(t, 200, base+`,"value_date":"","purpose":""}`).AuthorizedTransferSubject(ctx, "t-1", "tr-1", "sha256:x")
+	if err != nil || got.ExecutionDate != "" {
+		t.Fatalf("a transfer without a value date: %+v, %v; want no date bound", got, err)
+	}
+	for _, bad := range []string{"31/12/2099", "2099-13-01", "2099-12-31T00:00:00Z", " 2099-12-31"} {
+		if _, err := treasuryServer(t, 200, base+`,"value_date":"`+bad+`"}`).AuthorizedTransferSubject(ctx, "t-1", "tr-1", "sha256:x"); !errors.Is(err, ErrTransferFingerprintUnavailable) {
+			t.Errorf("value_date %q: want unavailable, got %v", bad, err)
+		}
+	}
+}
+
 func TestVerifyPayerAccount_LegalEntity(t *testing.T) {
 	ctx := context.Background()
 	body := `{"bank_account_id":"acct-1","tenant_id":"t-1","legal_entity_id":"le-1","account_status":"ACTIVE","is_ownership_verified":true}`

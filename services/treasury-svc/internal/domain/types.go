@@ -368,6 +368,9 @@ type InitiateTransferRequest struct {
 	// SaveAsDraft creates the transfer in DRAFT instead of the default
 	// PENDING_APPROVAL — see CreateTreasuryTransferParams.SaveAsDraft.
 	SaveAsDraft bool `json:"save_as_draft,omitempty"`
+	// TR-15: required, see ValidateTransferSubject.
+	ValueDate string `json:"value_date"`
+	Purpose   string `json:"purpose"`
 }
 
 type errorString string

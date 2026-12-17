@@ -49,6 +49,9 @@ type Store interface {
 	MarkTransferReturned(ctx context.Context, p domain.MarkTransferReturnedParams) (*domain.TreasuryTransfer, error)
 	ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveTreasuryTransferParams) (*domain.TreasuryTransfer, error)
 	CheckTransferLiquidity(ctx context.Context, tenantID, transferID string) error
+	// VerifyTransferSubject (TR-15) reports domain.ErrTransferHashMismatch
+	// when a transfer's protected fields no longer hash to what was stored.
+	VerifyTransferSubject(t *domain.TreasuryTransfer) error
 
 	// BNK-10 — see internal/store/bnk10_store.go's own doc comments.
 	RecordFXRate(ctx context.Context, p domain.RecordFXRateParams) (*domain.FXRate, error)
@@ -108,7 +111,7 @@ type Clients interface {
 // payment-initiation-adapter-svc, general-ledger-svc and
 // intercompany-accounting-svc — see internal/clients/bnk09_clients.go.
 type TransferClients interface {
-	SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, paymentKey, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string) (string, error)
+	SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, paymentKey, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string, executionDate time.Time) (string, error)
 	PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, fiscalPeriod, transferID string, amount domain.Decimal) (string, error)
 	PairTreasuryTransferIntercompany(ctx context.Context, tenantID, principalID, correlationID, sourceLegalEntityID, targetLegalEntityID, sourceJournalID string, amount domain.Decimal, currencyCode string) (string, error)
 }

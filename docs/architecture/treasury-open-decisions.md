@@ -419,3 +419,72 @@ for `fx.scenario.run`); without it the restricted line is withheld and only avai
 supplied figure once the records exist.
 
 Decision: ____________  Decided by: ____________  Date: ______
+
+## T13: what a treasury transfer is, beyond its subject (TR-15b, added 2026-12-17)
+
+BNK-09's required inputs are "source account; destination account; amount; currency; value date; purpose; requested
+FX/rate basis; transfer type", and its server-resolved context includes "cut-off; provider capability; FX/fee quote".
+The BNK spec's integration rules say "Scheme/provider cut-off, holiday and value-date capability are server-resolved and
+evidence-versioned", and its header says cut-off calendars "remain subject to certified launch configuration". TR-15
+built value date and purpose (treasury B27). The rest needs the answers below.
+
+| # | Decision | Decider (proposed) | Blocks |
+|---|---|---|---|
+| T13a | Transfer types: the list, and what each changes | Treasury, Banking | TR-15b |
+| T13b | Cross-currency transfers: allowed or not; if allowed, the rate basis and quote | Treasury, CFO | TR-15b |
+| T13c | Cut-off and value-date capability: where it comes from, and what happens after cut-off | Treasury, Banking, Operations | TR-15b |
+| T13d | Fees: quoted before approval, and who bears them | Treasury, CFO, Banking | TR-15b |
+
+**Built today (after TR-15).** A transfer has a value date (today or later) and a purpose, both bound into its approval.
+BNK-06 is asked to execute on the value date. A transfer whose currency differs from either account's currency is refused
+(422 `cross_currency_not_supported`). There is no transfer type, no rate, no cut-off check and no fee.
+
+**Example.** On 17 December at 16:30, a treasurer moves 2,000,000 USD from the operating account to the payroll account,
+value date 17 December. If the bank's same-day cut-off is 15:00, the bank either rejects it or pays on 18 December, and
+payroll is funded a day late. Today the system cannot warn. A second treasurer wants to fund a EUR account from a USD
+account: today that is refused outright.
+
+### T13a. Transfer types
+
+**Questions.** 1. Which types: for example own-account sweep, intercompany funding, cash pooling, investment or deposit
+placement, debt repayment? 2. Does a type change anything: approval limits, which accounts may be used, the ledger
+posting, whether intercompany pairing runs? 3. Who maintains the list?
+
+**Engineering proposal.** A small fixed list maintained as reference data, recorded on the transfer and bound into its
+approval like the purpose. Same-entity versus cross-entity stays derived from the accounts, never chosen. A type changes
+nothing else until a rule for it is decided.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+### T13b. Cross-currency transfers
+
+**Questions.** 1. Are they needed at launch? 2. If yes, which rate basis may be requested: a dealt rate from a bank or
+FX provider, or an indicative REF-03 rate? 3. Must the quote be fixed before approval, and how long is it valid? 4. Is
+the approved amount the debit or the credit amount? 5. Does the FX gain or loss post through the ledger at execution?
+
+**Engineering proposal.** Keep refusing until a quote source exists. When one does: the approval binds the quote id,
+rate, both amounts and the quote's expiry; an expired quote needs a new approval.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+### T13c. Cut-off and value-date capability
+
+**Questions.** 1. Source: a versioned bank and payment-rail calendar (as T3 proposes), or BNK-06 provider capability
+answers? 2. After cut-off, is the transfer refused, or moved to the next business day with a new approval? 3. Is a
+forward-dated payment sent to the provider at once (as built), or held in treasury until the value date?
+
+**Engineering proposal.** Resolve cut-off from the T3 calendars through BNK-06 at create and again at execute. Never move
+a date silently: after cut-off, refuse, and let the maker raise a new transfer. Hold a forward-dated payment in BNK-06
+only where the provider supports it; otherwise treasury keeps it until the value date.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+### T13d. Fees
+
+**Questions.** 1. Must a fee quote be shown and approved with the transfer? 2. Who bears it (charge bearer: ours, theirs,
+shared)? 3. Is the fee part of the liquidity check?
+
+**Engineering proposal.** Record the charge bearer on the transfer and bind it into approval; count a quoted fee in the
+liquidity check once a quote source exists.
+
+Decision: ____________  Decided by: ____________  Date: ______

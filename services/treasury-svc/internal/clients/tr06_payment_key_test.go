@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -31,7 +32,7 @@ func TestTR06_SubmitTreasuryPaymentUsesThePaymentKey(t *testing.T) {
 		}))
 		tc := clients.NewTransferClients(srv.URL, srv.URL, srv.URL, zap.NewNop())
 		key := domain.TransferPaymentKey("tr-1", c.generation)
-		if _, err := tc.SubmitTreasuryPayment(context.Background(), "tenant-a", "p-1", "corr-1", "ent-1", key, "src", "tgt", "fp", "10", "USD"); err != nil {
+		if _, err := tc.SubmitTreasuryPayment(context.Background(), "tenant-a", "p-1", "corr-1", "ent-1", key, "src", "tgt", "fp", "10", "USD", time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		srv.Close()

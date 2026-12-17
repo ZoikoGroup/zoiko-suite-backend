@@ -116,6 +116,7 @@ func TestMain(m *testing.M) {
 		"000019_bank_account_activation_requires_ownership.up.sql",
 		"000020_bank_account_verifier_independence.up.sql",
 		"000021_bank_account_masked_number_format.up.sql",
+		"000022_transfer_value_date_and_purpose.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
@@ -217,6 +218,7 @@ func TestPgStore_CreateTreasuryTransfer_RetriedCorrelationID_DoesNotCreateASecon
 	fundAccount(t, ctx, src.TenantID, src.BankAccountID, "1000000000", time.Now().UTC().Add(-time.Hour)) // TR-02
 
 	params := domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src.BankAccountID, TargetBankAccountID: tgt.BankAccountID,
 		Amount: "200", CurrencyCode: "USD", CorrelationID: "corr-retry-1", MakerPrincipalID: "maker-1",
 	}
@@ -327,6 +329,7 @@ func TestPgStore_CreateTreasuryTransfer_Isolation(t *testing.T) {
 	fundAccount(t, ctxA, acctA1.TenantID, acctA1.BankAccountID, "1000000000", time.Now().UTC().Add(-time.Hour)) // TR-02
 
 	created, _, err := s.CreateTreasuryTransfer(ctxA, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantA, SourceBankAccountID: acctA1.BankAccountID, TargetBankAccountID: acctA2.BankAccountID,
 		Amount: "200", CurrencyCode: "USD", CorrelationID: "valid-transfer", MakerPrincipalID: "maker-1",
 	})

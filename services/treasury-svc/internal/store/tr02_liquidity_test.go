@@ -64,6 +64,7 @@ func newTR02Fixture(t *testing.T, available domain.Decimal) *tr02Fixture {
 func (f *tr02Fixture) create(amount domain.Decimal, draft bool) (*domain.TreasuryTransfer, error) {
 	f.n++
 	tr, _, err := testStore.CreateTreasuryTransfer(f.ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: f.tenantID, SourceBankAccountID: f.src, TargetBankAccountID: f.tgt,
 		Amount: amount, CurrencyCode: "USD", CorrelationID: fmt.Sprintf("tr02-%d", f.n), MakerPrincipalID: "maker-1", SaveAsDraft: draft,
 	})
@@ -114,11 +115,13 @@ func TestTR02_NoBalanceOnFileIsUncertainLiquidity(t *testing.T) {
 func TestTR02_ATransferNotInTheAccountsCurrencyIsUncertain(t *testing.T) {
 	f := newTR02Fixture(t, "1000")
 	_, _, err := testStore.CreateTreasuryTransfer(f.ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: f.tenantID, SourceBankAccountID: f.src, TargetBankAccountID: f.tgt,
 		Amount: "10", CurrencyCode: "EUR", CorrelationID: "tr02-eur", MakerPrincipalID: "maker-1",
 	})
 	mustRefuse(t, err, domain.ErrLiquidityUncertain, "EUR from a USD account")
 	if _, _, err := testStore.CreateTreasuryTransfer(f.ctx, domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: f.tenantID, SourceBankAccountID: f.src, TargetBankAccountID: f.tgt,
 		Amount: "10", CurrencyCode: "usd", CorrelationID: "tr02-usd-lower", MakerPrincipalID: "maker-1",
 	}); err != nil {
@@ -214,6 +217,7 @@ func TestTR02_TheMinimumBalanceMustRemain(t *testing.T) {
 func TestTR02_ARetriedCreateIsNotCountedTwice(t *testing.T) {
 	f := newTR02Fixture(t, "100")
 	p := domain.CreateTreasuryTransferParams{
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: f.tenantID, SourceBankAccountID: f.src, TargetBankAccountID: f.tgt,
 		Amount: "100", CurrencyCode: "USD", CorrelationID: "tr02-retry", MakerPrincipalID: "maker-1",
 	}
@@ -296,6 +300,7 @@ func TestTR02_ConcurrentTransfersCannotSpendTheSameCash(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			_, _, errs[i] = testStore.CreateTreasuryTransfer(f.ctx, domain.CreateTreasuryTransferParams{
+				ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 				TenantID: f.tenantID, SourceBankAccountID: f.src, TargetBankAccountID: f.tgt,
 				Amount: "60", CurrencyCode: "USD", CorrelationID: fmt.Sprintf("tr02-race-%d", i), MakerPrincipalID: "maker-1",
 			})

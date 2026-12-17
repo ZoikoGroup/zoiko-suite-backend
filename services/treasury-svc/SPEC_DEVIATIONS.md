@@ -122,7 +122,7 @@ listed below; **Missing** = no route.
 
 | Spec command / query | Route | Status |
 |---|---|---|
-| CreateTreasuryTransfer | `POST /transfers` | Done — after A25 also requires ACTIVE accounts; liquidity decided in the create transaction (B17); no value date/purpose/FX (A26) |
+| CreateTreasuryTransfer | `POST /transfers` | Done — after A25 also requires ACTIVE accounts; liquidity decided in the create transaction (B17); value date and purpose required and bound into approval, same-currency only (B27); no transfer type, FX, cut-off or fees (A26) |
 | AmendTreasuryTransfer | `POST /transfers/{id}/amend` | Done after A19 |
 | SubmitTransfer | `POST /transfers/{id}/submit-for-approval` | Done (DRAFT → PENDING_APPROVAL) |
 | ApproveTreasuryTransfer | `POST /transfers/{id}/approve` | Done after A20 |
@@ -522,6 +522,15 @@ trigger.
   - The protected-field hash and the BNK-06 fingerprint cover amount,
     currency and accounts only. That is all there is to cover, but §2
     invariant 21 names value date and purpose too.
+
+  *Partly closed (TR-15, 2026-12-17, B27):* value date and purpose are
+  required, stored, bound into the protected-field hash and the BNK-06
+  fingerprint, and the value date is the execution date BNK-06 binds. A
+  transfer's currency must be the currency of both accounts (cross-currency
+  is refused, not sent). Still open, and waiting on decisions
+  (`docs/architecture/treasury-open-decisions.md` T13): transfer type,
+  requested FX/rate basis and FX quote, cut-off and value-date capability,
+  provider capability, fee quote.
 - **A27. Liquidity is checked against a placeholder balance.** Create checks
   only `balance − amount < threshold`, and only when a threshold is
   configured. It never checks `balance ≥ amount`, and the balance is A9's
@@ -1381,6 +1390,68 @@ These BNK-10 rules are met and verified in the code:
   (real store: one evidence event with the purpose and without the number),
   and access-control's registered-actions test. Mutation checks: 16 of 16
   caught.
+- **B27. A transfer's value date and purpose are bound into its approval, and
+  it moves money in one currency (TR-15, 2026-12-17).** BNK-09 required
+  inputs: "source account; destination account; amount; currency; value
+  date; purpose; requested FX/rate basis; transfer type". §2 invariant 21:
+  "Treasury transfer authorization binds exact
+  source/destination/amount/currency/value-date/purpose and is invalidated
+  by protected-field change". BNK-06 "cannot mutate
+  payer/payee/amount/currency/date/purpose".
+  - **Inputs.** Create (drafts included) and amend require `value_date`
+    (YYYY-MM-DD, today or later in UTC) and `purpose` (trimmed, 1 to 500
+    characters). Refusals are 400: `invalid_value_date`,
+    `value_date_passed`, `purpose_required`. There is no upper bound on the
+    date: cut-off and holiday calendars are launch configuration (T13), and
+    the bank or provider refuses a date it cannot execute.
+  - **Storage.** Migration 000022: `value_date DATE` and `purpose TEXT`
+    (at most 500 characters, a database check). Transfers created before
+    keep NULL and '' and execute on submission, as before. The down
+    migration refuses while any transfer has either.
+  - **Binding.** New transfers carry a v3 protected-field hash over amount,
+    currency, accounts, value date and purpose (purpose last: it is the only
+    field that can contain the separator). A hash written before TR-15
+    verifies only while the row still has no value date and no purpose. The
+    BNK-06 fingerprint adds both; a transfer without them keeps its earlier
+    fingerprint, so a payment prepared just before the deploy still
+    verifies just after it. The created event carries both (schema updated).
+  - **Approve and execute.** Approve refuses a passed value date (409
+    `value_date_passed`). Execute re-checks the protected-field hash (409
+    `protected_fields_changed`; amend is DRAFT-only, so only a write that
+    bypassed the service can trip it), refuses a passed value date, and asks
+    BNK-06 to execute on the value date (today for an older transfer). A
+    passed date is never moved forward: the approval was for that date. The
+    maker cancels and raises a new transfer; this includes a RETURNED
+    transfer resubmitted after its date.
+  - **BNK-06.** The fingerprint read returns `value_date` and `purpose`, and
+    payment-initiation-adapter-svc binds the attempt's execution date to the
+    value date (its B14), so a payment on another date is refused. Either
+    service can be deployed first: without the other's change the date is
+    simply not bound.
+  - **One currency.** Create, amend and execute require the transfer's
+    currency to equal both accounts' currency, exactly (422
+    `cross_currency_not_supported`). Before, B17's liquidity check refused a
+    transfer not in the source account's currency (as uncertain liquidity),
+    but not a target in another currency or a draft. Cross-currency needs a
+    requested rate basis and an FX quote (T13).
+  - **A future value date.** Execute submits to BNK-06 at once, with the
+    future execution date; the amount stays reserved (B17) until then.
+    Whether a provider accepts a forward-dated payment is BNK-06's provider
+    capability (T13).
+  - **Rollout.** Callers (no frontend or other service creates treasury
+    transfers today) send `value_date` and `purpose`.
+
+  Tests: `internal/domain/tr15_transfer_subject_test.go` (dates, UTC day,
+  purpose limits in characters, the fingerprint),
+  `internal/store/tr15_subject_hash_test.go` (v3 hash; older hashes verify
+  only without a date or purpose), `internal/store/tr15_transfer_subject_test.go`
+  (integration: storage, the event, amend, tampering, a passed date at
+  approve, an older transfer, the database length check),
+  `internal/handler/tr15_transfer_subject_test.go` (each refusal, normalised
+  values, currency on create, amend and execute, the execution date, the
+  fingerprint response), `internal/clients/tr15_execution_date_test.go`, and
+  payment-initiation-adapter-svc's `clients/subject_clients_test.go`.
+  Mutation checks: 34 of 34 caught caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

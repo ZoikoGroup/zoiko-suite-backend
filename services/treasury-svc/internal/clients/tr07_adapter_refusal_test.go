@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -39,7 +40,7 @@ func submitAgainst(t *testing.T, prepareStatus, submitStatus int) error {
 	}))
 	defer srv.Close()
 	tc := clients.NewTransferClients(srv.URL, srv.URL, srv.URL, zap.NewNop())
-	_, err := tc.SubmitTreasuryPayment(context.Background(), "tenant-a", "p-1", "corr-1", "ent-1", "tr-1", "src", "tgt", "fp", "10", "USD")
+	_, err := tc.SubmitTreasuryPayment(context.Background(), "tenant-a", "p-1", "corr-1", "ent-1", "tr-1", "src", "tgt", "fp", "10", "USD", time.Now())
 	return err
 }
 
