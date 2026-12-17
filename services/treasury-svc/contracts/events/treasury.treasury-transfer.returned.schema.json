@@ -7,6 +7,14 @@
     "return_reason": {
       "type": "string"
     },
+    "return_source": {
+      "type": "string",
+      "enum": [
+        "BNK-07",
+        "OPERATOR"
+      ],
+      "description": "TR-06: who recorded the return; an operator's return does not resolve the payment at the bank"
+    },
     "settled_at": {
       "type": "string",
       "format": "date-time",

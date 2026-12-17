@@ -15,7 +15,8 @@ package events
 // on the event type, so a late or redelivered event cannot move a transfer
 // backwards. A transfer's payment is found by SourceReference, which
 // treasury sets when it prepares the BNK-06 attempt:
-// "treasury-transfer:<transfer_id>" (clients.SubmitTreasuryPayment).
+// "treasury-transfer:<transfer_id>", with ":<generation>" for a
+// resubmission's payment (TR-06; domain.TransferSourceReference).
 //
 // Same inbox pattern as BankStatementConsumer: one inbox transaction per
 // delivery, so the effect is exactly once.
@@ -215,8 +216,10 @@ func (c *PaymentStatusConsumer) apply(ctx context.Context, tx pgx.Tx, envelopeTe
 	if st.TenantID == nil || *st.TenantID != envelopeTenant {
 		return "", inbox.Poison(fmt.Errorf("payment %s: payload tenant is not the event's tenant %q", st.PaymentID, envelopeTenant))
 	}
-	transferID := strings.TrimPrefix(st.SourceReference, treasuryTransferSourcePrefix)
-	if transferID == "" || st.PaymentID == "" {
+	// TR-06: "treasury-transfer:<id>" or, for a resubmission's payment,
+	// "treasury-transfer:<id>:<generation>".
+	transferID, generation, ok := domain.ParseTransferSourceReference(st.SourceReference)
+	if !ok || st.PaymentID == "" {
 		return "", inbox.Poison(fmt.Errorf("payment execution state without a payment id or transfer reference (%q)", st.SourceReference))
 	}
 	if st.Status == domain.PaymentSettled && st.UpdatedAt.IsZero() {
@@ -225,12 +228,13 @@ func (c *PaymentStatusConsumer) apply(ctx context.Context, tx pgx.Tx, envelopeTe
 		return "", inbox.Poison(fmt.Errorf("payment %s reported SETTLED without a time", st.PaymentID))
 	}
 	ref, err := c.writer.ApplyPaymentFinalityInTx(ctx, tx, envelopeTenant, domain.PaymentFinality{
-		TransferID: transferID, PaymentID: st.PaymentID, Status: st.Status, HasOpenConflict: st.HasOpenConflict,
+		TransferID: transferID, Generation: generation, PaymentID: st.PaymentID, Status: st.Status, HasOpenConflict: st.HasOpenConflict,
 		FinalitySource: st.FinalitySource, ObservedAt: st.UpdatedAt,
 	})
 	switch {
 	case errors.Is(err, domain.ErrTransferNotFound),
 		errors.Is(err, domain.ErrSettledTransferReversed),
+		errors.Is(err, domain.ErrReturnedPaymentSettled),
 		errors.Is(err, domain.ErrInvalidTransferTransition):
 		return "", inbox.Poison(fmt.Errorf("transfer %s: %w", transferID, err))
 	case err != nil:

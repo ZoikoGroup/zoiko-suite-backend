@@ -377,6 +377,20 @@ var (
 	// correction") is not built (A23), so the report is held for repair.
 	ErrSettledTransferReversed = errorString("bank reports a completed treasury transfer as reversed; it needs a governed reversal")
 
+	// ErrPriorPaymentUnresolved: TR-06, ZS-SVC-E-001 §2 invariant 16. A
+	// resubmitted transfer's new payment is not sent while BNK-07 has not
+	// resolved the previous one (its return was recorded by an operator).
+	ErrPriorPaymentUnresolved = errorString("the transfer's previous payment is not resolved by the bank yet; a new payment cannot be sent")
+
+	// ErrReturnedPaymentSettled: TR-06. BNK-07 reports settled a payment
+	// treasury treats as returned (an operator's return, or a payment a
+	// resubmission replaced): money may have moved twice. Held for review.
+	ErrReturnedPaymentSettled = errorString("bank reports settled a payment the transfer treats as returned")
+
+	// ErrPaymentGenerationSuperseded: TR-06. A BNK-06 fingerprint check for
+	// a payment generation the transfer has moved past.
+	ErrPaymentGenerationSuperseded = errorString("payment generation superseded by a resubmission")
+
 	// ErrInvalidTransition is BNK-01's own CAS-mismatch sentinel — the
 	// account exists but isn't in a state that permits the attempted
 	// command (e.g. suspending a DRAFT account, or amending a CLOSED one).

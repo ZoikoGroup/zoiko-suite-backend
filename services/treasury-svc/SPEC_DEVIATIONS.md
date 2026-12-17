@@ -68,10 +68,9 @@ Both are closed in this pass, together with:
 
 The largest open items are structural:
 - Nothing feeds real bank balances into the service (A9).
-- A returned-then-resubmitted transfer reuses its original payment attempt
-  (A24). Transfers now complete on BNK-07 settlement (B20); the accounting
-  half of A23 (journal and intercompany at submission, no reversal on
-  return) stays open.
+- Transfers now complete on BNK-07 settlement (B20), and a resubmitted
+  transfer sends a new payment (B21). The accounting half of A23 (journal
+  and intercompany at submission, no reversal on return) stays open.
 - BNK-09's four-decimal transfer amounts and BNK-06's two-decimal payment
   amounts disagree on scale (A36).
 
@@ -129,7 +128,7 @@ listed below; **Missing** = no route.
 | AuthorizeTreasuryTransfer | `POST /transfers/{id}/authorize` | Done after A18/A20 — cross-entity only (B9) |
 | InitiateTreasuryTransfer | `POST /transfers/{id}/initiate` (alias of `/execute`) | Partial — completes only on BNK-07 settlement (B20); cross-entity accounting still at submission (A23) |
 | CancelBeforeSubmission | `POST /transfers/{id}/cancel` | Done after A18 (now covers AUTHORIZED) |
-| ResolveTreasuryTransfer | `POST /transfers/{id}/resolve` | Partial — RESUBMIT reuses the original attempt (A24) |
+| ResolveTreasuryTransfer | `POST /transfers/{id}/resolve` | Done after A24 — RESUBMIT is a new payment generation, sent once BNK-07 has resolved the previous payment (B21) |
 | GetTreasuryTransfer | `GET /transfers/{id}` | Done after A22 |
 | GetTransferApproval | `GET /transfers/{id}/approval` | Done after A22 |
 | GetTransferExecution | `GET /transfers/{id}/execution` | Done after A22 |
@@ -474,6 +473,10 @@ trigger.
   invariant 16 forbids a new attempt while the original is unresolved. Wiring
   that safely depends on A23's BNK-07 resolution, so it is not a key-format
   tweak.
+
+  *Closed (TR-06, 2026-12-17, B21):* each resubmission is a new payment
+  generation with its own BNK-06 keys, and it is not sent until BNK-07 has
+  resolved the previous payment.
 - **A25. Inactive accounts were not blocked — closed in this pass
   (e9cce85b).** Create checked ownership verification but not account
   status, so a SUSPENDED or CLOSED account could be a transfer's source or
@@ -1092,6 +1095,53 @@ These BNK-10 rules are met and verified in the code:
     delivery, and every guard.
 
   Mutation checks: 15 of 15 caught.
+
+- **B21. A resubmitted transfer sends a new payment (TR-06, 2026-12-17).**
+  Before, every attempt used the transfer id as BNK-06's idempotency key,
+  authorization id and source reference, so a resubmission got the old
+  attempt back and no payment was sent (A24). BNK-06 never moves an attempt
+  out of SUBMITTED, so its unresolved-source-reference and live-subject
+  indexes would also refuse a second attempt under the same identifiers.
+  ZS-SVC-E-001 §2 invariant 16 forbids a new attempt while the original is
+  unresolved; §8 Rejected: "owning domain may reauthorize/retry through new
+  governed instruction".
+  - **Generations.** RESUBMIT moves the transfer to the next
+    `payment_generation` (migration 000018). Generation 1 keeps the
+    transfer id as its key, so attempts made before TR-06 stay addressable;
+    generation n > 1 is `<transfer_id>:<n>`, used as BNK-06's idempotency
+    key and authorization id and as the source reference
+    `treasury-transfer:<transfer_id>:<n>` that BNK-07 reports back. A retry
+    of the same submission still gets the same attempt.
+  - **Fingerprint.** BNK-06 checks `/transfers/{authorization id}/fingerprint`.
+    The id is read as a payment key; a generation the transfer has moved
+    past, or one not issued, answers 409 `payment_generation_superseded`
+    and a malformed one 404.
+  - **Waiting for the bank.** A return BNK-07 reported resolves the
+    payment. One an operator recorded (`mark-returned`, `return_source`
+    OPERATOR) does not: the resubmission is held (`prior_payment_open`)
+    and Execute answers 409 `prior_payment_unresolved` until BNK-07 reports
+    that payment rejected, returned or cancelled. A BNK-07 refusal that
+    arrives before the resubmission confirms the operator's return instead.
+    Returns recorded before TR-06 count as an operator's.
+  - **Reports about other generations.** A refusal of a replaced payment
+    is recorded as above or ignored. A settlement of a replaced payment, or
+    of a payment returned by an operator, rejected or cancelled, means money
+    may have moved twice: quarantined (`ErrReturnedPaymentSettled`), the
+    transfer unchanged. A report about a generation not issued yet is
+    quarantined.
+  - The manual return's event now names its actor (it named the cross-entity
+    authorizer) and both return events carry `return_source`.
+
+  Tests: `internal/store/tr06_payment_generation_test.go` (Postgres, real
+  consumer: both return sources, each kind of report, both down migrations
+  refusing while their data exists), `internal/handler/tr06_payment_generation_test.go`,
+  `internal/clients/tr06_payment_key_test.go`,
+  `internal/domain/tr06_payment_key_test.go`, and the consumer's generation
+  parsing. Mutation checks: 19 of 19 caught.
+
+  Found and not fixed here (tracker XC-16): BNK-06 accepts the fingerprint
+  only while the transfer is APPROVED, but a cross-entity transfer executes
+  from AUTHORIZED, so BNK-06 refuses every cross-entity payment.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

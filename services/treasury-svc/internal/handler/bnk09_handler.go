@@ -74,6 +74,10 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusPreconditionFailed, "liquidity_uncertain", err.Error())
 	case errors.Is(err, domain.ErrCashSourceStale):
 		writeError(w, http.StatusPreconditionFailed, "cash_source_stale", err.Error())
+	case errors.Is(err, domain.ErrPriorPaymentUnresolved):
+		writeError(w, http.StatusConflict, "prior_payment_unresolved", err.Error())
+	case errors.Is(err, domain.ErrPaymentGenerationSuperseded):
+		writeError(w, http.StatusConflict, "payment_generation_superseded", err.Error())
 	case errors.Is(err, domain.ErrInsufficientLiquidity):
 		writeError(w, http.StatusPreconditionFailed, "insufficient_liquidity", err.Error())
 	case errors.Is(err, domain.ErrMinimumBalanceBreach):
@@ -280,10 +284,22 @@ func (h *Handler) GetTreasuryTransfer(w http.ResponseWriter, r *http.Request) {
 // status of a transfer whose ID the caller already holds.
 func (h *Handler) GetTreasuryTransferFingerprint(w http.ResponseWriter, r *http.Request) {
 	tenantID := svcmiddleware.TenantFromContext(r.Context())
-	transferID := chi.URLParam(r, "transferID")
+	// TR-06: payment-initiation-adapter-svc asks by the attempt's
+	// authorization id, the payment key ("<transfer_id>" or
+	// "<transfer_id>:<generation>"). A generation the transfer has moved
+	// past is refused: its approval no longer stands.
+	transferID, generation, ok := domain.ParseTransferPaymentKey(chi.URLParam(r, "transferID"))
+	if !ok {
+		h.writeTransferErr(w, domain.ErrTransferNotFound)
+		return
+	}
 	transfer, err := h.store.GetTreasuryTransfer(r.Context(), tenantID, transferID)
 	if err != nil {
 		h.writeTransferErr(w, err)
+		return
+	}
+	if generation != max(1, transfer.PaymentGeneration) {
+		h.writeTransferErr(w, domain.ErrPaymentGenerationSuperseded)
 		return
 	}
 	// The protected subject goes with the fingerprint (tracker PY-01): payment-initiation-adapter-svc
@@ -571,8 +587,15 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		// will independently re-derive when payment-initiation-adapter-svc
 		// verifies it.
 		fingerprint := domain.TransferFingerprint(transfer)
+		// TR-06: a resubmission's payment is not sent while BNK-07 has
+		// not resolved the previous one (ZS-SVC-E-001 §2 invariant 16).
+		// Only BNK-07's report clears it, so reading it here is enough.
+		if transfer.PriorPaymentOpen {
+			h.writeTransferErr(w, domain.ErrPriorPaymentUnresolved)
+			return
+		}
 		attemptID, err := h.transferClients.SubmitTreasuryPayment(r.Context(), tenantID, principalID, correlationID,
-			srcAcct.LegalEntityID, transfer.TransferID, transfer.SourceBankAccountID, transfer.TargetBankAccountID, fingerprint, transfer.Amount, transfer.CurrencyCode)
+			srcAcct.LegalEntityID, domain.TransferPaymentKey(transfer.TransferID, transfer.PaymentGeneration), transfer.SourceBankAccountID, transfer.TargetBankAccountID, fingerprint, transfer.Amount, transfer.CurrencyCode)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return

@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -134,8 +136,16 @@ type TreasuryTransfer struct {
 	SettledAt                *time.Time `json:"settled_at,omitempty"`
 	SettlementPaymentID      string     `json:"settlement_payment_id,omitempty"`
 	SettlementFinalitySource string     `json:"settlement_finality_source,omitempty"`
-	CreatedAt                time.Time  `json:"created_at"`
-	UpdatedAt                time.Time  `json:"updated_at"`
+	// TR-06: each resubmission sends a new payment, generation n
+	// (TransferPaymentKey). ReturnSource says who recorded the return:
+	// BNK-07 (the payment is resolved) or an operator (it may not be).
+	// PriorPaymentOpen holds the next payment until BNK-07 resolves the
+	// previous one (ZS-SVC-E-001 §2 invariant 16).
+	PaymentGeneration int       `json:"payment_generation"`
+	ReturnSource      string    `json:"return_source,omitempty"`
+	PriorPaymentOpen  bool      `json:"prior_payment_open,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 // PaymentFinality is what payment-status-svc (BNK-07) reports about the
@@ -144,11 +154,67 @@ type TreasuryTransfer struct {
 // TR-05.
 type PaymentFinality struct {
 	TransferID      string
+	Generation      int // the payment generation the report is about (TR-06)
 	PaymentID       string
 	Status          string // BNK-07 ExecutionStatus: SETTLED, REJECTED, RETURNED, CANCELLED, ...
 	HasOpenConflict bool
 	FinalitySource  string
 	ObservedAt      time.Time // BNK-07's UpdatedAt for the state
+}
+
+// Who recorded a transfer's return (TR-06).
+const (
+	ReturnSourceBank     = "BNK-07"
+	ReturnSourceOperator = "OPERATOR"
+)
+
+// transferSourcePrefix is the SourceReference prefix of a treasury
+// transfer's BNK-06 attempts, which BNK-07 carries on.
+const transferSourcePrefix = "treasury-transfer:"
+
+// TransferPaymentKey is the identity of a transfer's payment generation at
+// BNK-06: its idempotency key and authorization id, and, prefixed, its
+// source reference. Generation 1 is the transfer id itself, as before
+// TR-06, so existing attempts keep their keys; generation n > 1 is
+// "<transfer_id>:<n>".
+func TransferPaymentKey(transferID string, generation int) string {
+	if generation <= 1 {
+		return transferID
+	}
+	return transferID + ":" + strconv.Itoa(generation)
+}
+
+// TransferSourceReference is the BNK-06 source reference of a transfer's
+// payment generation.
+func TransferSourceReference(transferID string, generation int) string {
+	return transferSourcePrefix + TransferPaymentKey(transferID, generation)
+}
+
+// ParseTransferPaymentKey is TransferPaymentKey's inverse. ok is false for
+// an empty id or a generation that is not a whole number above 1.
+func ParseTransferPaymentKey(key string) (transferID string, generation int, ok bool) {
+	transferID, gen, hasGen := strings.Cut(key, ":")
+	if transferID == "" {
+		return "", 0, false
+	}
+	if !hasGen {
+		return transferID, 1, true
+	}
+	n, err := strconv.Atoi(gen)
+	if err != nil || n <= 1 || strconv.Itoa(n) != gen {
+		return "", 0, false
+	}
+	return transferID, n, true
+}
+
+// ParseTransferSourceReference reads a BNK-06/BNK-07 source reference. ok
+// is false when it is not a treasury transfer's.
+func ParseTransferSourceReference(ref string) (transferID string, generation int, ok bool) {
+	key, isTransfer := strings.CutPrefix(ref, transferSourcePrefix)
+	if !isTransfer {
+		return "", 0, false
+	}
+	return ParseTransferPaymentKey(key)
 }
 
 // BNK-07 execution statuses treasury acts on (payment-status-svc

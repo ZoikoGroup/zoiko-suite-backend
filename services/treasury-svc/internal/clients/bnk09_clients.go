@@ -84,13 +84,21 @@ type paymentInitiationAttempt struct {
 // AttemptID once the attempt is durably SUBMITTED, or a sentinel error —
 // PENDING_UNKNOWN and REJECTED_BEFORE_SUBMISSION are both surfaced as
 // errors, since neither is a safe state for the caller to treat as done.
-func (c *TransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, transferID, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string) (string, error) {
+//
+// paymentKey is domain.TransferPaymentKey(transferID, generation) (TR-06):
+// the transfer id for its first payment, "<transfer_id>:<n>" for the
+// payment of its n-th submission. It is the idempotency key, the
+// authorization id (BNK-06 checks the fingerprint at
+// /transfers/{paymentKey}/fingerprint) and, prefixed, the source reference
+// BNK-07 reports back, so a resubmission is a new payment while a retry of
+// the same submission gets the same attempt back.
+func (c *TransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, paymentKey, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string) (string, error) {
 	body, err := json.Marshal(prepareAttemptRequest{
-		LegalEntityID: legalEntityID, SourceReference: "treasury-transfer:" + transferID,
-		AuthorizationFingerprint: fingerprint, AuthorizationID: transferID, AuthorizationSource: authorizationSourceTreasury,
+		LegalEntityID: legalEntityID, SourceReference: "treasury-transfer:" + paymentKey,
+		AuthorizationFingerprint: fingerprint, AuthorizationID: paymentKey, AuthorizationSource: authorizationSourceTreasury,
 		PayerAccountRef: payerAccountRef, PayeeRef: payeeRef, Amount: amount, Currency: currency,
-		ExecutionDate: time.Now().UTC(), PaymentReference: "Treasury transfer " + transferID,
-		PayerAccountVerified: true, IdempotencyKey: transferID,
+		ExecutionDate: time.Now().UTC(), PaymentReference: "Treasury transfer " + paymentKey,
+		PayerAccountVerified: true, IdempotencyKey: paymentKey,
 	})
 	if err != nil {
 		return "", err

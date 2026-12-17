@@ -78,7 +78,7 @@ func TestPaymentStatusConsumer_HandsTheTransfersStateToTheStore(t *testing.T) {
 		t.Fatalf("canonical, legacy and conflict-resolved events applied %d times, want 3", len(w.applied))
 	}
 	f := w.applied[0]
-	if f.TransferID != "tr-1" || f.PaymentID != "pay-1" || f.Status != domain.PaymentSettled || f.FinalitySource != "STATEMENT" || f.ObservedAt.IsZero() {
+	if f.TransferID != "tr-1" || f.Generation != 1 || f.PaymentID != "pay-1" || f.Status != domain.PaymentSettled || f.FinalitySource != "STATEMENT" || f.ObservedAt.IsZero() {
 		t.Fatalf("finality passed to the store: %+v", f)
 	}
 }
@@ -156,7 +156,7 @@ func TestPaymentStatusConsumer_AReturnNeedsNoSettlementTime(t *testing.T) {
 }
 
 func TestPaymentStatusConsumer_StoreRefusalsQuarantineAndOutagesRetry(t *testing.T) {
-	for _, err := range []error{domain.ErrTransferNotFound, domain.ErrSettledTransferReversed, domain.ErrInvalidTransferTransition} {
+	for _, err := range []error{domain.ErrTransferNotFound, domain.ErrSettledTransferReversed, domain.ErrReturnedPaymentSettled, domain.ErrInvalidTransferTransition} {
 		proc := newFakeProcessor(3)
 		c := newPaymentStatusConsumer(&fakeFinalityWriter{err: err}, proc)
 		if hErr := c.Handle(context.Background(), paymentEvent(t, "ev-1", settledType, nil)); hErr != nil {
@@ -174,5 +174,28 @@ func TestPaymentStatusConsumer_StoreRefusalsQuarantineAndOutagesRetry(t *testing
 	}
 	if proc.attempts["ev-1"] != 3 || proc.state["ev-1"] != inbox.StateQuarantine {
 		t.Fatalf("outage: %d attempts, inbox %q, want the retry budget then quarantine", proc.attempts["ev-1"], proc.state["ev-1"])
+	}
+}
+
+// Tracker TR-06: a resubmission's payment reports its generation; a
+// malformed generation is not a treasury payment the store can place.
+func TestPaymentStatusConsumer_PassesThePaymentGeneration(t *testing.T) {
+	w, proc := &fakeFinalityWriter{}, newFakeProcessor(3)
+	c := newPaymentStatusConsumer(w, proc)
+	if err := c.Handle(context.Background(), paymentEvent(t, "ev-1", settledType, map[string]any{"SourceReference": "treasury-transfer:tr-1:3"})); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.applied) != 1 || w.applied[0].TransferID != "tr-1" || w.applied[0].Generation != 3 {
+		t.Fatalf("applied %+v", w.applied)
+	}
+	for _, ref := range []string{"treasury-transfer:tr-1:1", "treasury-transfer:tr-1:x", "treasury-transfer::2"} {
+		w, proc := &fakeFinalityWriter{}, newFakeProcessor(3)
+		c := newPaymentStatusConsumer(w, proc)
+		if err := c.Handle(context.Background(), paymentEvent(t, "ev-1", settledType, map[string]any{"SourceReference": ref})); err != nil {
+			t.Fatal(err)
+		}
+		if len(w.applied) != 0 || proc.state["ev-1"] != inbox.StateQuarantine {
+			t.Fatalf("%s: applied %d, inbox %q", ref, len(w.applied), proc.state["ev-1"])
+		}
 	}
 }

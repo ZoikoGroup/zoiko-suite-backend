@@ -29,6 +29,7 @@ const treasuryTransferColumns = `
 	protected_field_hash, status, maker_principal_id, checker_principal_id, authorizer_principal_id, reject_reason, payment_attempt_id, source_journal_id, intercompany_entry_id,
 	cancel_reason, return_reason, resolution_note,
 	settled_at, settlement_payment_id, settlement_finality_source,
+	payment_generation, return_source, prior_payment_open,
 	created_at, updated_at`
 
 func scanTreasuryTransfer(row pgx.Row, t *domain.TreasuryTransfer) error {
@@ -36,6 +37,7 @@ func scanTreasuryTransfer(row pgx.Row, t *domain.TreasuryTransfer) error {
 		&t.ProtectedFieldHash, &t.Status, &t.MakerPrincipalID, &t.CheckerPrincipalID, &t.AuthorizerPrincipalID, &t.RejectReason, &t.PaymentAttemptID, &t.SourceJournalID, &t.IntercompanyEntryID,
 		&t.CancelReason, &t.ReturnReason, &t.ResolutionNote,
 		&t.SettledAt, &t.SettlementPaymentID, &t.SettlementFinalitySource,
+		&t.PaymentGeneration, &t.ReturnSource, &t.PriorPaymentOpen,
 		&t.CreatedAt, &t.UpdatedAt)
 }
 
@@ -563,10 +565,10 @@ func (s *PgStore) MarkTransferReturned(ctx context.Context, p domain.MarkTransfe
 	var t domain.TreasuryTransfer
 	err := s.withRLS(ctx, p.TenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
-			UPDATE treasury_transfers SET status=$3, return_reason=$4, updated_at=now()
+			UPDATE treasury_transfers SET status=$3, return_reason=$4, return_source=$5, updated_at=now()
 			WHERE transfer_id=$1 AND tenant_id=$2 AND status IN ('SUBMITTED','LEDGER_POSTED','INTERCOMPANY_PAIRED')
 			RETURNING `+treasuryTransferColumns,
-			p.TransferID, p.TenantID, domain.TransferReturned, p.Reason)
+			p.TransferID, p.TenantID, domain.TransferReturned, p.Reason, domain.ReturnSourceOperator)
 		if err := scanTreasuryTransfer(row, &t); err != nil {
 			return err
 		}
@@ -576,7 +578,8 @@ func (s *PgStore) MarkTransferReturned(ctx context.Context, p domain.MarkTransfe
 			"tenant_id":       t.TenantID,
 			"status":          t.Status,
 			"return_reason":   t.ReturnReason,
-			"actor_principal": t.AuthorizerPrincipalID, // reusing field, but should be actor
+			"actor_principal": p.ActorPrincipalID,
+			"return_source":   t.ReturnSource,
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -605,15 +608,23 @@ func (s *PgStore) ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveT
 			// ids are cleared, not reused. So is any settlement BNK-07
 			// reported for the returned payment (TR-05): it cannot complete
 			// the new one. treasury_transfer.returned carries it.
+			//
+			// TR-06: the resubmission is a new payment generation, so
+			// BNK-06 sends a new payment instead of handing back the old
+			// attempt. Unless BNK-07 recorded the return, the old payment
+			// may still be live, and the new one waits for BNK-07
+			// (prior_payment_open; ZS-SVC-E-001 §2 invariant 16).
 			row = tx.QueryRow(ctx, `
 				UPDATE treasury_transfers
 				SET status=$3, resolution_note=$4, updated_at=now(),
 				    checker_principal_id='', authorizer_principal_id='',
 				    payment_attempt_id='', source_journal_id='', intercompany_entry_id='',
-				    settled_at=NULL, settlement_payment_id='', settlement_finality_source=''
+				    settled_at=NULL, settlement_payment_id='', settlement_finality_source='',
+				    payment_generation=payment_generation+1,
+				    prior_payment_open=(return_source <> $5), return_source=''
 				WHERE transfer_id=$1 AND tenant_id=$2 AND status='RETURNED'
 				RETURNING `+treasuryTransferColumns,
-				p.TransferID, p.TenantID, domain.TransferPendingApproval, p.Note)
+				p.TransferID, p.TenantID, domain.TransferPendingApproval, p.Note, domain.ReturnSourceBank)
 		} else {
 			row = tx.QueryRow(ctx, `
 				UPDATE treasury_transfers
@@ -740,13 +751,30 @@ func (s *PgStore) ApplyPaymentFinalityInTx(ctx context.Context, tx pgx.Tx, tenan
 	if f.HasOpenConflict {
 		return "awaiting-conflict-resolution", nil
 	}
+	// TR-06: which payment generation the report is about.
+	gen := f.Generation
+	if gen < 1 {
+		gen = 1
+	}
+	switch {
+	case gen > t.PaymentGeneration:
+		return "", fmt.Errorf("%w: BNK-07 reports payment generation %d, the transfer is at %d", domain.ErrInvalidTransferTransition, gen, t.PaymentGeneration)
+	case gen < t.PaymentGeneration:
+		return applySupersededPaymentInTx(ctx, tx, &t, gen, f)
+	}
 	switch f.Status {
 	case domain.PaymentSettled:
 		switch t.Status {
 		case domain.TransferRejected, domain.TransferCancelled, domain.TransferReturned:
-			// BNK-07 reaches RETURNED/CANCELLED only after SETTLED, never
-			// the reverse: this is the earlier report arriving late.
-			return "settlement-after-return-ignored", nil
+			if t.ReturnSource == domain.ReturnSourceBank {
+				// BNK-07 reaches RETURNED/CANCELLED only after SETTLED,
+				// never the reverse: this is the earlier report arriving
+				// late.
+				return "settlement-after-return-ignored", nil
+			}
+			// TR-06: an operator's return, a rejection or a cancellation
+			// is not the bank's word that no money moved.
+			return "", fmt.Errorf("%w: transfer %s is %s, BNK-07 payment %s is SETTLED", domain.ErrReturnedPaymentSettled, t.TransferID, t.Status, f.PaymentID)
 		case domain.TransferCompleted:
 			return "already-completed", nil
 		case domain.TransferDraft, domain.TransferPendingApproval:
@@ -785,6 +813,14 @@ func (s *PgStore) ApplyPaymentFinalityInTx(ctx context.Context, tx pgx.Tx, tenan
 			return "returned", nil
 		case t.Status == domain.TransferCompleted:
 			return "", fmt.Errorf("%w: transfer %s, BNK-07 payment %s is %s", domain.ErrSettledTransferReversed, t.TransferID, f.PaymentID, f.Status)
+		case t.Status == domain.TransferReturned && t.ReturnSource != domain.ReturnSourceBank:
+			// TR-06: the bank confirms an operator's return, so the
+			// payment is resolved and a resubmission need not wait.
+			if _, err := tx.Exec(ctx, `UPDATE treasury_transfers SET return_source=$3, updated_at=now()
+				WHERE transfer_id=$1 AND tenant_id=$2 AND status='RETURNED'`, t.TransferID, tenantID, domain.ReturnSourceBank); err != nil {
+				return "", err
+			}
+			return "return-confirmed-by-bank", nil
 		case t.Status == domain.TransferReturned || t.Status == domain.TransferCancelled || t.Status == domain.TransferRejected:
 			return "already-" + strings.ToLower(t.Status), nil
 		default:
@@ -796,14 +832,37 @@ func (s *PgStore) ApplyPaymentFinalityInTx(ctx context.Context, tx pgx.Tx, tenan
 	return "no-finality", nil
 }
 
+// applySupersededPaymentInTx handles BNK-07's report about a payment a
+// resubmission has replaced (TR-06). Its refusal resolves it, which frees
+// the next payment if it was waiting (ZS-SVC-E-001 §2 invariant 16). Its
+// settlement means money may have moved twice: held for review.
+func applySupersededPaymentInTx(ctx context.Context, tx pgx.Tx, t *domain.TreasuryTransfer, gen int, f domain.PaymentFinality) (string, error) {
+	switch f.Status {
+	case domain.PaymentSettled:
+		return "", fmt.Errorf("%w: transfer %s payment generation %d (BNK-07 payment %s) settled after it was replaced by generation %d",
+			domain.ErrReturnedPaymentSettled, t.TransferID, gen, f.PaymentID, t.PaymentGeneration)
+	case domain.PaymentRejected, domain.PaymentReturned, domain.PaymentCancelled:
+		closed := t.Status == domain.TransferCompleted || t.Status == domain.TransferRejected || t.Status == domain.TransferCancelled
+		if gen == t.PaymentGeneration-1 && t.PriorPaymentOpen && !closed {
+			if _, err := tx.Exec(ctx, `UPDATE treasury_transfers SET prior_payment_open=false, updated_at=now()
+				WHERE transfer_id=$1 AND tenant_id=$2 AND payment_generation=$3`, t.TransferID, t.TenantID, t.PaymentGeneration); err != nil {
+				return "", err
+			}
+			return "previous-payment-resolved", nil
+		}
+		return "superseded-payment-already-resolved", nil
+	}
+	return "superseded-payment-no-finality", nil
+}
+
 // returnTransferInTx is MarkTransferReturned's transition inside a caller's
 // transaction.
 func returnTransferInTx(ctx context.Context, s *PgStore, tx pgx.Tx, t *domain.TreasuryTransfer, reason, actorID string) error {
 	row := tx.QueryRow(ctx, `
-		UPDATE treasury_transfers SET status=$3, return_reason=$4, updated_at=now()
+		UPDATE treasury_transfers SET status=$3, return_reason=$4, return_source=$5, updated_at=now()
 		WHERE transfer_id=$1 AND tenant_id=$2 AND status IN ('SUBMITTED','LEDGER_POSTED','INTERCOMPANY_PAIRED')
 		RETURNING `+treasuryTransferColumns,
-		t.TransferID, t.TenantID, domain.TransferReturned, reason)
+		t.TransferID, t.TenantID, domain.TransferReturned, reason, domain.ReturnSourceBank)
 	if err := scanTreasuryTransfer(row, t); err != nil {
 		return err
 	}
@@ -813,6 +872,7 @@ func returnTransferInTx(ctx context.Context, s *PgStore, tx pgx.Tx, t *domain.Tr
 		"status":          t.Status,
 		"return_reason":   t.ReturnReason,
 		"actor_principal": actorID,
+		"return_source":   t.ReturnSource,
 	}
 	if t.SettledAt != nil {
 		// Settled, then returned before its own steps finished: the

@@ -112,6 +112,7 @@ func TestMain(m *testing.M) {
 		"000015_add_bnk01_identifier_tokens.up.sql",
 		"000016_transfer_liquidity_indexes.up.sql",
 		"000017_transfer_settlement_evidence.up.sql",
+		"000018_transfer_payment_generation.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
