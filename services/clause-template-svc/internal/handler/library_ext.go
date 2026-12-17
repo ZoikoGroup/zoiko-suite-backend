@@ -39,17 +39,20 @@ func RegisterLibraryExtRoutes(r chi.Router, h *Handler) {
 	r.Get("/v1/clauses/{id}/as-of", h.GetClauseAsOf)
 	r.Get("/v1/clauses/{id}/versions/compare", h.CompareClauseVersions)
 	r.Get("/v1/clauses/{id}/evidence", h.GetClauseEvidence)
-	r.Post("/v1/clauses/{id}/new-version", h.NewClauseVersion)
-	r.Put("/v1/clauses/{id}/metadata", h.UpdateClauseMetadata)
+	r.With(expectedVersion).Post("/v1/clauses/{id}/new-version", h.NewClauseVersion)
+	r.With(expectedVersion).Put("/v1/clauses/{id}/metadata", h.UpdateClauseMetadata)
 	r.Get("/v1/playbooks", h.GetPlaybook)
-	r.Post("/v1/deviation-rules/{id}/reject", h.RejectDeviationRule)
-	r.Post("/v1/deviation-rules/{id}/retire", h.RetireDeviationRule)
-	r.Post("/v1/templates/{id}/archive", h.ArchiveTemplate)
+	r.With(expectedVersion).Post("/v1/deviation-rules/{id}/reject", h.RejectDeviationRule)
+	r.With(expectedVersion).Post("/v1/deviation-rules/{id}/retire", h.RetireDeviationRule)
+	r.With(expectedVersion).Post("/v1/templates/{id}/archive", h.ArchiveTemplate)
 }
 
 func writeExtErr(w http.ResponseWriter, err error) bool {
 	var bad domain.InvalidFact
+	var vc *domain.VersionConflict
 	switch {
+	case errors.As(err, &vc):
+		writeVersionConflict(w, vc)
 	case errors.As(err, &bad):
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, domain.ErrNoApplicableClause):

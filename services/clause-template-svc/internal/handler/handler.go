@@ -61,12 +61,12 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/", h.CreateClause)
 		r.Get("/", h.ListClauses)
 		r.Get("/{id}", h.GetClause)
-		r.Put("/{id}", h.UpdateClause)
-		r.Post("/{id}/submit-legal-review", h.SubmitClauseForLegalReview)
-		r.Post("/{id}/approve", h.ApproveClause)
-		r.Post("/{id}/activate", h.ActivateClause)
-		r.Post("/{id}/retire", h.RetireClause)
-		r.Post("/{id}/supersede", h.SupersedeClause)
+		r.With(expectedVersion).Put("/{id}", h.UpdateClause)
+		r.With(expectedVersion).Post("/{id}/submit-legal-review", h.SubmitClauseForLegalReview)
+		r.With(expectedVersion).Post("/{id}/approve", h.ApproveClause)
+		r.With(expectedVersion).Post("/{id}/activate", h.ActivateClause)
+		r.With(expectedVersion).Post("/{id}/retire", h.RetireClause)
+		r.With(expectedVersion).Post("/{id}/supersede", h.SupersedeClause)
 		r.Get("/{id}/versions", h.ListClauseVersions)
 	})
 
@@ -74,22 +74,22 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/", h.CreateTemplate)
 		r.Get("/", h.ListTemplates)
 		r.Get("/{id}", h.GetTemplate)
-		r.Put("/{id}", h.UpdateTemplate)
-		r.Post("/{id}/approve", h.ApproveTemplate)
+		r.With(expectedVersion).Put("/{id}", h.UpdateTemplate)
+		r.With(expectedVersion).Post("/{id}/approve", h.ApproveTemplate)
 	})
 
 	r.Route("/v1/clause-templates", func(r chi.Router) {
 		r.Post("/", h.CreateTemplate)
 		r.Get("/", h.ListTemplates)
 		r.Get("/{id}", h.GetTemplate)
-		r.Put("/{id}", h.UpdateTemplate)
+		r.With(expectedVersion).Put("/{id}", h.UpdateTemplate)
 	})
 
 	r.Route("/v1/deviation-rules", func(r chi.Router) {
 		r.Post("/", h.CreateDeviationRule)
 		r.Get("/", h.ListDeviationRules)
 		r.Get("/{id}", h.GetDeviationRule)
-		r.Post("/{id}/approve", h.ApproveDeviationRule)
+		r.With(expectedVersion).Post("/{id}/approve", h.ApproveDeviationRule)
 	})
 }
 
@@ -711,7 +711,10 @@ func (h *Handler) writeAuthzErr(w http.ResponseWriter, err error) {
 // writeLifecycleErr maps a store failure to the status it deserves, shared
 // by every command in this handler.
 func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err error) {
+	var vc *domain.VersionConflict
 	switch {
+	case errors.As(err, &vc):
+		writeVersionConflict(w, vc)
 	case errors.Is(err, domain.ErrTenantMissing):
 		writeError(w, http.StatusUnauthorized, "tenant scope missing")
 	case errors.Is(err, domain.ErrClauseNotFound):

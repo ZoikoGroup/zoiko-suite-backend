@@ -61,14 +61,14 @@ const summaryColumns = `clause_id, legal_entity_id, title, category, jurisdictio
 	language, risk_classification, policy_tags, contract_types, approval_owner, authored_by_ai, created_by, submitted_by,
 	approved_by, approved_at, activated_at, retired_at,
 	COALESCE(superseded_at, CASE WHEN status = 'SUPERSEDED' THEN updated_at END), superseded_by,
-	COALESCE(family_id, clause_id), supersedes_clause_id, human_review_confirmed_by`
+	COALESCE(family_id, clause_id), supersedes_clause_id, human_review_confirmed_by, row_version`
 
 func scanSummary(row pgx.Row) (*domain.ClauseSummary, error) {
 	var c domain.ClauseSummary
 	if err := row.Scan(&c.ClauseID, &c.LegalEntityID, &c.Title, &c.Category, &c.JurisdictionID, &c.Version, &c.Status,
 		&c.BodyHash, &c.EffectiveFrom, &c.EffectiveTo, &c.Language, &c.Risk, &c.PolicyTags, &c.ContractTypes, &c.ApprovalOwner,
 		&c.AuthoredByAI, &c.CreatedBy, &c.SubmittedBy, &c.ApprovedBy, &c.ApprovedAt, &c.ActivatedAt, &c.RetiredAt,
-		&c.SupersededAt, &c.SupersededBy, &c.FamilyID, &c.SupersedesClauseID, &c.HumanReviewConfirmedBy); err != nil {
+		&c.SupersededAt, &c.SupersededBy, &c.FamilyID, &c.SupersedesClauseID, &c.HumanReviewConfirmedBy, &c.RowVersion); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrClauseNotFound
 		}
@@ -308,7 +308,7 @@ func (s *PgStore) NewClauseVersion(ctx context.Context, clauseID string) (*domai
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	src, err := s.lockClause(ctx, tx, clauseID, tenantID)
+	src, err := s.lockClauseChecked(ctx, tx, clauseID, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +377,7 @@ func (s *PgStore) UpdateClauseMetadata(ctx context.Context, clauseID string, m d
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	c, err := s.lockClause(ctx, tx, clauseID, tenantID)
+	c, err := s.lockClauseChecked(ctx, tx, clauseID, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -481,6 +481,9 @@ func (s *PgStore) decideRule(ctx context.Context, id string, from, to domain.Dev
 	if err != nil {
 		return nil, err
 	}
+	if err := checkExpected(ctx, d.RowVersion); err != nil {
+		return nil, err
+	}
 	if d.Status != from {
 		return nil, domain.ErrWrongStatus
 	}
@@ -505,6 +508,9 @@ func (s *PgStore) decideRule(ctx context.Context, id string, from, to domain.Dev
 		return nil, err
 	}
 	d.Status, d.DecisionNote = to, &note
+	if d.RowVersion, err = currentRowVersion(ctx, tx, "clause_deviation_rules", "deviation_id", id, tenantID); err != nil {
+		return nil, err
+	}
 	if err := s.emit(ctx, tx, tenantID, "deviation_rule.changed", d.DeviationID, d.LegalEntityID, d.JurisdictionID, d); err != nil {
 		return nil, err
 	}
@@ -530,6 +536,9 @@ func (s *PgStore) ArchiveTemplate(ctx context.Context, id string) (*domain.Contr
 	if err != nil {
 		return nil, err
 	}
+	if err := checkExpected(ctx, t.RowVersion); err != nil {
+		return nil, err
+	}
 	if t.Status != domain.StatusActive {
 		return nil, domain.ErrWrongStatus
 	}
@@ -541,6 +550,9 @@ func (s *PgStore) ArchiveTemplate(ctx context.Context, id string) (*domain.Contr
 	t.Status, t.UpdatedAt = domain.StatusArchived, now
 	if _, err := tx.Exec(ctx, `UPDATE contract_templates SET status='ARCHIVED', archived_by=$1, archived_at=$2, updated_at=$2
 		WHERE template_id=$3 AND tenant_id=$4`, a.ActorID, now, id, tenantID); err != nil {
+		return nil, err
+	}
+	if t.RowVersion, err = currentRowVersion(ctx, tx, "contract_templates", "template_id", id, tenantID); err != nil {
 		return nil, err
 	}
 	if err := s.emit(ctx, tx, tenantID, "template.archived", t.TemplateID, t.LegalEntityID, t.JurisdictionID, t); err != nil {

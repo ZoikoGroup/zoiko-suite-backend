@@ -49,6 +49,7 @@ type ClauseSummary struct {
 	RetiredAt              *time.Time `json:"retired_at,omitempty"`
 	SupersededAt           *time.Time `json:"superseded_at,omitempty"`
 	SupersededBy           *string    `json:"superseded_by,omitempty"`
+	RowVersion             int64      `json:"row_version"`
 	FamilyID               string     `json:"family_id"`
 	SupersedesClauseID     *string    `json:"supersedes_clause_id,omitempty"`
 	HumanReviewConfirmedBy *string    `json:"human_review_confirmed_by,omitempty"`

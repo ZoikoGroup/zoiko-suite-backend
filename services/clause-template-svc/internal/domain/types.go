@@ -95,6 +95,7 @@ type Clause struct {
 	CreatedBy    string     `json:"created_by"`
 	CreatedAt    time.Time  `json:"created_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
+	RowVersion   int64      `json:"row_version"`
 }
 
 // ClauseVersion is an immutable snapshot of a clause at a point in time —
@@ -173,6 +174,7 @@ type DeviationRule struct {
 	DecisionNote        *string    `json:"decision_note,omitempty"`
 	RetiredBy           *string    `json:"retired_by,omitempty"`
 	RetiredAt           *time.Time `json:"retired_at,omitempty"`
+	RowVersion          int64      `json:"row_version"`
 }
 
 type ContractTemplate struct {
@@ -193,6 +195,7 @@ type ContractTemplate struct {
 	CreatedBy      string     `json:"created_by"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
+	RowVersion     int64      `json:"row_version"`
 }
 
 type CreateClauseRequest struct {

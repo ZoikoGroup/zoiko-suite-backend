@@ -183,7 +183,7 @@ const effectiveDateColumns = `TO_CHAR(effective_from, 'YYYY-MM-DD'), TO_CHAR(eff
 const clauseColumns = `clause_id, tenant_id, legal_entity_id, title, category, body, status, version,
 	       jurisdiction_id, ` + effectiveDateColumns + `, authored_by_ai,
 	       submitted_at, submitted_by, approved_at, approved_by, activated_at, activated_by,
-	       retired_at, retired_by, superseded_by, created_by, created_at, updated_at`
+	       retired_at, retired_by, superseded_by, created_by, created_at, updated_at, row_version`
 
 func scanClause(row pgx.Row) (*domain.Clause, error) {
 	var c domain.Clause
@@ -193,6 +193,7 @@ func scanClause(row pgx.Row) (*domain.Clause, error) {
 		&c.JurisdictionID, &c.EffectiveFrom, &c.EffectiveTo, &c.AuthoredByAI,
 		&c.SubmittedAt, &c.SubmittedBy, &c.ApprovedAt, &c.ApprovedBy, &c.ActivatedAt, &c.ActivatedBy,
 		&c.RetiredAt, &c.RetiredBy, &c.SupersededBy, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt,
+		&c.RowVersion,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -227,6 +228,7 @@ func (s *PgStore) CreateClause(ctx context.Context, c *domain.Clause) error {
 		c.Status = domain.StatusDraft
 	}
 	c.Version = 1
+	c.RowVersion = 1
 
 	_, err = tx.Exec(ctx, `
 		INSERT INTO clauses
@@ -327,7 +329,7 @@ func (s *PgStore) UpdateClause(ctx context.Context, c *domain.Clause, changeSumm
 		return err
 	}
 
-	current, err := s.lockClause(ctx, tx, c.ClauseID, tenantID)
+	current, err := s.lockClauseChecked(ctx, tx, c.ClauseID, tenantID)
 	if err != nil {
 		return err
 	}
@@ -347,6 +349,9 @@ func (s *PgStore) UpdateClause(ctx context.Context, c *domain.Clause, changeSumm
 	)
 	if err != nil {
 		return fmt.Errorf("update clause: %w", err)
+	}
+	if c.RowVersion, err = currentRowVersion(ctx, tx, "clauses", "clause_id", c.ClauseID, tenantID); err != nil {
+		return err
 	}
 	if err := s.snapshotClauseVersion(ctx, tx, c, changeSummary); err != nil {
 		return fmt.Errorf("snapshot clause version: %w", err)
@@ -370,7 +375,7 @@ func (s *PgStore) SubmitClauseForLegalReview(ctx context.Context, id, submittedB
 		return nil, err
 	}
 
-	c, err := s.lockClause(ctx, tx, id, tenantID)
+	c, err := s.lockClauseChecked(ctx, tx, id, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -389,6 +394,9 @@ func (s *PgStore) SubmitClauseForLegalReview(ctx context.Context, id, submittedB
 		WHERE clause_id=$5 AND tenant_id=$6`,
 		string(c.Status), c.SubmittedBy, c.SubmittedAt, c.UpdatedAt, id, tenantID,
 	); err != nil {
+		return nil, err
+	}
+	if c.RowVersion, err = currentRowVersion(ctx, tx, "clauses", "clause_id", id, tenantID); err != nil {
 		return nil, err
 	}
 	if err := s.emit(ctx, tx, tenantID, "clause.submitted_for_legal_review", c.ClauseID, c.LegalEntityID, c.JurisdictionID, c); err != nil {
@@ -415,7 +423,7 @@ func (s *PgStore) ApproveClause(ctx context.Context, id, approvedBy string) (*do
 		return nil, err
 	}
 
-	c, err := s.lockClause(ctx, tx, id, tenantID)
+	c, err := s.lockClauseChecked(ctx, tx, id, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -440,6 +448,9 @@ func (s *PgStore) ApproveClause(ctx context.Context, id, approvedBy string) (*do
 		WHERE clause_id=$6 AND tenant_id=$7`,
 		string(c.Status), c.ApprovedBy, c.ApprovedAt, c.Version, c.UpdatedAt, id, tenantID,
 	); err != nil {
+		return nil, err
+	}
+	if c.RowVersion, err = currentRowVersion(ctx, tx, "clauses", "clause_id", id, tenantID); err != nil {
 		return nil, err
 	}
 	if err := s.snapshotClauseVersion(ctx, tx, c, "Clause approved"); err != nil {
@@ -467,7 +478,7 @@ func (s *PgStore) ActivateClause(ctx context.Context, id, activatedBy string) (*
 		return nil, err
 	}
 
-	c, err := s.lockClause(ctx, tx, id, tenantID)
+	c, err := s.lockClauseChecked(ctx, tx, id, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -498,6 +509,9 @@ func (s *PgStore) ActivateClause(ctx context.Context, id, activatedBy string) (*
 	); err != nil {
 		return nil, err
 	}
+	if c.RowVersion, err = currentRowVersion(ctx, tx, "clauses", "clause_id", id, tenantID); err != nil {
+		return nil, err
+	}
 	if err := s.emit(ctx, tx, tenantID, "clause.activated", c.ClauseID, c.LegalEntityID, c.JurisdictionID, c); err != nil {
 		return nil, err
 	}
@@ -523,7 +537,7 @@ func (s *PgStore) RetireClause(ctx context.Context, id, retiredBy string) (*doma
 		return nil, err
 	}
 
-	c, err := s.lockClause(ctx, tx, id, tenantID)
+	c, err := s.lockClauseChecked(ctx, tx, id, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -542,6 +556,9 @@ func (s *PgStore) RetireClause(ctx context.Context, id, retiredBy string) (*doma
 		WHERE clause_id=$5 AND tenant_id=$6`,
 		string(c.Status), c.RetiredBy, c.RetiredAt, c.UpdatedAt, id, tenantID,
 	); err != nil {
+		return nil, err
+	}
+	if c.RowVersion, err = currentRowVersion(ctx, tx, "clauses", "clause_id", id, tenantID); err != nil {
 		return nil, err
 	}
 	if err := s.emit(ctx, tx, tenantID, "clause.retired", c.ClauseID, c.LegalEntityID, c.JurisdictionID, c); err != nil {
@@ -569,7 +586,7 @@ func (s *PgStore) SupersedeClause(ctx context.Context, id, supersededBy string) 
 		return nil, err
 	}
 
-	c, err := s.lockClause(ctx, tx, id, tenantID)
+	c, err := s.lockClauseChecked(ctx, tx, id, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -587,6 +604,9 @@ func (s *PgStore) SupersedeClause(ctx context.Context, id, supersededBy string) 
 		WHERE clause_id=$4 AND tenant_id=$5`,
 		string(c.Status), c.SupersededBy, c.UpdatedAt, id, tenantID,
 	); err != nil {
+		return nil, err
+	}
+	if c.RowVersion, err = currentRowVersion(ctx, tx, "clauses", "clause_id", id, tenantID); err != nil {
 		return nil, err
 	}
 	if err := s.emit(ctx, tx, tenantID, "clause.superseded", c.ClauseID, c.LegalEntityID, c.JurisdictionID, c); err != nil {
@@ -640,7 +660,7 @@ func (s *PgStore) ListClauseVersions(ctx context.Context, clauseID string) ([]do
 
 const templateColumns = `template_id, tenant_id, legal_entity_id, title, contract_type, COALESCE(description,''), clause_ids,
 	       status, version, jurisdiction_id, ` + effectiveDateColumns + `, approved_at, approved_by,
-	       created_by, created_at, updated_at`
+	       created_by, created_at, updated_at, row_version`
 
 func scanTemplate(row pgx.Row) (*domain.ContractTemplate, error) {
 	var t domain.ContractTemplate
@@ -649,6 +669,7 @@ func scanTemplate(row pgx.Row) (*domain.ContractTemplate, error) {
 		&t.TemplateID, &t.TenantID, &t.LegalEntityID, &t.Title, &t.ContractType, &t.Description, &t.ClauseIDs,
 		&status, &t.Version, &t.JurisdictionID, &t.EffectiveFrom, &t.EffectiveTo, &t.ApprovedAt, &t.ApprovedBy,
 		&t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
+		&t.RowVersion,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -675,6 +696,7 @@ func (s *PgStore) CreateTemplate(ctx context.Context, t *domain.ContractTemplate
 		t.TemplateID = "tmpl-" + uuid.New().String()
 	}
 	t.TenantID = tenantID
+	t.RowVersion = 1
 	now := time.Now().UTC()
 	t.CreatedAt = now
 	t.UpdatedAt = now
@@ -778,6 +800,9 @@ func (s *PgStore) UpdateTemplate(ctx context.Context, t *domain.ContractTemplate
 	if err != nil {
 		return err
 	}
+	if err := checkExpected(ctx, current.RowVersion); err != nil {
+		return err
+	}
 	if current.Status != domain.StatusDraft {
 		return domain.ErrWrongStatus
 	}
@@ -796,6 +821,9 @@ func (s *PgStore) UpdateTemplate(ctx context.Context, t *domain.ContractTemplate
 		return fmt.Errorf("update template: %w", err)
 	}
 
+	if t.RowVersion, err = currentRowVersion(ctx, tx, "contract_templates", "template_id", t.TemplateID, tenantID); err != nil {
+		return err
+	}
 	if err := s.emit(ctx, tx, tenantID, "template.updated", t.TemplateID, t.LegalEntityID, t.JurisdictionID, t); err != nil {
 		return err
 	}
@@ -822,6 +850,9 @@ func (s *PgStore) ApproveTemplate(ctx context.Context, id, approvedBy string) (*
 	if err != nil {
 		return nil, err
 	}
+	if err := checkExpected(ctx, t.RowVersion); err != nil {
+		return nil, err
+	}
 	if t.Status != domain.StatusDraft {
 		return nil, domain.ErrWrongStatus
 	}
@@ -839,6 +870,9 @@ func (s *PgStore) ApproveTemplate(ctx context.Context, id, approvedBy string) (*
 	); err != nil {
 		return nil, err
 	}
+	if t.RowVersion, err = currentRowVersion(ctx, tx, "contract_templates", "template_id", id, tenantID); err != nil {
+		return nil, err
+	}
 	if err := s.emit(ctx, tx, tenantID, "template.approved", t.TemplateID, t.LegalEntityID, t.JurisdictionID, t); err != nil {
 		return nil, err
 	}
@@ -850,7 +884,7 @@ func (s *PgStore) ApproveTemplate(ctx context.Context, id, approvedBy string) (*
 
 const deviationColumns = `deviation_id, tenant_id, legal_entity_id, clause_id, jurisdiction_id,
 	       risk_classification, description, status, proposed_by, proposed_at, approved_by, approved_at,
-	       fallback_text, approval_requirement, decided_by, decided_at, decision_note, retired_by, retired_at`
+	       fallback_text, approval_requirement, decided_by, decided_at, decision_note, retired_by, retired_at, row_version`
 
 func scanDeviation(row pgx.Row) (*domain.DeviationRule, error) {
 	var d domain.DeviationRule
@@ -859,6 +893,7 @@ func scanDeviation(row pgx.Row) (*domain.DeviationRule, error) {
 		&d.DeviationID, &d.TenantID, &d.LegalEntityID, &d.ClauseID, &d.JurisdictionID,
 		&risk, &d.Description, &status, &d.ProposedBy, &d.ProposedAt, &d.ApprovedBy, &d.ApprovedAt,
 		&d.FallbackText, &d.ApprovalRequirement, &d.DecidedBy, &d.DecidedAt, &d.DecisionNote, &d.RetiredBy, &d.RetiredAt,
+		&d.RowVersion,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -887,6 +922,7 @@ func (s *PgStore) CreateDeviationRule(ctx context.Context, d *domain.DeviationRu
 	}
 	d.TenantID = tenantID
 	d.ProposedAt = time.Now().UTC()
+	d.RowVersion = 1
 	if d.Status == "" {
 		d.Status = domain.DeviationStatusProposed
 	}
@@ -986,6 +1022,9 @@ func (s *PgStore) ApproveDeviationRule(ctx context.Context, id, approvedBy strin
 	if err != nil {
 		return nil, err
 	}
+	if err := checkExpected(ctx, d.RowVersion); err != nil {
+		return nil, err
+	}
 	if d.Status != domain.DeviationStatusProposed {
 		return nil, domain.ErrWrongStatus
 	}
@@ -1003,6 +1042,9 @@ func (s *PgStore) ApproveDeviationRule(ctx context.Context, id, approvedBy strin
 		WHERE deviation_id=$4 AND tenant_id=$5`,
 		string(d.Status), d.ApprovedBy, d.ApprovedAt, id, tenantID,
 	); err != nil {
+		return nil, err
+	}
+	if d.RowVersion, err = currentRowVersion(ctx, tx, "clause_deviation_rules", "deviation_id", id, tenantID); err != nil {
 		return nil, err
 	}
 	if err := s.emit(ctx, tx, tenantID, "deviation_rule.changed", d.DeviationID, d.LegalEntityID, d.JurisdictionID, d); err != nil {

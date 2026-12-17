@@ -1,0 +1,985 @@
+openapi: 3.1.0
+info:
+  title: clause-template-svc
+  version: 1.1.0
+  description: |
+    Clause and Template Library (LEG-06). Owns clauses (with their immutable version snapshots), contract
+    templates and clause deviation rules ("playbook"). Every record is tenant-scoped (row-level security) and
+    bound to a legal entity; a command is authorised per the record's legal entity (x-required-action names the
+    authorization-svc action each route checks; reads need only an authenticated principal).
+
+    Identity: requests come through the gateway with `X-Tenant-Id` (verified tenant) and `X-Principal-Id` (the
+    authenticated actor). Writes also need the platform input envelope headers (`X-Legal-Entity-Id`,
+    `Idempotency-Key`, ...). A request-body actor field (created_by, updated_by, proposed_by) must be absent or
+    equal to X-Principal-Id, otherwise 403 `actor_mismatch`.
+
+    Errors are `{"error": "<message>", "code": "<stable code, when the route has one>"}`.
+
+    Maker-checker: the principal who submitted a clause for review cannot approve it, and the proposer of a
+    deviation rule cannot approve or reject it (403, `principal may not approve their own submission`).
+    AI-authored clause language is approved only with `human_legal_review_confirmed: true` (422 `human_review_required`).
+
+    Optional optimistic concurrency (migration 000007): clauses, templates and deviation rules carry `row_version`
+    (bumped by the database on every update; distinct from the content `version`). Every state-changing route on
+    them accepts an optional `expected_version` (integer >= 1) in the JSON body or the `X-Expected-Version`
+    header. Absent: behaviour is unchanged. Malformed (< 1, not an integer, or header and body disagree): 400
+    `invalid_expected_version`. Present and different from the current row_version: 409 `version_conflict` with
+    the current `row_version`; decided under the row lock, before anything changes. Successful responses return
+    the new `row_version`.
+
+    Events (transactional outbox): clause.created, clause.updated, clause.submitted_for_legal_review,
+    clause.version_approved, clause.activated, clause.retired, clause.superseded, clause.version_created,
+    clause.metadata_updated, template.created, template.updated, template.approved, template.archived,
+    deviation_rule.created, deviation_rule.changed.
+
+    This service emits no UNVERIFIED / NOT_CHECKED / NOT_CONNECTED / NOT_CONFIGURED / NOT_EVALUATED marker values.
+servers:
+  - url: http://localhost:8080
+security:
+  - gatewayIdentity: []
+tags:
+  - name: clauses
+    description: LEG-06 clause library
+  - name: templates
+    description: LEG-06 contract templates
+  - name: deviation-rules
+    description: LEG-06 deviation rules and the playbook
+  - name: applicability
+    description: Which clause is in force, as of a date
+  - name: probes
+paths:
+  /healthz:
+    get:
+      tags: [probes]
+      operationId: healthz
+      summary: Liveness
+      security: []
+      responses:
+        '200': {description: Alive, content: {application/json: {schema: {type: object, properties: {status: {type: string, enum: [ok]}}}}}}
+  /readyz:
+    get:
+      tags: [probes]
+      operationId: readyz
+      summary: Readiness (database ping)
+      security: []
+      responses:
+        '200': {description: Ready, content: {application/json: {schema: {type: object, properties: {status: {type: string, enum: [ready]}}}}}}
+        '503': {description: Database unavailable, content: {application/json: {schema: {type: object, properties: {status: {type: string}, reason: {type: string}}}}}}
+  /v1/clauses:
+    post:
+      tags: [clauses]
+      operationId: createClause
+      summary: Create a clause (DRAFT, version 1)
+      x-required-action: CLAUSE_CREATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CreateClauseRequest'}}}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Clause'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+    get:
+      tags: [clauses]
+      operationId: listClauses
+      summary: List clauses of the tenant, optionally by legal entity and category
+      x-required-action: none (any authenticated principal)
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: category, in: query, schema: {$ref: '#/components/schemas/ClauseCategory'}}
+      responses:
+        '200':
+          description: Clauses, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [clauses, total]
+                properties:
+                  clauses: {type: array, items: {$ref: '#/components/schemas/Clause'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/clauses/approved:
+    get:
+      tags: [applicability]
+      operationId: findApprovedClause
+      summary: The one clause in force for a category and jurisdiction on a date
+      description: No clause in force (404 `no_applicable_clause`) or more than one (409 `conflicting_clauses`, with candidates) blocks auto-assembly; it is never resolved by picking one.
+      x-required-action: none (any authenticated principal)
+      parameters:
+        - {name: category, in: query, required: true, schema: {type: string}}
+        - {name: jurisdiction_id, in: query, required: true, schema: {type: string}}
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: contract_type, in: query, schema: {type: string}}
+        - {name: as_of, in: query, description: 'YYYY-MM-DD; default today (UTC)', schema: {type: string, format: date}}
+      responses:
+        '200':
+          description: The clause in force
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  clause: {$ref: '#/components/schemas/ClauseSummary'}
+                  as_of: {type: string, format: date}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {description: 'No clause in force (code no_applicable_clause)', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '409':
+          description: 'More than one clause in force (code conflicting_clauses)'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      candidates: {type: array, items: {$ref: '#/components/schemas/ClauseSummary'}}
+                      as_of: {type: string, format: date}
+  /v1/clauses/{id}:
+    parameters: [{$ref: '#/components/parameters/ClauseID'}]
+    get:
+      tags: [clauses]
+      operationId: getClause
+      summary: Get a clause (returns row_version)
+      x-required-action: none (any authenticated principal)
+      responses:
+        '200': {description: The clause, content: {application/json: {schema: {$ref: '#/components/schemas/Clause'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    put:
+      tags: [clauses]
+      operationId: updateClause
+      summary: Edit a clause (CreateClauseVersion); only while DRAFT or LEGAL_REVIEW; bumps version and snapshots it
+      x-required-action: CLAUSE_UPDATE
+      x-accepts-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/ExpectedVersionHeader'}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/UpdateClauseRequest'}}}
+      responses:
+        '200': {description: Updated (new row_version), content: {application/json: {schema: {$ref: '#/components/schemas/Clause'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/clauses/{id}/submit-legal-review:
+    parameters: [{$ref: '#/components/parameters/ClauseID'}]
+    post:
+      tags: [clauses]
+      operationId: submitClauseForLegalReview
+      summary: DRAFT -> LEGAL_REVIEW
+      x-required-action: CLAUSE_SUBMIT_LEGAL_REVIEW
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersionOnly'}
+      responses:
+        '200': {description: Submitted, content: {application/json: {schema: {$ref: '#/components/schemas/Clause'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/clauses/{id}/approve:
+    parameters: [{$ref: '#/components/parameters/ClauseID'}]
+    post:
+      tags: [clauses]
+      operationId: approveClause
+      summary: LEGAL_REVIEW -> APPROVED (maker-checker; AI-authored text needs human confirmation)
+      x-required-action: CLAUSE_APPROVE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                human_legal_review_confirmed: {type: boolean, description: Required true when the clause is authored_by_ai}
+                expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+      responses:
+        '200': {description: Approved (new row_version), content: {application/json: {schema: {$ref: '#/components/schemas/Clause'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '422': {description: 'AI-authored text without human confirmation (code human_review_required)', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/clauses/{id}/activate:
+    parameters: [{$ref: '#/components/parameters/ClauseID'}]
+    post:
+      tags: [clauses]
+      operationId: activateClause
+      summary: APPROVED -> ACTIVE; supersedes the clause this one is a new version of
+      x-required-action: CLAUSE_ACTIVATE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersionOnly'}
+      responses:
+        '200': {description: Activated, content: {application/json: {schema: {$ref: '#/components/schemas/Clause'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '422': {description: 'AI-authored text whose human review was never confirmed (code human_review_required)', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/clauses/{id}/retire:
+    parameters: [{$ref: '#/components/parameters/ClauseID'}]
+    post:
+      tags: [clauses]
+      operationId: retireClause
+      summary: ACTIVE -> RETIRED
+      x-required-action: CLAUSE_RETIRE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersionOnly'}
+      responses:
+        '200': {description: Retired, content: {application/json: {schema: {$ref: '#/components/schemas/Clause'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/clauses/{id}/supersede:
+    parameters: [{$ref: '#/components/parameters/ClauseID'}]
+    post:
+      tags: [clauses]
+      operationId: supersedeClause
+      summary: ACTIVE -> SUPERSEDED, naming the replacement clause
+      x-required-action: CLAUSE_SUPERSEDE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [superseded_by]
+              properties:
+                superseded_by: {type: string, description: clause_id of the replacement}
+                expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+      responses:
+        '200': {description: Superseded, content: {application/json: {schema: {$ref: '#/components/schemas/Clause'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/clauses/{id}/versions:
+    parameters: [{$ref: '#/components/parameters/ClauseID'}]
+    get:
+      tags: [clauses]
+      operationId: listClauseVersions
+      summary: The clause's immutable version snapshots
+      x-required-action: none (any authenticated principal)
+      responses:
+        '200':
+          description: Snapshots
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [versions, total]
+                properties:
+                  versions: {type: array, items: {$ref: '#/components/schemas/ClauseVersion'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/clauses/{id}/as-of:
+    parameters: [{$ref: '#/components/parameters/ClauseID'}]
+    get:
+      tags: [applicability]
+      operationId: getClauseAsOf
+      summary: Where the clause (and its family) stood on a date
+      x-required-action: none (any authenticated principal)
+      parameters: [{name: date, in: query, description: 'YYYY-MM-DD; default today (UTC)', schema: {type: string, format: date}}]
+      responses:
+        '200': {description: Standing, content: {application/json: {schema: {$ref: '#/components/schemas/ClauseAsOf'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/clauses/{id}/versions/compare:
+    parameters: [{$ref: '#/components/parameters/ClauseID'}]
+    get:
+      tags: [clauses]
+      operationId: compareClauseVersions
+      summary: Compare two version snapshots (field changes and line diff)
+      x-required-action: none (any authenticated principal)
+      parameters:
+        - {name: from, in: query, required: true, schema: {type: integer, minimum: 1}}
+        - {name: to, in: query, required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        '200': {description: Comparison, content: {application/json: {schema: {$ref: '#/components/schemas/ClauseComparison'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/clauses/{id}/evidence:
+    parameters: [{$ref: '#/components/parameters/ClauseID'}]
+    get:
+      tags: [clauses]
+      operationId: getClauseEvidence
+      summary: Evidence record - authorship, review, approval, text hash, metadata and history
+      x-required-action: none (any authenticated principal)
+      responses:
+        '200': {description: Evidence, content: {application/json: {schema: {$ref: '#/components/schemas/ClauseEvidence'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/clauses/{id}/new-version:
+    parameters: [{$ref: '#/components/parameters/ClauseID'}]
+    post:
+      tags: [clauses]
+      operationId: newClauseVersion
+      summary: Make a new DRAFT version of an APPROVED or ACTIVE clause (approved text is never edited in place)
+      description: expected_version is checked against the source clause. The response is the new DRAFT, with its own row_version.
+      x-required-action: CLAUSE_CREATE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersionOnly'}
+      responses:
+        '201': {description: The new DRAFT, content: {application/json: {schema: {$ref: '#/components/schemas/Clause'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/clauses/{id}/metadata:
+    parameters: [{$ref: '#/components/parameters/ClauseID'}]
+    put:
+      tags: [clauses]
+      operationId: updateClauseMetadata
+      summary: Set applicability and playbook metadata (DRAFT or LEGAL_REVIEW only)
+      x-required-action: CLAUSE_UPDATE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ClauseMetadataRequest'}}}
+      responses:
+        '200': {description: Updated clause summary (new row_version), content: {application/json: {schema: {$ref: '#/components/schemas/ClauseSummary'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/playbooks:
+    get:
+      tags: [deviation-rules]
+      operationId: getPlaybook
+      summary: GetPlaybook - clauses in force for a jurisdiction with their approved deviation rules
+      x-required-action: none (any authenticated principal)
+      parameters:
+        - {name: jurisdiction_id, in: query, required: true, schema: {type: string}}
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: as_of, in: query, description: 'YYYY-MM-DD; default today (UTC)', schema: {type: string, format: date}}
+      responses:
+        '200': {description: Playbook, content: {application/json: {schema: {$ref: '#/components/schemas/Playbook'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/templates:
+    post:
+      tags: [templates]
+      operationId: createTemplate
+      summary: Create a contract template (DRAFT)
+      x-required-action: TEMPLATE_CREATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CreateTemplateRequest'}}}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/ContractTemplate'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+    get:
+      tags: [templates]
+      operationId: listTemplates
+      summary: List templates
+      x-required-action: none (any authenticated principal)
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: contract_type, in: query, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/components/responses/TemplateList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/templates/{id}:
+    parameters: [{$ref: '#/components/parameters/TemplateID'}]
+    get:
+      tags: [templates]
+      operationId: getTemplate
+      summary: Get a template (returns row_version)
+      x-required-action: none (any authenticated principal)
+      responses:
+        '200': {description: The template, content: {application/json: {schema: {$ref: '#/components/schemas/ContractTemplate'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    put:
+      tags: [templates]
+      operationId: updateTemplate
+      summary: Edit a template (DRAFT only)
+      x-required-action: TEMPLATE_UPDATE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/UpdateTemplateRequest'}}}
+      responses:
+        '200': {description: Updated (new row_version), content: {application/json: {schema: {$ref: '#/components/schemas/ContractTemplate'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/templates/{id}/approve:
+    parameters: [{$ref: '#/components/parameters/TemplateID'}]
+    post:
+      tags: [templates]
+      operationId: approveTemplate
+      summary: DRAFT -> ACTIVE; refused (422) while a clause it names is not in force
+      x-required-action: TEMPLATE_APPROVE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersionOnly'}
+      responses:
+        '200': {description: Approved (new row_version), content: {application/json: {schema: {$ref: '#/components/schemas/ContractTemplate'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '422':
+          description: 'A clause the template names is not in force (code template_clauses_not_in_force)'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      clauses: {type: array, items: {$ref: '#/components/schemas/TemplateClauseProblem'}}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/templates/{id}/archive:
+    parameters: [{$ref: '#/components/parameters/TemplateID'}]
+    post:
+      tags: [templates]
+      operationId: archiveTemplate
+      summary: ACTIVE -> ARCHIVED
+      x-required-action: TEMPLATE_UPDATE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersionOnly'}
+      responses:
+        '200': {description: Archived, content: {application/json: {schema: {$ref: '#/components/schemas/ContractTemplate'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/clause-templates:
+    post:
+      tags: [templates]
+      operationId: createClauseTemplate
+      summary: Alias of POST /v1/templates
+      x-required-action: TEMPLATE_CREATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CreateTemplateRequest'}}}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/ContractTemplate'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+    get:
+      tags: [templates]
+      operationId: listClauseTemplates
+      summary: Alias of GET /v1/templates
+      x-required-action: none (any authenticated principal)
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: contract_type, in: query, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/components/responses/TemplateList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/clause-templates/{id}:
+    parameters: [{$ref: '#/components/parameters/TemplateID'}]
+    get:
+      tags: [templates]
+      operationId: getClauseTemplate
+      summary: Alias of GET /v1/templates/{id}
+      x-required-action: none (any authenticated principal)
+      responses:
+        '200': {description: The template, content: {application/json: {schema: {$ref: '#/components/schemas/ContractTemplate'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    put:
+      tags: [templates]
+      operationId: updateClauseTemplate
+      summary: Alias of PUT /v1/templates/{id}
+      x-required-action: TEMPLATE_UPDATE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/UpdateTemplateRequest'}}}
+      responses:
+        '200': {description: Updated (new row_version), content: {application/json: {schema: {$ref: '#/components/schemas/ContractTemplate'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/deviation-rules:
+    post:
+      tags: [deviation-rules]
+      operationId: createDeviationRule
+      summary: Propose a deviation rule (PROPOSED)
+      x-required-action: DEVIATION_RULE_CREATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CreateDeviationRuleRequest'}}}
+      responses:
+        '201': {description: Proposed, content: {application/json: {schema: {$ref: '#/components/schemas/DeviationRule'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+    get:
+      tags: [deviation-rules]
+      operationId: listDeviationRules
+      summary: List deviation rules, optionally for a jurisdiction and status
+      x-required-action: none (any authenticated principal)
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: jurisdiction_id, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/DeviationStatus'}}
+      responses:
+        '200':
+          description: Deviation rules, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deviation_rules, total]
+                properties:
+                  deviation_rules: {type: array, items: {$ref: '#/components/schemas/DeviationRule'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /v1/deviation-rules/{id}:
+    parameters: [{$ref: '#/components/parameters/DeviationID'}]
+    get:
+      tags: [deviation-rules]
+      operationId: getDeviationRule
+      summary: Get a deviation rule (returns row_version)
+      x-required-action: none (any authenticated principal)
+      responses:
+        '200': {description: The rule, content: {application/json: {schema: {$ref: '#/components/schemas/DeviationRule'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/deviation-rules/{id}/approve:
+    parameters: [{$ref: '#/components/parameters/DeviationID'}]
+    post:
+      tags: [deviation-rules]
+      operationId: approveDeviationRule
+      summary: PROPOSED -> APPROVED (the proposer may not approve)
+      x-required-action: DEVIATION_RULE_APPROVE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersionOnly'}
+      responses:
+        '200': {description: Approved (new row_version), content: {application/json: {schema: {$ref: '#/components/schemas/DeviationRule'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/deviation-rules/{id}/reject:
+    parameters: [{$ref: '#/components/parameters/DeviationID'}]
+    post:
+      tags: [deviation-rules]
+      operationId: rejectDeviationRule
+      summary: PROPOSED -> REJECTED, with a note (the proposer may not reject)
+      x-required-action: DEVIATION_RULE_APPROVE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/DecideDeviation'}
+      responses:
+        '200': {description: Rejected (new row_version), content: {application/json: {schema: {$ref: '#/components/schemas/DeviationRule'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/deviation-rules/{id}/retire:
+    parameters: [{$ref: '#/components/parameters/DeviationID'}]
+    post:
+      tags: [deviation-rules]
+      operationId: retireDeviationRule
+      summary: APPROVED -> RETIRED, with a note
+      x-required-action: DEVIATION_RULE_APPROVE
+      x-accepts-expected-version: true
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/DecideDeviation'}
+      responses:
+        '200': {description: Retired (new row_version), content: {application/json: {schema: {$ref: '#/components/schemas/DeviationRule'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WrongStatusOrVersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+components:
+  securitySchemes:
+    gatewayIdentity:
+      type: apiKey
+      in: header
+      name: X-Principal-Id
+      description: The gateway sets X-Tenant-Id and X-Principal-Id from the verified identity envelope; a request without X-Tenant-Id is refused 401 by the tenant middleware.
+  parameters:
+    ClauseID: {name: id, in: path, required: true, schema: {type: string}, description: clause_id}
+    TemplateID: {name: id, in: path, required: true, schema: {type: string}, description: template_id}
+    DeviationID: {name: id, in: path, required: true, schema: {type: string}, description: deviation_id}
+    IdempotencyKey: {name: Idempotency-Key, in: header, required: true, description: 'Required on material writes by the platform envelope; a retry with the same key replays the first answer', schema: {type: string}}
+    LegalEntityHeader: {name: X-Legal-Entity-Id, in: header, required: true, description: Platform envelope field; required on writes, schema: {type: string}}
+    ExpectedVersionHeader:
+      name: X-Expected-Version
+      in: header
+      required: false
+      description: Optional. The row_version this command is based on (integer >= 1); may instead be sent as `expected_version` in the JSON body. Mismatch is 409 version_conflict.
+      schema: {$ref: '#/components/schemas/ExpectedVersion'}
+  requestBodies:
+    ExpectedVersionOnly:
+      required: false
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    DecideDeviation:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [note]
+            properties:
+              note: {type: string, minLength: 1, description: Why}
+              expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+  responses:
+    BadRequest: {description: 'Malformed request, missing required field, or invalid expected_version (code invalid_expected_version)', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+    Unauthorized: {description: 'X-Principal-Id or X-Tenant-Id missing', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+    Forbidden: {description: 'Action not authorized, actor_mismatch, or self-approval refused', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+    NotFound: {description: Not found in this tenant, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+    AuthzUnavailable: {description: Authorization service unavailable (fails closed), content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+    WrongStatusOrVersionConflict:
+      description: 'The record is not in the status the command needs, or expected_version does not match (code version_conflict, with the current row_version)'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Conflict'}
+    TemplateList:
+      description: Templates, newest first
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [templates, total]
+            properties:
+              templates: {type: array, items: {$ref: '#/components/schemas/ContractTemplate'}}
+              total: {type: integer}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+        code: {type: string, description: 'Stable machine-readable code when the route has one, e.g. actor_mismatch, human_review_required, version_conflict'}
+    Conflict:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+        code: {type: string, description: 'version_conflict when expected_version did not match; absent for a wrong-status refusal'}
+        row_version: {type: integer, minimum: 1, description: Current row_version (version_conflict only)}
+        expected_version: {type: integer, minimum: 1, description: The value the caller sent (version_conflict only)}
+    ExpectedVersion: {type: integer, minimum: 1, description: The row_version the caller based the command on}
+    ClauseCategory: {type: string, enum: [CONFIDENTIALITY, INDEMNIFICATION, TERMINATION, LIABILITY, GOVERNING_LAW, PAYMENT_TERMS, OTHER]}
+    ClauseStatus: {type: string, enum: [DRAFT, LEGAL_REVIEW, APPROVED, ACTIVE, RETIRED, SUPERSEDED]}
+    TemplateStatus: {type: string, enum: [DRAFT, ACTIVE, ARCHIVED]}
+    RiskClassification: {type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL]}
+    DeviationStatus: {type: string, enum: [PROPOSED, APPROVED, REJECTED, RETIRED]}
+    Standing: {type: string, enum: [IN_FORCE, NOT_YET_APPROVED, NOT_YET_ACTIVE, BEFORE_EFFECTIVE_DATE, AFTER_EFFECTIVE_DATE, RETIRED, SUPERSEDED]}
+    CreateClauseRequest:
+      type: object
+      required: [title, body, category]
+      properties:
+        legal_entity_id: {type: string}
+        title: {type: string}
+        category: {$ref: '#/components/schemas/ClauseCategory'}
+        body: {type: string}
+        jurisdiction_id: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: [string, 'null'], format: date}
+        authored_by_ai: {type: boolean}
+        created_by: {type: string, description: Absent or equal to X-Principal-Id}
+    UpdateClauseRequest:
+      type: object
+      properties:
+        title: {type: string}
+        category: {$ref: '#/components/schemas/ClauseCategory'}
+        body: {type: string}
+        jurisdiction_id: {type: string}
+        effective_to: {type: [string, 'null'], format: date}
+        change_summary: {type: string}
+        updated_by: {type: string, description: Absent or equal to X-Principal-Id}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ClauseMetadataRequest:
+      type: object
+      description: At least one field is required.
+      properties:
+        language: {type: string}
+        risk_classification: {$ref: '#/components/schemas/RiskClassification'}
+        policy_tags: {type: array, items: {type: string}}
+        contract_types: {type: array, items: {type: string}}
+        approval_owner: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    Clause:
+      type: object
+      properties:
+        clause_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        title: {type: string}
+        category: {$ref: '#/components/schemas/ClauseCategory'}
+        body: {type: string}
+        status: {$ref: '#/components/schemas/ClauseStatus'}
+        version: {type: integer, description: Content version (bumped by edits and approval)}
+        row_version: {type: integer, minimum: 1, description: 'Concurrency version, bumped on every update; send as expected_version'}
+        jurisdiction_id: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: [string, 'null'], format: date}
+        authored_by_ai: {type: boolean}
+        submitted_at: {type: [string, 'null'], format: date-time}
+        submitted_by: {type: [string, 'null']}
+        approved_at: {type: [string, 'null'], format: date-time}
+        approved_by: {type: [string, 'null']}
+        activated_at: {type: [string, 'null'], format: date-time}
+        activated_by: {type: [string, 'null']}
+        retired_at: {type: [string, 'null'], format: date-time}
+        retired_by: {type: [string, 'null']}
+        superseded_by: {type: [string, 'null']}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    ClauseSummary:
+      type: object
+      properties:
+        clause_id: {type: string}
+        legal_entity_id: {type: string}
+        title: {type: string}
+        category: {type: string}
+        jurisdiction_id: {type: string}
+        version: {type: integer}
+        status: {$ref: '#/components/schemas/ClauseStatus'}
+        body_hash: {type: string, description: sha256 of the clause text}
+        effective_from: {type: string, format: date}
+        effective_to: {type: [string, 'null'], format: date}
+        language: {type: [string, 'null']}
+        risk_classification: {type: [string, 'null']}
+        policy_tags: {type: array, items: {type: string}}
+        contract_types: {type: array, items: {type: string}}
+        approval_owner: {type: [string, 'null']}
+        authored_by_ai: {type: boolean}
+        created_by: {type: string}
+        submitted_by: {type: [string, 'null']}
+        approved_by: {type: [string, 'null']}
+        approved_at: {type: [string, 'null'], format: date-time}
+        activated_at: {type: [string, 'null'], format: date-time}
+        retired_at: {type: [string, 'null'], format: date-time}
+        superseded_at: {type: [string, 'null'], format: date-time}
+        superseded_by: {type: [string, 'null']}
+        row_version: {type: integer, minimum: 1}
+        family_id: {type: string}
+        supersedes_clause_id: {type: [string, 'null']}
+        human_review_confirmed_by: {type: [string, 'null']}
+    ClauseVersion:
+      type: object
+      properties:
+        version_id: {type: string}
+        clause_id: {type: string}
+        tenant_id: {type: string}
+        version_number: {type: integer}
+        status: {$ref: '#/components/schemas/ClauseStatus'}
+        title: {type: string}
+        body: {type: string}
+        jurisdiction_id: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: [string, 'null'], format: date}
+        change_summary: {type: string}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+    ClauseAsOf:
+      type: object
+      properties:
+        clause_id: {type: string}
+        date: {type: string, format: date}
+        standing: {$ref: '#/components/schemas/Standing'}
+        clause: {$ref: '#/components/schemas/ClauseSummary'}
+        in_force: {$ref: '#/components/schemas/ClauseSummary'}
+    ClauseComparison:
+      type: object
+      properties:
+        clause_id: {type: string}
+        from_version: {type: integer}
+        to_version: {type: integer}
+        from_body_hash: {type: string}
+        to_body_hash: {type: string}
+        changes:
+          type: array
+          items:
+            type: object
+            properties:
+              field: {type: string}
+              from: {}
+              to: {}
+        lines_added: {type: array, items: {type: string}}
+        lines_removed: {type: array, items: {type: string}}
+        identical: {type: boolean}
+    ClauseEvidence:
+      type: object
+      properties:
+        clause: {$ref: '#/components/schemas/ClauseSummary'}
+        history:
+          type: array
+          items:
+            type: object
+            properties:
+              version_number: {type: integer}
+              status: {type: string}
+              body_hash: {type: string}
+              change_summary: {type: string}
+              actor_id: {type: [string, 'null']}
+              created_at: {type: string, format: date-time}
+        approval_trail: {type: array, items: {type: string}}
+    CreateTemplateRequest:
+      type: object
+      required: [title, contract_type]
+      properties:
+        legal_entity_id: {type: string}
+        title: {type: string}
+        contract_type: {type: string}
+        description: {type: string}
+        clause_ids: {type: array, items: {type: string}}
+        jurisdiction_id: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: [string, 'null'], format: date}
+        created_by: {type: string, description: Absent or equal to X-Principal-Id}
+    UpdateTemplateRequest:
+      type: object
+      properties:
+        title: {type: string}
+        contract_type: {type: string}
+        description: {type: string}
+        clause_ids: {type: array, items: {type: string}}
+        jurisdiction_id: {type: string}
+        effective_to: {type: [string, 'null'], format: date}
+        updated_by: {type: string, description: Absent or equal to X-Principal-Id}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ContractTemplate:
+      type: object
+      properties:
+        template_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        title: {type: string}
+        contract_type: {type: string}
+        description: {type: string}
+        clause_ids: {type: array, items: {type: string}}
+        status: {$ref: '#/components/schemas/TemplateStatus'}
+        version: {type: integer, description: Content version}
+        row_version: {type: integer, minimum: 1, description: 'Concurrency version; send as expected_version'}
+        jurisdiction_id: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: [string, 'null'], format: date}
+        approved_at: {type: [string, 'null'], format: date-time}
+        approved_by: {type: [string, 'null']}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    TemplateClauseProblem:
+      type: object
+      properties:
+        clause_id: {type: string}
+        problem: {type: string, description: NOT_FOUND or the clause's standing}
+    CreateDeviationRuleRequest:
+      type: object
+      required: [description, jurisdiction_id, risk_classification]
+      properties:
+        legal_entity_id: {type: string}
+        clause_id: {type: [string, 'null']}
+        jurisdiction_id: {type: string}
+        risk_classification: {$ref: '#/components/schemas/RiskClassification'}
+        description: {type: string}
+        fallback_text: {type: string}
+        approval_requirement: {type: string}
+        proposed_by: {type: string, description: Absent or equal to X-Principal-Id}
+    DeviationRule:
+      type: object
+      properties:
+        deviation_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        clause_id: {type: [string, 'null']}
+        jurisdiction_id: {type: string}
+        risk_classification: {$ref: '#/components/schemas/RiskClassification'}
+        description: {type: string}
+        status: {$ref: '#/components/schemas/DeviationStatus'}
+        row_version: {type: integer, minimum: 1, description: 'Concurrency version; send as expected_version'}
+        proposed_by: {type: string}
+        proposed_at: {type: string, format: date-time}
+        approved_by: {type: [string, 'null']}
+        approved_at: {type: [string, 'null'], format: date-time}
+        fallback_text: {type: [string, 'null']}
+        approval_requirement: {type: [string, 'null']}
+        decided_by: {type: [string, 'null']}
+        decided_at: {type: [string, 'null'], format: date-time}
+        decision_note: {type: [string, 'null']}
+        retired_by: {type: [string, 'null']}
+        retired_at: {type: [string, 'null'], format: date-time}
+    Playbook:
+      type: object
+      properties:
+        jurisdiction_id: {type: string}
+        legal_entity_id: {type: string}
+        as_of: {type: string, format: date}
+        entries:
+          type: array
+          items:
+            type: object
+            properties:
+              clause: {$ref: '#/components/schemas/ClauseSummary'}
+              deviation_rules: {type: array, items: {$ref: '#/components/schemas/DeviationRule'}}
+        general_deviation_rules: {type: array, items: {$ref: '#/components/schemas/DeviationRule'}, description: Approved rules for the jurisdiction that name no clause}
+        conflicts: {type: array, items: {type: string}, description: Categories with more than one clause in force; auto-assembly is blocked for them}
