@@ -205,6 +205,10 @@ type ApproveContractRequest struct {
 	// decision that authorized this approval. Verified GRANTED before the
 	// write proceeds — see handler.ApproveContract.
 	GovernanceDecisionID string `json:"governance_decision_id"`
+	// DocumentVaultID and DocumentHash optionally seal the final document at approval. When sealed, execution
+	// must present the same digest or the approval is invalidated. DocumentHash requires DocumentVaultID.
+	DocumentVaultID string `json:"document_vault_id,omitempty"`
+	DocumentHash    string `json:"document_hash,omitempty"`
 }
 
 type SendForSignatureRequest struct {

@@ -17,6 +17,7 @@ import (
 	"zoiko.io/identity-envelope/mtlsclient"
 
 	"zoiko.io/contract-lifecycle-svc/internal/authz"
+	"zoiko.io/contract-lifecycle-svc/internal/clauses"
 	"zoiko.io/contract-lifecycle-svc/internal/config"
 	svcenvelope "zoiko.io/contract-lifecycle-svc/internal/envelope"
 	"zoiko.io/contract-lifecycle-svc/internal/events"
@@ -108,6 +109,8 @@ func main() {
 		WithSignatureEvidence(esign.NewClient(cfg.ESignatureServiceURL), cfg.RequireCompletedSignature).
 		WithObligations(obligations.NewClient(cfg.ObligationServiceURL)).
 		WithJurisdictions(jurisdictions.NewClient(cfg.JurisdictionRulesURL)).
+		WithLifecycleExt(pgStore).
+		WithClauses(clauses.NewClient(cfg.ClauseTemplateURL)).
 		WithPurchaseOrders(purchaseorders.NewClient(cfg.PurchaseOrderServiceURL)).
 		WithRequireApprovedVariation(cfg.RequireApprovedVariation)
 
@@ -145,6 +148,7 @@ func main() {
 	r.Get("/readyz", health.ReadyzHandler(pool))
 
 	handler.RegisterRoutes(r, h)
+	handler.RegisterLifecycleExtRoutes(r, h)
 	matterH := handler.NewMatterHandler(h, pgStore, retention.NewClient(cfg.RetentionRegistryURL))
 	handler.RegisterMatterRoutes(r, matterH)
 	handler.RegisterMatterStateRoutes(r, handler.NewMatterStateHandler(matterH, pgStore))

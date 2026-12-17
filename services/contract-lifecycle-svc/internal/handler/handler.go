@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/contract-lifecycle-svc/internal/authz"
+	"zoiko.io/contract-lifecycle-svc/internal/clauses"
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
 	"zoiko.io/contract-lifecycle-svc/internal/governancelog"
 	"zoiko.io/contract-lifecycle-svc/internal/jurisdictions"
@@ -69,6 +70,10 @@ type Handler struct {
 	requireVariation bool
 	// jurisdictions answers jurisdiction code checks; nil leaves codes NOT_CHECKED.
 	jurisdictions jurisdictions.Checker
+	// ext serves the LEG-05 completion routes; nil leaves them unregistered.
+	ext store.LifecycleExtStore
+	// clauses answers clause checks when a contract is linked to a clause; nil leaves links NOT_CHECKED.
+	clauses clauses.Checker
 }
 
 // New creates a new Handler. Events are not published from here: each store
@@ -111,6 +116,10 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/variations/{variation_id}/reject", h.decideVariation(domain.VariationDecisionReject))
 		r.Post("/{id}/variations/{variation_id}/withdraw", h.decideVariation(domain.VariationDecisionWithdraw))
 		r.Post("/{id}/variations/{variation_id}/apply", h.ApplyVariation)
+
+		if h.ext != nil {
+			registerLifecycleExt(r, h)
+		}
 	})
 }
 
@@ -347,7 +356,24 @@ func (h *Handler) ApproveContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c, err := h.store.ApproveContract(r.Context(), id, req.GovernanceDecisionID, auditOf(r, principalID))
+	hash, err := domain.NormalizeDocumentHash(req.DocumentHash)
+	if err != nil {
+		writeCoded(w, http.StatusBadRequest, "invalid_document_hash", err.Error())
+		return
+	}
+	if hash != "" && req.DocumentVaultID == "" {
+		writeCoded(w, http.StatusBadRequest, "document_hash_needs_vault", domain.ErrDocumentHashNeedsVault.Error())
+		return
+	}
+	var c *domain.Contract
+	if h.ext != nil {
+		c, err = h.ext.ApproveContractSealed(r.Context(), id, req.GovernanceDecisionID, req.DocumentVaultID, hash, auditOf(r, principalID))
+	} else if hash != "" || req.DocumentVaultID != "" {
+		writeCoded(w, http.StatusNotImplemented, "sealing_unavailable", "sealing the document digest at approval is not available")
+		return
+	} else {
+		c, err = h.store.ApproveContract(r.Context(), id, req.GovernanceDecisionID, auditOf(r, principalID))
+	}
 	if err != nil {
 		h.writeLifecycleErr(w, "failed to approve contract", err)
 		return
@@ -657,6 +683,9 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 	case errors.Is(err, domain.ErrVariationSelfDecision), errors.Is(err, domain.ErrVariationWithdrawNotProposer):
 		writeError(w, http.StatusForbidden, err.Error())
 	default:
+		if writeExtErr(w, err) {
+			return
+		}
 		h.logger.Error(what, zap.Error(err))
 		writeError(w, http.StatusInternalServerError, what)
 	}

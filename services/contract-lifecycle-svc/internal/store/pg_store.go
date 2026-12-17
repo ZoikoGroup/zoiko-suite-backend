@@ -23,6 +23,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -182,10 +183,12 @@ func (s *PgStore) snapshotVersion(ctx context.Context, tx pgx.Tx, c *domain.Cont
 	_, err := tx.Exec(ctx, `
 		INSERT INTO contract_versions
 			(version_id, contract_id, tenant_id, version_number, status, title, description,
-			 effective_from, effective_to, change_summary, created_by, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+			 effective_from, effective_to, change_summary, created_by, created_at,
+			 counterparty_name, currency, total_value, jurisdiction, template_id, document_hash, content_captured)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,NULLIF($16,''),NULLIF($17,''),$18,true)`,
 		v.VersionID, v.ContractID, v.TenantID, v.VersionNumber, string(v.Status), v.Title,
 		v.Description, v.EffectiveFrom, v.EffectiveTo, v.ChangeSummary, v.CreatedBy, v.CreatedAt,
+		c.CounterpartyName, c.Currency, c.TotalValue, c.Jurisdiction, c.TemplateID, c.DocumentHash,
 	)
 	return err
 }
@@ -510,6 +513,9 @@ func (s *PgStore) SubmitReview(ctx context.Context, id string, a Audit) (*domain
 	if err := s.emit(ctx, tx, "contract.submitted_for_review", c, a); err != nil {
 		return nil, err
 	}
+	if err := s.trail(ctx, tx, c, domain.TrailSubmitted, a, "", "", ""); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
@@ -522,6 +528,16 @@ func (s *PgStore) SubmitReview(ctx context.Context, id string, a Audit) (*domain
 // principal who submitted the contract for review may not be the one who
 // approves it.
 func (s *PgStore) ApproveContract(ctx context.Context, id, governanceDecisionID string, a Audit) (*domain.Contract, error) {
+	return s.ApproveContractSealed(ctx, id, governanceDecisionID, "", "", a)
+}
+
+// ApproveContractSealed is ApproveContract that also seals the digest of the final document (and where it is
+// held) at approval. Execution later must present the same digest, or the approval is invalidated. An empty
+// digest seals nothing, which leaves the contract with no digest to compare against.
+//
+// Approval is also refused while a policy-required review is not approved for this version, or while a linked
+// clause is not active or not found.
+func (s *PgStore) ApproveContractSealed(ctx context.Context, id, governanceDecisionID, vaultID, docHash string, a Audit) (*domain.Contract, error) {
 	approvedBy := a.ActorID
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -542,6 +558,16 @@ func (s *PgStore) ApproveContract(ctx context.Context, id, governanceDecisionID 
 	if c.SubmittedBy != nil && *c.SubmittedBy == approvedBy {
 		return nil, domain.ErrSelfApprovalNotAllowed
 	}
+	if out, err := outstandingReviews(ctx, tx, c); err != nil {
+		return nil, err
+	} else if len(out) > 0 {
+		return nil, fmt.Errorf("%w: %s", domain.ErrReviewsOutstanding, strings.Join(out, ", "))
+	}
+	if n, err := unusableClauseLinks(ctx, tx, c); err != nil {
+		return nil, err
+	} else if n > 0 {
+		return nil, domain.ErrClauseNotUsable
+	}
 
 	now := time.Now().UTC()
 	c.Status = domain.ContractStatusApproved
@@ -558,6 +584,14 @@ func (s *PgStore) ApproveContract(ctx context.Context, id, governanceDecisionID 
 		string(c.Status), c.ApprovedBy, c.ApprovedAt, c.GovernanceDecisionID, c.Version, c.UpdatedAt, id,
 		middleware.GetTenantID(ctx),
 	); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE contracts SET approved_document_hash=NULLIF($1,''), approved_document_vault_id=NULLIF($2,'')
+		WHERE contract_id=$3 AND tenant_id=$4`, docHash, vaultID, id, middleware.GetTenantID(ctx)); err != nil {
+		return nil, err
+	}
+	if err := s.trail(ctx, tx, c, domain.TrailApproved, a, governanceDecisionID, docHash, ""); err != nil {
 		return nil, err
 	}
 	if err := s.snapshotVersion(ctx, tx, c, "Contract approved"); err != nil {
@@ -606,6 +640,9 @@ func (s *PgStore) SendForSignature(ctx context.Context, id string, a Audit) (*do
 		return nil, err
 	}
 	if err := s.emit(ctx, tx, "contract.sent_for_signature", c, a); err != nil {
+		return nil, err
+	}
+	if err := s.trail(ctx, tx, c, domain.TrailSentForSignature, a, "", "", ""); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -658,6 +695,30 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 		return nil, domain.ErrDeviationsUncleared
 	}
 
+	// The digest sealed at approval is what was approved for signature. If a document is presented that differs, the
+	// approval no longer covers it: invalidate it (and commit that) rather than execute something else.
+	var approvedHash *string
+	if err := tx.QueryRow(ctx, `SELECT approved_document_hash FROM contracts WHERE contract_id=$1 AND tenant_id=$2`,
+		id, middleware.GetTenantID(ctx)).Scan(&approvedHash); err != nil {
+		return nil, err
+	}
+	if approvedHash != nil {
+		presented := strings.ToLower(strings.TrimSpace(req.DocumentHash))
+		if presented == "" {
+			return nil, domain.ErrDocumentDigestRequired
+		}
+		if presented != *approvedHash {
+			reason := "document digest at execution (" + presented + ") differs from the approved digest (" + *approvedHash + ")"
+			if err := s.invalidateApprovalTx(ctx, tx, c, a, reason); err != nil {
+				return nil, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return nil, err
+			}
+			return nil, domain.ErrDocumentDigestChanged
+		}
+	}
+
 	now := time.Now().UTC()
 	c.Status = domain.ContractStatusEffective
 	c.SignatureStatus = domain.SignatureStatusCompleted
@@ -695,6 +756,13 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 		return nil, err
 	}
 	if err := s.emit(ctx, tx, "contract.executed", c, a); err != nil {
+		return nil, err
+	}
+	docHash := ""
+	if c.DocumentHash != nil {
+		docHash = *c.DocumentHash
+	}
+	if err := s.trail(ctx, tx, c, domain.TrailExecuted, a, "", docHash, ""); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
