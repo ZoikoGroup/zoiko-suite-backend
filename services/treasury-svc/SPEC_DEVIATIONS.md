@@ -649,6 +649,15 @@ trigger.
   needs authorization-svc configuration, so it is recorded here, not
   invented.
 
+  *Closed (TR-10, 2026-12-17):* `RunFXScenario` checks
+  `TREASURY_FX_SCENARIO_RUN`, registered by access-control-svc migration
+  000072 (STANDARD, as the other `TREASURY_FX_*` actions). Rollout: a
+  principal who could run scenarios through the positions view needs the
+  new action granted; no role template is changed here (a role-design
+  decision, as for other registrations). Test:
+  `internal/handler/tr10_fx_scenario_permission_test.go`, with the view
+  permission alone refused; reverting the check fails it.
+
 These BNK-10 rules are met and verified in the code:
 - **"Assumptions/rates cannot be altered retroactively in a published
   snapshot."** Migration 000009's trigger rejects any change to rate,

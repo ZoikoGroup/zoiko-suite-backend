@@ -141,7 +141,7 @@ would bake the error into the new code.
 | TR-07 | treasury-svc#A36 | BNK-09 accepts 4 decimal places, while BNK-06 accepts 2. Precision must follow the currency. | Done | 2026-12-17. Already mostly resolved before TR-07: BNK-06 widened to NUMERIC(18,4) (its migration 000009), and both services check the amount against the currency's minor units from currency-registry-svc (treasury create/amend since 318e8f6e). Closed the rest: Execute rechecks before BNK-06 (412 `amount_exceeds_currency_precision`, fails closed without the registry), and BNK-06's 4xx on prepare is 422 `payment_refused` instead of 503 (treasury B22). Handler and client tests; mutation checks 7/7. Found: XC-17. |
 | TR-08 | treasury-svc#A15 | Only accounts in the reporting currency are counted. There is no FX translation of other-currency balances. | Not Started | |
 | TR-09 | treasury-svc#A14 | Restricted cash is supplied by the caller, and the `restricted.cash.read` permission doesn't exist. | Not Started | |
-| TR-10 | treasury-svc#A33 | `RunFXScenario` checks the view permission, not `fx.scenario.run`. | Not Started | |
+| TR-10 | treasury-svc#A33 | `RunFXScenario` checks the view permission, not `fx.scenario.run`. | Done | 2026-12-17. ZS-SVC-E-001 BNK-10 names `fx.scenario.run`. `RunFXScenario` now checks `TREASURY_FX_SCENARIO_RUN`, registered by access-control-svc migration 000072 (STANDARD; registered-actions test updated). Rollout: grant it to whoever runs scenarios; the positions view alone is refused. Treasury handler test; reverting the check fails it. |
 | TR-11 | treasury-svc#A2 | Bank account `DRAFT → PENDING_VERIFICATION → ACTIVE` can't be reached. | Not Started | |
 | TR-12 | treasury-svc#A7 | Maker-checker on ownership verification has a legacy hole. | Not Started | |
 | TR-13 | treasury-svc#A3 | Account-number masking is trusted from the caller, not enforced. | Not Started | |
@@ -342,3 +342,4 @@ Found while mapping the payment workflow (2026-12-05). `payment-initiation-adapt
 | 2026-12-17 | TR-05 Done: a treasury transfer completes only on BNK-07 settlement and returns on a bank refusal (treasury B20). Accounting questions T8 to T10 added to `treasury-open-decisions.md`. |
 | 2026-12-17 | TR-06 Done: a resubmitted treasury transfer sends a new payment, held until BNK-07 has resolved the previous one (treasury B21). XC-16 added. |
 | 2026-12-17 | TR-07 Done: Execute rechecks the amount against its currency; BNK-06 refusals reported as refusals (treasury B22). XC-17 added. |
+| 2026-12-17 | TR-10 Done: FX scenarios need `TREASURY_FX_SCENARIO_RUN` (access-control-svc 000072), not the positions view. |

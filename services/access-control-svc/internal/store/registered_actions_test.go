@@ -234,6 +234,9 @@ var registeredActionMigrations = []struct {
 	{"000071_register_privacy_propagation_record", "privacy-consent-svc", map[string]string{
 		"PRIVACY_PROPAGATION_RECORD": "STANDARD",
 	}},
+	{"000072_register_treasury_fx_scenario_run", "treasury-svc", map[string]string{
+		"TREASURY_FX_SCENARIO_RUN": "STANDARD",
+	}},
 	{"000070_register_legal_hold_approve", "retention-registry-svc", map[string]string{
 		"LEGAL_HOLD_APPROVE": "STANDARD",
 	}},

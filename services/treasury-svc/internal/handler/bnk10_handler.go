@@ -23,6 +23,9 @@ import (
 
 const actionRecordFXRate = "TREASURY_FX_RATE_RECORD"
 
+// actionRunFXScenario is BNK-10's fx.scenario.run (TR-10).
+const actionRunFXScenario = "TREASURY_FX_SCENARIO_RUN"
+
 // platformScope is authorization-svc's sentinel for a platform-level
 // decision (validation.go's PlatformScopeSentinel), the same literal
 // financial-control-svc and governance-decision-log-svc send. An empty
@@ -298,7 +301,9 @@ func (h *Handler) RunFXScenario(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionViewPositions); err != nil {
+	// TR-10: BNK-10's own permission, fx.scenario.run, not the positions
+	// view (access-control-svc migration 000072).
+	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionRunFXScenario); err != nil {
 		h.writeAuthzErr(w, err)
 		return
 	}
