@@ -350,3 +350,72 @@ correction. (b) A separate return record linked to the completed transfer, leavi
 **Engineering proposal.** (b): history is not rewritten, and the return gets its own evidence and correction.
 
 Decision: ____________  Decided by: ____________  Date: ______
+
+---
+
+## T11 and T12: cash position inputs (TR-08, TR-09, added 2026-12-17)
+
+BNK-08's contract lists these as "server-resolved/derived context": "approved FX rates/source/version; ...
+restricted-cash classification; pending-flow weighting policy". Its permissions include `restricted.cash.read`, and two
+of its negative paths are "Restricted cash counted as freely available" and "FX rate version missing". ZS-SVC-E-001 §16
+puts "FX rate sources/maturity buckets/netting policy" under "Treasury/Controller approval; REF/ACC/FIN source contracts
+and reproducibility tests".
+
+| # | Decision | Decider (proposed) | Blocks |
+|---|---|---|---|
+| T11 | How a cash position counts accounts in other currencies: rate source, rate type, rounding, and what happens when a rate is missing or stale | Treasury, Controller | TR-08 (treasury A15) |
+| T12 | Where restricted cash comes from, and who may see it | Treasury, Controller, Security | TR-09 (treasury A14) |
+
+### T11. Accounts in other currencies in a cash position
+
+**Built today.** A cash position is calculated for one legal entity in one reporting currency. Accounts in any other
+currency are left out without a trace: no translated amount, no list of what was left out, and `fx_rate_version` is
+always empty. BNK-10 (FX exposure) already reads approved SPOT rates from REF-03 (tenant-entity-registry-svc) when
+`FX_RATE_SOURCE_MODE=registry` (treasury A37).
+
+**Example.** Entity A reports in USD. It holds 1,000,000 USD and 500,000 EUR. Today its USD cash position is 1,000,000. With
+EUR translated at 1.10 it would be 1,550,000. Nothing on the snapshot says the EUR account was left out.
+
+**Questions.**
+1. Source: REF-03 approved rates (as BNK-10 in registry mode), general-ledger-svc's FX resolution
+   (`/v1/fx-rate-resolutions`), or another?
+2. Rate type: SPOT at the position's as-of time, or the latest closing rate?
+3. Rounding: translated amounts at the reporting currency's minor units (half away from zero), or kept at four decimals
+   and rounded only for display?
+4. Missing rate: leave the account out and mark the position partial, or refuse to calculate?
+5. Stale rate (older than a day, as BNK-10): use it and mark the position stale, or leave the account out?
+6. Evidence: each translated account line keeps its rate, rate version and original amount. The snapshot's single
+   `fx_rate_version` cannot hold several rates; record versions per line and leave the snapshot field for a single-pair
+   position?
+
+**Engineering proposal.** (1) REF-03 SPOT, the same source as BNK-10, so treasury has one rate source. (2) SPOT at as-of.
+(3) Reporting-currency minor units, half away from zero, from currency-registry-svc. (4) Partial: leave the account out,
+list it, mark the position partial. (5) Use and mark stale, as BNK-10 does. (6) Per line. Until decided, the safe step is
+to list the accounts left out on every snapshot, so the figure is not presented as complete.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+### T12. Restricted cash
+
+**Built today.** `restricted_amount` is a number the caller types into the calculate request. If they leave it out,
+restricted cash counts as freely available. The restricted figure is visible to anyone with the positions view
+permission. `restricted.cash.read` is not registered.
+
+**Example.** Entity A holds 2,000,000 USD, of which 300,000 is a cash deposit pledged to a lender. A caller who omits
+`restricted_amount` gets 2,000,000 available, and anyone who can see positions sees the pledge.
+
+**Questions.**
+1. Source of truth: a restriction flag and amount on the bank account (BNK-01), restriction records with
+   effective dates and evidence (for example a pledge agreement), or ledger accounts classified as restricted?
+2. Who records and approves a restriction (maker-checker)?
+3. Who may see restricted amounts: a separate `restricted.cash.read`, scoped by legal entity? What do others see: the
+   available figure only, with the restricted line hidden?
+4. Until the source exists, may a caller still supply the figure, or must a position with unknown restrictions be marked
+   partial?
+
+**Engineering proposal.** Restriction records on BNK-01 with amount, currency, effective dates, reason and evidence,
+recorded and approved by different people; `TREASURY_RESTRICTED_CASH_READ` registered in access-control-svc (as TR-10 did
+for `fx.scenario.run`); without it the restricted line is withheld and only available cash is shown. Remove the caller-
+supplied figure once the records exist.
+
+Decision: ____________  Decided by: ____________  Date: ______
