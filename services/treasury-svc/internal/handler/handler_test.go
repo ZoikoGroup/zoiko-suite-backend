@@ -1104,6 +1104,11 @@ func TestHandler_RegisterBankAccount(t *testing.T) {
 	if acct.AccountName != "Operating Checking" {
 		t.Errorf("expected account name Operating Checking, got %s", acct.AccountName)
 	}
+	// TR-11: "Draft → PendingVerification → Active". A new account is not
+	// ACTIVE until another principal verifies its ownership.
+	if acct.AccountStatus != domain.BankAccountPendingVerification {
+		t.Errorf("expected a new account to be PENDING_VERIFICATION, got %s", acct.AccountStatus)
+	}
 	// Publisher assertion removed — event now enqueued in store layer.
 	// See store integration tests for verification.
 }

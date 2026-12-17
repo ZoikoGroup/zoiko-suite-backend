@@ -66,7 +66,7 @@ func TestTR01_AnAcceptedStatementBecomesTheAccountsBalance(t *testing.T) {
 	ctx := context.Background()
 	tenant, entity := uuid.NewString(), uuid.NewString()
 	acct := newTestAccount(tenant, entity)
-	if _, err := testStore.CreateBankAccount(svcmiddleware.WithTenant(ctx, tenant), acct); err != nil {
+	if _, err := createBankAccount(t, testStore, svcmiddleware.WithTenant(ctx, tenant), acct); err != nil {
 		t.Fatal(err)
 	}
 	ib, err := inbox.New(testStore, events.ConsumerName, inbox.DefaultConfig())
@@ -139,7 +139,7 @@ func TestXC06_AClosingBalanceIsRecordedExactly(t *testing.T) {
 	ctx := context.Background()
 	tenant, entity := uuid.NewString(), uuid.NewString()
 	acct := newTestAccount(tenant, entity)
-	if _, err := testStore.CreateBankAccount(svcmiddleware.WithTenant(ctx, tenant), acct); err != nil {
+	if _, err := createBankAccount(t, testStore, svcmiddleware.WithTenant(ctx, tenant), acct); err != nil {
 		t.Fatal(err)
 	}
 	ib, err := inbox.New(testStore, events.ConsumerName, inbox.DefaultConfig())

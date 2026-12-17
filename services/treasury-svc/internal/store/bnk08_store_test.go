@@ -17,7 +17,7 @@ func seedCashPositionAccount(t *testing.T, ctx context.Context, tenantID, legalE
 	t.Helper()
 	s := testStore
 	acct := newTestAccount(tenantID, legalEntityID)
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 	if err := s.CreateCashBalance(ctx, &domain.CashBalance{

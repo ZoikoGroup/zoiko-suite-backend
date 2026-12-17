@@ -31,10 +31,10 @@ func seedTransferPair(t *testing.T, ctx context.Context, tenantID string) (src, 
 	s := testStore
 	srcAcct := newTestAccount(tenantID, uuid.New().String())
 	tgtAcct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, srcAcct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, srcAcct); err != nil {
 		t.Fatalf("create source account: %v", err)
 	}
-	if _, err := s.CreateBankAccount(ctx, tgtAcct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, tgtAcct); err != nil {
 		t.Fatalf("create target account: %v", err)
 	}
 	// TR-02: a transfer for approval needs a balance on file to be

@@ -81,8 +81,9 @@ func TestPgStore_Outbox_CreateBankAccount_EnqueuesCreatedEvent(t *testing.T) {
 	tenantID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
+	acct.AccountStatus = domain.BankAccountPendingVerification // TR-11: as RegisterBankAccount creates it
 
-	if _, err := testStore.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, testStore, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 
@@ -109,7 +110,7 @@ func TestPgStore_Outbox_VerifyBankAccountOwnership_EnqueuesVerifiedEvent(t *test
 	tenantID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := testStore.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, testStore, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 

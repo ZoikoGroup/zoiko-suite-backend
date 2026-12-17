@@ -113,6 +113,7 @@ func TestMain(m *testing.M) {
 		"000016_transfer_liquidity_indexes.up.sql",
 		"000017_transfer_settlement_evidence.up.sql",
 		"000018_transfer_payment_generation.up.sql",
+		"000019_bank_account_activation_requires_ownership.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
@@ -203,10 +204,10 @@ func TestPgStore_CreateTreasuryTransfer_RetriedCorrelationID_DoesNotCreateASecon
 
 	src := newTestAccount(tenantID, uuid.New().String())
 	tgt := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, src); err != nil {
+	if _, err := createBankAccount(t, s, ctx, src); err != nil {
 		t.Fatalf("failed to create source account: %v", err)
 	}
-	if _, err := s.CreateBankAccount(ctx, tgt); err != nil {
+	if _, err := createBankAccount(t, s, ctx, tgt); err != nil {
 		t.Fatalf("failed to create target account: %v", err)
 	}
 	fundAccount(t, ctx, src.TenantID, src.BankAccountID, "1000000000", time.Now().UTC().Add(-time.Hour)) // TR-02
@@ -253,7 +254,7 @@ func TestPgStore_CreateAndGetBankAccount(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 
 	acct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("CreateBankAccount failed: %v", err)
 	}
 
@@ -279,7 +280,7 @@ func TestPgStore_RLS_TenantIsolation(t *testing.T) {
 	ctxB := svcmiddleware.WithTenant(context.Background(), tenantB)
 
 	acctA := newTestAccount(tenantA, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctxA, acctA); err != nil {
+	if _, err := createBankAccount(t, s, ctxA, acctA); err != nil {
 		t.Fatalf("CreateBankAccount (tenant A) failed: %v", err)
 	}
 
@@ -313,10 +314,10 @@ func TestPgStore_CreateTreasuryTransfer_Isolation(t *testing.T) {
 
 	acctA1 := newTestAccount(tenantA, uuid.New().String())
 	acctA2 := newTestAccount(tenantA, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctxA, acctA1); err != nil {
+	if _, err := createBankAccount(t, s, ctxA, acctA1); err != nil {
 		t.Fatalf("failed to create source account A1: %v", err)
 	}
-	if _, err := s.CreateBankAccount(ctxA, acctA2); err != nil {
+	if _, err := createBankAccount(t, s, ctxA, acctA2); err != nil {
 		t.Fatalf("failed to create target account A2: %v", err)
 	}
 	fundAccount(t, ctxA, acctA1.TenantID, acctA1.BankAccountID, "1000000000", time.Now().UTC().Add(-time.Hour)) // TR-02

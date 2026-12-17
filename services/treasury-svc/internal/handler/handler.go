@@ -366,7 +366,7 @@ func (h *Handler) RegisterBankAccount(w http.ResponseWriter, r *http.Request) {
 		AccountNumberToken:      accountNumberToken,
 		BankIdentifier:          req.BankIdentifier,
 		CurrencyCode:            req.CurrencyCode,
-		AccountStatus:           "ACTIVE",
+		AccountStatus:           domain.BankAccountPendingVerification, // TR-11: ACTIVE once another principal verifies ownership
 		BranchRef:               req.BranchRef,
 		Country:                 req.Country,
 		AccountType:             req.AccountType,

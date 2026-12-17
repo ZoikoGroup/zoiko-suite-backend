@@ -113,7 +113,7 @@ func TestControlPopulation_BankAccountOwnership_GapsAndPrivacy(t *testing.T) {
 		a.AccountStatus = status
 		a.CreatedByPrincipalID = creator
 		a.CorrelationID = uuid.NewString()
-		if _, err := testStore.CreateBankAccount(ctx, a); err != nil {
+		if _, err := createBankAccount(t, testStore, ctx, a); err != nil {
 			t.Fatalf("create %s: %v", status, err)
 		}
 		return a.BankAccountID
@@ -125,8 +125,9 @@ func TestControlPopulation_BankAccountOwnership_GapsAndPrivacy(t *testing.T) {
 		}
 	}
 
-	unverified := create("ACTIVE", "maker-1") // no evidence at all
-	good := create("ACTIVE", "maker-1")       // independently verified
+	unverified := create("PENDING_VERIFICATION", "maker-1") // no evidence at all, ACTIVE as before TR-11
+	legacyActivate(t, unverified)
+	good := create("ACTIVE", "maker-1") // independently verified
 	verify(good, "checker-1")
 	self := create("ACTIVE", "maker-1") // verified by whoever created it
 	verify(self, "maker-1")
@@ -137,7 +138,7 @@ func TestControlPopulation_BankAccountOwnership_GapsAndPrivacy(t *testing.T) {
 	// accounts of another entity and another tenant are never in scope
 	foreign := newTestAccount(tenant, "le-other")
 	foreign.CorrelationID = uuid.NewString()
-	if _, err := testStore.CreateBankAccount(ctx, foreign); err != nil {
+	if _, err := createBankAccount(t, testStore, ctx, foreign); err != nil {
 		t.Fatal(err)
 	}
 

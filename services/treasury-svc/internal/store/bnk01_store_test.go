@@ -26,7 +26,7 @@ func TestPgStore_SuspendAndClose_ReasonReachesAccountHistoryAndEvent(t *testing.
 	tenantID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 
@@ -99,7 +99,7 @@ func TestPgStore_BankAccountHistory_IsAppendOnlyForReasonColumns(t *testing.T) {
 	tenantID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 	if _, err := s.SuspendBankAccount(ctx, domain.SuspendAccountParams{
@@ -133,7 +133,8 @@ func TestPgStore_VerifyBankAccountOwnership_SupersedesPriorEvidence(t *testing.T
 	tenantID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	acct.AccountStatus = domain.BankAccountPendingVerification // TR-11: as RegisterBankAccount creates it
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 
@@ -201,7 +202,7 @@ func TestPgStore_BankAccountLifecycle_CAS_Transitions(t *testing.T) {
 	tenantID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 
@@ -248,7 +249,7 @@ func TestPgStore_BankAccount_ClosedIsImmutable(t *testing.T) {
 	tenantID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 	if _, err := s.CloseBankAccount(ctx, domain.CloseAccountParams{BankAccountID: acct.BankAccountID, TenantID: tenantID, Reason: "done", ActorPrincipalID: "ops-1"}); err != nil {
@@ -288,7 +289,7 @@ func TestPgStore_RotateAccountIdentifierToken_RequiresVersionBump(t *testing.T) 
 	tenantID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 	if acct.TokenVersion != 1 {
@@ -328,7 +329,7 @@ func TestPgStore_GetBankAccountAsOf_ReturnsHistoricalValues(t *testing.T) {
 	tenantID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 
@@ -396,7 +397,7 @@ func TestPgStore_BankAccountHistory_IsAppendOnly(t *testing.T) {
 	tenantID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 
@@ -442,7 +443,7 @@ func TestPgStore_CreateBankAccount_IdempotentOnCorrelationID(t *testing.T) {
 
 	first := newTestAccount(tenantID, legalEntityID)
 	first.CorrelationID = "corr-create-1"
-	if created, err := s.CreateBankAccount(ctx, first); err != nil || !created {
+	if created, err := createBankAccount(t, s, ctx, first); err != nil || !created {
 		t.Fatalf("first create: created=%v err=%v", created, err)
 	}
 
@@ -451,7 +452,7 @@ func TestPgStore_CreateBankAccount_IdempotentOnCorrelationID(t *testing.T) {
 		AccountName: "Different Name", MaskedAccountNumber: "****0000", BankIdentifier: "OTHER",
 		CurrencyCode: "USD", AccountStatus: "ACTIVE", CorrelationID: "corr-create-1",
 	}
-	created, err := s.CreateBankAccount(ctx, retry)
+	created, err := createBankAccount(t, s, ctx, retry)
 	if err != nil {
 		t.Fatalf("retried create: %v", err)
 	}
@@ -483,7 +484,7 @@ func TestPgStore_AmendBankAccountMetadata_ChangesOnlySuppliedFields(t *testing.T
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
 	acct.BranchRef, acct.Country, acct.AccountType = "BR-1", "GB", "CHECKING"
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 

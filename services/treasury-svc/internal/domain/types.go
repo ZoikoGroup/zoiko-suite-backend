@@ -72,12 +72,12 @@ func MaskAccountNumber(s string) string {
 	return strings.Repeat("*", len(s)-4) + s[len(s)-4:]
 }
 
-// BNK-01 operational-status lifecycle. account_status keeps its original
-// three values (ACTIVE/SUSPENDED/CLOSED) as the default path for backward
-// compatibility with every existing caller of RegisterBankAccount — see
-// migration 000003's own doc comment for why the create-time default was
-// deliberately NOT changed to PENDING_VERIFICATION. DRAFT/
-// PENDING_VERIFICATION are valid states a caller may explicitly use.
+// BNK-01 operational-status lifecycle: "Draft → PendingVerification →
+// Active → Suspended → Closed". RegisterBankAccount creates
+// PENDING_VERIFICATION and VerifyBankAccountOwnership activates it (TR-11;
+// migration 000019 refuses ACTIVE without ownership evidence). Accounts
+// created ACTIVE before TR-11 keep that status. DRAFT has no command
+// leading into it; one in DRAFT is activated by verification too.
 const (
 	BankAccountDraft               = "DRAFT"
 	BankAccountPendingVerification = "PENDING_VERIFICATION"
@@ -96,6 +96,12 @@ func CanCloseAccount(status string) bool {
 	return status == BankAccountDraft || status == BankAccountPendingVerification || status == BankAccountActive || status == BankAccountSuspended
 }
 func CanRotateAccountToken(status string) bool { return status != BankAccountClosed }
+
+// ActivatesOnVerification: TR-11, verified ownership moves an account out
+// of DRAFT or PENDING_VERIFICATION into ACTIVE.
+func ActivatesOnVerification(status string) bool {
+	return status == BankAccountDraft || status == BankAccountPendingVerification
+}
 
 // OwnershipEvidence is orthogonal to AccountStatus — append-only,
 // superseded by a new row on re-verification, never edited in place. See

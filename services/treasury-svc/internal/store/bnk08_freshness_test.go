@@ -141,7 +141,7 @@ func TestPgStore_GetLatestCashBalances_LatestPerAccount(t *testing.T) {
 	legalEntityID := uuid.New().String()
 	withTwo, withOne, withNone := newTestAccount(tenantID, legalEntityID), newTestAccount(tenantID, legalEntityID), newTestAccount(tenantID, legalEntityID)
 	for _, a := range []*domain.BankAccount{withTwo, withOne, withNone} {
-		if _, err := testStore.CreateBankAccount(ctx, a); err != nil {
+		if _, err := createBankAccount(t, testStore, ctx, a); err != nil {
 			t.Fatalf("create account: %v", err)
 		}
 	}

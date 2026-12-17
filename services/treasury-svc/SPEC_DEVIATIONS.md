@@ -87,8 +87,8 @@ listed below; **Missing** = no route.
 
 | Spec command / query | Route | Status |
 |---|---|---|
-| CreateBankAccount | `POST /accounts` (`RegisterBankAccount`) | Partial — always creates `ACTIVE` (A2); masking not enforced (A3) |
-| VerifyBankAccountOwnership | `POST /accounts/{id}/verify-ownership` | Done — creator cannot verify; evidence append-only |
+| CreateBankAccount | `POST /accounts` (`RegisterBankAccount`) | Partial — creates `PENDING_VERIFICATION`, ACTIVE once ownership is verified (A2, B23); masking not enforced (A3) |
+| VerifyBankAccountOwnership | `POST /accounts/{id}/verify-ownership` | Done — creator cannot verify; evidence append-only; activates a DRAFT or PENDING_VERIFICATION account (B23) |
 | AmendBankAccountMetadata | `POST /accounts/{id}/amend-metadata` | Done after A4 |
 | ChangeOperationalUse | `POST /accounts/{id}/change-operational-use` | Done |
 | SuspendBankAccount | `POST /accounts/{id}/suspend` | Done — reason not in history/event (A6) |
@@ -184,6 +184,11 @@ listed below; **Missing** = no route.
   leg. *Why not fixed:* changing the create default, or adding an activate
   command tied to verification, changes every caller's flow and cash
   aggregation. It is a product decision.
+  *Closed (TR-11, 2026-12-17, B23):* the spec's state model and its failure
+  line ("Unverified or suspended account blocks protected outbound use")
+  decide it: a new account is PENDING_VERIFICATION, and verifying its
+  ownership makes it ACTIVE. The database refuses ACTIVE without current
+  ownership evidence (migration 000019).
 - **A3. Masking is trusted, not enforced.** `masked_account_number` (create)
   and `new_masked_account_number` (rotate) are stored exactly as sent. The
   service never sees a raw number, so nothing it stores is raw by its own
@@ -778,6 +783,7 @@ These BNK-10 rules are met and verified in the code:
 
 - **B1. Accounts stay ACTIVE at creation (A2).** Kept as the migration chose
   it; ownership verification, not status, is what BNK-09 gates on.
+  *Superseded by B23 (TR-11, 2026-12-17).*
 - **B2. The account list and transfer list require `legal_entity_id`.**
   Permission is granted per legal entity, so an unscoped list has nothing to
   be authorized against. A tenant-wide list would need its own permission.
@@ -1188,6 +1194,53 @@ These BNK-10 rules are met and verified in the code:
   trailing zeros, registry down or absent, refusal versus outage) and
   `internal/clients/tr07_adapter_refusal_test.go` (each status class, the
   prepare and submit calls). Mutation checks: 7 of 7 caught.
+
+- **B23. An account becomes ACTIVE when its ownership is verified (TR-11,
+  2026-12-17).**
+  - **Create.** `RegisterBankAccount` creates the account
+    PENDING_VERIFICATION. The request still has no status field, so DRAFT is
+    not reachable through the API: the spec names no command that moves an
+    account out of DRAFT, and verification treats DRAFT like
+    PENDING_VERIFICATION if one is ever written.
+  - **Verify.** `VerifyBankAccountOwnership` (another principal than the
+    creator, as before) moves a DRAFT or PENDING_VERIFICATION account to
+    ACTIVE in the same transaction as the evidence, writes a history row
+    (so `as-of` shows when it became usable) and adds
+    `previous_account_status` to `bank_account.ownership_verified`.
+    Re-verifying an ACTIVE or SUSPENDED account records new evidence and
+    leaves the status alone: verification never undoes a suspension. A
+    CLOSED account cannot be verified (409).
+  - **Database.** Migration 000019 refuses an INSERT as ACTIVE, and an
+    UPDATE from DRAFT or PENDING_VERIFICATION to ACTIVE, unless the account
+    has current (not superseded) ownership evidence. SUSPENDED to ACTIVE
+    (`ReactivateBankAccount`) is not gated: the account was verified when it
+    first became ACTIVE.
+  - **Existing accounts.** ACTIVE accounts created before TR-11 without
+    evidence stay ACTIVE. BNK-09 and the payment adapters still refuse them
+    until they are verified, as before; the BNK-01 control population still
+    reports them as unverified.
+  - **Effect on readers.** Cash positions and the liquidity forecast's
+    starting balance count ACTIVE accounts only, so a new account appears
+    in them once verified: the spec's "no inferred account ownership".
+    payment-initiation-adapter and payroll already required ACTIVE and
+    verified.
+    financial-close-svc's bank-reconciliation requirement leaves out DRAFT
+    and PENDING_VERIFICATION accounts as not operational, so a new account
+    must be reconciled for close once it is verified. An account that holds
+    money before anyone verifies it is out of that check: verify it, or the
+    close owner decides otherwise.
+  - **Rollout.** A caller that created an account and used it at once must
+    now verify it first (a different principal). The verify call itself is
+    unchanged. The tenant-isolation and handler end-to-end tests list
+    migration 000019.
+  - The evidence supersede UPDATE now also filters on `tenant_id`.
+
+  Tests: `internal/store/tr11_account_activation_test.go` (Postgres:
+  activation, event, history as-of, re-verification, SUSPENDED and CLOSED,
+  the database refusing a direct ACTIVE insert, an unverified update and an
+  account holding only superseded evidence) and the handler create test.
+  Store fixtures that need an ACTIVE account now verify it. Mutation
+  checks: 9 of 9 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

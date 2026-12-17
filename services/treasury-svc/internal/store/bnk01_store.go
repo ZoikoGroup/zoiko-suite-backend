@@ -20,19 +20,17 @@ import (
 	svcmiddleware "zoiko.io/treasury-svc/internal/middleware"
 )
 
-// VerifyBankAccountOwnership works in two modes depending on current
-// status: from DRAFT/PENDING_VERIFICATION callers typically follow up by
-// also calling a status transition explicitly (this service kept
-// RegisterBankAccount's create-time default at ACTIVE for backward
-// compatibility — see migration 000003's doc comment), so this method
-// itself never changes account_status. It only ever records evidence,
-// superseding whatever evidence row previously stood — the concrete form
-// of "ownership verification state is orthogonal and versioned."
+// VerifyBankAccountOwnership records ownership evidence, superseding
+// whatever evidence row previously stood — "ownership verification state is
+// orthogonal and versioned." TR-11: an account still in DRAFT or
+// PENDING_VERIFICATION becomes ACTIVE in the same transaction ("Draft →
+// PendingVerification → Active"); a SUSPENDED or ACTIVE one keeps its
+// status. A CLOSED account cannot be verified.
 func (s *PgStore) VerifyBankAccountOwnership(ctx context.Context, p domain.VerifyOwnershipParams) (*domain.OwnershipEvidence, error) {
 	var evidence *domain.OwnershipEvidence
 	acct := &domain.BankAccount{}
 	err := s.withRLS(ctx, p.TenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `SELECT `+bankAccountColumns+` FROM bank_accounts WHERE bank_account_id = $1 AND tenant_id = $2`,
+		row := tx.QueryRow(ctx, `SELECT `+bankAccountColumns+` FROM bank_accounts WHERE bank_account_id = $1 AND tenant_id = $2 FOR UPDATE`,
 			p.BankAccountID, p.TenantID)
 		if err := scanBankAccount(row, acct); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -40,6 +38,10 @@ func (s *PgStore) VerifyBankAccountOwnership(ctx context.Context, p domain.Verif
 			}
 			return err
 		}
+		if acct.AccountStatus == domain.BankAccountClosed {
+			return domain.ErrInvalidTransition
+		}
+		previousStatus := acct.AccountStatus
 
 		row = tx.QueryRow(ctx, `
 			INSERT INTO bank_account_ownership_evidence (evidence_id, bank_account_id, tenant_id, verification_method, evidence_ref, verified_by_principal_id)
@@ -54,23 +56,39 @@ func (s *PgStore) VerifyBankAccountOwnership(ctx context.Context, p domain.Verif
 
 		_, err := tx.Exec(ctx, `
 			UPDATE bank_account_ownership_evidence SET superseded_by = $1
-			WHERE bank_account_id = $2 AND evidence_id <> $1 AND superseded_by IS NULL`,
-			e.EvidenceID, p.BankAccountID)
+			WHERE bank_account_id = $2 AND tenant_id = $3 AND evidence_id <> $1 AND superseded_by IS NULL`,
+			e.EvidenceID, p.BankAccountID, p.TenantID)
 		if err != nil {
 			return err
 		}
+		if domain.ActivatesOnVerification(acct.AccountStatus) {
+			row := tx.QueryRow(ctx, `
+				UPDATE bank_accounts SET account_status = 'ACTIVE', updated_at = now()
+				WHERE bank_account_id = $1 AND tenant_id = $2 AND account_status IN ('DRAFT', 'PENDING_VERIFICATION')
+				RETURNING `+bankAccountColumns, p.BankAccountID, p.TenantID)
+			if err := scanBankAccount(row, acct); err != nil {
+				return err
+			}
+			if err := s.recordAccountHistory(ctx, tx, acct, p.VerifiedByPrincipalID); err != nil {
+				return err
+			}
+		}
 		// Enqueue bank_account.ownership_verified event
 		return s.enqueueBankAccountEvent(ctx, tx, "ownership-verified", "bank_account.ownership_verified", p.TenantID, acct.LegalEntityID, p.BankAccountID, p.VerifiedByPrincipalID, p.CorrelationID, map[string]any{
-			"bank_account_id":     acct.BankAccountID,
-			"tenant_id":           acct.TenantID,
-			"legal_entity_id":     acct.LegalEntityID,
-			"account_status":      acct.AccountStatus,
-			"evidence_id":         e.EvidenceID,
-			"verification_method": e.VerificationMethod,
+			"bank_account_id":         acct.BankAccountID,
+			"tenant_id":               acct.TenantID,
+			"legal_entity_id":         acct.LegalEntityID,
+			"account_status":          acct.AccountStatus,
+			"previous_account_status": previousStatus,
+			"evidence_id":             e.EvidenceID,
+			"verification_method":     e.VerificationMethod,
 		})
 	})
 	if errors.Is(err, domain.ErrBankAccountNotFound) {
 		return nil, domain.ErrBankAccountNotFound
+	}
+	if errors.Is(err, domain.ErrInvalidTransition) {
+		return nil, domain.ErrInvalidTransition
 	}
 	if err != nil {
 		s.log.Error("pg VerifyBankAccountOwnership failed", zap.Error(err))

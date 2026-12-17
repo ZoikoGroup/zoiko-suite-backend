@@ -51,7 +51,7 @@ func newTR02Fixture(t *testing.T, available domain.Decimal) *tr02Fixture {
 	src := newTestAccount(tenantID, uuid.New().String())
 	tgt := newTestAccount(tenantID, src.LegalEntityID)
 	for _, a := range []*domain.BankAccount{src, tgt} {
-		if _, err := testStore.CreateBankAccount(ctx, a); err != nil {
+		if _, err := createBankAccount(t, testStore, ctx, a); err != nil {
 			t.Fatalf("create account: %v", err)
 		}
 	}
