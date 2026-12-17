@@ -79,6 +79,8 @@ type OfficerAppointment struct {
 	EndedRecordedAt *time.Time `json:"ended_recorded_at,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
 	UpdatedAt       time.Time  `json:"updated_at"`
+	// RowVersion counts the changes the appointment has been through; send it back as expected_version.
+	RowVersion int64 `json:"row_version"`
 }
 
 // EffectiveEnd is the date the office stops: the earlier of the recorded end and the scheduled end of term, with

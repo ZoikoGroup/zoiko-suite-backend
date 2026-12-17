@@ -103,6 +103,8 @@ type ShareTransaction struct {
 	RegisteredAt     *time.Time     `json:"registered_at,omitempty"`
 	CreatedAt        time.Time      `json:"created_at"`
 	UpdatedAt        time.Time      `json:"updated_at"`
+	// RowVersion counts the changes the transaction has been through; send it back as expected_version.
+	RowVersion int64 `json:"row_version"`
 }
 
 type ProposeShareTransactionRequest struct {

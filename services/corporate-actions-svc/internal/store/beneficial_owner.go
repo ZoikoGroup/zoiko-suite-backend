@@ -27,7 +27,7 @@ var _ BeneficialOwnerStore = (*PgStore)(nil)
 const boColumns = `ubo_id, tenant_id, legal_entity_id, owner_type, owner_name, COALESCE(source_holder_id,''),
 	ownership_percentage::float8, control_type, basis, status, COALESCE(evidence_ref,''), sanctions_screening_status,
 	declared_by, declared_at, COALESCE(confirmed_by,''), confirmed_at, COALESCE(ceased_by,''), ceased_at,
-	COALESCE(TO_CHAR(ceased_on,'YYYY-MM-DD'),''), COALESCE(cease_reason,'')`
+	COALESCE(TO_CHAR(ceased_on,'YYYY-MM-DD'),''), COALESCE(cease_reason,''), row_version`
 
 func scanBO(r rowScanner) (*domain.BeneficialOwner, error) {
 	var b domain.BeneficialOwner
@@ -35,7 +35,7 @@ func scanBO(r rowScanner) (*domain.BeneficialOwner, error) {
 	if err := r.Scan(&b.UboID, &b.TenantID, &b.LegalEntityID, &ot, &b.OwnerName, &b.SourceHolderID,
 		&b.OwnershipPercentage, &ct, &b.Basis, &st, &b.EvidenceRef, &b.SanctionsScreeningStatus,
 		&b.DeclaredBy, &b.DeclaredAt, &b.ConfirmedBy, &b.ConfirmedAt, &b.CeasedBy, &b.CeasedAt,
-		&b.CeasedOn, &b.CeaseReason); err != nil {
+		&b.CeasedOn, &b.CeaseReason, &b.RowVersion); err != nil {
 		return nil, err
 	}
 	b.OwnerType, b.ControlType, b.Status = domain.OwnerType(ot), domain.ControlType(ct), domain.BeneficialOwnerStatus(st)
@@ -54,10 +54,10 @@ func (s *PgStore) DeclareBeneficialOwner(ctx context.Context, b *domain.Benefici
 		INSERT INTO beneficial_owner_declarations (ubo_id, tenant_id, legal_entity_id, owner_type, owner_name,
 			source_holder_id, ownership_percentage, control_type, basis, declared_by)
 		VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),$7,$8,$9,$10)
-		RETURNING status, sanctions_screening_status, declared_at`,
+		RETURNING status, sanctions_screening_status, declared_at, row_version`,
 		b.UboID, b.TenantID, b.LegalEntityID, string(b.OwnerType), b.OwnerName, b.SourceHolderID,
 		b.OwnershipPercentage, string(b.ControlType), b.Basis, b.DeclaredBy,
-	).Scan(&b.Status, &b.SanctionsScreeningStatus, &b.DeclaredAt)
+	).Scan(&b.Status, &b.SanctionsScreeningStatus, &b.DeclaredAt, &b.RowVersion)
 	if err != nil {
 		return fmt.Errorf("insert beneficial owner: %w", err)
 	}
@@ -123,6 +123,9 @@ func (s *PgStore) boTransition(ctx context.Context, id string, from []domain.Ben
 		return nil, domain.ErrBeneficialOwnerNotFound
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := CheckExpectedVersion(ctx, cur.RowVersion); err != nil {
 		return nil, err
 	}
 	ok := false

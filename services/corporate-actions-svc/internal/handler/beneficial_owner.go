@@ -37,8 +37,8 @@ func RegisterBeneficialOwnerRoutes(r chi.Router, h *BeneficialOwnerHandler) {
 		r.Get("/", h.List)
 		r.Get("/review", h.Review)
 		r.Get("/{id}", h.Get)
-		r.Post("/{id}/confirm", h.Confirm)
-		r.Post("/{id}/cease", h.Cease)
+		r.With(expectVersion).Post("/{id}/confirm", h.Confirm)
+		r.With(expectVersion).Post("/{id}/cease", h.Cease)
 	})
 }
 

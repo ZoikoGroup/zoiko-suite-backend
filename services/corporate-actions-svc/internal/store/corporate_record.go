@@ -51,7 +51,7 @@ var recordColumns = `record_id, tenant_id, legal_entity_id, record_type, series_
 	COALESCE(document_ref,''), COALESCE(digest_sha256,''), COALESCE(parent_record_id,''), COALESCE(resolution_id,''),
 	filing_required, status, COALESCE(TO_CHAR(effective_from,'YYYY-MM-DD'),''), COALESCE(TO_CHAR(effective_to,'YYYY-MM-DD'),''),
 	COALESCE(supersedes_record_id,''), COALESCE(superseded_by_record_id,''), COALESCE(withdrawn_reason,''),
-	created_by, COALESCE(approved_by,''), approved_at, effective_recorded_at, superseded_recorded_at, created_at, updated_at,
+	created_by, COALESCE(approved_by,''), approved_at, effective_recorded_at, superseded_recorded_at, created_at, updated_at, row_version,
 	` + latestCheck(domain.CheckDocument) + `, ` + latestCheck(domain.CheckLegalHold)
 
 func scanRecord(r rowScanner) (*domain.CorporateRecord, error) {
@@ -61,7 +61,7 @@ func scanRecord(r rowScanner) (*domain.CorporateRecord, error) {
 	if err := r.Scan(&c.RecordID, &c.TenantID, &c.LegalEntityID, &typ, &c.SeriesKey, &c.Title, &particulars,
 		&c.DocumentRef, &c.DigestSHA256, &c.ParentRecord, &c.ResolutionID, &c.FilingRequired, &status,
 		&c.EffectiveFrom, &c.EffectiveTo, &c.Supersedes, &c.SupersededBy, &c.WithdrawnReason, &c.CreatedBy,
-		&c.ApprovedBy, &c.ApprovedAt, &c.EffectiveRecordedAt, &c.SupersededRecordedAt, &c.CreatedAt, &c.UpdatedAt,
+		&c.ApprovedBy, &c.ApprovedAt, &c.EffectiveRecordedAt, &c.SupersededRecordedAt, &c.CreatedAt, &c.UpdatedAt, &c.RowVersion,
 		&docCheck, &holdCheck); err != nil {
 		return nil, err
 	}
@@ -247,6 +247,9 @@ func (s *PgStore) ApproveRecord(ctx context.Context, id, principalID string) (*d
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckExpectedVersion(ctx, c.RowVersion); err != nil {
+		return nil, err
+	}
 	if c.Status != domain.RecordDraft {
 		return nil, domain.ErrRecordWrongStatus
 	}
@@ -295,6 +298,9 @@ func (s *PgStore) RecordFilingSubmission(ctx context.Context, id, principalID st
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckExpectedVersion(ctx, c.RowVersion); err != nil {
+		return nil, err
+	}
 	if !c.FilingRequired {
 		return nil, fmt.Errorf("%w: this record is not marked as needing a registry filing", domain.ErrRecordFiling)
 	}
@@ -333,6 +339,9 @@ func (s *PgStore) LinkRegistryAcknowledgement(ctx context.Context, id, principal
 	defer func() { _ = tx.Rollback(ctx) }()
 	c, err := lockRecord(ctx, tx, id)
 	if err != nil {
+		return nil, err
+	}
+	if err := CheckExpectedVersion(ctx, c.RowVersion); err != nil {
 		return nil, err
 	}
 	if c.Status != domain.RecordFiled {
@@ -391,6 +400,9 @@ func (s *PgStore) MakeEffective(ctx context.Context, id, principalID, effectiveF
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckExpectedVersion(ctx, c.RowVersion); err != nil {
+		return nil, err
+	}
 	if !readyToTakeEffect(c) {
 		return nil, domain.ErrRecordWrongStatus
 	}
@@ -440,6 +452,9 @@ func (s *PgStore) SupersedeRecord(ctx context.Context, id, principalID string, r
 	defer func() { _ = tx.Rollback(ctx) }()
 	old, err := lockRecord(ctx, tx, id)
 	if err != nil {
+		return nil, err
+	}
+	if err := CheckExpectedVersion(ctx, old.RowVersion); err != nil {
 		return nil, err
 	}
 	if old.Status != domain.RecordEffective {
@@ -509,6 +524,9 @@ func (s *PgStore) WithdrawRecord(ctx context.Context, id, principalID, reason st
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckExpectedVersion(ctx, c.RowVersion); err != nil {
+		return nil, err
+	}
 	switch c.Status {
 	case domain.RecordDraft, domain.RecordApproved, domain.RecordRejected, domain.RecordAccepted:
 	default:
@@ -543,6 +561,9 @@ func (s *PgStore) ArchiveRecord(ctx context.Context, id, principalID string) (*d
 	defer func() { _ = tx.Rollback(ctx) }()
 	c, err := lockRecord(ctx, tx, id)
 	if err != nil {
+		return nil, err
+	}
+	if err := CheckExpectedVersion(ctx, c.RowVersion); err != nil {
 		return nil, err
 	}
 	if c.Status != domain.RecordSuperseded && c.Status != domain.RecordWithdrawn {

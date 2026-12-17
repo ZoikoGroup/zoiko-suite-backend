@@ -98,6 +98,8 @@ type CorporateRecord struct {
 	SupersededRecordedAt *time.Time             `json:"superseded_recorded_at,omitempty"`
 	CreatedAt            time.Time              `json:"created_at"`
 	UpdatedAt            time.Time              `json:"updated_at"`
+	// RowVersion counts the changes the record has been through; send it back as expected_version.
+	RowVersion int64 `json:"row_version"`
 	// What was checked, and against whom. The entity identity belongs to ORG-03 and is not verified here
 	// (UNVERIFIED). document_check is the latest answer of document-vault-svc and legal_hold the latest of
 	// retention-registry-svc, each NOT_CHECKED (with its reason) until a check has been made, and never inferred.

@@ -44,7 +44,7 @@ const shareTxnColumns = `txn_id, tenant_id, legal_entity_id, share_class_id, txn
 	COALESCE(resolution_id,''), COALESCE(consideration_ref,''), COALESCE(instrument_ref,''),
 	COALESCE(reverses_txn_id,''), COALESCE(reversal_reason,''), COALESCE(register_ref,''),
 	created_by, COALESCE(approved_by,''), approved_at, COALESCE(effected_by,''), effected_at,
-	COALESCE(registered_by,''), registered_at, created_at, updated_at`
+	COALESCE(registered_by,''), registered_at, created_at, updated_at, row_version`
 
 const shareClassColumns = `share_class_id, tenant_id, legal_entity_id, class_code, name, nominal_value::text,
 	currency, authorized_quantity, voting_rights, status, created_by, created_at`
@@ -59,7 +59,7 @@ func scanShareTxn(r rowScanner) (*domain.ShareTransaction, error) {
 		&t.ResolutionID, &t.ConsiderationRef, &t.InstrumentRef,
 		&t.ReversesTxnID, &t.ReversalReason, &t.RegisterRef,
 		&t.CreatedBy, &t.ApprovedBy, &t.ApprovedAt, &t.EffectedBy, &t.EffectedAt,
-		&t.RegisteredBy, &t.RegisteredAt, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		&t.RegisteredBy, &t.RegisteredAt, &t.CreatedAt, &t.UpdatedAt, &t.RowVersion); err != nil {
 		return nil, err
 	}
 	t.TxnType = domain.ShareTxnType(typ)
@@ -301,6 +301,9 @@ func (s *PgStore) ApproveShareTransaction(ctx context.Context, id, principalID s
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckExpectedVersion(ctx, t.RowVersion); err != nil {
+		return nil, err
+	}
 	if t.Status != domain.ShareTxnProposed {
 		return nil, domain.ErrShareTxnWrongStatus
 	}
@@ -357,6 +360,9 @@ func (s *PgStore) EffectShareTransaction(ctx context.Context, id, principalID st
 	defer func() { _ = tx.Rollback(ctx) }()
 	t, err := lockShareTxn(ctx, tx, id)
 	if err != nil {
+		return nil, err
+	}
+	if err := CheckExpectedVersion(ctx, t.RowVersion); err != nil {
 		return nil, err
 	}
 	if t.Status != domain.ShareTxnApproved {
@@ -430,6 +436,9 @@ func (s *PgStore) RegisterShareTransaction(ctx context.Context, id, principalID,
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckExpectedVersion(ctx, t.RowVersion); err != nil {
+		return nil, err
+	}
 	if t.Status != domain.ShareTxnEffective {
 		return nil, domain.ErrShareTxnWrongStatus
 	}
@@ -461,6 +470,9 @@ func (s *PgStore) ReverseShareTransaction(ctx context.Context, id, principalID, 
 	defer func() { _ = tx.Rollback(ctx) }()
 	orig, err := lockShareTxn(ctx, tx, id)
 	if err != nil {
+		return nil, err
+	}
+	if err := CheckExpectedVersion(ctx, orig.RowVersion); err != nil {
 		return nil, err
 	}
 	if orig.ReversesTxnID != "" || (orig.Status != domain.ShareTxnEffective && orig.Status != domain.ShareTxnRegistered) {

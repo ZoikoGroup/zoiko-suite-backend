@@ -3,9 +3,6 @@ package store_test
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -23,18 +20,6 @@ type recordFixture struct {
 func newRecordFixture(t *testing.T) *recordFixture {
 	t.Helper()
 	pool := openTestPool(t)
-	ctx := context.Background()
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS corporate_record_checks, corporate_record_filings, corporate_record_events, corporate_records CASCADE; DROP FUNCTION IF EXISTS corporate_record_guard();`)
-	_, filename, _, _ := runtime.Caller(0)
-	for _, m := range []string{"000009_corporate_record.up.sql", "000011_corporate_record_checks.up.sql"} {
-		sql, err := os.ReadFile(filepath.Join(filepath.Dir(filename), "../../deployments/migrations", m))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := pool.Exec(ctx, string(sql)); err != nil {
-			t.Fatalf("apply migration %s: %v", m, err)
-		}
-	}
 	return &recordFixture{pool: pool, s: store.NewPgStore(pool), ctx: tenantCtx("tenant-a")}
 }
 

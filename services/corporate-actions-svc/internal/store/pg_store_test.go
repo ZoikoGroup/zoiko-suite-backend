@@ -4,8 +4,6 @@ import (
 	"context"
 	"net/url"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -31,22 +29,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 
-	_, filename, _, _ := runtime.Caller(0)
-	base := filepath.Dir(filename)
-
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS corporate_actions CASCADE;`)
-
-	for _, name := range []string{
-		"000001_initial_schema.up.sql",
-	} {
-		sql, err := os.ReadFile(filepath.Join(base, "../../deployments/migrations", name))
-		if err != nil {
-			t.Fatalf("failed to read migration %s: %v", name, err)
-		}
-		if _, err := pool.Exec(ctx, string(sql)); err != nil {
-			t.Fatalf("failed to apply migration %s: %v", name, err)
-		}
-	}
+	resetSchema(t, pool)
 
 	return pool
 }

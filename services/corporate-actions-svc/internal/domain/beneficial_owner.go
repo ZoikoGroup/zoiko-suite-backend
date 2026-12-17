@@ -65,6 +65,8 @@ type BeneficialOwner struct {
 	CeasedAt                 *time.Time `json:"ceased_at,omitempty"`
 	CeasedOn                 string     `json:"ceased_on,omitempty"`
 	CeaseReason              string     `json:"cease_reason,omitempty"`
+	// RowVersion counts the changes the declaration has been through; send it back as expected_version.
+	RowVersion int64 `json:"row_version"`
 }
 
 type DeclareBeneficialOwnerRequest struct {

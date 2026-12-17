@@ -48,10 +48,10 @@ func RegisterShareRegisterRoutes(r chi.Router, h *ShareRegisterHandler) {
 		r.Post("/", h.ProposeShareTransaction)
 		r.Get("/", h.ListShareTransactions)
 		r.Get("/{id}", h.GetShareTransaction)
-		r.Post("/{id}/approve", h.ApproveShareTransaction)
-		r.Post("/{id}/effect", h.EffectShareTransaction)
-		r.Post("/{id}/register", h.RegisterShareTransaction)
-		r.Post("/{id}/reverse", h.ReverseShareTransaction)
+		r.With(expectVersion).Post("/{id}/approve", h.ApproveShareTransaction)
+		r.With(expectVersion).Post("/{id}/effect", h.EffectShareTransaction)
+		r.With(expectVersion).Post("/{id}/register", h.RegisterShareTransaction)
+		r.With(expectVersion).Post("/{id}/reverse", h.ReverseShareTransaction)
 	})
 	r.Get("/v1/cap-table", h.GetCapTable)
 	r.Get("/v1/holders/{holder_id}/position", h.GetHolderPosition)
@@ -64,6 +64,9 @@ func RegisterShareRegisterRoutes(r chi.Router, h *ShareRegisterHandler) {
 
 // shareErr maps a register error to a response. Anything unrecognised is a 500 whose detail is logged, not shown.
 func (h *ShareRegisterHandler) shareErr(w http.ResponseWriter, err error, what string) {
+	if writeVersionConflict(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrShareClassNotFound), errors.Is(err, domain.ErrShareTxnNotFound),
 		errors.Is(err, domain.ErrSnapshotNotFound):

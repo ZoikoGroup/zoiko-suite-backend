@@ -39,16 +39,19 @@ func RegisterOfficerRegisterRoutes(r chi.Router, h *OfficerRegisterHandler) {
 		r.Get("/", h.ListOfficers)
 		r.Get("/{id}", h.GetOfficeHolder)
 		r.Get("/{id}/evidence", h.GetAppointmentEvidence)
-		r.Post("/{id}/approve", h.ApproveAppointment)
-		r.Post("/{id}/appoint", h.RecordAppointment)
-		r.Post("/{id}/resign", h.RecordResignation)
-		r.Post("/{id}/remove", h.RemoveOfficer)
-		r.Post("/{id}/filings", h.RecordFiling)
+		r.With(expectVersion).Post("/{id}/approve", h.ApproveAppointment)
+		r.With(expectVersion).Post("/{id}/appoint", h.RecordAppointment)
+		r.With(expectVersion).Post("/{id}/resign", h.RecordResignation)
+		r.With(expectVersion).Post("/{id}/remove", h.RemoveOfficer)
+		r.With(expectVersion).Post("/{id}/filings", h.RecordFiling)
 	})
 	r.Get("/v1/board", h.ListBoardAsOf)
 }
 
 func (h *OfficerRegisterHandler) officerErr(w http.ResponseWriter, err error, what string) {
+	if writeVersionConflict(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrOfficerNotFound):
 		writeError(w, http.StatusNotFound, err.Error())

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -17,16 +15,6 @@ import (
 func openSharePool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	pool := openTestPool(t)
-	ctx := context.Background()
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS ownership_snapshots, share_transactions, share_classes CASCADE; DROP FUNCTION IF EXISTS share_register_append_only();`)
-	_, filename, _, _ := runtime.Caller(0)
-	sql, err := os.ReadFile(filepath.Join(filepath.Dir(filename), "../../deployments/migrations/000004_share_register.up.sql"))
-	if err != nil {
-		t.Fatalf("read migration: %v", err)
-	}
-	if _, err := pool.Exec(ctx, string(sql)); err != nil {
-		t.Fatalf("apply migration: %v", err)
-	}
 	return pool
 }
 

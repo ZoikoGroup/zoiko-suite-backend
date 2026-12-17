@@ -119,8 +119,8 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/", h.CreateAction)
 		r.Get("/", h.ListActions)
 		r.Get("/{id}", h.GetAction)
-		r.Put("/{id}", h.UpdateAction)
-		r.Post("/{id}/execute", h.ExecuteAction)
+		r.With(expectVersion).Put("/{id}", h.UpdateAction)
+		r.With(expectVersion).Post("/{id}/execute", h.ExecuteAction)
 	})
 }
 
@@ -295,6 +295,13 @@ func (h *Handler) UpdateAction(w http.ResponseWriter, r *http.Request) {
 
 	ctx := announce(r.Context(), r, principalID, "corporate_action.updated", pickAction)
 	if err := h.store.UpdateAction(ctx, existing); err != nil {
+		if writeVersionConflict(w, err) {
+			return
+		}
+		if errors.Is(err, domain.ErrCorporateActionNotFound) {
+			writeError(w, http.StatusNotFound, "corporate action not found")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to update corporate action")
 		return
 	}
@@ -341,6 +348,9 @@ func (h *Handler) ExecuteAction(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
 		return
 	}
+	if !checkExpected(w, r, existing.RowVersion) {
+		return
+	}
 
 	// No finalization path may skip required evidence states
 	// (03-microservices.md §8.6). domain_code is the action's own type
@@ -376,6 +386,8 @@ func (h *Handler) ExecuteAction(w http.ResponseWriter, r *http.Request) {
 	a, err := h.store.ExecuteAction(ctx, id, &req)
 	if err != nil {
 		switch {
+		case errors.Is(err, domain.ErrVersionConflict):
+			writeVersionConflict(w, err)
 		case errors.Is(err, domain.ErrCorporateActionNotFound):
 			writeError(w, http.StatusNotFound, "corporate action not found")
 		case errors.Is(err, domain.ErrActionAlreadyExecuted):

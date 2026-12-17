@@ -3,9 +3,6 @@ package store_test
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -22,15 +19,6 @@ type boFixture struct {
 func newBOFixture(t *testing.T) (*boFixture, context.Context) {
 	t.Helper()
 	pool := openSharePool(t)
-	_, filename, _, _ := runtime.Caller(0)
-	_, _ = pool.Exec(context.Background(), `DROP TABLE IF EXISTS beneficial_owner_declarations CASCADE; DROP FUNCTION IF EXISTS beneficial_owner_append_only();`)
-	sql, err := os.ReadFile(filepath.Join(filepath.Dir(filename), "../../deployments/migrations/000006_beneficial_owners.up.sql"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(context.Background(), string(sql)); err != nil {
-		t.Fatalf("apply migration: %v", err)
-	}
 	s := store.NewPgStore(pool)
 	ctx := tenantCtx("tenant-a")
 	c := &domain.ShareClass{LegalEntityID: "le-1", ClassCode: "ORD", Name: "Ordinary", AuthorizedQuantity: 1000, VotingRights: true, CreatedBy: "secretary"}

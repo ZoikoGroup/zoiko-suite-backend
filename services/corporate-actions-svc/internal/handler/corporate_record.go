@@ -59,17 +59,20 @@ func RegisterCorporateRecordRoutes(r chi.Router, h *CorporateRecordHandler) {
 		r.Get("/{id}", h.Get)
 		r.Get("/{id}/filings", h.FilingHistory)
 		r.Get("/{id}/verify-digest", h.VerifyDigest)
-		r.Post("/{id}/approve", h.Approve)
-		r.Post("/{id}/file", h.RecordFiling)
-		r.Post("/{id}/acknowledge", h.LinkAcknowledgement)
-		r.Post("/{id}/effective", h.MakeEffective)
-		r.Post("/{id}/supersede", h.Supersede)
-		r.Post("/{id}/withdraw", h.Withdraw)
-		r.Post("/{id}/archive", h.Archive)
+		r.With(expectVersion).Post("/{id}/approve", h.Approve)
+		r.With(expectVersion).Post("/{id}/file", h.RecordFiling)
+		r.With(expectVersion).Post("/{id}/acknowledge", h.LinkAcknowledgement)
+		r.With(expectVersion).Post("/{id}/effective", h.MakeEffective)
+		r.With(expectVersion).Post("/{id}/supersede", h.Supersede)
+		r.With(expectVersion).Post("/{id}/withdraw", h.Withdraw)
+		r.With(expectVersion).Post("/{id}/archive", h.Archive)
 	})
 }
 
 func (h *CorporateRecordHandler) recordErr(w http.ResponseWriter, err error, what string) {
+	if writeVersionConflict(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrRecordNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
@@ -110,6 +113,9 @@ func (h *CorporateRecordHandler) load(w http.ResponseWriter, r *http.Request, ac
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, c.LegalEntityID, action); err != nil {
 		h.writeAuthzErr(w, err)
+		return nil, "", false
+	}
+	if !checkExpected(w, r, c.RowVersion) {
 		return nil, "", false
 	}
 	return c, principalID, true

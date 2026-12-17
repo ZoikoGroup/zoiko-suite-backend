@@ -1,0 +1,2146 @@
+openapi: 3.1.0
+info:
+  title: corporate-actions-svc
+  version: 1.0.0
+  description: |
+    Corporate Actions Service. Serves the legal-domain registers of a legal entity:
+    corporate actions (merger, issuance, buyback and the like), LEG-01 the corporate
+    record book, LEG-02 the director / officer register, and LEG-03 the shareholder /
+    ownership register with beneficial-owner declarations. It also exposes the parked
+    outbox events of its own transactional outbox for operators.
+
+    Identity and envelope: the gateway sets `X-Tenant-Id` (and `X-Principal-Id`) from the
+    verified identity envelope. Every route except the probes needs `X-Tenant-Id`; every
+    route of the registers also needs `X-Principal-Id` (401 when absent). Material writes
+    (any non-GET) carry an `Idempotency-Key`; a retry with the same key replays the first
+    answer. Authorization is per legal entity: each route asks authorization-svc for the
+    action named in `x-required-action` against the entity of the record, and fails closed
+    (403 refused, 503 authorization-svc unreachable).
+
+    Errors are `{"error": "<message>"}` JSON documents. The one exception is the optimistic
+    concurrency conflict, below.
+
+    Optimistic concurrency (optional). Corporate actions, corporate records, share
+    transactions, officer appointments and beneficial-owner declarations carry a
+    `row_version` (integer, starts at 1, +1 on every change). GET responses and the
+    responses of their state-changing routes return it. A state-changing route accepts an
+    optional `expected_version` (integer >= 1) in the JSON body or in the
+    `X-Expected-Version` header. Absent: the request behaves exactly as it always has.
+    Present and different from the current `row_version`: HTTP 409 with
+    `{"error":"version_conflict","code":"version_conflict","row_version":<current>,
+    "expected_version":<sent>}`, checked in the same transaction under the row lock before
+    anything changes. Present but not an integer >= 1, or sent in both places with
+    different values: HTTP 400. The field is deliberately not called `version`.
+
+    Markers. The service never infers what it did not check. These values are emitted as
+    documented strings: `UNVERIFIED` (entity_identity, person_identity, holder_identity:
+    identity belongs to ORG-03 and is not verified here), `NOT_CHECKED` (document_check,
+    legal_hold, eligibility: no check has been made, with `*_reason` saying why),
+    `NOT_CONNECTED` (registry_adapter, sanctions_screening, sanctions_screening_status: no
+    such integration exists), `NOT_CONFIGURED` (a check whose upstream URL is not set, and
+    an officer lead profile that has not been set), and `NOT_PERFORMED` (beneficial-owner
+    chain tracing). `NOT_EVALUATED` is not emitted by this service.
+
+    Events (transactional outbox, same transaction as the change): corporate_action.created,
+    .updated, .executed; corporate_record.created, .approved, .filing_submitted,
+    .filing_accepted, .filing_rejected, .effective, .superseded, .withdrawn, .archived;
+    office_appointment.proposed, .approved, .recorded; officer.resigned, .removed;
+    office_filing.recorded; share_transaction.proposed, .approved, .registered,
+    .reversal_proposed, .reversed; shares.issued, .transferred, .cancelled;
+    ownership_snapshot.certified, .invalidated; beneficial_owner.declared, .confirmed,
+    .ceased. Aggregate payloads carry `row_version`.
+servers:
+  - url: http://localhost:8123
+security:
+  - gatewayIdentity: []
+tags:
+  - name: corporate-actions
+    description: Corporate actions (propose, update while PROPOSED, execute)
+  - name: LEG-01 corporate-record
+    description: The corporate record book, its filings and its as-of reconstruction
+  - name: LEG-02 officer-register
+    description: Directors and officers, tenure, board as of a date, term-notice leads
+  - name: LEG-03 share-register
+    description: Share classes, the share transaction ledger, cap table and ownership snapshots
+  - name: LEG-03 beneficial-owners
+    description: Beneficial-owner declarations and their review against the cap table
+  - name: outbox-admin
+    description: Parked outbox events
+  - name: probes
+paths:
+  /healthz:
+    get:
+      tags: [probes]
+      operationId: healthz
+      summary: Liveness
+      security: []
+      responses:
+        '200':
+          description: Alive
+          content:
+            application/json:
+              schema: {type: object, properties: {status: {type: string, enum: [ok]}}}
+  /readyz:
+    get:
+      tags: [probes]
+      operationId: readyz
+      summary: Readiness (pings the database)
+      security: []
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema: {type: object, properties: {status: {type: string, enum: [ok]}}}
+        '503':
+          description: Database not reachable
+          content:
+            application/json:
+              schema: {type: object, properties: {status: {type: string}, reason: {type: string}}}
+
+  # ---------------------------------------------------------------- corporate actions
+  /v1/corporate-actions:
+    post:
+      tags: [corporate-actions]
+      operationId: createCorporateAction
+      summary: Propose a corporate action
+      description: created_by must be absent or equal to X-Principal-Id. A resolution_id must be a PASSED resolution of the same entity (board-resolutions-svc).
+      x-required-action: CORPORATE_ACTION_CREATE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateCorporateAction'}
+      responses:
+        '201':
+          description: Created, status PROPOSED
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CorporateAction'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [corporate-actions]
+      operationId: listCorporateActions
+      summary: List corporate actions of the tenant
+      description: Requires a principal; no per-entity action is checked.
+      x-required-action: null
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: action_type, in: query, schema: {$ref: '#/components/schemas/ActionType'}}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/ActionStatus'}}
+      responses:
+        '200':
+          description: Newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  actions: {type: array, items: {$ref: '#/components/schemas/CorporateAction'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/corporate-actions/{id}:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [corporate-actions]
+      operationId: getCorporateAction
+      summary: Get a corporate action
+      description: Requires a principal; no per-entity action is checked.
+      x-required-action: null
+      responses:
+        '200':
+          description: The action, with row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CorporateAction'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    put:
+      tags: [corporate-actions]
+      operationId: updateCorporateAction
+      summary: Amend a PROPOSED corporate action
+      description: Only PROPOSED actions can be amended (409 otherwise). Status is never accepted here. Omitted fields are left as they are.
+      x-required-action: CORPORATE_ACTION_UPDATE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateCorporateAction'}
+      responses:
+        '200':
+          description: Updated, with the new row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CorporateAction'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/corporate-actions/{id}/execute:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [corporate-actions]
+      operationId: executeCorporateAction
+      summary: Execute a corporate action
+      description: |
+        The executor may not be the creator (403). Required evidence must be sufficient
+        (evidence-requirements-svc: 422 when missing, 503 when it cannot be asked). An action
+        that is already EXECUTED is refused with 409.
+      x-required-action: CORPORATE_ACTION_EXECUTE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExecuteCorporateAction'}
+      responses:
+        '200':
+          description: Executed, with the new row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CorporateAction'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  # ---------------------------------------------------------------- LEG-01 corporate records
+  /v1/corporate-records:
+    post:
+      tags: [LEG-01 corporate-record]
+      operationId: createCorporateRecord
+      summary: Create a record in DRAFT
+      description: |
+        The cited document is checked against document-vault-svc before the record exists: a
+        digest the vault contradicts, or a version it does not hold, is refused with 422
+        (document_check MISMATCH or NOT_FOUND). A check that could not be made does not stop the
+        record; it is recorded as NOT_CHECKED with its reason. A certificate needs
+        parent_record_id naming a record of the same entity (404 otherwise).
+      x-required-action: CORPORATE_RECORD_CREATE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateCorporateRecord'}
+      responses:
+        '201':
+          description: Created, row_version 1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CorporateRecord'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422':
+          description: Resolution not passed or not of this entity, or the vault contradicts the document
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - {$ref: '#/components/schemas/Error'}
+                  - {$ref: '#/components/schemas/DocumentContradicted'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [LEG-01 corporate-record]
+      operationId: listCorporateRecordBook
+      summary: List the record book of an entity
+      x-required-action: CORPORATE_RECORD_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: record_type, in: query, schema: {$ref: '#/components/schemas/RecordType'}}
+        - {name: series_key, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/RecordStatus'}}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Offset'}
+      responses:
+        '200':
+          description: Records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  records: {type: array, items: {$ref: '#/components/schemas/CorporateRecord'}}
+                  count: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/corporate-records/as-of:
+    get:
+      tags: [LEG-01 corporate-record]
+      operationId: getCorporateRecordsAsOf
+      summary: Reconstruct the record book on a date
+      description: basis=effective (default) reconstructs by legal effective dates; basis=recorded by when the book was updated.
+      x-required-action: CORPORATE_RECORD_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: as_of, in: query, description: 'YYYY-MM-DD, default today (UTC)', schema: {type: string, format: date}}
+        - {name: basis, in: query, schema: {type: string, enum: [effective, recorded], default: effective}}
+        - {name: record_type, in: query, schema: {$ref: '#/components/schemas/RecordType'}}
+        - {name: series_key, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: Records in force on the date
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  legal_entity_id: {type: string}
+                  as_of: {type: string, format: date}
+                  basis: {type: string, enum: [effective, recorded]}
+                  records: {type: array, items: {$ref: '#/components/schemas/CorporateRecord'}}
+                  count: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/corporate-records/{id}:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-01 corporate-record]
+      operationId: getCorporateRecord
+      summary: Get a record with its events, filings and checks
+      x-required-action: CORPORATE_RECORD_READ
+      responses:
+        '200':
+          description: The record and its history
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CorporateRecordDetail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/corporate-records/{id}/filings:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-01 corporate-record]
+      operationId: listCorporateRecordFilings
+      summary: Filing history of a record, oldest first
+      x-required-action: CORPORATE_RECORD_READ
+      responses:
+        '200':
+          description: Filings. registry_adapter is always NOT_CONNECTED
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  record_id: {type: string}
+                  filings: {type: array, items: {$ref: '#/components/schemas/RecordFiling'}}
+                  count: {type: integer}
+                  registry_adapter: {$ref: '#/components/schemas/NotConnected'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/corporate-records/{id}/verify-digest:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-01 corporate-record]
+      operationId: verifyCorporateRecordDigest
+      summary: Compare a digest with the stored one and the vault's content hash
+      description: Never reads the document. The vault comparison is live and is not recorded.
+      x-required-action: CORPORATE_RECORD_READ
+      parameters:
+        - {name: digest, in: query, required: true, description: SHA-256 hex computed by the caller, schema: {type: string}}
+      responses:
+        '200':
+          description: Comparison result
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DigestCheck'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/corporate-records/{id}/approve:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-01 corporate-record]
+      operationId: approveCorporateRecord
+      summary: Approve a DRAFT record (maker-checker)
+      description: The maker cannot approve their own record (403).
+      x-required-action: CORPORATE_RECORD_APPROVE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersionOnly'}
+      responses:
+        '200': {$ref: '#/components/responses/RecordOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/corporate-records/{id}/file:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-01 corporate-record]
+      operationId: recordCorporateRecordFiling
+      summary: Record an attempt to file the record with the registry
+      description: Only for records marked filing_required, in status APPROVED or REJECTED; the record moves to FILED. A timeout is a PENDING attempt, not a failure.
+      x-required-action: CORPORATE_RECORD_FILE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FileRecord'}
+      responses:
+        '201':
+          description: The submission, recorded as a receipt (not verified with the registry)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecordFiling'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/corporate-records/{id}/acknowledge:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-01 corporate-record]
+      operationId: linkCorporateRecordAcknowledgement
+      summary: Record the registry's answer to the latest submission
+      description: The record must be FILED. Acceptance moves it to ACCEPTED and rejection to REJECTED; neither sets the legal effective date.
+      x-required-action: CORPORATE_RECORD_FILE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AcknowledgeRecord'}
+      responses:
+        '201':
+          description: The acknowledgement, linked to the submission it answers
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecordFiling'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/corporate-records/{id}/effective:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-01 corporate-record]
+      operationId: makeCorporateRecordEffective
+      summary: Put a ready record in force from a date
+      description: |
+        Ready means APPROVED (no filing needed) or ACCEPTED (filing needed). For a
+        constitutional or registry-particulars record the maker may not put it in force (403),
+        and only one record of a series can be in force (409; supersede instead).
+      x-required-action: CORPORATE_RECORD_EFFECT
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MakeEffective'}
+      responses:
+        '200': {$ref: '#/components/responses/RecordOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/corporate-records/{id}/supersede:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-01 corporate-record]
+      operationId: supersedeCorporateRecord
+      summary: Replace an in-force record with a ready successor of the same series
+      description: |
+        Asks retention-registry-svc whether a legal hold covers the entity's corporate records
+        and records the answer; an active hold refuses the step (409 with legal_hold BLOCKED).
+        When the registry cannot be asked the step goes ahead and the record shows legal_hold
+        NOT_CHECKED with the reason. expected_version applies to the record in the path (the
+        predecessor), not to the successor.
+      x-required-action: CORPORATE_RECORD_EFFECT
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SupersedeRecord'}
+      responses:
+        '200': {$ref: '#/components/responses/RecordOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrLegalHold'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/corporate-records/{id}/withdraw:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-01 corporate-record]
+      operationId: withdrawCorporateRecord
+      summary: Withdraw a record that never took effect
+      description: Allowed from DRAFT, APPROVED, REJECTED and ACCEPTED. Subject to the legal-hold gate described on supersede.
+      x-required-action: CORPORATE_RECORD_WITHDRAW
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WithdrawRecord'}
+      responses:
+        '200': {$ref: '#/components/responses/RecordOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrLegalHold'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/corporate-records/{id}/archive:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-01 corporate-record]
+      operationId: archiveCorporateRecord
+      summary: Shelve a SUPERSEDED or WITHDRAWN record
+      description: Nothing is deleted. Subject to the legal-hold gate described on supersede.
+      x-required-action: CORPORATE_RECORD_WITHDRAW
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersionOnly'}
+      responses:
+        '200': {$ref: '#/components/responses/RecordOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrLegalHold'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  # ---------------------------------------------------------------- LEG-02 officer register
+  /v1/officers:
+    post:
+      tags: [LEG-02 officer-register]
+      operationId: proposeOfficerAppointment
+      summary: Propose an appointment
+      description: Records a statutory office relationship only; it never creates an IAM role.
+      x-required-action: OFFICER_APPOINTMENT_PROPOSE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProposeAppointment'}
+      responses:
+        '201':
+          description: Created, PROPOSED, row_version 1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OfficerAppointment'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [LEG-02 officer-register]
+      operationId: listOfficers
+      summary: List appointments, or who held office on a date
+      description: With as_of the response is the held-as-of shape (by tenure, not by today's status) and person_id, status, limit and offset are ignored.
+      x-required-action: OFFICER_REGISTER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: as_of, in: query, schema: {type: string, format: date}}
+        - {name: office_category, in: query, schema: {$ref: '#/components/schemas/OfficeCategory'}}
+        - {name: person_id, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/OfficerStatus'}}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Offset'}
+      responses:
+        '200':
+          description: Appointments
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  as_of: {type: string, format: date, description: only when as_of was given}
+                  officers: {type: array, items: {$ref: '#/components/schemas/OfficerAppointment'}}
+                  count: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/officers/{id}:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-02 officer-register]
+      operationId: getOfficerAppointment
+      summary: Get an appointment
+      x-required-action: OFFICER_REGISTER_READ
+      responses:
+        '200':
+          description: The appointment, with row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OfficerAppointment'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/officers/{id}/evidence:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-02 officer-register]
+      operationId: getOfficerAppointmentEvidence
+      summary: The appointment with its events and filing receipts
+      x-required-action: OFFICER_REGISTER_READ
+      responses:
+        '200':
+          description: Evidence. registry_adapter is always NOT_CONNECTED
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AppointmentEvidence'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/officers/{id}/approve:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-02 officer-register]
+      operationId: approveOfficerAppointment
+      summary: Approve a PROPOSED appointment (maker-checker)
+      description: |
+        The proposer cannot approve (403). The governance basis, supplied now or already on the
+        record, must be a PASSED resolution of the entity; a director appointment cannot be
+        approved without one (422).
+      x-required-action: OFFICER_APPOINTMENT_APPROVE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ApproveAppointment'}
+      responses:
+        '200': {$ref: '#/components/responses/OfficerOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/officers/{id}/appoint:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-02 officer-register]
+      operationId: recordOfficerAppointment
+      summary: Record an APPROVED appointment as made
+      description: Needs the officer's consent reference. The same person cannot hold the same office in the entity for overlapping periods (409).
+      x-required-action: OFFICER_APPOINTMENT_RECORD
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordAppointment'}
+      responses:
+        '200': {$ref: '#/components/responses/OfficerOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/officers/{id}/resign:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-02 officer-register]
+      operationId: recordOfficerResignation
+      summary: Record a resignation of an APPOINTED officer
+      description: resigned_on must fall within the term (422 otherwise). The tenure stays; only the end date and its basis are added.
+      x-required-action: OFFICER_RESIGNATION_RECORD
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordResignation'}
+      responses:
+        '200': {$ref: '#/components/responses/OfficerOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/officers/{id}/remove:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-02 officer-register]
+      operationId: removeOfficer
+      summary: Record the removal of an APPOINTED officer
+      description: The resolution_id must be a PASSED resolution of the entity (422 / 503 from board-resolutions-svc). removed_on must fall within the term (422).
+      x-required-action: OFFICER_REMOVE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RemoveOfficer'}
+      responses:
+        '200': {$ref: '#/components/responses/OfficerOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/officers/{id}/filings:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-02 officer-register]
+      operationId: recordOfficerFiling
+      summary: Record a registry receipt for an appointment or cessation
+      description: Never changes the office's status or dates. The appointment itself is not modified, but expected_version is still compared with its row_version.
+      x-required-action: OFFICER_FILING_RECORD
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordOfficerFiling'}
+      responses:
+        '201':
+          description: The receipt (not verified with a registry)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OfficerFiling'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/board:
+    get:
+      tags: [LEG-02 officer-register]
+      operationId: listBoardAsOf
+      summary: The directors who held office on a date
+      x-required-action: OFFICER_REGISTER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: as_of, in: query, description: 'YYYY-MM-DD, default today (UTC)', schema: {type: string, format: date}}
+      responses:
+        '200':
+          description: Directors
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  legal_entity_id: {type: string}
+                  as_of: {type: string, format: date}
+                  directors: {type: array, items: {$ref: '#/components/schemas/OfficerAppointment'}}
+                  count: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/officer-lead-profiles:
+    post:
+      tags: [LEG-02 officer-register]
+      operationId: setOfficerLeadProfile
+      summary: Set the term-notice lead of an entity (appends the next version)
+      description: Tenant policy per legal entity. Until a profile is set no early term-ending notice is sent.
+      x-required-action: OFFICER_APPOINTMENT_RECORD
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SetOfficerLead'}
+      responses:
+        '201':
+          description: The new version of the profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OfficerLeadProfile'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [LEG-02 officer-register]
+      operationId: listOfficerLeadProfiles
+      summary: The current profile of an entity, or every version
+      x-required-action: OFFICER_REGISTER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: history, in: query, description: 'true returns every version', schema: {type: boolean, default: false}}
+      responses:
+        '200':
+          description: Profiles. With none set, lead is NOT_CONFIGURED and a note says no notice is sent
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  profiles: {type: array, items: {$ref: '#/components/schemas/OfficerLeadProfile'}}
+                  count: {type: integer}
+                  lead: {type: string, enum: [NOT_CONFIGURED], description: only when no profile is set}
+                  note: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  # ---------------------------------------------------------------- LEG-03 share register
+  /v1/share-classes:
+    post:
+      tags: [LEG-03 share-register]
+      operationId: createShareClass
+      summary: Create a share class
+      description: authorized_quantity is the constitutional authority to issue and must be greater than zero.
+      x-required-action: SHARE_CLASS_CREATE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateShareClass'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareClass'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listShareClasses
+      summary: List the share classes of an entity
+      x-required-action: SHARE_REGISTER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: Classes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  classes: {type: array, items: {$ref: '#/components/schemas/ShareClass'}}
+                  total: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-classes/{id}:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-03 share-register]
+      operationId: getShareClass
+      summary: Get a share class
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: The class
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareClass'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions:
+    post:
+      tags: [LEG-03 share-register]
+      operationId: proposeShareTransaction
+      summary: Propose an ISSUE, TRANSFER or CANCEL
+      description: |
+        An issue needs to_holder_id and a resolution_id, a transfer needs distinct holders and an
+        instrument_ref, a cancellation needs from_holder_id and a resolution_id. A resolution_id
+        must be a PASSED resolution of the entity (422 / 503 from board-resolutions-svc).
+      x-required-action: SHARE_TRANSACTION_PROPOSE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProposeShareTransaction'}
+      responses:
+        '201':
+          description: Created, PROPOSED, row_version 1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareTransaction'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listShareTransactions
+      summary: List share transactions of an entity
+      x-required-action: SHARE_REGISTER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: share_class_id, in: query, schema: {type: string}}
+        - {name: holder_id, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/ShareTxnStatus'}}
+        - {name: txn_type, in: query, schema: {$ref: '#/components/schemas/ShareTxnType'}}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Offset'}
+      responses:
+        '200':
+          description: Transactions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transactions: {type: array, items: {$ref: '#/components/schemas/ShareTransaction'}}
+                  count: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions/{id}:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-03 share-register]
+      operationId: getShareTransaction
+      summary: Get a share transaction
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: The transaction, with row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareTransaction'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions/{id}/approve:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 share-register]
+      operationId: approveShareTransaction
+      summary: Approve a PROPOSED transaction (maker-checker)
+      description: The proposer cannot approve (403).
+      x-required-action: SHARE_TRANSACTION_APPROVE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersionOnly'}
+      responses:
+        '200': {$ref: '#/components/responses/ShareTxnOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions/{id}/effect:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 share-register]
+      operationId: effectShareTransaction
+      summary: Take an APPROVED transaction (or reversal) into effect
+      description: |
+        The share class is locked and the whole ledger is replayed with the change applied, so no
+        holder can go negative on any date and issued capital cannot pass the authorised quantity
+        (422). A reversal that takes effect supersedes the original. Certified snapshots the
+        change makes out of date are announced (ownership_snapshot.invalidated) in the same
+        transaction.
+      x-required-action: SHARE_TRANSACTION_EFFECT
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody: {$ref: '#/components/requestBodies/ExpectedVersionOnly'}
+      responses:
+        '200': {$ref: '#/components/responses/ShareTxnOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions/{id}/register:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 share-register]
+      operationId: registerShareTransaction
+      summary: Record the register entry or certificate reference of an EFFECTIVE transaction
+      x-required-action: SHARE_TRANSACTION_REGISTER
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RegisterShareTransaction'}
+      responses:
+        '200': {$ref: '#/components/responses/ShareTxnOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions/{id}/reverse:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 share-register]
+      operationId: reverseShareTransaction
+      summary: File a reversal of an EFFECTIVE or REGISTERED transaction
+      description: |
+        A correction is a new PROPOSED transaction that supersedes the original once approved and
+        effective; the original is not touched until then. expected_version is compared with the
+        original's row_version. 409 when the original is not effective or was already reversed.
+      x-required-action: SHARE_TRANSACTION_PROPOSE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReverseShareTransaction'}
+      responses:
+        '201':
+          description: The reversal, PROPOSED, row_version 1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareTransaction'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/cap-table:
+    get:
+      tags: [LEG-03 share-register]
+      operationId: getCapTable
+      summary: The cap table of an entity as of a date, derived from the ledger
+      x-required-action: SHARE_REGISTER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: as_of, in: query, description: 'YYYY-MM-DD, default today (UTC)', schema: {type: string, format: date}}
+      responses:
+        '200':
+          description: Cap table. holder_identity is UNVERIFIED
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CapTable'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/holders/{holder_id}/position:
+    parameters:
+      - {name: holder_id, in: path, required: true, schema: {type: string}}
+    get:
+      tags: [LEG-03 share-register]
+      operationId: getHolderPosition
+      summary: One holder's position in each class as of a date
+      x-required-action: SHARE_REGISTER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: as_of, in: query, description: 'YYYY-MM-DD, default today (UTC)', schema: {type: string, format: date}}
+      responses:
+        '200':
+          description: Positions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  holder_id: {type: string}
+                  legal_entity_id: {type: string}
+                  as_of: {type: string, format: date}
+                  positions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        share_class_id: {type: string}
+                        class_code: {type: string}
+                        quantity: {type: integer, format: int64}
+                        percent: {type: number}
+                  holder_identity: {$ref: '#/components/schemas/Unverified'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ownership-snapshots:
+    post:
+      tags: [LEG-03 share-register]
+      operationId: certifySnapshot
+      summary: Certify the cap table of an entity on a date
+      description: Refused (422) when issued capital and the sum of holder positions disagree. A certified snapshot is immutable.
+      x-required-action: OWNERSHIP_SNAPSHOT_CERTIFY
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CertifySnapshot'}
+      responses:
+        '201':
+          description: Certified
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OwnershipSnapshot'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listSnapshots
+      summary: List certified snapshots of an entity
+      x-required-action: SHARE_REGISTER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: Snapshots, each with current and drift derived at read time
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  snapshots: {type: array, items: {$ref: '#/components/schemas/OwnershipSnapshot'}}
+                  total: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ownership-snapshots/{id}:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-03 share-register]
+      operationId: getSnapshot
+      summary: Get a certified snapshot
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: The snapshot
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OwnershipSnapshot'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  # ---------------------------------------------------------------- LEG-03 beneficial owners
+  /v1/beneficial-owners:
+    post:
+      tags: [LEG-03 beneficial-owners]
+      operationId: declareBeneficialOwner
+      summary: Declare a beneficial owner
+      description: A SHARES declaration must state ownership_percentage. No sanctions screening is connected.
+      x-required-action: BENEFICIAL_OWNER_DECLARE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeclareBeneficialOwner'}
+      responses:
+        '201':
+          description: Declared, status DECLARED, row_version 1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BeneficialOwner'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [LEG-03 beneficial-owners]
+      operationId: listBeneficialOwners
+      summary: List the declarations of an entity
+      x-required-action: BENEFICIAL_OWNER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/BeneficialOwnerStatus'}}
+      responses:
+        '200':
+          description: Declarations. sanctions_screening is NOT_CONNECTED
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  beneficial_owners: {type: array, items: {$ref: '#/components/schemas/BeneficialOwner'}}
+                  total: {type: integer}
+                  sanctions_screening: {$ref: '#/components/schemas/NotConnected'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/beneficial-owners/review:
+    get:
+      tags: [LEG-03 beneficial-owners]
+      operationId: reviewBeneficialOwners
+      summary: Compare the declarations with the cap table
+      description: threshold_percent defaults to 25 and is a parameter, not a legal conclusion; the applicable threshold depends on the jurisdiction.
+      x-required-action: BENEFICIAL_OWNER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: as_of, in: query, description: 'YYYY-MM-DD, default today (UTC)', schema: {type: string, format: date}}
+        - {name: threshold_percent, in: query, description: 'Greater than 0 and at most 100', schema: {type: number, default: 25}}
+      responses:
+        '200':
+          description: Findings. chain_tracing is NOT_PERFORMED and sanctions_screening NOT_CONNECTED
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BeneficialOwnerReview'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/beneficial-owners/{id}:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-03 beneficial-owners]
+      operationId: getBeneficialOwner
+      summary: Get a declaration
+      x-required-action: BENEFICIAL_OWNER_READ
+      responses:
+        '200':
+          description: The declaration, with row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BeneficialOwner'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/beneficial-owners/{id}/confirm:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 beneficial-owners]
+      operationId: confirmBeneficialOwner
+      summary: Confirm a DECLARED declaration with evidence
+      description: Needs an evidence_ref (400) and a principal other than the declarer (403).
+      x-required-action: BENEFICIAL_OWNER_CONFIRM
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConfirmBeneficialOwner'}
+      responses:
+        '200': {$ref: '#/components/responses/BeneficialOwnerOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/beneficial-owners/{id}/cease:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 beneficial-owners]
+      operationId: ceaseBeneficialOwner
+      summary: Cease a DECLARED or CONFIRMED declaration
+      description: A ceased declaration is final; declare again if the facts change.
+      x-required-action: BENEFICIAL_OWNER_CEASE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CeaseBeneficialOwner'}
+      responses:
+        '200': {$ref: '#/components/responses/BeneficialOwnerOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  # ---------------------------------------------------------------- outbox admin
+  /v1/admin/outbox/parked:
+    get:
+      tags: [outbox-admin]
+      operationId: listParkedOutboxEvents
+      summary: Parked outbox events of an entity, oldest first
+      description: An event is parked after 10 failed deliveries; the relay then stops polling it.
+      x-required-action: OUTBOX_PARKED_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Offset'}
+      responses:
+        '200':
+          description: Parked events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  parked: {type: array, items: {$ref: '#/components/schemas/ParkedOutboxEvent'}}
+                  count: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/admin/outbox/{outbox_event_id}/requeue:
+    parameters:
+      - {name: outbox_event_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      tags: [outbox-admin]
+      operationId: requeueOutboxEvent
+      summary: Put a parked event back in the relay's queue
+      description: Authorized against the event's own legal entity. The requeue is recorded append-only with its reason.
+      x-required-action: OUTBOX_EVENT_REQUEUE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RequeueOutboxEvent'}
+      responses:
+        '200':
+          description: The recorded requeue
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRequeue'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+components:
+  securitySchemes:
+    gatewayIdentity:
+      type: apiKey
+      in: header
+      name: X-Tenant-Id
+      description: |
+        The gateway sets X-Tenant-Id and X-Principal-Id from the verified identity envelope.
+        Writes also need Idempotency-Key. X-Correlation-ID is propagated when present.
+  parameters:
+    ID:
+      name: id
+      in: path
+      required: true
+      schema: {type: string}
+    Limit:
+      name: limit
+      in: query
+      description: Page size, 1 to 200 (default 50)
+      schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+    Offset:
+      name: offset
+      in: query
+      schema: {type: integer, minimum: 0, default: 0}
+    ExpectedVersionHeader:
+      name: X-Expected-Version
+      in: header
+      required: false
+      description: |
+        Optional optimistic concurrency. Integer >= 1, compared with the aggregate's row_version
+        under the row lock. Equivalent to `expected_version` in the body; when both are sent
+        they must be equal. Mismatch: 409 version_conflict. Malformed: 400.
+      schema: {type: integer, minimum: 1}
+  requestBodies:
+    ExpectedVersionOnly:
+      required: false
+      description: No body is needed; the optional expected_version may be sent as a body or as X-Expected-Version
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ExpectedVersionBody'}
+  responses:
+    BadRequest:
+      description: Malformed or invalid request, including a malformed expected_version
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthorized:
+      description: X-Principal-Id is missing
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Forbidden:
+      description: Not authorized for the action on the entity, or a segregation-of-duties refusal (the maker may not approve their own submission)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NotFound:
+      description: No such record in this tenant
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Conflict:
+      description: The record is not in a status that allows the step, a uniqueness or overlap rule refused it, or version_conflict
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - {$ref: '#/components/schemas/Error'}
+              - {$ref: '#/components/schemas/VersionConflict'}
+    ConflictOrLegalHold:
+      description: Wrong status, version_conflict, or an active legal hold covers the entity's corporate records (legal_hold BLOCKED)
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - {$ref: '#/components/schemas/Error'}
+              - {$ref: '#/components/schemas/VersionConflict'}
+              - {$ref: '#/components/schemas/LegalHoldBlocked'}
+    Unprocessable:
+      description: The input is understood but refused (a resolution that is not PASSED or not of this entity, missing evidence, a register invariant, a date outside the term)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    InternalError:
+      description: Unexpected failure; the detail is logged, not shown
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unavailable:
+      description: authorization-svc, board-resolutions-svc or evidence-requirements-svc could not be asked; the service fails closed
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    RecordOK:
+      description: The record after the step, with the new row_version
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/CorporateRecord'}
+    OfficerOK:
+      description: The appointment after the step, with the new row_version
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/OfficerAppointment'}
+    ShareTxnOK:
+      description: The transaction after the step, with the new row_version
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ShareTransaction'}
+    BeneficialOwnerOK:
+      description: The declaration after the step, with the new row_version
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/BeneficialOwner'}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+    VersionConflict:
+      type: object
+      description: The expected_version sent is not the aggregate's current row_version. Nothing was changed; re-read and retry.
+      required: [error, code, row_version]
+      properties:
+        error: {type: string, enum: [version_conflict]}
+        code: {type: string, enum: [version_conflict]}
+        row_version: {type: integer, format: int64, minimum: 1, description: The current row_version}
+        expected_version: {type: integer, format: int64, description: The value the caller sent}
+    LegalHoldBlocked:
+      type: object
+      required: [error, legal_hold]
+      properties:
+        error: {type: string}
+        legal_hold: {$ref: '#/components/schemas/LegalHoldResult'}
+        legal_hold_id: {type: string}
+        authority: {type: string}
+    DocumentContradicted:
+      type: object
+      required: [error, document_check]
+      properties:
+        error: {type: string}
+        document_check: {type: string, enum: [MISMATCH, NOT_FOUND]}
+        detail: {type: object, additionalProperties: true}
+    ExpectedVersionBody:
+      type: object
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ExpectedVersion:
+      type: integer
+      format: int64
+      minimum: 1
+      description: Optional. The row_version the caller last read; see the service description
+    Unverified:
+      type: string
+      enum: [UNVERIFIED]
+      description: Identity belongs to ORG-03 and is not verified by this service
+    NotConnected:
+      type: string
+      enum: [NOT_CONNECTED]
+      description: No such integration exists
+    CheckResult:
+      type: string
+      enum: [VERIFIED, MISMATCH, NOT_FOUND, NOT_CHECKED]
+      description: The latest document-vault-svc answer; NOT_CHECKED until a check has been made, with document_check_reason
+    LegalHoldResult:
+      type: string
+      enum: [CLEAR, BLOCKED, NOT_CHECKED]
+      description: The latest retention-registry-svc answer; NOT_CHECKED until it could be asked, with legal_hold_reason
+
+    ActionType:
+      type: string
+      enum: [MERGER, ACQUISITION, SHARE_ISSUANCE, SHARE_BUYBACK, RESTRUCTURE, DIVIDEND_DECLARATION, NAME_CHANGE]
+    ActionStatus:
+      type: string
+      enum: [PROPOSED, BOARD_APPROVED, EXECUTED, CANCELLED]
+    CorporateAction:
+      type: object
+      required: [action_id, tenant_id, legal_entity_id, title, action_type, effective_date, status, effective_from, created_by, created_at, updated_at, row_version]
+      properties:
+        action_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        title: {type: string}
+        action_type: {$ref: '#/components/schemas/ActionType'}
+        description: {type: string}
+        resolution_id: {type: string}
+        effective_date: {type: string, format: date}
+        status: {$ref: '#/components/schemas/ActionStatus'}
+        valuation_amount: {type: number}
+        currency: {type: string}
+        executed_at: {type: string, format: date-time}
+        executed_by: {type: string}
+        document_vault_id: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: string, format: date}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        row_version: {type: integer, format: int64, minimum: 1}
+    CreateCorporateAction:
+      type: object
+      required: [legal_entity_id, title, action_type, effective_date]
+      properties:
+        legal_entity_id: {type: string}
+        title: {type: string}
+        action_type: {$ref: '#/components/schemas/ActionType'}
+        description: {type: string}
+        resolution_id: {type: string}
+        effective_date: {type: string, format: date}
+        valuation_amount: {type: number}
+        currency: {type: string}
+        effective_from: {type: string, format: date, description: Defaults to effective_date}
+        created_by: {type: string, description: Must equal X-Principal-Id when present}
+    UpdateCorporateAction:
+      type: object
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        title: {type: string}
+        action_type: {$ref: '#/components/schemas/ActionType'}
+        description: {type: string}
+        resolution_id: {type: string}
+        effective_date: {type: string, format: date}
+        valuation_amount: {type: number}
+        currency: {type: string}
+        effective_to: {type: string, format: date}
+    ExecuteCorporateAction:
+      type: object
+      required: [executed_by]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        executed_by: {type: string}
+        document_vault_id: {type: string}
+
+    RecordType:
+      type: string
+      enum: [REGISTRY_PARTICULARS, CONSTITUTIONAL_DOCUMENT, CERTIFICATE, FILING_ARTIFACT, RECORD_BOOK_ENTRY]
+    RecordStatus:
+      type: string
+      enum: [DRAFT, APPROVED, FILED, ACCEPTED, REJECTED, EFFECTIVE, SUPERSEDED, WITHDRAWN, ARCHIVED]
+    CorporateRecord:
+      type: object
+      required: [record_id, tenant_id, legal_entity_id, record_type, series_key, title, document_ref, filing_required, status, created_by, created_at, updated_at, row_version, entity_identity, document_check, legal_hold]
+      properties:
+        record_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        record_type: {$ref: '#/components/schemas/RecordType'}
+        series_key: {type: string}
+        title: {type: string}
+        particulars: {type: object, additionalProperties: {type: string}, description: 'REGISTRY_PARTICULARS only: registered_name, registration_number, incorporation_date, registered_address, fiscal_year_end, share_capital_ref'}
+        document_ref: {type: string}
+        digest_sha256: {type: string}
+        parent_record_id: {type: string}
+        resolution_id: {type: string}
+        filing_required: {type: boolean}
+        status: {$ref: '#/components/schemas/RecordStatus'}
+        effective_from: {type: string, format: date}
+        effective_to: {type: string, format: date}
+        supersedes_record_id: {type: string}
+        superseded_by_record_id: {type: string}
+        withdrawn_reason: {type: string}
+        created_by: {type: string}
+        approved_by: {type: string}
+        approved_at: {type: string, format: date-time}
+        effective_recorded_at: {type: string, format: date-time}
+        superseded_recorded_at: {type: string, format: date-time}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        row_version: {type: integer, format: int64, minimum: 1}
+        entity_identity: {$ref: '#/components/schemas/Unverified'}
+        document_check: {$ref: '#/components/schemas/CheckResult'}
+        document_check_reason: {type: string, description: 'Why NOT_CHECKED, e.g. NOT_CONFIGURED, UNAVAILABLE, ACCESS_DENIED, NOT_A_VAULT_REFERENCE, NO_DIGEST_TO_COMPARE, VERSION_NOT_COMMITTED, REGISTRY_REFUSED'}
+        document_checked_at: {type: string, format: date-time}
+        legal_hold: {$ref: '#/components/schemas/LegalHoldResult'}
+        legal_hold_reason: {type: string}
+        legal_hold_checked_at: {type: string, format: date-time}
+    CreateCorporateRecord:
+      type: object
+      required: [legal_entity_id, record_type, title, document_ref]
+      properties:
+        legal_entity_id: {type: string}
+        record_type: {$ref: '#/components/schemas/RecordType'}
+        series_key: {type: string, description: Required for CONSTITUTIONAL_DOCUMENT; fixed for REGISTRY_PARTICULARS; defaults to the record id otherwise}
+        title: {type: string, maxLength: 200}
+        particulars: {type: object, additionalProperties: {type: string}, description: Only for REGISTRY_PARTICULARS; registered_name and registration_number are required}
+        document_ref: {type: string, description: The evidence the record cites, for example a document-vault version}
+        digest_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        parent_record_id: {type: string, description: Required for CERTIFICATE}
+        resolution_id: {type: string}
+        filing_required: {type: boolean}
+    CorporateRecordDetail:
+      type: object
+      properties:
+        record: {$ref: '#/components/schemas/CorporateRecord'}
+        events: {type: array, items: {$ref: '#/components/schemas/RecordEvent'}}
+        filings: {type: array, items: {$ref: '#/components/schemas/RecordFiling'}}
+        checks: {type: array, items: {$ref: '#/components/schemas/RecordCheck'}}
+        registry_adapter: {$ref: '#/components/schemas/NotConnected'}
+    RecordEvent:
+      type: object
+      properties:
+        event_id: {type: string}
+        record_id: {type: string}
+        event_type: {type: string}
+        actor_id: {type: string}
+        detail: {type: object, additionalProperties: true}
+        occurred_at: {type: string, format: date-time}
+    RecordFiling:
+      type: object
+      properties:
+        filing_id: {type: string}
+        record_id: {type: string}
+        kind: {type: string, enum: [SUBMISSION, ACKNOWLEDGEMENT]}
+        outcome: {type: string, enum: [SUBMITTED, PENDING, ACCEPTED, REJECTED]}
+        registry_ref: {type: string}
+        occurred_on: {type: string, format: date}
+        reason: {type: string}
+        answers_filing_id: {type: string}
+        recorded_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+    RecordCheck:
+      type: object
+      properties:
+        check_id: {type: string}
+        record_id: {type: string}
+        check_kind: {type: string, enum: [DOCUMENT, LEGAL_HOLD]}
+        result: {type: string, enum: [VERIFIED, MISMATCH, NOT_FOUND, CLEAR, BLOCKED, NOT_CHECKED]}
+        reason: {type: string}
+        detail: {type: object, additionalProperties: true}
+        trigger_action: {type: string, enum: [CREATE, WITHDRAW, ARCHIVE, SUPERSEDE]}
+        checked_by: {type: string}
+        checked_at: {type: string, format: date-time}
+    DigestCheck:
+      type: object
+      properties:
+        record_id: {type: string}
+        result: {type: string, enum: [MATCH, MISMATCH, NO_DIGEST_STORED]}
+        document_check: {$ref: '#/components/schemas/CheckResult'}
+        document_check_reason: {type: string}
+        vault_content_hash: {type: string}
+        stored_digest: {type: string}
+        supplied_digest: {type: string}
+    FileRecord:
+      type: object
+      required: [submitted_on]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        outcome: {type: string, enum: [SUBMITTED, PENDING], default: SUBMITTED}
+        registry_ref: {type: string}
+        submitted_on: {type: string, format: date}
+        reason: {type: string, description: Required for PENDING}
+    AcknowledgeRecord:
+      type: object
+      required: [outcome, registry_ref, decided_on]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        outcome: {type: string, enum: [ACCEPTED, REJECTED]}
+        registry_ref: {type: string}
+        decided_on: {type: string, format: date}
+        reason: {type: string, description: Required for REJECTED}
+    MakeEffective:
+      type: object
+      required: [effective_from]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        effective_from: {type: string, format: date}
+    SupersedeRecord:
+      type: object
+      required: [successor_record_id, effective_from]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        successor_record_id: {type: string}
+        effective_from: {type: string, format: date, description: Must be after the predecessor's effective_from; the predecessor ends the day before}
+    WithdrawRecord:
+      type: object
+      required: [reason]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        reason: {type: string}
+
+    OfficeCategory:
+      type: string
+      enum: [DIRECTOR, OFFICER]
+    OfficerStatus:
+      type: string
+      enum: [PROPOSED, APPROVED, APPOINTED, RESIGNED, REMOVED]
+    OfficerAppointment:
+      type: object
+      required: [appointment_id, tenant_id, legal_entity_id, person_id, office_category, office_title, status, effective_status, term_start, created_by, created_at, updated_at, row_version, person_identity, eligibility]
+      properties:
+        appointment_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        person_id: {type: string}
+        office_category: {$ref: '#/components/schemas/OfficeCategory'}
+        office_title: {type: string}
+        status: {$ref: '#/components/schemas/OfficerStatus'}
+        effective_status: {type: string, description: 'Derived at read time from the dates: PROPOSED, APPROVED, APPOINTED (not started), ACTIVE, RESIGNED, REMOVED or EXPIRED'}
+        term_start: {type: string, format: date}
+        term_end: {type: string, format: date}
+        resolution_id: {type: string}
+        consent_ref: {type: string}
+        ended_on: {type: string, format: date}
+        end_basis: {type: string, enum: [RESIGNATION, REMOVAL]}
+        end_reason: {type: string}
+        end_resolution_id: {type: string}
+        end_evidence_ref: {type: string}
+        created_by: {type: string}
+        approved_by: {type: string}
+        appointed_by: {type: string}
+        ended_by: {type: string}
+        person_identity: {$ref: '#/components/schemas/Unverified'}
+        eligibility: {type: string, enum: [NOT_CHECKED], description: No eligibility check is made}
+        approved_at: {type: string, format: date-time}
+        appointed_at: {type: string, format: date-time}
+        ended_recorded_at: {type: string, format: date-time}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        row_version: {type: integer, format: int64, minimum: 1}
+    ProposeAppointment:
+      type: object
+      required: [legal_entity_id, person_id, office_category, office_title, term_start]
+      properties:
+        legal_entity_id: {type: string}
+        person_id: {type: string}
+        office_category: {$ref: '#/components/schemas/OfficeCategory'}
+        office_title: {type: string, maxLength: 120}
+        term_start: {type: string, format: date}
+        term_end: {type: string, format: date}
+        resolution_id: {type: string}
+    ApproveAppointment:
+      type: object
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        resolution_id: {type: string}
+    RecordAppointment:
+      type: object
+      required: [consent_ref]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        consent_ref: {type: string}
+    RecordResignation:
+      type: object
+      required: [resigned_on, evidence_ref]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        resigned_on: {type: string, format: date}
+        reason: {type: string}
+        evidence_ref: {type: string}
+    RemoveOfficer:
+      type: object
+      required: [removed_on, reason, resolution_id]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        removed_on: {type: string, format: date}
+        reason: {type: string}
+        resolution_id: {type: string}
+    RecordOfficerFiling:
+      type: object
+      required: [filing_type, receipt_ref, filed_on]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        filing_type: {type: string, enum: [APPOINTMENT, CESSATION]}
+        receipt_ref: {type: string}
+        filed_on: {type: string, format: date}
+    OfficerFiling:
+      type: object
+      properties:
+        filing_id: {type: string}
+        appointment_id: {type: string}
+        filing_type: {type: string, enum: [APPOINTMENT, CESSATION]}
+        receipt_ref: {type: string}
+        filed_on: {type: string, format: date}
+        recorded_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+    OfficerEvent:
+      type: object
+      properties:
+        event_id: {type: string}
+        appointment_id: {type: string}
+        event_type: {type: string}
+        actor_id: {type: string}
+        detail: {type: object, additionalProperties: true}
+        occurred_at: {type: string, format: date-time}
+    AppointmentEvidence:
+      type: object
+      properties:
+        appointment: {$ref: '#/components/schemas/OfficerAppointment'}
+        events: {type: array, items: {$ref: '#/components/schemas/OfficerEvent'}}
+        filings: {type: array, items: {$ref: '#/components/schemas/OfficerFiling'}}
+        registry_adapter: {$ref: '#/components/schemas/NotConnected'}
+    SetOfficerLead:
+      type: object
+      required: [legal_entity_id, term_notice_lead_days, reason]
+      properties:
+        legal_entity_id: {type: string}
+        term_notice_lead_days: {type: integer, minimum: 1, maximum: 365}
+        reason: {type: string}
+    OfficerLeadProfile:
+      type: object
+      properties:
+        profile_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        version: {type: integer, description: The profile's own version; not a row_version}
+        term_notice_lead_days: {type: integer}
+        reason: {type: string}
+        set_by: {type: string}
+        set_at: {type: string, format: date-time}
+
+    ShareTxnType:
+      type: string
+      enum: [ISSUE, TRANSFER, CANCEL]
+    ShareTxnStatus:
+      type: string
+      enum: [PROPOSED, APPROVED, EFFECTIVE, REGISTERED, SUPERSEDED]
+    ShareClass:
+      type: object
+      properties:
+        share_class_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        class_code: {type: string}
+        name: {type: string}
+        nominal_value: {type: string, description: Decimal as text}
+        currency: {type: string}
+        authorized_quantity: {type: integer, format: int64}
+        voting_rights: {type: boolean}
+        status: {type: string, enum: [ACTIVE, CLOSED]}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+    CreateShareClass:
+      type: object
+      required: [legal_entity_id, class_code, name, authorized_quantity]
+      properties:
+        legal_entity_id: {type: string}
+        class_code: {type: string}
+        name: {type: string}
+        nominal_value: {type: string}
+        currency: {type: string}
+        authorized_quantity: {type: integer, format: int64, minimum: 1}
+        voting_rights: {type: boolean}
+    ShareTransaction:
+      type: object
+      required: [txn_id, tenant_id, legal_entity_id, share_class_id, txn_type, quantity, effective_date, status, created_by, created_at, updated_at, row_version]
+      properties:
+        txn_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        share_class_id: {type: string}
+        txn_type: {$ref: '#/components/schemas/ShareTxnType'}
+        quantity: {type: integer, format: int64}
+        from_holder_id: {type: string}
+        to_holder_id: {type: string}
+        effective_date: {type: string, format: date}
+        status: {$ref: '#/components/schemas/ShareTxnStatus'}
+        resolution_id: {type: string}
+        consideration_ref: {type: string}
+        instrument_ref: {type: string}
+        reverses_txn_id: {type: string}
+        reversal_reason: {type: string}
+        register_ref: {type: string}
+        created_by: {type: string}
+        approved_by: {type: string}
+        approved_at: {type: string, format: date-time}
+        effected_by: {type: string}
+        effected_at: {type: string, format: date-time}
+        registered_by: {type: string}
+        registered_at: {type: string, format: date-time}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        row_version: {type: integer, format: int64, minimum: 1}
+    ProposeShareTransaction:
+      type: object
+      required: [legal_entity_id, share_class_id, txn_type, quantity, effective_date]
+      properties:
+        legal_entity_id: {type: string}
+        share_class_id: {type: string}
+        txn_type: {$ref: '#/components/schemas/ShareTxnType'}
+        quantity: {type: integer, format: int64, minimum: 1}
+        from_holder_id: {type: string}
+        to_holder_id: {type: string}
+        effective_date: {type: string, format: date}
+        resolution_id: {type: string}
+        consideration_ref: {type: string}
+        instrument_ref: {type: string}
+    RegisterShareTransaction:
+      type: object
+      required: [register_ref]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        register_ref: {type: string}
+    ReverseShareTransaction:
+      type: object
+      required: [reason]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        reason: {type: string}
+    CapTable:
+      type: object
+      properties:
+        legal_entity_id: {type: string}
+        as_of: {type: string, format: date}
+        classes:
+          type: array
+          items:
+            type: object
+            properties:
+              share_class_id: {type: string}
+              class_code: {type: string}
+              name: {type: string}
+              voting_rights: {type: boolean}
+              authorized_quantity: {type: integer, format: int64}
+              issued_quantity: {type: integer, format: int64}
+              holders:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    holder_id: {type: string}
+                    quantity: {type: integer, format: int64}
+                    percent: {type: number}
+              reconciled: {type: boolean}
+        reconciled: {type: boolean}
+        holder_identity: {$ref: '#/components/schemas/Unverified'}
+    CertifySnapshot:
+      type: object
+      required: [legal_entity_id]
+      properties:
+        legal_entity_id: {type: string}
+        as_of: {type: string, format: date, description: Default today (UTC)}
+    OwnershipSnapshot:
+      type: object
+      properties:
+        snapshot_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        as_of: {type: string, format: date}
+        cap_table: {$ref: '#/components/schemas/CapTable'}
+        content_hash: {type: string}
+        certified_by: {type: string}
+        certified_at: {type: string, format: date-time}
+        current: {type: boolean, description: Derived on read; false when the register has since changed for this date}
+        drift: {type: array, items: {type: string}}
+
+    BeneficialOwnerStatus:
+      type: string
+      enum: [DECLARED, CONFIRMED, CEASED]
+    BeneficialOwner:
+      type: object
+      required: [ubo_id, tenant_id, legal_entity_id, owner_type, owner_name, control_type, status, sanctions_screening_status, declared_by, declared_at, row_version]
+      properties:
+        ubo_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        owner_type: {type: string, enum: [PERSON, ENTITY]}
+        owner_name: {type: string}
+        source_holder_id: {type: string}
+        ownership_percentage: {type: number, minimum: 0, maximum: 100}
+        control_type: {type: string, enum: [SHARES, VOTING_RIGHTS, BOARD_APPOINTMENT, OTHER_CONTROL]}
+        basis: {type: string}
+        status: {$ref: '#/components/schemas/BeneficialOwnerStatus'}
+        evidence_ref: {type: string}
+        sanctions_screening_status: {$ref: '#/components/schemas/NotConnected'}
+        declared_by: {type: string}
+        declared_at: {type: string, format: date-time}
+        confirmed_by: {type: string}
+        confirmed_at: {type: string, format: date-time}
+        ceased_by: {type: string}
+        ceased_at: {type: string, format: date-time}
+        ceased_on: {type: string, format: date}
+        cease_reason: {type: string}
+        row_version: {type: integer, format: int64, minimum: 1}
+    DeclareBeneficialOwner:
+      type: object
+      required: [legal_entity_id, owner_type, owner_name, control_type]
+      properties:
+        legal_entity_id: {type: string}
+        owner_type: {type: string, enum: [PERSON, ENTITY]}
+        owner_name: {type: string}
+        source_holder_id: {type: string}
+        ownership_percentage: {type: number, minimum: 0, maximum: 100, description: Required when control_type is SHARES}
+        control_type: {type: string, enum: [SHARES, VOTING_RIGHTS, BOARD_APPOINTMENT, OTHER_CONTROL]}
+        basis: {type: string}
+    ConfirmBeneficialOwner:
+      type: object
+      required: [evidence_ref]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        evidence_ref: {type: string}
+    CeaseBeneficialOwner:
+      type: object
+      required: [ceased_on, reason]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        ceased_on: {type: string, format: date}
+        reason: {type: string}
+    BeneficialOwnerReview:
+      type: object
+      properties:
+        legal_entity_id: {type: string}
+        as_of: {type: string, format: date}
+        threshold_percent: {type: number}
+        findings:
+          type: array
+          items:
+            type: object
+            properties:
+              code: {type: string, enum: [UNDECLARED_OVER_THRESHOLD, PERCENTAGE_MISMATCH, DECLARATION_UNCONFIRMED]}
+              holder_id: {type: string}
+              ubo_id: {type: string}
+              register_percent: {type: number}
+              declared_percent: {type: number}
+              detail: {type: string}
+        chain_tracing: {type: string, enum: [NOT_PERFORMED]}
+        sanctions_screening: {$ref: '#/components/schemas/NotConnected'}
+
+    RequeueOutboxEvent:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+        evidence_ref: {type: string}
+    ParkedOutboxEvent:
+      type: object
+      properties:
+        outbox_event_id: {type: string, format: uuid}
+        aggregate_type: {type: string}
+        aggregate_id: {type: string}
+        event_type: {type: string}
+        legal_entity_id: {type: string}
+        publish_attempts: {type: integer}
+        last_error: {type: [string, 'null']}
+        created_at: {type: string, format: date-time}
+        parked_at: {type: [string, 'null'], format: date-time, description: Null for a row parked before it was recorded; never an invented time}
+        age_seconds: {type: integer, format: int64}
+        requeues: {type: integer}
+    OutboxRequeue:
+      type: object
+      properties:
+        requeue_id: {type: string, format: uuid}
+        outbox_event_id: {type: string, format: uuid}
+        legal_entity_id: {type: string}
+        event_type: {type: string}
+        attempts_before: {type: integer}
+        last_error: {type: [string, 'null']}
+        parked_at: {type: [string, 'null'], format: date-time}
+        reason: {type: string}
+        evidence_ref: {type: [string, 'null']}
+        requested_by: {type: string}
+        requested_at: {type: string, format: date-time}

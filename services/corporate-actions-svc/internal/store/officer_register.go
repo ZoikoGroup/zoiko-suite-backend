@@ -38,7 +38,7 @@ const officerColumns = `appointment_id, tenant_id, legal_entity_id, person_id, o
 	COALESCE(TO_CHAR(ended_on,'YYYY-MM-DD'),''), COALESCE(end_basis,''), COALESCE(end_reason,''),
 	COALESCE(end_resolution_id,''), COALESCE(end_evidence_ref,''),
 	created_by, COALESCE(approved_by,''), COALESCE(appointed_by,''), COALESCE(ended_by,''),
-	approved_at, appointed_at, ended_recorded_at, created_at, updated_at`
+	approved_at, appointed_at, ended_recorded_at, created_at, updated_at, row_version`
 
 func today() string { return time.Now().UTC().Format("2006-01-02") }
 
@@ -48,7 +48,7 @@ func scanOfficer(r rowScanner) (*domain.OfficerAppointment, error) {
 	if err := r.Scan(&a.AppointmentID, &a.TenantID, &a.LegalEntityID, &a.PersonID, &cat, &a.OfficeTitle, &status,
 		&a.TermStart, &a.TermEnd, &a.ResolutionID, &a.ConsentRef, &a.EndedOn, &a.EndBasis, &a.EndReason,
 		&a.EndResolutionID, &a.EndEvidenceRef, &a.CreatedBy, &a.ApprovedBy, &a.AppointedBy, &a.EndedBy,
-		&a.ApprovedAt, &a.AppointedAt, &a.EndedRecordedAt, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		&a.ApprovedAt, &a.AppointedAt, &a.EndedRecordedAt, &a.CreatedAt, &a.UpdatedAt, &a.RowVersion); err != nil {
 		return nil, err
 	}
 	a.OfficeCategory = domain.OfficeCategory(cat)
@@ -202,6 +202,9 @@ func (s *PgStore) ApproveAppointment(ctx context.Context, id, principalID, resol
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckExpectedVersion(ctx, a.RowVersion); err != nil {
+		return nil, err
+	}
 	if a.Status != domain.OfficerProposed {
 		return nil, domain.ErrOfficerWrongStatus
 	}
@@ -247,6 +250,9 @@ func (s *PgStore) RecordAppointment(ctx context.Context, id, principalID, consen
 	defer func() { _ = tx.Rollback(ctx) }()
 	a, err := lockOfficer(ctx, tx, id)
 	if err != nil {
+		return nil, err
+	}
+	if err := CheckExpectedVersion(ctx, a.RowVersion); err != nil {
 		return nil, err
 	}
 	if a.Status != domain.OfficerApproved {
@@ -310,6 +316,9 @@ func (s *PgStore) endOffice(ctx context.Context, id, principalID, date, basis, n
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckExpectedVersion(ctx, a.RowVersion); err != nil {
+		return nil, err
+	}
 	if a.Status != domain.OfficerAppointed {
 		return nil, domain.ErrOfficerWrongStatus
 	}
@@ -360,6 +369,9 @@ func (s *PgStore) RecordFiling(ctx context.Context, id, principalID string, req 
 	defer func() { _ = tx.Rollback(ctx) }()
 	a, err := lockOfficer(ctx, tx, id)
 	if err != nil {
+		return nil, err
+	}
+	if err := CheckExpectedVersion(ctx, a.RowVersion); err != nil {
 		return nil, err
 	}
 	switch req.FilingType {
