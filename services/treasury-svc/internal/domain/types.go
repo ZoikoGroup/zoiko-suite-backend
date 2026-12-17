@@ -371,6 +371,11 @@ var (
 	// same freshness rule BNK-08 applies to cash positions, so it cannot
 	// stand as the account's cash now.
 	ErrCashSourceStale = errorString("action blocked: the source account's latest bank balance is older than the freshness threshold")
+	// TR-05: BNK-07 reports a settled treasury transfer as returned,
+	// rejected or cancelled. A COMPLETED transfer cannot change, and the
+	// reversal (§8 "return/reversal business event and accounting
+	// correction") is not built (A23), so the report is held for repair.
+	ErrSettledTransferReversed = errorString("bank reports a completed treasury transfer as reversed; it needs a governed reversal")
 
 	// ErrInvalidTransition is BNK-01's own CAS-mismatch sentinel — the
 	// account exists but isn't in a state that permits the attempted

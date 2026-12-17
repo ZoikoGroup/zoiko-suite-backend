@@ -586,7 +586,12 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 
 	if transfer.Status == domain.TransferSubmitted {
 		if !transfer.IsCrossEntity {
-			transfer, err = h.store.MarkTransferCompleted(r.Context(), tenantID, transferID)
+			// TR-05: submitted is not settled. The transfer completes only
+			// once payment-status-svc (BNK-07) reports the payment settled
+			// (events.PaymentStatusConsumer); until then it stays
+			// SUBMITTED. If the settlement was already reported, it
+			// completes here.
+			transfer, err = h.store.CompleteSettledTransfer(r.Context(), tenantID, transferID)
 			if err != nil {
 				h.writeTransferErr(w, err)
 				return
@@ -628,7 +633,8 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 	}
 
 	if transfer.Status == domain.TransferIntercompanyPaired {
-		transfer, err = h.store.MarkTransferCompleted(r.Context(), tenantID, transferID)
+		// TR-05: as above — COMPLETED only with BNK-07's settlement.
+		transfer, err = h.store.CompleteSettledTransfer(r.Context(), tenantID, transferID)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return

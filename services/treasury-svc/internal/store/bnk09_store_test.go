@@ -312,7 +312,7 @@ func TestPgStore_TreasuryTransfer_CompletedIsImmutable(t *testing.T) {
 	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1"); err != nil {
 		t.Fatalf("mark submitted: %v", err)
 	}
-	completed, err := s.MarkTransferCompleted(ctx, tenantID, transfer.TransferID)
+	completed, err := completeAfterSettlement(t, ctx, tenantID, transfer.TransferID)
 	if err != nil || completed.Status != domain.TransferCompleted {
 		t.Fatalf("mark completed: status=%v err=%v", completed, err)
 	}
@@ -341,7 +341,7 @@ func TestPgStore_TreasuryTransfer_CompletedIsImmutable(t *testing.T) {
 }
 
 // TestPgStore_TreasuryTransfer_SameEntitySkipsIntercompanySteps proves
-// the same-entity saga path: MarkTransferCompleted accepts a straight
+// the same-entity saga path: CompleteSettledTransfer accepts a straight
 // transition from SUBMITTED, never requiring LEDGER_POSTED/
 // INTERCOMPANY_PAIRED — the negative path the doc's own "same-entity
 // transfers structurally never call intercompany-accounting-svc" rule
@@ -370,9 +370,9 @@ func TestPgStore_TreasuryTransfer_SameEntitySkipsIntercompanySteps(t *testing.T)
 	// LEDGER_POSTED requires SUBMITTED as predecessor, but a same-entity
 	// transfer must go straight from SUBMITTED to COMPLETED — proving
 	// MarkTransferLedgerPosted was never called is implicit in this test
-	// never calling it, but we also assert MarkTransferCompleted accepts
-	// SUBMITTED directly here.
-	completed, err := s.MarkTransferCompleted(ctx, tenantID, transfer.TransferID)
+	// never calling it, but we also assert CompleteSettledTransfer accepts
+	// SUBMITTED directly here, once BNK-07 reports it settled (TR-05).
+	completed, err := completeAfterSettlement(t, ctx, tenantID, transfer.TransferID)
 	if err != nil || completed.Status != domain.TransferCompleted {
 		t.Fatalf("mark completed directly from SUBMITTED: status=%v err=%v", completed, err)
 	}
@@ -700,7 +700,7 @@ func TestPgStore_TreasuryTransfer_CrossEntitySagaIsResumable(t *testing.T) {
 		t.Fatalf("mark intercompany paired: %+v err=%v", paired, err)
 	}
 
-	completed, err := s.MarkTransferCompleted(ctx, tenantID, transfer.TransferID)
+	completed, err := completeAfterSettlement(t, ctx, tenantID, transfer.TransferID)
 	if err != nil || completed.Status != domain.TransferCompleted {
 		t.Fatalf("mark completed: %+v err=%v", completed, err)
 	}

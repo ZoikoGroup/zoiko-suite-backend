@@ -157,11 +157,15 @@ func TestTR02_WhatReservesAndWhatDoesNot(t *testing.T) {
 	insert := func(status string, updatedAt time.Time) {
 		t.Helper()
 		f.n++
+		var settledAt *time.Time // TR-05: COMPLETED only when settled
+		if status == domain.TransferCompleted {
+			settledAt = &updatedAt
+		}
 		if _, err := testPool.Exec(context.Background(), `
 			INSERT INTO treasury_transfers (tenant_id, source_bank_account_id, target_bank_account_id, amount, currency_code,
-			    correlation_id, is_cross_entity, protected_field_hash, status, maker_principal_id, updated_at)
-			VALUES ($1,$2,$3,10,'USD',$4,false,'h',$5,'maker-1',$6)`,
-			f.tenantID, f.src, f.tgt, fmt.Sprintf("seed-%d", f.n), status, updatedAt); err != nil {
+			    correlation_id, is_cross_entity, protected_field_hash, status, maker_principal_id, updated_at, settled_at)
+			VALUES ($1,$2,$3,10,'USD',$4,false,'h',$5,'maker-1',$6,$7)`,
+			f.tenantID, f.src, f.tgt, fmt.Sprintf("seed-%d", f.n), status, updatedAt, settledAt); err != nil {
 			t.Fatalf("seed %s: %v", status, err)
 		}
 	}

@@ -68,9 +68,10 @@ Both are closed in this pass, together with:
 
 The largest open items are structural:
 - Nothing feeds real bank balances into the service (A9).
-- Treasury transfers "complete" on BNK-06 acceptance rather than BNK-07
-  settlement (A23), and a returned-then-resubmitted transfer reuses its
-  original payment attempt (A24).
+- A returned-then-resubmitted transfer reuses its original payment attempt
+  (A24). Transfers now complete on BNK-07 settlement (B20); the accounting
+  half of A23 (journal and intercompany at submission, no reversal on
+  return) stays open.
 - BNK-09's four-decimal transfer amounts and BNK-06's two-decimal payment
   amounts disagree on scale (A36).
 
@@ -126,7 +127,7 @@ listed below; **Missing** = no route.
 | ApproveTreasuryTransfer | `POST /transfers/{id}/approve` | Done after A20 |
 | RejectTreasuryTransfer | `POST /transfers/{id}/reject` | Done after A21 |
 | AuthorizeTreasuryTransfer | `POST /transfers/{id}/authorize` | Done after A18/A20 — cross-entity only (B9) |
-| InitiateTreasuryTransfer | `POST /transfers/{id}/initiate` (alias of `/execute`) | Partial — completes without settlement (A23) |
+| InitiateTreasuryTransfer | `POST /transfers/{id}/initiate` (alias of `/execute`) | Partial — completes only on BNK-07 settlement (B20); cross-entity accounting still at submission (A23) |
 | CancelBeforeSubmission | `POST /transfers/{id}/cancel` | Done after A18 (now covers AUTHORIZED) |
 | ResolveTreasuryTransfer | `POST /transfers/{id}/resolve` | Partial — RESUBMIT reuses the original attempt (A24) |
 | GetTreasuryTransfer | `GET /transfers/{id}` | Done after A22 |
@@ -134,7 +135,7 @@ listed below; **Missing** = no route.
 | GetTransferExecution | `GET /transfers/{id}/execution` | Done after A22 |
 | GetAvailableActions | `GET /transfers/{id}/available-actions` | Done after A22 |
 | ListTransfers | `GET /transfers` | Done after A22 |
-| (operator) | `POST /transfers/{id}/mark-returned` | Manual only (A23) |
+| (operator) | `POST /transfers/{id}/mark-returned` | Manual, and from BNK-07 reports (B20) |
 
 ### BNK-10 — FX Exposure
 
@@ -443,6 +444,16 @@ trigger.
   *Why not fixed:* this needs a BNK-07 status consumer, a real Settled state,
   and a reversal path through general-ledger-svc and
   intercompany-accounting-svc. It is a design change across services.
+
+  *Partly closed (TR-05, 2026-12-17, B20):* the BNK-07 consumer and the
+  settled state are built. A transfer completes, and
+  `treasury-transfer.settled` is emitted, only on BNK-07 SETTLED; BNK-07
+  REJECTED, RETURNED and CANCELLED return it. Still open, as accounting
+  policy questions (`docs/architecture/treasury-open-decisions.md` T8 to
+  T10): the cross-entity journal and intercompany pairing at SUBMITTED, no
+  accounting correction when a posted transfer is returned, and a
+  COMPLETED transfer that BNK-07 later reports returned (quarantined, not
+  applied).
 - **A24. A returned transfer that is resubmitted reuses its original payment
   attempt.**
   - `SubmitTreasuryPayment` always uses `IdempotencyKey = transferID`.
@@ -1021,6 +1032,66 @@ These BNK-10 rules are met and verified in the code:
     waits on the lock while its balance expires.
 
   Mutation checks: 4 of 4 caught.
+
+- **B20. A transfer completes on BNK-07 settlement, not on BNK-06
+  submission (TR-05, 2026-12-17).** ZS-SVC-E-001 §2 invariant 18:
+  "Payment initiation does not equal payment settlement". §8: Submitted is
+  "execution is not final"; Settled is "authoritative rail/provider/bank
+  evidence satisfies configured finality definition". Before, Execute
+  marked a same-entity transfer COMPLETED, and emitted
+  `treasury-transfer.settled`, as soon as BNK-06 reported SUBMITTED, and
+  nothing read BNK-07.
+  - **Consumer.** `internal/events/payment_status_consumer.go` reads
+    payment-status-svc's `zoiko.payment-status.events`
+    (`PAYMENT_STATUS_EVENTS_TOPIC`, group
+    `PAYMENT_STATUS_CONSUMER_GROUP_ID`, default
+    `treasury-svc-transfer-settlement`), canonical and legacy event types,
+    through the inbox (exactly once per event). A payment is treasury's
+    when its `SourceReference` is `treasury-transfer:<id>`, as
+    `SubmitTreasuryPayment` sets it; any other payment (AP, AR, payroll) is
+    ignored without a receipt. It acts on the payment's whole state, not
+    the event type, so a repeated or late event cannot move a transfer
+    backwards.
+  - **Settled.** The evidence is recorded once on the transfer
+    (`settled_at` = BNK-07's time, `settlement_payment_id`,
+    `settlement_finality_source`; migration 000017). The transfer completes
+    when its own steps are done: at once for same-entity, after
+    INTERCOMPANY_PAIRED for cross-entity. Execute completes it if the
+    settlement arrived first (`CompleteSettledTransfer`), including a
+    settlement reported before Execute recorded SUBMITTED. Execute now
+    answers SUBMITTED until then. A CHECK constraint refuses COMPLETED
+    without `settled_at` (NOT VALID: transfers completed before TR-05 keep
+    their history).
+  - **Rejected, returned, cancelled.** A transfer the bank has (SUBMITTED,
+    LEDGER_POSTED, INTERCOMPANY_PAIRED) becomes RETURNED with the bank's
+    reason, so resolve applies; `treasury-transfer.returned` carries any
+    settlement already recorded. A settled report after that is the earlier
+    report arriving late and is ignored. RESUBMIT clears the returned
+    payment's settlement, so it cannot complete the new one.
+  - **Not acted on.** An open BNK-07 conflict decides nothing. Quarantined
+    for repair and replay, with the transfer untouched:
+    a payload tenant other than the event's, no payment id or transfer
+    reference, settled with no time, an unknown transfer, a settlement on a
+    DRAFT or PENDING_APPROVAL transfer, a refusal on one not recorded as
+    sent, and a COMPLETED transfer reported returned
+    (`ErrSettledTransferReversed`: no governed reversal exists, T10).
+  - **Not changed here.** TR-02 still reserves a COMPLETED transfer until a
+    balance dated after its `updated_at`. For cross-entity transfers that
+    can be later than settlement, which reserves for longer than needed
+    (the safe direction). Accounting at SUBMITTED and on return: A23, T8,
+    T9. A24's reused attempt: TR-06.
+
+  Tests:
+  - `internal/store/tr05_settlement_test.go`, Postgres through the real
+    consumer and inbox: completion on settlement only, once, with BNK-07's
+    time; settlement mid-saga and before SUBMITTED; each refusal; a late
+    settled after a return; an open conflict; each quarantine; another
+    domain's payment; resubmission after a settled return; a pre-TR-05
+    COMPLETED row; the constraint.
+  - `internal/events/payment_status_consumer_test.go`: dispatch, duplicate
+    delivery, and every guard.
+
+  Mutation checks: 15 of 15 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

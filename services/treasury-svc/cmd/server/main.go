@@ -257,6 +257,24 @@ func main() {
 	bankStatementConsumer := events.NewBankStatementConsumer(log, pgStore, h, bankStatementInbox)
 	go bankStatementConsumer.Run(bankStatementConsumerCtx, bankStatementReader)
 
+	// ── 4d. Payment execution state consumer (BNK-09 ← BNK-07, TR-05) ──────
+	// A treasury transfer completes only when payment-status-svc reports
+	// its payment SETTLED, and is RETURNED when BNK-07 reports it rejected,
+	// returned or cancelled. Same non-fatal-broker posture as above.
+	paymentStatusConsumerCtx, stopPaymentStatusConsumer := context.WithCancel(context.Background())
+	defer stopPaymentStatusConsumer()
+	paymentStatusReader := kafka.NewReader(kafka.ReaderConfig{
+		Brokers: cfg.Kafka.Brokers,
+		Topic:   cfg.Kafka.PaymentStatusEventsTopic,
+		GroupID: cfg.Kafka.PaymentStatusConsumerGroupID,
+	})
+	paymentStatusInbox, err := inbox.New(pgStore, events.PaymentStatusConsumerName, inbox.DefaultConfig())
+	if err != nil {
+		log.Fatal("payment-status consumer: inbox", zap.Error(err))
+	}
+	paymentStatusInbox.SetRegion(cfg.EventResidencyRegion)
+	go events.NewPaymentStatusConsumer(log, pgStore, paymentStatusInbox).Run(paymentStatusConsumerCtx, paymentStatusReader)
+
 	// ── 6. Health probes + metrics ────────────────────────────────────────────
 	healthH := health.New(pool, log)
 	r.Get("/healthz", healthH.Liveness)

@@ -120,17 +120,45 @@ type TreasuryTransfer struct {
 	// cross-entity transfers ("cross-entity transfers may require
 	// dual-entity/controller approval"). Empty for same-entity transfers,
 	// which skip this step entirely.
-	AuthorizerPrincipalID string    `json:"authorizer_principal_id,omitempty"`
-	RejectReason          string    `json:"reject_reason,omitempty"`
-	PaymentAttemptID      string    `json:"payment_attempt_id,omitempty"`
-	SourceJournalID       string    `json:"source_journal_id,omitempty"`
-	IntercompanyEntryID   string    `json:"intercompany_entry_id,omitempty"`
-	CancelReason          string    `json:"cancel_reason,omitempty"`
-	ReturnReason          string    `json:"return_reason,omitempty"`
-	ResolutionNote        string    `json:"resolution_note,omitempty"`
-	CreatedAt             time.Time `json:"created_at"`
-	UpdatedAt             time.Time `json:"updated_at"`
+	AuthorizerPrincipalID string `json:"authorizer_principal_id,omitempty"`
+	RejectReason          string `json:"reject_reason,omitempty"`
+	PaymentAttemptID      string `json:"payment_attempt_id,omitempty"`
+	SourceJournalID       string `json:"source_journal_id,omitempty"`
+	IntercompanyEntryID   string `json:"intercompany_entry_id,omitempty"`
+	CancelReason          string `json:"cancel_reason,omitempty"`
+	ReturnReason          string `json:"return_reason,omitempty"`
+	ResolutionNote        string `json:"resolution_note,omitempty"`
+	// TR-05: the BNK-07 settlement evidence. A transfer is COMPLETED only
+	// once it is on file; nil SettledAt on a COMPLETED transfer means it
+	// was completed before TR-05, at submission, without evidence.
+	SettledAt                *time.Time `json:"settled_at,omitempty"`
+	SettlementPaymentID      string     `json:"settlement_payment_id,omitempty"`
+	SettlementFinalitySource string     `json:"settlement_finality_source,omitempty"`
+	CreatedAt                time.Time  `json:"created_at"`
+	UpdatedAt                time.Time  `json:"updated_at"`
 }
+
+// PaymentFinality is what payment-status-svc (BNK-07) reports about the
+// payment of a treasury transfer: its canonical execution status, whether
+// provider and bank evidence still disagree, and the evidence identity.
+// TR-05.
+type PaymentFinality struct {
+	TransferID      string
+	PaymentID       string
+	Status          string // BNK-07 ExecutionStatus: SETTLED, REJECTED, RETURNED, CANCELLED, ...
+	HasOpenConflict bool
+	FinalitySource  string
+	ObservedAt      time.Time // BNK-07's UpdatedAt for the state
+}
+
+// BNK-07 execution statuses treasury acts on (payment-status-svc
+// internal/domain/types.go).
+const (
+	PaymentSettled   = "SETTLED"
+	PaymentRejected  = "REJECTED"
+	PaymentReturned  = "RETURNED"
+	PaymentCancelled = "CANCELLED"
+)
 
 type CreateTreasuryTransferParams struct {
 	TenantID, SourceBankAccountID, TargetBankAccountID string

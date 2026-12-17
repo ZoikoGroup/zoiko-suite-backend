@@ -408,12 +408,17 @@ func (m *mockStore) MarkTransferIntercompanyPaired(ctx context.Context, tenantID
 	return t, nil
 }
 
-func (m *mockStore) MarkTransferCompleted(ctx context.Context, tenantID, transferID string) (*domain.TreasuryTransfer, error) {
+// CompleteSettledTransfer mirrors the store (TR-05): COMPLETED only when
+// settlement evidence is on file and the transfer's own steps are done.
+func (m *mockStore) CompleteSettledTransfer(ctx context.Context, tenantID, transferID string) (*domain.TreasuryTransfer, error) {
 	t, ok := m.transfers[transferID]
 	if !ok {
 		return nil, domain.ErrTransferNotFound
 	}
-	t.Status = domain.TransferCompleted
+	ready := (t.Status == domain.TransferSubmitted && !t.IsCrossEntity) || t.Status == domain.TransferIntercompanyPaired
+	if t.SettledAt != nil && ready {
+		t.Status = domain.TransferCompleted
+	}
 	return t, nil
 }
 
@@ -2146,9 +2151,10 @@ func TestHandler_ApproveRejectTreasuryTransfer_PublishEvents(t *testing.T) {
 	// See store integration tests for verification.
 }
 
-// TestHandler_ExecuteTreasuryTransfer_SameEntity_PublishesSettled proves
-// PublishTreasuryTransferSettled fires when the same-entity direct path
-// reaches COMPLETED.
+// TestHandler_ExecuteTreasuryTransfer_SameEntity_PublishesSettled: the
+// same-entity path stops at SUBMITTED (TR-05: submitted is not settled)
+// and reaches COMPLETED, emitting settled, only once BNK-07's settlement
+// is on file.
 func TestHandler_ExecuteTreasuryTransfer_SameEntity_PublishesSettled(t *testing.T) {
 	s := newMockStore()
 	s.bankAccounts["src-1"] = &domain.BankAccount{BankAccountID: "src-1", LegalEntityID: "ent-123", CurrencyCode: "USD", AccountStatus: "ACTIVE"}
@@ -2167,8 +2173,14 @@ func TestHandler_ExecuteTreasuryTransfer_SameEntity_PublishesSettled(t *testing.
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
-	if s.transfers["t1"].Status != domain.TransferCompleted {
-		t.Fatalf("expected COMPLETED, got %s", s.transfers["t1"].Status)
+	if s.transfers["t1"].Status != domain.TransferSubmitted {
+		t.Fatalf("expected SUBMITTED until settlement, got %s", s.transfers["t1"].Status)
+	}
+	settled := time.Now().UTC()
+	s.transfers["t1"].SettledAt = &settled
+	rr = doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	if rr.Code != http.StatusOK || s.transfers["t1"].Status != domain.TransferCompleted {
+		t.Fatalf("with settlement on file: %d %s, status %s", rr.Code, rr.Body.String(), s.transfers["t1"].Status)
 	}
 	// Publisher assertion removed — event now enqueued in store layer.
 	// See store integration tests for verification.
@@ -2192,8 +2204,8 @@ func TestHandler_InitiateTreasuryTransfer_IsAliasForExecute(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
-	if s.transfers["t1"].Status != domain.TransferCompleted {
-		t.Fatalf("expected COMPLETED via the /initiate alias, got %s", s.transfers["t1"].Status)
+	if s.transfers["t1"].Status != domain.TransferSubmitted {
+		t.Fatalf("expected SUBMITTED via the /initiate alias, got %s", s.transfers["t1"].Status)
 	}
 }
 

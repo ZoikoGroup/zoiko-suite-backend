@@ -284,3 +284,69 @@ grants that depended on them invalidated.
 the transfer, with no fallback. The BNK-03 quarantine and the audit of existing records are not built.
 
 Decision: ____________  Decided by: ____________  Date: ______
+
+---
+
+## T8 to T10: accounting around settlement (TR-05, added 2026-12-17)
+
+TR-05 (treasury B20) made a transfer COMPLETED only on BNK-07 settlement and RETURNED on BNK-07's rejection, return or
+cancellation. Three accounting questions stay open. ZS-SVC-E-001 §8 sets the frame but leaves the policy to Accounting:
+
+- Submitted: "May recognize in-transit/clearing only where approved accounting policy and evidence support it".
+- Settled: "Apply settlement consequence; reconcile bank/provider/clearing and emit accounting event as configured".
+- Returned: "Create return/reversal business event and accounting correction; do not rewrite prior history".
+- Cancelled: "No settlement consequence except reversal of any prior in-transit representation according to policy".
+
+| # | Decision | Decider (proposed) | Blocks |
+|---|---|---|---|
+| T8 | When a cross-entity transfer's journal and intercompany pairing are posted | Accounting, Treasury | moving the posting to settlement |
+| T9 | The accounting correction when a transfer with a posted journal is returned | Accounting, Treasury, Intercompany | reversal through general-ledger-svc and intercompany-accounting-svc |
+| T10 | A COMPLETED (settled) transfer that the bank later reports returned | Treasury, Accounting, Banking | applying such a report; today it is quarantined |
+
+### T8. When the cross-entity journal and intercompany pairing are posted
+
+**Built today.** Execute posts the source journal (LEDGER_POSTED) and pairs intercompany (INTERCOMPANY_PAIRED) right
+after BNK-06 reports SUBMITTED, before settlement. The transfer completes only when BNK-07 reports SETTLED.
+
+**Example.** Entity A sends 10,000 to entity B on Monday. The journal and the intercompany receivable/payable are posted
+on Monday. The bank settles on Wednesday. If Monday's posting is "cash in transit", that is an in-transit
+representation; if it credits cash, it is settlement accounting before settlement.
+
+**Options.** (a) Keep posting at submission, as an approved in-transit policy that names the clearing account. (b) Post
+only on settlement: Execute stops at SUBMITTED and the consumer drives the journal and pairing. (c) Post in-transit at
+submission and reclassify on settlement.
+
+**Engineering proposal.** (b), unless Accounting approves an in-transit account for (a) or (c). (b) is the simplest
+reading of "initiation does not equal settlement".
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+### T9. The correction when a posted transfer is returned
+
+**Built today.** BNK-07 RETURNED or CANCELLED moves a LEDGER_POSTED or INTERCOMPANY_PAIRED transfer to RETURNED. Its
+journal and intercompany entry stay as posted; no reversal is raised. RESUBMIT then posts new ones.
+
+**Example.** Monday's journal and intercompany entry from T8 are posted; the bank returns the payment on Tuesday. The
+books still show the movement unless someone reverses it by hand.
+
+**Options.** (a) Treasury requests a reversal journal (general-ledger-svc) and an intercompany reversal
+(intercompany-accounting-svc) on return, referencing the originals. (b) A manual correction queue for Accounting.
+
+**Engineering proposal.** (a), through each service's own command, with "do not rewrite prior history".
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+### T10. A settled transfer later reported returned
+
+**Built today.** COMPLETED is terminal. A BNK-07 RETURNED for a COMPLETED transfer is quarantined
+(`ErrSettledTransferReversed`) and the transfer is not changed. Operations see it in the inbox quarantine.
+
+**Example.** A transfer settles on Monday and completes. On Thursday the receiving bank returns the funds (§8: "Previously
+accepted/settled movement is reversed/returned").
+
+**Options.** (a) A new state after COMPLETED (for example REVERSED) with a return business event and accounting
+correction. (b) A separate return record linked to the completed transfer, leaving it COMPLETED. (c) Manual handling only.
+
+**Engineering proposal.** (b): history is not rewritten, and the return gets its own evidence and correction.
+
+Decision: ____________  Decided by: ____________  Date: ______

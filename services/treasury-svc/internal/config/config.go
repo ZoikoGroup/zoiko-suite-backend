@@ -168,6 +168,12 @@ type KafkaConfig struct {
 	// outbox-producer Topic above.
 	BankStatementEventsTopic     string
 	BankStatementConsumerGroupID string
+
+	// PaymentStatusEventsTopic and PaymentStatusConsumerGroupID: TR-05's
+	// consumer of payment-status-svc (BNK-07) payment execution states, so
+	// a transfer completes on settlement, not submission.
+	PaymentStatusEventsTopic     string
+	PaymentStatusConsumerGroupID string
 }
 
 // Load reads configuration from environment variables.
@@ -223,6 +229,8 @@ func Load() (*Config, error) {
 			Topic:                        env("KAFKA_EVENTS_TOPIC", "zoiko.treasury.events"),
 			BankStatementEventsTopic:     env("BANK_STATEMENT_EVENTS_TOPIC", "zoiko.banking.connector.events"),
 			BankStatementConsumerGroupID: env("BANK_STATEMENT_CONSUMER_GROUP_ID", "treasury-svc-cash-position"),
+			PaymentStatusEventsTopic:     env("PAYMENT_STATUS_EVENTS_TOPIC", "zoiko.payment-status.events"),
+			PaymentStatusConsumerGroupID: env("PAYMENT_STATUS_CONSUMER_GROUP_ID", "treasury-svc-transfer-settlement"),
 		},
 		AuthZServiceURL:            env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
 		AuthzMTLSEnabled:           env("AUTHZ_MTLS_ENABLED", "false") == "true",

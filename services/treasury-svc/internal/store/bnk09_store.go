@@ -28,12 +28,14 @@ const treasuryTransferColumns = `
 	transfer_id, tenant_id, source_bank_account_id, target_bank_account_id, amount::text, currency_code, correlation_id, is_cross_entity,
 	protected_field_hash, status, maker_principal_id, checker_principal_id, authorizer_principal_id, reject_reason, payment_attempt_id, source_journal_id, intercompany_entry_id,
 	cancel_reason, return_reason, resolution_note,
+	settled_at, settlement_payment_id, settlement_finality_source,
 	created_at, updated_at`
 
 func scanTreasuryTransfer(row pgx.Row, t *domain.TreasuryTransfer) error {
 	return row.Scan(&t.TransferID, &t.TenantID, &t.SourceBankAccountID, &t.TargetBankAccountID, &t.Amount, &t.CurrencyCode, &t.CorrelationID, &t.IsCrossEntity,
 		&t.ProtectedFieldHash, &t.Status, &t.MakerPrincipalID, &t.CheckerPrincipalID, &t.AuthorizerPrincipalID, &t.RejectReason, &t.PaymentAttemptID, &t.SourceJournalID, &t.IntercompanyEntryID,
 		&t.CancelReason, &t.ReturnReason, &t.ResolutionNote,
+		&t.SettledAt, &t.SettlementPaymentID, &t.SettlementFinalitySource,
 		&t.CreatedAt, &t.UpdatedAt)
 }
 
@@ -363,7 +365,7 @@ func (s *PgStore) RejectTreasuryTransfer(ctx context.Context, p domain.RejectTre
 }
 
 // MarkTransferSubmitted, MarkTransferLedgerPosted,
-// MarkTransferIntercompanyPaired and MarkTransferCompleted are the saga's
+// MarkTransferIntercompanyPaired and CompleteSettledTransfer are the saga's
 // individual step transitions, each a narrow CAS update driven by
 // ExecuteTreasuryTransfer's resumable handler loop — see
 // internal/handler/bnk09_handler.go.
@@ -600,12 +602,15 @@ func (s *PgStore) ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveT
 		if p.Resolution == domain.ResolutionResubmit {
 			// A fresh maker-checker cycle: the prior checker, the prior
 			// cross-entity authorizer and the failed attempt's correlation
-			// ids are cleared, not reused.
+			// ids are cleared, not reused. So is any settlement BNK-07
+			// reported for the returned payment (TR-05): it cannot complete
+			// the new one. treasury_transfer.returned carries it.
 			row = tx.QueryRow(ctx, `
 				UPDATE treasury_transfers
 				SET status=$3, resolution_note=$4, updated_at=now(),
 				    checker_principal_id='', authorizer_principal_id='',
-				    payment_attempt_id='', source_journal_id='', intercompany_entry_id=''
+				    payment_attempt_id='', source_journal_id='', intercompany_entry_id='',
+				    settled_at=NULL, settlement_payment_id='', settlement_finality_source=''
 				WHERE transfer_id=$1 AND tenant_id=$2 AND status='RETURNED'
 				RETURNING `+treasuryTransferColumns,
 				p.TransferID, p.TenantID, domain.TransferPendingApproval, p.Note)
@@ -651,34 +656,170 @@ func (s *PgStore) ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveT
 	return &t, nil
 }
 
-// MarkTransferCompleted accepts either SUBMITTED (the same-entity path,
-// which never touches general-ledger-svc/intercompany-accounting-svc at
-// all) or INTERCOMPANY_PAIRED (the cross-entity path) as its predecessor
-// state — ExecuteTreasuryTransfer picks the right one to call from based
-// on IsCrossEntity.
-func (s *PgStore) MarkTransferCompleted(ctx context.Context, tenantID, transferID string) (*domain.TreasuryTransfer, error) {
+// CompleteSettledTransfer moves a transfer to COMPLETED only once BNK-07
+// has reported it settled (TR-05; ZS-SVC-E-001 §2 invariant 18, "Payment
+// initiation does not equal payment settlement"). The predecessor is
+// SUBMITTED for a same-entity transfer and INTERCOMPANY_PAIRED for a
+// cross-entity one. Without settlement evidence on file it changes
+// nothing and returns the transfer as it is: the transfer is awaiting
+// settlement, which is not an error.
+func (s *PgStore) CompleteSettledTransfer(ctx context.Context, tenantID, transferID string) (*domain.TreasuryTransfer, error) {
 	var t domain.TreasuryTransfer
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `
-			UPDATE treasury_transfers SET status=$3, updated_at=now()
-			WHERE transfer_id=$1 AND tenant_id=$2 AND status IN ('SUBMITTED','INTERCOMPANY_PAIRED')
-			RETURNING `+treasuryTransferColumns,
-			transferID, tenantID, domain.TransferCompleted)
-		if err := scanTreasuryTransfer(row, &t); err != nil {
+		if err := scanTreasuryTransfer(tx.QueryRow(ctx, `SELECT `+treasuryTransferColumns+` FROM treasury_transfers WHERE transfer_id=$1 AND tenant_id=$2 FOR UPDATE`, transferID, tenantID), &t); err != nil {
 			return err
 		}
-		// Enqueue treasury_transfer.settled event
-		return s.enqueueTreasuryTransferEvent(ctx, tx, "settled", "treasury_transfer.settled", tenantID, "", transferID, "", "", map[string]any{
-			"transfer_id": t.TransferID,
-			"tenant_id":   t.TenantID,
-			"status":      t.Status,
-		})
+		_, err := completeIfSettledInTx(ctx, s, tx, &t)
+		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, s.notFoundOrInvalidTransfer(ctx, tenantID, transferID)
+		return nil, domain.ErrTransferNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
 	return &t, nil
+}
+
+// completeIfSettledInTx completes t (locked by the caller) when its
+// settlement evidence is on file and its own steps are done; otherwise it
+// leaves it. Reports whether it completed it.
+func completeIfSettledInTx(ctx context.Context, s *PgStore, tx pgx.Tx, t *domain.TreasuryTransfer) (bool, error) {
+	ready := (t.Status == domain.TransferSubmitted && !t.IsCrossEntity) || t.Status == domain.TransferIntercompanyPaired
+	if t.SettledAt == nil || !ready {
+		return false, nil
+	}
+	row := tx.QueryRow(ctx, `
+		UPDATE treasury_transfers SET status=$3, updated_at=now()
+		WHERE transfer_id=$1 AND tenant_id=$2 AND status=$4 AND settled_at IS NOT NULL
+		RETURNING `+treasuryTransferColumns,
+		t.TransferID, t.TenantID, domain.TransferCompleted, t.Status)
+	if err := scanTreasuryTransfer(row, t); err != nil {
+		return false, err
+	}
+	// treasury_transfer.settled is now emitted on real settlement, with
+	// its evidence, not on submission.
+	return true, s.enqueueTreasuryTransferEvent(ctx, tx, "settled", "treasury_transfer.settled", t.TenantID, "", t.TransferID, systemPaymentStatusActor, "", map[string]any{
+		"transfer_id":                t.TransferID,
+		"tenant_id":                  t.TenantID,
+		"status":                     t.Status,
+		"settled_at":                 t.SettledAt,
+		"settlement_payment_id":      t.SettlementPaymentID,
+		"settlement_finality_source": t.SettlementFinalitySource,
+	})
+}
+
+// systemPaymentStatusActor is the actor recorded for transitions made on
+// BNK-07's report rather than a person's command.
+const systemPaymentStatusActor = "system:treasury-svc:payment-status-consumer"
+
+// ApplyPaymentFinalityInTx applies what BNK-07 reports about a transfer's
+// payment, inside the caller's (the inbox's) transaction. TR-05.
+//
+//   - SETTLED, no open conflict: the evidence is recorded once, and the
+//     transfer completes if its own steps are done. A cross-entity transfer
+//     still posting its journal or pairing completes when Execute finishes
+//     them.
+//   - REJECTED, RETURNED, CANCELLED, no open conflict: a transfer the bank
+//     has (SUBMITTED, LEDGER_POSTED, INTERCOMPANY_PAIRED) becomes RETURNED,
+//     so resolve (resubmit or cancel) applies. A COMPLETED one cannot
+//     change: ErrSettledTransferReversed.
+//   - An open conflict, any other status, or a report about a transfer
+//     already past it: nothing changes.
+//
+// The returned string is the outcome, for the inbox receipt.
+func (s *PgStore) ApplyPaymentFinalityInTx(ctx context.Context, tx pgx.Tx, tenantID string, f domain.PaymentFinality) (string, error) {
+	var t domain.TreasuryTransfer
+	err := scanTreasuryTransfer(tx.QueryRow(ctx, `SELECT `+treasuryTransferColumns+` FROM treasury_transfers WHERE transfer_id::text=$1 AND tenant_id=$2 FOR UPDATE`, f.TransferID, tenantID), &t)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", domain.ErrTransferNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if f.HasOpenConflict {
+		return "awaiting-conflict-resolution", nil
+	}
+	switch f.Status {
+	case domain.PaymentSettled:
+		switch t.Status {
+		case domain.TransferRejected, domain.TransferCancelled, domain.TransferReturned:
+			// BNK-07 reaches RETURNED/CANCELLED only after SETTLED, never
+			// the reverse: this is the earlier report arriving late.
+			return "settlement-after-return-ignored", nil
+		case domain.TransferCompleted:
+			return "already-completed", nil
+		case domain.TransferDraft, domain.TransferPendingApproval:
+			// Never submitted to BNK-06, or resubmitted after a return
+			// (whose old settlement report this is): not this transfer's
+			// payment as it stands.
+			return "", fmt.Errorf("%w: BNK-07 reports payment %s SETTLED, but the transfer is %s", domain.ErrInvalidTransferTransition, f.PaymentID, t.Status)
+		}
+		if t.SettledAt == nil {
+			row := tx.QueryRow(ctx, `
+				UPDATE treasury_transfers
+				SET settled_at=$3, settlement_payment_id=$4, settlement_finality_source=$5, updated_at=now()
+				WHERE transfer_id=$1 AND tenant_id=$2 AND settled_at IS NULL
+				RETURNING `+treasuryTransferColumns,
+				t.TransferID, tenantID, f.ObservedAt, f.PaymentID, f.FinalitySource)
+			if err := scanTreasuryTransfer(row, &t); err != nil {
+				return "", err
+			}
+		}
+		completed, err := completeIfSettledInTx(ctx, s, tx, &t)
+		if err != nil {
+			return "", err
+		}
+		if completed {
+			return "completed", nil
+		}
+		return "settlement-recorded", nil
+
+	case domain.PaymentRejected, domain.PaymentReturned, domain.PaymentCancelled:
+		switch {
+		case domain.CanMarkTransferReturned(t.Status):
+			reason := fmt.Sprintf("bank reported the payment %s (BNK-07 payment %s, %s)", f.Status, f.PaymentID, f.FinalitySource)
+			if err := returnTransferInTx(ctx, s, tx, &t, reason, systemPaymentStatusActor); err != nil {
+				return "", err
+			}
+			return "returned", nil
+		case t.Status == domain.TransferCompleted:
+			return "", fmt.Errorf("%w: transfer %s, BNK-07 payment %s is %s", domain.ErrSettledTransferReversed, t.TransferID, f.PaymentID, f.Status)
+		case t.Status == domain.TransferReturned || t.Status == domain.TransferCancelled || t.Status == domain.TransferRejected:
+			return "already-" + strings.ToLower(t.Status), nil
+		default:
+			// The bank reports on a payment treasury has not recorded as
+			// sent (Execute stopped between BNK-06 and recording it).
+			return "", fmt.Errorf("%w: BNK-07 reports payment %s %s, but the transfer is %s", domain.ErrInvalidTransferTransition, f.PaymentID, f.Status, t.Status)
+		}
+	}
+	return "no-finality", nil
+}
+
+// returnTransferInTx is MarkTransferReturned's transition inside a caller's
+// transaction.
+func returnTransferInTx(ctx context.Context, s *PgStore, tx pgx.Tx, t *domain.TreasuryTransfer, reason, actorID string) error {
+	row := tx.QueryRow(ctx, `
+		UPDATE treasury_transfers SET status=$3, return_reason=$4, updated_at=now()
+		WHERE transfer_id=$1 AND tenant_id=$2 AND status IN ('SUBMITTED','LEDGER_POSTED','INTERCOMPANY_PAIRED')
+		RETURNING `+treasuryTransferColumns,
+		t.TransferID, t.TenantID, domain.TransferReturned, reason)
+	if err := scanTreasuryTransfer(row, t); err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"transfer_id":     t.TransferID,
+		"tenant_id":       t.TenantID,
+		"status":          t.Status,
+		"return_reason":   t.ReturnReason,
+		"actor_principal": actorID,
+	}
+	if t.SettledAt != nil {
+		// Settled, then returned before its own steps finished: the
+		// settlement is kept in the history (a resubmission clears it).
+		payload["settled_at"] = t.SettledAt
+		payload["settlement_payment_id"] = t.SettlementPaymentID
+		payload["settlement_finality_source"] = t.SettlementFinalitySource
+	}
+	return s.enqueueTreasuryTransferEvent(ctx, tx, "returned", "treasury_transfer.returned", t.TenantID, "", t.TransferID, actorID, "", payload)
 }
