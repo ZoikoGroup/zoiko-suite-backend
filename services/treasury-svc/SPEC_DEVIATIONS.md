@@ -71,8 +71,9 @@ The largest open items are structural:
 - Transfers now complete on BNK-07 settlement (B20), and a resubmitted
   transfer sends a new payment (B21). The accounting half of A23 (journal
   and intercompany at submission, no reversal on return) stays open.
-- BNK-09's four-decimal transfer amounts and BNK-06's two-decimal payment
-  amounts disagree on scale (A36).
+- Treasury and BNK-06 hold money in narrower columns than the canonical
+  data model's NUMERIC(38,12), and not the same ones: 16 integer digits
+  here, 14 in BNK-06 (A36, tracker XC-17).
 
 Rough coverage after this pass: BNK-01 ~70%, BNK-08 ~45%, BNK-09 ~55%, BNK-10
 ~50%.
@@ -754,6 +755,16 @@ These BNK-10 rules are met and verified in the code:
   two decimals at BNK-09 create/amend — so it is recorded rather than
   invented here.
 
+  *Closed (TR-07, 2026-12-17, B22):* the scale disagreement was already
+  gone when TR-07 was picked up. BNK-06 widened to NUMERIC(18,4) (its
+  migration 000009) and both services check the amount against the
+  currency's ISO 4217 minor units from currency-registry-svc (here at
+  create and amend since 318e8f6e). TR-07 closes what was left: Execute
+  rechecks the amount before the payment leaves, and BNK-06's refusal is
+  reported as a refusal. Still open as a platform decision (XC-17): the
+  integer-digit capacity differs (10^16 here, 10^14 in BNK-06), and both
+  are below the canonical NUMERIC(38,12).
+
 ## B. Interpretations and additions (decisions a reviewer may want to reverse)
 
 - **B1. Accounts stay ACTIVE at creation (A2).** Kept as the migration chose
@@ -1142,6 +1153,32 @@ These BNK-10 rules are met and verified in the code:
   Found and not fixed here (tracker XC-16): BNK-06 accepts the fingerprint
   only while the transfer is APPROVED, but a cross-entity transfer executes
   from AUTHORIZED, so BNK-06 refuses every cross-entity payment.
+
+- **B22. The amount is checked against its currency when the payment
+  leaves, and BNK-06's refusal is a refusal (TR-07, 2026-12-17).**
+  - **Execute recheck.** Create and amend refuse an amount with more
+    decimals than its currency's minor units (318e8f6e). A transfer created
+    before that, or one whose currency's minor units changed since, reached
+    BNK-06, which refuses it. Execute now checks first: 412
+    `amount_exceeds_currency_precision` (the fix is to cancel and create a
+    new transfer), and 503 `currency_registry_unavailable` when the registry
+    cannot answer or is not configured. Nothing is sent in either case.
+  - **Refusal mapping.** Any non-2xx from BNK-06 was reported as 503
+    `dependency_unavailable`, so a caller kept retrying a payment BNK-06
+    would never take. A 4xx from the prepare call, other than 408 and 429,
+    is now 422 `payment_refused` with BNK-06's error code. 5xx, 408, 429,
+    network failures and any failure of the submit call stay 503: a 4xx
+    there can be a concurrent retry's race, and a retry of Execute gets that
+    attempt back.
+  - **Not changed (XC-17).** An amount of 10^14 or more fits here and not in
+    BNK-06; it is now refused as `payment_refused` instead of looking like an
+    outage. Aligning the columns, ideally on the canonical NUMERIC(38,12),
+    is a platform data-model decision.
+
+  Tests: `internal/handler/tr07_currency_precision_test.go` (USD, JPY, BHD,
+  trailing zeros, registry down or absent, refusal versus outage) and
+  `internal/clients/tr07_adapter_refusal_test.go` (each status class, the
+  prepare and submit calls). Mutation checks: 7 of 7 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

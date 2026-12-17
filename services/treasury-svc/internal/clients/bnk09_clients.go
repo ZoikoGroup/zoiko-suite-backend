@@ -10,7 +10,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -106,6 +108,12 @@ func (c *TransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, p
 	var attempt paymentInitiationAttempt
 	if err := c.doJSON(ctx, http.MethodPost, c.paymentAdapterURL+"/bnk06/attempts/", tenantID, principalID, correlationID, body, &attempt); err != nil {
 		c.log.Error("payment-initiation-adapter-svc PrepareAttempt failed", zap.Error(err))
+		// Only the prepare call: no attempt exists yet, so a 4xx is BNK-06's
+		// answer about this payment. A 4xx from the submit call below can be
+		// a concurrent retry's race; a retry of Execute gets that attempt back.
+		if se, refused := refusedByAdapter(err); refused {
+			return "", fmt.Errorf("%w: %d %s %s", domain.ErrPaymentRefused, se.status, se.code, se.message)
+		}
 		return "", domain.ErrPaymentAdapterUnavailable
 	}
 
@@ -252,7 +260,35 @@ func (c *TransferClients) doJSON(ctx context.Context, method, url, tenantID, pri
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+		var e struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&e)
+		return &statusError{status: resp.StatusCode, code: e.Error, message: e.Message}
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// statusError is a non-2xx answer from a downstream service.
+type statusError struct {
+	status        int
+	code, message string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("unexpected status %d %s %s", e.status, e.code, e.message)
+}
+
+// refusedByAdapter reports whether err is BNK-06's definitive refusal of
+// the request (a 4xx other than a timeout or rate limit), as opposed to a
+// failure a retry can get past. TR-07: a refusal was reported as the
+// adapter being unavailable, so the caller retried an amount or attempt
+// BNK-06 would never take.
+func refusedByAdapter(err error) (*statusError, bool) {
+	var se *statusError
+	if !errors.As(err, &se) || se.status < 400 || se.status >= 500 || se.status == http.StatusRequestTimeout || se.status == http.StatusTooManyRequests {
+		return nil, false
+	}
+	return se, true
 }

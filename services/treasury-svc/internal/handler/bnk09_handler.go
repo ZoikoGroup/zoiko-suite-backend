@@ -6,6 +6,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"strconv"
@@ -29,6 +30,34 @@ import (
 // currency-registry-svc unreachable/erroring both refuse the transfer rather
 // than silently skip the check — an amount whose real precision could not be
 // confirmed must not be accepted as correct.
+// currencyPrecisionHolds is validateCurrencyPrecision for a transfer that
+// already exists (TR-07): its amount is not a request field, so an excess is
+// a precondition failure (412), not a bad request.
+func (h *Handler) currencyPrecisionHolds(w http.ResponseWriter, r *http.Request, t *domain.TreasuryTransfer) bool {
+	amount, err := t.Amount.Rat()
+	if err != nil {
+		writeError(w, http.StatusPreconditionFailed, "amount_exceeds_currency_precision", "the transfer amount is not a valid decimal")
+		return false
+	}
+	if h.currency == nil {
+		h.log.Error("currencyPrecisionHolds: no currency client configured (CURRENCY_REGISTRY_URL) — failing closed")
+		writeError(w, http.StatusServiceUnavailable, "currency_registry_unavailable", "cannot verify currency decimal precision")
+		return false
+	}
+	minorUnit, err := h.currency.MinorUnits(r.Context(), t.CurrencyCode, time.Now())
+	if err != nil {
+		h.log.Error("currencyPrecisionHolds: currency-registry-svc unavailable — failing closed", zap.String("currency_code", t.CurrencyCode), zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "currency_registry_unavailable", "cannot verify currency decimal precision")
+		return false
+	}
+	if err := domain.ValidateCurrencyPrecision(amount, minorUnit); err != nil {
+		writeError(w, http.StatusPreconditionFailed, "amount_exceeds_currency_precision",
+			fmt.Sprintf("%s has %d decimal places; the transfer amount %s has more: cancel it and create a new one", t.CurrencyCode, minorUnit, t.Amount.MoneyText()))
+		return false
+	}
+	return true
+}
+
 func (h *Handler) validateCurrencyPrecision(w http.ResponseWriter, r *http.Request, amount *big.Rat, currencyCode string) bool {
 	if h.currency == nil {
 		h.log.Error("validateCurrencyPrecision: no currency client configured (CURRENCY_REGISTRY_URL) — failing closed")
@@ -66,6 +95,8 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusServiceUnavailable, "dependency_unavailable", err.Error())
 	case errors.Is(err, domain.ErrPaymentRejected):
 		writeError(w, http.StatusUnprocessableEntity, "payment_rejected", err.Error())
+	case errors.Is(err, domain.ErrPaymentRefused):
+		writeError(w, http.StatusUnprocessableEntity, "payment_refused", err.Error())
 	case errors.Is(err, domain.ErrOnlyMakerMayModifyTransfer):
 		writeError(w, http.StatusForbidden, "only_maker_may_modify", err.Error())
 	case errors.Is(err, domain.ErrInvalidResolution):
@@ -587,6 +618,14 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		// will independently re-derive when payment-initiation-adapter-svc
 		// verifies it.
 		fingerprint := domain.TransferFingerprint(transfer)
+		// TR-07: the amount must still fit its currency's minor units when
+		// the payment leaves. Create and amend check it, but a transfer
+		// created before that check (318e8f6e), or a currency whose minor
+		// units changed since, would otherwise reach BNK-06, which refuses
+		// it. Fails closed like create.
+		if !h.currencyPrecisionHolds(w, r, transfer) {
+			return
+		}
 		// TR-06: a resubmission's payment is not sent while BNK-07 has
 		// not resolved the previous one (ZS-SVC-E-001 §2 invariant 16).
 		// Only BNK-07's report clears it, so reading it here is enough.

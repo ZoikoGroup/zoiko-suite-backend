@@ -323,6 +323,11 @@ var (
 	ErrGLServiceUnavailable                     = errorString("general-ledger-svc unavailable")
 	ErrIntercompanyServiceUnavailable           = errorString("intercompany-accounting-svc unavailable")
 
+	// ErrPaymentRefused: TR-07. BNK-06 refused to prepare the attempt (a 4xx
+	// such as an amount it cannot carry, or another live attempt for the
+	// same approval). Definitive: retrying the same transfer will not help.
+	ErrPaymentRefused = errorString("payment-initiation-adapter-svc refused the payment")
+
 	// ErrOnlyMakerMayModifyTransfer backs AmendTreasuryTransfer,
 	// SubmitTransferForApproval and CancelBeforeSubmission — the doc names
 	// these as the maker's own commands over their own not-yet-approved
