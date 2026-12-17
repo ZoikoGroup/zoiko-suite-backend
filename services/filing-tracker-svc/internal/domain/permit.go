@@ -81,6 +81,9 @@ type Permit struct {
 	CreatedBy             string       `json:"created_by"`
 	CreatedAt             time.Time    `json:"created_at"`
 	UpdatedAt             time.Time    `json:"updated_at"`
+	// RowVersion is raised by one on every change. Send it back as expected_version (or X-Expected-Version) to have a
+	// command refused 409 version_conflict if the permit moved since it was read.
+	RowVersion int64 `json:"row_version"`
 
 	// Derived on read, never stored. EffectiveStatus is the stored status, or EXPIRED for an ACTIVE permit past
 	// its expiry, or RENEWAL_PENDING for an ACTIVE permit whose renewal has been applied for and has not yet been

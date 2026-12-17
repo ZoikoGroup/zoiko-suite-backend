@@ -68,14 +68,14 @@ const permitColumns = `permit_id, tenant_id, legal_entity_id, permit_type, title
 	COALESCE(TO_CHAR(valid_from,'YYYY-MM-DD'),''), COALESCE(TO_CHAR(expires_on,'YYYY-MM-DD'),''),
 	COALESCE(TO_CHAR(renewal_applied_on,'YYYY-MM-DD'),''), COALESCE(renewal_application_ref,''), COALESCE(status_reason,''),
 	COALESCE(TO_CHAR(status_changed_on,'YYYY-MM-DD'),''), COALESCE(status_changed_by,''),
-	COALESCE(TO_CHAR(submitted_on,'YYYY-MM-DD'),''), COALESCE(submission_ref,''), created_by, created_at, updated_at, jurisdiction_check`
+	COALESCE(TO_CHAR(submitted_on,'YYYY-MM-DD'),''), COALESCE(submission_ref,''), created_by, created_at, updated_at, jurisdiction_check, row_version`
 
 func scanPermit(r pgx.Row, today string) (*domain.Permit, error) {
 	var p domain.Permit
 	var typ, st string
 	if err := r.Scan(&p.PermitID, &p.TenantID, &p.LegalEntityID, &typ, &p.Title, &p.Authority, &p.JurisdictionID, &p.Scope, &st,
 		&p.PermitNo, &p.AppliedOn, &p.IssuedOn, &p.ValidFrom, &p.ExpiresOn, &p.RenewalAppliedOn, &p.RenewalApplicationRef,
-		&p.StatusReason, &p.StatusChangedOn, &p.StatusChangedBy, &p.SubmittedOn, &p.SubmissionRef, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt, &p.JurisdictionCheck); err != nil {
+		&p.StatusReason, &p.StatusChangedOn, &p.StatusChangedBy, &p.SubmittedOn, &p.SubmissionRef, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt, &p.JurisdictionCheck, &p.RowVersion); err != nil {
 		return nil, err
 	}
 	p.PermitType, p.Status = domain.PermitType(typ), domain.PermitStatus(st)
@@ -272,6 +272,9 @@ func (s *PgStore) change(ctx context.Context, id, today string, meta EventMeta,
 	defer func() { _ = tx.Rollback(ctx) }()
 	p, err := lockPermit(ctx, tx, id, today)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkExpectedVersion(ctx, p.RowVersion); err != nil {
 		return nil, err
 	}
 	event, detail, err := fn(ctx, tx, p)

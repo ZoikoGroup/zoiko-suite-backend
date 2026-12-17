@@ -150,11 +150,11 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/", h.Create)
 		r.Get("/", h.List)
 		r.Get("/{id}", h.GetByID)
-		r.Put("/{id}", h.Update)
-		r.Post("/{id}/submit", h.Submit)
-		r.Post("/{id}/confirm", h.Confirm)
-		r.Post("/{id}/reject", h.Reject)
-		r.Post("/{id}/mark-overdue", h.MarkOverdue)
+		r.Put("/{id}", withExpectedVersion(h.Update))
+		r.Post("/{id}/submit", withExpectedVersion(h.Submit))
+		r.Post("/{id}/confirm", withExpectedVersion(h.Confirm))
+		r.Post("/{id}/reject", withExpectedVersion(h.Reject))
+		r.Post("/{id}/mark-overdue", withExpectedVersion(h.MarkOverdue))
 	})
 }
 
@@ -327,6 +327,13 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.store.Update(r.Context(), existing, eventMeta(r, principalID)); err != nil {
+		if writeVersionConflict(w, err) {
+			return
+		}
+		if errors.Is(err, domain.ErrRequirementNotFound) {
+			writeError(w, http.StatusNotFound, "filing requirement not found")
+			return
+		}
 		h.logger.Error("update filing requirement failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "failed to update filing requirement")
 		return
@@ -381,6 +388,7 @@ func (h *Handler) Submit(w http.ResponseWriter, r *http.Request) {
 	f, err := h.store.Submit(r.Context(), id, &req, eventMeta(r, principalID))
 	if err != nil {
 		switch {
+		case writeVersionConflict(w, err):
 		case errors.Is(err, domain.ErrRequirementNotFound):
 			writeError(w, http.StatusNotFound, "filing requirement not found")
 		case errors.Is(err, domain.ErrAlreadySubmitted):
@@ -440,6 +448,7 @@ func (h *Handler) Confirm(w http.ResponseWriter, r *http.Request) {
 	f, err := h.store.Confirm(r.Context(), id, &req, eventMeta(r, principalID))
 	if err != nil {
 		switch {
+		case writeVersionConflict(w, err):
 		case errors.Is(err, domain.ErrRequirementNotFound):
 			writeError(w, http.StatusNotFound, "filing requirement not found")
 		case errors.Is(err, domain.ErrAlreadyConfirmed):
@@ -500,6 +509,7 @@ func (h *Handler) Reject(w http.ResponseWriter, r *http.Request) {
 	f, err := h.store.Reject(r.Context(), id, &req, eventMeta(r, principalID))
 	if err != nil {
 		switch {
+		case writeVersionConflict(w, err):
 		case errors.Is(err, domain.ErrRequirementNotFound):
 			writeError(w, http.StatusNotFound, "filing requirement not found")
 		case errors.Is(err, domain.ErrNotSubmittedForRejection):
@@ -547,6 +557,9 @@ func (h *Handler) MarkOverdue(w http.ResponseWriter, r *http.Request) {
 	todayStr := time.Now().Format("2006-01-02")
 	f, err := h.store.MarkOverdue(r.Context(), id, todayStr, eventMeta(r, principalID))
 	if err != nil {
+		if writeVersionConflict(w, err) {
+			return
+		}
 		if errors.Is(err, domain.ErrRequirementNotFound) {
 			writeError(w, http.StatusNotFound, "filing requirement not found")
 			return

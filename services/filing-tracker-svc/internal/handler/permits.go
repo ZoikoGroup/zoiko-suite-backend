@@ -46,16 +46,16 @@ func RegisterPermitRoutes(r chi.Router, p *PermitHandler) {
 		r.Get("/", p.List)
 		r.Get("/summary", p.Summary)
 		r.Get("/{id}", p.Get)
-		r.Post("/{id}/issue", p.Issue)
-		r.Post("/{id}/renewal-application", p.RenewalApplication)
-		r.Post("/{id}/renew", p.Renew)
-		r.Post("/{id}/suspend", p.statusRoute(ActionPermitStatusChange, store.PermitStore.SuspendPermit))
-		r.Post("/{id}/reinstate", p.statusRoute(ActionPermitStatusChange, store.PermitStore.ReinstatePermit))
-		r.Post("/{id}/revoke", p.statusRoute(ActionPermitTerminate, store.PermitStore.RevokePermit))
-		r.Post("/{id}/surrender", p.statusRoute(ActionPermitTerminate, store.PermitStore.SurrenderPermit))
-		r.Post("/{id}/submit", p.Submit)
-		r.Post("/{id}/expiry", p.RecordExpiry)
-		r.Post("/{id}/withdraw", p.statusRoute(ActionPermitStatusChange, store.PermitStore.WithdrawPermit))
+		r.Post("/{id}/issue", withExpectedVersion(p.Issue))
+		r.Post("/{id}/renewal-application", withExpectedVersion(p.RenewalApplication))
+		r.Post("/{id}/renew", withExpectedVersion(p.Renew))
+		r.Post("/{id}/suspend", withExpectedVersion(p.statusRoute(ActionPermitStatusChange, store.PermitStore.SuspendPermit)))
+		r.Post("/{id}/reinstate", withExpectedVersion(p.statusRoute(ActionPermitStatusChange, store.PermitStore.ReinstatePermit)))
+		r.Post("/{id}/revoke", withExpectedVersion(p.statusRoute(ActionPermitTerminate, store.PermitStore.RevokePermit)))
+		r.Post("/{id}/surrender", withExpectedVersion(p.statusRoute(ActionPermitTerminate, store.PermitStore.SurrenderPermit)))
+		r.Post("/{id}/submit", withExpectedVersion(p.Submit))
+		r.Post("/{id}/expiry", withExpectedVersion(p.RecordExpiry))
+		r.Post("/{id}/withdraw", withExpectedVersion(p.statusRoute(ActionPermitStatusChange, store.PermitStore.WithdrawPermit)))
 		r.Post("/{id}/scope", p.AddScope)
 		r.Get("/{id}/scope", p.ListScope)
 		r.Post("/{id}/scope/{scope_id}/end", p.EndScope)
@@ -69,6 +69,9 @@ func RegisterPermitRoutes(r chi.Router, p *PermitHandler) {
 }
 
 func (p *PermitHandler) writePermitErr(w http.ResponseWriter, what string, err error) {
+	if writeVersionConflict(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrPermitNotFound), errors.Is(err, domain.ErrPermitConditionNotFound), errors.Is(err, domain.ErrPermitScopeNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
