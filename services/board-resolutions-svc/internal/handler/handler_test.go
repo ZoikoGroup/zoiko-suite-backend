@@ -91,7 +91,7 @@ func (s *stubStore) ListResolutions(_ context.Context, f domain.ResolutionFilter
 	return out, nil
 }
 
-func (s *stubStore) OpenVoting(_ context.Context, id string, voterPrincipalIDs []string, quorumThreshold int) (*domain.BoardResolution, error) {
+func (s *stubStore) OpenVoting(_ context.Context, id string, voterPrincipalIDs []string, quorumThreshold int, _ string) (*domain.BoardResolution, error) {
 	r, ok := s.resolutions[id]
 	if !ok {
 		return nil, domain.ErrResolutionNotFound
@@ -119,7 +119,7 @@ func (s *stubStore) OpenVoting(_ context.Context, id string, voterPrincipalIDs [
 	return r, nil
 }
 
-func (s *stubStore) CastVote(_ context.Context, id, voterPrincipalID string, vote domain.Vote, castBy string) (*domain.CastVoteRecord, error) {
+func (s *stubStore) CastVote(_ context.Context, id, voterPrincipalID string, vote domain.Vote, castBy string, _ bool) (*domain.CastVoteRecord, error) {
 	r, ok := s.resolutions[id]
 	if !ok {
 		return nil, domain.ErrResolutionNotFound

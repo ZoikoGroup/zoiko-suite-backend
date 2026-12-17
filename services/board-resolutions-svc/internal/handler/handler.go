@@ -183,6 +183,14 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, what string, err error) {
 		writeError(w, http.StatusBadRequest, domain.ErrInvalidQuorumThreshold.Error())
 	case errors.Is(err, domain.ErrResolutionNotPassed):
 		writeError(w, http.StatusConflict, domain.ErrResolutionNotPassed.Error())
+	case errors.Is(err, domain.ErrTextLocked), errors.Is(err, domain.ErrNotDraft), errors.Is(err, domain.ErrWrongMode),
+		errors.Is(err, domain.ErrNotDecided), errors.Is(err, domain.ErrNotPassedForExecution),
+		errors.Is(err, domain.ErrMinutesAlreadyApproved), errors.Is(err, domain.ErrNotArchivable):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrTextChanged):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, domain.ErrInvalidSupersession), errors.Is(err, domain.ErrTextUnchanged), errors.Is(err, domain.ErrReasonRequired):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	default:
 		h.logger.Error(what, zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, what)
@@ -224,6 +232,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{id}/roster", h.GetVoterRoster)
 		r.Get("/{id}/votes", h.GetVoteLedger)
 		r.Get("/{id}/quorum", h.GetQuorumEvidence)
+		registerLifecycleRoutes(r, h)
 	})
 }
 
@@ -375,6 +384,15 @@ func (h *Handler) CreateResolution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mode := req.Mode
+	if mode == "" {
+		mode = domain.ModeMeeting
+	}
+	if mode != domain.ModeMeeting && mode != domain.ModeWrittenConsent {
+		writeError(w, http.StatusBadRequest, "mode must be MEETING or WRITTEN_CONSENT")
+		return
+	}
+
 	res := &domain.BoardResolution{
 		MeetingID:        req.MeetingID,
 		TenantID:         tenantID,
@@ -387,6 +405,10 @@ func (h *Handler) CreateResolution(w http.ResponseWriter, r *http.Request) {
 		EffectiveTo:      req.EffectiveTo,
 		CreatedBy:        principalID,
 	}
+	res.Lifecycle.Mode = mode
+	if req.Draft {
+		res.Status = domain.ResolutionStatusDraft
+	}
 
 	if err := h.store.CreateResolution(r.Context(), res); err != nil {
 		h.writeStoreErr(w, "failed to create resolution", err)
@@ -394,6 +416,9 @@ func (h *Handler) CreateResolution(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.publish(r.Context(), "resolution.created", res.ResolutionID, tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), res)
+	if res.Status == domain.ResolutionStatusProposed {
+		h.publish(r.Context(), "resolution.proposed", res.ResolutionID, tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), res)
+	}
 	writeJSON(w, http.StatusCreated, res)
 }
 
@@ -476,7 +501,14 @@ func (h *Handler) OpenVoting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.store.OpenVoting(r.Context(), id, req.VoterPrincipalIDs, req.QuorumThreshold)
+	if req.AsOf != "" {
+		if _, perr := time.Parse("2006-01-02", req.AsOf); perr != nil {
+			writeError(w, http.StatusBadRequest, "as_of must be YYYY-MM-DD")
+			return
+		}
+	}
+
+	res, err := h.store.OpenVoting(r.Context(), id, req.VoterPrincipalIDs, req.QuorumThreshold, req.AsOf)
 	if err != nil {
 		h.writeStoreErr(w, "failed to open voting", err)
 		return
@@ -489,6 +521,15 @@ func (h *Handler) OpenVoting(w http.ResponseWriter, r *http.Request) {
 // CastVote records one roster member's vote. Only an OPEN resolution accepts
 // votes, only a roster member may cast one, and a voter may cast at most one.
 func (h *Handler) CastVote(w http.ResponseWriter, r *http.Request) {
+	h.castVote(w, r, false)
+}
+
+// RecordConsent is CastVote for a written-consent resolution: same ledger, same eligibility and one-answer rules.
+func (h *Handler) RecordConsent(w http.ResponseWriter, r *http.Request) {
+	h.castVote(w, r, true)
+}
+
+func (h *Handler) castVote(w http.ResponseWriter, r *http.Request, viaConsent bool) {
 	id := chi.URLParam(r, "id")
 
 	principalID, ok := h.requirePrincipal(w, r)
@@ -501,12 +542,25 @@ func (h *Handler) CastVote(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req domain.CastVoteRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if !req.Vote.IsValid() {
-		writeError(w, http.StatusBadRequest, "vote must be one of FOR, AGAINST, ABSTAIN")
-		return
+	if viaConsent {
+		var creq domain.RecordConsentRequest
+		if !decodeJSON(w, r, &creq) {
+			return
+		}
+		v, ok := creq.ToVote()
+		if !ok {
+			writeError(w, http.StatusBadRequest, "consent must be one of GIVEN, DECLINED, ABSTAIN")
+			return
+		}
+		req.Vote = v
+	} else {
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		if !req.Vote.IsValid() {
+			writeError(w, http.StatusBadRequest, "vote must be one of FOR, AGAINST, ABSTAIN")
+			return
+		}
 	}
 
 	existing, err := h.store.GetResolution(r.Context(), id)
@@ -526,13 +580,20 @@ func (h *Handler) CastVote(w http.ResponseWriter, r *http.Request) {
 	// cannot fabricate vote/consent" — administering means operating this
 	// endpoint on the roster member's own instruction, not submitting a
 	// vote attributed to a principal who never called it.
-	rec, err := h.store.CastVote(r.Context(), id, principalID, req.Vote, principalID)
+	rec, err := h.store.CastVote(r.Context(), id, principalID, req.Vote, principalID, viaConsent)
 	if err != nil {
 		h.writeStoreErr(w, "failed to cast vote", err)
 		return
 	}
 
-	h.publish(r.Context(), "resolution.vote_cast", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), rec)
+	eventType := "resolution.vote_cast"
+	if viaConsent {
+		eventType = "resolution.consent_recorded"
+	}
+	h.publish(r.Context(), eventType, id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), rec)
+	if rec.QuorumReachedByThisVote {
+		h.publish(r.Context(), "resolution.quorum_satisfied", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), rec)
+	}
 	writeJSON(w, http.StatusOK, rec)
 }
 

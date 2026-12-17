@@ -80,11 +80,14 @@ const (
 type ResolutionStatus string
 
 const (
-	ResolutionStatusProposed  ResolutionStatus = "PROPOSED"
-	ResolutionStatusOpen      ResolutionStatus = "OPEN"
-	ResolutionStatusPassed    ResolutionStatus = "PASSED"
-	ResolutionStatusFailed    ResolutionStatus = "FAILED"
+	ResolutionStatusProposed   ResolutionStatus = "PROPOSED"
+	ResolutionStatusOpen       ResolutionStatus = "OPEN"
+	ResolutionStatusPassed     ResolutionStatus = "PASSED"
+	ResolutionStatusFailed     ResolutionStatus = "FAILED"
 	ResolutionStatusSuperseded ResolutionStatus = "SUPERSEDED"
+	ResolutionStatusDraft      ResolutionStatus = "DRAFT"
+	ResolutionStatusExecuted   ResolutionStatus = "EXECUTED"
+	ResolutionStatusArchived   ResolutionStatus = "ARCHIVED"
 )
 
 // IsFinal reports whether the resolution has reached a terminal status and can
@@ -95,7 +98,8 @@ const (
 // terminal status, so a resolution already in that status could be
 // transitioned again.
 func (s ResolutionStatus) IsFinal() bool {
-	return s == ResolutionStatusPassed || s == ResolutionStatusFailed || s == ResolutionStatusSuperseded
+	return s == ResolutionStatusPassed || s == ResolutionStatusFailed || s == ResolutionStatusSuperseded ||
+		s == ResolutionStatusExecuted || s == ResolutionStatusArchived
 }
 
 type Vote string
@@ -119,9 +123,9 @@ func (v Vote) IsValid() bool {
 // caller-asserted, not sourced from a director/shareholder register, because
 // neither LEG-02 nor LEG-03 exists yet.
 type VoterRosterEntry struct {
-	ResolutionID      string    `json:"resolution_id"`
-	VoterPrincipalID  string    `json:"voter_principal_id"`
-	FrozenAt          time.Time `json:"frozen_at"`
+	ResolutionID     string    `json:"resolution_id"`
+	VoterPrincipalID string    `json:"voter_principal_id"`
+	FrozenAt         time.Time `json:"frozen_at"`
 }
 
 // CastVoteRecord is one voter's vote on a resolution — the per-voter ledger
@@ -133,24 +137,32 @@ type CastVoteRecord struct {
 	Vote             Vote      `json:"vote"`
 	CastAt           time.Time `json:"cast_at"`
 	CastBy           string    `json:"cast_by"`
+	// ConflictDeclared: the voter declared a conflict on this resolution (the declaration is preserved separately).
+	ConflictDeclared bool `json:"conflict_declared"`
+	// QuorumReachedByThisVote is true only on the response to the vote that first met the quorum.
+	QuorumReachedByThisVote bool `json:"quorum_reached_by_this_vote,omitempty"`
 }
 
 // QuorumEvidence is the computed answer to GetQuorumEvidence: how many of the
 // frozen roster have voted, against the threshold frozen at OpenVoting time.
 type QuorumEvidence struct {
-	ResolutionID     string `json:"resolution_id"`
-	RosterSize       int    `json:"roster_size"`
-	QuorumThreshold  int    `json:"quorum_threshold"`
-	VotesCast        int    `json:"votes_cast"`
-	VotesFor         int    `json:"votes_for"`
-	VotesAgainst     int    `json:"votes_against"`
-	Abstentions      int    `json:"abstentions"`
-	QuorumMet        bool   `json:"quorum_met"`
+	ResolutionID    string `json:"resolution_id"`
+	RosterSize      int    `json:"roster_size"`
+	QuorumThreshold int    `json:"quorum_threshold"`
+	VotesCast       int    `json:"votes_cast"`
+	VotesFor        int    `json:"votes_for"`
+	VotesAgainst    int    `json:"votes_against"`
+	Abstentions     int    `json:"abstentions"`
+	QuorumMet       bool   `json:"quorum_met"`
+	RosterAsOf      string `json:"roster_as_of,omitempty"`
+	RosterBasis     string `json:"roster_basis"`
 }
 
 type OpenVotingRequest struct {
 	VoterPrincipalIDs []string `json:"voter_principal_ids"`
 	QuorumThreshold   int      `json:"quorum_threshold"`
+	// AsOf is the date the voter population is entitled as of (YYYY-MM-DD); defaults to today.
+	AsOf string `json:"as_of,omitempty"`
 }
 
 type CastVoteRequest struct {
@@ -210,30 +222,31 @@ type BoardMeeting struct {
 }
 
 type BoardResolution struct {
-	ResolutionID     string             `json:"resolution_id"`
-	MeetingID        string             `json:"meeting_id"`
-	TenantID         string             `json:"tenant_id"`
-	LegalEntityID    string             `json:"legal_entity_id"`
-	ResolutionNumber string             `json:"resolution_number"`
-	Title            string             `json:"title"`
-	Content          string             `json:"content"`
-	Category         ResolutionCategory `json:"category"`
-	Status           ResolutionStatus   `json:"status"`
-	VotesFor         int                `json:"votes_for"`
-	VotesAgainst     int                `json:"votes_against"`
-	Abstentions      int                `json:"abstentions"`
-	PassedAt         *time.Time         `json:"passed_at,omitempty"`
-	PassedBy         *string            `json:"passed_by,omitempty"`
-	DocumentVaultID  *string            `json:"document_vault_id,omitempty"`
-	QuorumThreshold  *int               `json:"quorum_threshold,omitempty"`
-	VotingOpenedAt   *time.Time         `json:"voting_opened_at,omitempty"`
-	VotingClosedAt   *time.Time         `json:"voting_closed_at,omitempty"`
-	SupersededBy     *string            `json:"superseded_by,omitempty"`
-	EffectiveFrom    string             `json:"effective_from"`
-	EffectiveTo      *string            `json:"effective_to,omitempty"`
-	CreatedBy        string             `json:"created_by"`
-	CreatedAt        time.Time          `json:"created_at"`
-	UpdatedAt        time.Time          `json:"updated_at"`
+	ResolutionID     string              `json:"resolution_id"`
+	MeetingID        string              `json:"meeting_id"`
+	TenantID         string              `json:"tenant_id"`
+	LegalEntityID    string              `json:"legal_entity_id"`
+	ResolutionNumber string              `json:"resolution_number"`
+	Title            string              `json:"title"`
+	Content          string              `json:"content"`
+	Category         ResolutionCategory  `json:"category"`
+	Status           ResolutionStatus    `json:"status"`
+	VotesFor         int                 `json:"votes_for"`
+	VotesAgainst     int                 `json:"votes_against"`
+	Abstentions      int                 `json:"abstentions"`
+	PassedAt         *time.Time          `json:"passed_at,omitempty"`
+	PassedBy         *string             `json:"passed_by,omitempty"`
+	DocumentVaultID  *string             `json:"document_vault_id,omitempty"`
+	QuorumThreshold  *int                `json:"quorum_threshold,omitempty"`
+	VotingOpenedAt   *time.Time          `json:"voting_opened_at,omitempty"`
+	VotingClosedAt   *time.Time          `json:"voting_closed_at,omitempty"`
+	SupersededBy     *string             `json:"superseded_by,omitempty"`
+	Lifecycle        ResolutionLifecycle `json:"lifecycle"`
+	EffectiveFrom    string              `json:"effective_from"`
+	EffectiveTo      *string             `json:"effective_to,omitempty"`
+	CreatedBy        string              `json:"created_by"`
+	CreatedAt        time.Time           `json:"created_at"`
+	UpdatedAt        time.Time           `json:"updated_at"`
 }
 
 type CreateMeetingRequest struct {
@@ -246,15 +259,19 @@ type CreateMeetingRequest struct {
 }
 
 type CreateResolutionRequest struct {
-	MeetingID        string             `json:"meeting_id"`
-	LegalEntityID    string             `json:"legal_entity_id"`
-	ResolutionNumber string             `json:"resolution_number"`
-	Title            string             `json:"title"`
-	Content          string             `json:"content"`
-	Category         ResolutionCategory `json:"category"`
-	EffectiveFrom    string             `json:"effective_from"`
-	EffectiveTo      *string            `json:"effective_to,omitempty"`
-	CreatedBy        string             `json:"created_by"`
+	MeetingID        string `json:"meeting_id"`
+	LegalEntityID    string `json:"legal_entity_id"`
+	ResolutionNumber string `json:"resolution_number"`
+	// Draft creates the resolution as DRAFT (text still editable) instead of PROPOSED.
+	Draft bool `json:"draft,omitempty"`
+	// Mode is MEETING (default) or WRITTEN_CONSENT.
+	Mode          string             `json:"mode,omitempty"`
+	Title         string             `json:"title"`
+	Content       string             `json:"content"`
+	Category      ResolutionCategory `json:"category"`
+	EffectiveFrom string             `json:"effective_from"`
+	EffectiveTo   *string            `json:"effective_to,omitempty"`
+	CreatedBy     string             `json:"created_by"`
 }
 
 type CloseVotingRequest struct {
