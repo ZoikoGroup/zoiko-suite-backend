@@ -64,8 +64,11 @@ func (s MeetingStatus) IsClosed() bool {
 // MeetingTransitionRequest is the body of every meeting action. Reason is required for CANCEL and optional otherwise;
 // MinutesSummary is only read by COMPLETE.
 type MeetingTransitionRequest struct {
-	Reason         string `json:"reason,omitempty"`
-	MinutesSummary string `json:"minutes_summary,omitempty"`
+	// ExpectedVersion is the optional optimistic-concurrency guard: the row_version the caller read.
+	// The X-Expected-Version header is equivalent.
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	MinutesSummary  string `json:"minutes_summary,omitempty"`
 }
 
 // Validate checks the request against the action.

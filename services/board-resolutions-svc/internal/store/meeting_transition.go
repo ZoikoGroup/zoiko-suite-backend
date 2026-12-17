@@ -35,14 +35,19 @@ func (s *PgStore) TransitionMeeting(ctx context.Context, id string, action domai
 	}
 
 	var current string
+	var rowVersion int64
 	err = tx.QueryRow(ctx,
-		`SELECT status FROM board_meetings WHERE meeting_id = $1 AND tenant_id = $2 FOR UPDATE`, id, tenantID,
-	).Scan(&current)
+		`SELECT status, row_version FROM board_meetings WHERE meeting_id = $1 AND tenant_id = $2 FOR UPDATE`, id, tenantID,
+	).Scan(&current, &rowVersion)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrMeetingNotFound
 		}
 		return nil, mapPgError(err)
+	}
+	// Optional optimistic concurrency: checked under the row lock, before the transition is evaluated or applied.
+	if err := domain.CheckExpectedVersion(ctx, rowVersion); err != nil {
+		return nil, err
 	}
 	from := domain.MeetingStatus(current)
 	to, err := action.Next(from)
@@ -81,7 +86,7 @@ func (s *PgStore) TransitionMeeting(ctx context.Context, id string, action domai
 	var status string
 	err = tx.QueryRow(ctx, `SELECT `+meetingColumns+` FROM board_meetings WHERE meeting_id = $1 AND tenant_id = $2`, id, tenantID).Scan(
 		&m.MeetingID, &m.TenantID, &m.LegalEntityID, &m.Title, &m.ScheduledAt, &m.Location, &status,
-		&m.MinutesSummary, &m.EffectiveFrom, &m.EffectiveTo, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt)
+		&m.MinutesSummary, &m.EffectiveFrom, &m.EffectiveTo, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt, &m.RowVersion)
 	if err != nil {
 		return nil, mapPgError(err)
 	}

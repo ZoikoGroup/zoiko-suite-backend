@@ -53,6 +53,10 @@ func (h *Handler) transitionMeeting(w http.ResponseWriter, r *http.Request, acti
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	existing, err := h.store.GetMeeting(r.Context(), id)
 	if err != nil {
 		h.writeStoreErr(w, "failed to get meeting", err)
@@ -62,7 +66,7 @@ func (h *Handler) transitionMeeting(w http.ResponseWriter, r *http.Request, acti
 		h.writeAuthzErr(w, err)
 		return
 	}
-	m, err := h.store.TransitionMeeting(r.Context(), id, action, principalID, req)
+	m, err := h.store.TransitionMeeting(ctx, id, action, principalID, req)
 	if err != nil {
 		h.writeMeetingTransitionErr(w, err)
 		return

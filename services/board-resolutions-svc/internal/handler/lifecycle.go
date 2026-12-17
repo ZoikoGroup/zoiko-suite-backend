@@ -60,7 +60,18 @@ func (h *Handler) ProposeResolution(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	res, err := h.store.ProposeResolution(r.Context(), id, principalID)
+	var req domain.ProposeRequest
+	// The body is optional: it only carries expected_version.
+	if r.ContentLength != 0 {
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
+	res, err := h.store.ProposeResolution(ctx, id, principalID)
 	if err != nil {
 		h.writeStoreErr(w, "failed to propose resolution", err)
 		return
@@ -78,7 +89,11 @@ func (h *Handler) AmendResolutionText(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	res, invalidated, err := h.store.AmendResolutionText(r.Context(), id, principalID, req)
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
+	res, invalidated, err := h.store.AmendResolutionText(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to amend resolution text", err)
 		return
@@ -116,11 +131,15 @@ func (h *Handler) ApproveMinutes(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	if req.MinutesDocumentVaultID == "" {
 		writeError(w, http.StatusBadRequest, "minutes_document_vault_id is required")
 		return
 	}
-	res, err := h.store.ApproveMinutes(r.Context(), id, principalID, req)
+	res, err := h.store.ApproveMinutes(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to approve minutes", err)
 		return
@@ -140,12 +159,21 @@ func (h *Handler) ExecuteResolution(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	if req.ExecutionDocumentVaultID == "" {
 		writeError(w, http.StatusBadRequest, "execution_document_vault_id is required")
 		return
 	}
 	if existing.CreatedBy == principalID {
 		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
+		return
+	}
+	// A stale expected version is refused before evidence is evaluated; the store re-checks it under the row lock.
+	if err := domain.CheckExpectedVersion(ctx, existing.RowVersion); err != nil {
+		h.writeStoreErr(w, "failed to execute resolution", err)
 		return
 	}
 	// Execution may not skip required evidence (03-microservices.md 8.6). A fresh correlation id per attempt, as in
@@ -160,7 +188,7 @@ func (h *Handler) ExecuteResolution(w http.ResponseWriter, r *http.Request) {
 		h.writeEvidenceErr(w, err)
 		return
 	}
-	res, err := h.store.ExecuteResolution(r.Context(), id, principalID, req)
+	res, err := h.store.ExecuteResolution(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to execute resolution", err)
 		return
@@ -181,7 +209,11 @@ func (h *Handler) ArchiveResolution(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	res, err := h.store.ArchiveResolution(r.Context(), id, principalID, req)
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
+	res, err := h.store.ArchiveResolution(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to archive resolution", err)
 		return

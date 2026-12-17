@@ -156,7 +156,10 @@ func requireSelfAttribution(w http.ResponseWriter, field, value, principalID str
 // used to answer 500 "failed to …", which reports a caller's bad date or a
 // missing tenant as an outage.
 func (h *Handler) writeStoreErr(w http.ResponseWriter, what string, err error) {
+	var vc *domain.VersionConflictError
 	switch {
+	case errors.As(err, &vc):
+		writeVersionConflict(w, vc)
 	case errors.Is(err, domain.ErrTenantMissing):
 		writeError(w, http.StatusUnauthorized, "tenant scope missing")
 	case errors.Is(err, domain.ErrInvalidField):
@@ -489,6 +492,10 @@ func (h *Handler) OpenVoting(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 
 	existing, err := h.store.GetResolution(r.Context(), id)
 	if err != nil {
@@ -508,7 +515,7 @@ func (h *Handler) OpenVoting(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, err := h.store.OpenVoting(r.Context(), id, req.VoterPrincipalIDs, req.QuorumThreshold, req.AsOf)
+	res, err := h.store.OpenVoting(ctx, id, req.VoterPrincipalIDs, req.QuorumThreshold, req.AsOf)
 	if err != nil {
 		h.writeStoreErr(w, "failed to open voting", err)
 		return
@@ -615,6 +622,10 @@ func (h *Handler) CloseVoting(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 
 	existing, err := h.store.GetResolution(r.Context(), id)
 	if err != nil {
@@ -650,6 +661,11 @@ func (h *Handler) CloseVoting(w http.ResponseWriter, r *http.Request) {
 	// real evidence was attached. Each call without a caller-supplied
 	// X-Correlation-ID is a distinct real-world attempt, not a retry —
 	// retries are exactly what the header is for.
+	// A stale expected version is refused before evidence is evaluated; the store re-checks it under the row lock.
+	if err := domain.CheckExpectedVersion(ctx, existing.RowVersion); err != nil {
+		h.writeStoreErr(w, "failed to close voting", err)
+		return
+	}
 	correlationID := r.Header.Get("X-Correlation-ID")
 	if correlationID == "" {
 		correlationID = "resolution-close-" + uuid.New().String()
@@ -671,7 +687,7 @@ func (h *Handler) CloseVoting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.store.CloseVoting(r.Context(), id, principalID, &req)
+	res, err := h.store.CloseVoting(ctx, id, principalID, &req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to close voting", err)
 		return
@@ -709,6 +725,10 @@ func (h *Handler) SupersedeResolution(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "superseded_by is required")
 		return
 	}
+	ctx, ok := expectedVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 
 	existing, err := h.store.GetResolution(r.Context(), id)
 	if err != nil {
@@ -721,7 +741,7 @@ func (h *Handler) SupersedeResolution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.store.SupersedeResolution(r.Context(), id, &req)
+	res, err := h.store.SupersedeResolution(ctx, id, &req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to supersede resolution", err)
 		return
@@ -811,6 +831,29 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// expectedVersion resolves the optional optimistic-concurrency guard from the request body value and the
+// X-Expected-Version header. Absent: the context is returned unchanged and behaviour is exactly as before. Malformed:
+// 400. The store compares it with the row_version under the row lock.
+func expectedVersion(w http.ResponseWriter, r *http.Request, body *int64) (context.Context, bool) {
+	v, ok, err := domain.ResolveExpectedVersion(body, r.Header.Get("X-Expected-Version"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	if !ok {
+		return r.Context(), true
+	}
+	return domain.WithExpectedVersion(r.Context(), v), true
+}
+
+// writeVersionConflict answers 409 with the stable code and the current row_version.
+func writeVersionConflict(w http.ResponseWriter, vc *domain.VersionConflictError) {
+	writeJSON(w, http.StatusConflict, map[string]interface{}{
+		"error": "version_conflict", "code": "version_conflict", "message": vc.Error(),
+		"expected_version": vc.Expected, "row_version": vc.Current,
+	})
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

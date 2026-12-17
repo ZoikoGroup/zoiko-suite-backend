@@ -61,6 +61,9 @@ func (s *PgStore) ProposeResolution(ctx context.Context, id, actorID string) (*d
 	r.Status = domain.ResolutionStatusProposed
 	r.Lifecycle.ProposedAt = &now
 	r.UpdatedAt = now
+	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
@@ -126,6 +129,9 @@ func (s *PgStore) AmendResolutionText(ctx context.Context, id, actorID string, r
 		return nil, 0, mapPgError(err)
 	}
 	r.Content, r.Lifecycle.ContentDigest, r.Lifecycle.TextVersion, r.Lifecycle.QuorumMetAt, r.UpdatedAt = req.Content, digest, version, nil, now
+	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
+		return nil, 0, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
@@ -206,6 +212,9 @@ func (s *PgStore) ApproveMinutes(ctx context.Context, id, actorID string, req do
 	}
 	r.Lifecycle.MinutesVaultID, r.Lifecycle.MinutesDigest, r.Lifecycle.MinutesApprovedBy, r.Lifecycle.MinutesApprovedAt = &vault, digest, &actorID, &now
 	r.UpdatedAt = now
+	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
@@ -249,6 +258,9 @@ func (s *PgStore) ExecuteResolution(ctx context.Context, id, actorID string, req
 	r.Lifecycle.ExecutedBy, r.Lifecycle.ExecutedAt, r.Lifecycle.ExecutionVaultID, r.Lifecycle.ExecutionReference = &actorID, &now, &vault, ref
 	r.Lifecycle.EffectiveState = domain.DeriveEffectiveState(r.Status, r.EffectiveFrom, r.EffectiveTo, now)
 	r.UpdatedAt = now
+	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
@@ -282,6 +294,9 @@ func (s *PgStore) ArchiveResolution(ctx context.Context, id, actorID string, req
 	r.Lifecycle.ArchivedBy, r.Lifecycle.ArchivedAt, r.Lifecycle.ArchiveReason = &actorID, &now, &reason
 	r.Lifecycle.EffectiveState = domain.EffectiveNotYetExec
 	r.UpdatedAt = now
+	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
@@ -395,4 +410,11 @@ func (s *PgStore) GetResolutionEvidence(ctx context.Context, id string) (*domain
 		},
 	}
 	return ev, nil
+}
+
+// refreshRowVersion reads the version the update trigger just assigned, so a successful response carries the
+// aggregate's new row_version rather than the one it was read at.
+func refreshRowVersion(ctx context.Context, tx pgx.Tx, id, tenantID string, r *domain.BoardResolution) error {
+	return tx.QueryRow(ctx,
+		`SELECT row_version FROM board_resolutions WHERE resolution_id=$1 AND tenant_id=$2`, id, tenantID).Scan(&r.RowVersion)
 }

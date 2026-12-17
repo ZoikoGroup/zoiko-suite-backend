@@ -66,7 +66,7 @@ type Store interface {
 const effectiveDateColumns = `TO_CHAR(effective_from, 'YYYY-MM-DD'), TO_CHAR(effective_to, 'YYYY-MM-DD')`
 
 const meetingColumns = `meeting_id, tenant_id, legal_entity_id, title, scheduled_at, COALESCE(location,''), status,
-	       COALESCE(minutes_summary,''), ` + effectiveDateColumns + `, created_by, created_at, updated_at`
+	       COALESCE(minutes_summary,''), ` + effectiveDateColumns + `, created_by, created_at, updated_at, row_version`
 
 const resolutionColumns = `resolution_id, meeting_id, tenant_id, legal_entity_id, resolution_number, title, content, category,
 	       status, votes_for, votes_against, abstentions, passed_at, passed_by, document_vault_id,
@@ -74,7 +74,7 @@ const resolutionColumns = `resolution_id, meeting_id, tenant_id, legal_entity_id
 	       mode, COALESCE(content_digest,''), text_version, proposed_at, TO_CHAR(roster_as_of,'YYYY-MM-DD'), roster_verification,
 	       quorum_met_at, minutes_vault_id, minutes_digest, minutes_approved_by, minutes_approved_at,
 	       executed_by, executed_at, execution_vault_id, execution_reference, archived_by, archived_at, archive_reason,
-	       ` + effectiveDateColumns + `, created_by, created_at, updated_at`
+	       ` + effectiveDateColumns + `, created_by, created_at, updated_at, row_version`
 
 // mapPgError translates the Postgres failures that are really caller mistakes
 // into domain errors, so they stop arriving at the handler as a generic
@@ -182,6 +182,7 @@ func (s *PgStore) CreateMeeting(ctx context.Context, m *domain.BoardMeeting) err
 	now := time.Now().UTC()
 	m.CreatedAt = now
 	m.UpdatedAt = now
+	m.RowVersion = 1
 	if m.Status == "" {
 		m.Status = domain.MeetingStatusScheduled
 	}
@@ -219,7 +220,7 @@ func (s *PgStore) GetMeeting(ctx context.Context, id string) (*domain.BoardMeeti
 		FROM board_meetings WHERE meeting_id = $1 AND tenant_id = $2`, id, tenantID,
 	).Scan(
 		&m.MeetingID, &m.TenantID, &m.LegalEntityID, &m.Title, &m.ScheduledAt, &m.Location, &status,
-		&m.MinutesSummary, &m.EffectiveFrom, &m.EffectiveTo, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt,
+		&m.MinutesSummary, &m.EffectiveFrom, &m.EffectiveTo, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt, &m.RowVersion,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -263,7 +264,7 @@ func (s *PgStore) ListMeetings(ctx context.Context, f domain.MeetingFilter) ([]d
 		var status string
 		if err := rows.Scan(
 			&m.MeetingID, &m.TenantID, &m.LegalEntityID, &m.Title, &m.ScheduledAt, &m.Location, &status,
-			&m.MinutesSummary, &m.EffectiveFrom, &m.EffectiveTo, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt,
+			&m.MinutesSummary, &m.EffectiveFrom, &m.EffectiveTo, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt, &m.RowVersion,
 		); err != nil {
 			return nil, err
 		}
@@ -296,6 +297,7 @@ func (s *PgStore) CreateResolution(ctx context.Context, r *domain.BoardResolutio
 	now := time.Now().UTC()
 	r.CreatedAt = now
 	r.UpdatedAt = now
+	r.RowVersion = 1
 	if r.Status == "" {
 		r.Status = domain.ResolutionStatusProposed
 	}
@@ -392,6 +394,12 @@ func scanResolution(ctx context.Context, tx pgx.Tx, id, tenantID string, forUpda
 		}
 		return nil, mapPgError(err)
 	}
+	if forUpdate {
+		// Optional optimistic concurrency: checked under the row lock, before any change is made.
+		if err := domain.CheckExpectedVersion(ctx, r.RowVersion); err != nil {
+			return nil, err
+		}
+	}
 	return &r, nil
 }
 
@@ -408,7 +416,7 @@ func scanResolutionRow(row pgx.Row, r *domain.BoardResolution) error {
 		&lc.Mode, &lc.ContentDigest, &lc.TextVersion, &lc.ProposedAt, &rosterAsOf, &rosterVerification,
 		&lc.QuorumMetAt, &lc.MinutesVaultID, &lc.MinutesDigest, &lc.MinutesApprovedBy, &lc.MinutesApprovedAt,
 		&lc.ExecutedBy, &lc.ExecutedAt, &lc.ExecutionVaultID, &lc.ExecutionReference, &lc.ArchivedBy, &lc.ArchivedAt, &lc.ArchiveReason,
-		&r.EffectiveFrom, &r.EffectiveTo, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt,
+		&r.EffectiveFrom, &r.EffectiveTo, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt, &r.RowVersion,
 	)
 	if err != nil {
 		return err
@@ -542,6 +550,9 @@ func (s *PgStore) OpenVoting(ctx context.Context, id string, voterPrincipalIDs [
 	r.Lifecycle.RosterAsOf = &asOf
 	r.Lifecycle.RosterVerification = domain.MarkerUnverified
 
+	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
@@ -729,6 +740,9 @@ func (s *PgStore) CloseVoting(ctx context.Context, id, closedBy string, req *dom
 		return nil, mapPgError(err)
 	}
 
+	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
@@ -789,6 +803,9 @@ func (s *PgStore) SupersedeResolution(ctx context.Context, id string, req *domai
 		return nil, mapPgError(err)
 	}
 
+	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}

@@ -98,11 +98,18 @@ func DeriveEffectiveState(status ResolutionStatus, effectiveFrom string, effecti
 
 // Requests.
 
-type ProposeRequest struct{}
+type ProposeRequest struct {
+	// ExpectedVersion is the optional optimistic-concurrency guard: the row_version the caller read.
+	// The X-Expected-Version header is equivalent.
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
+}
 
 type AmendTextRequest struct {
-	Content string `json:"content"`
-	Reason  string `json:"reason"`
+	// ExpectedVersion is the optional optimistic-concurrency guard: the row_version the caller read.
+	// The X-Expected-Version header is equivalent.
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
+	Content         string `json:"content"`
+	Reason          string `json:"reason"`
 }
 
 type RecordConsentRequest struct {
@@ -128,17 +135,26 @@ type DeclareConflictRequest struct {
 }
 
 type ApproveMinutesRequest struct {
+	// ExpectedVersion is the optional optimistic-concurrency guard: the row_version the caller read.
+	// The X-Expected-Version header is equivalent.
+	ExpectedVersion        *int64 `json:"expected_version,omitempty"`
 	MinutesDocumentVaultID string `json:"minutes_document_vault_id"`
 	MinutesDigest          string `json:"minutes_digest,omitempty"`
 }
 
 type ExecuteResolutionRequest struct {
+	// ExpectedVersion is the optional optimistic-concurrency guard: the row_version the caller read.
+	// The X-Expected-Version header is equivalent.
+	ExpectedVersion          *int64 `json:"expected_version,omitempty"`
 	ExecutionDocumentVaultID string `json:"execution_document_vault_id"`
 	ExecutionReference       string `json:"execution_reference,omitempty"`
 }
 
 type ArchiveRequest struct {
-	Reason string `json:"reason"`
+	// ExpectedVersion is the optional optimistic-concurrency guard: the row_version the caller read.
+	// The X-Expected-Version header is equivalent.
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
+	Reason          string `json:"reason"`
 }
 
 // Records.

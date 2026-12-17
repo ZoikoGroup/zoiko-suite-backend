@@ -159,6 +159,9 @@ type QuorumEvidence struct {
 }
 
 type OpenVotingRequest struct {
+	// ExpectedVersion is the optional optimistic-concurrency guard: the row_version the caller read.
+	// The X-Expected-Version header is equivalent.
+	ExpectedVersion   *int64   `json:"expected_version,omitempty"`
 	VoterPrincipalIDs []string `json:"voter_principal_ids"`
 	QuorumThreshold   int      `json:"quorum_threshold"`
 	// AsOf is the date the voter population is entitled as of (YYYY-MM-DD); defaults to today.
@@ -170,7 +173,10 @@ type CastVoteRequest struct {
 }
 
 type SupersedeResolutionRequest struct {
-	SupersededBy string `json:"superseded_by"`
+	// ExpectedVersion is the optional optimistic-concurrency guard: the row_version the caller read.
+	// The X-Expected-Version header is equivalent.
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
+	SupersededBy    string `json:"superseded_by"`
 }
 
 // IsValidCategory reports whether c is one of the five categories the schema
@@ -219,6 +225,8 @@ type BoardMeeting struct {
 	CreatedBy      string        `json:"created_by"`
 	CreatedAt      time.Time     `json:"created_at"`
 	UpdatedAt      time.Time     `json:"updated_at"`
+	// RowVersion is the optimistic-concurrency counter (starts at 1, +1 per update).
+	RowVersion int64 `json:"row_version"`
 }
 
 type BoardResolution struct {
@@ -247,6 +255,8 @@ type BoardResolution struct {
 	CreatedBy        string              `json:"created_by"`
 	CreatedAt        time.Time           `json:"created_at"`
 	UpdatedAt        time.Time           `json:"updated_at"`
+	// RowVersion is the optimistic-concurrency counter (starts at 1, +1 per update); distinct from lifecycle.text_version.
+	RowVersion int64 `json:"row_version"`
 }
 
 type CreateMeetingRequest struct {
@@ -275,5 +285,8 @@ type CreateResolutionRequest struct {
 }
 
 type CloseVotingRequest struct {
+	// ExpectedVersion is the optional optimistic-concurrency guard: the row_version the caller read.
+	// The X-Expected-Version header is equivalent.
+	ExpectedVersion *int64  `json:"expected_version,omitempty"`
 	DocumentVaultID *string `json:"document_vault_id,omitempty"`
 }

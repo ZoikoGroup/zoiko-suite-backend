@@ -53,6 +53,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 		"000003_quorum_and_vote_ledger.up.sql",
 		"000005_meeting_transitions.up.sql",
 		"000006_resolution_lifecycle.up.sql",
+		"000007_row_version.up.sql",
 	} {
 		sql, err := os.ReadFile(filepath.Join(base, "../../deployments/migrations", name))
 		if err != nil {
