@@ -22,7 +22,9 @@ type Deps struct {
 	Idem          idempotency.Store
 	Handler       *handler.Handler
 	Orchestration *handler.OrchestrationHandler
-	Logger        *zap.Logger
+	// Governance is the LEG-08 spec-closure surface; nil leaves its routes unregistered.
+	Governance *handler.GovernanceHandler
+	Logger     *zap.Logger
 }
 
 // New returns the service router. Order follows the house convention:
@@ -44,5 +46,8 @@ func New(d Deps) http.Handler {
 	r.Get("/readyz", health.ReadyHandler(d.DB))
 	handler.RegisterRoutes(r, d.Handler)
 	handler.RegisterOrchestrationRoutes(r, d.Orchestration)
+	if d.Governance != nil {
+		handler.RegisterGovernanceRoutes(r, d.Governance)
+	}
 	return r
 }

@@ -82,12 +82,13 @@ func (p *PgOrchestrationStore) withTenant(ctx context.Context, fn func(pgx.Tx) e
 
 const profileColumns = `
 	profile_id, tenant_id, legal_entity_id, assurance_level, jurisdiction, identity_requirement,
-	witness_required, status, created_by_principal_id, created_at, activated_at, retired_at
+	witness_required, status, created_by_principal_id, created_at, activated_at, retired_at,
+	certificate_failure_action
 `
 
 func scanProfile(row pgx.Row, pr *domain.SignatureProfile) error {
 	return row.Scan(&pr.ProfileID, &pr.TenantID, &pr.LegalEntityID, &pr.AssuranceLevel, &pr.Jurisdiction, &pr.IdentityRequirement,
-		&pr.WitnessRequired, &pr.Status, &pr.CreatedByPrincipalID, &pr.CreatedAt, &pr.ActivatedAt, &pr.RetiredAt)
+		&pr.WitnessRequired, &pr.Status, &pr.CreatedByPrincipalID, &pr.CreatedAt, &pr.ActivatedAt, &pr.RetiredAt, &pr.CertificateFailureAction)
 }
 
 func (p *PgOrchestrationStore) CreateSignatureProfile(ctx context.Context, req *domain.CreateSignatureProfileRequest, principalID string) (*domain.SignatureProfile, error) {
@@ -97,6 +98,13 @@ func (p *PgOrchestrationStore) CreateSignatureProfile(ctx context.Context, req *
 	if !domain.IdentityRequirement(req.IdentityRequirement).Valid() {
 		return nil, domain.ErrInvalidIdentityRequirement
 	}
+	certAction := req.CertificateFailureAction
+	if certAction == "" {
+		certAction = domain.CertActionReview
+	}
+	if certAction != domain.CertActionReview && certAction != domain.CertActionBlock {
+		return nil, domain.ErrInvalidCertificateAction
+	}
 	tenantID := middleware.GetTenantID(ctx)
 	profileID := uuid.New().String()
 
@@ -104,11 +112,11 @@ func (p *PgOrchestrationStore) CreateSignatureProfile(ctx context.Context, req *
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
 			INSERT INTO signature_profiles (profile_id, tenant_id, legal_entity_id, assurance_level, jurisdiction,
-				identity_requirement, witness_required, created_by_principal_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+				identity_requirement, witness_required, created_by_principal_id, certificate_failure_action)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			RETURNING `+profileColumns,
 			profileID, tenantID, req.LegalEntityID, req.AssuranceLevel, req.Jurisdiction, req.IdentityRequirement,
-			req.WitnessRequired, principalID,
+			req.WitnessRequired, principalID, certAction,
 		)
 		return scanProfile(row, &out)
 	})
@@ -419,12 +427,15 @@ func (p *PgOrchestrationStore) ListProviderAttempts(ctx context.Context, envelop
 
 const participantColumns = `
 	participant_id, tenant_id, envelope_id, email, name, role, participant_state,
-	invited_at, viewed_at, signed_at, declined_at, COALESCE(decline_reason,'')
+	invited_at, viewed_at, signed_at, declined_at, COALESCE(decline_reason,''),
+	authority_status, COALESCE(authority_evidence_ref,''), COALESCE(authority_validated_by,''), authority_validated_at,
+	COALESCE(added_by_principal_id,'')
 `
 
 func scanParticipant(row pgx.Row, pt *domain.Participant) error {
 	return row.Scan(&pt.ParticipantID, &pt.TenantID, &pt.EnvelopeID, &pt.Email, &pt.Name, &pt.Role, &pt.ParticipantState,
-		&pt.InvitedAt, &pt.ViewedAt, &pt.SignedAt, &pt.DeclinedAt, &pt.DeclineReason)
+		&pt.InvitedAt, &pt.ViewedAt, &pt.SignedAt, &pt.DeclinedAt, &pt.DeclineReason,
+		&pt.AuthorityStatus, &pt.AuthorityEvidenceRef, &pt.AuthorityValidatedBy, &pt.AuthorityValidatedAt, &pt.AddedByPrincipalID)
 }
 
 func (p *PgOrchestrationStore) AddParticipant(ctx context.Context, envelopeID string, req *domain.AddParticipantRequest) (*domain.Participant, error) {
@@ -440,19 +451,23 @@ func (p *PgOrchestrationStore) AddParticipant(ctx context.Context, envelopeID st
 
 	var out domain.Participant
 	err := p.withTenant(ctx, func(tx pgx.Tx) error {
-		var envExists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM signature_envelopes WHERE envelope_id = $1 AND tenant_id = $2)`,
-			envelopeID, tenantID).Scan(&envExists); err != nil {
+		// The signer set is digest-bound at send; after that it cannot change.
+		var bound bool
+		if err := tx.QueryRow(ctx, `SELECT signer_set_digest IS NOT NULL FROM signature_envelopes WHERE envelope_id = $1 AND tenant_id = $2`,
+			envelopeID, tenantID).Scan(&bound); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrEnvelopeNotFound
+			}
 			return err
 		}
-		if !envExists {
-			return domain.ErrEnvelopeNotFound
+		if bound {
+			return domain.ErrSignerSetLocked
 		}
 		row := tx.QueryRow(ctx, `
-			INSERT INTO participants (participant_id, tenant_id, envelope_id, email, name, role)
-			VALUES ($1, $2, $3, $4, $5, $6)
+			INSERT INTO participants (participant_id, tenant_id, envelope_id, email, name, role, added_by_principal_id)
+			VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''))
 			RETURNING `+participantColumns,
-			participantID, tenantID, envelopeID, req.Email, req.Name, role,
+			participantID, tenantID, envelopeID, req.Email, req.Name, role, req.AddedBy,
 		)
 		return scanParticipant(row, &out)
 	})
@@ -594,6 +609,11 @@ func (p *PgOrchestrationStore) SealCompletionEvidence(ctx context.Context, envel
 		}
 		if status != "SIGNED" {
 			return domain.ErrEnvelopeNotSigned
+		}
+		if blocked, err := certificateBlocks(ctx, tx, tenantID, envelopeID); err != nil {
+			return err
+		} else if blocked {
+			return domain.ErrCertificateBlocksEvidence
 		}
 
 		row := tx.QueryRow(ctx, `

@@ -55,6 +55,10 @@ type CreateEnvelopeRequest struct {
 	ContractID      string `json:"contract_id,omitempty"`
 	DocumentVaultID string `json:"document_vault_id,omitempty"`
 	DocumentHash    string `json:"document_hash,omitempty"`
+
+	// Draft stores the envelope as PENDING without sending it, so the signer set can
+	// be built and validated before the explicit send.
+	Draft bool `json:"draft,omitempty"`
 }
 
 type UpdateStatusRequest struct {

@@ -65,6 +65,7 @@ type SignatureProfile struct {
 	Jurisdiction         string              `json:"jurisdiction"`
 	IdentityRequirement  IdentityRequirement `json:"identity_requirement"`
 	WitnessRequired      bool                `json:"witness_required"`
+	CertificateFailureAction string          `json:"certificate_failure_action"`
 	Status               ProfileStatus       `json:"status"`
 	CreatedByPrincipalID string              `json:"created_by_principal_id"`
 	CreatedAt            time.Time           `json:"created_at"`
@@ -78,6 +79,8 @@ type CreateSignatureProfileRequest struct {
 	Jurisdiction        string `json:"jurisdiction"`
 	IdentityRequirement string `json:"identity_requirement"`
 	WitnessRequired     bool   `json:"witness_required"`
+	// CertificateFailureAction is REVIEW (default) or BLOCK.
+	CertificateFailureAction string `json:"certificate_failure_action"`
 }
 
 // ProviderAttemptOutcome is one outbound call's own result, tracked
@@ -186,12 +189,19 @@ type Participant struct {
 	SignedAt         *time.Time       `json:"signed_at,omitempty"`
 	DeclinedAt       *time.Time       `json:"declined_at,omitempty"`
 	DeclineReason    string           `json:"decline_reason,omitempty"`
+	AuthorityStatus       string     `json:"authority_status"`
+	AuthorityEvidenceRef  string     `json:"authority_evidence_ref,omitempty"`
+	AuthorityValidatedBy  string     `json:"authority_validated_by,omitempty"`
+	AuthorityValidatedAt  *time.Time `json:"authority_validated_at,omitempty"`
+	AddedByPrincipalID    string     `json:"added_by_principal_id,omitempty"`
 }
 
 type AddParticipantRequest struct {
 	Email string `json:"email"`
 	Name  string `json:"name"`
 	Role  string `json:"role"`
+	// AddedBy is set by the handler from the verified principal, never from the body.
+	AddedBy string `json:"-"`
 }
 
 // CompletionEvidence is the sealed, durable record of what the provider

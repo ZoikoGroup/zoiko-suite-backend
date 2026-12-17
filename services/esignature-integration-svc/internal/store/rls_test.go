@@ -41,12 +41,16 @@ func openAdminPool(t *testing.T) *pgxpool.Pool {
 	t.Cleanup(pool.Close)
 
 	_, _ = pool.Exec(ctx, `
+		DROP TABLE IF EXISTS envelope_audit_events CASCADE;
+		DROP TABLE IF EXISTS artifact_verifications CASCADE;
+		DROP TABLE IF EXISTS certificate_validations CASCADE;
 		DROP TABLE IF EXISTS completion_evidence CASCADE;
 		DROP TABLE IF EXISTS participants CASCADE;
 		DROP TABLE IF EXISTS provider_attempts CASCADE;
 		DROP TABLE IF EXISTS signature_envelopes CASCADE;
 		DROP TABLE IF EXISTS signature_profiles CASCADE;
 		DROP FUNCTION IF EXISTS reject_completion_evidence_mutation() CASCADE;
+		DROP FUNCTION IF EXISTS reject_leg08_append_only_mutation() CASCADE;
 		DROP FUNCTION IF EXISTS reject_participant_invalid_transition() CASCADE;
 		DROP FUNCTION IF EXISTS reject_provider_attempt_invalid_transition() CASCADE;
 		DROP FUNCTION IF EXISTS reject_signature_envelope_invalid_transition() CASCADE;

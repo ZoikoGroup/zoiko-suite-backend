@@ -44,6 +44,8 @@ type OrchestrationHandler struct {
 	// providers: nil/empty means no provider adapter, so signer progress
 	// (viewed/signed/declined) — a provider fact — cannot be recorded.
 	providers *provider.Registry
+	// gov, when set, applies participant outcomes to the envelope and records authority.
+	gov store.GovernanceStore
 }
 
 // WithProviders sets the provider registry. Without it signer-progress
@@ -51,6 +53,45 @@ type OrchestrationHandler struct {
 func (h *OrchestrationHandler) WithProviders(reg *provider.Registry) *OrchestrationHandler {
 	h.providers = reg
 	return h
+}
+
+// WithGovernance enables envelope effects of participant progress (DECLINED, SIGNED)
+// and the signer-set lock.
+func (h *OrchestrationHandler) WithGovernance(g store.GovernanceStore) *OrchestrationHandler {
+	h.gov = g
+	return h
+}
+
+// afterParticipantChange moves the envelope when a signer declined or the last signer
+// signed, and publishes the canonical event.
+func (h *OrchestrationHandler) afterParticipantChange(r *http.Request, pt *domain.Participant, principalID string) {
+	if h.gov == nil {
+		return
+	}
+	changed, err := h.gov.ApplyParticipantOutcome(r.Context(), pt.EnvelopeID, principalID)
+	if err != nil {
+		h.logger.Error("applying participant outcome to envelope failed", zap.String("envelope_id", pt.EnvelopeID), zap.Error(err))
+		return
+	}
+	event := ""
+	switch changed {
+	case domain.EnvelopeSigned:
+		event = eventSignatureDone
+	case domain.EnvelopeDeclined:
+		event = eventSignatureDeclined
+	default:
+		return
+	}
+	legalEntityID := ""
+	if env, err := h.envelopeStore.GetEnvelopeByID(r.Context(), pt.EnvelopeID); err == nil {
+		legalEntityID = env.LegalEntityID
+	}
+	_ = h.publisher.Publish(r.Context(), events.PublishParams{
+		EventType: event, AggregateID: pt.EnvelopeID, TenantID: middleware.GetTenantID(r.Context()),
+		LegalEntityID: legalEntityID, ActorID: principalID,
+		CorrelationID: r.Header.Get("X-Correlation-ID"),
+		Payload:       map[string]interface{}{"envelope_id": pt.EnvelopeID, "participant_id": pt.ParticipantID, "status": changed},
+	})
 }
 
 // requireProvider refuses a provider-asserted participant transition when no
@@ -136,7 +177,8 @@ func (h *OrchestrationHandler) handleOrchestrationError(w http.ResponseWriter, e
 		errors.Is(err, domain.ErrEnvelopeAlreadyBoundToProfile), errors.Is(err, domain.ErrAttemptNotUnknown),
 		errors.Is(err, domain.ErrParticipantNotViewable), errors.Is(err, domain.ErrParticipantNotSignable),
 		errors.Is(err, domain.ErrParticipantNotDeclinable), errors.Is(err, domain.ErrCompletionEvidenceExists),
-		errors.Is(err, domain.ErrEnvelopeNotSigned), errors.Is(err, domain.ErrEnvelopeNotAmendable):
+		errors.Is(err, domain.ErrEnvelopeNotSigned), errors.Is(err, domain.ErrEnvelopeNotAmendable),
+		errors.Is(err, domain.ErrSignerSetLocked), errors.Is(err, domain.ErrCertificateBlocksEvidence):
 		writeError(w, http.StatusConflict, err.Error())
 	default:
 		h.logger.Error("orchestration store error", zap.Error(err))
@@ -416,6 +458,7 @@ func (h *OrchestrationHandler) AddParticipant(w http.ResponseWriter, r *http.Req
 		h.writeAuthzErr(w, err)
 		return
 	}
+	req.AddedBy = principalID
 	pt, err := h.store.AddParticipant(r.Context(), envelopeID, &req)
 	if err != nil {
 		h.handleOrchestrationError(w, err)
@@ -485,6 +528,7 @@ func (h *OrchestrationHandler) MarkParticipantSigned(w http.ResponseWriter, r *h
 		h.handleOrchestrationError(w, err)
 		return
 	}
+	h.afterParticipantChange(r, pt, principalID)
 	writeJSON(w, http.StatusOK, pt)
 }
 
@@ -515,6 +559,7 @@ func (h *OrchestrationHandler) DeclineParticipant(w http.ResponseWriter, r *http
 		h.handleOrchestrationError(w, err)
 		return
 	}
+	h.afterParticipantChange(r, pt, principalID)
 	writeJSON(w, http.StatusOK, pt)
 }
 

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 
+	"zoiko.io/esignature-integration-svc/internal/approval"
 	"zoiko.io/esignature-integration-svc/internal/authz"
 	"zoiko.io/esignature-integration-svc/internal/config"
 	"zoiko.io/esignature-integration-svc/internal/events"
@@ -86,15 +87,22 @@ func main() {
 	if !providers.Configured() {
 		logger.Warn("no e-signature provider configured: envelope send and provider-asserted status changes will return 503")
 	}
-	h := handler.New(st, publisher, authzClient, logger).WithProviders(providers)
+	governanceStore := store.NewPgGovernanceStore(dbpool)
+	approvalClient := approval.NewClient(cfg.ContractLifecycleURL)
+	if approvalClient == nil {
+		logger.Warn("CONTRACT_LIFECYCLE_URL not set: contract approval before signature is recorded as NOT_CONFIGURED")
+	}
+	h := handler.New(st, publisher, authzClient, logger).WithProviders(providers).WithGovernance(governanceStore, approvalClient)
 	orchestrationStore := store.NewPgOrchestrationStore(dbpool)
-	oh := handler.NewOrchestrationHandler(orchestrationStore, st, publisher, authzClient, logger).WithProviders(providers)
+	oh := handler.NewOrchestrationHandler(orchestrationStore, st, publisher, authzClient, logger).WithProviders(providers).WithGovernance(governanceStore)
+	gh := handler.NewGovernanceHandler(governanceStore, st, publisher, authzClient, logger).WithProviders(providers).WithApproval(approvalClient)
 
 	r := router.New(router.Deps{
 		DB:            dbpool,
 		Idem:          idempotency.NewPgStore(dbpool),
 		Handler:       h,
 		Orchestration: oh,
+		Governance:    gh,
 		Logger:        logger,
 	})
 

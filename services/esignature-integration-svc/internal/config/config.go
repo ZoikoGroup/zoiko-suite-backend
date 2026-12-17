@@ -21,6 +21,10 @@ type Config struct {
 	// be sent and no provider-asserted status recorded. No adapter is
 	// implemented in this build, so any non-empty value fails startup.
 	ESignProviders string
+
+	// ContractLifecycleURL (CONTRACT_LIFECYCLE_URL) is where the contract approval check
+	// is read. Empty means NOT_CONFIGURED: approval is recorded as unchecked, never verified.
+	ContractLifecycleURL string
 }
 
 func Load() *Config {
@@ -34,6 +38,7 @@ func Load() *Config {
 		AuthzMTLSURL:             getEnv("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
 		MTLSManagementServiceURL: getEnv("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
 		ESignProviders:           os.Getenv("ESIGN_PROVIDERS"),
+		ContractLifecycleURL:     os.Getenv("CONTRACT_LIFECYCLE_URL"),
 	}
 }
 
