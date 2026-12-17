@@ -215,6 +215,8 @@ type ScheduleObligationRequest struct {
 	TriggerDescription string  `json:"trigger_description"`
 	CalculationMethod  string  `json:"calculation_method"`
 	ScheduledBy        string  `json:"scheduled_by"`
+	// ScheduleBasis records the clause span and source contract version the due date was certified from.
+	ScheduleBasis
 }
 
 type MarkDueRequest struct {

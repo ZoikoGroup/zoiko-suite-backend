@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"time"
 )
 
 type Config struct {
@@ -12,6 +13,12 @@ type Config struct {
 	KafkaEventsTopic     string
 	AuthzServiceURL      string
 	JurisdictionRulesURL string
+	// ContractLifecycleURL has no default: unset means the source contract is NOT_CHECKED when an obligation is activated.
+	ContractLifecycleURL string
+	// RequireEvidence makes completing an obligation require COMPLETION evidence. Off unless set to "true".
+	RequireEvidence bool
+	// DueSweepInterval is how often ACTIVE obligations that reached their due date are announced as DUE (0 disables).
+	DueSweepInterval time.Duration
 
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
@@ -39,6 +46,10 @@ func Load() (*Config, error) {
 		AuthzServiceURL:      getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
 		JurisdictionRulesURL: getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
 
+		ContractLifecycleURL: os.Getenv("CONTRACT_LIFECYCLE_URL"),
+		RequireEvidence:      os.Getenv("OBLIGATION_REQUIRE_EVIDENCE") == "true",
+		DueSweepInterval:     sweepInterval(),
+
 		AuthzMTLSEnabled:         getEnvOrDefault("AUTHZ_MTLS_ENABLED", "false") == "true",
 		AuthzMTLSURL:             getEnvOrDefault("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
 		MTLSManagementServiceURL: getEnvOrDefault("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
@@ -54,4 +65,17 @@ func getEnvOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// sweepInterval reads OBLIGATION_DUE_SWEEP_INTERVAL (a Go duration, default 1h; "0" disables).
+func sweepInterval() time.Duration {
+	v := os.Getenv("OBLIGATION_DUE_SWEEP_INTERVAL")
+	if v == "" {
+		return time.Hour
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return time.Hour
+	}
+	return d
 }

@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/obligation-tracking-svc/internal/authz"
+	"zoiko.io/obligation-tracking-svc/internal/contracts"
 	"zoiko.io/obligation-tracking-svc/internal/domain"
 	"zoiko.io/obligation-tracking-svc/internal/middleware"
 	"zoiko.io/obligation-tracking-svc/internal/store"
@@ -38,6 +39,10 @@ type Handler struct {
 	store  store.Store
 	authz  AuthZClient
 	logger *zap.Logger
+
+	ext             store.ExtStore
+	contracts       contracts.Checker
+	requireEvidence bool
 }
 
 // Events are not published from here: every store write emits its event into
@@ -78,6 +83,12 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 		writeError(w, http.StatusConflict, domain.ErrWrongStatus.Error())
 	case errors.Is(err, domain.ErrAmbiguousDueDateBasis):
 		writeError(w, http.StatusBadRequest, domain.ErrAmbiguousDueDateBasis.Error())
+	case errors.Is(err, domain.ErrContractNotExecuted):
+		writeCoded(w, http.StatusUnprocessableEntity, "contract_not_executed", err.Error())
+	case errors.Is(err, domain.ErrEvidenceRequired):
+		writeCoded(w, http.StatusUnprocessableEntity, "evidence_required", err.Error())
+	case errors.As(err, new(domain.InvalidFact)):
+		writeCoded(w, http.StatusBadRequest, "invalid_request", err.Error())
 	case errors.Is(err, domain.ErrWaiverAuthorityRequired):
 		writeError(w, http.StatusBadRequest, domain.ErrWaiverAuthorityRequired.Error())
 	default:
@@ -104,6 +115,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/dispute", h.Dispute)
 		r.Post("/{id}/supersede", h.Supersede)
 	})
+	if h.ext != nil {
+		registerExt(r, h)
+	}
 }
 
 func (h *Handler) CreateObligation(w http.ResponseWriter, r *http.Request) {
@@ -301,6 +315,13 @@ func (h *Handler) Schedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if existing.SourceType == string(domain.SourceTypeContract) {
+		req.SourceCheck = contracts.Check(r.Context(), h.contracts, middleware.GetTenantID(r.Context()), principalID, existing.SourceID)
+		if req.SourceCheck == contracts.NotExecuted {
+			writeCoded(w, http.StatusUnprocessableEntity, "contract_not_executed", domain.ErrContractNotExecuted.Error())
+			return
+		}
+	}
 	o, err := h.store.Schedule(auditCtx(r, principalID), id, &req)
 	if err != nil {
 		h.writeLifecycleErr(w, "failed to schedule obligation", err)
@@ -376,6 +397,17 @@ func (h *Handler) Complete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.requireEvidence && h.ext != nil {
+		n, err := h.ext.CountEvidence(r.Context(), id, domain.EvidenceCompletion)
+		if err != nil {
+			h.writeLifecycleErr(w, "failed to check completion evidence", err)
+			return
+		}
+		if n == 0 {
+			writeCoded(w, http.StatusUnprocessableEntity, "evidence_required", domain.ErrEvidenceRequired.Error())
+			return
+		}
+	}
 	o, err := h.store.Complete(auditCtx(r, principalID), id, principalID)
 	if err != nil {
 		h.writeLifecycleErr(w, "failed to complete obligation", err)

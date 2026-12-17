@@ -17,6 +17,7 @@ import (
 
 	"zoiko.io/obligation-tracking-svc/internal/authz"
 	"zoiko.io/obligation-tracking-svc/internal/config"
+	"zoiko.io/obligation-tracking-svc/internal/contracts"
 	svcenvelope "zoiko.io/obligation-tracking-svc/internal/envelope"
 	"zoiko.io/obligation-tracking-svc/internal/events"
 	"zoiko.io/obligation-tracking-svc/internal/handler"
@@ -80,7 +81,12 @@ func main() {
 		authzClient = authz.NewClient(cfg.AuthzServiceURL)
 	}
 
-	h := handler.New(pgStore, authzClient, logger)
+	h := handler.New(pgStore, authzClient, logger).
+		WithExt(pgStore).
+		WithRequireEvidence(cfg.RequireEvidence)
+	if cc := contracts.NewClient(cfg.ContractLifecycleURL); cc != nil {
+		h.WithContracts(cc)
+	}
 
 	// Transactional outbox relay: delivers the events each store write
 	// committed into outbox_events, retrying until Kafka accepts them.
@@ -88,6 +94,9 @@ func main() {
 	defer stopRelay()
 	if pool != nil {
 		go outbox.NewRelay(pool, publisher, 1500*time.Millisecond, 50, logger).Start(relayCtx)
+		if cfg.DueSweepInterval > 0 {
+			go runDueSweep(relayCtx, pgStore, cfg.DueSweepInterval, logger)
+		}
 	}
 
 	r := chi.NewRouter()
@@ -144,4 +153,30 @@ func main() {
 		pool.Close()
 	}
 	logger.Info("server stopped cleanly")
+}
+
+// runDueSweep announces ACTIVE obligations whose due date has arrived as DUE (obligation.due), once at start and then
+// every interval. A failed pass is logged and retried on the next tick.
+func runDueSweep(ctx context.Context, st store.ExtStore, every time.Duration, logger *zap.Logger) {
+	pass := func() {
+		n, err := st.MarkDueSweep(ctx, time.Now(), 500)
+		if err != nil {
+			logger.Error("due sweep failed", zap.Error(err))
+			return
+		}
+		if n > 0 {
+			logger.Info("obligations announced as due", zap.Int("count", n))
+		}
+	}
+	pass()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pass()
+		}
+	}
 }

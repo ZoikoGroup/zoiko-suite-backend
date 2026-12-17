@@ -405,6 +405,9 @@ func (s *PgStore) Schedule(ctx context.Context, id string, req *domain.ScheduleO
 	); err != nil {
 		return nil, err
 	}
+	if err := s.recordScheduleBasis(ctx, tx, tenantID, o, &req.ScheduleBasis, actor); err != nil {
+		return nil, err
+	}
 	if err := s.emit(ctx, tx, tenantID, "obligation.activated", o.ObligationID, o.LegalEntityID, o); err != nil {
 		return nil, err
 	}
