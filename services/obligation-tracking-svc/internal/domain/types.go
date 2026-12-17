@@ -172,6 +172,10 @@ type Obligation struct {
 	CreatedBy     string    `json:"created_by"`
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
+
+	// RowVersion is the optimistic-concurrency token: 1 on creation, +1 on every change (database trigger). Send it back
+	// as expected_version / X-Expected-Version to refuse a stale write.
+	RowVersion int64 `json:"row_version"`
 }
 
 type CreateObligationRequest struct {

@@ -73,6 +73,10 @@ func (h *Handler) writeAuthzErr(w http.ResponseWriter, err error) {
 // by every command in this handler.
 func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err error) {
 	switch {
+	case errors.As(err, new(domain.VersionConflict)):
+		var vc domain.VersionConflict
+		errors.As(err, &vc)
+		writeVersionConflict(w, vc)
 	case errors.Is(err, domain.ErrSegregationOfDuties):
 		writeCoded(w, http.StatusForbidden, "segregation_of_duties", domain.ErrSegregationOfDuties.Error())
 	case errors.Is(err, domain.ErrTenantMissing):
@@ -202,8 +206,8 @@ func (h *Handler) UpdateObligation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req domain.UpdateObligationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 
@@ -258,6 +262,10 @@ func (h *Handler) UpdateObligation(w http.ResponseWriter, r *http.Request) {
 // gate.
 func (h *Handler) ValidateExtractedObligation(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, nil); !ok {
+		return
+	}
 
 	existing, err := h.store.GetObligation(r.Context(), id)
 	if err != nil {
@@ -293,8 +301,8 @@ func (h *Handler) Schedule(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var req domain.ScheduleObligationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 
@@ -332,6 +340,10 @@ func (h *Handler) Schedule(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) MarkDue(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, nil); !ok {
+		return
+	}
 
 	existing, err := h.store.GetObligation(r.Context(), id)
 	if err != nil {
@@ -357,6 +369,10 @@ func (h *Handler) MarkDue(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) MarkInProgress(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, nil); !ok {
+		return
+	}
 
 	existing, err := h.store.GetObligation(r.Context(), id)
 	if err != nil {
@@ -382,6 +398,10 @@ func (h *Handler) MarkInProgress(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) Complete(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, nil); !ok {
+		return
+	}
 
 	existing, err := h.store.GetObligation(r.Context(), id)
 	if err != nil {
@@ -422,8 +442,8 @@ func (h *Handler) Waive(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var req domain.WaiveObligationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 
@@ -464,8 +484,8 @@ func (h *Handler) RecordBreach(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var req domain.RecordBreachRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 
@@ -498,8 +518,8 @@ func (h *Handler) Dispute(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var req domain.DisputeObligationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 
@@ -532,8 +552,8 @@ func (h *Handler) Supersede(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var req domain.SupersedeObligationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 	if req.SupersededBy == "" {

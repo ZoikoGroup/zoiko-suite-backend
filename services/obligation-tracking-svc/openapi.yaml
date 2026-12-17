@@ -1,0 +1,843 @@
+openapi: 3.1.0
+info:
+  title: obligation-tracking-svc
+  version: 1.1.0
+  description: |
+    Contract obligation tracking (LEG-07, Doc 04 §12.3). Owns contract-derived obligations only (obligation_type is
+    always CONTRACTUAL; statutory/regulatory/internal-policy obligations belong to obligations-svc). Lifecycle:
+    CANDIDATE (AI-extracted) -> PLANNED -> ACTIVE -> DUE -> IN_PROGRESS -> SATISFIED | WAIVED | BREACHED | DISPUTED,
+    with SUPERSEDED reachable from any non-final status.
+
+    Identity and tenancy: the gateway sets X-Tenant-Id and X-Principal-Id from a verified identity envelope. A request
+    without X-Tenant-Id is refused 401 `missing_tenant_scope`; every /v1 route additionally requires X-Principal-Id
+    (401 otherwise). The actor of a write is the authenticated principal: a body actor field (created_by, updated_by,
+    scheduled_by, waived_by, breached_by, disputed_by, recorded_by) that names someone else is refused 403
+    `actor_mismatch`.
+
+    Canonical input contract (ZS-ARCH-SVC-001 §4): on material writes (POST/PUT) the envelope middleware requires
+    X-Source-Channel, X-Request-Id, X-Correlation-ID, X-Legal-Entity-Id and Idempotency-Key (enforcement mode
+    ZS_ENVELOPE_ENFORCEMENT, default write-strict). A refusal is `envelope_incomplete` (401 when tenant/actor is
+    missing, otherwise 400). A retried write with the same Idempotency-Key replays the first answer; the same key with
+    a different body is 409 `idempotency_mismatch`; an identical command still in flight is 409 `idempotency_in_flight`.
+
+    Optimistic concurrency (optional, migration 000006): the obligation carries `row_version` (1 on creation, +1 on
+    every change). Every state-changing command on an existing obligation accepts an optional `expected_version`
+    (integer >= 1) in the JSON body or the X-Expected-Version header. Absent: behaviour is unchanged. Present and not
+    equal to the current row_version: 409 `version_conflict` carrying the current `row_version`, nothing changed (checked
+    inside the command's transaction, under the row lock, before the change). Present but not an integer >= 1, or body and
+    header disagreeing: 400 `invalid_expected_version`. A successful response returns the new `row_version`.
+
+    Events (transactional outbox, written in the same transaction as the change): obligation.created,
+    obligation.updated, obligation.validated, obligation.activated, obligation.due, obligation.in_progress,
+    obligation.satisfied, obligation.waived, obligation.breached, obligation.disputed, obligation.superseded,
+    obligation.evidence_recorded. The due sweep emits obligation.due with basis DATE_ONLY and actor
+    `system:obligation-due-sweep`.
+
+    Markers (documented string values, never inferred): the source-contract check recorded when an obligation is
+    scheduled from a CONTRACT source is one of EXECUTED, NOT_EXECUTED, NOT_FOUND or NOT_CHECKED (NOT_CHECKED when
+    contract-lifecycle-svc is not configured or unreachable; it never blocks). Evidence summaries report
+    completion_evidence as PRESENT or NOT_PROVIDED.
+servers:
+  - url: http://localhost:8121
+security:
+  - identityEnvelope: []
+tags:
+  - name: obligations
+    description: LEG-07 obligation register, lifecycle commands and reads
+  - name: evidence
+    description: LEG-07 append-only obligation evidence
+  - name: schedule
+    description: LEG-07 due schedule, overdue-critical and contract obligation map
+  - name: probes
+paths:
+  /healthz:
+    get:
+      tags: [probes]
+      operationId: healthz
+      summary: Liveness probe
+      security: []
+      x-required-action: none
+      responses:
+        '200':
+          description: Alive
+          content:
+            application/json:
+              schema: {type: object, properties: {status: {type: string, enum: [ok]}}}
+  /readyz:
+    get:
+      tags: [probes]
+      operationId: readyz
+      summary: Readiness probe (pings the database)
+      security: []
+      x-required-action: none
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema: {type: object, properties: {status: {type: string, enum: [ready]}}}
+        '503':
+          description: Database not initialised or not reachable
+          content:
+            application/json:
+              schema: {type: object, properties: {status: {type: string, enum: [unavailable]}, reason: {type: string}}}
+  /v1/obligations:
+    post:
+      tags: [obligations]
+      operationId: createObligation
+      summary: Create an obligation (PLANNED, or CANDIDATE when extracted_by_ai)
+      x-required-action: OBLIGATION_CREATE
+      parameters: &writeHeaders
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateObligationRequest'}
+      responses:
+        '201':
+          description: Created, with row_version 1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Obligation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/IdempotencyConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+    get:
+      tags: [obligations]
+      operationId: listObligations
+      summary: List obligations, soonest due first, with filters and pagination
+      description: Requires an authenticated principal only; no permission action is checked.
+      x-required-action: none
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: source_id, in: query, description: The contract (or clause) the obligation came from, schema: {type: string}}
+        - {name: status, in: query, description: Comma-separated statuses, schema: {type: string, example: 'ACTIVE,DUE'}}
+        - {name: source_type, in: query, schema: {type: string, enum: [CONTRACT, CLAUSE]}}
+        - {name: risk_level, in: query, schema: {$ref: '#/components/schemas/RiskLevel'}}
+        - {name: due_before, in: query, description: Inclusive, schema: {type: string, format: date}}
+        - {name: due_after, in: query, description: Inclusive, schema: {type: string, format: date}}
+        - {name: overdue, in: query, description: Open obligations past their due date, schema: {type: boolean}}
+        - {name: open, in: query, description: Only obligations that are not final, schema: {type: boolean}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 0, default: 50, maximum: 200}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
+      responses:
+        '200':
+          description: One page; total is the number matching the filters, not the page size
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [obligations, total, limit, offset]
+                properties:
+                  obligations: {type: array, items: {$ref: '#/components/schemas/Obligation'}}
+                  total: {type: integer}
+                  limit: {type: integer}
+                  offset: {type: integer}
+        '400':
+          description: invalid_status, invalid_source_type, invalid_risk_level, invalid_due_before, invalid_due_after, invalid_overdue, invalid_open, invalid_limit or invalid_offset
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+  /v1/obligations/summary:
+    get:
+      tags: [obligations]
+      operationId: obligationSummary
+      summary: Aggregate behind the obligations tiles
+      x-required-action: none
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: source_id, in: query, description: Narrow to one contract, schema: {type: string}}
+        - {name: due_window_days, in: query, description: 'The "due soon" window; 0 or absent means 30', schema: {type: integer, minimum: 0}}
+      responses:
+        '200':
+          description: Summary
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ObligationSummary'}
+        '400':
+          description: invalid_due_window_days
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+  /v1/obligations/rollup:
+    get:
+      tags: [obligations]
+      operationId: obligationRollup
+      summary: One row per source (per contract when source_type=CONTRACT) with open and overdue counts
+      x-required-action: none
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: source_type, in: query, schema: {type: string, enum: [CONTRACT, CLAUSE]}}
+        - {name: source_ids, in: query, description: 'Comma-separated, at most 200', schema: {type: string}}
+      responses:
+        '200':
+          description: Rollup rows
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rollup, total]
+                properties:
+                  rollup: {type: array, items: {$ref: '#/components/schemas/SourceRollup'}}
+                  total: {type: integer}
+        '400':
+          description: invalid_source_type or too_many_source_ids
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+  /v1/obligations/due-schedule:
+    get:
+      tags: [schedule]
+      operationId: dueSchedule
+      summary: Open obligations in date order, split into overdue and due soon
+      x-required-action: none
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: window_days, in: query, description: 'The due-soon window; absent means 30', schema: {type: integer, minimum: 1, maximum: 366}}
+      responses:
+        '200':
+          description: The schedule
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DueSchedule'}
+        '400':
+          description: invalid_request, window_days must be 1 to 366
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+  /v1/obligations/overdue-critical:
+    get:
+      tags: [schedule]
+      operationId: overdueCritical
+      summary: Open HIGH and CRITICAL obligations past their due date
+      x-required-action: none
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: The obligations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [obligations, count]
+                properties:
+                  obligations: {type: array, items: {$ref: '#/components/schemas/Obligation'}}
+                  count: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+  /v1/obligations/by-contract/{contract_id}:
+    parameters:
+      - {name: contract_id, in: path, required: true, schema: {type: string}}
+    get:
+      tags: [schedule]
+      operationId: contractObligationMap
+      summary: Every obligation derived from one contract, with status counts and evidence counts
+      description: A contract with no obligations returns an empty map, not 404.
+      x-required-action: none
+      responses:
+        '200':
+          description: The map
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContractObligationMap'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+  /v1/obligations/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+    get:
+      tags: [obligations]
+      operationId: getObligation
+      summary: Get one obligation (carries row_version)
+      x-required-action: none
+      responses:
+        '200':
+          description: The obligation
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Obligation'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    put:
+      tags: [obligations]
+      operationId: updateObligation
+      summary: Edit non-protected fields while the obligation is CANDIDATE or PLANNED
+      description: Absent fields are left as they are. Status is not settable here; every transition has its own command.
+      x-required-action: OBLIGATION_UPDATE
+      x-supports-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+        - {$ref: '#/components/parameters/ExpectedVersionHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateObligationRequest'}
+      responses:
+        '200':
+          description: Updated; the body carries the new row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Obligation'}
+        '400': {$ref: '#/components/responses/BadRequestExpectedVersion'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/obligations/{id}/validate:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+    post:
+      tags: [obligations]
+      operationId: validateObligation
+      summary: CANDIDATE -> PLANNED (the validation gate for AI-extracted obligations)
+      description: Segregation of duties, the validating principal may not be the obligation's creator (403 segregation_of_duties). The body is optional and only carries expected_version.
+      x-required-action: OBLIGATION_VALIDATE
+      x-supports-expected-version: true
+      parameters: &commandHeaders
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+        - {$ref: '#/components/parameters/ExpectedVersionHeader'}
+      requestBody: &expectedOnlyBody
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExpectedVersionBody'}
+      responses: &transitionResponses
+        '200':
+          description: The obligation after the transition, with the new row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Obligation'}
+        '400': {$ref: '#/components/responses/BadRequestExpectedVersion'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/obligations/{id}/schedule:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+    post:
+      tags: [obligations]
+      operationId: scheduleObligation
+      summary: PLANNED -> ACTIVE, certifying the due date's provenance
+      description: |
+        trigger_description and calculation_method are both required (400 otherwise, trigger/date ambiguity blocks
+        certification). For a CONTRACT source the source contract is checked; NOT_EXECUTED is refused 422
+        `contract_not_executed`, any other result (EXECUTED, NOT_FOUND, NOT_CHECKED) is recorded as
+        SOURCE_CONTRACT_CHECK evidence and does not block. A non-empty source_span is recorded as SOURCE_SPAN evidence.
+      x-required-action: OBLIGATION_SCHEDULE
+      x-supports-expected-version: true
+      parameters: *commandHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ScheduleObligationRequest'}
+      responses:
+        '200':
+          description: The ACTIVE obligation, with the new row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Obligation'}
+        '400': {$ref: '#/components/responses/BadRequestExpectedVersion'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422':
+          description: contract_not_executed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/obligations/{id}/mark-due:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+    post:
+      tags: [obligations]
+      operationId: markObligationDue
+      summary: ACTIVE -> DUE (caller-triggered; the due sweep does the same by date)
+      x-required-action: OBLIGATION_MARK_DUE
+      x-supports-expected-version: true
+      parameters: *commandHeaders
+      requestBody: *expectedOnlyBody
+      responses: *transitionResponses
+  /v1/obligations/{id}/mark-in-progress:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+    post:
+      tags: [obligations]
+      operationId: markObligationInProgress
+      summary: DUE -> IN_PROGRESS
+      x-required-action: OBLIGATION_MARK_IN_PROGRESS
+      x-supports-expected-version: true
+      parameters: *commandHeaders
+      requestBody: *expectedOnlyBody
+      responses: *transitionResponses
+  /v1/obligations/{id}/complete:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+    post:
+      tags: [obligations]
+      operationId: completeObligation
+      summary: ACTIVE, DUE or IN_PROGRESS -> SATISFIED
+      description: When OBLIGATION_REQUIRE_EVIDENCE=true, refused 422 `evidence_required` until COMPLETION evidence is recorded.
+      x-required-action: OBLIGATION_COMPLETE
+      x-supports-expected-version: true
+      parameters: *commandHeaders
+      requestBody: *expectedOnlyBody
+      responses:
+        '200':
+          description: The SATISFIED obligation, with the new row_version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Obligation'}
+        '400': {$ref: '#/components/responses/BadRequestExpectedVersion'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422':
+          description: evidence_required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/obligations/{id}/waive:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+    post:
+      tags: [obligations]
+      operationId: waiveObligation
+      summary: ACTIVE, DUE or IN_PROGRESS -> WAIVED, with documented authority
+      description: Distinct from satisfaction. waiver_authority_reference is required (400). Segregation of duties, the waiving principal may not be the obligation's creator (403 segregation_of_duties).
+      x-required-action: OBLIGATION_WAIVE
+      x-supports-expected-version: true
+      parameters: *commandHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WaiveObligationRequest'}
+      responses: *transitionResponses
+  /v1/obligations/{id}/record-breach:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+    post:
+      tags: [obligations]
+      operationId: recordObligationBreach
+      summary: ACTIVE, DUE or IN_PROGRESS -> BREACHED
+      description: Records the fact of breach only; no financial accrual, payment or legal remedy follows automatically.
+      x-required-action: OBLIGATION_RECORD_BREACH
+      x-supports-expected-version: true
+      parameters: *commandHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordBreachRequest'}
+      responses: *transitionResponses
+  /v1/obligations/{id}/dispute:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+    post:
+      tags: [obligations]
+      operationId: disputeObligation
+      summary: ACTIVE, DUE or IN_PROGRESS -> DISPUTED
+      x-required-action: OBLIGATION_DISPUTE
+      x-supports-expected-version: true
+      parameters: *commandHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DisputeObligationRequest'}
+      responses: *transitionResponses
+  /v1/obligations/{id}/supersede:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+    post:
+      tags: [obligations]
+      operationId: supersedeObligation
+      summary: Any non-final status -> SUPERSEDED
+      x-required-action: OBLIGATION_SUPERSEDE
+      x-supports-expected-version: true
+      parameters: *commandHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SupersedeObligationRequest'}
+      responses: *transitionResponses
+  /v1/obligations/{id}/evidence:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+    post:
+      tags: [evidence]
+      operationId: recordEvidence
+      summary: Record append-only evidence for an obligation
+      description: |
+        Evidence is cited, never inferred; a row holds a reference to the document, not a claim that it is genuine.
+        kind SOURCE_CONTRACT_CHECK is written by the service and cannot be submitted. The check under expected_version
+        takes the obligation's row lock but recording evidence does not change the obligation, so row_version is not
+        bumped and the evidence response does not carry one.
+      x-required-action: OBLIGATION_UPDATE
+      x-supports-expected-version: true
+      parameters: *commandHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordEvidenceRequest'}
+      responses:
+        '201':
+          description: Recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ObligationEvidence'}
+        '400': {$ref: '#/components/responses/BadRequestExpectedVersion'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/VersionConflict'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+    get:
+      tags: [evidence]
+      operationId: getEvidence
+      summary: The evidence an obligation holds, by kind
+      x-required-action: none
+      responses:
+        '200':
+          description: The evidence summary
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EvidenceSummary'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+components:
+  securitySchemes:
+    identityEnvelope:
+      type: apiKey
+      in: header
+      name: X-Principal-Id
+      description: |
+        Set by the gateway from a verified identity envelope, together with X-Tenant-Id (required on every /v1
+        request, 401 `missing_tenant_scope` without it).
+  parameters:
+    ObligationID: {name: id, in: path, required: true, schema: {type: string, example: obg-0b1c6a52-3f6e-4c0e-9d3a-6f2a5f0a1c11}}
+    IdempotencyKey: {name: Idempotency-Key, in: header, required: true, description: Required on material writes (INV-08); a retry with the same key replays the first answer, schema: {type: string}}
+    LegalEntityHeader: {name: X-Legal-Entity-Id, in: header, required: true, description: Required on writes by the canonical input contract, schema: {type: string}}
+    CorrelationID: {name: X-Correlation-ID, in: header, required: true, description: End-to-end business trace; stamped on the outbox event, schema: {type: string}}
+    ExpectedVersionHeader:
+      name: X-Expected-Version
+      in: header
+      required: false
+      description: |
+        Optional optimistic concurrency, equivalent to the body field expected_version: the row_version last read. A
+        mismatch is 409 `version_conflict` with the current row_version; a value that is not an integer >= 1 is 400
+        `invalid_expected_version`.
+      schema: {type: integer, minimum: 1}
+  responses:
+    BadRequest:
+      description: Invalid body or field (invalid request body, required fields, obligation_type, source_type, actor)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    BadRequestExpectedVersion:
+      description: Invalid request body or field, or invalid_expected_version (expected_version / X-Expected-Version not an integer >= 1, or the two disagree)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthenticated:
+      description: X-Principal-Id missing, or missing_tenant_scope (X-Tenant-Id missing), or envelope_incomplete when tenant or actor is missing from the canonical input contract
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Forbidden:
+      description: Not authorized for the permission action (authz-service denied), actor_mismatch (a body actor field names someone other than the principal), or segregation_of_duties
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NotFound:
+      description: Obligation not found in the caller's tenant
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    AuthzUnavailable:
+      description: The authorization service is unavailable (fail closed)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    IdempotencyConflict:
+      description: idempotency_mismatch or idempotency_in_flight
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    VersionConflict:
+      description: version_conflict, expected_version is not the current row_version; the body carries the current one and nothing changed
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/VersionConflict'}
+    ConflictOrVersion:
+      description: |
+        version_conflict (body carries the current row_version; nothing changed), or the obligation is not in the status
+        this command requires, or idempotency_mismatch / idempotency_in_flight.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - {$ref: '#/components/schemas/VersionConflict'}
+              - {$ref: '#/components/schemas/Error'}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+        code: {type: string, description: 'Stable machine code when the handler sets one, e.g. actor_mismatch, segregation_of_duties, contract_not_executed, evidence_required, invalid_request, invalid_expected_version, invalid_<param>'}
+        message: {type: string, description: Present on idempotency and tenant-scope refusals}
+        detail: {type: string}
+        violations:
+          type: array
+          description: envelope_incomplete only, one entry per unmet canonical-input-contract field
+          items:
+            type: object
+            properties:
+              field: {type: string}
+              header: {type: string}
+              reason: {type: string}
+      additionalProperties: true
+    VersionConflict:
+      type: object
+      required: [error, code, row_version]
+      properties:
+        error: {type: string}
+        code: {type: string, enum: [version_conflict]}
+        row_version: {type: integer, minimum: 1, description: The obligation's current row_version}
+    ExpectedVersionBody:
+      type: object
+      description: Optional body for commands that need none.
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ExpectedVersion:
+      type: integer
+      minimum: 1
+      description: The row_version last read. Absent means no check.
+    ObligationStatus:
+      type: string
+      enum: [CANDIDATE, PLANNED, ACTIVE, DUE, IN_PROGRESS, SATISFIED, WAIVED, BREACHED, DISPUTED, SUPERSEDED]
+    RiskLevel:
+      type: string
+      enum: [LOW, MEDIUM, HIGH, CRITICAL]
+    Obligation:
+      type: object
+      required: [obligation_id, tenant_id, legal_entity_id, source_type, source_id, title, obligation_type, risk_level, status, due_date, extracted_by_ai, effective_from, created_by, created_at, updated_at, row_version]
+      properties:
+        obligation_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        source_type: {type: string, enum: [CONTRACT, CLAUSE]}
+        source_id: {type: string}
+        title: {type: string}
+        description: {type: string}
+        obligation_type: {type: string, enum: [CONTRACTUAL]}
+        risk_level: {$ref: '#/components/schemas/RiskLevel'}
+        status: {$ref: '#/components/schemas/ObligationStatus'}
+        due_date: {type: string, format: date}
+        assigned_to: {type: string}
+        extracted_by_ai: {type: boolean}
+        validated_at: {type: string, format: date-time}
+        validated_by: {type: string}
+        source_clause_id: {type: string}
+        trigger_description: {type: string}
+        calculation_method: {type: string}
+        scheduled_at: {type: string, format: date-time}
+        scheduled_by: {type: string}
+        due_marked_at: {type: string, format: date-time}
+        due_marked_by: {type: string}
+        in_progress_at: {type: string, format: date-time}
+        in_progress_by: {type: string}
+        satisfied_at: {type: string, format: date-time}
+        satisfied_by: {type: string}
+        waived_at: {type: string, format: date-time}
+        waived_by: {type: string}
+        waiver_authority_reference: {type: string}
+        breached_at: {type: string, format: date-time}
+        breached_by: {type: string}
+        breach_note: {type: string}
+        disputed_at: {type: string, format: date-time}
+        disputed_by: {type: string}
+        dispute_reason: {type: string}
+        superseded_by: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: string, format: date}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        row_version:
+          type: integer
+          minimum: 1
+          description: Optimistic-concurrency token, 1 on creation and +1 on every change. Send back as expected_version / X-Expected-Version.
+    CreateObligationRequest:
+      type: object
+      required: [title, due_date, obligation_type]
+      properties:
+        legal_entity_id: {type: string}
+        source_type: {type: string, enum: [CONTRACT, CLAUSE]}
+        source_id: {type: string}
+        title: {type: string}
+        description: {type: string}
+        obligation_type: {type: string, enum: [CONTRACTUAL]}
+        risk_level: {$ref: '#/components/schemas/RiskLevel'}
+        due_date: {type: string, format: date}
+        assigned_to: {type: string}
+        extracted_by_ai: {type: boolean, description: 'true starts the obligation at CANDIDATE; it can only reach PLANNED through /validate'}
+        effective_from: {type: string, format: date}
+        effective_to: {type: string, format: date}
+        created_by: {type: string, description: Must equal the authenticated principal when present}
+    UpdateObligationRequest:
+      type: object
+      properties:
+        title: {type: string}
+        description: {type: string}
+        obligation_type: {type: string, enum: [CONTRACTUAL]}
+        risk_level: {$ref: '#/components/schemas/RiskLevel'}
+        due_date: {type: string, format: date}
+        assigned_to: {type: string}
+        effective_to: {type: string, format: date}
+        updated_by: {type: string, description: Must equal the authenticated principal when present}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ScheduleObligationRequest:
+      type: object
+      required: [trigger_description, calculation_method]
+      properties:
+        source_clause_id: {type: string}
+        trigger_description: {type: string}
+        calculation_method: {type: string}
+        scheduled_by: {type: string, description: Must equal the authenticated principal when present}
+        source_span: {type: string, description: The clause text the due date was certified from; recorded as SOURCE_SPAN evidence}
+        source_contract_version: {type: integer}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    WaiveObligationRequest:
+      type: object
+      required: [waiver_authority_reference]
+      properties:
+        waiver_authority_reference: {type: string}
+        waived_by: {type: string, description: Must equal the authenticated principal when present}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    RecordBreachRequest:
+      type: object
+      properties:
+        breach_note: {type: string}
+        breached_by: {type: string, description: Must equal the authenticated principal when present}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    DisputeObligationRequest:
+      type: object
+      properties:
+        dispute_reason: {type: string}
+        disputed_by: {type: string, description: Must equal the authenticated principal when present}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    SupersedeObligationRequest:
+      type: object
+      required: [superseded_by]
+      properties:
+        superseded_by: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    EvidenceKind:
+      type: string
+      enum: [SOURCE_SPAN, SOURCE_CONTRACT_CHECK, COMPLETION, BREACH, WAIVER, NOTICE, DISPUTE, OTHER]
+    RecordEvidenceRequest:
+      type: object
+      required: [kind, reference]
+      properties:
+        kind:
+          type: string
+          enum: [SOURCE_SPAN, COMPLETION, BREACH, WAIVER, NOTICE, DISPUTE, OTHER]
+          description: Case-insensitive; SOURCE_CONTRACT_CHECK is service-written and refused
+        reference: {type: string, description: The document or vault record that is the evidence}
+        description: {type: string}
+        recorded_by: {type: string, description: Must equal the authenticated principal when present}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ObligationEvidence:
+      type: object
+      required: [evidence_id, obligation_id, kind, reference, recorded_by, recorded_at]
+      properties:
+        evidence_id: {type: string}
+        obligation_id: {type: string}
+        kind: {$ref: '#/components/schemas/EvidenceKind'}
+        reference: {type: string}
+        description:
+          type: string
+          description: 'For kind SOURCE_CONTRACT_CHECK this is the marker EXECUTED, NOT_EXECUTED, NOT_FOUND or NOT_CHECKED'
+        recorded_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+    EvidenceSummary:
+      type: object
+      required: [obligation_id, by_kind, evidence, completion_evidence]
+      properties:
+        obligation_id: {type: string}
+        by_kind: {type: object, additionalProperties: {type: integer}}
+        evidence: {type: array, items: {$ref: '#/components/schemas/ObligationEvidence'}}
+        completion_evidence: {type: string, enum: [PRESENT, NOT_PROVIDED], description: Marker; NOT_PROVIDED means no COMPLETION evidence is recorded}
+    SourceCheckMarker:
+      type: string
+      enum: [EXECUTED, NOT_EXECUTED, NOT_FOUND, NOT_CHECKED]
+      description: Result of checking the source contract at scheduling; NOT_CHECKED when the check could not be made (never blocks)
+    ObligationSummary:
+      type: object
+      properties:
+        total: {type: integer}
+        by_status: {type: object, additionalProperties: {type: integer}}
+        open: {type: integer}
+        overdue: {type: integer}
+        due_soon: {type: integer}
+        due_window_days: {type: integer}
+        open_by_risk: {type: object, additionalProperties: {type: integer}}
+        awaiting_validation: {type: integer}
+        as_of: {type: string, format: date-time}
+    SourceRollup:
+      type: object
+      properties:
+        source_type: {type: string}
+        source_id: {type: string}
+        total: {type: integer}
+        open: {type: integer}
+        overdue: {type: integer}
+        next_due_date: {type: string, format: date}
+        highest_open_risk: {$ref: '#/components/schemas/RiskLevel'}
+    DueSchedule:
+      type: object
+      properties:
+        as_of: {type: string, format: date}
+        window_days: {type: integer}
+        overdue: {type: array, items: {$ref: '#/components/schemas/Obligation'}}
+        due_soon: {type: array, items: {$ref: '#/components/schemas/Obligation'}}
+        later: {type: integer, description: Open obligations due after the window; not listed}
+    ContractObligationMap:
+      type: object
+      properties:
+        contract_id: {type: string}
+        total: {type: integer}
+        by_status: {type: object, additionalProperties: {type: integer}}
+        obligations:
+          type: array
+          items:
+            allOf:
+              - {$ref: '#/components/schemas/Obligation'}
+              - type: object
+                properties:
+                  evidence_count: {type: integer}

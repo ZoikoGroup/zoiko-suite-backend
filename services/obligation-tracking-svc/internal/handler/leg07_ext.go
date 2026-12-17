@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"time"
@@ -82,8 +81,8 @@ func (h *Handler) ContractObligationMap(w http.ResponseWriter, r *http.Request) 
 func (h *Handler) RecordEvidence(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var req domain.RecordEvidenceRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	var ok bool
+	if r, ok = h.bindWrite(w, r, &req); !ok {
 		return
 	}
 	if err := req.Validate(); err != nil {

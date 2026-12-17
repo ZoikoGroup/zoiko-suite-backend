@@ -140,7 +140,7 @@ const obligationColumns = `obligation_id, tenant_id, legal_entity_id, source_typ
 	       due_marked_at, due_marked_by, in_progress_at, in_progress_by,
 	       satisfied_at, satisfied_by, waived_at, waived_by, waiver_authority_reference,
 	       breached_at, breached_by, breach_note, disputed_at, disputed_by, dispute_reason, superseded_by,
-	       created_by, created_at, updated_at`
+	       created_by, created_at, updated_at, row_version`
 
 func scanObligation(row pgx.Row) (*domain.Obligation, error) {
 	var o domain.Obligation
@@ -153,7 +153,7 @@ func scanObligation(row pgx.Row) (*domain.Obligation, error) {
 		&o.DueMarkedAt, &o.DueMarkedBy, &o.InProgressAt, &o.InProgressBy,
 		&o.SatisfiedAt, &o.SatisfiedBy, &o.WaivedAt, &o.WaivedBy, &o.WaiverAuthorityReference,
 		&o.BreachedAt, &o.BreachedBy, &o.BreachNote, &o.DisputedAt, &o.DisputedBy, &o.DisputeReason, &o.SupersededBy,
-		&o.CreatedBy, &o.CreatedAt, &o.UpdatedAt,
+		&o.CreatedBy, &o.CreatedAt, &o.UpdatedAt, &o.RowVersion,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -204,6 +204,7 @@ func (s *PgStore) CreateObligation(ctx context.Context, o *domain.Obligation) er
 		o.ObligationID = "obg-" + uuid.New().String()
 	}
 	o.TenantID = tenantID
+	o.RowVersion = 1
 	now := time.Now().UTC()
 	o.CreatedAt = now
 	o.UpdatedAt = now
@@ -263,8 +264,16 @@ func (s *PgStore) GetObligation(ctx context.Context, id string) (*domain.Obligat
 // lockObligation reads an obligation FOR UPDATE inside an open transaction
 // — the row lock that makes a read-then-write lifecycle transition atomic.
 func (s *PgStore) lockObligation(ctx context.Context, tx pgx.Tx, id, tenantID string) (*domain.Obligation, error) {
-	return scanObligation(tx.QueryRow(ctx,
+	o, err := scanObligation(tx.QueryRow(ctx,
 		`SELECT `+obligationColumns+` FROM obligations WHERE obligation_id = $1 AND tenant_id = $2 FOR UPDATE`, id, tenantID))
+	if err != nil {
+		return nil, err
+	}
+	// Optimistic concurrency: refuse a stale write on the locked row, before anything changes.
+	if err := checkVersion(ctx, o); err != nil {
+		return nil, err
+	}
+	return o, nil
 }
 
 func (s *PgStore) UpdateObligation(ctx context.Context, o *domain.Obligation) error {
@@ -288,7 +297,7 @@ func (s *PgStore) UpdateObligation(ctx context.Context, o *domain.Obligation) er
 
 	o.UpdatedAt = time.Now().UTC()
 
-	_, err = tx.Exec(ctx, `
+	err = execUpdate(ctx, tx, o, `
 		UPDATE obligations
 		SET title=$1, description=$2, obligation_type=$3, risk_level=$4, due_date=$5,
 		    assigned_to=$6, effective_to=$7, updated_at=$8
@@ -339,7 +348,7 @@ func (s *PgStore) ValidateExtractedObligation(ctx context.Context, id, validated
 	o.ValidatedAt = &now
 	o.UpdatedAt = now
 
-	if _, err := tx.Exec(ctx, `
+	if err := execUpdate(ctx, tx, o, `
 		UPDATE obligations SET status=$1, validated_by=$2, validated_at=$3, updated_at=$4
 		WHERE obligation_id=$5 AND tenant_id=$6`,
 		string(o.Status), o.ValidatedBy, o.ValidatedAt, o.UpdatedAt, id, tenantID,
@@ -395,7 +404,7 @@ func (s *PgStore) Schedule(ctx context.Context, id string, req *domain.ScheduleO
 	o.ScheduledAt = &now
 	o.UpdatedAt = now
 
-	if _, err := tx.Exec(ctx, `
+	if err := execUpdate(ctx, tx, o, `
 		UPDATE obligations
 		SET status=$1, source_clause_id=$2, trigger_description=$3, calculation_method=$4,
 		    scheduled_by=$5, scheduled_at=$6, updated_at=$7
@@ -446,7 +455,7 @@ func (s *PgStore) MarkDue(ctx context.Context, id, markedBy string) (*domain.Obl
 	o.DueMarkedAt = &now
 	o.UpdatedAt = now
 
-	if _, err := tx.Exec(ctx, `
+	if err := execUpdate(ctx, tx, o, `
 		UPDATE obligations SET status=$1, due_marked_by=$2, due_marked_at=$3, updated_at=$4
 		WHERE obligation_id=$5 AND tenant_id=$6`,
 		string(o.Status), o.DueMarkedBy, o.DueMarkedAt, o.UpdatedAt, id, tenantID,
@@ -489,7 +498,7 @@ func (s *PgStore) MarkInProgress(ctx context.Context, id, markedBy string) (*dom
 	o.InProgressAt = &now
 	o.UpdatedAt = now
 
-	if _, err := tx.Exec(ctx, `
+	if err := execUpdate(ctx, tx, o, `
 		UPDATE obligations SET status=$1, in_progress_by=$2, in_progress_at=$3, updated_at=$4
 		WHERE obligation_id=$5 AND tenant_id=$6`,
 		string(o.Status), o.InProgressBy, o.InProgressAt, o.UpdatedAt, id, tenantID,
@@ -544,7 +553,7 @@ func (s *PgStore) Complete(ctx context.Context, id, satisfiedBy string) (*domain
 	o.SatisfiedAt = &now
 	o.UpdatedAt = now
 
-	if _, err := tx.Exec(ctx, `
+	if err := execUpdate(ctx, tx, o, `
 		UPDATE obligations SET status=$1, satisfied_by=$2, satisfied_at=$3, updated_at=$4
 		WHERE obligation_id=$5 AND tenant_id=$6`,
 		string(o.Status), o.SatisfiedBy, o.SatisfiedAt, o.UpdatedAt, id, tenantID,
@@ -598,7 +607,7 @@ func (s *PgStore) Waive(ctx context.Context, id string, req *domain.WaiveObligat
 	o.WaiverAuthorityReference = &req.WaiverAuthorityReference
 	o.UpdatedAt = now
 
-	if _, err := tx.Exec(ctx, `
+	if err := execUpdate(ctx, tx, o, `
 		UPDATE obligations SET status=$1, waived_by=$2, waived_at=$3, waiver_authority_reference=$4, updated_at=$5
 		WHERE obligation_id=$6 AND tenant_id=$7`,
 		string(o.Status), o.WaivedBy, o.WaivedAt, o.WaiverAuthorityReference, o.UpdatedAt, id, tenantID,
@@ -645,7 +654,7 @@ func (s *PgStore) RecordBreach(ctx context.Context, id string, req *domain.Recor
 	}
 	o.UpdatedAt = now
 
-	if _, err := tx.Exec(ctx, `
+	if err := execUpdate(ctx, tx, o, `
 		UPDATE obligations SET status=$1, breached_by=$2, breached_at=$3, breach_note=$4, updated_at=$5
 		WHERE obligation_id=$6 AND tenant_id=$7`,
 		string(o.Status), o.BreachedBy, o.BreachedAt, o.BreachNote, o.UpdatedAt, id, tenantID,
@@ -688,7 +697,7 @@ func (s *PgStore) Dispute(ctx context.Context, id string, req *domain.DisputeObl
 	o.DisputeReason = &req.DisputeReason
 	o.UpdatedAt = now
 
-	if _, err := tx.Exec(ctx, `
+	if err := execUpdate(ctx, tx, o, `
 		UPDATE obligations SET status=$1, disputed_by=$2, disputed_at=$3, dispute_reason=$4, updated_at=$5
 		WHERE obligation_id=$6 AND tenant_id=$7`,
 		string(o.Status), o.DisputedBy, o.DisputedAt, o.DisputeReason, o.UpdatedAt, id, tenantID,
@@ -731,7 +740,7 @@ func (s *PgStore) Supersede(ctx context.Context, id, supersededBy string) (*doma
 	o.SupersededBy = &supersededBy
 	o.UpdatedAt = now
 
-	if _, err := tx.Exec(ctx, `
+	if err := execUpdate(ctx, tx, o, `
 		UPDATE obligations SET status=$1, superseded_by=$2, updated_at=$3
 		WHERE obligation_id=$4 AND tenant_id=$5`,
 		string(o.Status), o.SupersededBy, o.UpdatedAt, id, tenantID,

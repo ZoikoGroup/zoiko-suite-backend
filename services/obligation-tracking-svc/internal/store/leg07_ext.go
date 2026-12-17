@@ -314,7 +314,7 @@ func (s *PgStore) markDueOne(d dueRow, today string) (bool, error) {
 	now := time.Now().UTC()
 	actor := DueSweepActor
 	o.Status, o.DueMarkedBy, o.DueMarkedAt, o.UpdatedAt = domain.ObligationStatusDue, &actor, &now, now
-	if _, err := tx.Exec(ctx, `UPDATE obligations SET status='DUE', due_marked_by=$1, due_marked_at=$2, updated_at=$2
+	if err := execUpdate(ctx, tx, o, `UPDATE obligations SET status='DUE', due_marked_by=$1, due_marked_at=$2, updated_at=$2
 		WHERE obligation_id=$3 AND tenant_id=$4`, actor, now, d.obligationID, tenantID); err != nil {
 		return false, err
 	}
