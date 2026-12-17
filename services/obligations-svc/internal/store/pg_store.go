@@ -974,6 +974,11 @@ func (s *PgStore) TransitionExtended(ctx context.Context, obligationID, newStatu
 			if evidence.TriggerDescription == "" || evidence.CalculationMethod == "" {
 				return domain.ErrAmbiguousDueDateBasis
 			}
+		case domain.ExtendedStatusFulfilled:
+			// R-INV-14: no fulfilment without evidence.
+			if strings.TrimSpace(evidence.FulfillmentEvidenceRef) == "" {
+				return domain.ErrFulfilmentEvidenceRequired
+			}
 		case domain.ExtendedStatusWaived:
 			if evidence.WaiverAuthorityReference == "" || evidence.WaiverReasonCode == "" {
 				return domain.ErrWaiverEvidenceRequired

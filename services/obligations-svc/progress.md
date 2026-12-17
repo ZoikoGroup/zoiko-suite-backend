@@ -71,10 +71,12 @@ case and emits `obligation.*` events their owners can consume.
 ## Open
 
 - OB-S16 identity `require`: callers still send headers in compose (`warn`).
-- OB-S18/S19: image rebuilt and dev DB migrated 30 Nov 2026 (19/19, see below); still open:
-  rewritten `e2e-obligations-deps.py`, `scripts/audit.sh`.
+- OB-S18/S19: image rebuilt and dev DB migrated 30 Nov 2026 (19/19, see below); `e2e-obligations-deps.py`
+  rewritten and run live 17 Dec 2026 (233/233, see the last section); still open: `scripts/audit.sh`.
 - The escalation case relay needs workflow-svc's `POST /v1/cases` with `source_type` /
   `source_id` / `milestone` idempotency (WF-S2, WF-S7) and its mTLS peer listener (WF-S16).
+  17 Dec 2026: OPEN_CASE delivered live through the outbox (workflow case with `source_type`
+  OBLIGATION_CLOCK, `source_id` the clock, `milestone` the milestone id); the mTLS listener is not re-checked here.
 - NOTIFY needs a notification-svc template and trigger for `obligation.escalated` (D1-7).
 - OB-FE-1…3 console; C8 single owner (cross-team); R-OD-05 (clock pauses: none built),
   R-OD-06 (evidence classes per domain) on the decision sheet.
@@ -127,3 +129,27 @@ added through jurisdiction-rules' maker-checker import; 30 obligations; 3 review
 | Owner-scoped reads (ZS-MW-AA-002 §6, "Assigned contributor: own scoped actions"; same pattern as workflow-svc `/v1/workflows/mine`): `GET /v1/obligations?owner_principal_id=<caller>`, `GET /v1/obligations/{id}` and the obligation's sub-reads (clocks, control links, available-actions) are answered for the obligation's own owner without entity-wide OBLIGATION_READ. Only a DENIED decision is overridden, only for the caller's own rows; an unavailable authorization-svc still fails closed; no write is opened. Approved by the user on 30 Nov 2026. | `handler.go` `authorizeRead`, `clock_handler.go` `authorizeObligationRead` | `TestListObligations_OwnerSeesOwnRowsWithoutReadGrant`, `TestListObligations_OwnerReadStillFailsClosed`, `TestGetObligation_OwnerWithoutReadGrant` |
 
 Suite: `go test ./internal/...` all pass; live image rebuilt from host binaries (old `:pre-30nov-aa`); hr.director@ (no OBLIGATION_READ) now sees their 4 open obligations in the console, and 10 refusals in a row leave the breaker closed.
+
+## Live feature test (17 Dec 2026) — four faults found and fixed
+
+Stack: 14 containers (postgres redis kafka, mtls-management, identity, tenant registry, access-control,
+authorization, jurisdiction-rules, workflow, evidence-requirements, policy, governance-decision-log,
+obligations-svc). Image rebuilt from host binaries at HEAD plus these fixes (rollback
+`deployments-obligations-svc:pre-17dec`, build dir `D:/zoikocomp/.cache/ob-img`); DB `obligations` 19/19.
+
+| Fault (found live) | Fix | Test |
+|---|---|---|
+| Five requests naming a legal entity outside the caller's tenant made every obligation read and write answer 503 `authorization_unavailable` for 30 s, for every caller: authorization-svc answers HTTP 403 `tenant_scope_mismatch` there, and the client read any non-200 as an outage and counted it in the breaker. | `internal/authz/client.go`: a 403 is a denial (caller gets 403), carried out of the breaker | `TestCheckAllowed_ScopeRefusalIsADenialAndKeepsTheBreakerClosed`, `TestCheckAllowed_ServerErrorsStillOpenBreaker` |
+| Five creates naming an unknown `jurisdiction_id` (404), or five clock starts with facts jurisdiction-rules rejects (400) / may not run (403) / an idempotency conflict (409), opened the jurisdiction breaker: every create and clock start answered 503 for 30 s. | `internal/jurisdiction/client.go`, `calculate.go`: caller refusals carried out of the breaker; only outages count | `TestValidateExists_UnknownJurisdictionsDoNotOpenBreaker`, `TestValidateExists_OutagesStillOpenBreaker`, `TestCalculate_CallerRefusalsDoNotOpenBreaker` |
+| `POST …/clocks/{id}/recalculate` with an unchanged answer superseded the clock with an identical successor (and so would every calendar event): jurisdiction-rules answers the end-of-day due instant as `23:59:59.999999999Z`, the stored copy is `23:59:59.999999Z`, and `Equal` never matched. The unit test used whole seconds. | `clock_store.go` `sameInstant` compares at microsecond precision | `TestWFC05_Supersede_SameEndOfDayAnswerKeepsTheClock` |
+| `POST /v1/obligations/{id}/transition` moved an EXTENDED obligation to FULFILLED with an empty body (R-INV-14, reference B5). | `pg_store.go` TransitionExtended requires `fulfillment_evidence_ref` (409 `evidence_missing`); console form field now required | `TestPgStore_ExtendedLifecycle_FulfilmentRequiresEvidence` |
+
+Docs: openapi `MilestoneSpec.params` keys (RAISE_PRIORITY `priority`, ADD_OWNER `owner`) and the FULFILLED
+evidence rule written down.
+
+Suite: `go test -count=1 -p 1 ./...` on scratch DB `obligations_test_ob`: **169 pass, 0 fail** (top-level).
+Live: `deployments/scripts/e2e-obligations-deps.py --workers --outages` (rewritten: envelope sign-in as admin@,
+legal.counsel@, hr.director@) **233 pass, 0 fail** — probes and identity gate 5, create 14, reads/owner reads/PATCH 23,
+LEGACY machine 14, workflow link 7, filing 16, EXTENDED machine 12, applicability 13, definitions/mappings 23,
+escalation policies 11, clocks 53, evaluate 5, control links 13, events + ledger 6, breakers 5, escalation worker 4,
+dependency outages 9. Console spec `playwright.obligations.config.ts` 8/8 on :3000.

@@ -1034,7 +1034,7 @@ components:
         trigger_description: {type: string}
         calculation_method: {type: string}
         source_clause_id: {type: string}
-        fulfillment_evidence_ref: {type: string}
+        fulfillment_evidence_ref: {type: string, description: 'Required for FULFILLED (R-INV-14); without it 409 evidence_missing'}
         waiver_authority_reference: {type: string}
         waiver_reason_code: {type: string}
         not_applicable_reason: {type: string}
@@ -1264,7 +1264,7 @@ components:
         kind: {type: string, enum: [WARNING, ESCALATION]}
         offset_seconds: {type: integer, description: Relative to due_at; negative is before it}
         action: {type: string, enum: [MARK_DUE_SOON, RAISE_PRIORITY, ADD_OWNER, OPEN_CASE, NOTIFY, REQUIRE_APPROVAL]}
-        params: {type: object}
+        params: {type: object, description: 'RAISE_PRIORITY needs {"priority": "HIGH"|"CRITICAL"}; ADD_OWNER needs {"owner": "<principal id>"}; the other actions take none'}
     StartClock:
       type: object
       required: [clock_class, jurisdiction_code, rule_obligation_code, facts, trigger]

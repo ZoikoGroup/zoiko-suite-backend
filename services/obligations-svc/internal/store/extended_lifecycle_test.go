@@ -168,6 +168,43 @@ func TestPgStore_ExtendedLifecycle_WaiverRequiresEvidence(t *testing.T) {
 	}
 }
 
+// TestPgStore_ExtendedLifecycle_FulfilmentRequiresEvidence pins R-INV-14 on
+// the obligation itself: FULFILLED needs an evidence reference. Until the live
+// test of 17 Dec 2026, POST /v1/obligations/{id}/transition moved an ACTIVE
+// obligation to FULFILLED with an empty body.
+func TestPgStore_ExtendedLifecycle_FulfilmentRequiresEvidence(t *testing.T) {
+	pool := getTestPool(t)
+	defer pool.Close()
+	setupTestDB(t, pool)
+
+	s := store.New(pool, zap.NewNop())
+	ctx := tenantCtx(testTenantID)
+
+	o, _, err := s.CreateObligation(ctx, extendedParams("EXT-FULFIL-001", false))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	active, _, err := s.TransitionExtended(ctx, o.ObligationID, domain.ExtendedStatusActive, 0, "actor-1", "corr-1",
+		domain.ExtendedTransitionEvidence{TriggerDescription: "t", CalculationMethod: "m"})
+	if err != nil {
+		t.Fatalf("schedule: %v", err)
+	}
+	for _, ev := range []domain.ExtendedTransitionEvidence{{}, {FulfillmentEvidenceRef: "   "}} {
+		if _, _, err := s.TransitionExtended(ctx, active.ObligationID, domain.ExtendedStatusFulfilled, 0, "actor-1", "corr-2",
+			ev); !errors.Is(err, domain.ErrFulfilmentEvidenceRequired) {
+			t.Fatalf("FULFILLED with evidence %+v: want ErrFulfilmentEvidenceRequired, got %v", ev, err)
+		}
+	}
+	done, transitioned, err := s.TransitionExtended(ctx, active.ObligationID, domain.ExtendedStatusFulfilled, 0, "actor-1", "corr-3",
+		domain.ExtendedTransitionEvidence{FulfillmentEvidenceRef: "evidence://filings/receipt-1"})
+	if err != nil || !transitioned || done.ObligationStatus != domain.ExtendedStatusFulfilled {
+		t.Fatalf("fulfil with evidence: %v %v %+v", transitioned, err, done)
+	}
+	if done.FulfillmentEvidenceRef == nil || *done.FulfillmentEvidenceRef != "evidence://filings/receipt-1" {
+		t.Fatalf("evidence not recorded: %+v", done.FulfillmentEvidenceRef)
+	}
+}
+
 // TestPgStore_ExtendedLifecycle_DoesNotInterfereWithLegacy proves the two
 // lifecycle models genuinely coexist on one table: an EXTENDED obligation
 // cannot be driven through the LEGACY UpdateObligationStatus endpoint's

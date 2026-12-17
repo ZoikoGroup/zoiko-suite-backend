@@ -1293,6 +1293,9 @@ func (h *Handler) TransitionExtended(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, domain.ErrNotApplicableEvidenceRequired):
 			writeJSON(w, r, http.StatusConflict, map[string]string{"error": "not_applicable_evidence_required",
 				"detail": "not_applicable_reason is required"})
+		case errors.Is(err, domain.ErrFulfilmentEvidenceRequired):
+			writeJSON(w, r, http.StatusConflict, map[string]string{"error": "evidence_missing",
+				"detail": "FULFILLED needs fulfillment_evidence_ref (R-001 R-INV-14)"})
 		default:
 			h.writeStoreErr(w, r, "TransitionExtended: store unavailable", err)
 		}

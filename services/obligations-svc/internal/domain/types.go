@@ -552,6 +552,10 @@ var ErrAmbiguousDueDateBasis = errorString("trigger_description and calculation_
 // be a hidden admin toggle."
 var ErrWaiverEvidenceRequired = errorString("waiver_authority_reference and waiver_reason_code are required")
 
+// ErrFulfilmentEvidenceRequired is returned when FULFILLED is requested
+// without an evidence reference. R-001 R-INV-14: FULFILLED requires evidence.
+var ErrFulfilmentEvidenceRequired = errorString("fulfillment_evidence_ref is required")
+
 // ErrNotApplicableEvidenceRequired is returned when NOT_APPLICABLE is
 // requested without a reason. Spec §7.1: "decision evidence mandatory."
 var ErrNotApplicableEvidenceRequired = errorString("not_applicable_reason is required")

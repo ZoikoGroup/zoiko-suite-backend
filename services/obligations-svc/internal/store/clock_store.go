@@ -729,7 +729,7 @@ func (s *PgStore) SupersedeClock(ctx context.Context, oldClockID string, expecte
 		if successor.Calc.DueAt == nil || successor.Calc.Outcome != domain.CalculationOutcomeCalculated {
 			return domain.ErrCalculationRefused
 		}
-		if successor.Calc.DueAt.Equal(c.DueAt) && sameCalendar(c, successor.Calc) {
+		if sameInstant(*successor.Calc.DueAt, c.DueAt) && sameCalendar(c, successor.Calc) {
 			old = c
 			return nil
 		}
@@ -788,6 +788,14 @@ func (s *PgStore) SupersedeClock(ctx context.Context, oldClockID string, expecte
 		err = s.withTenantTx(ctx, run)
 	}
 	return old, next, superseded, err
+}
+
+// sameInstant compares two due instants at the precision the clock table keeps
+// (timestamptz: microseconds). jurisdiction-rules-svc answers an end-of-day
+// due instant as 23:59:59.999999999Z and the stored copy is 23:59:59.999999Z,
+// so a plain Equal made every unchanged recalculation a supersession.
+func sameInstant(a, b time.Time) bool {
+	return a.Truncate(time.Microsecond).Equal(b.Truncate(time.Microsecond))
 }
 
 func sameCalendar(c *domain.Clock, calc domain.Calculation) bool {
