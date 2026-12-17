@@ -82,7 +82,7 @@ func main() {
 		authzClient = authz.NewClient(cfg.AuthzServiceURL)
 	}
 
-	h := handler.New(pgStore, authzClient, logger)
+	h := handler.New(pgStore, authzClient, logger).WithLibraryExt(pgStore)
 
 	// Transactional outbox relay: delivers the events each store write
 	// committed into outbox_events, retrying until Kafka accepts them.
@@ -114,6 +114,7 @@ func main() {
 	r.Get("/readyz", health.ReadyzHandler(pool))
 
 	handler.RegisterRoutes(r, h)
+	handler.RegisterLibraryExtRoutes(r, h)
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
