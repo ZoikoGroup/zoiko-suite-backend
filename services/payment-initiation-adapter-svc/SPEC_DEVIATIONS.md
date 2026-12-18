@@ -503,3 +503,9 @@ A later pass closed A6.
   payloads, terminal after resolution, creator refused with nothing published, raw UPDATEs refused by both checks, 8 concurrent
   resolutions, another tenant, migration down and up over a legacy resolution). Mutation checks: 16 of 17 caught; the survivor
   removes the handler's own creator check, which the store and database still enforce (same 403).
+  Added the same day (test types the first pass missed): failure (store or authorization-svc down: 503, nothing changes;
+  no principal: 401), recovery (a failed outbox write rolls the whole resolution back; the retry then publishes once;
+  `store/py03_resolution_test.go`), and integration with payment-status-svc: the exact envelopes this service's outbox
+  recorded for both manual outcomes are fixtures in `payment-status-svc/internal/paymentinit/testdata/` and go through
+  that service's real consumer (`py03_manual_resolution_test.go`). Load, measured once and not kept as a test: 400
+  resolutions by 20 workers on embedded Postgres 16 took 0.24 s (p50 6.5 ms, p99 122 ms), 0 errors, 400 events.

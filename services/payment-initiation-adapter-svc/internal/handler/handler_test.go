@@ -23,9 +23,15 @@ import (
 
 // ── stub authz ───────────────────────────────────────────────────────────────
 
-type stubAuthz struct{ deny bool }
+type stubAuthz struct {
+	deny bool
+	err  error // an outage of authorization-svc (tracker PY-03 failure tests)
+}
 
 func (a *stubAuthz) CheckAllowed(_ context.Context, _, _, _ string) error {
+	if a.err != nil {
+		return a.err
+	}
 	if a.deny {
 		return authzpkg.ErrAuthorizationDenied
 	}

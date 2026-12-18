@@ -28,6 +28,7 @@ type stubStore struct {
 	popErr    error
 	popCalls  int
 
+	resolveErr error // tracker PY-03: forces ResolveAmbiguous to fail, as a database outage does
 }
 
 func newStubStore() *stubStore {
@@ -216,6 +217,9 @@ func (s *stubStore) ResolveAmbiguous(_ context.Context, attemptID string, req do
 	}
 	if principalID == a.CreatedByPrincipalID { // migration 000011's constraint
 		return nil, domain.ErrResolverIsCreator
+	}
+	if s.resolveErr != nil {
+		return nil, s.resolveErr
 	}
 	now := time.Now().UTC()
 	a.Status = req.ResolvedStatus

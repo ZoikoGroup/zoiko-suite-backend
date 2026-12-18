@@ -254,3 +254,51 @@ func TestPY03_MigrationRollsBackAndReappliesOverLegacyResolutions(t *testing.T) 
 		('payment_attempts_resolution_has_evidence', 'payment_attempts_resolver_not_creator') AND NOT convalidated`).Scan(&validated))
 	assert.Equal(t, 2, validated, "both checks are NOT VALID: legacy rows kept, new writes checked")
 }
+
+// Recovery: the resolution, its history row and its outcome event are one transaction. If the event cannot be
+// written (here a trigger refuses this attempt's outbox row), nothing of the resolution survives, so it is never
+// resolved without downstream hearing of it; once the fault is gone the same request succeeds and publishes once.
+func TestPY03_AFailedEventWriteRollsTheResolutionBack(t *testing.T) {
+	st := app(t)
+	tenant := uuid.NewString()
+	a := py03Ambiguous(t, st, tenant)
+	ctx := context.Background()
+
+	_, err := testPool.Exec(ctx, `
+		CREATE OR REPLACE FUNCTION py03_fail_outbox() RETURNS trigger AS $$
+		BEGIN
+			IF NEW.aggregate_id = '`+a.AttemptID+`' THEN RAISE EXCEPTION 'py03: outbox unavailable'; END IF;
+			RETURN NEW;
+		END $$ LANGUAGE plpgsql;
+		CREATE TRIGGER py03_fail_outbox BEFORE INSERT ON eventing_outbox FOR EACH ROW EXECUTE FUNCTION py03_fail_outbox();`)
+	require.NoError(t, err)
+	dropped := false
+	drop := func() {
+		if !dropped {
+			_, err := testPool.Exec(ctx, `DROP TRIGGER IF EXISTS py03_fail_outbox ON eventing_outbox; DROP FUNCTION IF EXISTS py03_fail_outbox();`)
+			require.NoError(t, err)
+			dropped = true
+		}
+	}
+	t.Cleanup(drop)
+
+	req := domain.ResolveAmbiguousRequest{ResolvedStatus: domain.StatusSubmitted, Note: "n", EvidenceRef: "e", ProviderRef: "PRV-1"}
+	_, err = st.ResolveAmbiguous(tctx(tenant), a.AttemptID, req, "ops-resolver", "corr")
+	require.ErrorIs(t, err, domain.ErrStoreUnavailable)
+
+	cur, err := st.FindAttempt(tctx(tenant), a.AttemptID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.StatusPendingUnknown, cur.Status)
+	assert.Nil(t, cur.ResolvedAt)
+	assert.Empty(t, cur.ResolutionEvidenceRef)
+	evs, err := st.ListEvents(tctx(tenant), a.AttemptID)
+	require.NoError(t, err)
+	for _, e := range evs {
+		assert.NotEqual(t, domain.EventAmbiguousResolved, e.EventType, "no history row for a resolution that did not happen")
+	}
+
+	drop()
+	_, err = st.ResolveAmbiguous(tctx(tenant), a.AttemptID, req, "ops-resolver", "corr")
+	require.NoError(t, err)
+	assert.Equal(t, 1, outboxCount(t, tenant, a.AttemptID, ".submitted"))
+}

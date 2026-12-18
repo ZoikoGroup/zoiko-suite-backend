@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	authzpkg "zoiko.io/payment-initiation-adapter-svc/internal/authz"
 	"zoiko.io/payment-initiation-adapter-svc/internal/domain"
 	"zoiko.io/payment-initiation-adapter-svc/internal/provideradapter"
 )
@@ -143,5 +144,42 @@ func TestPY03_ResolveNeedsThePermission(t *testing.T) {
 	if code, body := py03Resolve(r, a.AttemptID, py03Resolver,
 		py03Body(domain.StatusSubmitted, "ok", "query-provider:result-9", "PRV-123")); code != http.StatusForbidden {
 		t.Fatalf("%d %s, want 403", code, body)
+	}
+}
+
+// Failure: when the store or authorization-svc is down, the resolution fails closed (503) and nothing changes; a
+// caller with no principal is refused before anything is read (401).
+func TestPY03_ResolveFailsClosedWhenADependencyIsDown(t *testing.T) {
+	body := py03Body(domain.StatusSubmitted, "provider portal shows it accepted", "query-provider:result-9", "PRV-123")
+
+	r, st, a := py03Ambiguous(t, "idem-py03-store-down")
+	st.resolveErr = domain.ErrStoreUnavailable
+	if code, resp := py03Resolve(r, a.AttemptID, py03Resolver, body); code != http.StatusServiceUnavailable {
+		t.Fatalf("store down: %d %s, want 503", code, resp)
+	}
+	if got := st.attempts[a.AttemptID]; got.Status != domain.StatusPendingUnknown || got.ResolvedAt != nil {
+		t.Fatalf("store down: attempt changed to %s", got.Status)
+	}
+	// Recovery: once the store is back, the same request succeeds.
+	st.resolveErr = nil
+	if code, resp := py03Resolve(r, a.AttemptID, py03Resolver, body); code != http.StatusOK {
+		t.Fatalf("after recovery: %d %s, want 200", code, resp)
+	}
+
+	st2 := newStubStore()
+	az := &stubAuthz{}
+	r2 := newTestRouter(st2, az, provideradapter.NewStubProviderAdapter())
+	a2 := prepareAttempt(t, r2, newPrepareReq("idem-py03-authz-down", "SIMULATE_TIMEOUT-invoice-payment"))
+	doRequest(r2, http.MethodPost, "/bnk06/attempts/"+a2.AttemptID+"/submit", nil, testTenant)
+	az.err = authzpkg.ErrAuthzServiceUnavailable
+	if code, resp := py03Resolve(r2, a2.AttemptID, py03Resolver, body); code != http.StatusServiceUnavailable {
+		t.Fatalf("authorization-svc down: %d %s, want 503", code, resp)
+	}
+	if st2.attempts[a2.AttemptID].Status != domain.StatusPendingUnknown {
+		t.Fatal("authorization-svc down: the attempt moved")
+	}
+
+	if code, resp := py03Resolve(r2, a2.AttemptID, "", body); code != http.StatusUnauthorized {
+		t.Fatalf("no principal: %d %s, want 401", code, resp)
 	}
 }
