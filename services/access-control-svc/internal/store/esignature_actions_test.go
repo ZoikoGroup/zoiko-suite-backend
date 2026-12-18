@@ -31,11 +31,16 @@ func TestMigration000082_ActionsRegisteredAndSeparated(t *testing.T) {
 
 func TestMigration000082_DownRemovesOwnActionsAndVersions(t *testing.T) {
 	ctx := context.Background()
+	// 000083 is rolled back first, as a real rollback would.
+	later, err := os.ReadFile("../../deployments/migrations/000083_register_dispute_roster_and_share_filing_actions.down.sql")
+	require.NoError(t, err)
 	down, err := os.ReadFile("../../deployments/migrations/000082_register_esignature_and_filing_reject_actions.down.sql")
 	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, string(later))
+	require.NoError(t, err)
 	_, err = tx.Exec(ctx, string(down))
 	require.NoError(t, err)
 	var n int
