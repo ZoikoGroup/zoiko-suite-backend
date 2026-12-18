@@ -83,6 +83,7 @@ type Handler struct {
 	log                   *zap.Logger
 	clocks                *clockDeps
 	feed                  *feedDeps
+	licences              *licenceDeps
 }
 
 // New constructs a Handler. The legal-entity registry check is off until
@@ -365,6 +366,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	registerCompletionRoutes(r, h)
 	registerClockRoutes(r, h)
 	registerConsoleRoutes(r, h)
+	registerLicenceRoutes(r, h)
 }
 
 func correlationIDMiddleware(next http.Handler) http.Handler {

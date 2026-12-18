@@ -31,6 +31,7 @@ var canonicalType = map[string]string{
 	"obligation.disputed":               "com.zoikosuite.legal.calendar-obligation.disputed",
 	"obligation.definition.changed":     "com.zoikosuite.legal.obligation-definition.revised",
 	"obligation.entity_mapping.changed": "com.zoikosuite.legal.obligation-entity-mapping.revised",
+	"obligation.licence.evaluated":      "com.zoikosuite.legal.licence-evaluation.recorded",
 	"obligation.escalated":              "com.zoikosuite.legal.calendar-obligation.escalated",
 	"obligation.clock.started":          "com.zoikosuite.legal.obligation-clock.started",
 	"obligation.clock.activated":        "com.zoikosuite.legal.obligation-clock.activated",
@@ -59,6 +60,7 @@ var aggregateIDPaths = map[string][]string{
 	"obligation-clock":          {"payload.clock_id"},
 	"obligation-definition":     {"payload.obligation_definition_id"},
 	"obligation-entity-mapping": {"payload.mapping_id"},
+	"licence-evaluation":        {"payload.evaluation_id"},
 }
 
 var residencyRegion string

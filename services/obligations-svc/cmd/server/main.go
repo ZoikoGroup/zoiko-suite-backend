@@ -305,6 +305,10 @@ func main() {
 	feedIntake := feed.New(pgStore, h.NewFeedEvaluator(cfg.ServicePrincipal), cfg.ServicePrincipal, log)
 	h.WithRegisterFeed(pgStore, feedIntake)
 	handler.RegisterRegisterFeedRoutes(r, h)
+
+	// LEG-12 licences: jurisdiction-rules-svc licences:evaluate answers are recorded with provenance (migration 000020).
+	// An empty JURISDICTION_RULES_URL leaves the connector NOT_CONFIGURED: the route answers 503, nothing is invented.
+	h.WithLicenceEvaluations(pgStore, jurisdiction.NewHTTPLicenceEvaluator(cfg.JurisdictionRulesURL, log))
 	if len(cfg.RegisterFeedTopics) > 0 {
 		feedReader := kafka.NewReader(kafka.ReaderConfig{
 			Brokers: cfg.Kafka.Brokers, GroupID: cfg.Kafka.GroupID + "-register-feed", GroupTopics: cfg.RegisterFeedTopics,

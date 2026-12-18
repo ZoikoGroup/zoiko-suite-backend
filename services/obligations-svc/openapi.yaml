@@ -32,6 +32,7 @@ tags:
   - name: definitions
   - name: clocks
   - name: register-feed
+  - name: licences
   - name: probes
 paths:
   /v1/obligations:
@@ -1075,6 +1076,86 @@ paths:
         '400': {$ref: '#/components/responses/Problem'}
         '403': {$ref: '#/components/responses/Problem'}
         '503': {$ref: '#/components/responses/Problem'}
+  /v1/licence-evaluations:
+    post:
+      tags: [licences]
+      operationId: createLicenceEvaluation
+      summary: Evaluate a licence through jurisdiction-rules-svc licences:evaluate and record the answer with its provenance (OBLIGATION_CLOCK_CREATE on the entity)
+      description: |
+        obligations-svc never derives a licence's validity window; the dates are the answer of jurisdiction-rules-svc
+        (POST /v1/licences:evaluate, action LICENCE_EVALUATE, forwarded for the caller). renewal_offset_days is NEGATIVE
+        (renewal_window_opens minus valid_until, i.e. the window opens before expiry) and grace_offset_days is >= 0; both are
+        derived from the upstream dates and are what a clock milestone on valid_until uses (derived_milestones).
+        201 LICENCE_EVALUATED. 422 when jurisdiction-rules-svc answers NO_RULE or a refusal (the outcome is recorded as a visible
+        gap, with no dates). 200 replays an identical Idempotency-Key. 503 licence_connector_not_configured when no
+        jurisdiction-rules-svc connection is configured, rule_pack_not_certified when its pack cannot be verified.
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [legal_entity_id, jurisdiction, licence_code, issue_date, as_of]
+              properties:
+                legal_entity_id: {type: string, format: uuid}
+                obligation_id: {type: string, format: uuid, description: 'Optional obligation of the same entity this evaluation is the source of'}
+                jurisdiction: {type: string}
+                licence_code: {type: string}
+                issue_date: {type: string, format: date}
+                expiry_date: {type: string, format: date, description: 'The last valid day as printed on the licence; optional when the licence type has a fixed term'}
+                as_of: {type: string, format: date}
+                pack_ref: {type: string}
+                pack_version: {type: string}
+      responses:
+        '200':
+          description: Replay of an identical request
+          content: {application/json: {schema: {$ref: '#/components/schemas/LicenceEvaluation'}}}
+        '201':
+          description: Evaluated and recorded
+          content: {application/json: {schema: {$ref: '#/components/schemas/LicenceEvaluation'}}}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '422':
+          description: NO_RULE or a refusal from jurisdiction-rules-svc, recorded without dates
+          content: {application/json: {schema: {$ref: '#/components/schemas/LicenceEvaluation'}}}
+        '502': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+    get:
+      tags: [licences]
+      operationId: listLicenceEvaluations
+      summary: List an entity's licence evaluations, soonest expiry first (OBLIGATION_READ on the entity)
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string, format: uuid}}
+        - {name: licence_code, in: query, schema: {type: string}}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Evaluations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/LicenceEvaluation'}}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/licence-evaluations/{evaluation_id}:
+    get:
+      tags: [licences]
+      operationId: getLicenceEvaluation
+      summary: One licence evaluation (OBLIGATION_READ on its entity)
+      parameters: [{name: evaluation_id, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses:
+        '200':
+          description: The evaluation
+          content: {application/json: {schema: {$ref: '#/components/schemas/LicenceEvaluation'}}}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
   /v1/escalation-policies:
     post:
       tags: [clocks]
@@ -1709,3 +1790,46 @@ components:
         attempts: {type: integer}
         first_seen_at: {type: string, format: date-time}
         evaluated_at: {type: string, format: date-time}
+    LicenceEvaluation:
+      type: object
+      description: A recorded jurisdiction-rules-svc licences:evaluate answer. Dates exist only when outcome is LICENCE_EVALUATED.
+      properties:
+        evaluation_id: {type: string, format: uuid}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        obligation_id: {type: string}
+        jurisdiction_code: {type: string}
+        licence_code: {type: string}
+        issue_date: {type: string, format: date}
+        stated_expiry_date: {type: string, format: date}
+        as_of: {type: string, format: date}
+        outcome: {type: string, description: 'LICENCE_EVALUATED, NO_RULE or the upstream refusal outcome'}
+        licence_status: {type: string, enum: [NOT_YET_VALID, ACTIVE, RENEWAL_WINDOW, IN_GRACE, EXPIRED]}
+        valid_until: {type: string, format: date}
+        renewal_window_opens: {type: string, format: date}
+        grace_ends_on: {type: string, format: date}
+        days_to_expiry: {type: integer}
+        renewal_offset_days: {type: integer, maximum: 0, description: 'renewal_window_opens minus valid_until; negative means before expiry'}
+        grace_offset_days: {type: integer, minimum: 0, description: 'grace_ends_on minus valid_until'}
+        evidence_required: {type: array, items: {type: string}}
+        explanation: {type: array, items: {type: string}}
+        decision_id: {type: string}
+        pack_ref: {type: string}
+        pack_version: {type: string}
+        pack_version_id: {type: string}
+        rule_id: {type: string}
+        rule_content_digest: {type: string}
+        idempotency_key: {type: string}
+        correlation_id: {type: string}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+        derived_milestones:
+          type: array
+          description: Clock milestones the offsets imply, relative to valid_until (offset_seconds is negative for the renewal warning)
+          items:
+            type: object
+            properties:
+              kind: {type: string}
+              offset_seconds: {type: integer}
+              action: {type: string}
+              params: {type: object}
