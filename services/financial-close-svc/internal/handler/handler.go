@@ -215,6 +215,8 @@ type Store interface {
 	ListPostedJournalLineage(ctx context.Context, legalEntityID string) ([]domain.PostedJournalLineage, error)
 	GetLineageProjectionStatus(ctx context.Context, legalEntityID string) (*domain.LineageProjectionStatus, error)
 	UpsertLineageProjectionStatus(ctx context.Context, legalEntityID, status string, degradedReason *string, at *time.Time) error
+	// CompleteLineageRebuild records a rebuild's final status with its gap-detected and rebuilt events (tracker PC-03g).
+	CompleteLineageRebuild(ctx context.Context, res *domain.LineageRebuildResult, principalID string) error
 }
 
 type AuthZClient interface {
@@ -5228,7 +5230,7 @@ func (h *Handler) VerifyTracePath(w http.ResponseWriter, r *http.Request) {
 		FromType: req.FromType, FromID: req.FromID, ToType: toType, ToID: req.ToID,
 		Verified: verified, VerifiedAt: time.Now().UTC(), VerifiedByPrincipalID: principalID,
 	}
-	if _, err := h.store.CreateTracePathVerificationClaimed(r.Context(), result, idemKey, requestFingerprint(req)); err != nil {
+	if _, err := h.store.CreateTracePathVerificationClaimed(correlated(r, ""), result, idemKey, requestFingerprint(req)); err != nil {
 		if writeClaimErr(w, err) {
 			return
 		}
@@ -5340,7 +5342,12 @@ func (h *Handler) RebuildLineageProjection(w http.ResponseWriter, r *http.Reques
 		msg := fmt.Sprintf("rebuild left %d posted journal(s) without a lineage edge", len(after.Gaps))
 		reason = &msg
 	}
-	if err := h.store.UpsertLineageProjectionStatus(r.Context(), legalEntityID, finalStatus, reason, &now); err != nil {
+	// Tracker PC-03g: the final status, each newly detected gap and the rebuild itself are recorded together.
+	if err := h.store.CompleteLineageRebuild(correlated(r, ""), &domain.LineageRebuildResult{
+		LegalEntityID: legalEntityID, Status: finalStatus, DegradedReason: reason,
+		CheckedCount: after.CheckedCount, QuarantinedCount: after.QuarantinedCount,
+		Found: report.Gaps, Remaining: after.Gaps, RebuiltAt: now,
+	}, principalID); err != nil {
 		h.log.Error("RebuildLineageProjection: failed to record the rebuilt status", zap.String("status", finalStatus), zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return

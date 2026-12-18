@@ -369,6 +369,25 @@
         }
       }
     },
+    "lineage-projection": {
+      "address": "zoikosuite.accounting.lineage-projection.v1",
+      "messages": {
+        "gap-detected": {
+          "$ref": "#/components/messages/lineage-projection.gap-detected"
+        },
+        "rebuilt": {
+          "$ref": "#/components/messages/lineage-projection.rebuilt"
+        }
+      }
+    },
+    "lineage-verification": {
+      "address": "zoikosuite.accounting.lineage-verification.v1",
+      "messages": {
+        "failed": {
+          "$ref": "#/components/messages/lineage-verification.failed"
+        }
+      }
+    },
     "period": {
       "address": "zoikosuite.accounting.period.v1",
       "messages": {
@@ -1665,6 +1684,42 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.kernel.trial-balance.validated",
         "x-zoiko-origin": "extension"
       },
+      "lineage-projection.gap-detected": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Audit, data governance, reporting. Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.lineage-projection.gap-detected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Lineage Projection: gap-detected.",
+        "title": "lineage-projection gap-detected",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.lineage-projection.gap-detected",
+        "x-zoiko-origin": "extension"
+      },
+      "lineage-projection.rebuilt": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.lineage-projection.rebuilt",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Lineage Projection: rebuilt.",
+        "title": "lineage-projection rebuilt",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.lineage-projection.rebuilt",
+        "x-zoiko-origin": "extension"
+      },
+      "lineage-verification.failed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Audit, data governance, reporting. Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.lineage-verification.failed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Lineage Verification: failed.",
+        "title": "lineage-verification failed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.lineage-verification.failed",
+        "x-zoiko-origin": "extension"
+      },
       "period.close-review-started": {
         "contentType": "application/json",
         "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2677,6 +2732,35 @@
         }
       ],
       "summary": "Publish kernel facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.lineage-projection": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/lineage-projection"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/lineage-projection/messages/gap-detected"
+        },
+        {
+          "$ref": "#/channels/lineage-projection/messages/rebuilt"
+        }
+      ],
+      "summary": "Publish lineage-projection facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.lineage-verification": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/lineage-verification"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/lineage-verification/messages/failed"
+        }
+      ],
+      "summary": "Publish lineage-verification facts after the authoritative commit (transactional outbox)."
     },
     "publish.period": {
       "action": "send",

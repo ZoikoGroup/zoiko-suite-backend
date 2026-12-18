@@ -53,6 +53,9 @@ type stubStore struct {
 	allocationEvents []string
 	// snapshotEvents records each snapshot store write that publishes as fact:correlation:actor (tracker PC-03f).
 	snapshotEvents []string
+	// lineageRebuilds and lineageEvents record what the ACC-18 writes that publish received (tracker PC-03g).
+	lineageRebuilds []domain.LineageRebuildResult
+	lineageEvents   []string
 
 	controlRuns         []domain.SubledgerControlRun
 	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
@@ -1584,6 +1587,16 @@ func (s *stubStore) GetLineageProjectionStatus(_ context.Context, legalEntityID 
 		return &cp, nil
 	}
 	return &domain.LineageProjectionStatus{LegalEntityID: legalEntityID, Status: domain.LineageProjectionCurrent}, nil
+}
+
+// CompleteLineageRebuild mirrors the real store's status write and records the rebuild for tracker PC-03g's tests.
+func (s *stubStore) CompleteLineageRebuild(ctx context.Context, res *domain.LineageRebuildResult, principalID string) error {
+	if err := s.UpsertLineageProjectionStatus(ctx, res.LegalEntityID, res.Status, res.DegradedReason, &res.RebuiltAt); err != nil {
+		return err
+	}
+	s.lineageRebuilds = append(s.lineageRebuilds, *res)
+	s.lineageEvents = append(s.lineageEvents, "rebuilt:"+middleware.CorrelationIDFromContext(ctx)+":"+principalID)
+	return nil
 }
 
 func (s *stubStore) UpsertLineageProjectionStatus(_ context.Context, legalEntityID, status string, degradedReason *string, at *time.Time) error {
@@ -4564,6 +4577,9 @@ func (s *stubStore) CreateTracePathVerificationClaimed(ctx context.Context, v *d
 	}
 	if err := s.CreateTracePathVerification(ctx, v); err != nil {
 		return false, err
+	}
+	if !v.Verified {
+		s.lineageEvents = append(s.lineageEvents, "verification-failed:"+middleware.CorrelationIDFromContext(ctx)+":"+v.VerifiedByPrincipalID)
 	}
 	s.traceClaims[key] = [2]string{hash, v.VerificationID}
 	return false, nil

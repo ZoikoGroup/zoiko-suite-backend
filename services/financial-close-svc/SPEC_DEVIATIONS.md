@@ -671,9 +671,17 @@ them; `internal/store/pc03c_unschemaed_events_integration_test.go` now does). AC
 AccrualCreated, AccrualApproved, AccrualRecognized and AccrualReversed (B33),
 and ACC-08 its four schedule events plus termination (B34), and ACC-09 the
 rest of its list (B35), ACC-10 the rest of its list (B36), ACC-16 the rest of
-its list plus superseded (B37). Still open, by capability (tracker PC-03g):
-ACC-06 AccountingControlRunStarted and ControlReperformed; every ACC-17 and
-ACC-18 event.
+its list plus superseded (B37), ACC-18 its whole list (B39). Not emitted here,
+by decision: ACC-06 AccountingControlRunStarted and ControlReperformed report
+StartControlRun and ReperformControl, which do not exist yet (A1); they ship
+with that lifecycle (tracker PC-04). ACC-17's events belong to the services
+that own migration since its retirement here (A9): general-ledger-svc's
+kernel emits `kernel.migration-batch.staged` (MigrationAccountingBatchCreated),
+`.posted` (OpeningPostingCommitted) and `.break-raised`
+(MigrationReconciliationFailed), and migration-integrity-svc
+`migration.certificate.issued` (MigrationAccountingCertified). Their contracts
+are incomplete (no schema or catalogue entry for `break-raised` or for any
+migration-integrity-svc type): tracker PC-03i and PC-03j.
 
 Evidence: `internal/store/posted_events_integration_test.go` (real-Postgres:
 one `allocation-run.posted` / `fx-revaluation-run.posted` outbox row per
@@ -1707,3 +1715,38 @@ currency, and the platform has nothing to backfill it from.
   Red first: both handler tests failed on the old code (retry 422, no key 201). Mutation checks: 9 of 9 caught; the
   same-key race mutation caught in 4 of 4 runs. Load, measured once: 100 supersessions each sent twice under its key
   from 20 workers in 0.24 s, p99 142 ms, no errors, 100 replays, 100 superseded events, no extra snapshot.
+
+- **B39. ACC-18 publishes LineageVerificationFailed, LineageGapDetected and LineageProjectionRebuilt (tracker PC-03g;
+  migration `000033`).** The spec's ACC-18 row lists all three; none was emitted. Now, in the transaction that records
+  each fact:
+  1. **`accounting.lineage-verification.failed`** when VerifyTracePath finds no recorded edge for the path. Aggregate the
+     verification; a retry under the same Idempotency-Key replays and publishes nothing; a verified path publishes
+     nothing.
+  2. **`accounting.lineage-projection.gap-detected`** once per gap, for each posted journal a RebuildLineageProjection
+     finds without an edge (in its first scan, or still open after it), with `repaired` true only when the rebuild's
+     second scan found the gap closed and its edge is recorded (checked in the same transaction): a gap quarantined
+     while the rebuild ran also leaves the second scan, and it was accepted, not repaired. "Once" is held by `lineage_gap_detections` (tenant, from, journal), inserted with
+     `ON CONFLICT DO NOTHING ... RETURNING` in the same transaction: a later rebuild, or a concurrent one, that sees the
+     same gap publishes nothing more. The table is append-only evidence (000014's reject trigger), under FORCE RLS; its
+     down migration refuses while rows exist, since dropping them would make the next rebuild report every gap again.
+  3. **`accounting.lineage-projection.rebuilt`** once per rebuild, with the status it leaves (CURRENT or DEGRADED), what
+     it checked, found, recorded and left open, and the quarantined count. The status row, the detections and both
+     events are one transaction (`CompleteLineageRebuild`); before, the final status was a separate write.
+  Decisions a reviewer may reverse: gaps are detected only by the rebuild command, never by the VerifyLineageCompleteness
+  query (a query does not publish); a gap reported once is not reported again when a later rebuild repairs it (the
+  rebuilt event counts repairs). Concurrent rebuilds of one entity take turns on its status row, which the transaction
+  writes first; detections are also inserted in a fixed order.
+
+  Tests: `internal/store/pc03g_lineage_events_integration_test.go` (real Postgres: a failed verification once across a
+  replay, none for a verified path; a rebuild reports found, unrepaired and mid-rebuild gaps with the right `repaired`
+  and counts, and does not count as repaired a gap closed by a quarantine during the rebuild or one whose edge another
+  writer recorded after the second scan, a second rebuild reports only the new gap, an empty rebuild reports none; tenants detect their own gaps;
+  one tenant's edge does not repair another tenant's gap; eight concurrent rebuilds listing the gaps in different orders report each once and eight verifications under one key
+  fail once; a refused gap-detected insert records no status, detection or rebuilt event and the retry reports the gap;
+  detections refuse update and delete) and `internal/handler/pc03g_lineage_events_test.go` (correlation and actor on
+  verify and rebuild; the rebuild passes its first scan as found and what is left as remaining). Mutation checks: 11 of
+  12 caught; the survivor (dropping the sort) is equivalent while the status row is written first. The edge-backed
+  `repaired` rule, added after review, has its own six (red first: a quarantined gap was reported repaired), 6 of 6
+  caught. Load, measured once:
+  200 rebuilds over 10 entities of 20 gaps and 200 verifications from 20 workers in 0.26 s, p99 129 ms, no errors,
+  exactly 200 gap-detected events.

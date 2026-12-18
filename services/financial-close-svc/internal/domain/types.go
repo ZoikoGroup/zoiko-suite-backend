@@ -866,6 +866,19 @@ type LineageCompletenessReport struct {
 	Complete         bool               `json:"complete"`
 }
 
+// LineageRebuildResult is what one RebuildLineageProjection found and left (tracker PC-03g): the gaps its first scan
+// found, the gaps still open after it recorded the missing edges, and the status it leaves the projection in.
+type LineageRebuildResult struct {
+	LegalEntityID    string
+	Status           string
+	DegradedReason   *string
+	CheckedCount     int
+	QuarantinedCount int
+	Found            []PostedJournalRef
+	Remaining        []PostedJournalRef
+	RebuiltAt        time.Time
+}
+
 // TracePathVerification is ACC-18's own permanent evidence that a
 // specific trace path was checked and what the result was — the spec's
 // own "verification results" ownership, made real (migration 000014).

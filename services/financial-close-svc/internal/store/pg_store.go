@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -3557,7 +3558,7 @@ func (s *PgStore) CreateTracePathVerification(ctx context.Context, v *domain.Tra
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
-	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return insertTracePathVerification(ctx, tx, tenantID, v) })
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return s.insertTracePathVerification(ctx, tx, tenantID, v) })
 }
 
 // CreateTracePathVerificationClaimed records a verification under the caller's Idempotency-Key (tracker ID-01): a retry with the same
@@ -3565,7 +3566,7 @@ func (s *PgStore) CreateTracePathVerification(ctx context.Context, v *domain.Tra
 func (s *PgStore) CreateTracePathVerificationClaimed(ctx context.Context, v *domain.TracePathVerification, idempotencyKey, requestHash string) (bool, error) {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	return s.createWithClaim(ctx, idempotencyKey, CommandVerifyTracePath, requestHash, targetTraceVerification, v.VerificationID,
-		func(tx pgx.Tx) error { return insertTracePathVerification(ctx, tx, tenantID, v) },
+		func(tx pgx.Tx) error { return s.insertTracePathVerification(ctx, tx, tenantID, v) },
 		func(tx pgx.Tx, id string) error {
 			return tx.QueryRow(ctx, `SELECT verification_id::text, tenant_id, legal_entity_id, from_type, from_id, to_type, to_id, verified,
 					verified_at, verified_by_principal_id
@@ -3575,17 +3576,33 @@ func (s *PgStore) CreateTracePathVerificationClaimed(ctx context.Context, v *dom
 		})
 }
 
-func insertTracePathVerification(ctx context.Context, tx pgx.Tx, tenantID string, v *domain.TracePathVerification) error {
-	{
-		_, err := tx.Exec(ctx, `
-			INSERT INTO lineage_trace_verifications (
-				verification_id, tenant_id, legal_entity_id, from_type, from_id, to_type, to_id,
-				verified, verified_at, verified_by_principal_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		`, v.VerificationID, tenantID, v.LegalEntityID, v.FromType, v.FromID, v.ToType, v.ToID,
-			v.Verified, v.VerifiedAt, v.VerifiedByPrincipalID)
+// insertTracePathVerification records one verification and, when the path was not found, ACC-18's
+// LineageVerificationFailed (tracker PC-03g) in the same transaction: com.zoikosuite.accounting.lineage-verification.failed,
+// aggregate the verification. A claimed verification runs this only on its first use; a replay publishes nothing.
+func (s *PgStore) insertTracePathVerification(ctx context.Context, tx pgx.Tx, tenantID string, v *domain.TracePathVerification) error {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO lineage_trace_verifications (
+			verification_id, tenant_id, legal_entity_id, from_type, from_id, to_type, to_id,
+			verified, verified_at, verified_by_principal_id
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`, v.VerificationID, tenantID, v.LegalEntityID, v.FromType, v.FromID, v.ToType, v.ToID,
+		v.Verified, v.VerifiedAt, v.VerifiedByPrincipalID); err != nil {
 		return mapPgError(err)
 	}
+	if v.Verified {
+		return nil
+	}
+	return s.enqueueFact(ctx, tx, "lineage-verification", "failed", tenantID, v.LegalEntityID, v.VerificationID,
+		svcmiddleware.CorrelationIDFromContext(ctx), v.VerifiedByPrincipalID, map[string]any{
+			"verification_id":          v.VerificationID,
+			"legal_entity_id":          v.LegalEntityID,
+			"from_type":                v.FromType,
+			"from_id":                  v.FromID,
+			"to_type":                  v.ToType,
+			"to_id":                    v.ToID,
+			"verified_by_principal_id": v.VerifiedByPrincipalID,
+			"verified_at":              v.VerifiedAt,
+		})
 }
 
 // CreateQuarantinedLineageGap inserts a permanent record of one
@@ -3787,6 +3804,153 @@ func (s *PgStore) GetLineageProjectionStatus(ctx context.Context, legalEntityID 
 		return nil, err
 	}
 	return st, nil
+}
+
+// CompleteLineageRebuild records the end of one RebuildLineageProjection (tracker PC-03g, ACC-18 "Events produced:
+// LineageProjectionRebuilt; LineageGapDetected; LineageVerificationFailed") in one transaction: the projection's status
+// and rebuild time; com.zoikosuite.accounting.lineage-projection.gap-detected for each gap (found by the first scan or
+// still open after it) that lineage_gap_detections (migration 000033) has not recorded before, so a gap is reported
+// once across rebuilds, concurrent ones included; and lineage-projection.rebuilt with what the rebuild found and left.
+// Aggregate: the projection, keyed by legal entity. A found gap counts as repaired only when the second scan saw it closed
+// and its edge is recorded: a gap quarantined while the rebuild ran also leaves the second scan, and it was accepted, not
+// repaired.
+func (s *PgStore) CompleteLineageRebuild(ctx context.Context, res *domain.LineageRebuildResult, principalID string) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return domain.ErrIdentityMissing
+	}
+	remaining := make(map[domain.PostedJournalRef]bool, len(res.Remaining))
+	for _, g := range res.Remaining {
+		remaining[g] = true
+	}
+	var gaps []domain.PostedJournalRef
+	seen := make(map[domain.PostedJournalRef]bool, len(res.Found)+len(res.Remaining))
+	for _, g := range append(append([]domain.PostedJournalRef{}, res.Found...), res.Remaining...) {
+		if !seen[g] {
+			seen[g] = true
+			gaps = append(gaps, g)
+		}
+	}
+	// One order for every rebuild, so concurrent rebuilds take the detection rows' locks in the same order.
+	sort.Slice(gaps, func(i, j int) bool {
+		a, b := gaps[i], gaps[j]
+		if a.FromType != b.FromType {
+			return a.FromType < b.FromType
+		}
+		if a.FromID != b.FromID {
+			return a.FromID < b.FromID
+		}
+		return a.JournalID < b.JournalID
+	})
+	// gaps is Found and Remaining together, so a gap not still remaining was found and then closed.
+	var closed []domain.PostedJournalRef
+	for _, g := range gaps {
+		if !remaining[g] {
+			closed = append(closed, g)
+		}
+	}
+	correlationID := svcmiddleware.CorrelationIDFromContext(ctx)
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO lineage_projection_status (tenant_id, legal_entity_id, status, degraded_reason, last_rebuilt_at)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (tenant_id, legal_entity_id) DO UPDATE SET
+				status = EXCLUDED.status, degraded_reason = EXCLUDED.degraded_reason, last_rebuilt_at = EXCLUDED.last_rebuilt_at
+		`, tenantID, res.LegalEntityID, res.Status, res.DegradedReason, res.RebuiltAt); err != nil {
+			return mapPgError(err)
+		}
+		repaired := make(map[domain.PostedJournalRef]bool, len(closed))
+		if len(closed) > 0 {
+			// The same edge probe as ListPostedJournalLineage's has_edge.
+			fromTypes, fromIDs, journalIDs := refColumns(closed)
+			rows, err := tx.Query(ctx, `
+				SELECT g.from_type, g.from_id, g.journal_id
+				FROM unnest($2::text[], $3::text[], $4::text[]) AS g(from_type, from_id, journal_id)
+				WHERE EXISTS (SELECT 1 FROM lineage_edges e
+				              WHERE e.tenant_id = $1 AND e.to_type = 'journal' AND e.to_id = g.journal_id
+				                AND e.from_type = g.from_type AND e.from_id = g.from_id)
+			`, tenantID, fromTypes, fromIDs, journalIDs)
+			if err != nil {
+				return mapPgError(err)
+			}
+			edged, err := scanRefs(rows)
+			if err != nil {
+				return err
+			}
+			for _, g := range edged {
+				repaired[g] = true
+			}
+		}
+		if len(gaps) > 0 {
+			fromTypes, fromIDs, journalIDs := refColumns(gaps)
+			rows, err := tx.Query(ctx, `
+				INSERT INTO lineage_gap_detections (tenant_id, legal_entity_id, from_type, from_id, journal_id, detected_at, detected_by_principal_id)
+				SELECT $1, $2, g.from_type, g.from_id, g.journal_id, $6, $7
+				FROM unnest($3::text[], $4::text[], $5::text[]) AS g(from_type, from_id, journal_id)
+				ON CONFLICT (tenant_id, from_type, from_id, journal_id) DO NOTHING
+				RETURNING from_type, from_id, journal_id
+			`, tenantID, res.LegalEntityID, fromTypes, fromIDs, journalIDs, res.RebuiltAt, principalID)
+			if err != nil {
+				return mapPgError(err)
+			}
+			fresh, err := scanRefs(rows)
+			if err != nil {
+				return err
+			}
+			for _, g := range fresh {
+				if err := s.enqueueFact(ctx, tx, "lineage-projection", "gap-detected", tenantID, res.LegalEntityID, res.LegalEntityID, correlationID, principalID, map[string]any{
+					"legal_entity_id":          res.LegalEntityID,
+					"from_type":                g.FromType,
+					"from_id":                  g.FromID,
+					"journal_id":               g.JournalID,
+					"repaired":                 repaired[g],
+					"detected_by_principal_id": principalID,
+					"detected_at":              res.RebuiltAt,
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		degradedReason := ""
+		if res.DegradedReason != nil {
+			degradedReason = *res.DegradedReason
+		}
+		return s.enqueueFact(ctx, tx, "lineage-projection", "rebuilt", tenantID, res.LegalEntityID, res.LegalEntityID, correlationID, principalID, map[string]any{
+			"legal_entity_id":         res.LegalEntityID,
+			"status":                  res.Status,
+			"degraded_reason":         degradedReason,
+			"checked_count":           res.CheckedCount,
+			"gaps_found":              len(res.Found),
+			"edges_recorded":          len(repaired),
+			"remaining_gaps":          len(res.Remaining),
+			"quarantined_count":       res.QuarantinedCount,
+			"rebuilt_by_principal_id": principalID,
+			"rebuilt_at":              res.RebuiltAt,
+		})
+	})
+}
+
+// refColumns splits refs into the three parallel arrays an unnest(from_type, from_id, journal_id) takes.
+func refColumns(refs []domain.PostedJournalRef) (fromTypes, fromIDs, journalIDs []string) {
+	fromTypes, fromIDs, journalIDs = make([]string, len(refs)), make([]string, len(refs)), make([]string, len(refs))
+	for i, g := range refs {
+		fromTypes[i], fromIDs[i], journalIDs[i] = g.FromType, g.FromID, g.JournalID
+	}
+	return fromTypes, fromIDs, journalIDs
+}
+
+// scanRefs reads (from_type, from_id, journal_id) rows and closes them.
+func scanRefs(rows pgx.Rows) ([]domain.PostedJournalRef, error) {
+	defer rows.Close()
+	var out []domain.PostedJournalRef
+	for rows.Next() {
+		var g domain.PostedJournalRef
+		if err := rows.Scan(&g.FromType, &g.FromID, &g.JournalID); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
 }
 
 func (s *PgStore) UpsertLineageProjectionStatus(ctx context.Context, legalEntityID, status string, degradedReason *string, at *time.Time) error {
