@@ -157,14 +157,16 @@ func (s *PgStore) GetCashPositionSnapshot(ctx context.Context, tenantID, snapsho
 // recently calculated snapshot for a legal entity + reporting currency,
 // regardless of status (a caller that only wants PUBLISHED ones filters
 // client-side, or calls GetCashPositionAsOf — this is the "current state
-// of the world" read).
+// of the world" read). TR-19: a snapshot not yet superseded comes before
+// any superseded one; created_at is the transaction's start time, so the
+// current snapshot is not always the newest by created_at.
 func (s *PgStore) GetLatestCashPosition(ctx context.Context, tenantID, legalEntityID, reportingCurrency string) (*domain.CashPositionSnapshot, error) {
 	var snap domain.CashPositionSnapshot
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
 			SELECT `+cashPositionColumns+` FROM cash_position_snapshots
 			WHERE tenant_id=$1 AND legal_entity_id=$2 AND reporting_currency=$3
-			ORDER BY created_at DESC LIMIT 1`,
+			ORDER BY (status = 'SUPERSEDED'), created_at DESC, snapshot_id DESC LIMIT 1`,
 			tenantID, legalEntityID, reportingCurrency)
 		return scanCashPosition(row, &snap)
 	})
@@ -248,28 +250,107 @@ func (s *PgStore) PublishCashPositionSnapshot(ctx context.Context, p domain.Publ
 	}
 	var snap domain.CashPositionSnapshot
 	err = s.withRLS(ctx, p.TenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `
-			UPDATE cash_position_snapshots SET status='PUBLISHED', published_by_principal_id=$3, published_at=now()
-			WHERE snapshot_id=$1 AND tenant_id=$2 AND status='CALCULATED'
-			RETURNING `+cashPositionColumns,
-			p.SnapshotID, p.TenantID, p.ActorPrincipalID)
-		if err := scanCashPosition(row, &snap); err != nil {
-			return err
-		}
-		// Enqueue cash_position.published event
-		return s.enqueueCashPositionEvent(ctx, tx, "published", "cash_position.published", p.TenantID, snap.LegalEntityID, p.SnapshotID, p.ActorPrincipalID, "", map[string]any{
-			"snapshot_id":        snap.SnapshotID,
-			"tenant_id":          snap.TenantID,
-			"legal_entity_id":    snap.LegalEntityID,
-			"reporting_currency": snap.ReportingCurrency,
-			"status":             snap.Status,
-		})
+		return s.publishCashPositionTx(ctx, tx, p.TenantID, p.SnapshotID, p.ActorPrincipalID, &snap)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrInvalidCashPositionTransition
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+	}
+	return &snap, nil
+}
+
+// publishCashPositionTx marks a CALCULATED snapshot PUBLISHED and enqueues
+// cash_position.published, inside tx. pgx.ErrNoRows when it is not
+// CALCULATED.
+func (s *PgStore) publishCashPositionTx(ctx context.Context, tx pgx.Tx, tenantID, snapshotID, actorPrincipalID string, snap *domain.CashPositionSnapshot) error {
+	row := tx.QueryRow(ctx, `
+		UPDATE cash_position_snapshots SET status='PUBLISHED', published_by_principal_id=$3, published_at=now()
+		WHERE snapshot_id=$1 AND tenant_id=$2 AND status='CALCULATED'
+		RETURNING `+cashPositionColumns,
+		snapshotID, tenantID, actorPrincipalID)
+	if err := scanCashPosition(row, snap); err != nil {
+		return err
+	}
+	// Enqueue cash_position.published event
+	return s.enqueueCashPositionEvent(ctx, tx, "published", "cash_position.published", tenantID, snap.LegalEntityID, snapshotID, actorPrincipalID, "", map[string]any{
+		"snapshot_id":        snap.SnapshotID,
+		"tenant_id":          snap.TenantID,
+		"legal_entity_id":    snap.LegalEntityID,
+		"reporting_currency": snap.ReportingCurrency,
+		"status":             snap.Status,
+	})
+}
+
+// RecalculateCashPosition (TR-19) is the event-driven recompute
+// (handler.RecalculateAndPublishCashPosition) as one transaction, so a
+// failure at any step leaves the positions as they were. Before, it read the
+// prior snapshot, refreshed (insert + supersede) and published in three
+// transactions: a failed publish left the published position superseded by
+// an unpublished one, and two recomputes for one entity could both read the
+// same prior.
+//
+//   - Recomputes for one entity and currency are serialized by a
+//     transaction-scoped advisory lock. The prior is the newest snapshot
+//     not yet superseded, read and locked inside it. Not "the newest by
+//     created_at": created_at is the transaction's start time, so a
+//     recompute that waited for the lock can be older than the one it
+//     follows, and the newest by created_at may already be superseded.
+//   - restricted_amount is the latest snapshot's, carried forward: the
+//     operator's last figure, not 0 (TR-19; BNK-08 negative path "Restricted
+//     cash counted as freely available"). With no prior snapshot it is 0,
+//     as a calculate request that sends none (A14). Available cash is
+//     recomputed from it here.
+//   - The new snapshot supersedes the latest one when that is CALCULATED or
+//     PUBLISHED, and is published unless a component is stale or missing.
+func (s *PgStore) RecalculateCashPosition(ctx context.Context, p domain.CalculateCashPositionParams, calc domain.CashPositionCalculation) (*domain.CashPositionSnapshot, error) {
+	breakdown, err := json.Marshal(calc.AccountBreakdown)
+	if err != nil {
+		return nil, err
+	}
+	var snap domain.CashPositionSnapshot
+	err = s.withRLS(ctx, p.TenantID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('treasury-cash-position:' || $1 || ':' || $2 || ':' || $3, 0))`,
+			p.TenantID, p.LegalEntityID, p.ReportingCurrency); err != nil {
+			return err
+		}
+		var prior domain.CashPositionSnapshot
+		hasPrior := true
+		if err := scanCashPosition(tx.QueryRow(ctx, `
+			SELECT `+cashPositionColumns+` FROM cash_position_snapshots
+			WHERE tenant_id=$1 AND legal_entity_id=$2 AND reporting_currency=$3 AND status <> 'SUPERSEDED'
+			ORDER BY created_at DESC, snapshot_id DESC LIMIT 1 FOR UPDATE`,
+			p.TenantID, p.LegalEntityID, p.ReportingCurrency), &prior); err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			hasPrior = false
+		}
+		p.RestrictedAmount = "0"
+		if hasPrior {
+			p.RestrictedAmount = prior.RestrictedAmount
+		}
+		available, err := domain.NetDecimals(calc.BankBalance, p.RestrictedAmount, calc.PendingAPCommitments, calc.PayrollObligations, calc.TaxLiabilities)
+		if err != nil {
+			return err
+		}
+		calc.AvailableCash = available
+		if err := s.insertCashPositionSnapshot(ctx, tx, p, calc, breakdown, &snap); err != nil {
+			return err
+		}
+		if hasPrior && domain.CanSupersedeCashPosition(prior.Status) {
+			if _, err := supersedeCashPosition(ctx, tx, p.TenantID, prior.SnapshotID, snap.SnapshotID); err != nil {
+				return err
+			}
+		}
+		if snap.HasStaleComponent {
+			return nil
+		}
+		return s.publishCashPositionTx(ctx, tx, p.TenantID, snap.SnapshotID, p.ActorPrincipalID, &snap)
+	})
+	if err != nil {
+		return nil, cashPositionStoreErr(err)
 	}
 	return &snap, nil
 }

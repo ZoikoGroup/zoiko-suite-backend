@@ -804,6 +804,13 @@ These BNK-10 rules are met and verified in the code:
     transaction, so a snapshot's components are not a single consistent
     read. That is acceptable for an analytical view; the freshness record
     says so per component.
+
+  *Reconfirmed and closed (TR-19, 2026-12-18, B31):* the items above still
+  hold in today's code (every cash, FX and forecast view reads balances in
+  one batched query). The one real gap was the event-driven cash recompute,
+  which read, refreshed and published in three transactions; it is now one,
+  and it no longer zeroes the restricted amount. The "latest" reads could
+  serve a superseded snapshot under concurrency; fixed.
 - **A36. BNK-09 accepts four decimal places; BNK-06 accepts two.** Treasury's
   transfer amount is `NUMERIC(20,4)` and A34 now preserves all four digits
   exactly. payment-initiation-adapter-svc's attempt amount is
@@ -1618,6 +1625,45 @@ These BNK-10 rules are met and verified in the code:
   412 with the ETag, each 400, the lost update, stale before 409, the
   store's refusal, the version handed to the store, verify's version).
   Mutation checks: 24 of 24 caught.
+- **B31. The event-driven cash recompute is one transaction and keeps the
+  restricted amount (TR-19, 2026-12-18).** On every accepted bank statement,
+  `RecalculateAndPublishCashPosition` recomputes the entity's cash position.
+  - **Before:** it read the latest snapshot, refreshed (inserting the new one
+    and superseding the prior) and published, in three transactions. A
+    failed publish left the published position superseded by an unpublished
+    one. Two statements for one entity could both act on the same prior.
+  - **Restricted cash.** It also wrote `restricted_amount` 0, so an
+    operator's published position restricting 500 was replaced, on the next
+    statement, by one counting those 500 as available: the BNK-08 negative
+    path "Restricted cash counted as freely available". The recompute now
+    carries forward the restricted amount of the snapshot it supersedes
+    (the operator's last figure; 0 only when there is none, as A14) and
+    recomputes available cash from it. Carrying it forward can only
+    understate available cash, never overstate it; where the figure comes
+    from is still A14's open decision.
+  - **Now:** `Store.RecalculateCashPosition` does it all in one transaction,
+    under an advisory lock per tenant, entity and currency: lock the current
+    snapshot, carry its restricted amount, insert, supersede it, and publish
+    unless a component is stale or missing. A failure at any step records
+    nothing. Concurrent recomputes for one entity run in turn, each
+    superseding the one before.
+  - **Current, not newest.** `created_at` is the transaction's start time,
+    so a recompute that waited for the lock can be older than the one it
+    follows. The prior is therefore the newest snapshot *not superseded*,
+    and `GetLatestCashPosition` / `GetLatestFXExposure` (GET
+    `/cash-position`, `/fx/exposure-snapshot`) now put snapshots not yet
+    superseded first: they could return a superseded snapshot. Found by the
+    concurrency test. The as-of reads are unchanged.
+  - The handler comment said a stale recompute left the prior PUBLISHED
+    snapshot served; it was superseded, and the stale one (flagged) is what
+    is served. The comment now says so.
+
+  Tests: `internal/store/tr19_cash_recalculation_test.go` (integration:
+  restricted carried and available recomputed, first recompute, stale not
+  published, an injected publish failure records nothing, 6 concurrent
+  recomputes leave one current snapshot, scope, the latest read, the prior
+  is the current snapshot), `internal/handler/tr19_cash_recalculation_test.go`.
+  Mutation checks: 12 of 12 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

@@ -184,49 +184,29 @@ func (h *Handler) composeBankBalancesCtx(ctx context.Context, legalEntityID, cur
 // (the consumer) logs and moves on rather than failing the whole delivery
 // — the real, non-zero bank balance is already durably on file by the
 // time this runs, and an explicit CalculateCashPosition/RefreshCashPosition
-// call (or the next accepted statement) will catch the snapshot up. A
-// snapshot is never published with a stale component — PublishCashPosition
-// Snapshot already refuses that; here it is simply skipped.
+// call (or the next accepted statement) will catch the snapshot up.
+//
+// TR-19: the store records the new position in one transaction
+// (Store.RecalculateCashPosition): it supersedes the latest snapshot,
+// carries that snapshot's restricted amount forward (before, this path
+// wrote 0 and counted restricted cash as available), and publishes the new
+// one unless a component is stale or missing. A stale one is left
+// CALCULATED and is what GetCashPosition then returns, with
+// has_stale_component set, so a reader sees that the position is stale
+// rather than an older figure presented as current.
 func (h *Handler) RecalculateAndPublishCashPosition(ctx context.Context, tenantID, legalEntityID, currencyCode, correlationID, actorID string) (*domain.CashPositionSnapshot, error) {
 	calc, err := h.composeCashPositionCtx(ctx, tenantID, legalEntityID, currencyCode)
 	if err != nil {
 		return nil, fmt.Errorf("compose cash position: %w", err)
 	}
-	available, err := domain.NetDecimals(calc.BankBalance, "0", calc.PendingAPCommitments, calc.PayrollObligations, calc.TaxLiabilities)
-	if err != nil {
-		return nil, fmt.Errorf("net cash position: %w", err)
-	}
-	calc.AvailableCash = available
-
-	prior, err := h.store.GetLatestCashPosition(ctx, tenantID, legalEntityID, currencyCode)
-	if err != nil {
-		return nil, fmt.Errorf("load prior cash position: %w", err)
-	}
-	params := domain.CalculateCashPositionParams{
+	snap, err := h.store.RecalculateCashPosition(ctx, domain.CalculateCashPositionParams{
 		TenantID: tenantID, LegalEntityID: legalEntityID, ReportingCurrency: currencyCode,
-		RestrictedAmount: "0", CorrelationID: correlationID, ActorPrincipalID: actorID,
-	}
-	var snap *domain.CashPositionSnapshot
-	if prior != nil && domain.CanSupersedeCashPosition(prior.Status) {
-		snap, err = h.store.RefreshCashPositionSnapshot(ctx, domain.RefreshCashPositionParams{CalculateCashPositionParams: params, PriorSnapshotID: prior.SnapshotID}, *calc)
-	} else {
-		snap, err = h.store.CreateCashPositionSnapshot(ctx, params, *calc)
-	}
+		CorrelationID: correlationID, ActorPrincipalID: actorID,
+	}, *calc)
 	if err != nil {
-		return nil, fmt.Errorf("persist cash position snapshot: %w", err)
+		return nil, fmt.Errorf("record recalculated cash position: %w", err)
 	}
-	if calc.HasStaleComponent {
-		// The doc's own "never silently carry forward old bank balance as
-		// current" rule: a snapshot calculated from a stale/partial bank
-		// balance is left CALCULATED, not PUBLISHED — GetCashPosition still
-		// serves the prior PUBLISHED one (if any) rather than this one.
-		return snap, nil
-	}
-	published, err := h.store.PublishCashPositionSnapshot(ctx, domain.PublishCashPositionParams{TenantID: tenantID, SnapshotID: snap.SnapshotID, ActorPrincipalID: actorID})
-	if err != nil {
-		return nil, fmt.Errorf("publish cash position snapshot: %w", err)
-	}
-	return published, nil
+	return snap, nil
 }
 
 type calculateCashPositionRequest struct {

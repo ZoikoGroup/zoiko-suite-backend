@@ -633,17 +633,54 @@ func (m *mockStore) GetCashPositionSnapshot(ctx context.Context, tenantID, snaps
 	return snap, nil
 }
 
+// RecalculateCashPosition mirrors the store's single transaction (TR-19):
+// carry the latest snapshot's restricted amount, supersede it, publish
+// unless stale.
+func (m *mockStore) RecalculateCashPosition(ctx context.Context, p domain.CalculateCashPositionParams, calc domain.CashPositionCalculation) (*domain.CashPositionSnapshot, error) {
+	prior, _ := m.GetLatestCashPosition(ctx, p.TenantID, p.LegalEntityID, p.ReportingCurrency)
+	p.RestrictedAmount = "0"
+	if prior != nil {
+		p.RestrictedAmount = prior.RestrictedAmount
+	}
+	available, err := domain.NetDecimals(calc.BankBalance, p.RestrictedAmount, calc.PendingAPCommitments, calc.PayrollObligations, calc.TaxLiabilities)
+	if err != nil {
+		return nil, err
+	}
+	calc.AvailableCash = available
+	snap, err := m.CreateCashPositionSnapshot(ctx, p, calc)
+	if err != nil {
+		return nil, err
+	}
+	if prior != nil && domain.CanSupersedeCashPosition(prior.Status) {
+		prior.Status = domain.CashPositionSuperseded
+		prior.SupersededBy = &snap.SnapshotID
+	}
+	if snap.HasStaleComponent {
+		return snap, nil
+	}
+	return m.PublishCashPositionSnapshot(ctx, domain.PublishCashPositionParams{TenantID: p.TenantID, SnapshotID: snap.SnapshotID, ActorPrincipalID: p.ActorPrincipalID})
+}
+
 func (m *mockStore) GetLatestCashPosition(ctx context.Context, tenantID, legalEntityID, reportingCurrency string) (*domain.CashPositionSnapshot, error) {
 	var latest *domain.CashPositionSnapshot
 	for _, snap := range m.cashPositions {
 		if snap.LegalEntityID != legalEntityID || snap.ReportingCurrency != reportingCurrency {
 			continue
 		}
-		if latest == nil || snap.CreatedAt.After(latest.CreatedAt) {
+		if latest == nil || mockNewerCurrent(snap.Status == domain.CashPositionSuperseded, snap.CreatedAt, latest.Status == domain.CashPositionSuperseded, latest.CreatedAt) {
 			latest = snap
 		}
 	}
 	return latest, nil
+}
+
+// mockNewerCurrent orders "latest" as the store does (TR-19): a snapshot
+// not superseded before a superseded one, then the newer.
+func mockNewerCurrent(aSuperseded bool, aCreated time.Time, bSuperseded bool, bCreated time.Time) bool {
+	if aSuperseded != bSuperseded {
+		return !aSuperseded
+	}
+	return aCreated.After(bCreated)
 }
 
 func (m *mockStore) GetCashPositionAsOf(ctx context.Context, tenantID, legalEntityID, reportingCurrency string, asOf time.Time) (*domain.CashPositionSnapshot, error) {
@@ -767,7 +804,7 @@ func (m *mockStore) GetLatestFXExposure(ctx context.Context, tenantID, legalEnti
 		if snap.LegalEntityID != legalEntityID || snap.ExposureCurrency != exposureCurrency || snap.FunctionalCurrency != functionalCurrency {
 			continue
 		}
-		if latest == nil || snap.CreatedAt.After(latest.CreatedAt) {
+		if latest == nil || mockNewerCurrent(snap.Status == domain.FXExposureSuperseded, snap.CreatedAt, latest.Status == domain.FXExposureSuperseded, latest.CreatedAt) {
 			latest = snap
 		}
 	}

@@ -214,14 +214,15 @@ func (s *PgStore) GetFXExposureSnapshot(ctx context.Context, tenantID, snapshotI
 
 // GetLatestFXExposure is GetFXExposureSnapshot's list-style counterpart —
 // the most recently calculated snapshot for a legal entity + currency
-// pair, regardless of status.
+// pair, regardless of status. TR-19: a snapshot not yet superseded comes
+// before any superseded one, as GetLatestCashPosition.
 func (s *PgStore) GetLatestFXExposure(ctx context.Context, tenantID, legalEntityID, exposureCurrency, functionalCurrency string) (*domain.FXExposureSnapshot, error) {
 	var snap domain.FXExposureSnapshot
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
 			SELECT `+fxExposureColumns+` FROM fx_exposure_snapshots
 			WHERE tenant_id=$1 AND legal_entity_id=$2 AND exposure_currency=$3 AND functional_currency=$4
-			ORDER BY created_at DESC LIMIT 1`,
+			ORDER BY (status = 'SUPERSEDED'), created_at DESC, snapshot_id DESC LIMIT 1`,
 			tenantID, legalEntityID, exposureCurrency, functionalCurrency)
 		return scanFXExposureSnapshot(row, &snap)
 	})
