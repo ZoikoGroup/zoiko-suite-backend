@@ -681,37 +681,23 @@ func (h *Handler) GetForecasts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 1. Get current aggregate cash balance
-	accts, err := h.store.ListBankAccounts(r.Context(), legalEntityID)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "store_error", err.Error())
+	// 1. Starting cash — the same bank-balance composition as the cash
+	// position and effective cash (TR-19b): one batched read that fails
+	// closed on a store error, an ACTIVE account with no balance marks the
+	// figure partial, and a balance past BankBalanceStalenessThreshold
+	// marks it stale. Before, a missing balance was left out silently and
+	// a balance of any age was used as current.
+	breakdown, currentCash, bankBalanceStale, ok := h.composeBankBalances(w, r, legalEntityID, currencyCode)
+	if !ok {
 		return
 	}
-
-	var ids []string
-	for _, acct := range accts {
-		if acct.CurrencyCode == currencyCode && acct.AccountStatus == "ACTIVE" {
-			ids = append(ids, acct.BankAccountID)
-		}
-	}
-	// One batched read; a store failure fails closed instead of silently
-	// leaving accounts out of the starting balance.
-	balances, err := h.store.GetLatestCashBalances(r.Context(), ids)
+	oldestBankBalanceAsOf, _ := domain.OldestBankBalanceAsOf(breakdown)
+	currentCashRat, err := currentCash.Rat()
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "store_error", err.Error())
+		h.log.Error("forecast: invalid composed balance", zap.Error(err))
+		writeError(w, http.StatusInternalServerError, "invalid_amount", err.Error())
 		return
 	}
-	currentCashRat := new(big.Rat)
-	for _, bal := range balances {
-		r, rerr := bal.AvailableBalance.Rat()
-		if rerr != nil {
-			h.log.Error("forecast: invalid stored balance", zap.Error(rerr))
-			writeError(w, http.StatusInternalServerError, "invalid_amount", rerr.Error())
-			return
-		}
-		currentCashRat.Add(currentCashRat, r)
-	}
-	currentCash := domain.Decimal(domain.CanonicalAmount(currentCashRat))
 
 	// 2. Fetch forecast data from clients
 	inflows, outflows, err := h.clients.GetLiquidityForecastData(r.Context(), tenantID, legalEntityID, currencyCode)
@@ -791,6 +777,13 @@ func (h *Handler) GetForecasts(w http.ResponseWriter, r *http.Request) {
 			ExpectedOutflows:  decimalOf(out90),
 			ForecastedBalance: forecastOf(in90, out90),
 		},
+		Components: []domain.ComponentFreshness{
+			{Component: "current_bank_balance", AsOfTimestamp: oldestBankBalanceAsOf, StalenessThresholdSeconds: int(domain.BankBalanceStalenessThreshold.Seconds()), IsStale: bankBalanceStale},
+			// The expected inflows/outflows are a synchronous live read
+			// (GetLiquidityForecastData): as of now, never stale.
+			{Component: "expected_cash_flows", AsOfTimestamp: now, StalenessThresholdSeconds: 0, IsStale: false},
+		},
+		HasStaleComponent: bankBalanceStale,
 	}
 
 	writeJSON(w, http.StatusOK, resp)

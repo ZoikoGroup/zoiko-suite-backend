@@ -479,6 +479,15 @@ type LiquidityForecastResponse struct {
 	Forecast7Day       ForecastIntervalDetail `json:"forecast_7_day"`
 	Forecast30Day      ForecastIntervalDetail `json:"forecast_30_day"`
 	Forecast90Day      ForecastIntervalDetail `json:"forecast_90_day"`
+
+	// Components and HasStaleComponent (TR-19b) carry the same freshness
+	// rule as EffectiveCashResponse: every horizon starts from the current
+	// bank balance, so the forecast is only as current as that balance. An
+	// ACTIVE account with no balance (partial) or a balance older than
+	// BankBalanceStalenessThreshold marks it stale; the figure is still
+	// shown, labelled, never presented as current.
+	Components        []ComponentFreshness `json:"components"`
+	HasStaleComponent bool                 `json:"has_stale_component"`
 }
 
 type ForecastIntervalDetail struct {

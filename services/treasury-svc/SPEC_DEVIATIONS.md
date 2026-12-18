@@ -329,6 +329,10 @@ listed below; **Missing** = no route.
   `GetForecasts` and `GetCashPositions`. A store error now fails closed (503)
   in all four views. An ACTIVE account with no balance marks the snapshot and
   effective cash stale, which blocks publish.
+  *Forecasts closed in TR-19b (2026-12-18, B32):* `GetForecasts` still left
+  a missing balance out silently and used a balance of any age as current.
+  It now uses the same composition and flags both. `/positions` (per
+  account) is still open as TR-19c.
 - **A12. Freshness and drill-down reads had no permission check — closed in
   this pass (29baaaaf).** They required a principal but no
   `CheckAllowed`. Any principal in the tenant could read any legal entity's
@@ -1664,6 +1668,44 @@ These BNK-10 rules are met and verified in the code:
   recomputes leave one current snapshot, scope, the latest read, the prior
   is the current snapshot), `internal/handler/tr19_cash_recalculation_test.go`.
   Mutation checks: 12 of 12 caught.
+- **B32. The liquidity forecast says when its starting cash is stale or
+  partial (TR-19b, 2026-12-18).** Every horizon of GET `/forecasts` starts
+  from the current bank balance.
+  - **Before:** `GetForecasts` summed whatever balances it found. An ACTIVE
+    account with no balance was left out with nothing to say so, and a
+    balance of any age was used as current. That is the BNK-08 negative
+    path "Cash position displays stale balance as current", and the rule
+    that the view "cannot hide stale/partial sources". A11 fixed this for
+    the cash position and effective cash, not for forecasts.
+  - **Now:** it uses the same bank-balance composition as those views
+    (`composeBankBalances`): ACTIVE accounts of the entity in the currency,
+    one batched read that fails closed (503), a missing balance marks the
+    figure partial, and a balance older than
+    `BankBalanceStalenessThreshold` (24h) marks it stale. The response adds
+    `components` (`current_bank_balance`, as of the oldest balance used,
+    with its threshold and verdict; `expected_cash_flows`, a live read, as
+    of now and never stale) and `has_stale_component`, as effective cash
+    does.
+  - **Flagged, not refused.** A stale balance is real data that is old; the
+    figure is shown and labelled, as on effective cash. A forecast has no
+    publish step to block. Whether a stale forecast should block a treasury
+    decision is policy ("may block treasury decisions by policy"), not
+    decided here.
+  - **Edge cases.** An entity with no ACTIVE account in the currency has a
+    true zero, not flagged; its bank-balance as-of is the zero time, as on
+    effective cash. Suspended, pending, other-currency and other-entity
+    accounts count neither in the sum nor as missing. A stored amount that
+    is not a decimal is refused (500). The response only adds fields.
+  - **Still open (TR-19c).** GET `/positions` lists balances per account
+    with their own as-of time, but leaves out an account with no balance and
+    gives no stale verdict.
+
+  Tests: `internal/handler/tr19b_forecast_freshness_test.go` (fresh, the
+  oldest as-of, a missing balance, no balance at all, both sides of 24h, one
+  stale among fresh, only ACTIVE accounts of the entity and currency, the
+  horizons start from the balances present, the live cash-flow component,
+  no accounts, read and list failures, a corrupt amount).
+  Mutation checks: 13 of 13 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
