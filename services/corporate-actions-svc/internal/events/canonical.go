@@ -50,6 +50,10 @@ var canonicalType = map[string]string{
 	"officer.resigned":                    "com.zoikosuite.legal.officer.resigned",
 	"officer.removed":                     "com.zoikosuite.legal.officer.removed",
 	"office_filing.recorded":              "com.zoikosuite.legal.office-filing.recorded",
+	"register_evidence.attached":          "com.zoikosuite.legal.register-evidence.attached",
+	"share_filing.submitted":              "com.zoikosuite.legal.share-filing.submitted",
+	"share_filing.accepted":               "com.zoikosuite.legal.share-filing.accepted",
+	"share_filing.rejected":               "com.zoikosuite.legal.share-filing.rejected",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.

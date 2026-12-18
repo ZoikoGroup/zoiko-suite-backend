@@ -742,6 +742,30 @@ paths:
         '503': {$ref: '#/components/responses/Unavailable'}
   /v1/officers/{id}/filings:
     parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-02 officer-register]
+      operationId: listOfficerFilings
+      summary: List the registry receipts recorded for an appointment
+      description: No registry adapter is connected. The receipts are what the caller recorded and are not verified.
+      x-required-action: OFFICER_REGISTER_READ
+      responses:
+        '200':
+          description: The receipts, oldest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  appointment_id: {type: string}
+                  filings: {type: array, items: {$ref: '#/components/schemas/OfficerFiling'}}
+                  count: {type: integer}
+                  registry_adapter: {type: string, enum: [NOT_CONNECTED]}
+                  receipt_ref_verified: {type: boolean, enum: [false]}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
     post:
       tags: [LEG-02 officer-register]
       operationId: recordOfficerFiling
@@ -1393,6 +1417,386 @@ paths:
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
+  /v1/share-classes/{id}/capital:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-03 share-register]
+      operationId: getShareClassCapital
+      summary: A share class with what its ledger says at a date
+      description: |
+        The class definition plus issued, unissued authorised, holders and pending quantities, all derived from the
+        ledger on each read (never stored). Holder identity is UNVERIFIED: holder ids are carried as given.
+      x-required-action: SHARE_REGISTER_READ
+      parameters:
+        - {name: as_of, in: query, description: 'YYYY-MM-DD, default today (UTC)', schema: {type: string, format: date}}
+      responses:
+        '200':
+          description: The class and its capital
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareClassCapital'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-classes/{id}/evidence-attachments:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listShareClassEvidence
+      summary: List the evidence attached to a share class
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: The attached documents, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisterEvidenceList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      tags: [LEG-03 share-register]
+      operationId: attachShareClassEvidence
+      summary: Attach a document as evidence for a share class
+      description: |
+        Append-only: the record is not changed and the same document is attached once. document_ref and
+        digest_sha256 are required. document-vault-svc is asked about the document: a digest it contradicts, or a version
+        it does not hold, is refused with 422; a check that could not be made is stored as NOT_CHECKED with the reason.
+        Never VERIFIED unless the vault said so.
+      x-required-action: REGISTER_EVIDENCE_RECORD
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AttachRegisterEvidence'}
+      responses:
+        '201':
+          description: The evidence as recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisterEvidence'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-classes/{id}/filings:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listShareClassFilings
+      summary: List the registry filings recorded for a share class (its creation)
+      description: No registry adapter is connected. Each filing is what the caller reported; registry_ref is not verified.
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: Submissions and the answers recorded to them, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFilingList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      tags: [LEG-03 share-register]
+      operationId: submitShareClassFiling
+      summary: Record an attempt to file a share class (its creation) with its registry
+      description: |
+        Append-only and separate from the register change: it never changes the change's status or effective date.
+        The class has no row_version, so no expected_version applies.
+        A new submission is refused (409) while the latest one awaits an answer or after it was accepted; a PENDING
+        submission (the registry timed out, outcome unknown) or a rejected one can be filed again.
+        Nothing here reaches a registry: registry_adapter is NOT_CONNECTED.
+      x-required-action: SHARE_FILING_RECORD
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SubmitShareFiling'}
+      responses:
+        '201':
+          description: The submission as recorded (registry unverified)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFiling'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-classes/{id}/filings/{filing_id}/acknowledge:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+      - {name: filing_id, in: path, required: true, description: The submission being answered, schema: {type: string}}
+    post:
+      tags: [LEG-03 share-register]
+      operationId: acknowledgeShareClassFiling
+      summary: Record the registry's answer to a submission
+      description: |
+        Records what the caller says the registry answered (ACCEPTED or REJECTED, with the registry's reference). It is
+        not checked against a registry. A submission is answered once (409 afterwards); only a submission can be
+        answered (422). Acceptance or rejection never changes when the register change took effect.
+      x-required-action: SHARE_FILING_ACKNOWLEDGE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AcknowledgeShareFiling'}
+      responses:
+        '201':
+          description: The answer as recorded (registry unverified)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFiling'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions/{id}/evidence-attachments:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listShareTransactionEvidence
+      summary: List the evidence attached to a share transaction
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: The attached documents, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisterEvidenceList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      tags: [LEG-03 share-register]
+      operationId: attachShareTransactionEvidence
+      summary: Attach a document as evidence for a share transaction
+      description: |
+        Append-only: the record is not changed and the same document is attached once. document_ref and
+        digest_sha256 are required. document-vault-svc is asked about the document: a digest it contradicts, or a version
+        it does not hold, is refused with 422; a check that could not be made is stored as NOT_CHECKED with the reason.
+        Never VERIFIED unless the vault said so. The transaction's row_version is compared with an optional expected_version.
+      x-required-action: REGISTER_EVIDENCE_RECORD
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AttachRegisterEvidence'}
+      responses:
+        '201':
+          description: The evidence as recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisterEvidence'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions/{id}/filings:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listShareTransactionFilings
+      summary: List the registry filings recorded for a share transaction
+      description: No registry adapter is connected. Each filing is what the caller reported; registry_ref is not verified.
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: Submissions and the answers recorded to them, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFilingList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      tags: [LEG-03 share-register]
+      operationId: submitShareTransactionFiling
+      summary: Record an attempt to file a share transaction with its registry
+      description: |
+        Append-only and separate from the register change: it never changes the change's status or effective date.
+        The transaction must be EFFECTIVE or REGISTERED (409 otherwise): a filing about an unapproved change would describe something that has not happened. filing_type follows the transaction type (SHARE_ISSUE, SHARE_TRANSFER, SHARE_CANCELLATION). An optional expected_version is compared with the transaction's row_version.
+        A new submission is refused (409) while the latest one awaits an answer or after it was accepted; a PENDING
+        submission (the registry timed out, outcome unknown) or a rejected one can be filed again.
+        Nothing here reaches a registry: registry_adapter is NOT_CONNECTED.
+      x-required-action: SHARE_FILING_RECORD
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SubmitShareFiling'}
+      responses:
+        '201':
+          description: The submission as recorded (registry unverified)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFiling'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions/{id}/filings/{filing_id}/acknowledge:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+      - {name: filing_id, in: path, required: true, description: The submission being answered, schema: {type: string}}
+    post:
+      tags: [LEG-03 share-register]
+      operationId: acknowledgeShareTransactionFiling
+      summary: Record the registry's answer to a submission
+      description: |
+        Records what the caller says the registry answered (ACCEPTED or REJECTED, with the registry's reference). It is
+        not checked against a registry. A submission is answered once (409 afterwards); only a submission can be
+        answered (422). Acceptance or rejection never changes when the register change took effect.
+      x-required-action: SHARE_FILING_ACKNOWLEDGE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AcknowledgeShareFiling'}
+      responses:
+        '201':
+          description: The answer as recorded (registry unverified)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFiling'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/officers/{id}/evidence-attachments:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-02 officer-register]
+      operationId: listOfficerAppointmentEvidence
+      summary: List the evidence attached to an officer appointment
+      x-required-action: OFFICER_REGISTER_READ
+      responses:
+        '200':
+          description: The attached documents, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisterEvidenceList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      tags: [LEG-02 officer-register]
+      operationId: attachOfficerAppointmentEvidence
+      summary: Attach a document as evidence for an officer appointment
+      description: |
+        Append-only: the record is not changed and the same document is attached once. document_ref and
+        digest_sha256 are required. document-vault-svc is asked about the document: a digest it contradicts, or a version
+        it does not hold, is refused with 422; a check that could not be made is stored as NOT_CHECKED with the reason.
+        Never VERIFIED unless the vault said so. The appointment's row_version is compared with an optional expected_version. This is separate from GET /v1/officers/{id}/evidence, which returns the appointment's history and filings.
+      x-required-action: REGISTER_EVIDENCE_RECORD
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AttachRegisterEvidence'}
+      responses:
+        '201':
+          description: The evidence as recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisterEvidence'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/beneficial-owners/{id}/evidence-attachments:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-03 beneficial-owners]
+      operationId: listBeneficialOwnerEvidence
+      summary: List the evidence attached to a beneficial-owner declaration
+      x-required-action: BENEFICIAL_OWNER_READ
+      responses:
+        '200':
+          description: The attached documents, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisterEvidenceList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      tags: [LEG-03 beneficial-owners]
+      operationId: attachBeneficialOwnerEvidence
+      summary: Attach a document as evidence for a beneficial-owner declaration
+      description: |
+        Append-only: the record is not changed and the same document is attached once. document_ref and
+        digest_sha256 are required. document-vault-svc is asked about the document: a digest it contradicts, or a version
+        it does not hold, is refused with 422; a check that could not be made is stored as NOT_CHECKED with the reason.
+        Never VERIFIED unless the vault said so. The declaration's row_version is compared with an optional expected_version.
+      x-required-action: REGISTER_EVIDENCE_RECORD
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AttachRegisterEvidence'}
+      responses:
+        '201':
+          description: The evidence as recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisterEvidence'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
 components:
   securitySchemes:
     gatewayIdentity:
@@ -1678,7 +2082,7 @@ components:
         series_key: {type: string, description: Required for CONSTITUTIONAL_DOCUMENT; fixed for REGISTRY_PARTICULARS; defaults to the record id otherwise}
         title: {type: string, maxLength: 200}
         particulars: {type: object, additionalProperties: {type: string}, description: Only for REGISTRY_PARTICULARS; registered_name and registration_number are required}
-        document_ref: {type: string, description: The evidence the record cites, for example a document-vault version}
+        document_ref: {type: string, description: "The evidence the record cites, for example a document-vault version"}
         digest_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
         parent_record_id: {type: string, description: Required for CERTIFICATE}
         resolution_id: {type: string}
@@ -2144,3 +2548,101 @@ components:
         evidence_ref: {type: [string, 'null']}
         requested_by: {type: string}
         requested_at: {type: string, format: date-time}
+    AttachRegisterEvidence:
+      type: object
+      required: [evidence_type, document_ref, digest_sha256]
+      properties:
+        evidence_type:
+          type: string
+          enum: [CONSTITUTIONAL_AUTHORITY, RESOLUTION_EXTRACT, TRANSFER_INSTRUMENT, SHARE_CERTIFICATE, CONSIDERATION, CONSENT, ELIGIBILITY, IDENTITY, REGISTRY_RECEIPT, OTHER]
+        description: {type: string, description: Required for OTHER}
+        document_ref: {type: string, description: 'The stored document; a document-vault-svc version is checked'}
+        digest_sha256: {type: string, pattern: '^[0-9a-fA-F]{64}$', description: Stored lower case}
+        expected_version: {type: integer, minimum: 1, description: 'Optional, for the routes whose record has a row_version'}
+    RegisterEvidence:
+      type: object
+      properties:
+        evidence_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        subject_type: {type: string, enum: [SHARE_CLASS, SHARE_TRANSACTION, OFFICER_APPOINTMENT, BENEFICIAL_OWNER]}
+        subject_id: {type: string}
+        evidence_type: {type: string}
+        description: {type: string}
+        document_ref: {type: string}
+        digest_sha256: {type: string}
+        document_check:
+          type: string
+          enum: [VERIFIED, NOT_CHECKED]
+          description: VERIFIED only when document-vault-svc holds the version and its content hash equals the digest
+        document_check_reason: {type: string, description: 'Why it was NOT_CHECKED (NOT_CONFIGURED, UNAVAILABLE, ACCESS_DENIED, NOT_A_VAULT_REFERENCE, VERSION_NOT_COMMITTED)'}
+        recorded_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+    RegisterEvidenceList:
+      type: object
+      properties:
+        subject_type: {type: string}
+        subject_id: {type: string}
+        evidence: {type: array, items: {$ref: '#/components/schemas/RegisterEvidence'}}
+        count: {type: integer}
+    SubmitShareFiling:
+      type: object
+      required: [submitted_on]
+      properties:
+        outcome: {type: string, enum: [SUBMITTED, PENDING], default: SUBMITTED, description: PENDING when the registry did not answer and the result is unknown}
+        registry_ref: {type: string}
+        submitted_on: {type: string, format: date}
+        reason: {type: string, description: Required for PENDING}
+        expected_version: {type: integer, minimum: 1}
+    AcknowledgeShareFiling:
+      type: object
+      required: [outcome, registry_ref, decided_on]
+      properties:
+        outcome: {type: string, enum: [ACCEPTED, REJECTED]}
+        registry_ref: {type: string, description: "The registry's reference, as the caller reports it"}
+        decided_on: {type: string, format: date}
+        reason: {type: string, description: Required for REJECTED}
+        expected_version: {type: integer, minimum: 1}
+    ShareFiling:
+      type: object
+      properties:
+        filing_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        subject_type: {type: string, enum: [SHARE_CLASS, SHARE_TRANSACTION]}
+        subject_id: {type: string}
+        filing_type: {type: string, enum: [SHARE_CLASS_CREATION, SHARE_ISSUE, SHARE_TRANSFER, SHARE_CANCELLATION]}
+        kind: {type: string, enum: [SUBMISSION, ACKNOWLEDGEMENT]}
+        outcome: {type: string, enum: [SUBMITTED, PENDING, ACCEPTED, REJECTED]}
+        registry_ref: {type: string}
+        occurred_on: {type: string, format: date}
+        reason: {type: string}
+        answers_filing_id: {type: string, description: Set on an acknowledgement}
+        recorded_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+        registry_adapter: {type: string, enum: [NOT_CONNECTED], description: No registry confirmed this}
+        registry_ref_verified: {type: boolean, enum: [false]}
+    ShareFilingList:
+      type: object
+      properties:
+        subject_type: {type: string}
+        subject_id: {type: string}
+        filings: {type: array, items: {$ref: '#/components/schemas/ShareFiling'}}
+        count: {type: integer}
+        registry_adapter: {type: string, enum: [NOT_CONNECTED]}
+        registry_ref_verified: {type: boolean, enum: [false]}
+    ShareClassCapital:
+      type: object
+      properties:
+        class: {$ref: '#/components/schemas/ShareClass'}
+        as_of: {type: string, format: date}
+        issued_quantity: {type: integer, format: int64}
+        unissued_authorized_quantity: {type: integer, format: int64}
+        holder_count: {type: integer}
+        holders: {type: array, items: {type: object, properties: {holder_id: {type: string}, quantity: {type: integer, format: int64}, percent: {type: number}}}}
+        reconciled: {type: boolean}
+        pending_transactions: {type: integer}
+        pending_quantity: {type: integer, format: int64}
+        evidence_count: {type: integer}
+        filing_count: {type: integer, description: Submissions recorded for the class}
+        holder_identity: {type: string, enum: [UNVERIFIED]}
