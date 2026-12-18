@@ -16,6 +16,14 @@
     "snapshot_id": {
       "type": "string"
     },
+    "source_population_count": {
+      "description": "TR-17: number of items in the source population.",
+      "type": "integer"
+    },
+    "source_population_hash": {
+      "description": "TR-17: v1: sha256 of the source population (flows, bank balances, accounts without a balance). Absent on events emitted before TR-17.",
+      "type": "string"
+    },
     "status": {
       "type": "string"
     },

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"math/big"
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -129,6 +130,17 @@ func (h *Handler) buildExposure(r *http.Request, tenantID, legalEntityID, exposu
 	if err != nil {
 		return nil, err
 	}
+	// TR-17: the entity's own balances in the exposure currency are
+	// exposure too (BNK-10 "foreign-currency bank balances").
+	balances, missing, err := h.fxBankBalances(r.Context(), legalEntityID, exposureCurrency)
+	if err != nil {
+		return nil, err
+	}
+	population := domain.FXSourcePopulation{Inflows: inflows, Outflows: outflows, BankBalances: balances, MissingBankBalances: missing}
+	populationHash, populationCount, err := population.Hash()
+	if err != nil {
+		return nil, err
+	}
 
 	type bucketKey struct{ bucket, category string }
 	sums := map[bucketKey]*big.Rat{}
@@ -171,6 +183,11 @@ func (h *Handler) buildExposure(r *http.Request, tenantID, legalEntityID, exposu
 			return nil, err
 		}
 	}
+	for _, b := range balances {
+		if err := add(bucketKey{domain.FXBucketCurrent, domain.FXCategoryBankBalance}, b.Amount, 1); err != nil {
+			return nil, err
+		}
+	}
 
 	rateRat, err := rate.Rat()
 	if err != nil {
@@ -182,6 +199,8 @@ func (h *Handler) buildExposure(r *http.Request, tenantID, legalEntityID, exposu
 		ExposureCurrency: exposureCurrency, FunctionalCurrency: functionalCurrency,
 		RateUsed: rate, RateAsOf: rateAsOf, RateIsStale: rateIsStale,
 		AsOfTimestamp: time.Now().UTC(),
+		BankBalances:  balances, SourceIsStale: fxBalancesStale(balances, missing, time.Now()),
+		SourcePopulationHash: populationHash, SourcePopulationCount: populationCount,
 	}
 	totalExposure := new(big.Rat)
 	totalFunctional := new(big.Rat)
@@ -209,9 +228,60 @@ func (h *Handler) buildExposure(r *http.Request, tenantID, legalEntityID, exposu
 		totalExposure.Add(totalExposure, er)
 		totalFunctional.Add(totalFunctional, fr)
 	}
+	domain.SortFXBuckets(resp.Buckets)
 	resp.TotalExposureAmount = domain.Decimal(domain.CanonicalAmount(totalExposure))
 	resp.TotalFunctionalAmount = domain.Decimal(domain.CanonicalAmount(totalFunctional))
 	return resp, nil
+}
+
+// fxBankBalances (TR-17) is the latest balance of every ACTIVE account the
+// legal entity holds in currency, the same accounts a cash position counts
+// (composeBankBalancesCtx). An ACTIVE account with no balance is returned
+// as missing, not skipped; a store failure fails the calculation.
+func (h *Handler) fxBankBalances(ctx context.Context, legalEntityID, currency string) ([]domain.FXBankBalanceRef, []string, error) {
+	accts, err := h.store.ListBankAccounts(ctx, legalEntityID)
+	if err != nil {
+		return nil, nil, err
+	}
+	var ids []string
+	for _, a := range accts {
+		if a.CurrencyCode == currency && a.AccountStatus == domain.BankAccountActive {
+			ids = append(ids, a.BankAccountID)
+		}
+	}
+	sort.Strings(ids) // balances come back in one order
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	latest, err := h.store.GetLatestCashBalances(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	var refs []domain.FXBankBalanceRef
+	var missing []string
+	for _, id := range ids {
+		b := latest[id]
+		if b == nil {
+			missing = append(missing, id)
+			continue
+		}
+		refs = append(refs, domain.FXBankBalanceRef{BankAccountID: id, BalanceID: b.BalanceID, Amount: b.AvailableBalance, AsOfTimestamp: b.AsOfTimestamp})
+	}
+	return refs, missing, nil
+}
+
+// fxBalancesStale: a missing balance, or one older than the bank-balance
+// threshold, makes the exposure's source stale, as it does a cash position.
+func fxBalancesStale(refs []domain.FXBankBalanceRef, missing []string, now time.Time) bool {
+	if len(missing) > 0 {
+		return true
+	}
+	for _, b := range refs {
+		if now.Sub(b.AsOfTimestamp) > domain.BankBalanceStalenessThreshold {
+			return true
+		}
+	}
+	return false
 }
 
 // ── GET /v1/treasury/fx/exposure ──────────────────────────────────────────
@@ -262,7 +332,7 @@ func (h *Handler) GetFXExposure(w http.ResponseWriter, r *http.Request) {
 	resp, err := h.buildExposure(r, tenantID, legalEntityID, exposureCurrency, functionalCurrency, rate, rateAsOf, rateIsStale)
 	if err != nil {
 		h.log.Error("GetFXExposure: composition failed", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "upstream_dependency_unavailable", "cannot compose FX exposure: AP/AR/obligations data unavailable")
+		writeError(w, http.StatusServiceUnavailable, "upstream_dependency_unavailable", "cannot compose FX exposure: AP/AR, obligations or bank balance data unavailable")
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -414,9 +484,11 @@ func (h *Handler) buildFXExposureCalculation(r *http.Request, tenantID, legalEnt
 		return nil, err
 	}
 	return &domain.FXExposureCalculation{
-		RateUsed: rate, RateAsOf: rateAsOf, RateVersion: rateVersion, HasStaleComponent: rateIsStale,
+		RateUsed: rate, RateAsOf: rateAsOf, RateVersion: rateVersion, HasStaleComponent: rateIsStale || resp.SourceIsStale,
 		Buckets: resp.Buckets, GrossExposureAmount: gross, NetExposureAmount: resp.TotalFunctionalAmount,
-		AsOfTimestamp: resp.AsOfTimestamp,
+		AsOfTimestamp:        resp.AsOfTimestamp,
+		SourcePopulationHash: resp.SourcePopulationHash, SourcePopulationCount: resp.SourcePopulationCount,
+		BankBalances: resp.BankBalances,
 	}, nil
 }
 
@@ -451,7 +523,7 @@ func (h *Handler) CalculateFXExposure(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.log.Error("CalculateFXExposure: composition failed", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "upstream_dependency_unavailable", "cannot compose FX exposure: AP/AR/obligations data unavailable")
+		writeError(w, http.StatusServiceUnavailable, "upstream_dependency_unavailable", "cannot compose FX exposure: AP/AR, obligations or bank balance data unavailable")
 		return
 	}
 	snap, err := h.store.CreateFXExposureSnapshot(r.Context(), domain.CalculateFXExposureParams{
@@ -773,6 +845,9 @@ func (h *Handler) GetSourceLineage(w http.ResponseWriter, r *http.Request) {
 		"rate_version":               snap.RateVersion,
 		"netting_scope":              snap.NettingScope,
 		"has_stale_component":        snap.HasStaleComponent,
+		"source_population_hash":     snap.SourcePopulationHash,
+		"source_population_count":    snap.SourcePopulationCount,
+		"bank_balances":              snap.BankBalances,
 		"calculated_by_principal_id": snap.CalculatedByPrincipalID,
 		"correlation_id":             snap.CorrelationID,
 		"created_at":                 snap.CreatedAt,

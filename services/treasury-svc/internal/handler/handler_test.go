@@ -707,6 +707,7 @@ func (m *mockStore) CreateFXExposureSnapshot(ctx context.Context, p domain.Calcu
 		NettingScope: p.NettingScope, Buckets: calc.Buckets, GrossExposureAmount: calc.GrossExposureAmount, NetExposureAmount: calc.NetExposureAmount,
 		Status: domain.FXExposureCalculated, EffectiveStatus: domain.FXExposureCalculated, HasStaleComponent: calc.HasStaleComponent,
 		CalculatedByPrincipalID: p.ActorPrincipalID, CorrelationID: p.CorrelationID, CreatedAt: time.Now().UTC(),
+		SourcePopulationHash: calc.SourcePopulationHash, SourcePopulationCount: calc.SourcePopulationCount, BankBalances: calc.BankBalances,
 	}
 	m.fxExposures[snap.SnapshotID] = snap
 	return snap, nil

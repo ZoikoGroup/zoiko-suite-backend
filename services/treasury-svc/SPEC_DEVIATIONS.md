@@ -595,6 +595,13 @@ trigger.
 
   *Why not fixed:* each source is a new integration. The REF FX source is
   now built (A37); the others remain.
+
+  *Partly closed (TR-17, 2026-12-18, B29):* foreign-currency bank balances
+  are now counted, every snapshot records its source population hash, count
+  and the balances it counted, and buckets are returned and stored in a
+  fixed order. Still open (TR-17b): intercompany and loan positions, FIN
+  forecasts, server-resolved functional currency, monetary/non-monetary
+  classification, forward rates and configurable buckets.
 - **A37. Exchange rates from REF-03 (`FX_RATE_SOURCE_MODE=registry`).**
   BNK-10 resolves "approved spot/forward/reference rates" as server-resolved
   context and depends on "REF FX"; REF-03 (tenant-entity-registry-svc) owns
@@ -1492,6 +1499,46 @@ These BNK-10 rules are met and verified in the code:
   reject, cancel, return and resolution-cancel actors; a transfer without a
   correlation id), `internal/handler/tr16_transfer_events_test.go` (each
   step recorded with the executor). Mutation checks: 12 of 12 caught.
+- **B29. FX exposure counts bank balances and records its source population
+  (TR-17, 2026-12-18).** BNK-10 required inputs: "foreign-currency bank
+  balances; AR/AP/open financial items; ..."; evidence: "Source population
+  hashes"; failure: "Missing/stale material source or rate reduces
+  confidence/blocks publication".
+  - **Bank balances.** The latest balance of every ACTIVE account of the
+    entity held in the exposure currency is added to a `CURRENT` /
+    `BANK_BALANCE` bucket (cash held now, not a flow). Suspended, closed and
+    other-currency accounts are not counted. The balances counted are
+    returned as `bank_balances` (account, balance record, amount, as-of).
+  - **Stale or missing balance.** An ACTIVE account with no balance, or a
+    balance older than the bank-balance staleness threshold (24h, as for a
+    cash position), sets `source_is_stale`; a snapshot calculated from it
+    has `has_stale_component` and cannot be published as current. If the
+    accounts or balances cannot be read, the exposure is 503, never
+    composed without them.
+  - **Source population hash.** `"v1:"` + sha256 over one canonical line per
+    item (each flow: direction, category, UTC due time, exact amount; each
+    balance: account, balance record, UTC as-of, exact amount; each account
+    with no balance), lines sorted. The same sources give the same hash
+    whatever order they were returned in, and `10` and `10.0000` hash the
+    same. The hash, item count and balances are stored on the snapshot
+    (migration 000023), are immutable (trigger), appear in the lineage and
+    in `fx-exposure.calculated`. Snapshots from before keep `''` / `0` /
+    `[]`; the down migration refuses while any snapshot has a hash.
+  - **Fixed order.** Buckets are sorted `CURRENT, 0-30D, 31-90D, 91-180D,
+    181-365D, 365D+`, then by category, so the same figures store the same
+    JSON. Balances are listed by account id.
+  - **Not done (TR-17b).** Intercompany and loan positions, FIN forecasts,
+    functional currency resolved per entity, monetary/non-monetary
+    classification, forward rates, configurable buckets.
+
+  Tests: `internal/domain/tr17_fx_population_test.go` (hash independent of
+  order, amount rendering and time zone; every field, a removed, duplicate
+  or missing item changes it; bucket order), `internal/handler/tr17_fx_population_test.go`
+  (only ACTIVE accounts in the currency, totals, order, 20 reads the same,
+  missing and stale balances, 503 on unreadable balances, snapshot and
+  lineage), `internal/store/tr17_fx_population_test.go` (integration:
+  round-trip, immutability trigger, calculated event, defaults). Mutation
+  checks: 25 of 25 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
