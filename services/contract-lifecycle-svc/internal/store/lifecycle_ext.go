@@ -64,10 +64,10 @@ func (s *PgStore) emitFact(ctx context.Context, tx pgx.Tx, eventType string, c *
 	_, err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: "contract", AggregateID: c.ContractID, EventType: eventType,
 		TenantID: c.TenantID, LegalEntityID: c.LegalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
-		Payload: events.NewEvent(id, events.PublishParams{
+		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
 			EventType: eventType, ContractID: c.ContractID, TenantID: c.TenantID, LegalEntityID: c.LegalEntityID,
 			ActorID: a.ActorID, CorrelationID: a.CorrelationID, Payload: payload,
-		}),
+		})),
 	})
 	if err != nil {
 		return fmt.Errorf("emit %s: %w", eventType, err)

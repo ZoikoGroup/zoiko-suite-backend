@@ -16,6 +16,7 @@ import (
 
 	kafka "github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
+	eventingenvelope "zoiko.io/eventing/envelope"
 )
 
 // SourceService is the source_service stamped on every event.
@@ -116,6 +117,8 @@ func NewKafkaPublisherWithWriter(writer MessageWriter, topic string, logger *zap
 // at-least-once delivery. A failure is RETURNED (the relay keeps the row and
 // retries) — it is never swallowed.
 func (p *KafkaPublisher) PublishOutbox(ctx context.Context, outboxEventID, aggregateID string, payload []byte) error {
+	// The outbox holds JSONB, which re-orders keys: re-hash what is delivered.
+	payload = eventingenvelope.Reseal(payload)
 	err := p.writer.WriteMessages(ctx, kafka.Message{
 		Key:     []byte(aggregateID),
 		Value:   payload,

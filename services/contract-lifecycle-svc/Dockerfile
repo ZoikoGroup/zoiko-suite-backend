@@ -2,6 +2,7 @@
 #
 #   docker build -f services/contract-lifecycle-svc/Dockerfile .
 #
+# go.mod also replaces zoiko.io/eventing with ../eventing (the shared event envelope).
 # go.mod replaces zoiko.io/identity-envelope with ../identity-envelope (the
 # shared mTLS client the decision-log reads use, D2-2.F07), so the build must
 # see both modules. Dockerfile.dockerignore keeps the root context to them.
@@ -12,6 +13,7 @@ WORKDIR /src/services/contract-lifecycle-svc
 
 COPY services/contract-lifecycle-svc/go.mod services/contract-lifecycle-svc/go.sum ./
 COPY services/identity-envelope/ /src/services/identity-envelope/
+COPY services/eventing/ /src/services/eventing/
 RUN go mod download
 
 COPY services/contract-lifecycle-svc/ ./

@@ -47,11 +47,11 @@ func (s *PgStore) emitDeviation(ctx context.Context, tx pgx.Tx, eventType string
 		LegalEntityID: d.LegalEntityID,
 		ActorID:       a.ActorID,
 		CorrelationID: a.CorrelationID,
-		Payload: events.NewEvent(id, events.PublishParams{
+		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
 			EventType: eventType, ContractID: d.ContractID, TenantID: d.TenantID,
 			LegalEntityID: d.LegalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
 			Payload: d,
-		}),
+		})),
 	})
 	if err != nil {
 		return fmt.Errorf("emit %s: %w", eventType, err)

@@ -4,6 +4,7 @@
 *
 !services/contract-lifecycle-svc/
 !services/identity-envelope/
+!services/eventing/
 
 # Not needed inside the image.
 services/contract-lifecycle-svc/**/*.exe

@@ -116,8 +116,8 @@ func ipEmit(ctx context.Context, tx pgx.Tx, a *domain.IPAsset, eventType string,
 	if _, err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: "ip_asset", AggregateID: a.AssetID, EventType: eventType,
 		TenantID: a.TenantID, LegalEntityID: a.LegalEntityID, ActorID: au.ActorID, CorrelationID: au.CorrelationID,
-		Payload: events.NewIPEvent(id, eventType, a.AssetID, a.TenantID, a.LegalEntityID, au.ActorID, au.CorrelationID,
-			map[string]interface{}{"asset": a, "detail": detail}),
+		Payload: events.Canonical(events.NewIPEvent(id, eventType, a.AssetID, a.TenantID, a.LegalEntityID, au.ActorID, au.CorrelationID,
+			map[string]interface{}{"asset": a, "detail": detail})),
 	}); err != nil {
 		return fmt.Errorf("emit %s: %w", eventType, err)
 	}
