@@ -91,13 +91,15 @@ paths:
     post:
       tags: [envelopes]
       operationId: createEnvelope
-      summary: Create an envelope and send it through the provider, or store a draft (draft=true)
+      summary: Create a draft envelope (draft=true). Immediate create-and-send is refused
       description: |
-        Without `draft`, resolves the provider first (none configured is 503 and nothing is stored), stores
-        the envelope PENDING, calls the provider and records SENT with the provider's own reference. With
-        `draft: true` the envelope is stored PENDING, never contacts a provider, and is sent later with
-        POST .../send once its signer set is built. A contract-bound envelope is checked against the
-        contract's approval; a REJECTED check is 409 `contract_not_approved`.
+        Only `draft: true` is accepted: the envelope is stored PENDING and never contacts a provider. Add the
+        signers, validate each signer's authority (POST /v1/esignature/participants/{participant_id}/validate-authority),
+        then send it with POST /v1/esignature/envelopes/{id}/send, which requires every SIGNER participant, including the primary signer,
+        to have validated authority. Without `draft` the request is refused with 409 `immediate_send_not_permitted`
+        before anything is stored or any provider is contacted, because creating and sending in one call would
+        skip that authority check. (A deployment without governance keeps the legacy immediate send.) A
+        contract-bound draft is checked against the contract's approval at send time.
       x-required-action: ENVELOPE_CREATE
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -109,7 +111,7 @@ paths:
             schema: {$ref: '#/components/schemas/CreateEnvelope'}
       responses:
         '201':
-          description: Created (SENT, or PENDING for a draft)
+          description: Created (a PENDING draft)
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Envelope'}
@@ -117,7 +119,7 @@ paths:
         '401': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
         '409':
-          description: contract_not_approved, the contract's approval check was REJECTED
+          description: immediate_send_not_permitted (draft is not true; create a draft and send it), or contract_not_approved
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
@@ -184,7 +186,9 @@ paths:
       description: |
         SENT, DELIVERED and SIGNED are provider facts: with no adapter for the envelope's provider the route
         is 503 and nothing is recorded. Transitions are forward-only (database trigger); a refused transition
-        is 409. PATCH is an alias of POST.
+        is 409. With governance on, moving a PENDING envelope to SENT, DELIVERED or SIGNED is refused with 409
+        `status_send_not_permitted`: it must go through POST /v1/esignature/envelopes/{id}/send so signer authority is checked. PATCH is an
+        alias of POST.
       x-required-action: ENVELOPE_STATUS_UPDATE
       x-expected-version: true
       requestBody:
@@ -562,8 +566,8 @@ paths:
     post:
       tags: [envelopes]
       operationId: amendEnvelope
-      summary: Void a non-terminal envelope and create its replacement (supersedes_envelope_id)
-      description: A SIGNED or VOIDED envelope cannot be amended. The old envelope is voided and the replacement created in one transaction.
+      summary: Void a non-terminal envelope and create its PENDING replacement (supersedes_envelope_id)
+      description: A SIGNED or VOIDED envelope cannot be amended. The old envelope is voided and the replacement created in one transaction. The replacement is created PENDING (a draft with no signers): add and validate its signers, then send it with POST /v1/esignature/envelopes/{id}/send.
       x-required-action: ENVELOPE_AMEND
       x-expected-version: true
       requestBody:
@@ -573,7 +577,7 @@ paths:
             schema: {$ref: '#/components/schemas/AmendEnvelope'}
       responses:
         '201':
-          description: The replacement envelope
+          description: The replacement envelope (PENDING)
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Envelope'}
@@ -1123,7 +1127,7 @@ components:
         contract_id: {type: string}
         document_vault_id: {type: string}
         document_hash: {type: string, description: 'sha256 hex, optional "sha256:" prefix; requires document_vault_id'}
-        draft: {type: boolean, description: Store PENDING without sending}
+        draft: {type: boolean, description: "Must be true: stores PENDING without sending. false or absent is refused with 409 immediate_send_not_permitted"}
     UpdateStatus:
       type: object
       required: [status]

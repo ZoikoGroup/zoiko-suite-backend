@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -239,18 +240,67 @@ func TestCreateDraft_DoesNotContactProvider(t *testing.T) {
 	}
 }
 
-func TestCreate_Governed_ProviderTimeout_LeavesPendingUnknown(t *testing.T) {
+// The immediate create-and-send route is refused with governance on: it would skip the signer authority
+// check that POST .../send enforces. Nothing is stored, no provider is contacted, no event is published.
+func TestCreate_Immediate_Refused_ImmediateSendNotPermitted(t *testing.T) {
 	st := store.NewMemoryStore()
 	gov := &fakeGov{}
-	r, pub := govRouter(t, gov, st, provider.NewRegistry(timeoutProvider{err: context.DeadlineExceeded}), nil)
-	// fakeGov needs the persisted envelope; BeginAttempt hands back what the store created.
-	gov.env = &domain.SignatureEnvelope{EnvelopeID: "x", LegalEntityID: "le-1", Provider: domain.ProviderDocuSign, Status: domain.EnvelopePending}
+	tp := &testProvider{name: domain.ProviderDocuSign}
+	r, pub := govRouter(t, gov, st, provider.NewRegistry(tp), nil)
 	w := doJSON(r, "POST", "/v1/esignature/envelopes", "tenant-a", envelopeReq)
-	if w.Code != http.StatusBadGateway {
-		t.Fatalf("want 502, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict {
+		t.Fatalf("want 409, got %d: %s", w.Code, w.Body.String())
 	}
-	if gov.results[0].Outcome != domain.AttemptUnknown || !contains(eventTypes(pub), eventOutcomeUnknown) {
-		t.Fatalf("timeout must be UNKNOWN with event: %+v %v", gov.results, eventTypes(pub))
+	var body map[string]string
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	if body["error"] != "immediate_send_not_permitted" || !strings.Contains(body["message"], "draft") {
+		t.Fatalf("unexpected body: %v", body)
+	}
+	list, _ := st.ListEnvelopes(middleware.WithTenant(context.Background(), "tenant-a"), "")
+	if len(list) != 0 || tp.calls != 0 || len(gov.results) != 0 || len(pub.Events) != 0 {
+		t.Fatalf("refusal must have no side effects: envelopes=%d provider calls=%d attempts=%d events=%d", len(list), tp.calls, len(gov.results), len(pub.Events))
+	}
+}
+
+// A PENDING envelope cannot be pushed to SENT/DELIVERED/SIGNED by a status update either.
+func TestUpdateStatus_PendingToProviderAsserted_Refused(t *testing.T) {
+	st := store.NewMemoryStore()
+	env := seedEnvelope(t, st, nil)
+	r, _ := govRouter(t, &fakeGov{env: env}, st, provider.NewRegistry(okProviderForGov{}), nil)
+	for _, status := range []string{domain.EnvelopeSent, domain.EnvelopeDelivered, domain.EnvelopeSigned} {
+		w := doJSON(r, "POST", "/v1/esignature/envelopes/"+env.EnvelopeID+"/status", "tenant-a", domain.UpdateStatusRequest{Status: status, ExternalRef: "x"})
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "status_send_not_permitted") {
+			t.Fatalf("%s: want 409 status_send_not_permitted, got %d: %s", status, w.Code, w.Body.String())
+		}
+	}
+	got, _ := st.GetEnvelopeByID(middleware.WithTenant(context.Background(), "tenant-a"), env.EnvelopeID)
+	if got.Status != domain.EnvelopePending {
+		t.Fatalf("status must stay PENDING, got %s", got.Status)
+	}
+	if w := doJSON(r, "POST", "/v1/esignature/envelopes/"+env.EnvelopeID+"/status", "tenant-a", domain.UpdateStatusRequest{Status: domain.EnvelopeVoided}); w.Code != http.StatusOK {
+		t.Fatalf("VOIDED stays allowed, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// The supported path: create a draft, then send it through the governed send route.
+func TestCreateDraft_ThenSend_Works(t *testing.T) {
+	st := store.NewMemoryStore()
+	gov := &fakeGov{}
+	reg := provider.NewRegistry(&testProvider{name: domain.ProviderDocuSign})
+	r, pub := govRouter(t, gov, st, reg, nil)
+	req := envelopeReq
+	req.Draft = true
+	req.DocumentVaultID, req.DocumentHash = "vault-1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	w := doJSON(r, "POST", "/v1/esignature/envelopes", "tenant-a", req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("draft: want 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var env domain.SignatureEnvelope
+	_ = json.Unmarshal(w.Body.Bytes(), &env)
+	gov.env = &env
+	w = doJSON(r, "POST", "/v1/esignature/envelopes/"+env.EnvelopeID+"/send", "tenant-a", nil)
+	if w.Code != http.StatusOK || !contains(eventTypes(pub), "esignature.envelope.sent") {
+		t.Fatalf("send: want 200 + sent event, got %d: %s %v", w.Code, w.Body.String(), eventTypes(pub))
 	}
 }
 

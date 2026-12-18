@@ -261,6 +261,8 @@ func (p *PgOrchestrationStore) BindSignatureProfile(ctx context.Context, envelop
 // supersedes_envelope_id, in the same transaction. A SIGNED envelope
 // can never be amended — only superseded by an entirely new signing
 // process, which this is not.
+// The replacement is stored PENDING, never SENT: it has no signers yet and the provider has not seen it, so it
+// goes out only through the draft -> validate signer authority -> send path.
 func (p *PgOrchestrationStore) AmendEnvelope(ctx context.Context, oldEnvelopeID string, req *domain.CreateEnvelopeRequest, principalID string) (*domain.SignatureEnvelope, error) {
 	tenantID := middleware.GetTenantID(ctx)
 	var out domain.SignatureEnvelope
@@ -290,7 +292,7 @@ func (p *PgOrchestrationStore) AmendEnvelope(ctx context.Context, oldEnvelopeID 
 			INSERT INTO signature_envelopes (envelope_id, tenant_id, legal_entity_id, provider, document_title,
 				signer_email, signer_name, status, created_at, updated_at, supersedes_envelope_id,
 				contract_id, document_vault_id, document_hash)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, 'SENT', $8, $8, $9, NULLIF($10,''), NULLIF($11,''), NULLIF($12,''))
+			VALUES ($1, $2, $3, $4, $5, $6, $7, 'PENDING', $8, $8, $9, NULLIF($10,''), NULLIF($11,''), NULLIF($12,''))
 			RETURNING `+envelopeColumnsFull,
 			newID, tenantID, req.LegalEntityID, req.Provider, req.DocumentTitle, req.SignerEmail, req.SignerName, now, oldEnvelopeID,
 			// The replacement keeps the contract link unless the amendment names another.

@@ -121,6 +121,18 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// With governance enabled an envelope is only ever sent through POST .../send, which requires every
+	// signer to have validated signing authority. Creating and sending in one call would skip that check,
+	// so it is refused here (the route stays registered so callers get this explicit answer, not a 404).
+	if !req.Draft && h.gov != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "immediate_send_not_permitted",
+			"message": "creating and sending an envelope in one call is not permitted: create a draft (draft=true), add the signers, " +
+				"validate each signer's authority, then send it with POST /v1/esignature/envelopes/{id}/send",
+		})
+		return
+	}
+
 	// A draft is stored PENDING and sent later with SendEnvelope, once the signer set
 	// has been built and checked. It never contacts a provider.
 	if req.Draft {
@@ -341,6 +353,17 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 			writeProviderNotConfigured(w)
 			return
 		}
+	}
+
+	// A PENDING envelope has not been sent. Moving it to SENT (or on) by hand would skip the signer
+	// authority check that POST .../send enforces.
+	if h.gov != nil && providerAsserted[req.Status] && existing.Status == domain.EnvelopePending {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "status_send_not_permitted",
+			"message": "a PENDING envelope cannot be moved to " + req.Status + " by a status update: validate every signer's authority " +
+				"and send it with POST /v1/esignature/envelopes/{id}/send",
+		})
+		return
 	}
 
 	env, err := h.store.UpdateEnvelopeStatus(r.Context(), id, &req)
