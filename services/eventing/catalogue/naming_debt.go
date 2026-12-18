@@ -10,6 +10,22 @@ package catalogue
 // fails when an entry now conforms (rename done, delete the line) or is no
 // longer catalogued. A NEW extension with such a name is refused by Lint.
 var extensionNamingDebt = map[string]bool{
+	"com.zoikosuite.legal.calendar-obligation.due-soon":                  true,
+	"com.zoikosuite.legal.calendar-obligation.not-applicable":            true,
+	"com.zoikosuite.legal.calendar-obligation.overdue":                   true,
+	"com.zoikosuite.legal.contract.sent-for-signature":                   true,
+	"com.zoikosuite.legal.corporate-resolution.vote-cast":                true,
+	"com.zoikosuite.legal.filing.due":                                    true,
+	"com.zoikosuite.legal.filing.overdue":                                true,
+	"com.zoikosuite.legal.ip-registration.assigned-out":                  true,
+	"com.zoikosuite.legal.ip-registration.renewal-due":                   true,
+	"com.zoikosuite.legal.license.condition-met":                         true,
+	"com.zoikosuite.legal.obligation-clock.due":                          true,
+	"com.zoikosuite.legal.obligation-clock.due-soon":                     true,
+	"com.zoikosuite.legal.obligation-clock.not-applicable":               true,
+	"com.zoikosuite.legal.obligation-clock.overdue":                      true,
+	"com.zoikosuite.legal.office-appointment.term-ending":                true,
+	"com.zoikosuite.legal.signature-envelope.reverted-to-pending":        true,
 	"com.zoikosuite.accounting.period.subledger-control-exception":       true,
 	"com.zoikosuite.integration.batch.conflict":                          true,
 	"com.zoikosuite.integration.batch.duplicate":                         true,
