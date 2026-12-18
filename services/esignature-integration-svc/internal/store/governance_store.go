@@ -235,13 +235,17 @@ func (p *PgGovernanceStore) BeginAttempt(ctx context.Context, envelopeID string,
 			if err != nil {
 				return err
 			}
-			hasWitness := false
+			hasWitness, primaryValidated, unvalidated := false, false, false
 			for _, pt := range parts {
 				if pt.AuthorityStatus == domain.AuthorityRejected {
 					return domain.ErrSignerAuthorityRejected
 				}
-				if pt.Role == domain.RoleSigner && pt.AuthorityStatus == domain.AuthorityNotChecked {
-					plan.AuthorityUnchecked++
+				if pt.Role == domain.RoleSigner {
+					if pt.AuthorityStatus != domain.AuthorityValidated {
+						unvalidated = true
+					} else if strings.EqualFold(strings.TrimSpace(pt.Email), strings.TrimSpace(env.SignerEmail)) {
+						primaryValidated = true
+					}
 				}
 				if pt.Role == domain.RoleWitness {
 					hasWitness = true
@@ -255,6 +259,11 @@ func (p *PgGovernanceStore) BeginAttempt(ctx context.Context, envelopeID string,
 			}
 			if witnessRequired && !hasWitness {
 				return domain.ErrWitnessRequired
+			}
+			// The primary signer lives on the envelope row, which carries no authority, so they are validated as a
+			// participant like everyone else.
+			if unvalidated || !primaryValidated {
+				return domain.ErrSignerAuthorityNotValidated
 			}
 			plan.Participants = parts
 			plan.SignerSetDigest = domain.SignerSetDigest(env.SignerEmail, parts)

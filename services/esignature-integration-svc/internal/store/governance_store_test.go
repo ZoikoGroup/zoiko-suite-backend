@@ -42,8 +42,51 @@ func (g govEnv) pendingEnvelope(t *testing.T, ctx context.Context, title string)
 	return env
 }
 
+// clearSigners gives every signer validated authority, the primary signer included, as a send requires. It is
+// safe to repeat: the primary is added once and only undecided signers are validated.
+func (g govEnv) clearSigners(t *testing.T, ctx context.Context, env *domain.SignatureEnvelope) {
+	t.Helper()
+	parts, err := g.orch.ListParticipants(ctx, env.EnvelopeID)
+	require.NoError(t, err)
+	hasPrimary := false
+	for i := range parts {
+		hasPrimary = hasPrimary || parts[i].Email == env.SignerEmail
+		if parts[i].Role == domain.RoleSigner && parts[i].AuthorityStatus == domain.AuthorityNotChecked {
+			g.validate(t, ctx, &parts[i])
+		}
+	}
+	if !hasPrimary {
+		primary, err := g.orch.AddParticipant(ctx, env.EnvelopeID, &domain.AddParticipantRequest{Email: env.SignerEmail, Name: env.SignerName, AddedBy: "adder"})
+		require.NoError(t, err)
+		g.validate(t, ctx, primary)
+	}
+}
+
+// primaryOf is the participant row of the envelope's primary signer.
+func (g govEnv) primaryOf(t *testing.T, ctx context.Context, env *domain.SignatureEnvelope) string {
+	t.Helper()
+	parts, err := g.orch.ListParticipants(ctx, env.EnvelopeID)
+	require.NoError(t, err)
+	for _, p := range parts {
+		if p.Email == env.SignerEmail {
+			return p.ParticipantID
+		}
+	}
+	t.Fatal("no primary participant")
+	return ""
+}
+
+func (g govEnv) validate(t *testing.T, ctx context.Context, pts ...*domain.Participant) {
+	t.Helper()
+	for _, pt := range pts {
+		_, err := g.gov.ValidateAuthority(ctx, pt.ParticipantID, &domain.ValidateAuthorityRequest{Outcome: "VALIDATED", EvidenceRef: "mandate"}, "validator")
+		require.NoError(t, err)
+	}
+}
+
 func (g govEnv) sendOK(t *testing.T, ctx context.Context, env *domain.SignatureEnvelope) *domain.SendPlan {
 	t.Helper()
+	g.clearSigners(t, ctx, env)
 	plan, err := g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionSend, "operator", nil)
 	require.NoError(t, err)
 	_, err = g.gov.FinishAttempt(ctx, plan, domain.AttemptResult{Outcome: domain.AttemptSucceeded, ExternalRef: "ext-1"}, "operator")
@@ -58,6 +101,7 @@ func TestLEG08_Send_BindsSignerSet_AndLocksIt(t *testing.T) {
 	_, err := g.orch.AddParticipant(ctx, env.EnvelopeID, &domain.AddParticipantRequest{Email: "w@example.com", Name: "W", Role: "WITNESS", AddedBy: "adder"})
 	require.NoError(t, err)
 
+	g.clearSigners(t, ctx, env)
 	plan := g.sendOK(t, ctx, env)
 	require.Len(t, plan.SignerSetDigest, 64)
 	require.Equal(t, 0, plan.AuthorityUnchecked, "only SIGNER participants count; the primary signer is the envelope's own")
@@ -72,13 +116,18 @@ func TestLEG08_Send_BindsSignerSet_AndLocksIt(t *testing.T) {
 	require.ErrorIs(t, err, domain.ErrSignerSetLocked)
 
 	// A second send of a SENT envelope is refused.
+	g.clearSigners(t, ctx, env)
 	_, err = g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionSend, "operator", nil)
 	require.ErrorIs(t, err, domain.ErrEnvelopeNotSendable)
 
 	trail, err := g.gov.ListAudit(ctx, env.EnvelopeID)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(trail), 2)
-	require.Equal(t, "ATTEMPT_STARTED", trail[0].EventType)
+	kinds := make([]string, 0, len(trail))
+	for _, e := range trail {
+		kinds = append(kinds, e.EventType)
+	}
+	require.Contains(t, kinds, "ATTEMPT_STARTED")
 }
 
 func TestLEG08_ProviderTimeout_IsPendingUnknown_AndBlocksResendUntilResolved(t *testing.T) {
@@ -86,6 +135,7 @@ func TestLEG08_ProviderTimeout_IsPendingUnknown_AndBlocksResendUntilResolved(t *
 	ctx := tctx("tenant-a")
 	env := g.pendingEnvelope(t, ctx, "timeout")
 
+	g.clearSigners(t, ctx, env)
 	plan, err := g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionSend, "operator", nil)
 	require.NoError(t, err)
 	out, err := g.gov.FinishAttempt(ctx, plan, domain.AttemptResult{Outcome: domain.AttemptUnknown, ErrorDetail: "timeout"}, "operator")
@@ -93,6 +143,7 @@ func TestLEG08_ProviderTimeout_IsPendingUnknown_AndBlocksResendUntilResolved(t *
 	require.Equal(t, domain.EnvelopePendingUnknown, out.Status)
 
 	// No re-send, no void, no replacement while the outcome is unknown.
+	g.clearSigners(t, ctx, env)
 	_, err = g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionSend, "operator", nil)
 	require.ErrorIs(t, err, domain.ErrUnresolvedUnknownOutcome)
 	_, err = g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionVoid, "operator", nil)
@@ -122,6 +173,7 @@ func TestLEG08_UnknownSend_ResolvedFailed_ReturnsToPending_AndUnbinds(t *testing
 	g := newGov(t)
 	ctx := tctx("tenant-a")
 	env := g.pendingEnvelope(t, ctx, "unknown-failed")
+	g.clearSigners(t, ctx, env)
 	plan, err := g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionSend, "operator", nil)
 	require.NoError(t, err)
 	_, err = g.gov.FinishAttempt(ctx, plan, domain.AttemptResult{Outcome: domain.AttemptUnknown}, "operator")
@@ -139,6 +191,7 @@ func TestLEG08_DefiniteProviderFailure_LeavesPending_AndUnbinds(t *testing.T) {
 	g := newGov(t)
 	ctx := tctx("tenant-a")
 	env := g.pendingEnvelope(t, ctx, "failed")
+	g.clearSigners(t, ctx, env)
 	plan, err := g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionSend, "operator", nil)
 	require.NoError(t, err)
 	out, err := g.gov.FinishAttempt(ctx, plan, domain.AttemptResult{Outcome: domain.AttemptFailed, ErrorDetail: "401 from provider"}, "operator")
@@ -147,6 +200,7 @@ func TestLEG08_DefiniteProviderFailure_LeavesPending_AndUnbinds(t *testing.T) {
 	_, err = g.orch.AddParticipant(ctx, env.EnvelopeID, &domain.AddParticipantRequest{Email: "x@example.com", Name: "X"})
 	require.NoError(t, err)
 	// A new attempt is allowed: the earlier one is FAILED, not UNKNOWN.
+	g.clearSigners(t, ctx, env)
 	_, err = g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionSend, "operator", nil)
 	require.NoError(t, err)
 }
@@ -164,11 +218,8 @@ func TestLEG08_SignerAuthority_SeparateValidator_AndRejectionBlocksSend(t *testi
 	_, err = g.gov.ValidateAuthority(ctx, pt.ParticipantID, &domain.ValidateAuthorityRequest{Outcome: "VALIDATED"}, "validator")
 	require.ErrorIs(t, err, domain.ErrEvidenceRefRequired)
 
-	plan, err := g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionSend, "operator", nil)
-	require.NoError(t, err)
-	require.Equal(t, 1, plan.AuthorityUnchecked, "an unvalidated signer is surfaced, not hidden")
-	_, err = g.gov.FinishAttempt(ctx, plan, domain.AttemptResult{Outcome: domain.AttemptFailed}, "operator")
-	require.NoError(t, err)
+	_, err = g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionSend, "operator", nil)
+	require.ErrorIs(t, err, domain.ErrSignerAuthorityNotValidated, "an unvalidated signer is not sent to")
 
 	got, err := g.gov.ValidateAuthority(ctx, pt.ParticipantID, &domain.ValidateAuthorityRequest{Outcome: "REJECTED", EvidenceRef: "no-signing-authority"}, "validator")
 	require.NoError(t, err)
@@ -193,11 +244,13 @@ func TestLEG08_WitnessRequiredByProfile(t *testing.T) {
 	_, err = g.orch.BindSignatureProfile(ctx, env.EnvelopeID, pr.ProfileID)
 	require.NoError(t, err)
 
+	g.clearSigners(t, ctx, env)
 	_, err = g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionSend, "operator", nil)
 	require.ErrorIs(t, err, domain.ErrWitnessRequired)
 
 	_, err = g.orch.AddParticipant(ctx, env.EnvelopeID, &domain.AddParticipantRequest{Email: "wit@example.com", Name: "Wit", Role: "WITNESS"})
 	require.NoError(t, err)
+	g.clearSigners(t, ctx, env)
 	_, err = g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionSend, "operator", nil)
 	require.NoError(t, err)
 }
@@ -208,6 +261,7 @@ func TestLEG08_Integrity_ChangedSignerSetOrDigest_InvalidatesEnvelope(t *testing
 
 	// Signer set changed behind the API's back (direct write).
 	env := g.pendingEnvelope(t, ctx, "integrity-signers")
+	g.clearSigners(t, ctx, env)
 	g.sendOK(t, ctx, env)
 	res, err := g.gov.CheckIntegrity(ctx, env.EnvelopeID, "", "auditor")
 	require.NoError(t, err)
@@ -228,6 +282,7 @@ func TestLEG08_Integrity_ChangedSignerSetOrDigest_InvalidatesEnvelope(t *testing
 
 	// Document digest changed.
 	env2 := g.pendingEnvelope(t, ctx, "integrity-doc")
+	g.clearSigners(t, ctx, env2)
 	g.sendOK(t, ctx, env2)
 	res, err = g.gov.CheckIntegrity(ctx, env2.EnvelopeID, sha256Hex("a different document"), "auditor")
 	require.NoError(t, err)
@@ -248,6 +303,7 @@ func TestLEG08_ParticipantOutcome_DeclinedAndCompleted(t *testing.T) {
 	env := g.pendingEnvelope(t, ctx, "declined")
 	p1, err := g.orch.AddParticipant(ctx, env.EnvelopeID, &domain.AddParticipantRequest{Email: "a@example.com", Name: "A"})
 	require.NoError(t, err)
+	g.clearSigners(t, ctx, env)
 	g.sendOK(t, ctx, env)
 	_, err = g.orch.DeclineParticipant(ctx, p1.ParticipantID, "no")
 	require.NoError(t, err)
@@ -260,11 +316,15 @@ func TestLEG08_ParticipantOutcome_DeclinedAndCompleted(t *testing.T) {
 	require.NoError(t, err)
 	q2, err := g.orch.AddParticipant(ctx, env2.EnvelopeID, &domain.AddParticipantRequest{Email: "c@example.com", Name: "C"})
 	require.NoError(t, err)
+	g.clearSigners(t, ctx, env2)
 	g.sendOK(t, ctx, env2)
-	for _, id := range []string{q1.ParticipantID, q2.ParticipantID} {
+	q0 := g.primaryOf(t, ctx, env2)
+	for _, id := range []string{q0, q1.ParticipantID, q2.ParticipantID} {
 		_, err = g.orch.MarkParticipantViewed(ctx, id)
 		require.NoError(t, err)
 	}
+	_, err = g.orch.MarkParticipantSigned(ctx, q0)
+	require.NoError(t, err)
 	_, err = g.orch.MarkParticipantSigned(ctx, q1.ParticipantID)
 	require.NoError(t, err)
 	changed, err = g.gov.ApplyParticipantOutcome(ctx, env2.EnvelopeID, "system")
@@ -278,7 +338,7 @@ func TestLEG08_ParticipantOutcome_DeclinedAndCompleted(t *testing.T) {
 
 	st, err := g.gov.GetSignerStatus(ctx, env2.EnvelopeID)
 	require.NoError(t, err)
-	require.Equal(t, 2, st.Signed)
+	require.Equal(t, 3, st.Signed)
 	require.Equal(t, domain.EnvelopeSigned, st.EnvelopeStatus)
 }
 
@@ -288,13 +348,14 @@ func TestLEG08_RefreshStatus_AppliesProviderViewForwardOnly(t *testing.T) {
 	env := g.pendingEnvelope(t, ctx, "refresh")
 	pt, err := g.orch.AddParticipant(ctx, env.EnvelopeID, &domain.AddParticipantRequest{Email: "R@Example.com", Name: "R"})
 	require.NoError(t, err)
+	g.clearSigners(t, ctx, env)
 	g.sendOK(t, ctx, env)
 
 	plan, err := g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionCheckStatus, "operator", nil)
 	require.NoError(t, err)
 	out, err := g.gov.FinishAttempt(ctx, plan, domain.AttemptResult{
 		Outcome: domain.AttemptSucceeded, ProviderStatus: "SIGNED",
-		Signers: []domain.SignerObservation{{Email: "r@example.com", State: "SIGNED"}},
+		Signers: []domain.SignerObservation{{Email: "r@example.com", State: "SIGNED"}, {Email: "primary@example.com", State: "SIGNED"}},
 	}, "operator")
 	require.NoError(t, err)
 	require.Equal(t, domain.EnvelopeSigned, out.Status)
@@ -313,6 +374,7 @@ func TestLEG08_RefreshStatus_ResolvesUnknownSend(t *testing.T) {
 	ctx := tctx("tenant-a")
 	env := g.pendingEnvelope(t, ctx, "refresh-unknown")
 	// Sent, then a VOID call times out: PENDING_UNKNOWN with a provider reference.
+	g.clearSigners(t, ctx, env)
 	g.sendOK(t, ctx, env)
 	vp, err := g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionVoid, "operator", nil)
 	require.NoError(t, err)
@@ -361,10 +423,16 @@ func (g govEnv) signedEnvelope(t *testing.T, ctx context.Context, title, certAct
 	require.NoError(t, err)
 	pt, err := g.orch.AddParticipant(ctx, env.EnvelopeID, &domain.AddParticipantRequest{Email: "only@example.com", Name: "Only"})
 	require.NoError(t, err)
+	g.clearSigners(t, ctx, env)
 	g.sendOK(t, ctx, env)
 	_, err = g.orch.MarkParticipantViewed(ctx, pt.ParticipantID)
 	require.NoError(t, err)
 	_, err = g.orch.MarkParticipantSigned(ctx, pt.ParticipantID)
+	require.NoError(t, err)
+	primary := g.primaryOf(t, ctx, env)
+	_, err = g.orch.MarkParticipantViewed(ctx, primary)
+	require.NoError(t, err)
+	_, err = g.orch.MarkParticipantSigned(ctx, primary)
 	require.NoError(t, err)
 	_, err = g.gov.ApplyParticipantOutcome(ctx, env.EnvelopeID, "system")
 	require.NoError(t, err)
@@ -470,6 +538,7 @@ func TestLEG08_TenantIsolation_AndAppendOnly(t *testing.T) {
 	g := newGov(t)
 	ctx := tctx("tenant-a")
 	env := g.pendingEnvelope(t, ctx, "isolation")
+	g.clearSigners(t, ctx, env)
 	g.sendOK(t, ctx, env)
 
 	other := tctx("tenant-b")
@@ -491,6 +560,7 @@ func TestLEG08_Approval_RecordedOnSend(t *testing.T) {
 	ctx := tctx("tenant-a")
 	env := g.pendingEnvelope(t, ctx, "approval")
 	ver := 3
+	g.clearSigners(t, ctx, env)
 	plan, err := g.gov.BeginAttempt(ctx, env.EnvelopeID, domain.AttemptActionSend, "operator",
 		&domain.ApprovalCheck{Status: domain.ApprovalVerified, Detail: "contract is APPROVED", Version: &ver})
 	require.NoError(t, err)

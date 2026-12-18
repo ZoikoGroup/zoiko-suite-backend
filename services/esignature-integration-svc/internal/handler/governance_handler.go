@@ -138,7 +138,7 @@ func (h *GovernanceHandler) writeErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, domain.ErrEnvelopeNotSendable), errors.Is(err, domain.ErrEnvelopeNotVoidable),
 		errors.Is(err, domain.ErrEnvelopeNotRefreshable), errors.Is(err, domain.ErrUnresolvedUnknownOutcome),
 		errors.Is(err, domain.ErrNoUnknownOutcome), errors.Is(err, domain.ErrAttemptNotUnknown),
-		errors.Is(err, domain.ErrSignerSetLocked), errors.Is(err, domain.ErrSignerAuthorityRejected),
+		errors.Is(err, domain.ErrSignerSetLocked), errors.Is(err, domain.ErrSignerAuthorityRejected), errors.Is(err, domain.ErrSignerAuthorityNotValidated),
 		errors.Is(err, domain.ErrWitnessRequired), errors.Is(err, domain.ErrAuthorityValidatorSameAs),
 		errors.Is(err, domain.ErrAuthorityAlreadyDecided), errors.Is(err, domain.ErrNoCompletionEvidence),
 		errors.Is(err, domain.ErrEnvelopeNotAmendable), errors.Is(err, domain.ErrDocumentDigestRequired),

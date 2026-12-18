@@ -223,7 +223,8 @@ paths:
       summary: SendEnvelope, bind the signer set and call the provider (PENDING envelope with a document digest)
       description: |
         Requires `document_hash` on the envelope, a configured provider, no unresolved UNKNOWN outcome and
-        no REJECTED signer authority. Binds the signer set digest, records a PENDING provider attempt before
+        VALIDATED signing authority for every SIGNER participant, including one carrying the primary
+        signer's email (otherwise 409). Binds the signer set digest, records a PENDING provider attempt before
         the provider is called, then records exactly what came back. A provider timeout leaves the envelope
         PENDING_UNKNOWN (502 `provider_outcome_unknown`); nothing is retried or replaced. The route is only
         registered when the governance surface is enabled. The body, if any, is ignored except for

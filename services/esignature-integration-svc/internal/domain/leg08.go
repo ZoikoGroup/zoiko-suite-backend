@@ -61,6 +61,7 @@ var (
 	ErrUnresolvedUnknownOutcome  = errors.New("a provider outcome on this envelope is UNKNOWN and must be resolved on the original envelope before anything is re-sent or replaced")
 	ErrNoUnknownOutcome          = errors.New("envelope has no UNKNOWN provider outcome to resolve")
 	ErrSignerSetLocked           = errors.New("the signer set is bound to a sent envelope and cannot change; void it and create a replacement")
+	ErrSignerAuthorityNotValidated = errors.New("every signer, including the primary signer added as a participant, needs validated signing authority before the envelope is sent")
 	ErrSignerAuthorityRejected   = errors.New("a signer's authority was rejected; the envelope cannot be sent")
 	ErrWitnessRequired           = errors.New("the signature profile requires a witness and none is on the envelope")
 	ErrDocumentDigestRequired    = errors.New("document_hash is required to send: the envelope must bind to the exact approved document digest")

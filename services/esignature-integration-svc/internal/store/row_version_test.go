@@ -112,6 +112,9 @@ func TestRowVersion_Governance_AndOrchestrationRoutes(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, bound.RowVersion)
 
+	// A send needs every signer validated, the primary signer included.
+	g.clearSigners(t, ctx, env)
+
 	// BeginAttempt (send): mismatch changes nothing and records no attempt
 	_, err = g.gov.BeginAttempt(store.WithExpectedVersion(ctx, 1), env.EnvelopeID, domain.AttemptActionSend, "operator", nil)
 	require.EqualValues(t, 2, conflictOf(t, err).Current)
