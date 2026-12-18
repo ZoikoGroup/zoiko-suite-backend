@@ -1781,6 +1781,22 @@ These BNK-10 rules are met and verified in the code:
   and `tr17_fx_population_test.go` (an FX snapshot from a future-dated
   balance is stale, so it cannot be published). Mutation checks: 5 of 5
   caught.
+- **B35. The transfer fingerprint answer says whether the transfer is
+  cross-entity (tracker XC-16, 2026-12-18).** payment-initiation-adapter-svc
+  (BNK-06) verifies a treasury payment by calling GET
+  `/v1/treasury/transfers/{id}/fingerprint` while it is being submitted. It
+  accepted APPROVED only, but a cross-entity transfer is sent from
+  AUTHORIZED, and the fingerprint covers the status: every cross-entity
+  payment was refused there. The answer now carries `is_cross_entity`
+  (always present, false included), the transfer's own classification read
+  in the same request, and BNK-06 accepts AUTHORIZED for a cross-entity
+  transfer and APPROVED for a same-entity one (its B15). Deploy treasury
+  first: BNK-06 refuses an answer without the flag (503).
+  Treasury's tests stub BNK-06 (`mockTransferClients` accepts anything),
+  which is how this went unseen. `internal/handler/xc16_bnk06_callback_test.go`
+  replaces the stub with the real round trip: during execute, it calls
+  this service's own fingerprint endpoint and applies BNK-06's rule, for a
+  cross-entity transfer after authorization and a same-entity one.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

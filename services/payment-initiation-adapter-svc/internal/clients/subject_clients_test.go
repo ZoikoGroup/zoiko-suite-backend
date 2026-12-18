@@ -135,7 +135,7 @@ func treasuryServer(t *testing.T, status int, body string) *TreasuryHTTPClient {
 
 func TestAuthorizedTransferSubject(t *testing.T) {
 	ctx := context.Background()
-	full := `{"transfer_id":"tr-1","status":"APPROVED","fingerprint":"sha256:x","source_bank_account_id":"src","target_bank_account_id":"tgt","amount":"250.5","currency_code":"USD"}`
+	full := `{"transfer_id":"tr-1","status":"APPROVED","fingerprint":"sha256:x","source_bank_account_id":"src","target_bank_account_id":"tgt","amount":"250.5","currency_code":"USD","is_cross_entity":false}`
 	got, err := treasuryServer(t, 200, full).AuthorizedTransferSubject(ctx, "t-1", "tr-1", "sha256:x")
 	if err != nil {
 		t.Fatal(err)
@@ -165,7 +165,7 @@ func TestAuthorizedTransferSubject(t *testing.T) {
 // unreadable date is an unavailable answer, not "no date".
 func TestAuthorizedTransferSubject_ValueDate(t *testing.T) {
 	ctx := context.Background()
-	base := `{"transfer_id":"tr-1","status":"APPROVED","fingerprint":"sha256:x","source_bank_account_id":"src","target_bank_account_id":"tgt","amount":"250.5","currency_code":"USD"`
+	base := `{"transfer_id":"tr-1","status":"APPROVED","fingerprint":"sha256:x","source_bank_account_id":"src","target_bank_account_id":"tgt","amount":"250.5","currency_code":"USD","is_cross_entity":false`
 	got, err := treasuryServer(t, 200, base+`,"value_date":"2099-12-31","purpose":"payroll funding"}`).AuthorizedTransferSubject(ctx, "t-1", "tr-1", "sha256:x")
 	if err != nil {
 		t.Fatal(err)

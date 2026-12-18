@@ -396,6 +396,10 @@ func (h *Handler) GetTreasuryTransferFingerprint(w http.ResponseWriter, r *http.
 		// is part of what was approved.
 		"value_date": transfer.ValueDate,
 		"purpose":    transfer.Purpose,
+		// XC-16: BNK-06 accepts a payment only from the status this
+		// transfer is sent from: AUTHORIZED when cross-entity (its second
+		// control), APPROVED otherwise. Always present, never omitted.
+		"is_cross_entity": transfer.IsCrossEntity,
 	})
 }
 

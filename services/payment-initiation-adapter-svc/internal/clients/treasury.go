@@ -71,6 +71,22 @@ type liveTreasuryTransferFingerprint struct {
 	// ValueDate (treasury TR-15) is the approved value date, YYYY-MM-DD,
 	// or empty for a transfer created before treasury bound one.
 	ValueDate string `json:"value_date"`
+
+	// IsCrossEntity (XC-16) decides which status the transfer is sent
+	// from: AUTHORIZED for a cross-entity transfer (its second control),
+	// APPROVED for a same-entity one. nil (a treasury that does not say)
+	// is an unreadable answer, never a guess.
+	IsCrossEntity *bool `json:"is_cross_entity"`
+}
+
+// treasuryExecutableStatus is the one status treasury sends a transfer to
+// BNK-06 from (treasury ExecuteTreasuryTransfer): a cross-entity transfer
+// only once AUTHORIZED, a same-entity transfer from APPROVED.
+func treasuryExecutableStatus(isCrossEntity bool) string {
+	if isCrossEntity {
+		return "AUTHORIZED"
+	}
+	return "APPROVED"
 }
 
 type TreasuryHTTPClient struct {
@@ -144,7 +160,14 @@ func (c *TreasuryHTTPClient) AuthorizedTransferSubject(ctx context.Context, tena
 	if err := json.NewDecoder(resp.Body).Decode(&live); err != nil {
 		return nil, ErrTransferFingerprintUnavailable
 	}
-	if live.Status != "APPROVED" {
+	if live.IsCrossEntity == nil {
+		return nil, ErrTransferFingerprintUnavailable
+	}
+	// XC-16: before, only APPROVED was accepted, so every cross-entity
+	// transfer (sent from AUTHORIZED) was refused, while a cross-entity
+	// transfer that was only APPROVED would have been accepted by a direct
+	// call, skipping its authorization.
+	if live.Status != treasuryExecutableStatus(*live.IsCrossEntity) {
 		return nil, domain.ErrTreasuryFingerprintMismatch
 	}
 	if live.Fingerprint == "" || live.Fingerprint != fingerprint {

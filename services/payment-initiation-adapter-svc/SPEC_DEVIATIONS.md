@@ -453,3 +453,16 @@ A later pass closed A6.
   `domain/subject_test.go`, `clients/subject_clients_test.go`, `handler/authorized_subject_test.go` (each field, each source),
   `store/live_subject_test.go` (integration: one payment per approval, a refusal frees it, 8 concurrent prepares give 1 winner,
   legacy rows unaffected, the migration's duplicate guard).
+- **B15. A treasury transfer is accepted from the status treasury sends it from (tracker XC-16, 2026-12-18).** Treasury sends a
+  same-entity transfer from APPROVED and a cross-entity transfer only once AUTHORIZED (its second control; treasury refuses to
+  execute a cross-entity transfer that is only APPROVED). `AuthorizedTransferSubject` accepted APPROVED only, so every
+  cross-entity treasury payment was refused here with a fingerprint mismatch (422): the fingerprint is computed over the
+  status, and treasury's own tests stub this service, so nothing failed. It also meant a direct call naming a cross-entity
+  transfer that was only APPROVED would have been accepted, skipping the authorization. The treasury fingerprint answer now
+  carries `is_cross_entity` (treasury B35), and the accepted status is exactly AUTHORIZED when it is true and APPROVED when it
+  is false; any other status is 422. A missing, null or non-boolean `is_cross_entity` is 503 (fail closed, never a guess).
+  **Rollout order:** treasury-svc before or with this adapter, as for B14: an older treasury sends no flag and every treasury
+  payment is then refused with 503 until it is deployed. Tests: `clients/xc16_cross_entity_test.go` (both classifications
+  against every status, the flag missing, null or not a boolean, a mismatched fingerprint), existing treasury fixtures now
+  carry the flag; treasury's `handler/xc16_bnk06_callback_test.go` makes the real callback in process with this rule.
+  Mutation checks: 6 of 6 caught across both services (including the original APPROVED-only rule).
