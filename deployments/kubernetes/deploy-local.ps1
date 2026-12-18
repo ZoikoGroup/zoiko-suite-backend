@@ -88,7 +88,7 @@ $services = @{
 
 # Services whose go.mod replaces a sibling module are built from the
 # repository root, so the build context contains both modules.
-$rootContext = @{ "identity-svc" = $true }
+$rootContext = @{ "identity-svc" = $true; "obligations-svc" = $true }
 
 foreach ($svcName in $services.Keys) {
     $svcPath = $services[$svcName]

@@ -105,6 +105,7 @@ services:
     ports:
       - "8119:8119"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8119"
       DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres:5432/contract_lifecycle?sslmode=disable"
       KAFKA_BROKERS: "kafka:9092"
@@ -128,12 +129,13 @@ services:
 
   clause-template-svc:
     build:
-      context: ../services/clause-template-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: clause-template-svc/Dockerfile
     container_name: clause-template-svc-p5
     ports:
       - "8120:8120"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8120"
       DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres:5432/clause_template?sslmode=disable"
       KAFKA_BROKERS: "kafka:9092"
@@ -157,12 +159,13 @@ services:
 
   obligation-tracking-svc:
     build:
-      context: ../services/obligation-tracking-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: obligation-tracking-svc/Dockerfile
     container_name: obligation-tracking-svc-p5
     ports:
       - "8121:8121"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8121"
       DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres:5432/obligation_tracking?sslmode=disable"
       KAFKA_BROKERS: "kafka:9092"
@@ -186,12 +189,13 @@ services:
 
   board-resolutions-svc:
     build:
-      context: ../services/board-resolutions-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: board-resolutions-svc/Dockerfile
     container_name: board-resolutions-svc-p5
     ports:
       - "8122:8122"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8122"
       DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres:5432/board_resolutions?sslmode=disable"
       KAFKA_BROKERS: "kafka:9092"
@@ -215,12 +219,13 @@ services:
 
   corporate-actions-svc:
     build:
-      context: ../services/corporate-actions-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: corporate-actions-svc/Dockerfile
     container_name: corporate-actions-svc-p5
     ports:
       - "8123:8123"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8123"
       DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres:5432/corporate_actions?sslmode=disable"
       KAFKA_BROKERS: "kafka:9092"
@@ -463,12 +468,13 @@ services:
 
   filing-tracker-svc:
     build:
-      context: ../services/filing-tracker-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: filing-tracker-svc/Dockerfile
     container_name: filing-tracker-svc-p5
     ports:
       - "8131:8131"
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8131"
       DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres:5432/filing_tracker?sslmode=disable"
       KAFKA_BROKERS: "kafka:9092"

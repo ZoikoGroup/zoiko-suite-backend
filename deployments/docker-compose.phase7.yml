@@ -210,8 +210,8 @@ services:
   # ─── eSignature Integration (8148) ──────────────────────────────────────────
   esignature-integration-svc:
     build:
-      context: ../services/esignature-integration-svc
-      dockerfile: Dockerfile
+      context: ../services
+      dockerfile: esignature-integration-svc/Dockerfile
     networks: [zoiko-p7]
     depends_on:
       postgres-p7:
@@ -219,6 +219,7 @@ services:
       kafka-p7:
         condition: service_healthy
     environment:
+      EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-uk}"
       PORT: "8148"
       DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres-p7:5432/zoiko_esignature_integration?sslmode=disable"
       KAFKA_BROKERS: "kafka-p7:9092"

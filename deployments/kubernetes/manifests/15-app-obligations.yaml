@@ -53,6 +53,8 @@ spec:
         env:
         - name: PORT
           value: "8088"
+        - name: EVENT_RESIDENCY_REGION
+          value: "local"
         - name: DB_HOST
           value: "postgres.zoiko-infra.svc.cluster.local"
         - name: DB_PORT
