@@ -4,6 +4,7 @@
 *
 !services/obligations-svc/
 !services/identity-envelope/
+!services/eventing/
 
 # Not needed inside the image.
 services/obligations-svc/.gotmp/

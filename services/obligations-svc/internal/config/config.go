@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -20,8 +21,11 @@ import (
 // write surface on a statutory compliance register: anything that could reach
 // the port could raise an obligation, close one, or file against one.
 type Config struct {
-	Env  string
-	Port int
+	// EventResidencyRegion (EVENT_RESIDENCY_REGION) is the authoritative regional data-bearing context stamped on
+	// every event (ZS-EVENT-001 section 4). Required.
+	EventResidencyRegion string
+	Env                  string
+	Port                 int
 
 	DB DBConfig
 
@@ -127,8 +131,13 @@ type KafkaConfig struct {
 
 // Load reads configuration from environment variables.
 func Load() (*Config, error) {
+	region := os.Getenv("EVENT_RESIDENCY_REGION")
+	if region == "" {
+		return nil, fmt.Errorf("EVENT_RESIDENCY_REGION is required")
+	}
 	return &Config{
-		Env: env("ENV", "local"),
+		EventResidencyRegion: region,
+		Env:                  env("ENV", "local"),
 		// 8088: 8080-8087 are already taken by every other Phase 1 service
 		// built so far — secret-vault-integration-svc claimed 8087 while this
 		// service was in flight on a separate branch — see services/README.md.

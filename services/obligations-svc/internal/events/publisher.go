@@ -11,6 +11,7 @@ import (
 	"github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
+	eventingenvelope "zoiko.io/eventing/envelope"
 	"zoiko.io/obligations-svc/internal/domain"
 	"zoiko.io/obligations-svc/internal/middleware"
 	"zoiko.io/obligations-svc/internal/telemetry"
@@ -132,7 +133,8 @@ func (p *Publisher) PublishObligationClosed(ctx context.Context, o domain.Obliga
 // transactional outbox. The bytes are not re-serialised, so the event_id and
 // emitted_at recorded with the business transaction are the ones delivered.
 func (p *Publisher) PublishEnvelope(ctx context.Context, key string, envelope []byte) error {
-	msg := kafka.Message{Key: []byte(key), Value: envelope}
+	// The outbox holds JSONB, which re-orders keys: re-hash what is delivered.
+	msg := kafka.Message{Key: []byte(key), Value: eventingenvelope.Reseal(envelope)}
 	if err := p.producer.WriteMessages(ctx, msg); err != nil {
 		if p.metrics != nil {
 			p.metrics.EventPublishFailures.WithLabelValues("outbox").Inc()
@@ -176,7 +178,13 @@ func (p *Publisher) emit(ctx context.Context, eventType, correlationID, legalEnt
 		CorrelationID: correlationID,
 		Payload:       json.RawMessage(raw),
 	}
-	data, err := json.Marshal(env)
+	// A canonical envelope requires a tenant; an unscoped context still delivers
+	// the legacy event rather than dropping it.
+	var wire any = env
+	if env.TenantID != "" {
+		wire = Canonical(env)
+	}
+	data, err := json.Marshal(wire)
 	if err != nil {
 		return fmt.Errorf("event %q: marshal envelope: %w", eventType, err)
 	}

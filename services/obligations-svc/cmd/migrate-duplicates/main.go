@@ -33,6 +33,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/obligations-svc/internal/domain"
+	"zoiko.io/obligations-svc/internal/events"
 	"zoiko.io/obligations-svc/internal/middleware"
 	"zoiko.io/obligations-svc/internal/registry"
 	"zoiko.io/obligations-svc/internal/store"
@@ -98,6 +99,8 @@ func main() {
 		fatal("connect target: %v", err)
 	}
 	defer targetPool.Close()
+	// Migrated obligations are announced, so this tool stamps events like the server does.
+	events.SetResidencyRegion(os.Getenv("EVENT_RESIDENCY_REGION"))
 	s := store.New(targetPool, log)
 
 	rep := &report{}

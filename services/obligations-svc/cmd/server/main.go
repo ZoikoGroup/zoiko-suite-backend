@@ -61,6 +61,7 @@ func main() {
 		_, _ = os.Stderr.WriteString("fatal: failed to load config: " + err.Error() + "\n")
 		os.Exit(1)
 	}
+	events.SetResidencyRegion(cfg.EventResidencyRegion)
 
 	// ── 2. Logger ─────────────────────────────────────────────────────────────
 	log, err := zap.NewProduction()

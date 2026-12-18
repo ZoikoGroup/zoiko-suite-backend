@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"zoiko.io/obligations-svc/internal/domain"
+	"zoiko.io/obligations-svc/internal/events"
 )
 
 // System actors.
@@ -210,7 +211,7 @@ func insertClockEventTx(ctx context.Context, tx pgx.Tx, c *domain.Clock, eventTy
 		"payload_hash":           "sha256:" + hex.EncodeToString(sum[:]),
 		"payload":                json.RawMessage(rawPayload),
 	}
-	raw, err := json.Marshal(env)
+	raw, err := json.Marshal(events.Canonical(env))
 	if err != nil {
 		return fmt.Errorf("event %q: marshal envelope: %w", eventType, err)
 	}

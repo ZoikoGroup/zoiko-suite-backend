@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/obligations-svc/internal/domain"
+	"zoiko.io/obligations-svc/internal/events"
 	"zoiko.io/obligations-svc/internal/middleware"
 )
 
@@ -119,7 +120,7 @@ func insertOutboxEventTx(ctx context.Context, tx pgx.Tx, tenantID, eventType, co
 		"correlation_id":  correlationID,
 		"payload":         payload,
 	}
-	raw, err := json.Marshal(env)
+	raw, err := json.Marshal(events.Canonical(env))
 	if err != nil {
 		return fmt.Errorf("event %q: marshal envelope: %w", eventType, err)
 	}
