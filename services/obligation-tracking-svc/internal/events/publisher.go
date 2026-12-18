@@ -7,6 +7,7 @@ import (
 
 	kafka "github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
+	eventingenvelope "zoiko.io/eventing/envelope"
 )
 
 // Event is this platform's event contract (Doc 03 §19): every published
@@ -98,6 +99,8 @@ func NewEvent(outboxEventID string, params PublishParams) Event {
 // row and retries) — the old Publish logged it and returned nil, dropping
 // the event.
 func (p *KafkaPublisher) PublishOutbox(ctx context.Context, outboxEventID, aggregateID string, payload []byte) error {
+	// The outbox holds JSONB, which re-orders keys: re-hash what is delivered.
+	payload = eventingenvelope.Reseal(payload)
 	err := p.writer.WriteMessages(ctx, kafka.Message{
 		Key:     []byte(aggregateID),
 		Value:   payload,

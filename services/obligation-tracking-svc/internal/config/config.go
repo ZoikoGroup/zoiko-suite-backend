@@ -7,6 +7,9 @@ import (
 )
 
 type Config struct {
+	// EventResidencyRegion (EVENT_RESIDENCY_REGION) is the authoritative regional data-bearing context stamped on
+	// every event (ZS-EVENT-001 section 4). Required.
+	EventResidencyRegion string
 	Port                 string
 	DatabaseURL          string
 	KafkaBrokers         string
@@ -30,6 +33,10 @@ type Config struct {
 }
 
 func Load() (*Config, error) {
+	region := os.Getenv("EVENT_RESIDENCY_REGION")
+	if region == "" {
+		return nil, fmt.Errorf("EVENT_RESIDENCY_REGION is required")
+	}
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8121"
@@ -39,6 +46,7 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
 	return &Config{
+		EventResidencyRegion: region,
 		Port:                 port,
 		DatabaseURL:          dbURL,
 		KafkaBrokers:         getEnvOrDefault("KAFKA_BROKERS", "kafka:9092"),

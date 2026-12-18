@@ -1,0 +1,86 @@
+package events
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	eventingenvelope "zoiko.io/eventing/envelope"
+)
+
+// canonicalType maps each legacy event_type this service emits to its
+// ZS-EVENT-001 section 5.1 type. The legacy name stays on the wire as
+// event_type, so consumers that filter on it keep working while they move to the
+// canonical type (expand / contract; see eventing README).
+//
+// Written as full literals on purpose: the catalogue audit in
+// services/eventing/catalogue finds producers by scanning for them.
+var canonicalType = map[string]string{
+	"obligation.created":           "com.zoikosuite.legal.obligation.created",
+	"obligation.due":               "com.zoikosuite.legal.obligation.due",
+	"obligation.satisfied":         "com.zoikosuite.legal.obligation.satisfied",
+	"obligation.breached":          "com.zoikosuite.legal.obligation.breached",
+	"obligation.activated":         "com.zoikosuite.legal.obligation.activated",
+	"obligation.disputed":          "com.zoikosuite.legal.obligation.disputed",
+	"obligation.superseded":        "com.zoikosuite.legal.obligation.superseded",
+	"obligation.validated":         "com.zoikosuite.legal.obligation.validated",
+	"obligation.waived":            "com.zoikosuite.legal.obligation.waived",
+	"obligation.updated":           "com.zoikosuite.legal.obligation.revised",
+	"obligation.in_progress":       "com.zoikosuite.legal.obligation.work-started",
+	"obligation.evidence_recorded": "com.zoikosuite.legal.obligation.evidence-recorded",
+}
+
+// CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.
+func CanonicalType(legacy string) (string, bool) {
+	t, ok := canonicalType[legacy]
+	return t, ok
+}
+
+// SchemaVersion is the payload contract version of every event this service emits.
+const SchemaVersion = "1.0.0"
+
+var residencyRegion string
+
+// SetResidencyRegion sets the residency region stamped on every event
+// (ZS-EVENT-001 section 4, config EVENT_RESIDENCY_REGION). It must be called
+// before the service writes an event: without it BuildEnvelope refuses.
+func SetResidencyRegion(region string) { residencyRegion = region }
+
+// BuildEnvelope renders one legacy envelope beside its ZS-EVENT-001 envelope:
+// every legacy member is kept as it is and the canonical attributes are added.
+func BuildEnvelope(legacy any) (json.RawMessage, error) {
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		return nil, fmt.Errorf("events: marshal legacy envelope: %w", err)
+	}
+	name := eventingenvelope.LookupString(raw, "event_type")
+	canonical, known := CanonicalType(name)
+	if !known {
+		return nil, fmt.Errorf("events: unknown event type %q", name)
+	}
+	// com.zoikosuite.<domain>.<aggregate>.<fact>
+	aggregate := strings.Split(canonical, ".")[3]
+	paths := []string{"obligation_id"}
+
+	out, err := eventingenvelope.Beside(raw, eventingenvelope.Spec{
+		Type:            canonical,
+		Service:         "obligation-tracking-svc",
+		SchemaVersion:   SchemaVersion,
+		ResidencyRegion: residencyRegion,
+		Classification:  eventingenvelope.Confidential,
+		AggregateType:   aggregate,
+		AggregateID:     eventingenvelope.LookupString(raw, paths...),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("events: build envelope for %s: %w", name, err)
+	}
+	return out, nil
+}
+
+// Canonical is the value to marshal where legacy was marshalled before: it
+// renders as BuildEnvelope(legacy), and a failure surfaces as the marshal error.
+func Canonical(legacy any) json.Marshaler { return besideLegacy{legacy} }
+
+type besideLegacy struct{ legacy any }
+
+func (b besideLegacy) MarshalJSON() ([]byte, error) { return BuildEnvelope(b.legacy) }
