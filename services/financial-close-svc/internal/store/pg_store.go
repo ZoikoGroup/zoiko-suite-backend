@@ -171,6 +171,11 @@ func (s *PgStore) enqueuePrepaymentEvent(ctx context.Context, tx pgx.Tx, fact, t
 // enqueueScheduleEvent is the shared body: com.zoikosuite.accounting.<aggregate>.<fact>, aggregate id the schedule,
 // correlation id from the context.
 func (s *PgStore) enqueueScheduleEvent(ctx context.Context, tx pgx.Tx, aggregate, fact, tenantID, legalEntityID, scheduleID, actorID string, data map[string]any) error {
+	return s.enqueueFact(ctx, tx, aggregate, fact, tenantID, legalEntityID, scheduleID, svcmiddleware.CorrelationIDFromContext(ctx), actorID, data)
+}
+
+// enqueueFact writes com.zoikosuite.accounting.<aggregate>.<fact> for aggregateID to the outbox inside tx.
+func (s *PgStore) enqueueFact(ctx context.Context, tx pgx.Tx, aggregate, fact, tenantID, legalEntityID, aggregateID, correlationID, actorID string, data map[string]any) error {
 	env, err := envelope.New(envelope.Spec{
 		Type:            "com.zoikosuite.accounting." + aggregate + "." + fact,
 		Service:         "financial-close-svc",
@@ -179,8 +184,8 @@ func (s *PgStore) enqueueScheduleEvent(ctx context.Context, tx pgx.Tx, aggregate
 		TenantID:        tenantID,
 		LegalEntityID:   legalEntityID,
 		AggregateType:   aggregate,
-		AggregateID:     scheduleID,
-		CorrelationID:   svcmiddleware.CorrelationIDFromContext(ctx),
+		AggregateID:     aggregateID,
+		CorrelationID:   correlationID,
 		ActorID:         actorID,
 		ResidencyRegion: s.eventRegion,
 		Classification:  envelope.Confidential,
@@ -2272,18 +2277,108 @@ func (s *PgStore) ApproveAllocationRule(ctx context.Context, rule *domain.Alloca
 // ActivateAllocationRule moves APPROVED -> ACTIVE on the first successful
 // execution — a no-op (not an error) if already ACTIVE, same posture as
 // ACC-07/08's schedule activation.
-func (s *PgStore) ActivateAllocationRule(ctx context.Context, ruleVersionID string) error {
+//
+// Only the call that moves the version publishes accounting.allocation-rule.activated (tracker PC-03d, ACC-09
+// AllocationRuleActivated), in the same transaction; actorID is whoever ran the first execution.
+func (s *PgStore) ActivateAllocationRule(ctx context.Context, ruleVersionID, correlationID, actorID string) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
+		var ruleID, legalEntityID, name, sourceAccount, currency, approvedBy string
+		var version int
+		err := tx.QueryRow(ctx, `
 			UPDATE allocation_rules SET status = $1
 			WHERE tenant_id = $4 AND rule_version_id = $2 AND status = $3
-		`, domain.AllocationRuleStatusActive, ruleVersionID, domain.AllocationRuleStatusApproved, tenantOf(ctx))
-		return mapPgError(err)
+			RETURNING rule_id::text, version, legal_entity_id, name, source_account_code, COALESCE(currency_code, ''), COALESCE(approved_by_principal_id, '')
+		`, domain.AllocationRuleStatusActive, ruleVersionID, domain.AllocationRuleStatusApproved, tenantOf(ctx)).
+			Scan(&ruleID, &version, &legalEntityID, &name, &sourceAccount, &currency, &approvedBy)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil // already ACTIVE (or not this tenant's): nothing moved, nothing to publish
+		}
+		if err != nil {
+			return mapPgError(err)
+		}
+		drivers := []map[string]any{}
+		rows, err := tx.Query(ctx, `
+			SELECT d.recipient_account_code, d.weight_percentage::text
+			  FROM allocation_rule_drivers d JOIN allocation_rules r ON r.rule_version_id = d.rule_version_id
+			 WHERE r.tenant_id = $1 AND d.rule_version_id = $2 ORDER BY d.recipient_account_code`, tenantID, ruleVersionID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var account, weight string
+			if err := rows.Scan(&account, &weight); err != nil {
+				rows.Close()
+				return err
+			}
+			drivers = append(drivers, map[string]any{"recipient_account_code": account, "weight_percentage": weight})
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return s.enqueueFact(ctx, tx, "allocation-rule", "activated", tenantID, legalEntityID, ruleID, correlationID, actorID, map[string]any{
+			"rule_id":                   ruleID,
+			"rule_version_id":           ruleVersionID,
+			"version":                   version,
+			"legal_entity_id":           legalEntityID,
+			"name":                      name,
+			"source_account_code":       sourceAccount,
+			"currency_code":             currency,
+			"drivers":                   drivers,
+			"approved_by_principal_id":  approvedBy,
+			"activated_by_principal_id": actorID,
+			"activated_at":              time.Now().UTC(),
+		})
 	})
+}
+
+// allocationRunFacts is what every allocation-run event reads back from the rows: amounts as exact NUMERIC text,
+// the rule version's currency, and the recorded result lines with their total.
+type allocationRunFacts struct {
+	legalEntityID, ruleID, ruleVersionID, fiscalPeriod, sourceAccount string
+	sourceAmount, allocatedTotal, currency, status                    string
+	lines                                                             []map[string]any
+}
+
+// loadAllocationRunFacts locks the run row (FOR UPDATE OF r) so the status it returns is the one the caller's guarded
+// UPDATE will see.
+func loadAllocationRunFacts(ctx context.Context, tx pgx.Tx, tenantID, runID string) (f allocationRunFacts, err error) {
+	err = tx.QueryRow(ctx, `
+		SELECT r.legal_entity_id, r.rule_id::text, r.rule_version_id::text, r.fiscal_period, r.source_account_code,
+		       r.source_amount::text, COALESCE(ru.currency_code, ''), r.status
+		  FROM allocation_runs r JOIN allocation_rules ru ON ru.tenant_id = r.tenant_id AND ru.rule_version_id = r.rule_version_id
+		 WHERE r.tenant_id = $1 AND r.run_id = $2
+		   FOR UPDATE OF r`, tenantID, runID).
+		Scan(&f.legalEntityID, &f.ruleID, &f.ruleVersionID, &f.fiscalPeriod, &f.sourceAccount, &f.sourceAmount, &f.currency, &f.status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return f, domain.ErrAllocationRunNotFound
+	}
+	if err != nil {
+		return f, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(allocated_amount), 0)::numeric(18,2)::text FROM allocation_run_result_lines WHERE tenant_id = $1 AND run_id = $2`,
+		tenantID, runID).Scan(&f.allocatedTotal); err != nil {
+		return f, err
+	}
+	rows, err := tx.Query(ctx, `SELECT recipient_account_code, allocated_amount::text FROM allocation_run_result_lines WHERE tenant_id = $1 AND run_id = $2 ORDER BY recipient_account_code`,
+		tenantID, runID)
+	if err != nil {
+		return f, err
+	}
+	defer rows.Close()
+	f.lines = []map[string]any{}
+	for rows.Next() {
+		var account, amount string
+		if err := rows.Scan(&account, &amount); err != nil {
+			return f, err
+		}
+		f.lines = append(f.lines, map[string]any{"recipient_account_code": account, "allocated_amount": amount})
+	}
+	return f, rows.Err()
 }
 
 // SupersedeAllocationRule is ACC-09's own SupersedeAllocationRule command
@@ -2435,15 +2530,44 @@ func (s *PgStore) GetAllocationRun(ctx context.Context, runID string) (*domain.A
 	return run, nil
 }
 
-func (s *PgStore) MarkAllocationRunCalculated(ctx context.Context, runID string, sourceAmount float64, at time.Time) error {
+// MarkAllocationRunCalculated moves a PLANNED run to CALCULATED and publishes accounting.allocation-run.calculated
+// (tracker PC-03d, ACC-09 AllocationRunCalculated) in the same transaction, with the result lines already recorded and
+// their total beside the source amount. Only PLANNED moves: a run past it is refused and publishes nothing.
+func (s *PgStore) MarkAllocationRunCalculated(ctx context.Context, runID string, sourceAmount float64, at time.Time, correlationID, actorID string) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, source_amount = $2, calculated_at = $3 WHERE tenant_id = $5 AND run_id = $4`,
-			domain.AllocationRunStatusCalculated, sourceAmount, at, runID, tenantOf(ctx))
-		return mapPgError(err)
+		tag, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, source_amount = $2, calculated_at = $3 WHERE tenant_id = $5 AND run_id = $4 AND status = $6`,
+			domain.AllocationRunStatusCalculated, sourceAmount, at, runID, tenantOf(ctx), domain.AllocationRunStatusPlanned)
+		if err != nil {
+			return mapPgError(err)
+		}
+		if tag.RowsAffected() == 0 {
+			if _, err := loadAllocationRunFacts(ctx, tx, tenantID, runID); err != nil {
+				return err
+			}
+			return domain.ErrInvalidAllocationRunTransition
+		}
+		f, err := loadAllocationRunFacts(ctx, tx, tenantID, runID)
+		if err != nil {
+			return err
+		}
+		return s.enqueueFact(ctx, tx, "allocation-run", "calculated", tenantID, f.legalEntityID, runID, correlationID, actorID, map[string]any{
+			"run_id":                     runID,
+			"rule_id":                    f.ruleID,
+			"rule_version_id":            f.ruleVersionID,
+			"legal_entity_id":            f.legalEntityID,
+			"fiscal_period":              f.fiscalPeriod,
+			"source_account_code":        f.sourceAccount,
+			"source_amount":              f.sourceAmount,
+			"allocated_total":            f.allocatedTotal,
+			"currency_code":              f.currency,
+			"result_lines":               f.lines,
+			"calculated_by_principal_id": actorID,
+			"calculated_at":              at,
+		})
 	})
 }
 
@@ -2458,9 +2582,22 @@ func (s *PgStore) MarkAllocationRunPosted(ctx context.Context, run *domain.Alloc
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, journal_id = $2, posted_at = $3 WHERE tenant_id = $5 AND run_id = $4`,
-			domain.AllocationRunStatusPosted, journalID, at, run.RunID, tenantOf(ctx)); err != nil {
+		// Only a run not yet POSTED moves (tracker PC-03d): two reprocesses of one FAILED run racing would otherwise
+		// both mark it posted and publish twice. The loser finds it POSTED and publishes nothing.
+		tag, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, journal_id = $2, posted_at = $3 WHERE tenant_id = $5 AND run_id = $4 AND status <> $1`,
+			domain.AllocationRunStatusPosted, journalID, at, run.RunID, tenantOf(ctx))
+		if err != nil {
 			return mapPgError(err)
+		}
+		if tag.RowsAffected() == 0 {
+			f, err := loadAllocationRunFacts(ctx, tx, tenantID, run.RunID)
+			if err != nil {
+				return err
+			}
+			if f.status == domain.AllocationRunStatusPosted {
+				return nil
+			}
+			return domain.ErrInvalidAllocationRunTransition
 		}
 		env, err := envelope.New(envelope.Spec{
 			Type:            "com.zoikosuite.accounting.allocation-run.posted",
@@ -2497,15 +2634,39 @@ func (s *PgStore) MarkAllocationRunPosted(ctx context.Context, run *domain.Alloc
 	})
 }
 
-func (s *PgStore) MarkAllocationRunFailed(ctx context.Context, runID, reason string) error {
+// MarkAllocationRunFailed records a failed posting attempt and publishes accounting.allocation-run.failed (tracker
+// PC-03d, ACC-09 AllocationRunFailed) in the same transaction. Each failed attempt is its own fact: a reprocess that
+// fails again publishes again, with previous_status FAILED. A POSTED run is never marked failed.
+func (s *PgStore) MarkAllocationRunFailed(ctx context.Context, runID, reason, correlationID, actorID string) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, failure_reason = $2 WHERE tenant_id = $4 AND run_id = $3`,
-			domain.AllocationRunStatusFailed, reason, runID, tenantOf(ctx))
-		return mapPgError(err)
+		f, err := loadAllocationRunFacts(ctx, tx, tenantID, runID)
+		if err != nil {
+			return err
+		}
+		if f.status == domain.AllocationRunStatusPosted {
+			return domain.ErrInvalidAllocationRunTransition
+		}
+		if _, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, failure_reason = $2 WHERE tenant_id = $4 AND run_id = $3`,
+			domain.AllocationRunStatusFailed, reason, runID, tenantOf(ctx)); err != nil {
+			return mapPgError(err)
+		}
+		return s.enqueueFact(ctx, tx, "allocation-run", "failed", tenantID, f.legalEntityID, runID, correlationID, actorID, map[string]any{
+			"run_id":                 runID,
+			"rule_id":                f.ruleID,
+			"rule_version_id":        f.ruleVersionID,
+			"legal_entity_id":        f.legalEntityID,
+			"fiscal_period":          f.fiscalPeriod,
+			"source_amount":          f.sourceAmount,
+			"currency_code":          f.currency,
+			"failure_reason":         reason,
+			"previous_status":        f.status,
+			"failed_by_principal_id": actorID,
+			"failed_at":              time.Now().UTC(),
+		})
 	})
 }
 

@@ -54,9 +54,23 @@
         }
       }
     },
+    "allocation-rule": {
+      "address": "zoikosuite.accounting.allocation-rule.v1",
+      "messages": {
+        "activated": {
+          "$ref": "#/components/messages/allocation-rule.activated"
+        }
+      }
+    },
     "allocation-run": {
       "address": "zoikosuite.accounting.allocation-run.v1",
       "messages": {
+        "calculated": {
+          "$ref": "#/components/messages/allocation-run.calculated"
+        },
+        "failed": {
+          "$ref": "#/components/messages/allocation-run.failed"
+        },
         "posted": {
           "$ref": "#/components/messages/allocation-run.posted"
         }
@@ -596,6 +610,42 @@
         "summary": "Accrual Schedule: reversed.",
         "title": "accrual-schedule reversed",
         "x-zoiko-event-type": "com.zoikosuite.accounting.accrual-schedule.reversed",
+        "x-zoiko-origin": "extension"
+      },
+      "allocation-rule.activated": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.allocation-rule.activated",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Allocation Rule: activated.",
+        "title": "allocation-rule activated",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.allocation-rule.activated",
+        "x-zoiko-origin": "extension"
+      },
+      "allocation-run.calculated": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.allocation-run.calculated",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Allocation Run: calculated.",
+        "title": "allocation-run calculated",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.allocation-run.calculated",
+        "x-zoiko-origin": "extension"
+      },
+      "allocation-run.failed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.allocation-run.failed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Allocation Run: failed.",
+        "title": "allocation-run failed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.allocation-run.failed",
         "x-zoiko-origin": "extension"
       },
       "allocation-run.posted": {
@@ -2148,6 +2198,19 @@
       ],
       "summary": "Publish allocation facts after the authoritative commit (transactional outbox)."
     },
+    "publish.allocation-rule": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/allocation-rule"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/allocation-rule/messages/activated"
+        }
+      ],
+      "summary": "Publish allocation-rule facts after the authoritative commit (transactional outbox)."
+    },
     "publish.allocation-run": {
       "action": "send",
       "channel": {
@@ -2155,6 +2218,12 @@
       },
       "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
       "messages": [
+        {
+          "$ref": "#/channels/allocation-run/messages/calculated"
+        },
+        {
+          "$ref": "#/channels/allocation-run/messages/failed"
+        },
         {
           "$ref": "#/channels/allocation-run/messages/posted"
         }

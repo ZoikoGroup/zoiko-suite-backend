@@ -123,8 +123,8 @@ func TestXC13_AllocationRuleAndRun_OtherTenantCannotReadOrChange(t *testing.T) {
 	}
 	probe := *rule
 	_, _ = s.ApproveAllocationRule(ctxB, &probe, "intruder", uuid.NewString(), testRequestHash, time.Now().UTC())
-	_ = s.ActivateAllocationRule(ctxB, ruleID)
-	_ = s.MarkAllocationRunFailed(ctxB, run.RunID, "intruder")
+	_ = s.ActivateAllocationRule(ctxB, ruleID, "c", "intruder")
+	_ = s.MarkAllocationRunFailed(ctxB, run.RunID, "intruder", "c", "intruder")
 
 	gotRule, err := s.GetAllocationRuleVersion(ctxA, ruleID)
 	if err != nil || gotRule.Status != domain.AllocationRuleStatusDraft || len(gotRule.Drivers) != 2 {

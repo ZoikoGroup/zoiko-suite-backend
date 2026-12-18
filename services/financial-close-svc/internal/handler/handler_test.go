@@ -49,6 +49,8 @@ type stubStore struct {
 	// PC-03a/b); actors records the principal the store was given where it has no other record of it (PC-03b).
 	correlations []string
 	actors       []string
+	// allocationEvents records each allocation store write as fact:correlation:actor (tracker PC-03d).
+	allocationEvents []string
 
 	controlRuns         []domain.SubledgerControlRun
 	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
@@ -1184,7 +1186,8 @@ func (s *stubStore) SupersedeAllocationRule(_ context.Context, ruleID string, ne
 	return false, nil
 }
 
-func (s *stubStore) ActivateAllocationRule(_ context.Context, ruleVersionID string) error {
+func (s *stubStore) ActivateAllocationRule(_ context.Context, ruleVersionID, correlationID, actorID string) error {
+	s.allocationEvents = append(s.allocationEvents, "activate:"+correlationID+":"+actorID)
 	for _, rule := range s.allocationRules {
 		if rule.RuleVersionID == ruleVersionID && rule.Status == domain.AllocationRuleStatusApproved {
 			rule.Status = domain.AllocationRuleStatusActive
@@ -1222,7 +1225,8 @@ func (s *stubStore) GetAllocationRun(_ context.Context, runID string) (*domain.A
 	return &cp, nil
 }
 
-func (s *stubStore) MarkAllocationRunCalculated(_ context.Context, runID string, sourceAmount float64, at time.Time) error {
+func (s *stubStore) MarkAllocationRunCalculated(_ context.Context, runID string, sourceAmount float64, at time.Time, correlationID, actorID string) error {
+	s.allocationEvents = append(s.allocationEvents, "calculated:"+correlationID+":"+actorID)
 	if s.markCalcErr != nil {
 		return s.markCalcErr
 	}
@@ -1234,7 +1238,8 @@ func (s *stubStore) MarkAllocationRunCalculated(_ context.Context, runID string,
 	return nil
 }
 
-func (s *stubStore) MarkAllocationRunPosted(_ context.Context, r *domain.AllocationRun, journalID string, at time.Time, _, _ string) error {
+func (s *stubStore) MarkAllocationRunPosted(_ context.Context, r *domain.AllocationRun, journalID string, at time.Time, correlationID, actorID string) error {
+	s.allocationEvents = append(s.allocationEvents, "posted:"+correlationID+":"+actorID)
 	if s.markPostedErr != nil {
 		return s.markPostedErr
 	}
@@ -1246,7 +1251,8 @@ func (s *stubStore) MarkAllocationRunPosted(_ context.Context, r *domain.Allocat
 	return nil
 }
 
-func (s *stubStore) MarkAllocationRunFailed(_ context.Context, runID, reason string) error {
+func (s *stubStore) MarkAllocationRunFailed(_ context.Context, runID, reason, correlationID, actorID string) error {
+	s.allocationEvents = append(s.allocationEvents, "failed:"+correlationID+":"+actorID)
 	if s.markFailedErr != nil {
 		return s.markFailedErr
 	}

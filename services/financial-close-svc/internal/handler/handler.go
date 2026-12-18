@@ -142,15 +142,15 @@ type Store interface {
 	// SupersedeAllocationRule is ACC-09's own SupersedeAllocationRule
 	// command — see its own doc comment in internal/store.
 	SupersedeAllocationRule(ctx context.Context, ruleID string, newVersion *domain.AllocationRule, supersededAt time.Time, idempotencyKey, requestHash string) (replay bool, err error)
-	ActivateAllocationRule(ctx context.Context, ruleVersionID string) error
+	ActivateAllocationRule(ctx context.Context, ruleVersionID, correlationID, actorID string) error
 	CreateAllocationRun(ctx context.Context, run *domain.AllocationRun) error
 	GetAllocationRunByRuleAndPeriod(ctx context.Context, ruleID, fiscalPeriod string) (*domain.AllocationRun, error)
 	GetAllocationRun(ctx context.Context, runID string) (*domain.AllocationRun, error)
-	MarkAllocationRunCalculated(ctx context.Context, runID string, sourceAmount float64, at time.Time) error
+	MarkAllocationRunCalculated(ctx context.Context, runID string, sourceAmount float64, at time.Time, correlationID, actorID string) error
 	// MarkAllocationRunPosted also enqueues ACC-09's AllocationPosted event
 	// (SPEC_DEVIATIONS A12) in the same transaction.
 	MarkAllocationRunPosted(ctx context.Context, run *domain.AllocationRun, journalID string, at time.Time, correlationID, actorID string) error
-	MarkAllocationRunFailed(ctx context.Context, runID, reason string) error
+	MarkAllocationRunFailed(ctx context.Context, runID, reason, correlationID, actorID string) error
 	CreateAllocationResultLines(ctx context.Context, runID string, lines []domain.AllocationResultLine) error
 	ListAllocationExceptions(ctx context.Context, legalEntityID string) ([]domain.AllocationRun, error)
 
@@ -3798,6 +3798,8 @@ func (h *Handler) ExecuteAllocation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now().UTC()
+	// One correlation id for every event this execution publishes (calculated, posted or failed, rule activated).
+	correlationID := correlationIDOf(r)
 	run := &domain.AllocationRun{
 		RunID:                uuid.NewString(),
 		LegalEntityID:        rule.LegalEntityID,
@@ -3826,7 +3828,7 @@ func (h *Handler) ExecuteAllocation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "result_lines_not_recorded", err.Error())
 		return
 	}
-	if err := h.store.MarkAllocationRunCalculated(r.Context(), run.RunID, sourceAmount, now); err != nil {
+	if err := h.store.MarkAllocationRunCalculated(r.Context(), run.RunID, sourceAmount, now, correlationID, principalID); err != nil {
 		h.log.Error("failed to mark allocation run CALCULATED", zap.String("run_id", run.RunID), zap.Error(err))
 	}
 
@@ -3835,18 +3837,18 @@ func (h *Handler) ExecuteAllocation(w http.ResponseWriter, r *http.Request) {
 		run.RunID, principalID, description, rule.SourceAccountCode, sourceAmount, debitLines, meta)
 	if err != nil {
 		h.log.Error("ExecuteAllocation: journal posting failed", zap.String("run_id", run.RunID), zap.Error(err))
-		if markErr := h.store.MarkAllocationRunFailed(r.Context(), run.RunID, err.Error()); markErr != nil {
+		if markErr := h.store.MarkAllocationRunFailed(r.Context(), run.RunID, err.Error(), correlationID, principalID); markErr != nil {
 			h.log.Error("failed to mark allocation run FAILED", zap.String("run_id", run.RunID), zap.Error(markErr))
 		}
 		writeError(w, http.StatusServiceUnavailable, "journal_posting_failed", err.Error())
 		return
 	}
-	if err := h.store.MarkAllocationRunPosted(r.Context(), run, journalID, time.Now().UTC(), correlationIDOf(r), principalID); err != nil {
+	if err := h.store.MarkAllocationRunPosted(r.Context(), run, journalID, time.Now().UTC(), correlationID, principalID); err != nil {
 		h.log.Error("allocation journal posted but the run could not be marked POSTED",
 			zap.String("run_id", run.RunID), zap.String("journal_id", journalID), zap.Error(err))
 	}
 	h.recordLineageEdge(r.Context(), rule.LegalEntityID, "allocation_run", run.RunID, "journal", journalID)
-	if err := h.store.ActivateAllocationRule(r.Context(), rule.RuleVersionID); err != nil {
+	if err := h.store.ActivateAllocationRule(r.Context(), rule.RuleVersionID, correlationID, principalID); err != nil {
 		h.log.Error("failed to activate allocation rule after first execution", zap.String("rule_version_id", rule.RuleVersionID), zap.Error(err))
 	}
 
@@ -3899,6 +3901,7 @@ func (h *Handler) ReprocessAllocationRun(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	correlationID := correlationIDOf(r)
 	debitLines := make([]domain.AllocationJournalLine, len(run.ResultLines))
 	for i, l := range run.ResultLines {
 		debitLines[i] = domain.AllocationJournalLine{AccountCode: l.RecipientAccountCode, Amount: l.AllocatedAmount}
@@ -3908,16 +3911,21 @@ func (h *Handler) ReprocessAllocationRun(w http.ResponseWriter, r *http.Request)
 		run.RunID, principalID, description, rule.SourceAccountCode, run.SourceAmount, debitLines, meta)
 	if err != nil {
 		h.log.Error("ReprocessAllocationRun: journal posting failed again", zap.String("run_id", run.RunID), zap.Error(err))
-		if markErr := h.store.MarkAllocationRunFailed(r.Context(), run.RunID, err.Error()); markErr != nil {
+		if markErr := h.store.MarkAllocationRunFailed(r.Context(), run.RunID, err.Error(), correlationID, principalID); markErr != nil {
 			h.log.Error("failed to re-mark allocation run FAILED", zap.String("run_id", run.RunID), zap.Error(markErr))
 		}
 		writeError(w, http.StatusServiceUnavailable, "journal_posting_failed", err.Error())
 		return
 	}
-	if err := h.store.MarkAllocationRunPosted(r.Context(), run, journalID, time.Now().UTC(), correlationIDOf(r), principalID); err != nil {
+	if err := h.store.MarkAllocationRunPosted(r.Context(), run, journalID, time.Now().UTC(), correlationID, principalID); err != nil {
 		h.log.Error("allocation journal posted but the run could not be marked POSTED", zap.String("run_id", run.RunID), zap.Error(err))
 	}
 	h.recordLineageEdge(r.Context(), rule.LegalEntityID, "allocation_run", run.RunID, "journal", journalID)
+	// A rule whose first execution failed becomes ACTIVE when its reprocess posts (tracker PC-03d); before, it stayed
+	// APPROVED and never published AllocationRuleActivated. A no-op for a rule already ACTIVE.
+	if err := h.store.ActivateAllocationRule(r.Context(), rule.RuleVersionID, correlationID, principalID); err != nil {
+		h.log.Error("failed to activate allocation rule after reprocess", zap.String("rule_version_id", rule.RuleVersionID), zap.Error(err))
+	}
 
 	full, err := h.store.GetAllocationRun(r.Context(), run.RunID)
 	if err != nil {

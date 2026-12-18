@@ -668,10 +668,9 @@ JSON schema, and the first no catalogue entry, until tracker PC-03c: no
 real-Postgres test emitted either, so the outbox contract check never saw
 them; `internal/store/pc03c_unschemaed_events_integration_test.go` now does). ACC-07 now emits
 AccrualCreated, AccrualApproved, AccrualRecognized and AccrualReversed (B33),
-and ACC-08 its four schedule events plus termination (B34). Still open, by
-capability (tracker PC-03d): ACC-06 AccountingControlRunStarted and
-ControlReperformed; ACC-09 AllocationRuleActivated, AllocationRunCalculated and
-AllocationRunFailed; ACC-10 RevaluationCalculated, RevaluationApproved and
+and ACC-08 its four schedule events plus termination (B34), and ACC-09 the
+rest of its list (B35). Still open, by capability (tracker PC-03e): ACC-06
+AccountingControlRunStarted and ControlReperformed; ACC-10 RevaluationCalculated, RevaluationApproved and
 RevaluationReversed; ACC-16 FinancialSnapshotCreated, Sealed and Certified;
 every ACC-17 and ACC-18 event.
 
@@ -1591,3 +1590,35 @@ currency, and the platform has nothing to backfill it from.
   terminate). Every outbox row is checked against its schema; dropping a schema field fails the suite. Mutation checks:
   17 of 17 caught. Load, measured once: 960 recognition calls (each period sent twice) from 20 workers in 0.47 s, p50
   5.4 ms, p99 94 ms, no errors, exactly 480 events.
+
+- **B35. ACC-09 allocation rules and runs publish the rest of their lifecycle (tracker PC-03d).** The spec's ACC-09 row
+  lists "AllocationRuleActivated; AllocationRunCalculated; AllocationRunPosted; AllocationRunFailed"; Posted was already
+  emitted (A12). The other three are now written to the outbox in the transaction that makes each true:
+  `accounting.allocation-rule.activated`, `accounting.allocation-run.calculated`, `accounting.allocation-run.failed`.
+  Decisions and fixes:
+  1. **Only a real change publishes.** Calculation is now guarded PLANNED to CALCULATED (it was an unguarded update), and
+     a second calculation is refused. Activation publishes only from the call that moves the version APPROVED to ACTIVE.
+     Posting is now guarded too: two reprocesses of one FAILED run racing used to both mark it POSTED and publish
+     `posted` twice; the loser now finds it POSTED and returns quietly. A POSTED run can no longer be marked FAILED.
+  2. **Each failed attempt is a fact.** A reprocess that fails again publishes `failed` again, with `previous_status`
+     FAILED, so a consumer can tell a first failure from a repeated one.
+  3. **The calculated event shows reconciliation.** It carries the recorded result lines, their `allocated_total` and the
+     `source_amount`, as exact NUMERIC text, so a reviewer sees an allocation that does not reconcile to its source (the
+     spec's failure rule). `activated` carries the rule version's drivers and weights.
+  4. **A reprocess that posts now activates the rule.** Before, a rule whose first execution failed stayed APPROVED after
+     its reprocess succeeded, and would never have published `activated`.
+  5. **One correlation id per request.** Execute and reprocess take the caller's `X-Correlation-ID` once (else mint one)
+     and pass it to every store write; before, each call minted its own when the caller sent none. These functions take
+     correlation and actor as arguments, like `MarkAllocationRunPosted` already did.
+  Not changed: `allocation-run.posted` keeps `source_amount` as a JSON number (its published schema says number;
+  changing the type would break the contract).
+
+  Tests: `internal/store/pc03d_allocation_events_integration_test.go` (real Postgres: lifecycle with refusals, two failed
+  attempts then a post, a second post and a late failure refused quietly, activation once; another tenant can neither
+  move nor publish about the rule or run; eight racing posts and eight racing activations publish once; an unreconciled
+  run shows both totals; a refused outbox insert leaves the run PLANNED and the retry succeeds) and
+  `internal/handler/pc03d_allocation_events_test.go` (one correlation id and the executor on every write, caller's or
+  minted, on success and failure; reprocess posts and activates). Mutation checks: 13 of 14 caught; the survivor drops
+  the tenant predicate from the driver query, which the guarded update's tenant predicate makes unobservable. Load,
+  measured once: 200 runs calculated, posted and activated from 20 workers in 0.28 s, p99 145 ms for the four calls, no
+  errors, 200/200/1 events.
