@@ -125,7 +125,7 @@ func (p *KafkaPublisher) Publish(ctx context.Context, params PublishParams) erro
 		OccurredAt:    time.Now().UTC(),
 		Payload:       params.Payload,
 	}
-	data, err := json.Marshal(evt)
+	data, err := json.Marshal(Canonical(evt))
 	if err != nil {
 		return err
 	}

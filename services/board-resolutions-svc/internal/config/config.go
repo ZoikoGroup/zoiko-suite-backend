@@ -7,13 +7,16 @@ import (
 )
 
 type Config struct {
-	Env              string
-	Port             string
-	DatabaseURL      string
-	KafkaBrokers     []string
-	KafkaEventsTopic string
-	AuthzServiceURL  string
-	EvidenceReqURL   string
+	// EventResidencyRegion (EVENT_RESIDENCY_REGION) is the authoritative regional data-bearing context stamped on
+	// every event (ZS-EVENT-001 section 4). Required.
+	EventResidencyRegion string
+	Env                  string
+	Port                 string
+	DatabaseURL          string
+	KafkaBrokers         []string
+	KafkaEventsTopic     string
+	AuthzServiceURL      string
+	EvidenceReqURL       string
 
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
@@ -25,6 +28,10 @@ type Config struct {
 }
 
 func Load() (*Config, error) {
+	region := os.Getenv("EVENT_RESIDENCY_REGION")
+	if region == "" {
+		return nil, fmt.Errorf("EVENT_RESIDENCY_REGION is required")
+	}
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8122"
@@ -35,13 +42,14 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		Env:              getEnvOrDefault("ENV", "local"),
-		Port:             port,
-		DatabaseURL:      dbURL,
-		KafkaBrokers:     brokers(),
-		KafkaEventsTopic: getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.board-resolutions.events"),
-		AuthzServiceURL:  getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
-		EvidenceReqURL:   getEnvOrDefault("EVIDENCE_REQ_URL", "http://evidence-requirements-svc:8130"),
+		EventResidencyRegion: region,
+		Env:                  getEnvOrDefault("ENV", "local"),
+		Port:                 port,
+		DatabaseURL:          dbURL,
+		KafkaBrokers:         brokers(),
+		KafkaEventsTopic:     getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.board-resolutions.events"),
+		AuthzServiceURL:      getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
+		EvidenceReqURL:       getEnvOrDefault("EVIDENCE_REQ_URL", "http://evidence-requirements-svc:8130"),
 
 		AuthzMTLSEnabled:         getEnvOrDefault("AUTHZ_MTLS_ENABLED", "false") == "true",
 		AuthzMTLSURL:             getEnvOrDefault("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
