@@ -38,6 +38,7 @@ Rules enforced:
 - Readiness recomputes the seal from the stored records on every call. `ready` is true only if a GENERATED manifest of the same tenant, legal entity, subject and purpose has a valid seal and: if `signed_artifact_digest` is given, a signature item carries exactly that digest (and is VERIFIED unless `require_verified=false`); if not given and purpose is ACTION, at least one signature; for EXPORT, at least one source digest and an unexpired access expiry. Reason codes: `NO_SEALED_MANIFEST`, `SEAL_INVALID`, `SIGNED_ARTIFACT_DIGEST_NOT_COVERED`, `SIGNATURE_NOT_VERIFIED`, `NO_SIGNATURE`, `NO_SOURCE_DIGEST`, `ACCESS_EXPIRY_MISSING`, `ACCESS_EXPIRED`.
 - Readiness only reports. Blocking contract certification or matter-archive release is the calling legal service's job: treat `ready=false`, a non-200 answer or an unreachable service as a block.
 - The generic `POST /v1/evidence-manifests` does not accept `LEGAL_EVIDENCE`.
+- **Idempotent replay (migration 000010).** `POST /v1/legal-evidence-manifests` honours the `Idempotency-Key` header (max 255 chars), unique per `(tenant_id, idempotency_key)` and stored on the manifest row with a SHA-256 fingerprint of the decoded request (`request_hash`; the principal is not part of it). An identical retry returns the stored manifest with **200** (not 201): no new manifest and no new `evidence.manifest.generated` event. The same key with a different request is **409** `idempotency_key_conflict`. Two concurrent first calls resolve on the unique index and both return the one manifest. Without the header every call still seals a new manifest (the envelope enforces the header on writes in `write-strict` mode). Both columns are frozen by the immutability trigger.
 
 ## Not implemented, and why
 
@@ -48,7 +49,6 @@ Rules enforced:
 | Document-vault and audit-event-store as manifest sources | CROSS-SERVICE / NEEDS CLARIFICATION: no authoritative contract for either. |
 | Data-model fields `scenario_reference`, `source_service`, `integrity_hash`, `generated_by`, `manifest_type` | NEEDS CLARIFICATION: no defined source or population rule; current names (`manifest_id`, `scenario_type`, `status`, `requested_by`, `source_type`, `source_record_id`) are kept. |
 | AUD-03 `GetManifest`, `GetLineage`, `ComparePopulationVersions`, `ListLateItems`; AUD-04 `GetEvaluation`, `GetProjection` | NEEDS CLARIFICATION / SERVICE OWNERSHIP: the Audit & Assurance specification does not say this service owns them or define their responses. |
-| Legal manifest: idempotent replay by Idempotency-Key | Not implemented: a retried POST seals a second manifest (harmless to readiness, which accepts any qualifying one). |
 | Legal manifest: cryptographic verification of signatures/approvals/acks | Not implemented: needs provider/PKI contracts that do not exist here; such items are only ever attested, never verified by this service. |
 | Error body, rate limiting | NEEDS CLARIFICATION / NOT SPECIFIED. |
 

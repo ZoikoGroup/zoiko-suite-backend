@@ -96,6 +96,14 @@ type EvidenceManifest struct {
 	SubjectID       *string    `json:"subject_id,omitempty"`
 	Purpose         *string    `json:"purpose,omitempty"`
 	AccessExpiresAt *time.Time `json:"access_expires_at,omitempty"`
+
+	// Idempotency of a legal manifest seal (migration 000010). Request-side
+	// inputs and a result flag, never serialised: IdempotencyKey/RequestHash are
+	// what the caller asked with; Replayed is set by the store when the seal was
+	// answered from an earlier identical request (nothing was written).
+	IdempotencyKey string `json:"-"`
+	RequestHash    string `json:"-"`
+	Replayed       bool   `json:"-"`
 }
 
 // SourceType identifies which source service a ManifestRecord came from.

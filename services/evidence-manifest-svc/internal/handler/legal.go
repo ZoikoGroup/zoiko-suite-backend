@@ -95,10 +95,30 @@ func (h *Handler) CreateLegalManifest(w http.ResponseWriter, r *http.Request) {
 		TenantID: req.TenantID, LegalEntityID: req.LegalEntityID, ScenarioType: domain.ScenarioLegalEvidence,
 		RequestedBy: principalID, SubjectType: &st, SubjectID: &sid, Purpose: &purpose, AccessExpiresAt: req.AccessExpiresAt,
 	}
+	// Idempotent replay: with an Idempotency-Key an identical retry returns the
+	// stored manifest (200, nothing new sealed, no new event); the same key with
+	// a different request is 409. Without a key every call seals a new manifest.
+	if key := strings.TrimSpace(r.Header.Get("Idempotency-Key")); key != "" {
+		if len(key) > 255 {
+			writeError(w, http.StatusBadRequest, "invalid_field", "Idempotency-Key: at most 255 characters")
+			return
+		}
+		manifest.IdempotencyKey = key
+		manifest.RequestHash = domain.LegalRequestHash(req)
+	}
 	final, err := h.legal.CompleteLegalManifest(r.Context(), manifest, records, r.Header.Get("X-Correlation-ID"))
 	if err != nil {
+		if errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+			writeError(w, http.StatusConflict, "idempotency_key_conflict",
+				"this Idempotency-Key was already used for a different request")
+			return
+		}
 		h.log.Error("CreateLegalManifest: failed to persist manifest", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
+		return
+	}
+	if final.Replayed {
+		writeJSON(w, http.StatusOK, final)
 		return
 	}
 	writeJSON(w, http.StatusCreated, final)

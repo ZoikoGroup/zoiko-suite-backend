@@ -25,11 +25,27 @@ import (
 type stubLegalStore struct {
 	manifests []domain.LegalCandidate
 	err       error
+	keys      map[string]stubKeyed
+}
+
+type stubKeyed struct {
+	hash string
+	m    domain.EvidenceManifest
 }
 
 func (s *stubLegalStore) CompleteLegalManifest(ctx context.Context, m *domain.EvidenceManifest, records []domain.ManifestRecord, _ string) (*domain.EvidenceManifest, error) {
 	if s.err != nil {
 		return nil, s.err
+	}
+	if m.IdempotencyKey != "" {
+		if prev, ok := s.keys[m.IdempotencyKey]; ok {
+			if prev.hash != m.RequestHash {
+				return nil, domain.ErrIdempotencyKeyConflict
+			}
+			out := prev.m
+			out.Replayed = true
+			return &out, nil
+		}
 	}
 	m.ManifestID = "lm-1"
 	m.Status = domain.StatusGenerated
@@ -37,6 +53,12 @@ func (s *stubLegalStore) CompleteLegalManifest(ctx context.Context, m *domain.Ev
 	sum := domain.ManifestChecksum(records)
 	m.ChecksumSHA256 = &sum
 	s.manifests = append(s.manifests, domain.LegalCandidate{Manifest: *m, Records: records})
+	if m.IdempotencyKey != "" {
+		if s.keys == nil {
+			s.keys = map[string]stubKeyed{}
+		}
+		s.keys[m.IdempotencyKey] = stubKeyed{hash: m.RequestHash, m: *m}
+	}
 	return m, nil
 }
 
@@ -210,4 +232,59 @@ func TestLegal_ExportDownloadHonoursAccessExpiry(t *testing.T) {
 	require.Equal(t, http.StatusOK, legalDo(r, http.MethodGet, "/v1/evidence-manifests/open/download", nil, "p").Code)
 	require.Equal(t, http.StatusGone, legalDo(r, http.MethodGet, "/v1/evidence-manifests/closed/download", nil, "p").Code)
 	require.Equal(t, http.StatusOK, legalDo(r, http.MethodGet, "/v1/evidence-manifests/closed", nil, "p").Code, "reading metadata stays available")
+}
+
+func legalDoKey(r http.Handler, body any, key string) *httptest.ResponseRecorder {
+	b, _ := json.Marshal(body)
+	req := httptest.NewRequest(http.MethodPost, "/v1/legal-evidence-manifests", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Tenant-Id", "t1")
+	req.Header.Set("X-Principal-Id", "svc-legal")
+	req.Header.Set("Idempotency-Key", key)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+func TestLegal_Create_IdempotentReplay(t *testing.T) {
+	ls := &stubLegalStore{}
+	r := legalRouter(t, &stubAuthz{}, ls)
+
+	w := legalDoKey(r, legalBody(), "key-1")
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	var first domain.EvidenceManifest
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &first))
+
+	// Identical retry: 200, the stored manifest, nothing new sealed.
+	w = legalDoKey(r, legalBody(), "key-1")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var again domain.EvidenceManifest
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &again))
+	require.Equal(t, first.ManifestID, again.ManifestID)
+	require.Equal(t, *first.ChecksumSHA256, *again.ChecksumSHA256)
+	require.Len(t, ls.manifests, 1)
+
+	// Same key, different request: 409, nothing sealed.
+	b := legalBody()
+	b["subject_id"] = "cv-2"
+	w = legalDoKey(r, b, "key-1")
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "idempotency_key_conflict")
+	require.Len(t, ls.manifests, 1)
+
+	// A different key seals a new manifest; no key never replays.
+	require.Equal(t, http.StatusCreated, legalDoKey(r, b, "key-2").Code)
+	require.Equal(t, http.StatusCreated, legalDo(r, http.MethodPost, "/v1/legal-evidence-manifests", legalBody(), "svc-legal").Code)
+	require.Len(t, ls.manifests, 3)
+
+	// The key is bounded.
+	require.Equal(t, http.StatusBadRequest, legalDoKey(r, legalBody(), strings.Repeat("k", 256)).Code)
+}
+
+func TestLegal_RequestHashIsStableAndRequestSensitive(t *testing.T) {
+	a := domain.CreateLegalManifestRequest{TenantID: "t1", LegalEntityID: "e1", SubjectType: "LEGAL_MATTER", SubjectID: "m1", Purpose: domain.PurposeAction}
+	b := a
+	require.Equal(t, domain.LegalRequestHash(a), domain.LegalRequestHash(b))
+	b.SubjectID = "m2"
+	require.NotEqual(t, domain.LegalRequestHash(a), domain.LegalRequestHash(b))
 }

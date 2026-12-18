@@ -193,6 +193,19 @@ type LegalExternalAckSnapshot struct {
 	Verification  Verification `json:"verification"`
 }
 
+// ErrIdempotencyKeyConflict: the Idempotency-Key was already used for a
+// different legal manifest request.
+var ErrIdempotencyKeyConflict = errors.New("idempotency key reused with a different legal manifest request")
+
+// LegalRequestHash fingerprints a legal manifest request for idempotent replay:
+// SHA-256 of the canonical JSON of the decoded request. The principal is not
+// part of it (the key is scoped to the tenant).
+func LegalRequestHash(req CreateLegalManifestRequest) string {
+	raw, _ := json.Marshal(req)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 var (
 	ErrLegalInvalid = errors.New("invalid legal evidence manifest request")
 

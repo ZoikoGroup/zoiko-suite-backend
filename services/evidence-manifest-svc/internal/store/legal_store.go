@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"zoiko.io/evidence-manifest-svc/internal/domain"
 	svcmiddleware "zoiko.io/evidence-manifest-svc/internal/middleware"
@@ -15,18 +17,69 @@ import (
 // evidence.manifest.generated outbox event commit in one transaction, exactly as
 // CompleteManifest does for pulled manifests. The seal is computed over the
 // records as read back from the database.
+//
+// With m.IdempotencyKey set the seal is idempotent per (tenant, key): an
+// identical request (same m.RequestHash) returns the stored manifest with
+// Replayed=true and writes nothing; a different request is
+// domain.ErrIdempotencyKeyConflict. Two concurrent first calls resolve on the
+// unique index; the loser replays the winner's row.
 func (s *PgStore) CompleteLegalManifest(ctx context.Context, m *domain.EvidenceManifest, records []domain.ManifestRecord, correlationID string) (*domain.EvidenceManifest, error) {
+	out, err := s.completeLegalManifestOnce(ctx, m, records, correlationID)
+	if err != nil && m.IdempotencyKey != "" && isLegalKeyViolation(err) {
+		// Lost the race for the key: the winner's row is committed now.
+		out, err = s.completeLegalManifestOnce(ctx, m, records, correlationID)
+	}
+	if err != nil {
+		if errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("evidence manifest store unavailable: %w", err)
+	}
+	return out, nil
+}
+
+func isLegalKeyViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "uq_evidence_manifests_legal_idempotency"
+}
+
+func (s *PgStore) completeLegalManifestOnce(ctx context.Context, m *domain.EvidenceManifest, records []domain.ManifestRecord, correlationID string) (*domain.EvidenceManifest, error) {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	var final domain.EvidenceManifest
 	err := s.withTenant(ctx, func(tx pgx.Tx) error {
+		if m.IdempotencyKey != "" {
+			var storedHash string
+			err := tx.QueryRow(ctx, `
+				SELECT manifest_id, tenant_id, legal_entity_id, scenario_type, requested_by, status,
+					checksum_sha256, failure_reason, requested_at, generated_at,
+					subject_type, subject_id, purpose, access_expires_at, request_hash
+				FROM evidence_manifests
+				WHERE tenant_id::text = $1 AND scenario_type = 'LEGAL_EVIDENCE' AND idempotency_key = $2`,
+				tenantID, m.IdempotencyKey).Scan(
+				&final.ManifestID, &final.TenantID, &final.LegalEntityID, &final.ScenarioType, &final.RequestedBy, &final.Status,
+				&final.ChecksumSHA256, &final.FailureReason, &final.RequestedAt, &final.GeneratedAt,
+				&final.SubjectType, &final.SubjectID, &final.Purpose, &final.AccessExpiresAt, &storedHash)
+			if err == nil {
+				if storedHash != m.RequestHash {
+					return domain.ErrIdempotencyKeyConflict
+				}
+				final.Replayed = true
+				return nil
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			final = domain.EvidenceManifest{}
+		}
 		var manifestID string
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO evidence_manifests (tenant_id, legal_entity_id, scenario_type, requested_by, status,
-				subject_type, subject_id, purpose, access_expires_at)
-			VALUES ($1, $2, $3, $4, 'PENDING', $5, $6, $7, $8)
+				subject_type, subject_id, purpose, access_expires_at, idempotency_key, request_hash)
+			VALUES ($1, $2, $3, $4, 'PENDING', $5, $6, $7, $8, $9, $10)
 			RETURNING manifest_id
 		`, tenantID, m.LegalEntityID, string(domain.ScenarioLegalEvidence), m.RequestedBy,
-			m.SubjectType, m.SubjectID, m.Purpose, m.AccessExpiresAt).Scan(&manifestID); err != nil {
+			m.SubjectType, m.SubjectID, m.Purpose, m.AccessExpiresAt,
+			nullIfEmpty(m.IdempotencyKey), nullIfEmpty(m.RequestHash)).Scan(&manifestID); err != nil {
 			return err
 		}
 		for _, r := range records {
@@ -61,9 +114,16 @@ func (s *PgStore) CompleteLegalManifest(ctx context.Context, m *domain.EvidenceM
 		return insertManifestGeneratedEvent(ctx, tx, &final, corrID)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("evidence manifest store unavailable: %w", err)
+		return nil, err
 	}
 	return &final, nil
+}
+
+func nullIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 // ListLegalCandidates returns the GENERATED LEGAL_EVIDENCE manifests of one
