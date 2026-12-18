@@ -18,6 +18,12 @@ type Config struct {
 	AuthzServiceURL      string
 	EvidenceReqURL       string
 
+	// CorporateActionsURL (CORPORATE_ACTIONS_URL) is the base URL of corporate-actions-svc, the director and
+	// shareholder registers. Optional and unset by default: when empty, roster-sync answers NOT_CONFIGURED and
+	// caller-asserted rosters stay UNVERIFIED exactly as before. When set, roster-sync reads the registers and a
+	// failed read is recorded NOT_CHECKED (fail closed).
+	CorporateActionsURL string
+
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
 	// Disabled by default — AuthzServiceURL (plain HTTP) keeps being used
@@ -50,6 +56,7 @@ func Load() (*Config, error) {
 		KafkaEventsTopic:     getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.board-resolutions.events"),
 		AuthzServiceURL:      getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
 		EvidenceReqURL:       getEnvOrDefault("EVIDENCE_REQ_URL", "http://evidence-requirements-svc:8130"),
+		CorporateActionsURL:  strings.TrimSpace(os.Getenv("CORPORATE_ACTIONS_URL")),
 
 		AuthzMTLSEnabled:         getEnvOrDefault("AUTHZ_MTLS_ENABLED", "false") == "true",
 		AuthzMTLSURL:             getEnvOrDefault("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
@@ -77,6 +84,9 @@ func Load() (*Config, error) {
 		}
 		if strings.Contains(cfg.EvidenceReqURL, "localhost") {
 			problems = append(problems, "EVIDENCE_REQ_URL must be a real evidence-requirements-svc address")
+		}
+		if strings.Contains(cfg.CorporateActionsURL, "localhost") {
+			problems = append(problems, "CORPORATE_ACTIONS_URL must be a real corporate-actions-svc address")
 		}
 		if len(problems) > 0 {
 			return nil, fmt.Errorf("invalid production config: %s", strings.Join(problems, "; "))

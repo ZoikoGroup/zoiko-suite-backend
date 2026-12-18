@@ -24,6 +24,7 @@ import (
 	"zoiko.io/board-resolutions-svc/internal/idempotency"
 	"zoiko.io/board-resolutions-svc/internal/middleware"
 	"zoiko.io/board-resolutions-svc/internal/mtls"
+	"zoiko.io/board-resolutions-svc/internal/registerclient"
 	"zoiko.io/board-resolutions-svc/internal/store"
 	"zoiko.io/board-resolutions-svc/internal/telemetry"
 )
@@ -91,6 +92,14 @@ func main() {
 	evidenceReqClient := evidencereq.NewClient(cfg.EvidenceReqURL).WithLogger(logger)
 
 	h := handler.New(pgStore, publisher, authzClient, evidenceReqClient, logger)
+
+	// Optional: the director/shareholder registers. Unset leaves roster-sync answering NOT_CONFIGURED.
+	if cfg.CorporateActionsURL != "" {
+		h.WithRegister(registerclient.NewClient(cfg.CorporateActionsURL))
+		logger.Info("roster-sync enabled against corporate-actions-svc", zap.String("corporate_actions_url", cfg.CorporateActionsURL))
+	} else {
+		logger.Info("CORPORATE_ACTIONS_URL not set — roster-sync is NOT_CONFIGURED; asserted rosters stay UNVERIFIED")
+	}
 
 	r := chi.NewRouter()
 	r.Use(chimiddleware.RequestID)

@@ -27,6 +27,7 @@ var canonicalType = map[string]string{
 	"resolution.voting_opened":     "com.zoikosuite.legal.corporate-resolution.voting-opened",
 	"resolution.vote_cast":         "com.zoikosuite.legal.corporate-resolution.vote-cast",
 	"resolution.consent_recorded":  "com.zoikosuite.legal.corporate-resolution.consent-recorded",
+	"resolution.roster_synced":     "com.zoikosuite.legal.corporate-resolution.roster-synced",
 	"resolution.quorum_satisfied":  "com.zoikosuite.legal.corporate-resolution.quorum-satisfied",
 	"resolution.passed":            "com.zoikosuite.legal.corporate-resolution.adopted",
 	"resolution.failed":            "com.zoikosuite.legal.corporate-resolution.failed",

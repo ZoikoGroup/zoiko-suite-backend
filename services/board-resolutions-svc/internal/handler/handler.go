@@ -46,7 +46,9 @@ type Handler struct {
 	publisher   events.Publisher
 	authz       AuthZClient
 	evidenceReq EvidenceReqClient
-	logger      *zap.Logger
+	// register reads the voter population from the registers; nil when CORPORATE_ACTIONS_URL is unset.
+	register RegisterClient
+	logger   *zap.Logger
 }
 
 func New(st store.Store, pub events.Publisher, az AuthZClient, er EvidenceReqClient, logger *zap.Logger) *Handler {
@@ -190,6 +192,10 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, what string, err error) {
 		errors.Is(err, domain.ErrNotDecided), errors.Is(err, domain.ErrNotPassedForExecution),
 		errors.Is(err, domain.ErrMinutesAlreadyApproved), errors.Is(err, domain.ErrNotArchivable):
 		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrRosterSyncNotAllowed):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrRosterSnapshotNotFound), errors.Is(err, domain.ErrRosterSnapshotUnusable):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	case errors.Is(err, domain.ErrTextChanged):
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	case errors.Is(err, domain.ErrInvalidSupersession), errors.Is(err, domain.ErrTextUnchanged), errors.Is(err, domain.ErrReasonRequired):
@@ -236,6 +242,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{id}/votes", h.GetVoteLedger)
 		r.Get("/{id}/quorum", h.GetQuorumEvidence)
 		registerLifecycleRoutes(r, h)
+		registerRosterRoutes(r, h)
 	})
 }
 
@@ -515,7 +522,17 @@ func (h *Handler) OpenVoting(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, err := h.store.OpenVoting(ctx, id, req.VoterPrincipalIDs, req.QuorumThreshold, req.AsOf)
+	var res *domain.BoardResolution
+	if req.RosterSnapshotID != "" {
+		// A register-sourced roster: the voters and as-of come from the snapshot, never from the caller.
+		if len(req.VoterPrincipalIDs) > 0 || req.AsOf != "" {
+			writeError(w, http.StatusBadRequest, domain.ErrRosterInputConflict.Error())
+			return
+		}
+		res, err = h.store.OpenVotingFromSnapshot(ctx, id, req.RosterSnapshotID, req.QuorumThreshold)
+	} else {
+		res, err = h.store.OpenVoting(ctx, id, req.VoterPrincipalIDs, req.QuorumThreshold, req.AsOf)
+	}
 	if err != nil {
 		h.writeStoreErr(w, "failed to open voting", err)
 		return

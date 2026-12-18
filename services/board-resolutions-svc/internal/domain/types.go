@@ -166,6 +166,9 @@ type OpenVotingRequest struct {
 	QuorumThreshold   int      `json:"quorum_threshold"`
 	// AsOf is the date the voter population is entitled as of (YYYY-MM-DD); defaults to today.
 	AsOf string `json:"as_of,omitempty"`
+	// RosterSnapshotID freezes the roster from a REGISTER snapshot made by roster-sync instead of an asserted
+	// voter_principal_ids list (the two are mutually exclusive). The roster is then labelled REGISTER_SOURCED.
+	RosterSnapshotID string `json:"roster_snapshot_id,omitempty"`
 }
 
 type CastVoteRequest struct {

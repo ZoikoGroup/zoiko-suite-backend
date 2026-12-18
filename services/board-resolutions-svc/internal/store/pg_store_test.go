@@ -45,7 +45,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	_, filename, _, _ := runtime.Caller(0)
 	base := filepath.Dir(filename)
 
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS board_resolution_conflicts, board_resolution_vote_invalidations, board_resolution_text_versions, board_meeting_transitions, board_resolution_votes, board_resolution_voter_roster, board_resolutions, board_meetings CASCADE;`)
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS board_resolution_roster_snapshots, board_resolution_conflicts, board_resolution_vote_invalidations, board_resolution_text_versions, board_meeting_transitions, board_resolution_votes, board_resolution_voter_roster, board_resolutions, board_meetings CASCADE;`)
 
 	for _, name := range []string{
 		"000001_initial_schema.up.sql",
@@ -54,6 +54,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 		"000005_meeting_transitions.up.sql",
 		"000006_resolution_lifecycle.up.sql",
 		"000007_row_version.up.sql",
+		"000008_roster_snapshots.up.sql",
 	} {
 		sql, err := os.ReadFile(filepath.Join(base, "../../deployments/migrations", name))
 		if err != nil {

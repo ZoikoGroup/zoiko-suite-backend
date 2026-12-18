@@ -32,16 +32,16 @@ info:
     bump the resolution's `row_version`).
 
     Verification markers: this service never presents what it could not check as fact. It emits the documented string
-    values UNVERIFIED (the voter roster is asserted by the caller at open-voting, not sourced from a director or
-    shareholder register), NOT_CHECKED (minutes and execution documents are not checked against the document vault) and
-    NOT_EVALUATED (conflict/recusal rules are not held here). NOT_CONNECTED and NOT_CONFIGURED are part of the platform
-    marker vocabulary but this service does not currently emit them.
+    values UNVERIFIED (the voter roster is asserted by the caller at open-voting; it is REGISTER_SOURCED only when frozen from a roster-sync snapshot of the director and
+    shareholder registers, and even then the person-to-principal identity mapping stays UNVERIFIED), NOT_CHECKED (minutes, execution documents and a failed register read) and
+    NOT_EVALUATED (conflict/recusal rules are not held here), and NOT_CONFIGURED when roster-sync is called with no register
+    wired in (CORPORATE_ACTIONS_URL unset). NOT_CONNECTED is part of the platform marker vocabulary but is not emitted.
 
     Events (topic from KAFKA_EVENTS_TOPIC): meeting.created, meeting.started, meeting.adjourned, meeting.resumed,
     meeting.cancelled, meeting.completed, resolution.created, resolution.proposed, resolution.voting_opened,
     resolution.vote_cast, resolution.consent_recorded, resolution.quorum_satisfied, resolution.conflict_declared,
     resolution.text_amended, resolution.passed, resolution.failed, resolution.minutes_approved, resolution.executed,
-    resolution.superseded, resolution.archived. `resolution.executed` is authorization evidence only; the target action
+    resolution.superseded, resolution.archived, resolution.roster_synced. `resolution.executed` is authorization evidence only; the target action
     belongs to its owning domain.
 servers:
   - url: http://localhost:8122
@@ -292,7 +292,7 @@ paths:
       tags: [voting]
       operationId: openVoting
       summary: Freeze the voter roster and quorum threshold and open voting (PROPOSED -> OPEN)
-      description: The roster is asserted by the caller and stored with roster_verification UNVERIFIED.
+      description: The roster is either asserted by the caller (voter_principal_ids; stored with roster_verification UNVERIFIED) or frozen from a register snapshot made by roster-sync (roster_snapshot_id; stored REGISTER_SOURCED with the snapshot's as-of date and id). The two are mutually exclusive (400). A snapshot must be a successful register read (status REGISTER) of the resolution's own legal entity, no older than 24 hours; otherwise 422.
       x-required-action: RESOLUTION_OPEN_VOTING
       parameters: &resolutionWrite
         - {$ref: '#/components/parameters/Id'}
@@ -609,6 +609,82 @@ paths:
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '404': {$ref: '#/components/responses/NotFound'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/roster-sync:
+    post:
+      tags: [voting]
+      operationId: syncRoster
+      summary: Read the voter population from the director and shareholder registers and record it as a snapshot
+      description: |
+        Reads the entity's directors (corporate-actions-svc `GET /v1/board`) and/or holders of voting share classes
+        (`GET /v1/cap-table`) as of a date, with the caller's own identity forwarded so corporate-actions-svc makes its
+        own per-entity authorization decision. The result is appended to the resolution's roster snapshots with its
+        provenance (source REGISTER, fetched_at, source_hash, source_version, roster_hash). It does not change the
+        resolution: open-voting with `roster_snapshot_id` freezes the snapshot as the roster (REGISTER_SOURCED).
+
+        - `CORPORATE_ACTIONS_URL` unset: 200 `NOT_CONFIGURED`, nothing recorded; a roster asserted at open-voting stays UNVERIFIED.
+        - Register read: 201, snapshot status REGISTER, `resolution.roster_synced` emitted.
+        - Register unreachable, refused or its answer not understood: 503 `NOT_CHECKED`; the failed attempt is recorded with no
+          entries and can never open voting. Nothing is guessed.
+
+        Allowed while the resolution is DRAFT or PROPOSED (409 after voting opens). A register person_id / holder_id is used
+        as the voter principal id; `identity_mapping` is UNVERIFIED because no person-to-principal mapping exists.
+      x-required-action: RESOLUTION_ROSTER_SYNC
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationId'}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RosterSyncRequest'}
+      responses:
+        '200':
+          description: NOT_CONFIGURED, no register is wired in
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RosterSyncNotConfigured'}
+        '201':
+          description: Snapshot recorded (status REGISTER)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RosterSyncResult'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503':
+          description: The register or another dependency is unavailable. When the register failed, the body carries status NOT_CHECKED and the recorded failed snapshot.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - {$ref: '#/components/schemas/Error'}
+                  - {$ref: '#/components/schemas/RosterSyncResult'}
+  /v1/resolutions/{id}/roster-snapshots:
+    get:
+      tags: [voting]
+      operationId: listRosterSnapshots
+      summary: Every register roster snapshot attempt for the resolution, oldest first
+      x-required-action: RESOLUTION_ROSTER_SYNC
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: Snapshots
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [register, snapshots]
+                properties:
+                  register: {type: string, enum: [CONFIGURED, NOT_CONFIGURED]}
+                  snapshots: {type: array, items: {$ref: '#/components/schemas/RosterSnapshot'}}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /healthz:
     get:
       tags: [probes]
@@ -700,8 +776,8 @@ components:
       description: Optional optimistic-concurrency guard; see the service description. The X-Expected-Version header is equivalent.
     Marker:
       type: string
-      description: A verification marker. This service emits UNVERIFIED, NOT_CHECKED and NOT_EVALUATED; NOT_CONNECTED and NOT_CONFIGURED are reserved platform values it does not emit.
-      enum: [UNVERIFIED, NOT_CHECKED, NOT_CONNECTED, NOT_CONFIGURED, NOT_EVALUATED]
+      description: A verification marker. This service emits UNVERIFIED, NOT_CHECKED, NOT_EVALUATED, REGISTER_SOURCED (roster read from the registers) and NOT_CONFIGURED (roster-sync with no register wired in); NOT_CONNECTED is a reserved platform value it does not emit.
+      enum: [UNVERIFIED, NOT_CHECKED, NOT_CONNECTED, NOT_CONFIGURED, NOT_EVALUATED, REGISTER_SOURCED]
     MeetingStatus: {type: string, enum: [SCHEDULED, IN_PROGRESS, ADJOURNED, CANCELLED, COMPLETED]}
     ResolutionStatus: {type: string, enum: [DRAFT, PROPOSED, OPEN, PASSED, FAILED, EXECUTED, SUPERSEDED, ARCHIVED]}
     ResolutionCategory: {type: string, enum: [GOVERNANCE, FINANCIAL, OPERATIONAL, EXECUTIVE, STATUTORY]}
@@ -777,6 +853,7 @@ components:
         proposed_at: {type: string, format: date-time}
         roster_as_of: {type: string, format: date}
         roster_verification: {$ref: '#/components/schemas/Marker'}
+        roster_snapshot_id: {type: string, format: uuid, description: The register snapshot the frozen roster came from; absent for a caller-asserted roster}
         quorum_met_at: {type: string, format: date-time}
         minutes_vault_id: {type: string}
         minutes_digest: {type: string}
@@ -819,12 +896,65 @@ components:
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
         row_version: {type: integer, minimum: 1, description: Optimistic-concurrency counter, starts at 1, incremented on every update; distinct from lifecycle.text_version}
+    RosterSyncRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        include:
+          type: array
+          items: {type: string, enum: [DIRECTORS, VOTING_SHAREHOLDERS]}
+          description: Registers to read; defaults to [DIRECTORS]
+        as_of: {type: string, format: date, description: Date the population is read as of; defaults to today (UTC)}
+    RosterEntry:
+      type: object
+      required: [voter_id, capacity]
+      properties:
+        voter_id: {type: string, description: The register's person_id (director) or holder_id (shareholder), used as the voter principal id}
+        capacity: {type: string, enum: [DIRECTOR, SHAREHOLDER]}
+        source_ref: {type: string, description: The register row it came from (appointment_id or share_class_id)}
+        quantity: {type: integer, format: int64, description: Holding in a voting class (SHAREHOLDER only)}
+    RosterSnapshot:
+      type: object
+      description: One append-only attempt to read the voter population from the registers.
+      required: [snapshot_id, resolution_id, legal_entity_id, status, source, include, as_of, fetched_at, fetched_by, identity_mapping, entries]
+      properties:
+        snapshot_id: {type: string, format: uuid}
+        resolution_id: {type: string}
+        legal_entity_id: {type: string}
+        status: {type: string, enum: [REGISTER, NOT_CHECKED], description: REGISTER when the register answered; NOT_CHECKED when it could not be read or trusted (no entries, never usable to open voting)}
+        source: {type: string, enum: [REGISTER]}
+        include: {type: array, items: {type: string, enum: [DIRECTORS, VOTING_SHAREHOLDERS]}}
+        as_of: {type: string, format: date}
+        fetched_at: {type: string, format: date-time}
+        fetched_by: {type: string}
+        source_version: {type: string, description: The register's own version marker (ETag) when it sent one}
+        source_hash: {type: string, description: SHA-256 hex of the raw register responses}
+        roster_hash: {type: string, description: SHA-256 hex of the sorted entries}
+        identity_mapping: {type: string, enum: [UNVERIFIED], description: No person-to-principal mapping exists; the register id is used as the voter id}
+        failure_reason: {type: string, description: Why a NOT_CHECKED snapshot failed}
+        entries: {type: array, items: {$ref: '#/components/schemas/RosterEntry'}}
+    RosterSyncResult:
+      type: object
+      required: [status, snapshot]
+      properties:
+        status: {type: string, enum: [REGISTER, NOT_CHECKED]}
+        error: {type: string}
+        snapshot: {$ref: '#/components/schemas/RosterSnapshot'}
+    RosterSyncNotConfigured:
+      type: object
+      required: [status, resolution_id, roster_verification]
+      properties:
+        status: {type: string, enum: [NOT_CONFIGURED]}
+        resolution_id: {type: string}
+        roster_verification: {type: string, enum: [UNVERIFIED]}
+        message: {type: string}
     OpenVotingRequest:
       type: object
       additionalProperties: false
-      required: [voter_principal_ids, quorum_threshold]
+      required: [quorum_threshold]
       properties:
-        voter_principal_ids: {type: array, minItems: 1, items: {type: string}}
+        voter_principal_ids: {type: array, minItems: 1, items: {type: string}, description: Caller-asserted roster (UNVERIFIED). Required unless roster_snapshot_id is given}
+        roster_snapshot_id: {type: string, format: uuid, description: Freeze the roster from this REGISTER snapshot instead of voter_principal_ids/as_of}
         quorum_threshold: {type: integer, minimum: 1, description: At most the roster size}
         as_of: {type: string, format: date, description: Date the population is entitled as of; defaults to today}
         expected_version: {$ref: '#/components/schemas/ExpectedVersion'}

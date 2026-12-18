@@ -23,6 +23,7 @@ type stubStore struct {
 	resolutions map[string]*domain.BoardResolution
 	roster      map[string]map[string]bool
 	votes       map[string][]domain.CastVoteRecord
+	snapshots   map[string][]domain.RosterSnapshot
 
 	lastMeetingFilter    domain.MeetingFilter
 	lastResolutionFilter domain.ResolutionFilter

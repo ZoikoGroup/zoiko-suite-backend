@@ -402,7 +402,7 @@ func (s *PgStore) GetResolutionEvidence(ctx context.Context, id string) (*domain
 		VoteInvalidations: invalidations, Conflicts: conflicts, Quorum: quorum,
 		AuthorizationEvidenceOnly: true,
 		Verification: domain.EvidenceVerification{
-			VoterPopulation:   domain.MarkerUnverified,
+			VoterPopulation:   voterPopulationMarker(res.Lifecycle.RosterVerification),
 			ConflictRules:     domain.MarkerNotEvaluated,
 			MinutesDocument:   domain.MarkerNotChecked,
 			ExecutionDocument: domain.MarkerNotChecked,

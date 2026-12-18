@@ -64,6 +64,7 @@ type ResolutionLifecycle struct {
 	ProposedAt         *time.Time `json:"proposed_at,omitempty"`
 	RosterAsOf         *string    `json:"roster_as_of,omitempty"`
 	RosterVerification string     `json:"roster_verification,omitempty"`
+	RosterSnapshotID   *string    `json:"roster_snapshot_id,omitempty"`
 	QuorumMetAt        *time.Time `json:"quorum_met_at,omitempty"`
 	MinutesVaultID     *string    `json:"minutes_vault_id,omitempty"`
 	MinutesDigest      *string    `json:"minutes_digest,omitempty"`
@@ -206,7 +207,7 @@ type ResolutionEvidence struct {
 }
 
 type EvidenceVerification struct {
-	VoterPopulation   string `json:"voter_population"`   // UNVERIFIED: the roster is asserted by the caller
+	VoterPopulation   string `json:"voter_population"`   // UNVERIFIED (asserted by the caller) or REGISTER_SOURCED
 	ConflictRules     string `json:"conflict_rules"`     // NOT_EVALUATED: recusal rules are not held here
 	MinutesDocument   string `json:"minutes_document"`   // NOT_CHECKED against the document vault
 	ExecutionDocument string `json:"execution_document"` // NOT_CHECKED against the document vault

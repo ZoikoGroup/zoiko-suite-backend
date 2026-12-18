@@ -21,6 +21,7 @@ type Store interface {
 	ListMeetings(ctx context.Context, f domain.MeetingFilter) ([]domain.BoardMeeting, error)
 	MeetingTransitionStore
 	LifecycleStore
+	RosterStore
 
 	CreateResolution(ctx context.Context, r *domain.BoardResolution) error
 	GetResolution(ctx context.Context, id string) (*domain.BoardResolution, error)
@@ -74,7 +75,7 @@ const resolutionColumns = `resolution_id, meeting_id, tenant_id, legal_entity_id
 	       mode, COALESCE(content_digest,''), text_version, proposed_at, TO_CHAR(roster_as_of,'YYYY-MM-DD'), roster_verification,
 	       quorum_met_at, minutes_vault_id, minutes_digest, minutes_approved_by, minutes_approved_at,
 	       executed_by, executed_at, execution_vault_id, execution_reference, archived_by, archived_at, archive_reason,
-	       ` + effectiveDateColumns + `, created_by, created_at, updated_at, row_version`
+	       ` + effectiveDateColumns + `, created_by, created_at, updated_at, row_version, roster_snapshot_id::text`
 
 // mapPgError translates the Postgres failures that are really caller mistakes
 // into domain errors, so they stop arriving at the handler as a generic
@@ -417,6 +418,7 @@ func scanResolutionRow(row pgx.Row, r *domain.BoardResolution) error {
 		&lc.QuorumMetAt, &lc.MinutesVaultID, &lc.MinutesDigest, &lc.MinutesApprovedBy, &lc.MinutesApprovedAt,
 		&lc.ExecutedBy, &lc.ExecutedAt, &lc.ExecutionVaultID, &lc.ExecutionReference, &lc.ArchivedBy, &lc.ArchivedAt, &lc.ArchiveReason,
 		&r.EffectiveFrom, &r.EffectiveTo, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt, &r.RowVersion,
+		&lc.RosterSnapshotID,
 	)
 	if err != nil {
 		return err
@@ -489,7 +491,18 @@ func (s *PgStore) OpenVoting(ctx context.Context, id string, voterPrincipalIDs [
 	if quorumThreshold < 1 || quorumThreshold > len(voterPrincipalIDs) {
 		return nil, domain.ErrInvalidQuorumThreshold
 	}
+	return s.openVoting(ctx, id, voterPrincipalIDs, quorumThreshold, asOf, "")
+}
 
+// OpenVotingFromSnapshot is OpenVoting with the roster taken from a REGISTER roster snapshot instead of the caller.
+// The snapshot is read inside the same transaction and row lock as the status transition, and must be a successful
+// register read of this resolution's own legal entity no older than domain.MaxRosterSnapshotAge. The resolution is
+// then labelled REGISTER_SOURCED with the snapshot's as-of date and id.
+func (s *PgStore) OpenVotingFromSnapshot(ctx context.Context, id, snapshotID string, quorumThreshold int) (*domain.BoardResolution, error) {
+	return s.openVoting(ctx, id, nil, quorumThreshold, "", snapshotID)
+}
+
+func (s *PgStore) openVoting(ctx context.Context, id string, voterPrincipalIDs []string, quorumThreshold int, asOf, snapshotID string) (*domain.BoardResolution, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -512,6 +525,26 @@ func (s *PgStore) OpenVoting(ctx context.Context, id string, voterPrincipalIDs [
 	}
 
 	now := time.Now().UTC()
+	verification := domain.MarkerUnverified
+	if snapshotID != "" {
+		snap, err := getRosterSnapshotTx(ctx, tx, id, tenantID, snapshotID)
+		if err != nil {
+			return nil, err
+		}
+		if snap.Status != domain.RosterStatusRegister || snap.LegalEntityID != r.LegalEntityID ||
+			now.Sub(snap.FetchedAt) > domain.MaxRosterSnapshotAge {
+			return nil, domain.ErrRosterSnapshotUnusable
+		}
+		voterPrincipalIDs = snap.VoterIDs()
+		asOf = snap.AsOf
+		verification = domain.MarkerRegisterSourced
+	}
+	if len(voterPrincipalIDs) == 0 {
+		return nil, domain.ErrEmptyRoster
+	}
+	if quorumThreshold < 1 || quorumThreshold > len(voterPrincipalIDs) {
+		return nil, domain.ErrInvalidQuorumThreshold
+	}
 	if asOf == "" {
 		asOf = now.Format("2006-01-02")
 	}
@@ -540,15 +573,19 @@ func (s *PgStore) OpenVoting(ctx context.Context, id string, voterPrincipalIDs [
 	_, err = tx.Exec(ctx, `
 		UPDATE board_resolutions
 		SET status=$1, quorum_threshold=$2, voting_opened_at=$3, updated_at=$4,
-		    roster_as_of=$7, roster_verification=$8
+		    roster_as_of=$7, roster_verification=$8, roster_snapshot_id=$9::uuid
 		WHERE resolution_id=$5 AND tenant_id=$6`,
-		string(r.Status), quorumThreshold, r.VotingOpenedAt, r.UpdatedAt, id, tenantID, asOf, domain.MarkerUnverified,
+		string(r.Status), quorumThreshold, r.VotingOpenedAt, r.UpdatedAt, id, tenantID, asOf, verification,
+		nullableText(snapshotID),
 	)
 	if err != nil {
 		return nil, mapPgError(err)
 	}
 	r.Lifecycle.RosterAsOf = &asOf
-	r.Lifecycle.RosterVerification = domain.MarkerUnverified
+	r.Lifecycle.RosterVerification = verification
+	if snapshotID != "" {
+		r.Lifecycle.RosterSnapshotID = &snapshotID
+	}
 
 	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
 		return nil, err
