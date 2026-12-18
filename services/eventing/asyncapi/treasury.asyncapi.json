@@ -13,11 +13,17 @@
         "metadata-amended": {
           "$ref": "#/components/messages/bank-account.metadata-amended"
         },
+        "operational-use-changed": {
+          "$ref": "#/components/messages/bank-account.operational-use-changed"
+        },
         "ownership-verified": {
           "$ref": "#/components/messages/bank-account.ownership-verified"
         },
         "reactivated": {
           "$ref": "#/components/messages/bank-account.reactivated"
+        },
+        "sensitive-read": {
+          "$ref": "#/components/messages/bank-account.sensitive-read"
         },
         "suspended": {
           "$ref": "#/components/messages/bank-account.suspended"
@@ -70,6 +76,15 @@
         "created": {
           "$ref": "#/components/messages/treasury-transfer.created"
         },
+        "intercompany-paired": {
+          "$ref": "#/components/messages/treasury-transfer.intercompany-paired"
+        },
+        "ledger-posted": {
+          "$ref": "#/components/messages/treasury-transfer.ledger-posted"
+        },
+        "rejected": {
+          "$ref": "#/components/messages/treasury-transfer.rejected"
+        },
         "returned": {
           "$ref": "#/components/messages/treasury-transfer.returned"
         },
@@ -120,6 +135,18 @@
         "x-zoiko-event-type": "com.zoikosuite.treasury.bank-account.metadata-amended",
         "x-zoiko-origin": "extension"
       },
+      "bank-account.operational-use-changed": {
+        "contentType": "application/json",
+        "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.treasury.bank-account.operational-use-changed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Bank Account: operational-use-changed.",
+        "title": "bank-account operational-use-changed",
+        "x-zoiko-event-type": "com.zoikosuite.treasury.bank-account.operational-use-changed",
+        "x-zoiko-origin": "extension"
+      },
       "bank-account.ownership-verified": {
         "contentType": "application/json",
         "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -142,6 +169,18 @@
         "summary": "Bank Account: reactivated.",
         "title": "bank-account reactivated",
         "x-zoiko-event-type": "com.zoikosuite.treasury.bank-account.reactivated",
+        "x-zoiko-origin": "extension"
+      },
+      "bank-account.sensitive-read": {
+        "contentType": "application/json",
+        "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.treasury.bank-account.sensitive-read",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Bank Account: sensitive-read.",
+        "title": "bank-account sensitive-read",
+        "x-zoiko-event-type": "com.zoikosuite.treasury.bank-account.sensitive-read",
         "x-zoiko-origin": "extension"
       },
       "bank-account.suspended": {
@@ -286,6 +325,42 @@
         "summary": "Treasury Transfer: created.",
         "title": "treasury-transfer created",
         "x-zoiko-event-type": "com.zoikosuite.treasury.treasury-transfer.created",
+        "x-zoiko-origin": "extension"
+      },
+      "treasury-transfer.intercompany-paired": {
+        "contentType": "application/json",
+        "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.treasury.treasury-transfer.intercompany-paired",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Treasury Transfer: intercompany-paired.",
+        "title": "treasury-transfer intercompany-paired",
+        "x-zoiko-event-type": "com.zoikosuite.treasury.treasury-transfer.intercompany-paired",
+        "x-zoiko-origin": "extension"
+      },
+      "treasury-transfer.ledger-posted": {
+        "contentType": "application/json",
+        "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.treasury.treasury-transfer.ledger-posted",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Treasury Transfer: ledger-posted.",
+        "title": "treasury-transfer ledger-posted",
+        "x-zoiko-event-type": "com.zoikosuite.treasury.treasury-transfer.ledger-posted",
+        "x-zoiko-origin": "extension"
+      },
+      "treasury-transfer.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.treasury.treasury-transfer.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Treasury Transfer: rejected.",
+        "title": "treasury-transfer rejected",
+        "x-zoiko-event-type": "com.zoikosuite.treasury.treasury-transfer.rejected",
         "x-zoiko-origin": "extension"
       },
       "treasury-transfer.returned": {
@@ -462,10 +537,16 @@
           "$ref": "#/channels/bank-account/messages/metadata-amended"
         },
         {
+          "$ref": "#/channels/bank-account/messages/operational-use-changed"
+        },
+        {
           "$ref": "#/channels/bank-account/messages/ownership-verified"
         },
         {
           "$ref": "#/channels/bank-account/messages/reactivated"
+        },
+        {
+          "$ref": "#/channels/bank-account/messages/sensitive-read"
         },
         {
           "$ref": "#/channels/bank-account/messages/suspended"
@@ -532,6 +613,15 @@
         },
         {
           "$ref": "#/channels/treasury-transfer/messages/created"
+        },
+        {
+          "$ref": "#/channels/treasury-transfer/messages/intercompany-paired"
+        },
+        {
+          "$ref": "#/channels/treasury-transfer/messages/ledger-posted"
+        },
+        {
+          "$ref": "#/channels/treasury-transfer/messages/rejected"
         },
         {
           "$ref": "#/channels/treasury-transfer/messages/returned"

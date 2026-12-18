@@ -148,6 +148,46 @@ func (s *PgStore) enqueuePeriodEvent(ctx context.Context, tx pgx.Tx, fact, legac
 	return nil
 }
 
+// enqueueAccrualEvent writes one ACC-07 accrual fact (tracker PC-03a, §23 "ACC-07 | AccrualCreated;
+// AccrualApproved; AccrualRecognitionDue; AccrualRecognized; AccrualReversed") to the outbox inside tx, the
+// transaction that made it true: com.zoikosuite.accounting.accrual-schedule.<fact>, aggregate the schedule. The
+// caller's correlation id comes from the context (svcmiddleware.WithCorrelationID). No legacy type: these events are
+// new, so no consumer filters on an older name. AccrualRecognitionDue has no event: nothing in this service marks a
+// period due (recognition is run by the caller), the same reading A12 took for ACC-09's AllocationDue.
+func (s *PgStore) enqueueAccrualEvent(ctx context.Context, tx pgx.Tx, fact, tenantID, legalEntityID, scheduleID, actorID string, data map[string]any) error {
+	env, err := envelope.New(envelope.Spec{
+		Type:            "com.zoikosuite.accounting.accrual-schedule." + fact,
+		Service:         "financial-close-svc",
+		SchemaVersion:   "1.0.0",
+		OccurredAt:      time.Now().UTC(),
+		TenantID:        tenantID,
+		LegalEntityID:   legalEntityID,
+		AggregateType:   "accrual-schedule",
+		AggregateID:     scheduleID,
+		CorrelationID:   svcmiddleware.CorrelationIDFromContext(ctx),
+		ActorID:         actorID,
+		ResidencyRegion: s.eventRegion,
+		Classification:  envelope.Confidential,
+		Data:            data,
+	})
+	if err != nil {
+		return fmt.Errorf("build accrual-schedule.%s event: %w", fact, err)
+	}
+	if err := outbox.Enqueue(ctx, tx, env); err != nil {
+		return fmt.Errorf("enqueue accrual-schedule.%s event: %w", fact, err)
+	}
+	return nil
+}
+
+// accrualScheduleFacts reads, inside tx, what every accrual event names about its schedule: the legal entity, the
+// exact total (NUMERIC text, never through a float) and the currency.
+func accrualScheduleFacts(ctx context.Context, tx pgx.Tx, tenantID, scheduleID string) (legalEntityID, totalAmount, currency string, err error) {
+	err = tx.QueryRow(ctx, `
+		SELECT legal_entity_id, total_amount::text, COALESCE(currency_code, '')
+		  FROM accrual_schedules WHERE tenant_id = $1 AND schedule_id = $2`, tenantID, scheduleID).Scan(&legalEntityID, &totalAmount, &currency)
+	return legalEntityID, totalAmount, currency, err
+}
+
 // CreateFiscalPeriod inserts a fiscal period header in OPEN status.
 //
 // Idempotent on the existing (tenant_id, legal_entity_id, period_name)
@@ -1018,10 +1058,30 @@ func (s *PgStore) CreateAccrualSchedule(ctx context.Context, sch *domain.Accrual
 			`, sch.ScheduleID, svcmiddleware.TenantFromContext(ctx), sch.LegalEntityID, sch.Description, sch.PolicyVersion,
 				sch.TotalAmount, sch.StartFiscalPeriod, sch.PeriodCount, sch.DebitAccountCode,
 				sch.CreditAccountCode, sch.Status, sch.CreatedAt, sch.CreatedByPrincipalID, sch.CurrencyCode)
-			if err == nil {
-				sch.Version = 1 // the row was just inserted at version 1 (migration 000032)
+			if err != nil {
+				return err
 			}
-			return err
+			sch.Version = 1 // the row was just inserted at version 1 (migration 000032)
+			tenantID := svcmiddleware.TenantFromContext(ctx)
+			legalEntityID, total, currency, err := accrualScheduleFacts(ctx, tx, tenantID, sch.ScheduleID)
+			if err != nil {
+				return err
+			}
+			return s.enqueueAccrualEvent(ctx, tx, "created", tenantID, legalEntityID, sch.ScheduleID, sch.CreatedByPrincipalID, map[string]any{
+				"schedule_id":             sch.ScheduleID,
+				"legal_entity_id":         legalEntityID,
+				"description":             sch.Description,
+				"policy_version":          sch.PolicyVersion,
+				"total_amount":            total,
+				"currency_code":           currency,
+				"start_fiscal_period":     sch.StartFiscalPeriod,
+				"period_count":            sch.PeriodCount,
+				"debit_account_code":      sch.DebitAccountCode,
+				"credit_account_code":     sch.CreditAccountCode,
+				"status":                  sch.Status,
+				"created_by_principal_id": sch.CreatedByPrincipalID,
+				"created_at":              sch.CreatedAt,
+			})
 		},
 		func(tx pgx.Tx, id string) error {
 			existing, err := scanAccrualSchedule(tx.QueryRow(ctx, `SELECT `+accrualScheduleColumns+` FROM accrual_schedules WHERE tenant_id = $2 AND schedule_id = $1`, id, tenantOf(ctx)))
@@ -1170,8 +1230,23 @@ func (s *PgStore) SubmitAccrualSchedule(ctx context.Context, sch *domain.Accrual
 func (s *PgStore) ApproveAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, principalID, idempotencyKey, requestHash string, at time.Time) (replay bool, err error) {
 	return s.transitionWithClaim(ctx, idempotencyKey, CommandApproveAccrual, requestHash, targetAccrualSchedule, sch.ScheduleID,
 		func(tx pgx.Tx) error {
-			return s.transitionAccrualStatusTx(ctx, tx, sch.ScheduleID, domain.AccrualStatusPendingApproval, domain.AccrualStatusApproved,
-				`, approved_at = $4, approved_by_principal_id = $5`, at, principalID)
+			if err := s.transitionAccrualStatusTx(ctx, tx, sch.ScheduleID, domain.AccrualStatusPendingApproval, domain.AccrualStatusApproved,
+				`, approved_at = $4, approved_by_principal_id = $5`, at, principalID); err != nil {
+				return err
+			}
+			tenantID := svcmiddleware.TenantFromContext(ctx)
+			legalEntityID, total, currency, err := accrualScheduleFacts(ctx, tx, tenantID, sch.ScheduleID)
+			if err != nil {
+				return err
+			}
+			return s.enqueueAccrualEvent(ctx, tx, "approved", tenantID, legalEntityID, sch.ScheduleID, principalID, map[string]any{
+				"schedule_id":              sch.ScheduleID,
+				"legal_entity_id":          legalEntityID,
+				"total_amount":             total,
+				"currency_code":            currency,
+				"approved_by_principal_id": principalID,
+				"approved_at":              at,
+			})
 		},
 		func(tx pgx.Tx, id string) error { return loadAccrualSchedule(ctx, tx, sch, id) })
 }
@@ -1310,7 +1385,27 @@ func (s *PgStore) CreateRecognitionInstance(ctx context.Context, inst *domain.Re
 			return nil
 		}
 		created = true
-		return nil
+		// Only a recognition this call recorded is a new fact; a replayed period above publishes nothing.
+		legalEntityID, _, currency, err := accrualScheduleFacts(ctx, tx, tenantID, inst.ScheduleID)
+		if err != nil {
+			return err
+		}
+		var amount string
+		if err := tx.QueryRow(ctx, `SELECT recognized_amount::text FROM accrual_recognition_instances WHERE tenant_id = $1 AND recognition_instance_id = $2`,
+			tenantID, inst.RecognitionInstanceID).Scan(&amount); err != nil {
+			return err
+		}
+		return s.enqueueAccrualEvent(ctx, tx, "recognized", tenantID, legalEntityID, inst.ScheduleID, inst.RecognizedByPrincipalID, map[string]any{
+			"recognition_instance_id":    inst.RecognitionInstanceID,
+			"schedule_id":                inst.ScheduleID,
+			"legal_entity_id":            legalEntityID,
+			"fiscal_period":              inst.FiscalPeriod,
+			"recognized_amount":          amount,
+			"currency_code":              currency,
+			"journal_id":                 inst.JournalID,
+			"recognized_at":              inst.RecognizedAt,
+			"recognized_by_principal_id": inst.RecognizedByPrincipalID,
+		})
 	})
 	if err != nil {
 		return false, err
@@ -1415,7 +1510,30 @@ func (s *PgStore) CreateRecognitionReversal(ctx context.Context, rev *domain.Rec
 			return nil
 		}
 		created = true
-		return nil
+		// Only a reversal this call recorded is a new fact; a replayed one above publishes nothing.
+		legalEntityID, _, currency, err := accrualScheduleFacts(ctx, tx, tenantID, rev.ScheduleID)
+		if err != nil {
+			return err
+		}
+		var period, amount string
+		if err := tx.QueryRow(ctx, `
+			SELECT fiscal_period, recognized_amount::text FROM accrual_recognition_instances
+			 WHERE tenant_id = $1 AND recognition_instance_id = $2`, tenantID, rev.RecognitionInstanceID).Scan(&period, &amount); err != nil {
+			return err
+		}
+		return s.enqueueAccrualEvent(ctx, tx, "reversed", tenantID, legalEntityID, rev.ScheduleID, rev.ReversedByPrincipalID, map[string]any{
+			"recognition_reversal_id":  rev.RecognitionReversalID,
+			"recognition_instance_id":  rev.RecognitionInstanceID,
+			"schedule_id":              rev.ScheduleID,
+			"legal_entity_id":          legalEntityID,
+			"fiscal_period":            period,
+			"reversed_amount":          amount,
+			"currency_code":            currency,
+			"reversing_journal_id":     rev.ReversingJournalID,
+			"reason":                   rev.Reason,
+			"reversed_at":              rev.ReversedAt,
+			"reversed_by_principal_id": rev.ReversedByPrincipalID,
+		})
 	})
 	if err != nil {
 		return false, err

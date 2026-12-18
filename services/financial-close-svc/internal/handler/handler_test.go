@@ -45,6 +45,8 @@ type stubStore struct {
 	strictTransitions bool
 	// preparerErr fails both preparer lookups, as a database outage does.
 	preparerErr error
+	// correlations records the correlation id each accrual write received in its context (tracker PC-03a).
+	correlations []string
 
 	controlRuns         []domain.SubledgerControlRun
 	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
@@ -693,7 +695,8 @@ func (s *stubStore) CertifyControlRun(_ context.Context, controlRunID, certifica
 	return &cp, nil
 }
 
-func (s *stubStore) CreateAccrualSchedule(_ context.Context, sch *domain.AccrualSchedule, key, hash string) (bool, error) {
+func (s *stubStore) CreateAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, key, hash string) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createAccrualErr != nil {
 		return false, s.createAccrualErr
 	}
@@ -845,7 +848,8 @@ func (s *stubStore) AmendAccrualSchedule(ctx context.Context, sch *domain.Accrua
 	return false, nil
 }
 
-func (s *stubStore) CreateRecognitionInstance(_ context.Context, inst *domain.RecognitionInstance) (bool, error) {
+func (s *stubStore) CreateRecognitionInstance(ctx context.Context, inst *domain.RecognitionInstance) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createRecognitionErr != nil {
 		return false, s.createRecognitionErr
 	}
@@ -886,7 +890,8 @@ func (s *stubStore) GetRecognitionReversalByInstance(_ context.Context, recognit
 	return s.reversals[recognitionInstanceID], nil
 }
 
-func (s *stubStore) CreateRecognitionReversal(_ context.Context, rev *domain.RecognitionReversal) (bool, error) {
+func (s *stubStore) CreateRecognitionReversal(ctx context.Context, rev *domain.RecognitionReversal) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createReversalErr != nil {
 		return false, s.createReversalErr
 	}

@@ -29,6 +29,23 @@
         }
       }
     },
+    "accrual-schedule": {
+      "address": "zoikosuite.accounting.accrual-schedule.v1",
+      "messages": {
+        "approved": {
+          "$ref": "#/components/messages/accrual-schedule.approved"
+        },
+        "created": {
+          "$ref": "#/components/messages/accrual-schedule.created"
+        },
+        "recognized": {
+          "$ref": "#/components/messages/accrual-schedule.recognized"
+        },
+        "reversed": {
+          "$ref": "#/components/messages/accrual-schedule.reversed"
+        }
+      }
+    },
     "allocation": {
       "address": "zoikosuite.accounting.allocation.v1",
       "messages": {
@@ -509,6 +526,54 @@
         "title": "accounting-event rejected",
         "x-zoiko-event-type": "com.zoikosuite.accounting.accounting-event.rejected",
         "x-zoiko-origin": "spec"
+      },
+      "accrual-schedule.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.accrual-schedule.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Accrual Schedule: approved.",
+        "title": "accrual-schedule approved",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.accrual-schedule.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "accrual-schedule.created": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.accrual-schedule.created",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Accrual Schedule: created.",
+        "title": "accrual-schedule created",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.accrual-schedule.created",
+        "x-zoiko-origin": "extension"
+      },
+      "accrual-schedule.recognized": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.accrual-schedule.recognized",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Accrual Schedule: recognized.",
+        "title": "accrual-schedule recognized",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.accrual-schedule.recognized",
+        "x-zoiko-origin": "extension"
+      },
+      "accrual-schedule.reversed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.accrual-schedule.reversed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Accrual Schedule: reversed.",
+        "title": "accrual-schedule reversed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.accrual-schedule.reversed",
+        "x-zoiko-origin": "extension"
       },
       "allocation-run.posted": {
         "contentType": "application/json",
@@ -1952,6 +2017,28 @@
         }
       ],
       "summary": "Publish accounting-event facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.accrual-schedule": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/accrual-schedule"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/accrual-schedule/messages/approved"
+        },
+        {
+          "$ref": "#/channels/accrual-schedule/messages/created"
+        },
+        {
+          "$ref": "#/channels/accrual-schedule/messages/recognized"
+        },
+        {
+          "$ref": "#/channels/accrual-schedule/messages/reversed"
+        }
+      ],
+      "summary": "Publish accrual-schedule facts after the authoritative commit (transactional outbox)."
     },
     "publish.allocation": {
       "action": "send",

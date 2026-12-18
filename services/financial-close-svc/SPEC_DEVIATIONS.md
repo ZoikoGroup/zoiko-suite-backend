@@ -659,6 +659,20 @@ note). Still open: ACC-06's ControlCertified (ACC-06's ControlExceptionRaised
 equivalent, `subledger-control-exception`, was already emitted before this
 pass), and every ACC-17/ACC-18 event listed above.
 
+*Update 2026-12-18 (tracker PC-03a, B33):* the "still open" list above is out
+of date. ACC-06's ControlCertified and ControlFailed are emitted
+(`accounting.period.control-certified` / `.control-failed`), and so are the
+reopen requested/rejected and reperform-grant events (two of them,
+`period.reopen-rejected` and `financial-snapshot.integrity-failed`, have no
+JSON schema yet: tracker PC-03c). ACC-07 now emits
+AccrualCreated, AccrualApproved, AccrualRecognized and AccrualReversed (B33).
+Still open, by capability (tracker PC-03b onward): ACC-06
+AccountingControlRunStarted and ControlReperformed; ACC-08 recognition-schedule
+events; ACC-09 AllocationRuleActivated, AllocationRunCalculated and
+AllocationRunFailed; ACC-10 RevaluationCalculated, RevaluationApproved and
+RevaluationReversed; ACC-16 FinancialSnapshotCreated, Sealed and Certified;
+every ACC-17 and ACC-18 event.
+
 Evidence: `internal/store/posted_events_integration_test.go` (real-Postgres:
 one `allocation-run.posted` / `fx-revaluation-run.posted` outbox row per
 posted run, keyed by the run's own aggregate_id).
@@ -1511,3 +1525,31 @@ currency, and the platform has nothing to backfill it from.
   the same command succeeds once the store is back) and recovery (a close refused for independence never calls the
   accounting kernel, so it cannot leave the ledger sealed for a period still open here; moving the check after the seal
   fails this test).
+
+- **B33. ACC-07 accrual schedules publish their lifecycle as events (tracker PC-03a).** The spec's ACC-07 row lists
+  "AccrualCreated; AccrualApproved; AccrualRecognitionDue; AccrualRecognized; AccrualReversed". The service now writes
+  four of them to the transactional outbox, in the same transaction as the state change, as
+  `com.zoikosuite.accounting.accrual-schedule.{created,approved,recognized,reversed}` (aggregate `accrual-schedule`, the
+  schedule id as aggregate id). Decisions:
+  1. **No AccrualRecognitionDue.** This v1 has no "due" state: a recognition is created and posted in one command, as for
+     allocation and FX runs (A12). Emitting "due" with nothing behind it would be a fact that never happened.
+  2. **One event per fact, never per call.** A replayed create, approve, recognition or reversal returns the stored row
+     and writes no event; concurrent recognitions of the same (schedule, period) publish once. If the event cannot be
+     written, the state change rolls back with it.
+  3. **Exact money.** Amounts are read back from Postgres as NUMERIC text (`900.10`), never formatted from a float, and
+     the schemas carry them as decimal strings.
+  4. **Who and why.** `actor_id` is the principal who made the change (creator, approver, recogniser, reverser);
+     `legal_entity_id` comes from the schedule row. The correlation id is the caller's `X-Correlation-ID` (trimmed); with
+     none, recognition falls back to `<schedule>:<period>` and reversal to its own business key, so a retry carries the
+     same id. It travels in the request context (`middleware.WithCorrelationID`).
+  5. **Amend and cancel publish nothing.** The spec's ACC-07 row names no event for them; left for a later pass if a
+     consumer needs them.
+  No consumer subscribes yet; the catalogue lists the four types with consumers "Not yet declared".
+
+  Tests: `internal/store/pc03a_accrual_events_integration_test.go` (real Postgres: each fact once across replays, envelope
+  correlation/actor/legal entity and exact amounts, no "submitted" or "due" event, nothing visible to another tenant;
+  eight concurrent recognitions publish once; a refused outbox insert leaves no recognition behind and the retry
+  succeeds), `internal/handler/pc03a_correlation_test.go` (caller id trimmed and passed on; business-key fallback). Every
+  outbox row is checked against its JSON schema by the store suite's contract verification. Mutation checks: 10 of 10
+  caught (no created/approved/reversed event, a replay that publishes, rounded amount, wrong legal entity, dropped
+  correlation, wrong actor, caller id ignored, no fallback).

@@ -2294,7 +2294,7 @@ func (h *Handler) CreateAccrual(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:            time.Now().UTC(),
 		CreatedByPrincipalID: principalID,
 	}
-	replay, err := h.store.CreateAccrualSchedule(r.Context(), sch, idempotencyKey, requestFingerprint(req))
+	replay, err := h.store.CreateAccrualSchedule(correlated(r, ""), sch, idempotencyKey, requestFingerprint(req))
 	if err != nil {
 		if writeClaimErr(w, err) {
 			return
@@ -2421,7 +2421,7 @@ func (h *Handler) ApproveAccrual(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	requestHash := requestFingerprint(struct{ ScheduleID string }{id})
-	if _, err := h.store.ApproveAccrualSchedule(r.Context(), sch, principalID, idempotencyKey, requestHash, now); err != nil {
+	if _, err := h.store.ApproveAccrualSchedule(correlated(r, ""), sch, principalID, idempotencyKey, requestHash, now); err != nil {
 		h.writeAccrualStoreErr(w, err)
 		return
 	}
@@ -2615,7 +2615,7 @@ func (h *Handler) RunAccrualRecognition(w http.ResponseWriter, r *http.Request) 
 		RecognizedAt:            time.Now().UTC(),
 		RecognizedByPrincipalID: principalID,
 	}
-	created, err := h.store.CreateRecognitionInstance(r.Context(), inst)
+	created, err := h.store.CreateRecognitionInstance(correlated(r, correlationID), inst)
 	if err != nil {
 		h.log.Error("accrual recognized on the ledger but the evidence row could not be recorded",
 			zap.String("schedule_id", id), zap.String("journal_id", journalID), zap.Error(err))
@@ -2776,7 +2776,7 @@ func (h *Handler) ReverseAccrualRecognition(w http.ResponseWriter, r *http.Reque
 		ReversedAt:            time.Now().UTC(),
 		ReversedByPrincipalID: principalID,
 	}
-	created, err := h.store.CreateRecognitionReversal(r.Context(), rev)
+	created, err := h.store.CreateRecognitionReversal(correlated(r, reverseCorrelationID), rev)
 	if err != nil {
 		h.log.Error("accrual recognition reversed on the ledger but the evidence row could not be recorded",
 			zap.String("schedule_id", id), zap.String("reversing_journal_id", reversingJournalID), zap.Error(err))
@@ -6002,6 +6002,17 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, err error, notFoundCode s
 		h.log.Error("store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 	}
+}
+
+// correlated is the request's context carrying its correlation id for the events the store writes with a change
+// (tracker PC-03): the caller's X-Correlation-ID, or fallback (the business key the command already uses) when the
+// caller sent none.
+func correlated(r *http.Request, fallback string) context.Context {
+	id := strings.TrimSpace(r.Header.Get("X-Correlation-ID"))
+	if id == "" {
+		id = fallback
+	}
+	return svcmiddleware.WithCorrelationID(r.Context(), id)
 }
 
 // requireTenant reads the caller's verified tenant scope from X-Tenant-Id, set
