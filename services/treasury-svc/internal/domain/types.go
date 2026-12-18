@@ -325,12 +325,25 @@ type SetThresholdRequest struct {
 
 // CashPositionResponse output model.
 type CashPositionResponse struct {
-	BankAccountID    string    `json:"bank_account_id"`
-	AccountName      string    `json:"account_name"`
-	CurrencyCode     string    `json:"currency_code"`
-	LedgerBalance    Decimal   `json:"ledger_balance"`
-	AvailableBalance Decimal   `json:"available_balance"`
-	AsOfTimestamp    time.Time `json:"as_of_timestamp"`
+	BankAccountID    string  `json:"bank_account_id"`
+	AccountName      string  `json:"account_name"`
+	CurrencyCode     string  `json:"currency_code"`
+	LedgerBalance    Decimal `json:"ledger_balance"`
+	AvailableBalance Decimal `json:"available_balance"`
+
+	// AsOfTimestamp is null on a MISSING row (TR-19c): the account has no
+	// balance, so there is no as-of time to show. Its amounts are null too
+	// (an empty Decimal), never 0.
+	AsOfTimestamp *time.Time `json:"as_of_timestamp"`
+
+	// BalanceStatus, IsStale and StalenessThresholdSeconds (TR-19c) are the
+	// row's freshness verdict: CURRENT, STALE (older than
+	// BankBalanceStalenessThreshold, still shown) or MISSING (an ACTIVE
+	// account with no balance). IsStale is true for STALE and MISSING, the
+	// same meaning as ComponentFreshness.IsStale.
+	BalanceStatus             string `json:"balance_status"`
+	IsStale                   bool   `json:"is_stale"`
+	StalenessThresholdSeconds int    `json:"staleness_threshold_seconds"`
 }
 
 // EffectiveCashResponse output model.

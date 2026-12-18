@@ -332,7 +332,7 @@ listed below; **Missing** = no route.
   *Forecasts closed in TR-19b (2026-12-18, B32):* `GetForecasts` still left
   a missing balance out silently and used a balance of any age as current.
   It now uses the same composition and flags both. `/positions` (per
-  account) is still open as TR-19c.
+  account) was closed in TR-19c (2026-12-18, B33).
 - **A12. Freshness and drill-down reads had no permission check — closed in
   this pass (29baaaaf).** They required a principal but no
   `CheckAllowed`. Any principal in the tenant could read any legal entity's
@@ -1696,15 +1696,56 @@ These BNK-10 rules are met and verified in the code:
     effective cash. Suspended, pending, other-currency and other-entity
     accounts count neither in the sum nor as missing. A stored amount that
     is not a decimal is refused (500). The response only adds fields.
-  - **Still open (TR-19c).** GET `/positions` lists balances per account
-    with their own as-of time, but leaves out an account with no balance and
-    gives no stale verdict.
+  - **Closed by TR-19c (B33).** GET `/positions` left out an account with
+    no balance and gave no stale verdict.
 
   Tests: `internal/handler/tr19b_forecast_freshness_test.go` (fresh, the
   oldest as-of, a missing balance, no balance at all, both sides of 24h, one
   stale among fresh, only ACTIVE accounts of the entity and currency, the
   horizons start from the balances present, the live cash-flow component,
   no accounts, read and list failures, a corrupt amount).
+  Mutation checks: 13 of 13 caught.
+- **B33. The per-account cash list names stale and missing balances
+  (TR-19c, 2026-12-18).** GET `/positions` lists each account's latest
+  balance for a legal entity (all currencies).
+  - **Before:** an ACTIVE account with no balance was simply absent, so the
+    list (and any total a caller made from it) looked complete when it was
+    not. A balance of any age showed only its own as-of time, with no
+    verdict. BNK-08: the view "cannot hide stale/partial sources", and a
+    dashboard shows "stale/partial accounts". An entity with no rows got
+    `null`, not `[]`.
+  - **Now:** every row has `balance_status` (`CURRENT`, `STALE` or
+    `MISSING`), `is_stale` (true for STALE and MISSING, the meaning
+    `components[].is_stale` has elsewhere) and
+    `staleness_threshold_seconds`. An ACTIVE account with no balance is
+    listed as `MISSING`, with `ledger_balance`, `available_balance` and
+    `as_of_timestamp` null, never 0. A balance older than
+    `BankBalanceStalenessThreshold` (24h) is `STALE` and still shown. No
+    rows is `[]`.
+  - **One rule.** `domain.BankBalanceStale` is the age rule for one
+    balance; `CashPositionStale` (cash position, effective cash, forecasts)
+    now uses it too, so the views cannot drift apart. A balance exactly at
+    24h is current. An as-of time in the future (a bank clock ahead of
+    ours) is not stale: the rule judges age only.
+  - **Which accounts.** Only an ACTIVE account is expected to report a
+    balance, so only it can be `MISSING`. A draft, pending, suspended or
+    closed account without a balance is not listed, as before; one with a
+    balance is listed with its verdict (a closed account's last balance is
+    usually `STALE`).
+  - **Compatibility.** Fields are only added, and the list stays a bare
+    array. `as_of_timestamp` is null on a MISSING row only. The one known
+    consumer, the frontend's `listCashPositions`
+    (`zoiko-suite-frontend-platform/lib/api/finance.ts`), sums
+    `available_balance` across rows; a null adds as 0 there, so its total
+    is unchanged, but it should now say the total is partial when a row is
+    MISSING or STALE. Its comment ("accounts with no recorded balance are
+    omitted") is out of date.
+
+  Tests: `internal/domain/tr19c_position_freshness_test.go` (the age rule
+  at, and a nanosecond past, the threshold; zero and future as-of; the
+  verdict for every account status), `internal/handler/tr19c_positions_freshness_test.go`
+  (fresh, both sides of 24h, a missing ACTIVE account with null amounts,
+  non-ACTIVE accounts, another entity, `[]`, both store failures).
   Mutation checks: 13 of 13 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)

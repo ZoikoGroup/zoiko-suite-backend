@@ -48,7 +48,7 @@ func CashPositionStale(staleAtCalculation bool, lines []CashPositionAccountLine,
 		return true
 	}
 	oldest, ok := OldestBankBalanceAsOf(lines)
-	return ok && now.Sub(oldest) > BankBalanceStalenessThreshold
+	return ok && BankBalanceStale(oldest, now)
 }
 
 // CanPublishCashPosition additionally requires !HasStaleComponent at the

@@ -479,18 +479,37 @@ func (h *Handler) GetCashPositions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var out []domain.CashPositionResponse
+	// Each row carries its freshness verdict (TR-19c). An ACTIVE account
+	// with no balance is listed as MISSING, with null amounts, instead of
+	// being left out; a balance past BankBalanceStalenessThreshold is
+	// STALE. Before, a missing account was simply absent and an old
+	// balance looked current. An entity with no rows gets [], not null.
+	now := time.Now()
+	out := make([]domain.CashPositionResponse, 0, len(accts))
 	for _, acct := range accts {
-		if bal := balances[acct.BankAccountID]; bal != nil {
-			out = append(out, domain.CashPositionResponse{
-				BankAccountID:    acct.BankAccountID,
-				AccountName:      acct.AccountName,
-				CurrencyCode:     acct.CurrencyCode,
-				LedgerBalance:    bal.LedgerBalance,
-				AvailableBalance: bal.AvailableBalance,
-				AsOfTimestamp:    bal.AsOfTimestamp,
-			})
+		bal := balances[acct.BankAccountID]
+		status, listed := domain.PositionBalanceStatus(acct.AccountStatus, bal, now)
+		if !listed {
+			continue
 		}
+		row := domain.CashPositionResponse{
+			BankAccountID:             acct.BankAccountID,
+			AccountName:               acct.AccountName,
+			CurrencyCode:              acct.CurrencyCode,
+			BalanceStatus:             status,
+			IsStale:                   status != domain.PositionBalanceCurrent,
+			StalenessThresholdSeconds: int(domain.BankBalanceStalenessThreshold.Seconds()),
+		}
+		if bal != nil {
+			asOf := bal.AsOfTimestamp
+			row.LedgerBalance = bal.LedgerBalance
+			row.AvailableBalance = bal.AvailableBalance
+			row.AsOfTimestamp = &asOf
+		} else {
+			h.log.Warn("positions: active account has no bank balance — listed as missing",
+				zap.String("legal_entity_id", legalEntityID), zap.String("bank_account_id", acct.BankAccountID))
+		}
+		out = append(out, row)
 	}
 
 	writeJSON(w, http.StatusOK, out)
