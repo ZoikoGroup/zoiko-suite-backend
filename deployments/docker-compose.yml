@@ -1595,6 +1595,9 @@ services:
       # linked to it (fail closed: unset refuses every link).
       POLICY_SERVICE_URL: "${OBLIGATIONS_POLICY_SERVICE_URL:-http://policy-svc:8085}"
       KAFKA_CALENDAR_TOPIC: "zoiko.jurisdiction.events"
+      # LEG-12 register feed: register events feed the obligation calendar.
+      # Unset disables the feed (the service logs a warning).
+      KAFKA_REGISTER_TOPICS: "${OBLIGATIONS_REGISTER_TOPICS:-zoiko.filing-tracker.events,zoiko.contract.events,zoiko.corporate-actions.events}"
       CLOCK_SWEEP_INTERVAL_SECONDS: "${OBLIGATIONS_CLOCK_SWEEP_INTERVAL_SECONDS:-60}"
       SERVICE_PRINCIPAL_ID: "svc-obligations"
       # Identity gate (X5 / X-R3): the signed envelope is verified when sent
@@ -4577,6 +4580,12 @@ services:
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       JURISDICTION_RULES_URL: "http://jurisdiction-rules-svc:8082"
       GOVERNANCE_LOG_URL: "http://governance-svc:8083"
+      # Template-linked contracts read clause-template-svc (CLAUSE_TEMPLATE_URL
+      # unset leaves that integration off).
+      CLAUSE_TEMPLATE_URL: "http://clause-template-svc:8120"
+      # What blocks closing a legal matter: deadlines, holds, workstreams or
+      # none (holds always block). Code default is deadlines,holds.
+      LEGAL_MATTER_CLOSE_BLOCKERS: "${LEGAL_MATTER_CLOSE_BLOCKERS:-deadlines,holds}"
       # Activation verifies its governance decision over mTLS (D2-2.F07) as
       # this service's own principal, which holds GOVERNANCE_DECISION_READ.
       GOVERNANCE_LOG_MTLS_URL: "${CONTRACT_LIFECYCLE_DECISION_LOG_MTLS_URL:-https://governance-decision-log-svc:8450}"
@@ -4657,6 +4666,12 @@ services:
       KAFKA_EVENTS_TOPIC: "zoiko.obligation-tracking.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       JURISDICTION_RULES_URL: "http://jurisdiction-rules-svc:8082"
+      # Contract-sourced obligations are confirmed against contract-lifecycle-svc.
+      CONTRACT_LIFECYCLE_URL: "http://contract-lifecycle-svc:8119"
+      # OBLIGATION_REQUIRE_EVIDENCE=true makes completion demand evidence;
+      # OBLIGATION_DUE_SWEEP_INTERVAL is a Go duration ("0" disables the sweep).
+      OBLIGATION_REQUIRE_EVIDENCE: "${OBLIGATION_REQUIRE_EVIDENCE:-false}"
+      OBLIGATION_DUE_SWEEP_INTERVAL: "${OBLIGATION_DUE_SWEEP_INTERVAL:-1h}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -4692,6 +4707,9 @@ services:
       # and the value here named jurisdiction-rules-svc on :8081 — which is
       # tenant-entity-registry-svc's port. jurisdiction-rules-svc is :8082.
       EVIDENCE_REQ_URL: "http://evidence-requirements-svc:8130"
+      # Roster sync: directors/voters are read from corporate-actions-svc's
+      # registers; unset leaves rosters UNVERIFIED (NOT_CONFIGURED).
+      CORPORATE_ACTIONS_URL: "http://corporate-actions-svc:8123"
     depends_on:
       postgres:
         condition: service_healthy
@@ -4727,6 +4745,11 @@ services:
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
       JURISDICTION_RULES_URL: "http://jurisdiction-rules-svc:8082"
       EVIDENCE_REQ_URL: "http://evidence-requirements-svc:8130"
+      BOARD_RESOLUTIONS_URL: "http://board-resolutions-svc:8122"
+      # Corporate-record / register-evidence checks (document and retention
+      # lookups); unset leaves those checks unconfigured.
+      DOCUMENT_VAULT_URL: "http://document-vault-svc:8094"
+      RETENTION_REGISTRY_URL: "http://retention-registry-svc:8148"
     depends_on:
       postgres:
         condition: service_healthy
@@ -6690,6 +6713,8 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.esignature.integration.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # Completed envelopes are linked back to their contract.
+      CONTRACT_LIFECYCLE_URL: "http://contract-lifecycle-svc:8119"
     depends_on:
       postgres:
         condition: service_healthy
@@ -6821,7 +6846,8 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.filing-tracker.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
-      JURISDICTION_RULES_URL: "http://authorization-svc:8089"
+      # Was authorization-svc:8089 (wrong service); jurisdiction-rules-svc is :8082.
+      JURISDICTION_RULES_URL: "http://jurisdiction-rules-svc:8082"
     depends_on:
       postgres:
         condition: service_healthy

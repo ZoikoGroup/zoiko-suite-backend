@@ -32,6 +32,9 @@ spec:
           env:
             - name: PORT
               value: "8148"
+            # Required at startup (the service refuses to start without it).
+            - name: EVENT_RESIDENCY_REGION
+              value: "local"
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -42,7 +45,10 @@ spec:
             - name: KAFKA_EVENTS_TOPIC
               value: "zoiko.esignature.integration.events"
             - name: AUTHZ_SERVICE_URL
-              value: "http://authorization-svc.zoiko-governance:8081"
+              # authorization-svc listens on 8089 (manifest 11); this said 8081.
+              value: "http://authorization-svc.zoiko-governance:8089"
+            # CONTRACT_LIFECYCLE_URL intentionally absent: no contract-lifecycle-svc
+            # manifest exists; unset means contract approval is recorded unchecked.
           livenessProbe:
             httpGet:
               path: /healthz

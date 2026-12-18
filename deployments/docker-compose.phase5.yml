@@ -112,6 +112,8 @@ services:
       KAFKA_EVENTS_TOPIC: "zoiko.contract.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:80"
       JURISDICTION_RULES_URL: "http://authorization-svc:80"
+      CLAUSE_TEMPLATE_URL: "http://clause-template-svc:8120"
+      LEGAL_MATTER_CLOSE_BLOCKERS: "${LEGAL_MATTER_CLOSE_BLOCKERS:-deadlines,holds}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -172,6 +174,9 @@ services:
       KAFKA_EVENTS_TOPIC: "zoiko.obligation-tracking.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:80"
       JURISDICTION_RULES_URL: "http://authorization-svc:80"
+      CONTRACT_LIFECYCLE_URL: "http://contract-lifecycle-svc:8119"
+      OBLIGATION_REQUIRE_EVIDENCE: "${OBLIGATION_REQUIRE_EVIDENCE:-false}"
+      OBLIGATION_DUE_SWEEP_INTERVAL: "${OBLIGATION_DUE_SWEEP_INTERVAL:-1h}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -202,6 +207,7 @@ services:
       KAFKA_EVENTS_TOPIC: "zoiko.board-resolutions.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:80"
       JURISDICTION_RULES_URL: "http://authorization-svc:80"
+      CORPORATE_ACTIONS_URL: "http://corporate-actions-svc:8123"
     depends_on:
       postgres:
         condition: service_healthy
@@ -232,6 +238,7 @@ services:
       KAFKA_EVENTS_TOPIC: "zoiko.corporate-actions.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:80"
       JURISDICTION_RULES_URL: "http://authorization-svc:80"
+      BOARD_RESOLUTIONS_URL: "http://board-resolutions-svc:8122"
     depends_on:
       postgres:
         condition: service_healthy
@@ -479,8 +486,10 @@ services:
       DATABASE_URL: "postgres://zoiko_app:zoiko_app_password@postgres:5432/filing_tracker?sslmode=disable"
       KAFKA_BROKERS: "kafka:9092"
       KAFKA_EVENTS_TOPIC: "zoiko.filing-tracker.events"
-      AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
-      JURISDICTION_RULES_URL: "http://authorization-svc:8089"
+      # The phase-5 authorization-svc is an nginx stub listening on :80 in the
+      # network (8089 is only its published host port), as for the siblings above.
+      AUTHZ_SERVICE_URL: "http://authorization-svc:80"
+      JURISDICTION_RULES_URL: "http://authorization-svc:80"
     depends_on:
       postgres:
         condition: service_healthy
