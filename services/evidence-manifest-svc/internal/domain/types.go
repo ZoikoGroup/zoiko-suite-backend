@@ -89,6 +89,13 @@ type EvidenceManifest struct {
 	FailureReason  *string        `json:"failure_reason,omitempty"`
 	RequestedAt    time.Time      `json:"requested_at"`
 	GeneratedAt    *time.Time     `json:"generated_at,omitempty"`
+
+	// Legal evidence manifest kind (scenario_type LEGAL_EVIDENCE) only; nil/absent
+	// for every other manifest. Immutable once set (migration 000009).
+	SubjectType     *string    `json:"subject_type,omitempty"`
+	SubjectID       *string    `json:"subject_id,omitempty"`
+	Purpose         *string    `json:"purpose,omitempty"`
+	AccessExpiresAt *time.Time `json:"access_expires_at,omitempty"`
 }
 
 // SourceType identifies which source service a ManifestRecord came from.

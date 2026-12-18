@@ -64,6 +64,12 @@ type ManifestGeneratedEvent struct {
 	ScenarioType   string    `json:"scenario_type"`
 	ChecksumSHA256 string    `json:"checksum_sha256"`
 	GeneratedAt    time.Time `json:"generated_at"`
+
+	// Set only for scenario_type LEGAL_EVIDENCE manifests.
+	SubjectType     string     `json:"subject_type,omitempty"`
+	SubjectID       string     `json:"subject_id,omitempty"`
+	Purpose         string     `json:"purpose,omitempty"`
+	AccessExpiresAt *time.Time `json:"access_expires_at,omitempty"`
 }
 
 // PublishOutbox sends a pre-serialized outbox event payload to Kafka with
