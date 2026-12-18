@@ -104,12 +104,16 @@ func TestTR17_ExposureIsReproducible(t *testing.T) {
 // calculated from it is stale (so it cannot be published).
 func TestTR17_AMissingOrStaleBalanceMakesTheExposureStale(t *testing.T) {
 	for name, setup := range map[string]func(*mockStore){
-		"stale balance":   func(s *mockStore) {},
-		"missing balance": func(s *mockStore) { delete(s.cashBalances, "eur-2") },
+		"stale balance":        func(s *mockStore) {},
+		"missing balance":      func(s *mockStore) { delete(s.cashBalances, "eur-2") },
+		"future-dated balance": func(s *mockStore) {},
 	} {
 		age := time.Hour
-		if name == "stale balance" {
+		switch name {
+		case "stale balance":
 			age = domain.BankBalanceStalenessThreshold + time.Hour
+		case "future-dated balance": // ZS-TR-CTO-001 T7: never fresh
+			age = -time.Hour
 		}
 		s := tr17Store(t, age)
 		setup(s)

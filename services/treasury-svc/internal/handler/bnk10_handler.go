@@ -277,7 +277,9 @@ func fxBalancesStale(refs []domain.FXBankBalanceRef, missing []string, now time.
 		return true
 	}
 	for _, b := range refs {
-		if now.Sub(b.AsOfTimestamp) > domain.BankBalanceStalenessThreshold {
+		// The same rule as every other treasury view (ZS-TR-CTO-001
+		// T1/T7): aged to the threshold, or dated after now.
+		if domain.BankBalanceStale(b.AsOfTimestamp, now) {
 			return true
 		}
 	}

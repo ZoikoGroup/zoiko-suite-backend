@@ -39,16 +39,22 @@ func OldestBankBalanceAsOf(lines []CashPositionAccountLine) (oldest time.Time, o
 // CashPositionStale is "stale is derived from source freshness, not
 // operator choice", evaluated at now rather than frozen at calculation:
 // true when the calculation itself found a stale or missing bank balance,
-// or when the oldest bank balance it composed has since aged past
-// BankBalanceStalenessThreshold. A snapshot calculated and published from
-// fresh balances therefore becomes stale as those balances age, instead of
-// being served as current indefinitely.
+// or when any bank balance it composed is not current at now
+// (BankBalanceStale: aged to BankBalanceStalenessThreshold, or dated after
+// now). A snapshot calculated and published from fresh balances therefore
+// becomes stale as those balances age, instead of being served as current
+// indefinitely. Every balance is judged, not only the oldest: a balance
+// dated in the future is never the oldest.
 func CashPositionStale(staleAtCalculation bool, lines []CashPositionAccountLine, now time.Time) bool {
 	if staleAtCalculation {
 		return true
 	}
-	oldest, ok := OldestBankBalanceAsOf(lines)
-	return ok && BankBalanceStale(oldest, now)
+	for _, l := range lines {
+		if BankBalanceStale(l.AsOfTimestamp, now) {
+			return true
+		}
+	}
+	return false
 }
 
 // CanPublishCashPosition additionally requires !HasStaleComponent at the

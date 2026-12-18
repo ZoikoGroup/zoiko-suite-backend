@@ -109,7 +109,9 @@ the 24-hour value only as an interim restrictive guard.
 
 **Build status (2026-12-17).** The interim 24-hour guard is kept. Equality at expiry now blocks, and age is measured
 with the database clock at the moment of the check (B19). The policy store, source classes and delivery deadlines are
-not built; they wait on ratification.
+not built; they wait on ratification. *2026-12-18 (treasury B34):* the read views (cash position, effective cash,
+forecasts, the per-account list, FX exposure) now use the same rule as transfers, so a balance exactly at the cap is no
+longer shown as current there either.
 
 Decision: ____________  Decided by: ____________  Date: ______
 
@@ -282,6 +284,9 @@ grants that depended on them invalidated.
 
 **Build status (2026-12-17).** The treasury refusal is built (B19): any balance dated after the database clock refuses
 the transfer, with no fallback. The BNK-03 quarantine and the audit of existing records are not built.
+*2026-12-18 (treasury B34):* the read views no longer show a future-dated balance as current either: it marks the cash
+position, effective cash, forecast and FX exposure stale (so none can be published), and the per-account list labels it
+`UNCERTAIN`.
 
 Decision: ____________  Decided by: ____________  Date: ______
 

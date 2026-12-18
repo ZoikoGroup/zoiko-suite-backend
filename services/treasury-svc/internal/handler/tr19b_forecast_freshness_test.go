@@ -310,3 +310,16 @@ func TestTR19b_CorruptStoredAmountIsRefused(t *testing.T) {
 		t.Fatalf("want 500 invalid_amount, got %d %s", rr.Code, rr.Body.String())
 	}
 }
+
+// A future-dated balance among fresh ones is not the oldest, and still
+// makes the starting cash not current (ZS-TR-CTO-001 T7).
+func TestTR19b_FutureDatedBalanceMakesTheFigureStale(t *testing.T) {
+	s := newMockStore()
+	now := time.Now().UTC()
+	tr19bAccount(s, "acct-1", "ent-123", "USD", domain.BankAccountActive)
+	tr19bAccount(s, "acct-2", "ent-123", "USD", domain.BankAccountActive)
+	tr19bBalance(s, "acct-1", "100", now.Add(-time.Hour))
+	tr19bBalance(s, "acct-2", "50", now.Add(time.Hour))
+	_, f := tr19bGet(t, s, nil)
+	tr19bWantStale(t, f, true)
+}

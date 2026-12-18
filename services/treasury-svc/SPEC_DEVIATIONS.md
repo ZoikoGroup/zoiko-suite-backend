@@ -1724,9 +1724,10 @@ These BNK-10 rules are met and verified in the code:
     rows is `[]`.
   - **One rule.** `domain.BankBalanceStale` is the age rule for one
     balance; `CashPositionStale` (cash position, effective cash, forecasts)
-    now uses it too, so the views cannot drift apart. A balance exactly at
-    24h is current. An as-of time in the future (a bank clock ahead of
-    ours) is not stale: the rule judges age only.
+    now uses it too, so the views cannot drift apart. *Corrected in B34:*
+    as first committed it called a balance exactly at 24h, or dated in the
+    future, current. That contradicted the CTO directive and B19; it is now
+    the directive's rule, and a future-dated row is `UNCERTAIN`.
   - **Which accounts.** Only an ACTIVE account is expected to report a
     balance, so only it can be `MISSING`. A draft, pending, suspended or
     closed account without a balance is not listed, as before; one with a
@@ -1746,7 +1747,40 @@ These BNK-10 rules are met and verified in the code:
   verdict for every account status), `internal/handler/tr19c_positions_freshness_test.go`
   (fresh, both sides of 24h, a missing ACTIVE account with null amounts,
   non-ACTIVE accounts, another entity, `[]`, both store failures).
-  Mutation checks: 13 of 13 caught.
+  Mutation checks: 13 of 13 caught. Verified end to end in Docker: the real
+  image against freshly migrated Postgres as `zoiko_app` (RLS), with fresh,
+  stale, missing, suspended, closed and other-tenant accounts.
+- **B34. Every treasury view uses the CTO directive's freshness rule
+  (TR-19d, 2026-12-18).** ZS-TR-CTO-001 (owner ratification pending) says a
+  balance is eligible "only while as_of ≤ now < as_of + cap; equality at
+  expiry blocks" (T1), and "never authorize on a future observation"; a
+  balance dated in the future is "pending validation, not fresh/eligible"
+  (T7). B19 built that rule for transfers
+  (`domain.BalanceEligibleForCommitment`), but the read views kept their
+  own: `CashPositionStale`, TR-17's `fxBalancesStale` and TR-19c's
+  `BankBalanceStale` called a balance current at exactly 24h, and current
+  when dated in the future. `CashPositionStale` also judged only the
+  oldest balance, and a future-dated balance is never the oldest.
+  - **Effect before:** a cash position, effective cash, forecast or FX
+    exposure that included a future-dated balance was shown as current,
+    and a cash position or FX exposure built from it could be published as
+    authoritative. Transfers were refused on the same balance (B19), so
+    the views and the commitment disagreed.
+  - **Now:** `BankBalanceStale` is `BalanceEligibleForCommitment(...) !=
+    nil`, the single rule. `CashPositionStale` judges every balance, and
+    `fxBalancesStale` uses the same rule. The per-account list labels a
+    future-dated balance `UNCERTAIN` (still shown, `is_stale` true).
+  - **Not done here (BNK-03).** The 120-second ingestion quarantine, the
+    alert, and the audit of existing future-dated records are BNK-03 work
+    (T7), still open.
+
+  Tests: `internal/domain/tr19c_position_freshness_test.go` (a nanosecond
+  either side of the cap, exactly at it, a nanosecond and an hour in the
+  future, every balance judged), the future-dated cases in
+  `tr19c_positions_freshness_test.go`, `tr19b_forecast_freshness_test.go`
+  and `tr17_fx_population_test.go` (an FX snapshot from a future-dated
+  balance is stale, so it cannot be published). Mutation checks: 5 of 5
+  caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

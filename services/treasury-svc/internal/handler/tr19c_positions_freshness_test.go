@@ -211,3 +211,17 @@ func TestTR19c_StoreFailuresFailClosed(t *testing.T) {
 		})
 	}
 }
+
+// A balance dated in the future is never current (ZS-TR-CTO-001 T7): it is
+// listed, labelled UNCERTAIN.
+func TestTR19c_FutureDatedBalanceIsUncertain(t *testing.T) {
+	s := newMockStore()
+	tr19bAccount(s, "acct-1", "ent-123", "USD", domain.BankAccountActive)
+	tr19bBalance(s, "acct-1", "100", time.Now().UTC().Add(time.Hour))
+	_, rows := tr19cGet(t, s)
+	row := tr19cRow(t, rows, "acct-1")
+	tr19cWant(t, row, "UNCERTAIN", true)
+	if row["available_balance"] != float64(100) {
+		t.Fatalf("available_balance %v, want 100 (shown, labelled)", row["available_balance"])
+	}
+}
