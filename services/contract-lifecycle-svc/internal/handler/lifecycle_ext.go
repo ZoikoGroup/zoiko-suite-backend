@@ -59,6 +59,7 @@ func registerLifecycleExt(r chi.Router, h *Handler) {
 	r.Get("/{id}/reviews", h.GetReviewRequirements)
 	r.Post("/{id}/reviews", h.RequestReview)
 	r.Post("/{id}/reviews/{review_id}/decide", h.DecideReview)
+	r.Get("/{id}/reference-checks", h.ListReferenceChecks)
 	r.Get("/{id}/clauses", h.ListClauseLinks)
 	r.Post("/{id}/clauses", h.LinkClause)
 	r.Post("/{id}/clauses/{link_id}/remove", h.RemoveClauseLink)
@@ -469,7 +470,8 @@ func (h *Handler) ListClauseLinks(w http.ResponseWriter, r *http.Request) {
 		h.extErr(w, "failed to list clause links", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"clauses": ls, "total": len(ls)})
+	writeJSON(w, http.StatusOK, map[string]any{"clauses": ls, "total": len(ls),
+		"high_risk_clause_count": domain.HighRiskClauseCount(ls), "deviating_clause_count": domain.DeviatingClauseCount(ls)})
 }
 
 func (h *Handler) LinkClause(w http.ResponseWriter, r *http.Request) {

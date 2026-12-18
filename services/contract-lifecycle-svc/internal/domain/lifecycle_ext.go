@@ -353,11 +353,21 @@ type ContractClause struct {
 	RemovedAt      *time.Time `json:"removed_at,omitempty"`
 	RemovedBy      *string    `json:"removed_by,omitempty"`
 	RemovalReason  *string    `json:"removal_reason,omitempty"`
+	// ContractVersion is the version of the contract the clause was linked at.
+	ContractVersion *int `json:"contract_version,omitempty"`
+	// Deviation says this use of the clause departs from the standard clause text (caller-stated).
+	Deviation bool `json:"deviation"`
+	// RiskLevel is clause-template-svc's risk_classification for the clause (LOW, MEDIUM, HIGH, CRITICAL), copied
+	// read-only. It is present only when RiskCheck is VERIFIED; NOT_CHECKED says why in RiskCheckReason.
+	RiskLevel       *string `json:"risk_level,omitempty"`
+	RiskCheck       string  `json:"risk_check"`
+	RiskCheckReason *string `json:"risk_check_reason,omitempty"`
 }
 
 type LinkClauseRequest struct {
-	ClauseID string `json:"clause_id"`
-	Position int    `json:"position,omitempty"`
+	ClauseID  string `json:"clause_id"`
+	Position  int    `json:"position,omitempty"`
+	Deviation bool   `json:"deviation,omitempty"`
 }
 
 func (r *LinkClauseRequest) Validate() error {
@@ -377,6 +387,9 @@ type ClauseSnapshot struct {
 	Version  *int
 	Status   *string
 	TextHash *string
+	// Risk is the clause's risk_classification as clause-template-svc stated it; nil when not read.
+	Risk       *string
+	RiskReason string // why Risk is nil
 }
 
 var ErrPolicyRetired = errors.New("review policy is already retired")
@@ -387,3 +400,64 @@ type ClauseUsage struct {
 	ContractTitle  string `json:"contract_title"`
 	ContractStatus string `json:"contract_status"`
 }
+
+// HighRiskClauseCount counts the live links whose clause was verified HIGH or CRITICAL risk. A link that is
+// NOT_CHECKED is not counted: its risk is unknown, not low.
+func HighRiskClauseCount(links []ContractClause) int {
+	n := 0
+	for _, l := range links {
+		if l.RemovedAt == nil && l.RiskLevel != nil && (*l.RiskLevel == "HIGH" || *l.RiskLevel == "CRITICAL") {
+			n++
+		}
+	}
+	return n
+}
+
+// DeviatingClauseCount counts the live links flagged as deviating from the standard clause.
+func DeviatingClauseCount(links []ContractClause) int {
+	n := 0
+	for _, l := range links {
+		if l.RemovedAt == nil && l.Deviation {
+			n++
+		}
+	}
+	return n
+}
+
+// ---- reference checks ----
+
+// Reference kinds a contract carries and that are checked against the service that owns them.
+const (
+	RefTemplate      = "TEMPLATE"
+	RefDocumentVault = "DOCUMENT_VAULT"
+	RefJurisdiction  = "JURISDICTION"
+)
+
+// Reference check outcomes. NOT_CHECKED always carries a reason; it is never VERIFIED by default.
+const (
+	RefVerified   = "VERIFIED"
+	RefMismatch   = "MISMATCH"
+	RefNotChecked = "NOT_CHECKED"
+)
+
+// ErrReferenceMismatch: a referenced template, vault document or jurisdiction was found not to be what the
+// contract says it is (not found, retired, or a hash that differs). The write is refused with 422.
+var ErrReferenceMismatch = errors.New("a reference on the contract does not match the service that owns it")
+
+// ReferenceCheck is what one reference was found to be.
+type ReferenceCheck struct {
+	CheckID    string    `json:"check_id,omitempty"`
+	ContractID string    `json:"contract_id,omitempty"`
+	Kind       string    `json:"kind"`
+	Value      string    `json:"value"`
+	Status     string    `json:"status"`
+	Reason     string    `json:"reason,omitempty"`
+	CheckedBy  string    `json:"checked_by,omitempty"`
+	CheckedAt  time.Time `json:"checked_at,omitempty"`
+}
+
+// ReferenceMismatch is the refusal for one or more MISMATCH checks.
+type ReferenceMismatch struct{ Checks []ReferenceCheck }
+
+func (e *ReferenceMismatch) Error() string { return ErrReferenceMismatch.Error() }
+func (e *ReferenceMismatch) Unwrap() error { return ErrReferenceMismatch }

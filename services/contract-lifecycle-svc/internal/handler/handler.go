@@ -12,6 +12,7 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/authz"
 	"zoiko.io/contract-lifecycle-svc/internal/clauses"
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/evidencemanifest"
 	"zoiko.io/contract-lifecycle-svc/internal/governancelog"
 	"zoiko.io/contract-lifecycle-svc/internal/jurisdictions"
 	"zoiko.io/contract-lifecycle-svc/internal/middleware"
@@ -74,6 +75,13 @@ type Handler struct {
 	ext store.LifecycleExtStore
 	// clauses answers clause checks when a contract is linked to a clause; nil leaves links NOT_CHECKED.
 	clauses clauses.Checker
+	// manifest answers the sealed-evidence-manifest gate checks (T49 contract execution, T50 matter archive); nil
+	// means NOT_CONFIGURED. The required flags make the check block instead of only report.
+	manifest                 evidencemanifest.Checker
+	manifestRequiredContract bool
+	manifestRequiredMatter   bool
+	// refs verify template_id, document_vault_id and jurisdiction against the services that own them.
+	refs *referenceVerifiers
 }
 
 // New creates a new Handler. Events are not published from here: each store
@@ -161,6 +169,16 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// References are checked against the services that own them: a template or jurisdiction that service says does
+	// not exist is refused; one it cannot answer for is recorded NOT_CHECKED.
+	refChecks := []*domain.ReferenceCheck{
+		h.checkTemplateRef(r.Context(), principalID, req.TemplateID),
+		h.checkJurisdictionRef(r.Context(), principalID, req.Jurisdiction),
+	}
+	if refuseMismatch(w, refChecks) {
+		return
+	}
+
 	c := &domain.Contract{
 		TenantID:         tenantID,
 		LegalEntityID:    req.LegalEntityID,
@@ -185,6 +203,7 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 		h.writeLifecycleErr(w, "failed to create contract", err)
 		return
 	}
+	h.recordReferenceChecks(r.Context(), c, refChecks, auditOf(r, principalID))
 
 	writeJSON(w, http.StatusCreated, c)
 }
@@ -199,6 +218,7 @@ func (h *Handler) GetContract(w http.ResponseWriter, r *http.Request) {
 		h.writeLifecycleErr(w, "failed to get contract", err)
 		return
 	}
+	h.attachReferenceChecks(r.Context(), c)
 	writeJSON(w, http.StatusOK, c)
 }
 
@@ -233,6 +253,8 @@ func (h *Handler) UpdateContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Only a reference this request changes is checked again.
+	var refChecks []*domain.ReferenceCheck
 	if req.Title != "" {
 		existing.Title = req.Title
 	}
@@ -258,9 +280,11 @@ func (h *Handler) UpdateContract(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		existing.Jurisdiction = j
+		refChecks = append(refChecks, h.checkJurisdictionRef(r.Context(), principalID, j))
 	}
 	if req.TemplateID != "" {
 		existing.TemplateID = req.TemplateID
+		refChecks = append(refChecks, h.checkTemplateRef(r.Context(), principalID, req.TemplateID))
 	}
 	if req.AutoRenew != nil {
 		existing.AutoRenew = *req.AutoRenew
@@ -273,10 +297,14 @@ func (h *Handler) UpdateContract(w http.ResponseWriter, r *http.Request) {
 		existing.RenewalNoticeDays = req.RenewalNoticeDays
 	}
 
+	if refuseMismatch(w, refChecks) {
+		return
+	}
 	if err := h.store.UpdateContract(r.Context(), existing, req.ChangeSummary, auditOf(r, principalID)); err != nil {
 		h.writeLifecycleErr(w, "failed to update contract", err)
 		return
 	}
+	h.recordReferenceChecks(r.Context(), existing, refChecks, auditOf(r, principalID))
 
 	writeJSON(w, http.StatusOK, existing)
 }
@@ -365,6 +393,10 @@ func (h *Handler) ApproveContract(w http.ResponseWriter, r *http.Request) {
 		writeCoded(w, http.StatusBadRequest, "document_hash_needs_vault", domain.ErrDocumentHashNeedsVault.Error())
 		return
 	}
+	vaultCheck := h.checkVaultRef(r.Context(), principalID, r.Header.Get("X-Correlation-ID"), req.DocumentVaultID, hash)
+	if refuseMismatch(w, []*domain.ReferenceCheck{vaultCheck}) {
+		return
+	}
 	var c *domain.Contract
 	if h.ext != nil {
 		c, err = h.ext.ApproveContractSealed(r.Context(), id, req.GovernanceDecisionID, req.DocumentVaultID, hash, auditOf(r, principalID))
@@ -378,6 +410,7 @@ func (h *Handler) ApproveContract(w http.ResponseWriter, r *http.Request) {
 		h.writeLifecycleErr(w, "failed to approve contract", err)
 		return
 	}
+	h.recordReferenceChecks(r.Context(), c, []*domain.ReferenceCheck{vaultCheck}, auditOf(r, principalID))
 	writeJSON(w, http.StatusOK, c)
 }
 
@@ -463,8 +496,18 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 	}
 	if gate := h.evaluateGate(r.Context(), existing, gateInput{
 		Signatory: req.SignatoryPrincipalID, DocumentHash: req.DocumentHash, Principal: principalID,
+		Correlation: r.Header.Get("X-Correlation-ID"),
 	}); !gate.Ready {
 		writeGateRefusal(w, gate)
+		return
+	}
+
+	var vaultRef string
+	if req.DocumentVaultID != nil {
+		vaultRef = *req.DocumentVaultID
+	}
+	vaultCheck := h.checkVaultRef(r.Context(), principalID, r.Header.Get("X-Correlation-ID"), vaultRef, req.DocumentHash)
+	if refuseMismatch(w, []*domain.ReferenceCheck{vaultCheck}) {
 		return
 	}
 
@@ -473,6 +516,7 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 		h.writeLifecycleErr(w, "failed to record contract execution", err)
 		return
 	}
+	h.recordReferenceChecks(r.Context(), c, []*domain.ReferenceCheck{vaultCheck}, auditOf(r, principalID))
 	writeJSON(w, http.StatusOK, c)
 }
 

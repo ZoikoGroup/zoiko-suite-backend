@@ -83,6 +83,12 @@ paths:
       tags: [contracts]
       operationId: createContract
       summary: Create a contract in DRAFT
+      description: |
+        `template_id` is checked against clause-template-svc and `jurisdiction` against jurisdiction-rules-svc when
+        they are configured. A reference that service says does not exist (or a retired jurisdiction) is refused:
+        422 `reference_mismatch` with the failing `reference_checks`. A service that cannot answer leaves the
+        reference NOT_CHECKED with a reason; it is never reported VERIFIED. The result is on the contract as
+        `reference_checks` and at `GET /v1/contracts/{id}/reference-checks`.
       x-required-action: CONTRACT_CREATE
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
       requestBody:
@@ -95,6 +101,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
         '503': {$ref: '#/components/responses/Unavailable'}
     get:
       tags: [contracts]
@@ -233,6 +240,8 @@ paths:
         legal entity and action (400 when not found, 403 when not granted, 503 when the log is unreachable).
         `document_hash` (sha-256, hex) seals the approved document digest and needs `document_vault_id`
         (400 `document_hash_needs_vault`); a malformed hash is 400 `invalid_document_hash`.
+        A `document_vault_id` that document-vault-svc says does not exist, or whose content hash differs from
+        `document_hash`, is 422 `reference_mismatch`; an unreachable vault leaves it NOT_CHECKED (recorded with a reason).
       x-required-action: CONTRACT_APPROVE
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody:
@@ -279,6 +288,12 @@ paths:
         could not be made. Both carry the full `readiness` verdict. A document digest that differs from the
         digest sealed at approval invalidates the approval and is 409 `document_digest_changed`; a sealed
         approval with no presented digest is 422 `document_digest_required`.
+        The gate also has an `evidence_manifest` check (T49): a sealed legal evidence manifest in
+        evidence-manifest-svc must cover the contract and its signed artifact digest. It is advisory (reported as
+        BLOCKED / NOT_CONFIGURED / UNAVAILABLE, never blocking) unless CONTRACT_REQUIRE_EVIDENCE_MANIFEST is on; when
+        required, an error, timeout, `ready=false` or unreachable service blocks and the manifest service's reason
+        codes are in the check's `reasons`. A `document_vault_id` the vault says is not what is claimed is
+        422 `reference_mismatch`.
       x-required-action: CONTRACT_RECORD_EXECUTION
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody:
@@ -823,6 +838,29 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/reference-checks:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contract-completion]
+      operationId: listContractReferenceChecks
+      summary: What the contract's references (template_id, document_vault_id, jurisdiction) were found to be
+      description: The latest check of each kind, or every check recorded with `history=true`. NOT_CHECKED always carries a reason.
+      x-required-action: none
+      parameters:
+        - {name: history, in: query, schema: {type: boolean, default: false}}
+      responses:
+        '200':
+          description: The checks
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  contract_id: {type: string}
+                  reference_checks: {type: array, items: {$ref: '#/components/schemas/ReferenceCheck'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
   /v1/contracts/{id}/clauses:
     parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
     get:
@@ -842,6 +880,8 @@ paths:
                 properties:
                   clauses: {type: array, items: {$ref: '#/components/schemas/ContractClause'}}
                   total: {type: integer}
+                  high_risk_clause_count: {type: integer, description: Live links verified HIGH or CRITICAL; NOT_CHECKED links are not counted}
+                  deviating_clause_count: {type: integer}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
     post:
@@ -1727,7 +1767,7 @@ paths:
       tags: [ip-backfill]
       operationId: backfillIPAsset
       summary: Backfill one IP asset (idempotent)
-      description: 201 with the new mark; 200 with `already_backfilled: true` and the existing mark when the asset was already backfilled. The asset row itself is not changed.
+      description: '201 with the new mark; 200 with `already_backfilled: true` and the existing mark when the asset was already backfilled. The asset row itself is not changed.'
       x-required-action: IP_ASSET_UPDATE
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody:
@@ -2195,6 +2235,11 @@ paths:
       tags: [matter-access]
       operationId: archiveMatter
       summary: Archive a CLOSED matter (read-only in the service and the database)
+      description: |
+        Releasing the archive needs a sealed EXPORT legal evidence manifest in evidence-manifest-svc (source
+        digests and an unexpired access expiry; T50). The check is advisory unless MATTER_REQUIRE_EVIDENCE_MANIFEST is
+        on; when required, 422 `evidence_manifest_blocked` (ready=false, with the service's reason codes) or 503
+        `evidence_manifest_unavailable` (error, timeout, unreachable or not configured). Both carry `readiness`.
       x-required-action: LEGAL_MATTER_CLOSE
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody: {$ref: '#/components/requestBodies/MatterReason'}
@@ -2207,6 +2252,19 @@ paths:
         '409': {$ref: '#/components/responses/ConflictOrVersion'}
         '422': {$ref: '#/components/responses/Unprocessable'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/legal-matters/{id}/archive-readiness:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
+    get:
+      tags: [matter-access]
+      operationId: getMatterArchiveReadiness
+      summary: Evaluate the archive evidence-manifest gate without changing anything
+      x-required-action: LEGAL_MATTER_READ
+      parameters: [{$ref: '#/components/parameters/LegalEntityHeader'}]
+      responses:
+        '200': {description: The verdict, content: {application/json: {schema: {$ref: '#/components/schemas/ArchiveReadiness'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
   /v1/legal-matters/{id}/unarchive:
     parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/MatterID'}]
     post:
@@ -2710,6 +2768,7 @@ components:
         created_by: {type: string}
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
+        reference_checks: {type: array, items: {$ref: '#/components/schemas/ReferenceCheck'}, description: Latest check of each reference (template_id, document_vault_id, jurisdiction)}
     ContractVersion:
       type: object
       properties:
@@ -2851,10 +2910,11 @@ components:
     ExecutionCheck:
       type: object
       properties:
-        code: {type: string, description: 'contract_approved, signature_sent, deviations_cleared, signatory_authority or signature_completed'}
-        status: {type: string, enum: [PASS, BLOCKED, UNAVAILABLE, NOT_EVALUATED]}
+        code: {type: string, description: 'contract_approved, signature_sent, deviations_cleared, signatory_authority, signature_completed or evidence_manifest'}
+        status: {type: string, enum: [PASS, BLOCKED, UNAVAILABLE, NOT_EVALUATED, NOT_CONFIGURED]}
         detail: {type: string}
         advisory: {type: boolean, description: An advisory check is reported but never blocks}
+        reasons: {type: array, items: {type: string}, description: 'Reason codes the dependency gave for a refusal (evidence_manifest: NO_SEALED_MANIFEST, SEAL_INVALID, SIGNED_ARTIFACT_DIGEST_NOT_COVERED, SIGNATURE_NOT_VERIFIED, NO_SIGNATURE, NO_SOURCE_DIGEST, ACCESS_EXPIRY_MISSING, ACCESS_EXPIRED)'}
     ExecutionReadiness:
       type: object
       properties:
@@ -2862,6 +2922,24 @@ components:
         signatory_principal_id: {type: string}
         ready: {type: boolean}
         checks: {type: array, items: {$ref: '#/components/schemas/ExecutionCheck'}}
+        high_risk_clause_count: {type: integer, description: Live linked clauses clause-template-svc classed HIGH or CRITICAL; informational, never blocks; NOT_CHECKED clauses are not counted}
+    ArchiveReadiness:
+      type: object
+      properties:
+        matter_id: {type: string}
+        ready: {type: boolean}
+        checks: {type: array, items: {$ref: '#/components/schemas/ExecutionCheck'}}
+    ReferenceCheck:
+      type: object
+      properties:
+        check_id: {type: string}
+        contract_id: {type: string}
+        kind: {type: string, enum: [TEMPLATE, DOCUMENT_VAULT, JURISDICTION]}
+        value: {type: string}
+        status: {type: string, enum: [VERIFIED, MISMATCH, NOT_CHECKED]}
+        reason: {type: string, description: Always present unless VERIFIED}
+        checked_by: {type: string}
+        checked_at: {type: string, format: date-time}
     RaiseDeviationRequest:
       type: object
       required: [description]
@@ -3095,6 +3173,7 @@ components:
       properties:
         clause_id: {type: string}
         position: {type: integer}
+        deviation: {type: boolean, description: This use of the clause departs from the standard clause text (caller-stated)}
     ContractClause:
       type: object
       properties:
@@ -3111,6 +3190,11 @@ components:
         removed_at: {type: [string, 'null'], format: date-time}
         removed_by: {type: [string, 'null']}
         removal_reason: {type: [string, 'null']}
+        contract_version: {type: [integer, 'null'], description: The contract version the clause was linked at}
+        deviation: {type: boolean}
+        risk_level: {type: [string, 'null'], enum: [LOW, MEDIUM, HIGH, CRITICAL, null], description: clause-template-svc risk_classification copied read-only; present only when risk_check is VERIFIED}
+        risk_check: {type: string, enum: [NOT_CHECKED, VERIFIED]}
+        risk_check_reason: {type: [string, 'null'], description: Why the risk level is not known}
     ClauseUsage:
       type: object
       additionalProperties: true

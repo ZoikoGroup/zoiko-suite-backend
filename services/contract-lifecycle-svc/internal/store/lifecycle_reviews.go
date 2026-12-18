@@ -157,12 +157,14 @@ func (s *PgStore) ReviewRequirements(ctx context.Context, contractID string) (*d
 // ---- clause links ----
 
 const clauseLinkColumns = `link_id, contract_id, clause_id, clause_check, clause_version, clause_status, clause_text_hash,
-	position, linked_by, linked_at, removed_at, removed_by, removal_reason`
+	position, linked_by, linked_at, removed_at, removed_by, removal_reason,
+	contract_version, deviation, risk_level, risk_check, risk_check_reason`
 
 func scanClauseLink(row pgx.Row) (*domain.ContractClause, error) {
 	var l domain.ContractClause
 	if err := row.Scan(&l.LinkID, &l.ContractID, &l.ClauseID, &l.ClauseCheck, &l.ClauseVersion, &l.ClauseStatus, &l.ClauseTextHash,
-		&l.Position, &l.LinkedBy, &l.LinkedAt, &l.RemovedAt, &l.RemovedBy, &l.RemovalReason); err != nil {
+		&l.Position, &l.LinkedBy, &l.LinkedAt, &l.RemovedAt, &l.RemovedBy, &l.RemovalReason,
+		&l.ContractVersion, &l.Deviation, &l.RiskLevel, &l.RiskCheck, &l.RiskCheckReason); err != nil {
 		return nil, err
 	}
 	return &l, nil
@@ -187,12 +189,21 @@ func (s *PgStore) LinkClause(ctx context.Context, contractID string, r domain.Li
 	if snap.Check == "" {
 		snap.Check = "NOT_CHECKED"
 	}
+	// The risk level is only ever stored when clause-template-svc stated it; otherwise the link says why not.
+	riskCheck, riskReason := "VERIFIED", (*string)(nil)
+	if snap.Risk == nil {
+		reason := snap.RiskReason
+		if reason == "" {
+			reason = "clause risk classification was not read from clause-template-svc"
+		}
+		riskCheck, riskReason = "NOT_CHECKED", &reason
+	}
 	l, err := scanClauseLink(tx.QueryRow(ctx, `
 		INSERT INTO contract_clauses (link_id, tenant_id, contract_id, legal_entity_id, clause_id, clause_check, clause_version,
-		       clause_status, clause_text_hash, position, linked_by)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING `+clauseLinkColumns,
+		       clause_status, clause_text_hash, position, linked_by, contract_version, deviation, risk_level, risk_check, risk_check_reason)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING `+clauseLinkColumns,
 		"ccl-"+uuid.NewString(), c.TenantID, contractID, c.LegalEntityID, r.ClauseID, snap.Check, snap.Version, snap.Status,
-		snap.TextHash, r.Position, a.ActorID))
+		snap.TextHash, r.Position, a.ActorID, c.Version, r.Deviation, snap.Risk, riskCheck, riskReason))
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, domain.ErrClauseLinkDuplicate
@@ -282,7 +293,8 @@ func (s *PgStore) ListClauseUsage(ctx context.Context, clauseID string) ([]domai
 	defer func() { _ = tx.Rollback(ctx) }()
 	rows, err := tx.Query(ctx, `
 		SELECT l.link_id, l.contract_id, l.clause_id, l.clause_check, l.clause_version, l.clause_status, l.clause_text_hash,
-		       l.position, l.linked_by, l.linked_at, l.removed_at, l.removed_by, l.removal_reason, c.title, c.status
+		       l.position, l.linked_by, l.linked_at, l.removed_at, l.removed_by, l.removal_reason,
+		       l.contract_version, l.deviation, l.risk_level, l.risk_check, l.risk_check_reason, c.title, c.status
 		  FROM contract_clauses l JOIN contracts c ON c.contract_id = l.contract_id AND c.tenant_id = l.tenant_id
 		 WHERE l.tenant_id=$1 AND l.clause_id=$2 AND l.removed_at IS NULL ORDER BY l.linked_at`,
 		middleware.GetTenantID(ctx), clauseID)
@@ -294,7 +306,8 @@ func (s *PgStore) ListClauseUsage(ctx context.Context, clauseID string) ([]domai
 	for rows.Next() {
 		var u domain.ClauseUsage
 		if err := rows.Scan(&u.LinkID, &u.ContractID, &u.ClauseID, &u.ClauseCheck, &u.ClauseVersion, &u.ClauseStatus, &u.ClauseTextHash,
-			&u.Position, &u.LinkedBy, &u.LinkedAt, &u.RemovedAt, &u.RemovedBy, &u.RemovalReason, &u.ContractTitle, &u.ContractStatus); err != nil {
+			&u.Position, &u.LinkedBy, &u.LinkedAt, &u.RemovedAt, &u.RemovedBy, &u.RemovalReason,
+			&u.ContractVersion, &u.Deviation, &u.RiskLevel, &u.RiskCheck, &u.RiskCheckReason, &u.ContractTitle, &u.ContractStatus); err != nil {
 			return nil, err
 		}
 		out = append(out, u)

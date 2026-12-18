@@ -26,6 +26,7 @@ var canonicalType = map[string]string{
 	"contract.submitted_for_review":    "com.zoikosuite.legal.contract.submitted-for-review",
 	"contract.sent_for_signature":      "com.zoikosuite.legal.contract.sent-for-signature",
 	"contract.expired":                 "com.zoikosuite.legal.contract.expired",
+	"contract.renewal_notice_due":        "com.zoikosuite.legal.contract.renewal-notice-issued",
 	"contract.approval_invalidated":    "com.zoikosuite.legal.contract.approval-invalidated",
 	"contract.archived":                "com.zoikosuite.legal.contract.archived",
 	"contract.novated":                 "com.zoikosuite.legal.contract.novated",

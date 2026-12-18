@@ -46,6 +46,12 @@ type LifecycleExtStore interface {
 	RemoveClauseLink(ctx context.Context, contractID, linkID, reason string, a Audit) (*domain.ContractClause, error)
 	ListClauseLinks(ctx context.Context, contractID string, includeRemoved bool) ([]domain.ContractClause, error)
 	ListClauseUsage(ctx context.Context, clauseID string) ([]domain.ClauseUsage, error)
+
+	// RecordReferenceChecks appends what each reference was found to be; ListReferenceChecks reads the latest of each
+	// kind (current) or all of them. GetApprovedDigest is the digest sealed at approval, "" when none was.
+	RecordReferenceChecks(ctx context.Context, contractID string, checks []domain.ReferenceCheck, a Audit) error
+	ListReferenceChecks(ctx context.Context, contractID string, current bool) ([]domain.ReferenceCheck, error)
+	GetApprovedDigest(ctx context.Context, contractID string) (string, error)
 }
 
 var _ LifecycleExtStore = (*PgStore)(nil)

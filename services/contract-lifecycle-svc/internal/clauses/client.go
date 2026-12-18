@@ -86,6 +86,7 @@ func (c *Client) Check(ctx context.Context, tenantID, principalID, clauseID stri
 		if body.Status == "ACTIVE" {
 			out.Check = Active
 		}
+		out.Risk, out.RiskReason = c.risk(ctx, tenantID, principalID, clauseID)
 		return out
 	case http.StatusNotFound:
 		if body.Error == "clause not found" {
@@ -93,4 +94,40 @@ func (c *Client) Check(ctx context.Context, tenantID, principalID, clauseID stri
 		}
 	}
 	return unknown
+}
+
+// risk reads the clause's risk_classification (GET /v1/clauses/{id}/evidence, clause.risk_classification). It is
+// copied read-only and only when the service states a valid level; otherwise the reason it is not known is returned.
+func (c *Client) risk(ctx context.Context, tenantID, principalID, clauseID string) (*string, string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/clauses/"+url.PathEscape(clauseID)+"/evidence", nil)
+	if err != nil {
+		return nil, "risk classification could not be requested from clause-template-svc"
+	}
+	req.Header.Set("X-Tenant-Id", tenantID)
+	req.Header.Set("X-Principal-Id", principalID)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, "clause-template-svc did not answer the risk classification request"
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "clause-template-svc did not give the risk classification (status " + http.StatusText(resp.StatusCode) + ")"
+	}
+	var body struct {
+		Clause struct {
+			Risk *string `json:"risk_classification"`
+		} `json:"clause"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return nil, "clause-template-svc gave an unreadable risk classification"
+	}
+	if body.Clause.Risk == nil {
+		return nil, "the clause has no risk classification"
+	}
+	switch *body.Clause.Risk {
+	case "LOW", "MEDIUM", "HIGH", "CRITICAL":
+		v := *body.Clause.Risk
+		return &v, ""
+	}
+	return nil, "the clause's risk classification is not a recognised level"
 }

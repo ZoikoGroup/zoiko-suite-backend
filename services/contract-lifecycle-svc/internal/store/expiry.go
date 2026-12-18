@@ -40,6 +40,8 @@ func (s *PgStore) ExpireDueContracts(ctx context.Context, now time.Time, limit i
 			SELECT tenant_id, contract_id FROM contracts
 			 WHERE status = 'EFFECTIVE' AND auto_renew = false
 			   AND effective_to IS NOT NULL AND effective_to < $1::date
+			   AND NOT EXISTS (SELECT 1 FROM legal_matters m WHERE m.tenant_id = contracts.tenant_id AND m.contract_id = contracts.contract_id
+			                    AND m.status NOT IN ('CLOSED','ARCHIVED'))
 			 ORDER BY effective_to LIMIT $2`, today, limit)
 		if err != nil {
 			return err
@@ -90,6 +92,12 @@ func (s *PgStore) expireOne(ctx context.Context, contractID, today string) (bool
 	}
 	if c.Status != domain.ContractStatusEffective || c.AutoRenew || c.EffectiveTo == nil || *c.EffectiveTo >= today {
 		return false, nil // renewed, terminated or changed since the scan
+	}
+	// A contract named by a live legal matter is under dispute or hold: its status is left as it is.
+	if open, err := hasOpenMatter(ctx, tx, c.TenantID, contractID); err != nil {
+		return false, err
+	} else if open {
+		return false, nil
 	}
 
 	now := time.Now().UTC()

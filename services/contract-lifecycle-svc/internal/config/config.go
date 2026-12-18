@@ -65,6 +65,18 @@ type Config struct {
 	RequireApprovedVariation  bool
 	RequireCompletedSignature bool
 
+	// EvidenceManifestURL is evidence-manifest-svc (EVIDENCE_MANIFEST_URL). Unset means the evidence_manifest gate
+	// checks report NOT_CONFIGURED.
+	EvidenceManifestURL string
+	// RequireContractEvidenceManifest (CONTRACT_REQUIRE_EVIDENCE_MANIFEST) makes the evidence_manifest check block
+	// contract execution; RequireMatterEvidenceManifest (MATTER_REQUIRE_EVIDENCE_MANIFEST) makes it block archiving a
+	// legal matter. OFF by default, so existing flows keep working and the check is only reported (advisory).
+	RequireContractEvidenceManifest bool
+	RequireMatterEvidenceManifest   bool
+	// DocumentVaultURL is document-vault-svc (DOCUMENT_VAULT_URL), read to verify a document_vault_id. Unset means
+	// the reference is recorded NOT_CHECKED.
+	DocumentVaultURL string
+
 	// MatterCloseBlockers is what refuses closing a legal matter: LEGAL_MATTER_CLOSE_BLOCKERS, a list of
 	// deadlines, holds, workstreams, or none. Unset keeps deadlines; holds always block.
 	MatterCloseBlockers domain.CloseBlockers
@@ -115,6 +127,11 @@ func Load() (*Config, error) {
 		ClauseTemplateURL:         os.Getenv("CLAUSE_TEMPLATE_URL"),
 		RequireApprovedVariation:  getEnvOrDefault("CONTRACT_REQUIRE_APPROVED_VARIATION", "false") == "true",
 		RequireCompletedSignature: getEnvOrDefault("CONTRACT_REQUIRE_COMPLETED_SIGNATURE", "false") == "true",
+
+		EvidenceManifestURL:             os.Getenv("EVIDENCE_MANIFEST_URL"),
+		RequireContractEvidenceManifest: getEnvOrDefault("CONTRACT_REQUIRE_EVIDENCE_MANIFEST", "false") == "true",
+		RequireMatterEvidenceManifest:   getEnvOrDefault("MATTER_REQUIRE_EVIDENCE_MANIFEST", "false") == "true",
+		DocumentVaultURL:                os.Getenv("DOCUMENT_VAULT_URL"),
 	}, nil
 }
 

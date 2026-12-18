@@ -21,6 +21,7 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/config"
 	svcenvelope "zoiko.io/contract-lifecycle-svc/internal/envelope"
 	"zoiko.io/contract-lifecycle-svc/internal/events"
+	"zoiko.io/contract-lifecycle-svc/internal/evidencemanifest"
 	"zoiko.io/contract-lifecycle-svc/internal/expiry"
 	"zoiko.io/contract-lifecycle-svc/internal/esign"
 	"zoiko.io/contract-lifecycle-svc/internal/jurisdictions"
@@ -35,6 +36,7 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/mtls"
 	"zoiko.io/contract-lifecycle-svc/internal/outbox"
 	"zoiko.io/contract-lifecycle-svc/internal/store"
+	"zoiko.io/contract-lifecycle-svc/internal/vault"
 	"zoiko.io/contract-lifecycle-svc/internal/telemetry"
 )
 
@@ -112,6 +114,8 @@ func main() {
 		WithJurisdictions(jurisdictions.NewClient(cfg.JurisdictionRulesURL)).
 		WithLifecycleExt(pgStore).
 		WithClauses(clauses.NewClient(cfg.ClauseTemplateURL)).
+		WithReferenceChecks(clauses.NewClient(cfg.ClauseTemplateURL), vault.NewClient(cfg.DocumentVaultURL)).
+		WithEvidenceManifest(evidencemanifest.NewClient(cfg.EvidenceManifestURL), cfg.RequireContractEvidenceManifest, cfg.RequireMatterEvidenceManifest).
 		WithPurchaseOrders(purchaseorders.NewClient(cfg.PurchaseOrderServiceURL)).
 		WithRequireApprovedVariation(cfg.RequireApprovedVariation)
 
@@ -121,8 +125,10 @@ func main() {
 	defer stopRelay()
 	if pool != nil {
 		go outbox.NewRelay(pool, publisher, 1500*time.Millisecond, 50, logger).Start(relayCtx)
-		// Moves EFFECTIVE, non-renewing contracts past their end date to EXPIRED.
+		// Moves EFFECTIVE, non-renewing contracts past their end date to EXPIRED (not while a live legal matter names them).
 		go expiry.New(pgStore, logger).Run(relayCtx)
+		// Announces contracts whose renewal notice date has come (once per end date). Events only.
+		go expiry.NewRenewalNotices(pgStore, logger).Run(relayCtx)
 		// Announces IP renewal-due and date-expired notices. Events only: it never changes a status.
 		go expiry.NewIPDates(pgStore, logger).Run(relayCtx)
 		// Flags IP territory gaps, encumbrances and licences that need a reviewer. Events only.

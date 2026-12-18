@@ -31,6 +31,8 @@ type gateInput struct {
 	DocumentHash string
 	// Principal is the authenticated caller, used to read the e-signature service.
 	Principal string
+	// Correlation is the caller's correlation id, forwarded to the services the gate reads.
+	Correlation string
 }
 
 // WithSignatureEvidence wires the completed-signature check. When required is
@@ -83,6 +85,11 @@ func (h *Handler) WithSignerAuthority(c SignerAuthorityClient, requireLimit bool
 //	signature_completed  an e-signature envelope bound to the contract is SIGNED
 //	                     with sealed completion evidence. Advisory (reported, not
 //	                     blocking) unless CONTRACT_REQUIRE_COMPLETED_SIGNATURE is on.
+//
+//	evidence_manifest    evidence-manifest-svc holds a sealed legal evidence manifest for the
+//	                     contract that covers the signed artifact digest (T49). Advisory unless
+//	                     CONTRACT_REQUIRE_EVIDENCE_MANIFEST is on; when required, an error, timeout,
+//	                     ready=false or unreachable service blocks, with the service's reason codes.
 func (h *Handler) evaluateGate(ctx context.Context, c *domain.Contract, in gateInput) *domain.ExecutionReadiness {
 	signatoryID := in.Signatory
 	out := &domain.ExecutionReadiness{ContractID: c.ContractID, SignatoryPrincipalID: signatoryID}
@@ -115,6 +122,16 @@ func (h *Handler) evaluateGate(ctx context.Context, c *domain.Contract, in gateI
 
 	// 5. Completed e-signature (advisory unless enforcement is configured).
 	out.Checks = append(out.Checks, h.signatureCheck(ctx, c, in))
+
+	// 6. Sealed legal evidence manifest (advisory unless CONTRACT_REQUIRE_EVIDENCE_MANIFEST is on).
+	out.Checks = append(out.Checks, h.contractManifestCheck(ctx, c, in))
+
+	if h.ext != nil {
+		if links, err := h.ext.ListClauseLinks(ctx, c.ContractID, false); err == nil {
+			n := domain.HighRiskClauseCount(links)
+			out.HighRiskClauseCount = &n
+		}
+	}
 
 	out.Ready = true
 	for _, ck := range out.Checks {
@@ -242,6 +259,7 @@ func (h *Handler) ExecutionReadiness(w http.ResponseWriter, r *http.Request) {
 		Signatory:    r.URL.Query().Get("signatory_principal_id"),
 		DocumentHash: hash,
 		Principal:    r.Header.Get("X-Principal-Id"),
+		Correlation:  r.Header.Get("X-Correlation-ID"),
 	}))
 }
 

@@ -142,6 +142,10 @@ type Contract struct {
 	CreatedAt            time.Time  `json:"created_at"`
 	UpdatedAt            time.Time  `json:"updated_at"`
 	RowVersion int64 `json:"row_version"`
+	// ReferenceChecks is the latest check of each reference the contract carries (template_id, document_vault_id,
+	// jurisdiction): VERIFIED, MISMATCH or NOT_CHECKED with a reason. It is read from contract_reference_checks and
+	// is not a column of contracts; absent when none has been recorded.
+	ReferenceChecks []ReferenceCheck `json:"reference_checks,omitempty"`
 }
 
 // ContractVersion is an immutable snapshot of a contract at a point in time.
