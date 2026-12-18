@@ -100,7 +100,7 @@ func insertDraft(ctx context.Context, tx pgx.Tx, d EventDraft) error {
 	_, err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: aggType, AggregateID: d.AggregateID, EventType: d.EventType,
 		TenantID: tenantID, LegalEntityID: d.LegalEntityID, ActorID: d.ActorID, CorrelationID: d.CorrelationID,
-		DedupeKey: d.DedupeKey, Payload: ev,
+		DedupeKey: d.DedupeKey, Payload: events.Canonical(ev),
 	})
 	return err
 }
