@@ -54,6 +54,7 @@ func TestTR12_VerifyOwnership_VerifierIndependence(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/v1/treasury/accounts/"+acctID+"/verify-ownership", bytes.NewReader(body))
 			req.Header.Set("X-Tenant-Id", "tenant-abc")
 			req.Header.Set("X-Principal-Id", "usr-verifier")
+			req.Header.Set("If-Match", `"v1"`)
 			rr := httptest.NewRecorder()
 			r.ServeHTTP(rr, req.WithContext(svcmiddleware.WithTenant(req.Context(), "tenant-abc")))
 

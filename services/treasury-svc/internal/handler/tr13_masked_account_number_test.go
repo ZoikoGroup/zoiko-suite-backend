@@ -29,6 +29,7 @@ func tr13Do(t *testing.T, s *mockStore, method, path, body string) *httptest.Res
 	req := httptest.NewRequest(method, path, bytes.NewReader([]byte(body)))
 	req.Header.Set("X-Tenant-Id", "tenant-abc")
 	req.Header.Set("X-Principal-Id", "usr-1")
+	req.Header.Set("If-Match", `"v1"`) // TR-18: account commands name a version; ignored elsewhere
 	rr := httptest.NewRecorder()
 	r.ServeHTTP(rr, req.WithContext(svcmiddleware.WithTenant(req.Context(), "tenant-abc")))
 	return rr

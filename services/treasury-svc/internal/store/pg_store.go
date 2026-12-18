@@ -209,7 +209,7 @@ const bankAccountColumns = `
 	bank_account_id, tenant_id, legal_entity_id, account_name,
 	masked_account_number, bank_identifier, currency_code, account_status,
 	branch_ref, country, account_type, requested_operational_use, token_version,
-	created_by_principal_id, suspend_reason, close_reason, created_at, updated_at,
+	created_by_principal_id, suspend_reason, close_reason, created_at, updated_at, row_version,
 	COALESCE((SELECT t.account_number_token FROM bank_account_identifier_tokens t
 		WHERE t.bank_account_id = bank_accounts.bank_account_id AND t.superseded_by IS NULL), '')`
 
@@ -221,7 +221,7 @@ func scanBankAccount(row pgx.Row, acct *domain.BankAccount) error {
 	if err := row.Scan(&acct.BankAccountID, &acct.TenantID, &acct.LegalEntityID, &acct.AccountName,
 		&acct.MaskedAccountNumber, &acct.BankIdentifier, &acct.CurrencyCode, &acct.AccountStatus,
 		&acct.BranchRef, &acct.Country, &acct.AccountType, &acct.RequestedOperationalUse, &acct.TokenVersion,
-		&acct.CreatedByPrincipalID, &acct.SuspendReason, &acct.CloseReason, &acct.CreatedAt, &acct.UpdatedAt,
+		&acct.CreatedByPrincipalID, &acct.SuspendReason, &acct.CloseReason, &acct.CreatedAt, &acct.UpdatedAt, &acct.RowVersion,
 		&acct.AccountNumberToken); err != nil {
 		return err
 	}
@@ -380,35 +380,6 @@ func (s *PgStore) ListBankAccounts(ctx context.Context, legalEntityID string) ([
 		return nil, err
 	}
 	return out, nil
-}
-
-// UpdateBankAccountStatus updates bank account status (ACTIVE, SUSPENDED, CLOSED).
-func (s *PgStore) UpdateBankAccountStatus(ctx context.Context, bankAccountID, status string) error {
-	tenantID := svcmiddleware.TenantFromContext(ctx)
-	if tenantID == "" {
-		return domain.ErrIdentityMissing
-	}
-
-	var affected int64
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
-			UPDATE bank_accounts
-			SET account_status = $1, updated_at = $2
-			WHERE bank_account_id = $3 AND tenant_id = $4
-		`, status, time.Now().UTC(), bankAccountID, tenantID)
-		if err != nil {
-			return err
-		}
-		affected = tag.RowsAffected()
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
-		return domain.ErrBankAccountNotFound
-	}
-	return nil
 }
 
 // CreateCashBalance inserts a balance trace record.

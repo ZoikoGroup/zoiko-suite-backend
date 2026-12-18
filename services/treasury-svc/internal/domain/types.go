@@ -45,6 +45,12 @@ type BankAccount struct {
 	// left it set when a response is written.
 	AccountNumberRaw string `json:"-"`
 
+	// RowVersion (TR-18) is the account's version: 1 when created, one
+	// more on every update (migration 000025). It is the account's ETag;
+	// every account command must send it back (If-Match or
+	// expected_version).
+	RowVersion int64 `json:"row_version"`
+
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -137,6 +143,11 @@ type OwnershipEvidence struct {
 	VerifiedByPrincipalID string    `json:"verified_by_principal_id"`
 	VerifiedAt            time.Time `json:"verified_at"`
 	SupersededBy          *string   `json:"superseded_by,omitempty"`
+
+	// AccountRowVersion (TR-18) is the account's version after this
+	// verification: set on the verify response only, so the caller can
+	// send the next command without reading the account again.
+	AccountRowVersion int64 `json:"account_row_version,omitempty"`
 }
 
 // AccountHistoryEntry is one append-only snapshot of a bank account's
@@ -185,6 +196,8 @@ type VerifyOwnershipParams struct {
 	VerificationMethod, EvidenceRef string
 	VerifiedByPrincipalID           string
 	CorrelationID                   string
+
+	ExpectedVersion int64 // TR-18: see AccountCommandVersion
 }
 
 // AmendBankAccountMetadataParams: an empty field keeps its current value.
@@ -195,26 +208,36 @@ type AmendBankAccountMetadataParams struct {
 	AccountName, BranchRef, Country, AccountType string
 	ActorPrincipalID                             string
 	CorrelationID                                string
+
+	ExpectedVersion int64 // TR-18
 }
 
 type ChangeOperationalUseParams struct {
 	BankAccountID, TenantID, RequestedOperationalUse, ActorPrincipalID string
 	CorrelationID                                                     string
+
+	ExpectedVersion int64 // TR-18
 }
 
 type SuspendAccountParams struct {
 	BankAccountID, TenantID, Reason, ActorPrincipalID string
 	CorrelationID                                     string
+
+	ExpectedVersion int64 // TR-18
 }
 
 type ReactivateAccountParams struct {
 	BankAccountID, TenantID, ActorPrincipalID string
 	CorrelationID                             string
+
+	ExpectedVersion int64 // TR-18
 }
 
 type CloseAccountParams struct {
 	BankAccountID, TenantID, Reason, ActorPrincipalID string
 	CorrelationID                                     string
+
+	ExpectedVersion int64 // TR-18
 }
 
 type RotateAccountTokenParams struct {
@@ -232,6 +255,8 @@ type RotateAccountTokenParams struct {
 	// above is, in that case, the server-computed MaskAccountNumber(real
 	// value) — never a caller-supplied masked string.
 	NewAccountNumberToken string
+
+	ExpectedVersion int64 // TR-18
 }
 
 // CashBalance represents a balance snapshot for a bank account.

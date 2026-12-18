@@ -22,7 +22,6 @@ type Store interface {
 	CreateBankAccount(ctx context.Context, acct *domain.BankAccount) (created bool, err error)
 	GetBankAccount(ctx context.Context, bankAccountID string) (*domain.BankAccount, error)
 	ListBankAccounts(ctx context.Context, legalEntityID string) ([]domain.BankAccount, error)
-	UpdateBankAccountStatus(ctx context.Context, bankAccountID, status string) error
 	CreateCashBalance(ctx context.Context, bal *domain.CashBalance) error
 	GetLatestCashBalance(ctx context.Context, bankAccountID string) (*domain.CashBalance, error)
 	GetLatestCashBalances(ctx context.Context, bankAccountIDs []string) (map[string]*domain.CashBalance, error)

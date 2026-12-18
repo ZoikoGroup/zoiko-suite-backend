@@ -1,0 +1,28 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.bank-account.operational-use-changed (treasury-svc, schema 1.0.0). Emitted by ChangeOperationalUse (internal/store/bnk01_store.go) in the transaction that records the change; it had no published schema until TR-18 (2026-12-18), when the first test exercising the command surfaced it.",
+  "properties": {
+    "account_status": {
+      "type": "string"
+    },
+    "bank_account_id": {
+      "type": "string"
+    },
+    "legal_entity_id": {
+      "type": "string"
+    },
+    "requested_operational_use": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "account_status",
+    "bank_account_id",
+    "legal_entity_id",
+    "requested_operational_use",
+    "tenant_id"
+  ],
+  "type": "object"
+}

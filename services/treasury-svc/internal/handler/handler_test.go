@@ -30,7 +30,6 @@ type mockStore struct {
 	createErr            error
 	getErr               error
 	listErr              error
-	updateErr            error
 	balErr               error
 	threshErr            error
 	transferErr          error
@@ -55,6 +54,8 @@ type mockStore struct {
 	subjectErr error // TR-15: what VerifyTransferSubject reports
 
 	stepActors []string // TR-16: the actor each saga step was recorded with
+
+	accountVersionsAsked []int64 // TR-18: the version each account command was given
 }
 
 func newMockStore() *mockStore {
@@ -84,6 +85,7 @@ func (m *mockStore) CreateBankAccount(ctx context.Context, acct *domain.BankAcco
 			}
 		}
 	}
+	acct.RowVersion = 1
 	m.bankAccounts[acct.BankAccountID] = acct
 	return true, nil
 }
@@ -102,9 +104,15 @@ func (m *mockStore) VerifyBankAccountOwnership(ctx context.Context, p domain.Ver
 	if m.bnk01Err != nil {
 		return nil, m.bnk01Err
 	}
-	if _, ok := m.bankAccounts[p.BankAccountID]; !ok {
+	acct, ok := m.bankAccounts[p.BankAccountID]
+	if !ok {
 		return nil, domain.ErrBankAccountNotFound
 	}
+	m.accountVersionsAsked = append(m.accountVersionsAsked, p.ExpectedVersion)
+	if v := mockVersion(acct); p.ExpectedVersion > 0 && v != p.ExpectedVersion {
+		return nil, &domain.StaleAccountVersionError{Current: v}
+	}
+	acct.RowVersion++
 	for i := range m.evidence[p.BankAccountID] {
 		superseded := "superseded"
 		m.evidence[p.BankAccountID][i].SupersededBy = &superseded
@@ -112,7 +120,7 @@ func (m *mockStore) VerifyBankAccountOwnership(ctx context.Context, p domain.Ver
 	e := domain.OwnershipEvidence{
 		EvidenceID: "ev-" + p.BankAccountID, BankAccountID: p.BankAccountID, TenantID: p.TenantID,
 		VerificationMethod: p.VerificationMethod, EvidenceRef: p.EvidenceRef, VerifiedByPrincipalID: p.VerifiedByPrincipalID,
-		VerifiedAt: time.Now().UTC(),
+		VerifiedAt: time.Now().UTC(), AccountRowVersion: acct.RowVersion,
 	}
 	m.evidence[p.BankAccountID] = append(m.evidence[p.BankAccountID], e)
 	return &e, nil
@@ -140,7 +148,19 @@ func (m *mockStore) IsOwnershipVerified(ctx context.Context, tenantID, bankAccou
 	return false, nil
 }
 
-func (m *mockStore) transition(bankAccountID string, allowed func(string) bool, apply func(*domain.BankAccount)) (*domain.BankAccount, error) {
+// mockVersion is an account's version as the database would hold it: a
+// fixture seeded without one is at 1, the column default (TR-18).
+func mockVersion(acct *domain.BankAccount) int64 {
+	if acct.RowVersion == 0 {
+		acct.RowVersion = 1
+	}
+	return acct.RowVersion
+}
+
+// transition checks the version, then the status, as the store does, and
+// bumps the version as migration 000025's trigger does.
+func (m *mockStore) transition(bankAccountID string, expected int64, allowed func(string) bool, apply func(*domain.BankAccount)) (*domain.BankAccount, error) {
+	m.accountVersionsAsked = append(m.accountVersionsAsked, expected)
 	if m.bnk01Err != nil {
 		return nil, m.bnk01Err
 	}
@@ -148,15 +168,19 @@ func (m *mockStore) transition(bankAccountID string, allowed func(string) bool, 
 	if !ok {
 		return nil, domain.ErrBankAccountNotFound
 	}
+	if v := mockVersion(acct); expected > 0 && v != expected {
+		return nil, &domain.StaleAccountVersionError{Current: v}
+	}
 	if !allowed(acct.AccountStatus) {
 		return nil, domain.ErrInvalidTransition
 	}
 	apply(acct)
+	acct.RowVersion++
 	return acct, nil
 }
 
 func (m *mockStore) AmendBankAccountMetadata(ctx context.Context, p domain.AmendBankAccountMetadataParams) (*domain.BankAccount, error) {
-	return m.transition(p.BankAccountID, domain.CanAmendMetadata, func(a *domain.BankAccount) {
+	return m.transition(p.BankAccountID, p.ExpectedVersion, domain.CanAmendMetadata, func(a *domain.BankAccount) {
 		// Same rule as the real store: an empty field keeps its value.
 		for dst, v := range map[*string]string{&a.AccountName: p.AccountName, &a.BranchRef: p.BranchRef, &a.Country: p.Country, &a.AccountType: p.AccountType} {
 			if v != "" {
@@ -167,25 +191,25 @@ func (m *mockStore) AmendBankAccountMetadata(ctx context.Context, p domain.Amend
 }
 
 func (m *mockStore) ChangeOperationalUse(ctx context.Context, p domain.ChangeOperationalUseParams) (*domain.BankAccount, error) {
-	return m.transition(p.BankAccountID, domain.CanChangeOperationalUse, func(a *domain.BankAccount) {
+	return m.transition(p.BankAccountID, p.ExpectedVersion, domain.CanChangeOperationalUse, func(a *domain.BankAccount) {
 		a.RequestedOperationalUse = p.RequestedOperationalUse
 	})
 }
 
 func (m *mockStore) SuspendBankAccount(ctx context.Context, p domain.SuspendAccountParams) (*domain.BankAccount, error) {
-	return m.transition(p.BankAccountID, domain.CanSuspendAccount, func(a *domain.BankAccount) { a.AccountStatus = domain.BankAccountSuspended })
+	return m.transition(p.BankAccountID, p.ExpectedVersion, domain.CanSuspendAccount, func(a *domain.BankAccount) { a.AccountStatus = domain.BankAccountSuspended })
 }
 
 func (m *mockStore) ReactivateBankAccount(ctx context.Context, p domain.ReactivateAccountParams) (*domain.BankAccount, error) {
-	return m.transition(p.BankAccountID, domain.CanReactivateAccount, func(a *domain.BankAccount) { a.AccountStatus = domain.BankAccountActive })
+	return m.transition(p.BankAccountID, p.ExpectedVersion, domain.CanReactivateAccount, func(a *domain.BankAccount) { a.AccountStatus = domain.BankAccountActive })
 }
 
 func (m *mockStore) CloseBankAccount(ctx context.Context, p domain.CloseAccountParams) (*domain.BankAccount, error) {
-	return m.transition(p.BankAccountID, domain.CanCloseAccount, func(a *domain.BankAccount) { a.AccountStatus = domain.BankAccountClosed })
+	return m.transition(p.BankAccountID, p.ExpectedVersion, domain.CanCloseAccount, func(a *domain.BankAccount) { a.AccountStatus = domain.BankAccountClosed })
 }
 
 func (m *mockStore) RotateAccountIdentifierToken(ctx context.Context, p domain.RotateAccountTokenParams) (*domain.BankAccount, error) {
-	return m.transition(p.BankAccountID, domain.CanRotateAccountToken, func(a *domain.BankAccount) {
+	return m.transition(p.BankAccountID, p.ExpectedVersion, domain.CanRotateAccountToken, func(a *domain.BankAccount) {
 		a.MaskedAccountNumber = p.NewMaskedAccountNumber
 		if p.NewBankIdentifier != "" {
 			a.BankIdentifier = p.NewBankIdentifier
@@ -198,7 +222,11 @@ func (m *mockStore) GetBankAccount(ctx context.Context, bankAccountID string) (*
 	if m.getErr != nil {
 		return nil, m.getErr
 	}
-	return m.bankAccounts[bankAccountID], nil
+	acct := m.bankAccounts[bankAccountID]
+	if acct != nil {
+		mockVersion(acct)
+	}
+	return acct, nil
 }
 
 func (m *mockStore) GetBankAccountAsOf(ctx context.Context, tenantID, bankAccountID string, asOf time.Time) (*domain.AccountHistoryEntry, error) {
@@ -229,17 +257,6 @@ func (m *mockStore) ListBankAccounts(ctx context.Context, legalEntityID string) 
 		}
 	}
 	return out, nil
-}
-
-func (m *mockStore) UpdateBankAccountStatus(ctx context.Context, bankAccountID, status string) error {
-	if m.updateErr != nil {
-		return m.updateErr
-	}
-	if acct, ok := m.bankAccounts[bankAccountID]; ok {
-		acct.AccountStatus = status
-		return nil
-	}
-	return domain.ErrBankAccountNotFound
 }
 
 func (m *mockStore) CreateCashBalance(ctx context.Context, bal *domain.CashBalance) error {
@@ -1179,12 +1196,18 @@ func TestHandler_BankAccountLifecycle_PublishesEveryEvent(t *testing.T) {
 		AccountStatus: domain.BankAccountActive, CreatedByPrincipalID: "usr-creator",
 	}
 
+	// Each command names the version the previous one returned (TR-18).
+	etag := `"v1"`
 	do := func(method, path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, bytes.NewReader([]byte(body)))
 		req.Header.Set("X-Tenant-Id", "tenant-abc")
 		req.Header.Set("X-Principal-Id", "usr-verifier")
+		req.Header.Set("If-Match", etag)
 		rr := httptest.NewRecorder()
 		r.ServeHTTP(rr, req.WithContext(svcmiddleware.WithTenant(req.Context(), "tenant-abc")))
+		if next := rr.Header().Get("ETag"); next != "" {
+			etag = next
+		}
 		return rr
 	}
 
@@ -1231,6 +1254,7 @@ func TestHandler_VerifyBankAccountOwnership_CreatorCannotSelfVerify(t *testing.T
 	req := httptest.NewRequest(http.MethodPost, "/v1/treasury/accounts/"+acctID+"/verify-ownership", bytes.NewReader(body))
 	req.Header.Set("X-Tenant-Id", "tenant-abc")
 	req.Header.Set("X-Principal-Id", "usr-creator")
+	req.Header.Set("If-Match", `"v1"`)
 	rr := httptest.NewRecorder()
 	r.ServeHTTP(rr, req.WithContext(svcmiddleware.WithTenant(req.Context(), "tenant-abc")))
 
@@ -1256,6 +1280,7 @@ func TestHandler_VerifyBankAccountOwnership_DifferentPrincipal_Succeeds(t *testi
 	req := httptest.NewRequest(http.MethodPost, "/v1/treasury/accounts/"+acctID+"/verify-ownership", bytes.NewReader(body))
 	req.Header.Set("X-Tenant-Id", "tenant-abc")
 	req.Header.Set("X-Principal-Id", "usr-verifier")
+	req.Header.Set("If-Match", `"v1"`)
 	rr := httptest.NewRecorder()
 	r.ServeHTTP(rr, req.WithContext(svcmiddleware.WithTenant(req.Context(), "tenant-abc")))
 

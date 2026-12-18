@@ -119,6 +119,7 @@ func TestMain(m *testing.M) {
 		"000022_transfer_value_date_and_purpose.up.sql",
 		"000023_fx_exposure_source_population.up.sql",
 		"000024_fx_exposure_single_entity_scope.up.sql",
+		"000025_bank_account_row_version.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
@@ -301,8 +302,8 @@ func TestPgStore_RLS_TenantIsolation(t *testing.T) {
 		t.Fatal("tenant isolation failure: tenant B was able to read tenant A's bank account")
 	}
 
-	// Verify Tenant B cannot update Tenant A's account status
-	err = s.UpdateBankAccountStatus(ctxB, acctA.BankAccountID, "CLOSED")
+	// Verify Tenant B cannot change Tenant A's account
+	_, err = s.SuspendBankAccount(ctxB, domain.SuspendAccountParams{BankAccountID: acctA.BankAccountID, TenantID: tenantB, Reason: "x", ActorPrincipalID: "ops-b"})
 	if err == nil {
 		t.Fatal("tenant isolation failure: tenant B was able to update tenant A's status")
 	}

@@ -73,6 +73,9 @@ func (h *Handler) writeBankAccountErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, domain.ErrBankAccountNotFound):
 		writeError(w, http.StatusNotFound, "bank_account_not_found", "")
+	case errors.Is(err, domain.ErrStaleAccountVersion):
+		current, _ := staleAccountVersion(err)
+		writeStaleAccount(w, current)
 	case errors.Is(err, domain.ErrInvalidTransition):
 		writeError(w, http.StatusConflict, "invalid_transition", string(domain.ErrInvalidTransition))
 	case errors.Is(err, domain.ErrSelfVerificationForbidden):
@@ -88,6 +91,8 @@ func (h *Handler) writeBankAccountErr(w http.ResponseWriter, err error) {
 type verifyOwnershipRequest struct {
 	VerificationMethod string `json:"verification_method"`
 	EvidenceRef        string `json:"evidence_ref"`
+
+	ExpectedVersion *int64 `json:"expected_version,omitempty"` // TR-18, or If-Match
 }
 
 func (h *Handler) VerifyBankAccountOwnership(w http.ResponseWriter, r *http.Request) {
@@ -104,9 +109,16 @@ func (h *Handler) VerifyBankAccountOwnership(w http.ResponseWriter, r *http.Requ
 	if !ok {
 		return
 	}
+	expected, ok := requireAccountVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	accountID := chi.URLParam(r, "accountID")
 	acct, ok := h.fetchAccountForAuth(w, r, accountID)
 	if !ok {
+		return
+	}
+	if refuseStaleAccount(w, acct, expected) {
 		return
 	}
 	// TR-12: an account with no recorded creator cannot be verified, since
@@ -128,12 +140,13 @@ func (h *Handler) VerifyBankAccountOwnership(w http.ResponseWriter, r *http.Requ
 	evidence, err := h.store.VerifyBankAccountOwnership(r.Context(), domain.VerifyOwnershipParams{
 		BankAccountID: accountID, TenantID: tenantID, VerificationMethod: req.VerificationMethod,
 		EvidenceRef: req.EvidenceRef, VerifiedByPrincipalID: principalID,
-		CorrelationID: r.Header.Get("X-Correlation-ID"),
+		CorrelationID: r.Header.Get("X-Correlation-ID"), ExpectedVersion: expected,
 	})
 	if err != nil {
 		h.writeBankAccountErr(w, err)
 		return
 	}
+	w.Header().Set("ETag", accountETag(evidence.AccountRowVersion))
 	writeJSON(w, http.StatusOK, evidence)
 }
 
@@ -173,6 +186,7 @@ func (h *Handler) GetBankAccountByID(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "store_error", "cannot verify ownership status")
 		return
 	}
+	w.Header().Set("ETag", accountETag(acct.RowVersion))
 	writeJSON(w, http.StatusOK, bankAccountDetailResponse{BankAccount: *acct, IsOwnershipVerified: verified})
 }
 
@@ -504,6 +518,8 @@ type amendMetadataRequest struct {
 	BankIdentifier string `json:"bank_identifier"`
 	Country        string `json:"country"`
 	AccountType    string `json:"account_type"`
+
+	ExpectedVersion *int64 `json:"expected_version,omitempty"` // TR-18, or If-Match
 }
 
 // AmendBankAccountMetadata changes only the fields the request supplies;
@@ -524,9 +540,16 @@ func (h *Handler) AmendBankAccountMetadata(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	expected, ok := requireAccountVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	accountID := chi.URLParam(r, "accountID")
 	acct, ok := h.fetchAccountForAuth(w, r, accountID)
 	if !ok {
+		return
+	}
+	if refuseStaleAccount(w, acct, expected) {
 		return
 	}
 	if !domain.CanAmendMetadata(acct.AccountStatus) {
@@ -546,17 +569,19 @@ func (h *Handler) AmendBankAccountMetadata(w http.ResponseWriter, r *http.Reques
 	updated, err := h.store.AmendBankAccountMetadata(r.Context(), domain.AmendBankAccountMetadataParams{
 		BankAccountID: accountID, TenantID: tenantID, AccountName: req.AccountName, BranchRef: req.BranchRef,
 		Country: req.Country, AccountType: req.AccountType, ActorPrincipalID: principalID,
-		CorrelationID: r.Header.Get("X-Correlation-ID"),
+		CorrelationID: r.Header.Get("X-Correlation-ID"), ExpectedVersion: expected,
 	})
 	if err != nil {
 		h.writeBankAccountErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeAccount(w, http.StatusOK, updated)
 }
 
 type changeOperationalUseRequest struct {
 	RequestedOperationalUse string `json:"requested_operational_use"`
+
+	ExpectedVersion *int64 `json:"expected_version,omitempty"` // TR-18, or If-Match
 }
 
 func (h *Handler) ChangeOperationalUse(w http.ResponseWriter, r *http.Request) {
@@ -569,9 +594,16 @@ func (h *Handler) ChangeOperationalUse(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	expected, ok := requireAccountVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	accountID := chi.URLParam(r, "accountID")
 	acct, ok := h.fetchAccountForAuth(w, r, accountID)
 	if !ok {
+		return
+	}
+	if refuseStaleAccount(w, acct, expected) {
 		return
 	}
 	if !domain.CanChangeOperationalUse(acct.AccountStatus) {
@@ -585,29 +617,41 @@ func (h *Handler) ChangeOperationalUse(w http.ResponseWriter, r *http.Request) {
 	tenantID := svcmiddleware.TenantFromContext(r.Context())
 	updated, err := h.store.ChangeOperationalUse(r.Context(), domain.ChangeOperationalUseParams{
 		BankAccountID: accountID, TenantID: tenantID, RequestedOperationalUse: req.RequestedOperationalUse, ActorPrincipalID: principalID,
-		CorrelationID: r.Header.Get("X-Correlation-ID"),
+		CorrelationID: r.Header.Get("X-Correlation-ID"), ExpectedVersion: expected,
 	})
 	if err != nil {
 		h.writeBankAccountErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeAccount(w, http.StatusOK, updated)
 }
 
 type reasonRequest struct {
 	Reason string `json:"reason"`
+
+	ExpectedVersion *int64 `json:"expected_version,omitempty"` // TR-18, or If-Match
 }
 
 func (h *Handler) SuspendBankAccount(w http.ResponseWriter, r *http.Request) {
 	var req reasonRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
 	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	expected, ok := requireAccountVersion(w, r, req.ExpectedVersion)
 	if !ok {
 		return
 	}
 	accountID := chi.URLParam(r, "accountID")
 	acct, ok := h.fetchAccountForAuth(w, r, accountID)
 	if !ok {
+		return
+	}
+	if refuseStaleAccount(w, acct, expected) {
 		return
 	}
 	if !domain.CanSuspendAccount(acct.AccountStatus) {
@@ -619,22 +663,34 @@ func (h *Handler) SuspendBankAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tenantID := svcmiddleware.TenantFromContext(r.Context())
-	updated, err := h.store.SuspendBankAccount(r.Context(), domain.SuspendAccountParams{BankAccountID: accountID, TenantID: tenantID, Reason: req.Reason, ActorPrincipalID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID")})
+	updated, err := h.store.SuspendBankAccount(r.Context(), domain.SuspendAccountParams{BankAccountID: accountID, TenantID: tenantID, Reason: req.Reason, ActorPrincipalID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID"), ExpectedVersion: expected})
 	if err != nil {
 		h.writeBankAccountErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeAccount(w, http.StatusOK, updated)
 }
 
 func (h *Handler) ReactivateBankAccount(w http.ResponseWriter, r *http.Request) {
+	var req reasonRequest // only expected_version is read
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
 	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	expected, ok := requireAccountVersion(w, r, req.ExpectedVersion)
 	if !ok {
 		return
 	}
 	accountID := chi.URLParam(r, "accountID")
 	acct, ok := h.fetchAccountForAuth(w, r, accountID)
 	if !ok {
+		return
+	}
+	if refuseStaleAccount(w, acct, expected) {
 		return
 	}
 	if !domain.CanReactivateAccount(acct.AccountStatus) {
@@ -646,24 +702,34 @@ func (h *Handler) ReactivateBankAccount(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	tenantID := svcmiddleware.TenantFromContext(r.Context())
-	updated, err := h.store.ReactivateBankAccount(r.Context(), domain.ReactivateAccountParams{BankAccountID: accountID, TenantID: tenantID, ActorPrincipalID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID")})
+	updated, err := h.store.ReactivateBankAccount(r.Context(), domain.ReactivateAccountParams{BankAccountID: accountID, TenantID: tenantID, ActorPrincipalID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID"), ExpectedVersion: expected})
 	if err != nil {
 		h.writeBankAccountErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeAccount(w, http.StatusOK, updated)
 }
 
 func (h *Handler) CloseBankAccount(w http.ResponseWriter, r *http.Request) {
 	var req reasonRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
 	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	expected, ok := requireAccountVersion(w, r, req.ExpectedVersion)
 	if !ok {
 		return
 	}
 	accountID := chi.URLParam(r, "accountID")
 	acct, ok := h.fetchAccountForAuth(w, r, accountID)
 	if !ok {
+		return
+	}
+	if refuseStaleAccount(w, acct, expected) {
 		return
 	}
 	if !domain.CanCloseAccount(acct.AccountStatus) {
@@ -675,12 +741,12 @@ func (h *Handler) CloseBankAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tenantID := svcmiddleware.TenantFromContext(r.Context())
-	updated, err := h.store.CloseBankAccount(r.Context(), domain.CloseAccountParams{BankAccountID: accountID, TenantID: tenantID, Reason: req.Reason, ActorPrincipalID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID")})
+	updated, err := h.store.CloseBankAccount(r.Context(), domain.CloseAccountParams{BankAccountID: accountID, TenantID: tenantID, Reason: req.Reason, ActorPrincipalID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID"), ExpectedVersion: expected})
 	if err != nil {
 		h.writeBankAccountErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeAccount(w, http.StatusOK, updated)
 }
 
 type rotateTokenRequest struct {
@@ -695,6 +761,8 @@ type rotateTokenRequest struct {
 	// NewMaskedAccountNumber: the masked form is derived from it and the
 	// value itself is dropped (TR-13).
 	NewAccountNumber string `json:"new_account_number,omitempty"`
+
+	ExpectedVersion *int64 `json:"expected_version,omitempty"` // TR-18, or If-Match
 }
 
 // maskedWithoutTokenization is the masked account number to store while
@@ -742,9 +810,16 @@ func (h *Handler) RotateAccountIdentifierToken(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
+	expected, ok := requireAccountVersion(w, r, req.ExpectedVersion)
+	if !ok {
+		return
+	}
 	accountID := chi.URLParam(r, "accountID")
 	acct, ok := h.fetchAccountForAuth(w, r, accountID)
 	if !ok {
+		return
+	}
+	if refuseStaleAccount(w, acct, expected) {
 		return
 	}
 	if !domain.CanRotateAccountToken(acct.AccountStatus) {
@@ -796,10 +871,11 @@ func (h *Handler) RotateAccountIdentifierToken(w http.ResponseWriter, r *http.Re
 		NewBankIdentifier: newBankIdentifier, ActorPrincipalID: principalID,
 		CorrelationID:         r.Header.Get("X-Correlation-ID"),
 		NewAccountNumberToken: newAccountNumberToken,
+		ExpectedVersion:       expected,
 	})
 	if err != nil {
 		h.writeBankAccountErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeAccount(w, http.StatusOK, updated)
 }

@@ -41,6 +41,11 @@ func (s *PgStore) VerifyBankAccountOwnership(ctx context.Context, p domain.Verif
 			}
 			return err
 		}
+		// TR-18: the version the verifier decided on, checked on the locked
+		// row before anything is written.
+		if p.ExpectedVersion > 0 && acct.RowVersion != p.ExpectedVersion {
+			return &domain.StaleAccountVersionError{Current: acct.RowVersion}
+		}
 		if acct.AccountStatus == domain.BankAccountClosed {
 			return domain.ErrInvalidTransition
 		}
@@ -86,7 +91,19 @@ func (s *PgStore) VerifyBankAccountOwnership(ctx context.Context, p domain.Verif
 			if err := s.recordAccountHistory(ctx, tx, acct, p.VerifiedByPrincipalID); err != nil {
 				return err
 			}
+		} else {
+			// TR-18: a re-verification changes the account's ownership
+			// state, so it is a new version of the account too; a command
+			// decided before it is refused as stale.
+			row := tx.QueryRow(ctx, `
+				UPDATE bank_accounts SET updated_at = now()
+				WHERE bank_account_id = $1 AND tenant_id = $2
+				RETURNING `+bankAccountColumns, p.BankAccountID, p.TenantID)
+			if err := scanBankAccount(row, acct); err != nil {
+				return err
+			}
 		}
+		e.AccountRowVersion = acct.RowVersion
 		// Enqueue bank_account.ownership_verified event
 		return s.enqueueBankAccountEvent(ctx, tx, "ownership-verified", "bank_account.ownership_verified", p.TenantID, acct.LegalEntityID, p.BankAccountID, p.VerifiedByPrincipalID, p.CorrelationID, map[string]any{
 			"bank_account_id":         acct.BankAccountID,
@@ -101,7 +118,8 @@ func (s *PgStore) VerifyBankAccountOwnership(ctx context.Context, p domain.Verif
 	if errors.Is(err, domain.ErrBankAccountNotFound) {
 		return nil, domain.ErrBankAccountNotFound
 	}
-	if errors.Is(err, domain.ErrInvalidTransition) || errors.Is(err, domain.ErrAccountCreatorUnknown) || errors.Is(err, domain.ErrSelfVerificationForbidden) {
+	if errors.Is(err, domain.ErrInvalidTransition) || errors.Is(err, domain.ErrAccountCreatorUnknown) || errors.Is(err, domain.ErrSelfVerificationForbidden) ||
+		errors.Is(err, domain.ErrStaleAccountVersion) {
 		return nil, err
 	}
 	if err != nil {
@@ -206,8 +224,9 @@ func (s *PgStore) AmendBankAccountMetadata(ctx context.Context, p domain.AmendBa
 				account_type = COALESCE(NULLIF($6, ''), account_type),
 				updated_at = now()
 			WHERE bank_account_id = $1 AND tenant_id = $2 AND account_status IN ('DRAFT','PENDING_VERIFICATION','ACTIVE','SUSPENDED')
+				AND ($7::bigint = 0 OR row_version = $7)
 			RETURNING `+bankAccountColumns,
-			p.BankAccountID, p.TenantID, p.AccountName, p.BranchRef, p.Country, p.AccountType,
+			p.BankAccountID, p.TenantID, p.AccountName, p.BranchRef, p.Country, p.AccountType, p.ExpectedVersion,
 		)
 		if err := scanBankAccount(row, &acct); err != nil {
 			return err
@@ -224,7 +243,7 @@ func (s *PgStore) AmendBankAccountMetadata(ctx context.Context, p domain.AmendBa
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, s.notFoundOrInvalidErr(ctx, p.BankAccountID)
+		return nil, s.notFoundOrInvalidErr(ctx, p.BankAccountID, p.ExpectedVersion)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
@@ -238,8 +257,9 @@ func (s *PgStore) ChangeOperationalUse(ctx context.Context, p domain.ChangeOpera
 		row := tx.QueryRow(ctx, `
 			UPDATE bank_accounts SET requested_operational_use = $3, updated_at = now()
 			WHERE bank_account_id = $1 AND tenant_id = $2 AND account_status IN ('DRAFT','PENDING_VERIFICATION','ACTIVE','SUSPENDED')
+				AND ($4::bigint = 0 OR row_version = $4)
 			RETURNING `+bankAccountColumns,
-			p.BankAccountID, p.TenantID, p.RequestedOperationalUse,
+			p.BankAccountID, p.TenantID, p.RequestedOperationalUse, p.ExpectedVersion,
 		)
 		if err := scanBankAccount(row, &acct); err != nil {
 			return err
@@ -257,7 +277,7 @@ func (s *PgStore) ChangeOperationalUse(ctx context.Context, p domain.ChangeOpera
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, s.notFoundOrInvalidErr(ctx, p.BankAccountID)
+		return nil, s.notFoundOrInvalidErr(ctx, p.BankAccountID, p.ExpectedVersion)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
@@ -271,8 +291,9 @@ func (s *PgStore) SuspendBankAccount(ctx context.Context, p domain.SuspendAccoun
 		row := tx.QueryRow(ctx, `
 			UPDATE bank_accounts SET account_status = 'SUSPENDED', suspend_reason = $3, updated_at = now()
 			WHERE bank_account_id = $1 AND tenant_id = $2 AND account_status = 'ACTIVE'
+				AND ($4::bigint = 0 OR row_version = $4)
 			RETURNING `+bankAccountColumns,
-			p.BankAccountID, p.TenantID, p.Reason,
+			p.BankAccountID, p.TenantID, p.Reason, p.ExpectedVersion,
 		)
 		if err := scanBankAccount(row, &acct); err != nil {
 			return err
@@ -290,7 +311,7 @@ func (s *PgStore) SuspendBankAccount(ctx context.Context, p domain.SuspendAccoun
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, s.notFoundOrInvalidErr(ctx, p.BankAccountID)
+		return nil, s.notFoundOrInvalidErr(ctx, p.BankAccountID, p.ExpectedVersion)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
@@ -304,8 +325,9 @@ func (s *PgStore) ReactivateBankAccount(ctx context.Context, p domain.Reactivate
 		row := tx.QueryRow(ctx, `
 			UPDATE bank_accounts SET account_status = 'ACTIVE', suspend_reason = '', updated_at = now()
 			WHERE bank_account_id = $1 AND tenant_id = $2 AND account_status = 'SUSPENDED'
+				AND ($3::bigint = 0 OR row_version = $3)
 			RETURNING `+bankAccountColumns,
-			p.BankAccountID, p.TenantID,
+			p.BankAccountID, p.TenantID, p.ExpectedVersion,
 		)
 		if err := scanBankAccount(row, &acct); err != nil {
 			return err
@@ -322,7 +344,7 @@ func (s *PgStore) ReactivateBankAccount(ctx context.Context, p domain.Reactivate
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, s.notFoundOrInvalidErr(ctx, p.BankAccountID)
+		return nil, s.notFoundOrInvalidErr(ctx, p.BankAccountID, p.ExpectedVersion)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
@@ -336,8 +358,9 @@ func (s *PgStore) CloseBankAccount(ctx context.Context, p domain.CloseAccountPar
 		row := tx.QueryRow(ctx, `
 			UPDATE bank_accounts SET account_status = 'CLOSED', close_reason = $3, updated_at = now()
 			WHERE bank_account_id = $1 AND tenant_id = $2 AND account_status IN ('DRAFT','PENDING_VERIFICATION','ACTIVE','SUSPENDED')
+				AND ($4::bigint = 0 OR row_version = $4)
 			RETURNING `+bankAccountColumns,
-			p.BankAccountID, p.TenantID, p.Reason,
+			p.BankAccountID, p.TenantID, p.Reason, p.ExpectedVersion,
 		)
 		if err := scanBankAccount(row, &acct); err != nil {
 			return err
@@ -355,7 +378,7 @@ func (s *PgStore) CloseBankAccount(ctx context.Context, p domain.CloseAccountPar
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, s.notFoundOrInvalidErr(ctx, p.BankAccountID)
+		return nil, s.notFoundOrInvalidErr(ctx, p.BankAccountID, p.ExpectedVersion)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
@@ -375,8 +398,9 @@ func (s *PgStore) RotateAccountIdentifierToken(ctx context.Context, p domain.Rot
 			UPDATE bank_accounts
 			SET masked_account_number = $3, bank_identifier = $4, token_version = token_version + 1, updated_at = now()
 			WHERE bank_account_id = $1 AND tenant_id = $2 AND account_status <> 'CLOSED'
+				AND ($5::bigint = 0 OR row_version = $5)
 			RETURNING `+bankAccountColumns,
-			p.BankAccountID, p.TenantID, p.NewMaskedAccountNumber, p.NewBankIdentifier,
+			p.BankAccountID, p.TenantID, p.NewMaskedAccountNumber, p.NewBankIdentifier, p.ExpectedVersion,
 		)
 		if err := scanBankAccount(row, &acct); err != nil {
 			return err
@@ -407,7 +431,7 @@ func (s *PgStore) RotateAccountIdentifierToken(ctx context.Context, p domain.Rot
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, s.notFoundOrInvalidErr(ctx, p.BankAccountID)
+		return nil, s.notFoundOrInvalidErr(ctx, p.BankAccountID, p.ExpectedVersion)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
@@ -446,8 +470,10 @@ func (s *PgStore) recordAccountHistory(ctx context.Context, tx pgx.Tx, acct *dom
 // notFoundOrInvalidErr mirrors notFoundOrInvalid but returns the actual
 // sentinel the handler expects (ErrBankAccountNotFound vs
 // ErrInvalidTransition) rather than a nil-signals-not-found convention —
-// used by every CAS method in this file.
-func (s *PgStore) notFoundOrInvalidErr(ctx context.Context, bankAccountID string) error {
+// used by every CAS method in this file. TR-18: an account whose version
+// is not the one the command named is reported stale, with its current
+// version, before its status is considered: the caller must reload either way.
+func (s *PgStore) notFoundOrInvalidErr(ctx context.Context, bankAccountID string, expectedVersion int64) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	acct, err := s.withRLSGetAccount(ctx, tenantID, bankAccountID)
 	if err != nil {
@@ -455,6 +481,9 @@ func (s *PgStore) notFoundOrInvalidErr(ctx context.Context, bankAccountID string
 	}
 	if acct == nil {
 		return domain.ErrBankAccountNotFound
+	}
+	if expectedVersion > 0 && acct.RowVersion != expectedVersion {
+		return &domain.StaleAccountVersionError{Current: acct.RowVersion}
 	}
 	return domain.ErrInvalidTransition
 }

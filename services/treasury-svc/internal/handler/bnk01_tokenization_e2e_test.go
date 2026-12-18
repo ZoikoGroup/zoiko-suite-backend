@@ -117,6 +117,7 @@ func e2eDatabase(t *testing.T) (*pgxpool.Pool, func()) {
 		"000022_transfer_value_date_and_purpose.up.sql",
 		"000023_fx_exposure_source_population.up.sql",
 		"000024_fx_exposure_single_entity_scope.up.sql",
+		"000025_bank_account_row_version.up.sql",
 	} {
 		sqlBytes, err := os.ReadFile(filepath.Join(filepath.Dir(here), "../../deployments/migrations", migration))
 		if err != nil {
@@ -315,7 +316,7 @@ func TestE2E_TokenizationEnforced_RealAccountNumberNeverStored(t *testing.T) {
 	// returns the NEW number.
 	const newRaw = "DE89370400440532013000"
 	w = doReq(r, http.MethodPost, "/v1/treasury/accounts/"+created.BankAccountID+"/rotate-token",
-		map[string]string{"new_account_number": newRaw, "new_bank_identifier": "DEUTDEFF"}, tenant, "registrar")
+		map[string]any{"new_account_number": newRaw, "new_bank_identifier": "DEUTDEFF", "expected_version": created.RowVersion}, tenant, "registrar")
 	if w.Code != http.StatusOK {
 		t.Fatalf("rotate: %d %s", w.Code, w.Body.String())
 	}

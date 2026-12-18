@@ -37,12 +37,12 @@ func TestHandler_AmendBankAccountMetadata_IdentifierNeedsRotation(t *testing.T) 
 	}
 	r := newTransferRouter(s, &mockAuthz{allowed: true}, &mockTransferClients{})
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/accounts/a1/amend-metadata", map[string]string{"bank_identifier": "SWIFT-NEW"}, "ops-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/accounts/a1/amend-metadata", map[string]any{"bank_identifier": "SWIFT-NEW", "expected_version": 1}, "ops-1")
 	if rr.Code != http.StatusBadRequest || s.bankAccounts["a1"].BankIdentifier != "SWIFT-OLD" {
 		t.Fatalf("amend changing bank_identifier: %d %s, identifier now %q", rr.Code, rr.Body.String(), s.bankAccounts["a1"].BankIdentifier)
 	}
 
-	rr = doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/accounts/a1/amend-metadata", map[string]string{"account_name": "New", "bank_identifier": "SWIFT-OLD"}, "ops-1")
+	rr = doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/accounts/a1/amend-metadata", map[string]any{"account_name": "New", "bank_identifier": "SWIFT-OLD", "expected_version": 1}, "ops-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("amend resending the same identifier: %d %s", rr.Code, rr.Body.String())
 	}

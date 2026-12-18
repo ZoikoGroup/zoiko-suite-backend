@@ -276,6 +276,13 @@ listed below; **Missing** = no route.
     the SoD line "entity ownership change requires independent evidence" is
     met by making the change impossible in place.
 
+  *Partly closed (TR-18, 2026-12-18, B30):* every account command now
+  requires the account's version (If-Match or `expected_version`), checked
+  atomically in the store; the unversioned `UpdateBankAccountStatus` bypass
+  is removed. The 0.00 balance trace was already removed by TR-01 (A9, B15).
+  Entity ownership stays met by immutability. Still open (TR-18b): the §4
+  stable problem types.
+
 ### BNK-08 — Cash Position
 
 - **A9. There is no real bank-balance source.** BNK-08's dependencies are
@@ -1551,6 +1558,66 @@ These BNK-10 rules are met and verified in the code:
   scope refused unless the snapshot's own entity, upper-case id accepted);
   `TestTR17_CrossEntityExposureIsNeverNetted` (handler). Mutation checks:
   29 of 29 caught.
+- **B30. Bank-account commands name the version they were decided on (TR-18,
+  2026-12-18).** ZS-SVC-E-001 §4: "Mutable aggregates use
+  expected-version/ETag semantics." Before, two operators could both act on
+  the account as they last saw it (one suspends, the other amends or closes)
+  and the second silently applied on top of the first; the only guard was
+  the status condition in each UPDATE.
+  - **Version.** `bank_accounts.row_version` (migration 000025) is 1 for
+    every account and one more on every UPDATE. A trigger sets it, so no
+    write can choose or keep it. Reads return it as `row_version`, and
+    `GET /accounts/{id}` as the ETag `"v<N>"` (the platform format).
+  - **Commands.** verify-ownership, amend-metadata, change-operational-use,
+    suspend, reactivate, close and rotate-token require the version as
+    `If-Match` or the body's `expected_version` (the platform rule in
+    `docs/architecture/03-microservices.md`):
+    - neither: 428 `precondition_required`;
+    - malformed, a wildcard, a list or below 1: 400 `invalid_if_match`;
+    - both, disagreeing: 400 `if_match_mismatch`;
+    - not current: 412 `stale_version`, with the current version as the
+      ETag; nothing is written (no status change, history row, evidence or
+      event).
+
+    A stale version is reported before a status the command cannot apply to
+    (412 before 409). Success returns the new version as the ETag; verify,
+    which returns evidence, also returns it as `account_row_version`.
+  - **Atomic.** The handler checks what it read, and the store checks again
+    in the UPDATE that applies the command (`row_version = $expected`), so a
+    change between the read and the write is refused too. Of concurrent
+    commands on one version, exactly one applies.
+  - **Re-verification** of an already ACTIVE account is a new version of the
+    account (its ownership state changed), so a command decided before it is
+    stale.
+  - **Internal calls.** In the store params, `ExpectedVersion` 0 means an
+    unconditional call. Nothing in the service makes one today, and the API
+    never passes 0.
+  - **Bypass removed.** `UpdateBankAccountStatus` wrote any status to any
+    account with no lifecycle check, history, event or version. It had no
+    caller. Removed from the store and its interface (Definition of Done: "no
+    generic API bypasses protected account ... commands").
+  - **Malformed bodies.** suspend and close ignored a body they could not
+    parse; with the version in the body that would have read as "no
+    version", so a malformed body is now 400 `invalid_json`. An empty body is
+    still allowed (send If-Match).
+  - **Event schema.** `bank-account.operational-use-changed` was emitted
+    with no published schema; added.
+  - **Callers.** No service or frontend calls these commands today (other
+    services only read accounts), so requiring the version breaks no caller.
+    A future caller reads the account, then sends its ETag.
+  - **Not done (TR-18b).** The §4 stable problem types
+    (`BANK_ACCOUNT_UNVERIFIED`, `CASH_SOURCE_STALE`,
+    `TREASURY_AUTH_INVALIDATED`, ...): the service still returns its own
+    snake_case `error` codes in `{"error","message"}`.
+
+  Tests: `internal/store/tr18_account_version_test.go` (integration: every
+  command bumps the version; a stale version changes nothing; stale before
+  invalid; 8 concurrent commands on one version, exactly 1 applies; the
+  trigger sets the version; version 0 unconditional; reactivate),
+  `internal/handler/tr18_account_version_test.go` (428, the accepted forms,
+  412 with the ETag, each 400, the lost update, stale before 409, the
+  store's refusal, the version handed to the store, verify's version).
+  Mutation checks: 24 of 24 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
