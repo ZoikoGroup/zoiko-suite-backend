@@ -361,6 +361,9 @@
         "reclosed": {
           "$ref": "#/components/messages/period.reclosed"
         },
+        "reopen-rejected": {
+          "$ref": "#/components/messages/period.reopen-rejected"
+        },
         "reopen-requested": {
           "$ref": "#/components/messages/period.reopen-requested"
         },
@@ -1603,6 +1606,18 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.period.reclosed",
         "x-zoiko-origin": "extension"
       },
+      "period.reopen-rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.period.reopen-rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Period: reopen-rejected.",
+        "title": "period reopen-rejected",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.period.reopen-rejected",
+        "x-zoiko-origin": "extension"
+      },
       "period.reopen-requested": {
         "contentType": "application/json",
         "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2498,6 +2513,9 @@
         },
         {
           "$ref": "#/channels/period/messages/reclosed"
+        },
+        {
+          "$ref": "#/channels/period/messages/reopen-rejected"
         },
         {
           "$ref": "#/channels/period/messages/reopen-requested"

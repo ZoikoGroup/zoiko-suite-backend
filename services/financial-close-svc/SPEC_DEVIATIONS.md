@@ -663,8 +663,10 @@ pass), and every ACC-17/ACC-18 event listed above.
 of date. ACC-06's ControlCertified and ControlFailed are emitted
 (`accounting.period.control-certified` / `.control-failed`), and so are the
 reopen requested/rejected and reperform-grant events (two of them,
-`period.reopen-rejected` and `financial-snapshot.integrity-failed`, have no
-JSON schema yet: tracker PC-03c). ACC-07 now emits
+`period.reopen-rejected` and `financial-snapshot.integrity-failed`, had no
+JSON schema, and the first no catalogue entry, until tracker PC-03c: no
+real-Postgres test emitted either, so the outbox contract check never saw
+them; `internal/store/pc03c_unschemaed_events_integration_test.go` now does). ACC-07 now emits
 AccrualCreated, AccrualApproved, AccrualRecognized and AccrualReversed (B33),
 and ACC-08 its four schedule events plus termination (B34). Still open, by
 capability (tracker PC-03d): ACC-06 AccountingControlRunStarted and
