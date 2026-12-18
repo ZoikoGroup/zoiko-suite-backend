@@ -288,7 +288,7 @@ var registeredActionMigrations = []struct {
 // templates carrying actions earlier migrations registered (rule R5).
 // 000062 publishes OBLIGATION_MANAGER v4, which inherits v3's actions
 // (000047's EVIDENCE_MANIFEST_READ among them).
-var templatePublishers = []string{"000081_register_leg04_to_leg08_actions", "000079_register_meeting_and_corporate_record_actions", "000078_register_beneficial_owner_actions", "000077_legal_register_role_templates", "000052_jurisdiction_rules_templates", "000062_register_obligation_clock_actions"}
+var templatePublishers = []string{"000082_register_esignature_and_filing_reject_actions", "000081_register_leg04_to_leg08_actions", "000079_register_meeting_and_corporate_record_actions", "000078_register_beneficial_owner_actions", "000077_legal_register_role_templates", "000052_jurisdiction_rules_templates", "000062_register_obligation_clock_actions"}
 
 // newPermCatalog is the permission catalogue used by alias tests. It is a
 // function, not a package-level var: a var would be initialised before
