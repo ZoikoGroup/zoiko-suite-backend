@@ -136,6 +136,9 @@
         "party-ended": {
           "$ref": "#/components/messages/contract.party-ended"
         },
+        "renewal-notice-issued": {
+          "$ref": "#/components/messages/contract.renewal-notice-issued"
+        },
         "renewed": {
           "$ref": "#/components/messages/contract.renewed"
         },
@@ -1465,6 +1468,18 @@
         "summary": "Contract: party-ended.",
         "title": "contract party-ended",
         "x-zoiko-event-type": "com.zoikosuite.legal.contract.party-ended",
+        "x-zoiko-origin": "extension"
+      },
+      "contract.renewal-notice-issued": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract.renewal-notice-issued",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract: renewal-notice-issued.",
+        "title": "contract renewal-notice-issued",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract.renewal-notice-issued",
         "x-zoiko-origin": "extension"
       },
       "contract.renewed": {
@@ -4033,6 +4048,9 @@
         },
         {
           "$ref": "#/channels/contract/messages/party-ended"
+        },
+        {
+          "$ref": "#/channels/contract/messages/renewal-notice-issued"
         },
         {
           "$ref": "#/channels/contract/messages/renewed"
