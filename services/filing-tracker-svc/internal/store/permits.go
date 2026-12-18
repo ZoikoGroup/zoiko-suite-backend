@@ -130,8 +130,8 @@ func permitEmit(ctx context.Context, tx pgx.Tx, p *domain.Permit, eventType stri
 	if err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: "permit", AggregateID: p.PermitID, EventType: eventType,
 		TenantID: p.TenantID, LegalEntityID: p.LegalEntityID, ActorID: meta.ActorID, CorrelationID: meta.CorrelationID,
-		Payload: events.NewPermitEvent(id, eventType, p.PermitID, p.TenantID, p.LegalEntityID, p.JurisdictionID, meta.ActorID, meta.CorrelationID,
-			map[string]interface{}{"permit": p, "detail": detail}),
+		Payload: events.Canonical(events.NewPermitEvent(id, eventType, p.PermitID, p.TenantID, p.LegalEntityID, p.JurisdictionID, meta.ActorID, meta.CorrelationID,
+			map[string]interface{}{"permit": p, "detail": detail})),
 	}); err != nil {
 		return fmt.Errorf("emit %s: %w", eventType, err)
 	}

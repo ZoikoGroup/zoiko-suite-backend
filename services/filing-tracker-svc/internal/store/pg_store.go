@@ -114,7 +114,7 @@ func enqueue(ctx context.Context, tx pgx.Tx, eventType string, f *domain.FilingR
 	return outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: "filing_requirement", AggregateID: f.FilingID,
 		EventType: eventType, TenantID: f.TenantID, LegalEntityID: f.LegalEntityID,
-		ActorID: meta.ActorID, CorrelationID: meta.CorrelationID, Payload: envelope,
+		ActorID: meta.ActorID, CorrelationID: meta.CorrelationID, Payload: events.Canonical(envelope),
 	})
 }
 

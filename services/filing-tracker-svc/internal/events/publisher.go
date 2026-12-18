@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	kafka "github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
+	eventingenvelope "zoiko.io/eventing/envelope"
 )
 
 // Event is this platform's event contract (Doc 03 §19): every published
@@ -116,7 +117,7 @@ func BuildEvent(params PublishParams, eventID string, occurredAt time.Time) Even
 // have silently dropped a second, real event as if it were a redelivery of
 // the first.
 func (p *KafkaPublisher) Publish(ctx context.Context, params PublishParams) error {
-	data, err := json.Marshal(BuildEvent(params, uuid.New().String(), time.Now()))
+	data, err := json.Marshal(Canonical(BuildEvent(params, uuid.New().String(), time.Now())))
 	if err != nil {
 		return err
 	}
@@ -137,5 +138,7 @@ func (p *KafkaPublisher) Publish(ctx context.Context, params PublishParams) erro
 // keyed by filing ID as before, and returns the real delivery error so the
 // relay retries instead of marking the row published.
 func (p *KafkaPublisher) PublishOutbox(ctx context.Context, _ string, aggregateID string, payload []byte) error {
+	// The outbox holds JSONB, which re-orders keys: re-hash what is delivered.
+	payload = eventingenvelope.Reseal(payload)
 	return p.writer.WriteMessages(ctx, kafka.Message{Key: []byte(aggregateID), Value: payload})
 }
