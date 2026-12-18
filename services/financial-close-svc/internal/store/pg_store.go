@@ -3311,40 +3311,76 @@ func (s *PgStore) CertifyFinancialSnapshot(ctx context.Context, snapshotID, prin
 	})
 }
 
-// SupersedeFinancialSnapshot marks a CERTIFIED (or SEALED) snapshot
-// SUPERSEDED, pointing at the new snapshot that replaces it — the
-// supersession chain is this table's own linked list, never a
-// destructive overwrite of the superseded snapshot's content. It publishes
-// financial-snapshot.superseded in the same transaction, only when the row
-// moved (tracker PC-03f; not in ACC-16's event list, SPEC_DEVIATIONS B37).
-func (s *PgStore) SupersedeFinancialSnapshot(ctx context.Context, snapshotID, fromStatus, newSnapshotID, principalID string, at time.Time) error {
-	tenantID := svcmiddleware.TenantFromContext(ctx)
-	if tenantID == "" {
-		return domain.ErrIdentityMissing
+// SupersedeFinancialSnapshotClaimed replaces a SEALED or CERTIFIED snapshot with next, a new DRAFT, under the
+// caller's Idempotency-Key (tracker PC-03h). In ONE transaction it locks the prior, inserts next (publishing created),
+// marks the prior SUPERSEDED pointing at next (publishing superseded) and claims the key for next. So a refused or
+// failed supersession leaves no replacement behind, two racing supersessions of one snapshot leave one replacement
+// (the second waits on the lock, then finds the prior SUPERSEDED), and a retry under the same key returns the first
+// replacement. The supersession chain is this table's own linked list, never an overwrite of the prior's content.
+// next must belong to the prior's legal entity. requestHash must fold in priorID (the handler does).
+//
+// The same request sent twice at once: both find no claim, and the second waits on the prior's lock. When it gets the
+// lock the prior is SUPERSEDED, but by this very key, whose claim is now committed and visible (READ COMMITTED): that
+// is a retry, so the attempt is rolled back and run again, and the second run replays instead of answering 422.
+func (s *PgStore) SupersedeFinancialSnapshotClaimed(ctx context.Context, priorID string, next *domain.FinancialSnapshot, principalID, idempotencyKey, requestHash string, at time.Time) (bool, error) {
+	replay, err := s.supersedeFinancialSnapshotOnce(ctx, priorID, next, principalID, idempotencyKey, requestHash, at)
+	if errors.Is(err, errSupersedeRacedItsRetry) {
+		replay, err = s.supersedeFinancialSnapshotOnce(ctx, priorID, next, principalID, idempotencyKey, requestHash, at)
 	}
-	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		var legalEntityID, purpose string
-		err := tx.QueryRow(ctx, `
-			UPDATE financial_snapshots SET status = $1, superseded_by_snapshot_id = $2, superseded_at = $3
-			WHERE tenant_id = $6 AND snapshot_id = $4 AND status = $5
-			RETURNING legal_entity_id, purpose
-		`, domain.SnapshotStatusSuperseded, newSnapshotID, at, snapshotID, fromStatus, tenantOf(ctx)).Scan(&legalEntityID, &purpose)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.ErrInvalidSnapshotTransition
-		}
-		if err != nil {
-			return mapPgError(err)
-		}
-		return s.enqueueSnapshotEvent(ctx, tx, "superseded", tenantID, legalEntityID, snapshotID, principalID, map[string]any{
-			"snapshot_id":                snapshotID,
-			"legal_entity_id":            legalEntityID,
-			"purpose":                    purpose,
-			"previous_status":            fromStatus,
-			"superseded_by_snapshot_id":  newSnapshotID,
-			"superseded_by_principal_id": principalID,
-			"superseded_at":              at,
-		})
-	})
+	return replay, err
+}
+
+// errSupersedeRacedItsRetry: the prior was superseded, while this attempt waited for it, by a request under the same key.
+var errSupersedeRacedItsRetry = errors.New("snapshot superseded concurrently under the same idempotency key")
+
+func (s *PgStore) supersedeFinancialSnapshotOnce(ctx context.Context, priorID string, next *domain.FinancialSnapshot, principalID, idempotencyKey, requestHash string, at time.Time) (bool, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	return s.createWithClaim(ctx, idempotencyKey, CommandSupersedeFinancialSnapshot, requestHash, targetFinancialSnapshot, next.SnapshotID,
+		func(tx pgx.Tx) error {
+			var fromStatus, legalEntityID, purpose string
+			err := tx.QueryRow(ctx, `
+				SELECT status, legal_entity_id, purpose FROM financial_snapshots
+				WHERE tenant_id = $1 AND snapshot_id = $2 FOR UPDATE`, tenantID, priorID).Scan(&fromStatus, &legalEntityID, &purpose)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrFinancialSnapshotNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if fromStatus == domain.SnapshotStatusSuperseded {
+				if claim, err := lookupCommandClaim(ctx, tx, tenantID, idempotencyKey); err != nil {
+					return err
+				} else if claim != nil {
+					return errSupersedeRacedItsRetry
+				}
+			}
+			if (fromStatus != domain.SnapshotStatusSealed && fromStatus != domain.SnapshotStatusCertified) || next.LegalEntityID != legalEntityID {
+				return domain.ErrInvalidSnapshotTransition
+			}
+			if err := s.insertFinancialSnapshot(ctx, tx, tenantID, next); err != nil {
+				return err
+			}
+			tag, err := tx.Exec(ctx, `
+				UPDATE financial_snapshots SET status = $1, superseded_by_snapshot_id = $2, superseded_at = $3
+				WHERE tenant_id = $4 AND snapshot_id = $5 AND status = $6
+			`, domain.SnapshotStatusSuperseded, next.SnapshotID, at, tenantID, priorID, fromStatus)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 { // unreachable while the row is locked above; kept so the guard never depends on it
+				return domain.ErrInvalidSnapshotTransition
+			}
+			return s.enqueueSnapshotEvent(ctx, tx, "superseded", tenantID, legalEntityID, priorID, principalID, map[string]any{
+				"snapshot_id":                priorID,
+				"legal_entity_id":            legalEntityID,
+				"purpose":                    purpose,
+				"previous_status":            fromStatus,
+				"superseded_by_snapshot_id":  next.SnapshotID,
+				"superseded_by_principal_id": principalID,
+				"superseded_at":              at,
+			})
+		},
+		func(tx pgx.Tx, id string) error { return loadFinancialSnapshot(ctx, tx, tenantID, id, next) })
 }
 
 func (s *PgStore) ListSnapshotSupersession(ctx context.Context, legalEntityID, purpose string) ([]domain.FinancialSnapshot, error) {

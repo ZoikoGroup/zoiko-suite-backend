@@ -113,15 +113,16 @@ func TestPC03f_SnapshotLifecycleEmitsEachFactOnce(t *testing.T) {
 	}
 
 	next := pc03fDraft()
-	if err := s.CreateFinancialSnapshot(ctx, next); err != nil {
+	if _, err := s.SupersedeFinancialSnapshotClaimed(ctx, snap.SnapshotID, next, "preparer-2", uuid.NewString(), testRequestHash, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	pc03dOne(t, pool, tenantID, next.SnapshotID, pc03fCreated)
-	if err := s.SupersedeFinancialSnapshot(ctx, snap.SnapshotID, domain.SnapshotStatusCertified, next.SnapshotID, "preparer-2", time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SupersedeFinancialSnapshot(ctx, snap.SnapshotID, domain.SnapshotStatusCertified, uuid.NewString(), "preparer-3", time.Now().UTC()); !errors.Is(err, domain.ErrInvalidSnapshotTransition) {
+	second := pc03fDraft()
+	if _, err := s.SupersedeFinancialSnapshotClaimed(ctx, snap.SnapshotID, second, "preparer-3", uuid.NewString(), testRequestHash, time.Now().UTC()); !errors.Is(err, domain.ErrInvalidSnapshotTransition) {
 		t.Fatalf("second supersede: %v", err)
+	}
+	if n := pc03fCount(t, pool, second.SnapshotID, pc03fCreated); n != 0 {
+		t.Fatalf("a refused supersede published created for its replacement: %d", n)
 	}
 	env, data = pc03dOne(t, pool, tenantID, snap.SnapshotID, pc03fSuperseded)
 	if env["actor_id"] != "preparer-2" || data["previous_status"] != domain.SnapshotStatusCertified ||
@@ -159,13 +160,13 @@ func TestPC03f_SealWithoutKeyIDAndSupersedeFromSealed(t *testing.T) {
 	if err := s.CertifyFinancialSnapshot(ctx, draft.SnapshotID, "certifier-1", "r", time.Now().UTC()); !errors.Is(err, domain.ErrInvalidSnapshotTransition) {
 		t.Fatalf("certify a draft: %v", err)
 	}
-	if err := s.SupersedeFinancialSnapshot(ctx, snap.SnapshotID, domain.SnapshotStatusCertified, draft.SnapshotID, "p", time.Now().UTC()); !errors.Is(err, domain.ErrInvalidSnapshotTransition) {
-		t.Fatalf("supersede with a stale from-status: %v", err)
+	if _, err := s.SupersedeFinancialSnapshotClaimed(ctx, draft.SnapshotID, pc03fDraft(), "p", uuid.NewString(), testRequestHash, time.Now().UTC()); !errors.Is(err, domain.ErrInvalidSnapshotTransition) {
+		t.Fatalf("supersede a draft: %v", err)
 	}
-	if n := pc03fCount(t, pool, draft.SnapshotID, pc03fCertified) + pc03fCount(t, pool, snap.SnapshotID, pc03fSuperseded); n != 0 {
+	if n := pc03fCount(t, pool, draft.SnapshotID, pc03fCertified, pc03fSuperseded); n != 0 {
 		t.Fatalf("refused transitions published %d events", n)
 	}
-	if err := s.SupersedeFinancialSnapshot(ctx, snap.SnapshotID, domain.SnapshotStatusSealed, draft.SnapshotID, "preparer-2", time.Now().UTC()); err != nil {
+	if _, err := s.SupersedeFinancialSnapshotClaimed(ctx, snap.SnapshotID, pc03fDraft(), "preparer-2", uuid.NewString(), testRequestHash, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	if _, data := pc03dOne(t, pool, tenantID, snap.SnapshotID, pc03fSuperseded); data["previous_status"] != domain.SnapshotStatusSealed {
@@ -188,7 +189,7 @@ func TestPC03f_AnotherTenantPublishesNothingAboutThisTenantsSnapshot(t *testing.
 	if err := s.CertifyFinancialSnapshot(ctxB, sealed.SnapshotID, "intruder", "forged", time.Now().UTC()); !errors.Is(err, domain.ErrInvalidSnapshotTransition) {
 		t.Fatalf("B certifying A's snapshot: %v", err)
 	}
-	if err := s.SupersedeFinancialSnapshot(ctxB, sealed.SnapshotID, domain.SnapshotStatusSealed, uuid.NewString(), "intruder", time.Now().UTC()); !errors.Is(err, domain.ErrInvalidSnapshotTransition) {
+	if _, err := s.SupersedeFinancialSnapshotClaimed(ctxB, sealed.SnapshotID, pc03fDraft(), "intruder", uuid.NewString(), testRequestHash, time.Now().UTC()); !errors.Is(err, domain.ErrFinancialSnapshotNotFound) {
 		t.Fatalf("B superseding A's snapshot: %v", err)
 	}
 	if n := pc03fCount(t, pool, snap.SnapshotID, pc03fSealed) + pc03fCount(t, pool, sealed.SnapshotID, pc03fCertified, pc03fSuperseded); n != 0 {
@@ -258,16 +259,9 @@ func TestPC03f_RacingSnapshotCommandsPublishOnce(t *testing.T) {
 	race("certify", func(i int) error {
 		return s.CertifyFinancialSnapshot(ctx, id, "certifier-1", "r", time.Now().UTC())
 	}, domain.ErrInvalidSnapshotTransition)
-	var replacements [8]string
-	for i := range replacements {
-		next := pc03fDraft()
-		if err := s.CreateFinancialSnapshot(ctx, next); err != nil {
-			t.Fatal(err)
-		}
-		replacements[i] = next.SnapshotID
-	}
 	race("supersede", func(i int) error {
-		return s.SupersedeFinancialSnapshot(ctx, id, domain.SnapshotStatusCertified, replacements[i], "preparer-2", time.Now().UTC())
+		_, err := s.SupersedeFinancialSnapshotClaimed(ctx, id, pc03fDraft(), "preparer-2", uuid.NewString(), testRequestHash, time.Now().UTC())
+		return err
 	}, domain.ErrInvalidSnapshotTransition)
 	pc03dOne(t, pool, tenantID, id, pc03fSealed)
 	pc03dOne(t, pool, tenantID, id, pc03fCertified)

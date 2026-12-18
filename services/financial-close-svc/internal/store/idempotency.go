@@ -64,6 +64,9 @@ const (
 	// ACC-16 snapshot creates (tracker ID-01, migration 000031): a retry returns the first DRAFT, not a second one.
 	CommandCreateFinancialSnapshot       = "CreateFinancialSnapshot"
 	CommandCreateFinancialSnapshotFromTB = "CreateFinancialSnapshotFromTrialBalance"
+	// ACC-16 SupersedeSnapshot (tracker PC-03h): a retry returns the first replacement, not a second DRAFT. The claim
+	// names the replacement it created, like the creates; no migration, the column exists since 000031.
+	CommandSupersedeFinancialSnapshot = "SupersedeFinancialSnapshot"
 )
 
 // claimTarget is the command_idempotency column naming what a command

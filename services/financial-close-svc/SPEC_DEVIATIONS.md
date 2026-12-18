@@ -625,9 +625,10 @@ instead of the original result, or a duplicate append-only row:
 | Reopen request | original result (B23, claimed; 409 `reopen_request_pending` only for another caller's pending request) |
 | RunSubledgerControl | original result (B21, claimed; answered before anything is recomputed) |
 | VerifyTracePath | original result (B22, claimed: the first verdict) |
+| Snapshot supersede | original result (B38, claimed: the first replacement; one transaction with the prior's supersession) |
 | Mirror replay | idempotent by reconciliation, no claim needed (B25) |
 
-`expected_version` is required on Amend/Cancel (ACC-07) and Modify/Terminate (ACC-08) since B26; the other commands rely on their status guard (B26 says why). ACC-16's two snapshot creates claim a key since B24.
+`expected_version` is required on Amend/Cancel (ACC-07) and Modify/Terminate (ACC-08) since B26; the other commands rely on their status guard (B26 says why). ACC-16's two snapshot creates claim a key since B24, and its supersede since B38.
 
 ### A12. Most ACC-06..18 domain events are not emitted — partially closed 2026-11-06
 
@@ -1663,12 +1664,12 @@ currency, and the platform has nothing to backfill it from.
      is read with GetSnapshot. `certified` carries the hash read back from the row, tying the certification to the
      content it covers.
   4. **Who sealed and who superseded.** The table has no column for either; `SealFinancialSnapshot` and
-     `SupersedeFinancialSnapshot` now take the principal, and the event (actor and `*_by_principal_id`) is where it is
+     `SupersedeFinancialSnapshot` (now `SupersedeFinancialSnapshotClaimed`, B38) take the principal, and the event (actor and `*_by_principal_id`) is where it is
      recorded.
   5. **Correlation.** Each command passes the caller's `X-Correlation-ID` (trimmed) through the request context. A
      supersession is two writes (the replacement's `created` and the prior's `superseded`); both get the caller's id or,
-     without one, one id minted for the request. That the two writes are separate transactions is a pre-existing gap,
-     recorded as tracker PC-03h.
+     without one, one id minted for the request. That the two writes were separate transactions was a pre-existing gap,
+     found here and fixed by B38 (tracker PC-03h).
 
   Tests: `internal/store/pc03f_snapshot_events_integration_test.go` (real Postgres: lifecycle with a create replay and
   refused second seal, certify and supersede, the signature in no payload; a key-less seal and a supersede from SEALED;
@@ -1677,3 +1678,32 @@ currency, and the platform has nothing to backfill it from.
   the retry succeeds) and `internal/handler/pc03f_snapshot_events_test.go`. Mutation checks: 17 of 17 caught. Load, measured
   once: 200 snapshots created, sealed and certified from 20 workers in 0.26 s, p50 14.6 ms, p99 145 ms, no
   errors, 200 of each event.
+
+- **B38. ACC-16 SupersedeSnapshot is one claimed transaction (tracker PC-03h).** It created the replacement DRAFT and then,
+  in a second transaction, marked the prior SUPERSEDED, with no Idempotency-Key. A retry after a lost response, or a
+  second request racing the first, created another DRAFT (published as `created` since B37) that superseded nothing and
+  answered 500 `supersession_not_recorded`; a failure between the two writes did the same. Now:
+  1. **One transaction.** `SupersedeFinancialSnapshotClaimed` locks the prior (`FOR UPDATE`), checks it is SEALED or
+     CERTIFIED and of the replacement's legal entity, inserts the replacement, marks the prior SUPERSEDED pointing at it
+     and publishes both events, or does none of it. Whether the prior can be superseded is decided there, under the
+     lock; the handler's own status pre-check is gone, because it turned the retry of a successful supersession into 422.
+  2. **Idempotency-Key required** (like the two creates, B24), under its own command name, with the prior's id folded
+     into the request hash: a retry returns the first replacement (200), the key reused for another prior or for a create
+     is 409, a missing key is 400. No migration: the claim names the replacement in `financial_snapshot_id`.
+  3. **The same request twice at once** both find no claim; the second waits on the prior's lock and then finds it
+     SUPERSEDED by its own key, whose claim is now visible. That is a retry, so the attempt is rolled back and run again,
+     and the second run replays instead of answering 422. Different keys racing leave one replacement; the losers'
+     replacements roll back with their 422.
+  4. **API change.** `POST /v1/financial-snapshots/{id}/supersede` now requires `Idempotency-Key`; the 500
+     `supersession_not_recorded` answer no longer exists. No other service calls this route (checked); a client that
+     sent no key gets 400 `idempotency_key_required`.
+
+  Tests: `internal/store/pc03h_snapshot_supersede_integration_test.go` (real Postgres: retry replays the first
+  replacement; key conflicts across priors and with a create; missing key; refused supersedes of a missing snapshot, a
+  DRAFT, another legal entity's replacement and another tenant's snapshot leave no replacement and no event; eight keys
+  racing leave one replacement, one key racing answers one replacement eight times; a refused `superseded` outbox insert
+  rolls the replacement back and the retry under the same key succeeds) and
+  `internal/handler/pc03h_snapshot_supersede_test.go` (replay 200, 409, 422 without an orphan, 400 without a key, 404).
+  Red first: both handler tests failed on the old code (retry 422, no key 201). Mutation checks: 9 of 9 caught; the
+  same-key race mutation caught in 4 of 4 runs. Load, measured once: 100 supersessions each sent twice under its key
+  from 20 workers in 0.24 s, p99 142 ms, no errors, 100 replays, 100 superseded events, no extra snapshot.

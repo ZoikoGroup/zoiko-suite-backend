@@ -34,7 +34,7 @@ func TestPC03f_SnapshotWritesCarryTheCorrelationAndTheActor(t *testing.T) {
 	}
 	if rr := pc03bReq(r, "/v1/financial-snapshots/"+id+"/supersede", domain.CreateFinancialSnapshotRequest{
 		Purpose: "statutory_filing", Content: `{"accounts":[1]}`,
-	}, "preparer-2", "", "", "corr-supersede"); rr.Code != http.StatusCreated {
+	}, "preparer-2", "pc03f-supersede", "", "corr-supersede"); rr.Code != http.StatusCreated {
 		t.Fatalf("supersede: %d %s", rr.Code, rr.Body.String())
 	}
 	want := "[created:corr-create:preparer-1 sealed:corr-seal:sealer-1 certified:corr-certify:certifier-1 " +
@@ -56,7 +56,7 @@ func TestPC03f_SnapshotWritesCarryTheCorrelationAndTheActor(t *testing.T) {
 		s.snapshotEvents = nil
 		if rr := pc03bReq(r, "/v1/financial-snapshots/"+sealedID+"/supersede", domain.CreateFinancialSnapshotRequest{
 			Purpose: "statutory_filing", Content: `{"accounts":[2]}`,
-		}, "preparer-3", "", "", ""); rr.Code != http.StatusCreated {
+		}, "preparer-3", "pc03f-supersede-2", "", ""); rr.Code != http.StatusCreated {
 			t.Fatalf("supersede: %d %s", rr.Code, rr.Body.String())
 		}
 		if len(s.snapshotEvents) != 2 {

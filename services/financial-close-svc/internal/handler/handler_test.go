@@ -1444,14 +1444,33 @@ func (s *stubStore) CertifyFinancialSnapshot(ctx context.Context, snapshotID, pr
 	return nil
 }
 
-func (s *stubStore) SupersedeFinancialSnapshot(ctx context.Context, snapshotID, fromStatus, newSnapshotID, principalID string, at time.Time) error {
-	if err := s.transitionSnapshot(snapshotID, fromStatus, domain.SnapshotStatusSuperseded); err != nil {
-		return err
+// SupersedeFinancialSnapshotClaimed mirrors the real store (tracker PC-03h): a replay returns the first replacement;
+// otherwise the prior must be SEALED or CERTIFIED and of next's legal entity, and nothing is created unless the prior
+// is superseded too.
+func (s *stubStore) SupersedeFinancialSnapshotClaimed(ctx context.Context, priorID string, next *domain.FinancialSnapshot, principalID, key, hash string, at time.Time) (bool, error) {
+	if id, replay, err := s.lookupClaim(key, "SupersedeFinancialSnapshot", hash); err != nil || replay {
+		if replay {
+			*next = *s.snapshots[id]
+		}
+		return replay, err
 	}
+	if s.transitionSnapshotErr != nil {
+		return false, s.transitionSnapshotErr
+	}
+	prior, ok := s.snapshots[priorID]
+	if !ok {
+		return false, domain.ErrFinancialSnapshotNotFound
+	}
+	if (prior.Status != domain.SnapshotStatusSealed && prior.Status != domain.SnapshotStatusCertified) || prior.LegalEntityID != next.LegalEntityID {
+		return false, domain.ErrInvalidSnapshotTransition
+	}
+	if err := s.CreateFinancialSnapshot(ctx, next); err != nil {
+		return false, err
+	}
+	prior.Status, prior.SupersededBySnapshotID, prior.SupersededAt = domain.SnapshotStatusSuperseded, &next.SnapshotID, &at
 	s.recordSnapshotEvent(ctx, "superseded", principalID)
-	snap := s.snapshots[snapshotID]
-	snap.SupersededBySnapshotID, snap.SupersededAt = &newSnapshotID, &at
-	return nil
+	s.recordClaim(key, "SupersedeFinancialSnapshot", hash, next.SnapshotID)
+	return false, nil
 }
 
 func (s *stubStore) ListSnapshotSupersession(_ context.Context, legalEntityID, purpose string) ([]domain.FinancialSnapshot, error) {
