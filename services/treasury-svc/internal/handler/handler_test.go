@@ -53,6 +53,8 @@ type mockStore struct {
 	sensitiveReadErr error
 
 	subjectErr error // TR-15: what VerifyTransferSubject reports
+
+	stepActors []string // TR-16: the actor each saga step was recorded with
 }
 
 func newMockStore() *mockStore {
@@ -395,31 +397,34 @@ func (m *mockStore) RejectTreasuryTransfer(ctx context.Context, p domain.RejectT
 	return t, nil
 }
 
-func (m *mockStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID string) (*domain.TreasuryTransfer, error) {
+func (m *mockStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
 	t, ok := m.transfers[transferID]
 	if !ok {
 		return nil, domain.ErrTransferNotFound
 	}
+	m.stepActors = append(m.stepActors, "submitted:"+actorPrincipalID)
 	t.Status = domain.TransferSubmitted
 	t.PaymentAttemptID = paymentAttemptID
 	return t, nil
 }
 
-func (m *mockStore) MarkTransferLedgerPosted(ctx context.Context, tenantID, transferID, sourceJournalID string) (*domain.TreasuryTransfer, error) {
+func (m *mockStore) MarkTransferLedgerPosted(ctx context.Context, tenantID, transferID, sourceJournalID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
 	t, ok := m.transfers[transferID]
 	if !ok {
 		return nil, domain.ErrTransferNotFound
 	}
+	m.stepActors = append(m.stepActors, "ledger-posted:"+actorPrincipalID)
 	t.Status = domain.TransferLedgerPosted
 	t.SourceJournalID = sourceJournalID
 	return t, nil
 }
 
-func (m *mockStore) MarkTransferIntercompanyPaired(ctx context.Context, tenantID, transferID, intercompanyEntryID string) (*domain.TreasuryTransfer, error) {
+func (m *mockStore) MarkTransferIntercompanyPaired(ctx context.Context, tenantID, transferID, intercompanyEntryID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
 	t, ok := m.transfers[transferID]
 	if !ok {
 		return nil, domain.ErrTransferNotFound
 	}
+	m.stepActors = append(m.stepActors, "intercompany-paired:"+actorPrincipalID)
 	t.Status = domain.TransferIntercompanyPaired
 	t.IntercompanyEntryID = intercompanyEntryID
 	return t, nil

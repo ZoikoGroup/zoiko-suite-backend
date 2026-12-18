@@ -709,7 +709,7 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			h.writeTransferErr(w, err)
 			return
 		}
-		transfer, err = h.store.MarkTransferSubmitted(r.Context(), tenantID, transferID, attemptID)
+		transfer, err = h.store.MarkTransferSubmitted(r.Context(), tenantID, transferID, attemptID, principalID)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
@@ -743,7 +743,7 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			h.writeTransferErr(w, err)
 			return
 		}
-		transfer, err = h.store.MarkTransferLedgerPosted(r.Context(), tenantID, transferID, journalID)
+		transfer, err = h.store.MarkTransferLedgerPosted(r.Context(), tenantID, transferID, journalID, principalID)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
@@ -757,7 +757,7 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			h.writeTransferErr(w, err)
 			return
 		}
-		transfer, err = h.store.MarkTransferIntercompanyPaired(r.Context(), tenantID, transferID, entryID)
+		transfer, err = h.store.MarkTransferIntercompanyPaired(r.Context(), tenantID, transferID, entryID, principalID)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return

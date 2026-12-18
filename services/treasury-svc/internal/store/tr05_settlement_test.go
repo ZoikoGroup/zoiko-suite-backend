@@ -63,7 +63,7 @@ func (x *tr05) submitted(crossEntity bool) *domain.TreasuryTransfer {
 			x.t.Fatal(err)
 		}
 	}
-	tr, err = testStore.MarkTransferSubmitted(x.ctx, x.tenantID, tr.TransferID, "attempt-"+tr.TransferID)
+	tr, err = testStore.MarkTransferSubmitted(x.ctx, x.tenantID, tr.TransferID, "attempt-"+tr.TransferID, "executor-1")
 	if err != nil {
 		x.t.Fatal(err)
 	}
@@ -174,10 +174,10 @@ func TestTR05_SettlementBeforeTheLedgerStepsCompletesWhenTheyFinish(t *testing.T
 	if got.Status != domain.TransferSubmitted || got.SettledAt == nil {
 		t.Fatalf("settled mid-saga: status %s settled_at %v, want SUBMITTED with evidence", got.Status, got.SettledAt)
 	}
-	if _, err := testStore.MarkTransferLedgerPosted(x.ctx, x.tenantID, tr.TransferID, "journal-1"); err != nil {
+	if _, err := testStore.MarkTransferLedgerPosted(x.ctx, x.tenantID, tr.TransferID, "journal-1", "executor-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := testStore.MarkTransferIntercompanyPaired(x.ctx, x.tenantID, tr.TransferID, "ic-1"); err != nil {
+	if _, err := testStore.MarkTransferIntercompanyPaired(x.ctx, x.tenantID, tr.TransferID, "ic-1", "executor-1"); err != nil {
 		t.Fatal(err)
 	}
 	done, err := testStore.CompleteSettledTransfer(x.ctx, x.tenantID, tr.TransferID)
@@ -300,7 +300,7 @@ func TestTR05_SettlementReportedBeforeSubmissionIsRecorded(t *testing.T) {
 	if got := x.get(tr.TransferID); got.Status != domain.TransferApproved || got.SettledAt == nil {
 		t.Fatalf("settled before recorded as submitted: status %s settled_at %v", got.Status, got.SettledAt)
 	}
-	if _, err := testStore.MarkTransferSubmitted(x.ctx, x.tenantID, tr.TransferID, "attempt-1"); err != nil {
+	if _, err := testStore.MarkTransferSubmitted(x.ctx, x.tenantID, tr.TransferID, "attempt-1", "executor-1"); err != nil {
 		t.Fatal(err)
 	}
 	done, err := testStore.CompleteSettledTransfer(x.ctx, x.tenantID, tr.TransferID)

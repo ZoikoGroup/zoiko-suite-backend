@@ -242,7 +242,7 @@ func TestTR02_AResubmittedTransferIsCheckedAgain(t *testing.T) {
 	if _, err := testStore.ApproveTreasuryTransfer(f.ctx, domain.ApproveTreasuryTransferParams{TenantID: f.tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	if _, err := testStore.MarkTransferSubmitted(f.ctx, f.tenantID, tr.TransferID, "attempt-1"); err != nil {
+	if _, err := testStore.MarkTransferSubmitted(f.ctx, f.tenantID, tr.TransferID, "attempt-1", "executor-1"); err != nil {
 		t.Fatalf("submit: %v", err)
 	}
 	if _, err := testStore.MarkTransferReturned(f.ctx, domain.MarkTransferReturnedParams{TenantID: f.tenantID, TransferID: tr.TransferID, Reason: "closed account", ActorPrincipalID: "ops-1"}); err != nil {

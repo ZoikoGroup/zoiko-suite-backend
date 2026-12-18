@@ -199,7 +199,7 @@ func (s *PgStore) CreateTreasuryTransfer(ctx context.Context, p domain.CreateTre
 		if err == nil {
 			created = true
 			// Enqueue treasury_transfer.created event
-			return s.enqueueTreasuryTransferEvent(ctx, tx, "created", "treasury_transfer.created", p.TenantID, "", t.TransferID, p.MakerPrincipalID, p.CorrelationID, map[string]any{
+			return s.enqueueTreasuryTransferEvent(ctx, tx, "created", "treasury_transfer.created", &t, p.MakerPrincipalID, map[string]any{
 				"transfer_id":       t.TransferID,
 				"tenant_id":         t.TenantID,
 				"source_account_id": t.SourceBankAccountID,
@@ -280,7 +280,7 @@ func (s *PgStore) ApproveTreasuryTransfer(ctx context.Context, p domain.ApproveT
 			return err
 		}
 		// Enqueue treasury_transfer.approved event
-		return s.enqueueTreasuryTransferEvent(ctx, tx, "approved", "treasury_transfer.approved", p.TenantID, "", t.TransferID, p.CheckerPrincipalID, "", map[string]any{
+		return s.enqueueTreasuryTransferEvent(ctx, tx, "approved", "treasury_transfer.approved", &t, p.CheckerPrincipalID, map[string]any{
 			"transfer_id":       t.TransferID,
 			"tenant_id":         t.TenantID,
 			"status":            t.Status,
@@ -324,7 +324,7 @@ func (s *PgStore) AuthorizeTreasuryTransfer(ctx context.Context, p domain.Author
 			return err
 		}
 		// Enqueue treasury_transfer.authorized event
-		return s.enqueueTreasuryTransferEvent(ctx, tx, "authorized", "treasury_transfer.authorized", p.TenantID, "", t.TransferID, p.AuthorizerPrincipalID, "", map[string]any{
+		return s.enqueueTreasuryTransferEvent(ctx, tx, "authorized", "treasury_transfer.authorized", &t, p.AuthorizerPrincipalID, map[string]any{
 			"transfer_id":          t.TransferID,
 			"tenant_id":            t.TenantID,
 			"status":               t.Status,
@@ -402,7 +402,7 @@ func (s *PgStore) RejectTreasuryTransfer(ctx context.Context, p domain.RejectTre
 			return err
 		}
 		// Enqueue treasury_transfer.rejected event
-		return s.enqueueTreasuryTransferEvent(ctx, tx, "rejected", "treasury_transfer.rejected", p.TenantID, "", t.TransferID, p.CheckerPrincipalID, "", map[string]any{
+		return s.enqueueTreasuryTransferEvent(ctx, tx, "rejected", "treasury_transfer.rejected", &t, p.CheckerPrincipalID, map[string]any{
 			"transfer_id":       t.TransferID,
 			"tenant_id":         t.TenantID,
 			"status":            t.Status,
@@ -431,7 +431,10 @@ func (s *PgStore) RejectTreasuryTransfer(ctx context.Context, p domain.RejectTre
 // requires first. The predecessor is tied to is_cross_entity here too, so
 // the store cannot record a cross-entity submission that skipped
 // authorization.
-func (s *PgStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID string) (*domain.TreasuryTransfer, error) {
+//
+// TR-16: actorPrincipalID is the principal who executed the transfer; the
+// payment attempt id is in the event's data, not its correlation id.
+func (s *PgStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
 	var t domain.TreasuryTransfer
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
@@ -444,7 +447,7 @@ func (s *PgStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferI
 			return err
 		}
 		// Enqueue treasury_transfer.submitted event
-		return s.enqueueTreasuryTransferEvent(ctx, tx, "submitted", "treasury_transfer.submitted", tenantID, "", transferID, "", paymentAttemptID, map[string]any{
+		return s.enqueueTreasuryTransferEvent(ctx, tx, "submitted", "treasury_transfer.submitted", &t, actorPrincipalID, map[string]any{
 			"transfer_id":        t.TransferID,
 			"tenant_id":          t.TenantID,
 			"status":             t.Status,
@@ -460,7 +463,12 @@ func (s *PgStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferI
 	return &t, nil
 }
 
-func (s *PgStore) MarkTransferLedgerPosted(ctx context.Context, tenantID, transferID, sourceJournalID string) (*domain.TreasuryTransfer, error) {
+// MarkTransferLedgerPosted records general-ledger-svc's journal for a
+// cross-entity transfer. TR-16 (A28): it emits treasury-transfer.ledger-posted
+// with the journal id, in the same transaction, so the accounting
+// consequence is part of the transfer's evidence (BNK-09 "accounting/
+// intercompany events").
+func (s *PgStore) MarkTransferLedgerPosted(ctx context.Context, tenantID, transferID, sourceJournalID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
 	var t domain.TreasuryTransfer
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
@@ -468,7 +476,17 @@ func (s *PgStore) MarkTransferLedgerPosted(ctx context.Context, tenantID, transf
 			WHERE transfer_id=$1 AND tenant_id=$2 AND status='SUBMITTED'
 			RETURNING `+treasuryTransferColumns,
 			transferID, tenantID, domain.TransferLedgerPosted, sourceJournalID)
-		return scanTreasuryTransfer(row, &t)
+		if err := scanTreasuryTransfer(row, &t); err != nil {
+			return err
+		}
+		return s.enqueueTreasuryTransferEvent(ctx, tx, "ledger-posted", "treasury_transfer.ledger_posted", &t, actorPrincipalID, map[string]any{
+			"transfer_id":       t.TransferID,
+			"tenant_id":         t.TenantID,
+			"status":            t.Status,
+			"source_journal_id": t.SourceJournalID,
+			"amount":            t.Amount,
+			"currency_code":     t.CurrencyCode,
+		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, s.notFoundOrInvalidTransfer(ctx, tenantID, transferID)
@@ -479,7 +497,10 @@ func (s *PgStore) MarkTransferLedgerPosted(ctx context.Context, tenantID, transf
 	return &t, nil
 }
 
-func (s *PgStore) MarkTransferIntercompanyPaired(ctx context.Context, tenantID, transferID, intercompanyEntryID string) (*domain.TreasuryTransfer, error) {
+// MarkTransferIntercompanyPaired records intercompany-accounting-svc's
+// pairing entry. TR-16 (A28): it emits treasury-transfer.intercompany-paired
+// with the entry and the journal it pairs, in the same transaction.
+func (s *PgStore) MarkTransferIntercompanyPaired(ctx context.Context, tenantID, transferID, intercompanyEntryID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
 	var t domain.TreasuryTransfer
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
@@ -487,7 +508,16 @@ func (s *PgStore) MarkTransferIntercompanyPaired(ctx context.Context, tenantID, 
 			WHERE transfer_id=$1 AND tenant_id=$2 AND status='LEDGER_POSTED'
 			RETURNING `+treasuryTransferColumns,
 			transferID, tenantID, domain.TransferIntercompanyPaired, intercompanyEntryID)
-		return scanTreasuryTransfer(row, &t)
+		if err := scanTreasuryTransfer(row, &t); err != nil {
+			return err
+		}
+		return s.enqueueTreasuryTransferEvent(ctx, tx, "intercompany-paired", "treasury_transfer.intercompany_paired", &t, actorPrincipalID, map[string]any{
+			"transfer_id":           t.TransferID,
+			"tenant_id":             t.TenantID,
+			"status":                t.Status,
+			"intercompany_entry_id": t.IntercompanyEntryID,
+			"source_journal_id":     t.SourceJournalID,
+		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, s.notFoundOrInvalidTransfer(ctx, tenantID, transferID)
@@ -594,12 +624,12 @@ func (s *PgStore) CancelBeforeSubmission(ctx context.Context, p domain.CancelBef
 			return err
 		}
 		// Enqueue treasury_transfer.cancelled event
-		return s.enqueueTreasuryTransferEvent(ctx, tx, "cancelled", "treasury_transfer.cancelled", p.TenantID, "", t.TransferID, p.ActorPrincipalID, "", map[string]any{
+		return s.enqueueTreasuryTransferEvent(ctx, tx, "cancelled", "treasury_transfer.cancelled", &t, p.ActorPrincipalID, map[string]any{
 			"transfer_id":     t.TransferID,
 			"tenant_id":       t.TenantID,
 			"status":          t.Status,
 			"cancel_reason":   t.CancelReason,
-			"actor_principal": t.MakerPrincipalID, // reusing field
+			"actor_principal": p.ActorPrincipalID,
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -626,7 +656,7 @@ func (s *PgStore) MarkTransferReturned(ctx context.Context, p domain.MarkTransfe
 			return err
 		}
 		// Enqueue treasury_transfer.returned event
-		return s.enqueueTreasuryTransferEvent(ctx, tx, "returned", "treasury_transfer.returned", p.TenantID, "", t.TransferID, p.ActorPrincipalID, "", map[string]any{
+		return s.enqueueTreasuryTransferEvent(ctx, tx, "returned", "treasury_transfer.returned", &t, p.ActorPrincipalID, map[string]any{
 			"transfer_id":     t.TransferID,
 			"tenant_id":       t.TenantID,
 			"status":          t.Status,
@@ -701,12 +731,12 @@ func (s *PgStore) ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveT
 		}
 		// Enqueue treasury_transfer.cancelled event only for CANCEL resolution
 		if p.Resolution == domain.ResolutionCancel {
-			return s.enqueueTreasuryTransferEvent(ctx, tx, "cancelled", "treasury_transfer.cancelled", p.TenantID, "", t.TransferID, p.ActorPrincipalID, "", map[string]any{
+			return s.enqueueTreasuryTransferEvent(ctx, tx, "cancelled", "treasury_transfer.cancelled", &t, p.ActorPrincipalID, map[string]any{
 				"transfer_id":     t.TransferID,
 				"tenant_id":       t.TenantID,
 				"status":          t.Status,
 				"resolution_note": t.ResolutionNote,
-				"actor_principal": t.MakerPrincipalID,
+				"actor_principal": p.ActorPrincipalID,
 			})
 		}
 		return nil
@@ -763,7 +793,7 @@ func completeIfSettledInTx(ctx context.Context, s *PgStore, tx pgx.Tx, t *domain
 	}
 	// treasury_transfer.settled is now emitted on real settlement, with
 	// its evidence, not on submission.
-	return true, s.enqueueTreasuryTransferEvent(ctx, tx, "settled", "treasury_transfer.settled", t.TenantID, "", t.TransferID, systemPaymentStatusActor, "", map[string]any{
+	return true, s.enqueueTreasuryTransferEvent(ctx, tx, "settled", "treasury_transfer.settled", t, systemPaymentStatusActor, map[string]any{
 		"transfer_id":                t.TransferID,
 		"tenant_id":                  t.TenantID,
 		"status":                     t.Status,
@@ -934,5 +964,5 @@ func returnTransferInTx(ctx context.Context, s *PgStore, tx pgx.Tx, t *domain.Tr
 		payload["settlement_payment_id"] = t.SettlementPaymentID
 		payload["settlement_finality_source"] = t.SettlementFinalitySource
 	}
-	return s.enqueueTreasuryTransferEvent(ctx, tx, "returned", "treasury_transfer.returned", t.TenantID, "", t.TransferID, actorID, "", payload)
+	return s.enqueueTreasuryTransferEvent(ctx, tx, "returned", "treasury_transfer.returned", t, actorID, payload)
 }

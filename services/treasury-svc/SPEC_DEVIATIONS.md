@@ -553,6 +553,12 @@ trigger.
   - The same principal may both approve and authorize a cross-entity transfer
     (B9).
 
+  *Partly closed (TR-16, 2026-12-18, B28):* every transfer event now names
+  the paying legal entity and the transfer's correlation id, the saga steps
+  name their actor, ledger-posted and intercompany-paired are events, and
+  cancellation payloads name the principal who cancelled. Still open: the
+  fiscal period (TR-16b) and approver-versus-authorizer (B9, decision T14).
+
 ### BNK-10 — FX Exposure
 
 - **A29. Every RecordFXRate failed — closed in this pass (aaaab68c).**
@@ -1451,7 +1457,41 @@ These BNK-10 rules are met and verified in the code:
   values, currency on create, amend and execute, the execution date, the
   fingerprint response), `internal/clients/tr15_execution_date_test.go`, and
   payment-initiation-adapter-svc's `clients/subject_clients_test.go`.
-  Mutation checks: 34 of 34 caught caught.
+  Mutation checks: 34 of 34 caught.
+- **B28. Transfer events name their legal entity, correlation and actor, and
+  cover the accounting steps (TR-16, 2026-12-18).** BNK-09 evidence:
+  "approvals, ... payment attempt/status refs, accounting/intercompany
+  events". The platform event envelope requires the legal entity for
+  entity-bound facts and an end-to-end correlation id, and Doc 03 §19 an
+  "actor ID or system principal".
+  - **Legal entity.** Each transfer event's envelope carries the legal
+    entity of the source account, the entity that pays. BNK-01 never changes
+    an account's entity in place, so it is read in the event's transaction.
+    If it cannot be read, the step fails and nothing is recorded. The target
+    entity of a cross-entity transfer is in the intercompany pairing, not in
+    the envelope.
+  - **Correlation.** Every event carries the transfer's own correlation id
+    (the one it was created with), so one transfer can be followed from
+    creation to settlement. A transfer stored without one is traced by its
+    id. Before, only `created` had one, and `submitted` used the payment
+    attempt id; that id stays in `submitted`'s data.
+  - **Actor.** Submitted, ledger-posted and intercompany-paired are recorded
+    with the principal who executed the transfer (before, `submitted` had
+    no actor). Cancellation payloads name the principal who cancelled; a
+    resolution cancel named the maker.
+  - **New events.** `treasury-transfer.ledger-posted` (journal id, amount,
+    currency) and `treasury-transfer.intercompany-paired` (entry id,
+    journal id), each in the transaction that records the step. Schemas
+    published for both, and for `rejected`, which was emitted without one.
+  - **Not done.** The journal's fiscal period is still the calendar month
+    (TR-16b: resolve it from accounting-period-svc). Approver and authorizer
+    may still be the same person (B9; decision T14).
+
+  Tests: `internal/store/tr16_transfer_events_test.go` (integration: the
+  cross-entity lifecycle's six events with entity, correlation and actor;
+  reject, cancel, return and resolution-cancel actors; a transfer without a
+  correlation id), `internal/handler/tr16_transfer_events_test.go` (each
+  step recorded with the executor). Mutation checks: 12 of 12 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

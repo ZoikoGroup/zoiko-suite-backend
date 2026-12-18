@@ -488,3 +488,24 @@ shared)? 3. Is the fee part of the liquidity check?
 liquidity check once a quote source exists.
 
 Decision: ____________  Decided by: ____________  Date: ______
+
+## T14: may one person both approve and authorize a cross-entity transfer? (TR-16c, added 2026-12-18)
+
+BNK-09 SoD: "Maker cannot authorize own transfer where policy applies; ... cross-entity transfers may require
+dual-entity/controller approval". ZS-SVC-E-001 §16 leaves approval and SoD policy to the named owners.
+
+**Built today.** A cross-entity transfer needs an approval and then an authorization, each by someone with permission in
+both legal entities. The maker can do neither (enforced in the database). The approver and the authorizer may be the same
+person (treasury B9), so one person besides the maker can move money between entities.
+
+**Example.** Entity A sends 5,000,000 USD to Entity B. Priya creates it. Arjun approves it and, a minute later, authorizes
+it. Two people touched it, but one of them made both control decisions.
+
+**Questions.** 1. Must the authorizer differ from the approver? 2. Must the authorizer belong to the receiving entity, or
+be a group controller? 3. Does an amount threshold change the answer?
+
+**Engineering proposal.** Require the authorizer to differ from the approver and from the maker, enforced in the service
+and by a database trigger, as the maker rule already is. Leave the receiving-entity or controller rule to policy until
+roles per entity exist.
+
+Decision: ____________  Decided by: ____________  Date: ______

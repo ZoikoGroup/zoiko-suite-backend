@@ -63,7 +63,7 @@ func TestTR06_AResubmissionIsANewPayment(t *testing.T) {
 	if _, err := testStore.ApproveTreasuryTransfer(x.ctx, domain.ApproveTreasuryTransferParams{TenantID: x.tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := testStore.MarkTransferSubmitted(x.ctx, x.tenantID, tr.TransferID, "attempt-2"); err != nil {
+	if _, err := testStore.MarkTransferSubmitted(x.ctx, x.tenantID, tr.TransferID, "attempt-2", "executor-1"); err != nil {
 		t.Fatal(err)
 	}
 	ev := uuid.NewString()

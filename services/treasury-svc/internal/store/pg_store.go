@@ -62,7 +62,25 @@ func (s *PgStore) enqueueBankAccountEvent(ctx context.Context, tx pgx.Tx, fact, 
 }
 
 // enqueueTreasuryTransferEvent builds and enqueues a treasury-transfer.* event.
-func (s *PgStore) enqueueTreasuryTransferEvent(ctx context.Context, tx pgx.Tx, fact, legacyType, tenantID, legalEntityID, aggregateID, actorID, correlationID string, data map[string]any) error {
+//
+// TR-16 (A28): every transfer event names the legal entity that pays it
+// (the source account's, which BNK-01 never changes in place) and carries
+// the transfer's own correlation id, so a consumer can follow one transfer
+// from creation to settlement. A transfer created without one (before
+// correlation ids were required) is traced by its id.
+func (s *PgStore) enqueueTreasuryTransferEvent(ctx context.Context, tx pgx.Tx, fact, legacyType string, t *domain.TreasuryTransfer, actorID string, data map[string]any) error {
+	var legalEntityID string
+	if err := tx.QueryRow(ctx, `SELECT legal_entity_id FROM bank_accounts WHERE tenant_id=$1 AND bank_account_id=$2`,
+		t.TenantID, t.SourceBankAccountID).Scan(&legalEntityID); err != nil || legalEntityID == "" {
+		// Not %w: a missing account must not read as the transfer's
+		// pgx.ErrNoRows ("not found or wrong state") to the caller.
+		return fmt.Errorf("resolve the legal entity of treasury transfer %s: source account %s: %v", t.TransferID, t.SourceBankAccountID, err)
+	}
+	correlationID := t.CorrelationID
+	if correlationID == "" {
+		correlationID = t.TransferID
+	}
+	tenantID, aggregateID := t.TenantID, t.TransferID
 	env, err := envelope.New(envelope.Spec{
 		Type:            "com.zoikosuite.treasury.treasury-transfer." + fact,
 		LegacyType:      legacyType,
