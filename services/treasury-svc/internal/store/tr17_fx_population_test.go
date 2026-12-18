@@ -85,10 +85,11 @@ func TestTR17_SnapshotKeepsItsSourcePopulation(t *testing.T) {
 func TestTR17_SnapshotWithoutPopulationStoresDefaults(t *testing.T) {
 	cleanTables(t)
 	tenantID := uuid.New().String()
+	entityID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	snap, err := testStore.CreateFXExposureSnapshot(ctx, domain.CalculateFXExposureParams{
-		TenantID: tenantID, LegalEntityID: uuid.New().String(), ExposureCurrency: "EUR", FunctionalCurrency: "USD",
-		NettingScope: "SINGLE_ENTITY:x", ActorPrincipalID: "analyst-1", CorrelationID: "corr-tr17-empty",
+		TenantID: tenantID, LegalEntityID: entityID, ExposureCurrency: "EUR", FunctionalCurrency: "USD",
+		NettingScope: "SINGLE_ENTITY:" + entityID, ActorPrincipalID: "analyst-1", CorrelationID: "corr-tr17-empty",
 	}, sampleFXExposureCalc(false))
 	if err != nil {
 		t.Fatal(err)
@@ -100,5 +101,45 @@ func TestTR17_SnapshotWithoutPopulationStoresDefaults(t *testing.T) {
 	}
 	if balances != "[]" || snap.SourcePopulationHash != "" || snap.SourcePopulationCount != 0 {
 		t.Fatalf("defaults: balances=%s hash=%q count=%d", balances, snap.SourcePopulationHash, snap.SourcePopulationCount)
+	}
+}
+
+// BNK-10 "no silent netting across entities/currencies without approved
+// basis": until a netting policy is approved, the database refuses a
+// snapshot whose netting scope is not its own legal entity, whatever path
+// writes it.
+func TestTR17_SnapshotNettingScopeIsItsOwnEntity(t *testing.T) {
+	cleanTables(t)
+	tenantID := uuid.New().String()
+	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
+	entity, other := uuid.New().String(), uuid.New().String()
+	for _, scope := range []string{"GROUP", "SINGLE_ENTITY:" + other, "", "SINGLE_ENTITY:" + entity + ",SINGLE_ENTITY:" + other} {
+		_, err := testStore.CreateFXExposureSnapshot(ctx, domain.CalculateFXExposureParams{
+			TenantID: tenantID, LegalEntityID: entity, ExposureCurrency: "EUR", FunctionalCurrency: "USD",
+			NettingScope: scope, ActorPrincipalID: "analyst-1",
+		}, sampleFXExposureCalc(false))
+		if err == nil {
+			t.Errorf("netting scope %q stored for entity %s; want it refused", scope, entity)
+		}
+	}
+	snap := createFXExposure(t, ctx, tenantID, entity, "", time.Now().UTC())
+	if _, err := testPool.Exec(ctx, `UPDATE fx_exposure_snapshots SET netting_scope = 'GROUP' WHERE tenant_id = $1 AND snapshot_id = $2`,
+		tenantID, snap.SnapshotID); err == nil {
+		t.Error("an UPDATE widened a stored snapshot's netting scope")
+	}
+}
+
+// The scope's id is compared as a UUID: the API passes the id as the caller
+// sent it, and an upper-case id is the same entity.
+func TestTR17_SingleEntityScopeAcceptsAnyUUIDSpelling(t *testing.T) {
+	cleanTables(t)
+	tenantID := uuid.New().String()
+	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
+	entity := uuid.New().String()
+	if _, err := testStore.CreateFXExposureSnapshot(ctx, domain.CalculateFXExposureParams{
+		TenantID: tenantID, LegalEntityID: strings.ToUpper(entity), ExposureCurrency: "EUR", FunctionalCurrency: "USD",
+		NettingScope: "SINGLE_ENTITY:" + strings.ToUpper(entity), ActorPrincipalID: "analyst-1",
+	}, sampleFXExposureCalc(false)); err != nil {
+		t.Fatalf("upper-case entity id refused: %v", err)
 	}
 }

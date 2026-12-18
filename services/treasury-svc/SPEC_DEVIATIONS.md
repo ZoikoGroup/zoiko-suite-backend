@@ -1527,6 +1527,16 @@ These BNK-10 rules are met and verified in the code:
   - **Fixed order.** Buckets are sorted `CURRENT, 0-30D, 31-90D, 91-180D,
     181-365D, 365D+`, then by category, so the same figures store the same
     JSON. Balances are listed by account id.
+  - **No cross-entity netting (BNK-10 negative path "Cross-entity exposure
+    netted without policy").** No netting policy is approved, so a snapshot
+    covers one legal entity. A caller cannot widen it (an extra
+    `netting_scope` or entity list in the request is ignored), and only that
+    entity's flows and balances are read. Migration 000024 adds a CHECK that
+    a snapshot's `netting_scope` is `SINGLE_ENTITY:<its legal_entity_id>`
+    (the id compared as a UUID, so an upper-case id matches), so no write
+    path can store a wider scope. The scope was already immutable
+    (migration 000009). Approving cross-entity netting means replacing this
+    constraint along with the policy.
   - **Not done (TR-17b).** Intercompany and loan positions, FIN forecasts,
     functional currency resolved per entity, monetary/non-monetary
     classification, forward rates, configurable buckets.
@@ -1537,8 +1547,10 @@ These BNK-10 rules are met and verified in the code:
   (only ACTIVE accounts in the currency, totals, order, 20 reads the same,
   missing and stale balances, 503 on unreadable balances, snapshot and
   lineage), `internal/store/tr17_fx_population_test.go` (integration:
-  round-trip, immutability trigger, calculated event, defaults). Mutation
-  checks: 25 of 25 caught.
+  round-trip, immutability trigger, calculated event, defaults, netting
+  scope refused unless the snapshot's own entity, upper-case id accepted);
+  `TestTR17_CrossEntityExposureIsNeverNetted` (handler). Mutation checks:
+  29 of 29 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

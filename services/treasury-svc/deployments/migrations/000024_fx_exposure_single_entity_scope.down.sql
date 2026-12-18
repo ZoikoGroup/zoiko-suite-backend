@@ -1,0 +1,1 @@
+ALTER TABLE fx_exposure_snapshots DROP CONSTRAINT IF EXISTS fx_exposure_snapshots_single_entity_scope;

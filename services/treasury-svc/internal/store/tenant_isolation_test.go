@@ -118,6 +118,7 @@ func TestMain(m *testing.M) {
 		"000021_bank_account_masked_number_format.up.sql",
 		"000022_transfer_value_date_and_purpose.up.sql",
 		"000023_fx_exposure_source_population.up.sql",
+		"000024_fx_exposure_single_entity_scope.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {

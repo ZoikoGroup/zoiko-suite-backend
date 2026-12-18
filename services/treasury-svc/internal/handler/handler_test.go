@@ -1041,6 +1041,8 @@ type mockClients struct {
 	obErr         error
 	arErr         error
 	fcErr         error
+
+	forecastAsked []string // entity|currency of each GetLiquidityForecastData call
 }
 
 func (m *mockClients) GetPendingAPCommitments(ctx context.Context, tenantID, legalEntityID, currencyCode string) (domain.Decimal, error) {
@@ -1078,6 +1080,7 @@ func (m *mockClients) GetForecastedInflows(ctx context.Context, tenantID, legalE
 }
 
 func (m *mockClients) GetLiquidityForecastData(ctx context.Context, tenantID, legalEntityID, currencyCode string) ([]domain.ExpectedCashFlow, []domain.ExpectedCashFlow, error) {
+	m.forecastAsked = append(m.forecastAsked, legalEntityID+"|"+currencyCode)
 	if m.fcErr != nil {
 		return nil, nil, m.fcErr
 	}

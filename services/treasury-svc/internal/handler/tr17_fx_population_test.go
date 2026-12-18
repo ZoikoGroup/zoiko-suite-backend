@@ -172,3 +172,37 @@ func TestTR17_UnreadableBalancesFailClosed(t *testing.T) {
 		}
 	}
 }
+
+// BNK-10 negative path "Cross-entity exposure netted without policy": a
+// calculation covers one legal entity. A caller cannot widen the netting
+// scope or add entities, and no other entity's flows or balances are used.
+func TestTR17_CrossEntityExposureIsNeverNetted(t *testing.T) {
+	s := tr17Store(t, time.Hour)
+	c := tr17Clients()
+	r := newTransferRouterWithClients(s, c)
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/fx/exposure-snapshot/calculate", map[string]any{
+		"legal_entity_id": "ent-123", "exposure_currency": "EUR", "functional_currency": "USD", "correlation_id": "c-net",
+		"netting_scope": "GROUP", "legal_entity_ids": []string{"ent-123", "ent-999"},
+	}, "usr-1")
+	var snap domain.FXExposureSnapshot
+	if err := json.Unmarshal(rr.Body.Bytes(), &snap); err != nil || rr.Code != http.StatusCreated {
+		t.Fatalf("calculate: %d %s", rr.Code, rr.Body.String())
+	}
+	if snap.NettingScope != "SINGLE_ENTITY:ent-123" || snap.LegalEntityID != "ent-123" {
+		t.Fatalf("netting scope %q entity %q: the caller widened the scope", snap.NettingScope, snap.LegalEntityID)
+	}
+	for _, asked := range c.forecastAsked {
+		if asked != "ent-123|EUR" {
+			t.Fatalf("flows were read for %q; only ent-123's EUR flows may be used", asked)
+		}
+	}
+	for _, b := range snap.BankBalances {
+		if b.BankAccountID == "eur-other-entity" {
+			t.Fatal("another entity's balance was netted into ent-123's exposure")
+		}
+	}
+	// ent-999's 7000 EUR is not in the net: (500.25 + 1000 + 50 - 400) EUR x 1.10.
+	if snap.NetExposureAmount != "1265.275" {
+		t.Fatalf("net exposure %s, want 1265.275 USD (1150.25 EUR, ent-123 only)", snap.NetExposureAmount)
+	}
+}
