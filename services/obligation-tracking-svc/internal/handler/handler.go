@@ -43,6 +43,7 @@ type Handler struct {
 	ext             store.ExtStore
 	contracts       contracts.Checker
 	requireEvidence bool
+	disputes        store.DisputeStore
 }
 
 // Events are not published from here: every store write emits its event into
@@ -79,6 +80,16 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 		writeVersionConflict(w, vc)
 	case errors.Is(err, domain.ErrSegregationOfDuties):
 		writeCoded(w, http.StatusForbidden, "segregation_of_duties", domain.ErrSegregationOfDuties.Error())
+	case errors.Is(err, domain.ErrDisputeSegregationOfDuties):
+		writeCoded(w, http.StatusForbidden, "segregation_of_duties", err.Error())
+	case errors.Is(err, domain.ErrDisputeWithdrawOnlyRaiser):
+		writeCoded(w, http.StatusForbidden, "withdraw_requires_raiser", err.Error())
+	case errors.Is(err, domain.ErrDisputeNotFound):
+		writeCoded(w, http.StatusNotFound, "dispute_not_found", err.Error())
+	case errors.Is(err, domain.ErrDisputeOpen):
+		writeCoded(w, http.StatusConflict, "dispute_open", err.Error())
+	case errors.Is(err, domain.ErrDisputeWrongStatus):
+		writeCoded(w, http.StatusConflict, "dispute_wrong_status", err.Error())
 	case errors.Is(err, domain.ErrTenantMissing):
 		writeError(w, http.StatusUnauthorized, "tenant scope missing")
 	case errors.Is(err, domain.ErrObligationNotFound):
@@ -121,6 +132,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	})
 	if h.ext != nil {
 		registerExt(r, h)
+	}
+	if h.disputes != nil {
+		registerDisputes(r, h)
 	}
 }
 

@@ -37,7 +37,7 @@ func TestOpenAPI_MatchesRouter(t *testing.T) {
 	}
 
 	// the extension routes register only with an ExtStore; the value is never called here
-	h := New(newStubStore(), &stubAuthzClient{}, nil).WithExt((*store.PgStore)(nil))
+	h := New(newStubStore(), &stubAuthzClient{}, nil).WithExt((*store.PgStore)(nil)).WithDisputes((*store.PgStore)(nil))
 	r := chi.NewRouter()
 	RegisterRoutes(r, h)
 	r.Get("/healthz", func(http.ResponseWriter, *http.Request) {}) // registered by cmd/server

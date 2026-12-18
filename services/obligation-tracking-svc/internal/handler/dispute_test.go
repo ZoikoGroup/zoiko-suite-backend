@@ -1,0 +1,121 @@
+package handler
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"zoiko.io/obligation-tracking-svc/internal/domain"
+)
+
+type fakeDisputes struct {
+	raised      int
+	lastRefs    []string
+	resolveErr  error
+	lastVersion int64
+}
+
+func (f *fakeDisputes) RaiseDispute(_ context.Context, id string, r domain.RaiseDisputeRequest) (*domain.Dispute, error) {
+	f.raised++
+	f.lastRefs = r.EvidenceRefs
+	return &domain.Dispute{DisputeID: "dsp-1", ObligationID: id, Status: domain.DisputeRaised}, nil
+}
+func (f *fakeDisputes) StartDisputeReview(context.Context, string, domain.StartDisputeReviewRequest) (*domain.Dispute, error) {
+	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeUnderReview}, nil
+}
+func (f *fakeDisputes) EscalateDispute(context.Context, string, domain.EscalateDisputeRequest) (*domain.Dispute, error) {
+	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeEscalated}, nil
+}
+func (f *fakeDisputes) ResolveDispute(context.Context, string, domain.ResolveDisputeRequest) (*domain.Dispute, error) {
+	if f.resolveErr != nil {
+		return nil, f.resolveErr
+	}
+	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeResolved}, nil
+}
+func (f *fakeDisputes) WithdrawDispute(context.Context, string, domain.WithdrawDisputeRequest) (*domain.Dispute, error) {
+	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeWithdrawn}, nil
+}
+func (f *fakeDisputes) GetDispute(context.Context, string) (*domain.DisputeDetail, error) {
+	return &domain.DisputeDetail{Dispute: domain.Dispute{DisputeID: "dsp-1", LegalEntityID: "le-1"}}, nil
+}
+func (f *fakeDisputes) ListDisputes(context.Context, string) ([]domain.Dispute, error) {
+	return []domain.Dispute{}, nil
+}
+
+func do(h *Handler, method, path string, body any) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	extRouter(h).ServeHTTP(w, as(buildRequest(method, path, body), "p1"))
+	return w
+}
+
+func TestRaiseDispute_RequiresReasonAndEvidence_AndAuthorizes(t *testing.T) {
+	f := &fakeDisputes{}
+	h := newTestHandler().WithDisputes(f)
+	seedActive(h, "o1")
+	if w := do(h, http.MethodPost, "/v1/obligations/o1/disputes", domain.RaiseDisputeRequest{Reason: "r"}); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("no evidence: %d, want 422 — %s", w.Code, w.Body.String())
+	}
+	if w := do(h, http.MethodPost, "/v1/obligations/o1/disputes", domain.RaiseDisputeRequest{EvidenceRefs: []string{"v://1"}}); w.Code != http.StatusBadRequest {
+		t.Fatalf("no reason: %d, want 400", w.Code)
+	}
+	if f.raised != 0 {
+		t.Fatal("an invalid dispute reached the store")
+	}
+	if w := do(h, http.MethodPost, "/v1/obligations/o1/disputes", domain.RaiseDisputeRequest{Reason: "r", EvidenceRefs: []string{" v://1 ", ""}}); w.Code != http.StatusCreated {
+		t.Fatalf("valid: %d — %s", w.Code, w.Body.String())
+	}
+	if len(f.lastRefs) != 1 || f.lastRefs[0] != "v://1" {
+		t.Fatalf("refs = %v, want trimmed single ref", f.lastRefs)
+	}
+	if w := do(h, http.MethodPost, "/v1/obligations/o1/disputes", domain.RaiseDisputeRequest{RaisedBy: "someone-else", Reason: "r", EvidenceRefs: []string{"v"}}); w.Code != http.StatusForbidden {
+		t.Fatalf("actor mismatch: %d, want 403", w.Code)
+	}
+	h2 := newTestHandler().WithDisputes(&fakeDisputes{})
+	h2.authz = &stubAuthzClient{deny: true}
+	seedActive(h2, "o1")
+	if w := do(h2, http.MethodPost, "/v1/obligations/o1/disputes", domain.RaiseDisputeRequest{Reason: "r", EvidenceRefs: []string{"v"}}); w.Code != http.StatusForbidden {
+		t.Fatalf("denied: %d, want 403", w.Code)
+	}
+}
+
+func TestDisputeCommands_MapErrorsAndRoutes(t *testing.T) {
+	f := &fakeDisputes{}
+	h := newTestHandler().WithDisputes(f)
+	base := "/v1/obligation-disputes/dsp-1"
+	for _, c := range []struct {
+		path string
+		body any
+	}{
+		{"/start-review", domain.StartDisputeReviewRequest{}},
+		{"/escalate", domain.EscalateDisputeRequest{EscalationReason: "r"}},
+		{"/resolve", domain.ResolveDisputeRequest{Resolution: "r", EvidenceRefs: []string{"v"}}},
+		{"/withdraw", domain.WithdrawDisputeRequest{WithdrawalReason: "r"}},
+	} {
+		if w := do(h, http.MethodPost, base+c.path, c.body); w.Code != http.StatusOK {
+			t.Fatalf("%s: %d — %s", c.path, w.Code, w.Body.String())
+		}
+	}
+	if w := do(h, http.MethodPost, base+"/resolve", domain.ResolveDisputeRequest{Resolution: "r"}); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("resolve without evidence: %d, want 422", w.Code)
+	}
+	if w := do(h, http.MethodPost, base+"/escalate", domain.EscalateDisputeRequest{}); w.Code != http.StatusBadRequest {
+		t.Fatalf("escalate without reason: %d, want 400", w.Code)
+	}
+	for err, want := range map[error]int{
+		domain.ErrDisputeSegregationOfDuties: http.StatusForbidden,
+		domain.ErrDisputeWrongStatus:         http.StatusConflict,
+		domain.VersionConflict{Current: 4}:   http.StatusConflict,
+	} {
+		f.resolveErr = err
+		if w := do(h, http.MethodPost, base+"/resolve", domain.ResolveDisputeRequest{Resolution: "r", EvidenceRefs: []string{"v"}}); w.Code != want {
+			t.Fatalf("%v: %d, want %d", err, w.Code, want)
+		}
+	}
+	if w := do(h, http.MethodPost, base+"/resolve", map[string]any{"resolution": "r", "evidence_refs": []string{"v"}, "expected_version": 0}); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad expected_version: %d, want 400", w.Code)
+	}
+	if w := do(h, http.MethodGet, base, nil); w.Code != http.StatusOK {
+		t.Fatalf("get: %d", w.Code)
+	}
+}

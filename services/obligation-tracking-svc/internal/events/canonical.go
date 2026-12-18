@@ -28,6 +28,13 @@ var canonicalType = map[string]string{
 	"obligation.updated":           "com.zoikosuite.legal.obligation.revised",
 	"obligation.in_progress":       "com.zoikosuite.legal.obligation.work-started",
 	"obligation.evidence_recorded": "com.zoikosuite.legal.obligation.evidence-recorded",
+
+	// The dispute resolution path (migration 000007): a dispute is its own aggregate, distinct from the obligation.
+	"obligation.dispute_raised":         "com.zoikosuite.legal.obligation-dispute.raised",
+	"obligation.dispute_review_started": "com.zoikosuite.legal.obligation-dispute.review-started",
+	"obligation.dispute_escalated":      "com.zoikosuite.legal.obligation-dispute.escalated",
+	"obligation.dispute_resolved":       "com.zoikosuite.legal.obligation-dispute.resolved",
+	"obligation.dispute_withdrawn":      "com.zoikosuite.legal.obligation-dispute.withdrawn",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.

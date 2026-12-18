@@ -44,6 +44,8 @@ security:
 tags:
   - name: obligations
     description: LEG-07 obligation register, lifecycle commands and reads
+  - name: disputes
+    description: LEG-07 dispute resolution path for obligations; an open dispute holds the obligation
   - name: evidence
     description: LEG-07 append-only obligation evidence
   - name: schedule
@@ -528,6 +530,173 @@ paths:
               schema: {$ref: '#/components/schemas/EvidenceSummary'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '404': {$ref: '#/components/responses/NotFound'}
+  /v1/obligations/{id}/disputes:
+    parameters:
+      - {$ref: '#/components/parameters/ObligationID'}
+    post:
+      tags: [disputes]
+      operationId: raiseDispute
+      summary: Raise a dispute on an obligation (RAISED)
+      description: |
+        Evidence-gated: reason and at least one evidence reference are required (422 `evidence_required` without one);
+        each reference is also recorded as DISPUTE evidence on the obligation. The obligation must be ACTIVE, DUE or
+        IN_PROGRESS and may have only one open dispute (409 `dispute_open`). The obligation's status does not change;
+        while the dispute is open the obligation is held: record-breach is refused 409 `dispute_open`, the due sweep does
+        not announce it due, and it is left out of the overdue lists (counted in due-schedule held_by_dispute).
+        expected_version here is the obligation's row_version.
+      x-required-action: OBLIGATION_DISPUTE_RAISE
+      x-supports-expected-version: true
+      parameters: *commandHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RaiseDisputeRequest'}
+      responses:
+        '201':
+          description: Raised
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Dispute'}
+        '400': {$ref: '#/components/responses/BadRequestExpectedVersion'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422':
+          description: evidence_required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+    get:
+      tags: [disputes]
+      operationId: listDisputes
+      summary: Every dispute raised on an obligation, oldest first
+      x-required-action: none
+      responses:
+        '200':
+          description: The disputes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  disputes: {type: array, items: {$ref: '#/components/schemas/Dispute'}}
+                  count: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/obligation-disputes/{dispute_id}:
+    get:
+      tags: [disputes]
+      operationId: getDispute
+      summary: A dispute with its append-only history
+      x-required-action: none
+      parameters:
+        - {$ref: '#/components/parameters/DisputeID'}
+      responses:
+        '200':
+          description: The dispute
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DisputeDetail'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/obligation-disputes/{dispute_id}/start-review:
+    post:
+      tags: [disputes]
+      operationId: startDisputeReview
+      summary: RAISED to UNDER_REVIEW
+      description: Maker-checker, the principal must differ from the raiser (403 `segregation_of_duties`). expected_version is the dispute's row_version.
+      x-required-action: OBLIGATION_DISPUTE_REVIEW
+      x-supports-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/DisputeID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/StartDisputeReviewRequest'}
+      responses: &disputeResponses
+        '200':
+          description: The dispute after the transition
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Dispute'}
+        '400': {$ref: '#/components/responses/BadRequestExpectedVersion'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422':
+          description: evidence_required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/obligation-disputes/{dispute_id}/escalate:
+    post:
+      tags: [disputes]
+      operationId: escalateDispute
+      summary: RAISED or UNDER_REVIEW to ESCALATED
+      description: The escalation reason is required. The dispute stays open and keeps holding the obligation. expected_version is the dispute's row_version.
+      x-required-action: OBLIGATION_DISPUTE_ESCALATE
+      x-supports-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/DisputeID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EscalateDisputeRequest'}
+      responses: *disputeResponses
+  /v1/obligation-disputes/{dispute_id}/resolve:
+    post:
+      tags: [disputes]
+      operationId: resolveDispute
+      summary: UNDER_REVIEW or ESCALATED to RESOLVED
+      description: |
+        Maker-checker, the principal must differ from the raiser (403 `segregation_of_duties`). Evidence-gated: a
+        resolution and at least one evidence reference are required (422 `evidence_required`). Resolving releases the
+        hold; it does not change the obligation's status. expected_version is the dispute's row_version.
+      x-required-action: OBLIGATION_DISPUTE_RESOLVE
+      x-supports-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/DisputeID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveDisputeRequest'}
+      responses: *disputeResponses
+  /v1/obligation-disputes/{dispute_id}/withdraw:
+    post:
+      tags: [disputes]
+      operationId: withdrawDispute
+      summary: Any open status to WITHDRAWN
+      description: Only the principal who raised the dispute may withdraw it (403 `withdraw_requires_raiser`). Releases the hold. expected_version is the dispute's row_version.
+      x-required-action: OBLIGATION_DISPUTE_WITHDRAW
+      x-supports-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/DisputeID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WithdrawDisputeRequest'}
+      responses: *disputeResponses
 components:
   securitySchemes:
     identityEnvelope:
@@ -539,6 +708,7 @@ components:
         request, 401 `missing_tenant_scope` without it).
   parameters:
     ObligationID: {name: id, in: path, required: true, schema: {type: string, example: obg-0b1c6a52-3f6e-4c0e-9d3a-6f2a5f0a1c11}}
+    DisputeID: {name: dispute_id, in: path, required: true, schema: {type: string, example: dsp-0b1c6a52-3f6e-4c0e-9d3a-6f2a5f0a1c11}}
     IdempotencyKey: {name: Idempotency-Key, in: header, required: true, description: Required on material writes (INV-08); a retry with the same key replays the first answer, schema: {type: string}}
     LegalEntityHeader: {name: X-Legal-Entity-Id, in: header, required: true, description: Required on writes by the canonical input contract, schema: {type: string}}
     CorrelationID: {name: X-Correlation-ID, in: header, required: true, description: End-to-end business trace; stamped on the outbox event, schema: {type: string}}
@@ -827,6 +997,7 @@ components:
         overdue: {type: array, items: {$ref: '#/components/schemas/Obligation'}}
         due_soon: {type: array, items: {$ref: '#/components/schemas/Obligation'}}
         later: {type: integer, description: Open obligations due after the window; not listed}
+        held_by_dispute: {type: integer, description: Overdue obligations left out of overdue because an open dispute holds them}
     ContractObligationMap:
       type: object
       properties:
@@ -841,3 +1012,88 @@ components:
               - type: object
                 properties:
                   evidence_count: {type: integer}
+    DisputeStatus:
+      type: string
+      enum: [RAISED, UNDER_REVIEW, ESCALATED, RESOLVED, WITHDRAWN]
+      description: RAISED, UNDER_REVIEW and ESCALATED are open and hold the obligation; RESOLVED and WITHDRAWN are closed
+    Dispute:
+      type: object
+      required: [dispute_id, obligation_id, legal_entity_id, status, reason, evidence_refs, raised_by, raised_at, row_version]
+      properties:
+        dispute_id: {type: string}
+        tenant_id: {type: string}
+        obligation_id: {type: string}
+        legal_entity_id: {type: string}
+        status: {$ref: '#/components/schemas/DisputeStatus'}
+        reason: {type: string}
+        counterparty_position: {type: string}
+        evidence_refs: {type: array, items: {type: string}}
+        raised_by: {type: string}
+        raised_at: {type: string, format: date-time}
+        review_started_by: {type: string}
+        review_started_at: {type: string, format: date-time}
+        escalated_by: {type: string}
+        escalated_at: {type: string, format: date-time}
+        escalation_reason: {type: string}
+        resolved_by: {type: string}
+        resolved_at: {type: string, format: date-time}
+        resolution: {type: string}
+        withdrawn_by: {type: string}
+        withdrawn_at: {type: string, format: date-time}
+        withdrawal_reason: {type: string}
+        updated_at: {type: string, format: date-time}
+        row_version: {type: integer, description: The dispute's optimistic-concurrency token}
+    DisputeEvent:
+      type: object
+      properties:
+        seq: {type: integer}
+        from_status: {type: string}
+        to_status: {type: string}
+        actor_id: {type: string}
+        note: {type: string}
+        evidence_refs: {type: array, items: {type: string}}
+        correlation_id: {type: string}
+        occurred_at: {type: string, format: date-time}
+    DisputeDetail:
+      allOf:
+        - {$ref: '#/components/schemas/Dispute'}
+        - type: object
+          properties:
+            history: {type: array, items: {$ref: '#/components/schemas/DisputeEvent'}}
+    RaiseDisputeRequest:
+      type: object
+      required: [reason, evidence_refs]
+      properties:
+        raised_by: {type: string, description: Optional; when present it must equal the authenticated principal}
+        reason: {type: string}
+        counterparty_position: {type: string}
+        evidence_refs: {type: array, minItems: 1, items: {type: string}, description: Documents or vault records supporting the dispute}
+        expected_version: {type: integer, minimum: 1, description: The obligation's row_version}
+    StartDisputeReviewRequest:
+      type: object
+      properties:
+        reviewed_by: {type: string}
+        note: {type: string}
+        expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
+    EscalateDisputeRequest:
+      type: object
+      required: [escalation_reason]
+      properties:
+        escalated_by: {type: string}
+        escalation_reason: {type: string}
+        expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
+    ResolveDisputeRequest:
+      type: object
+      required: [resolution, evidence_refs]
+      properties:
+        resolved_by: {type: string}
+        resolution: {type: string}
+        evidence_refs: {type: array, minItems: 1, items: {type: string}}
+        expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
+    WithdrawDisputeRequest:
+      type: object
+      required: [withdrawal_reason]
+      properties:
+        withdrawn_by: {type: string}
+        withdrawal_reason: {type: string}
+        expected_version: {type: integer, minimum: 1, description: The dispute's row_version}

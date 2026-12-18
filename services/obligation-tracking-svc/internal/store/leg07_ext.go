@@ -163,6 +163,10 @@ func openObligations(ctx context.Context, tx pgx.Tx, where string, args ...any) 
 
 const openStatuses = `status IN ('ACTIVE','DUE','IN_PROGRESS')`
 
+// heldByDispute is true for an obligation an open dispute holds: it is not escalated as overdue, announced due by
+// the sweep or breached while the dispute is open.
+const heldByDispute = `EXISTS (SELECT 1 FROM obligation_disputes d WHERE d.tenant_id=obligations.tenant_id AND d.obligation_id=obligations.obligation_id AND d.status IN ('RAISED','UNDER_REVIEW','ESCALATED'))`
+
 func (s *PgStore) GetDueSchedule(ctx context.Context, legalEntityID string, windowDays int, now time.Time) (*domain.DueSchedule, error) {
 	if windowDays <= 0 {
 		windowDays = domain.DefaultDueWindowDays
@@ -179,14 +183,18 @@ func (s *PgStore) GetDueSchedule(ctx context.Context, legalEntityID string, wind
 	today := now.UTC().Format(domain.DateLayout)
 	edge := now.UTC().AddDate(0, 0, windowDays).Format(domain.DateLayout)
 	out := &domain.DueSchedule{AsOf: today, WindowDays: windowDays}
-	if out.Overdue, err = openObligations(ctx, tx, `tenant_id=$1 AND `+openStatuses+` AND ($2='' OR legal_entity_id=$2) AND due_date < $3::date`, tenantID, legalEntityID, today); err != nil {
+	if out.Overdue, err = openObligations(ctx, tx, `tenant_id=$1 AND `+openStatuses+` AND ($2='' OR legal_entity_id=$2) AND due_date < $3::date AND NOT `+heldByDispute, tenantID, legalEntityID, today); err != nil {
 		return nil, err
 	}
 	if out.DueSoon, err = openObligations(ctx, tx, `tenant_id=$1 AND `+openStatuses+` AND ($2='' OR legal_entity_id=$2) AND due_date >= $3::date AND due_date <= $4::date`, tenantID, legalEntityID, today, edge); err != nil {
 		return nil, err
 	}
-	err = tx.QueryRow(ctx, `SELECT count(*) FROM obligations WHERE tenant_id=$1 AND `+openStatuses+` AND ($2='' OR legal_entity_id=$2) AND due_date > $3::date`,
-		tenantID, legalEntityID, edge).Scan(&out.Later)
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM obligations WHERE tenant_id=$1 AND `+openStatuses+` AND ($2='' OR legal_entity_id=$2) AND due_date > $3::date`,
+		tenantID, legalEntityID, edge).Scan(&out.Later); err != nil {
+		return nil, err
+	}
+	err = tx.QueryRow(ctx, `SELECT count(*) FROM obligations WHERE tenant_id=$1 AND `+openStatuses+` AND ($2='' OR legal_entity_id=$2) AND due_date < $3::date AND `+heldByDispute,
+		tenantID, legalEntityID, today).Scan(&out.HeldByDispute)
 	return out, err
 }
 
@@ -201,7 +209,7 @@ func (s *PgStore) GetOverdueCritical(ctx context.Context, legalEntityID string, 
 		return nil, err
 	}
 	return openObligations(ctx, tx, `tenant_id=$1 AND `+openStatuses+` AND risk_level IN ('HIGH','CRITICAL')
-		AND ($2='' OR legal_entity_id=$2) AND due_date < $3::date`, tenantID, legalEntityID, now.UTC().Format(domain.DateLayout))
+		AND ($2='' OR legal_entity_id=$2) AND due_date < $3::date AND NOT `+heldByDispute, tenantID, legalEntityID, now.UTC().Format(domain.DateLayout))
 }
 
 func (s *PgStore) GetContractObligationMap(ctx context.Context, contractID string) (*domain.ContractObligationMap, error) {
@@ -260,7 +268,7 @@ func (s *PgStore) MarkDueSweep(ctx context.Context, now time.Time, limit int) (i
 		if _, err := tx.Exec(ctx, "SELECT set_config('app.obligation_due', 'true', true)"); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT tenant_id, obligation_id FROM obligations WHERE status='ACTIVE' AND due_date <= $1::date
+		rows, err := tx.Query(ctx, `SELECT tenant_id, obligation_id FROM obligations WHERE status='ACTIVE' AND due_date <= $1::date AND NOT `+heldByDispute+`
 			ORDER BY due_date LIMIT $2`, today, limit)
 		if err != nil {
 			return err
@@ -310,6 +318,10 @@ func (s *PgStore) markDueOne(d dueRow, today string) (bool, error) {
 	}
 	if o.Status != domain.ObligationStatusActive || o.DueDate > today {
 		return false, nil
+	}
+	// An open dispute holds the obligation: it is not announced due until the dispute is closed.
+	if held, err := hasOpenDispute(ctx, tx, tenantID, o.ObligationID); err != nil || held {
+		return false, err
 	}
 	now := time.Now().UTC()
 	actor := DueSweepActor

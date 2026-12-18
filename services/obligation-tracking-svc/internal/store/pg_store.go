@@ -640,6 +640,12 @@ func (s *PgStore) RecordBreach(ctx context.Context, id string, req *domain.Recor
 	if err != nil {
 		return nil, err
 	}
+	// An open dispute holds the obligation: no breach is recorded until it is resolved or withdrawn.
+	if held, err := hasOpenDispute(ctx, tx, tenantID, id); err != nil {
+		return nil, err
+	} else if held {
+		return nil, domain.ErrDisputeOpen
+	}
 
 	now := time.Now().UTC()
 	o.Status = domain.ObligationStatusBreached

@@ -84,6 +84,7 @@ func main() {
 
 	h := handler.New(pgStore, authzClient, logger).
 		WithExt(pgStore).
+		WithDisputes(pgStore).
 		WithRequireEvidence(cfg.RequireEvidence)
 	if cc := contracts.NewClient(cfg.ContractLifecycleURL); cc != nil {
 		h.WithContracts(cc)
