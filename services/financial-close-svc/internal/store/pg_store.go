@@ -2745,7 +2745,10 @@ func scanFXRun(row pgx.Row) (*domain.FXRevaluationRun, error) {
 func (s *PgStore) CreateFXRevaluationRun(ctx context.Context, run *domain.FXRevaluationRun, idempotencyKey, requestHash string) (replay bool, err error) {
 	return s.createWithClaim(ctx, idempotencyKey, CommandStartRevaluation, requestHash, targetFXRevaluationRun, run.RunID,
 		func(tx pgx.Tx) error {
-			return insertFXRun(ctx, tx, svcmiddleware.TenantFromContext(ctx), run)
+			if err := insertFXRun(ctx, tx, svcmiddleware.TenantFromContext(ctx), run); err != nil {
+				return err
+			}
+			return s.enqueueFXCalculated(ctx, tx, run)
 		},
 		func(tx pgx.Tx, id string) error {
 			existing, err := loadFXRun(ctx, tx, id)
@@ -2788,7 +2791,10 @@ func (s *PgStore) CreateFXReversalRun(ctx context.Context, run *domain.FXRevalua
 			if !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
-			return insertFXRun(ctx, tx, tenantID, run)
+			if err := insertFXRun(ctx, tx, tenantID, run); err != nil {
+				return err
+			}
+			return s.enqueueFXCalculated(ctx, tx, run)
 		})
 		return replayed, err
 	}
@@ -2797,6 +2803,76 @@ func (s *PgStore) CreateFXReversalRun(ctx context.Context, run *domain.FXRevalua
 		replay, err = attempt()
 	}
 	return replay, mapPgError(err)
+}
+
+// fxRunFacts is what every FX revaluation event reads back from the rows (tracker PC-03e): the items with every
+// amount and rate as exact NUMERIC text, and the net gain the posting journal books to the gain/loss account (an
+// asset's adjustment is a gain, a liability's a loss; other account types post nothing, as fxRevaluationJournalLines).
+type fxRunFacts struct {
+	legalEntityID, fiscalPeriod, gainLossAccount, currency, reversalOf, netGain string
+	items                                                                       []map[string]any
+}
+
+func loadFXRunFacts(ctx context.Context, tx pgx.Tx, tenantID, runID string) (f fxRunFacts, err error) {
+	err = tx.QueryRow(ctx, `
+		SELECT r.legal_entity_id, r.fiscal_period, r.fx_gain_loss_account_code, COALESCE(r.currency_code, ''),
+		       COALESCE(r.reversal_of_run_id::text, ''),
+		       (SELECT COALESCE(SUM(CASE i.account_type WHEN $3 THEN i.adjustment_amount WHEN $4 THEN -i.adjustment_amount ELSE 0 END), 0)
+		          FROM fx_revaluation_items i WHERE i.tenant_id = r.tenant_id AND i.run_id = r.run_id)::numeric(18,2)::text
+		  FROM fx_revaluation_runs r WHERE r.tenant_id = $1 AND r.run_id = $2`,
+		tenantID, runID, domain.AccountTypeAsset, domain.AccountTypeLiability).
+		Scan(&f.legalEntityID, &f.fiscalPeriod, &f.gainLossAccount, &f.currency, &f.reversalOf, &f.netGain)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return f, domain.ErrFXRevaluationRunNotFound
+	}
+	if err != nil {
+		return f, err
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT account_code, account_type, currency_code, foreign_amount::text, book_amount::text, closing_rate::text,
+		       revalued_amount::text, adjustment_amount::text
+		  FROM fx_revaluation_items WHERE tenant_id = $1 AND run_id = $2 ORDER BY account_code, item_id`, tenantID, runID)
+	if err != nil {
+		return f, err
+	}
+	defer rows.Close()
+	f.items = []map[string]any{}
+	for rows.Next() {
+		var code, typ, currency, foreign, book, rate, revalued, adjustment string
+		if err := rows.Scan(&code, &typ, &currency, &foreign, &book, &rate, &revalued, &adjustment); err != nil {
+			return f, err
+		}
+		f.items = append(f.items, map[string]any{
+			"account_code": code, "account_type": typ, "currency_code": currency, "foreign_amount": foreign,
+			"book_amount": book, "closing_rate": rate, "revalued_amount": revalued, "adjustment_amount": adjustment,
+		})
+	}
+	return f, rows.Err()
+}
+
+// enqueueFXCalculated publishes accounting.fx-revaluation-run.calculated (ACC-10 RevaluationCalculated) for a run just
+// inserted in tx: a run is calculated, and enters REVIEW, when it is created. A reversal run is calculated too, with
+// reversal_of_run_id naming the run it undoes. Only the inserting call reaches here; a replay returns before it.
+func (s *PgStore) enqueueFXCalculated(ctx context.Context, tx pgx.Tx, run *domain.FXRevaluationRun) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	f, err := loadFXRunFacts(ctx, tx, tenantID, run.RunID)
+	if err != nil {
+		return err
+	}
+	return s.enqueueFact(ctx, tx, "fx-revaluation-run", "calculated", tenantID, f.legalEntityID, run.RunID,
+		svcmiddleware.CorrelationIDFromContext(ctx), run.CreatedByPrincipalID, map[string]any{
+			"run_id":                     run.RunID,
+			"legal_entity_id":            f.legalEntityID,
+			"fiscal_period":              f.fiscalPeriod,
+			"fx_gain_loss_account_code":  f.gainLossAccount,
+			"currency_code":              f.currency,
+			"reversal_of_run_id":         f.reversalOf,
+			"items":                      f.items,
+			"net_gain":                   f.netGain,
+			"status":                     run.Status,
+			"calculated_by_principal_id": run.CreatedByPrincipalID,
+			"calculated_at":              run.CreatedAt,
+		})
 }
 
 // insertFXRun writes a run header and all of its items, the items in one
@@ -2925,7 +3001,23 @@ func (s *PgStore) ApproveFXRevaluationRun(ctx context.Context, run *domain.FXRev
 			if tag.RowsAffected() == 0 {
 				return domain.ErrInvalidFXRevaluationTransition
 			}
-			return nil
+			// ACC-10 RevaluationApproved (tracker PC-03e), in the transaction that records the approval.
+			tenantID := tenantOf(ctx)
+			f, err := loadFXRunFacts(ctx, tx, tenantID, run.RunID)
+			if err != nil {
+				return err
+			}
+			return s.enqueueFact(ctx, tx, "fx-revaluation-run", "approved", tenantID, f.legalEntityID, run.RunID,
+				svcmiddleware.CorrelationIDFromContext(ctx), principalID, map[string]any{
+					"run_id":                   run.RunID,
+					"legal_entity_id":          f.legalEntityID,
+					"fiscal_period":            f.fiscalPeriod,
+					"reversal_of_run_id":       f.reversalOf,
+					"net_gain":                 f.netGain,
+					"currency_code":            f.currency,
+					"approved_by_principal_id": principalID,
+					"approved_at":              at,
+				})
 		},
 		func(tx pgx.Tx, id string) error {
 			existing, err := loadFXRun(ctx, tx, id)
@@ -2984,7 +3076,26 @@ func (s *PgStore) MarkFXRevaluationPosted(ctx context.Context, runID, legalEntit
 		if err := outbox.Enqueue(ctx, tx, env); err != nil {
 			return fmt.Errorf("enqueue fx-revaluation-run.posted event: %w", err)
 		}
-		return nil
+		// ACC-10 RevaluationReversed (tracker PC-03e): a prior revaluation is undone when its reversal run posts, not
+		// when the reversal is calculated or approved. Published on the prior run's aggregate, in this transaction.
+		f, err := loadFXRunFacts(ctx, tx, tenantID, runID)
+		if err != nil {
+			return err
+		}
+		if f.reversalOf == "" {
+			return nil
+		}
+		return s.enqueueFact(ctx, tx, "fx-revaluation-run", "reversed", tenantID, legalEntityID, f.reversalOf, correlationID, principalID, map[string]any{
+			"run_id":                   f.reversalOf,
+			"reversal_run_id":          runID,
+			"legal_entity_id":          legalEntityID,
+			"fiscal_period":            f.fiscalPeriod,
+			"reversing_journal_id":     journalID,
+			"reversal_net_gain":        f.netGain,
+			"currency_code":            f.currency,
+			"reversed_by_principal_id": principalID,
+			"reversed_at":              at,
+		})
 	})
 }
 

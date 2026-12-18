@@ -134,8 +134,17 @@
     "fx-revaluation-run": {
       "address": "zoikosuite.accounting.fx-revaluation-run.v1",
       "messages": {
+        "approved": {
+          "$ref": "#/components/messages/fx-revaluation-run.approved"
+        },
+        "calculated": {
+          "$ref": "#/components/messages/fx-revaluation-run.calculated"
+        },
         "posted": {
           "$ref": "#/components/messages/fx-revaluation-run.posted"
+        },
+        "reversed": {
+          "$ref": "#/components/messages/fx-revaluation-run.reversed"
         }
       }
     },
@@ -780,6 +789,30 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.financial-snapshot.integrity-failed",
         "x-zoiko-origin": "extension"
       },
+      "fx-revaluation-run.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.fx-revaluation-run.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Fx Revaluation Run: approved.",
+        "title": "fx-revaluation-run approved",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.fx-revaluation-run.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "fx-revaluation-run.calculated": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.fx-revaluation-run.calculated",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Fx Revaluation Run: calculated.",
+        "title": "fx-revaluation-run calculated",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.fx-revaluation-run.calculated",
+        "x-zoiko-origin": "extension"
+      },
       "fx-revaluation-run.posted": {
         "contentType": "application/json",
         "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -790,6 +823,18 @@
         "summary": "Fx Revaluation Run: posted.",
         "title": "fx-revaluation-run posted",
         "x-zoiko-event-type": "com.zoikosuite.accounting.fx-revaluation-run.posted",
+        "x-zoiko-origin": "extension"
+      },
+      "fx-revaluation-run.reversed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.fx-revaluation-run.reversed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Fx Revaluation Run: reversed.",
+        "title": "fx-revaluation-run reversed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.fx-revaluation-run.reversed",
         "x-zoiko-origin": "extension"
       },
       "fx-revaluation.completed": {
@@ -2318,7 +2363,16 @@
       "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
       "messages": [
         {
+          "$ref": "#/channels/fx-revaluation-run/messages/approved"
+        },
+        {
+          "$ref": "#/channels/fx-revaluation-run/messages/calculated"
+        },
+        {
           "$ref": "#/channels/fx-revaluation-run/messages/posted"
+        },
+        {
+          "$ref": "#/channels/fx-revaluation-run/messages/reversed"
         }
       ],
       "summary": "Publish fx-revaluation-run facts after the authoritative commit (transactional outbox)."

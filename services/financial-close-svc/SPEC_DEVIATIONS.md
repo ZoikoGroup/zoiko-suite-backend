@@ -669,9 +669,9 @@ real-Postgres test emitted either, so the outbox contract check never saw
 them; `internal/store/pc03c_unschemaed_events_integration_test.go` now does). ACC-07 now emits
 AccrualCreated, AccrualApproved, AccrualRecognized and AccrualReversed (B33),
 and ACC-08 its four schedule events plus termination (B34), and ACC-09 the
-rest of its list (B35). Still open, by capability (tracker PC-03e): ACC-06
-AccountingControlRunStarted and ControlReperformed; ACC-10 RevaluationCalculated, RevaluationApproved and
-RevaluationReversed; ACC-16 FinancialSnapshotCreated, Sealed and Certified;
+rest of its list (B35), ACC-10 the rest of its list (B36). Still open, by
+capability (tracker PC-03f): ACC-06 AccountingControlRunStarted and
+ControlReperformed; ACC-16 FinancialSnapshotCreated, Sealed and Certified;
 every ACC-17 and ACC-18 event.
 
 Evidence: `internal/store/posted_events_integration_test.go` (real-Postgres:
@@ -1622,3 +1622,27 @@ currency, and the platform has nothing to backfill it from.
   the tenant predicate from the driver query, which the guarded update's tenant predicate makes unobservable. Load,
   measured once: 200 runs calculated, posted and activated from 20 workers in 0.28 s, p99 145 ms for the four calls, no
   errors, 200/200/1 events.
+
+- **B36. ACC-10 revaluation runs publish calculated, approved and reversed (tracker PC-03e).** The spec's ACC-10 row
+  lists "RevaluationCalculated; RevaluationApproved; RevaluationPosted; RevaluationReversed"; Posted was already emitted
+  (A12). The other three are now written to the outbox in the transaction that makes each true, as
+  `accounting.fx-revaluation-run.{calculated,approved,reversed}`. Decisions:
+  1. **Calculated at creation.** This v1 calculates a run from its items and closing rates when it is started and stores
+     it in REVIEW (the spec's Planned and Calculated collapse into that step), so `calculated` is published by the call
+     that inserts the run. A reversal run is a calculated run too, with `reversal_of_run_id` set; asking to reverse the
+     same run again returns the existing reversal and publishes nothing.
+  2. **Reversed when the reversal posts.** The prior revaluation is undone when its reversal run is posted to the ledger,
+     not when the reversal is calculated or approved, so `reversed` is published there, on the prior run's aggregate,
+     beside the reversal run's own `posted`. If it cannot be written, the reversal is not marked POSTED either.
+  3. **Exact amounts and the booked net.** Items carry every amount and the closing rate as exact NUMERIC text (rates
+     to six decimals); `net_gain` is what the posting journal books to the gain/loss account (assets' adjustments as
+     gains, liabilities' as losses, as `fxRevaluationJournalLines`).
+  4. **Correlation.** Start, reverse and approve pass the caller's `X-Correlation-ID` (trimmed) through the request
+     context; no store signature changed.
+
+  Tests: `internal/store/pc03e_fx_revaluation_events_integration_test.go` (real Postgres: lifecycle with start and
+  approve replays and a refused second approval, an ordinary post reverses nothing; a reversal is calculated once,
+  reversed only when posted and only once; eight racing reversal requests make one reversal and eight racing posts one
+  reversed event; a refused outbox insert leaves the reversal APPROVED and the retry posts it and publishes both) and
+  `internal/handler/pc03e_fx_revaluation_events_test.go`. Mutation checks: 13 of 13 caught. Load, measured once: 200
+  runs started, approved and posted from 20 workers in 0.39 s, p99 193 ms, no errors, 200 of each event.

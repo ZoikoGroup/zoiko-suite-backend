@@ -1286,7 +1286,8 @@ func (s *stubStore) ListAllocationExceptions(_ context.Context, legalEntityID st
 	return out, nil
 }
 
-func (s *stubStore) CreateFXRevaluationRun(_ context.Context, run *domain.FXRevaluationRun, key, hash string) (bool, error) {
+func (s *stubStore) CreateFXRevaluationRun(ctx context.Context, run *domain.FXRevaluationRun, key, hash string) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createFXRunErr != nil {
 		return false, s.createFXRunErr
 	}
@@ -1303,7 +1304,8 @@ func (s *stubStore) CreateFXRevaluationRun(_ context.Context, run *domain.FXReva
 }
 
 // CreateFXReversalRun mirrors the store: at most one reversal per prior run.
-func (s *stubStore) CreateFXReversalRun(_ context.Context, run *domain.FXRevaluationRun) (bool, error) {
+func (s *stubStore) CreateFXReversalRun(ctx context.Context, run *domain.FXRevaluationRun) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createFXRunErr != nil {
 		return false, s.createFXRunErr
 	}
@@ -1337,7 +1339,8 @@ func (s *stubStore) ListFXRevaluationRuns(_ context.Context, legalEntityID, fisc
 	return out, nil
 }
 
-func (s *stubStore) ApproveFXRevaluationRun(_ context.Context, run *domain.FXRevaluationRun, principalID, key, hash string, at time.Time) (bool, error) {
+func (s *stubStore) ApproveFXRevaluationRun(ctx context.Context, run *domain.FXRevaluationRun, principalID, key, hash string, at time.Time) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if id, replay, err := s.lookupClaim(key, "ApproveFXRevaluation", hash); err != nil || replay {
 		if replay {
 			if found := s.fxRuns[id]; found != nil {

@@ -4114,7 +4114,7 @@ func (h *Handler) StartRevaluation(w http.ResponseWriter, r *http.Request) {
 		CreatedByPrincipalID:  principalID,
 		Items:                 items,
 	}
-	replay, err := h.store.CreateFXRevaluationRun(r.Context(), run, idempotencyKey, requestFingerprint(req))
+	replay, err := h.store.CreateFXRevaluationRun(correlated(r, ""), run, idempotencyKey, requestFingerprint(req))
 	if err != nil {
 		if writeClaimErr(w, err) {
 			return
@@ -4198,7 +4198,7 @@ func (h *Handler) ReversePriorRevaluation(w http.ResponseWriter, r *http.Request
 		CreatedByPrincipalID:  principalID,
 		Items:                 items,
 	}
-	replay, err := h.store.CreateFXReversalRun(r.Context(), run)
+	replay, err := h.store.CreateFXReversalRun(correlated(r, ""), run)
 	if err != nil {
 		h.log.Error("failed to create reversal FX revaluation run", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
@@ -4238,7 +4238,7 @@ func (h *Handler) ApproveRevaluation(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	requestHash := requestFingerprint(struct{ RunID string }{id})
-	if _, err := h.store.ApproveFXRevaluationRun(r.Context(), run, principalID, idempotencyKey, requestHash, now); err != nil {
+	if _, err := h.store.ApproveFXRevaluationRun(correlated(r, ""), run, principalID, idempotencyKey, requestHash, now); err != nil {
 		h.writeFXRevaluationErr(w, err)
 		return
 	}
