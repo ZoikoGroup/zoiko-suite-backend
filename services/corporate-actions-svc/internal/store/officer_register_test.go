@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -205,5 +206,55 @@ func TestOfficerRegister_HistoryIsProtectedAndTenantScoped(t *testing.T) {
 	}
 	if held, _ := f.s.ListHeldAsOf(other, "le-1", "", "2026-06-01"); len(held) != 0 {
 		t.Fatalf("another tenant sees the board: %d", len(held))
+	}
+}
+
+func TestOfficerEvidenceBundle_IncludesAttachmentsWithVerificationStatus(t *testing.T) {
+	f := newOfficerFixture(t)
+	a := f.appoint(t, f.propose(t, "alice", domain.OfficeDirector, "Director", "2026-01-01", ""))
+	other := f.appoint(t, f.propose(t, "bob", domain.OfficeDirector, "Director", "2026-01-01", ""))
+
+	ev, err := f.s.GetEvidence(f.ctx, a.AppointmentID)
+	if err != nil || ev.Attachments == nil || len(ev.Attachments) != 0 {
+		t.Fatalf("no attachments yet must be an empty array: %+v err=%v", ev.Attachments, err)
+	}
+
+	digest := strings.Repeat("cd", 32)
+	verified := &domain.RegisterEvidence{SubjectType: domain.EvidenceSubjectOfficer, SubjectID: a.AppointmentID, EvidenceType: "CONSENT",
+		DocumentRef: "vault://doc/consent", DigestSHA256: digest, DocumentCheck: domain.CheckVerified, RecordedBy: "secretary"}
+	notChecked := &domain.RegisterEvidence{SubjectType: domain.EvidenceSubjectOfficer, SubjectID: a.AppointmentID, EvidenceType: "IDENTITY",
+		DocumentRef: "vault://doc/id", DigestSHA256: digest, DocumentCheck: domain.CheckNotChecked, DocumentCheckReason: domain.ReasonNotConfigured, RecordedBy: "secretary"}
+	foreign := &domain.RegisterEvidence{SubjectType: domain.EvidenceSubjectOfficer, SubjectID: other.AppointmentID, EvidenceType: "CONSENT",
+		DocumentRef: "vault://doc/other", DigestSHA256: digest, DocumentCheck: domain.CheckNotChecked, DocumentCheckReason: domain.ReasonNotConfigured, RecordedBy: "secretary"}
+	for _, e := range []*domain.RegisterEvidence{verified, notChecked, foreign} {
+		if err := f.s.AttachEvidence(f.ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ev, err = f.s.GetEvidence(f.ctx, a.AppointmentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ev.Attachments) != 2 {
+		t.Fatalf("only this appointment's attachments belong in its bundle: %+v", ev.Attachments)
+	}
+	got := map[string]domain.RegisterEvidence{}
+	for _, e := range ev.Attachments {
+		got[e.DocumentRef] = e
+	}
+	if v := got["vault://doc/consent"]; v.DocumentCheck != domain.CheckVerified || v.EvidenceID != verified.EvidenceID {
+		t.Fatalf("verified attachment: %+v", v)
+	}
+	if n := got["vault://doc/id"]; n.DocumentCheck != domain.CheckNotChecked || n.DocumentCheckReason != domain.ReasonNotConfigured {
+		t.Fatalf("not-checked attachment must carry its status and reason as stored: %+v", n)
+	}
+	// Existing fields are untouched.
+	if ev.Appointment.AppointmentID != a.AppointmentID || len(ev.Events) == 0 || ev.RegistryAdapter != "NOT_CONNECTED" || ev.Filings == nil {
+		t.Fatalf("the existing bundle changed: %+v", ev)
+	}
+	// Another tenant sees neither the appointment nor its attachments.
+	if _, err := f.s.GetEvidence(tenantCtx("tenant-b"), a.AppointmentID); !errors.Is(err, domain.ErrOfficerNotFound) {
+		t.Fatalf("other tenant: %v", err)
 	}
 }

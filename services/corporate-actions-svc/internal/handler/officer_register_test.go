@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -20,6 +21,7 @@ type fakeOfficers struct {
 	approveE   error
 	removeE    error
 	approveRes string
+	evidence   *domain.AppointmentEvidence
 }
 
 func (f *fakeOfficers) ProposeAppointment(_ context.Context, a *domain.OfficerAppointment) error {
@@ -161,5 +163,49 @@ func TestOfficerReads_NeedEntityAndAuthority(t *testing.T) {
 	az.deny = map[string]bool{"OFFICER_REGISTER_READ": true}
 	if rr := do(h, "GET", "/v1/board?legal_entity_id=le-1", nil); rr.Code != http.StatusForbidden {
 		t.Fatalf("board without authority: %d", rr.Code)
+	}
+}
+
+func (f *fakeOfficers) GetEvidence(_ context.Context, _ string) (*domain.AppointmentEvidence, error) {
+	return f.evidence, nil
+}
+
+func TestOfficerEvidenceBundle_ServesAttachmentsAdditively(t *testing.T) {
+	appt := &domain.OfficerAppointment{AppointmentID: "ofc-1", LegalEntityID: "le-1", OfficeCategory: domain.OfficeDirector}
+	fo := &fakeOfficers{appt: appt, evidence: &domain.AppointmentEvidence{
+		Appointment: *appt, Events: []domain.OfficerEvent{}, Filings: []domain.OfficerFiling{}, RegistryAdapter: "NOT_CONNECTED",
+		Attachments: []domain.RegisterEvidence{
+			{EvidenceID: "ev-1", DocumentRef: "vault://d/1", DocumentCheck: domain.CheckVerified},
+			{EvidenceID: "ev-2", DocumentRef: "vault://d/2", DocumentCheck: domain.CheckNotChecked, DocumentCheckReason: domain.ReasonNotConfigured},
+		}}}
+	az := &recordingAuthz{}
+	h := officerRouter(fo, az, &stubResolutions{})
+
+	rr := do(h, "GET", "/v1/officers/ofc-1/evidence", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("bundle: %d %s", rr.Code, rr.Body.String())
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rr.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"appointment", "events", "filings", "registry_adapter", "attachments"} {
+		if _, ok := raw[k]; !ok {
+			t.Fatalf("bundle lacks %q: %s", k, rr.Body.String())
+		}
+	}
+	var att []domain.RegisterEvidence
+	if err := json.Unmarshal(raw["attachments"], &att); err != nil || len(att) != 2 {
+		t.Fatalf("attachments: %s err=%v", raw["attachments"], err)
+	}
+	if att[0].DocumentCheck != domain.CheckVerified || att[1].DocumentCheck != domain.CheckNotChecked || att[1].DocumentCheckReason != domain.ReasonNotConfigured {
+		t.Fatalf("verification status must be served as stored: %+v", att)
+	}
+
+	// Nothing attached: still an array, not null.
+	fo.evidence.Attachments = []domain.RegisterEvidence{}
+	rr = do(h, "GET", "/v1/officers/ofc-1/evidence", nil)
+	if err := json.Unmarshal(rr.Body.Bytes(), &raw); err != nil || string(raw["attachments"]) != "[]" {
+		t.Fatalf("empty attachments: %s", rr.Body.String())
 	}
 }

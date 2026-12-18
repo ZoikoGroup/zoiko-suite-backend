@@ -629,7 +629,7 @@ paths:
     get:
       tags: [LEG-02 officer-register]
       operationId: getOfficerAppointmentEvidence
-      summary: The appointment with its events and filing receipts
+      summary: The appointment with its events, filing receipts and attached evidence
       x-required-action: OFFICER_REGISTER_READ
       responses:
         '200':
@@ -2287,6 +2287,13 @@ components:
         appointment: {$ref: '#/components/schemas/OfficerAppointment'}
         events: {type: array, items: {$ref: '#/components/schemas/OfficerEvent'}}
         filings: {type: array, items: {$ref: '#/components/schemas/OfficerFiling'}}
+        attachments:
+          type: array
+          description: |
+            Documents attached to the appointment (GET/POST /v1/officers/{id}/evidence-attachments), oldest first. Each
+            item carries the document_check it was stored with: VERIFIED only when document-vault-svc confirmed it,
+            otherwise NOT_CHECKED with document_check_reason. Always present; empty when nothing is attached.
+          items: {$ref: '#/components/schemas/RegisterEvidence'}
         registry_adapter: {$ref: '#/components/schemas/NotConnected'}
     SetOfficerLead:
       type: object

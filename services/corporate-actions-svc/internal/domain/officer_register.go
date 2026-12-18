@@ -164,6 +164,9 @@ type AppointmentEvidence struct {
 	Appointment OfficerAppointment `json:"appointment"`
 	Events      []OfficerEvent     `json:"events"`
 	Filings     []OfficerFiling    `json:"filings"`
+	// Attachments are the documents attached to the appointment (register_evidence, oldest first), each with the
+	// document_check it was stored with (VERIFIED or NOT_CHECKED). Additive: always an array, empty when none.
+	Attachments []RegisterEvidence `json:"attachments"`
 	// RegistryAdapter says no filing adapter is connected: filings are recorded receipts, not verified.
 	RegistryAdapter string `json:"registry_adapter"`
 }

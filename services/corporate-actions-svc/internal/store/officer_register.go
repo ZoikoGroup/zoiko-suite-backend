@@ -420,7 +420,7 @@ func (s *PgStore) GetEvidence(ctx context.Context, id string) (*domain.Appointme
 		return nil, err
 	}
 	out := &domain.AppointmentEvidence{Appointment: *a, Events: []domain.OfficerEvent{}, Filings: []domain.OfficerFiling{},
-		RegistryAdapter: "NOT_CONNECTED"}
+		Attachments: []domain.RegisterEvidence{}, RegistryAdapter: "NOT_CONNECTED"}
 
 	erows, err := tx.Query(ctx, `SELECT event_id, appointment_id, event_type, actor_id, detail, occurred_at
 		FROM officer_appointment_events WHERE appointment_id = $1 AND tenant_id = $2 ORDER BY occurred_at, event_id`, id, tenant)
@@ -438,6 +438,25 @@ func (s *PgStore) GetEvidence(ctx context.Context, id string) (*domain.Appointme
 		out.Events = append(out.Events, e)
 	}
 	erows.Close()
+
+	arows, err := tx.Query(ctx, `SELECT `+evidenceColumns+` FROM register_evidence
+		WHERE tenant_id = $1 AND subject_type = $2 AND subject_id = $3 ORDER BY recorded_at, evidence_id`,
+		tenant, string(domain.EvidenceSubjectOfficer), id)
+	if err != nil {
+		return nil, err
+	}
+	for arows.Next() {
+		e, err := scanEvidence(arows)
+		if err != nil {
+			arows.Close()
+			return nil, err
+		}
+		out.Attachments = append(out.Attachments, *e)
+	}
+	arows.Close()
+	if err := arows.Err(); err != nil {
+		return nil, err
+	}
 
 	frows, err := tx.Query(ctx, `SELECT filing_id, appointment_id, filing_type, receipt_ref, TO_CHAR(filed_on,'YYYY-MM-DD'),
 		recorded_by, recorded_at FROM officer_filings WHERE appointment_id = $1 AND tenant_id = $2 ORDER BY filed_on, filing_id`, id, tenant)
