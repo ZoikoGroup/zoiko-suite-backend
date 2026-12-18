@@ -216,3 +216,10 @@ const (
 	// for every other maker-checker gate in this service.
 	ErrCertifierNotIndependent = errorString("the close certifier must be someone other than the principal who prepared the period for close")
 )
+
+// ErrPreparerNotRecorded: tracker PC-02. A close whose preparers are not on
+// record (no transition into the state it closes from, or a reopen not linked
+// to its request) cannot show its certifier is independent, so it is refused
+// rather than waved through. Every period the service moves has them; only a
+// row written around the service lacks them.
+const ErrPreparerNotRecorded = errorString("the period's preparers are not on record, so the certifier's independence cannot be checked")

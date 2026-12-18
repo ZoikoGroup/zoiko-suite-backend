@@ -36,6 +36,14 @@ type stubStore struct {
 	transitions    []domain.PeriodTransition
 	reopenRequests []*domain.ReopenRequest
 
+	// strictTransitions (tracker PC-02): most fixtures write a period
+	// straight into CLOSE_REVIEW or AUTHORIZED_REOPEN, standing for one
+	// someone else prepared. While false, a period with no transition on
+	// record at all answers stubSeedPreparer as its preparers (a principal no
+	// test certifies as). Set true to answer only what is recorded, as the
+	// real store does: an untracked period then has no preparer ("").
+	strictTransitions bool
+
 	controlRuns         []domain.SubledgerControlRun
 	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
 	traceClaims         map[string][2]string // tracker ID-01, VerifyTracePath
@@ -378,12 +386,50 @@ func (s *stubStore) GetCloseHistory(_ context.Context, periodID string) (*domain
 	return h, nil
 }
 
+const stubSeedPreparer = "seed-preparer"
+
+// untracked reports whether periodID stands for a fixture seeded directly
+// into its state (see strictTransitions).
+func (s *stubStore) untracked(periodID string) bool {
+	if s.strictTransitions {
+		return false
+	}
+	for _, t := range s.transitions {
+		if t.FiscalPeriodID == periodID {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *stubStore) GetLatestTransitionPrincipal(_ context.Context, periodID, toState string) (string, error) {
 	for i := len(s.transitions) - 1; i >= 0; i-- {
 		t := s.transitions[i]
 		if t.FiscalPeriodID == periodID && t.ToState == toState {
 			return t.PrincipalID, nil
 		}
+	}
+	if s.untracked(periodID) {
+		return stubSeedPreparer, nil
+	}
+	return "", nil
+}
+
+func (s *stubStore) GetCurrentReopenRequester(_ context.Context, periodID string) (string, error) {
+	for i := len(s.transitions) - 1; i >= 0; i-- {
+		t := s.transitions[i]
+		if t.FiscalPeriodID != periodID || t.ToState != domain.PeriodAuthorizedReopen {
+			continue
+		}
+		for _, r := range s.reopenRequests {
+			if t.ReopenRequestID != "" && r.RequestID == t.ReopenRequestID && r.FiscalPeriodID == periodID {
+				return r.RequestedByPrincipalID, nil
+			}
+		}
+		return "", nil
+	}
+	if s.untracked(periodID) {
+		return stubSeedPreparer, nil
 	}
 	return "", nil
 }

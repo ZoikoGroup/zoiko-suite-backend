@@ -253,6 +253,8 @@ func newMirrorEnv(t *testing.T, o mirrorOpts) *mirrorEnv {
 		o.window = 24 * time.Hour
 	}
 	store := &mirrorStore{stubStore: newStubStore()}
+	// The legacy replay reads "no recorded transition" as "unknown principal": answer as the real store does.
+	store.strictTransitions = true
 	clients, authz := &stubClients{}, &stubAuthZ{}
 	reg := prometheus.NewRegistry()
 
@@ -510,7 +512,8 @@ func TestLock_NoMirrorWired_Works(t *testing.T) {
 	s := newStubStore()
 	s.periods["fp"] = &domain.FiscalPeriod{FiscalPeriodID: "fp", TenantID: testTenantID, LegalEntityID: "le-1",
 		PeriodName: "2026-10", PeriodStart: octStart, PeriodEnd: octEnd, CloseStatus: domain.PeriodCloseReview}
-	s.transitions = append(s.transitions, domain.PeriodTransition{FiscalPeriodID: "fp", ToState: domain.PeriodSoftClose, PrincipalID: "preparer-1"})
+	s.transitions = append(s.transitions, domain.PeriodTransition{FiscalPeriodID: "fp", ToState: domain.PeriodSoftClose, PrincipalID: "preparer-1"},
+		domain.PeriodTransition{FiscalPeriodID: "fp", ToState: domain.PeriodCloseReview, PrincipalID: "preparer-1"})
 	bothMatched(s)
 	r := newRouter(s, &stubAuthZ{}, closeClients())
 	if rr := doReq(r, http.MethodPost, "/v1/close/periods/fp/lock", nil, "p1"); rr.Code != http.StatusOK {

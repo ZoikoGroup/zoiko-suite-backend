@@ -392,6 +392,11 @@ no book or module scope, and §17's evidence list includes "reopen scope".
 That needs a scoping model this service does not have yet (which books or
 modules a reopen covers), left for a separate pass.
 
+*Update 2026-12-18 (tracker PC-02, B32):* a reclose now also refuses the
+principal who requested the reopen, and the "no transition on record, check
+is a no-op" default above is gone: a close whose preparers are not on record
+is refused (409 `preparer_not_recorded`).
+
 Evidence: `internal/handler/period_close_test.go`
 (`TestHardClose_SamePrincipalAsCloseReviewPreparer_Refused`,
 `TestReclose_SamePrincipalAsReopenApprover_Refused`, plus the existing
@@ -1464,3 +1469,41 @@ currency, and the platform has nothing to backfill it from.
 
   Tracker XC-15 first rated this low risk, on the grounds that close-svc keys are per attempt. That was wrong: the
   conflict that matters is the seal's state, not the key.
+
+- **B32. The reclose certifier differs from the reopen requester, and an unrecorded preparer blocks the close (tracker PC-02,
+  2026-12-18; A6).** ACC-14 §17: "close certifier independent from preparers where required". A6 compared the certifier
+  with the principal who brought the period into the state being closed from, plus (for a hard close) the soft-closer. Two
+  gaps remained:
+
+  1. **The reopen requester could reclose.** A reclose was checked only against the reopen's approver. So accountant A asks
+     for the reopen, controller B approves it, A makes the corrections the reopen was for, and A recloses: A certifies A's own
+     corrections. Now the requester of the reopen behind the period's latest move into AUTHORIZED_REOPEN is a preparer too
+     (403 `certifier_not_independent`). Only the current reopen counts: whoever asked for an earlier, already reclosed reopen
+     prepared nothing in this one. The store reads it with `GetCurrentReopenRequester` (the latest AUTHORIZED_REOPEN
+     transition, joined to its reopen request; explicit tenant predicates on both).
+  2. **No record meant no check.** When no transition into the state was on record, the preparer was "" and the check
+     passed. Every period this service moves has its transitions (the only state writer records one in the same
+     transaction), so this only covered rows written around the service, but it failed open. Now a missing soft-closer,
+     close-review preparer, reopen approver or reopen requester (including an AUTHORIZED_REOPEN transition not linked to its
+     request) is refused with 409 `preparer_not_recorded`, before the kernel seal and before anything is compiled. Legacy
+     periods are unaffected: migration 000018 mapped LOCKED/CLOSED to HARD_CLOSED, and their reopen goes through
+     `ApproveReopen`, which records both.
+
+  Both checks run in `certifierIndependent` (handler), in this order: every preparer must be on record (409), then none may be
+  the certifier (403). REF-05 enforces no separation on reclose (its `NeedsSoD` covers HARD_CLOSE and AUTHORIZE_REOPEN), so
+  ACC-14 is stricter here; REF-05 never sees a reclose ACC-14 refused.
+
+  **Not covered (decisions, see tracker PC-02b):** (a) whoever approved a bank-account exclusion or removed a checklist
+  control the close relies on is not treated as a preparer; (b) the certifiers of the controls and bank reconciliations the
+  close relies on are not known here (the reliance manifest records run ids, not principals). Both turn on "where required",
+  which the spec leaves to policy.
+
+  Tests: `internal/handler/pc02_certifier_test.go` (requester refused and an independent principal allowed; only the
+  current reopen's requester excluded across two reopen cycles; hard close with no transition, no soft close or no close
+  review on record; reclose with no transition, a reopen not linked to its request, or a linked request missing), and
+  `internal/store/pc02_reopen_requester_integration_test.go` (real Postgres: before any reopen, after a hard close, first
+  and second reopen, another tenant, an unlinked latest transition). The handler stub answers a period with no transitions
+  at all as prepared by `seed-preparer`, standing for the many fixtures seeded straight into a state; `strictTransitions`
+  turns that off (the PC-02 tests and the REF-05 mirror tests use it). Mutation checks: 7 of 8 caught; the survivor removes
+  the transition subquery's tenant predicate, which the join's own tenant predicate makes unobservable (another tenant's
+  transition can only yield "").

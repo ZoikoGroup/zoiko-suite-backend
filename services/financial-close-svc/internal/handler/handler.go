@@ -58,6 +58,10 @@ type Store interface {
 	// into toState (SPEC_DEVIATIONS A6: the close certifier must differ from
 	// this preparer).
 	GetLatestTransitionPrincipal(ctx context.Context, fiscalPeriodID, toState string) (string, error)
+	// GetCurrentReopenRequester answers who requested the reopen behind the
+	// period's latest move into AUTHORIZED_REOPEN (tracker PC-02), or "" when
+	// that transition or its request is not on record.
+	GetCurrentReopenRequester(ctx context.Context, fiscalPeriodID string) (string, error)
 	CreateCloseEvidence(ctx context.Context, evidence *domain.CloseEvidence, correlationID, actorID string, periodName, legalEntityID string) error
 	ListCloseEvidence(ctx context.Context, fiscalPeriodID string) ([]domain.CloseEvidence, error)
 	// CreateControlRun persists one ACC-06 subledger-to-GL reconciliation
@@ -1064,6 +1068,52 @@ func (h *Handler) ReclosePeriod(w http.ResponseWriter, r *http.Request) {
 	h.closeWithEvidence(w, r, recloseMode)
 }
 
+// certifierIndependent enforces ACC-14 §17 "close certifier independent from
+// preparers" (SPEC_DEVIATIONS A6, tracker PC-02). The preparers are:
+//   - for a hard close, who soft-closed and who entered close review
+//     (REF-05 refuses a HARD_CLOSE by the soft-close requester too);
+//   - for a reclose, who approved the current reopen and who requested it:
+//     the requester asked for the corrections the reclose certifies.
+//
+// A preparer that is not on record is refused (409), not skipped: without it
+// independence cannot be shown. It writes the refusal and reports false.
+func (h *Handler) certifierIndependent(w http.ResponseWriter, r *http.Request, fiscalPeriodID, principalID string, mode closeMode) bool {
+	preparers := make([]string, 0, 2)
+	states := []string{mode.from}
+	if !mode.reperform {
+		states = append(states, domain.PeriodSoftClose)
+	}
+	for _, state := range states {
+		p, err := h.store.GetLatestTransitionPrincipal(r.Context(), fiscalPeriodID, state)
+		if err != nil {
+			h.writeStoreErr(w, err, "period_not_found")
+			return false
+		}
+		preparers = append(preparers, p)
+	}
+	if mode.reperform {
+		requester, err := h.store.GetCurrentReopenRequester(r.Context(), fiscalPeriodID)
+		if err != nil {
+			h.writeStoreErr(w, err, "period_not_found")
+			return false
+		}
+		preparers = append(preparers, requester)
+	}
+	for _, p := range preparers {
+		if strings.TrimSpace(p) == "" {
+			writeError(w, http.StatusConflict, "preparer_not_recorded", string(domain.ErrPreparerNotRecorded))
+			return false
+		}
+	}
+	for _, p := range preparers {
+		if p == principalID {
+			writeError(w, http.StatusForbidden, "certifier_not_independent", string(domain.ErrCertifierNotIndependent))
+			return false
+		}
+	}
+	return true
+}
+
 func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode closeMode) {
 	id := chi.URLParam(r, "id")
 	correlationID := r.Header.Get("X-Correlation-ID")
@@ -1111,30 +1161,8 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 		return
 	}
 
-	// A6: the certifier must be independent from the preparer — the
-	// principal who most recently brought the period into mode.from
-	// (CLOSE_REVIEW for a hard close, AUTHORIZED_REOPEN for a reclose).
-	preparerID, err := h.store.GetLatestTransitionPrincipal(r.Context(), fp.FiscalPeriodID, mode.from)
-	if err != nil {
-		h.writeStoreErr(w, err, "period_not_found")
+	if !h.certifierIndependent(w, r, fp.FiscalPeriodID, principalID, mode) {
 		return
-	}
-	if preparerID == principalID {
-		writeError(w, http.StatusForbidden, "certifier_not_independent", string(domain.ErrCertifierNotIndependent))
-		return
-	}
-	// A hard close must also be independent of whoever soft-closed: REF-05 refuses a HARD_CLOSE
-	// requested by the soft-close requester, so ACC-14 enforces the same rule rather than diverging.
-	if !mode.reperform {
-		softCloserID, err := h.store.GetLatestTransitionPrincipal(r.Context(), fp.FiscalPeriodID, domain.PeriodSoftClose)
-		if err != nil {
-			h.writeStoreErr(w, err, "period_not_found")
-			return
-		}
-		if softCloserID == principalID {
-			writeError(w, http.StatusForbidden, "certifier_not_independent", string(domain.ErrCertifierNotIndependent))
-			return
-		}
 	}
 
 	var notBefore *time.Time

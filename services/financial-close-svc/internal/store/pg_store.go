@@ -3593,6 +3593,35 @@ func (s *PgStore) GetLatestTransitionPrincipal(ctx context.Context, fiscalPeriod
 	return principalID, nil
 }
 
+// GetCurrentReopenRequester answers who requested the reopen behind fp's
+// latest move into AUTHORIZED_REOPEN (tracker PC-02: that person cannot
+// certify the reclose). Returns "" (no error) when the transition, its link
+// to a request, or the request is not on record; the caller refuses then.
+func (s *PgStore) GetCurrentReopenRequester(ctx context.Context, fiscalPeriodID string) (string, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return "", domain.ErrIdentityMissing
+	}
+	var requester string
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT COALESCE(r.requested_by_principal_id, '')
+			  FROM (SELECT reopen_request_id FROM period_state_transitions
+			         WHERE tenant_id = $1 AND fiscal_period_id::text = $2 AND to_state = 'AUTHORIZED_REOPEN'
+			         ORDER BY occurred_at DESC, transition_id DESC LIMIT 1) t
+			  LEFT JOIN period_reopen_requests r
+			    ON r.request_id = t.reopen_request_id AND r.tenant_id = $1 AND r.fiscal_period_id::text = $2`,
+			tenantID, fiscalPeriodID).Scan(&requester)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return requester, nil
+}
+
 func (s *PgStore) GetCloseHistory(ctx context.Context, fiscalPeriodID string) (*domain.CloseHistory, error) {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {

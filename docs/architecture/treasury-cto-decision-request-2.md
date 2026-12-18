@@ -4,7 +4,7 @@ Date: 2026-12-18. From: treasury-svc engineering. For: Global CTO.
 Follows ZS-TR-CTO-001 (16 Dec 2026), which answered T1 to T7 as recommendations.
 Detail for every item, with options and examples: `docs/architecture/treasury-open-decisions.md`.
 Engineering progress: `docs/architecture/phase3-financial-engine-tracker.md` (section P3).
-One payments item (P1, BNK-06) is added at the end so all open asks travel in one document.
+Two items from other domains (P1 payments, C1 period close) are added at the end so all open asks travel in one document.
 
 ## Summary
 
@@ -21,6 +21,7 @@ One payments item (P1, BNK-06) is added at the end so all open asks travel in on
 | T13 | Transfer types, cross-currency, cut-off, fees | Fixed type list; keep refusing cross-currency until a quote source exists | TR-15b |
 | T14 | May one person both approve and authorize a cross-entity transfer? | No: three different people | TR-16c |
 | P1 | Must a manual resolution of an ambiguous payment be confirmed by a second person? | Yes, above a policy threshold | PY-03 (second approver) |
+| C1 | Who else counts as a "preparer" the close certifier must differ from? | (a) yes; (b) later, with the reliance contracts | PC-02b |
 
 Nothing below is built on an assumed answer. Until each is decided, treasury keeps the safe behaviour described in
 `treasury-open-decisions.md`.
@@ -99,3 +100,24 @@ and it had been received, a retry pays the supplier twice.
 
 **Engineering recommendation.** Option 3. **Decider:** Treasury Operations with the Controller.
 Until decided, option 1 stays in force.
+
+## C1. Who counts as a preparer of a period close (ACC-14, tracker PC-02b)
+
+**Situation.** ACC-14 §17: "close certifier independent from preparers where required". Since PC-02 (2026-12-18) the
+person who hard-closes a period must differ from who soft-closed it and who moved it into close review; the person who
+recloses it must differ from who requested and who approved the reopen. Two other kinds of people shape a close and are
+not checked.
+
+**Example.** A controller excludes a bank account from the close's reconciliation requirement ("dormant, immaterial"),
+which needs only their own approval. The same controller then hard-closes the month. The close passed partly because of
+their own waiver.
+
+**Questions.**
+- (a) Must the person who approved a bank-account exclusion, or removed a checklist control, that a close relies on be
+  someone other than the close certifier?
+- (b) Must the certifiers of the bank reconciliations and subledger controls a close relies on be someone other than the
+  close certifier? This needs those services to return the certifying principal.
+
+**Engineering recommendation.** (a) Yes, for every close (simple, and it closes a self-waiver path). (b) Not now; it is a
+cross-service contract change, best done with the reliance contracts. **Decider:** Controller with Finance Controls.
+Until decided, neither is enforced.
