@@ -155,14 +155,30 @@ func (s *PgStore) enqueuePeriodEvent(ctx context.Context, tx pgx.Tx, fact, legac
 // new, so no consumer filters on an older name. AccrualRecognitionDue has no event: nothing in this service marks a
 // period due (recognition is run by the caller), the same reading A12 took for ACC-09's AllocationDue.
 func (s *PgStore) enqueueAccrualEvent(ctx context.Context, tx pgx.Tx, fact, tenantID, legalEntityID, scheduleID, actorID string, data map[string]any) error {
+	return s.enqueueScheduleEvent(ctx, tx, "accrual-schedule", fact, tenantID, legalEntityID, scheduleID, actorID, data)
+}
+
+// enqueuePrepaymentEvent writes one ACC-08 prepayment fact (tracker PC-03b, ACC-08 "Events produced:
+// RecognitionScheduleCreated; RecognitionPeriodPosted; RecognitionScheduleModified; RecognitionScheduleCompleted") to
+// the outbox inside tx, the transaction that made it true: com.zoikosuite.accounting.prepayment-schedule.<fact>, one of
+// created, period-posted, future-periods-amended (the spec's RecognitionScheduleModified; §27 forbids the generic verb),
+// completed and terminated. "terminated" is not in the spec's list; it is the other way a schedule ends, and the one that
+// can leave a balance written off (SPEC_DEVIATIONS B34).
+func (s *PgStore) enqueuePrepaymentEvent(ctx context.Context, tx pgx.Tx, fact, tenantID, legalEntityID, scheduleID, actorID string, data map[string]any) error {
+	return s.enqueueScheduleEvent(ctx, tx, "prepayment-schedule", fact, tenantID, legalEntityID, scheduleID, actorID, data)
+}
+
+// enqueueScheduleEvent is the shared body: com.zoikosuite.accounting.<aggregate>.<fact>, aggregate id the schedule,
+// correlation id from the context.
+func (s *PgStore) enqueueScheduleEvent(ctx context.Context, tx pgx.Tx, aggregate, fact, tenantID, legalEntityID, scheduleID, actorID string, data map[string]any) error {
 	env, err := envelope.New(envelope.Spec{
-		Type:            "com.zoikosuite.accounting.accrual-schedule." + fact,
+		Type:            "com.zoikosuite.accounting." + aggregate + "." + fact,
 		Service:         "financial-close-svc",
 		SchemaVersion:   "1.0.0",
 		OccurredAt:      time.Now().UTC(),
 		TenantID:        tenantID,
 		LegalEntityID:   legalEntityID,
-		AggregateType:   "accrual-schedule",
+		AggregateType:   aggregate,
 		AggregateID:     scheduleID,
 		CorrelationID:   svcmiddleware.CorrelationIDFromContext(ctx),
 		ActorID:         actorID,
@@ -171,12 +187,34 @@ func (s *PgStore) enqueueAccrualEvent(ctx context.Context, tx pgx.Tx, fact, tena
 		Data:            data,
 	})
 	if err != nil {
-		return fmt.Errorf("build accrual-schedule.%s event: %w", fact, err)
+		return fmt.Errorf("build %s.%s event: %w", aggregate, fact, err)
 	}
 	if err := outbox.Enqueue(ctx, tx, env); err != nil {
-		return fmt.Errorf("enqueue accrual-schedule.%s event: %w", fact, err)
+		return fmt.Errorf("enqueue %s.%s event: %w", aggregate, fact, err)
 	}
 	return nil
+}
+
+// prepaymentFacts is what every prepayment event reads back from the rows themselves: amounts as exact NUMERIC text,
+// never a formatted float. recognized is every recognition recorded so far (a termination settlement included);
+// remaining is total less recognized.
+type prepaymentFacts struct {
+	legalEntityID, total, currency, recognized, remaining string
+	periodCount                                           int
+	version                                               int64
+}
+
+func prepaymentScheduleFacts(ctx context.Context, tx pgx.Tx, tenantID, scheduleID string) (f prepaymentFacts, err error) {
+	err = tx.QueryRow(ctx, `
+		SELECT s.legal_entity_id, s.total_amount::text, COALESCE(s.currency_code, ''), s.period_count, s.version,
+		       COALESCE(r.total, 0)::numeric(18,2)::text, (s.total_amount - COALESCE(r.total, 0))::numeric(18,2)::text
+		  FROM prepayment_schedules s
+		  LEFT JOIN LATERAL (
+		       SELECT SUM(i.recognized_amount) AS total FROM prepayment_recognition_instances i
+		        WHERE i.tenant_id = s.tenant_id AND i.schedule_id = s.schedule_id) r ON true
+		 WHERE s.tenant_id = $1 AND s.schedule_id = $2`, tenantID, scheduleID).
+		Scan(&f.legalEntityID, &f.total, &f.currency, &f.periodCount, &f.version, &f.recognized, &f.remaining)
+	return f, err
 }
 
 // accrualScheduleFacts reads, inside tx, what every accrual event names about its schedule: the legal entity, the
@@ -1605,10 +1643,30 @@ func (s *PgStore) CreatePrepaymentSchedule(ctx context.Context, sch *domain.Prep
 			`, sch.ScheduleID, svcmiddleware.TenantFromContext(ctx), sch.LegalEntityID, sch.Description,
 				sch.TotalAmount, sch.StartFiscalPeriod, sch.PeriodCount, sch.DebitAccountCode,
 				sch.CreditAccountCode, sch.Status, sch.CreatedAt, sch.CreatedByPrincipalID, sch.CurrencyCode)
-			if err == nil {
-				sch.Version = 1 // the row was just inserted at version 1 (migration 000032)
+			if err != nil {
+				return err
 			}
-			return err
+			sch.Version = 1 // the row was just inserted at version 1 (migration 000032)
+			tenantID := svcmiddleware.TenantFromContext(ctx)
+			f, err := prepaymentScheduleFacts(ctx, tx, tenantID, sch.ScheduleID)
+			if err != nil {
+				return err
+			}
+			return s.enqueuePrepaymentEvent(ctx, tx, "created", tenantID, f.legalEntityID, sch.ScheduleID, sch.CreatedByPrincipalID, map[string]any{
+				"schedule_id":             sch.ScheduleID,
+				"legal_entity_id":         f.legalEntityID,
+				"description":             sch.Description,
+				"total_amount":            f.total,
+				"currency_code":           f.currency,
+				"start_fiscal_period":     sch.StartFiscalPeriod,
+				"period_count":            f.periodCount,
+				"debit_account_code":      sch.DebitAccountCode,
+				"credit_account_code":     sch.CreditAccountCode,
+				"status":                  sch.Status,
+				"version":                 f.version,
+				"created_by_principal_id": sch.CreatedByPrincipalID,
+				"created_at":              sch.CreatedAt,
+			})
 		},
 		func(tx pgx.Tx, id string) error {
 			existing, err := scanPrepaymentSchedule(tx.QueryRow(ctx, `SELECT `+prepaymentScheduleColumns+` FROM prepayment_schedules WHERE tenant_id = $2 AND schedule_id = $1`, id, tenantOf(ctx)))
@@ -1738,8 +1796,35 @@ func (s *PgStore) ActivatePrepaymentSchedule(ctx context.Context, scheduleID str
 	return err
 }
 
-func (s *PgStore) CompletePrepaymentSchedule(ctx context.Context, scheduleID string) error {
-	return s.transitionPrepaymentStatus(ctx, scheduleID, domain.PrepaymentStatusActive, domain.PrepaymentStatusCompleted, "")
+// CompletePrepaymentSchedule moves ACTIVE -> COMPLETED once every period is recognized, and publishes
+// prepayment-schedule.completed in the same transaction. principalID is whoever ran the final recognition. The guarded
+// UPDATE is what makes the event once-only: a second call finds the schedule COMPLETED and writes nothing.
+func (s *PgStore) CompletePrepaymentSchedule(ctx context.Context, scheduleID, principalID string) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return domain.ErrIdentityMissing
+	}
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		if err := s.transitionPrepaymentStatusTx(ctx, tx, scheduleID, domain.PrepaymentStatusActive, domain.PrepaymentStatusCompleted, ""); err != nil {
+			return err
+		}
+		f, err := prepaymentScheduleFacts(ctx, tx, tenantID, scheduleID)
+		if err != nil {
+			return err
+		}
+		return s.enqueuePrepaymentEvent(ctx, tx, "completed", tenantID, f.legalEntityID, scheduleID, principalID, map[string]any{
+			"schedule_id":               scheduleID,
+			"legal_entity_id":           f.legalEntityID,
+			"total_amount":              f.total,
+			"recognized_total":          f.recognized,
+			"remaining_balance":         f.remaining,
+			"currency_code":             f.currency,
+			"period_count":              f.periodCount,
+			"version":                   f.version,
+			"completed_by_principal_id": principalID,
+			"completed_at":              time.Now().UTC(),
+		})
+	})
 }
 
 // TerminatePrepaymentSchedule moves sch to TERMINATED from any status except
@@ -1778,7 +1863,26 @@ func (s *PgStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain.P
 				}
 				return domain.ErrInvalidPrepaymentTransition
 			}
-			return nil
+			// remaining_balance is what the schedule leaves unrecognized: the amount written off under WRITE_OFF, and
+			// zero under RECOGNIZE_REMAINING once its settlement is recorded.
+			tenantID := tenantOf(ctx)
+			f, err := prepaymentScheduleFacts(ctx, tx, tenantID, sch.ScheduleID)
+			if err != nil {
+				return err
+			}
+			return s.enqueuePrepaymentEvent(ctx, tx, "terminated", tenantID, f.legalEntityID, sch.ScheduleID, principalID, map[string]any{
+				"schedule_id":                sch.ScheduleID,
+				"legal_entity_id":            f.legalEntityID,
+				"reason":                     reason,
+				"final_balance_treatment":    treatment,
+				"total_amount":               f.total,
+				"recognized_total":           f.recognized,
+				"remaining_balance":          f.remaining,
+				"currency_code":              f.currency,
+				"version":                    f.version,
+				"terminated_by_principal_id": principalID,
+				"terminated_at":              at,
+			})
 		},
 		func(tx pgx.Tx, id string) error { return loadPrepaymentSchedule(ctx, tx, sch, id) })
 }
@@ -1789,11 +1893,23 @@ func (s *PgStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain.P
 // periodCount does not drop below the number of periods already recognized
 // before calling this (ErrModifyWouldDropRecognizedPeriods) — only it has
 // counted recognition instances.
-func (s *PgStore) ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, idempotencyKey, requestHash string) (replay bool, err error) {
+//
+// principalID is who asked for the change; it is not stored on the schedule, only on the
+// prepayment-schedule.future-periods-amended event this writes in the same transaction (with the values before and after).
+func (s *PgStore) ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, principalID, idempotencyKey, requestHash string) (replay bool, err error) {
 	return s.transitionWithClaim(ctx, idempotencyKey, CommandModifyPrepayment, requestHash, targetPrepaymentSchedule, sch.ScheduleID,
 		func(tx pgx.Tx) error {
 			if err := checkExpectedVersion(ctx, tx, "prepayment_schedules", sch.ScheduleID); err != nil {
 				return err
+			}
+			var previousTotal string
+			var previousCount int
+			if err := tx.QueryRow(ctx, `SELECT total_amount::text, period_count FROM prepayment_schedules WHERE tenant_id = $1 AND schedule_id = $2 FOR UPDATE`,
+				tenantOf(ctx), sch.ScheduleID).Scan(&previousTotal, &previousCount); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return domain.ErrPrepaymentNotFound
+				}
+				return mapPgError(err)
 			}
 			tag, err := tx.Exec(ctx, `
 				UPDATE prepayment_schedules SET total_amount = $1, period_count = $2
@@ -1805,7 +1921,25 @@ func (s *PgStore) ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domai
 			if tag.RowsAffected() == 0 {
 				return domain.ErrInvalidPrepaymentTransition
 			}
-			return nil
+			tenantID := tenantOf(ctx)
+			f, err := prepaymentScheduleFacts(ctx, tx, tenantID, sch.ScheduleID)
+			if err != nil {
+				return err
+			}
+			return s.enqueuePrepaymentEvent(ctx, tx, "future-periods-amended", tenantID, f.legalEntityID, sch.ScheduleID, principalID, map[string]any{
+				"schedule_id":             sch.ScheduleID,
+				"legal_entity_id":         f.legalEntityID,
+				"previous_total_amount":   previousTotal,
+				"total_amount":            f.total,
+				"previous_period_count":   previousCount,
+				"period_count":            f.periodCount,
+				"recognized_total":        f.recognized,
+				"remaining_balance":       f.remaining,
+				"currency_code":           f.currency,
+				"version":                 f.version,
+				"amended_by_principal_id": principalID,
+				"amended_at":              time.Now().UTC(),
+			})
 		},
 		func(tx pgx.Tx, id string) error { return loadPrepaymentSchedule(ctx, tx, sch, id) })
 }
@@ -1858,7 +1992,34 @@ func (s *PgStore) CreatePrepaymentRecognition(ctx context.Context, inst *domain.
 			return nil
 		}
 		created = true
-		return nil
+		// Only a recognition this call recorded is a new fact; a replayed period above publishes nothing.
+		f, err := prepaymentScheduleFacts(ctx, tx, tenantID, inst.ScheduleID)
+		if err != nil {
+			return err
+		}
+		var amount string
+		if err := tx.QueryRow(ctx, `SELECT recognized_amount::text FROM prepayment_recognition_instances WHERE tenant_id = $1 AND recognition_instance_id = $2`,
+			tenantID, inst.RecognitionInstanceID).Scan(&amount); err != nil {
+			return err
+		}
+		kind := "PERIODIC"
+		if inst.FiscalPeriod == domain.TerminationPseudoPeriod {
+			kind = "TERMINATION_SETTLEMENT"
+		}
+		return s.enqueuePrepaymentEvent(ctx, tx, "period-posted", tenantID, f.legalEntityID, inst.ScheduleID, inst.RecognizedByPrincipalID, map[string]any{
+			"recognition_instance_id":    inst.RecognitionInstanceID,
+			"schedule_id":                inst.ScheduleID,
+			"legal_entity_id":            f.legalEntityID,
+			"fiscal_period":              inst.FiscalPeriod,
+			"recognition_kind":           kind,
+			"recognized_amount":          amount,
+			"recognized_total":           f.recognized,
+			"remaining_balance":          f.remaining,
+			"currency_code":              f.currency,
+			"journal_id":                 inst.JournalID,
+			"recognized_at":              inst.RecognizedAt,
+			"recognized_by_principal_id": inst.RecognizedByPrincipalID,
+		})
 	})
 	if err != nil {
 		return false, err

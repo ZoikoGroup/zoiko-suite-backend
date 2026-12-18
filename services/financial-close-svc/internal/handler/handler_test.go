@@ -45,8 +45,10 @@ type stubStore struct {
 	strictTransitions bool
 	// preparerErr fails both preparer lookups, as a database outage does.
 	preparerErr error
-	// correlations records the correlation id each accrual write received in its context (tracker PC-03a).
+	// correlations records the correlation id each accrual and prepayment write received in its context (tracker
+	// PC-03a/b); actors records the principal the store was given where it has no other record of it (PC-03b).
 	correlations []string
+	actors       []string
 
 	controlRuns         []domain.SubledgerControlRun
 	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
@@ -907,7 +909,8 @@ func (s *stubStore) CreateRecognitionReversal(ctx context.Context, rev *domain.R
 	return true, nil
 }
 
-func (s *stubStore) CreatePrepaymentSchedule(_ context.Context, sch *domain.PrepaymentSchedule, key, hash string) (bool, error) {
+func (s *stubStore) CreatePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, key, hash string) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createPrepaymentErr != nil {
 		return false, s.createPrepaymentErr
 	}
@@ -984,7 +987,9 @@ func (s *stubStore) ActivatePrepaymentSchedule(_ context.Context, scheduleID str
 	return err
 }
 
-func (s *stubStore) CompletePrepaymentSchedule(_ context.Context, scheduleID string) error {
+func (s *stubStore) CompletePrepaymentSchedule(ctx context.Context, scheduleID, principalID string) error {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
+	s.actors = append(s.actors, "complete:"+principalID)
 	if s.completePrepaymentErr != nil {
 		return s.completePrepaymentErr
 	}
@@ -992,6 +997,7 @@ func (s *stubStore) CompletePrepaymentSchedule(_ context.Context, scheduleID str
 }
 
 func (s *stubStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, principalID, reason, treatment, key, hash string, at time.Time) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if id, replay, err := s.lookupClaim(key, "TerminatePrepayment", hash); err != nil || replay {
 		if replay {
 			*sch = *s.prepaymentSchedules[id]
@@ -1017,7 +1023,9 @@ func (s *stubStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain
 	return false, nil
 }
 
-func (s *stubStore) ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, key, hash string) (bool, error) {
+func (s *stubStore) ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, principalID, key, hash string) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
+	s.actors = append(s.actors, "modify:"+principalID)
 	if id, replay, err := s.lookupClaim(key, "ModifyPrepayment", hash); err != nil || replay {
 		if replay {
 			*sch = *s.prepaymentSchedules[id]
@@ -1044,7 +1052,8 @@ func (s *stubStore) ModifyFuturePrepaymentSchedule(ctx context.Context, sch *dom
 	return false, nil
 }
 
-func (s *stubStore) CreatePrepaymentRecognition(_ context.Context, inst *domain.PrepaymentRecognitionInstance) (bool, error) {
+func (s *stubStore) CreatePrepaymentRecognition(ctx context.Context, inst *domain.PrepaymentRecognitionInstance) (bool, error) {
+	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createPrepaymentRecErr != nil {
 		return false, s.createPrepaymentRecErr
 	}

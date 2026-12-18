@@ -123,9 +123,9 @@ type Store interface {
 	// way the ACC-07 accrual lifecycle does (SPEC_DEVIATIONS A11).
 	ApprovePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, principalID, idempotencyKey, requestHash string, at time.Time) (replay bool, err error)
 	ActivatePrepaymentSchedule(ctx context.Context, scheduleID string) error
-	CompletePrepaymentSchedule(ctx context.Context, scheduleID string) error
+	CompletePrepaymentSchedule(ctx context.Context, scheduleID, principalID string) error
 	TerminatePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, principalID, reason, treatment, idempotencyKey, requestHash string, at time.Time) (replay bool, err error)
-	ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, idempotencyKey, requestHash string) (replay bool, err error)
+	ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, principalID, idempotencyKey, requestHash string) (replay bool, err error)
 	CreatePrepaymentRecognition(ctx context.Context, inst *domain.PrepaymentRecognitionInstance) (created bool, err error)
 	ListPrepaymentRecognitions(ctx context.Context, scheduleID string) ([]domain.PrepaymentRecognitionInstance, error)
 
@@ -2886,7 +2886,7 @@ func (h *Handler) CreatePrepayment(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:            time.Now().UTC(),
 		CreatedByPrincipalID: principalID,
 	}
-	replay, err := h.store.CreatePrepaymentSchedule(r.Context(), sch, idempotencyKey, requestFingerprint(req))
+	replay, err := h.store.CreatePrepaymentSchedule(correlated(r, ""), sch, idempotencyKey, requestFingerprint(req))
 	if err != nil {
 		if writeClaimErr(w, err) {
 			return
@@ -3038,7 +3038,7 @@ func (h *Handler) ModifyPrepayment(w http.ResponseWriter, r *http.Request) {
 		ScheduleID string
 		Req        domain.ModifyFutureScheduleRequest
 	}{id, req})
-	if _, err := h.store.ModifyFuturePrepaymentSchedule(withIfMatch(r), sch, req.TotalAmount, req.PeriodCount, idempotencyKey, requestHash); err != nil {
+	if _, err := h.store.ModifyFuturePrepaymentSchedule(correlatedFrom(withIfMatch(r), r, ""), sch, req.TotalAmount, req.PeriodCount, principalID, idempotencyKey, requestHash); err != nil {
 		h.writePrepaymentStoreErr(w, err)
 		return
 	}
@@ -3126,7 +3126,8 @@ func (h *Handler) RunPrepaymentRecognition(w http.ResponseWriter, r *http.Reques
 		RecognizedAt:            time.Now().UTC(),
 		RecognizedByPrincipalID: principalID,
 	}
-	created, err := h.store.CreatePrepaymentRecognition(r.Context(), inst)
+	recognizeCtx := correlated(r, correlationID)
+	created, err := h.store.CreatePrepaymentRecognition(recognizeCtx, inst)
 	if err != nil {
 		h.log.Error("prepayment recognized on the ledger but the evidence row could not be recorded",
 			zap.String("schedule_id", id), zap.String("journal_id", journalID), zap.Error(err))
@@ -3141,7 +3142,7 @@ func (h *Handler) RunPrepaymentRecognition(w http.ResponseWriter, r *http.Reques
 		h.log.Error("failed to activate prepayment schedule after first recognition", zap.String("schedule_id", id), zap.Error(err))
 	}
 	if all, err := h.store.ListPrepaymentRecognitions(r.Context(), id); err == nil && len(all) >= sch.PeriodCount {
-		if err := h.store.CompletePrepaymentSchedule(r.Context(), id); err != nil {
+		if err := h.store.CompletePrepaymentSchedule(recognizeCtx, id, principalID); err != nil {
 			h.log.Error("failed to mark prepayment schedule COMPLETED", zap.String("schedule_id", id), zap.Error(err))
 		}
 	}
@@ -3297,6 +3298,9 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 	// schedule:period correlation id, and CreatePrepaymentRecognition dedups
 	// on its own (schedule_id, fiscal_period) constraint, so re-running it
 	// re-reads the existing journal/evidence rather than duplicating them.
+	// The settlement journal, its evidence row and the termination share one correlation id: the caller's, else the
+	// settlement's business key, so a retried terminate carries the same id.
+	settlementCorrelationID := id + ":" + domain.TerminationPseudoPeriod
 	if req.FinalBalanceTreatment == domain.TerminationTreatmentRecognizeRemaining {
 		recognized, err := h.store.ListPrepaymentRecognitions(r.Context(), id)
 		if err != nil {
@@ -3331,7 +3335,7 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 			}
 
 			journalID, err := h.clients.PostAccrualRecognitionJournal(r.Context(), tenantID, sch.LegalEntityID, req.FiscalPeriod,
-				sch.ScheduleID+":"+domain.TerminationPseudoPeriod, principalID,
+				settlementCorrelationID, principalID,
 				sch.Description+" — termination final settlement", sch.DebitAccountCode, sch.CreditAccountCode, remaining, meta)
 			if err != nil {
 				h.log.Error("TerminatePrepayment: final settlement journal posting failed", zap.String("schedule_id", id), zap.Error(err))
@@ -3347,7 +3351,7 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 				RecognizedAt:            time.Now().UTC(),
 				RecognizedByPrincipalID: principalID,
 			}
-			if _, err := h.store.CreatePrepaymentRecognition(r.Context(), finalInst); err != nil {
+			if _, err := h.store.CreatePrepaymentRecognition(correlated(r, settlementCorrelationID), finalInst); err != nil {
 				h.log.Error("prepayment final settlement posted but the evidence row could not be recorded",
 					zap.String("schedule_id", id), zap.String("journal_id", journalID), zap.Error(err))
 				writeError(w, http.StatusInternalServerError, "recognition_not_recorded",
@@ -3363,7 +3367,7 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 		ScheduleID string
 		Req        domain.TerminatePrepaymentRequest
 	}{id, req})
-	if _, err := h.store.TerminatePrepaymentSchedule(withIfMatch(r), sch, principalID, req.Reason, req.FinalBalanceTreatment, idempotencyKey, requestHash, now); err != nil {
+	if _, err := h.store.TerminatePrepaymentSchedule(correlatedFrom(withIfMatch(r), r, settlementCorrelationID), sch, principalID, req.Reason, req.FinalBalanceTreatment, idempotencyKey, requestHash, now); err != nil {
 		h.writePrepaymentStoreErr(w, err)
 		return
 	}
@@ -6008,11 +6012,16 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, err error, notFoundCode s
 // (tracker PC-03): the caller's X-Correlation-ID, or fallback (the business key the command already uses) when the
 // caller sent none.
 func correlated(r *http.Request, fallback string) context.Context {
+	return correlatedFrom(r.Context(), r, fallback)
+}
+
+// correlatedFrom is correlated on a context the handler has already extended (withIfMatch).
+func correlatedFrom(ctx context.Context, r *http.Request, fallback string) context.Context {
 	id := strings.TrimSpace(r.Header.Get("X-Correlation-ID"))
 	if id == "" {
 		id = fallback
 	}
-	return svcmiddleware.WithCorrelationID(r.Context(), id)
+	return svcmiddleware.WithCorrelationID(ctx, id)
 }
 
 // requireTenant reads the caller's verified tenant scope from X-Tenant-Id, set

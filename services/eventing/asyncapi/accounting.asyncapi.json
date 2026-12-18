@@ -384,6 +384,26 @@
         }
       }
     },
+    "prepayment-schedule": {
+      "address": "zoikosuite.accounting.prepayment-schedule.v1",
+      "messages": {
+        "completed": {
+          "$ref": "#/components/messages/prepayment-schedule.completed"
+        },
+        "created": {
+          "$ref": "#/components/messages/prepayment-schedule.created"
+        },
+        "future-periods-amended": {
+          "$ref": "#/components/messages/prepayment-schedule.future-periods-amended"
+        },
+        "period-posted": {
+          "$ref": "#/components/messages/prepayment-schedule.period-posted"
+        },
+        "terminated": {
+          "$ref": "#/components/messages/prepayment-schedule.terminated"
+        }
+      }
+    },
     "reconciliation-break": {
       "address": "zoikosuite.accounting.reconciliation-break.v1",
       "messages": {
@@ -1667,6 +1687,66 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.period.subledger-control-exception",
         "x-zoiko-origin": "extension"
       },
+      "prepayment-schedule.completed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.prepayment-schedule.completed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Prepayment Schedule: completed.",
+        "title": "prepayment-schedule completed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.prepayment-schedule.completed",
+        "x-zoiko-origin": "extension"
+      },
+      "prepayment-schedule.created": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.prepayment-schedule.created",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Prepayment Schedule: created.",
+        "title": "prepayment-schedule created",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.prepayment-schedule.created",
+        "x-zoiko-origin": "extension"
+      },
+      "prepayment-schedule.future-periods-amended": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.prepayment-schedule.future-periods-amended",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Prepayment Schedule: future-periods-amended.",
+        "title": "prepayment-schedule future-periods-amended",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.prepayment-schedule.future-periods-amended",
+        "x-zoiko-origin": "extension"
+      },
+      "prepayment-schedule.period-posted": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.prepayment-schedule.period-posted",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Prepayment Schedule: period-posted.",
+        "title": "prepayment-schedule period-posted",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.prepayment-schedule.period-posted",
+        "x-zoiko-origin": "extension"
+      },
+      "prepayment-schedule.terminated": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.prepayment-schedule.terminated",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Prepayment Schedule: terminated.",
+        "title": "prepayment-schedule terminated",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.prepayment-schedule.terminated",
+        "x-zoiko-origin": "extension"
+      },
       "reconciliation-break.assigned": {
         "contentType": "application/json",
         "description": "Producer: Reconciliation Engine Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2442,6 +2522,31 @@
         }
       ],
       "summary": "Publish period facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.prepayment-schedule": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/prepayment-schedule"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/prepayment-schedule/messages/completed"
+        },
+        {
+          "$ref": "#/channels/prepayment-schedule/messages/created"
+        },
+        {
+          "$ref": "#/channels/prepayment-schedule/messages/future-periods-amended"
+        },
+        {
+          "$ref": "#/channels/prepayment-schedule/messages/period-posted"
+        },
+        {
+          "$ref": "#/channels/prepayment-schedule/messages/terminated"
+        }
+      ],
+      "summary": "Publish prepayment-schedule facts after the authoritative commit (transactional outbox)."
     },
     "publish.reconciliation-break": {
       "action": "send",

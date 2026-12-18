@@ -66,7 +66,7 @@ func TestPgStore_ModifyPrepayment_RetryUnderSameKeyReplays_RealDB(t *testing.T) 
 	}
 
 	key := uuid.NewString()
-	if replay, err := s.ModifyFuturePrepaymentSchedule(domain.WithExpectedVersion(ctx, sch.Version), sch, 2400, 24, key, testRequestHash); err != nil || replay {
+	if replay, err := s.ModifyFuturePrepaymentSchedule(domain.WithExpectedVersion(ctx, sch.Version), sch, 2400, 24, "modifier-1", key, testRequestHash); err != nil || replay {
 		t.Fatalf("first modify: replay=%v err=%v", replay, err)
 	}
 	if sch.TotalAmount != 2400 || sch.PeriodCount != 24 {
@@ -74,7 +74,7 @@ func TestPgStore_ModifyPrepayment_RetryUnderSameKeyReplays_RealDB(t *testing.T) 
 	}
 
 	retrySch := &domain.PrepaymentSchedule{ScheduleID: sch.ScheduleID}
-	replay, err := s.ModifyFuturePrepaymentSchedule(domain.WithExpectedVersion(ctx, retrySch.Version), retrySch, 2400, 24, key, testRequestHash)
+	replay, err := s.ModifyFuturePrepaymentSchedule(domain.WithExpectedVersion(ctx, retrySch.Version), retrySch, 2400, 24, "modifier-1", key, testRequestHash)
 	if err != nil || !replay {
 		t.Fatalf("retried modify: want replay, got replay=%v err=%v", replay, err)
 	}

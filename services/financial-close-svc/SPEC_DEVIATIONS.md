@@ -665,10 +665,10 @@ of date. ACC-06's ControlCertified and ControlFailed are emitted
 reopen requested/rejected and reperform-grant events (two of them,
 `period.reopen-rejected` and `financial-snapshot.integrity-failed`, have no
 JSON schema yet: tracker PC-03c). ACC-07 now emits
-AccrualCreated, AccrualApproved, AccrualRecognized and AccrualReversed (B33).
-Still open, by capability (tracker PC-03b onward): ACC-06
-AccountingControlRunStarted and ControlReperformed; ACC-08 recognition-schedule
-events; ACC-09 AllocationRuleActivated, AllocationRunCalculated and
+AccrualCreated, AccrualApproved, AccrualRecognized and AccrualReversed (B33),
+and ACC-08 its four schedule events plus termination (B34). Still open, by
+capability (tracker PC-03d): ACC-06 AccountingControlRunStarted and
+ControlReperformed; ACC-09 AllocationRuleActivated, AllocationRunCalculated and
 AllocationRunFailed; ACC-10 RevaluationCalculated, RevaluationApproved and
 RevaluationReversed; ACC-16 FinancialSnapshotCreated, Sealed and Certified;
 every ACC-17 and ACC-18 event.
@@ -1553,3 +1553,39 @@ currency, and the platform has nothing to backfill it from.
   outbox row is checked against its JSON schema by the store suite's contract verification. Mutation checks: 10 of 10
   caught (no created/approved/reversed event, a replay that publishes, rounded amount, wrong legal entity, dropped
   correlation, wrong actor, caller id ignored, no fallback).
+
+- **B34. ACC-08 prepayment schedules publish their lifecycle as events (tracker PC-03b).** The spec's ACC-08 row lists
+  "RecognitionScheduleCreated; RecognitionPeriodPosted; RecognitionScheduleModified; RecognitionScheduleCompleted". The
+  service writes them to the transactional outbox in the transaction that makes each true, as
+  `com.zoikosuite.accounting.prepayment-schedule.{created,period-posted,future-periods-amended,completed}`, plus
+  `terminated`. Decisions:
+  1. **`future-periods-amended`, not `modified`.** The event catalogue's §27 lint forbids a generic CRUD verb for a
+     material fact; the command is ModifyFutureSchedule and only periods not yet recognized change, so the name says
+     that. The event carries the total and period count before and after.
+  2. **`terminated` is added.** The spec's list has no event for TerminateSchedule, but termination is the other way a
+     schedule ends and the only one that can leave a balance unrecognized (WRITE_OFF). Without it a consumer waiting for
+     `completed` never learns the schedule stopped. It carries the reason, the final balance treatment and the
+     `remaining_balance` left (the written-off amount; zero once a RECOGNIZE_REMAINING settlement is recorded).
+  3. **The termination settlement is a posted period.** RECOGNIZE_REMAINING posts one journal, recorded under the
+     pseudo-period `TERMINATION`; its `period-posted` says `recognition_kind` TERMINATION_SETTLEMENT (otherwise
+     PERIODIC). The row does not store the ledger period it posted to; `journal_id` leads to it.
+  4. **Running balance on every event.** `recognized_total` and `remaining_balance` are computed in the same transaction
+     from the recognition rows (the spec's evidence list names "remaining balance"), as exact NUMERIC text.
+  5. **Approval and activation publish nothing**; the spec's ACC-08 row names no event for them.
+  6. **Who acted.** Modify and Complete now take the acting principal (the schedule row records neither); completion is
+     attributed to whoever ran the final recognition. Correlation id as B33 (caller's, else the recognition or settlement
+     business key; terminate shares the settlement's).
+  7. **Once per fact.** Replayed commands and recognitions write nothing; completion is guarded ACTIVE to COMPLETED, so
+     concurrent or repeated completes publish once. Completion runs in its own transaction after the final
+     recognition (as before); if it fails, retrying that recognition replays it and completes the schedule.
+  A modify that races a missing schedule now answers not found instead of invalid transition (it reads the previous
+  values first). No consumer subscribes yet; the catalogue lists the five types with consumers "Not yet declared".
+
+  Tests: `internal/store/pc03b_prepayment_events_integration_test.go` (real Postgres: each fact once across replays with
+  correlation, actor, legal entity, exact amounts and the running balance; write-off and recognize-remaining
+  terminations; eight concurrent recognitions and eight concurrent completions publish once; a refused outbox insert
+  leaves the modify and the completion undone and the retry succeeds) and `internal/handler/pc03b_prepayment_events_test.go`
+  (correlation and actor reach the store on create, recognition with completion, modify with If-Match kept, and
+  terminate). Every outbox row is checked against its schema; dropping a schema field fails the suite. Mutation checks:
+  17 of 17 caught. Load, measured once: 960 recognition calls (each period sent twice) from 20 workers in 0.47 s, p50
+  5.4 ms, p99 94 ms, no errors, exactly 480 events.
