@@ -529,8 +529,11 @@ func TestResolveAmbiguousSubmission(t *testing.T) {
 	a := prepareAttempt(t, r, newPrepareReq("idem-10", "SIMULATE_TIMEOUT-invoice-payment"))
 	doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/submit", nil, testTenant)
 
-	w := doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/resolve-ambiguous",
-		domain.ResolveAmbiguousRequest{ResolvedStatus: domain.StatusSubmitted, Note: "confirmed via bank statement"}, testTenant)
+	// PY-03: with its evidence and provider reference, by someone other
+	// than the payment's creator.
+	w := doRequestAs(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/resolve-ambiguous",
+		domain.ResolveAmbiguousRequest{ResolvedStatus: domain.StatusSubmitted, Note: "confirmed via bank statement",
+			EvidenceRef: "statement-line:2026-12-18:17", ProviderRef: "PRV-1"}, testTenant, "principal-ops-resolver")
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200 resolving, got %d: %s", w.Code, w.Body.String())
 	}

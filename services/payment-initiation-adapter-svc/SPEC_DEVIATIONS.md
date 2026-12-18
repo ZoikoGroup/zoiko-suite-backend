@@ -189,6 +189,10 @@ A later pass closed A6.
   command's request contract and downstream event flow; it needs a policy
   decision (and, for a manual finality assertion, the BNK-07 exceptional
   workflow).
+  *Update 2026-12-18 (tracker PY-03, B16):* the evidence reference, the
+  recorded resolver, the creator/resolver separation and the outcome event are
+  now built. Still open: a second approver (a two-step resolution), which is a
+  policy decision, and a check of the evidence against the provider itself.
 - **A6. Money is `float64` in the API and the legacy path can persist a
   rounded amount.** — Closed (B11). `PrepareAttemptRequest.Amount` and
   `PaymentInitiationAttempt.Amount` were `float64`; the column is
@@ -324,7 +328,8 @@ A later pass closed A6.
   because the spec's BNK-06 event list has no `PaymentCancelled` or
   ambiguity-resolved event; A5 argues that resolution should nevertheless
   produce `PaymentSubmitted`/`PaymentSubmissionRejected`, which is a
-  downstream contract decision.
+  downstream contract decision. *Update 2026-12-18 (B16):* resolution now
+  does produce them; `CancelBeforeSubmission` is unchanged.
 - **B7. Read authorization requires `X-Principal-Id` and fails closed.**
   The service already required a principal for every write. Reads now do the
   same: missing header is 401, authorization-service denial is 403, and an
@@ -466,3 +471,35 @@ A later pass closed A6.
   against every status, the flag missing, null or not a boolean, a mismatched fingerprint), existing treasury fixtures now
   carry the flag; treasury's `handler/xc16_bnk06_callback_test.go` makes the real callback in process with this rule.
   Mutation checks: 6 of 6 caught across both services (including the original APPROVED-only rule).
+- **B16. Resolving an ambiguous attempt needs evidence, a different person, and tells downstream (tracker PY-03, 2026-12-18; closes
+  most of A5).** `ResolveAmbiguousSubmission` asserts what the provider did with an attempt left PENDING_UNKNOWN. Before, it took
+  an outcome and a free-text note, could be called by the payment's own creator, and published nothing, so payment-status-svc
+  never learned the outcome. Now:
+  (1) **Request** (PascalCase keys, as every request here): `ResolvedStatus` (`SUBMITTED` or `REJECTED_BEFORE_SUBMISSION`),
+  `Note` (why), `EvidenceRef` (what it rests on: a provider status query result, a statement line, a provider ticket) and, for
+  `SUBMITTED`, `ProviderRef` (the provider's payment id). All trimmed; any missing one is 400; `Note` is capped at 2000
+  characters and the references at 255.
+  (2) **Separation of duties:** the principal who created the payment cannot resolve it (403), applying BNK-07's rule "same
+  actor should not create payment and manually assert final settlement". Checked in the handler, mapped from the store, and
+  enforced by the database (`payment_attempts_resolver_not_creator`).
+  (3) **Recorded:** `resolution_evidence_ref` and `resolved_by_principal_id` are stored with the attempt (migration 000011) and
+  returned on reads. A resolution with no evidence or no resolver is refused by the database too
+  (`payment_attempts_resolution_has_evidence`). Both checks are `NOT VALID`: attempts resolved before this change keep their
+  missing evidence (they are terminal and cannot be rewritten anyway); every new resolution is checked. `SUBMITTED` also sets
+  `provider_request_id` and `submitted_at`; `REJECTED_BEFORE_SUBMISSION` sets `rejection_reason` to the note.
+  (4) **Published:** in the same transaction, the spec's own outcome event: `...attempt.submitted` / `PAYMENT_SUBMITTED` (with
+  `provider_ref`) or `...attempt.rejected` / `PAYMENT_SUBMISSION_REJECTED` (with `reason`), each marked `"resolution": "MANUAL"`
+  with `evidence_ref`, so a consumer can tell an asserted outcome from a provider-reported one. Both schemas list the two new
+  optional fields. payment-status-svc already moves PENDING_UNKNOWN to SUBMITTED on `PAYMENT_SUBMITTED`; on a rejection it
+  keeps the subject and changes no status (its existing B13 rule), see tracker PY-03b.
+  (5) **Retries:** the same resolution repeated by the same principal (same outcome, evidence and provider reference) returns
+  200 with the attempt; any other request on a resolved attempt is 409. Concurrent resolutions have one winner and one event.
+  **Not built (policy):** a second approver (one person proposes, another confirms) for the BNK-07 "exceptional controlled
+  workflow", and checking the evidence against the provider (the default adapter has no status query, PY-04/PY-05). Both are
+  asked in `docs/architecture/treasury-cto-decision-request-2.md`. **Contract change:** a caller sending only `ResolvedStatus`
+  and `Note` now gets 400; no service in this repo calls the endpoint (it is an operator action). Tests:
+  `handler/py03_resolution_test.go` (every missing or oversized field, creator refused, stored values trimmed, both outcomes,
+  replay and its conflicts, permission), `store/py03_resolution_test.go` (as the unprivileged role: outcome events and their
+  payloads, terminal after resolution, creator refused with nothing published, raw UPDATEs refused by both checks, 8 concurrent
+  resolutions, another tenant, migration down and up over a legacy resolution). Mutation checks: 16 of 17 caught; the survivor
+  removes the handler's own creator check, which the store and database still enforce (same 403).

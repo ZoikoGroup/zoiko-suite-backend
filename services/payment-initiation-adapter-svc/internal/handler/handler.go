@@ -558,6 +558,13 @@ func (h *Handler) CancelBeforeSubmission(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, updated)
 }
 
+// ResolveAmbiguousSubmission records an operator's assertion of what the
+// provider did with a PENDING_UNKNOWN attempt (PY-03). The assertion
+// carries its evidence (domain.NormalizeResolution), is never made by the
+// payment's creator (BNK-07 SoD: "same actor should not create payment and
+// manually assert"), and is published as the spec's own outcome event in
+// the same transaction, so payment-status-svc and the paying service learn
+// it. Repeating the same resolution returns it; a different one is 409.
 func (h *Handler) ResolveAmbiguousSubmission(w http.ResponseWriter, r *http.Request) {
 	attemptID := chi.URLParam(r, "attemptID")
 	var req domain.ResolveAmbiguousRequest
@@ -565,8 +572,9 @@ func (h *Handler) ResolveAmbiguousSubmission(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if req.ResolvedStatus != domain.StatusSubmitted && req.ResolvedStatus != domain.StatusRejectedBeforeSubmission {
-		writeError(w, http.StatusBadRequest, domain.ErrInvalidResolution.Error())
+	req, err := domain.NormalizeResolution(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -578,18 +586,30 @@ func (h *Handler) ResolveAmbiguousSubmission(w http.ResponseWriter, r *http.Requ
 	if !ok {
 		return
 	}
-	if !domain.CanResolveAmbiguous(a.Status) {
-		writeError(w, http.StatusConflict, "attempt is not PENDING_UNKNOWN")
-		return
-	}
 	if !h.authorize(w, r, principalID, a.LegalEntityID, PaymentAttemptResolve) {
 		return
 	}
+	if !domain.CanResolveAmbiguous(a.Status) {
+		if domain.IsSameResolution(a, req, principalID) {
+			writeJSON(w, http.StatusOK, a)
+			return
+		}
+		writeError(w, http.StatusConflict, "attempt is not PENDING_UNKNOWN")
+		return
+	}
+	if principalID == a.CreatedByPrincipalID {
+		writeError(w, http.StatusForbidden, domain.ErrResolverIsCreator.Error())
+		return
+	}
 
-	updated, err := h.store.ResolveAmbiguous(r.Context(), attemptID, req, principalID)
+	updated, err := h.store.ResolveAmbiguous(r.Context(), attemptID, req, principalID, r.Header.Get("X-Correlation-ID"))
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidTransition) {
 			writeError(w, http.StatusConflict, "attempt is not PENDING_UNKNOWN")
+			return
+		}
+		if errors.Is(err, domain.ErrResolverIsCreator) {
+			writeError(w, http.StatusForbidden, domain.ErrResolverIsCreator.Error())
 			return
 		}
 		h.log.Error("ResolveAmbiguousSubmission: store unavailable", zap.Error(err))

@@ -15,6 +15,10 @@
       "description": "End-to-end identification sent to the provider; what a bank statement is expected to echo. Added for tracker PY-06.",
       "type": "string"
     },
+    "evidence_ref": {
+      "description": "Reference to what a manual resolution rests on (provider status query result, statement line, provider ticket). Present with resolution MANUAL. Added for tracker PY-03.",
+      "type": "string"
+    },
     "idempotency_key": {
       "type": "string"
     },
@@ -29,6 +33,14 @@
       "type": "string"
     },
     "reason": {
+      "description": "Why the payment was not submitted; for a manual resolution, the operator's note.",
+      "type": "string"
+    },
+    "resolution": {
+      "description": "Present only when an operator resolved an ambiguous (PENDING_UNKNOWN) attempt by hand: the outcome was asserted by a person, not reported by the provider. Added for tracker PY-03.",
+      "enum": [
+        "MANUAL"
+      ],
       "type": "string"
     },
     "source_reference": {

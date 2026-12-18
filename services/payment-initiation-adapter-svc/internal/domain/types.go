@@ -47,7 +47,10 @@
 //     an assumed-good account.
 package domain
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type AttemptStatus string
 
@@ -138,6 +141,12 @@ type PaymentInitiationAttempt struct {
 	SubmittedAt *time.Time
 	ResolvedAt  *time.Time
 
+	// ResolutionEvidenceRef and ResolvedByPrincipalID (PY-03) record what
+	// an ambiguous attempt's resolution rests on and who asserted it.
+	// Empty unless ResolveAmbiguousSubmission resolved it.
+	ResolutionEvidenceRef string
+	ResolvedByPrincipalID string
+
 	CreatedByPrincipalID string
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
@@ -224,9 +233,60 @@ type PrepareAttemptRequest struct {
 	ConnectorID string
 }
 
+// ResolveAmbiguousRequest is an operator's assertion of what the provider
+// did with a PENDING_UNKNOWN attempt (PY-03). BNK-06's evidence line
+// ("provider ID, raw response reference") makes the evidence mandatory:
+//   - ResolvedStatus: SUBMITTED or REJECTED_BEFORE_SUBMISSION.
+//   - Note: why, in words (required).
+//   - EvidenceRef: what the assertion rests on, for example a QueryProvider
+//     result, a provider ticket or a statement line (required).
+//   - ProviderRef: the provider's reference for the payment; required for
+//     SUBMITTED, because BNK-07 matches statement lines by it (PY-06).
 type ResolveAmbiguousRequest struct {
-	ResolvedStatus AttemptStatus // SUBMITTED or REJECTED_BEFORE_SUBMISSION
+	ResolvedStatus AttemptStatus
 	Note           string
+	EvidenceRef    string
+	ProviderRef    string
+}
+
+// Field limits for a resolution: the evidence and provider references are
+// identifiers, the note is prose.
+const (
+	MaxResolutionNoteLength = 2000
+	MaxResolutionRefLength  = 255
+)
+
+// NormalizeResolution trims the request and checks it is a complete
+// resolution: the outcome, a reason, the evidence it rests on and, for
+// SUBMITTED, the provider's reference.
+func NormalizeResolution(req ResolveAmbiguousRequest) (ResolveAmbiguousRequest, error) {
+	req.Note = strings.TrimSpace(req.Note)
+	req.EvidenceRef = strings.TrimSpace(req.EvidenceRef)
+	req.ProviderRef = strings.TrimSpace(req.ProviderRef)
+	switch {
+	case req.ResolvedStatus != StatusSubmitted && req.ResolvedStatus != StatusRejectedBeforeSubmission:
+		return req, ErrInvalidResolution
+	case req.Note == "":
+		return req, ErrResolutionReasonRequired
+	case req.EvidenceRef == "":
+		return req, ErrResolutionEvidenceRequired
+	case req.ResolvedStatus == StatusSubmitted && req.ProviderRef == "":
+		return req, ErrResolutionProviderRefRequired
+	case len(req.Note) > MaxResolutionNoteLength || len(req.EvidenceRef) > MaxResolutionRefLength || len(req.ProviderRef) > MaxResolutionRefLength:
+		return req, ErrResolutionFieldTooLong
+	}
+	return req, nil
+}
+
+// IsSameResolution reports whether a already carries exactly this
+// resolution by this principal: a repeated request, answered with the
+// result instead of a conflict. req must be normalized.
+func IsSameResolution(a *PaymentInitiationAttempt, req ResolveAmbiguousRequest, principalID string) bool {
+	if a.ResolvedAt == nil || a.Status != req.ResolvedStatus || a.ResolvedByPrincipalID != principalID ||
+		a.ResolutionEvidenceRef != req.EvidenceRef {
+		return false
+	}
+	return req.ResolvedStatus != StatusSubmitted || a.ProviderRequestID == req.ProviderRef
 }
 
 type QuarantineRequest struct {
@@ -263,6 +323,14 @@ const (
 	ErrInvalidResolution          = sentinel("resolved_status must be SUBMITTED or REJECTED_BEFORE_SUBMISSION")
 	ErrProviderAdapterUnavailable = sentinel("provider adapter unavailable")
 	ErrStoreUnavailable           = sentinel("store unavailable")
+
+	// PY-03: a resolution is an assertion about money that may have moved;
+	// it carries its evidence and is never made by the payment's creator.
+	ErrResolutionReasonRequired      = sentinel("a resolution needs a Note saying why")
+	ErrResolutionEvidenceRequired    = sentinel("a resolution needs EvidenceRef: what the outcome was confirmed from")
+	ErrResolutionProviderRefRequired = sentinel("resolving as SUBMITTED needs ProviderRef: the provider's reference for the payment")
+	ErrResolutionFieldTooLong        = sentinel("Note is limited to 2000 characters, EvidenceRef and ProviderRef to 255")
+	ErrResolverIsCreator             = sentinel("the principal who created the payment cannot assert its outcome")
 
 	// ErrInvalidAmount/ErrAmountPrecision: Amount is not a positive decimal,
 	// or the NUMERIC(18,4) column cannot hold it exactly — see decimal.go.

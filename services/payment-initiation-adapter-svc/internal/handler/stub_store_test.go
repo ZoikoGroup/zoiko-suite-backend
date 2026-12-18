@@ -209,14 +209,25 @@ func (s *stubStore) QuarantineAttempt(_ context.Context, attemptID string, req d
 	return a, nil
 }
 
-func (s *stubStore) ResolveAmbiguous(_ context.Context, attemptID string, req domain.ResolveAmbiguousRequest, principalID string) (*domain.PaymentInitiationAttempt, error) {
+func (s *stubStore) ResolveAmbiguous(_ context.Context, attemptID string, req domain.ResolveAmbiguousRequest, principalID, _ string) (*domain.PaymentInitiationAttempt, error) {
 	a, ok := s.attempts[attemptID]
 	if !ok || a.Status != domain.StatusPendingUnknown {
 		return nil, domain.ErrInvalidTransition
 	}
+	if principalID == a.CreatedByPrincipalID { // migration 000011's constraint
+		return nil, domain.ErrResolverIsCreator
+	}
 	now := time.Now().UTC()
 	a.Status = req.ResolvedStatus
 	a.AmbiguousResolutionNote = req.Note
+	a.ResolutionEvidenceRef = req.EvidenceRef
+	a.ResolvedByPrincipalID = principalID
+	if req.ResolvedStatus == domain.StatusSubmitted {
+		a.ProviderRequestID = req.ProviderRef
+		a.SubmittedAt = &now
+	} else {
+		a.RejectionReason = req.Note
+	}
 	a.ResolvedAt = &now
 	a.UpdatedAt = now
 	s.recordEvent(a, domain.EventAmbiguousResolved, req.Note, principalID)

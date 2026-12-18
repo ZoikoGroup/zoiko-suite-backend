@@ -4,6 +4,7 @@ Date: 2026-12-18. From: treasury-svc engineering. For: Global CTO.
 Follows ZS-TR-CTO-001 (16 Dec 2026), which answered T1 to T7 as recommendations.
 Detail for every item, with options and examples: `docs/architecture/treasury-open-decisions.md`.
 Engineering progress: `docs/architecture/phase3-financial-engine-tracker.md` (section P3).
+One payments item (P1, BNK-06) is added at the end so all open asks travel in one document.
 
 ## Summary
 
@@ -19,6 +20,7 @@ Engineering progress: `docs/architecture/phase3-financial-engine-tracker.md` (se
 | T12 | Where restricted cash comes from, and who may see it | Restriction records on BNK-01, maker-checker, own read permission | TR-09 |
 | T13 | Transfer types, cross-currency, cut-off, fees | Fixed type list; keep refusing cross-currency until a quote source exists | TR-15b |
 | T14 | May one person both approve and authorize a cross-entity transfer? | No: three different people | TR-16c |
+| P1 | Must a manual resolution of an ambiguous payment be confirmed by a second person? | Yes, above a policy threshold | PY-03 (second approver) |
 
 Nothing below is built on an assumed answer. Until each is decided, treasury keeps the safe behaviour described in
 `treasury-open-decisions.md`.
@@ -74,3 +76,26 @@ Each is written up with options, an example and an engineering proposal in `trea
 
 For each, a one-line answer is enough: "accept the engineering proposal", or the option chosen, with the decider and
 date. We will record it on the item's "Decision" line and build from it.
+
+## P1. Second approver for resolving an ambiguous payment (BNK-06, tracker PY-03)
+
+**Situation.** When the provider does not answer a payment submission, the attempt is left PENDING_UNKNOWN. An operator then
+says what happened: "it was submitted" or "it was rejected before submission". Since PY-03 (2026-12-18) that assertion
+needs an evidence reference and, for "submitted", the provider's payment id. The person who created the payment may not make
+it, and the outcome is published to payment-status-svc. One person can still make it alone.
+
+**Spec.** BNK-07 segregation of duties: "manual finality override requires exceptional controlled workflow and evidence; same
+actor should not create payment and manually assert final settlement." The spec does not say whether "exceptional controlled
+workflow" means a second person.
+
+**Example.** A EUR 2,000,000 supplier payment times out. An operator marks it "submitted" from a provider ticket. If the
+provider in fact never received it, the supplier is not paid and nothing retries it. If the operator marks it "rejected"
+and it had been received, a retry pays the supplier twice.
+
+**Options.**
+1. One resolver with evidence (what is built now).
+2. Two people for every resolution: one proposes, a second confirms, and only then is the outcome published.
+3. Two people above an amount threshold set by policy (runtime configuration per tenant, not a hardcoded figure); one below it.
+
+**Engineering recommendation.** Option 3. **Decider:** Treasury Operations with the Controller.
+Until decided, option 1 stays in force.
