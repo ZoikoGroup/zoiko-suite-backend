@@ -101,6 +101,8 @@ channels:
           - $ref: '#/components/messages/MigrationBatchApproved'
           - $ref: '#/components/messages/MigrationBatchCancelled'
           - $ref: '#/components/messages/MigrationBatchPosted'
+          - $ref: '#/components/messages/MigrationBatchReconciled'
+          - $ref: '#/components/messages/MigrationBatchBreakRaised'
 
 components:
   messages:
@@ -1192,6 +1194,50 @@ components:
                   journal_number: {type: string}
                   line_count: {type: integer}
                   lines_hash: {type: string}
+    MigrationBatchReconciled:
+      name: MigrationBatchReconciled
+      title: com.zoikosuite.accounting.kernel.migration-batch.reconciled
+      summary: 'A posted batch reconciled to its source trial balance and subledger control totals; its evidence is frozen under evidence_hash.'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              type: {const: com.zoikosuite.accounting.kernel.migration-batch.reconciled}
+              data:
+                type: object
+                properties:
+                  batch_id: {type: string}
+                  batch_code: {type: string}
+                  legal_entity_id: {type: string}
+                  book_id: {type: string}
+                  batch_kind: {type: string}
+                  cutover_date: {type: string, format: date}
+                  status: {type: string, const: MATCHED}
+                  differences: {type: integer}
+                  evidence_hash: {type: string}
+    MigrationBatchBreakRaised:
+      name: MigrationBatchBreakRaised
+      title: com.zoikosuite.accounting.kernel.migration-batch.break-raised
+      summary: 'Reconciling a posted batch found differences (ACC-17 MigrationReconciliationFailed); the batch stays POSTED until it is reconciled again and no evidence is frozen.'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              type: {const: com.zoikosuite.accounting.kernel.migration-batch.break-raised}
+              data:
+                type: object
+                properties:
+                  batch_id: {type: string}
+                  batch_code: {type: string}
+                  legal_entity_id: {type: string}
+                  book_id: {type: string}
+                  batch_kind: {type: string}
+                  cutover_date: {type: string, format: date}
+                  status: {type: string, const: BREAK}
+                  differences: {type: integer, minimum: 1}
+                  evidence_hash: {type: string, description: Always empty on a break.}
   schemas:
     Envelope:
       type: object

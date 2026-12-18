@@ -1524,3 +1524,41 @@ decisions a reviewer may want to reverse are B1–B19.
 
   `kernel_seal_idempotency_integration_test.go` now asserts the code on
   every key conflict, and `state_conflict` on SEAL of a reopened period.
+
+- **B32. A migration reconciliation break is published under a contract
+  (tracker PC-03i).** ACC-17 lists MigrationReconciliationFailed. The kernel
+  already published it as `kernel.migration-batch.break-raised` when
+  Reconcile found differences, but the event had no JSON schema, no
+  catalogue entry and no `asyncapi.yaml` message. `reconciled` had no
+  `asyncapi.yaml` message either. Reconcile built both names at runtime, so
+  the asyncapi parity test could not see them raised, and no test reached a
+  break, so the per-test schema check never saw the event.
+
+  Now `contracts/events/accounting.kernel.migration-batch.break-raised.schema.json`
+  is written by hand (status BREAK, `differences` at least 1,
+  `evidence_hash` always empty: a break freezes no evidence). The catalogue
+  has the entry (418 extensions). `asyncapi.yaml` has
+  `MigrationBatchReconciled` and `MigrationBatchBreakRaised`. Reconcile
+  writes both fact names as literals, with no change in behaviour.
+
+  `TestAMigrationBreakIsPublishedUnderItsContract`
+  (`kernel_migration_integration_test.go`) drives a break by changing the
+  batch's AR control total after posting (a fixture, as the window fixture
+  above does). It then checks the following:
+  - one break-raised event, in the tenant, with the batch's data;
+  - no reconciled event while broken;
+  - the batch still POSTED;
+  - once the total agrees again, the batch reconciles and publishes
+    reconciled with a 64-character hash;
+  - every one of the seven migration-batch facts is emitted and matches its
+    schema.
+
+  Red first: the schema check failed on the missing file, and the parity
+  test failed once the two messages were documented. Mutation checks: 7
+  of 7 caught (wrong name, published as reconciled, differences as text, no
+  evidence_hash, break not published, a break freezing evidence, names
+  hidden from the parity check).
+
+  Found, not changed here (tracker PC-03k): Reconcile takes no
+  Idempotency-Key. A retried request that finds a break records a second
+  RECONCILIATION_BREAK history row and publishes a second break-raised.

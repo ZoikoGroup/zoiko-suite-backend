@@ -301,6 +301,9 @@
         "migration-batch.approved": {
           "$ref": "#/components/messages/kernel.migration-batch.approved"
         },
+        "migration-batch.break-raised": {
+          "$ref": "#/components/messages/kernel.migration-batch.break-raised"
+        },
         "migration-batch.cancelled": {
           "$ref": "#/components/messages/kernel.migration-batch.cancelled"
         },
@@ -1418,6 +1421,18 @@
         "summary": "Migration Batch: approved.",
         "title": "kernel migration-batch approved",
         "x-zoiko-event-type": "com.zoikosuite.accounting.kernel.migration-batch.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "kernel.migration-batch.break-raised": {
+        "contentType": "application/json",
+        "description": "Producer: Accounting Kernel. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.kernel.migration-batch.break-raised",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Migration Batch: break-raised.",
+        "title": "kernel migration-batch break-raised",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.kernel.migration-batch.break-raised",
         "x-zoiko-origin": "extension"
       },
       "kernel.migration-batch.cancelled": {
@@ -2663,6 +2678,9 @@
         },
         {
           "$ref": "#/channels/kernel/messages/migration-batch.approved"
+        },
+        {
+          "$ref": "#/channels/kernel/messages/migration-batch.break-raised"
         },
         {
           "$ref": "#/channels/kernel/messages/migration-batch.cancelled"
