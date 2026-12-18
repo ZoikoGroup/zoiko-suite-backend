@@ -263,6 +263,8 @@ type IPTerritory struct {
 	ReferenceNo string `json:"reference_no,omitempty"`
 	// CodeCheck is NOT_CHECKED: the code is checked for form only, not against jurisdiction-rules-svc.
 	CodeCheck string     `json:"code_check"`
+	// Origin is RECORDED (added through the register) or BACKFILL (derived from the asset's own jurisdiction field).
+	Origin    string     `json:"origin"`
 	CreatedBy string     `json:"created_by"`
 	CreatedAt time.Time  `json:"created_at"`
 	UpdatedBy string     `json:"updated_by,omitempty"`

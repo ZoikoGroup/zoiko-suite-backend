@@ -125,6 +125,8 @@ func main() {
 		go expiry.New(pgStore, logger).Run(relayCtx)
 		// Announces IP renewal-due and date-expired notices. Events only: it never changes a status.
 		go expiry.NewIPDates(pgStore, logger).Run(relayCtx)
+		// Flags IP territory gaps, encumbrances and licences that need a reviewer. Events only.
+		go expiry.NewIPReviews(pgStore, logger).Run(relayCtx)
 	}
 
 	r := chi.NewRouter()
@@ -160,6 +162,7 @@ func main() {
 	handler.RegisterIPLeadRoutes(r, handler.NewIPLeadHandler(h, pgStore))
 	handler.RegisterIPFeeRoutes(r, handler.NewIPFeeHandler(ipH, pgStore))
 	handler.RegisterIPModelRoutes(r, handler.NewIPModelHandler(ipH, pgStore))
+	handler.RegisterIPBackfillRoutes(r, handler.NewIPBackfillHandler(ipH, pgStore))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

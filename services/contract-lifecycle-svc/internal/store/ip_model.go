@@ -312,12 +312,12 @@ func (s *PgStore) ListIPClasses(ctx context.Context, assetID string) ([]domain.I
 // ---- territories ----
 
 const territoryColumns = `territory_id, asset_id, territory, status, COALESCE(TO_CHAR(status_on,'YYYY-MM-DD'),''), COALESCE(reference_no,''), code_check,
-	created_by, created_at, COALESCE(updated_by,''), updated_at`
+	created_by, created_at, COALESCE(updated_by,''), updated_at, origin`
 
 func scanTerritory(r pgx.Row) (*domain.IPTerritory, error) {
 	var t domain.IPTerritory
 	if err := r.Scan(&t.TerritoryID, &t.AssetID, &t.Territory, &t.Status, &t.StatusOn, &t.ReferenceNo, &t.CodeCheck,
-		&t.CreatedBy, &t.CreatedAt, &t.UpdatedBy, &t.UpdatedAt); err != nil {
+		&t.CreatedBy, &t.CreatedAt, &t.UpdatedBy, &t.UpdatedAt, &t.Origin); err != nil {
 		return nil, err
 	}
 	return &t, nil

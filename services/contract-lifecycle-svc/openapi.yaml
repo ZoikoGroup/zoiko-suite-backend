@@ -66,6 +66,8 @@ tags:
     description: IP fee register
   - name: ip-model
     description: IP priority, ownership, classes, territories and encumbrances
+  - name: ip-backfill
+    description: Backfill of IP assets created before the territory, ownership and class model (LEG-11)
   - name: ip-lead-profiles
     description: Per-jurisdiction renewal lead time profiles
   - name: matter-work
@@ -1677,6 +1679,82 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-backfill:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    post:
+      tags: [ip-backfill]
+      operationId: backfillIPAssets
+      summary: Backfill a legal entity's IP assets that predate the newer register model (idempotent, tenant-scoped)
+      description: |
+        Handles up to `limit` (default 200, at most 1000) of the entity's assets that have no mark for the current
+        backfill version, oldest first; call again until `remaining` is 0. An asset already marked is skipped, so a
+        repeat does nothing. `dry_run` reports what would be done and writes nothing.
+
+        Nothing is invented. A territory row is derived only from the asset's own jurisdiction code and its own
+        application or registration number and date (origin `BACKFILL`, `code_check` `NOT_CHECKED`). Ownership and
+        classes are never made up: they are marked `UNVERIFIED` when applicable and not on record. No office, security
+        register or rules-service lookup is made (`NOT_CHECKED`). Each asset gets an `ip.backfilled` event (and
+        `ip.territory_added` when a territory was derived).
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BackfillIPAssetsRequest'}
+      responses:
+        '200': {description: The batch outcome, content: {application/json: {schema: {$ref: '#/components/schemas/IPBackfillResult'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [ip-backfill]
+      operationId: getIPBackfillStatus
+      summary: Backfill progress for a legal entity
+      x-required-action: IP_ASSET_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+      responses:
+        '200': {description: Progress, content: {application/json: {schema: {$ref: '#/components/schemas/IPBackfillStatus'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/backfill:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-backfill]
+      operationId: backfillIPAsset
+      summary: Backfill one IP asset (idempotent)
+      description: 201 with the new mark; 200 with `already_backfilled: true` and the existing mark when the asset was already backfilled. The asset row itself is not changed.
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BackfillIPAssetRequest'}
+      responses:
+        '200': {description: Already backfilled, content: {application/json: {schema: {$ref: '#/components/schemas/IPBackfillOutcome'}}}}
+        '201': {description: Backfilled, content: {application/json: {schema: {$ref: '#/components/schemas/IPBackfillOutcome'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [ip-backfill]
+      operationId: getIPBackfillMark
+      summary: What the backfill did to this asset (404 `not_backfilled` when nothing)
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200': {description: The mark, content: {application/json: {schema: {$ref: '#/components/schemas/IPBackfillMark'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /v1/legal-matter-deadlines:
     parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
     get:
@@ -3277,7 +3355,59 @@ components:
         status_on: {type: string, format: date}
         reference_no: {type: string}
         evidence_ref: {type: string}
-    IPTerritory: {type: object, additionalProperties: true, properties: {territory_id: {type: string}, asset_id: {type: string}, territory: {type: string}, status: {type: string}, code_check: {type: string, description: NOT_CHECKED when the territory code was not verified}, office_register_check: {type: string, enum: [NOT_CHECKED]}}}
+    IPTerritory: {type: object, additionalProperties: true, properties: {origin: {type: string, enum: [RECORDED, BACKFILL]}, territory_id: {type: string}, asset_id: {type: string}, territory: {type: string}, status: {type: string}, code_check: {type: string, description: NOT_CHECKED when the territory code was not verified}, office_register_check: {type: string, enum: [NOT_CHECKED]}}}
+    BackfillIPAssetRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    BackfillIPAssetsRequest:
+      type: object
+      required: [legal_entity_id, reason]
+      properties:
+        legal_entity_id: {type: string}
+        reason: {type: string}
+        limit: {type: integer, minimum: 1, maximum: 1000, description: Default 200}
+        dry_run: {type: boolean}
+    IPBackfillMark:
+      type: object
+      additionalProperties: true
+      properties:
+        mark_id: {type: string}
+        asset_id: {type: string}
+        backfill_version: {type: integer}
+        territory_basis: {type: string, enum: [DERIVED_FROM_JURISDICTION, ALREADY_RECORDED, NO_JURISDICTION, JURISDICTION_NOT_A_TERRITORY_CODE, ASSET_FINAL]}
+        territory_id: {type: string}
+        ownership_status: {type: string, enum: [RECORDED, UNVERIFIED]}
+        classes_status: {type: string, enum: [RECORDED, UNVERIFIED, NOT_APPLICABLE]}
+        territory_code_check: {type: string, enum: [NOT_CHECKED]}
+        office_register_check: {type: string, enum: [NOT_CHECKED]}
+        reason: {type: string}
+        backfilled_by: {type: string}
+        backfilled_at: {type: string, format: date-time}
+    IPBackfillOutcome:
+      type: object
+      properties:
+        mark: {$ref: '#/components/schemas/IPBackfillMark'}
+        already_backfilled: {type: boolean}
+    IPBackfillResult:
+      type: object
+      properties:
+        backfill_version: {type: integer}
+        dry_run: {type: boolean}
+        processed: {type: integer}
+        remaining: {type: integer}
+        assets: {type: array, items: {$ref: '#/components/schemas/IPBackfillMark'}}
+    IPBackfillStatus:
+      type: object
+      properties:
+        backfill_version: {type: integer}
+        total_assets: {type: integer}
+        backfilled: {type: integer}
+        pending: {type: integer}
+        ownership_unverified: {type: integer}
+        classes_unverified: {type: integer}
     AddIPEncumbranceRequest:
       type: object
       required: [kind, holder_name, granted_on, evidence_ref]
