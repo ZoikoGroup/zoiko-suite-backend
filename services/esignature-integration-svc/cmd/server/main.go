@@ -38,6 +38,10 @@ func main() {
 	defer func() { _ = logger.Sync() }()
 
 	cfg := config.Load()
+	if cfg.EventResidencyRegion == "" {
+		logger.Fatal("EVENT_RESIDENCY_REGION is required")
+	}
+	events.SetResidencyRegion(cfg.EventResidencyRegion)
 	logger.Info("starting esignature-integration-svc", zap.String("port", cfg.Port))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -3,11 +3,14 @@ package config
 import "os"
 
 type Config struct {
-	Port             string
-	DatabaseURL      string
-	KafkaBrokers     string
-	KafkaEventsTopic string
-	AuthzServiceURL  string
+	// EventResidencyRegion (EVENT_RESIDENCY_REGION) is the authoritative regional data-bearing context stamped on
+	// every event (ZS-EVENT-001 section 4). Required.
+	EventResidencyRegion string
+	Port                 string
+	DatabaseURL          string
+	KafkaBrokers         string
+	KafkaEventsTopic     string
+	AuthzServiceURL      string
 
 	// AuthzMTLSEnabled opts this service into calling authorization-svc over
 	// mutual TLS instead of plain HTTP. OFF by default — see internal/mtls.
@@ -29,6 +32,7 @@ type Config struct {
 
 func Load() *Config {
 	return &Config{
+		EventResidencyRegion:     os.Getenv("EVENT_RESIDENCY_REGION"),
 		Port:                     getEnv("PORT", "8148"),
 		DatabaseURL:              getEnv("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/zoiko_esignature_integration?sslmode=disable"),
 		KafkaBrokers:             getEnv("KAFKA_BROKERS", "localhost:9092"),

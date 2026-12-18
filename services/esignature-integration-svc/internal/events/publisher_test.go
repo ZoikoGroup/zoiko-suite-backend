@@ -73,7 +73,7 @@ func TestPublish_RepeatEventsOnSameAggregate_GetDistinctEventIDs(t *testing.T) {
 
 	for i := 0; i < 2; i++ {
 		err := p.Publish(context.Background(), events.PublishParams{
-			EventType: "esignature.envelope.completed", AggregateID: "env-1", TenantID: "tenant-1",
+			EventType: "esignature.signature.completed", AggregateID: "env-1", TenantID: "tenant-1",
 			ActorID: "signer-1", CorrelationID: "corr-x",
 			Payload: map[string]int{"attempt": i + 1},
 		})
