@@ -669,10 +669,10 @@ real-Postgres test emitted either, so the outbox contract check never saw
 them; `internal/store/pc03c_unschemaed_events_integration_test.go` now does). ACC-07 now emits
 AccrualCreated, AccrualApproved, AccrualRecognized and AccrualReversed (B33),
 and ACC-08 its four schedule events plus termination (B34), and ACC-09 the
-rest of its list (B35), ACC-10 the rest of its list (B36). Still open, by
-capability (tracker PC-03f): ACC-06 AccountingControlRunStarted and
-ControlReperformed; ACC-16 FinancialSnapshotCreated, Sealed and Certified;
-every ACC-17 and ACC-18 event.
+rest of its list (B35), ACC-10 the rest of its list (B36), ACC-16 the rest of
+its list plus superseded (B37). Still open, by capability (tracker PC-03g):
+ACC-06 AccountingControlRunStarted and ControlReperformed; every ACC-17 and
+ACC-18 event.
 
 Evidence: `internal/store/posted_events_integration_test.go` (real-Postgres:
 one `allocation-run.posted` / `fx-revaluation-run.posted` outbox row per
@@ -1646,3 +1646,34 @@ currency, and the platform has nothing to backfill it from.
   reversed event; a refused outbox insert leaves the reversal APPROVED and the retry posts it and publishes both) and
   `internal/handler/pc03e_fx_revaluation_events_test.go`. Mutation checks: 13 of 13 caught. Load, measured once: 200
   runs started, approved and posted from 20 workers in 0.39 s, p99 193 ms, no errors, 200 of each event.
+
+- **B37. ACC-16 financial snapshots publish created, sealed, certified and superseded (tracker PC-03f).** The spec's
+  ACC-16 row lists "FinancialSnapshotCreated; FinancialSnapshotSealed; FinancialSnapshotCertified;
+  SnapshotIntegrityFailed"; IntegrityFailed was already emitted (A12, PC-03c). The other three are now written to the
+  outbox in the transaction that makes each true, as `accounting.financial-snapshot.{created,sealed,certified}`, plus
+  `superseded`. Decisions:
+  1. **Superseded is published although the spec does not list it.** The state model is Draft, Sealed, Certified,
+     Superseded; reporting, audit, tax and evidence consume a certified snapshot (§23), and they must hear when it is
+     replaced. The event carries the status it left (SEALED or CERTIFIED) and the replacement's id.
+  2. **Only the call that moves the row publishes.** Seal, certify and supersede are guarded UPDATEs (`status = <from>`)
+     with `RETURNING`; a second, racing or other tenant's call finds no row, answers invalid transition and publishes
+     nothing. A claimed create publishes on the inserting call only; a replay loads the stored snapshot.
+  3. **No signature in any event, and no content.** Like `integrity-failed`, the events carry the sealed content hash
+     and the signing key id; the signature is checked through VerifySnapshotIntegrity, which holds the key. The content
+     is read with GetSnapshot. `certified` carries the hash read back from the row, tying the certification to the
+     content it covers.
+  4. **Who sealed and who superseded.** The table has no column for either; `SealFinancialSnapshot` and
+     `SupersedeFinancialSnapshot` now take the principal, and the event (actor and `*_by_principal_id`) is where it is
+     recorded.
+  5. **Correlation.** Each command passes the caller's `X-Correlation-ID` (trimmed) through the request context. A
+     supersession is two writes (the replacement's `created` and the prior's `superseded`); both get the caller's id or,
+     without one, one id minted for the request. That the two writes are separate transactions is a pre-existing gap,
+     recorded as tracker PC-03h.
+
+  Tests: `internal/store/pc03f_snapshot_events_integration_test.go` (real Postgres: lifecycle with a create replay and
+  refused second seal, certify and supersede, the signature in no payload; a key-less seal and a supersede from SEALED;
+  another tenant moves and publishes nothing; eight racing creates under one key, seals, certifies and supersedes each
+  win once and publish once; a refused outbox insert leaves no snapshot and an unused key, or the snapshot SEALED, and
+  the retry succeeds) and `internal/handler/pc03f_snapshot_events_test.go`. Mutation checks: 17 of 17 caught. Load, measured
+  once: 200 snapshots created, sealed and certified from 20 workers in 0.26 s, p50 14.6 ms, p99 145 ms, no
+  errors, 200 of each event.

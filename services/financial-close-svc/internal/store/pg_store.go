@@ -3133,7 +3133,7 @@ func (s *PgStore) CreateFinancialSnapshot(ctx context.Context, snap *domain.Fina
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
-	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return insertFinancialSnapshot(ctx, tx, tenantID, snap) })
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return s.insertFinancialSnapshot(ctx, tx, tenantID, snap) })
 }
 
 // snapshotCommand names the claim of one of the two creates (plain and from-trial-balance), so a key used for one is a conflict
@@ -3150,7 +3150,7 @@ func (s *PgStore) CreateFinancialSnapshotClaimed(ctx context.Context, snap *doma
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	command := snapshotCommand(fromTrialBalance)
 	return s.createWithClaim(ctx, idempotencyKey, command, requestHash, targetFinancialSnapshot, snap.SnapshotID,
-		func(tx pgx.Tx) error { return insertFinancialSnapshot(ctx, tx, tenantID, snap) },
+		func(tx pgx.Tx) error { return s.insertFinancialSnapshot(ctx, tx, tenantID, snap) },
 		func(tx pgx.Tx, id string) error { return loadFinancialSnapshot(ctx, tx, tenantID, id, snap) })
 }
 
@@ -3186,17 +3186,40 @@ func loadFinancialSnapshot(ctx context.Context, tx pgx.Tx, tenantID, id string, 
 	return nil
 }
 
-func insertFinancialSnapshot(ctx context.Context, tx pgx.Tx, tenantID string, snap *domain.FinancialSnapshot) error {
-	{
-		_, err := tx.Exec(ctx, `
-			INSERT INTO financial_snapshots (
-				snapshot_id, tenant_id, legal_entity_id, purpose, content, source_references,
-				has_unresolved_exceptions, status, created_at, created_by_principal_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		`, snap.SnapshotID, tenantID, snap.LegalEntityID, snap.Purpose, snap.Content, snap.SourceReferences,
-			snap.HasUnresolvedExceptions, snap.Status, snap.CreatedAt, snap.CreatedByPrincipalID)
+// insertFinancialSnapshot writes a DRAFT snapshot and, in the same transaction, ACC-16's FinancialSnapshotCreated
+// (tracker PC-03f). A claimed create runs this only on the call that inserts; a replay loads the stored snapshot and
+// publishes nothing.
+func (s *PgStore) insertFinancialSnapshot(ctx context.Context, tx pgx.Tx, tenantID string, snap *domain.FinancialSnapshot) error {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO financial_snapshots (
+			snapshot_id, tenant_id, legal_entity_id, purpose, content, source_references,
+			has_unresolved_exceptions, status, created_at, created_by_principal_id
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`, snap.SnapshotID, tenantID, snap.LegalEntityID, snap.Purpose, snap.Content, snap.SourceReferences,
+		snap.HasUnresolvedExceptions, snap.Status, snap.CreatedAt, snap.CreatedByPrincipalID); err != nil {
 		return mapPgError(err)
 	}
+	return s.enqueueSnapshotEvent(ctx, tx, "created", tenantID, snap.LegalEntityID, snap.SnapshotID, snap.CreatedByPrincipalID, map[string]any{
+		"snapshot_id":               snap.SnapshotID,
+		"legal_entity_id":           snap.LegalEntityID,
+		"purpose":                   snap.Purpose,
+		"status":                    snap.Status,
+		"source_references":         snap.SourceReferences,
+		"has_unresolved_exceptions": snap.HasUnresolvedExceptions,
+		"created_by_principal_id":   snap.CreatedByPrincipalID,
+		"created_at":                snap.CreatedAt,
+	})
+}
+
+// enqueueSnapshotEvent writes one ACC-16 snapshot fact (tracker PC-03f, ACC-16 "Events produced:
+// FinancialSnapshotCreated; FinancialSnapshotSealed; FinancialSnapshotCertified; SnapshotIntegrityFailed") to the
+// outbox inside tx, the transaction that made it true: com.zoikosuite.accounting.financial-snapshot.<fact>, one of
+// created, sealed, certified and superseded, aggregate the snapshot, correlation id from the context. "superseded" is
+// not in the spec's list; it is the state model's last transition, and the one a consumer relying on a certified
+// snapshot must hear about (SPEC_DEVIATIONS B37). No event carries the signature: verification goes through
+// VerifySnapshotIntegrity, which holds the key.
+func (s *PgStore) enqueueSnapshotEvent(ctx context.Context, tx pgx.Tx, fact, tenantID, legalEntityID, snapshotID, actorID string, data map[string]any) error {
+	return s.enqueueFact(ctx, tx, "financial-snapshot", fact, tenantID, legalEntityID, snapshotID, svcmiddleware.CorrelationIDFromContext(ctx), actorID, data)
 }
 
 func (s *PgStore) GetFinancialSnapshot(ctx context.Context, snapshotID string) (*domain.FinancialSnapshot, error) {
@@ -3220,67 +3243,107 @@ func (s *PgStore) GetFinancialSnapshot(ctx context.Context, snapshotID string) (
 	return snap, nil
 }
 
-func (s *PgStore) SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID string, at time.Time) error {
+// SealFinancialSnapshot moves a DRAFT snapshot to SEALED and publishes FinancialSnapshotSealed in the same transaction
+// (tracker PC-03f), only when the row moved: a second seal, a racing one or another tenant's finds no DRAFT row and
+// publishes nothing. principalID is the sealer; the row has no column for it, so the event is where it is recorded.
+func (s *PgStore) SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID, principalID string, at time.Time) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+		var legalEntityID, purpose, storedHash, keyID string
+		err := tx.QueryRow(ctx, `
 			UPDATE financial_snapshots SET status = $1, content_hash = $2, signature = $3, sealed_at = $4, signing_key_id = NULLIF($7, '')
 			WHERE tenant_id = $8 AND snapshot_id = $5 AND status = $6
-		`, domain.SnapshotStatusSealed, contentHash, signature, at, snapshotID, domain.SnapshotStatusDraft, signingKeyID, tenantOf(ctx))
+			RETURNING legal_entity_id, purpose, content_hash, COALESCE(signing_key_id, '')
+		`, domain.SnapshotStatusSealed, contentHash, signature, at, snapshotID, domain.SnapshotStatusDraft, signingKeyID, tenantOf(ctx)).
+			Scan(&legalEntityID, &purpose, &storedHash, &keyID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrInvalidSnapshotTransition
+		}
 		if err != nil {
 			return mapPgError(err)
 		}
-		if tag.RowsAffected() == 0 {
-			return domain.ErrInvalidSnapshotTransition
-		}
-		return nil
+		return s.enqueueSnapshotEvent(ctx, tx, "sealed", tenantID, legalEntityID, snapshotID, principalID, map[string]any{
+			"snapshot_id":            snapshotID,
+			"legal_entity_id":        legalEntityID,
+			"purpose":                purpose,
+			"content_hash":           storedHash,
+			"signing_key_id":         keyID,
+			"sealed_by_principal_id": principalID,
+			"sealed_at":              at,
+		})
 	})
 }
 
+// CertifyFinancialSnapshot moves a SEALED snapshot to CERTIFIED and publishes FinancialSnapshotCertified in the same
+// transaction (tracker PC-03f), only when the row moved. The content hash is the sealed one, read back from the row, so
+// a consumer can tie the certification to the content it covers.
 func (s *PgStore) CertifyFinancialSnapshot(ctx context.Context, snapshotID, principalID, reason string, at time.Time) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+		var legalEntityID, purpose, contentHash string
+		err := tx.QueryRow(ctx, `
 			UPDATE financial_snapshots SET status = $1, certified_at = $2, certified_by_principal_id = $3, certification_reason = $4
 			WHERE tenant_id = $7 AND snapshot_id = $5 AND status = $6
-		`, domain.SnapshotStatusCertified, at, principalID, reason, snapshotID, domain.SnapshotStatusSealed, tenantOf(ctx))
+			RETURNING legal_entity_id, purpose, COALESCE(content_hash, '')
+		`, domain.SnapshotStatusCertified, at, principalID, reason, snapshotID, domain.SnapshotStatusSealed, tenantOf(ctx)).
+			Scan(&legalEntityID, &purpose, &contentHash)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrInvalidSnapshotTransition
+		}
 		if err != nil {
 			return mapPgError(err)
 		}
-		if tag.RowsAffected() == 0 {
-			return domain.ErrInvalidSnapshotTransition
-		}
-		return nil
+		return s.enqueueSnapshotEvent(ctx, tx, "certified", tenantID, legalEntityID, snapshotID, principalID, map[string]any{
+			"snapshot_id":               snapshotID,
+			"legal_entity_id":           legalEntityID,
+			"purpose":                   purpose,
+			"content_hash":              contentHash,
+			"certification_reason":      reason,
+			"certified_by_principal_id": principalID,
+			"certified_at":              at,
+		})
 	})
 }
 
 // SupersedeFinancialSnapshot marks a CERTIFIED (or SEALED) snapshot
 // SUPERSEDED, pointing at the new snapshot that replaces it — the
 // supersession chain is this table's own linked list, never a
-// destructive overwrite of the superseded snapshot's content.
-func (s *PgStore) SupersedeFinancialSnapshot(ctx context.Context, snapshotID, fromStatus, newSnapshotID string, at time.Time) error {
+// destructive overwrite of the superseded snapshot's content. It publishes
+// financial-snapshot.superseded in the same transaction, only when the row
+// moved (tracker PC-03f; not in ACC-16's event list, SPEC_DEVIATIONS B37).
+func (s *PgStore) SupersedeFinancialSnapshot(ctx context.Context, snapshotID, fromStatus, newSnapshotID, principalID string, at time.Time) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+		var legalEntityID, purpose string
+		err := tx.QueryRow(ctx, `
 			UPDATE financial_snapshots SET status = $1, superseded_by_snapshot_id = $2, superseded_at = $3
 			WHERE tenant_id = $6 AND snapshot_id = $4 AND status = $5
-		`, domain.SnapshotStatusSuperseded, newSnapshotID, at, snapshotID, fromStatus, tenantOf(ctx))
+			RETURNING legal_entity_id, purpose
+		`, domain.SnapshotStatusSuperseded, newSnapshotID, at, snapshotID, fromStatus, tenantOf(ctx)).Scan(&legalEntityID, &purpose)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrInvalidSnapshotTransition
+		}
 		if err != nil {
 			return mapPgError(err)
 		}
-		if tag.RowsAffected() == 0 {
-			return domain.ErrInvalidSnapshotTransition
-		}
-		return nil
+		return s.enqueueSnapshotEvent(ctx, tx, "superseded", tenantID, legalEntityID, snapshotID, principalID, map[string]any{
+			"snapshot_id":                snapshotID,
+			"legal_entity_id":            legalEntityID,
+			"purpose":                    purpose,
+			"previous_status":            fromStatus,
+			"superseded_by_snapshot_id":  newSnapshotID,
+			"superseded_by_principal_id": principalID,
+			"superseded_at":              at,
+		})
 	})
 }
 

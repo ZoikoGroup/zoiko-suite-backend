@@ -118,8 +118,20 @@
     "financial-snapshot": {
       "address": "zoikosuite.accounting.financial-snapshot.v1",
       "messages": {
+        "certified": {
+          "$ref": "#/components/messages/financial-snapshot.certified"
+        },
+        "created": {
+          "$ref": "#/components/messages/financial-snapshot.created"
+        },
         "integrity-failed": {
           "$ref": "#/components/messages/financial-snapshot.integrity-failed"
+        },
+        "sealed": {
+          "$ref": "#/components/messages/financial-snapshot.sealed"
+        },
+        "superseded": {
+          "$ref": "#/components/messages/financial-snapshot.superseded"
         }
       }
     },
@@ -777,6 +789,30 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.consolidation-run.started",
         "x-zoiko-origin": "extension"
       },
+      "financial-snapshot.certified": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Reporting, audit, tax, evidence. Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.financial-snapshot.certified",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Financial Snapshot: certified.",
+        "title": "financial-snapshot certified",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.financial-snapshot.certified",
+        "x-zoiko-origin": "extension"
+      },
+      "financial-snapshot.created": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.financial-snapshot.created",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Financial Snapshot: created.",
+        "title": "financial-snapshot created",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.financial-snapshot.created",
+        "x-zoiko-origin": "extension"
+      },
       "financial-snapshot.integrity-failed": {
         "contentType": "application/json",
         "description": "Producer: Financial Close Service. Primary consumers / intent: Accounting close workflow. Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -787,6 +823,30 @@
         "summary": "Financial Snapshot: integrity-failed.",
         "title": "financial-snapshot integrity-failed",
         "x-zoiko-event-type": "com.zoikosuite.accounting.financial-snapshot.integrity-failed",
+        "x-zoiko-origin": "extension"
+      },
+      "financial-snapshot.sealed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.financial-snapshot.sealed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Financial Snapshot: sealed.",
+        "title": "financial-snapshot sealed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.financial-snapshot.sealed",
+        "x-zoiko-origin": "extension"
+      },
+      "financial-snapshot.superseded": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.financial-snapshot.superseded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Financial Snapshot: superseded.",
+        "title": "financial-snapshot superseded",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.financial-snapshot.superseded",
         "x-zoiko-origin": "extension"
       },
       "fx-revaluation-run.approved": {
@@ -2337,7 +2397,19 @@
       "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
       "messages": [
         {
+          "$ref": "#/channels/financial-snapshot/messages/certified"
+        },
+        {
+          "$ref": "#/channels/financial-snapshot/messages/created"
+        },
+        {
           "$ref": "#/channels/financial-snapshot/messages/integrity-failed"
+        },
+        {
+          "$ref": "#/channels/financial-snapshot/messages/sealed"
+        },
+        {
+          "$ref": "#/channels/financial-snapshot/messages/superseded"
         }
       ],
       "summary": "Publish financial-snapshot facts after the authoritative commit (transactional outbox)."

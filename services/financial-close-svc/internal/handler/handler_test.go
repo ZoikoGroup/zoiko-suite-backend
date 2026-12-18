@@ -51,6 +51,8 @@ type stubStore struct {
 	actors       []string
 	// allocationEvents records each allocation store write as fact:correlation:actor (tracker PC-03d).
 	allocationEvents []string
+	// snapshotEvents records each snapshot store write that publishes as fact:correlation:actor (tracker PC-03f).
+	snapshotEvents []string
 
 	controlRuns         []domain.SubledgerControlRun
 	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
@@ -1381,13 +1383,18 @@ func (s *stubStore) MarkFXRevaluationPosted(_ context.Context, runID, _, journal
 	return nil
 }
 
-func (s *stubStore) CreateFinancialSnapshot(_ context.Context, snap *domain.FinancialSnapshot) error {
+func (s *stubStore) CreateFinancialSnapshot(ctx context.Context, snap *domain.FinancialSnapshot) error {
 	if s.createSnapshotErr != nil {
 		return s.createSnapshotErr
 	}
 	cp := *snap
 	s.snapshots[snap.SnapshotID] = &cp
+	s.recordSnapshotEvent(ctx, "created", snap.CreatedByPrincipalID)
 	return nil
+}
+
+func (s *stubStore) recordSnapshotEvent(ctx context.Context, fact, actorID string) {
+	s.snapshotEvents = append(s.snapshotEvents, fact+":"+middleware.CorrelationIDFromContext(ctx)+":"+actorID)
 }
 
 func (s *stubStore) GetFinancialSnapshot(_ context.Context, snapshotID string) (*domain.FinancialSnapshot, error) {
@@ -1414,10 +1421,11 @@ func (s *stubStore) transitionSnapshot(snapshotID, fromStatus, toStatus string) 
 	return nil
 }
 
-func (s *stubStore) SealFinancialSnapshot(_ context.Context, snapshotID, contentHash, signature, signingKeyID string, at time.Time) error {
+func (s *stubStore) SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID, principalID string, at time.Time) error {
 	if err := s.transitionSnapshot(snapshotID, domain.SnapshotStatusDraft, domain.SnapshotStatusSealed); err != nil {
 		return err
 	}
+	s.recordSnapshotEvent(ctx, "sealed", principalID)
 	snap := s.snapshots[snapshotID]
 	snap.ContentHash, snap.Signature, snap.SealedAt = &contentHash, &signature, &at
 	if signingKeyID != "" {
@@ -1426,19 +1434,21 @@ func (s *stubStore) SealFinancialSnapshot(_ context.Context, snapshotID, content
 	return nil
 }
 
-func (s *stubStore) CertifyFinancialSnapshot(_ context.Context, snapshotID, principalID, reason string, at time.Time) error {
+func (s *stubStore) CertifyFinancialSnapshot(ctx context.Context, snapshotID, principalID, reason string, at time.Time) error {
 	if err := s.transitionSnapshot(snapshotID, domain.SnapshotStatusSealed, domain.SnapshotStatusCertified); err != nil {
 		return err
 	}
+	s.recordSnapshotEvent(ctx, "certified", principalID)
 	snap := s.snapshots[snapshotID]
 	snap.CertifiedAt, snap.CertifiedByPrincipalID, snap.CertificationReason = &at, &principalID, &reason
 	return nil
 }
 
-func (s *stubStore) SupersedeFinancialSnapshot(_ context.Context, snapshotID, fromStatus, newSnapshotID string, at time.Time) error {
+func (s *stubStore) SupersedeFinancialSnapshot(ctx context.Context, snapshotID, fromStatus, newSnapshotID, principalID string, at time.Time) error {
 	if err := s.transitionSnapshot(snapshotID, fromStatus, domain.SnapshotStatusSuperseded); err != nil {
 		return err
 	}
+	s.recordSnapshotEvent(ctx, "superseded", principalID)
 	snap := s.snapshots[snapshotID]
 	snap.SupersededBySnapshotID, snap.SupersededAt = &newSnapshotID, &at
 	return nil

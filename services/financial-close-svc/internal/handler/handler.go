@@ -183,9 +183,9 @@ type Store interface {
 	CreateFinancialSnapshotClaimed(ctx context.Context, snap *domain.FinancialSnapshot, fromTrialBalance bool, idempotencyKey, requestHash string) (bool, error)
 	ReplayFinancialSnapshot(ctx context.Context, fromTrialBalance bool, idempotencyKey, requestHash string) (*domain.FinancialSnapshot, error)
 	GetFinancialSnapshot(ctx context.Context, snapshotID string) (*domain.FinancialSnapshot, error)
-	SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID string, at time.Time) error
+	SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID, principalID string, at time.Time) error
 	CertifyFinancialSnapshot(ctx context.Context, snapshotID, principalID, reason string, at time.Time) error
-	SupersedeFinancialSnapshot(ctx context.Context, snapshotID, fromStatus, newSnapshotID string, at time.Time) error
+	SupersedeFinancialSnapshot(ctx context.Context, snapshotID, fromStatus, newSnapshotID, principalID string, at time.Time) error
 	ListSnapshotSupersession(ctx context.Context, legalEntityID, purpose string) ([]domain.FinancialSnapshot, error)
 	// RecordSnapshotIntegrityFailure enqueues SnapshotIntegrityFailed to the
 	// outbox; it never changes the snapshot row itself.
@@ -4515,7 +4515,7 @@ func (h *Handler) CreateFinancialSnapshot(w http.ResponseWriter, r *http.Request
 		CreatedAt:               time.Now().UTC(),
 		CreatedByPrincipalID:    principalID,
 	}
-	replay, err := h.store.CreateFinancialSnapshotClaimed(r.Context(), snap, false, idemKey, idemFP)
+	replay, err := h.store.CreateFinancialSnapshotClaimed(correlated(r, ""), snap, false, idemKey, idemFP)
 	if err != nil {
 		if writeClaimErr(w, err) {
 			return
@@ -4640,7 +4640,7 @@ func (h *Handler) CreateFinancialSnapshotFromTrialBalance(w http.ResponseWriter,
 		CreatedAt:            time.Now().UTC(),
 		CreatedByPrincipalID: principalID,
 	}
-	replay, err := h.store.CreateFinancialSnapshotClaimed(r.Context(), snap, true, idemKey, idemFP)
+	replay, err := h.store.CreateFinancialSnapshotClaimed(correlated(r, ""), snap, true, idemKey, idemFP)
 	if err != nil {
 		if writeClaimErr(w, err) {
 			return
@@ -4692,7 +4692,7 @@ func (h *Handler) SealSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now().UTC()
-	if err := h.store.SealFinancialSnapshot(r.Context(), id, contentHash, signature, signingKid, now); err != nil {
+	if err := h.store.SealFinancialSnapshot(correlated(r, ""), id, contentHash, signature, signingKid, principalID, now); err != nil {
 		h.writeSnapshotErr(w, err)
 		return
 	}
@@ -4738,7 +4738,7 @@ func (h *Handler) CertifySnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now().UTC()
-	if err := h.store.CertifyFinancialSnapshot(r.Context(), id, principalID, req.Reason, now); err != nil {
+	if err := h.store.CertifyFinancialSnapshot(correlated(r, ""), id, principalID, req.Reason, now); err != nil {
 		h.writeSnapshotErr(w, err)
 		return
 	}
@@ -4795,14 +4795,17 @@ func (h *Handler) SupersedeSnapshot(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:               time.Now().UTC(),
 		CreatedByPrincipalID:    principalID,
 	}
-	if err := h.store.CreateFinancialSnapshot(r.Context(), next); err != nil {
+	// One correlation id for the new snapshot's created and the prior's superseded (tracker PC-03f): the caller's,
+	// else one minted here.
+	supersedeCtx := correlated(r, uuid.NewString())
+	if err := h.store.CreateFinancialSnapshot(supersedeCtx, next); err != nil {
 		h.log.Error("failed to create superseding financial snapshot", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
 		return
 	}
 
 	now := time.Now().UTC()
-	if err := h.store.SupersedeFinancialSnapshot(r.Context(), priorID, prior.Status, next.SnapshotID, now); err != nil {
+	if err := h.store.SupersedeFinancialSnapshot(supersedeCtx, priorID, prior.Status, next.SnapshotID, principalID, now); err != nil {
 		h.log.Error("superseding snapshot created but the prior snapshot could not be marked SUPERSEDED",
 			zap.String("prior_snapshot_id", priorID), zap.String("new_snapshot_id", next.SnapshotID), zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "supersession_not_recorded",
