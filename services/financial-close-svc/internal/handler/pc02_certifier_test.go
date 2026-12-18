@@ -6,6 +6,7 @@ package handler_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -141,6 +142,58 @@ func TestPC02_ARecloseWithNoRecordedReopenIsRefused(t *testing.T) {
 			t.Errorf("%s: want 409 preparer_not_recorded, got %d %s", name, code, body)
 		}
 		if s.periods["fp-1"].CloseStatus != domain.PeriodAuthorizedReopen {
+			t.Errorf("%s: the period moved", name)
+		}
+	}
+}
+
+// Failure: the preparer records cannot be read (database down). The close fails closed with 503 and the period does not
+// move; once the store is back the same command succeeds.
+func TestPC02_APreparerLookupOutageFailsClosed(t *testing.T) {
+	s, cl := pc02Reopened(t, "accountant-1", "controller-2")
+	s.preparerErr = errors.New("connection refused")
+	code, body := pc02Reclose(s, cl, "controller-3")
+	if code != http.StatusServiceUnavailable || !strings.Contains(body, "store_unavailable") {
+		t.Fatalf("store down: want 503 store_unavailable, got %d %s", code, body)
+	}
+	if s.periods["fp-1"].CloseStatus != domain.PeriodAuthorizedReopen {
+		t.Fatal("store down: the period moved")
+	}
+	s.preparerErr = nil
+	if code, body := pc02Reclose(s, cl, "controller-3"); code != http.StatusOK {
+		t.Fatalf("after recovery: %d %s", code, body)
+	}
+}
+
+// Recovery: a close refused for independence is refused before the accounting kernel is touched, so it never leaves
+// the ledger sealed for a period that is still open here.
+func TestPC02_ARefusedCloseNeverSealsTheLedger(t *testing.T) {
+	for name, tc := range map[string]struct {
+		strict    bool
+		seed      func(s *stubStore)
+		principal string
+		want      int
+	}{
+		"certifier is a preparer": {seed: func(s *stubStore) {
+			s.transitions = append(s.transitions,
+				domain.PeriodTransition{FiscalPeriodID: "fp-k", ToState: domain.PeriodSoftClose, PrincipalID: "accountant-1"},
+				domain.PeriodTransition{FiscalPeriodID: "fp-k", ToState: domain.PeriodCloseReview, PrincipalID: "accountant-1"})
+		}, principal: "accountant-1", want: http.StatusForbidden},
+		"preparer not recorded": {strict: true, seed: func(s *stubStore) {}, principal: "controller-1", want: http.StatusConflict},
+	} {
+		s := newStubStore()
+		s.strictTransitions = tc.strict
+		reviewPeriod(s, "fp-k")
+		tc.seed(s)
+		k := &stubKernel{}
+		rr := doReq(kernelRouter(s, closeClients(), k, false, true, nil), http.MethodPost, "/v1/close/periods/fp-k/hard-close", nil, tc.principal)
+		if rr.Code != tc.want {
+			t.Errorf("%s: %d %s, want %d", name, rr.Code, rr.Body.String(), tc.want)
+		}
+		if len(k.calls) != 0 {
+			t.Errorf("%s: the kernel was called (%s) for a refused close", name, k.actions())
+		}
+		if s.periods["fp-k"].CloseStatus != domain.PeriodCloseReview {
 			t.Errorf("%s: the period moved", name)
 		}
 	}

@@ -43,6 +43,8 @@ type stubStore struct {
 	// test certifies as). Set true to answer only what is recorded, as the
 	// real store does: an untracked period then has no preparer ("").
 	strictTransitions bool
+	// preparerErr fails both preparer lookups, as a database outage does.
+	preparerErr error
 
 	controlRuns         []domain.SubledgerControlRun
 	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
@@ -403,6 +405,9 @@ func (s *stubStore) untracked(periodID string) bool {
 }
 
 func (s *stubStore) GetLatestTransitionPrincipal(_ context.Context, periodID, toState string) (string, error) {
+	if s.preparerErr != nil {
+		return "", s.preparerErr
+	}
 	for i := len(s.transitions) - 1; i >= 0; i-- {
 		t := s.transitions[i]
 		if t.FiscalPeriodID == periodID && t.ToState == toState {
@@ -416,6 +421,9 @@ func (s *stubStore) GetLatestTransitionPrincipal(_ context.Context, periodID, to
 }
 
 func (s *stubStore) GetCurrentReopenRequester(_ context.Context, periodID string) (string, error) {
+	if s.preparerErr != nil {
+		return "", s.preparerErr
+	}
 	for i := len(s.transitions) - 1; i >= 0; i-- {
 		t := s.transitions[i]
 		if t.FiscalPeriodID != periodID || t.ToState != domain.PeriodAuthorizedReopen {

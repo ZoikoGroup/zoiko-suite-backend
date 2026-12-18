@@ -1507,3 +1507,7 @@ currency, and the platform has nothing to backfill it from.
   turns that off (the PC-02 tests and the REF-05 mirror tests use it). Mutation checks: 7 of 8 caught; the survivor removes
   the transition subquery's tenant predicate, which the join's own tenant predicate makes unobservable (another tenant's
   transition can only yield "").
+  Added the same day: failure (a preparer lookup that errors gives 503 `store_unavailable`, the period does not move, and
+  the same command succeeds once the store is back) and recovery (a close refused for independence never calls the
+  accounting kernel, so it cannot leave the ledger sealed for a period still open here; moving the check after the seal
+  fails this test).
