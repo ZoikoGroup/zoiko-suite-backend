@@ -262,7 +262,9 @@ held → dispatching → submitted/accepted → settled; submission is not settl
 ratified.
 
 **Build status.** TR-02 reserves atomically under an account lock and counts transfers in flight. Source classes,
-balance types, buffers and the dispatch states are not built.
+balance types, buffers and the dispatch states are not built. TR-04 was moved ahead of T1/T2 by CTO directive
+ZS-FIN-CTO-002 R2 and built 2026-12-19 on the interim `as_of + 24h` (treasury B39); ratifying T1/T2 changes only its
+policy version and threshold.
 
 Decision: ____________  Decided by: ____________  Date: ______
 

@@ -35,6 +35,7 @@ import (
 	svcmiddleware "zoiko.io/treasury-svc/internal/middleware"
 	"zoiko.io/treasury-svc/internal/mtls"
 	"zoiko.io/treasury-svc/internal/ref03"
+	"zoiko.io/treasury-svc/internal/stalewatch"
 	"zoiko.io/treasury-svc/internal/store"
 	"zoiko.io/treasury-svc/internal/telemetry"
 	"zoiko.io/treasury-svc/internal/tokenization"
@@ -153,6 +154,25 @@ func main() {
 		relayDone <- struct{}{}
 	}()
 	registerOutboxMetrics(relay, log)
+
+	// ── 4c. Cash position stale timers (tracker TR-04) ─────────────────────────
+	// A published position is told it went stale when its oldest balance ages (migration 000029). The sweep only
+	// notifies; every command still judges age itself. It stops with the relay: an unfired timer stays SCHEDULED in
+	// the database and fires on the next process.
+	go stalewatch.New(pgStore, stalewatch.NewMetrics(prometheus.DefaultRegisterer), log).Run(relayCtx)
+	prometheus.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "cash_position_stale_timers_oldest_overdue_seconds", ConstLabels: prometheus.Labels{"service": "treasury-svc"},
+		Help: "How long the most overdue scheduled cash position stale timer has been due; grows when the sweep has stopped.",
+	}, func() float64 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		d, err := pgStore.OldestOverdueStaleTimer(ctx)
+		if err != nil {
+			log.Warn("stale timer stats unavailable", zap.Error(err))
+			return math.NaN()
+		}
+		return d.Seconds()
+	}))
 
 	var authzClient authz.Client
 	var mtlsHTTPClient *http.Client // treasury's mTLS identity, when provisioned; reused for REF-03

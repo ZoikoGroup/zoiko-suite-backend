@@ -115,9 +115,10 @@ func treasuryTransferSchemaVersion(fact string) string {
 
 // cashPositionSchemaVersion is the payload schema version of a
 // cash-position.* event (contracts/events). calculated is 1.1.0 since TR-09
-// added restrictions_unknown.
+// added restrictions_unknown; became-stale is 1.1.0 since TR-04 added its
+// trigger (CALCULATION or AGED) and, for AGED, the timer's fields.
 func cashPositionSchemaVersion(fact string) string {
-	if fact == "calculated" {
+	if fact == "calculated" || fact == "became-stale" { // became-stale 1.1.0: TR-04's trigger and timer fields
 		return "1.1.0"
 	}
 	return "1.0.0"

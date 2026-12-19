@@ -86,7 +86,7 @@ func TestMain(m *testing.M) {
 
 	_, _ = testPool.Exec(ctx, `DROP TABLE IF EXISTS
 		treasury_transfers,
-		cash_balances, cash_position_snapshots,
+		cash_balances, cash_position_stale_timers, cash_position_snapshots,
 		fx_exposure_snapshots, fx_rates,
 		bank_account_identifier_tokens,
 		bank_account_ownership_evidence, bank_account_history, bank_accounts,
@@ -123,6 +123,7 @@ func TestMain(m *testing.M) {
 		"000026_transfer_accounting_on_settlement.up.sql",
 		"000027_bank_account_restrictions.up.sql",
 		"000028_transfer_three_distinct_people.up.sql",
+		"000029_cash_position_stale_timers.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
@@ -173,6 +174,9 @@ func cleanTables(t *testing.T) {
 		"ALTER TABLE fx_exposure_snapshots DISABLE TRIGGER trg_reject_fx_exposure_snapshot_mutation",
 		"ALTER TABLE bank_account_restriction_requests DISABLE TRIGGER trg_guard_bank_account_restriction_request",
 		"DELETE FROM bank_account_restriction_requests",
+		"ALTER TABLE cash_position_stale_timers DISABLE TRIGGER trg_guard_cash_position_stale_timer",
+		"DELETE FROM cash_position_stale_timers",
+		"ALTER TABLE cash_position_stale_timers ENABLE TRIGGER trg_guard_cash_position_stale_timer",
 		"ALTER TABLE bank_account_restriction_requests ENABLE TRIGGER trg_guard_bank_account_restriction_request",
 		"DELETE FROM treasury_transfers; DELETE FROM cash_balances; DELETE FROM bank_account_identifier_tokens; DELETE FROM bank_account_ownership_evidence; DELETE FROM bank_account_history; DELETE FROM cash_position_snapshots; DELETE FROM fx_exposure_snapshots; DELETE FROM bank_accounts; DELETE FROM liquidity_thresholds;",
 		"ALTER TABLE bank_accounts ENABLE TRIGGER trg_reject_bank_account_mutation",

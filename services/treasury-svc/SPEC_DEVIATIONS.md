@@ -384,6 +384,8 @@ listed below; **Missing** = no route.
 - **A16. `CashPositionBecameStale` fires only at calculation.** A snapshot
   that ages into STALE (A10) emits no event, because nothing runs when it
   crosses the threshold. That needs a scheduler or a read-side emitter.
+  *Closed 2026-12-19 (tracker TR-04, B39):* publishing schedules a durable
+  timer and a sweep sends the event when the position ages.
 - **A17. Stale positions do not block treasury decisions.** The failure line
   says a stale view "may block treasury decisions by policy". BNK-09 does not
   consult BNK-08. Policy-dependent, so recorded and not built.
@@ -2052,6 +2054,59 @@ These BNK-10 rules are met and verified in the code:
   constraint name, returns the same error (which is what shows the mapping
   works), and the mapping is unreachable while the service check stands;
   removing both together is caught.
+- **B39. A published cash position is told it went stale when it ages: durable, version-fenced timers (tracker
+  TR-04, A16; migration `000029`).** CTO directive ZS-FIN-CTO-002 R2 (answering `cto-decision-request-round-2.md`
+  R2, option a): "Build TR-04 on as_of + 24h, persist due time/source/policy version, use durable outbox and
+  version-fenced timers, recompute on source/policy/calendar/account changes. Check age synchronously on every
+  command; timers notify, never authorize."
+  1. **Schedule.** Publishing a position (any path: `PublishCashPositionSnapshot`, the TR-19 recalculation) inserts,
+     in the same transaction, one `cash_position_stale_timers` row: the balance that ages first (account and as-of),
+     the policy version (`ZS-TR-CTO-001-interim-24h-v1`), its threshold (86,400 s) and the due time, as-of + 24 h,
+     the first instant `BalanceEligibleForCommitment` calls the balance stale (equality blocks). A position that
+     composed no balance gets none. Positions already published when the migration runs get theirs from the same rule
+     (backfill); one already aged fires at the first sweep, since it did go stale unannounced.
+  2. **Fire.** `internal/stalewatch` sweeps every 30 s. It finds due timers across tenants through a SELECT-only
+     policy it names (`app.cash_position_stale_scan`), then fires each in a transaction scoped to its tenant: it
+     locks the timer, checks it is still the SCHEDULED version it read (the fence), checks the position is still
+     PUBLISHED and stale at the database's clock, marks the timer FIRED and enqueues
+     `cash-position.became-stale` (schema 1.1.0, `trigger` `AGED`, with `timer_id`, `source_bank_account_id`,
+     `source_as_of`, `due_at`, `policy_version`; actor `system:cash-position-stale-timer`). The calculation-time
+     event now says `trigger` `CALCULATION`. A crash before commit leaves the timer SCHEDULED for the next pass;
+     after commit it never fires again; concurrent sweeps (several replicas) fire it once.
+  3. **Cancel and recompute.** Superseding a position cancels its timer (`SUPERSEDED`); a due timer whose position is
+     no longer published is cancelled by the sweep (`NOT_PUBLISHED`), never announced. A timer under an older policy
+     version is recomputed under the current one (version + 1) before anything fires. A new balance, a changed
+     account or restriction reaches a position through recalculation (TR-19), which supersedes it and schedules the
+     new one's timer: that is the "recompute on source/account change". Calendars change nothing: the directive (T3)
+     says age does not pause on holidays. "Recovered" is the next published position, already announced by
+     `cash-position.published`.
+  4. **Database.** For any writer: one timer per snapshot, the due time equal to the source as-of plus the threshold,
+     no delete, the snapshot and source never change, rescheduling only while SCHEDULED and only with the version
+     raised by one, FIRED and CANCELLED terminal, no firing before due (`stale_timer_fires_when_due`) or for a
+     position not published (`stale_timer_fires_for_published`), a timer only for its own snapshot's tenant, entity
+     and currency. The 000029 down is refused once a timer has fired.
+  5. **Never authorizes.** No command reads a timer. Transfers keep `BalanceEligibleForCommitment` and reads keep
+     `CashPositionStale` at their own clock; a missed or late timer delays a notice, never a refusal.
+  **Operations:** counters `cash_position_stale_timers_{fired,cancelled,rearmed}_total` and
+  `cash_position_stale_sweep_failures_total`; gauge `cash_position_stale_timers_oldest_overdue_seconds`, which grows
+  when the sweep has stopped or the clocks disagree (alert on it). After T1/T2 ratification only the policy version
+  and the threshold change; every scheduled timer is then recomputed by the sweep. **Frontend impact:** none
+  required; a consumer may show "stale since" from `due_at`.
+  Tests: `internal/store/tr04_stale_timer_test.go` (real Postgres: schedule from the oldest of three balances; none
+  for a calculated position or one with no balance; fires once when due and not before, with every event field and
+  the position still PUBLISHED/STALE; calculation-time event marked CALCULATION; supersede cancels; a raw supersede
+  is cancelled by the sweep; policy recompute then fire, and with a recompute batch too short for every timer
+  nothing fires under the old policy; the fence, deterministically: a read of a timer since fired, or since
+  rescheduled, does nothing, and a timer not yet due by its own schedule is not fired although its position is
+  stale; a timer that says stale while its position's balances say fresh is not announced; every database rule
+  by raw SQL, each checked by its own message, with valid controls; six concurrent sweeps fire five timers once each; as a non-superuser application role under FORCE RLS the sweep fires
+  across two tenants, the overdue gauge reads before and after, a tenant cannot read another's timer and an
+  unscoped read sees none; a failed outbox write leaves the timer SCHEDULED and the next sweep fires it once; up
+  backfills from the oldest balance and down is refused after a firing), `internal/stalewatch/sweeper_test.go`
+  (full batches drained, totals and counters, a failing pass counted and retried next tick) and
+  `internal/domain/tr04_stale_timer_test.go` (due equals the command rule to the nanosecond). Mutation checks:
+  34/34 caught (the first pass caught 23; the fence, due, agreement, old-policy, correlation and trigger-insert
+  survivors each got the test above).
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

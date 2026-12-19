@@ -112,7 +112,10 @@ recomputed to Tuesday 21:00, and the Tuesday 09:00 job is ignored as obsolete.
 
 **Until decided.** TR-04 waits; nothing else is affected.
 
-Decision: ____________  Decided by: ____________  Date: ______
+Decision: answered by CTO directive ZS-FIN-CTO-002 R2 (2026-12-19): option (a). Build TR-04 on `as_of + 24h`; persist
+the due time, source and policy version; durable outbox and version-fenced timers; recompute on source, policy, calendar
+or account changes; age is still checked on every command; timers notify, never authorize. Built 2026-12-19 (tracker
+TR-04, treasury B39).
 
 ## R3. Owner for the BNK-03 side of T2 and T7
 

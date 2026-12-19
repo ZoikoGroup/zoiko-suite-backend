@@ -1,7 +1,15 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.cash-position.became-stale (treasury-svc, schema 1.0.0). OBSERVED contract inferred from 2 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.cash-position.became-stale (treasury-svc, schema 1.1.0). OBSERVED contract inferred from 2 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it. 1.1.0 (tracker TR-04): trigger says why the position is stale (CALCULATION: the calculation found a stale or missing balance; AGED: a published position's oldest balance reached the staleness threshold, sent by its stale timer, which adds the timer fields). The event notifies; it never authorizes or refuses cash.",
   "properties": {
+    "due_at": {
+      "description": "When the position became stale: source_as_of plus the policy's threshold (RFC 3339, UTC). Present with trigger AGED. Added in 1.1.0 (tracker TR-04).",
+      "type": "string"
+    },
     "legal_entity_id": {
+      "type": "string"
+    },
+    "policy_version": {
+      "description": "The staleness rule the timer was scheduled under. Present with trigger AGED. Added in 1.1.0 (tracker TR-04).",
       "type": "string"
     },
     "reporting_currency": {
@@ -10,7 +18,27 @@
     "snapshot_id": {
       "type": "string"
     },
+    "source_as_of": {
+      "description": "As-of time (RFC 3339, UTC) of that balance. Present with trigger AGED. Added in 1.1.0 (tracker TR-04).",
+      "type": "string"
+    },
+    "source_bank_account_id": {
+      "description": "The bank account whose balance aged first. Present with trigger AGED. Added in 1.1.0 (tracker TR-04).",
+      "type": "string"
+    },
     "tenant_id": {
+      "type": "string"
+    },
+    "timer_id": {
+      "description": "The stale timer that sent an AGED event. Present with trigger AGED. Added in 1.1.0 (tracker TR-04).",
+      "type": "string"
+    },
+    "trigger": {
+      "description": "CALCULATION or AGED. Added in 1.1.0 (tracker TR-04).",
+      "enum": [
+        "CALCULATION",
+        "AGED"
+      ],
       "type": "string"
     }
   },
@@ -18,7 +46,8 @@
     "legal_entity_id",
     "reporting_currency",
     "snapshot_id",
-    "tenant_id"
+    "tenant_id",
+    "trigger"
   ],
   "type": "object"
 }

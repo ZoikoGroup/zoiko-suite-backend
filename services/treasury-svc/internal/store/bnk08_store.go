@@ -159,6 +159,7 @@ func (s *PgStore) insertCashPositionSnapshot(ctx context.Context, tx pgx.Tx, p d
 			"tenant_id":          snap.TenantID,
 			"legal_entity_id":    snap.LegalEntityID,
 			"reporting_currency": snap.ReportingCurrency,
+			"trigger":            "CALCULATION", // TR-04: found stale when calculated; "AGED" is the timer's
 		})
 	}
 	return nil
@@ -302,6 +303,10 @@ func (s *PgStore) publishCashPositionTx(ctx context.Context, tx pgx.Tx, tenantID
 	if err := scanCashPosition(row, snap); err != nil {
 		return err
 	}
+	// TR-04: the position will go stale when its oldest balance ages; schedule that notice with the publication.
+	if err := armStaleTimer(ctx, tx, snap); err != nil {
+		return err
+	}
 	// Enqueue cash_position.published event
 	return s.enqueueCashPositionEvent(ctx, tx, "published", "cash_position.published", tenantID, snap.LegalEntityID, snapshotID, actorPrincipalID, "", map[string]any{
 		"snapshot_id":        snap.SnapshotID,
@@ -426,6 +431,10 @@ func supersedeCashPosition(ctx context.Context, tx pgx.Tx, tenantID, snapshotID,
 		return nil, domain.ErrInvalidCashPositionTransition
 	}
 	if err != nil {
+		return nil, err
+	}
+	// TR-04: a superseded position no longer ages into anything; its timer will never fire.
+	if err := cancelStaleTimer(ctx, tx, tenantID, snapshotID, domain.StaleTimerCancelSuperseded); err != nil {
 		return nil, err
 	}
 	return &snap, nil
