@@ -2493,6 +2493,11 @@ paths:
         business_day_adjustment (NONE|NEXT|PREVIOUS; needs calendar_code), calendar_code?, effective_from, effective_to?,
         extension_allowed, max_extension_days, extension_requires_evidence, cutoff_applies, escalation_owner?,
         escalation_sla_hours?. rule_version is assigned by the server.
+        SCHEMA V2 (CTO directive Q7, ADR-0001): instead of period_basis, anchor and the offset and adjustment fields above, send
+        deadline_spec (schema DeadlineSpec): explicit BEFORE|AFTER direction, a NON-NEGATIVE magnitude, unit, inclusion, month-end
+        and leap-year behaviour, a pinned calendar id and version, adjustment direction, an IANA time zone and a cutoff time. A
+        negative magnitude or any missing field is 400 invalid_definition; there is no default. Legacy fields alongside a spec are
+        400. Rules without deadline_spec are schema v1 and behave exactly as before. A v2 rule cannot yet be compiled into a pack.
         Order of operations (an assumption the document leaves open): anchor, plus months, optionally to month end, plus days,
         plus a granted extension, then the business-day adjustment, then the authority-local cutoff.
       operationId: createObligationRule
@@ -2507,6 +2512,27 @@ paths:
     get: { tags: [Obligations], summary: 'List obligation rules (filters jurisdiction_id, obligation_code)', operationId: listObligationRules, responses: { "200": { description: Rules. } } }
   /v1/obligation-rules/{obligation_rule_id}:
     get: { tags: [Obligations], summary: Get an obligation rule, operationId: getObligationRule, parameters: [{ name: obligation_rule_id, in: path, required: true, schema: { type: string } }], responses: { "200": { description: The rule. }, "404": { $ref: '#/components/responses/NotFound' } } }
+  /v1/obligation-rules/{obligation_rule_id}/deadline-evaluation:
+    post:
+      tags: [Obligations]
+      summary: Evaluate a schema-v2 deadline rule (statutory date, adjusted date, cutoff instant, calculation receipt)
+      description: |
+        Action OBLIGATION_RULE_EVALUATE_DEADLINE. Body: anchor_date (YYYY-MM-DD). Only a PUBLISHED schema-v2 rule is evaluated
+        (a legacy v1 rule is 422 unsupported_schema: use /v1/obligation-calculations:calculate). The calendar version is the one
+        the rule pins (deadline_spec.calendar_id and calendar_version); it must be PUBLISHED and its time zone and cutoff must
+        agree with the rule's.
+
+        200 CALCULATED: statutory_date (what the offset arithmetic yields), adjusted_date (after adjustment_direction; equal
+        when none applies), deadline_at (the cutoff instant, UTC) and the receipt. 409 NOT_CONFIGURED: the calendar is missing or
+        unpublished, the time zone is not an unambiguous IANA region or disagrees with the calendar, the cutoff disagrees, or the
+        rule is unpublished; NO date is returned. 422 NOT_CHECKED: anchor_date missing or malformed; NO date is returned.
+        The receipt (inputs, rule id and version, normalised spec, calendar id/version/digest, engine version, SHA-256 hash) is
+        identical for identical input. Nothing is persisted.
+      operationId: evaluateObligationDeadline
+      security: [{ principalHeader: [] }]
+      parameters: [{ $ref: '#/components/parameters/RequestID' }, { $ref: '#/components/parameters/TenantID' }, { $ref: '#/components/parameters/SourceChannel' }, { $ref: '#/components/parameters/PrincipalID' }, { name: obligation_rule_id, in: path, required: true, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [anchor_date], properties: { anchor_date: { type: string, format: date } } } } } }
+      responses: { "200": { description: CALCULATED with receipt. }, "403": { $ref: '#/components/responses/Forbidden' }, "404": { $ref: '#/components/responses/NotFound' }, "409": { description: NOT_CONFIGURED (no date)., content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } } }, "422": { description: NOT_CHECKED or unsupported_schema (no date)., content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } } } }
   /v1/admin/obligation-rules/{obligation_rule_id}/provenance:
     parameters:
       - $ref: '#/components/parameters/IfMatch'
@@ -3434,6 +3460,29 @@ components:
           type: array
           items: { type: object, properties: { legal_entity_id: { type: string }, id: { type: string }, reason: { type: string } } }
 
+    DeadlineSpec:
+      type: object
+      additionalProperties: false
+      description: |
+        Schema-v2 deadline definition (ADR-0001). Every field except anchor_label is mandatory; there is no default for any of
+        them. magnitude is NON-NEGATIVE; the direction is BEFORE or AFTER. INCLUSIVE counts the anchor day, putting the boundary
+        one day (one business day for BUSINESS_DAY) closer to the anchor than EXCLUSIVE, and needs magnitude of 1 or more.
+        month_end_behaviour governs MONTH and YEAR arithmetic, including 29 February. timezone must be an IANA region zone
+        (Area/City or UTC); abbreviations, fixed offsets and "Local" are rejected.
+      required: [anchor_kind, direction, magnitude, unit, inclusion, month_end_behaviour, calendar_id, calendar_version, adjustment_direction, timezone, cutoff_time]
+      properties:
+        anchor_kind: { type: string, enum: [EXPIRY_DATE, ISSUE_DATE, EVENT_DATE, OTHER_APPROVED_DATE] }
+        anchor_label: { type: string, description: Required for OTHER_APPROVED_DATE only. }
+        direction: { type: string, enum: [BEFORE, AFTER] }
+        magnitude: { type: integer, minimum: 0 }
+        unit: { type: string, enum: [CALENDAR_DAY, BUSINESS_DAY, MONTH, YEAR] }
+        inclusion: { type: string, enum: [INCLUSIVE, EXCLUSIVE] }
+        month_end_behaviour: { type: string, enum: [CLAMP_TO_LAST_DAY, ROLL_TO_FIRST_OF_NEXT_MONTH] }
+        calendar_id: { type: string }
+        calendar_version: { type: integer, minimum: 1 }
+        adjustment_direction: { type: string, enum: [NONE, NEXT_BUSINESS_DAY, PREVIOUS_BUSINESS_DAY] }
+        timezone: { type: string, example: Area/City }
+        cutoff_time: { type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' }
     Problem:
       type: object
       required: [type, title, status, code]
