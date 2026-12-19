@@ -113,13 +113,23 @@ func treasuryTransferSchemaVersion(fact string) string {
 	return "1.0.0"
 }
 
+// cashPositionSchemaVersion is the payload schema version of a
+// cash-position.* event (contracts/events). calculated is 1.1.0 since TR-09
+// added restrictions_unknown.
+func cashPositionSchemaVersion(fact string) string {
+	if fact == "calculated" {
+		return "1.1.0"
+	}
+	return "1.0.0"
+}
+
 // enqueueCashPositionEvent builds and enqueues a cash-position.* event.
 func (s *PgStore) enqueueCashPositionEvent(ctx context.Context, tx pgx.Tx, fact, legacyType, tenantID, legalEntityID, aggregateID, actorID, correlationID string, data map[string]any) error {
 	env, err := envelope.New(envelope.Spec{
 		Type:            "com.zoikosuite.treasury.cash-position." + fact,
 		LegacyType:      legacyType,
 		Service:         "treasury-svc",
-		SchemaVersion:   "1.0.0",
+		SchemaVersion:   cashPositionSchemaVersion(fact),
 		OccurredAt:      time.Now().UTC(),
 		TenantID:        tenantID,
 		LegalEntityID:   legalEntityID,

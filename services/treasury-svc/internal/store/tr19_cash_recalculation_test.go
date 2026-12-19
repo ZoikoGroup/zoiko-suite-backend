@@ -16,8 +16,9 @@ import (
 	svcmiddleware "zoiko.io/treasury-svc/internal/middleware"
 )
 
-// TR-19 (treasury A35): the event-driven cash recompute is one transaction,
-// and carries the latest snapshot's restricted amount forward.
+// TR-19 (treasury A35): the event-driven cash recompute is one transaction.
+// Since TR-09 its restricted amount is the entity's governed restrictions,
+// not carried forward from the latest snapshot.
 
 func tr19Calc(balanceAsOf time.Time, stale bool) domain.CashPositionCalculation {
 	return domain.CashPositionCalculation{
@@ -31,11 +32,12 @@ func tr19Params(tenantID, entity string) domain.CalculateCashPositionParams {
 	return domain.CalculateCashPositionParams{TenantID: tenantID, LegalEntityID: entity, ReportingCurrency: "USD", ActorPrincipalID: "system", CorrelationID: "stmt-1"}
 }
 
-// tr19Published is an operator's published position with 500 restricted.
+// tr19Published is an operator's published position for an entity with a
+// governed restriction of 500.
 func tr19Published(t *testing.T, ctx context.Context, tenantID, entity string) *domain.CashPositionSnapshot {
 	t.Helper()
+	seedGovernedRestriction(t, ctx, tenantID, entity, "500")
 	p := tr19Params(tenantID, entity)
-	p.RestrictedAmount = "500"
 	calc := tr19Calc(time.Now().UTC(), false)
 	calc.AvailableCash = "325"
 	snap, err := testStore.CreateCashPositionSnapshot(ctx, p, calc)
@@ -67,7 +69,7 @@ func tr19Events(t *testing.T, ctx context.Context, tenantID, snapshotID string) 
 	return out
 }
 
-func TestTR19_RecalculationCarriesRestrictedCashAndPublishes(t *testing.T) {
+func TestTR19_RecalculationDeductsRestrictedCashAndPublishes(t *testing.T) {
 	cleanTables(t)
 	tenantID, entity := uuid.New().String(), uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
@@ -95,8 +97,8 @@ func TestTR19_RecalculationCarriesRestrictedCashAndPublishes(t *testing.T) {
 	}
 }
 
-// With no prior snapshot nothing is restricted (as a calculate request that
-// sends none, A14).
+// An entity with no restrictions on record (here, no accounts) restricts
+// nothing, prior snapshot or not.
 func TestTR19_FirstRecalculationRestrictsNothing(t *testing.T) {
 	cleanTables(t)
 	tenantID, entity := uuid.New().String(), uuid.New().String()
@@ -122,7 +124,7 @@ func TestTR19_StaleRecalculationIsNotPublished(t *testing.T) {
 			t.Fatalf("%s: %+v %v, want a CALCULATED stale snapshot", name, snap, err)
 		}
 		if snap.RestrictedAmount != "500" {
-			t.Fatalf("%s: restricted %s, want the carried 500", name, snap.RestrictedAmount)
+			t.Fatalf("%s: restricted %s, want the governed 500", name, snap.RestrictedAmount)
 		}
 		for _, e := range tr19Events(t, ctx, tenantID, snap.SnapshotID) {
 			if strings.Contains(e, "published") {
@@ -168,7 +170,7 @@ func TestTR19_AFailedPublishLeavesThePositionAsItWas(t *testing.T) {
 	}
 	var snapshots, events int
 	_ = testPool.QueryRow(ctx, `SELECT count(*) FROM cash_position_snapshots WHERE tenant_id = $1`, tenantID).Scan(&snapshots)
-	_ = testPool.QueryRow(ctx, `SELECT count(*) FROM eventing_outbox WHERE tenant_id = $1 AND aggregate_id <> $2`, tenantID, prior.SnapshotID).Scan(&events)
+	_ = testPool.QueryRow(ctx, `SELECT count(*) FROM eventing_outbox WHERE tenant_id = $1 AND event_type LIKE '%.cash-position.%' AND aggregate_id <> $2`, tenantID, prior.SnapshotID).Scan(&events)
 	if snapshots != 1 || events != 0 {
 		t.Fatalf("a failed recalculation left %d snapshots and %d events behind", snapshots, events)
 	}
@@ -252,15 +254,16 @@ func TestTR19_LatestReadServesTheCurrentSnapshot(t *testing.T) {
 }
 
 // The prior is the current snapshot, not the newest by created_at: here the
-// newest is superseded by an older one, whose restricted amount is the one
-// in force.
+// newest is superseded by an older one, and the recalculation supersedes the
+// older (current) one. The restricted amount is the governed one, whatever
+// either snapshot recorded.
 func TestTR19_RecalculationFollowsTheCurrentSnapshot(t *testing.T) {
 	cleanTables(t)
 	tenantID, entity := uuid.New().String(), uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
-	mk := func(restricted domain.Decimal) *domain.CashPositionSnapshot {
+	mk := func(declared domain.Decimal) *domain.CashPositionSnapshot {
 		p := tr19Params(tenantID, entity)
-		p.RestrictedAmount = restricted
+		p.DeclaredRestrictedAmount = declared
 		snap, err := testStore.CreateCashPositionSnapshot(ctx, p, tr19Calc(time.Now().UTC(), false))
 		if err != nil {
 			t.Fatal(err)
@@ -269,12 +272,13 @@ func TestTR19_RecalculationFollowsTheCurrentSnapshot(t *testing.T) {
 	}
 	current := mk("700")
 	newer := mk("500")
+	seedGovernedRestriction(t, ctx, tenantID, entity, "300")
 	if _, err := testStore.SupersedeCashPositionSnapshot(ctx, domain.SupersedeCashPositionParams{TenantID: tenantID, SnapshotID: newer.SnapshotID, NewSnapshotID: current.SnapshotID}); err != nil {
 		t.Fatal(err)
 	}
 	snap, err := testStore.RecalculateCashPosition(ctx, tr19Params(tenantID, entity), tr19Calc(time.Now().UTC(), false))
-	if err != nil || snap.RestrictedAmount != "700" {
-		t.Fatalf("recalculated: %+v %v, want restricted 700 from the current snapshot", snap, err)
+	if err != nil || snap.RestrictedAmount != "300" || snap.DeclaredRestrictedAmount != "" {
+		t.Fatalf("recalculated: %+v %v, want the governed 300 and nothing declared", snap, err)
 	}
 	if c, _ := testStore.GetCashPositionSnapshot(ctx, tenantID, current.SnapshotID); c.Status != domain.CashPositionSuperseded {
 		t.Fatalf("the current snapshot is %s, want SUPERSEDED by the recalculation", c.Status)

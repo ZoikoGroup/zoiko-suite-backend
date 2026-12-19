@@ -27,6 +27,8 @@ func (h *Handler) writeCashPositionErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "invalid_transition", err.Error())
 	case errors.Is(err, domain.ErrCashPositionStaleCannotPublish):
 		writeError(w, http.StatusConflict, "stale_cannot_publish", err.Error())
+	case errors.Is(err, domain.ErrCashPositionRestrictionsUnknown):
+		writeError(w, http.StatusConflict, "restrictions_unknown", err.Error())
 	case errors.Is(err, domain.ErrCashPositionScopeMismatch):
 		writeError(w, http.StatusConflict, "snapshot_scope_mismatch", err.Error())
 	default:
@@ -210,10 +212,14 @@ func (h *Handler) RecalculateAndPublishCashPosition(ctx context.Context, tenantI
 }
 
 type calculateCashPositionRequest struct {
-	LegalEntityID     string         `json:"legal_entity_id"`
-	ReportingCurrency string         `json:"reporting_currency"`
-	RestrictedAmount  domain.Decimal `json:"restricted_amount"`
-	CorrelationID     string         `json:"correlation_id"`
+	LegalEntityID     string `json:"legal_entity_id"`
+	ReportingCurrency string `json:"reporting_currency"`
+	// RestrictedAmount is accepted for compatibility and recorded as
+	// declared_restricted_amount only (TR-09, directive T12: legacy values
+	// are "non-authoritative draft metadata"). The position deducts the
+	// governed restriction records, never this.
+	RestrictedAmount domain.Decimal `json:"restricted_amount"`
+	CorrelationID    string         `json:"correlation_id"`
 }
 
 // CalculateCashPosition handles POST /v1/treasury/cash-position/calculate
@@ -230,12 +236,11 @@ func (h *Handler) CalculateCashPosition(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "missing_fields", "legal_entity_id and reporting_currency are required")
 		return
 	}
-	if req.RestrictedAmount == "" {
-		req.RestrictedAmount = "0"
-	}
-	if _, err := domain.ValidateNonNegativeMoney(req.RestrictedAmount); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_amount", err.Error())
-		return
+	if req.RestrictedAmount != "" {
+		if _, err := domain.ValidateNonNegativeMoney(req.RestrictedAmount); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_amount", err.Error())
+			return
+		}
 	}
 	tenantID := svcmiddleware.TenantFromContext(r.Context())
 	principalID, ok := h.requirePrincipal(w, r)
@@ -250,16 +255,10 @@ func (h *Handler) CalculateCashPosition(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	available, err := domain.NetDecimals(calc.BankBalance, req.RestrictedAmount, calc.PendingAPCommitments, calc.PayrollObligations, calc.TaxLiabilities)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "invalid_amount", err.Error())
-		return
-	}
-	calc.AvailableCash = available
 
 	snap, err := h.store.CreateCashPositionSnapshot(r.Context(), domain.CalculateCashPositionParams{
 		TenantID: tenantID, LegalEntityID: req.LegalEntityID, ReportingCurrency: req.ReportingCurrency,
-		RestrictedAmount: req.RestrictedAmount, CorrelationID: req.CorrelationID, ActorPrincipalID: principalID,
+		DeclaredRestrictedAmount: req.RestrictedAmount, CorrelationID: req.CorrelationID, ActorPrincipalID: principalID,
 	}, *calc)
 	if err != nil {
 		h.writeCashPositionErr(w, err)
@@ -289,12 +288,11 @@ func (h *Handler) RefreshCashPosition(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_fields", "legal_entity_id and reporting_currency are required")
 		return
 	}
-	if req.RestrictedAmount == "" {
-		req.RestrictedAmount = "0"
-	}
-	if _, err := domain.ValidateNonNegativeMoney(req.RestrictedAmount); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_amount", err.Error())
-		return
+	if req.RestrictedAmount != "" {
+		if _, err := domain.ValidateNonNegativeMoney(req.RestrictedAmount); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_amount", err.Error())
+			return
+		}
 	}
 	tenantID := svcmiddleware.TenantFromContext(r.Context())
 	principalID, ok := h.requirePrincipal(w, r)
@@ -309,12 +307,6 @@ func (h *Handler) RefreshCashPosition(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	available, err := domain.NetDecimals(calc.BankBalance, req.RestrictedAmount, calc.PendingAPCommitments, calc.PayrollObligations, calc.TaxLiabilities)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "invalid_amount", err.Error())
-		return
-	}
-	calc.AvailableCash = available
 
 	// One transaction: the new snapshot exists only if the prior one (when
 	// given) was superseded by it, and the prior one must be for this same
@@ -322,7 +314,7 @@ func (h *Handler) RefreshCashPosition(w http.ResponseWriter, r *http.Request) {
 	snap, err := h.store.RefreshCashPositionSnapshot(r.Context(), domain.RefreshCashPositionParams{
 		CalculateCashPositionParams: domain.CalculateCashPositionParams{
 			TenantID: tenantID, LegalEntityID: req.LegalEntityID, ReportingCurrency: req.ReportingCurrency,
-			RestrictedAmount: req.RestrictedAmount, CorrelationID: req.CorrelationID, ActorPrincipalID: principalID,
+			DeclaredRestrictedAmount: req.RestrictedAmount, CorrelationID: req.CorrelationID, ActorPrincipalID: principalID,
 		},
 		PriorSnapshotID: req.PriorSnapshotID,
 	}, *calc)

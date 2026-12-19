@@ -359,6 +359,7 @@ type EffectiveCashResponse struct {
 	LegalEntityID            string                `json:"legal_entity_id"`
 	CurrencyCode             string                `json:"currency_code"`
 	CurrentBankBalance       Decimal               `json:"current_bank_balance"`
+	RestrictedAmount         Decimal               `json:"restricted_amount"` // TR-09: governed restrictions in force today
 	PendingAPCommitments     Decimal               `json:"pending_ap_commitments"`
 	PayrollObligations       Decimal               `json:"payroll_obligations"`
 	TaxLiabilities           Decimal               `json:"tax_liabilities"`
@@ -369,6 +370,11 @@ type EffectiveCashResponse struct {
 
 	Components        []ComponentFreshness `json:"components"`
 	HasStaleComponent bool                 `json:"has_stale_component"`
+	// RestrictionsUnknown (TR-09): these accounts have no approved
+	// restriction attestation in force, so RestrictedAmount may be short
+	// and the figure is partial.
+	RestrictionsUnknown        bool     `json:"restrictions_unknown"`
+	UnknownRestrictionAccounts []string `json:"unknown_restriction_accounts,omitempty"`
 }
 
 // ComponentFreshness records one composed figure's own as-of-time and

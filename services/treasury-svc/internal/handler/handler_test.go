@@ -56,6 +56,66 @@ type mockStore struct {
 	stepActors []string // TR-16: the actor each saga step was recorded with
 
 	accountVersionsAsked []int64 // TR-18: the version each account command was given
+
+	// TR-09: the governed restrictions every entity/currency reads (zero
+	// and known unless a test sets them), the requests proposed and
+	// decided, and what the register answers.
+	restricted          domain.EntityRestrictions
+	restrictedErr       error
+	proposedRestriction []domain.ProposeRestrictionParams
+	decidedRestriction  []domain.DecideRestrictionParams
+	restrictionErr      error
+	restrictionReplayed bool
+}
+
+func (m *mockStore) entityRestrictions() domain.EntityRestrictions {
+	r := m.restricted
+	if r.RestrictedAmount == "" {
+		r.RestrictedAmount = "0"
+	}
+	return r
+}
+
+func (m *mockStore) ProposeRestriction(ctx context.Context, p domain.ProposeRestrictionParams) (*domain.RestrictionRequest, bool, error) {
+	m.proposedRestriction = append(m.proposedRestriction, p)
+	if m.restrictionErr != nil {
+		return nil, false, m.restrictionErr
+	}
+	return &domain.RestrictionRequest{RequestID: "rr-1", TenantID: p.TenantID, BankAccountID: p.BankAccountID, Action: p.Action,
+		TargetRequestID: p.TargetRequestID, RestrictionType: p.RestrictionType, CurrencyCode: p.CurrencyCode, Amount: p.Amount,
+		ExcludedByBank: p.ExcludedByBank, EffectiveFrom: p.EffectiveFrom, EffectiveTo: p.EffectiveTo, EvidenceRef: p.EvidenceRef,
+		Reason: p.Reason, Status: domain.RestrictionRequestPending, ProposedBy: p.ProposedBy}, m.restrictionReplayed, nil
+}
+
+func (m *mockStore) DecideRestriction(ctx context.Context, p domain.DecideRestrictionParams) (*domain.RestrictionRequest, error) {
+	m.decidedRestriction = append(m.decidedRestriction, p)
+	if m.restrictionErr != nil {
+		return nil, m.restrictionErr
+	}
+	status := domain.RestrictionRequestRejected
+	if p.Approve {
+		status = domain.RestrictionRequestApproved
+	}
+	return &domain.RestrictionRequest{RequestID: p.RequestID, BankAccountID: p.BankAccountID, Status: status, DecidedBy: p.DeciderID, DecisionReason: p.Reason}, nil
+}
+
+func (m *mockStore) GetAccountRestrictions(ctx context.Context, tenantID, bankAccountID string, at time.Time) (*domain.AccountRestrictions, error) {
+	if m.restrictionErr != nil {
+		return nil, m.restrictionErr
+	}
+	r := m.entityRestrictions()
+	status := domain.RestrictionStatusKnown
+	if len(r.UnknownAccounts) > 0 {
+		status = domain.RestrictionStatusUnknown
+	}
+	return &domain.AccountRestrictions{BankAccountID: bankAccountID, Status: status, RestrictedAmount: r.RestrictedAmount, Requests: []domain.RestrictionRequest{}}, nil
+}
+
+func (m *mockStore) GetEntityRestrictions(ctx context.Context, tenantID, legalEntityID, currencyCode string, at time.Time) (domain.EntityRestrictions, error) {
+	if m.restrictedErr != nil {
+		return domain.EntityRestrictions{}, m.restrictedErr
+	}
+	return m.entityRestrictions(), nil
 }
 
 func newMockStore() *mockStore {
@@ -597,12 +657,20 @@ func (m *mockStore) CreateCashPositionSnapshot(ctx context.Context, p domain.Cal
 		m.cashPositions = map[string]*domain.CashPositionSnapshot{}
 	}
 	mockCashPositionSeq++
+	// As the store does (TR-09): the restricted amount is the governed one
+	// and available cash is recomputed from it.
+	restricted := m.entityRestrictions()
+	available, err := domain.NetDecimals(calc.BankBalance.OrZero(), restricted.RestrictedAmount, calc.PendingAPCommitments.OrZero(), calc.PayrollObligations.OrZero(), calc.TaxLiabilities.OrZero())
+	if err != nil {
+		return nil, err
+	}
 	snap := &domain.CashPositionSnapshot{
 		SnapshotID: fmt.Sprintf("snap-%s-%s-%d", p.LegalEntityID, p.ReportingCurrency, mockCashPositionSeq),
 		TenantID:   p.TenantID, LegalEntityID: p.LegalEntityID, ReportingCurrency: p.ReportingCurrency,
-		AsOfTimestamp: calc.AsOfTimestamp, BankBalance: calc.BankBalance, RestrictedAmount: p.RestrictedAmount,
+		AsOfTimestamp: calc.AsOfTimestamp, BankBalance: calc.BankBalance, RestrictedAmount: restricted.RestrictedAmount,
 		PendingAPCommitments: calc.PendingAPCommitments, PayrollObligations: calc.PayrollObligations, TaxLiabilities: calc.TaxLiabilities,
-		AvailableCash: calc.AvailableCash, FXRateVersion: calc.FXRateVersion, AccountBreakdown: calc.AccountBreakdown,
+		AvailableCash: available, FXRateVersion: calc.FXRateVersion, AccountBreakdown: calc.AccountBreakdown,
+		RestrictionsUnknown: len(restricted.UnknownAccounts) > 0, DeclaredRestrictedAmount: p.DeclaredRestrictedAmount,
 		Status: domain.CashPositionCalculated, EffectiveStatus: domain.CashPositionCalculated, HasStaleComponent: calc.HasStaleComponent,
 		CalculatedByPrincipalID: p.ActorPrincipalID, CorrelationID: p.CorrelationID, CreatedAt: time.Now().UTC(),
 	}
@@ -646,15 +714,6 @@ func (m *mockStore) GetCashPositionSnapshot(ctx context.Context, tenantID, snaps
 // unless stale.
 func (m *mockStore) RecalculateCashPosition(ctx context.Context, p domain.CalculateCashPositionParams, calc domain.CashPositionCalculation) (*domain.CashPositionSnapshot, error) {
 	prior, _ := m.GetLatestCashPosition(ctx, p.TenantID, p.LegalEntityID, p.ReportingCurrency)
-	p.RestrictedAmount = "0"
-	if prior != nil {
-		p.RestrictedAmount = prior.RestrictedAmount
-	}
-	available, err := domain.NetDecimals(calc.BankBalance, p.RestrictedAmount, calc.PendingAPCommitments, calc.PayrollObligations, calc.TaxLiabilities)
-	if err != nil {
-		return nil, err
-	}
-	calc.AvailableCash = available
 	snap, err := m.CreateCashPositionSnapshot(ctx, p, calc)
 	if err != nil {
 		return nil, err
@@ -663,7 +722,7 @@ func (m *mockStore) RecalculateCashPosition(ctx context.Context, p domain.Calcul
 		prior.Status = domain.CashPositionSuperseded
 		prior.SupersededBy = &snap.SnapshotID
 	}
-	if snap.HasStaleComponent {
+	if snap.HasStaleComponent || snap.RestrictionsUnknown {
 		return snap, nil
 	}
 	return m.PublishCashPositionSnapshot(ctx, domain.PublishCashPositionParams{TenantID: p.TenantID, SnapshotID: snap.SnapshotID, ActorPrincipalID: p.ActorPrincipalID})
@@ -731,6 +790,9 @@ func (m *mockStore) PublishCashPositionSnapshot(ctx context.Context, p domain.Pu
 	}
 	if snap.HasStaleComponent {
 		return nil, domain.ErrCashPositionStaleCannotPublish
+	}
+	if snap.RestrictionsUnknown {
+		return nil, domain.ErrCashPositionRestrictionsUnknown
 	}
 	snap.Status = domain.CashPositionPublished
 	snap.PublishedByPrincipalID = p.ActorPrincipalID
@@ -1439,10 +1501,12 @@ func TestHandler_CalculateCashPosition_PersistsSnapshot(t *testing.T) {
 	s := newMockStore()
 	s.bankAccounts["acct-1"] = &domain.BankAccount{BankAccountID: "acct-1", LegalEntityID: "ent-123", CurrencyCode: "USD", AccountStatus: "ACTIVE"}
 	s.cashBalances["acct-1"] = &domain.CashBalance{BankAccountID: "acct-1", AvailableBalance: "10000", AsOfTimestamp: time.Now().UTC()}
+	s.restricted = domain.EntityRestrictions{RestrictedAmount: "1000"} // the governed records (TR-09)
 	c := &mockClients{apCommitments: "2000", payroll: "500", tax: "300"}
 	r := newCashPositionRouter(s, c)
 
-	body := []byte(`{"legal_entity_id":"ent-123","reporting_currency":"USD","restricted_amount":1000,"correlation_id":"corr-1"}`)
+	// The caller's restricted_amount is recorded as declared, never deducted.
+	body := []byte(`{"legal_entity_id":"ent-123","reporting_currency":"USD","restricted_amount":0,"correlation_id":"corr-1"}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/treasury/cash-position/calculate", bytes.NewReader(body))
 	req.Header.Set("X-Tenant-Id", "tenant-abc")
 	req.Header.Set("X-Principal-Id", "usr-999")
@@ -1462,6 +1526,9 @@ func TestHandler_CalculateCashPosition_PersistsSnapshot(t *testing.T) {
 	// 10000 (bank) - 1000 (restricted) - 2000 (AP) - 500 (payroll) - 300 (tax) = 6200
 	if snap.AvailableCash != domain.Decimal("6200") {
 		t.Fatalf("expected available_cash=6200, got %v", snap.AvailableCash)
+	}
+	if snap.RestrictedAmount != "1000" || snap.DeclaredRestrictedAmount != "0" || snap.RestrictionsUnknown {
+		t.Fatalf("restricted %s declared %s unknown %v; want 1000, 0, false", snap.RestrictedAmount, snap.DeclaredRestrictedAmount, snap.RestrictionsUnknown)
 	}
 	if len(snap.AccountBreakdown) != 1 {
 		t.Fatalf("expected 1 account in the breakdown, got %d", len(snap.AccountBreakdown))

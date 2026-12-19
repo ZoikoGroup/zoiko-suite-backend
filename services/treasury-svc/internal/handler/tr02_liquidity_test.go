@@ -20,6 +20,7 @@ func TestTR02_ExecuteRefusesATransferTheAccountCannotCover(t *testing.T) {
 		{"insufficient", fmt.Errorf("%w: available 50.00", domain.ErrInsufficientLiquidity), "insufficient_liquidity"},
 		{"uncertain", fmt.Errorf("%w: no balance is on file", domain.ErrLiquidityUncertain), "liquidity_uncertain"},
 		{"below minimum", fmt.Errorf("%w: 10.00 would remain", domain.ErrMinimumBalanceBreach), "minimum_balance_breach"},
+		{"restrictions unknown (TR-09)", domain.ErrRestrictionsUnknown, "restrictions_unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newMockStore()

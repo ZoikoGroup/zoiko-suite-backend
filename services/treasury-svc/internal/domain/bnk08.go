@@ -89,7 +89,10 @@ type CashPositionSnapshot struct {
 	ReportingCurrency string    `json:"reporting_currency"`
 	AsOfTimestamp     time.Time `json:"as_of_timestamp"`
 
-	BankBalance          Decimal `json:"bank_balance"`
+	BankBalance Decimal `json:"bank_balance"`
+	// RestrictedAmount (TR-09, directive T12) is the governed sum of the
+	// entity's account restrictions in force at the position's as-of date
+	// (see store.entityRestrictions), not a figure the caller sent.
 	RestrictedAmount     Decimal `json:"restricted_amount"`
 	PendingAPCommitments Decimal `json:"pending_ap_commitments"`
 	PayrollObligations   Decimal `json:"payroll_obligations"`
@@ -98,6 +101,16 @@ type CashPositionSnapshot struct {
 
 	FXRateVersion    string                    `json:"fx_rate_version,omitempty"`
 	AccountBreakdown []CashPositionAccountLine `json:"account_breakdown"`
+
+	// RestrictionsUnknown (TR-09): an account in the position has no
+	// approved restriction attestation in force, so RestrictedAmount may
+	// be short of the truth. The position is partial and cannot be
+	// published.
+	RestrictionsUnknown bool `json:"restrictions_unknown"`
+	// DeclaredRestrictedAmount is the restricted_amount the caller sent, if
+	// any: kept as non-authoritative metadata while callers move to the
+	// governed records (directive T12). It is in no figure above.
+	DeclaredRestrictedAmount Decimal `json:"declared_restricted_amount,omitempty"`
 
 	Status string `json:"status"`
 	// EffectiveStatus is Status, except PUBLISHED becomes "STALE" (never
@@ -117,14 +130,14 @@ type CashPositionSnapshot struct {
 	CreatedAt               time.Time `json:"created_at"`
 }
 
-// CalculateCashPositionParams. RestrictedAmount is the one
-// configuration-pending input — see this file's package doc: the
-// classification SOURCE isn't decided by this wave, only the exclusion
-// arithmetic (AvailableCash = BankBalance - RestrictedAmount - AP -
-// Payroll - Tax) is real here.
+// CalculateCashPositionParams. The restricted amount is not an input: the
+// store derives it from the governed restriction records (TR-09) and
+// computes AvailableCash = BankBalance - Restricted - AP - Payroll - Tax.
+// DeclaredRestrictedAmount is what the caller sent, if anything, recorded
+// as non-authoritative metadata only.
 type CalculateCashPositionParams struct {
 	TenantID, LegalEntityID, ReportingCurrency string
-	RestrictedAmount                           Decimal
+	DeclaredRestrictedAmount                   Decimal
 	CorrelationID                              string
 	ActorPrincipalID                           string
 }
@@ -170,6 +183,10 @@ var (
 	// PublishCashPositionSnapshot: a snapshot with a stale component
 	// cannot be marked authoritative — recalculate first.
 	ErrCashPositionStaleCannotPublish = errorString("cash position snapshot has a stale component and cannot be published as current")
+	// ErrCashPositionRestrictionsUnknown (TR-09): a position over an account
+	// whose restrictions are not attested is partial; it cannot be marked
+	// authoritative. Record the attestation, then recalculate.
+	ErrCashPositionRestrictionsUnknown = errorString("cash position snapshot includes an account whose restrictions are not known and cannot be published")
 	// ErrCashPositionScopeMismatch: a snapshot can only be superseded by a
 	// different, live snapshot for the same legal entity and reporting
 	// currency — never by one for another entity, which would let a

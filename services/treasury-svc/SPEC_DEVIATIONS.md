@@ -360,6 +360,14 @@ listed below; **Missing** = no route.
   freely available" negative path, defended only by the caller. Restricted
   figures are visible to anyone with the view permission. *Why not fixed:*
   the classification source and the permission are open product decisions.
+
+  *Closed (TR-09, 2026-12-19, B37):* CTO directive ZS-FIN-CTO-002 T12
+  decided it. Restricted cash is now the account's governed restriction
+  register, each change approved by a second person; an account without an
+  approved attestation has UNKNOWN restrictions, funds no transfer and makes
+  a cash position partial. The caller's `restricted_amount` is kept only as
+  `declared_restricted_amount`. `TREASURY_RESTRICTED_CASH_READ` is
+  registered (access-control migration `000074`).
 - **A15. Only accounts in the reporting currency are counted; no
   translation.**
   - The composition filters `acct.CurrencyCode == currency`. Accounts in
@@ -1654,7 +1662,9 @@ These BNK-10 rules are met and verified in the code:
     (the operator's last figure; 0 only when there is none, as A14) and
     recomputes available cash from it. Carrying it forward can only
     understate available cash, never overstate it; where the figure comes
-    from is still A14's open decision.
+    from is still A14's open decision. *Superseded (TR-09, B37):* nothing is
+    carried forward any more; every snapshot deducts the governed
+    restrictions in force.
   - **Now:** `Store.RecalculateCashPosition` does it all in one transaction,
     under an advisory lock per tenant, entity and currency: lock the current
     snapshot, carry its restricted amount, insert, supersede it, and publish
@@ -1889,6 +1899,114 @@ These BNK-10 rules are met and verified in the code:
   database CHECK, the basis rule and its CHECK, the kept journal, the
   settlement period, the awaiting-settlement error, the cross-entity filter,
   the down refusal, the domain helper, the event fields).
+
+- **B37. Restricted cash is a governed register on the bank account (T12,
+  tracker TR-09, migration `000027`, access-control `000074`, 2026-12-19).**
+  CTO directive ZS-FIN-CTO-002 T12: "BNK-01 owns versioned restriction
+  records ... Maker-checker for additions, amendments and release ...
+  Explicit certified no-restriction attestation is required; missing data is
+  UNKNOWN, not zero. Do not keep accepting caller-supplied restricted_amount
+  as authorization evidence ... If restrictions are unknown, the affected
+  account is ineligible for commitments and aggregate is partial ...
+  distinguish funds already excluded by bank available balance to avoid
+  double deduction. Register one canonical permission."
+  1. **The register.** `bank_account_restriction_requests`, one append-only
+     row per request, each `PENDING_APPROVAL` until a principal other than
+     the proposer approves or rejects it (the proposer may reject, i.e.
+     withdraw, their own):
+     - `RESTRICT`: an amount in the account's currency, a type (PLEDGE,
+       ESCROW, LEGAL_HOLD, REGULATORY, COLLATERAL, MINIMUM_BALANCE_COVENANT,
+       OTHER), `effective_from`/`effective_to` (UTC dates), whether the bank
+       already excludes it from available balance, an evidence reference and
+       a reason. With `target_request_id` it supersedes (amends) an approved
+       RESTRICT from its `effective_from`.
+     - `RELEASE`: ends the approved RESTRICT or ATTEST it names from its
+       `effective_from` (revocation; not before the target began).
+     - `ATTEST`: certifies the account's restrictions are completely
+       recorded as of `effective_from`, whether there are any or not.
+     Only a pending row's decision can be written; nothing is deleted
+     (trigger). One pending and one approved change per target, no second
+     identical restriction (same evidence, date and amount), the
+     approver-independence and shape rules are database constraints too.
+     Proposals need an `Idempotency-Key`; a retry answers the first request
+     (200), another request under the key is 422.
+  2. **What is restricted on a date.** Approved RESTRICTs in force on the
+     date and not ended by an approved release or supersession dated on or
+     before it, plus new RESTRICTs still awaiting approval (counted until
+     rejected, so cash is not committed while the approver looks; a pending
+     supersession is not counted, the restriction it would replace still
+     is), minus nothing for those `excluded_by_bank` (already out of the
+     bank's available balance). An account is KNOWN on a date when an
+     approved attestation is in force then; otherwise UNKNOWN.
+  3. **Liquidity (BNK-09).** Inside the account's liquidity lock: an UNKNOWN
+     source account refuses the transfer (412 `restrictions_unknown`), and
+     the restricted amount is deducted with the in-flight transfers. An
+     approval takes the same lock, so a transfer decision sees the register
+     before or after it, never half. Approved transfers are re-decided at
+     Execute (TR-02), so a later restriction is honoured before the payment
+     leaves ("revalidate reservations when restriction changes").
+  4. **Cash position (BNK-08).** Every snapshot (calculate, refresh, the
+     event-driven recompute) deducts the governed restrictions in force at
+     its as-of date over the entity's ACTIVE accounts in the currency, read
+     in the insert's transaction; the caller's available-cash figure is
+     recomputed. `restrictions_unknown` marks a snapshot over an UNKNOWN
+     account: it is recorded but never published (409
+     `restrictions_unknown`; the recompute leaves it CALCULATED; a CHECK
+     refuses PUBLISHED with it). The caller's `restricted_amount` is
+     recorded as `declared_restricted_amount` and in no figure.
+     `cash-position.calculated` schema 1.1.0 adds `restrictions_unknown`.
+  5. **Effective cash.** `GET /effective-cash` deducts the same restrictions
+     and lists `unknown_restriction_accounts`; an unreadable register is 503,
+     never zero.
+  6. **API and permissions.** `POST /accounts/{id}/restriction-requests`
+     (`TREASURY_RESTRICTION_MANAGE`), `.../{requestID}/approve` and
+     `/reject` (`TREASURY_RESTRICTION_APPROVE`; reject needs a reason),
+     `GET /accounts/{id}/restrictions` (`TREASURY_RESTRICTED_CASH_READ`, the
+     one canonical read: the register with pledges, evidence and reasons).
+     The views behind the positions permission show only the restricted
+     total and which accounts are unknown. A RESTRICT's amount is checked
+     against the currency's minor units (REF-02).
+  7. **Event.** `bank-account-restriction.approved` (schema 1.0.0) on each
+     approval, without the evidence reference or reason.
+  Decisions a reviewer may reverse:
+  - Pending new restrictions count against liquidity (conservative); a
+    rejected one stops counting.
+  - Effective dates are UTC calendar dates, compared with the UTC date of
+    the check or of the position's as-of time.
+  - The attestation is per account and open-ended until released; no
+    re-attestation cadence is enforced (Treasury/Controller to set one).
+  - No "restricted fund allocation"/priority between overlapping
+    restrictions: each RESTRICT is a separate amount, and an amendment is a
+    supersession. Overlap is prevented only for identical records.
+  Deployment: after migration `000027` every account is UNKNOWN until its
+  attestation is proposed and approved, so transfers from it are refused and
+  positions are not published. Record attestations (and existing
+  restrictions) before enabling, and grant the three permissions.
+  Frontend impact: a restrictions panel on the account (propose, approve or
+  reject, history); "restrictions unknown" on positions and effective cash;
+  the calculate form's restricted amount is informational only.
+
+  Tests: `internal/store/tr09_restrictions_test.go` (real Postgres: maker-
+  checker and self-approval, repeat and late decisions, withdrawal; unknown
+  until an approved attestation in force, pending/future/released
+  attestations; liquidity deduction of approved, pending, rejected, bank-
+  excluded, expired, future, ending-today, superseded and released
+  restrictions; target rules; duplicates, currency and unknown account;
+  idempotency incl. 6 concurrent retries; 6 concurrent decisions record one;
+  the event without evidence; positions partial and unpublished, then
+  complete and published, accounts not composed ignored; raw-SQL guards with
+  valid controls; other tenant; down refused twice, down/up) and
+  `internal/handler/tr09_restrictions_test.go` (normalisation, hash,
+  permissions per route, 14 refused proposals, error mapping, effective cash
+  deduction and fail-closed, partial position not publishable). TR-19 and
+  BNK-08 tests now seed governed restrictions instead of a caller figure.
+  Mutation checks: 44 of 45 caught. Two first survived and were fixed:
+  deciding a request under another account's URL (the lock query's account
+  filter; a store test now decides a pending request under the other account
+  and expects not found), and the handler's precision check, whose first
+  mutation did not compile. The one survivor is equivalent: the store's
+  self-approval check, behind which the `sod_` constraint returns the same
+  403; that constraint is tested on its own.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

@@ -173,7 +173,7 @@ func TestPgStore_Outbox_CashPositionSnapshot_EnqueuesCalculatedAndStaleEvents(t 
 
 	snap, err := testStore.CreateCashPositionSnapshot(ctx, domain.CalculateCashPositionParams{
 		TenantID: tenantID, LegalEntityID: legalEntityID, ReportingCurrency: "USD",
-		RestrictedAmount: "0", ActorPrincipalID: "analyst-1", CorrelationID: "corr-outbox-cash-1",
+		ActorPrincipalID: "analyst-1", CorrelationID: "corr-outbox-cash-1",
 	}, domain.CashPositionCalculation{
 		BankBalance: "5000", AvailableCash: "5000", AsOfTimestamp: time.Now().UTC(),
 		AccountBreakdown: []domain.CashPositionAccountLine{{BankAccountID: "acct-outbox-1", AccountName: "Main", Balance: "5000", AsOfTimestamp: time.Now().UTC()}},

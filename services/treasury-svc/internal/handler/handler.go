@@ -89,6 +89,12 @@ type Store interface {
 	RecordBankAccountSensitiveRead(ctx context.Context, e domain.SensitiveReadEvidence) error
 	GetBankAccountAsOf(ctx context.Context, tenantID, bankAccountID string, asOf time.Time) (*domain.AccountHistoryEntry, error)
 
+	// TR-09 restricted cash — see internal/store/restriction_store.go.
+	ProposeRestriction(ctx context.Context, p domain.ProposeRestrictionParams) (*domain.RestrictionRequest, bool, error)
+	DecideRestriction(ctx context.Context, p domain.DecideRestrictionParams) (*domain.RestrictionRequest, error)
+	GetAccountRestrictions(ctx context.Context, tenantID, bankAccountID string, at time.Time) (*domain.AccountRestrictions, error)
+	GetEntityRestrictions(ctx context.Context, tenantID, legalEntityID, currencyCode string, at time.Time) (domain.EntityRestrictions, error)
+
 	// ZS-CONTROL-001 control populations — see internal/store/control_population.go.
 	QueryFXRateObservations(ctx context.Context, tenantID string, q domain.FXRateObservationsQuery) (*domain.ControlPopulationPage, error)
 	QueryBankAccountOwnership(ctx context.Context, tenantID string, q domain.BankAccountOwnershipQuery) (*domain.ControlPopulationPage, error)
@@ -288,6 +294,12 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		// GetConnectionAccountNumber), gated by the same narrow
 		// TOKEN_DETOKENIZE grant rather than any broader permission.
 		r.Get("/accounts/{accountID}/account-number", h.GetBankAccountNumber)
+
+		// TR-09 restricted cash — see internal/handler/tr09_restrictions_handler.go.
+		r.Post("/accounts/{accountID}/restriction-requests", h.ProposeRestriction)
+		r.Post("/accounts/{accountID}/restriction-requests/{requestID}/approve", h.ApproveRestriction)
+		r.Post("/accounts/{accountID}/restriction-requests/{requestID}/reject", h.RejectRestriction)
+		r.Get("/accounts/{accountID}/restrictions", h.GetAccountRestrictions)
 
 		// BNK-08 — see internal/handler/bnk08_handler.go.
 		r.Post("/cash-position/calculate", h.CalculateCashPosition)
@@ -618,7 +630,18 @@ func (h *Handler) GetEffectiveCash(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	effectiveCash, err := domain.NetDecimals(bankSum, apSum, payrollSum, taxSum)
+	// 3b. Restricted cash (TR-09, directive T12): the governed restrictions
+	// in force today on the same accounts. Fail closed: without them the
+	// figure would count restricted cash as available. Accounts with no
+	// approved attestation are listed and the figure is labelled partial.
+	restrictions, err := h.store.GetEntityRestrictions(r.Context(), tenantID, legalEntityID, currencyCode, time.Now())
+	if err != nil {
+		h.log.Error("effective cash: restricted cash unavailable", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "store_error", "restricted cash could not be read; effective cash cannot be computed reliably")
+		return
+	}
+
+	effectiveCash, err := domain.NetDecimals(bankSum, restrictions.RestrictedAmount, apSum, payrollSum, taxSum)
 	if err != nil {
 		h.log.Error("effective cash: exact decimal arithmetic failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "invalid_amount", err.Error())
@@ -657,6 +680,7 @@ func (h *Handler) GetEffectiveCash(w http.ResponseWriter, r *http.Request) {
 		LegalEntityID:            legalEntityID,
 		CurrencyCode:             currencyCode,
 		CurrentBankBalance:       bankSum,
+		RestrictedAmount:         restrictions.RestrictedAmount,
 		PendingAPCommitments:     apSum,
 		PayrollObligations:       payrollSum,
 		TaxLiabilities:           taxSum,
@@ -666,6 +690,9 @@ func (h *Handler) GetEffectiveCash(w http.ResponseWriter, r *http.Request) {
 		ThresholdDetails:         details,
 		Components:               components,
 		HasStaleComponent:        bankBalanceStale,
+
+		RestrictionsUnknown:        len(restrictions.UnknownAccounts) > 0,
+		UnknownRestrictionAccounts: restrictions.UnknownAccounts,
 	}
 
 	writeJSON(w, http.StatusOK, resp)

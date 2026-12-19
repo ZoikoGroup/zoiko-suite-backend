@@ -33,6 +33,14 @@
         }
       }
     },
+    "bank-account-restriction": {
+      "address": "zoikosuite.treasury.bank-account-restriction.v1",
+      "messages": {
+        "approved": {
+          "$ref": "#/components/messages/bank-account-restriction.approved"
+        }
+      }
+    },
     "cash-position": {
       "address": "zoikosuite.treasury.cash-position.v1",
       "messages": {
@@ -99,6 +107,18 @@
   },
   "components": {
     "messages": {
+      "bank-account-restriction.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.treasury.bank-account-restriction.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Bank Account Restriction: approved.",
+        "title": "bank-account-restriction approved",
+        "x-zoiko-event-type": "com.zoikosuite.treasury.bank-account-restriction.approved",
+        "x-zoiko-origin": "extension"
+      },
       "bank-account.closed": {
         "contentType": "application/json",
         "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -556,6 +576,19 @@
         }
       ],
       "summary": "Publish bank-account facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.bank-account-restriction": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/bank-account-restriction"
+      },
+      "description": "Producer(s): Treasury Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/bank-account-restriction/messages/approved"
+        }
+      ],
+      "summary": "Publish bank-account-restriction facts after the authoritative commit (transactional outbox)."
     },
     "publish.cash-position": {
       "action": "send",

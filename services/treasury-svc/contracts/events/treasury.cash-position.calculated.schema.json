@@ -1,5 +1,5 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.cash-position.calculated (treasury-svc, schema 1.0.0). OBSERVED contract inferred from 18 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.cash-position.calculated (treasury-svc, schema 1.1.0). OBSERVED contract inferred from 18 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it. 1.1.0 (TR-09, ZS-FIN-CTO-002 T12): adds restrictions_unknown; the snapshot's restricted amount is the governed restriction records, never a caller's figure.",
   "properties": {
     "has_stale_component": {
       "type": "boolean"
@@ -18,12 +18,17 @@
     },
     "tenant_id": {
       "type": "string"
+    },
+    "restrictions_unknown": {
+      "description": "True when an account in the position has no approved restriction attestation in force: the restricted amount may be short, the position is partial and is never published.",
+      "type": "boolean"
     }
   },
   "required": [
     "has_stale_component",
     "legal_entity_id",
     "reporting_currency",
+    "restrictions_unknown",
     "snapshot_id",
     "status",
     "tenant_id"

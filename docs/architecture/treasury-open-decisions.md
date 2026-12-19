@@ -424,7 +424,10 @@ recorded and approved by different people; `TREASURY_RESTRICTED_CASH_READ` regis
 for `fx.scenario.run`); without it the restricted line is withheld and only available cash is shown. Remove the caller-
 supplied figure once the records exist.
 
-Decision: ____________  Decided by: ____________  Date: ______
+Decision: answered by CTO directive ZS-FIN-CTO-002 T12 (2026-12-19, technical recommendation for Treasury, Controller
+and Security to ratify): BNK-01 restriction records with maker-checker, a required no-restriction attestation (missing is
+UNKNOWN), one canonical read permission, the caller's figure only as non-authoritative metadata. Built as TR-09 (treasury
+B37).
 
 ## T13: what a treasury transfer is, beyond its subject (TR-15b, added 2026-12-17)
 

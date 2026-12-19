@@ -105,6 +105,8 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusPreconditionFailed, "liquidity_uncertain", err.Error())
 	case errors.Is(err, domain.ErrCashSourceStale):
 		writeError(w, http.StatusPreconditionFailed, "cash_source_stale", err.Error())
+	case errors.Is(err, domain.ErrRestrictionsUnknown):
+		writeError(w, http.StatusPreconditionFailed, "restrictions_unknown", err.Error())
 	case errors.Is(err, domain.ErrTransferAwaitingSettlement):
 		writeError(w, http.StatusConflict, "transfer_awaiting_settlement", err.Error())
 	case errors.Is(err, domain.ErrPriorPaymentUnresolved):

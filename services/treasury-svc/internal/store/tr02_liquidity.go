@@ -60,7 +60,13 @@ func lockSourceAccountLiquidity(ctx context.Context, tx pgx.Tx, tenantID, source
 //   - ErrCashSourceStale (TR-03): the latest balance is
 //     domain.BankBalanceStalenessThreshold old or older, measured against
 //     the database clock at the moment of the check.
-//   - ErrInsufficientLiquidity: available < reserved + amount.
+//   - ErrRestrictionsUnknown (TR-09, directive T12): no approved
+//     restriction attestation is in force for the account, so what of its
+//     cash is restricted is not known. The account is ineligible.
+//   - ErrInsufficientLiquidity: available < reserved + restricted + amount,
+//     where restricted is the account's governed restrictions in force
+//     today that the bank does not already exclude (see
+//     accountsRestrictions).
 //   - ErrMinimumBalanceBreach: what would remain is below the legal
 //     entity's configured minimum for the currency.
 func checkTransferLiquidity(ctx context.Context, tx pgx.Tx, tenantID, sourceAccountID, currencyCode string, amount domain.Decimal, excludeTransferID string) error {
@@ -112,6 +118,14 @@ func checkTransferLiquidity(ctx context.Context, tx pgx.Tx, tenantID, sourceAcco
 		return err
 	}
 
+	restrictions, err := accountsRestrictions(ctx, tx, tenantID, []string{sourceAccountID}, now)
+	if err != nil {
+		return err
+	}
+	if len(restrictions.UnknownAccounts) > 0 {
+		return domain.ErrRestrictionsUnknown
+	}
+
 	var reserved domain.Decimal
 	if err := tx.QueryRow(ctx, `
 		SELECT COALESCE(SUM(amount), 0)::text FROM treasury_transfers
@@ -135,15 +149,16 @@ func checkTransferLiquidity(ctx context.Context, tx pgx.Tx, tenantID, sourceAcco
 		return err
 	}
 
-	remaining, err := domain.NetDecimals(available, reserved, amount)
+	remaining, err := domain.NetDecimals(available, reserved, restrictions.RestrictedAmount, amount)
 	if err != nil {
 		return err
 	}
 	if cmp, err := remaining.Cmp("0"); err != nil {
 		return err
 	} else if cmp < 0 {
-		return fmt.Errorf("%w: available %s, in flight %s, this transfer %s",
-			domain.ErrInsufficientLiquidity, available.MoneyText(), reserved.MoneyText(), amount.MoneyText())
+		return fmt.Errorf("%w: available %s, in flight %s, restricted %s, this transfer %s",
+			domain.ErrInsufficientLiquidity, available.MoneyText(), reserved.MoneyText(),
+			restrictions.RestrictedAmount.MoneyText(), amount.MoneyText())
 	}
 	if cmp, err := remaining.Cmp(minimum); err != nil {
 		return err

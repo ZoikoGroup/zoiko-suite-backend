@@ -31,6 +31,9 @@ func fundAccount(t *testing.T, ctx context.Context, tenantID, bankAccountID stri
 	}); err != nil {
 		t.Fatalf("fund account: %v", err)
 	}
+	// TR-09: an account's cash funds nothing until its restrictions are
+	// attested. These fixtures are not about restrictions: attest none.
+	attestAccount(t, tenantID, bankAccountID)
 }
 
 type tr02Fixture struct {

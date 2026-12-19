@@ -240,6 +240,11 @@ var registeredActionMigrations = []struct {
 	{"000073_register_bank_account_sensitive_read", "treasury-svc", map[string]string{
 		"BANK_ACCOUNT_SENSITIVE_READ": "HIGH",
 	}},
+	{"000074_register_treasury_restricted_cash", "treasury-svc", map[string]string{
+		"TREASURY_RESTRICTED_CASH_READ": "HIGH",
+		"TREASURY_RESTRICTION_MANAGE":   "STANDARD",
+		"TREASURY_RESTRICTION_APPROVE":  "HIGH",
+	}},
 	{"000070_register_legal_hold_approve", "retention-registry-svc", map[string]string{
 		"LEGAL_HOLD_APPROVE": "STANDARD",
 	}},

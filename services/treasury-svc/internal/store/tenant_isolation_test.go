@@ -121,6 +121,7 @@ func TestMain(m *testing.M) {
 		"000024_fx_exposure_single_entity_scope.up.sql",
 		"000025_bank_account_row_version.up.sql",
 		"000026_transfer_accounting_on_settlement.up.sql",
+		"000027_bank_account_restrictions.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
@@ -169,6 +170,9 @@ func cleanTables(t *testing.T) {
 		"ALTER TABLE treasury_transfers DISABLE TRIGGER trg_reject_terminal_transfer_mutation",
 		"ALTER TABLE cash_position_snapshots DISABLE TRIGGER trg_reject_cash_position_mutation",
 		"ALTER TABLE fx_exposure_snapshots DISABLE TRIGGER trg_reject_fx_exposure_snapshot_mutation",
+		"ALTER TABLE bank_account_restriction_requests DISABLE TRIGGER trg_guard_bank_account_restriction_request",
+		"DELETE FROM bank_account_restriction_requests",
+		"ALTER TABLE bank_account_restriction_requests ENABLE TRIGGER trg_guard_bank_account_restriction_request",
 		"DELETE FROM treasury_transfers; DELETE FROM cash_balances; DELETE FROM bank_account_identifier_tokens; DELETE FROM bank_account_ownership_evidence; DELETE FROM bank_account_history; DELETE FROM cash_position_snapshots; DELETE FROM fx_exposure_snapshots; DELETE FROM bank_accounts; DELETE FROM liquidity_thresholds;",
 		"ALTER TABLE bank_accounts ENABLE TRIGGER trg_reject_bank_account_mutation",
 		"ALTER TABLE bank_account_ownership_evidence ENABLE TRIGGER trg_reject_ownership_evidence_mutation",

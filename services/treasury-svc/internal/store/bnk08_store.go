@@ -20,7 +20,8 @@ const cashPositionColumns = `
 	bank_balance::text, restricted_amount::text, pending_ap_commitments::text, payroll_obligations::text, tax_liabilities::text, available_cash::text,
 	fx_rate_version, account_breakdown,
 	status, has_stale_component, published_by_principal_id, published_at, superseded_by,
-	calculated_by_principal_id, correlation_id, created_at`
+	calculated_by_principal_id, correlation_id, created_at,
+	restrictions_unknown, declared_restricted_amount::text`
 
 func scanCashPosition(row pgx.Row, s *domain.CashPositionSnapshot) error {
 	var breakdown []byte
@@ -29,6 +30,7 @@ func scanCashPosition(row pgx.Row, s *domain.CashPositionSnapshot) error {
 		&s.FXRateVersion, &breakdown,
 		&s.Status, &s.HasStaleComponent, &s.PublishedByPrincipalID, &s.PublishedAt, &s.SupersededBy,
 		&s.CalculatedByPrincipalID, &s.CorrelationID, &s.CreatedAt,
+		&s.RestrictionsUnknown, &s.DeclaredRestrictedAmount,
 	); err != nil {
 		return err
 	}
@@ -88,7 +90,7 @@ func (s *PgStore) RefreshCashPositionSnapshot(ctx context.Context, p domain.Refr
 // cashPositionStoreErr passes the BNK-08 sentinels through and wraps
 // anything else as a store failure.
 func cashPositionStoreErr(err error) error {
-	for _, sentinel := range []error{domain.ErrCashPositionSnapshotNotFound, domain.ErrInvalidCashPositionTransition, domain.ErrCashPositionScopeMismatch} {
+	for _, sentinel := range []error{domain.ErrCashPositionSnapshotNotFound, domain.ErrInvalidCashPositionTransition, domain.ErrCashPositionScopeMismatch, domain.ErrCashPositionRestrictionsUnknown} {
 		if errors.Is(err, sentinel) {
 			return sentinel
 		}
@@ -97,32 +99,56 @@ func cashPositionStoreErr(err error) error {
 }
 
 // insertCashPositionSnapshot inserts one CALCULATED snapshot and enqueues
-// its events inside tx.
+// its events inside tx. It is the one place a position is written, so it is
+// where the restricted amount is decided (TR-09, directive T12): the
+// governed restrictions in force at the position's as-of date over the
+// entity's active accounts in the currency, read in this transaction.
+// Whatever AvailableCash the caller computed is replaced by
+// BankBalance - Restricted - AP - Payroll - Tax.
 func (s *PgStore) insertCashPositionSnapshot(ctx context.Context, tx pgx.Tx, p domain.CalculateCashPositionParams, calc domain.CashPositionCalculation, breakdown []byte, snap *domain.CashPositionSnapshot) error {
+	at := calc.AsOfTimestamp
+	if at.IsZero() {
+		at = time.Now()
+	}
+	restrictions, err := entityRestrictions(ctx, tx, p.TenantID, p.LegalEntityID, p.ReportingCurrency, at)
+	if err != nil {
+		return err
+	}
+	available, err := domain.NetDecimals(calc.BankBalance.OrZero(), restrictions.RestrictedAmount, calc.PendingAPCommitments.OrZero(), calc.PayrollObligations.OrZero(), calc.TaxLiabilities.OrZero())
+	if err != nil {
+		return err
+	}
+	var declared any
+	if p.DeclaredRestrictedAmount != "" {
+		declared = string(p.DeclaredRestrictedAmount)
+	}
 	row := tx.QueryRow(ctx, `
 		INSERT INTO cash_position_snapshots (
 			snapshot_id, tenant_id, legal_entity_id, reporting_currency, as_of_timestamp,
 			bank_balance, restricted_amount, pending_ap_commitments, payroll_obligations, tax_liabilities, available_cash,
 			fx_rate_version, account_breakdown,
-			status, has_stale_component, calculated_by_principal_id, correlation_id
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'CALCULATED',$14,$15,$16)
+			status, has_stale_component, calculated_by_principal_id, correlation_id,
+			restrictions_unknown, declared_restricted_amount
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'CALCULATED',$14,$15,$16,$17,$18::numeric)
 		RETURNING `+cashPositionColumns,
 		uuid.New().String(), p.TenantID, p.LegalEntityID, p.ReportingCurrency, calc.AsOfTimestamp,
-		calc.BankBalance.OrZero(), p.RestrictedAmount.OrZero(), calc.PendingAPCommitments.OrZero(), calc.PayrollObligations.OrZero(), calc.TaxLiabilities.OrZero(), calc.AvailableCash.OrZero(),
+		calc.BankBalance.OrZero(), restrictions.RestrictedAmount, calc.PendingAPCommitments.OrZero(), calc.PayrollObligations.OrZero(), calc.TaxLiabilities.OrZero(), available,
 		calc.FXRateVersion, breakdown,
 		calc.HasStaleComponent, p.ActorPrincipalID, p.CorrelationID,
+		len(restrictions.UnknownAccounts) > 0, declared,
 	)
 	if err := scanCashPosition(row, snap); err != nil {
 		return err
 	}
 	// Enqueue cash_position.calculated event
 	if err := s.enqueueCashPositionEvent(ctx, tx, "calculated", "cash_position.calculated", p.TenantID, p.LegalEntityID, snap.SnapshotID, p.ActorPrincipalID, p.CorrelationID, map[string]any{
-		"snapshot_id":         snap.SnapshotID,
-		"tenant_id":           snap.TenantID,
-		"legal_entity_id":     snap.LegalEntityID,
-		"reporting_currency":  snap.ReportingCurrency,
-		"status":              snap.Status,
-		"has_stale_component": snap.HasStaleComponent,
+		"snapshot_id":          snap.SnapshotID,
+		"tenant_id":            snap.TenantID,
+		"legal_entity_id":      snap.LegalEntityID,
+		"reporting_currency":   snap.ReportingCurrency,
+		"status":               snap.Status,
+		"has_stale_component":  snap.HasStaleComponent,
+		"restrictions_unknown": snap.RestrictionsUnknown,
 	}); err != nil {
 		return err
 	}
@@ -248,6 +274,9 @@ func (s *PgStore) PublishCashPositionSnapshot(ctx context.Context, p domain.Publ
 	if existing.HasStaleComponent {
 		return nil, domain.ErrCashPositionStaleCannotPublish
 	}
+	if existing.RestrictionsUnknown {
+		return nil, domain.ErrCashPositionRestrictionsUnknown
+	}
 	var snap domain.CashPositionSnapshot
 	err = s.withRLS(ctx, p.TenantID, func(tx pgx.Tx) error {
 		return s.publishCashPositionTx(ctx, tx, p.TenantID, p.SnapshotID, p.ActorPrincipalID, &snap)
@@ -267,7 +296,7 @@ func (s *PgStore) PublishCashPositionSnapshot(ctx context.Context, p domain.Publ
 func (s *PgStore) publishCashPositionTx(ctx context.Context, tx pgx.Tx, tenantID, snapshotID, actorPrincipalID string, snap *domain.CashPositionSnapshot) error {
 	row := tx.QueryRow(ctx, `
 		UPDATE cash_position_snapshots SET status='PUBLISHED', published_by_principal_id=$3, published_at=now()
-		WHERE snapshot_id=$1 AND tenant_id=$2 AND status='CALCULATED'
+		WHERE snapshot_id=$1 AND tenant_id=$2 AND status='CALCULATED' AND NOT restrictions_unknown
 		RETURNING `+cashPositionColumns,
 		snapshotID, tenantID, actorPrincipalID)
 	if err := scanCashPosition(row, snap); err != nil {
@@ -297,13 +326,12 @@ func (s *PgStore) publishCashPositionTx(ctx context.Context, tx pgx.Tx, tenantID
 //     created_at": created_at is the transaction's start time, so a
 //     recompute that waited for the lock can be older than the one it
 //     follows, and the newest by created_at may already be superseded.
-//   - restricted_amount is the latest snapshot's, carried forward: the
-//     operator's last figure, not 0 (TR-19; BNK-08 negative path "Restricted
-//     cash counted as freely available"). With no prior snapshot it is 0,
-//     as a calculate request that sends none (A14). Available cash is
-//     recomputed from it here.
+//   - restricted_amount is the governed restrictions in force (TR-09,
+//     decided in insertCashPositionSnapshot), so nothing is carried forward
+//     from the prior snapshot any more.
 //   - The new snapshot supersedes the latest one when that is CALCULATED or
-//     PUBLISHED, and is published unless a component is stale or missing.
+//     PUBLISHED, and is published unless a component is stale or missing or
+//     an account's restrictions are unknown.
 func (s *PgStore) RecalculateCashPosition(ctx context.Context, p domain.CalculateCashPositionParams, calc domain.CashPositionCalculation) (*domain.CashPositionSnapshot, error) {
 	breakdown, err := json.Marshal(calc.AccountBreakdown)
 	if err != nil {
@@ -327,15 +355,6 @@ func (s *PgStore) RecalculateCashPosition(ctx context.Context, p domain.Calculat
 			}
 			hasPrior = false
 		}
-		p.RestrictedAmount = "0"
-		if hasPrior {
-			p.RestrictedAmount = prior.RestrictedAmount
-		}
-		available, err := domain.NetDecimals(calc.BankBalance, p.RestrictedAmount, calc.PendingAPCommitments, calc.PayrollObligations, calc.TaxLiabilities)
-		if err != nil {
-			return err
-		}
-		calc.AvailableCash = available
 		if err := s.insertCashPositionSnapshot(ctx, tx, p, calc, breakdown, &snap); err != nil {
 			return err
 		}
@@ -344,7 +363,7 @@ func (s *PgStore) RecalculateCashPosition(ctx context.Context, p domain.Calculat
 				return err
 			}
 		}
-		if snap.HasStaleComponent {
+		if snap.HasStaleComponent || snap.RestrictionsUnknown {
 			return nil
 		}
 		return s.publishCashPositionTx(ctx, tx, p.TenantID, snap.SnapshotID, p.ActorPrincipalID, &snap)
