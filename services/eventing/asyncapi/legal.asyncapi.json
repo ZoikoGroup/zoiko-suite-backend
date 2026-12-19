@@ -669,11 +669,17 @@
     "obligation-dispute": {
       "address": "zoikosuite.legal.obligation-dispute.v1",
       "messages": {
+        "deadline-overridden": {
+          "$ref": "#/components/messages/obligation-dispute.deadline-overridden"
+        },
         "escalated": {
           "$ref": "#/components/messages/obligation-dispute.escalated"
         },
         "raised": {
           "$ref": "#/components/messages/obligation-dispute.raised"
+        },
+        "reconciled": {
+          "$ref": "#/components/messages/obligation-dispute.reconciled"
         },
         "resolved": {
           "$ref": "#/components/messages/obligation-dispute.resolved"
@@ -749,6 +755,15 @@
       "messages": {
         "attached": {
           "$ref": "#/components/messages/register-evidence.attached"
+        },
+        "restricted": {
+          "$ref": "#/components/messages/register-evidence.restricted"
+        },
+        "superseded": {
+          "$ref": "#/components/messages/register-evidence.superseded"
+        },
+        "supersession-proposed": {
+          "$ref": "#/components/messages/register-evidence.supersession-proposed"
         }
       }
     },
@@ -769,8 +784,17 @@
         "rejected": {
           "$ref": "#/components/messages/share-filing.rejected"
         },
+        "resolved": {
+          "$ref": "#/components/messages/share-filing.resolved"
+        },
+        "reviewed": {
+          "$ref": "#/components/messages/share-filing.reviewed"
+        },
         "submitted": {
           "$ref": "#/components/messages/share-filing.submitted"
+        },
+        "transport-received": {
+          "$ref": "#/components/messages/share-filing.transport-received"
         }
       }
     },
@@ -3030,6 +3054,18 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation-definition.revised",
         "x-zoiko-origin": "extension"
       },
+      "obligation-dispute.deadline-overridden": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-dispute.deadline-overridden",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Dispute: deadline-overridden.",
+        "title": "obligation-dispute deadline-overridden",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.deadline-overridden",
+        "x-zoiko-origin": "extension"
+      },
       "obligation-dispute.escalated": {
         "contentType": "application/json",
         "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -3052,6 +3088,18 @@
         "summary": "Obligation Dispute: raised.",
         "title": "obligation-dispute raised",
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.raised",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-dispute.reconciled": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-dispute.reconciled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Dispute: reconciled.",
+        "title": "obligation-dispute reconciled",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.reconciled",
         "x-zoiko-origin": "extension"
       },
       "obligation-dispute.resolved": {
@@ -3378,6 +3426,42 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.register-evidence.attached",
         "x-zoiko-origin": "extension"
       },
+      "register-evidence.restricted": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.register-evidence.restricted",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Register Evidence: restricted.",
+        "title": "register-evidence restricted",
+        "x-zoiko-event-type": "com.zoikosuite.legal.register-evidence.restricted",
+        "x-zoiko-origin": "extension"
+      },
+      "register-evidence.superseded": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.register-evidence.superseded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Register Evidence: superseded.",
+        "title": "register-evidence superseded",
+        "x-zoiko-event-type": "com.zoikosuite.legal.register-evidence.superseded",
+        "x-zoiko-origin": "extension"
+      },
+      "register-evidence.supersession-proposed": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.register-evidence.supersession-proposed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Register Evidence: supersession-proposed.",
+        "title": "register-evidence supersession-proposed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.register-evidence.supersession-proposed",
+        "x-zoiko-origin": "extension"
+      },
       "share-class.created": {
         "contentType": "application/json",
         "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -3414,6 +3498,30 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.share-filing.rejected",
         "x-zoiko-origin": "extension"
       },
+      "share-filing.resolved": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.share-filing.resolved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Share Filing: resolved.",
+        "title": "share-filing resolved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.share-filing.resolved",
+        "x-zoiko-origin": "extension"
+      },
+      "share-filing.reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.share-filing.reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Share Filing: reviewed.",
+        "title": "share-filing reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.share-filing.reviewed",
+        "x-zoiko-origin": "extension"
+      },
       "share-filing.submitted": {
         "contentType": "application/json",
         "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -3424,6 +3532,18 @@
         "summary": "Share Filing: submitted.",
         "title": "share-filing submitted",
         "x-zoiko-event-type": "com.zoikosuite.legal.share-filing.submitted",
+        "x-zoiko-origin": "extension"
+      },
+      "share-filing.transport-received": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.share-filing.transport-received",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Share Filing: transport-received.",
+        "title": "share-filing transport-received",
+        "x-zoiko-event-type": "com.zoikosuite.legal.share-filing.transport-received",
         "x-zoiko-origin": "extension"
       },
       "share-transaction.approved": {
@@ -4663,10 +4783,16 @@
       "description": "Producer(s): Obligation Tracking Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
       "messages": [
         {
+          "$ref": "#/channels/obligation-dispute/messages/deadline-overridden"
+        },
+        {
           "$ref": "#/channels/obligation-dispute/messages/escalated"
         },
         {
           "$ref": "#/channels/obligation-dispute/messages/raised"
+        },
+        {
+          "$ref": "#/channels/obligation-dispute/messages/reconciled"
         },
         {
           "$ref": "#/channels/obligation-dispute/messages/resolved"
@@ -4772,6 +4898,15 @@
       "messages": [
         {
           "$ref": "#/channels/register-evidence/messages/attached"
+        },
+        {
+          "$ref": "#/channels/register-evidence/messages/restricted"
+        },
+        {
+          "$ref": "#/channels/register-evidence/messages/superseded"
+        },
+        {
+          "$ref": "#/channels/register-evidence/messages/supersession-proposed"
         }
       ],
       "summary": "Publish register-evidence facts after the authoritative commit (transactional outbox)."
@@ -4803,7 +4938,16 @@
           "$ref": "#/channels/share-filing/messages/rejected"
         },
         {
+          "$ref": "#/channels/share-filing/messages/resolved"
+        },
+        {
+          "$ref": "#/channels/share-filing/messages/reviewed"
+        },
+        {
           "$ref": "#/channels/share-filing/messages/submitted"
+        },
+        {
+          "$ref": "#/channels/share-filing/messages/transport-received"
         }
       ],
       "summary": "Publish share-filing facts after the authoritative commit (transactional outbox)."
