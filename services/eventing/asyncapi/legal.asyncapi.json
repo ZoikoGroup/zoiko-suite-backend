@@ -412,6 +412,22 @@
         }
       }
     },
+    "licence-deadline-action": {
+      "address": "zoikosuite.legal.licence-deadline-action.v1",
+      "messages": {
+        "required": {
+          "$ref": "#/components/messages/licence-deadline-action.required"
+        }
+      }
+    },
+    "licence-deadline-evaluation": {
+      "address": "zoikosuite.legal.licence-deadline-evaluation.v1",
+      "messages": {
+        "recorded": {
+          "$ref": "#/components/messages/licence-deadline-evaluation.recorded"
+        }
+      }
+    },
     "licence-evaluation": {
       "address": "zoikosuite.legal.licence-evaluation.v1",
       "messages": {
@@ -2320,6 +2336,30 @@
         "summary": "IP registration: territory-status-recorded.",
         "title": "ip-registration territory-status-recorded",
         "x-zoiko-event-type": "com.zoikosuite.legal.ip-registration.territory-status-recorded",
+        "x-zoiko-origin": "extension"
+      },
+      "licence-deadline-action.required": {
+        "contentType": "application/json",
+        "description": "Producer: Obligations Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.licence-deadline-action.required",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Licence Deadline Action: required.",
+        "title": "licence-deadline-action required",
+        "x-zoiko-event-type": "com.zoikosuite.legal.licence-deadline-action.required",
+        "x-zoiko-origin": "extension"
+      },
+      "licence-deadline-evaluation.recorded": {
+        "contentType": "application/json",
+        "description": "Producer: Obligations Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.licence-deadline-evaluation.recorded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Licence Deadline Evaluation: recorded.",
+        "title": "licence-deadline-evaluation recorded",
+        "x-zoiko-event-type": "com.zoikosuite.legal.licence-deadline-evaluation.recorded",
         "x-zoiko-origin": "extension"
       },
       "licence-evaluation.recorded": {
@@ -4485,6 +4525,32 @@
         }
       ],
       "summary": "Publish ip-registration facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.licence-deadline-action": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/licence-deadline-action"
+      },
+      "description": "Producer(s): Obligations Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/licence-deadline-action/messages/required"
+        }
+      ],
+      "summary": "Publish licence-deadline-action facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.licence-deadline-evaluation": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/licence-deadline-evaluation"
+      },
+      "description": "Producer(s): Obligations Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/licence-deadline-evaluation/messages/recorded"
+        }
+      ],
+      "summary": "Publish licence-deadline-evaluation facts after the authoritative commit (transactional outbox)."
     },
     "publish.licence-evaluation": {
       "action": "send",
