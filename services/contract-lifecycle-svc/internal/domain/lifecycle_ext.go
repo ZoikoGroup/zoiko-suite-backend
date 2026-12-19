@@ -248,7 +248,7 @@ type ReviewKind string
 
 func (k ReviewKind) Valid() bool {
 	switch k {
-	case "COMMERCIAL", "FINANCE", "TAX", "SECURITY", "PRIVACY", "PROCUREMENT":
+	case "COMMERCIAL", "FINANCE", "TAX", "SECURITY", "PRIVACY", "PROCUREMENT", "JURISDICTION":
 		return true
 	}
 	return false
@@ -275,7 +275,7 @@ func (r *CreateReviewPolicyRequest) Validate() error {
 	r.ReviewKind = strings.ToUpper(strings.TrimSpace(r.ReviewKind))
 	r.ContractType = strings.ToUpper(strings.TrimSpace(r.ContractType))
 	if !ReviewKind(r.ReviewKind).Valid() {
-		return InvalidFact("review_kind must be one of COMMERCIAL, FINANCE, TAX, SECURITY, PRIVACY, PROCUREMENT")
+		return InvalidFact("review_kind must be one of COMMERCIAL, FINANCE, TAX, SECURITY, PRIVACY, PROCUREMENT, JURISDICTION")
 	}
 	if r.MinValue != nil && *r.MinValue < 0 {
 		return InvalidFact("min_value cannot be negative")
@@ -304,7 +304,7 @@ type RequestReviewRequest struct {
 func (r *RequestReviewRequest) Validate() error {
 	r.ReviewKind = strings.ToUpper(strings.TrimSpace(r.ReviewKind))
 	if !ReviewKind(r.ReviewKind).Valid() {
-		return InvalidFact("review_kind must be one of COMMERCIAL, FINANCE, TAX, SECURITY, PRIVACY, PROCUREMENT")
+		return InvalidFact("review_kind must be one of COMMERCIAL, FINANCE, TAX, SECURITY, PRIVACY, PROCUREMENT, JURISDICTION")
 	}
 	return nil
 }

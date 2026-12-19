@@ -34,6 +34,29 @@ info:
     This is not the contract's `version` (the clause/content version) and not the variation's
     `expected_contract_version`.
 
+    Mandatory expected version (switch): with the service setting `REQUIRE_EXPECTED_VERSION=true` (default OFF, so
+    existing clients keep working until they send it) every state-changing route that carries the ExpectedVersion
+    header parameter refuses a request that states no version with **428** `expected_version_required` (never a
+    silent bypass). A stale version stays 409 `version_conflict`; a malformed one stays 400
+    `invalid_expected_version`. Explicitly append-only commands (raising a deviation, proposing a variation, adding
+    a party, ...) carry no precondition and are exempt.
+
+    Jurisdiction tolerance and gate (CTO directive Q9): a malformed jurisdiction identifier (`jurisdiction`,
+    `forum_jurisdiction`, `incorporation_jurisdiction`, `performance_location`, `regulatory_regimes`) is **422**
+    (`invalid_jurisdiction`, `invalid_forum_jurisdiction`, ...). A well-formed geography for which no certified
+    rule pack / law-form-applicability review exists is accepted for DRAFT and IMPORT, reported
+    `jurisdiction_review: NOT_CHECKED` with a `jurisdiction_warning`, and never presented as checked. Governing law
+    (`jurisdiction`), forum, incorporation jurisdiction, performance location and regulatory regimes are separate
+    fields; an explicitly unresolved raw reference is `jurisdiction_unresolved_ref`. Until a `JURISDICTION` review
+    is approved by someone other than its requester (`CERTIFIED`): approval (where a tenant review policy requires
+    a JURISDICTION review) is 422 `jurisdiction_review_required`; sending for signature and recording execution
+    are 422 `jurisdiction_not_certified`; regulatory submissions and legal-deadline certification must ask
+    `GET /v1/contracts/{id}/jurisdiction-gate`. An externally executed instrument imported with
+    `imported_executed_instrument` is `provenance: IMPORTED_UNVERIFIED` historical evidence and is 422
+    `unverified_import_not_activatable` for every protected action. If jurisdiction-rules-svc is configured but
+    unreachable, only a PROTECTED action fails: 503 `jurisdiction_rules_unavailable`. Contracts that predate
+    migration 000028 read `jurisdiction_review: NOT_CHECKED`, `jurisdiction_gate: LEGACY` and keep working.
+
     Marker values: where the service has not verified or cannot reach a dependency it says so with a documented
     string instead of guessing: `NOT_CHECKED` (jurisdiction, clause, priority-period, class-scheme, ownership
     and office-register checks), `UNVERIFIED` (executed-artifact `integrity`: the hash is caller-supplied and
@@ -193,6 +216,36 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/ConflictOrVersion'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/jurisdiction-gate:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contracts]
+      operationId: getContractJurisdictionGate
+      summary: Whether jurisdiction blocks a protected action (also asked by services that own regulatory submissions and legal-deadline certification)
+      x-required-action: none
+      parameters:
+        - {name: action, in: query, required: true, schema: {type: string, enum: [APPROVE, SEND_FOR_SIGNATURE, EXECUTE, REGULATORY_SUBMISSION, LEGAL_DEADLINE_CERTIFICATION]}}
+      responses:
+        '200':
+          description: "allowed true/false; when false, a stable code (jurisdiction_review_required, jurisdiction_not_certified, unverified_import_not_activatable) and a reason"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  contract_id: {type: string}
+                  action: {type: string}
+                  allowed: {type: boolean}
+                  code: {type: string}
+                  reason: {type: string}
+                  jurisdiction_review: {type: string, enum: [NOT_CHECKED, CERTIFIED]}
+                  jurisdiction_gate: {type: string, enum: [ENFORCED, LEGACY]}
+                  provenance: {type: string, enum: [NATIVE, IMPORTED_UNVERIFIED]}
+                  jurisdiction_warning: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {description: "jurisdiction_rules_unavailable: the rules dependency is configured but did not answer", content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
   /v1/contracts/{id}/versions:
     parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
     get:
@@ -256,6 +309,8 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {description: "Blocked by the jurisdiction gate: jurisdiction_review_required (approval, where policy requires a JURISDICTION review), jurisdiction_not_certified, or unverified_import_not_activatable", content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '428': {description: "expected_version_required: REQUIRE_EXPECTED_VERSION is on and no expected_version / X-Expected-Version was sent", content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '501': {description: 'sealing_unavailable: the lifecycle extension is not wired, so a document digest cannot be sealed', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '503': {$ref: '#/components/responses/Unavailable'}
   /v1/contracts/{id}/send-for-signature:
@@ -274,6 +329,8 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {description: "Blocked by the jurisdiction gate: jurisdiction_review_required (approval, where policy requires a JURISDICTION review), jurisdiction_not_certified, or unverified_import_not_activatable", content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '428': {description: "expected_version_required: REQUIRE_EXPECTED_VERSION is on and no expected_version / X-Expected-Version was sent", content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '503': {$ref: '#/components/responses/Unavailable'}
   /v1/contracts/{id}/record-execution:
     parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
@@ -2500,7 +2557,7 @@ components:
     PrincipalID: {name: X-Principal-Id, in: header, required: true, description: Authenticated principal; absent => 401. The actor of every write, schema: {type: string}}
     IdempotencyKey: {name: Idempotency-Key, in: header, required: true, description: Required on writes; a retry with the same key and body replays the first answer, schema: {type: string}}
     LegalEntityHeader: {name: X-Legal-Entity-Id, in: header, required: true, description: Required on writes by the platform input envelope, schema: {type: string}}
-    ExpectedVersionHeader: {name: X-Expected-Version, in: header, required: false, description: 'Optional optimistic-concurrency precondition: the row_version the caller read (integer >= 1). The same value may be sent as expected_version in the JSON body; if both are sent they must agree. Mismatch => 409 version_conflict; malformed => 400 invalid_expected_version', schema: {$ref: '#/components/schemas/ExpectedVersion'}}
+    ExpectedVersionHeader: {name: X-Expected-Version, in: header, required: false, description: 'Optional optimistic-concurrency precondition: the row_version the caller read (integer >= 1). The same value may be sent as expected_version in the JSON body; if both are sent they must agree. Mismatch => 409 version_conflict; malformed => 400 invalid_expected_version; missing while REQUIRE_EXPECTED_VERSION=true => 428 expected_version_required', schema: {$ref: '#/components/schemas/ExpectedVersion'}}
     ContractID: {name: id, in: path, required: true, schema: {type: string}}
     DeviationID: {name: deviation_id, in: path, required: true, schema: {type: string}}
     VariationID: {name: variation_id, in: path, required: true, schema: {type: string}}
@@ -2765,6 +2822,18 @@ components:
         document_hash: {type: [string, 'null'], description: sha-256 hex sealed at approval}
         auto_renew: {type: boolean}
         renewal_notice_days: {type: [integer, 'null']}
+        jurisdiction_review: {type: string, enum: [NOT_CHECKED, CERTIFIED], description: "CERTIFIED only while a JURISDICTION review of the current version is approved; legacy contracts read NOT_CHECKED"}
+        jurisdiction_gate: {type: string, enum: [ENFORCED, LEGACY]}
+        jurisdiction_warning: {type: string, description: Present whenever the contract is not certified (or is an unverified import); never persisted}
+        provenance: {type: string, enum: [NATIVE, IMPORTED_UNVERIFIED]}
+        import_source_reference: {type: string}
+        forum_jurisdiction: {type: string}
+        incorporation_jurisdiction: {type: string}
+        performance_location: {type: string}
+        regulatory_regimes: {type: array, items: {type: string}}
+        jurisdiction_unresolved_ref: {type: string}
+        jurisdiction_certified_by: {type: [string, 'null']}
+        jurisdiction_certified_at: {type: [string, 'null'], format: date-time}
         created_by: {type: string}
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
@@ -2845,7 +2914,14 @@ components:
         currency: {type: string}
         total_value: {type: number}
         created_by: {type: string, description: Must equal the authenticated principal when present}
-        jurisdiction: {type: string, description: A jurisdiction code; normalised, 400 invalid_jurisdiction when malformed}
+        jurisdiction: {type: string, description: "Governing-law code; normalised, 422 invalid_jurisdiction when malformed. A well-formed code with no certified rule pack is accepted and reported NOT_CHECKED with a warning"}
+        forum_jurisdiction: {type: string, description: "Forum (separate from governing law); 422 invalid_forum_jurisdiction when malformed"}
+        incorporation_jurisdiction: {type: string, description: "422 invalid_incorporation_jurisdiction when malformed"}
+        performance_location: {type: string, description: "422 invalid_performance_location when malformed"}
+        regulatory_regimes: {type: array, items: {type: string}, description: "Applicable regulatory regimes (e.g. GDPR); at most 20; 422 invalid_regulatory_regime when malformed"}
+        jurisdiction_unresolved_ref: {type: string, maxLength: 200, description: "Explicitly unresolved raw jurisdiction reference; not allowed together with jurisdiction (422 jurisdiction_conflict)"}
+        imported_executed_instrument: {type: boolean, description: "Record a pre-existing, externally executed instrument as UNVERIFIED historical evidence; never activated as verified"}
+        import_source_reference: {type: string, description: "Required with imported_executed_instrument (422 import_source_reference_required)"}
         template_id: {type: string}
         auto_renew: {type: boolean}
         renewal_notice_days: {type: [integer, 'null'], description: 400 invalid_renewal_notice_days when out of range}
@@ -2864,6 +2940,11 @@ components:
         template_id: {type: string}
         auto_renew: {type: boolean}
         renewal_notice_days: {type: [integer, 'null']}
+        forum_jurisdiction: {type: string}
+        incorporation_jurisdiction: {type: string}
+        performance_location: {type: string}
+        regulatory_regimes: {type: array, items: {type: string}, description: Replaces the list}
+        jurisdiction_unresolved_ref: {type: string, maxLength: 200}
         expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
     ApproveContractRequest:
       type: object

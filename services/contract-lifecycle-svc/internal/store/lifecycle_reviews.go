@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -107,6 +108,17 @@ func (s *PgStore) DecideReview(ctx context.Context, contractID, reviewID string,
 		r.Decision, a.ActorID, r.Note, reviewID, contractID, c.TenantID))
 	if err != nil {
 		return nil, err
+	}
+	// An approved JURISDICTION review of the contract's current version is what certifies its jurisdiction. A review
+	// of an older version certifies nothing.
+	if rv.ReviewKind == "JURISDICTION" && rv.Status == "APPROVED" && rv.ContractVersion == c.Version {
+		at := time.Now().UTC()
+		if rv.DecidedAt != nil {
+			at = *rv.DecidedAt
+		}
+		if err := certifyProfileTx(ctx, tx, c, rv.ReviewID, a.ActorID, at); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.emitFact(ctx, tx, "contract.review_decided", c, a, rv); err != nil {
 		return nil, err

@@ -138,6 +138,10 @@ type Contract struct {
 	DocumentHash      *string `json:"document_hash,omitempty"`
 	AutoRenew         bool    `json:"auto_renew"`
 	RenewalNoticeDays *int    `json:"renewal_notice_days,omitempty"`
+	// JurisdictionProfile: forum, incorporation jurisdiction, performance location, regulatory regimes and the
+	// jurisdiction review state, each its own field. Not columns of contracts (contract_jurisdiction_profiles);
+	// the governing law stays Jurisdiction above. Filled on create/get/update responses.
+	JurisdictionProfile
 	CreatedBy         string  `json:"created_by"`
 	CreatedAt            time.Time  `json:"created_at"`
 	UpdatedAt            time.Time  `json:"updated_at"`
@@ -182,6 +186,17 @@ type CreateContractRequest struct {
 	TemplateID        string `json:"template_id,omitempty"`
 	AutoRenew         bool   `json:"auto_renew,omitempty"`
 	RenewalNoticeDays *int   `json:"renewal_notice_days,omitempty"`
+	// Separate jurisdiction facts (all optional; invalid shape -> 422). JurisdictionUnresolvedRef is an explicitly
+	// unresolved raw reference, only allowed when no governing-law jurisdiction is given.
+	ForumJurisdiction         string   `json:"forum_jurisdiction,omitempty"`
+	IncorporationJurisdiction string   `json:"incorporation_jurisdiction,omitempty"`
+	PerformanceLocation       string   `json:"performance_location,omitempty"`
+	RegulatoryRegimes         []string `json:"regulatory_regimes,omitempty"`
+	JurisdictionUnresolvedRef string   `json:"jurisdiction_unresolved_ref,omitempty"`
+	// ImportedExecutedInstrument records a pre-existing, externally executed instrument as UNVERIFIED historical
+	// evidence; ImportSourceReference (required with it) says where it came from.
+	ImportedExecutedInstrument bool   `json:"imported_executed_instrument,omitempty"`
+	ImportSourceReference      string `json:"import_source_reference,omitempty"`
 }
 
 type UpdateContractRequest struct {
@@ -198,6 +213,11 @@ type UpdateContractRequest struct {
 	TemplateID        string `json:"template_id,omitempty"`
 	AutoRenew         *bool  `json:"auto_renew,omitempty"`
 	RenewalNoticeDays *int   `json:"renewal_notice_days,omitempty"`
+	ForumJurisdiction         string    `json:"forum_jurisdiction,omitempty"`
+	IncorporationJurisdiction string    `json:"incorporation_jurisdiction,omitempty"`
+	PerformanceLocation       string    `json:"performance_location,omitempty"`
+	RegulatoryRegimes         *[]string `json:"regulatory_regimes,omitempty"`
+	JurisdictionUnresolvedRef string    `json:"jurisdiction_unresolved_ref,omitempty"`
 }
 
 type SubmitReviewRequest struct {

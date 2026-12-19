@@ -105,3 +105,31 @@ func (c *Client) Check(ctx context.Context, tenantID, principalID, code string) 
 	}
 	return NotChecked
 }
+
+// Prober tells whether the rules dependency can answer at all, which a Checker's NOT_CHECKED cannot (it folds
+// "unreachable" and "no usable answer" together).
+type Prober interface {
+	// Reachable is false only when jurisdiction-rules-svc did not respond or answered 5xx.
+	Reachable(ctx context.Context, tenantID, principalID, code string) bool
+}
+
+// Reachable resolves code and reports whether the service answered (any non-5xx response is "reachable", whatever it
+// said about the code). A nil Client is not configured, which is not a failing dependency: it reports true.
+func (c *Client) Reachable(ctx context.Context, tenantID, principalID, code string) bool {
+	if c == nil {
+		return true
+	}
+	u := c.baseURL + "/v1/jurisdiction-resolutions?code=" + url.QueryEscape(code)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("X-Tenant-Id", tenantID)
+	req.Header.Set("X-Principal-Id", principalID)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode < 500
+}

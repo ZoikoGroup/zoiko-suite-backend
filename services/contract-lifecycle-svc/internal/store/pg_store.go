@@ -237,6 +237,9 @@ func (s *PgStore) CreateContract(ctx context.Context, c *domain.Contract, a Audi
 	if err != nil {
 		return fmt.Errorf("insert contract: %w", err)
 	}
+	if err := insertProfileTx(ctx, tx, c); err != nil {
+		return fmt.Errorf("insert jurisdiction profile: %w", err)
+	}
 
 	if err := s.snapshotVersion(ctx, tx, c, "Initial draft"); err != nil {
 		return fmt.Errorf("snapshot version: %w", err)
@@ -430,6 +433,9 @@ func (s *PgStore) UpdateContract(ctx context.Context, c *domain.Contract, change
 	if err != nil {
 		return fmt.Errorf("update contract: %w", err)
 	}
+	if err := updateProfileTx(ctx, tx, c); err != nil {
+		return fmt.Errorf("update jurisdiction profile: %w", err)
+	}
 
 	if err := s.snapshotVersion(ctx, tx, c, changeSummary); err != nil {
 		return fmt.Errorf("snapshot version: %w", err)
@@ -566,6 +572,9 @@ func (s *PgStore) ApproveContractSealed(ctx context.Context, id, governanceDecis
 	if c.SubmittedBy != nil && *c.SubmittedBy == approvedBy {
 		return nil, domain.ErrSelfApprovalNotAllowed
 	}
+	if err := jurisdictionGateTx(ctx, tx, c, domain.ActionApprove); err != nil {
+		return nil, err
+	}
 	if out, err := outstandingReviews(ctx, tx, c); err != nil {
 		return nil, err
 	} else if len(out) > 0 {
@@ -634,6 +643,9 @@ func (s *PgStore) SendForSignature(ctx context.Context, id string, a Audit) (*do
 	if c.Status != domain.ContractStatusApproved {
 		return nil, domain.ErrWrongLifecycleStatus
 	}
+	if err := jurisdictionGateTx(ctx, tx, c, domain.ActionSendForSignature); err != nil {
+		return nil, err
+	}
 
 	now := time.Now().UTC()
 	c.SignatureStatus = domain.SignatureStatusSent
@@ -690,6 +702,9 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 	}
 	if c.SignatureStatus != domain.SignatureStatusSent && c.SignatureStatus != domain.SignatureStatusPartiallySigned {
 		return nil, domain.ErrSignatureNotSent
+	}
+	if err := jurisdictionGateTx(ctx, tx, c, domain.ActionExecute); err != nil {
+		return nil, err
 	}
 	// The execution gate's deviation check, repeated here under the contract row
 	// lock. The handler checks it too, to tell the caller why; this is the check

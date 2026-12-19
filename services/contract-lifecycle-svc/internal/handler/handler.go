@@ -82,6 +82,8 @@ type Handler struct {
 	manifestRequiredMatter   bool
 	// refs verify template_id, document_vault_id and jurisdiction against the services that own them.
 	refs *referenceVerifiers
+	// jprofiles reads contract jurisdiction profiles (separate jurisdiction fields and review state); nil means none.
+	jprofiles store.JurisdictionProfileStore
 }
 
 // New creates a new Handler. Events are not published from here: each store
@@ -99,6 +101,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/summary", h.ContractSummary)
 		r.Get("/commercial", h.ListCommercial)
 		r.Get("/{id}", h.GetContract)
+		r.Get("/{id}/jurisdiction-gate", h.JurisdictionGate)
 		r.Put("/{id}", withExpectedVersion(h.UpdateContract))
 		r.Post("/{id}/submit-review", withExpectedVersion(h.SubmitReview))
 		r.Post("/{id}/approve", withExpectedVersion(h.ApproveContract))
@@ -148,10 +151,14 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 
 	jurisdiction, err := domain.NormalizeJurisdiction(req.Jurisdiction)
 	if err != nil {
-		writeCoded(w, http.StatusBadRequest, "invalid_jurisdiction", err.Error())
+		writeCoded(w, http.StatusUnprocessableEntity, "invalid_jurisdiction", err.Error())
 		return
 	}
 	req.Jurisdiction = jurisdiction
+	profile, perr := profileFromCreate(&req)
+	if writeJurisdictionFieldErr(w, perr) {
+		return
+	}
 	if err := domain.ValidateRenewalNotice(req.RenewalNoticeDays); err != nil {
 		writeCoded(w, http.StatusBadRequest, "invalid_renewal_notice_days", err.Error())
 		return
@@ -197,6 +204,7 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 		TemplateID:        req.TemplateID,
 		AutoRenew:         req.AutoRenew,
 		RenewalNoticeDays: req.RenewalNoticeDays,
+		JurisdictionProfile: profile,
 	}
 
 	if err := h.store.CreateContract(r.Context(), c, auditOf(r, principalID)); err != nil {
@@ -204,6 +212,7 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.recordReferenceChecks(r.Context(), c, refChecks, auditOf(r, principalID))
+	c.JurisdictionProfile.WithWarning(c.Jurisdiction)
 
 	writeJSON(w, http.StatusCreated, c)
 }
@@ -219,6 +228,7 @@ func (h *Handler) GetContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.attachReferenceChecks(r.Context(), c)
+	h.attachJurisdiction(r.Context(), c)
 	writeJSON(w, http.StatusOK, c)
 }
 
@@ -276,7 +286,7 @@ func (h *Handler) UpdateContract(w http.ResponseWriter, r *http.Request) {
 	if req.Jurisdiction != "" {
 		j, err := domain.NormalizeJurisdiction(req.Jurisdiction)
 		if err != nil {
-			writeCoded(w, http.StatusBadRequest, "invalid_jurisdiction", err.Error())
+			writeCoded(w, http.StatusUnprocessableEntity, "invalid_jurisdiction", err.Error())
 			return
 		}
 		existing.Jurisdiction = j
@@ -300,11 +310,19 @@ func (h *Handler) UpdateContract(w http.ResponseWriter, r *http.Request) {
 	if refuseMismatch(w, refChecks) {
 		return
 	}
+	if h.jprofiles != nil {
+		profile, perr := patchProfile(h.profileOf(r.Context(), existing.ContractID), &req, existing.Jurisdiction)
+		if writeJurisdictionFieldErr(w, perr) {
+			return
+		}
+		existing.JurisdictionProfile = profile
+	}
 	if err := h.store.UpdateContract(r.Context(), existing, req.ChangeSummary, auditOf(r, principalID)); err != nil {
 		h.writeLifecycleErr(w, "failed to update contract", err)
 		return
 	}
 	h.recordReferenceChecks(r.Context(), existing, refChecks, auditOf(r, principalID))
+	h.attachJurisdiction(r.Context(), existing)
 
 	writeJSON(w, http.StatusOK, existing)
 }
@@ -375,6 +393,9 @@ func (h *Handler) ApproveContract(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
 		return
 	}
+	if h.rulesDependencyDown(w, r, existing, principalID) {
+		return
+	}
 
 	// A contract must not go APPROVED on reviewer say-so alone — verify the
 	// governance decision the caller cites was actually GRANTED for this
@@ -431,6 +452,9 @@ func (h *Handler) SendForSignature(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	if h.rulesDependencyDown(w, r, existing, principalID) {
+		return
+	}
 
 	c, err := h.store.SendForSignature(r.Context(), id, auditOf(r, principalID))
 	if err != nil {
@@ -481,6 +505,9 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionContractRecordExec); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	if h.rulesDependencyDown(w, r, existing, principalID) {
 		return
 	}
 
@@ -700,6 +727,9 @@ func (h *Handler) writeAuthzErr(w http.ResponseWriter, err error) {
 // it deserves, shared by every command that advances status.
 func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err error) {
 	if writeVersionConflict(w, err) {
+		return
+	}
+	if writeJurisdictionBlock(w, err) {
 		return
 	}
 	switch {

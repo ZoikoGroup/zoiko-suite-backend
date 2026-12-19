@@ -107,12 +107,14 @@ func main() {
 			zap.String("url", cfg.GovernanceLogURL))
 	}
 
+	handler.SetRequireExpectedVersion(cfg.RequireExpectedVersion)
 	h := handler.New(pgStore, authzClient, governanceLogClient, logger).
 		WithSignerAuthority(authzClient, cfg.SignerRequireAuthorityLimit).
 		WithSignatureEvidence(esign.NewClient(cfg.ESignatureServiceURL), cfg.RequireCompletedSignature).
 		WithObligations(obligations.NewClient(cfg.ObligationServiceURL)).
 		WithJurisdictions(jurisdictions.NewClient(cfg.JurisdictionRulesURL)).
 		WithLifecycleExt(pgStore).
+		WithJurisdictionProfiles(pgStore).
 		WithClauses(clauses.NewClient(cfg.ClauseTemplateURL)).
 		WithReferenceChecks(clauses.NewClient(cfg.ClauseTemplateURL), vault.NewClient(cfg.DocumentVaultURL)).
 		WithEvidenceManifest(evidencemanifest.NewClient(cfg.EvidenceManifestURL), cfg.RequireContractEvidenceManifest, cfg.RequireMatterEvidenceManifest).

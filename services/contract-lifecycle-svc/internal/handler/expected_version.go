@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
 	"zoiko.io/contract-lifecycle-svc/internal/store"
@@ -70,15 +71,31 @@ func parseVersion(s string) (int64, error) {
 	return n, nil
 }
 
+// requireExpectedVersion is the REQUIRE_EXPECTED_VERSION switch (CTO directive S6). It is process-wide, set once at
+// start-up by SetRequireExpectedVersion, and OFF by default. When ON, every route wrapped by withExpectedVersion
+// refuses a request that states no version with 428 expected_version_required. Routes that are explicitly
+// append-only are not wrapped and are therefore exempt.
+var requireExpectedVersion atomic.Bool
+
+// SetRequireExpectedVersion turns the mandatory-precondition behaviour on or off.
+func SetRequireExpectedVersion(on bool) { requireExpectedVersion.Store(on) }
+
 // withExpectedVersion wraps a state-changing route of a versioned aggregate. With
-// no precondition stated the route behaves exactly as before; with one, the value
-// rides the request context down to the row lock, where the store compares it
-// before changing anything. A malformed value is refused here with 400.
+// the switch OFF and no precondition stated the route behaves exactly as before; with
+// one, the value rides the request context down to the row lock, where the store
+// compares it before changing anything. With the switch ON a missing value is
+// refused here with 428 expected_version_required (never silently bypassed). A
+// malformed value is refused with 400 either way.
 func withExpectedVersion(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		v, ok, err := parseExpectedVersion(r)
 		if err != nil {
 			writeCoded(w, http.StatusBadRequest, "invalid_expected_version", err.Error())
+			return
+		}
+		if !ok && requireExpectedVersion.Load() {
+			writeCoded(w, http.StatusPreconditionRequired, "expected_version_required",
+				"expected_version (body) or X-Expected-Version (header) is required on this command; read the aggregate's row_version first")
 			return
 		}
 		if ok {

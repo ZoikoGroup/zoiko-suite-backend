@@ -63,6 +63,10 @@ type Config struct {
 	// and turning it on would refuse every execution. Set
 	// CONTRACT_REQUIRE_COMPLETED_SIGNATURE=true once a provider is live.
 	RequireApprovedVariation  bool
+	// RequireExpectedVersion (REQUIRE_EXPECTED_VERSION) makes expected_version / X-Expected-Version MANDATORY on the
+	// protected mutations of existing aggregates: a missing one is refused with 428 expected_version_required. OFF by
+	// default so existing clients keep working until they send it; a stale version is 409 version_conflict either way.
+	RequireExpectedVersion bool
 	RequireCompletedSignature bool
 
 	// EvidenceManifestURL is evidence-manifest-svc (EVIDENCE_MANIFEST_URL). Unset means the evidence_manifest gate
@@ -127,6 +131,7 @@ func Load() (*Config, error) {
 		ClauseTemplateURL:         os.Getenv("CLAUSE_TEMPLATE_URL"),
 		RequireApprovedVariation:  getEnvOrDefault("CONTRACT_REQUIRE_APPROVED_VARIATION", "false") == "true",
 		RequireCompletedSignature: getEnvOrDefault("CONTRACT_REQUIRE_COMPLETED_SIGNATURE", "false") == "true",
+		RequireExpectedVersion:    getEnvOrDefault("REQUIRE_EXPECTED_VERSION", "false") == "true",
 
 		EvidenceManifestURL:             os.Getenv("EVIDENCE_MANIFEST_URL"),
 		RequireContractEvidenceManifest: getEnvOrDefault("CONTRACT_REQUIRE_EVIDENCE_MANIFEST", "false") == "true",
