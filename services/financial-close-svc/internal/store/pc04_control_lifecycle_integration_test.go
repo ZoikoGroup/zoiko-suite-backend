@@ -192,13 +192,18 @@ func TestPC04_ABreakIsResolvedAndReperformedNotRunAgain(t *testing.T) {
 	if _, err := s.CertifyControlRun(ctx, again.ControlRunID, domain.ControlCertificationCertified, "", "preparer-2", "preparer-2", "c"); !errors.Is(err, domain.ErrControlSelfCertification) {
 		t.Fatalf("the reperformer certifies: %v, want ErrControlSelfCertification", err)
 	}
-	if _, err := s.CertifyControlRun(ctx, again.ControlRunID, domain.ControlCertificationCertified, "", "certifier-1", "certifier-1", "c"); err != nil {
-		t.Fatalf("certify the reperformance: %v", err)
+	// PC-05 D3: a totals-only run is a diagnostic (POPULATION_NOT_ASSERTED), so even an independent certifier is refused;
+	// the maker-checker refusals above still come first.
+	if _, err := s.CertifyControlRun(ctx, again.ControlRunID, domain.ControlCertificationCertified, "", "certifier-1", "certifier-1", "c"); !errors.Is(err, domain.ErrControlPopulationNotAsserted) {
+		t.Fatalf("certify the reperformance: %v, want ErrControlPopulationNotAsserted", err)
+	}
+	if _, err := s.CertifyControlRun(ctx, again.ControlRunID, domain.ControlCertificationFailed, "totals only", "certifier-1", "certifier-1", "c"); err != nil {
+		t.Fatalf("reject the reperformance: %v", err)
 	}
 	if _, err := pc04Reperform(ctx, s, again, pc04Run(entity, "", 0, "preparer-2"), uuid.NewString()); !errors.Is(err, domain.ErrControlAlreadyCertified) {
-		t.Fatalf("reperform a certified run: %v, want ErrControlAlreadyCertified", err)
+		t.Fatalf("reperform a decided run: %v, want ErrControlAlreadyCertified", err)
 	}
-	pc04MustStart(t, ctx, s, pc04Run(entity, "", 0, "preparer-1")) // a passing, certified control may be run again
+	pc04MustStart(t, ctx, s, pc04Run(entity, "", 0, "preparer-1")) // a passing, decided control may be run again
 }
 
 // A reperformance that still breaks is EXCEPTION again (its own workflow, its own exception event); the chain goes on, and
@@ -230,8 +235,8 @@ func TestPC04_AChainOfReperformancesKeepsMakerChecker(t *testing.T) {
 			t.Fatalf("%s certifies the end of a chain they took part in: %v", who, err)
 		}
 	}
-	if _, err := s.CertifyControlRun(ctx, third.ControlRunID, domain.ControlCertificationCertified, "", "certifier-1", "certifier-1", "c"); err != nil {
-		t.Fatal(err)
+	if _, err := s.CertifyControlRun(ctx, third.ControlRunID, domain.ControlCertificationCertified, "", "certifier-1", "certifier-1", "c"); !errors.Is(err, domain.ErrControlPopulationNotAsserted) {
+		t.Fatalf("an independent certifier certifies a totals-only run: %v, want ErrControlPopulationNotAsserted", err)
 	}
 }
 
@@ -655,7 +660,7 @@ func TestPC04_TheLifecycleOverHTTP(t *testing.T) {
 	if code, body := post("/v1/subledger-control/runs/"+brokeID+"/certify", "k-4", "certifier-1", domain.CertifyControlRequest{}); code != http.StatusConflict || body["error_code"] != "control_already_reperformed" {
 		t.Fatalf("certify the replaced run: %d %v", code, body)
 	}
-	if code, body := post("/v1/subledger-control/runs/"+againID+"/certify", "k-5", "certifier-1", domain.CertifyControlRequest{}); code != http.StatusOK {
-		t.Fatalf("certify the reperformance: %d %v", code, body)
+	if code, body := post("/v1/subledger-control/runs/"+againID+"/certify", "k-5", "certifier-1", domain.CertifyControlRequest{}); code != http.StatusConflict || body["error_code"] != "population_not_asserted" {
+		t.Fatalf("certify a totals-only reperformance: %d %v, want 409 population_not_asserted", code, body)
 	}
 }

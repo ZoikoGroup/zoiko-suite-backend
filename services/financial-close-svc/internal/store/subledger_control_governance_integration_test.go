@@ -186,19 +186,27 @@ func TestCertifyControlRun_MakerCheckerAndExceptionState(t *testing.T) {
 	_, err = s.CertifyControlRun(ctx, run.ControlRunID, domain.ControlCertificationCertified, "self", "resolver", "resolver", "corr-6")
 	assert.ErrorIs(t, err, domain.ErrControlSelfCertification)
 
-	// 3c. An independent certifier succeeds.
-	certified, err := s.CertifyControlRun(ctx, run.ControlRunID, domain.ControlCertificationCertified, "reviewed", "certifier", "certifier", "corr-7")
+	// 3c. PC-05 D3: an independent certifier is still refused, because the run compared live totals with no asserted
+	// population (a diagnostic). Nothing is recorded.
+	_, err = s.CertifyControlRun(ctx, run.ControlRunID, domain.ControlCertificationCertified, "reviewed", "certifier", "certifier", "corr-7")
+	assert.ErrorIs(t, err, domain.ErrControlPopulationNotAsserted)
+
+	// 3d. Rejecting it is allowed, and records the decision without overwriting the run's own finding.
+	decided, err := s.CertifyControlRun(ctx, run.ControlRunID, domain.ControlCertificationFailed, "totals only", "certifier", "certifier", "corr-7b")
 	require.NoError(t, err)
-	require.NotNil(t, certified.CertificationStatus)
-	assert.Equal(t, domain.ControlCertificationCertified, *certified.CertificationStatus)
-	require.NotNil(t, certified.CertifiedAt)
-	require.NotNil(t, certified.CertifiedByPrincipalID)
-	assert.Equal(t, "certifier", *certified.CertifiedByPrincipalID)
-	assert.Equal(t, "reviewed", certified.CertificationNote)
-	assert.Equal(t, "EXCEPTION", certified.Status, "certification must not overwrite the run's own finding")
+	require.NotNil(t, decided.CertificationStatus)
+	assert.Equal(t, domain.ControlCertificationFailed, *decided.CertificationStatus)
+	require.NotNil(t, decided.CertifiedAt)
+	require.NotNil(t, decided.CertifiedByPrincipalID)
+	assert.Equal(t, "certifier", *decided.CertifiedByPrincipalID)
+	assert.Equal(t, "totals only", decided.CertificationNote)
+	assert.Equal(t, domain.PopulationNotAsserted, decided.PopulationAssertion)
+	assert.Equal(t, "EXCEPTION", decided.Status, "a decision must not overwrite the run's own finding")
 
 	// 4. A decision is final: no second certification or rejection.
 	_, err = s.CertifyControlRun(ctx, run.ControlRunID, domain.ControlCertificationFailed, "again", "another", "another", "corr-8")
+	assert.ErrorIs(t, err, domain.ErrControlAlreadyCertified)
+	_, err = s.CertifyControlRun(ctx, run.ControlRunID, domain.ControlCertificationCertified, "again", "another", "another", "corr-8b")
 	assert.ErrorIs(t, err, domain.ErrControlAlreadyCertified)
 
 	// 5. RejectControl (FAILED) does not need the exception resolved.

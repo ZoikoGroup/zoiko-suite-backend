@@ -102,7 +102,7 @@ func TestPC04Handler_ABreakIsReperformedNotRunAgain(t *testing.T) {
 	res, body = do(runs+again.ControlRunID+"/certify", domain.CertifyControlRequest{}, "resolver-1", "")
 	expect("the break's resolver certifies the reperformance", http.StatusForbidden, "control_self_certification", res, body)
 	res, body = do(runs+again.ControlRunID+"/certify", domain.CertifyControlRequest{}, "certifier-1", "")
-	expect("certify the reperformance", http.StatusOK, "", res, body)
+	expect("certify a totals-only reperformance (PC-05 D3)", http.StatusConflict, "population_not_asserted", res, body)
 
 	res, body = do(runs+"run-unknown/reperform", nil, "preparer-2", "k-rep-3")
 	expect("reperform an unknown run", http.StatusNotFound, "control_run_not_found", res, body)

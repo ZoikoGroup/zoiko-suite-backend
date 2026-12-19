@@ -175,12 +175,23 @@ func (s *PgStore) enqueueScheduleEvent(ctx context.Context, tx pgx.Tx, aggregate
 	return s.enqueueFact(ctx, tx, aggregate, fact, tenantID, legalEntityID, scheduleID, svcmiddleware.CorrelationIDFromContext(ctx), actorID, data)
 }
 
+// factSchemaVersion is the payload schema version of com.zoikosuite.accounting.<aggregate>.<fact> (contracts/events):
+// 1.1.0 for prepayment-schedule.future-periods-amended since PC-06 (amendment approval) and control-run.started since
+// PC-05 D3 (population_assertion), 1.0.0 otherwise.
+func factSchemaVersion(aggregate, fact string) string {
+	switch aggregate + "." + fact {
+	case "prepayment-schedule.future-periods-amended", "control-run.started":
+		return "1.1.0"
+	}
+	return "1.0.0"
+}
+
 // enqueueFact writes com.zoikosuite.accounting.<aggregate>.<fact> for aggregateID to the outbox inside tx.
 func (s *PgStore) enqueueFact(ctx context.Context, tx pgx.Tx, aggregate, fact, tenantID, legalEntityID, aggregateID, correlationID, actorID string, data map[string]any) error {
 	env, err := envelope.New(envelope.Spec{
 		Type:            "com.zoikosuite.accounting." + aggregate + "." + fact,
 		Service:         "financial-close-svc",
-		SchemaVersion:   "1.0.0",
+		SchemaVersion:   factSchemaVersion(aggregate, fact),
 		OccurredAt:      time.Now().UTC(),
 		TenantID:        tenantID,
 		LegalEntityID:   legalEntityID,
@@ -631,11 +642,12 @@ func (s *PgStore) insertControlRun(ctx context.Context, tx pgx.Tx, run *domain.S
 			INSERT INTO subledger_control_runs (
 				control_run_id, tenant_id, legal_entity_id, fiscal_period, subledger,
 				control_account_code, subledger_total_amount, gl_control_balance_amount,
-				difference_amount, status, run_at, run_by_principal_id, book_id, reperformance_of_run_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULLIF($13, ''), NULLIF($14, '')::uuid)
+				difference_amount, status, run_at, run_by_principal_id, book_id, reperformance_of_run_id, population_assertion
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULLIF($13, ''), NULLIF($14, '')::uuid, $15)
 		`, run.ControlRunID, tenantID, run.LegalEntityID, run.FiscalPeriod, run.Subledger,
 			run.ControlAccountCode, run.SubledgerTotalAmount, run.GLControlBalanceAmount,
-			run.DifferenceAmount, run.Status, run.RunAt, run.RunByPrincipalID, run.BookID, run.ReperformanceOfRunID)
+			run.DifferenceAmount, run.Status, run.RunAt, run.RunByPrincipalID, run.BookID, run.ReperformanceOfRunID,
+			domain.PopulationNotAsserted)
 		if err != nil {
 			return err
 		}
@@ -649,6 +661,7 @@ func (s *PgStore) insertControlRun(ctx context.Context, tx pgx.Tx, run *domain.S
 			"reperformance_of_run_id": run.ReperformanceOfRunID,
 			"run_by_principal_id":     run.RunByPrincipalID,
 			"started_at":              run.RunAt,
+			"population_assertion":    domain.PopulationNotAsserted,
 		}); err != nil {
 			return err
 		}
@@ -690,7 +703,7 @@ const subledgerControlRunColumns = `
 	control_account_code, subledger_total_amount, gl_control_balance_amount,
 	difference_amount, status, run_at, run_by_principal_id, COALESCE(book_id, ''),
 	certification_status, certified_at, certified_by_principal_id, COALESCE(certification_note, ''),
-	COALESCE(reperformance_of_run_id::text, '')`
+	COALESCE(reperformance_of_run_id::text, ''), population_assertion`
 
 func scanSubledgerControlRun(row pgx.Row) (*domain.SubledgerControlRun, error) {
 	var run domain.SubledgerControlRun
@@ -699,7 +712,7 @@ func scanSubledgerControlRun(row pgx.Row) (*domain.SubledgerControlRun, error) {
 		&run.ControlAccountCode, &run.SubledgerTotalAmount, &run.GLControlBalanceAmount,
 		&run.DifferenceAmount, &run.Status, &run.RunAt, &run.RunByPrincipalID, &run.BookID,
 		&run.CertificationStatus, &run.CertifiedAt, &run.CertifiedByPrincipalID, &run.CertificationNote,
-		&run.ReperformanceOfRunID,
+		&run.ReperformanceOfRunID, &run.PopulationAssertion,
 	); err != nil {
 		return nil, err
 	}
@@ -1190,6 +1203,10 @@ func (s *PgStore) CertifyControlRun(ctx context.Context, controlRunID, certifica
 					return domain.ErrControlSelfCertification
 				}
 			}
+		}
+		// Tracker PC-05 D3: a run on live totals is a diagnostic. It may be rejected (FAILED), never certified.
+		if certificationStatus == domain.ControlCertificationCertified && run.PopulationAssertion != domain.PopulationAsserted {
+			return domain.ErrControlPopulationNotAsserted
 		}
 		now := time.Now().UTC()
 		if _, err := tx.Exec(ctx, `

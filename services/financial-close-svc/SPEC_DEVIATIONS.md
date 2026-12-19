@@ -258,6 +258,19 @@ the CTO in `docs/architecture/cto-decision-request-round-2.md` (D1 to
 D4). Assets, inventory value and project revenue still have no balance population
 (D3). Nothing changes until then.
 
+**Update (2026-12-19, tracker PC-05 D3, B42): totals-only runs are diagnostics.**
+The CTO answered (ZS-FIN-CTO-002 D3): "Keep existing total comparison only as
+diagnostic marked POPULATION_NOT_ASSERTED, never certify or satisfy required
+control." Every run is now stored and published with `population_assertion =
+POPULATION_NOT_ASSERTED`; such a run cannot be certified (409
+`population_not_asserted`), and a MATCHED one no longer satisfies a required
+control at hard close, reclose or in the readiness view. Soft close does not read
+the runs and is unaffected. The population itself (D1/D2: the engine freezes and
+matches it, ACC-06 projects the engine's run) and the per-entity/book gate mode
+(D4) are still to build; until D1/D2 land, **hard close is blocked for every
+entity** whose required controls are measured here. Assets, inventory and
+project revenue populations belong to their owning services (D3 option B).
+
 ### A3. ACC-07/08 amendments mis-spread after recognition and bypass approval
 
 §11 (ACC-08) requires:
@@ -1948,3 +1961,50 @@ currency, and the platform has nothing to backfill it from.
   `sod_` constraint returns the same 403), its pending check (the unique index returns the same 409), and the NULL-safe
   comparison in the decision CHECK (the `COALESCE(..., false)` wrapper alone refuses the NULL). The layers behind them
   are tested on their own.
+
+- **B42. ACC-06 totals-only runs are labelled POPULATION_NOT_ASSERTED and neither certify nor satisfy the close (tracker
+  PC-05 D3; ZS-FIN-CTO-002 D3; migration `000036`).** The directive: "Keep existing total comparison only as diagnostic
+  marked POPULATION_NOT_ASSERTED, never certify or satisfy required control ... No hard-close/compliance assertion for
+  missing required population" and "Preserve old runs and mark as legacy totals-only; never rewrite as
+  engine-certified." Every run ACC-06 measures (AP, AR, ASSETS, INVENTORY_VALUE, PROJECT_REVENUE and the completeness
+  checks) reads live totals or counts with no cut-off population, so all of them are diagnostics.
+  1. **Label.** `subledger_control_runs.population_assertion` (NOT NULL, default `POPULATION_NOT_ASSERTED`) labels every
+     run, past and future. A CHECK admits only `POPULATION_NOT_ASSERTED` until runs are projected from the engine's
+     frozen populations (D1/D2), so no write can claim an assertion that was never made. The label is part of the
+     append-only finding (`reject_control_run_mutation()` redefined). The run response and
+     `accounting.control-run.started` (schema 1.1.0) carry `population_assertion`.
+  2. **Certification.** `CertifyControlRun` refuses CERTIFIED on a not-asserted run with
+     `ErrControlPopulationNotAsserted` (409 `population_not_asserted`), after the existing refusals (unknown run,
+     already decided, reperformed, maker-checker, unresolved exception), so those still answer first. Rejection
+     (FAILED) stays possible. A NOT VALID CHECK (`subledger_control_runs_certified_population_asserted`) refuses a
+     certification of a not-asserted run written with the service bypassed; runs certified before 000036 keep their
+     history (legacy totals-only) and are not relied on.
+  3. **Close.** `controlFindings` has a new kind: a MATCHED run without an asserted population blocks with
+     `subledger_control_population_not_asserted: the latest <control> control run (<id>) matched on live totals with no
+     asserted population ...`, and `GET /v1/subledger-control/blocking` lists it with `blocking_reason =
+     POPULATION_NOT_ASSERTED`. An EXCEPTION run still reports its break. Soft close does not read the runs.
+  4. **Envelope versions.** A new `factSchemaVersion` stamps 1.1.0 on `control-run.started` and on
+     `prepayment-schedule.future-periods-amended`. The latter fixes a PC-06 defect: its contract said 1.1.0 while the
+     envelope said 1.0.0. A store test now compares every envelope it publishes with the version its contract declares.
+  Decisions a reviewer may reverse:
+  - Hard close is blocked for every entity until D1/D2 (engine projection) land; there is no totals-only waiver
+    ("No permanent totals-only exception"). An entity can only close with the subledger gate off, the existing
+    deployment switch that D4 will replace with a per-entity/book OFF/OBSERVE/ENFORCE mode.
+  - Soft close is unaffected but has no Controller-approved time-bounded scope or compensating-control record yet
+    (directive D3); it never asserted controls, so nothing is weakened.
+  - `POPULATION_ASSERTED` exists in the domain and the gate already accepts it; the database refuses it until D1/D2 add
+    the columns that prove it (engine run id, snapshot references, watermark, hashes).
+  Frontend impact: control runs show `population_assertion`; certify of such a run returns 409
+  `population_not_asserted`; hard close lists `subledger_control_population_not_asserted` until the engine projection
+  exists.
+
+  Tests: `internal/handler/pc05_population_assertion_test.go` (a recorded run is labelled; a totals-only MATCHED run
+  blocks hard close and is named, an asserted one does not; a break is still a break; soft close unaffected; the blocking
+  read names the reason; certify refused after maker-checker, reject allowed) and
+  `internal/store/pc05_population_assertion_integration_test.go` (real Postgres: stored and published label, schema
+  1.1.0, certify refused with nothing recorded or published, reject allowed; raw SQL refused for an assertion claim, an
+  unknown label and a certification, with valid controls; the trigger keeps the label immutable; down/up keeping a legacy
+  certification and binding new ones; every envelope matches its contract's version). Existing certify tests now expect
+  the refusal, or mark a stub run as asserted where they test the certification path itself. Mutation checks: 14 of 14 caught (store certify
+  refusal, insert label, event label, both envelope versions, gate, handler label, blocking reason, 409 mapping, both
+  CHECKs, trigger, NOT VALID, down's trigger).

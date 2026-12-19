@@ -703,6 +703,9 @@ func (s *stubStore) CertifyControlRun(_ context.Context, controlRunID, certifica
 			return nil, err
 		}
 	}
+	if certificationStatus == domain.ControlCertificationCertified && run.PopulationAssertion != domain.PopulationAsserted {
+		return nil, domain.ErrControlPopulationNotAsserted // mirrors PgStore.CertifyControlRun (tracker PC-05 D3)
+	}
 	now := time.Now().UTC()
 	status := certificationStatus
 	run.CertificationStatus = &status

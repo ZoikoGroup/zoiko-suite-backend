@@ -487,7 +487,11 @@ keeps enough history to answer for a past date has not been checked; if not, the
 
 **Until decided.** ACC-06 keeps measuring these subledgers on live totals, with no marker.
 
-Decision: ____________  Decided by: ____________  Date: ______
+Decision: answered by CTO directive ZS-FIN-CTO-002 D3 (2026-12-19): option B for mandatory subledger controls; the owning
+services build cut-off populations (asset-management-svc, inventory-management-svc, project-accounting-svc). Meanwhile
+the existing total comparison is only a diagnostic marked POPULATION_NOT_ASSERTED, never certified and never satisfying a
+required control; no hard close for a missing required population; soft close unaffected. The marker and the refusals are
+built as PC-05 D3 (financial-close B42); the populations are their owners' work.
 
 ## D4. Enforcing the engine's close gate
 

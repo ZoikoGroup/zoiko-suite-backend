@@ -72,7 +72,22 @@ type SubledgerControlRun struct {
 	// ReperformanceOfRunID names the run this one re-performed (ReperformControl, tracker PC-04, migration 000034); empty for
 	// a run started on its own. A run that another run names is REPERFORMED: it can no longer be certified or reperformed.
 	ReperformanceOfRunID string `json:"reperformance_of_run_id,omitempty"`
+
+	// PopulationAssertion (tracker PC-05 D3, migration 000036) says whether the run compared asserted, cut-off populations.
+	// Every run ACC-06 measures today compares live totals or live counts, so it is PopulationNotAsserted: a diagnostic that
+	// can be read, rejected or reperformed, never certified, and never satisfies a required control at close.
+	PopulationAssertion string `json:"population_assertion"`
 }
+
+// PopulationNotAsserted labels a control run measured without an asserted population (ZS-FIN-CTO-002 D3: "Keep existing
+// total comparison only as diagnostic marked POPULATION_NOT_ASSERTED, never certify or satisfy required control").
+const PopulationNotAsserted = "POPULATION_NOT_ASSERTED"
+
+// PopulationAsserted is the only label that lets a run be certified or satisfy a required control. Nothing records it yet:
+// it is for a run projected from the ZS-CONTROL engine's frozen population (tracker PC-05 D1/D2), and migration 000036's
+// CHECK admits only PopulationNotAsserted until that projection exists. Anything else, including an empty label, is
+// treated as not asserted.
+const PopulationAsserted = "POPULATION_ASSERTED"
 
 // ControlStartBlock is the rule a new run of a control for a period must pass (ACC-06, tracker PC-04): it is refused while
 // the control's latest run for that period is an EXCEPTION that was not reperformed. Unresolved, its exception must be
@@ -178,6 +193,8 @@ const (
 	CloseBlockingReasonNoRun               = "NO_CONTROL_RUN"
 	CloseBlockingReasonUnresolvedException = "UNRESOLVED_EXCEPTION"
 	CloseBlockingReasonNotReperformed      = "NOT_REPERFORMED"
+	// CloseBlockingReasonPopulationNotAsserted (tracker PC-05 D3): the latest run matched, but on totals alone.
+	CloseBlockingReasonPopulationNotAsserted = "POPULATION_NOT_ASSERTED"
 )
 
 // CloseBlockingControl is one required SUBLEDGER_CONTROL that is currently
@@ -1250,6 +1267,8 @@ var (
 	ErrControlRequiresReperformance = errorString("the control's latest run is a resolved EXCEPTION awaiting reperformance; reperform that run instead of starting a new one")
 	ErrControlAlreadyReperformed    = errorString("this control run has already been reperformed; act on its reperformance")
 	ErrControlRunNotLatest          = errorString("only the control's latest run for the period can be reperformed")
+	// ErrControlPopulationNotAsserted (tracker PC-05 D3): a totals-only run is a diagnostic; it cannot be certified.
+	ErrControlPopulationNotAsserted = errorString("this control run compared live totals with no asserted population (POPULATION_NOT_ASSERTED); it is a diagnostic and cannot be certified")
 
 	// ErrControlAccountMappingNotFound is returned when
 	// control_account_mapping_key names no current mapping — ACC-06 must

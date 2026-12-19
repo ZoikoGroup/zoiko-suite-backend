@@ -1671,6 +1671,8 @@ func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Requ
 		Status:                 status,
 		RunAt:                  time.Now().UTC(),
 		RunByPrincipalID:       principalID,
+		// Tracker PC-05 D3: every measurement above reads live totals or counts, never an asserted cut-off population.
+		PopulationAssertion: domain.PopulationNotAsserted,
 	}
 
 	var replay bool
@@ -1820,6 +1822,8 @@ func (h *Handler) writeControlGovernanceErr(w http.ResponseWriter, err error) bo
 		writeError(w, http.StatusConflict, "control_already_reperformed", err.Error())
 	case errors.Is(err, domain.ErrControlRunNotLatest):
 		writeError(w, http.StatusConflict, "control_run_not_latest", err.Error())
+	case errors.Is(err, domain.ErrControlPopulationNotAsserted):
+		writeError(w, http.StatusConflict, "population_not_asserted", err.Error())
 	default:
 		return false
 	}
@@ -2005,6 +2009,8 @@ func (h *Handler) GetCloseBlockingControls(w http.ResponseWriter, r *http.Reques
 			item.BlockingReason = domain.CloseBlockingReasonNoRun
 		case controlFindingStale:
 			item.BlockingReason = domain.CloseBlockingReasonNotReperformed
+		case controlFindingNotAsserted:
+			item.BlockingReason = domain.CloseBlockingReasonPopulationNotAsserted
 		case controlFindingException:
 			exc, err := h.store.GetControlExceptionByRun(r.Context(), finding.Run.ControlRunID)
 			if err != nil && !errors.Is(err, domain.ErrControlExceptionNotFound) {
@@ -5857,6 +5863,7 @@ const (
 	controlFindingMissing
 	controlFindingStale
 	controlFindingException
+	controlFindingNotAsserted // tracker PC-05 D3: matched, but on totals with no asserted population
 )
 
 type controlFinding struct {
@@ -5906,6 +5913,12 @@ func controlFindings(required []controlKey, runs []domain.SubledgerControlRun, p
 			f.Issue = fmt.Sprintf(
 				"subledger_control_not_reperformed: the latest %s control run (%s) predates the reopen at %s; re-run it before reclosing",
 				key.label(), run.ControlRunID, notBefore.UTC().Format(time.RFC3339))
+		case run.Status == "MATCHED" && run.PopulationAssertion != domain.PopulationAsserted:
+			// ZS-FIN-CTO-002 D3: a totals-only comparison is a diagnostic, "never certify or satisfy required control".
+			f.Kind = controlFindingNotAsserted
+			f.Issue = fmt.Sprintf(
+				"subledger_control_population_not_asserted: the latest %s control run (%s) matched on live totals with no asserted population (POPULATION_NOT_ASSERTED); it is a diagnostic and cannot satisfy the close",
+				key.label(), run.ControlRunID)
 		case run.Status == "MATCHED":
 			f.Kind = controlFindingMatched
 		case completenessControls[key.Subledger]:
