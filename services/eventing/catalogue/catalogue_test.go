@@ -83,8 +83,8 @@ func TestExtensionsAreMarkedAndOwned(t *testing.T) {
 	all, _ := All()
 	spec, _ := Spec()
 	ext := len(all) - len(spec)
-	if ext != 418 {
-		t.Fatalf("expected 418 extensions, got %d", ext)
+	if ext != 420 {
+		t.Fatalf("expected 420 extensions, got %d", ext)
 	}
 	for _, e := range all {
 		if e.Origin != "" && e.Origin != "extension" {

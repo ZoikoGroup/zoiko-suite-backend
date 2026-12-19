@@ -75,13 +75,16 @@ func TestControlRunClaim_RetryReplaysAndAppendsNothing(t *testing.T) {
 		t.Fatalf("no key: %v", err)
 	}
 
-	// Concurrent first attempts with one fresh key: exactly one run.
+	// Concurrent first attempts with one fresh key: exactly one run. They measure the next period's control: 2026-10's now
+	// has an unresolved break and refuses a fresh run (tracker PC-04).
 	var wg sync.WaitGroup
 	for i := 0; i < 6; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = s.CreateControlRunClaimed(ctx, mk(), "c2", "controller-1", "k2", h2)
+			run := mk()
+			run.FiscalPeriod = "2026-11"
+			_, _ = s.CreateControlRunClaimed(ctx, run, "c2", "controller-1", "k2", h2)
 		}()
 	}
 	wg.Wait()

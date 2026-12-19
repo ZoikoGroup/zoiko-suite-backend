@@ -59,6 +59,7 @@ type stubStore struct {
 
 	controlRuns         []domain.SubledgerControlRun
 	controlRunClaims    map[string][2]string // idempotency key -> {request hash, control run id} (tracker ID-01)
+	reperformClaims     map[string][2]string // idempotency key -> {request hash, reperformance run id} (tracker PC-04)
 	traceClaims         map[string][2]string // tracker ID-01, VerifyTracePath
 	reopenClaims        map[string][2]string // tracker ID-01, RequestReopen
 	snapshotClaims      map[string][3]string // tracker ID-01: key -> {command, request hash, snapshot id}
@@ -678,8 +679,16 @@ func (s *stubStore) CertifyControlRun(_ context.Context, controlRunID, certifica
 	if run.CertificationStatus != nil {
 		return nil, domain.ErrControlAlreadyCertified
 	}
+	if _, reperformed := s.controlFollowUps(controlRunID); reperformed {
+		return nil, domain.ErrControlAlreadyReperformed
+	}
 	if run.RunByPrincipalID == principalID {
 		return nil, domain.ErrControlSelfCertification
+	}
+	for prior := s.findControlRun(run.ReperformanceOfRunID); prior != nil; prior = s.findControlRun(prior.ReperformanceOfRunID) {
+		if exc, _ := s.controlFollowUps(prior.ControlRunID); exc != nil && exc.ResolvedByPrincipalID == principalID {
+			return nil, domain.ErrControlSelfCertification
+		}
 	}
 	if run.Status == "EXCEPTION" {
 		exc, err := s.GetControlExceptionByRun(context.Background(), controlRunID)
@@ -4538,6 +4547,9 @@ func (s *stubStore) CreateControlRunClaimed(ctx context.Context, run *domain.Sub
 		*run = *s.findControlRun(c[1])
 		return true, nil
 	}
+	if err := s.ControlStartBlocker(ctx, run.LegalEntityID, run.FiscalPeriod, run.Subledger, run.BookID); err != nil {
+		return false, err
+	}
 	if err := s.CreateControlRun(ctx, run, correlationID, actorID); err != nil {
 		return false, err
 	}
@@ -4551,6 +4563,87 @@ func (s *stubStore) CreateControlRunClaimed(ctx context.Context, run *domain.Sub
 func (s *stubStore) ReplayControlRun(_ context.Context, key, hash string) (*domain.SubledgerControlRun, error) {
 	c, ok := s.controlRunClaims[key]
 	if !ok {
+		if _, used := s.reperformClaims[key]; used {
+			return nil, domain.ErrIdempotencyKeyConflict
+		}
+		return nil, nil
+	}
+	if c[0] != hash {
+		return nil, domain.ErrIdempotencyKeyConflict
+	}
+	return s.findControlRun(c[1]), nil
+}
+
+// Tracker PC-04: the stub's view of a control's lifecycle, mirroring the real store's latestControlRunState / controlRunFollowUps.
+func (s *stubStore) controlFollowUps(runID string) (*domain.ControlException, bool) {
+	exc, err := s.GetControlExceptionByRun(context.Background(), runID)
+	if err != nil {
+		exc = nil
+	}
+	for _, r := range s.controlRuns {
+		if r.ReperformanceOfRunID == runID {
+			return exc, true
+		}
+	}
+	return exc, false
+}
+
+func (s *stubStore) ControlStartBlocker(ctx context.Context, legalEntityID, fiscalPeriod, subledger, bookID string) error {
+	latest, err := s.GetLatestControlRun(ctx, legalEntityID, fiscalPeriod, subledger, bookID)
+	if errors.Is(err, domain.ErrNoControlRunForScope) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	exc, reperformed := s.controlFollowUps(latest.ControlRunID)
+	return domain.ControlStartBlock(latest, exc, reperformed)
+}
+
+func (s *stubStore) ControlReperformBlocker(ctx context.Context, controlRunID string) error {
+	run := s.findControlRun(controlRunID)
+	if run == nil {
+		return domain.ErrNoControlRunForScope
+	}
+	latest, err := s.GetLatestControlRun(ctx, run.LegalEntityID, run.FiscalPeriod, run.Subledger, run.BookID)
+	if err != nil {
+		return err
+	}
+	exc, reperformed := s.controlFollowUps(controlRunID)
+	return domain.ControlReperformBlock(run, latest.ControlRunID, exc, reperformed)
+}
+
+func (s *stubStore) ReperformControlRunClaimed(ctx context.Context, priorID string, run *domain.SubledgerControlRun, correlationID, actorID, key, hash string) (bool, error) {
+	if c, ok := s.reperformClaims[key]; ok {
+		if c[0] != hash {
+			return false, domain.ErrIdempotencyKeyConflict
+		}
+		*run = *s.findControlRun(c[1])
+		return true, nil
+	}
+	if _, used := s.controlRunClaims[key]; used {
+		return false, domain.ErrIdempotencyKeyConflict
+	}
+	if err := s.ControlReperformBlocker(ctx, priorID); err != nil {
+		return false, err
+	}
+	run.ReperformanceOfRunID = priorID
+	if err := s.CreateControlRun(ctx, run, correlationID, actorID); err != nil {
+		return false, err
+	}
+	if s.reperformClaims == nil {
+		s.reperformClaims = map[string][2]string{}
+	}
+	s.reperformClaims[key] = [2]string{hash, run.ControlRunID}
+	return false, nil
+}
+
+func (s *stubStore) ReplayControlReperformance(_ context.Context, key, hash string) (*domain.SubledgerControlRun, error) {
+	c, ok := s.reperformClaims[key]
+	if !ok {
+		if _, used := s.controlRunClaims[key]; used {
+			return nil, domain.ErrIdempotencyKeyConflict
+		}
 		return nil, nil
 	}
 	if c[0] != hash {

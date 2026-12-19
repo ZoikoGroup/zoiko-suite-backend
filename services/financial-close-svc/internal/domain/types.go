@@ -68,6 +68,45 @@ type SubledgerControlRun struct {
 	CertifiedAt            *time.Time `json:"certified_at,omitempty"`
 	CertifiedByPrincipalID *string    `json:"certified_by_principal_id,omitempty"`
 	CertificationNote      string     `json:"certification_note,omitempty"`
+
+	// ReperformanceOfRunID names the run this one re-performed (ReperformControl, tracker PC-04, migration 000034); empty for
+	// a run started on its own. A run that another run names is REPERFORMED: it can no longer be certified or reperformed.
+	ReperformanceOfRunID string `json:"reperformance_of_run_id,omitempty"`
+}
+
+// ControlStartBlock is the rule a new run of a control for a period must pass (ACC-06, tracker PC-04): it is refused while
+// the control's latest run for that period is an EXCEPTION that was not reperformed. Unresolved, its exception must be
+// resolved first, even after the run was rejected (FAILED): a rejection records that the control failed, it does not
+// explain the break, so it cannot be followed by a fresh run that quietly passes. Resolved and not yet certified or
+// rejected, that run is reperformed rather than superseded by a fresh one. So a break is never cleared by running the
+// control again until it matches. latest is nil when the control has no run for the period.
+func ControlStartBlock(latest *SubledgerControlRun, exc *ControlException, reperformed bool) error {
+	if latest == nil || latest.Status != "EXCEPTION" || reperformed {
+		return nil
+	}
+	if exc != nil && exc.Status != ControlExceptionStatusResolved {
+		return ErrControlHasUnresolvedException
+	}
+	if latest.CertificationStatus != nil {
+		return nil // certified with its break resolved, or rejected and since resolved: a new run is a new attempt
+	}
+	return ErrControlRequiresReperformance
+}
+
+// ControlReperformBlock is ReperformControl's rule (tracker PC-04): only the control's latest run for the period
+// (latestID), not yet certified, failed or reperformed, and, when it found an exception, only once that is resolved.
+func ControlReperformBlock(run *SubledgerControlRun, latestID string, exc *ControlException, reperformed bool) error {
+	switch {
+	case run.CertificationStatus != nil:
+		return ErrControlAlreadyCertified
+	case reperformed:
+		return ErrControlAlreadyReperformed
+	case run.ControlRunID != latestID:
+		return ErrControlRunNotLatest
+	case run.Status == "EXCEPTION" && exc != nil && exc.Status != ControlExceptionStatusResolved:
+		return ErrControlHasUnresolvedException
+	}
+	return nil
 }
 
 // Control exception lifecycle states (ACC-06's state model for an
@@ -1152,6 +1191,11 @@ var (
 	// bypass maker-checker exists to prevent.
 	ErrControlSelfCertification = errorString("the principal who ran or resolved this control cannot also certify it")
 	ErrControlAlreadyCertified  = errorString("this control run is already certified or failed")
+	// Tracker PC-04 (A1): ReperformControl. After a run lands EXCEPTION, the control's next run for that period is that
+	// run's reperformance, not a fresh run that would quietly supersede the break.
+	ErrControlRequiresReperformance = errorString("the control's latest run is a resolved EXCEPTION awaiting reperformance; reperform that run instead of starting a new one")
+	ErrControlAlreadyReperformed    = errorString("this control run has already been reperformed; act on its reperformance")
+	ErrControlRunNotLatest          = errorString("only the control's latest run for the period can be reperformed")
 
 	// ErrControlAccountMappingNotFound is returned when
 	// control_account_mapping_key names no current mapping — ACC-06 must

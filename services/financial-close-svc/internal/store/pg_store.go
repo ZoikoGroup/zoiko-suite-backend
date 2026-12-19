@@ -600,19 +600,56 @@ func (s *PgStore) CreateControlRun(ctx context.Context, run *domain.SubledgerCon
 
 // insertControlRun writes one control run (and, for an EXCEPTION, its event and open exception) in tx. Shared by CreateControlRun and
 // the claimed CreateControlRunClaimed.
+//
+// Tracker PC-04 (A1): every run of one control (entity, period, subledger, book) takes that control's lock first, and a run
+// started on its own must pass domain.ControlStartBlock against the latest run, so a break cannot be superseded by running
+// the control again. A reperformance (ReperformanceOfRunID set) is checked by ReperformControlRunClaimed instead. Every run
+// publishes com.zoikosuite.accounting.control-run.started (ACC-06 AccountingControlRunStarted).
 func (s *PgStore) insertControlRun(ctx context.Context, tx pgx.Tx, run *domain.SubledgerControlRun, correlationID, actorID string) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if err := controlKeyLock(ctx, tx, tenantID, run.LegalEntityID, run.FiscalPeriod, run.Subledger, run.BookID); err != nil {
+		return err
+	}
+	latest, exc, reperformed, err := latestControlRunState(ctx, tx, tenantID, run.LegalEntityID, run.FiscalPeriod, run.Subledger, run.BookID)
+	if err != nil {
+		return err
+	}
+	if run.ReperformanceOfRunID == "" {
+		if err := domain.ControlStartBlock(latest, exc, reperformed); err != nil {
+			return err
+		}
+	}
+	// The close gate and the checks above take a control's latest run by run_at. A run recorded now must be that latest run,
+	// even when this instance's clock is behind the one that recorded the previous run, so it is placed one microsecond
+	// (run_at's precision) after it instead. run_at is stored to the microsecond, so it is compared at that precision.
+	run.RunAt = run.RunAt.Truncate(time.Microsecond)
+	if latest != nil && !run.RunAt.After(latest.RunAt) {
+		run.RunAt = latest.RunAt.Add(time.Microsecond)
+	}
 	{
 		_, err := tx.Exec(ctx, `
 			INSERT INTO subledger_control_runs (
 				control_run_id, tenant_id, legal_entity_id, fiscal_period, subledger,
 				control_account_code, subledger_total_amount, gl_control_balance_amount,
-				difference_amount, status, run_at, run_by_principal_id, book_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULLIF($13, ''))
+				difference_amount, status, run_at, run_by_principal_id, book_id, reperformance_of_run_id
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULLIF($13, ''), NULLIF($14, '')::uuid)
 		`, run.ControlRunID, tenantID, run.LegalEntityID, run.FiscalPeriod, run.Subledger,
 			run.ControlAccountCode, run.SubledgerTotalAmount, run.GLControlBalanceAmount,
-			run.DifferenceAmount, run.Status, run.RunAt, run.RunByPrincipalID, run.BookID)
+			run.DifferenceAmount, run.Status, run.RunAt, run.RunByPrincipalID, run.BookID, run.ReperformanceOfRunID)
 		if err != nil {
+			return err
+		}
+		if err := s.enqueueFact(ctx, tx, "control-run", "started", tenantID, run.LegalEntityID, run.ControlRunID, correlationID, actorID, map[string]any{
+			"control_run_id":          run.ControlRunID,
+			"legal_entity_id":         run.LegalEntityID,
+			"fiscal_period":           run.FiscalPeriod,
+			"subledger":               run.Subledger,
+			"book_id":                 run.BookID,
+			"control_account_code":    run.ControlAccountCode,
+			"reperformance_of_run_id": run.ReperformanceOfRunID,
+			"run_by_principal_id":     run.RunByPrincipalID,
+			"started_at":              run.RunAt,
+		}); err != nil {
 			return err
 		}
 		// Enqueue subledger control exception event if status is EXCEPTION.
@@ -652,7 +689,8 @@ const subledgerControlRunColumns = `
 	control_run_id, tenant_id, legal_entity_id, fiscal_period, subledger,
 	control_account_code, subledger_total_amount, gl_control_balance_amount,
 	difference_amount, status, run_at, run_by_principal_id, COALESCE(book_id, ''),
-	certification_status, certified_at, certified_by_principal_id, COALESCE(certification_note, '')`
+	certification_status, certified_at, certified_by_principal_id, COALESCE(certification_note, ''),
+	COALESCE(reperformance_of_run_id::text, '')`
 
 func scanSubledgerControlRun(row pgx.Row) (*domain.SubledgerControlRun, error) {
 	var run domain.SubledgerControlRun
@@ -661,10 +699,109 @@ func scanSubledgerControlRun(row pgx.Row) (*domain.SubledgerControlRun, error) {
 		&run.ControlAccountCode, &run.SubledgerTotalAmount, &run.GLControlBalanceAmount,
 		&run.DifferenceAmount, &run.Status, &run.RunAt, &run.RunByPrincipalID, &run.BookID,
 		&run.CertificationStatus, &run.CertifiedAt, &run.CertifiedByPrincipalID, &run.CertificationNote,
+		&run.ReperformanceOfRunID,
 	); err != nil {
 		return nil, err
 	}
 	return &run, nil
+}
+
+// controlKeyLock serialises, in tx, every start and reperformance of one control: entity, period, subledger and book
+// (tracker PC-04). Without it two starts could both read a latest run that does not block and both be recorded, or a
+// start could slip in between a reperformance's check and its insert.
+func controlKeyLock(ctx context.Context, tx pgx.Tx, tenantID, legalEntityID, fiscalPeriod, subledger, bookID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('acc06-control|' || $1 || '|' || $2 || '|' || $3 || '|' || $4 || '|' || $5, 0))`,
+		tenantID, legalEntityID, fiscalPeriod, subledger, bookID)
+	return err
+}
+
+// latestControlRunState reads, in tx, the control's latest run for the period (the one the close gate counts: latest
+// run_at, then highest id), its exception and whether another run already reperformed it. latest is nil when the control
+// has no run for the period.
+func latestControlRunState(ctx context.Context, tx pgx.Tx, tenantID, legalEntityID, fiscalPeriod, subledger, bookID string) (*domain.SubledgerControlRun, *domain.ControlException, bool, error) {
+	latest, err := scanSubledgerControlRun(tx.QueryRow(ctx, `
+		SELECT `+subledgerControlRunColumns+` FROM subledger_control_runs
+		WHERE tenant_id = $1 AND legal_entity_id = $2 AND fiscal_period = $3 AND subledger = $4 AND COALESCE(book_id, '') = $5
+		ORDER BY run_at DESC, control_run_id DESC LIMIT 1
+	`, tenantID, legalEntityID, fiscalPeriod, subledger, bookID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, false, nil
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	exc, reperformed, err := controlRunFollowUps(ctx, tx, tenantID, latest.ControlRunID)
+	return latest, exc, reperformed, err
+}
+
+// controlRunFollowUps reads, in tx, a run's exception (nil if it has none) and whether another run reperformed it.
+func controlRunFollowUps(ctx context.Context, tx pgx.Tx, tenantID, controlRunID string) (*domain.ControlException, bool, error) {
+	exc, err := scanControlException(tx.QueryRow(ctx, `SELECT `+controlExceptionColumns+` FROM control_exceptions
+		WHERE tenant_id = $1 AND control_run_id = $2`, tenantID, controlRunID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		exc, err = nil, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var reperformed bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM subledger_control_runs WHERE tenant_id = $1 AND reperformance_of_run_id = $2)`,
+		tenantID, controlRunID).Scan(&reperformed)
+	return exc, reperformed, err
+}
+
+// ControlStartBlocker answers, before a run measures anything, whether a new run of this control would be refused
+// (domain.ControlStartBlock, tracker PC-04). insertControlRun checks again under the control's lock; this is so a refused
+// start neither calls the subledger and ledger services nor compiles a trial balance.
+func (s *PgStore) ControlStartBlocker(ctx context.Context, legalEntityID, fiscalPeriod, subledger, bookID string) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return domain.ErrIdentityMissing
+	}
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		latest, exc, reperformed, err := latestControlRunState(ctx, tx, tenantID, legalEntityID, fiscalPeriod, subledger, bookID)
+		if err != nil {
+			return err
+		}
+		return domain.ControlStartBlock(latest, exc, reperformed)
+	})
+}
+
+// ControlReperformBlocker answers, before a reperformance measures anything, whether ReperformControl would refuse
+// controlRunID (domain.ControlReperformBlock); ReperformControlRunClaimed checks again under the control's lock.
+func (s *PgStore) ControlReperformBlocker(ctx context.Context, controlRunID string) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return domain.ErrIdentityMissing
+	}
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		run, err := scanSubledgerControlRun(tx.QueryRow(ctx, `SELECT `+subledgerControlRunColumns+` FROM subledger_control_runs
+			WHERE tenant_id = $1 AND control_run_id = $2`, tenantID, controlRunID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrNoControlRunForScope
+		}
+		if err != nil {
+			return err
+		}
+		return controlReperformCheck(ctx, tx, tenantID, run)
+	})
+}
+
+// controlReperformCheck applies domain.ControlReperformBlock to run in tx.
+func controlReperformCheck(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.SubledgerControlRun) error {
+	latest, _, _, err := latestControlRunState(ctx, tx, tenantID, run.LegalEntityID, run.FiscalPeriod, run.Subledger, run.BookID)
+	if err != nil {
+		return err
+	}
+	latestID := ""
+	if latest != nil {
+		latestID = latest.ControlRunID
+	}
+	exc, reperformed, err := controlRunFollowUps(ctx, tx, tenantID, run.ControlRunID)
+	if err != nil {
+		return err
+	}
+	return domain.ControlReperformBlock(run, latestID, exc, reperformed)
 }
 
 func (s *PgStore) ListControlRuns(ctx context.Context, legalEntityID, fiscalPeriod string) ([]domain.SubledgerControlRun, error) {
@@ -1008,7 +1145,33 @@ func (s *PgStore) CertifyControlRun(ctx context.Context, controlRunID, certifica
 		if run.CertificationStatus != nil {
 			return domain.ErrControlAlreadyCertified
 		}
+		// Tracker PC-04: a reperformed run is superseded by its reperformance, which is what is certified. The reperformance
+		// locks this row too, so the two cannot interleave.
+		var reperformed, resolvedEarlier bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM subledger_control_runs WHERE tenant_id = $1 AND reperformance_of_run_id = $2)`,
+			tenantID, controlRunID).Scan(&reperformed); err != nil {
+			return err
+		}
+		if reperformed {
+			return domain.ErrControlAlreadyReperformed
+		}
 		if run.RunByPrincipalID == principalID {
+			return domain.ErrControlSelfCertification
+		}
+		// Maker-checker across the chain: whoever resolved an exception on a run this one re-performed (directly or further
+		// back) explained the break this run proves fixed, so cannot certify it either.
+		if err := tx.QueryRow(ctx, `
+			WITH RECURSIVE chain(id) AS (
+				SELECT reperformance_of_run_id FROM subledger_control_runs WHERE tenant_id = $1 AND control_run_id = $2
+				UNION ALL
+				SELECT r.reperformance_of_run_id FROM subledger_control_runs r JOIN chain c ON r.control_run_id = c.id WHERE r.tenant_id = $1
+			)
+			SELECT EXISTS (SELECT 1 FROM control_exceptions e JOIN chain c ON e.control_run_id = c.id
+			               WHERE e.tenant_id = $1::uuid AND e.resolved_by_principal_id = $3)
+		`, tenantID, controlRunID, principalID).Scan(&resolvedEarlier); err != nil {
+			return err
+		}
+		if resolvedEarlier {
 			return domain.ErrControlSelfCertification
 		}
 		if run.Status == "EXCEPTION" {

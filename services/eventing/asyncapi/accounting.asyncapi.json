@@ -115,6 +115,17 @@
         }
       }
     },
+    "control-run": {
+      "address": "zoikosuite.accounting.control-run.v1",
+      "messages": {
+        "reperformed": {
+          "$ref": "#/components/messages/control-run.reperformed"
+        },
+        "started": {
+          "$ref": "#/components/messages/control-run.started"
+        }
+      }
+    },
     "financial-snapshot": {
       "address": "zoikosuite.accounting.financial-snapshot.v1",
       "messages": {
@@ -809,6 +820,30 @@
         "summary": "Consolidation Run: started.",
         "title": "consolidation-run started",
         "x-zoiko-event-type": "com.zoikosuite.accounting.consolidation-run.started",
+        "x-zoiko-origin": "extension"
+      },
+      "control-run.reperformed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (ACC-06 ControlReperformed; section 23 names consumers only for ControlExceptionRaised and ControlCertified). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.control-run.reperformed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Control Run: reperformed.",
+        "title": "control-run reperformed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.control-run.reperformed",
+        "x-zoiko-origin": "extension"
+      },
+      "control-run.started": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (ACC-06 AccountingControlRunStarted; section 23 names consumers only for ControlExceptionRaised and ControlCertified). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.control-run.started",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Control Run: started.",
+        "title": "control-run started",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.control-run.started",
         "x-zoiko-origin": "extension"
       },
       "financial-snapshot.certified": {
@@ -2458,6 +2493,22 @@
         }
       ],
       "summary": "Publish consolidation-run facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.control-run": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/control-run"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/control-run/messages/reperformed"
+        },
+        {
+          "$ref": "#/channels/control-run/messages/started"
+        }
+      ],
+      "summary": "Publish control-run facts after the authoritative commit (transactional outbox)."
     },
     "publish.financial-snapshot": {
       "action": "send",

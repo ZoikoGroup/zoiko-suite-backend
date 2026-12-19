@@ -71,6 +71,13 @@ type Store interface {
 	// Tracker ID-01: the claimed variant RunSubledgerControl uses, and the pre-computation replay lookup.
 	CreateControlRunClaimed(ctx context.Context, run *domain.SubledgerControlRun, correlationID, actorID, idempotencyKey, requestHash string) (bool, error)
 	ReplayControlRun(ctx context.Context, idempotencyKey, requestHash string) (*domain.SubledgerControlRun, error)
+	// Tracker PC-04: the ACC-06 lifecycle after a break. ControlStartBlocker / ControlReperformBlocker answer, before anything is
+	// measured, whether a start / a reperformance of controlRunID would be refused; ReperformControlRunClaimed records run as the
+	// claimed reperformance of priorID and ReplayControlReperformance is its pre-computation replay lookup.
+	ControlStartBlocker(ctx context.Context, legalEntityID, fiscalPeriod, subledger, bookID string) error
+	ControlReperformBlocker(ctx context.Context, controlRunID string) error
+	ReperformControlRunClaimed(ctx context.Context, priorID string, run *domain.SubledgerControlRun, correlationID, actorID, idempotencyKey, requestHash string) (bool, error)
+	ReplayControlReperformance(ctx context.Context, idempotencyKey, requestHash string) (*domain.SubledgerControlRun, error)
 	ListControlRuns(ctx context.Context, legalEntityID, fiscalPeriod string) ([]domain.SubledgerControlRun, error)
 
 	// ACC-06 governance (migration 000025, SPEC_DEVIATIONS A1): the
@@ -581,6 +588,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{id}/variance", h.ExplainVariance)
 		r.Post("/{id}/certify", h.CertifyControl)
 		r.Post("/{id}/reject", h.RejectControl)
+		r.Post("/{id}/reperform", h.ReperformControl)
 	})
 	r.Route("/v1/subledger-control/exceptions", func(r chi.Router) {
 		r.Get("/", h.ListOpenExceptions)
@@ -1492,6 +1500,27 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tracker PC-04 (A1): a control whose latest run broke is not run again on its own; the break must be resolved and the
+	// control reperformed (POST /{id}/reperform). Checked before measuring so a refused start neither calls the subledger and
+	// ledger services nor compiles a trial balance; the store checks again under the control's lock.
+	if err := h.store.ControlStartBlocker(r.Context(), req.LegalEntityID, req.FiscalPeriod, req.Subledger, assetBook(req)); err != nil {
+		if !h.writeControlGovernanceErr(w, err) {
+			h.log.Error("RunSubledgerControl: start check failed", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	}
+	controlAccountCode, subledgerTotal, glBalance, ok := h.measureControl(w, r, tenantID, principalID, req, "")
+	if !ok {
+		return
+	}
+	h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, "", controlAccountCode, subledgerTotal, glBalance)
+}
+
+// measureControl takes one measurement of req's control: the subledger side, the ledger side and the control account
+// compared. On failure it has written the response and ok is false. frozenCode, when set, is the control account to compare
+// instead of resolving req's mapping key (a reperformance).
+func (h *Handler) measureControl(w http.ResponseWriter, r *http.Request, tenantID, principalID string, req domain.RunSubledgerControlRequest, frozenCode string) (controlAccountCode string, subledgerTotal, glBalance float64, ok bool) {
 	// DEPRECIATION_COMPLETENESS repurposes this run's own generic
 	// "actual total vs expected total, MATCHED/EXCEPTION" shape for a
 	// coverage check rather than a GL balance tie-out — the AST/INV/PRJ
@@ -1507,10 +1536,9 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		covered, eligible, err := h.clients.GetAssetDepreciationCompleteness(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "asset-management-svc")
-			return
+			return "", 0, 0, false
 		}
-		h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, "N/A (completeness check — no GL account)", float64(covered), float64(eligible))
-		return
+		return "N/A (completeness check — no GL account)", float64(covered), float64(eligible), true
 	}
 
 	// INVENTORY_QUANTITY is the AST/INV/PRJ domain spec's own §9
@@ -1528,10 +1556,9 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		negativeCount, err := h.clients.GetInventoryNegativeOnHandCount(r.Context(), tenantID, req.LegalEntityID)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "inventory-management-svc")
-			return
+			return "", 0, 0, false
 		}
-		h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, "N/A (integrity check — no GL account)", float64(negativeCount), 0)
-		return
+		return "N/A (integrity check — no GL account)", float64(negativeCount), 0, true
 	}
 
 	// STOCK_COUNT is the AST/INV/PRJ domain spec's own §9 "Stock count"
@@ -1542,72 +1569,76 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		unapprovedCount, err := h.clients.GetInventoryUnapprovedVarianceCount(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "inventory-management-svc")
-			return
+			return "", 0, 0, false
 		}
-		h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, "N/A (integrity check — no GL account)", float64(unapprovedCount), 0)
-		return
+		return "N/A (integrity check — no GL account)", float64(unapprovedCount), 0, true
 	}
 
-	controlAccountCode, err := h.clients.GetControlAccountCode(r.Context(), tenantID, req.ControlAccountMappingKey)
-	if err != nil {
-		h.writeSubledgerControlErr(w, err, "general-ledger-svc")
-		return
+	// A reperformance measures the control account its prior run measured (frozenCode), so a mapping changed since then
+	// cannot make the reperformance compare a different account and call that the same control.
+	controlAccountCode, err := frozenCode, error(nil)
+	if controlAccountCode == "" {
+		controlAccountCode, err = h.clients.GetControlAccountCode(r.Context(), tenantID, req.ControlAccountMappingKey)
+		if err != nil {
+			h.writeSubledgerControlErr(w, err, "general-ledger-svc")
+			return "", 0, 0, false
+		}
 	}
 
-	var subledgerTotal float64
 	switch req.Subledger {
 	case "AP":
 		subledgerTotal, err = h.clients.GetAPSubledgerTotal(r.Context(), tenantID, req.LegalEntityID)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "accounts-payable-svc")
-			return
+			return "", 0, 0, false
 		}
 	case "AR":
 		subledgerTotal, err = h.clients.GetARSubledgerTotal(r.Context(), tenantID, req.LegalEntityID)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "accounts-receivable-svc")
-			return
+			return "", 0, 0, false
 		}
 	case "ASSETS":
 		subledgerTotal, err = h.clients.GetAssetNetBookValueTotal(r.Context(), tenantID, req.LegalEntityID, req.BookID)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "asset-management-svc")
-			return
+			return "", 0, 0, false
 		}
 	case "INVENTORY_VALUE":
 		subledgerTotal, err = h.clients.GetInventoryValueTotal(r.Context(), tenantID, req.LegalEntityID)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "inventory-management-svc")
-			return
+			return "", 0, 0, false
 		}
 	case "PROJECT_REVENUE":
 		subledgerTotal, err = h.clients.GetProjectPostedRevenueTotal(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod)
 		if err != nil {
 			h.writeSubledgerControlErr(w, err, "project-accounting-svc")
-			return
+			return "", 0, 0, false
 		}
 	}
 
 	balances, err := h.clients.CompileTrialBalance(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, principalID)
 	if err != nil {
 		h.writeSubledgerControlErr(w, err, "general-ledger-svc")
-		return
+		return "", 0, 0, false
 	}
 	glBalance, found := balances[controlAccountCode]
 	if !found {
 		writeError(w, http.StatusUnprocessableEntity, "control_account_balance_not_found", string(domain.ErrControlAccountBalanceNotFound))
-		return
+		return "", 0, 0, false
 	}
 
-	h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, controlAccountCode, subledgerTotal, glBalance)
+	return controlAccountCode, subledgerTotal, glBalance, true
 }
 
 // recordAndRespondControlRun is the shared tail every subledger type
 // reaches: diff, threshold, persist (append-only evidence), publish an
 // exception if one occurred, respond. Factored out once
 // DEPRECIATION_COMPLETENESS needed to reach this same tail without the
-// GL-comparison steps above it.
-func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Request, idemKey, idemFP, correlationID, principalID, tenantID string, req domain.RunSubledgerControlRequest, controlAccountCode string, subledgerTotal, glBalance float64) {
+// GL-comparison steps above it. priorID, when set, records the run as
+// that run's reperformance (tracker PC-04).
+func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Request, idemKey, idemFP, correlationID, principalID, tenantID string, req domain.RunSubledgerControlRequest, priorID, controlAccountCode string, subledgerTotal, glBalance float64) {
 	difference := subledgerTotal - glBalance
 	status := "MATCHED"
 	if difference > matchToleranceAmount || difference < -matchToleranceAmount {
@@ -1630,9 +1661,15 @@ func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Requ
 		RunByPrincipalID:       principalID,
 	}
 
-	replay, err := h.store.CreateControlRunClaimed(r.Context(), run, correlationID, principalID, idemKey, idemFP)
+	var replay bool
+	var err error
+	if priorID == "" {
+		replay, err = h.store.CreateControlRunClaimed(r.Context(), run, correlationID, principalID, idemKey, idemFP)
+	} else {
+		replay, err = h.store.ReperformControlRunClaimed(r.Context(), priorID, run, correlationID, principalID, idemKey, idemFP)
+	}
 	if err != nil {
-		if writeClaimErr(w, err) {
+		if writeClaimErr(w, err) || h.writeControlGovernanceErr(w, err) {
 			return
 		}
 		h.log.Error("failed to record subledger control run", zap.Error(err))
@@ -1641,6 +1678,76 @@ func (h *Handler) recordAndRespondControlRun(w http.ResponseWriter, r *http.Requ
 	}
 
 	writeCreateResult(w, replay, run)
+}
+
+// ── POST /v1/subledger-control/runs/{id}/reperform ───────────────────────────────
+
+// ReperformControl is ACC-06's ReperformControl command (tracker PC-04, SPEC_DEVIATIONS A1/B40): it measures run {id}'s control
+// again and records the result as {id}'s reperformance, the only way past a break once it is resolved. {id} must be its control's
+// latest run, not certified, not already reperformed, and its exception, if it broke, RESOLVED. The new run measures the same
+// control account {id} measured. Idempotency-Key is required: a retry returns the first reperformance (200) instead of a second.
+func (h *Handler) ReperformControl(w http.ResponseWriter, r *http.Request) {
+	correlationID := r.Header.Get("X-Correlation-ID")
+	if correlationID == "" {
+		correlationID = uuid.NewString()
+	}
+	priorID := chi.URLParam(r, "id")
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	tenantID, ok := h.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	prior, err := h.store.GetControlRun(r.Context(), priorID)
+	if err != nil {
+		if !h.writeControlGovernanceErr(w, err) {
+			h.log.Error("ReperformControl: store unavailable", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, prior.LegalEntityID, actionSubledgerControlRun); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	idemKey, ok := requireIdempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	idemFP := requestFingerprint(struct {
+		Command      string `json:"command"`
+		ControlRunID string `json:"control_run_id"`
+	}{"ReperformControl", priorID})
+	if first, err := h.store.ReplayControlReperformance(r.Context(), idemKey, idemFP); err != nil {
+		if !writeClaimErr(w, err) {
+			h.log.Error("ReperformControl: claim lookup failed", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	} else if first != nil {
+		writeCreateResult(w, true, first)
+		return
+	}
+	if err := h.store.ControlReperformBlocker(r.Context(), priorID); err != nil {
+		if !h.writeControlGovernanceErr(w, err) {
+			h.log.Error("ReperformControl: reperform check failed", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
+		}
+		return
+	}
+	req := domain.RunSubledgerControlRequest{
+		LegalEntityID: prior.LegalEntityID,
+		FiscalPeriod:  prior.FiscalPeriod,
+		Subledger:     prior.Subledger,
+		BookID:        prior.BookID,
+	}
+	controlAccountCode, subledgerTotal, glBalance, ok := h.measureControl(w, r, tenantID, principalID, req, prior.ControlAccountCode)
+	if !ok {
+		return
+	}
+	h.recordAndRespondControlRun(w, r, idemKey, idemFP, correlationID, principalID, tenantID, req, priorID, controlAccountCode, subledgerTotal, glBalance)
 }
 
 // ── GET /v1/subledger-control/runs ────────────────────────────────────────────────
@@ -1695,6 +1802,12 @@ func (h *Handler) writeControlGovernanceErr(w http.ResponseWriter, err error) bo
 		writeError(w, http.StatusForbidden, "control_self_certification", err.Error())
 	case errors.Is(err, domain.ErrControlAlreadyCertified):
 		writeError(w, http.StatusConflict, "control_already_certified", err.Error())
+	case errors.Is(err, domain.ErrControlRequiresReperformance):
+		writeError(w, http.StatusConflict, "control_requires_reperformance", err.Error())
+	case errors.Is(err, domain.ErrControlAlreadyReperformed):
+		writeError(w, http.StatusConflict, "control_already_reperformed", err.Error())
+	case errors.Is(err, domain.ErrControlRunNotLatest):
+		writeError(w, http.StatusConflict, "control_run_not_latest", err.Error())
 	default:
 		return false
 	}

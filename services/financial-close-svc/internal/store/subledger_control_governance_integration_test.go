@@ -25,11 +25,18 @@ import (
 
 func governanceRun(t *testing.T, s *store.PgStore, tenantID, entity, subledger, book, status, runBy string, at time.Time) *domain.SubledgerControlRun {
 	t.Helper()
+	return governanceRunIn(t, s, tenantID, entity, "2026-10", subledger, book, status, runBy, at)
+}
+
+// governanceRunIn is governanceRun for another fiscal period. Since tracker PC-04 a control's own period cannot be run again
+// over an unresolved break, so a later run that hides an earlier break can only be another period's.
+func governanceRunIn(t *testing.T, s *store.PgStore, tenantID, entity, period, subledger, book, status, runBy string, at time.Time) *domain.SubledgerControlRun {
+	t.Helper()
 	run := &domain.SubledgerControlRun{
 		ControlRunID:           uuid.NewString(),
 		TenantID:               tenantID,
 		LegalEntityID:          entity,
-		FiscalPeriod:           "2026-10",
+		FiscalPeriod:           period,
 		Subledger:              subledger,
 		BookID:                 book,
 		ControlAccountCode:     "CTRL-" + subledger,
@@ -221,15 +228,20 @@ func TestHasUnresolvedException_OnlyTheLatestRunCounts(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, blocking)
 
-	// A later MATCHED run supersedes the old exception even though the old
+	// The same period cannot be run again over the break (tracker PC-04): it must be resolved and reperformed.
+	rerun := &domain.SubledgerControlRun{ControlRunID: uuid.NewString(), LegalEntityID: entity, FiscalPeriod: "2026-10", Subledger: "AR",
+		ControlAccountCode: "CTRL-AR", Status: "MATCHED", RunAt: early.Add(time.Hour), RunByPrincipalID: "preparer"}
+	require.ErrorIs(t, s.CreateControlRun(ctx, rerun, "corr-1", "preparer"), domain.ErrControlHasUnresolvedException)
+
+	// A later period's MATCHED run is the control's latest run, even though the old
 	// exception row itself was never formally resolved.
-	governanceRun(t, s, tenantID, entity, "AR", "", "MATCHED", "preparer", early.Add(time.Hour))
+	governanceRunIn(t, s, tenantID, entity, "2026-11", "AR", "", "MATCHED", "preparer", early.Add(time.Hour))
 	blocking, err = s.HasUnresolvedException(ctx, entity, "AR", "")
 	require.NoError(t, err)
 	assert.False(t, blocking, "an old superseded EXCEPTION must not block forever")
 
 	// A newer EXCEPTION is the latest run again and does block.
-	newException := governanceRun(t, s, tenantID, entity, "AR", "", "EXCEPTION", "preparer", early.Add(2*time.Hour))
+	newException := governanceRunIn(t, s, tenantID, entity, "2026-12", "AR", "", "EXCEPTION", "preparer", early.Add(2*time.Hour))
 	newExc := governanceException(t, s, tenantID, newException)
 	blocking, err = s.HasUnresolvedException(ctx, entity, "AR", "")
 	require.NoError(t, err)
@@ -322,7 +334,7 @@ func TestRemoveCloseRequirement_UnresolvedExceptionBlocks_RealStore(t *testing.T
 	require.NoError(t, err)
 	require.NotNil(t, gone.RemovedAt)
 
-	// A superseded exception (later MATCHED run) does not block removal,
+	// A superseded exception (a later period's MATCHED run) does not block removal,
 	// even though the old exception row was never formally resolved.
 	superseded := &domain.CloseRequirement{
 		RequirementID:        uuid.NewString(),
@@ -338,7 +350,7 @@ func TestRemoveCloseRequirement_UnresolvedExceptionBlocks_RealStore(t *testing.T
 	require.NoError(t, err)
 	require.True(t, created)
 	governanceRun(t, s, tenantID, entity, "STOCK_COUNT", "", "EXCEPTION", "preparer", at)
-	governanceRun(t, s, tenantID, entity, "STOCK_COUNT", "", "MATCHED", "preparer", at.Add(time.Hour))
+	governanceRunIn(t, s, tenantID, entity, "2026-11", "STOCK_COUNT", "", "MATCHED", "preparer", at.Add(time.Hour))
 
 	ok := governanceHTTPPost(t, rt, tenantID, "config-holder",
 		"/v1/close/requirements/"+superseded.RequirementID+"/remove",

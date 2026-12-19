@@ -197,6 +197,24 @@ maker-checker and query gaps are closed; the asynchronous state model is not.
   control appends a new run rather than transitioning a planned one. A2
   (period/cutoff population assertion) is unchanged.
 
+**Update (2026-12-19, tracker PC-04, B40).** Finding 1 is closed and the two
+missing commands exist. A control whose latest run for the period broke can no
+longer be run again on its own: `RunSubledgerControl` answers 422
+`control_has_unresolved_exception` while the exception is open and 409
+`control_requires_reperformance` once it is resolved, before measuring
+anything. The break is cleared by `ReperformControl`
+(`POST /v1/subledger-control/runs/{id}/reperform`), which measures the same
+control account again and records the result as the reperformance of `{id}`;
+`{id}` can then no longer be certified or rejected, and whoever resolved a
+break anywhere in the chain cannot certify its reperformance. Every run
+publishes `control-run.started` and every reperformance
+`control-run.reperformed`. Still open: Planned and Running are not persisted
+states and nothing schedules a run (a run is measured and recorded in one
+request); a resolved EXCEPTION run can still be certified without being
+reperformed (tracker PC-04a, Accounting decision); re-performance re-reads
+live totals, so it is not deterministic until the population is frozen (A2);
+`SUBLEDGER_CONTROL_GATE_MODE=off` still exists (finding 3).
+
 ### A2. ACC-06 compares live subledger totals to a period balance, with no population assertion
 
 §9 requires:
@@ -682,6 +700,12 @@ kernel emits `kernel.migration-batch.staged` (MigrationAccountingBatchCreated),
 `migration.certificate.issued` (MigrationAccountingCertified). Their contracts
 are incomplete (no schema or catalogue entry for `break-raised` or for any
 migration-integrity-svc type): tracker PC-03i and PC-03j.
+
+*Update 2026-12-19 (tracker PC-04, B40):* ACC-06's last two events are
+emitted with the lifecycle they report: `accounting.control-run.started`
+(AccountingControlRunStarted) for every run and
+`accounting.control-run.reperformed` (ControlReperformed) for every
+reperformance. Every ACC-06 event in the spec's §9 list is now published.
 
 Evidence: `internal/store/posted_events_integration_test.go` (real-Postgres:
 one `allocation-run.posted` / `fx-revaluation-run.posted` outbox row per
@@ -1750,3 +1774,75 @@ currency, and the platform has nothing to backfill it from.
   caught. Load, measured once:
   200 rebuilds over 10 entities of 20 gaps and 200 verifications from 20 workers in 0.26 s, p99 129 ms, no errors,
   exactly 200 gap-detected events.
+- **B40. ACC-06 refuses to re-run a broken control, adds ReperformControl, and publishes AccountingControlRunStarted and
+  ControlReperformed (tracker PC-04; migration `000034`).** A1 finding 1 was that a break is "resolved" by running the
+  control again until it matches: the close gate reads a control's latest run, so a second run hid the first one's
+  unresolved break. Now:
+  1. **Start guard.** A run of a control (entity, period, subledger, book) whose latest run is an uncertified
+     `EXCEPTION`, not yet reperformed, is refused: 422 `control_has_unresolved_exception` while its exception is OPEN or
+     ASSIGNED, 409 `control_requires_reperformance` once it is RESOLVED. The handler checks before measuring, so a
+     refused run calls no subledger service and compiles no trial balance; the store checks again under the control's
+     transaction-scoped advisory lock, so two racing runs cannot both pass. A rejected (FAILED) break still refuses a
+     fresh run until its exception is resolved: a rejection records that the control failed, it does not explain the
+     break, so reject-then-rerun cannot clear it either; once resolved, a fresh run is a new attempt (a rejected run is
+     terminal and is not reperformed). A MATCHED or certified latest run does not block (on-demand re-runs of a passing
+     control stay possible); another book, period, subledger or entity is another control.
+  2. **ReperformControl**, `POST /v1/subledger-control/runs/{id}/reperform`: permission `SUBLEDGER_CONTROL_RUN` on the
+     run's entity, `Idempotency-Key` required (a retry returns the first reperformance, 200, without measuring again;
+     the key cannot be reused for another run or for `RunSubledgerControl`). `{id}` must be its control's latest run (409
+     `control_run_not_latest`), uncertified (409 `control_already_certified`), not already reperformed (409
+     `control_already_reperformed`) and, if it broke, its exception RESOLVED (422 `control_has_unresolved_exception`).
+     The new run measures the control account `{id}` measured (no mapping lookup, so a mapping changed since cannot
+     turn it into another control), names `{id}` in `reperformance_of_run_id`, and is placed after `{id}` in `run_at`
+     even if this instance's clock is behind, so it is the run the close gate reads. Lock, checks, the run, its own
+     exception if it still breaks, both events and the claim are one transaction. Two reperformances of one run under
+     different keys record one; the same request sent concurrently is answered with the one run (the PC-03h same-key
+     pattern).
+  3. **Certification.** A reperformed run can be neither certified nor rejected (409 `control_already_reperformed`):
+     its reperformance replaced it. Maker-checker follows the chain: whoever resolved the exception of any run the
+     certified run reperformed, directly or further back, cannot certify it (403 `control_self_certification`), as
+     well as the run's own author.
+  4. **Events.** `accounting.control-run.started` for every run, from either command, with
+     `reperformance_of_run_id` empty for a run started on its own; `accounting.control-run.reperformed` for every
+     reperformance, with the prior and new status and the new measurement. Both written to the outbox in the run's
+     transaction; schemas in `contracts/events`, catalogue entries (consumers not declared: §23 names ACC-06
+     consumers only for ControlExceptionRaised and ControlCertified). Also fixed: the
+     `period.subledger-control-exception` schema typed its three amounts `integer` (it was inferred from whole-number
+     samples); they are money with cents, now `number`. A reperformance that still broke by 4.50 would have failed the
+     contract.
+  5. **Migration 000034.** `reperformance_of_run_id` (foreign key to the run; a unique partial index allows one
+     reperformance per run, so a control's history is one chain), added to the append-only finding the 000025 trigger
+     protects. The down migration refuses while any reperformance exists, since dropping the column would erase which
+     run replaced which.
+  Decisions a reviewer may reverse:
+  - Planned and Running are not persisted states. A run is measured and recorded in one synchronous request, so
+    `started` is published with the outcome already known; nothing schedules runs ("scheduled and on-demand" is
+    on-demand only). Exception/Passed is the run's status, Reperformed is "named by a later run", Certified/Failed is
+    its certification.
+  - A RESOLVED `EXCEPTION` run may still be certified without being reperformed (the 2026-11-05 behaviour, e.g. for an
+    explained timing difference). The spec's state model routes Exception through Reperformed; refusing that is an
+    Accounting decision (tracker PC-04a).
+  - A passing, uncertified run may be reperformed (Passed → Reperformed), and run again on its own.
+  - `HasUnresolvedException`, which guards `RemoveCloseRequirement`, still reads the control's latest run across
+    periods, so a later period's run hides an earlier period's unresolved break from that one check (tracker PC-04b);
+    the close gate reads each period's latest run and is unaffected.
+  - "Deterministic re-performance" is not met: a reperformance re-reads live totals, so it cannot reproduce the prior
+    measurement until the population is frozen (A2, tracker PC-05).
+  Frontend impact: after an EXCEPTION, the UI resolves the exception and calls `/reperform`; `POST /runs` for that
+  control is refused until then.
+
+  Tests: `internal/store/pc04_control_lifecycle_integration_test.go` (real Postgres: started for every run; a break
+  refuses a re-run before and after resolution and is reperformed, the reperformance is the latest run even with a
+  clock behind, publishes started and reperformed with exact cents, and replaces the prior for certification; a chain
+  of reperformances keeps maker-checker back to the first resolver; a rejected break refuses a fresh run until it is
+  resolved; not-latest, unknown, other-period and
+  other-account reperformances record nothing; a break holds only its own book, period, subledger and entity; a retry
+  replays and the key cannot be reused across runs or commands; 8 racing breaking runs record one, 8 racing
+  reperformances record one, 8 same-key reperformances answer with one; another tenant's runs are invisible; a failed
+  reperformed event records nothing and the retry succeeds; the database refuses a rewritten pointer (P0001), a second
+  reperformance (23505) and a dangling one (23503); end to end over HTTP with the caller's correlation id, no trial
+  balance for a refused run and no mapping lookup for a reperformance) and
+  `internal/handler/pc04_control_reperform_test.go` (status codes and error codes of every refusal, authorization on
+  the prior run's entity, a retry answered while the ledger is down, the frozen control account). Four existing tests
+  encoded finding 1 (a later MATCHED run clearing an unresolved break in the same period) and now use a later period or
+  expect the refusal. Mutation checks: 21 of 22 caught (start guard, rejected break, handler pre-check, control lock, both events, every refusal, same-key retry, certify of a replaced run, chain maker-checker, other-control check, run_at placement, frozen account, HTTP codes, tenant filter, unique index, append-only pointer, command-scoped replay); the survivor (no tenant filter on the reperformed-by lookup) is equivalent while pointers are only written by the store within a tenant: run ids are globally unique and the unique index allows one pointer per run. The racing-starts test slows each insert with a test-only trigger, so it fails deterministically without the lock (the first version did not). Load, measured once: 1,000 calls (20 workers each running 10 break, refused re-run, reperform and fresh-run cycles, plus 4 workers contending on one control) in 0.66 s, p50 10 ms, p99 106 ms, no errors, exactly 200 reperformed events. Migration 000034 down then up applies cleanly with no reperformances and is refused, leaving the column, once one exists.
