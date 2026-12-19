@@ -160,13 +160,14 @@ func TestFinancialSnapshotCreates_RetryUnderSameKeyReturnsTheFirstDraft(t *testi
 }
 
 // Tracker ID-01 (A11): expected_version on the commands that change an approved/active schedule. No If-Match is 428, a stale one is
-// 412 and changes nothing, the current one succeeds and advances the version, and a retry under the same Idempotency-Key is
-// still answered with the original result even though the version has moved since.
+// 412 and changes nothing, the current one is recorded, and a retry under the same Idempotency-Key is still answered with the
+// original result even though the version has moved since. Since PC-06 an amend records a request a second person approves; the
+// approval is what changes the terms and advances the version.
 func TestScheduleCommands_ExpectedVersion(t *testing.T) {
 	s := newStubStore()
 	s.schedules["sch-v"] = &domain.AccrualSchedule{ScheduleID: "sch-v", LegalEntityID: "le-1", Status: domain.AccrualStatusApproved, TotalAmount: 900, PeriodCount: 3, Version: 4}
 	r := newRouter(s, &stubAuthZ{}, &stubClients{})
-	amend := domain.AmendFutureScheduleRequest{TotalAmount: 1200, PeriodCount: 3}
+	amend := domain.AmendFutureScheduleRequest{TotalAmount: 1200, PeriodCount: 3, Reason: "fee revised"}
 
 	if rr := doReqIfMatch(r, http.MethodPost, "/v1/accruals/sch-v/amend", amend, "preparer-1", testTenantID, "k-a1", ""); rr.Code != http.StatusPreconditionRequired {
 		t.Fatalf("no If-Match: %d %s", rr.Code, rr.Body.String())
@@ -178,14 +179,22 @@ func TestScheduleCommands_ExpectedVersion(t *testing.T) {
 		t.Fatal("a refused amend must change nothing")
 	}
 	ok := doReqIfMatch(r, http.MethodPost, "/v1/accruals/sch-v/amend", amend, "preparer-1", testTenantID, "k-a3", `W/"4"`)
-	if ok.Code != http.StatusOK || s.schedules["sch-v"].TotalAmount != 1200 || s.schedules["sch-v"].Version != 5 {
+	if ok.Code != http.StatusAccepted || s.schedules["sch-v"].TotalAmount != 900 {
 		t.Fatalf("current version: %d %s %+v", ok.Code, ok.Body.String(), s.schedules["sch-v"])
 	}
-	if rr := doReqIfMatch(r, http.MethodPost, "/v1/accruals/sch-v/amend", amend, "preparer-1", testTenantID, "k-a3", `"4"`); rr.Code != http.StatusOK {
+	var pending domain.ScheduleAmendment
+	_ = json.Unmarshal(ok.Body.Bytes(), &pending)
+	if rr := doReqIfMatch(r, http.MethodPost, "/v1/accruals/sch-v/amendments/"+pending.AmendmentID+"/approve", nil, "approver-1", testTenantID, "k-ap", ""); rr.Code != http.StatusOK {
+		t.Fatalf("approve: %d %s", rr.Code, rr.Body.String())
+	}
+	if s.schedules["sch-v"].TotalAmount != 1200 || s.schedules["sch-v"].Version != 5 {
+		t.Fatalf("approval applies the terms and advances the version: %+v", s.schedules["sch-v"])
+	}
+	if rr := doReqIfMatch(r, http.MethodPost, "/v1/accruals/sch-v/amend", amend, "preparer-1", testTenantID, "k-a3", `"4"`); rr.Code != http.StatusAccepted {
 		t.Fatalf("a retry under the same key replays even though the version moved: %d %s", rr.Code, rr.Body.String())
 	}
 	// A second amender who read version 4 cannot overwrite the first amendment unseen.
-	other := domain.AmendFutureScheduleRequest{TotalAmount: 700, PeriodCount: 3}
+	other := domain.AmendFutureScheduleRequest{TotalAmount: 700, PeriodCount: 3, Reason: "fee cut"}
 	if rr := doReqIfMatch(r, http.MethodPost, "/v1/accruals/sch-v/amend", other, "preparer-2", testTenantID, "k-a4", `"4"`); rr.Code != http.StatusPreconditionFailed {
 		t.Fatalf("lost update: %d %s", rr.Code, rr.Body.String())
 	}

@@ -289,6 +289,26 @@ approved. A fix needs schedule versions with a pending-amendment approval
 step, and a remaining-balance spread. Left open rather than patched, because
 the spread rule is an accounting-policy decision.
 
+**Update (2026-12-19, tracker PC-06): approval and versions done; the spread
+after recognition stays blocked.** Amend and modify now only *request* an
+amendment. A different person approves it, and only the approval applies the
+new terms and steps the schedule version. Recognition is blocked while an
+amendment is pending, and each recognized period records the schedule version
+its amount came from (B41). The failure scenario above can no longer happen:
+a schedule with any recognized period is refused (409
+`schedule_has_recognized_periods`), at request and again at approval, because
+re-spreading the remainder is the accounting-policy decision this entry
+describes. The choice between a remaining-balance (prospective) spread and a
+catch-up adjustment in the period of change is put to Accounting/the
+Controller as tracker PC-06a (`docs/architecture/cto-decision-request-round-2.md`,
+S1). "Material" changes need approval, but no materiality threshold exists:
+R2R §29 lists "Journal classes requiring maker-checker/dual approval" as a
+controlled open decision for Finance Control and Product ("risk/materiality
+matrix"), and the framework leaves materiality thresholds to Finance
+Controls/Controller/Audit. Until a threshold is set, every amendment needs an
+independent approver (S2). Still open: amounts are `float64` (R2R §30
+anti-pattern 6), as everywhere else in this service.
+
 ### A4. Designated close journals cannot actually post in SOFT_CLOSE or CLOSE_REVIEW — Closed (2026-10-26)
 
 The kernel posting table quoted in `domain/period_state.go` gives CLOSE_REVIEW
@@ -1061,6 +1081,8 @@ currency, and the platform has nothing to backfill it from.
     fixing it needs the claim lookup to run before the recognized-period
     count is read, which only the store can do and `AmendAccrualSchedule`
     does not currently expose that count to its own guard.
+    *Resolved 2026-12-19 (B41):* the recognized-period check now runs in the
+    store, after the claim lookup, so a retry replays.
   - *Tests:* `internal/handler/handler_test.go`
     (`TestSubmitAccrual_RetryUnderSameKeyReplays`,
     `TestSubmitAccrual_NoIdempotencyKey_Returns400`,
@@ -1859,3 +1881,70 @@ currency, and the platform has nothing to backfill it from.
   the prior run's entity, a retry answered while the ledger is down, the frozen control account). Four existing tests
   encoded finding 1 (a later MATCHED run clearing an unresolved break in the same period) and now use a later period or
   expect the refusal. Mutation checks: 21 of 22 caught (start guard, rejected break, handler pre-check, control lock, both events, every refusal, same-key retry, certify of a replaced run, chain maker-checker, other-control check, run_at placement, frozen account, HTTP codes, tenant filter, unique index, append-only pointer, command-scoped replay); the survivor (no tenant filter on the reperformed-by lookup) is equivalent while pointers are only written by the store within a tenant: run ids are globally unique and the unique index allows one pointer per run. The racing-starts test slows each insert with a test-only trigger, so it fails deterministically without the lock (the first version did not). Load, measured once: 1,000 calls (20 workers each running 10 break, refused re-run, reperform and fresh-run cycles, plus 4 workers contending on one control) in 0.66 s, p50 10 ms, p99 106 ms, no errors, exactly 200 reperformed events. Migration 000034 down then up applies cleanly with no reperformances and is refused, leaving the column, once one exists.
+
+- **B41. ACC-07/08 amendments need an independent approval and step a schedule version (tracker PC-06; migration
+  `000035`).** Closes the approval and versioning half of A3. Now:
+  1. **Request.** `POST /v1/accruals/{id}/amend` and `POST /v1/prepayments/{id}/modify` record a
+     `PENDING_APPROVAL` amendment and answer 202 with it; the schedule's terms do not change. Body: `total_amount`,
+     `period_count` and a required `reason` (400 `missing_fields` without one). Permission `ACCRUAL_AMEND` /
+     `PREPAYMENT_MODIFY`; `Idempotency-Key` and `If-Match` as before. Refused with 409
+     `schedule_has_recognized_periods` once any period is recognized (the re-spread is PC-06a), 409
+     `schedule_amendment_pending` while another amendment waits (one pending per schedule, also a unique partial
+     index), and when the schedule is not APPROVED/ACTIVE.
+  2. **Decide.** `POST /{id}/amendments/{amendment_id}/approve` (permission `ACCRUAL_APPROVE` / `PREPAYMENT_APPROVE`,
+     optional note) by anyone but the requester (403 `self_approval_forbidden`, also a `sod_` CHECK constraint), and
+     `POST .../reject` with a required reason. Approval re-checks under the schedule's row lock: still amendable, no
+     period recognized since the request, schedule version unchanged since the request (409
+     `schedule_amendment_stale`). Then, in one transaction, the amendment becomes APPROVED, the schedule takes its
+     terms and `schedule_version` + 1, and the event is written to the outbox. A decided amendment cannot be decided
+     again (409 `schedule_amendment_not_pending`); an unknown one, or one of another schedule, is 404
+     `schedule_amendment_not_found`. `GET /{id}/amendments` lists the history (view permission). Rejection has no
+     separation rule, so the requester withdraws a request by rejecting it; a pending amendment left on a cancelled or
+     terminated schedule can only be rejected.
+  3. **Recognition.** `RunAccrualRecognition` and prepayment recognition answer 409 `schedule_amendment_pending` while
+     an amendment waits. Each recognition instance stores the `schedule_version` its amount was computed from.
+     Recognition takes the schedule row `FOR SHARE` and approval takes it `FOR UPDATE`, so they serialize: an approval
+     either sees the recognized period and refuses, or the recognition waits and computes from the new terms. A
+     recognition computed from old terms that commits after an approval is recorded as it happened (logged), then
+     further recognition is refused with 409 `schedule_spread_undecided` until Accounting decides PC-06a; a replay of
+     an already recorded period is still answered.
+  4. **Database guards.** A trigger on both schedule tables refuses any change to `total_amount`, `period_count` or
+     `schedule_version` unless the version steps by exactly one and an APPROVED amendment names exactly those terms for
+     that version; raw SQL cannot amend a schedule without one. Amendments cannot be deleted, and only the decision
+     columns of a pending one can change. The decision-shape CHECK is NULL-safe (`IS NOT DISTINCT FROM`, wrapped in
+     `COALESCE(..., false)`): a CHECK passes when it evaluates to NULL, so the first version accepted an APPROVED row
+     with no resulting version. RLS FORCE and explicit `tenant_id` filters as elsewhere. The down migration refuses
+     while any amendment exists.
+  5. **Idempotency.** New commands `RequestAccrualAmendment`, `RequestPrepaymentModification`,
+     `ApproveScheduleAmendment` and `RejectScheduleAmendment`, claiming a new `schedule_amendment_id`
+     column of `command_idempotency`. Because the names are new, a key used before PC-06 for amend/modify is answered
+     as a key conflict, never replayed as if it had applied the terms. The B10 ordering note is resolved: the
+     recognized-period check runs in the store after the claim lookup.
+  6. **Events.** `accounting.prepayment-schedule.future-periods-amended` (schema 1.1.0) and the new
+     `accounting.accrual-schedule.future-periods-amended` are published on approval, not on request. The actor is the
+     approver; the data carries `amendment_id`, `reason`, previous and new totals, period counts and schedule versions,
+     `amended_by_principal_id` (the requester) and `approved_by_principal_id`. Catalogue entry added.
+  Decisions a reviewer may reverse:
+  - Every amendment needs an independent approver: §11 asks it for "material" changes, and no materiality threshold
+    exists (R2R §29, framework; tracker PC-06a, S2).
+  - A schedule with a recognized period cannot be amended at all, rather than re-spread by a rule nobody approved.
+  - Schedules amended before PC-06 recorded their recognitions as version 1; their true history is unknown.
+  - `ExplainScheduleVersion` is the amendment list, not a separate query.
+  Frontend impact: amend/modify return 202 with an amendment, need `reason`, and a second user calls `/approve`;
+  recognition returns 409 while an amendment is pending.
+
+  Tests: `internal/store/pc06_schedule_amendment_integration_test.go` (real Postgres, both schedule kinds: applied only
+  by an independent approval with the exact event; rejection changes nothing; refusals when not amendable and across
+  tenants; an approval racing a slow in-flight recognition; recognition from replaced terms blocks the rest but a
+  replay is answered; six concurrent approvers apply once; raw-SQL guards; down migration refusal and down/up) and
+  `internal/handler/pc06_schedule_amendment_test.go` (status and error codes, authorization per action, reason
+  validation, stale If-Match). Existing amend/modify tests were rewritten to the request-approve flow. Mutation checks:
+  22 of 25 caught (request and approval recognized-period checks, approval status check, recognition lock, approval
+  event, every blocker branch, handler blocker, recorded version, reason on request and reject, approve permission,
+  terms trigger, amendment append-only, decided twice, sod constraint, pending index, tenant filters on list and lock,
+  version step, stale check). The stale check first survived: the service cannot move a schedule's version while an
+  amendment is pending, so a test now makes the drift with triggers off (`TestPC06_ApprovalRefusesAnAmendmentFromAnotherVersion`).
+  The three survivors are each caught by a second layer with the same result: the store's self-approval check (the
+  `sod_` constraint returns the same 403), its pending check (the unique index returns the same 409), and the NULL-safe
+  comparison in the decision CHECK (the `COALESCE(..., false)` wrapper alone refuses the NULL). The layers behind them
+  are tested on their own.

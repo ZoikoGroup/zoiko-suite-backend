@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -72,7 +73,7 @@ type stubStore struct {
 	schedules            map[string]*domain.AccrualSchedule
 	createAccrualErr     error
 	transitionAccrualErr error
-	amendAccrualErr      error
+	amendments           map[string]*domain.ScheduleAmendment    // tracker PC-06, amendment id -> amendment
 	recognitions         map[string][]domain.RecognitionInstance // scheduleID -> instances
 	createRecognitionErr error
 	listRecognitionsErr  error
@@ -85,7 +86,6 @@ type stubStore struct {
 	prepaymentSchedules     map[string]*domain.PrepaymentSchedule
 	createPrepaymentErr     error
 	transitionPrepaymentErr error
-	modifyPrepaymentErr     error
 	prepaymentRecognitions  map[string][]domain.PrepaymentRecognitionInstance
 	createPrepaymentRecErr  error
 	listPrepaymentRecErr    error
@@ -839,33 +839,6 @@ func (s *stubStore) CancelAccrualSchedule(ctx context.Context, sch *domain.Accru
 	return false, nil
 }
 
-func (s *stubStore) AmendAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, totalAmount float64, periodCount int, key, hash string) (bool, error) {
-	if id, replay, err := s.lookupClaim(key, "AmendFutureSchedule", hash); err != nil || replay {
-		if replay {
-			*sch = *s.schedules[id]
-		}
-		return replay, err
-	}
-	if s.amendAccrualErr != nil {
-		return false, s.amendAccrualErr
-	}
-	existing, ok := s.schedules[sch.ScheduleID]
-	if !ok {
-		return false, domain.ErrAccrualNotFound
-	}
-	if err := stubExpectedVersion(ctx, existing.Version); err != nil {
-		return false, err
-	}
-	if existing.Status != domain.AccrualStatusApproved && existing.Status != domain.AccrualStatusActive {
-		return false, domain.ErrInvalidAccrualTransition
-	}
-	existing.TotalAmount, existing.PeriodCount = totalAmount, periodCount
-	existing.Version = stubVersionOf(existing.Version) + 1
-	*sch = *existing
-	s.recordClaim(key, "AmendFutureSchedule", hash, sch.ScheduleID)
-	return false, nil
-}
-
 func (s *stubStore) CreateRecognitionInstance(ctx context.Context, inst *domain.RecognitionInstance) (bool, error) {
 	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
 	if s.createRecognitionErr != nil {
@@ -1036,35 +1009,6 @@ func (s *stubStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain
 	existing.Version = stubVersionOf(existing.Version) + 1
 	*sch = *existing
 	s.recordClaim(key, "TerminatePrepayment", hash, sch.ScheduleID)
-	return false, nil
-}
-
-func (s *stubStore) ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, principalID, key, hash string) (bool, error) {
-	s.correlations = append(s.correlations, middleware.CorrelationIDFromContext(ctx))
-	s.actors = append(s.actors, "modify:"+principalID)
-	if id, replay, err := s.lookupClaim(key, "ModifyPrepayment", hash); err != nil || replay {
-		if replay {
-			*sch = *s.prepaymentSchedules[id]
-		}
-		return replay, err
-	}
-	if s.modifyPrepaymentErr != nil {
-		return false, s.modifyPrepaymentErr
-	}
-	existing, ok := s.prepaymentSchedules[sch.ScheduleID]
-	if !ok {
-		return false, domain.ErrPrepaymentNotFound
-	}
-	if err := stubExpectedVersion(ctx, existing.Version); err != nil {
-		return false, err
-	}
-	if existing.Status != domain.PrepaymentStatusApproved && existing.Status != domain.PrepaymentStatusActive {
-		return false, domain.ErrInvalidPrepaymentTransition
-	}
-	existing.TotalAmount, existing.PeriodCount = totalAmount, periodCount
-	existing.Version = stubVersionOf(existing.Version) + 1
-	*sch = *existing
-	s.recordClaim(key, "ModifyPrepayment", hash, sch.ScheduleID)
 	return false, nil
 }
 
@@ -3250,7 +3194,9 @@ func TestRunAccrualRecognition_NotApprovedYet_Returns422(t *testing.T) {
 	}
 }
 
-func TestAmendFutureSchedule_CannotDropBelowRecognizedPeriods(t *testing.T) {
+// Tracker PC-06: once a period is recognized the schedule is not amended at all (the re-spread is PC-06a's decision), so
+// the old "cannot drop below the recognized count" case is now a refusal of any amendment.
+func TestAmendFutureSchedule_RefusedOnceAPeriodIsRecognized(t *testing.T) {
 	s := newStubStore()
 	r := newRouter(s, &stubAuthZ{}, &stubClients{})
 	id := createApprovedAccrual(t, s, r, 1500.00, 5, "2026-01")
@@ -3261,28 +3207,33 @@ func TestAmendFutureSchedule_CannotDropBelowRecognizedPeriods(t *testing.T) {
 		}
 	}
 
-	// 2 periods already recognized — amending down to 1 would invalidate
-	// permanent recognition history, and must be refused.
-	amendReq := domain.AmendFutureScheduleRequest{TotalAmount: 600.00, PeriodCount: 1}
-	rr := doReq(r, http.MethodPost, "/v1/accruals/"+id+"/amend", amendReq, "preparer-1")
-	if rr.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("expected 422 got %d: %s", rr.Code, rr.Body.String())
+	ifMatch := fmt.Sprintf(`"%d"`, stubVersionOf(s.schedules[id].Version))
+	for _, amendReq := range []domain.AmendFutureScheduleRequest{
+		{TotalAmount: 600.00, PeriodCount: 1, Reason: "shrink below recognized"},
+		{TotalAmount: 3000.00, PeriodCount: 10, Reason: "grow"},
+	} {
+		rr := doReqIfMatch(r, http.MethodPost, "/v1/accruals/"+id+"/amend", amendReq, "preparer-1", testTenantID, uuid.NewString(), ifMatch)
+		if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "schedule_has_recognized_periods") {
+			t.Fatalf("expected 409 schedule_has_recognized_periods got %d: %s", rr.Code, rr.Body.String())
+		}
 	}
 }
 
-func TestAmendFutureSchedule_ValidAmendment_Succeeds(t *testing.T) {
+// Tracker PC-06: a valid amendment is recorded for approval (202) and changes nothing until a second person approves it.
+func TestAmendFutureSchedule_ValidAmendment_AwaitsApproval(t *testing.T) {
 	s := newStubStore()
 	r := newRouter(s, &stubAuthZ{}, &stubClients{})
 	id := createApprovedAccrual(t, s, r, 900.00, 3, "2026-01")
 
-	amendReq := domain.AmendFutureScheduleRequest{TotalAmount: 1200.00, PeriodCount: 4}
-	rr := doReq(r, http.MethodPost, "/v1/accruals/"+id+"/amend", amendReq, "preparer-1")
-	if rr.Code != http.StatusOK {
-		t.Fatalf("expected 200 got %d: %s", rr.Code, rr.Body.String())
+	amendReq := domain.AmendFutureScheduleRequest{TotalAmount: 1200.00, PeriodCount: 4, Reason: "scope grew"}
+	ifMatch := fmt.Sprintf(`"%d"`, stubVersionOf(s.schedules[id].Version))
+	rr := doReqIfMatch(r, http.MethodPost, "/v1/accruals/"+id+"/amend", amendReq, "preparer-1", testTenantID, uuid.NewString(), ifMatch)
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 got %d: %s", rr.Code, rr.Body.String())
 	}
 	sch, _ := s.GetAccrualSchedule(context.Background(), id)
-	if sch.TotalAmount != 1200.00 || sch.PeriodCount != 4 {
-		t.Errorf("amendment did not apply: %+v", sch)
+	if sch.TotalAmount != 900.00 || sch.PeriodCount != 3 {
+		t.Errorf("an unapproved amendment must not apply: %+v", sch)
 	}
 }
 
@@ -3477,7 +3428,7 @@ func TestGetPrepaymentRemainingBalance_ReflectsRecognizedHistory(t *testing.T) {
 	}
 }
 
-func TestModifyPrepayment_CannotDropBelowRecognizedPeriods(t *testing.T) {
+func TestModifyPrepayment_RefusedOnceAPeriodIsRecognized(t *testing.T) {
 	s := newStubStore()
 	r := newRouter(s, &stubAuthZ{}, &stubClients{})
 	id := createApprovedPrepayment(t, s, r, 2400.00, 12, "2026-01")
@@ -3488,13 +3439,13 @@ func TestModifyPrepayment_CannotDropBelowRecognizedPeriods(t *testing.T) {
 		}
 	}
 
-	// 2 periods already recognized — this is ACC-08's own negative path,
-	// "Backdate schedule change over recognized periods," and must be
-	// blocked.
-	modReq := domain.ModifyFutureScheduleRequest{TotalAmount: 1200.00, PeriodCount: 1}
-	rr := doReq(r, http.MethodPost, "/v1/prepayments/"+id+"/modify", modReq, "preparer-1")
-	if rr.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("expected 422 got %d: %s", rr.Code, rr.Body.String())
+	// 2 periods already recognized — ACC-08's own negative path, "Backdate schedule change over recognized periods," is
+	// blocked; since PC-06 any change after recognition is (the re-spread is PC-06a's decision).
+	modReq := domain.ModifyFutureScheduleRequest{TotalAmount: 1200.00, PeriodCount: 1, Reason: "backdate"}
+	ifMatch := fmt.Sprintf(`"%d"`, stubVersionOf(s.prepaymentSchedules[id].Version))
+	rr := doReqIfMatch(r, http.MethodPost, "/v1/prepayments/"+id+"/modify", modReq, "preparer-1", testTenantID, uuid.NewString(), ifMatch)
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "schedule_has_recognized_periods") {
+		t.Fatalf("expected 409 got %d: %s", rr.Code, rr.Body.String())
 	}
 }
 

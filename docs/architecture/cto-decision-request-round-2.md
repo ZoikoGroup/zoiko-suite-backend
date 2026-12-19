@@ -1,6 +1,6 @@
 # Decisions requested from the CTO (round 2)
 
-Date: 2026-12-18; D1 to D4 added and every item expanded 2026-12-19.
+Date: 2026-12-18; D1 to D4 added and every item expanded 2026-12-19; S1 and S2 added 2026-12-19.
 From: Phase 3 financial engineering (treasury, payments, financial close). For: Global CTO.
 
 Follows ZS-TR-CTO-001 (16 Dec 2026), which answered treasury items T1 to T7 as recommendations. Engineering progress is
@@ -37,6 +37,8 @@ stays in force; in every case it is the safe (refusing or restricting) behaviour
 | D2 | When ACC-06 uses the engine, which lifecycle is the record? | The engine's; ACC-06 mirrors and links | CTO, Controller | PC-05 |
 | D3 | Assets, inventory value and project revenue have no population to freeze: who builds one, and what may close accept meanwhile? | Owners build them; close proceeds meanwhile with "population not asserted" shown | CTO, Controller | PC-05 for those subledgers |
 | D4 | Enforce the ZS-CONTROL close gate in production? | Yes, per entity, once its prerequisites are met | CTO, Controller | Nothing (configuration) |
+| S1 | How an accrual or prepayment schedule is re-spread after some periods are recognized | Remaining balance over the remaining periods, residual to the last | Accounting, Controller | PC-06a |
+| S2 | Which schedule amendments are material enough to need a second approver | Every one, until Finance Controls sets entity thresholds | Finance Controls, Controller | Nothing (fail-closed meanwhile) |
 
 ---
 
@@ -515,3 +517,68 @@ Decision: ____________  Decided by: ____________  Date: ______
 
 ACC-06 AP/AR runs keep comparing live totals; register entry A2 and tracker row PC-05 stay open. PC-04 (a broken
 control cannot be cleared by running it again) is unaffected by any answer here.
+
+---
+
+# Accrual and prepayment schedules (tracker PC-06a)
+
+Register entry: financial-close `SPEC_DEVIATIONS.md` A3 and B41.
+
+### The problem
+
+An accrual (ACC-07) or prepayment (ACC-08) is spread over a fixed number of periods: 1,200 over 12 months is 100 a
+month. Since PC-06 (2026-12-19) a change to the total or the number of periods is only a request; a second person
+approves it, and the approval gives the schedule a new version. Each recognized month records which version its amount
+came from. R2R §11 requires: "Schedule version change cannot rewrite recognized history; rounding residual handled by
+explicit policy", and "Material manual schedule changes require independent approval". Two things the spec leaves to
+the business are not decided.
+
+## S1. How a schedule is re-spread after some periods are recognized
+
+**Deciders:** Accounting, Controller.
+
+**Situation.** Before PC-06 an amendment recomputed every month from the new totals and ignored what was already
+recognized, so the schedule never reached its new total (A3). PC-06 closed that by refusing any amendment once a month
+is recognized (409 `schedule_has_recognized_periods`). That is safe but strict: a real change of estimate halfway
+through a schedule cannot be entered at all; the user must cancel the schedule and create a new one by hand.
+
+**Example.** 1,200 over 12 months, 3 months recognized at 100 (300). The estimate rises to 2,400 over the same 12 months.
+
+| Option | The remaining 9 months | Consequence |
+|---|---|---|
+| **a. Remaining balance, prospective** (recommended) | (2,400 − 300) / 9 = 233.33; the last month takes the rounding residual (233.36) | Past months untouched; the change of estimate is spread forward (the usual treatment of a change in accounting estimate, IAS 8). Simple to build |
+| b. Catch-up in the month of change | Month 4: 200 + 300 catch-up = 500; months 5 to 12: 200 | The schedule looks as if it had always been 2,400; one large month. Needs a catch-up line and its own explanation |
+| c. Keep refusing | None: the amendment is refused | No build. Users cancel and re-create schedules, which loses the link between the old and new terms |
+
+Also to confirm: the rounding residual goes to the last period (today's rule, applied to every schedule).
+
+**Recommendation.** (a), residual to the last period.
+
+**Until decided.** An amendment of a schedule with any recognized month is refused. If a month was recognized from the
+old terms at the same moment an amendment was approved (a narrow race the database records honestly), further
+recognition of that schedule is refused with 409 `schedule_spread_undecided` until this is decided.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+## S2. Which amendments are "material" and need a second approver
+
+**Deciders:** Finance Controls, Controller (R2R §29 lists "Journal classes requiring maker-checker/dual approval" as a
+controlled open decision for Finance Control and Product, "risk/materiality matrix"; the control framework assigns
+"Materiality methodology and thresholds" to Finance Controls/Controller/Audit).
+
+**Situation.** §11 asks for independent approval of *material* manual schedule changes. No materiality threshold is
+defined anywhere, so PC-06 requires a second approver for every amendment.
+
+**Example.** A 15.00 correction to a 12,000 prepayment needs a second person, the same as a 10,000 change.
+
+| Option | Consequence |
+|---|---|
+| **a. Every amendment approved by a second person** (recommended until a threshold exists) | Safest; a little more work for small corrections. This is today's behaviour |
+| b. A per-entity threshold (an amount, a percentage of the schedule total, or both) below which the requester's change applies alone | Less approval work; needs the threshold as versioned, approved per-entity policy data, read by the server at request time, never typed in by the requester |
+| c. A risk matrix by schedule type and amount | Most precise; needs the §29 matrix first |
+
+**Recommendation.** (a) now; (b) once Finance Controls publishes the entity thresholds.
+
+**Until decided.** Every amendment needs an approver other than the requester.
+
+Decision: ____________  Decided by: ____________  Date: ______

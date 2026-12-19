@@ -212,7 +212,7 @@ func TestFinancialSnapshotClaim_RetryReturnsTheFirstDraft(t *testing.T) {
 
 // Tracker ID-01 (A11), real Postgres: expected_version on Amend. The database advances the version on every update (a caller cannot
 // set it), a stale version is refused and changes nothing, no version is refused, and two amenders who read the same version race:
-// exactly one wins.
+// exactly one is recorded (since tracker PC-06 an amend is a request awaiting approval; the other is told one is pending).
 func TestScheduleExpectedVersion_StaleRefusedAndRacesHaveOneWinner(t *testing.T) {
 	pool, s, ctx, _ := newHardeningStore(t)
 	now := time.Now().UTC()
@@ -231,10 +231,10 @@ func TestScheduleExpectedVersion_StaleRefusedAndRacesHaveOneWinner(t *testing.T)
 	}
 	read := sch.Version
 
-	if _, err := s.AmendAccrualSchedule(ctx, sch, 1200, 3, uuid.NewString(), testRequestHash); !errors.Is(err, domain.ErrExpectedVersionRequired) {
+	if _, err := s.RequestScheduleAmendment(ctx, pc06NewAmendment(domain.ScheduleKindAccrual, sch.ScheduleID, 1200, 3, "preparer-2"), uuid.NewString(), testRequestHash); !errors.Is(err, domain.ErrExpectedVersionRequired) {
 		t.Fatalf("no version: %v", err)
 	}
-	if _, err := s.AmendAccrualSchedule(domain.WithExpectedVersion(ctx, read-1), sch, 1200, 3, uuid.NewString(), testRequestHash); !errors.Is(err, domain.ErrStaleVersion) {
+	if _, err := s.RequestScheduleAmendment(domain.WithExpectedVersion(ctx, read-1), pc06NewAmendment(domain.ScheduleKindAccrual, sch.ScheduleID, 1200, 3, "preparer-2"), uuid.NewString(), testRequestHash); !errors.Is(err, domain.ErrStaleVersion) {
 		t.Fatalf("stale version: %v", err)
 	}
 
@@ -246,14 +246,13 @@ func TestScheduleExpectedVersion_StaleRefusedAndRacesHaveOneWinner(t *testing.T)
 		wg.Add(1)
 		go func(total float64) {
 			defer wg.Done()
-			c := *sch
-			_, err := s.AmendAccrualSchedule(domain.WithExpectedVersion(ctx, read), &c, total, 3, uuid.NewString(), testRequestHash)
+			_, err := s.RequestScheduleAmendment(domain.WithExpectedVersion(ctx, read), pc06NewAmendment(domain.ScheduleKindAccrual, sch.ScheduleID, total, 3, "preparer-2"), uuid.NewString(), testRequestHash)
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
 			case err == nil:
 				won++
-			case errors.Is(err, domain.ErrStaleVersion):
+			case errors.Is(err, domain.ErrScheduleAmendmentPending):
 				stale++
 			default:
 				t.Errorf("unexpected: %v", err)
@@ -262,7 +261,7 @@ func TestScheduleExpectedVersion_StaleRefusedAndRacesHaveOneWinner(t *testing.T)
 	}
 	wg.Wait()
 	if won != 1 || stale != 1 {
-		t.Fatalf("one amender must win and one be told the schedule changed: won=%d stale=%d", won, stale)
+		t.Fatalf("one amender must be recorded and the other told one is pending: won=%d stale=%d", won, stale)
 	}
 
 	// The counter belongs to the database.
@@ -270,7 +269,7 @@ func TestScheduleExpectedVersion_StaleRefusedAndRacesHaveOneWinner(t *testing.T)
 		t.Fatal(err)
 	}
 	var v int64
-	if err := pool.QueryRow(ctx, `SELECT version FROM accrual_schedules WHERE schedule_id = $1`, sch.ScheduleID).Scan(&v); err != nil || v != read+2 {
-		t.Fatalf("a caller cannot set the version: got %d %v, want %d", v, err, read+2)
+	if err := pool.QueryRow(ctx, `SELECT version FROM accrual_schedules WHERE schedule_id = $1`, sch.ScheduleID).Scan(&v); err != nil || v != read+1 {
+		t.Fatalf("a caller cannot set the version: got %d %v, want %d", v, err, read+1)
 	}
 }

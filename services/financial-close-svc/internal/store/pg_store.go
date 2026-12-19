@@ -1233,7 +1233,7 @@ const accrualScheduleColumns = `
 	total_amount, start_fiscal_period, period_count, debit_account_code,
 	credit_account_code, status, created_at, created_by_principal_id,
 	submitted_at, submitted_by_principal_id, approved_at, approved_by_principal_id,
-	cancelled_at, cancelled_by_principal_id, COALESCE(currency_code, ''), version`
+	cancelled_at, cancelled_by_principal_id, COALESCE(currency_code, ''), version, schedule_version`
 
 func scanAccrualSchedule(row pgx.Row) (*domain.AccrualSchedule, error) {
 	var sch domain.AccrualSchedule
@@ -1242,7 +1242,7 @@ func scanAccrualSchedule(row pgx.Row) (*domain.AccrualSchedule, error) {
 		&sch.TotalAmount, &sch.StartFiscalPeriod, &sch.PeriodCount, &sch.DebitAccountCode,
 		&sch.CreditAccountCode, &sch.Status, &sch.CreatedAt, &sch.CreatedByPrincipalID,
 		&sch.SubmittedAt, &sch.SubmittedByPrincipalID, &sch.ApprovedAt, &sch.ApprovedByPrincipalID,
-		&sch.CancelledAt, &sch.CancelledByPrincipalID, &sch.CurrencyCode, &sch.Version,
+		&sch.CancelledAt, &sch.CancelledByPrincipalID, &sch.CurrencyCode, &sch.Version, &sch.ScheduleVersion,
 	); err != nil {
 		return nil, err
 	}
@@ -1522,36 +1522,15 @@ func (s *PgStore) CancelAccrualSchedule(ctx context.Context, sch *domain.Accrual
 // the number of periods already recognized (ErrAmendWouldDropRecognizedPeriods)
 // — enforced by the handler, not here, since only the handler has counted
 // recognition instances.
-func (s *PgStore) AmendAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, totalAmount float64, periodCount int, idempotencyKey, requestHash string) (replay bool, err error) {
-	return s.transitionWithClaim(ctx, idempotencyKey, CommandAmendAccrual, requestHash, targetAccrualSchedule, sch.ScheduleID,
-		func(tx pgx.Tx) error {
-			if err := checkExpectedVersion(ctx, tx, "accrual_schedules", sch.ScheduleID); err != nil {
-				return err
-			}
-			tag, err := tx.Exec(ctx, `
-				UPDATE accrual_schedules SET total_amount = $1, period_count = $2
-				WHERE tenant_id = $6 AND schedule_id = $3 AND status IN ($4, $5)
-			`, totalAmount, periodCount, sch.ScheduleID, domain.AccrualStatusApproved, domain.AccrualStatusActive, tenantOf(ctx))
-			if err != nil {
-				return mapPgError(err)
-			}
-			if tag.RowsAffected() == 0 {
-				return domain.ErrInvalidAccrualTransition
-			}
-			return nil
-		},
-		func(tx pgx.Tx, id string) error { return loadAccrualSchedule(ctx, tx, sch, id) })
-}
-
 const recognitionInstanceColumns = `
 	recognition_instance_id, tenant_id, schedule_id, fiscal_period,
-	recognized_amount, journal_id, recognized_at, recognized_by_principal_id`
+	recognized_amount, journal_id, recognized_at, recognized_by_principal_id, schedule_version`
 
 func scanRecognitionInstance(row pgx.Row) (*domain.RecognitionInstance, error) {
 	var inst domain.RecognitionInstance
 	if err := row.Scan(
 		&inst.RecognitionInstanceID, &inst.TenantID, &inst.ScheduleID, &inst.FiscalPeriod,
-		&inst.RecognizedAmount, &inst.JournalID, &inst.RecognizedAt, &inst.RecognizedByPrincipalID,
+		&inst.RecognizedAmount, &inst.JournalID, &inst.RecognizedAt, &inst.RecognizedByPrincipalID, &inst.ScheduleVersion,
 	); err != nil {
 		return nil, err
 	}
@@ -1570,14 +1549,19 @@ func (s *PgStore) CreateRecognitionInstance(ctx context.Context, inst *domain.Re
 		return false, domain.ErrIdentityMissing
 	}
 	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		current, err := lockScheduleForRecognition(ctx, tx, "accrual_schedules", tenantID, inst.ScheduleID)
+		if err != nil {
+			return err
+		}
+		s.warnSupersededRecognition("accrual", inst.ScheduleID, inst.FiscalPeriod, inst.ScheduleVersion, current)
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO accrual_recognition_instances (
 				recognition_instance_id, tenant_id, schedule_id, fiscal_period,
-				recognized_amount, journal_id, recognized_at, recognized_by_principal_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+				recognized_amount, journal_id, recognized_at, recognized_by_principal_id, schedule_version
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (schedule_id, fiscal_period) DO NOTHING
 		`, inst.RecognitionInstanceID, tenantID, inst.ScheduleID, inst.FiscalPeriod,
-			inst.RecognizedAmount, inst.JournalID, inst.RecognizedAt, inst.RecognizedByPrincipalID)
+			inst.RecognizedAmount, inst.JournalID, inst.RecognizedAt, inst.RecognizedByPrincipalID, recognitionScheduleVersion(inst.ScheduleVersion, current))
 		if err != nil {
 			return mapPgError(err)
 		}
@@ -1781,7 +1765,7 @@ const prepaymentScheduleColumns = `
 	credit_account_code, status, created_at, created_by_principal_id,
 	approved_at, approved_by_principal_id,
 	terminated_at, terminated_by_principal_id, termination_reason, termination_final_treatment,
-	COALESCE(currency_code, ''), version`
+	COALESCE(currency_code, ''), version, schedule_version`
 
 func scanPrepaymentSchedule(row pgx.Row) (*domain.PrepaymentSchedule, error) {
 	var sch domain.PrepaymentSchedule
@@ -1791,7 +1775,7 @@ func scanPrepaymentSchedule(row pgx.Row) (*domain.PrepaymentSchedule, error) {
 		&sch.CreditAccountCode, &sch.Status, &sch.CreatedAt, &sch.CreatedByPrincipalID,
 		&sch.ApprovedAt, &sch.ApprovedByPrincipalID,
 		&sch.TerminatedAt, &sch.TerminatedByPrincipalID, &sch.TerminationReason, &sch.TerminationFinalTreatment,
-		&sch.CurrencyCode, &sch.Version,
+		&sch.CurrencyCode, &sch.Version, &sch.ScheduleVersion,
 	); err != nil {
 		return nil, err
 	}
@@ -2056,72 +2040,15 @@ func (s *PgStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain.P
 		func(tx pgx.Tx, id string) error { return loadPrepaymentSchedule(ctx, tx, sch, id) })
 }
 
-// ModifyFuturePrepaymentSchedule updates the FUTURE shape of an
-// APPROVED/ACTIVE schedule, claiming idempotencyKey in the same transaction
-// (SPEC_DEVIATIONS A11). The handler is responsible for verifying
-// periodCount does not drop below the number of periods already recognized
-// before calling this (ErrModifyWouldDropRecognizedPeriods) — only it has
-// counted recognition instances.
-//
-// principalID is who asked for the change; it is not stored on the schedule, only on the
-// prepayment-schedule.future-periods-amended event this writes in the same transaction (with the values before and after).
-func (s *PgStore) ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, principalID, idempotencyKey, requestHash string) (replay bool, err error) {
-	return s.transitionWithClaim(ctx, idempotencyKey, CommandModifyPrepayment, requestHash, targetPrepaymentSchedule, sch.ScheduleID,
-		func(tx pgx.Tx) error {
-			if err := checkExpectedVersion(ctx, tx, "prepayment_schedules", sch.ScheduleID); err != nil {
-				return err
-			}
-			var previousTotal string
-			var previousCount int
-			if err := tx.QueryRow(ctx, `SELECT total_amount::text, period_count FROM prepayment_schedules WHERE tenant_id = $1 AND schedule_id = $2 FOR UPDATE`,
-				tenantOf(ctx), sch.ScheduleID).Scan(&previousTotal, &previousCount); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return domain.ErrPrepaymentNotFound
-				}
-				return mapPgError(err)
-			}
-			tag, err := tx.Exec(ctx, `
-				UPDATE prepayment_schedules SET total_amount = $1, period_count = $2
-				WHERE tenant_id = $6 AND schedule_id = $3 AND status IN ($4, $5)
-			`, totalAmount, periodCount, sch.ScheduleID, domain.PrepaymentStatusApproved, domain.PrepaymentStatusActive, tenantOf(ctx))
-			if err != nil {
-				return mapPgError(err)
-			}
-			if tag.RowsAffected() == 0 {
-				return domain.ErrInvalidPrepaymentTransition
-			}
-			tenantID := tenantOf(ctx)
-			f, err := prepaymentScheduleFacts(ctx, tx, tenantID, sch.ScheduleID)
-			if err != nil {
-				return err
-			}
-			return s.enqueuePrepaymentEvent(ctx, tx, "future-periods-amended", tenantID, f.legalEntityID, sch.ScheduleID, principalID, map[string]any{
-				"schedule_id":             sch.ScheduleID,
-				"legal_entity_id":         f.legalEntityID,
-				"previous_total_amount":   previousTotal,
-				"total_amount":            f.total,
-				"previous_period_count":   previousCount,
-				"period_count":            f.periodCount,
-				"recognized_total":        f.recognized,
-				"remaining_balance":       f.remaining,
-				"currency_code":           f.currency,
-				"version":                 f.version,
-				"amended_by_principal_id": principalID,
-				"amended_at":              time.Now().UTC(),
-			})
-		},
-		func(tx pgx.Tx, id string) error { return loadPrepaymentSchedule(ctx, tx, sch, id) })
-}
-
 const prepaymentRecognitionColumns = `
 	recognition_instance_id, tenant_id, schedule_id, fiscal_period,
-	recognized_amount, journal_id, recognized_at, recognized_by_principal_id`
+	recognized_amount, journal_id, recognized_at, recognized_by_principal_id, schedule_version`
 
 func scanPrepaymentRecognition(row pgx.Row) (*domain.PrepaymentRecognitionInstance, error) {
 	var inst domain.PrepaymentRecognitionInstance
 	if err := row.Scan(
 		&inst.RecognitionInstanceID, &inst.TenantID, &inst.ScheduleID, &inst.FiscalPeriod,
-		&inst.RecognizedAmount, &inst.JournalID, &inst.RecognizedAt, &inst.RecognizedByPrincipalID,
+		&inst.RecognizedAmount, &inst.JournalID, &inst.RecognizedAt, &inst.RecognizedByPrincipalID, &inst.ScheduleVersion,
 	); err != nil {
 		return nil, err
 	}
@@ -2139,14 +2066,19 @@ func (s *PgStore) CreatePrepaymentRecognition(ctx context.Context, inst *domain.
 		return false, domain.ErrIdentityMissing
 	}
 	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		current, err := lockScheduleForRecognition(ctx, tx, "prepayment_schedules", tenantID, inst.ScheduleID)
+		if err != nil {
+			return err
+		}
+		s.warnSupersededRecognition("prepayment", inst.ScheduleID, inst.FiscalPeriod, inst.ScheduleVersion, current)
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO prepayment_recognition_instances (
 				recognition_instance_id, tenant_id, schedule_id, fiscal_period,
-				recognized_amount, journal_id, recognized_at, recognized_by_principal_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+				recognized_amount, journal_id, recognized_at, recognized_by_principal_id, schedule_version
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (schedule_id, fiscal_period) DO NOTHING
 		`, inst.RecognitionInstanceID, tenantID, inst.ScheduleID, inst.FiscalPeriod,
-			inst.RecognizedAmount, inst.JournalID, inst.RecognizedAt, inst.RecognizedByPrincipalID)
+			inst.RecognizedAmount, inst.JournalID, inst.RecognizedAt, inst.RecognizedByPrincipalID, recognitionScheduleVersion(inst.ScheduleVersion, current))
 		if err != nil {
 			return mapPgError(err)
 		}

@@ -38,6 +38,9 @@
         "created": {
           "$ref": "#/components/messages/accrual-schedule.created"
         },
+        "future-periods-amended": {
+          "$ref": "#/components/messages/accrual-schedule.future-periods-amended"
+        },
         "recognized": {
           "$ref": "#/components/messages/accrual-schedule.recognized"
         },
@@ -640,6 +643,18 @@
         "summary": "Accrual Schedule: created.",
         "title": "accrual-schedule created",
         "x-zoiko-event-type": "com.zoikosuite.accounting.accrual-schedule.created",
+        "x-zoiko-origin": "extension"
+      },
+      "accrual-schedule.future-periods-amended": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.accrual-schedule.future-periods-amended",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Accrual Schedule: future-periods-amended.",
+        "title": "accrual-schedule future-periods-amended",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.accrual-schedule.future-periods-amended",
         "x-zoiko-origin": "extension"
       },
       "accrual-schedule.recognized": {
@@ -2385,6 +2400,9 @@
         },
         {
           "$ref": "#/channels/accrual-schedule/messages/created"
+        },
+        {
+          "$ref": "#/channels/accrual-schedule/messages/future-periods-amended"
         },
         {
           "$ref": "#/channels/accrual-schedule/messages/recognized"

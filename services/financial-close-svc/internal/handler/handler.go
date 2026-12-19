@@ -114,7 +114,6 @@ type Store interface {
 	ActivateAccrualSchedule(ctx context.Context, scheduleID string) error
 	CompleteAccrualSchedule(ctx context.Context, scheduleID string) error
 	CancelAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, principalID, idempotencyKey, requestHash string, at time.Time) (replay bool, err error)
-	AmendAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, totalAmount float64, periodCount int, idempotencyKey, requestHash string) (replay bool, err error)
 	CreateRecognitionInstance(ctx context.Context, inst *domain.RecognitionInstance) (created bool, err error)
 	ListRecognitionInstances(ctx context.Context, scheduleID string) ([]domain.RecognitionInstance, error)
 	GetRecognitionInstanceByPeriod(ctx context.Context, scheduleID, fiscalPeriod string) (*domain.RecognitionInstance, error)
@@ -132,9 +131,16 @@ type Store interface {
 	ActivatePrepaymentSchedule(ctx context.Context, scheduleID string) error
 	CompletePrepaymentSchedule(ctx context.Context, scheduleID, principalID string) error
 	TerminatePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, principalID, reason, treatment, idempotencyKey, requestHash string, at time.Time) (replay bool, err error)
-	ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, principalID, idempotencyKey, requestHash string) (replay bool, err error)
 	CreatePrepaymentRecognition(ctx context.Context, inst *domain.PrepaymentRecognitionInstance) (created bool, err error)
 	ListPrepaymentRecognitions(ctx context.Context, scheduleID string) ([]domain.PrepaymentRecognitionInstance, error)
+
+	// ACC-07 AmendFutureSchedule / ACC-08 ModifyFutureSchedule (tracker PC-06): a requested change of a schedule's terms waits
+	// for an independent approver; kind is domain.ScheduleKindAccrual or domain.ScheduleKindPrepayment.
+	RequestScheduleAmendment(ctx context.Context, a *domain.ScheduleAmendment, idempotencyKey, requestHash string) (replay bool, err error)
+	ApproveScheduleAmendment(ctx context.Context, kind, scheduleID, amendmentID, principalID, note string, now time.Time, a *domain.ScheduleAmendment, idempotencyKey, requestHash string) (replay bool, err error)
+	RejectScheduleAmendment(ctx context.Context, kind, scheduleID, amendmentID, principalID, reason string, now time.Time, a *domain.ScheduleAmendment, idempotencyKey, requestHash string) (replay bool, err error)
+	ListScheduleAmendments(ctx context.Context, kind, scheduleID string) ([]domain.ScheduleAmendment, error)
+	ScheduleRecognitionBlocker(ctx context.Context, kind, scheduleID, fiscalPeriod string) error
 
 	// ACC-09 (Allocation Engine) — see domain.AllocationRule/AllocationRun's
 	// doc comments for the authority boundary these implement.
@@ -603,6 +609,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/submit", h.SubmitAccrual)
 		r.Post("/{id}/approve", h.ApproveAccrual)
 		r.Post("/{id}/amend", h.AmendFutureSchedule)
+		r.Get("/{id}/amendments", h.ListAccrualAmendments)
+		r.Post("/{id}/amendments/{amendment_id}/approve", h.ApproveAccrualAmendment)
+		r.Post("/{id}/amendments/{amendment_id}/reject", h.RejectAccrualAmendment)
 		r.Post("/{id}/cancel", h.CancelFutureAccrual)
 		r.Post("/{id}/recognize", h.RunAccrualRecognition)
 		r.Get("/{id}/recognitions", h.ListRecognitions)
@@ -615,6 +624,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{id}/remaining-balance", h.GetPrepaymentRemainingBalance)
 		r.Post("/{id}/approve", h.ApprovePrepayment)
 		r.Post("/{id}/modify", h.ModifyPrepayment)
+		r.Get("/{id}/amendments", h.ListPrepaymentAmendments)
+		r.Post("/{id}/amendments/{amendment_id}/approve", h.ApprovePrepaymentAmendment)
+		r.Post("/{id}/amendments/{amendment_id}/reject", h.RejectPrepaymentAmendment)
 		r.Post("/{id}/recognize", h.RunPrepaymentRecognition)
 		r.Post("/{id}/terminate", h.TerminatePrepayment)
 		r.Get("/{id}/recognitions", h.ListPrepaymentRecognitions)
@@ -2546,66 +2558,6 @@ func (h *Handler) ApproveAccrual(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sch)
 }
 
-// AmendFutureSchedule changes an APPROVED/ACTIVE schedule's total_amount
-// and period_count going FORWARD only — periods already recognized are
-// permanent evidence (migration 000005) and are never invalidated by a
-// later amendment, the spec's own negative-path requirement ("Accrual
-// changed after some periods recognized" must not produce an unauthorized
-// or duplicate accounting consequence).
-func (h *Handler) AmendFutureSchedule(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	idempotencyKey, ok := requireIdempotencyKey(w, r)
-	if !ok {
-		return
-	}
-	var req domain.AmendFutureScheduleRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if req.TotalAmount <= 0 || req.PeriodCount < 1 {
-		writeError(w, http.StatusBadRequest, "invalid_amount", string(domain.ErrInvalidAccrualAmount))
-		return
-	}
-
-	principalID, ok := h.requirePrincipal(w, r)
-	if !ok {
-		return
-	}
-	if _, ok := h.requireTenant(w, r); !ok {
-		return
-	}
-	sch, err := h.store.GetAccrualSchedule(r.Context(), id)
-	if err != nil {
-		h.writeAccrualStoreErr(w, err)
-		return
-	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, sch.LegalEntityID, actionAccrualAmend); err != nil {
-		h.writeAuthzErr(w, err)
-		return
-	}
-
-	recognized, err := h.store.ListRecognitionInstances(r.Context(), id)
-	if err != nil {
-		h.log.Error("AmendFutureSchedule: failed to count recognized periods", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
-		return
-	}
-	if req.PeriodCount < len(recognized) {
-		writeError(w, http.StatusUnprocessableEntity, "would_drop_recognized_periods", string(domain.ErrAmendWouldDropRecognizedPeriods))
-		return
-	}
-
-	requestHash := requestFingerprint(struct {
-		ScheduleID string
-		Req        domain.AmendFutureScheduleRequest
-	}{id, req})
-	if _, err := h.store.AmendAccrualSchedule(withIfMatch(r), sch, req.TotalAmount, req.PeriodCount, idempotencyKey, requestHash); err != nil {
-		h.writeAccrualStoreErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, sch)
-}
-
 func (h *Handler) CancelFutureAccrual(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	idempotencyKey, ok := requireIdempotencyKey(w, r)
@@ -2688,6 +2640,11 @@ func (h *Handler) RunAccrualRecognition(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusUnprocessableEntity, "period_out_of_range", string(domain.ErrRecognitionPeriodOutOfRange))
 		return
 	}
+	// Not while an amendment awaits a decision, nor after a period was recognized under replaced terms (tracker PC-06).
+	if err := h.store.ScheduleRecognitionBlocker(r.Context(), domain.ScheduleKindAccrual, id, req.FiscalPeriod); err != nil {
+		h.writeScheduleAmendmentErr(w, err, h.writeAccrualStoreErr)
+		return
+	}
 
 	// A period nobody registered with financial-close-svc is treated as
 	// OPEN — same doctrine as GetPeriodStatus, since this service does not
@@ -2732,6 +2689,7 @@ func (h *Handler) RunAccrualRecognition(w http.ResponseWriter, r *http.Request) 
 		JournalID:               journalID,
 		RecognizedAt:            time.Now().UTC(),
 		RecognizedByPrincipalID: principalID,
+		ScheduleVersion:         sch.ScheduleVersion,
 	}
 	created, err := h.store.CreateRecognitionInstance(correlated(r, correlationID), inst)
 	if err != nil {
@@ -3104,65 +3062,6 @@ func (h *Handler) ApprovePrepayment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sch)
 }
 
-// ModifyPrepayment implements ACC-08's ModifyFutureSchedule command — the
-// spec's own negative path, "Backdate schedule change over recognized
-// periods," is blocked the same way as ACC-07's AmendFutureSchedule: a
-// period_count that would drop below the number already recognized is
-// refused, since recognized history is permanent evidence.
-func (h *Handler) ModifyPrepayment(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	idempotencyKey, ok := requireIdempotencyKey(w, r)
-	if !ok {
-		return
-	}
-	var req domain.ModifyFutureScheduleRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if req.TotalAmount <= 0 || req.PeriodCount < 1 {
-		writeError(w, http.StatusBadRequest, "invalid_amount", string(domain.ErrInvalidPrepaymentAmount))
-		return
-	}
-
-	principalID, ok := h.requirePrincipal(w, r)
-	if !ok {
-		return
-	}
-	if _, ok := h.requireTenant(w, r); !ok {
-		return
-	}
-	sch, err := h.store.GetPrepaymentSchedule(r.Context(), id)
-	if err != nil {
-		h.writePrepaymentStoreErr(w, err)
-		return
-	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, sch.LegalEntityID, actionPrepaymentModify); err != nil {
-		h.writeAuthzErr(w, err)
-		return
-	}
-
-	recognized, err := h.store.ListPrepaymentRecognitions(r.Context(), id)
-	if err != nil {
-		h.log.Error("ModifyPrepayment: failed to count recognized periods", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store_unavailable", err.Error())
-		return
-	}
-	if req.PeriodCount < len(recognized) {
-		writeError(w, http.StatusUnprocessableEntity, "would_drop_recognized_periods", string(domain.ErrModifyWouldDropRecognizedPeriods))
-		return
-	}
-
-	requestHash := requestFingerprint(struct {
-		ScheduleID string
-		Req        domain.ModifyFutureScheduleRequest
-	}{id, req})
-	if _, err := h.store.ModifyFuturePrepaymentSchedule(correlatedFrom(withIfMatch(r), r, ""), sch, req.TotalAmount, req.PeriodCount, principalID, idempotencyKey, requestHash); err != nil {
-		h.writePrepaymentStoreErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, sch)
-}
-
 // RunPrepaymentRecognition mirrors ACC-07's RunAccrualRecognition. See
 // that handler's doc comment for the shared idempotency and
 // hard-closed-period reasoning — identical here.
@@ -3205,6 +3104,11 @@ func (h *Handler) RunPrepaymentRecognition(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusUnprocessableEntity, "period_out_of_range", string(domain.ErrPrepaymentPeriodOutOfRange))
 		return
 	}
+	// Not while an amendment awaits a decision, nor after a period was recognized under replaced terms (tracker PC-06).
+	if err := h.store.ScheduleRecognitionBlocker(r.Context(), domain.ScheduleKindPrepayment, id, req.FiscalPeriod); err != nil {
+		h.writeScheduleAmendmentErr(w, err, h.writePrepaymentStoreErr)
+		return
+	}
 
 	fp, err := h.store.GetFiscalPeriodByName(r.Context(), sch.LegalEntityID, req.FiscalPeriod)
 	if err != nil && !errors.Is(err, domain.ErrFiscalPeriodNotFound) {
@@ -3243,6 +3147,7 @@ func (h *Handler) RunPrepaymentRecognition(w http.ResponseWriter, r *http.Reques
 		JournalID:               journalID,
 		RecognizedAt:            time.Now().UTC(),
 		RecognizedByPrincipalID: principalID,
+		ScheduleVersion:         sch.ScheduleVersion,
 	}
 	recognizeCtx := correlated(r, correlationID)
 	created, err := h.store.CreatePrepaymentRecognition(recognizeCtx, inst)
@@ -3468,6 +3373,7 @@ func (h *Handler) TerminatePrepayment(w http.ResponseWriter, r *http.Request) {
 				JournalID:               journalID,
 				RecognizedAt:            time.Now().UTC(),
 				RecognizedByPrincipalID: principalID,
+				ScheduleVersion:         sch.ScheduleVersion,
 			}
 			if _, err := h.store.CreatePrepaymentRecognition(correlated(r, settlementCorrelationID), finalInst); err != nil {
 				h.log.Error("prepayment final settlement posted but the evidence row could not be recorded",

@@ -276,6 +276,9 @@ type AccrualSchedule struct {
 	CancelledByPrincipalID *string    `json:"cancelled_by_principal_id,omitempty"`
 	// Version is advanced by the database on every change (migration 000032); send it as If-Match to amend, modify, cancel or terminate.
 	Version int64 `json:"version"`
+	// ScheduleVersion is the version of the schedule's terms (total_amount, period_count): 1 at creation, +1 for each approved
+	// amendment (migration 000035, tracker PC-06). Unlike Version it does not move on a status change.
+	ScheduleVersion int `json:"schedule_version"`
 }
 
 type CreateAccrualRequest struct {
@@ -290,9 +293,12 @@ type CreateAccrualRequest struct {
 	CurrencyCode      string  `json:"currency_code"`
 }
 
+// AmendFutureScheduleRequest requests new terms for an accrual schedule. It changes nothing until a second person approves
+// it (tracker PC-06); Reason is required, it is the evidence of why the estimate changed.
 type AmendFutureScheduleRequest struct {
 	TotalAmount float64 `json:"total_amount"`
 	PeriodCount int     `json:"period_count"`
+	Reason      string  `json:"reason"`
 }
 
 // RecognitionInstance is ACC-07's permanent evidence that one period of an
@@ -307,6 +313,8 @@ type RecognitionInstance struct {
 	JournalID               string    `json:"journal_id"`
 	RecognizedAt            time.Time `json:"recognized_at"`
 	RecognizedByPrincipalID string    `json:"recognized_by_principal_id"`
+	// ScheduleVersion is the schedule version whose terms the amount was computed from (migration 000035).
+	ScheduleVersion int `json:"schedule_version"`
 }
 
 type RunAccrualRecognitionRequest struct {
@@ -384,6 +392,8 @@ type PrepaymentSchedule struct {
 	TerminationFinalTreatment *string    `json:"termination_final_treatment,omitempty"`
 	// Version is advanced by the database on every change (migration 000032); send it as If-Match to amend, modify, cancel or terminate.
 	Version int64 `json:"version"`
+	// ScheduleVersion: see AccrualSchedule.ScheduleVersion.
+	ScheduleVersion int `json:"schedule_version"`
 }
 
 type CreatePrepaymentRequest struct {
@@ -397,9 +407,51 @@ type CreatePrepaymentRequest struct {
 	CurrencyCode      string  `json:"currency_code"`
 }
 
+// ModifyFutureScheduleRequest requests new terms for a prepayment schedule; see AmendFutureScheduleRequest.
 type ModifyFutureScheduleRequest struct {
 	TotalAmount float64 `json:"total_amount"`
 	PeriodCount int     `json:"period_count"`
+	Reason      string  `json:"reason"`
+}
+
+// Schedule kinds and amendment states (migration 000035, tracker PC-06).
+const (
+	ScheduleKindAccrual    = "ACCRUAL"
+	ScheduleKindPrepayment = "PREPAYMENT"
+
+	AmendmentStatusPendingApproval = "PENDING_APPROVAL"
+	AmendmentStatusApproved        = "APPROVED"
+	AmendmentStatusRejected        = "REJECTED"
+)
+
+// ScheduleAmendment is one requested change of an accrual (ACC-07 AmendFutureSchedule) or prepayment (ACC-08
+// ModifyFutureSchedule) schedule's terms. ACC-08 §11: "Material manual schedule changes require independent approval"; the
+// schedule keeps its terms until a principal other than the requester approves. The approved amendments of a schedule are
+// its version history (ExplainScheduleVersion): version N+1 is the amendment whose ResultingScheduleVersion is N+1.
+type ScheduleAmendment struct {
+	AmendmentID              string     `json:"amendment_id"`
+	TenantID                 string     `json:"tenant_id"`
+	LegalEntityID            string     `json:"legal_entity_id"`
+	ScheduleKind             string     `json:"schedule_kind"`
+	ScheduleID               string     `json:"schedule_id"`
+	Status                   string     `json:"status"`
+	Reason                   string     `json:"reason"`
+	FromScheduleVersion      int        `json:"from_schedule_version"`
+	PreviousTotalAmount      float64    `json:"previous_total_amount"`
+	PreviousPeriodCount      int        `json:"previous_period_count"`
+	TotalAmount              float64    `json:"total_amount"`
+	PeriodCount              int        `json:"period_count"`
+	ProposedByPrincipalID    string     `json:"proposed_by_principal_id"`
+	ProposedAt               time.Time  `json:"proposed_at"`
+	DecidedByPrincipalID     *string    `json:"decided_by_principal_id,omitempty"`
+	DecidedAt                *time.Time `json:"decided_at,omitempty"`
+	DecisionReason           *string    `json:"decision_reason,omitempty"`
+	ResultingScheduleVersion *int       `json:"resulting_schedule_version,omitempty"`
+}
+
+// DecideScheduleAmendmentRequest carries the approver's note (optional on approve) or the rejection reason (required).
+type DecideScheduleAmendmentRequest struct {
+	Reason string `json:"reason"`
 }
 
 type RunPrepaymentRecognitionRequest struct {
@@ -434,6 +486,8 @@ type PrepaymentRecognitionInstance struct {
 	JournalID               string    `json:"journal_id"`
 	RecognizedAt            time.Time `json:"recognized_at"`
 	RecognizedByPrincipalID string    `json:"recognized_by_principal_id"`
+	// ScheduleVersion is the schedule version whose terms the amount was computed from (migration 000035).
+	ScheduleVersion int `json:"schedule_version"`
 }
 
 // terminationPseudoPeriod is the fixed fiscal_period value a termination's
@@ -1238,12 +1292,26 @@ var (
 	// sealed close.
 	ErrRecognitionPeriodLocked = errorString("cannot post an accrual recognition into a LOCKED fiscal period")
 
-	// ErrAmendWouldDropRecognizedPeriods is returned when an amendment
-	// would shrink period_count below the number of periods already
-	// recognized — ACC-07 amends the FUTURE of a schedule only; recognized
-	// history is permanent evidence and is never invalidated by a later
-	// amendment.
-	ErrAmendWouldDropRecognizedPeriods = errorString("period_count cannot be reduced below the number of periods already recognized")
+	// ErrScheduleHasRecognizedPeriods refuses to amend (or approve an amendment of) a schedule that has recognized periods.
+	// How the remaining periods are re-spread after recognition is an Accounting decision not taken yet (tracker PC-06a);
+	// ACC-07 negative path 2, "Accrual changed after some periods recognized", allows "Block/deny". Cancel or terminate it.
+	ErrScheduleHasRecognizedPeriods = errorString("the schedule has recognized periods: re-spreading them after a change needs an accounting policy that is not decided (tracker PC-06a); cancel or terminate the schedule instead")
+
+	// ErrScheduleAmendmentPending: a schedule has at most one amendment awaiting a decision, and is not recognized while it
+	// waits (the amount would be computed from terms that are about to change).
+	ErrScheduleAmendmentPending = errorString("the schedule has an amendment awaiting approval; approve or reject it first")
+
+	ErrScheduleAmendmentNotFound   = errorString("schedule amendment not found")
+	ErrScheduleAmendmentNotPending = errorString("the schedule amendment has already been decided")
+	ErrAmendmentReasonRequired     = errorString("reason is required")
+
+	// ErrScheduleAmendmentStale: the schedule's terms changed after the amendment was requested. Only a bug or a direct
+	// database change reaches it, since one amendment at a time can be pending.
+	ErrScheduleAmendmentStale = errorString("the schedule's terms changed after this amendment was requested; reject it and request again")
+
+	// ErrScheduleSpreadUndecided refuses to recognize a schedule that already has a period recognized under earlier terms.
+	// It arises only when a recognition was in flight while an amendment was approved; the re-spread is PC-06a's decision.
+	ErrScheduleSpreadUndecided = errorString("a period of this schedule was recognized under terms an approved amendment has since replaced; how the rest is spread needs an accounting decision (tracker PC-06a)")
 
 	ErrJournalPostingFailed = errorString("general-ledger-svc rejected the accrual recognition journal")
 
@@ -1256,13 +1324,6 @@ var (
 	ErrInvalidPrepaymentAmount     = errorString("total_amount must be positive and period_count must be at least 1")
 	ErrPrepaymentPeriodOutOfRange  = errorString("fiscal_period is not within this prepayment schedule's period range")
 	ErrPrepaymentPeriodLocked      = errorString("cannot post a prepayment recognition into a LOCKED fiscal period")
-
-	// ErrModifyWouldDropRecognizedPeriods mirrors ACC-07's
-	// ErrAmendWouldDropRecognizedPeriods — the spec's own negative path
-	// ("Backdate schedule change over recognized periods" must be
-	// blocked): a schedule modification never invalidates already-posted
-	// recognition history.
-	ErrModifyWouldDropRecognizedPeriods = errorString("period_count cannot be reduced below the number of periods already recognized")
 
 	// ErrFinalBalanceTreatmentRequired is returned when a terminate request
 	// names no valid final_balance_treatment — the spec's own negative path

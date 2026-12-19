@@ -61,24 +61,24 @@ func TestPC03b_PrepaymentWritesCarryTheCorrelationAndTheActor(t *testing.T) {
 		}
 	})
 
-	t.Run("modify keeps If-Match and passes the caller's id and the modifier", func(t *testing.T) {
+	t.Run("modify keeps If-Match and passes the caller's id and the requester", func(t *testing.T) {
 		s := newStubStore()
 		r := newRouter(s, &stubAuthZ{}, &stubClients{})
 		id := createApprovedPrepayment(t, s, r, 1200, 12, "2026-01")
 		s.correlations, s.actors = nil, nil
 		ifMatch := fmt.Sprintf(`"%d"`, stubVersionOf(s.prepaymentSchedules[id].Version))
-		rr := pc03bReq(r, "/v1/prepayments/"+id+"/modify", domain.ModifyFutureScheduleRequest{TotalAmount: 2400, PeriodCount: 24},
+		rr := pc03bReq(r, "/v1/prepayments/"+id+"/modify", domain.ModifyFutureScheduleRequest{TotalAmount: 2400, PeriodCount: 24, Reason: "renewal"},
 			"modifier-1", "pc03b-modify", ifMatch, " corr-mod ")
-		if rr.Code != http.StatusOK {
+		if rr.Code != http.StatusAccepted {
 			t.Fatalf("modify: %d %s", rr.Code, rr.Body.String())
 		}
-		if fmt.Sprint(s.correlations) != "[corr-mod]" || fmt.Sprint(s.actors) != "[modify:modifier-1]" {
+		if fmt.Sprint(s.correlations) != "[corr-mod]" || fmt.Sprint(s.actors) != "[request:modifier-1]" {
 			t.Fatalf("correlations %q actors %q", s.correlations, s.actors)
 		}
 		// Without If-Match the store still refuses: the correlation did not displace the expected version.
-		rr = pc03bReq(r, "/v1/prepayments/"+id+"/modify", domain.ModifyFutureScheduleRequest{TotalAmount: 2400, PeriodCount: 24},
+		rr = pc03bReq(r, "/v1/prepayments/"+id+"/modify", domain.ModifyFutureScheduleRequest{TotalAmount: 2400, PeriodCount: 24, Reason: "renewal"},
 			"modifier-1", "pc03b-modify-2", "", "corr-mod")
-		if rr.Code == http.StatusOK {
+		if rr.Code == http.StatusAccepted {
 			t.Fatalf("modify without If-Match: %d %s", rr.Code, rr.Body.String())
 		}
 	})

@@ -112,6 +112,38 @@ func TestPC03b_PrepaymentLifecycleEmitsEachFactOnce(t *testing.T) {
 	if _, err := s.ApprovePrepaymentSchedule(ctx, sch, "approver-1", uuid.NewString(), testRequestHash, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
+
+	// Modify the future shape (tracker PC-06: requested by one person, applied when a second approves; only before any
+	// period is recognized). The event is published on approval, carries the values before and after, who asked and who
+	// approved; the request alone publishes nothing.
+	cur, err := s.GetPrepaymentSchedule(ctx, sch.ScheduleID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := pc06NewAmendment(domain.ScheduleKindPrepayment, sch.ScheduleID, 1000.40, 3, "modifier-1")
+	if _, err := s.RequestScheduleAmendment(domain.WithExpectedVersion(ctx, cur.Version), req, uuid.NewString(), testRequestHash); err != nil {
+		t.Fatal(err)
+	}
+	if evs := pc03bEvents(t, pool, tenantID, sch.ScheduleID, "future-periods-amended"); len(evs) != 0 {
+		t.Fatalf("a request must publish nothing: %d", len(evs))
+	}
+	approveKey := uuid.NewString()
+	var approved domain.ScheduleAmendment
+	if _, err := s.ApproveScheduleAmendment(ctx, domain.ScheduleKindPrepayment, sch.ScheduleID, req.AmendmentID, "approver-2", "", time.Now().UTC(), &approved, approveKey, testRequestHash); err != nil {
+		t.Fatal(err)
+	}
+	if replay, err := s.ApproveScheduleAmendment(ctx, domain.ScheduleKindPrepayment, sch.ScheduleID, req.AmendmentID, "approver-2", "", time.Now().UTC(), &approved, approveKey, testRequestHash); err != nil || !replay {
+		t.Fatalf("approve replay: %v %v", replay, err)
+	}
+	env, data = pc03bOne(t, pool, tenantID, sch.ScheduleID, "future-periods-amended")
+	if env["actor_id"] != "approver-2" || data["amended_by_principal_id"] != "modifier-1" || data["approved_by_principal_id"] != "approver-2" ||
+		data["previous_total_amount"] != "1000.10" || data["total_amount"] != "1000.40" ||
+		data["previous_period_count"] != float64(3) || data["period_count"] != float64(3) ||
+		data["previous_schedule_version"] != float64(1) || data["schedule_version"] != float64(2) || data["amendment_id"] != req.AmendmentID ||
+		data["recognized_total"] != "0.00" || data["remaining_balance"] != "1000.40" || data["version"] != float64(cur.Version+1) {
+		t.Fatalf("modified: %v %v", env, data)
+	}
+
 	first := pc03bRecognize(t, s, ctx, sch.ScheduleID, "2026-01", 333.37)
 	again := *first
 	again.RecognitionInstanceID = uuid.NewString()
@@ -123,30 +155,9 @@ func TestPC03b_PrepaymentLifecycleEmitsEachFactOnce(t *testing.T) {
 	}
 	env, data = pc03bOne(t, pool, tenantID, sch.ScheduleID, "period-posted")
 	if env["actor_id"] != "runner-1" || data["recognized_amount"] != "333.37" || data["recognized_total"] != "333.37" ||
-		data["remaining_balance"] != "666.73" || data["recognition_kind"] != "PERIODIC" || data["fiscal_period"] != "2026-01" ||
+		data["remaining_balance"] != "667.03" || data["recognition_kind"] != "PERIODIC" || data["fiscal_period"] != "2026-01" ||
 		data["journal_id"] != "journal-2026-01" || data["recognition_instance_id"] != first.RecognitionInstanceID {
 		t.Fatalf("period-posted: %v %v", env, data)
-	}
-
-	// Modify the future shape: the event carries the values before and after, and who asked.
-	cur, err := s.GetPrepaymentSchedule(ctx, sch.ScheduleID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	modifyKey := uuid.NewString()
-	if _, err := s.ModifyFuturePrepaymentSchedule(domain.WithExpectedVersion(ctx, cur.Version), cur, 1000.40, 3, "modifier-1", modifyKey, testRequestHash); err != nil {
-		t.Fatal(err)
-	}
-	if replay, err := s.ModifyFuturePrepaymentSchedule(domain.WithExpectedVersion(ctx, cur.Version), &domain.PrepaymentSchedule{ScheduleID: sch.ScheduleID},
-		1000.40, 3, "modifier-1", modifyKey, testRequestHash); err != nil || !replay {
-		t.Fatalf("modify replay: %v %v", replay, err)
-	}
-	env, data = pc03bOne(t, pool, tenantID, sch.ScheduleID, "future-periods-amended")
-	if env["actor_id"] != "modifier-1" || data["amended_by_principal_id"] != "modifier-1" ||
-		data["previous_total_amount"] != "1000.10" || data["total_amount"] != "1000.40" ||
-		data["previous_period_count"] != float64(3) || data["period_count"] != float64(3) ||
-		data["recognized_total"] != "333.37" || data["remaining_balance"] != "667.03" || data["version"] != float64(cur.Version) {
-		t.Fatalf("modified: %v %v", env, data)
 	}
 
 	pc03bRecognize(t, s, ctx, sch.ScheduleID, "2026-02", 333.37)
@@ -340,25 +351,34 @@ func TestPC03b_AFailedEventWriteChangesNothing(t *testing.T) {
 		return drop
 	}
 
-	// Modify: refused event, schedule unchanged, then the same key succeeds (its claim rolled back too).
+	// Modify (tracker PC-06: the event is written by the approval): refused event, schedule unchanged and the amendment still
+	// pending, then the same key succeeds (its claim rolled back too).
 	cur, err := s.GetPrepaymentSchedule(ctx, sch.ScheduleID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	req := pc06NewAmendment(domain.ScheduleKindPrepayment, sch.ScheduleID, 2400, 24, "modifier-1")
+	if _, err := s.RequestScheduleAmendment(domain.WithExpectedVersion(ctx, cur.Version), req, uuid.NewString(), testRequestHash); err != nil {
+		t.Fatal(err)
+	}
 	drop := failOn("future-periods-amended")
 	key := uuid.NewString()
-	if _, err := s.ModifyFuturePrepaymentSchedule(domain.WithExpectedVersion(ctx, cur.Version), cur, 2400, 24, "modifier-1", key, testRequestHash); err == nil {
+	var a domain.ScheduleAmendment
+	if _, err := s.ApproveScheduleAmendment(ctx, domain.ScheduleKindPrepayment, sch.ScheduleID, req.AmendmentID, "approver-2", "", time.Now().UTC(), &a, key, testRequestHash); err == nil {
 		t.Fatal("want an error when the event cannot be written")
 	}
 	after, err := s.GetPrepaymentSchedule(ctx, sch.ScheduleID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.TotalAmount != 1200 || after.PeriodCount != 12 || after.Version != cur.Version {
+	if after.TotalAmount != 1200 || after.PeriodCount != 12 || after.Version != cur.Version || after.ScheduleVersion != 1 {
 		t.Fatalf("the change must not be made without its event: %+v", after)
 	}
+	if list, err := s.ListScheduleAmendments(ctx, domain.ScheduleKindPrepayment, sch.ScheduleID); err != nil || len(list) != 1 || list[0].Status != domain.AmendmentStatusPendingApproval {
+		t.Fatalf("the amendment must still be pending: %+v %v", list, err)
+	}
 	drop()
-	if replay, err := s.ModifyFuturePrepaymentSchedule(domain.WithExpectedVersion(ctx, after.Version), after, 2400, 24, "modifier-1", key, testRequestHash); err != nil || replay {
+	if replay, err := s.ApproveScheduleAmendment(ctx, domain.ScheduleKindPrepayment, sch.ScheduleID, req.AmendmentID, "approver-2", "", time.Now().UTC(), &a, key, testRequestHash); err != nil || replay {
 		t.Fatalf("retry: %v %v", replay, err)
 	}
 	pc03bOne(t, pool, tenantID, sch.ScheduleID, "future-periods-amended")

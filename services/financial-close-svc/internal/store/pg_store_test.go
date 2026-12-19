@@ -55,7 +55,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 		migration_crosswalk_entries, migration_batches,
 		financial_snapshots,
 		lineage_edges, lineage_projection_status, lineage_trace_verifications, lineage_quarantined_gaps, lineage_gap_detections,
-		eventing_outbox, command_idempotency
+		eventing_outbox, command_idempotency, schedule_amendments
 		CASCADE;`)
 	// Functions are not dropped with their tables, and 000021 creates its
 	// trigger functions with CREATE OR REPLACE, so a re-run is clean.

@@ -25,14 +25,21 @@ const (
 	// name is what disambiguates a key reused for the wrong lifecycle step.
 	CommandSubmitAccrual  = "SubmitAccrual"
 	CommandApproveAccrual = "ApproveAccrual"
-	CommandAmendAccrual   = "AmendFutureSchedule"
 	CommandCancelAccrual  = "CancelAccrual"
 
 	// ACC-08 prepayment lifecycle commands (SPEC_DEVIATIONS A11), the mirror
 	// of the ACC-07 set above; each claims targetPrepaymentSchedule.
 	CommandApprovePrepayment   = "ApprovePrepayment"
-	CommandModifyPrepayment    = "ModifyPrepayment"
 	CommandTerminatePrepayment = "TerminatePrepayment"
+
+	// ACC-07 AmendFutureSchedule and ACC-08 ModifyFutureSchedule request an amendment, which a second person approves or
+	// rejects (tracker PC-06, migration 000035). Each claims targetScheduleAmendment. The names differ from the retired
+	// "AmendFutureSchedule"/"ModifyPrepayment" (which changed the schedule at once and claimed it), so a key first used
+	// before PC-06 is answered with a conflict, never replayed as an amendment it did not create.
+	CommandRequestAccrualAmendment       = "RequestAccrualAmendment"
+	CommandRequestPrepaymentModification = "RequestPrepaymentModification"
+	CommandApproveScheduleAmendment      = "ApproveScheduleAmendment"
+	CommandRejectScheduleAmendment       = "RejectScheduleAmendment"
 
 	// ACC-09 allocation rule lifecycle commands (SPEC_DEVIATIONS A11).
 	// ApproveAllocationRule is a transition (claims the existing version's
@@ -87,6 +94,7 @@ const (
 	targetTraceVerification  claimTarget = "trace_verification_id"
 	targetReopenRequest      claimTarget = "reopen_request_id"
 	targetFinancialSnapshot  claimTarget = "financial_snapshot_id"
+	targetScheduleAmendment  claimTarget = "schedule_amendment_id"
 )
 
 // commandClaim is one command_idempotency row.
@@ -103,7 +111,7 @@ func lookupCommandClaim(ctx context.Context, tx pgx.Tx, tenantID, idempotencyKey
 		       COALESCE(accrual_schedule_id, prepayment_schedule_id,
 		                allocation_rule_version_id, fx_revaluation_run_id,
 		                migration_batch_id, fiscal_period_id, subledger_control_run_id,
-		                trace_verification_id, reopen_request_id, financial_snapshot_id)::text
+		                trace_verification_id, reopen_request_id, financial_snapshot_id, schedule_amendment_id)::text
 		FROM command_idempotency
 		WHERE tenant_id = $1 AND idempotency_key = $2
 	`, tenantID, idempotencyKey).Scan(&c.Command, &c.RequestHash, &c.TargetID)
