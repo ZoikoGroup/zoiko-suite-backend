@@ -190,7 +190,7 @@ func (h *Handler) gatherDeadline(ctx context.Context, tenant string, req domain.
 
 	if in.Permit != nil && in.Decision != nil && len(domain.PreflightDeadline(now, in.Permit, in.Decision, in.Pre)) == 0 {
 		res, err := d.rules.ResolveDeadlineRule(ctx, jurisdiction.DeadlineRuleRequest{Jurisdiction: in.Permit.Jurisdiction,
-			ObligationCode: in.Decision.SourceRuleRef, AnchorDate: in.Permit.ExpiryDate, PermitType: in.Permit.PermitType})
+			ObligationCode: in.Decision.SourceRuleRef, AsOf: now})
 		switch {
 		case errors.Is(err, domain.ErrRuleResolverNotConfigured):
 			in.Pre = append(in.Pre, domain.Gap{Result: domain.DeadlineNotConfigured, Code: domain.GapResolverNotConfigured, Detail: "no jurisdiction-rules-svc connection is configured"})

@@ -1167,6 +1167,17 @@ paths:
         The request carries IDENTIFIERS ONLY: naming a date, offset, direction, calendar, time zone, rule or as_of is refused with 422
         legal_clock_input_not_accepted. The evaluation instant is the server clock.
 
+        RULE RESOLUTION CONTRACT. The rule is read with ONE call to jurisdiction-rules-svc, POST /v1/obligation-rules:resolve (its
+        openapi.yaml, schemas RuleResolutionRequest and RuleResolution), asking for the PUBLISHED schema-v2 rule in force at the evaluation
+        instant. ASSUMPTION: the obligation_code sent is the applicability decision's source_rule_ref, verbatim: the applicability decision
+        and the rule are linked only by that string, and this service neither translates nor normalises it. The answer is mapped to the
+        rule_resolution members one for one; a member the rule service did not state (it names them in missing_fields) is never defaulted:
+        the result is NOT_CONFIGURED with a RULE_FIELD_MISSING reason per member. A legacy (schema v1) rule in force is NOT_CHECKED
+        (RULE_SCHEMA_UNSUPPORTED). A rule counted in BUSINESS_DAY units, INCLUSIVE counting or ROLL_TO_FIRST_OF_NEXT_MONTH is
+        NOT_CONFIGURED (RULE_CONVENTION_UNSUPPORTED): this engine does not approximate it. The released pack is optional provenance (a
+        schema-v2 rule is not in a pack yet; migration 000022). The pinned calendar's content digest must equal the digest of the calendar
+        version read, else BLOCKED (CALENDAR_MISMATCH).
+
         Results: CERTIFIED (the only one with base_date, adjustments, due_instant, calculation_receipt, rule_hash); NOT_CONFIGURED (a
         required rule member, calendar, permit fact or connector is missing); NOT_CHECKED (no certified pack/rule for a well-formed
         jurisdiction, a provisional permit, an unpublished calendar: nothing certified was checked); BLOCKED (inputs contradict each other
@@ -1984,7 +1995,7 @@ components:
             reason_codes: {type: array, items: {type: string}}
         rule_resolution:
           type: object
-          description: The certified rule resolution as received (rule id/version/hash, pack, regime, anchor kind/precision, direction, magnitude, unit, business-day convention, calendar code/version, time zone, cutoff, effective date, citation, approver)
+          description: The certified rule resolution as received from POST /v1/obligation-rules:resolve (rule id/version/hash, pack if any, regime, anchor kind/precision, direction, magnitude, unit, business-day convention, calendar code/version, time zone, cutoff, effective date, citation, approver)
           additionalProperties: true
         resolution_hash: {type: string}
         rule_hash: {type: string}

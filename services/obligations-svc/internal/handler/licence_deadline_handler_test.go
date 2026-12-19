@@ -174,8 +174,8 @@ func newDeadlineRig(t *testing.T) *dlRig {
 			res: &domain.RuleResolution{Status: domain.ResolutionResolved, Regime: "GB-TRADE", RuleID: "rule-9", RuleVersion: "2", RuleHash: "sha256:r9v2",
 				PackRef: "gb-trade", PackVersion: "1.4.0", AnchorKind: domain.AnchorPermitExpiry, AnchorPrecision: domain.PrecisionDate, Direction: domain.DirectionBefore,
 				Magnitude: m, Unit: domain.UnitDays, Convention: domain.ConventionPrevious, CalendarCode: "gb-eng", CalendarVersion: 3, Timezone: "Europe/London",
-				CutoffTime: "17:00", EffectiveDate: "2025-01-01", SourceCitation: "Trade Licensing Act s.14", Approver: "counsel-7", Jurisdiction: "GB"},
-			cal: &domain.CalendarVersion{CalendarCode: "gb-eng", Version: 3, Status: "PUBLISHED", Timezone: "Europe/London", WeekendDays: []int{0, 6}, Holidays: []string{"2026-12-31"}}},
+				CutoffTime: "17:00", EffectiveDate: "2025-01-01", SourceCitation: "Trade Licensing Act s.14", Approver: "counsel-7", Jurisdiction: "GB", Inclusion: "EXCLUSIVE", MonthEnd: "CLAMP_TO_LAST_DAY", CalendarDigest: "sha256:cal3"},
+			cal: &domain.CalendarVersion{CalendarCode: "gb-eng", Version: 3, Status: "PUBLISHED", Timezone: "Europe/London", WeekendDays: []int{0, 6}, Holidays: []string{"2026-12-31"}, ContentDigest: "sha256:cal3"}},
 		mem: &memDeadlineStore{facts: &domain.ApplicabilityFacts{ApplicabilityDecisionID: dlDecision, Decision: "APPLICABLE", JurisdictionCode: "GB", EntityRef: licEntity,
 			SourceRuleRef: "GB_LICENCE_RENEWAL", EffectiveFrom: now.AddDate(-1, 0, 0)}}}
 	st := &stubStore{}
@@ -212,7 +212,7 @@ func TestDeadline_CertifiedPathRecordsTheCalculation(t *testing.T) {
 		t.Fatalf("record: %s", body)
 	}
 	// the rule is asked for with the permit's facts and the applicability decision's rule: nothing from the caller
-	if len(rig.rules.calls) != 1 || rig.rules.calls[0].Jurisdiction != "GB" || rig.rules.calls[0].ObligationCode != "GB_LICENCE_RENEWAL" || rig.rules.calls[0].AnchorDate != "2027-03-31" {
+	if len(rig.rules.calls) != 1 || rig.rules.calls[0].Jurisdiction != "GB" || rig.rules.calls[0].ObligationCode != "GB_LICENCE_RENEWAL" || !rig.rules.calls[0].AsOf.Equal(time.Date(2026, 9, 18, 10, 0, 0, 0, time.UTC)) {
 		t.Fatalf("rule request: %+v", rig.rules.calls)
 	}
 	if code, again, _ := rig.post(t, "k1", dlBody("")); code != http.StatusOK || again.EvaluationID != got.EvaluationID || len(rig.rules.calls) != 1 {

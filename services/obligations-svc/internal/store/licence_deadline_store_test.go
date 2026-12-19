@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,8 +27,8 @@ func dlInputs(expiry string, ruleVersion string) domain.DeadlineInputs {
 		Resolution: &domain.RuleResolution{Status: domain.ResolutionResolved, Jurisdiction: "GB", Regime: "GB-TRADE", RuleID: "rule-9", RuleVersion: ruleVersion,
 			RuleHash: "sha256:r9v" + ruleVersion, PackRef: "gb-trade", PackVersion: "1.4.0", AnchorKind: domain.AnchorPermitExpiry, AnchorPrecision: domain.PrecisionDate,
 			Direction: domain.DirectionBefore, Magnitude: &m, Unit: domain.UnitDays, Convention: domain.ConventionPrevious, CalendarCode: "gb-eng", CalendarVersion: 3,
-			Timezone: "Europe/London", CutoffTime: "17:00", EffectiveDate: "2025-01-01", SourceCitation: "s.14", Approver: "counsel-7"},
-		Calendar: &domain.CalendarVersion{CalendarCode: "gb-eng", Version: 3, Status: "PUBLISHED", Timezone: "Europe/London", WeekendDays: []int{0, 6}, Holidays: []string{"2026-12-31"}},
+			Timezone: "Europe/London", CutoffTime: "17:00", EffectiveDate: "2025-01-01", SourceCitation: "s.14", Approver: "counsel-7", Inclusion: "EXCLUSIVE", MonthEnd: "CLAMP_TO_LAST_DAY", CalendarDigest: "sha256:cal3"},
+		Calendar: &domain.CalendarVersion{CalendarCode: "gb-eng", Version: 3, Status: "PUBLISHED", Timezone: "Europe/London", WeekendDays: []int{0, 6}, Holidays: []string{"2026-12-31"}, ContentDigest: "sha256:cal3"},
 	}
 }
 
@@ -211,5 +212,30 @@ func TestLicenceEvaluation_LegacyRowsReadAsUnverified(t *testing.T) {
 	e, _, err := s.RecordLicenceEvaluation(context.Background(), testTenantID, licenceParams("legacy-1", "h"))
 	if err != nil || e.CertificationStatus != domain.CertificationLegacy || e.Certified {
 		t.Fatalf("a 000020 evaluation is legacy/unverified, never certified: %v %+v", err, e)
+	}
+}
+
+// Migration 000022: a certified row no longer needs a released pack (a schema-v2 rule is not in any pack yet), but still needs
+// every other member of the certified resolution.
+func TestLicenceDeadline_CertifiedWithoutAPackIsRecorded(t *testing.T) {
+	pool := getTestPool(t)
+	defer pool.Close()
+	setupTestDB(t, pool)
+	s := store.New(pool, zap.NewNop())
+	in := dlInputs("2027-03-31", "2")
+	in.Resolution.PackRef, in.Resolution.PackVersion = "", ""
+	rec, created, err := s.RecordDeadlineEvaluation(context.Background(), testTenantID, dlParams(in, "k-nopack", 0))
+	if err != nil || !created || !rec.Certified || rec.DueInstant == nil {
+		t.Fatalf("%v %v %+v", err, created, rec)
+	}
+	var packRef *string
+	if err := pool.QueryRow(context.Background(), `SELECT pack_ref FROM licence_deadline_evaluations WHERE evaluation_id=$1`, rec.EvaluationID).Scan(&packRef); err != nil || packRef != nil {
+		t.Fatalf("pack_ref must be NULL, never defaulted: %v %v", err, packRef)
+	}
+	// the relaxed constraint still refuses a certified row missing anything else
+	if _, err := pool.Exec(context.Background(), `INSERT INTO licence_deadline_evaluations (evaluation_id, tenant_id, legal_entity_id, permit_id, sequence, result, due_instant, content_hash, as_of, request, idempotency_key, request_hash, created_by)
+		VALUES (gen_random_uuid(), $1, $2, 'bbbbbbbb-0000-0000-0000-0000000000b2', 1, 'CERTIFIED', now(), 'h', now(), '{}', 'raw', 'h', 'x')`, testTenantID, feedEntityID); err == nil ||
+		!strings.Contains(err.Error(), "ck_licence_deadline_certified_complete") {
+		t.Fatalf("an incomplete certified row must be refused by the certified-complete constraint: %v", err)
 	}
 }

@@ -1,12 +1,22 @@
 package jurisdiction
 
-// Ports the LEG-12 licence deadline engine reads (CTO directive Q8): the certified rule resolution from the rule pack
-// and the REF-10 calendar version the rule names. The engine depends on these interfaces only. The HTTP adapters below
-// use what jurisdiction-rules-svc exposes today (POST /v1/obligation-calculations:calculate and GET
-// /v1/calendars/{code}/versions/{n}); every member of domain.RuleResolution the current answer does not carry (direction,
-// magnitude, unit, regime, anchor kind/precision, cutoff, effective date, citation, approver) is read from OPTIONAL
-// members of the same answer, so the Q7 BEFORE/AFTER extension plugs in without changing the engine. Until the pack
-// states them, the evaluation stays NOT_CONFIGURED: this adapter never fills a missing member in.
+// Ports the LEG-12 licence deadline engine reads (CTO directive Q8): the certified rule resolution from jurisdiction-rules-svc
+// and the REF-10 calendar version the rule names. The engine depends on these interfaces only.
+//
+// THE CONTRACT. The rule resolution is ONE call, POST /v1/obligation-rules:resolve (jurisdiction-rules-svc openapi.yaml,
+// schemas RuleResolutionRequest / RuleResolution), answered with the PUBLISHED schema-v2 rule in force at as_of. This adapter
+// maps that answer to domain.RuleResolution member for member and nothing else: it reads no optional guessed member, fills no
+// default, and treats any member the service did not state as absent, which the engine then refuses to certify (NOT_CONFIGURED).
+// The calendar is read separately (GET /v1/calendars/{code}/versions/{n}) and cross-checked against the digest the resolution
+// pinned.
+//
+// ASSUMPTION (CTO directive Q8): the obligation_code sent is the applicability decision's source_rule_ref, exactly as recorded.
+// The applicability decision and the rule pack are linked only by that string; this service does not translate or normalise it.
+//
+// Vocabulary: the rule service states units CALENDAR_DAY|BUSINESS_DAY|MONTH|YEAR, adjustments NONE|NEXT_BUSINESS_DAY|
+// PREVIOUS_BUSINESS_DAY and anchor kind EXPIRY_DATE; this engine's are DAYS|WEEKS|MONTHS|YEARS, NONE|NEXT|PREVIOUS and
+// PERMIT_EXPIRY. The adapter translates exactly the pairs that mean the same thing. Anything else (BUSINESS_DAY, INCLUSIVE,
+// ROLL_TO_FIRST_OF_NEXT_MONTH, ISSUE_DATE, ...) is passed through verbatim so the engine refuses it by name.
 
 import (
 	"bytes"
@@ -28,21 +38,24 @@ import (
 	svcenvelope "zoiko.io/obligations-svc/internal/envelope"
 )
 
+// RuleResolutionSchema is the response contract this adapter understands; any other value is refused (fail closed).
+const RuleResolutionSchema = "obligation-rule-resolution/1"
+
 // DeadlineRuleRequest asks which certified rule resolution governs a licence deadline. None of it is tenant-supplied:
-// the jurisdiction and anchor date come from the LEG-10 permit and the rule code from the applicability decision.
+// the jurisdiction comes from the LEG-10 permit, the rule code (source_rule_ref) from the applicability decision, and AsOf
+// from the evaluation clock of this service.
 type DeadlineRuleRequest struct {
 	Jurisdiction   string
-	ObligationCode string
-	AnchorDate     string // the permit's expiry date, YYYY-MM-DD
-	PermitType     string
+	ObligationCode string // the applicability decision's source_rule_ref, verbatim
+	AsOf           time.Time
 }
 
 // DeadlineRuleResolver resolves the certified rule for a licence deadline.
 type DeadlineRuleResolver interface {
 	// ResolveDeadlineRule returns a resolution for any answered status (including NO_RULE, UNSUPPORTED_JURISDICTION and
-	// PACK_NOT_CERTIFIED, which are not errors). It returns domain.ErrJurisdictionServiceUnavailable when the service
-	// cannot answer, domain.ErrAuthorizationDenied when the caller may not ask, and domain.ErrRuleResolverNotConfigured
-	// when no connection is configured.
+	// NOT_CONFIGURED, which are not errors). It returns domain.ErrJurisdictionServiceUnavailable when the service cannot
+	// answer, domain.ErrAuthorizationDenied when the caller may not ask, and domain.ErrRuleResolverNotConfigured when no
+	// connection is configured.
 	ResolveDeadlineRule(ctx context.Context, req DeadlineRuleRequest) (*domain.RuleResolution, error)
 }
 
@@ -86,75 +99,75 @@ func NewHTTPDeadlineRules(baseURL string, log *zap.Logger) interface {
 		breaker: circuitbreaker.NewCircuitBreaker("jurisdiction-rules-svc-deadline", circuitbreaker.DefaultConfig())}
 }
 
-type deadlineWire struct {
-	DecisionID  string `json:"decision_id"`
-	Calculation struct {
-		Outcome string `json:"outcome"`
-		Pack    *struct {
-			PackRef       string `json:"pack_ref"`
-			Version       string `json:"version"`
-			PackVersionID string `json:"pack_version_id"`
-		} `json:"pack"`
-		Explanation []string `json:"explanation"`
-		Calculation *struct {
-			Outcome          string `json:"outcome"`
-			Message          string `json:"message"`
-			ObligationRuleID string `json:"obligation_rule_id"`
-			RuleVersion      int    `json:"rule_version"`
-			ContentDigest    string `json:"content_digest"`
-			DueDate          string `json:"due_date"`
-			Timezone         string `json:"timezone"`
-			CalendarCode     string `json:"calendar_code"`
-			CalendarVersion  int    `json:"calendar_version"`
-			BusinessDayAdj   string `json:"business_day_adjustment"`
-			// Optional members of the BEFORE/AFTER extension (Q7). Names are an assumption of this adapter and are
-			// read only when present; absence leaves the member empty, and the engine then refuses to certify.
-			Regime          string `json:"regime"`
-			RuleHash        string `json:"rule_hash"`
-			Direction       string `json:"direction"`
-			OffsetMagnitude *int   `json:"offset_magnitude"`
-			OffsetUnit      string `json:"offset_unit"`
-			AnchorKind      string `json:"anchor_kind"`
-			AnchorPrecision string `json:"anchor_precision"`
-			CutoffTime      string `json:"cutoff_time"`
-			EffectiveDate   string `json:"effective_date"`
-			SourceCitation  string `json:"source_citation"`
-			Approver        string `json:"approver"`
-		} `json:"calculation"`
-	} `json:"calculation"`
+// ruleResolveRequest and ruleResolveWire mirror jurisdiction-rules-svc's RuleResolutionRequest and RuleResolution schemas.
+type ruleResolveRequest struct {
+	Jurisdiction   string `json:"jurisdiction"`
+	ObligationCode string `json:"obligation_code"`
+	AsOf           string `json:"as_of"`
 }
 
-func statusOf(outcome string) string {
-	switch outcome {
-	case "DUE_DATE_CALCULATED":
-		return domain.ResolutionResolved
-	case "NO_OBLIGATION_RULE":
-		return domain.ResolutionNoRule
-	case "UNSUPPORTED_JURISDICTION":
-		return domain.ResolutionUnsupported
-	case "NO_CALENDAR":
-		return domain.ResolutionNoCalendar
-	case "INVALID_FACTS", "EXTENSION_NOT_PERMITTED":
-		return domain.ResolutionInvalidFacts
-	}
-	return domain.ResolutionAmbiguous
+type ruleResolveWire struct {
+	Schema         string   `json:"schema"`
+	Status         string   `json:"status"`
+	Reason         string   `json:"reason"`
+	Detail         string   `json:"detail"`
+	AsOf           string   `json:"as_of"`
+	Jurisdiction   string   `json:"jurisdiction"`
+	ObligationCode string   `json:"obligation_code"`
+	MissingFields  []string `json:"missing_fields"`
+	Rule           *struct {
+		RuleID                   string `json:"rule_id"`
+		RuleVersion              int    `json:"rule_version"`
+		SchemaVersion            int    `json:"schema_version"`
+		ContentHash              string `json:"content_hash"`
+		Regime                   string `json:"regime"`
+		AnchorKind               string `json:"anchor_kind"`
+		AnchorLabel              string `json:"anchor_label"`
+		AnchorPrecision          string `json:"anchor_precision"`
+		Direction                string `json:"direction"`
+		Magnitude                *int   `json:"magnitude"`
+		Unit                     string `json:"unit"`
+		Inclusion                string `json:"inclusion"`
+		MonthEndBehaviour        string `json:"month_end_behaviour"`
+		CalendarID               string `json:"calendar_id"`
+		CalendarVersion          int    `json:"calendar_version"`
+		CalendarDigest           string `json:"calendar_digest"`
+		AdjustmentDirection      string `json:"adjustment_direction"`
+		Timezone                 string `json:"timezone"`
+		CutoffTime               string `json:"cutoff_time"`
+		EffectiveFrom            string `json:"effective_from"`
+		EffectiveTo              string `json:"effective_to"`
+		SourceCitation           string `json:"source_citation"`
+		Approver                 string `json:"approver"`
+		ApprovedAt               string `json:"approved_at"`
+		InterpretationApprover   string `json:"interpretation_approver"`
+		InterpretationApprovedAt string `json:"interpretation_approved_at"`
+	} `json:"rule"`
+	Pack *struct {
+		PackRef       string `json:"pack_ref"`
+		Version       string `json:"version"`
+		PackVersionID string `json:"pack_version_id"`
+	} `json:"pack"`
 }
 
 // ResolveDeadlineRule implements DeadlineRuleResolver.
 func (c *HTTPDeadlineRules) ResolveDeadlineRule(ctx context.Context, in DeadlineRuleRequest) (*domain.RuleResolution, error) {
-	body, err := json.Marshal(CalculationRequest{Jurisdiction: in.Jurisdiction, ObligationCode: in.ObligationCode,
-		DueFacts: domain.DueFacts{EventDate: in.AnchorDate}})
+	if in.AsOf.IsZero() {
+		// the rule service reads no clock: an evaluation without an instant cannot ask
+		return nil, domain.ErrJurisdictionServiceUnavailable
+	}
+	asOf := in.AsOf.UTC().Format(time.RFC3339Nano)
+	body, err := json.Marshal(ruleResolveRequest{Jurisdiction: in.Jurisdiction, ObligationCode: in.ObligationCode, AsOf: asOf})
 	if err != nil {
 		return nil, err
 	}
 	var out *domain.RuleResolution
 	err = c.breaker.Execute(ctx, func() error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/obligation-calculations:calculate", bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/obligation-rules:resolve", bytes.NewReader(body))
 		if err != nil {
 			return domain.ErrJurisdictionServiceUnavailable
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", "licdl:"+domain.HashJSON(string(body)))
 		svcenvelope.ForwardTo(ctx, req)
 		idenv.Forward(ctx, req)
 		resp, err := c.client.Do(req)
@@ -165,25 +178,27 @@ func (c *HTTPDeadlineRules) ResolveDeadlineRule(ctx context.Context, in Deadline
 		defer resp.Body.Close()
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		switch resp.StatusCode {
-		case http.StatusOK, http.StatusUnprocessableEntity, http.StatusConflict:
+		case http.StatusOK:
 		case http.StatusForbidden, http.StatusUnauthorized:
 			return domain.ErrAuthorizationDenied
 		case http.StatusBadRequest:
 			out = &domain.RuleResolution{Status: domain.ResolutionInvalidFacts, Detail: truncate(raw)}
 			return nil
 		default:
-			if resp.StatusCode == http.StatusServiceUnavailable && bytes.Contains(raw, []byte("pack_unverified")) {
-				out = &domain.RuleResolution{Status: domain.ResolutionPackNotCertfied, Detail: "jurisdiction-rules-svc could not verify the released pack"}
-				return nil
-			}
 			c.log.Error("unexpected answer from jurisdiction-rules-svc for a licence deadline rule; failing closed", zap.Int("status", resp.StatusCode))
 			return domain.ErrJurisdictionServiceUnavailable
 		}
-		var w deadlineWire
-		if err := json.Unmarshal(raw, &w); err != nil || w.Calculation.Outcome == "" && w.Calculation.Calculation == nil {
+		var w ruleResolveWire
+		if err := json.Unmarshal(raw, &w); err != nil || w.Schema != RuleResolutionSchema {
+			c.log.Error("jurisdiction-rules-svc answered a rule resolution this service does not understand; failing closed", zap.String("schema", w.Schema))
 			return domain.ErrJurisdictionServiceUnavailable
 		}
-		out = toDeadlineResolution(w, in)
+		res, ok := toDeadlineResolution(w)
+		if !ok {
+			c.log.Error("jurisdiction-rules-svc answered an unknown rule resolution status; failing closed", zap.String("status", w.Status), zap.String("reason", w.Reason))
+			return domain.ErrJurisdictionServiceUnavailable
+		}
+		out = res
 		return nil
 	})
 	if errors.Is(err, circuitbreaker.ErrCircuitOpen) {
@@ -192,39 +207,83 @@ func (c *HTTPDeadlineRules) ResolveDeadlineRule(ctx context.Context, in Deadline
 	return out, err
 }
 
-func toDeadlineResolution(w deadlineWire, in DeadlineRuleRequest) *domain.RuleResolution {
-	c := w.Calculation.Calculation
-	outcome := w.Calculation.Outcome
-	if c != nil && c.Outcome != "" {
-		outcome = c.Outcome
+// toDeadlineResolution maps the answer member for member. It reports false for a status this contract does not define.
+func toDeadlineResolution(w ruleResolveWire) (*domain.RuleResolution, bool) {
+	r := &domain.RuleResolution{Detail: w.Detail}
+	switch w.Status {
+	case "RESOLVED":
+		r.Status = domain.ResolutionResolved
+	case "NOT_CONFIGURED":
+		r.Status = domain.ResolutionNotConfigured
+		r.MissingFields = w.MissingFields
+	case "AMBIGUOUS":
+		r.Status = domain.ResolutionAmbiguous
+	case "NOT_CHECKED":
+		switch w.Reason {
+		case "UNSUPPORTED_JURISDICTION":
+			r.Status = domain.ResolutionUnsupported
+		case "UNSUPPORTED_SCHEMA":
+			r.Status = domain.ResolutionUnsupportedSchema
+		default: // NO_RULE, and any reason a later contract version adds: nothing certified was found to check against
+			r.Status = domain.ResolutionNoRule
+			if w.Reason != "" && w.Reason != "NO_RULE" {
+				r.Detail = "rule service reason " + w.Reason + ": " + w.Detail
+			}
+		}
+	default:
+		return nil, false
 	}
-	r := &domain.RuleResolution{Status: statusOf(outcome), DecisionID: w.DecisionID}
-	if c != nil {
-		r.Detail = c.Message
+	if r.Status != domain.ResolutionResolved && r.Status != domain.ResolutionNotConfigured || w.Rule == nil {
+		return r, true
 	}
-	if p := w.Calculation.Pack; p != nil {
-		r.PackRef, r.PackVersion = p.PackRef, p.Version
+	x := w.Rule
+	r.Jurisdiction = w.Jurisdiction
+	r.Regime, r.RuleID, r.RuleHash = x.Regime, x.RuleID, x.ContentHash
+	if x.RuleVersion > 0 {
+		r.RuleVersion = strconv.Itoa(x.RuleVersion)
 	}
-	if r.Status != domain.ResolutionResolved || c == nil {
-		return r
+	if w.Pack != nil {
+		r.PackRef, r.PackVersion = w.Pack.PackRef, w.Pack.Version
 	}
-	r.Jurisdiction = in.Jurisdiction
-	r.RuleID, r.RuleHash = c.ObligationRuleID, c.ContentDigest
-	if c.RuleHash != "" {
-		r.RuleHash = c.RuleHash
+	r.AnchorKind, r.AnchorPrecision = anchorKind(x.AnchorKind), x.AnchorPrecision
+	r.Direction, r.Magnitude, r.Unit = x.Direction, x.Magnitude, unit(x.Unit)
+	r.Inclusion, r.MonthEnd = x.Inclusion, x.MonthEndBehaviour
+	r.Convention = convention(x.AdjustmentDirection)
+	r.CalendarCode, r.CalendarVersion, r.CalendarDigest = x.CalendarID, x.CalendarVersion, x.CalendarDigest
+	r.Timezone, r.CutoffTime = x.Timezone, x.CutoffTime
+	r.EffectiveDate, r.SourceCitation, r.Approver, r.ApprovedAt = x.EffectiveFrom, x.SourceCitation, x.Approver, x.ApprovedAt
+	return r, true
+}
+
+func anchorKind(k string) string {
+	if k == "EXPIRY_DATE" {
+		return domain.AnchorPermitExpiry
 	}
-	if c.RuleVersion > 0 {
-		r.RuleVersion = strconv.Itoa(c.RuleVersion)
+	return k
+}
+
+func unit(u string) string {
+	switch u {
+	case "CALENDAR_DAY":
+		return domain.UnitDays
+	case "MONTH":
+		return domain.UnitMonths
+	case "YEAR":
+		return domain.UnitYears
 	}
-	r.CalendarCode, r.CalendarVersion, r.Timezone, r.Convention = c.CalendarCode, c.CalendarVersion, c.Timezone, c.BusinessDayAdj
-	r.Regime, r.Direction, r.Magnitude, r.Unit = c.Regime, c.Direction, c.OffsetMagnitude, c.OffsetUnit
-	r.AnchorKind, r.AnchorPrecision, r.CutoffTime = c.AnchorKind, c.AnchorPrecision, c.CutoffTime
-	r.EffectiveDate, r.SourceCitation, r.Approver = c.EffectiveDate, c.SourceCitation, c.Approver
-	if r.Direction == domain.DirectionAfter {
-		// a forward count is what the calculation always computed, so its due date is a valid cross-check
-		r.UpstreamDueDate = c.DueDate
+	return u // BUSINESS_DAY and anything unknown: refused by name in the engine
+}
+
+func convention(a string) string {
+	switch a {
+	case "NONE":
+		return domain.ConventionNone
+	case "NEXT_BUSINESS_DAY":
+		return domain.ConventionNext
+	case "PREVIOUS_BUSINESS_DAY":
+		return domain.ConventionPrevious
 	}
-	return r
+	return a
 }
 
 // GetCalendarVersion implements CalendarSource.

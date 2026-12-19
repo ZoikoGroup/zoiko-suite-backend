@@ -19,7 +19,7 @@ func dlFixture() DeadlineInputs {
 		Resolution: &RuleResolution{Status: ResolutionResolved, Jurisdiction: "GB", Regime: "GB-TRADE", RuleID: "rule-9", RuleVersion: "2", RuleHash: "sha256:r9v2",
 			PackRef: "gb-trade", PackVersion: "1.4.0", AnchorKind: AnchorPermitExpiry, AnchorPrecision: PrecisionDate, Direction: DirectionBefore,
 			Magnitude: mag(90), Unit: UnitDays, Convention: ConventionPrevious, CalendarCode: "gb-eng", CalendarVersion: 3, Timezone: "Europe/London",
-			CutoffTime: "17:00", EffectiveDate: "2025-01-01", SourceCitation: "Trade Licensing Act 2020 s.14(2)", Approver: "legal-counsel-7"},
+			CutoffTime: "17:00", EffectiveDate: "2025-01-01", SourceCitation: "Trade Licensing Act 2020 s.14(2)", Approver: "legal-counsel-7", Inclusion: "EXCLUSIVE", MonthEnd: "CLAMP_TO_LAST_DAY", CalendarDigest: "sha256:cal3"},
 		Calendar: &CalendarVersion{CalendarCode: "gb-eng", Version: 3, Status: "PUBLISHED", Timezone: "Europe/London", WeekendDays: []int{0, 6},
 			Holidays: []string{"2026-12-31"}, ContentDigest: "sha256:cal3"},
 	}
@@ -91,35 +91,45 @@ func TestDeadline_EveryMissingOrAmbiguousInputIsUncertifiedWithNoClock(t *testin
 		"rule id":                {func(i *DeadlineInputs) { i.Resolution.RuleID = "" }, DeadlineNotConfigured},
 		"rule version":           {func(i *DeadlineInputs) { i.Resolution.RuleVersion = "" }, DeadlineNotConfigured},
 		"rule hash":              {func(i *DeadlineInputs) { i.Resolution.RuleHash = "" }, DeadlineNotConfigured},
-		"pack ref":               {func(i *DeadlineInputs) { i.Resolution.PackRef = "" }, DeadlineNotConfigured},
-		"pack version":           {func(i *DeadlineInputs) { i.Resolution.PackVersion = "" }, DeadlineNotConfigured},
-		"regime":                 {func(i *DeadlineInputs) { i.Resolution.Regime = "" }, DeadlineNotConfigured},
-		"anchor kind":            {func(i *DeadlineInputs) { i.Resolution.AnchorKind = "" }, DeadlineNotConfigured},
-		"anchor precision":       {func(i *DeadlineInputs) { i.Resolution.AnchorPrecision = "" }, DeadlineNotConfigured},
-		"anchor wants datetime":  {func(i *DeadlineInputs) { i.Resolution.AnchorPrecision = PrecisionDateTime }, DeadlineNotConfigured},
-		"anchor other kind":      {func(i *DeadlineInputs) { i.Resolution.AnchorKind = "PERIOD_END" }, DeadlineNotConfigured},
-		"direction":              {func(i *DeadlineInputs) { i.Resolution.Direction = "" }, DeadlineNotConfigured},
-		"magnitude":              {func(i *DeadlineInputs) { i.Resolution.Magnitude = nil }, DeadlineNotConfigured},
-		"unit":                   {func(i *DeadlineInputs) { i.Resolution.Unit = "" }, DeadlineNotConfigured},
-		"convention":             {func(i *DeadlineInputs) { i.Resolution.Convention = "" }, DeadlineNotConfigured},
-		"calendar code":          {func(i *DeadlineInputs) { i.Resolution.CalendarCode = "" }, DeadlineNotConfigured},
-		"calendar version":       {func(i *DeadlineInputs) { i.Resolution.CalendarVersion = 0 }, DeadlineNotConfigured},
-		"timezone":               {func(i *DeadlineInputs) { i.Resolution.Timezone = "" }, DeadlineNotConfigured},
-		"cutoff":                 {func(i *DeadlineInputs) { i.Resolution.CutoffTime = "" }, DeadlineNotConfigured},
-		"effective date":         {func(i *DeadlineInputs) { i.Resolution.EffectiveDate = "" }, DeadlineNotConfigured},
-		"citation":               {func(i *DeadlineInputs) { i.Resolution.SourceCitation = "" }, DeadlineNotConfigured},
-		"approver":               {func(i *DeadlineInputs) { i.Resolution.Approver = "" }, DeadlineNotConfigured},
-		"rule not yet effective": {func(i *DeadlineInputs) { i.Resolution.EffectiveDate = "2030-01-01" }, DeadlineNotChecked},
-		"rule other juris":       {func(i *DeadlineInputs) { i.Resolution.Jurisdiction = "FR" }, DeadlineBlocked},
-		"bad timezone":           {func(i *DeadlineInputs) { i.Resolution.Timezone, i.Calendar.Timezone = "Mars/Olympus", "" }, DeadlineBlocked},
-		"bad cutoff":             {func(i *DeadlineInputs) { i.Resolution.CutoffTime = "5pm" }, DeadlineBlocked},
-		"bad direction":          {func(i *DeadlineInputs) { i.Resolution.Direction = "AROUND" }, DeadlineBlocked},
-		"negative magnitude":     {func(i *DeadlineInputs) { i.Resolution.Magnitude = mag(-1) }, DeadlineBlocked},
-		"no calendar read":       {func(i *DeadlineInputs) { i.Calendar = nil }, DeadlineNotConfigured},
-		"calendar draft":         {func(i *DeadlineInputs) { i.Calendar.Status = "DRAFT" }, DeadlineNotChecked},
-		"calendar other version": {func(i *DeadlineInputs) { i.Calendar.Version = 2 }, DeadlineBlocked},
-		"calendar other tz":      {func(i *DeadlineInputs) { i.Calendar.Timezone = "Europe/Paris" }, DeadlineBlocked},
-		"calendar no weekend":    {func(i *DeadlineInputs) { i.Calendar.WeekendDays = nil }, DeadlineNotConfigured},
+		"inclusion":              {func(i *DeadlineInputs) { i.Resolution.Inclusion = "" }, DeadlineNotConfigured},
+		"month end":              {func(i *DeadlineInputs) { i.Resolution.MonthEnd = "" }, DeadlineNotConfigured},
+		"calendar digest":        {func(i *DeadlineInputs) { i.Resolution.CalendarDigest = "" }, DeadlineNotConfigured},
+		"calendar digest drift":  {func(i *DeadlineInputs) { i.Calendar.ContentDigest = "sha256:other" }, DeadlineBlocked},
+		"inclusive counting":     {func(i *DeadlineInputs) { i.Resolution.Inclusion = "INCLUSIVE" }, DeadlineNotConfigured},
+		"month end roll":         {func(i *DeadlineInputs) { i.Resolution.MonthEnd = "ROLL_TO_FIRST_OF_NEXT_MONTH" }, DeadlineNotConfigured},
+		"business day unit":      {func(i *DeadlineInputs) { i.Resolution.Unit = UnitBusinessDays }, DeadlineNotConfigured},
+		"legacy schema":          {func(i *DeadlineInputs) { i.Resolution = &RuleResolution{Status: ResolutionUnsupportedSchema} }, DeadlineNotChecked},
+		"service says not configured": {func(i *DeadlineInputs) {
+			i.Resolution.Status, i.Resolution.MissingFields = ResolutionNotConfigured, []string{"approved_at"}
+		}, DeadlineNotConfigured},
+		"service says not configured, no names": {func(i *DeadlineInputs) { i.Resolution.Status = ResolutionNotConfigured }, DeadlineNotConfigured},
+		"regime":                                {func(i *DeadlineInputs) { i.Resolution.Regime = "" }, DeadlineNotConfigured},
+		"anchor kind":                           {func(i *DeadlineInputs) { i.Resolution.AnchorKind = "" }, DeadlineNotConfigured},
+		"anchor precision":                      {func(i *DeadlineInputs) { i.Resolution.AnchorPrecision = "" }, DeadlineNotConfigured},
+		"anchor wants datetime":                 {func(i *DeadlineInputs) { i.Resolution.AnchorPrecision = PrecisionDateTime }, DeadlineNotConfigured},
+		"anchor other kind":                     {func(i *DeadlineInputs) { i.Resolution.AnchorKind = "PERIOD_END" }, DeadlineNotConfigured},
+		"direction":                             {func(i *DeadlineInputs) { i.Resolution.Direction = "" }, DeadlineNotConfigured},
+		"magnitude":                             {func(i *DeadlineInputs) { i.Resolution.Magnitude = nil }, DeadlineNotConfigured},
+		"unit":                                  {func(i *DeadlineInputs) { i.Resolution.Unit = "" }, DeadlineNotConfigured},
+		"convention":                            {func(i *DeadlineInputs) { i.Resolution.Convention = "" }, DeadlineNotConfigured},
+		"calendar code":                         {func(i *DeadlineInputs) { i.Resolution.CalendarCode = "" }, DeadlineNotConfigured},
+		"calendar version":                      {func(i *DeadlineInputs) { i.Resolution.CalendarVersion = 0 }, DeadlineNotConfigured},
+		"timezone":                              {func(i *DeadlineInputs) { i.Resolution.Timezone = "" }, DeadlineNotConfigured},
+		"cutoff":                                {func(i *DeadlineInputs) { i.Resolution.CutoffTime = "" }, DeadlineNotConfigured},
+		"effective date":                        {func(i *DeadlineInputs) { i.Resolution.EffectiveDate = "" }, DeadlineNotConfigured},
+		"citation":                              {func(i *DeadlineInputs) { i.Resolution.SourceCitation = "" }, DeadlineNotConfigured},
+		"approver":                              {func(i *DeadlineInputs) { i.Resolution.Approver = "" }, DeadlineNotConfigured},
+		"rule not yet effective":                {func(i *DeadlineInputs) { i.Resolution.EffectiveDate = "2030-01-01" }, DeadlineNotChecked},
+		"rule other juris":                      {func(i *DeadlineInputs) { i.Resolution.Jurisdiction = "FR" }, DeadlineBlocked},
+		"bad timezone":                          {func(i *DeadlineInputs) { i.Resolution.Timezone, i.Calendar.Timezone = "Mars/Olympus", "" }, DeadlineBlocked},
+		"bad cutoff":                            {func(i *DeadlineInputs) { i.Resolution.CutoffTime = "5pm" }, DeadlineBlocked},
+		"bad direction":                         {func(i *DeadlineInputs) { i.Resolution.Direction = "AROUND" }, DeadlineBlocked},
+		"negative magnitude":                    {func(i *DeadlineInputs) { i.Resolution.Magnitude = mag(-1) }, DeadlineBlocked},
+		"no calendar read":                      {func(i *DeadlineInputs) { i.Calendar = nil }, DeadlineNotConfigured},
+		"calendar draft":                        {func(i *DeadlineInputs) { i.Calendar.Status = "DRAFT" }, DeadlineNotChecked},
+		"calendar other version":                {func(i *DeadlineInputs) { i.Calendar.Version = 2 }, DeadlineBlocked},
+		"calendar other tz":                     {func(i *DeadlineInputs) { i.Calendar.Timezone = "Europe/Paris" }, DeadlineBlocked},
+		"calendar no weekend":                   {func(i *DeadlineInputs) { i.Calendar.WeekendDays = nil }, DeadlineNotConfigured},
 		"upstream due differs": {func(i *DeadlineInputs) {
 			i.Resolution.Direction, i.Resolution.Convention, i.Resolution.UpstreamDueDate = DirectionAfter, ConventionNone, "2027-01-01"
 		}, DeadlineBlocked},
@@ -214,5 +224,30 @@ func TestJurisdictionCodeSyntax(t *testing.T) {
 		if JurisdictionCodeSyntaxValid(bad) {
 			t.Errorf("%q should be invalid", bad)
 		}
+	}
+}
+
+// A rule that is not in any released pack still certifies: jurisdiction-rules-svc cannot yet compile a schema-v2 rule into a
+// pack, so the pack is optional provenance (recorded when stated), never a defaulted or required value.
+func TestDeadline_PackIsOptionalProvenance(t *testing.T) {
+	in := dlFixture()
+	in.Resolution.PackRef, in.Resolution.PackVersion = "", ""
+	out := EvaluateLicenceDeadline(in)
+	if out.Result != DeadlineCertified || out.Receipt == nil || out.Receipt.PackRef != "" {
+		t.Fatalf("%s %+v", out.Result, out.Reasons)
+	}
+}
+
+func TestDeadline_NotConfiguredNamesEachMissingMemberOnce(t *testing.T) {
+	in := dlFixture()
+	in.Resolution.Status, in.Resolution.MissingFields = ResolutionNotConfigured, []string{"anchor_precision", "approved_at", "approved_at"}
+	in.Resolution.AnchorPrecision = ""
+	out := EvaluateLicenceDeadline(in)
+	fields := map[string]int{}
+	for _, g := range out.Reasons {
+		fields[g.Field]++
+	}
+	if out.Result != DeadlineNotConfigured || fields["anchor_precision"] != 1 || fields["approved_at"] != 1 {
+		t.Fatalf("%s %+v", out.Result, out.Reasons)
 	}
 }

@@ -42,41 +42,43 @@ const CertificationLegacy = "LEGACY_UNVERIFIED"
 
 // Why codes (Gap.Code).
 const (
-	GapPermitFactsUnavailable   = "PERMIT_FACTS_NOT_CONFIGURED"
-	GapPermitNotFound           = "PERMIT_NOT_FOUND"
-	GapPermitExpiryMissing      = "PERMIT_EXPIRY_MISSING"
-	GapPermitExpiryInvalid      = "PERMIT_EXPIRY_INVALID"
-	GapPermitProvisional        = "PERMIT_STATUS_PROVISIONAL"
-	GapPermitStatusNotEvaluable = "PERMIT_STATUS_NOT_EVALUABLE"
-	GapPermitEntityMismatch     = "PERMIT_ENTITY_MISMATCH"
-	GapApplicabilityMissing     = "APPLICABILITY_DECISION_MISSING"
-	GapApplicabilityNotFound    = "APPLICABILITY_DECISION_NOT_FOUND"
-	GapApplicabilityNotApplic   = "APPLICABILITY_NOT_APPLICABLE"
-	GapApplicabilityUncertain   = "APPLICABILITY_UNCERTAIN"
-	GapApplicabilityReview      = "APPLICABILITY_REVIEW_PENDING"
-	GapApplicabilityNotEffect   = "APPLICABILITY_NOT_EFFECTIVE"
-	GapApplicabilityMismatch    = "APPLICABILITY_SCOPE_MISMATCH"
-	GapApplicabilityNoRuleRef   = "APPLICABILITY_RULE_REF_MISSING"
-	GapResolverNotConfigured    = "RULE_RESOLVER_NOT_CONFIGURED"
-	GapNoCertifiedRule          = "NO_CERTIFIED_RULE"
-	GapJurisdictionUnsupported  = "JURISDICTION_NOT_SUPPORTED"
-	GapPackNotCertified         = "PACK_NOT_CERTIFIED"
-	GapRuleAmbiguous            = "RULE_AMBIGUOUS"
-	GapRuleFactsRefused         = "RULE_FACTS_REFUSED"
-	GapRuleFieldMissing         = "RULE_FIELD_MISSING"
-	GapRuleFieldInvalid         = "RULE_FIELD_INVALID"
-	GapRuleNotEffective         = "RULE_NOT_YET_EFFECTIVE"
-	GapRuleJurisdictionMismatch = "RULE_JURISDICTION_MISMATCH"
-	GapAnchorUnsupported        = "RULE_ANCHOR_UNSUPPORTED"
-	GapAnchorPrecision          = "ANCHOR_PRECISION_UNAVAILABLE"
-	GapCalendarNotConfigured    = "CALENDAR_NOT_CONFIGURED"
-	GapCalendarNotFound         = "CALENDAR_NOT_FOUND"
-	GapCalendarNotPublished     = "CALENDAR_NOT_PUBLISHED"
-	GapCalendarMismatch         = "CALENDAR_MISMATCH"
-	GapCalendarInvalid          = "CALENDAR_INVALID"
-	GapUpstreamDueMismatch      = "UPSTREAM_DUE_DATE_MISMATCH"
-	GapNoBusinessDay            = "NO_BUSINESS_DAY_FOUND"
-	GapDependencyDown = "RULES_DEPENDENCY_UNAVAILABLE"
+	GapPermitFactsUnavailable    = "PERMIT_FACTS_NOT_CONFIGURED"
+	GapPermitNotFound            = "PERMIT_NOT_FOUND"
+	GapPermitExpiryMissing       = "PERMIT_EXPIRY_MISSING"
+	GapPermitExpiryInvalid       = "PERMIT_EXPIRY_INVALID"
+	GapPermitProvisional         = "PERMIT_STATUS_PROVISIONAL"
+	GapPermitStatusNotEvaluable  = "PERMIT_STATUS_NOT_EVALUABLE"
+	GapPermitEntityMismatch      = "PERMIT_ENTITY_MISMATCH"
+	GapApplicabilityMissing      = "APPLICABILITY_DECISION_MISSING"
+	GapApplicabilityNotFound     = "APPLICABILITY_DECISION_NOT_FOUND"
+	GapApplicabilityNotApplic    = "APPLICABILITY_NOT_APPLICABLE"
+	GapApplicabilityUncertain    = "APPLICABILITY_UNCERTAIN"
+	GapApplicabilityReview       = "APPLICABILITY_REVIEW_PENDING"
+	GapApplicabilityNotEffect    = "APPLICABILITY_NOT_EFFECTIVE"
+	GapApplicabilityMismatch     = "APPLICABILITY_SCOPE_MISMATCH"
+	GapApplicabilityNoRuleRef    = "APPLICABILITY_RULE_REF_MISSING"
+	GapResolverNotConfigured     = "RULE_RESOLVER_NOT_CONFIGURED"
+	GapNoCertifiedRule           = "NO_CERTIFIED_RULE"
+	GapJurisdictionUnsupported   = "JURISDICTION_NOT_SUPPORTED"
+	GapPackNotCertified          = "PACK_NOT_CERTIFIED"
+	GapRuleAmbiguous             = "RULE_AMBIGUOUS"
+	GapRuleFactsRefused          = "RULE_FACTS_REFUSED"
+	GapRuleFieldMissing          = "RULE_FIELD_MISSING"
+	GapRuleFieldInvalid          = "RULE_FIELD_INVALID"
+	GapRuleNotEffective          = "RULE_NOT_YET_EFFECTIVE"
+	GapRuleJurisdictionMismatch  = "RULE_JURISDICTION_MISMATCH"
+	GapAnchorUnsupported         = "RULE_ANCHOR_UNSUPPORTED"
+	GapAnchorPrecision           = "ANCHOR_PRECISION_UNAVAILABLE"
+	GapCalendarNotConfigured     = "CALENDAR_NOT_CONFIGURED"
+	GapCalendarNotFound          = "CALENDAR_NOT_FOUND"
+	GapCalendarNotPublished      = "CALENDAR_NOT_PUBLISHED"
+	GapCalendarMismatch          = "CALENDAR_MISMATCH"
+	GapCalendarInvalid           = "CALENDAR_INVALID"
+	GapRuleSchemaUnsupported     = "RULE_SCHEMA_UNSUPPORTED"
+	GapRuleConventionUnsupported = "RULE_CONVENTION_UNSUPPORTED"
+	GapUpstreamDueMismatch       = "UPSTREAM_DUE_DATE_MISMATCH"
+	GapNoBusinessDay             = "NO_BUSINESS_DAY_FOUND"
+	GapDependencyDown            = "RULES_DEPENDENCY_UNAVAILABLE"
 )
 
 // Gap is one reason an evaluation is not certified.
@@ -183,6 +185,10 @@ const (
 	ResolutionAmbiguous       = "AMBIGUOUS"
 	ResolutionNoCalendar      = "NO_CALENDAR"
 	ResolutionInvalidFacts    = "INVALID_FACTS"
+	// ResolutionNotConfigured: a rule is in force but the rule service says it does not state every member (see MissingFields).
+	ResolutionNotConfigured = "NOT_CONFIGURED"
+	// ResolutionUnsupportedSchema: the rule in force is a legacy (schema v1) rule, which carries no BEFORE/AFTER direction.
+	ResolutionUnsupportedSchema = "UNSUPPORTED_SCHEMA"
 )
 
 // Offset directions and units of a licence deadline rule.
@@ -194,6 +200,11 @@ const (
 	UnitWeeks  = "WEEKS"
 	UnitMonths = "MONTHS"
 	UnitYears  = "YEARS"
+	// UnitBusinessDays is a rule unit this engine does not count; a rule in it is refused, never approximated.
+	UnitBusinessDays = "BUSINESS_DAY"
+
+	InclusionExclusive = "EXCLUSIVE"
+	MonthEndClamp      = "CLAMP_TO_LAST_DAY"
 
 	ConventionNone     = "NONE"
 	ConventionNext     = "NEXT"
@@ -225,15 +236,24 @@ type RuleResolution struct {
 	Magnitude  *int   `json:"magnitude,omitempty"`
 	Unit       string `json:"unit,omitempty"`
 	Convention string `json:"business_day_convention,omitempty"`
+	// Inclusion and MonthEnd are the rule's counting conventions. This engine counts EXCLUSIVE periods and clamps a month-end
+	// overflow to the last day, so any other value is refused (NOT_CONFIGURED), never approximated.
+	Inclusion string `json:"inclusion,omitempty"`
+	MonthEnd  string `json:"month_end_behaviour,omitempty"`
 
 	CalendarCode    string `json:"calendar_code,omitempty"`
 	CalendarVersion int    `json:"calendar_version,omitempty"`
+	CalendarDigest  string `json:"calendar_digest,omitempty"` // content digest of the calendar version the rule pinned
 	Timezone        string `json:"timezone,omitempty"`
 	CutoffTime      string `json:"cutoff_time,omitempty"` // HH:MM authority-local
 
 	EffectiveDate  string `json:"effective_date,omitempty"`
 	SourceCitation string `json:"source_citation,omitempty"`
 	Approver       string `json:"approver,omitempty"`
+	ApprovedAt     string `json:"approved_at,omitempty"` // when the approver approved the rule (informational)
+
+	// MissingFields are the members the rule service says the rule in force does not state (status NOT_CONFIGURED).
+	MissingFields []string `json:"missing_fields,omitempty"`
 
 	// UpstreamDueDate is optional: when the pack also states a due date it must equal the engine's (a cross-check only).
 	UpstreamDueDate string `json:"upstream_due_date,omitempty"`
@@ -465,7 +485,9 @@ func EvaluateLicenceDeadline(in DeadlineInputs) *DeadlineOutcome {
 	out.Resolution = r
 	out.ResolutionHash = HashJSON(r)
 	switch r.Status {
-	case ResolutionResolved:
+	case ResolutionResolved, ResolutionNotConfigured:
+	case ResolutionUnsupportedSchema:
+		return finish(out, in, []Gap{{Result: DeadlineNotChecked, Code: GapRuleSchemaUnsupported, Detail: orDefault(r.Detail, "the rule in force is a legacy (schema v1) rule with no BEFORE/AFTER direction")}})
 	case ResolutionNoRule:
 		return finish(out, in, []Gap{{Result: DeadlineNotChecked, Code: GapNoCertifiedRule, Detail: orDefault(r.Detail, "the rule pack holds no certified rule for this licence")}})
 	case ResolutionUnsupported:
@@ -491,7 +513,8 @@ func EvaluateLicenceDeadline(in DeadlineInputs) *DeadlineOutcome {
 	}
 	for _, f := range []struct{ v, name, what string }{
 		{r.RuleID, "rule_id", "the rule id"}, {r.RuleVersion, "rule_version", "the rule version"}, {r.RuleHash, "rule_hash", "the rule content hash"},
-		{r.PackRef, "pack_ref", "the pack"}, {r.PackVersion, "pack_version", "the pack version"}, {r.Regime, "regime", "the regime"},
+		{r.Regime, "regime", "the regime"}, {r.Inclusion, "inclusion", "the inclusion convention"}, {r.MonthEnd, "month_end_behaviour", "the month-end behaviour"},
+		{r.CalendarDigest, "calendar_digest", "the pinned calendar's content digest"},
 		{r.Jurisdiction, "jurisdiction_code", "the jurisdiction"}, {r.AnchorKind, "anchor_kind", "which fact the clock counts from"},
 		{r.AnchorPrecision, "anchor_precision", "the anchor precision"}, {r.Direction, "direction", "the offset direction (BEFORE/AFTER)"},
 		{r.Unit, "unit", "the offset unit"}, {r.Convention, "business_day_convention", "the business-day convention"},
@@ -516,6 +539,8 @@ func EvaluateLicenceDeadline(in DeadlineInputs) *DeadlineOutcome {
 	}
 	switch r.Unit {
 	case "", UnitDays, UnitWeeks, UnitMonths, UnitYears:
+	case UnitBusinessDays:
+		bad(DeadlineNotConfigured, GapRuleConventionUnsupported, "unit", "this engine does not count business days; the rule is stated in "+UnitBusinessDays)
 	default:
 		bad(DeadlineBlocked, GapRuleFieldInvalid, "unit", "unit must be DAYS, WEEKS, MONTHS or YEARS")
 	}
@@ -523,6 +548,12 @@ func EvaluateLicenceDeadline(in DeadlineInputs) *DeadlineOutcome {
 	case "", ConventionNone, ConventionNext, ConventionPrevious:
 	default:
 		bad(DeadlineBlocked, GapRuleFieldInvalid, "business_day_convention", "business_day_convention must be NONE, NEXT or PREVIOUS")
+	}
+	if r.Inclusion != "" && r.Inclusion != InclusionExclusive {
+		bad(DeadlineNotConfigured, GapRuleConventionUnsupported, "inclusion", "this engine counts EXCLUSIVE periods only; the rule is "+r.Inclusion)
+	}
+	if r.MonthEnd != "" && r.MonthEnd != MonthEndClamp {
+		bad(DeadlineNotConfigured, GapRuleConventionUnsupported, "month_end_behaviour", "this engine clamps a month-end overflow to the last day; the rule is "+r.MonthEnd)
 	}
 	if r.AnchorKind != "" && r.AnchorKind != AnchorPermitExpiry {
 		bad(DeadlineNotConfigured, GapAnchorUnsupported, "anchor_kind", "this evaluation counts only from "+AnchorPermitExpiry)
@@ -569,11 +600,29 @@ func EvaluateLicenceDeadline(in DeadlineInputs) *DeadlineOutcome {
 		if cal.Status != "PUBLISHED" {
 			bad(DeadlineNotChecked, GapCalendarNotPublished, "calendar", "the calendar version is "+cal.Status+", not PUBLISHED")
 		}
+		if r.CalendarDigest != "" && cal.ContentDigest != r.CalendarDigest {
+			bad(DeadlineBlocked, GapCalendarMismatch, "calendar_digest", "the calendar read does not have the content digest the rule resolution pinned")
+		}
 		if r.Timezone != "" && cal.Timezone != "" && r.Timezone != cal.Timezone {
 			bad(DeadlineBlocked, GapCalendarMismatch, "timezone", "the rule's time zone differs from the calendar's")
 		}
 		if len(cal.WeekendDays) == 0 {
 			bad(DeadlineNotConfigured, GapCalendarInvalid, "weekend_days", "the calendar states no weekend days")
+		}
+	}
+	if r.Status == ResolutionNotConfigured {
+		seen := map[string]bool{}
+		for _, g := range gaps2 {
+			seen[g.Field] = true
+		}
+		for _, f := range r.MissingFields {
+			if !seen[f] {
+				seen[f] = true
+				miss(f, "'"+f+"'")
+			}
+		}
+		if len(gaps2) == 0 {
+			gaps2 = append(gaps2, Gap{Result: DeadlineNotConfigured, Code: GapRuleFieldMissing, Detail: orDefault(r.Detail, "the rule service reports the rule in force as NOT_CONFIGURED")})
 		}
 	}
 	if len(gaps2) > 0 {
