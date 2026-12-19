@@ -1,7 +1,7 @@
 # Treasury (BNK-08/BNK-09): decisions the specifications leave open
 
 Status: CTO recommendations received 2026-12-17 (ZS-TR-CTO-001); owner ratification pending. Round 2 request (T1 to T7
-ratification, TR-04 sequencing, BNK-03 owner, T8 to T14): `treasury-cto-decision-request-2.md`, 2026-12-18. Drafted 2026-12-16. Prepared from the treasury-svc build (`services/treasury-svc`), tracker rows
+ratification, TR-04 sequencing, BNK-03 owner, T8 to T14): `cto-decision-request-round-2.md`, 2026-12-18. Drafted 2026-12-16. Prepared from the treasury-svc build (`services/treasury-svc`), tracker rows
 TR-02 and TR-03 (`docs/architecture/phase3-financial-engine-tracker.md`).
 
 Each item says what the original specifications settle and what they leave open. It then gives the options and the

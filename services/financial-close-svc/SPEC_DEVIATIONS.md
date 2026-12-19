@@ -254,7 +254,7 @@ re-checks. §9 gives ACC-06 "population snapshot references", not the snapshots.
 Building a second freeze-and-match here would duplicate that engine, and running
 ACC-06 through it puts two exception and certification lifecycles on one break.
 Which service freezes the population, and which lifecycle is the record, is put to
-the CTO in `docs/architecture/accounting-control-cto-decision-request.md` (D1 to
+the CTO in `docs/architecture/cto-decision-request-round-2.md` (D1 to
 D4). Assets, inventory value and project revenue still have no balance population
 (D3). Nothing changes until then.
 

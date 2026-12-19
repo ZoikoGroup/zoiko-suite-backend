@@ -496,7 +496,7 @@ A later pass closed A6.
   200 with the attempt; any other request on a resolved attempt is 409. Concurrent resolutions have one winner and one event.
   **Not built (policy):** a second approver (one person proposes, another confirms) for the BNK-07 "exceptional controlled
   workflow", and checking the evidence against the provider (the default adapter has no status query, PY-04/PY-05). Both are
-  asked in `docs/architecture/treasury-cto-decision-request-2.md`. **Contract change:** a caller sending only `ResolvedStatus`
+  asked in `docs/architecture/cto-decision-request-round-2.md`. **Contract change:** a caller sending only `ResolvedStatus`
   and `Note` now gets 400; no service in this repo calls the endpoint (it is an operator action). Tests:
   `handler/py03_resolution_test.go` (every missing or oversized field, creator refused, stored values trimmed, both outcomes,
   replay and its conflicts, permission), `store/py03_resolution_test.go` (as the unprivileged role: outcome events and their
