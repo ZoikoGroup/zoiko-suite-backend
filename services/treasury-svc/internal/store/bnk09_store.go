@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"zoiko.io/treasury-svc/internal/domain"
 )
@@ -328,6 +329,11 @@ func (s *PgStore) AuthorizeTreasuryTransfer(ctx context.Context, p domain.Author
 	if !domain.CanAuthorizeTransfer(existing.Status, existing.IsCrossEntity) {
 		return nil, domain.ErrInvalidTransferTransition
 	}
+	// T14 (ZS-FIN-CTO-002): three different people. The database refuses it
+	// too (migration 000028), whatever writes the row.
+	if existing.CheckerPrincipalID == p.AuthorizerPrincipalID {
+		return nil, domain.ErrTransferAuthorizerIsApprover
+	}
 
 	var t domain.TreasuryTransfer
 	err = s.withRLS(ctx, p.TenantID, func(tx pgx.Tx) error {
@@ -349,6 +355,10 @@ func (s *PgStore) AuthorizeTreasuryTransfer(ctx context.Context, p domain.Author
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, s.notFoundOrInvalidTransfer(ctx, p.TenantID, p.TransferID)
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.ConstraintName == "sod_transfer_authorizer_not_approver" {
+		return nil, domain.ErrTransferAuthorizerIsApprover
 	}
 	if err != nil {
 		return nil, err

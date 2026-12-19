@@ -434,6 +434,9 @@ func (m *mockStore) AuthorizeTreasuryTransfer(ctx context.Context, p domain.Auth
 	if !domain.CanAuthorizeTransfer(t.Status, t.IsCrossEntity) {
 		return nil, domain.ErrInvalidTransferTransition
 	}
+	if t.CheckerPrincipalID == p.AuthorizerPrincipalID { // as the store does (T14)
+		return nil, domain.ErrTransferAuthorizerIsApprover
+	}
 	t.Status = domain.TransferAuthorized
 	t.AuthorizerPrincipalID = p.AuthorizerPrincipalID
 	return t, nil

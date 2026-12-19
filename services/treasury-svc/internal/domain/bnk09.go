@@ -116,6 +116,16 @@ func AwaitingSettlement(t *TreasuryTransfer) bool {
 	return false
 }
 
+// AuthorizationNotIndependent reports a cross-entity transfer that is
+// AUTHORIZED (not yet sent) by the same person who approved it. T14 makes
+// that impossible from now on; this finds the ones authorized before it.
+// After submission it no longer matters: the money has moved and the ledger
+// steps must still record it.
+func AuthorizationNotIndependent(t *TreasuryTransfer) bool {
+	return t.IsCrossEntity && t.Status == TransferAuthorized &&
+		t.AuthorizerPrincipalID != "" && t.AuthorizerPrincipalID == t.CheckerPrincipalID
+}
+
 func CanExecuteTransfer(status string) bool {
 	switch status {
 	case TransferApproved, TransferAuthorized, TransferSubmitted, TransferLedgerPosted, TransferIntercompanyPaired:
@@ -346,6 +356,14 @@ var (
 	// SoD check — the doc's literal words: "Maker cannot authorize own
 	// transfer where policy applies."
 	ErrTransferSelfAuthorization = errorString("the principal who created a treasury transfer cannot also authorize it")
+	// ErrTransferAuthorizerIsApprover: ZS-FIN-CTO-002 T14 (tracker TR-16c),
+	// the maker, the approver and the authorizer of a cross-entity transfer
+	// are three different people.
+	ErrTransferAuthorizerIsApprover = errorString("the principal who approved a cross-entity treasury transfer cannot also authorize it")
+	// ErrTransferAuthorizationNotIndependent: a cross-entity transfer
+	// authorized before T14 by the person who approved it is not sent. The
+	// maker cancels it and raises a new one; there is no re-authorization.
+	ErrTransferAuthorizationNotIndependent = errorString("this cross-entity treasury transfer was authorized by the person who approved it and cannot be sent; cancel it and raise a new one")
 	// ErrCrossEntityTransferRequiresAuthorization backs ExecuteTreasuryTransfer:
 	// a cross-entity transfer sitting APPROVED cannot be submitted directly
 	// — AuthorizeTreasuryTransfer must run first. Same-entity transfers

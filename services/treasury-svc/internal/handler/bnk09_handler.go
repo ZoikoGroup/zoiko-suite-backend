@@ -87,6 +87,10 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, "self_approval_forbidden", err.Error())
 	case errors.Is(err, domain.ErrTransferSelfAuthorization):
 		writeError(w, http.StatusForbidden, "self_authorization_forbidden", err.Error())
+	case errors.Is(err, domain.ErrTransferAuthorizerIsApprover):
+		writeError(w, http.StatusForbidden, "authorizer_is_approver", err.Error())
+	case errors.Is(err, domain.ErrTransferAuthorizationNotIndependent):
+		writeError(w, http.StatusConflict, "authorization_not_independent", err.Error())
 	case errors.Is(err, domain.ErrCrossEntityTransferRequiresAuthorization):
 		writeError(w, http.StatusConflict, "authorization_required", err.Error())
 	case errors.Is(err, domain.ErrTransferHashMismatch):
@@ -599,7 +603,7 @@ func (h *Handler) GetTransferAvailableActions(w http.ResponseWriter, r *http.Req
 		"can_approve":             domain.CanApproveTransfer(transfer.Status),
 		"can_authorize":           domain.CanAuthorizeTransfer(transfer.Status, transfer.IsCrossEntity),
 		"can_reject":              domain.CanRejectTransfer(transfer.Status),
-		"can_execute":             domain.CanExecuteTransfer(transfer.Status),
+		"can_execute":             domain.CanExecuteTransfer(transfer.Status) && !domain.AuthorizationNotIndependent(transfer),
 		"can_cancel":              domain.CanCancelBeforeSubmission(transfer.Status),
 		"can_mark_returned":       domain.CanMarkTransferReturned(transfer.Status),
 		"can_resolve":             domain.CanResolveTransfer(transfer.Status),
@@ -660,6 +664,12 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 	// never gated by this and still submit straight from APPROVED.
 	if transfer.Status == domain.TransferApproved && transfer.IsCrossEntity {
 		h.writeTransferErr(w, domain.ErrCrossEntityTransferRequiresAuthorization)
+		return
+	}
+	// T14: an authorization by the transfer's own approver (possible before
+	// migration 000028) is not independent, so the payment does not leave.
+	if domain.AuthorizationNotIndependent(transfer) {
+		h.writeTransferErr(w, domain.ErrTransferAuthorizationNotIndependent)
 		return
 	}
 

@@ -122,6 +122,7 @@ func TestMain(m *testing.M) {
 		"000025_bank_account_row_version.up.sql",
 		"000026_transfer_accounting_on_settlement.up.sql",
 		"000027_bank_account_restrictions.up.sql",
+		"000028_transfer_three_distinct_people.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {

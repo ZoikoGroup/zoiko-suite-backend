@@ -517,4 +517,7 @@ be a group controller? 3. Does an amount threshold change the answer?
 and by a database trigger, as the maker rule already is. Leave the receiving-entity or controller rule to policy until
 roles per entity exist.
 
-Decision: ____________  Decided by: ____________  Date: ______
+Decision: answered by CTO directive ZS-FIN-CTO-002 T14 (2026-12-19): three distinct human subjects for maker, approver
+and authorizer, with permissions in both entities, enforced by the service and a database invariant; no threshold
+exception; the receiving-entity or Group Controller requirement comes later under an approved role model. Built as
+TR-16c (treasury B38, migration 000028).

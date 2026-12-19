@@ -587,6 +587,7 @@ trigger.
   name their actor, ledger-posted and intercompany-paired are events, and
   cancellation payloads name the principal who cancelled. Still open: the
   fiscal period (TR-16b) and approver-versus-authorizer (B9, decision T14).
+  *Approver-versus-authorizer closed (TR-16c, 2026-12-19, B38).*
 
 ### BNK-10 — FX Exposure
 
@@ -891,6 +892,8 @@ These BNK-10 rules are met and verified in the code:
   already did. It does not require the authorizer to differ from the
   checker; only the maker is excluded from both. Whether those must be
   different people is policy.
+  *Superseded (TR-16c, 2026-12-19, B38):* the authorizer must now differ from
+  the approver as well as the maker (CTO directive T14).
 - **B10. Transfer reads use `TREASURY_POSITIONS_VIEW`.** The spec names
   `treasury.transfer.read`. There is no such action in this service, and
   every other treasury read uses the positions-view action, so reads follow
@@ -2007,6 +2010,48 @@ These BNK-10 rules are met and verified in the code:
   mutation did not compile. The one survivor is equivalent: the store's
   self-approval check, behind which the `sod_` constraint returns the same
   403; that constraint is tested on its own.
+- **B38. A cross-entity transfer's maker, approver and authorizer are three
+  different people (T14, tracker TR-16c; migration `000028`).** CTO directive
+  ZS-FIN-CTO-002 T14: "Three distinct immutable human subjects for maker,
+  approver, authorizer; permissions in both entities ... Enforce by service
+  plus database invariant ... Small teams require alternate authorized staff,
+  not weakened control."
+  1. `AuthorizeTreasuryTransfer` refuses the approver (403
+     `authorizer_is_approver`), after the maker (403
+     `self_authorization_forbidden`) and the state check. Nothing is written or
+     published.
+  2. Migration 000028 redefines `reject_terminal_transfer_mutation()`: a write
+     that sets or changes the authorizer or the approver so that they are the
+     same principal is refused (SQLSTATE 23514, constraint name
+     `sod_transfer_authorizer_not_approver`, which the store maps to the same
+     403). The rule binds that write only, so a transfer authorized before
+     000028 by its own approver can still move through settlement and the
+     ledger steps once sent.
+  3. Such a legacy transfer that has not been sent is not sent:
+     `ExecuteTreasuryTransfer` answers 409 `authorization_not_independent` and
+     `available-actions` shows `can_execute: false`. The maker cancels it and
+     raises a new one; there is no re-authorization path.
+  Already in place: permission in both legal entities for every command (B9);
+  the authorization check runs live against authorization-svc on each call (the
+  current authorization revision). Principal ids come from the authenticated
+  caller; aliases, delegation, scoped limits and step-up are IAM's (not
+  enforced here, recorded). Not done: the receiving-entity or Group Controller
+  requirement, which the directive defers to an approved role model.
+  Frontend impact: a third person must authorize; show 403
+  `authorizer_is_approver` and, for a legacy transfer, 409
+  `authorization_not_independent` with a cancel action.
+  Tests: `internal/store/tr16c_three_people_test.go` (real Postgres: approver
+  refused with nothing written or published, a third person succeeds; a
+  six-way race where the approver never wins and the third person wins once;
+  raw-SQL refusal of the approver as authorizer and of moving the approver onto
+  the authorizer, with a valid control; a legacy row still moves on; down/up)
+  and `internal/handler/tr16c_three_people_test.go` (403 mapping, legacy 409
+  with no payment sent and `can_execute` false, valid control executes; sent
+  transfers are not held back). Mutation checks: 12 of 14 caught. The two survivors are each other's second
+  layer: without the store's approver check the database refusal, mapped by
+  constraint name, returns the same error (which is what shows the mapping
+  works), and the mapping is unreachable while the service check stands;
+  removing both together is caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
