@@ -25,7 +25,7 @@ func TestTR15_SubmitTreasuryPaymentSendsTheExecutionDate(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"AttemptID": "a-1", "Status": "SUBMITTED"})
 	}))
 	defer srv.Close()
-	tc := clients.NewTransferClients(srv.URL, srv.URL, srv.URL, zap.NewNop())
+	tc := clients.NewTransferClients(srv.URL, srv.URL, srv.URL, srv.URL, zap.NewNop())
 	valueDate := time.Date(2099, 12, 31, 0, 0, 0, 0, time.UTC)
 	if _, err := tc.SubmitTreasuryPayment(context.Background(), "tenant-a", "p-1", "corr-1", "ent-1", "tr-1", "src", "tgt", "fp", "10", "USD", valueDate); err != nil {
 		t.Fatal(err)

@@ -30,7 +30,7 @@ func TestTR06_SubmitTreasuryPaymentUsesThePaymentKey(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]string{"AttemptID": "a-1", "Status": "SUBMITTED"})
 		}))
-		tc := clients.NewTransferClients(srv.URL, srv.URL, srv.URL, zap.NewNop())
+		tc := clients.NewTransferClients(srv.URL, srv.URL, srv.URL, srv.URL, zap.NewNop())
 		key := domain.TransferPaymentKey("tr-1", c.generation)
 		if _, err := tc.SubmitTreasuryPayment(context.Background(), "tenant-a", "p-1", "corr-1", "ent-1", key, "src", "tgt", "fp", "10", "USD", time.Now()); err != nil {
 			t.Fatal(err)

@@ -77,6 +77,10 @@ type Config struct {
 	// intercompany-accounting-svc, used by BNK-09's
 	// ExecuteTreasuryTransfer for cross-entity transfers only.
 	IntercompanyServiceURL string
+	// AccountingPeriodURL is accounting-period-svc (REF-05, TR-16b): the period a
+	// cross-entity transfer's journal is posted into. Empty refuses every such
+	// journal (503), never posts one to a guessed period.
+	AccountingPeriodURL string
 
 	// BankingConnectorServiceURL is the base URL of banking-connector-svc
 	// (BNK-02), used by BNK-01's ListConnectionOptions to read the
@@ -243,6 +247,7 @@ func Load() (*Config, error) {
 		ObligationsServiceURL:      env("OBLIGATIONS_SERVICE_URL", "http://obligations-svc:8088"),
 		PaymentAdapterServiceURL:   env("PAYMENT_ADAPTER_SERVICE_URL", "http://payment-initiation-adapter-svc:8162"),
 		IntercompanyServiceURL:     env("INTERCOMPANY_SERVICE_URL", "http://intercompany-accounting-svc:8105"),
+		AccountingPeriodURL:        env("ACCOUNTING_PERIOD_URL", "http://accounting-period-svc:8174"),
 		BankingConnectorServiceURL: env("BANKING_CONNECTOR_SERVICE_URL", "http://banking-connector-svc:8145"),
 		CurrencyRegistryURL:        env("CURRENCY_REGISTRY_URL", "http://currency-registry-svc:8172"),
 		OTELExporterEndpoint:       env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),

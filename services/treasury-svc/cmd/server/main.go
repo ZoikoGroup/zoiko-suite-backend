@@ -194,7 +194,7 @@ func main() {
 		authzClient = authz.NewHTTPClient(cfg.AuthZServiceURL, log)
 	}
 	clientsWrapper := clients.New(cfg.APServiceURL, cfg.ARServiceURL, cfg.ObligationsServiceURL, log)
-	transferClients := clients.NewTransferClients(cfg.PaymentAdapterServiceURL, cfg.LedgerServiceURL, cfg.IntercompanyServiceURL, log)
+	transferClients := clients.NewTransferClients(cfg.PaymentAdapterServiceURL, cfg.LedgerServiceURL, cfg.IntercompanyServiceURL, cfg.AccountingPeriodURL, log)
 	bankingConnectorClient := clients.NewBankingConnectorHTTPClient(cfg.BankingConnectorServiceURL)
 	var currencyClient handler.CurrencyClient
 	if cfg.CurrencyRegistryURL != "" {

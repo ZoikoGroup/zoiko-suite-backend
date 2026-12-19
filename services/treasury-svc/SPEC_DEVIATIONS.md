@@ -590,6 +590,7 @@ trigger.
   cancellation payloads name the principal who cancelled. Still open: the
   fiscal period (TR-16b) and approver-versus-authorizer (B9, decision T14).
   *Approver-versus-authorizer closed (TR-16c, 2026-12-19, B38).*
+  *Fiscal period closed (TR-16b, 2026-12-20, B40): the journal's period is REF-05's for the settlement date.*
 
 ### BNK-10 — FX Exposure
 
@@ -2107,6 +2108,44 @@ These BNK-10 rules are met and verified in the code:
   `internal/domain/tr04_stale_timer_test.go` (due equals the command rule to the nanosecond). Mutation checks:
   34/34 caught (the first pass caught 23; the fence, due, agreement, old-policy, correlation and trigger-insert
   survivors each got the test above).
+- **B40. A cross-entity transfer's journal goes into the accounting period REF-05 assigns to its settlement date
+  (tracker TR-16b, A28).** ZS-SVC-U-001 REF-05: accounting-period-svc owns period identity and state; "Posting
+  services must consult period state server-side"; period boundaries come from the entity's fiscal-calendar
+  version. Until now the journal's `fiscal_period` was the settlement's calendar month (`2006-01`), which names no
+  period when the fiscal year is not the calendar year.
+  1. **Period.** Execute asks accounting-period-svc (`GET /v1/accounting-periods:resolve`, `purpose=post`, no book or
+     module scope: the question general-ledger-svc's own gate asks, so both name the same period) which period of the
+     paying entity covers the settlement's UTC date, and posts with that period's key as `fiscal_period`.
+  2. **Refusal.** No period, periods that disagree, or a period that does not accept postings (soft closed, hard
+     closed, under review) refuse with 409 `accounting_period_not_open`: nothing is posted, the transfer stays
+     SUBMITTED, and Execute posts it once the Controller reopens the period (directive T8: "No mutation of
+     closed-period journals"). The journal is never moved into another period. general-ledger-svc's own refusals of
+     the period (`period_locked`, `soft_close_override_required`, `period_not_registered`, `period_ambiguous`) are the
+     same 409 instead of a 503 "retry". No answer from accounting-period-svc, or `ACCOUNTING_PERIOD_URL` unset, is
+     503 `accounting_period_unavailable`; it never defaults to open.
+  3. **Recovery.** A journal general-ledger-svc committed for the transfer but not recorded here before its period
+     closed (a crash or a lost response) is found by `GET /v1/postings/by-source` and recorded, then paired: neither
+     refused nor posted twice. Only a COMMITTED execution with a journal counts.
+  4. **Also fixed.** general-ledger-svc's `PostAccountingEvent` requires `transaction_currency` and `document_date`
+     (400 `missing_field` without them); treasury never sent them, so every cross-entity journal was refused and
+     reported as "general-ledger-svc unavailable". The request now carries the transfer's currency and the posting
+     date as document and posting date (checked against the real general-ledger-svc handler: the old body 400, the
+     new one 201, a replay 200 with the same journal).
+  **Interim, recorded:** the posting date is the date BNK-07 reported the settlement, in UTC; the bank's booking or
+  value date replaces it with TR-05c. The receiving entity's journal is TR-05c's too. The period is not stored on
+  the transfer or in `ledger-posted`; the journal in general-ledger-svc carries it. A FAILED execution in
+  general-ledger-svc (journal never written) still answers "unavailable" until general-ledger-svc reprocesses it.
+  **Deploy:** `ACCOUNTING_PERIOD_URL` (default `http://accounting-period-svc:8174`); the executing principal needs
+  general-ledger-svc's posting view permission for the recovery lookup (it already needs posting execute).
+  **Frontend:** Execute on a settled cross-entity transfer can answer 409 `accounting_period_not_open` (show the
+  period and that the Controller must reopen it) or 503 `accounting_period_unavailable` (retry).
+  Tests: `internal/clients/tr16b_posting_period_test.go` (the resolve request and every answer: open, closed,
+  404, 409, 5xx, 401, missing fields, unreadable, unreachable, unconfigured; the journal body; each ledger refusal
+  against an outage; the by-source lookup: committed, none, failed, submitted, outage, forbidden, escaping),
+  `internal/handler/tr16b_posting_period_test.go` (the settlement day's period of the paying entity, refused
+  without posting then posted after reopen for each refusal, a journal committed before the period closed is
+  recorded and paired, no answer posts nothing, nothing resolved before settlement), `internal/domain` (posting
+  date at the UTC day boundary). Mutation checks: 33/33 caught.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

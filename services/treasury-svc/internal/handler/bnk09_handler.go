@@ -95,6 +95,10 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "authorization_required", err.Error())
 	case errors.Is(err, domain.ErrTransferHashMismatch):
 		writeError(w, http.StatusConflict, "protected_fields_changed", err.Error())
+	case errors.Is(err, domain.ErrAccountingPeriodNotOpen):
+		writeError(w, http.StatusConflict, "accounting_period_not_open", err.Error())
+	case errors.Is(err, domain.ErrAccountingPeriodUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "accounting_period_unavailable", err.Error())
 	case errors.Is(err, domain.ErrPaymentAdapterUnavailable), errors.Is(err, domain.ErrGLServiceUnavailable), errors.Is(err, domain.ErrIntercompanyServiceUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "dependency_unavailable", err.Error())
 	case errors.Is(err, domain.ErrPaymentRejected):
@@ -765,12 +769,7 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			return
 		}
 		// Cross-entity: post the journal before pairing intercompany.
-		// fiscal_period is the calendar month of the settlement, not of this
-		// request (interim until TR-16b resolves the entity's accounting
-		// period from accounting-period-svc).
-		fiscalPeriod := transfer.SettledAt.UTC().Format("2006-01")
-		journalID, err := h.transferClients.PostTreasuryTransferJournal(r.Context(), tenantID, principalID, correlationID,
-			srcAcct.LegalEntityID, fiscalPeriod, transfer.TransferID, transfer.Amount)
+		journalID, err := h.postTransferJournal(r, tenantID, principalID, correlationID, srcAcct.LegalEntityID, transfer)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return

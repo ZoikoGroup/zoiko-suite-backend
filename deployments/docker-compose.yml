@@ -3562,6 +3562,7 @@ services:
       AP_SERVICE_URL: "http://accounts-payable-svc:8099"
       AR_SERVICE_URL: "http://accounts-receivable-svc:8101"
       OBLIGATIONS_SERVICE_URL: "http://obligations-svc:8088"
+      ACCOUNTING_PERIOD_URL: "http://accounting-period-svc:8174"
     volumes:
       - type: volume
         source: mtls_bootstrap_token

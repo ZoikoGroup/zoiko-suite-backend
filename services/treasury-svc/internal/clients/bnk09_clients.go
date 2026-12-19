@@ -22,20 +22,24 @@ import (
 )
 
 type TransferClients struct {
-	paymentAdapterURL string
-	ledgerURL         string
-	intercompanyURL   string
-	http              *http.Client
-	log               *zap.Logger
+	paymentAdapterURL   string
+	ledgerURL           string
+	intercompanyURL     string
+	accountingPeriodURL string
+	http                *http.Client
+	log                 *zap.Logger
 }
 
-func NewTransferClients(paymentAdapterURL, ledgerURL, intercompanyURL string, log *zap.Logger) *TransferClients {
+// NewTransferClients: accountingPeriodURL is accounting-period-svc (REF-05, TR-16b); empty refuses every
+// cross-entity journal (the period cannot be resolved), never posts one to a guessed period.
+func NewTransferClients(paymentAdapterURL, ledgerURL, intercompanyURL, accountingPeriodURL string, log *zap.Logger) *TransferClients {
 	return &TransferClients{
-		paymentAdapterURL: paymentAdapterURL,
-		ledgerURL:         ledgerURL,
-		intercompanyURL:   intercompanyURL,
-		http:              &http.Client{Timeout: 5 * time.Second},
-		log:               log,
+		paymentAdapterURL:   paymentAdapterURL,
+		ledgerURL:           ledgerURL,
+		intercompanyURL:     intercompanyURL,
+		accountingPeriodURL: accountingPeriodURL,
+		http:                &http.Client{Timeout: 5 * time.Second},
+		log:                 log,
 	}
 }
 
@@ -158,13 +162,19 @@ type postingEventLine struct {
 	CreditAmount domain.Decimal `json:"credit_amount,omitempty"`
 }
 
+// postAccountingEventRequest is general-ledger-svc's PostAccountingEventRequest. TransactionCurrency, DocumentDate
+// and PostingDate are required there (400 missing_field without them); until TR-16b they were not sent, so every
+// cross-entity journal was refused and reported as general-ledger-svc unavailable.
 type postAccountingEventRequest struct {
-	LegalEntityID string             `json:"legal_entity_id"`
-	FiscalPeriod  string             `json:"fiscal_period"`
-	Description   string             `json:"description"`
-	SourceEventID string             `json:"source_event_id"`
-	CorrelationID string             `json:"correlation_id"`
-	Lines         []postingEventLine `json:"lines"`
+	LegalEntityID       string             `json:"legal_entity_id"`
+	FiscalPeriod        string             `json:"fiscal_period"`
+	Description         string             `json:"description"`
+	SourceEventID       string             `json:"source_event_id"`
+	CorrelationID       string             `json:"correlation_id"`
+	Lines               []postingEventLine `json:"lines"`
+	TransactionCurrency string             `json:"transaction_currency"`
+	DocumentDate        string             `json:"document_date"`
+	PostingDate         string             `json:"posting_date"`
 }
 
 type postingExecutionResponse struct {
@@ -176,22 +186,28 @@ type postingExecutionResponse struct {
 // general-ledger-svc, using the transfer_id as SourceEventID —
 // general-ledger-svc's own (tenant_id, source_event_id) uniqueness makes
 // a resumed ExecuteTreasuryTransfer's re-post return the prior execution
-// rather than posting twice.
-func (c *TransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, fiscalPeriod, transferID string, amount domain.Decimal) (string, error) {
+// rather than posting twice. period is REF-05's (TR-16b); the document and
+// posting date are its date. general-ledger-svc's refusal of that period is
+// ErrAccountingPeriodNotOpen, not "unavailable": retrying will not help.
+func (c *TransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string) (string, error) {
 	body, err := json.Marshal(postAccountingEventRequest{
-		LegalEntityID: legalEntityID, FiscalPeriod: fiscalPeriod,
+		LegalEntityID: legalEntityID, FiscalPeriod: period.Key,
 		Description:   "Treasury transfer " + transferID,
 		SourceEventID: transferID, CorrelationID: correlationID,
 		Lines: []postingEventLine{
 			{MappingKey: "TREASURY_TRANSFER_SOURCE", CreditAmount: amount},
 			{MappingKey: "TREASURY_TRANSFER_TARGET", DebitAmount: amount},
 		},
+		TransactionCurrency: currency, DocumentDate: period.Date, PostingDate: period.Date,
 	})
 	if err != nil {
 		return "", err
 	}
 	var resp postingExecutionResponse
 	if err := c.doJSON(ctx, http.MethodPost, c.ledgerURL+"/v1/postings/events", tenantID, principalID, correlationID, body, &resp); err != nil {
+		if refused := glPeriodRefusal(err); refused != nil {
+			return "", refused
+		}
 		c.log.Error("general-ledger-svc PostAccountingEvent failed", zap.Error(err))
 		return "", domain.ErrGLServiceUnavailable
 	}

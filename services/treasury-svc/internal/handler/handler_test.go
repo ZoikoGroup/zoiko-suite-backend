@@ -1223,8 +1223,18 @@ func (m *mockTransferClients) SubmitTreasuryPayment(ctx context.Context, tenantI
 	return "attempt-stub", nil
 }
 
-func (m *mockTransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, fiscalPeriod, transferID string, amount domain.Decimal) (string, error) {
+func (m *mockTransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string) (string, error) {
 	return "journal-stub", nil
+}
+
+// ResolvePostingPeriod stubs accounting-period-svc with a calendar-month
+// calendar whose periods are all open (TR-16b's own tests vary it).
+func (m *mockTransferClients) ResolvePostingPeriod(ctx context.Context, tenantID, legalEntityID string, date time.Time) (domain.PostingPeriod, error) {
+	return domain.PostingPeriod{Key: date.UTC().Format("2006-01"), Date: date.UTC().Format("2006-01-02"), State: "OPEN", PostingAllowed: true}, nil
+}
+
+func (m *mockTransferClients) FindTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, transferID string) (string, bool, error) {
+	return "", false, nil
 }
 
 func (m *mockTransferClients) PairTreasuryTransferIntercompany(ctx context.Context, tenantID, principalID, correlationID, sourceLegalEntityID, targetLegalEntityID, sourceJournalID string, amount domain.Decimal, currencyCode string) (string, error) {
