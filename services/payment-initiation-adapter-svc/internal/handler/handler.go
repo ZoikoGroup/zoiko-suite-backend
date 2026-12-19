@@ -106,7 +106,10 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{attemptID}/submit", h.SubmitAttempt)
 		r.Post("/{attemptID}/retry", h.RetrySameAttempt)
 		r.Post("/{attemptID}/cancel", h.CancelBeforeSubmission)
-		r.Post("/{attemptID}/resolve-ambiguous", h.ResolveAmbiguousSubmission)
+		r.Post("/{attemptID}/resolve-ambiguous", h.ProposeResolution)
+		r.Get("/{attemptID}/resolution-proposals", h.ListResolutionProposals)
+		r.Post("/{attemptID}/resolution-proposals/{proposalID}/confirm", h.ConfirmResolution)
+		r.Post("/{attemptID}/resolution-proposals/{proposalID}/decline", h.DeclineResolution)
 		r.Post("/{attemptID}/quarantine", h.QuarantineAttempt)
 	})
 }
@@ -552,67 +555,6 @@ func (h *Handler) CancelBeforeSubmission(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		h.log.Error("CancelBeforeSubmission: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
-}
-
-// ResolveAmbiguousSubmission records an operator's assertion of what the
-// provider did with a PENDING_UNKNOWN attempt (PY-03). The assertion
-// carries its evidence (domain.NormalizeResolution), is never made by the
-// payment's creator (BNK-07 SoD: "same actor should not create payment and
-// manually assert"), and is published as the spec's own outcome event in
-// the same transaction, so payment-status-svc and the paying service learn
-// it. Repeating the same resolution returns it; a different one is 409.
-func (h *Handler) ResolveAmbiguousSubmission(w http.ResponseWriter, r *http.Request) {
-	attemptID := chi.URLParam(r, "attemptID")
-	var req domain.ResolveAmbiguousRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	req, err := domain.NormalizeResolution(req)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	principalID, ok := h.requirePrincipal(w, r)
-	if !ok {
-		return
-	}
-	a, ok := h.fetchAttemptForAuth(w, r, attemptID)
-	if !ok {
-		return
-	}
-	if !h.authorize(w, r, principalID, a.LegalEntityID, PaymentAttemptResolve) {
-		return
-	}
-	if !domain.CanResolveAmbiguous(a.Status) {
-		if domain.IsSameResolution(a, req, principalID) {
-			writeJSON(w, http.StatusOK, a)
-			return
-		}
-		writeError(w, http.StatusConflict, "attempt is not PENDING_UNKNOWN")
-		return
-	}
-	if principalID == a.CreatedByPrincipalID {
-		writeError(w, http.StatusForbidden, domain.ErrResolverIsCreator.Error())
-		return
-	}
-
-	updated, err := h.store.ResolveAmbiguous(r.Context(), attemptID, req, principalID, r.Header.Get("X-Correlation-ID"))
-	if err != nil {
-		if errors.Is(err, domain.ErrInvalidTransition) {
-			writeError(w, http.StatusConflict, "attempt is not PENDING_UNKNOWN")
-			return
-		}
-		if errors.Is(err, domain.ErrResolverIsCreator) {
-			writeError(w, http.StatusForbidden, domain.ErrResolverIsCreator.Error())
-			return
-		}
-		h.log.Error("ResolveAmbiguousSubmission: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store unavailable")
 		return
 	}

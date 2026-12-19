@@ -1,12 +1,13 @@
 package handler_test
 
 import (
-	"strings"
 	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,9 +27,15 @@ import (
 type stubAuthz struct {
 	deny bool
 	err  error // an outage of authorization-svc (tracker PY-03 failure tests)
+
+	mu      sync.Mutex
+	checked []string // the actions checked, in order (tracker PY-03: which permission each route requires)
 }
 
-func (a *stubAuthz) CheckAllowed(_ context.Context, _, _, _ string) error {
+func (a *stubAuthz) CheckAllowed(_ context.Context, _, _, action string) error {
+	a.mu.Lock()
+	a.checked = append(a.checked, action)
+	a.mu.Unlock()
 	if a.err != nil {
 		return a.err
 	}
@@ -535,13 +542,20 @@ func TestResolveAmbiguousSubmission(t *testing.T) {
 	a := prepareAttempt(t, r, newPrepareReq("idem-10", "SIMULATE_TIMEOUT-invoice-payment"))
 	doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/submit", nil, testTenant)
 
-	// PY-03: with its evidence and provider reference, by someone other
-	// than the payment's creator.
+	// PY-03: with its evidence and provider reference, proposed by someone other than the payment's creator and
+	// confirmed by a second person (P1).
 	w := doRequestAs(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/resolve-ambiguous",
 		domain.ResolveAmbiguousRequest{ResolvedStatus: domain.StatusSubmitted, Note: "confirmed via bank statement",
 			EvidenceRef: "statement-line:2026-12-18:17", ProviderRef: "PRV-1"}, testTenant, "principal-ops-resolver")
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 proposing, got %d: %s", w.Code, w.Body.String())
+	}
+	var proposal domain.ResolutionProposal
+	_ = json.Unmarshal(w.Body.Bytes(), &proposal)
+	w = doRequestAs(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/resolution-proposals/"+proposal.ProposalID+"/confirm",
+		nil, testTenant, "principal-ops-reviewer")
 	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 resolving, got %d: %s", w.Code, w.Body.String())
+		t.Fatalf("expected 200 confirming, got %d: %s", w.Code, w.Body.String())
 	}
 	var resolved domain.PaymentInitiationAttempt
 	_ = json.Unmarshal(w.Body.Bytes(), &resolved)

@@ -345,7 +345,11 @@ had been received, a retry pays the supplier twice.
 
 **Until decided.** Option 1 stays in force.
 
-Decision: ____________  Decided by: ____________  Date: ______
+Decision: answered by CTO directive ZS-FIN-CTO-002 P1 (2026-12-19): option 2, two people for every PENDING_UNKNOWN
+resolution whatever the amount. An independent resolver proposes with evidence; a second authorized reviewer, neither the
+maker nor the proposer, confirms; an inconclusive case stays unknown; the outcome is published once, only after
+confirmation, with a payload digest. Built as PY-03 (payment-initiation-adapter B17, migration 000012); evidence checked
+against the provider and the escalation queue remain (PY-04/PY-05).
 
 ---
 

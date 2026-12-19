@@ -66,7 +66,11 @@ type Store interface {
 	MarkRejected(ctx context.Context, attemptID, reason, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error)
 	CancelAttempt(ctx context.Context, attemptID, principalID string) (*domain.PaymentInitiationAttempt, error)
 	QuarantineAttempt(ctx context.Context, attemptID string, req domain.QuarantineRequest, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error)
-	ResolveAmbiguous(ctx context.Context, attemptID string, req domain.ResolveAmbiguousRequest, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error)
+	// Two-person resolution of a PENDING_UNKNOWN attempt (PY-03, P1; resolution_review.go).
+	ProposeResolution(ctx context.Context, attemptID string, req domain.ResolveAmbiguousRequest, principalID string) (*domain.ResolutionProposal, bool, error)
+	ConfirmResolution(ctx context.Context, attemptID, proposalID, reviewerID, correlationID string) (*domain.PaymentInitiationAttempt, error)
+	DeclineResolution(ctx context.Context, attemptID, proposalID, reviewerID, reason string) (*domain.ResolutionProposal, error)
+	ListResolutionProposals(ctx context.Context, attemptID string) ([]domain.ResolutionProposal, error)
 
 	ListEvents(ctx context.Context, attemptID string) ([]domain.AttemptEvent, error)
 
@@ -167,7 +171,7 @@ const attemptColumns = `
 	payee_ref, amount::text, currency, execution_date, payment_reference, payer_account_verified, idempotency_key,
 	status, provider_request_id, provider_response_ref, rejection_reason, quarantine_reason,
 	ambiguous_resolution_note, submitted_at, resolved_at, created_by_principal_id, created_at, updated_at,
-	resolution_evidence_ref, resolved_by_principal_id`
+	resolution_evidence_ref, resolved_by_principal_id, COALESCE(resolution_proposal_id::text, ''), resolution_confirmed_by_principal_id`
 
 // attemptInsertColumns leaves out the PY-03 resolution columns
 // (resolution_evidence_ref, resolved_by_principal_id): an attempt is never
@@ -186,7 +190,8 @@ func scanAttempt(row pgx.Row) (*domain.PaymentInitiationAttempt, error) {
 		&a.PayerAccountVerified, &a.IdempotencyKey, &a.Status, &nullString{&a.ProviderRequestID},
 		&nullString{&a.ProviderResponseRef}, &nullString{&a.RejectionReason}, &nullString{&a.QuarantineReason},
 		&nullString{&a.AmbiguousResolutionNote}, &a.SubmittedAt, &a.ResolvedAt, &a.CreatedByPrincipalID,
-		&a.CreatedAt, &a.UpdatedAt, &a.ResolutionEvidenceRef, &a.ResolvedByPrincipalID)
+		&a.CreatedAt, &a.UpdatedAt, &a.ResolutionEvidenceRef, &a.ResolvedByPrincipalID,
+		&a.ResolutionProposalID, &a.ResolutionConfirmedByPrincipalID)
 	if err != nil {
 		return nil, err
 	}
@@ -677,63 +682,6 @@ func (s *PgStore) QuarantineAttempt(ctx context.Context, attemptID string, req d
 	}
 	if err != nil {
 		s.log.Error("pg QuarantineAttempt failed", zap.Error(err))
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
-	}
-	return a, nil
-}
-
-// ResolveAmbiguous is BNK-06's own honest admission that it cannot itself
-// determine the true outcome of a PENDING_UNKNOWN attempt — only an
-// operator, informed by BNK-07/reconciliation out-of-band, can. PY-03: in
-// one transaction it records the outcome with its evidence and resolver
-// (a SUBMITTED resolution sets the provider reference BNK-07 matches
-// statements by), keeps the internal history, and enqueues the spec's own
-// outcome event (PaymentSubmitted / PaymentSubmissionRejected), marked
-// resolution MANUAL with the evidence reference, so downstream services
-// learn the outcome. req must be normalized (domain.NormalizeResolution).
-// Migration 000011 refuses, in the database too, a resolution without
-// evidence or by the attempt's creator.
-func (s *PgStore) ResolveAmbiguous(ctx context.Context, attemptID string, req domain.ResolveAmbiguousRequest, principalID, correlationID string) (*domain.PaymentInitiationAttempt, error) {
-	var a *domain.PaymentInitiationAttempt
-	err := s.withTenant(ctx, func(tx pgx.Tx) error {
-		var err error
-		a, err = scanAttempt(tx.QueryRow(ctx, `
-			UPDATE payment_initiation_attempts SET status = $2, ambiguous_resolution_note = $3, resolved_at = NOW(), updated_at = NOW(),
-				resolution_evidence_ref = $4, resolved_by_principal_id = $5,
-				provider_request_id = CASE WHEN $2 = 'SUBMITTED' THEN $6 ELSE provider_request_id END,
-				submitted_at = CASE WHEN $2 = 'SUBMITTED' THEN NOW() ELSE submitted_at END,
-				rejection_reason = CASE WHEN $2 = 'REJECTED_BEFORE_SUBMISSION' THEN $3 ELSE rejection_reason END
-			WHERE attempt_id = $1 AND status = 'PENDING_UNKNOWN'
-			RETURNING `+attemptColumns,
-			attemptID, string(req.ResolvedStatus), req.Note, req.EvidenceRef, principalID, req.ProviderRef,
-		))
-		if err != nil {
-			return err
-		}
-		if err := s.recordEvent(ctx, tx, a.TenantID, attemptID, domain.EventAmbiguousResolved, req.Note, principalID); err != nil {
-			return err
-		}
-		resolution := map[string]any{"resolution": "MANUAL", "evidence_ref": req.EvidenceRef}
-		if req.ResolvedStatus == domain.StatusSubmitted {
-			resolution["provider_ref"] = req.ProviderRef
-			return s.enqueueEvent(ctx, tx, "com.zoikosuite.banking.payment-initiation-attempt.submitted", "PAYMENT_SUBMITTED",
-				"payment-initiation-attempt", attemptID, attemptTenantString(a), a.LegalEntityID, principalID, correlationID,
-				attemptEventData(a, resolution))
-		}
-		resolution["reason"] = req.Note
-		return s.enqueueEvent(ctx, tx, "com.zoikosuite.banking.payment-initiation-attempt.rejected", "PAYMENT_SUBMISSION_REJECTED",
-			"payment-initiation-attempt", attemptID, attemptTenantString(a), a.LegalEntityID, principalID, correlationID,
-			attemptEventData(a, resolution))
-	})
-	if errors.Is(err, pgx.ErrNoRows) || isInvalidUUID(err) {
-		return nil, domain.ErrInvalidTransition
-	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.ConstraintName == "payment_attempts_resolver_not_creator" {
-		return nil, domain.ErrResolverIsCreator
-	}
-	if err != nil {
-		s.log.Error("pg ResolveAmbiguous failed", zap.Error(err))
 		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
 	return a, nil

@@ -245,6 +245,11 @@ var registeredActionMigrations = []struct {
 		"TREASURY_RESTRICTION_MANAGE":   "STANDARD",
 		"TREASURY_RESTRICTION_APPROVE":  "HIGH",
 	}},
+	{"000075_register_payment_attempt_actions", "payment-initiation-adapter-svc", map[string]string{
+		"PAYMENT_ATTEMPT_READ":     "STANDARD",
+		"PAYMENT_ATTEMPT_RESOLVE":  "HIGH",
+		"PAYMENT_CANCEL_PRESUBMIT": "STANDARD",
+	}},
 	{"000070_register_legal_hold_approve", "retention-registry-svc", map[string]string{
 		"LEGAL_HOLD_APPROVE": "STANDARD",
 	}},

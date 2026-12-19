@@ -193,6 +193,9 @@ A later pass closed A6.
   recorded resolver, the creator/resolver separation and the outcome event are
   now built. Still open: a second approver (a two-step resolution), which is a
   policy decision, and a check of the evidence against the provider itself.
+  *Update 2026-12-19 (CTO directive ZS-FIN-CTO-002 P1, B17):* the second
+  approver is built: one person proposes, a second confirms or declines.
+  Still open: checking the evidence against the provider (PY-04/PY-05).
 - **A6. Money is `float64` in the API and the legacy path can persist a
   rounded amount.** — Closed (B11). `PrepareAttemptRequest.Amount` and
   `PaymentInitiationAttempt.Amount` were `float64`; the column is
@@ -494,7 +497,7 @@ A later pass closed A6.
   keeps the subject and changes no status (its existing B13 rule), see tracker PY-03b.
   (5) **Retries:** the same resolution repeated by the same principal (same outcome, evidence and provider reference) returns
   200 with the attempt; any other request on a resolved attempt is 409. Concurrent resolutions have one winner and one event.
-  **Not built (policy):** a second approver (one person proposes, another confirms) for the BNK-07 "exceptional controlled
+  **Not built (policy):** *(superseded 2026-12-19 by B17: the second approver is built)* a second approver (one person proposes, another confirms) for the BNK-07 "exceptional controlled
   workflow", and checking the evidence against the provider (the default adapter has no status query, PY-04/PY-05). Both are
   asked in `docs/architecture/cto-decision-request-round-2.md`. **Contract change:** a caller sending only `ResolvedStatus`
   and `Note` now gets 400; no service in this repo calls the endpoint (it is an operator action). Tests:
@@ -509,3 +512,53 @@ A later pass closed A6.
   recorded for both manual outcomes are fixtures in `payment-status-svc/internal/paymentinit/testdata/` and go through
   that service's real consumer (`py03_manual_resolution_test.go`). Load, measured once and not kept as a test: 400
   resolutions by 20 workers on embedded Postgres 16 took 0.24 s (p50 6.5 ms, p99 122 ms), 0 errors, 400 events.
+- **B17. Resolving an ambiguous attempt is two people's: one proposes, a second confirms or declines (tracker PY-03, CTO
+  directive ZS-FIN-CTO-002 P1, 2026-12-19; supersedes B16's single resolver).** The directive chose option 2 for every
+  PENDING_UNKNOWN resolution, whatever the amount: "Independent resolver proposes ... second authorized reviewer must differ
+  from maker and proposer ... If inconclusive retain unknown and escalate ... Only after confirmation publish status once via
+  outbox; stable idempotency and payload digest." Now:
+  (1) **Propose.** `POST /bnk06/attempts/{id}/resolve-ambiguous` (same route and body as B16) no longer changes the attempt.
+  It records a proposal (`ambiguous_resolution_proposals`, migration 000012) with the outcome, note, evidence, provider
+  reference, the attempt's `send_count` and a SHA-256 `payload_digest` of exactly what was proposed, and answers **202** with
+  the proposal (`ProposalID`, `Status` `PENDING_REVIEW`, ...). The same proposer repeating the same proposal gets it back with
+  200; any other proposal while one is under review is 409. The payment's creator cannot propose (403). One proposal can be
+  under review per attempt, and one can be confirmed (unique indexes).
+  (2) **Review.** `POST .../resolution-proposals/{proposalID}/confirm` (no body) and `.../decline` (`{"Reason": "..."}`,
+  required, at most 2000 characters). The reviewer must be neither the payment's creator nor the proposer (403). Confirming
+  applies the outcome exactly as B16 did (status, evidence, provider reference, submission time or rejection reason), with
+  `resolved_by_principal_id` = the proposer and the new `resolution_confirmed_by_principal_id` = the reviewer, and publishes
+  the outcome event once, in the same transaction; its payload adds `resolution_proposal_id`, `resolution_digest`,
+  `proposed_by_principal_id` and `confirmed_by_principal_id`, and its actor is the reviewer. Declining ("inconclusive")
+  leaves the attempt PENDING_UNKNOWN, publishes nothing, and a new proposal can then be made. A decided proposal never
+  changes: a second confirm or decline by another reviewer is 409, a repeat by the same reviewer returns the decision (200).
+  `GET .../resolution-proposals` lists an attempt's proposals (PAYMENT_ATTEMPT_READ).
+  (3) **Stale evidence.** A proposal judges the send that preceded it. If the attempt was sent again after the proposal
+  (`send_count` moved), or is no longer PENDING_UNKNOWN, confirming is 409 and the proposal can only be declined.
+  (4) **Database.** The rules hold for any writer: proposer not creator (`sod_resolution_proposer_not_creator`), reviewer not
+  proposer (`sod_resolution_reviewer_not_proposer`) and not creator (`sod_resolution_reviewer_not_creator`), evidence present
+  (`resolution_proposal_has_evidence`), review fields consistent and a decline carrying its reason, proposal tenant equal to
+  the attempt's, no delete, no change after a decision and no change to what was proposed; and an attempt resolved from now
+  on must name its confirmed proposal and a confirmer who is neither its resolver nor its creator
+  (`payment_attempts_resolution_reviewed`, `NOT VALID` so attempts resolved by one person under B16 keep their history). The
+  000012 down migration is refused once any proposal exists.
+  (5) **Permission.** Proposing and reviewing are both `PAYMENT_ATTEMPT_RESOLVE`, the spec's single BNK-06 permission;
+  separation comes from the subjects, not from two actions. *A reviewer may want this reversed:* a separate review action
+  would let a role hold one without the other. Found while building this: `PAYMENT_ATTEMPT_READ`, `PAYMENT_ATTEMPT_RESOLVE`
+  and `PAYMENT_CANCEL_PRESUBMIT` were never registered in access-control-svc, so every check of them was denied outside
+  tests; access-control migration 000075 registers them (RESOLVE is HIGH). They still have to be granted to roles.
+  **Frontend impact:** resolve now answers 202 with a proposal, not the resolved attempt; the attempt view needs the
+  proposals list, and a second user's confirm or decline (with reason) actions; 403 for the creator or proposer as reviewer,
+  409 for stale or decided proposals.
+  **Not built:** checking the evidence against the provider ("authenticated bank/provider evidence"; the default adapter has
+  no status query, PY-04/PY-05), the escalation queue and ageing alerts for attempts left unknown (directive: "prioritize
+  provider inquiry automation, escalation queues and aging alerts"), and quarantining a conflicting replay (a conflicting
+  proposal or review is refused with 409 and nothing changes). Tests: `handler/py03_resolution_test.go` (propose changes
+  nothing until a second person confirms; rejection path; decline; idempotent proposal; permission on all four routes and
+  which action each checks; store outage at confirmation and recovery), `store/py03_resolution_test.go` (as the unprivileged role: confirmed outcome and its
+  payload once, creator/proposer refused, decline and re-propose, stale after a new send, every database rule by raw SQL
+  with valid controls, 6 concurrent proposers give one proposal and 8 concurrent reviewers one decision and at most one
+  event, another tenant, 000012 down refused and down/up over a one-person resolution, failed outbox write rolls the
+  confirmation back). payment-status-svc's PY-03 fixtures were re-captured from this outbox and pass its real consumer.
+  Mutation checks: 26 of 33 caught. Each of the 7 survivors removes one of two layers (a service check whose database rule,
+  unique index or guarded UPDATE still refuses the same thing with the same error); every such pair removed together is
+  caught.

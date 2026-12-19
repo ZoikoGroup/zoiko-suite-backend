@@ -8,6 +8,10 @@
     "attempt_id": {
       "type": "string"
     },
+    "confirmed_by_principal_id": {
+      "description": "Who confirmed the manual resolution: a second person, neither the creator nor the proposer. Present with resolution MANUAL. Added for tracker PY-03 (CTO directive P1).",
+      "type": "string"
+    },
     "currency": {
       "type": "string"
     },
@@ -26,6 +30,10 @@
       "description": "treasury-svc bank account id the payment is paid from. Added for tracker PY-06.",
       "type": "string"
     },
+    "proposed_by_principal_id": {
+      "description": "Who proposed the manual resolution (never the payment's creator). Present with resolution MANUAL. Added for tracker PY-03 (CTO directive P1).",
+      "type": "string"
+    },
     "provider_ref": {
       "type": "string"
     },
@@ -37,6 +45,14 @@
       "enum": [
         "MANUAL"
       ],
+      "type": "string"
+    },
+    "resolution_digest": {
+      "description": "SHA-256 (hex) of the proposed outcome, note, evidence and provider reference exactly as the second person confirmed them. Present with resolution MANUAL. Added for tracker PY-03 (CTO directive P1).",
+      "type": "string"
+    },
+    "resolution_proposal_id": {
+      "description": "Id of the confirmed two-person resolution proposal this outcome rests on. Present with resolution MANUAL. Added for tracker PY-03 (CTO directive P1).",
       "type": "string"
     },
     "source_reference": {

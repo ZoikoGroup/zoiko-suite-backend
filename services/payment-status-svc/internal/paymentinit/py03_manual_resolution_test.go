@@ -2,9 +2,10 @@ package paymentinit_test
 
 // Tracker PY-03, integration with payment-initiation-adapter-svc (BNK-06). The fixtures in testdata/ are the exact
 // bytes BNK-06's outbox recorded (and its relay publishes) when an operator resolved an ambiguous attempt by hand,
-// captured from BNK-06's store integration test on 2026-12-18: the full envelope, legacy and canonical fields, with
-// the new "resolution": "MANUAL" and "evidence_ref" in the payload. This consumer must handle them as it handles a
-// provider-reported outcome.
+// captured from BNK-06's store integration test (re-captured 2026-12-19 for the two-person review, CTO directive P1):
+// the full envelope, legacy and canonical fields, with "resolution": "MANUAL", "evidence_ref" and the review fields
+// ("resolution_proposal_id", "resolution_digest", "proposed_by_principal_id", "confirmed_by_principal_id"; the actor
+// is the confirming reviewer) in the payload. This consumer must handle them as it handles a provider-reported outcome.
 
 import (
 	"context"

@@ -143,9 +143,13 @@ type PaymentInitiationAttempt struct {
 
 	// ResolutionEvidenceRef and ResolvedByPrincipalID (PY-03) record what
 	// an ambiguous attempt's resolution rests on and who asserted it.
-	// Empty unless ResolveAmbiguousSubmission resolved it.
+	// Empty unless a confirmed resolution proposal resolved it (resolution_review.go).
 	ResolutionEvidenceRef string
 	ResolvedByPrincipalID string
+	// ResolutionProposalID and ResolutionConfirmedByPrincipalID (PY-03, P1) name the proposal that resolved the attempt
+	// and the second person who confirmed it; ResolvedByPrincipalID is that proposal's proposer.
+	ResolutionProposalID             string
+	ResolutionConfirmedByPrincipalID string
 
 	CreatedByPrincipalID string
 	CreatedAt            time.Time
@@ -276,17 +280,6 @@ func NormalizeResolution(req ResolveAmbiguousRequest) (ResolveAmbiguousRequest, 
 		return req, ErrResolutionFieldTooLong
 	}
 	return req, nil
-}
-
-// IsSameResolution reports whether a already carries exactly this
-// resolution by this principal: a repeated request, answered with the
-// result instead of a conflict. req must be normalized.
-func IsSameResolution(a *PaymentInitiationAttempt, req ResolveAmbiguousRequest, principalID string) bool {
-	if a.ResolvedAt == nil || a.Status != req.ResolvedStatus || a.ResolvedByPrincipalID != principalID ||
-		a.ResolutionEvidenceRef != req.EvidenceRef {
-		return false
-	}
-	return req.ResolvedStatus != StatusSubmitted || a.ProviderRequestID == req.ProviderRef
 }
 
 type QuarantineRequest struct {
