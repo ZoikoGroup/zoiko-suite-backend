@@ -128,7 +128,7 @@ listed below; **Missing** = no route.
 | ApproveTreasuryTransfer | `POST /transfers/{id}/approve` | Done after A20 |
 | RejectTreasuryTransfer | `POST /transfers/{id}/reject` | Done after A21 |
 | AuthorizeTreasuryTransfer | `POST /transfers/{id}/authorize` | Done after A18/A20 — cross-entity only (B9) |
-| InitiateTreasuryTransfer | `POST /transfers/{id}/initiate` (alias of `/execute`) | Partial — completes only on BNK-07 settlement (B20); cross-entity accounting still at submission (A23) |
+| InitiateTreasuryTransfer | `POST /transfers/{id}/initiate` (alias of `/execute`) | Partial — completes only on BNK-07 settlement (B20); cross-entity journal and pairing only after settlement (B36); returns not yet corrected (A23) |
 | CancelBeforeSubmission | `POST /transfers/{id}/cancel` | Done after A18 (now covers AUTHORIZED) |
 | ResolveTreasuryTransfer | `POST /transfers/{id}/resolve` | Done after A24 — RESUBMIT is a new payment generation, sent once BNK-07 has resolved the previous payment (B21) |
 | GetTreasuryTransfer | `GET /transfers/{id}` | Done after A22 |
@@ -487,6 +487,16 @@ trigger.
   accounting correction when a posted transfer is returned, and a
   COMPLETED transfer that BNK-07 later reports returned (quarantined, not
   applied).
+
+  *Contained (TR-05a, 2026-12-19, B36):* the CTO directive ZS-FIN-CTO-002 (T8)
+  decided settlement-triggered accounting by default and asked that
+  submission posting stop now. A cross-entity transfer's journal and
+  intercompany pairing are recorded only once BNK-07 has reported its payment
+  settled; journals already posted at submission are reported as such and
+  kept. Still open: automatic posting after settlement (TR-05b), evidence and
+  dates per leg and the receiving entity's side (TR-05c), the correction of a
+  posted transfer that is returned (T9, TR-05d) and the return record after
+  completion (T10, TR-05e).
 - **A24. A returned transfer that is resubmitted reuses its original payment
   attempt.**
   - `SubmitTreasuryPayment` always uses `IdempotencyKey = transferID`.
@@ -1797,6 +1807,88 @@ These BNK-10 rules are met and verified in the code:
   replaces the stub with the real round trip: during execute, it calls
   this service's own fingerprint endpoint and applies BNK-06's rule, for a
   cross-entity transfer after authorization and a same-entity one.
+- **B36. A cross-entity transfer's accounting waits for settlement (T8
+  containment, tracker TR-05a, migration `000026`, 2026-12-19).** CTO
+  directive ZS-FIN-CTO-002 T8: "Adopt settlement-triggered accounting by
+  default, not submission-triggered cash recognition. Treat provider
+  SUBMITTED/ACCEPTED as instruction evidence, not execution", and P0:
+  "disable unsafe automatic posting/retry paths until corrected ... Do not
+  mass-reverse or replay historical money." Before, Execute posted the GL
+  journal and paired intercompany as soon as BNK-06 reported SUBMITTED.
+  1. **Execute.** After submission a cross-entity transfer is answered as it
+     is (200, SUBMITTED) until payment-status-svc (BNK-07) has reported the
+     payment settled, like a same-entity transfer. The Execute after the
+     settlement posts the journal, pairs intercompany and completes. A
+     transfer posted at submission before this change (LEDGER_POSTED, not
+     settled) is not paired until its settlement either.
+     `GET /transfers/{id}/available-actions` and `/execution` say
+     `awaiting_settlement`; `/execution` also gives `settled_at` and
+     `accounting_basis`.
+  2. **Store and database.** `MarkTransferLedgerPosted` and
+     `MarkTransferIntercompanyPaired` refuse without settlement evidence (409
+     `transfer_awaiting_settlement`), and posting is cross-entity only. A
+     NOT VALID CHECK refuses LEDGER_POSTED or INTERCOMPANY_PAIRED without
+     `settled_at` on every write from now on; rows written before keep their
+     history, and their next write must record the settlement or return them.
+  3. **Accounting basis (the inventory).** `accounting_basis` is SETTLEMENT
+     for a journal recorded from now on. Rows posted before are not
+     rewritten (COMPLETED rows cannot change): a journal with no recorded
+     basis was posted at submission and is reported as SUBMISSION. Listing
+     them for the reconciliation the directive asks for:
+     `SELECT tenant_id, transfer_id, status, source_journal_id,
+     intercompany_entry_id, settled_at FROM treasury_transfers WHERE
+     source_journal_id <> '' AND accounting_basis IS NULL` (indexed). Nothing
+     is reversed or reposted automatically.
+  4. **Resubmission keeps the journal.** RESUBMIT cleared the journal and
+     intercompany ids. They are now kept: they are what a return correction
+     (T9) must reverse, and general-ledger-svc (deduped on the transfer id)
+     and intercompany-accounting-svc (on the journal) answer the same ones
+     when the resubmission settles, so the journal keeps the basis it was
+     first posted on. A transfer resubmitted before this change lost its ids;
+     its next posting gets the earlier journal back from general-ledger-svc
+     and is labelled SETTLEMENT, so the inventory also needs the outbox's
+     earlier `ledger-posted` events for such transfers (payment generation
+     above 1).
+  5. **Event.** `treasury-transfer.ledger-posted` schema 1.1.0 adds
+     `accounting_basis`, `settled_at`, `settlement_payment_id` and
+     `settlement_finality_source`.
+  6. **Period.** The journal's `fiscal_period` is the calendar month of the
+     settlement, not of the Execute request: a transfer settled on 30
+     November and posted on 2 December belongs to November. Still a calendar
+     month, not the entity's accounting period (TR-16b).
+  Decisions a reviewer may reverse:
+  - BNK-07's SETTLED is taken as the settlement of the paying leg: it rests
+    on the payer account's statement line or a manual confirmation. The
+    journal treasury posts is the paying entity's (cash out against the
+    intercompany receivable), which that leg evidences. The receiving leg is
+    not evidenced here and its journal is not posted by treasury (TR-05c).
+  - Posting after settlement needs an Execute call (any principal with
+    execute permission). Settled transfers awaiting accounting are visible
+    through `awaiting_settlement` = false with status SUBMITTED or
+    LEDGER_POSTED; an automatic resumer needs a service identity accepted by
+    general-ledger-svc and intercompany-accounting-svc (TR-05b).
+  Frontend impact: after executing a cross-entity transfer, the UI shows
+  "awaiting bank settlement" instead of posting progress, and offers Execute
+  again once the settlement is in.
+
+  Tests: `internal/store/tr05a_accounting_on_settlement_test.go` (real
+  Postgres: both ledger steps refused before settlement and run once after it
+  through the real BNK-07 consumer, with the event's settlement and basis;
+  same-entity and other-tenant postings refused; raw-SQL writes refused by
+  the CHECKs; a journal posted at submission is reported SUBMISSION, waits
+  for settlement to be paired, then completes keeping its basis; resubmission
+  keeps the journal and basis for a legacy and a settled posting; six
+  concurrent postings record one journal and one event; down refused with a
+  basis recorded, down/up otherwise) and
+  `internal/handler/tr05a_accounting_on_settlement_test.go` (no GL or
+  intercompany call however often Execute runs before settlement, one
+  payment only, the settlement's month as the period, legacy pairing waits,
+  the views). `TestTR16_ExecuteRecordsEachStepWithTheExecutor` encoded the
+  old one-call saga and now executes again after settlement. Mutation
+  checks: 14 of 14 caught (both handler gates, both store guards, the
+  database CHECK, the basis rule and its CHECK, the kept journal, the
+  settlement period, the awaiting-settlement error, the cross-entity filter,
+  the down refusal, the domain helper, the event fields).
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

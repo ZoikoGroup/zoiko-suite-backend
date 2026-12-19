@@ -71,6 +71,7 @@ func TestTR16_CrossEntityLifecycleEventsAreComplete(t *testing.T) {
 	if _, err := testStore.MarkTransferSubmitted(ctx, tenantID, id, "attempt-77", "executor-9"); err != nil {
 		t.Fatal(err)
 	}
+	recordSettlement(t, tenantID, id) // T8: the ledger steps follow settlement
 	if _, err := testStore.MarkTransferLedgerPosted(ctx, tenantID, id, "journal-77", "executor-9"); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +109,8 @@ func TestTR16_CrossEntityLifecycleEventsAreComplete(t *testing.T) {
 	if d := events[3].Data; d["payment_attempt_id"] != "attempt-77" {
 		t.Errorf("submitted data %v: want the payment attempt id", d)
 	}
-	if d := events[4].Data; d["source_journal_id"] != "journal-77" || d["currency_code"] != "USD" || d["amount"] == nil {
+	if d := events[4].Data; d["source_journal_id"] != "journal-77" || d["currency_code"] != "USD" || d["amount"] == nil ||
+		d["accounting_basis"] != "SETTLEMENT" || d["settled_at"] == nil || d["settlement_payment_id"] != "pay-test" {
 		t.Errorf("ledger-posted data %v", d)
 	}
 	if d := events[5].Data; d["intercompany_entry_id"] != "ic-77" || d["source_journal_id"] != "journal-77" {

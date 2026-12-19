@@ -1,11 +1,32 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.treasury-transfer.ledger-posted (treasury-svc, schema 1.0.0). TR-16: a cross-entity transfer's journal was posted in general-ledger-svc. Envelope legalentityid is the paying (source) entity.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.treasury-transfer.ledger-posted (treasury-svc, schema 1.1.0). TR-16: a cross-entity transfer's journal was posted in general-ledger-svc. Envelope legalentityid is the paying (source) entity. 1.1.0 (T8 containment, ZS-FIN-CTO-002, tracker TR-05a): posted only after payment-status-svc (BNK-07) reported the payment settled; carries that settlement and the journal's accounting basis.",
   "properties": {
+    "accounting_basis": {
+      "description": "When the journal was posted: SETTLEMENT (after BNK-07 settlement), or SUBMISSION for a journal posted at submission before 1.1.0 and answered again by general-ledger-svc for a resubmission.",
+      "enum": [
+        "SETTLEMENT",
+        "SUBMISSION"
+      ],
+      "type": "string"
+    },
     "amount": {
       "description": "Exact decimal amount of the transfer.",
       "type": "number"
     },
     "currency_code": {
+      "type": "string"
+    },
+    "settled_at": {
+      "description": "When BNK-07 reported the payment settled; the journal's period is taken from it.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "settlement_finality_source": {
+      "description": "BNK-07 finality source (STATEMENT, MANUAL_CONFIRMATION, ...).",
+      "type": "string"
+    },
+    "settlement_payment_id": {
+      "description": "The BNK-07 payment id whose settlement the posting follows.",
       "type": "string"
     },
     "source_journal_id": {
@@ -23,8 +44,12 @@
     }
   },
   "required": [
+    "accounting_basis",
     "amount",
     "currency_code",
+    "settled_at",
+    "settlement_finality_source",
+    "settlement_payment_id",
     "source_journal_id",
     "status",
     "tenant_id",

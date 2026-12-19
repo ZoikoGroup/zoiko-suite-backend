@@ -430,8 +430,14 @@ func (m *mockStore) MarkTransferLedgerPosted(ctx context.Context, tenantID, tran
 	if !ok {
 		return nil, domain.ErrTransferNotFound
 	}
+	if domain.AwaitingSettlement(t) { // T8 containment, as the store
+		return nil, domain.ErrTransferAwaitingSettlement
+	}
 	m.stepActors = append(m.stepActors, "ledger-posted:"+actorPrincipalID)
 	t.Status = domain.TransferLedgerPosted
+	if t.SourceJournalID != sourceJournalID {
+		t.AccountingBasis = domain.AccountingBasisSettlement
+	}
 	t.SourceJournalID = sourceJournalID
 	return t, nil
 }
@@ -440,6 +446,9 @@ func (m *mockStore) MarkTransferIntercompanyPaired(ctx context.Context, tenantID
 	t, ok := m.transfers[transferID]
 	if !ok {
 		return nil, domain.ErrTransferNotFound
+	}
+	if domain.AwaitingSettlement(t) {
+		return nil, domain.ErrTransferAwaitingSettlement
 	}
 	m.stepActors = append(m.stepActors, "intercompany-paired:"+actorPrincipalID)
 	t.Status = domain.TransferIntercompanyPaired
@@ -547,8 +556,7 @@ func (m *mockStore) ResolveTreasuryTransfer(ctx context.Context, p domain.Resolv
 		t.Status = domain.TransferPendingApproval
 		t.CheckerPrincipalID = ""
 		t.PaymentAttemptID = ""
-		t.SourceJournalID = ""
-		t.IntercompanyEntryID = ""
+		t.SettledAt = nil // the journal and intercompany entry are kept (T8)
 	case domain.ResolutionCancel:
 		t.Status = domain.TransferCancelled
 	default:

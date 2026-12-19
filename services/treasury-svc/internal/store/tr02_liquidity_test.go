@@ -160,8 +160,8 @@ func TestTR02_WhatReservesAndWhatDoesNot(t *testing.T) {
 	insert := func(status string, updatedAt time.Time) {
 		t.Helper()
 		f.n++
-		var settledAt *time.Time // TR-05: COMPLETED only when settled
-		if status == domain.TransferCompleted {
+		var settledAt *time.Time // TR-05: COMPLETED only when settled; T8: the ledger steps too
+		if status == domain.TransferCompleted || status == domain.TransferLedgerPosted || status == domain.TransferIntercompanyPaired {
 			settledAt = &updatedAt
 		}
 		if _, err := testPool.Exec(context.Background(), `

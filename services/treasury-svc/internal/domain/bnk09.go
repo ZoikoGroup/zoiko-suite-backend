@@ -96,6 +96,26 @@ func CanResolveTransfer(status string) bool { return status == TransferReturned 
 // saga driver — every non-terminal, post-approval status is a legal entry
 // point, since the handler picks up from wherever the transfer currently
 // is rather than requiring one specific status.
+// Accounting bases of a transfer's journal (T8, ZS-FIN-CTO-002).
+const (
+	AccountingBasisSettlement = "SETTLEMENT"
+	AccountingBasisSubmission = "SUBMISSION"
+)
+
+// AwaitingSettlement reports whether the transfer has been sent to the bank
+// and BNK-07 has not yet reported it settled. Until then no accounting
+// consequence is recorded for a cross-entity transfer (T8 containment).
+func AwaitingSettlement(t *TreasuryTransfer) bool {
+	if t.SettledAt != nil {
+		return false
+	}
+	switch t.Status {
+	case TransferSubmitted, TransferLedgerPosted, TransferIntercompanyPaired:
+		return true
+	}
+	return false
+}
+
 func CanExecuteTransfer(status string) bool {
 	switch status {
 	case TransferApproved, TransferAuthorized, TransferSubmitted, TransferLedgerPosted, TransferIntercompanyPaired:
@@ -137,6 +157,11 @@ type TreasuryTransfer struct {
 	SettledAt                *time.Time `json:"settled_at,omitempty"`
 	SettlementPaymentID      string     `json:"settlement_payment_id,omitempty"`
 	SettlementFinalitySource string     `json:"settlement_finality_source,omitempty"`
+	// AccountingBasis says when the transfer's journal was posted (T8,
+	// ZS-FIN-CTO-002): SETTLEMENT, after BNK-07's settlement evidence was on
+	// file, or SUBMISSION, before that rule, when Execute posted on BNK-06's
+	// SUBMITTED. Empty while the transfer has no journal.
+	AccountingBasis string `json:"accounting_basis,omitempty"`
 	// TR-06: each resubmission sends a new payment, generation n
 	// (TransferPaymentKey). ReturnSource says who recorded the return:
 	// BNK-07 (the payment is resolved) or an operator (it may not be).

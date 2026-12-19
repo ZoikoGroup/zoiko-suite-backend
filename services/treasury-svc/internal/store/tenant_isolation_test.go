@@ -120,6 +120,7 @@ func TestMain(m *testing.M) {
 		"000023_fx_exposure_source_population.up.sql",
 		"000024_fx_exposure_single_entity_scope.up.sql",
 		"000025_bank_account_row_version.up.sql",
+		"000026_transfer_accounting_on_settlement.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {

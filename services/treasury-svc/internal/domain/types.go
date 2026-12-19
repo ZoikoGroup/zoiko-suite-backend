@@ -446,6 +446,12 @@ var (
 	// correction") is not built (A23), so the report is held for repair.
 	ErrSettledTransferReversed = errorString("bank reports a completed treasury transfer as reversed; it needs a governed reversal")
 
+	// ErrTransferAwaitingSettlement: T8 containment (ZS-FIN-CTO-002). A
+	// cross-entity transfer's journal and intercompany pairing are recorded
+	// only once BNK-07 reports its payment settled; submission is
+	// instruction evidence, not execution.
+	ErrTransferAwaitingSettlement = errorString("the transfer's payment is not settled yet; its accounting is recorded on settlement")
+
 	// ErrPriorPaymentUnresolved: TR-06, ZS-SVC-E-001 §2 invariant 16. A
 	// resubmitted transfer's new payment is not sent while BNK-07 has not
 	// resolved the previous one (its return was recorded by an operator).

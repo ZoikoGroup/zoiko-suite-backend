@@ -105,6 +105,8 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusPreconditionFailed, "liquidity_uncertain", err.Error())
 	case errors.Is(err, domain.ErrCashSourceStale):
 		writeError(w, http.StatusPreconditionFailed, "cash_source_stale", err.Error())
+	case errors.Is(err, domain.ErrTransferAwaitingSettlement):
+		writeError(w, http.StatusConflict, "transfer_awaiting_settlement", err.Error())
 	case errors.Is(err, domain.ErrPriorPaymentUnresolved):
 		writeError(w, http.StatusConflict, "prior_payment_unresolved", err.Error())
 	case errors.Is(err, domain.ErrPaymentGenerationSuperseded):
@@ -569,6 +571,9 @@ func (h *Handler) GetTransferExecution(w http.ResponseWriter, r *http.Request) {
 		"intercompany_entry_id": transfer.IntercompanyEntryID,
 		"return_reason":         transfer.ReturnReason,
 		"resolution_note":       transfer.ResolutionNote,
+		"settled_at":            transfer.SettledAt,
+		"accounting_basis":      transfer.AccountingBasis,
+		"awaiting_settlement":   domain.AwaitingSettlement(transfer),
 	})
 }
 
@@ -596,6 +601,9 @@ func (h *Handler) GetTransferAvailableActions(w http.ResponseWriter, r *http.Req
 		"can_cancel":              domain.CanCancelBeforeSubmission(transfer.Status),
 		"can_mark_returned":       domain.CanMarkTransferReturned(transfer.Status),
 		"can_resolve":             domain.CanResolveTransfer(transfer.Status),
+		// T8: sent to the bank, not yet settled. Execute changes nothing
+		// until BNK-07 reports the settlement.
+		"awaiting_settlement": domain.AwaitingSettlement(transfer),
 	})
 }
 
@@ -735,12 +743,20 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			writeJSON(w, http.StatusOK, transfer)
 			return
 		}
+		// T8 containment (ZS-FIN-CTO-002): BNK-06's SUBMITTED is instruction
+		// evidence, not execution. No journal and no intercompany pairing is
+		// recorded until BNK-07 reports the payment settled; until then the
+		// transfer is returned as it is, like a same-entity transfer awaiting
+		// settlement. A later Execute posts it.
+		if domain.AwaitingSettlement(transfer) {
+			writeJSON(w, http.StatusOK, transfer)
+			return
+		}
 		// Cross-entity: post the journal before pairing intercompany.
-		// fiscal_period is the calendar month — treasury-svc has no
-		// fiscal-calendar dependency of its own to resolve a real
-		// accounting period, an honest simplification documented here
-		// rather than fabricating a fiscal-calendar integration.
-		fiscalPeriod := time.Now().UTC().Format("2006-01")
+		// fiscal_period is the calendar month of the settlement, not of this
+		// request (interim until TR-16b resolves the entity's accounting
+		// period from accounting-period-svc).
+		fiscalPeriod := transfer.SettledAt.UTC().Format("2006-01")
 		journalID, err := h.transferClients.PostTreasuryTransferJournal(r.Context(), tenantID, principalID, correlationID,
 			srcAcct.LegalEntityID, fiscalPeriod, transfer.TransferID, transfer.Amount)
 		if err != nil {
@@ -755,6 +771,12 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 	}
 
 	if transfer.Status == domain.TransferLedgerPosted {
+		// A journal posted at submission, before T8 containment, is not
+		// paired until the payment settles either.
+		if domain.AwaitingSettlement(transfer) {
+			writeJSON(w, http.StatusOK, transfer)
+			return
+		}
 		entryID, err := h.transferClients.PairTreasuryTransferIntercompany(r.Context(), tenantID, principalID, correlationID,
 			srcAcct.LegalEntityID, tgtAcct.LegalEntityID, transfer.SourceJournalID, transfer.Amount, transfer.CurrencyCode)
 		if err != nil {

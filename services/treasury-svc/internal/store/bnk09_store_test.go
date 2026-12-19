@@ -704,6 +704,12 @@ func TestPgStore_TreasuryTransfer_CrossEntitySagaIsResumable(t *testing.T) {
 		t.Fatalf("mark submitted: %v", err)
 	}
 
+	// T8 containment: no journal before BNK-07's settlement.
+	if _, err := s.MarkTransferLedgerPosted(ctx, tenantID, transfer.TransferID, "journal-1", "executor-1"); !errors.Is(err, domain.ErrTransferAwaitingSettlement) {
+		t.Fatalf("ledger posting before settlement: want ErrTransferAwaitingSettlement, got %v", err)
+	}
+	recordSettlement(t, tenantID, transfer.TransferID)
+
 	// Completing straight from SUBMITTED is legal in general (the
 	// same-entity path uses it), but this transfer is cross-entity —
 	// resuming the saga correctly means going through LEDGER_POSTED and
@@ -721,7 +727,7 @@ func TestPgStore_TreasuryTransfer_CrossEntitySagaIsResumable(t *testing.T) {
 		t.Fatalf("mark intercompany paired: %+v err=%v", paired, err)
 	}
 
-	completed, err := completeAfterSettlement(t, ctx, tenantID, transfer.TransferID)
+	completed, err := s.CompleteSettledTransfer(ctx, tenantID, transfer.TransferID)
 	if err != nil || completed.Status != domain.TransferCompleted {
 		t.Fatalf("mark completed: %+v err=%v", completed, err)
 	}

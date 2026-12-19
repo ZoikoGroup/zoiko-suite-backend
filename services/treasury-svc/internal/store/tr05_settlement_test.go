@@ -75,12 +75,19 @@ func (x *tr05) submitted(crossEntity bool) *domain.TreasuryTransfer {
 // settlement arrives (the consumer tests below cover that).
 func completeAfterSettlement(t *testing.T, ctx context.Context, tenantID, transferID string) (*domain.TreasuryTransfer, error) {
 	t.Helper()
+	recordSettlement(t, tenantID, transferID)
+	return testStore.CompleteSettledTransfer(ctx, tenantID, transferID)
+}
+
+// recordSettlement records BNK-07 settlement evidence directly, as the
+// payment-status consumer does.
+func recordSettlement(t *testing.T, tenantID, transferID string) {
+	t.Helper()
 	if _, err := testPool.Exec(context.Background(), `UPDATE treasury_transfers
 		SET settled_at = now(), settlement_payment_id = 'pay-test', settlement_finality_source = 'STATEMENT'
 		WHERE tenant_id = $1 AND transfer_id = $2`, tenantID, transferID); err != nil {
 		t.Fatalf("record settlement: %v", err)
 	}
-	return testStore.CompleteSettledTransfer(ctx, tenantID, transferID)
 }
 
 // report delivers a BNK-07 payment execution state for a transfer.

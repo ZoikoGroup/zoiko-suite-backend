@@ -35,6 +35,7 @@ const treasuryTransferColumns = `
 	protected_field_hash, status, maker_principal_id, checker_principal_id, authorizer_principal_id, reject_reason, payment_attempt_id, source_journal_id, intercompany_entry_id,
 	cancel_reason, return_reason, resolution_note,
 	settled_at, settlement_payment_id, settlement_finality_source,
+	CASE WHEN accounting_basis IS NOT NULL THEN accounting_basis WHEN source_journal_id <> '' THEN 'SUBMISSION' ELSE '' END,
 	payment_generation, return_source, prior_payment_open,
 	COALESCE(to_char(value_date, 'YYYY-MM-DD'), ''), purpose,
 	created_at, updated_at`
@@ -44,6 +45,7 @@ func scanTreasuryTransfer(row pgx.Row, t *domain.TreasuryTransfer) error {
 		&t.ProtectedFieldHash, &t.Status, &t.MakerPrincipalID, &t.CheckerPrincipalID, &t.AuthorizerPrincipalID, &t.RejectReason, &t.PaymentAttemptID, &t.SourceJournalID, &t.IntercompanyEntryID,
 		&t.CancelReason, &t.ReturnReason, &t.ResolutionNote,
 		&t.SettledAt, &t.SettlementPaymentID, &t.SettlementFinalitySource,
+		&t.AccountingBasis,
 		&t.PaymentGeneration, &t.ReturnSource, &t.PriorPaymentOpen,
 		&t.ValueDate, &t.Purpose,
 		&t.CreatedAt, &t.UpdatedAt)
@@ -240,6 +242,20 @@ func (s *PgStore) GetTreasuryTransfer(ctx context.Context, tenantID, transferID 
 func (s *PgStore) notFoundOrInvalidTransfer(ctx context.Context, tenantID, transferID string) error {
 	if _, err := s.GetTreasuryTransfer(ctx, tenantID, transferID); err != nil {
 		return err
+	}
+	return domain.ErrInvalidTransferTransition
+}
+
+// notFoundAwaitingSettlementOrInvalid explains a refused accounting step:
+// the transfer is unknown, its payment is not settled yet (T8 containment),
+// or it is not at that step.
+func (s *PgStore) notFoundAwaitingSettlementOrInvalid(ctx context.Context, tenantID, transferID string) error {
+	t, err := s.GetTreasuryTransfer(ctx, tenantID, transferID)
+	if err != nil {
+		return err
+	}
+	if domain.AwaitingSettlement(t) {
+		return domain.ErrTransferAwaitingSettlement
 	}
 	return domain.ErrInvalidTransferTransition
 }
@@ -468,28 +484,42 @@ func (s *PgStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferI
 // with the journal id, in the same transaction, so the accounting
 // consequence is part of the transfer's evidence (BNK-09 "accounting/
 // intercompany events").
+//
+// T8 containment (ZS-FIN-CTO-002): only once BNK-07's settlement evidence is
+// on file (ErrTransferAwaitingSettlement before), and the database refuses
+// it too (migration 000026). A journal recorded here for the first time is
+// on the SETTLEMENT basis. A resubmitted transfer keeps the journal of its
+// earlier posting, and general-ledger-svc answers the same journal again
+// (it dedupes on the transfer id): that journal keeps the basis it was
+// posted on.
 func (s *PgStore) MarkTransferLedgerPosted(ctx context.Context, tenantID, transferID, sourceJournalID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
 	var t domain.TreasuryTransfer
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
-			UPDATE treasury_transfers SET status=$3, source_journal_id=$4, updated_at=now()
-			WHERE transfer_id=$1 AND tenant_id=$2 AND status='SUBMITTED'
+			UPDATE treasury_transfers SET status=$3, source_journal_id=$4::text,
+				accounting_basis = CASE WHEN source_journal_id = $4::text THEN accounting_basis ELSE $5 END,
+				updated_at=now()
+			WHERE transfer_id=$1 AND tenant_id=$2 AND status='SUBMITTED' AND is_cross_entity AND settled_at IS NOT NULL
 			RETURNING `+treasuryTransferColumns,
-			transferID, tenantID, domain.TransferLedgerPosted, sourceJournalID)
+			transferID, tenantID, domain.TransferLedgerPosted, sourceJournalID, domain.AccountingBasisSettlement)
 		if err := scanTreasuryTransfer(row, &t); err != nil {
 			return err
 		}
 		return s.enqueueTreasuryTransferEvent(ctx, tx, "ledger-posted", "treasury_transfer.ledger_posted", &t, actorPrincipalID, map[string]any{
-			"transfer_id":       t.TransferID,
-			"tenant_id":         t.TenantID,
-			"status":            t.Status,
-			"source_journal_id": t.SourceJournalID,
-			"amount":            t.Amount,
-			"currency_code":     t.CurrencyCode,
+			"transfer_id":                t.TransferID,
+			"tenant_id":                  t.TenantID,
+			"status":                     t.Status,
+			"source_journal_id":          t.SourceJournalID,
+			"amount":                     t.Amount,
+			"currency_code":              t.CurrencyCode,
+			"accounting_basis":           t.AccountingBasis,
+			"settled_at":                 t.SettledAt,
+			"settlement_payment_id":      t.SettlementPaymentID,
+			"settlement_finality_source": t.SettlementFinalitySource,
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, s.notFoundOrInvalidTransfer(ctx, tenantID, transferID)
+		return nil, s.notFoundAwaitingSettlementOrInvalid(ctx, tenantID, transferID)
 	}
 	if err != nil {
 		return nil, err
@@ -500,12 +530,16 @@ func (s *PgStore) MarkTransferLedgerPosted(ctx context.Context, tenantID, transf
 // MarkTransferIntercompanyPaired records intercompany-accounting-svc's
 // pairing entry. TR-16 (A28): it emits treasury-transfer.intercompany-paired
 // with the entry and the journal it pairs, in the same transaction.
+//
+// T8 containment: only once BNK-07's settlement evidence is on file. A
+// transfer whose journal was posted at submission, before that rule, waits
+// for its settlement before it is paired.
 func (s *PgStore) MarkTransferIntercompanyPaired(ctx context.Context, tenantID, transferID, intercompanyEntryID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
 	var t domain.TreasuryTransfer
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
 			UPDATE treasury_transfers SET status=$3, intercompany_entry_id=$4, updated_at=now()
-			WHERE transfer_id=$1 AND tenant_id=$2 AND status='LEDGER_POSTED'
+			WHERE transfer_id=$1 AND tenant_id=$2 AND status='LEDGER_POSTED' AND settled_at IS NOT NULL
 			RETURNING `+treasuryTransferColumns,
 			transferID, tenantID, domain.TransferIntercompanyPaired, intercompanyEntryID)
 		if err := scanTreasuryTransfer(row, &t); err != nil {
@@ -520,7 +554,7 @@ func (s *PgStore) MarkTransferIntercompanyPaired(ctx context.Context, tenantID, 
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, s.notFoundOrInvalidTransfer(ctx, tenantID, transferID)
+		return nil, s.notFoundAwaitingSettlementOrInvalid(ctx, tenantID, transferID)
 	}
 	if err != nil {
 		return nil, err
@@ -687,9 +721,14 @@ func (s *PgStore) ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveT
 		var row pgx.Row
 		if p.Resolution == domain.ResolutionResubmit {
 			// A fresh maker-checker cycle: the prior checker, the prior
-			// cross-entity authorizer and the failed attempt's correlation
-			// ids are cleared, not reused. So is any settlement BNK-07
-			// reported for the returned payment (TR-05): it cannot complete
+			// cross-entity authorizer and the failed attempt's id are
+			// cleared, not reused. The journal and intercompany entry of an
+			// earlier posting are kept (T8 containment, ZS-FIN-CTO-002 P0
+			// "preserve existing data"): they are the accounting a return
+			// correction (T9) must reverse, and general-ledger-svc and
+			// intercompany-accounting-svc answer the same ones again when
+			// the resubmission settles. Any settlement BNK-07 reported for
+			// the returned payment is cleared (TR-05): it cannot complete
 			// the new one. treasury_transfer.returned carries it.
 			//
 			// TR-06: the resubmission is a new payment generation, so
@@ -701,7 +740,7 @@ func (s *PgStore) ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveT
 				UPDATE treasury_transfers
 				SET status=$3, resolution_note=$4, updated_at=now(),
 				    checker_principal_id='', authorizer_principal_id='',
-				    payment_attempt_id='', source_journal_id='', intercompany_entry_id='',
+				    payment_attempt_id='',
 				    settled_at=NULL, settlement_payment_id='', settlement_finality_source='',
 				    payment_generation=payment_generation+1,
 				    prior_payment_open=(return_source <> $5), return_source=''
