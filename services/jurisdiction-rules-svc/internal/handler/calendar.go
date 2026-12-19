@@ -32,6 +32,7 @@ func registerCalendarRoutes(r chi.Router, h *Handler) {
 	r.Get("/v1/obligation-rules", h.ListObligationRules)
 	r.Get("/v1/obligation-rules/{obligation_rule_id}", h.GetObligationRule)
 	r.Post("/v1/obligation-rules/{obligation_rule_id}/deadline-evaluation", h.EvaluateDeadline)
+	r.Post("/v1/obligation-rules:resolve", h.ResolveObligationRule)
 
 	r.Post("/v1/admin/calendars", h.CreateCalendar)
 	r.Post("/v1/admin/calendars/{calendar_code}/versions", h.CreateCalendarVersion)
@@ -275,6 +276,9 @@ type CreateObligationRuleRequest struct {
 	// direction, non-negative magnitude and every mandatory field (ADR-0001). The
 	// legacy offset, period_basis, anchor and adjustment fields must then be absent.
 	DeadlineSpec *domain.DeadlineSpec `json:"deadline_spec"`
+	// AnchorPrecision (DATE or DATETIME) states what kind of instant the anchor is; schema-v2 rules only, never defaulted.
+	// A v2 rule without it resolves as NOT_CONFIGURED for that field (POST /v1/obligation-rules:resolve).
+	AnchorPrecision string `json:"anchor_precision"`
 }
 
 // CreateObligationRule drafts the next version of an obligation rule.
@@ -306,7 +310,7 @@ func (h *Handler) CreateObligationRule(w http.ResponseWriter, r *http.Request) {
 		OffsetMonths: req.OffsetMonths, OffsetDays: req.OffsetDays, OffsetToMonthEnd: req.OffsetToMonthEnd, CalendarCode: req.CalendarCode,
 		EffectiveFrom: req.EffectiveFrom, EffectiveTo: req.EffectiveTo, ExtensionAllowed: req.ExtensionAllowed, MaxExtensionDays: req.MaxExtensionDays,
 		ExtensionRequiresEvidence: req.ExtensionRequiresEvidence, CutoffApplies: req.CutoffApplies, EscalationOwner: req.EscalationOwner,
-		EscalationSLAHours: req.EscalationSLAHours, CreatedBy: actor, DeadlineSpec: req.DeadlineSpec})
+		EscalationSLAHours: req.EscalationSLAHours, CreatedBy: actor, DeadlineSpec: req.DeadlineSpec, AnchorPrecision: req.AnchorPrecision})
 	if err != nil {
 		h.writeCalendarError(w, r, err, r.Header.Get("X-Correlation-ID"))
 		return

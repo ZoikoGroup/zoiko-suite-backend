@@ -2498,6 +2498,8 @@ paths:
         and leap-year behaviour, a pinned calendar id and version, adjustment direction, an IANA time zone and a cutoff time. A
         negative magnitude or any missing field is 400 invalid_definition; there is no default. Legacy fields alongside a spec are
         400. Rules without deadline_spec are schema v1 and behave exactly as before. A v2 rule cannot yet be compiled into a pack.
+        anchor_precision (DATE|DATETIME, v2 only, optional, never defaulted) states what kind of instant the anchor is; without it the
+        rule resolves as NOT_CONFIGURED for that field (POST /v1/obligation-rules:resolve).
         Order of operations (an assumption the document leaves open): anchor, plus months, optionally to month end, plus days,
         plus a granted extension, then the business-day adjustment, then the authority-local cutoff.
       operationId: createObligationRule
@@ -2533,6 +2535,42 @@ paths:
       parameters: [{ $ref: '#/components/parameters/RequestID' }, { $ref: '#/components/parameters/TenantID' }, { $ref: '#/components/parameters/SourceChannel' }, { $ref: '#/components/parameters/PrincipalID' }, { name: obligation_rule_id, in: path, required: true, schema: { type: string } }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [anchor_date], properties: { anchor_date: { type: string, format: date } } } } } }
       responses: { "200": { description: CALCULATED with receipt. }, "403": { $ref: '#/components/responses/Forbidden' }, "404": { $ref: '#/components/responses/NotFound' }, "409": { description: NOT_CONFIGURED (no date)., content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } } }, "422": { description: NOT_CHECKED or unsupported_schema (no date)., content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } } } }
+  /v1/obligation-rules:resolve:
+    post:
+      tags: [Obligations]
+      summary: Resolve the PUBLISHED schema-v2 deadline rule in force (rule, calendar pin, provenance) for an obligation code at an instant
+      description: |
+        Action OBLIGATION_CALCULATION_CALCULATE (the action a caller of POST /v1/obligation-calculations:calculate already holds;
+        no new action). Body: jurisdiction (code), obligation_code, regime? (regime code; narrows the candidates), as_of (RFC3339
+        instant, required: the service reads no clock). obligations-svc calls this with the applicability decision's
+        source_rule_ref as obligation_code (CTO directive Q8): that identity is an assumption of the caller, not something this
+        service derives.
+
+        READ-ONLY AND DETERMINISTIC. Nothing is persisted and no ledger entry is written; the same stored rules and the same
+        as_of always give the same answer. Only PUBLISHED rules are candidates (a draft is never served). The rule in force is
+        the one whose effective window contains the UTC date of as_of with the latest effective_from; two with the same latest
+        effective_from are AMBIGUOUS. A newer legacy rule shadows an older v2 rule: it is the rule in force.
+
+        Every answer is 200 with a status: RESOLVED (rule complete), NOT_CONFIGURED (a rule is in force but a member is not
+        stated: the rule is returned without it and missing_fields names it; reasons PROVENANCE_INCOMPLETE, CALENDAR_NOT_AVAILABLE,
+        CALENDAR_MISMATCH, SPEC_INVALID), NOT_CHECKED (NO_RULE, UNSUPPORTED_JURISDICTION, or UNSUPPORTED_SCHEMA when the rule in
+        force is legacy v1, in which case only its identity is returned, never a v2-looking answer) or AMBIGUOUS. Nothing is
+        defaulted: regime, anchor_precision (stated by the rule author, migration 000040), source_citation (every cited source
+        must carry the authority's official identifier), approver and the pinned calendar's digest are returned only when stored.
+
+        approver and approved_at are the principal who PUBLISHED the rule (never its author) and when. calendar_digest is the
+        content digest of the PUBLISHED calendar version the rule pins; a missing or unpublished calendar is NOT_CONFIGURED.
+        pack is present only when a RELEASED pack version contains the rule (a v2 rule cannot yet be compiled into a pack, so it is
+        absent today). content_hash fingerprints everything the published rule states (stable, a published rule is immutable).
+      operationId: resolveObligationRule
+      security: [{ principalHeader: [] }]
+      parameters: [{ $ref: '#/components/parameters/RequestID' }, { $ref: '#/components/parameters/TenantID' }, { $ref: '#/components/parameters/SourceChannel' }, { $ref: '#/components/parameters/PrincipalID' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RuleResolutionRequest' } } } }
+      responses:
+        "200": { description: 'The resolution (any status).', content: { application/json: { schema: { $ref: '#/components/schemas/RuleResolution' } } } }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "503": { $ref: '#/components/responses/AuthzOrStoreUnavailable' }
   /v1/admin/obligation-rules/{obligation_rule_id}/provenance:
     parameters:
       - $ref: '#/components/parameters/IfMatch'
@@ -3483,6 +3521,64 @@ components:
         adjustment_direction: { type: string, enum: [NONE, NEXT_BUSINESS_DAY, PREVIOUS_BUSINESS_DAY] }
         timezone: { type: string, example: Area/City }
         cutoff_time: { type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' }
+    RuleResolutionRequest:
+      type: object
+      additionalProperties: false
+      required: [jurisdiction, obligation_code, as_of]
+      properties:
+        jurisdiction: { type: string, description: Jurisdiction code. }
+        obligation_code: { type: string, description: 'The rule code. obligations-svc sends the applicability decision''s source_rule_ref.' }
+        regime: { type: string, description: Optional regime code; narrows the candidate rules. }
+        as_of: { type: string, format: date-time }
+    RuleResolution:
+      type: object
+      required: [schema, status, as_of, jurisdiction, obligation_code, missing_fields]
+      properties:
+        schema: { type: string, enum: [obligation-rule-resolution/1] }
+        status: { type: string, enum: [RESOLVED, NOT_CONFIGURED, NOT_CHECKED, AMBIGUOUS] }
+        reason: { type: string, enum: [NO_RULE, UNSUPPORTED_JURISDICTION, UNSUPPORTED_SCHEMA, PROVENANCE_INCOMPLETE, CALENDAR_NOT_AVAILABLE, CALENDAR_MISMATCH, SPEC_INVALID, AMBIGUOUS_RULES, AMBIGUOUS_JURISDICTION], description: Present for every status except RESOLVED. }
+        detail: { type: string }
+        as_of: { type: string, format: date-time }
+        jurisdiction: { type: string }
+        obligation_code: { type: string }
+        missing_fields: { type: array, items: { type: string }, description: 'Members the rule in force does not state; non-empty exactly when status is NOT_CONFIGURED.' }
+        rule: { $ref: '#/components/schemas/ResolvedRule' }
+        pack:
+          type: object
+          description: The RELEASED pack version containing the rule; absent when none does.
+          required: [pack_ref, version, pack_version_id]
+          properties: { pack_ref: { type: string }, version: { type: string }, pack_version_id: { type: string } }
+    ResolvedRule:
+      type: object
+      description: The rule in force. Every member except the first three is absent when not stated. For UNSUPPORTED_SCHEMA only the first three are present.
+      required: [rule_id, rule_version, schema_version]
+      properties:
+        rule_id: { type: string }
+        rule_version: { type: integer }
+        schema_version: { type: integer }
+        content_hash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        regime: { type: string }
+        anchor_kind: { type: string, enum: [EXPIRY_DATE, ISSUE_DATE, EVENT_DATE, OTHER_APPROVED_DATE] }
+        anchor_label: { type: string }
+        anchor_precision: { type: string, enum: [DATE, DATETIME] }
+        direction: { type: string, enum: [BEFORE, AFTER] }
+        magnitude: { type: integer, minimum: 0 }
+        unit: { type: string, enum: [CALENDAR_DAY, BUSINESS_DAY, MONTH, YEAR] }
+        inclusion: { type: string, enum: [INCLUSIVE, EXCLUSIVE] }
+        month_end_behaviour: { type: string, enum: [CLAMP_TO_LAST_DAY, ROLL_TO_FIRST_OF_NEXT_MONTH] }
+        calendar_id: { type: string }
+        calendar_version: { type: integer, minimum: 1 }
+        calendar_digest: { type: string }
+        adjustment_direction: { type: string, enum: [NONE, NEXT_BUSINESS_DAY, PREVIOUS_BUSINESS_DAY] }
+        timezone: { type: string }
+        cutoff_time: { type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' }
+        effective_from: { type: string, format: date }
+        effective_to: { type: string, format: date }
+        source_citation: { type: string }
+        approver: { type: string, description: The principal who published the rule (never its author). }
+        approved_at: { type: string, format: date-time }
+        interpretation_approver: { type: string }
+        interpretation_approved_at: { type: string, format: date-time }
     Problem:
       type: object
       required: [type, title, status, code]

@@ -189,7 +189,8 @@ func main() {
 	// handler so no request reaches business logic without a resolved tenant,
 	// actor, correlation and — on material writes — an idempotency key.
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
-	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
+	// POST /v1/obligation-rules:resolve only reads, so it needs no Idempotency-Key (svcenvelope.ReadOnlyPostPaths).
+	r.Use(svcenvelope.Middleware(svcenvelope.WithReadOnlyPosts(svcenvelope.ServicePolicy()), svcenvelope.DefaultReporter()))
 
 	// Idempotency-Key replay on admin writes (runs after the envelope, which
 	// guarantees the key is present).

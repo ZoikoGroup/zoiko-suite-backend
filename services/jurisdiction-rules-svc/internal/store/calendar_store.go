@@ -85,6 +85,8 @@ type ObligationRuleRecord struct {
 	// and 2 for a rule with an explicit direction and magnitude in DeadlineSpec.
 	SchemaVersion int             `json:"schema_version"`
 	DeadlineSpec  json.RawMessage `json:"deadline_spec,omitempty"`
+	// AnchorPrecision (DATE or DATETIME) is stated by the author of a v2 rule; nil means it was never stated (migration 000040).
+	AnchorPrecision *string `json:"anchor_precision,omitempty"`
 }
 
 type CreateObligationParams struct {
@@ -102,6 +104,8 @@ type CreateObligationParams struct {
 	CreatedBy                                                                        string
 	// DeadlineSpec, when set, makes this a schema-v2 rule.
 	DeadlineSpec *domain.DeadlineSpec
+	// AnchorPrecision (DATE or DATETIME) is optional and only for a v2 rule; it is never defaulted.
+	AnchorPrecision string
 }
 
 // ── calendars ───────────────────────────────────────────────────────────────
@@ -379,7 +383,7 @@ const obligationCols = `o.obligation_rule_id::text, o.jurisdiction_id::text, o.r
 	o.name, o.period_basis, o.anchor, o.offset_months, o.offset_days, o.offset_to_month_end, o.business_day_adjustment, o.calendar_code,
 	to_char(o.effective_from,'YYYY-MM-DD'), to_char(o.effective_to,'YYYY-MM-DD'), o.extension_allowed, o.max_extension_days,
 	o.extension_requires_evidence, o.cutoff_applies, o.escalation_owner, o.escalation_sla_hours, o.status, o.created_at,
-	o.created_by_principal_id, o.published_at, o.published_by, o.schema_version, o.deadline_spec`
+	o.created_by_principal_id, o.published_at, o.published_by, o.schema_version, o.deadline_spec, o.anchor_precision`
 
 func (s *PgStore) loadObligation(ctx context.Context, q querier, where string, args ...any) (*ObligationRuleRecord, error) {
 	var r ObligationRuleRecord
@@ -388,7 +392,7 @@ func (s *PgStore) loadObligation(ctx context.Context, q querier, where string, a
 		Scan(&r.ObligationRuleID, &r.JurisdictionID, &r.RegimeID, &r.InterpretationID, &r.ObligationCode, &r.RuleVersion, &r.Name, &r.PeriodBasis,
 			&r.Anchor, &r.OffsetMonths, &r.OffsetDays, &r.OffsetToMonthEnd, &r.BusinessDayAdjustment, &r.CalendarCode, &r.EffectiveFrom, &r.EffectiveTo,
 			&r.ExtensionAllowed, &r.MaxExtensionDays, &r.ExtensionRequiresEvidence, &r.CutoffApplies, &r.EscalationOwner, &r.EscalationSLAHours,
-			&r.Status, &r.CreatedAt, &r.CreatedBy, &r.PublishedAt, &r.PublishedBy, &r.SchemaVersion, &spec)
+			&r.Status, &r.CreatedAt, &r.CreatedBy, &r.PublishedAt, &r.PublishedBy, &r.SchemaVersion, &spec, &r.AnchorPrecision)
 	if err != nil {
 		return nil, err
 	}
@@ -423,6 +427,8 @@ func (s *PgStore) CreateObligationRule(ctx context.Context, p CreateObligationPa
 			return nil, err
 		}
 		schemaVersion = domain.DeadlineSchemaV2
+	} else if p.AnchorPrecision != "" {
+		return nil, fmt.Errorf("%w: anchor_precision belongs to a schema-v2 rule (deadline_spec)", domain.ErrObligationInvalid)
 	}
 	from, perr := time.Parse("2006-01-02", p.EffectiveFrom)
 	if perr != nil {
@@ -457,12 +463,12 @@ func (s *PgStore) CreateObligationRule(ctx context.Context, p CreateObligationPa
 	var id string
 	if err := tx.QueryRow(ctx, `INSERT INTO obligation_rules (jurisdiction_id, obligation_code, rule_version, name, period_basis, anchor, offset_months, offset_days,
 			offset_to_month_end, business_day_adjustment, calendar_code, effective_from, effective_to, extension_allowed, max_extension_days,
-			extension_requires_evidence, cutoff_applies, escalation_owner, escalation_sla_hours, created_by_principal_id, schema_version, deadline_spec)
+			extension_requires_evidence, cutoff_applies, escalation_owner, escalation_sla_hours, created_by_principal_id, schema_version, deadline_spec, anchor_precision)
 		VALUES ($1::uuid,$2::varchar, COALESCE((SELECT MAX(rule_version) FROM obligation_rules WHERE jurisdiction_id=$1::uuid AND obligation_code=$2::varchar),0)+1,
-			$3,$4,$5,$6,$7,$8,$9,$10,$11::date,$12::date,$13,$14,$15,$16,$17,$18,$19,$20,$21::jsonb) RETURNING obligation_rule_id::text`,
+			$3,$4,$5,$6,$7,$8,$9,$10,$11::date,$12::date,$13,$14,$15,$16,$17,$18,$19,$20,$21::jsonb,$22) RETURNING obligation_rule_id::text`,
 		p.JurisdictionID, p.ObligationCode, p.Name, p.PeriodBasis, p.Anchor, p.OffsetMonths, p.OffsetDays, p.OffsetToMonthEnd, p.BusinessDayAdjustment,
 		nullIfEmpty(p.CalendarCode), p.EffectiveFrom, p.EffectiveTo, p.ExtensionAllowed, p.MaxExtensionDays, p.ExtensionRequiresEvidence, p.CutoffApplies,
-		p.EscalationOwner, p.EscalationSLAHours, p.CreatedBy, schemaVersion, specJSON).Scan(&id); err != nil {
+		p.EscalationOwner, p.EscalationSLAHours, p.CreatedBy, schemaVersion, specJSON, nullIfEmpty(p.AnchorPrecision)).Scan(&id); err != nil {
 		return nil, s.registryFail("CreateObligationRule insert", err, nil)
 	}
 	rec, err := s.loadObligation(ctx, tx, `o.obligation_rule_id::text=$1`, id)
@@ -701,6 +707,9 @@ func prepareV2Obligation(p *CreateObligationParams) ([]byte, error) {
 	}
 	if err := domain.ValidateDeadlineSpec(*p.DeadlineSpec); err != nil {
 		return nil, err
+	}
+	if p.AnchorPrecision != "" && p.AnchorPrecision != domain.AnchorPrecisionDate && p.AnchorPrecision != domain.AnchorPrecisionDateTime {
+		return nil, bad("anchor_precision must be DATE or DATETIME")
 	}
 	switch {
 	case p.OffsetMonths != 0 || p.OffsetDays != 0 || p.OffsetToMonthEnd:
