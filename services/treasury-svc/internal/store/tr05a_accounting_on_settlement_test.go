@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -91,14 +92,15 @@ func TestTR05a_TheLedgerStepsWaitForSettlement(t *testing.T) {
 	if n := x.outboxCount(tr.TransferID, tr16Prefix+"ledger-posted"); n != 1 {
 		t.Fatalf("ledger-posted emitted %d times, want once", n)
 	}
-	var basis, paymentID string
+	var basis, paymentID, dataSchema string
 	if err := testPool.QueryRow(context.Background(), `SELECT convert_from(payload, 'UTF8')::jsonb->'data'->>'accounting_basis',
-		convert_from(payload, 'UTF8')::jsonb->'data'->>'settlement_payment_id'
-		FROM eventing_outbox WHERE aggregate_id = $1 AND event_type = $2`, tr.TransferID, tr16Prefix+"ledger-posted").Scan(&basis, &paymentID); err != nil {
+		convert_from(payload, 'UTF8')::jsonb->'data'->>'settlement_payment_id',
+		convert_from(payload, 'UTF8')::jsonb->>'dataschema'
+		FROM eventing_outbox WHERE aggregate_id = $1 AND event_type = $2`, tr.TransferID, tr16Prefix+"ledger-posted").Scan(&basis, &paymentID, &dataSchema); err != nil {
 		t.Fatal(err)
 	}
-	if basis != "SETTLEMENT" || paymentID == "" {
-		t.Fatalf("ledger-posted data: basis %q payment %q", basis, paymentID)
+	if basis != "SETTLEMENT" || paymentID == "" || !strings.HasSuffix(dataSchema, ":1.1.0") {
+		t.Fatalf("ledger-posted: basis %q payment %q dataschema %q (want schema 1.1.0)", basis, paymentID, dataSchema)
 	}
 	// A same-entity transfer has no journal, settled or not.
 	same := x.submitted(false)

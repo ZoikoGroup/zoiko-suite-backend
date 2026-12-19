@@ -85,7 +85,7 @@ func (s *PgStore) enqueueTreasuryTransferEvent(ctx context.Context, tx pgx.Tx, f
 		Type:            "com.zoikosuite.treasury.treasury-transfer." + fact,
 		LegacyType:      legacyType,
 		Service:         "treasury-svc",
-		SchemaVersion:   "1.0.0",
+		SchemaVersion:   treasuryTransferSchemaVersion(fact),
 		OccurredAt:      time.Now().UTC(),
 		TenantID:        tenantID,
 		LegalEntityID:   legalEntityID,
@@ -101,6 +101,16 @@ func (s *PgStore) enqueueTreasuryTransferEvent(ctx context.Context, tx pgx.Tx, f
 		return fmt.Errorf("build %s event: %w", fact, err)
 	}
 	return outbox.Enqueue(ctx, tx, env)
+}
+
+// treasuryTransferSchemaVersion is the payload schema version of a
+// treasury-transfer.* event (contracts/events). ledger-posted is 1.1.0 since
+// T8 containment added its settlement and accounting basis (TR-05a).
+func treasuryTransferSchemaVersion(fact string) string {
+	if fact == "ledger-posted" {
+		return "1.1.0"
+	}
+	return "1.0.0"
 }
 
 // enqueueCashPositionEvent builds and enqueues a cash-position.* event.
