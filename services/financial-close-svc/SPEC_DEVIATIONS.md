@@ -245,6 +245,19 @@ mid-run, so negative path 2 holds trivially, but there is no materiality
 policy behind it. A fix needs cutoff-scoped population endpoints in AP, AR,
 assets and inventory first.
 
+**Update (2026-12-19, tracker PC-05): decision requested.** AP, AR and GL now
+serve cut-off populations with watermarks and declared totals
+(`docs/architecture/control-population-contract.md`), and financial-control-svc
+(the ZS-CONTROL engine, an ACC-06 dependency in §9) already runs FIN-CTRL-001/002,
+AR and AP subledger to GL, on them: frozen records, item matching and late-data
+re-checks. §9 gives ACC-06 "population snapshot references", not the snapshots.
+Building a second freeze-and-match here would duplicate that engine, and running
+ACC-06 through it puts two exception and certification lifecycles on one break.
+Which service freezes the population, and which lifecycle is the record, is put to
+the CTO in `docs/architecture/accounting-control-cto-decision-request.md` (D1 to
+D4). Assets, inventory value and project revenue still have no balance population
+(D3). Nothing changes until then.
+
 ### A3. ACC-07/08 amendments mis-spread after recognition and bypass approval
 
 §11 (ACC-08) requires:
