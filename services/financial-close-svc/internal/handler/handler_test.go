@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +68,7 @@ type stubStore struct {
 	controlExceptions   map[string]*domain.ControlException // control_exception_id -> row
 	closeRequirements   []*domain.CloseRequirement
 	listRequirementsErr error
+	listRemovedErr      error // tracker PC-02b: the removed-controls read fails
 	createRunErr        error
 	listRunsErr         error
 
@@ -486,6 +488,20 @@ func (s *stubStore) ListCloseRequirements(_ context.Context, legalEntityID strin
 			out = append(out, *cr)
 		}
 	}
+	return out, nil
+}
+
+func (s *stubStore) ListRemovedSubledgerControls(_ context.Context, legalEntityID string) ([]domain.CloseRequirement, error) {
+	if s.listRemovedErr != nil {
+		return nil, s.listRemovedErr
+	}
+	var out []domain.CloseRequirement
+	for _, cr := range s.closeRequirements {
+		if cr.LegalEntityID == legalEntityID && cr.Kind == domain.CloseRequirementSubledgerControl && cr.RemovedAt != nil {
+			out = append(out, *cr)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].RemovedAt.After(*out[j].RemovedAt) })
 	return out, nil
 }
 

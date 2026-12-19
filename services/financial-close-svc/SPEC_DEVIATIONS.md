@@ -461,6 +461,12 @@ principal who requested the reopen, and the "no transition on record, check
 is a no-op" default above is gone: a close whose preparers are not on record
 is refused (409 `preparer_not_recorded`).
 
+*Update 2026-12-19 (tracker PC-02b, B43, CTO directive ZS-FIN-CTO-002 C1(a)):*
+whoever approved a bank-account exclusion, or removed a checklist control,
+that the close relies on cannot certify it (403 `certifier_approved_waiver`).
+Still open (C1(b)): the certifiers of the bank reconciliations and controls
+the close relies on are not known here.
+
 Evidence: `internal/handler/period_close_test.go`
 (`TestHardClose_SamePrincipalAsCloseReviewPreparer_Refused`,
 `TestReclose_SamePrincipalAsReopenApprover_Refused`, plus the existing
@@ -1589,6 +1595,7 @@ currency, and the platform has nothing to backfill it from.
   the certifier (403). REF-05 enforces no separation on reclose (its `NeedsSoD` covers HARD_CLOSE and AUTHORIZE_REOPEN), so
   ACC-14 is stricter here; REF-05 never sees a reclose ACC-14 refused.
 
+  *Update 2026-12-19: (a) is built (B43); (b) waits for the reliance contracts (tracker PC-02c).*
   **Not covered (decisions, see tracker PC-02b):** (a) whoever approved a bank-account exclusion or removed a checklist
   control the close relies on is not treated as a preparer; (b) the certifiers of the controls and bank reconciliations the
   close relies on are not known here (the reliance manifest records run ids, not principals). Both turn on "where required",
@@ -2008,3 +2015,40 @@ currency, and the platform has nothing to backfill it from.
   the refusal, or mark a stub run as asserted where they test the certification path itself. Mutation checks: 14 of 14 caught (store certify
   refusal, insert label, event label, both envelope versions, gate, handler label, blocking reason, 409 mapping, both
   CHECKs, trigger, NOT VALID, down's trigger).
+- **B43. The close certifier did not approve a waiver the close relies on (tracker PC-02b, CTO directive ZS-FIN-CTO-002
+  C1(a), 2026-12-19; extends B32).** The directive: "Independent close certifier must differ from ... anybody approving
+  relied-upon exclusion or checklist removal ... Implement (a) immediately ... Fail closed when identities or lineage are
+  unavailable ... no self-waiver." A close relies on two kinds of waiver, both recorded only here:
+  1. **A bank-account exclusion** the close uses: an in-scope account (ACTIVE or SUSPENDED, existing by period end) the
+     checklist excludes, so no reconciliation is asked for it. Its approver is the principal who added the exclusion (that
+     needs `PERIOD_CLOSE_EXCLUSION_APPROVE`; there is no second step). An exclusion of an account out of scope, or any
+     exclusion while the bank gate is off, waives nothing and bars nobody.
+  2. **A removed subledger control** the close no longer requires: for each subledger and book, the latest removal of a
+     `SUBLEDGER_CONTROL` requirement, unless the same control is required again (an active requirement for the same
+     subledger and book). Its approver is the remover. An earlier removal that was later undone and removed again by
+     someone else bars only the later remover. While the subledger gate is off no control is relied on, so no removal is.
+  Both are now part of the signed reliance manifest: `excluded_bank_accounts[].approved_by_principal_id` and a new
+  `removed_subledger_controls[]` (requirement, subledger, book, removed at, by, reason). Both are optional in the JSON, so
+  manifests signed before this still decode and verify (their signed bytes are kept as they were).
+  A hard close or reclose by the approver of any of these waivers is refused with **403 `certifier_approved_waiver`**,
+  naming the requirement ids; a waiver whose approver is not on record (blank) is **409 `preparer_not_recorded`**, whoever
+  certifies (fail closed). The check runs after the readiness read (which finds the waivers) and before the kernel seal,
+  the trial balance and REF-05, so a refused close changes nothing anywhere. A failure to read the removed controls is
+  503, like the checklist itself. The store reads removals with `ListRemovedSubledgerControls` (explicit tenant and entity
+  predicates under RLS, latest first).
+  **Interpretation a reviewer may reverse:** "relied-upon" is read as "in force at this close", not "approved during this
+  period": an exclusion added two years ago still waives this month's reconciliation, so its approver still cannot
+  certify. A small team needs a second certifier, or the waiver withdrawn and re-approved by someone else; the directive
+  says small teams need alternate authorized staff, not a weaker control. **Not covered here:** C1(b) (the certifiers of
+  the bank reconciliations and controls relied on; needs principals in the reliance contracts, tracker PC-02c), and telling
+  a human from a service principal (this service sees only principal ids; noted for the identity work).
+  **Frontend impact:** hard close and reclose can answer 403 `certifier_approved_waiver` (another person must certify) and
+  409 `preparer_not_recorded` for a waiver with no recorded approver; the evidence view's reliance shows the two new fields.
+  Tests: `internal/handler/pc02b_waiver_certifier_test.go` (exclusion approver refused and an independent certifier allowed
+  with the approver in the signed reliance; out-of-scope account and bank gate off bar nobody; remover refused and named
+  in the reliance; a removal required again is not a waiver, another book's is; only the removal in force counts;
+  subledger gate off; blank approver for either kind is 409; unreadable removals 503 then recovery; reclose; a refused
+  close never touches the kernel), `internal/store/pc02b_removed_controls_integration_test.go` (as the application role:
+  kind, entity, tenant, order, active rows excluded, no tenant refused). Existing close fixtures now carry the exclusion's
+  approver, as the database requires. Mutation checks: 19 of 20 caught; the survivor removes the handler's kind filter,
+  which the store's own `kind` predicate makes unobservable.

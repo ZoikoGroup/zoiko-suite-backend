@@ -4189,6 +4189,35 @@ func (s *PgStore) ListCloseRequirements(ctx context.Context, legalEntityID strin
 	return out, err
 }
 
+// ListRemovedSubledgerControls returns an entity's removed SUBLEDGER_CONTROL requirements, latest removal first
+// (tracker PC-02b: a close relies on a removal that has not been undone, and its certifier must not be the remover).
+func (s *PgStore) ListRemovedSubledgerControls(ctx context.Context, legalEntityID string) ([]domain.CloseRequirement, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return nil, domain.ErrIdentityMissing
+	}
+	var out []domain.CloseRequirement
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT `+closeRequirementColumns+`
+			FROM close_requirements
+			WHERE tenant_id = $1 AND legal_entity_id = $2 AND kind = $3 AND removed_at IS NOT NULL
+			ORDER BY removed_at DESC, requirement_id`, tenantID, legalEntityID, domain.CloseRequirementSubledgerControl)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			cr, err := scanCloseRequirement(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, *cr)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
 // RemoveCloseRequirement stamps an active requirement removed. Never deletes:
 // the row stays as evidence of what the checklist was and who changed it.
 func (s *PgStore) RemoveCloseRequirement(ctx context.Context, requirementID, principalID, reason string, at time.Time) (*domain.CloseRequirement, error) {

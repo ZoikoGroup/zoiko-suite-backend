@@ -223,3 +223,8 @@ const (
 // rather than waved through. Every period the service moves has them; only a
 // row written around the service lacks them.
 const ErrPreparerNotRecorded = errorString("the period's preparers are not on record, so the certifier's independence cannot be checked")
+
+// ErrCertifierApprovedWaiver: tracker PC-02b, CTO directive ZS-FIN-CTO-002 C1(a). The close certifier must differ from
+// "anybody approving relied-upon exclusion or checklist removal": whoever excluded a bank account the close waives, or
+// removed a subledger control the close would otherwise require, cannot certify that close ("no self-waiver").
+const ErrCertifierApprovedWaiver = errorString("the close certifier approved a waiver this close relies on (a bank-account exclusion or a removed checklist control); another principal must certify it")

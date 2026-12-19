@@ -29,6 +29,8 @@ type Store interface {
 	CreateCloseRequirement(ctx context.Context, cr *domain.CloseRequirement) (created bool, err error)
 	GetCloseRequirement(ctx context.Context, requirementID string) (*domain.CloseRequirement, error)
 	ListCloseRequirements(ctx context.Context, legalEntityID string) ([]domain.CloseRequirement, error)
+	// ListRemovedSubledgerControls returns the entity's removed SUBLEDGER_CONTROL requirements, latest removal first.
+	ListRemovedSubledgerControls(ctx context.Context, legalEntityID string) ([]domain.CloseRequirement, error)
 	RemoveCloseRequirement(ctx context.Context, requirementID, principalID, reason string, at time.Time) (*domain.CloseRequirement, error)
 	CreateFiscalPeriod(ctx context.Context, fp *domain.FiscalPeriod) (created bool, err error)
 	GetFiscalPeriod(ctx context.Context, id string) (*domain.FiscalPeriod, error)
@@ -1139,6 +1141,42 @@ func (h *Handler) certifierIndependent(w http.ResponseWriter, r *http.Request, f
 	return true
 }
 
+// certifierApprovedNoWaiver applies CTO directive ZS-FIN-CTO-002 C1(a) (tracker PC-02b): the close certifier differs
+// from "anybody approving relied-upon exclusion or checklist removal". The waivers are the ones this close's reliance
+// rests on: each bank account it does not require a reconciliation for because the checklist excludes it, and each
+// subledger control it does not require because someone removed it and it was not required again. Fails closed: a
+// waiver whose approver is not on record is 409 preparer_not_recorded. Runs before the kernel seal, like
+// certifierIndependent.
+func certifierApprovedNoWaiver(w http.ResponseWriter, reliance *domain.CloseReliance, principalID string) bool {
+	type waiver struct{ requirementID, approver string }
+	var waivers []waiver
+	for _, x := range reliance.ExcludedBankAccounts {
+		waivers = append(waivers, waiver{x.RequirementID, x.ApprovedByPrincipalID})
+	}
+	for _, x := range reliance.RemovedSubledgerControls {
+		waivers = append(waivers, waiver{x.RequirementID, x.RemovedByPrincipalID})
+	}
+	for _, x := range waivers {
+		if strings.TrimSpace(x.approver) == "" {
+			writeError(w, http.StatusConflict, "preparer_not_recorded",
+				fmt.Sprintf("%s: the approver of waiver %s is not on record", domain.ErrPreparerNotRecorded, x.requirementID))
+			return false
+		}
+	}
+	var own []string
+	for _, x := range waivers {
+		if x.approver == principalID {
+			own = append(own, x.requirementID)
+		}
+	}
+	if len(own) > 0 {
+		writeError(w, http.StatusForbidden, "certifier_approved_waiver",
+			fmt.Sprintf("%s (checklist requirements %s)", domain.ErrCertifierApprovedWaiver, strings.Join(own, ", ")))
+		return false
+	}
+	return true
+}
+
 func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode closeMode) {
 	id := chi.URLParam(r, "id")
 	correlationID := r.Header.Get("X-Correlation-ID")
@@ -1199,6 +1237,9 @@ func (h *Handler) closeWithEvidence(w http.ResponseWriter, r *http.Request, mode
 	blockingIssues, reliance, err := h.checkReadiness(r.Context(), tenantID, principalID, fp, notBefore)
 	if err != nil {
 		h.writeReadinessErr(w, err)
+		return
+	}
+	if !certifierApprovedNoWaiver(w, reliance, principalID) {
 		return
 	}
 
@@ -5577,6 +5618,12 @@ func (h *Handler) checkReadiness(ctx context.Context, tenantID, principalID stri
 		controlIssues, matched := requiredControlIssues(requiredControls(checklist), runs, fp.PeriodName, notBefore)
 		issues = append(issues, controlIssues...)
 		reliance.SubledgerControls = append(reliance.SubledgerControls, matched...)
+		removed, err := h.store.ListRemovedSubledgerControls(ctx, fp.LegalEntityID)
+		if err != nil {
+			h.log.Error("failed to read the removed checklist controls", zap.Error(err))
+			return nil, nil, fmt.Errorf("close checklist: %w", err)
+		}
+		reliance.RemovedSubledgerControls = reliedRemovals(checklist, removed)
 	}
 
 	if h.kernel != nil && h.kernelGate {
@@ -5676,6 +5723,30 @@ func postingBacklogIssue(b domain.PostingBacklog) string {
 // checks that period is open), so a 3 November statement belongs to
 // November. Why the cut-off: without it, a close could pass on a reconciliation
 // a week old while the last statement of the month has not arrived.
+// reliedRemovals are the removed subledger controls a close relies on (tracker PC-02b): for each subledger and book,
+// the latest removal, unless the control is required again (an active requirement for the same subledger and book).
+// removed must be latest removal first.
+func reliedRemovals(checklist, removed []domain.CloseRequirement) []domain.RelianceRemovedControl {
+	key := func(cr domain.CloseRequirement) string { return cr.Subledger + "\x00" + cr.BookID }
+	seen := map[string]bool{}
+	for _, cr := range checklist {
+		if cr.Kind == domain.CloseRequirementSubledgerControl {
+			seen[key(cr)] = true
+		}
+	}
+	out := []domain.RelianceRemovedControl{}
+	for _, cr := range removed {
+		if cr.Kind != domain.CloseRequirementSubledgerControl || cr.RemovedAt == nil || seen[key(cr)] {
+			continue
+		}
+		seen[key(cr)] = true
+		out = append(out, domain.RelianceRemovedControl{RequirementID: cr.RequirementID, Subledger: cr.Subledger,
+			BookID: cr.BookID, RemovedAt: cr.RemovedAt.UTC(), RemovedByPrincipalID: cr.RemovedByPrincipalID,
+			RemovalReason: cr.RemovalReason})
+	}
+	return out
+}
+
 func bankReconciliationIssues(accounts []domain.BankAccountRef, recon []domain.BankAccountReconStatus,
 	checklist []domain.CloseRequirement, fp *domain.FiscalPeriod, cutoffDays int, notBefore *time.Time) ([]string, []domain.RelianceBankRecon, []domain.RelianceBankExclusion) {
 	excluded := map[string]domain.CloseRequirement{}
@@ -5704,7 +5775,8 @@ func bankReconciliationIssues(accounts []domain.BankAccountRef, recon []domain.B
 		}
 		if cr, ok := excluded[a.BankAccountID]; ok {
 			waived = append(waived, domain.RelianceBankExclusion{
-				BankAccountID: a.BankAccountID, RequirementID: cr.RequirementID, Reason: cr.Reason})
+				BankAccountID: a.BankAccountID, RequirementID: cr.RequirementID, Reason: cr.Reason,
+				ApprovedByPrincipalID: cr.CreatedByPrincipalID})
 			continue
 		}
 		name := a.AccountName

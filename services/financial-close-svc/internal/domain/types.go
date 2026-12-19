@@ -1088,6 +1088,9 @@ type CloseReliance struct {
 	SubledgerControls       []RelianceControlRun    `json:"subledger_controls"`
 	BankReconciliations     []RelianceBankRecon     `json:"bank_reconciliations"`
 	ExcludedBankAccounts    []RelianceBankExclusion `json:"excluded_bank_accounts"`
+	// RemovedSubledgerControls are the checklist controls whose removal this close relies on: removed, and not required
+	// again since (tracker PC-02b). Absent from manifests signed before it.
+	RemovedSubledgerControls []RelianceRemovedControl `json:"removed_subledger_controls,omitempty"`
 }
 
 // RelianceControlRun is the run that satisfied one required control.
@@ -1105,11 +1108,25 @@ type RelianceBankRecon struct {
 	StatementDate string `json:"statement_date"`
 }
 
-// RelianceBankExclusion is an in-scope account the checklist waived.
+// RelianceBankExclusion is an in-scope account the checklist waived. ApprovedByPrincipalID is who added the exclusion
+// (it needs PERIOD_CLOSE_EXCLUSION_APPROVE); the certifier must not be them (tracker PC-02b). Absent from manifests
+// signed before it.
 type RelianceBankExclusion struct {
-	BankAccountID string `json:"bank_account_id"`
-	RequirementID string `json:"requirement_id"`
-	Reason        string `json:"reason"`
+	BankAccountID         string `json:"bank_account_id"`
+	RequirementID         string `json:"requirement_id"`
+	Reason                string `json:"reason"`
+	ApprovedByPrincipalID string `json:"approved_by_principal_id,omitempty"`
+}
+
+// RelianceRemovedControl is a subledger control the checklist once required and no longer does: the close is not
+// held to it because RemovedByPrincipalID removed it. The certifier must not be them (tracker PC-02b).
+type RelianceRemovedControl struct {
+	RequirementID        string    `json:"requirement_id"`
+	Subledger            string    `json:"subledger"`
+	BookID               string    `json:"book_id,omitempty"`
+	RemovedAt            time.Time `json:"removed_at"`
+	RemovedByPrincipalID string    `json:"removed_by_principal_id"`
+	RemovalReason        string    `json:"removal_reason"`
 }
 
 type PeriodCreateRequest struct {

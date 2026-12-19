@@ -383,7 +383,9 @@ their own waiver.
 
 **Until decided.** Neither is enforced.
 
-Decision: ____________  Decided by: ____________  Date: ______
+Decision: answered by CTO directive ZS-FIN-CTO-002 C1 (2026-12-19): both (a) and (b); build (a) now, extend the reliance
+contracts for (b) before protected close; fail closed when identities are unavailable; no self-waiver. (a) is built as
+PC-02b (financial-close B43); (b) is tracker PC-02c.
 
 ---
 
