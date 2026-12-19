@@ -158,13 +158,28 @@ func openObligations(ctx context.Context, tx pgx.Tx, where string, args ...any) 
 		}
 		out = append(out, *o)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, overlayAll(ctx, tx, out)
+}
+
+// overlayAll attaches the dispute overlay (badge) to each listed obligation.
+func overlayAll(ctx context.Context, tx pgx.Tx, out []domain.Obligation) error {
+	if len(out) == 0 {
+		return nil
+	}
+	ptrs := make([]*domain.Obligation, len(out))
+	for i := range out {
+		ptrs[i] = &out[i]
+	}
+	return attachOverlays(ctx, tx, out[0].TenantID, ptrs...)
 }
 
 const openStatuses = `status IN ('ACTIVE','DUE','IN_PROGRESS')`
 
-// heldByDispute is true for an obligation an open dispute holds: it is not escalated as overdue, announced due by
-// the sweep or breached while the dispute is open.
+// heldByDispute is true for an obligation with an open dispute case. It only labels (the dispute badge, the
+// held_by_dispute count): an open case never removes an obligation from the overdue lists or the due sweep.
 const heldByDispute = `EXISTS (SELECT 1 FROM obligation_disputes d WHERE d.tenant_id=obligations.tenant_id AND d.obligation_id=obligations.obligation_id AND d.status IN ('RAISED','UNDER_REVIEW','ESCALATED'))`
 
 func (s *PgStore) GetDueSchedule(ctx context.Context, legalEntityID string, windowDays int, now time.Time) (*domain.DueSchedule, error) {
@@ -183,7 +198,7 @@ func (s *PgStore) GetDueSchedule(ctx context.Context, legalEntityID string, wind
 	today := now.UTC().Format(domain.DateLayout)
 	edge := now.UTC().AddDate(0, 0, windowDays).Format(domain.DateLayout)
 	out := &domain.DueSchedule{AsOf: today, WindowDays: windowDays}
-	if out.Overdue, err = openObligations(ctx, tx, `tenant_id=$1 AND `+openStatuses+` AND ($2='' OR legal_entity_id=$2) AND due_date < $3::date AND NOT `+heldByDispute, tenantID, legalEntityID, today); err != nil {
+	if out.Overdue, err = openObligations(ctx, tx, `tenant_id=$1 AND `+openStatuses+` AND ($2='' OR legal_entity_id=$2) AND due_date < $3::date`, tenantID, legalEntityID, today); err != nil {
 		return nil, err
 	}
 	if out.DueSoon, err = openObligations(ctx, tx, `tenant_id=$1 AND `+openStatuses+` AND ($2='' OR legal_entity_id=$2) AND due_date >= $3::date AND due_date <= $4::date`, tenantID, legalEntityID, today, edge); err != nil {
@@ -209,7 +224,7 @@ func (s *PgStore) GetOverdueCritical(ctx context.Context, legalEntityID string, 
 		return nil, err
 	}
 	return openObligations(ctx, tx, `tenant_id=$1 AND `+openStatuses+` AND risk_level IN ('HIGH','CRITICAL')
-		AND ($2='' OR legal_entity_id=$2) AND due_date < $3::date AND NOT `+heldByDispute, tenantID, legalEntityID, now.UTC().Format(domain.DateLayout))
+		AND ($2='' OR legal_entity_id=$2) AND due_date < $3::date`, tenantID, legalEntityID, now.UTC().Format(domain.DateLayout))
 }
 
 func (s *PgStore) GetContractObligationMap(ctx context.Context, contractID string) (*domain.ContractObligationMap, error) {
@@ -268,7 +283,7 @@ func (s *PgStore) MarkDueSweep(ctx context.Context, now time.Time, limit int) (i
 		if _, err := tx.Exec(ctx, "SELECT set_config('app.obligation_due', 'true', true)"); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT tenant_id, obligation_id FROM obligations WHERE status='ACTIVE' AND due_date <= $1::date AND NOT `+heldByDispute+`
+		rows, err := tx.Query(ctx, `SELECT tenant_id, obligation_id FROM obligations WHERE status='ACTIVE' AND due_date <= $1::date
 			ORDER BY due_date LIMIT $2`, today, limit)
 		if err != nil {
 			return err
@@ -319,10 +334,7 @@ func (s *PgStore) markDueOne(d dueRow, today string) (bool, error) {
 	if o.Status != domain.ObligationStatusActive || o.DueDate > today {
 		return false, nil
 	}
-	// An open dispute holds the obligation: it is not announced due until the dispute is closed.
-	if held, err := hasOpenDispute(ctx, tx, tenantID, o.ObligationID); err != nil || held {
-		return false, err
-	}
+	// An open dispute case does not hold the sweep: automatic due health continues (no automatic tolling).
 	now := time.Now().UTC()
 	actor := DueSweepActor
 	o.Status, o.DueMarkedBy, o.DueMarkedAt, o.UpdatedAt = domain.ObligationStatusDue, &actor, &now, now

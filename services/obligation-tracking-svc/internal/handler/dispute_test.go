@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"zoiko.io/obligation-tracking-svc/internal/domain"
@@ -36,11 +37,21 @@ func (f *fakeDisputes) ResolveDispute(context.Context, string, domain.ResolveDis
 func (f *fakeDisputes) WithdrawDispute(context.Context, string, domain.WithdrawDisputeRequest) (*domain.Dispute, error) {
 	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeWithdrawn}, nil
 }
+func (f *fakeDisputes) RecordDeadlineOverride(context.Context, string, domain.DeadlineOverrideRequest) (*domain.Dispute, error) {
+	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeRaised}, nil
+}
+func (f *fakeDisputes) ReconcileDispute(context.Context, string, domain.ReconcileDisputeRequest) (*domain.Dispute, error) {
+	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeRaised}, nil
+}
 func (f *fakeDisputes) GetDispute(context.Context, string) (*domain.DisputeDetail, error) {
 	return &domain.DisputeDetail{Dispute: domain.Dispute{DisputeID: "dsp-1", LegalEntityID: "le-1"}}, nil
 }
 func (f *fakeDisputes) ListDisputes(context.Context, string) ([]domain.Dispute, error) {
 	return []domain.Dispute{}, nil
+}
+
+func resolveBody() domain.ResolveDisputeRequest {
+	return domain.ResolveDisputeRequest{Resolution: "r", OutcomeCode: domain.OutcomeUpheld, PolicyVersion: "p1", EvidenceRefs: []string{"v"}}
 }
 
 func do(h *Handler, method, path string, body any) *httptest.ResponseRecorder {
@@ -89,14 +100,14 @@ func TestDisputeCommands_MapErrorsAndRoutes(t *testing.T) {
 	}{
 		{"/start-review", domain.StartDisputeReviewRequest{}},
 		{"/escalate", domain.EscalateDisputeRequest{EscalationReason: "r"}},
-		{"/resolve", domain.ResolveDisputeRequest{Resolution: "r", EvidenceRefs: []string{"v"}}},
+		{"/resolve", resolveBody()},
 		{"/withdraw", domain.WithdrawDisputeRequest{WithdrawalReason: "r"}},
 	} {
 		if w := do(h, http.MethodPost, base+c.path, c.body); w.Code != http.StatusOK {
 			t.Fatalf("%s: %d — %s", c.path, w.Code, w.Body.String())
 		}
 	}
-	if w := do(h, http.MethodPost, base+"/resolve", domain.ResolveDisputeRequest{Resolution: "r"}); w.Code != http.StatusUnprocessableEntity {
+	if w := do(h, http.MethodPost, base+"/resolve", domain.ResolveDisputeRequest{Resolution: "r", OutcomeCode: "UPHELD", PolicyVersion: "p1"}); w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("resolve without evidence: %d, want 422", w.Code)
 	}
 	if w := do(h, http.MethodPost, base+"/escalate", domain.EscalateDisputeRequest{}); w.Code != http.StatusBadRequest {
@@ -108,14 +119,57 @@ func TestDisputeCommands_MapErrorsAndRoutes(t *testing.T) {
 		domain.VersionConflict{Current: 4}:   http.StatusConflict,
 	} {
 		f.resolveErr = err
-		if w := do(h, http.MethodPost, base+"/resolve", domain.ResolveDisputeRequest{Resolution: "r", EvidenceRefs: []string{"v"}}); w.Code != want {
+		if w := do(h, http.MethodPost, base+"/resolve", resolveBody()); w.Code != want {
 			t.Fatalf("%v: %d, want %d", err, w.Code, want)
 		}
 	}
-	if w := do(h, http.MethodPost, base+"/resolve", map[string]any{"resolution": "r", "evidence_refs": []string{"v"}, "expected_version": 0}); w.Code != http.StatusBadRequest {
+	if w := do(h, http.MethodPost, base+"/resolve", map[string]any{"resolution": "r", "outcome_code": "UPHELD", "policy_version": "p1", "evidence_refs": []string{"v"}, "expected_version": 0}); w.Code != http.StatusBadRequest {
 		t.Fatalf("bad expected_version: %d, want 400", w.Code)
 	}
 	if w := do(h, http.MethodGet, base, nil); w.Code != http.StatusOK {
 		t.Fatalf("get: %d", w.Code)
+	}
+}
+
+func TestDisputeCommands_NewErrorsAndRoutes(t *testing.T) {
+	f := &fakeDisputes{}
+	h := newTestHandler().WithDisputes(f)
+	base := "/v1/obligation-disputes/dsp-1"
+	if w := do(h, http.MethodPost, base+"/deadline-override", domain.DeadlineOverrideRequest{RevisedDueDate: "2027-01-31", AuthorityReference: "a", EvidenceRefs: []string{"v"}}); w.Code != http.StatusOK {
+		t.Fatalf("deadline-override: %d — %s", w.Code, w.Body.String())
+	}
+	if w := do(h, http.MethodPost, base+"/deadline-override", domain.DeadlineOverrideRequest{RevisedDueDate: "2027-01-31", AuthorityReference: "a"}); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("override without evidence: %d, want 422", w.Code)
+	}
+	if w := do(h, http.MethodPost, base+"/reconcile", domain.ReconcileDisputeRequest{Note: "n", EvidenceRefs: []string{"v"}}); w.Code != http.StatusOK {
+		t.Fatalf("reconcile: %d — %s", w.Code, w.Body.String())
+	}
+	if w := do(h, http.MethodPost, base+"/resolve", map[string]any{"resolution": "r", "outcome_code": "NOPE", "policy_version": "p", "evidence_refs": []string{"v"}}); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad outcome: %d, want 400", w.Code)
+	}
+	for err, want := range map[error]int{
+		domain.DisputeBlocks{Command: "Waive", Scope: domain.ScopeObligation, CaseID: "dsp-1"}: http.StatusConflict,
+		domain.ErrDisputeTargetClosed:        http.StatusConflict,
+		domain.ErrDisputeNeedsReconciliation: http.StatusConflict,
+		domain.ErrDisputeOverrideExists:      http.StatusConflict,
+		domain.ErrDisputeResolutionScope:     http.StatusUnprocessableEntity,
+	} {
+		f.resolveErr = err
+		w := do(h, http.MethodPost, base+"/resolve", resolveBody())
+		if w.Code != want {
+			t.Fatalf("%v: %d, want %d", err, w.Code, want)
+		}
+	}
+	f.resolveErr = domain.DisputeBlocks{Command: "Waive", Scope: domain.ScopeObligation, CaseID: "dsp-1"}
+	if w := do(h, http.MethodPost, base+"/resolve", resolveBody()); !strings.Contains(w.Body.String(), "dispute_blocks_command") {
+		t.Fatalf("blocked command code missing: %s", w.Body.String())
+	}
+	f.resolveErr = nil
+	req := as(buildRequest(http.MethodPost, base+"/resolve", resolveBody()), "p1")
+	req.Header.Set("X-Expected-Obligation-Version", "zero")
+	w := httptest.NewRecorder()
+	extRouter(h).ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("bad X-Expected-Obligation-Version: %d, want 400", w.Code)
 	}
 }

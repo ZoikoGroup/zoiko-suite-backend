@@ -113,6 +113,10 @@ func (s *PgStore) ListObligations(ctx context.Context, f domain.ObligationFilter
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
+	rows.Close()
+	if err := overlayAll(ctx, tx, out); err != nil {
+		return nil, 0, err
+	}
 	_ = tx.Commit(ctx)
 	return out, total, nil
 }

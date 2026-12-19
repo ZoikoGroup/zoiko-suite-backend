@@ -1,14 +1,17 @@
 package domain
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
 )
 
-// Dispute resolution path (migration 000007). A dispute is its own aggregate with its own states; it does not
-// change obligations.status. While it is open it holds the obligation: no breach may be recorded and the due sweep
-// and overdue lists leave the obligation alone.
+// Dispute case aggregate (migrations 000007 and 000008). A case is its own aggregate with its own state, linked to
+// one obligation occurrence and the exact revision it was raised against. It never changes the obligation's
+// fulfilment or breach state: DISPUTED is an overlay derived from an open case (DisputeOverlay). While a case is
+// unresolved it denies the ordinary Complete, Waive, Supersede and final adverse breach commands on its scope
+// (DisputeScope.Blocks); evidence, notices, mitigation, escalation, the due sweep and overdue reporting continue.
 
 var (
 	ErrDisputeNotFound = errors.New("dispute not found")
@@ -24,9 +27,115 @@ var (
 	ErrDisputeWithdrawOnlyRaiser = errors.New("only the principal who raised the dispute may withdraw it")
 
 	// ErrDisputeSegregationOfDuties is the maker-checker rule: reviewing or resolving a dispute needs a different
-	// principal than the one who raised it.
+	// principal than the one who raised it. It is checked on the acting principal and on the subject identity, so a
+	// delegate acting for the originator is refused too.
 	ErrDisputeSegregationOfDuties = errors.New("the principal who raised the dispute may not review or resolve it")
+
+	// ErrDisputeTargetClosed means the obligation is already closed (satisfied, waived or superseded). A challenge
+	// is only taken against an ACTIVE, DUE, IN_PROGRESS or BREACHED occurrence; a controlled reopen or successor
+	// case is not supported by this service.
+	ErrDisputeTargetClosed = errors.New("the obligation is closed (satisfied, waived or superseded); a dispute can only be raised against an active, due, in-progress or breached obligation")
+
+	// ErrDisputeNeedsReconciliation means a legacy case is flagged for reviewer reconciliation and cannot be
+	// resolved or withdrawn until a reviewer has reconciled it.
+	ErrDisputeNeedsReconciliation = errors.New("the case is flagged for reviewer reconciliation; reconcile it first")
+
+	// ErrDisputeNotReconcilable means reconcile was called on a case that is not awaiting reconciliation.
+	ErrDisputeNotReconcilable = errors.New("the case is not awaiting reconciliation")
+
+	// ErrDisputeOverrideExists means the case already carries a deadline override.
+	ErrDisputeOverrideExists = errors.New("the case already carries a deadline override")
+
+	// ErrDisputeOverrideMismatch means the original_due_date the caller sent is not the obligation's current due date.
+	ErrDisputeOverrideMismatch = errors.New("original_due_date is not the obligation's current due date")
+
+	// ErrDisputeResolutionScope means the resolution scope lies outside the disputed scope.
+	ErrDisputeResolutionScope = errors.New("resolution_scope lies outside the disputed scope")
 )
+
+// DisputeBlocks is returned when an open case stops an ordinary command on its disputed scope. It matches
+// ErrDisputeOpen so callers that tested for that keep working.
+type DisputeBlocks struct {
+	Command string
+	Scope   DisputeScope
+	CaseID  string
+}
+
+func (e DisputeBlocks) Error() string {
+	return "an unresolved dispute case (" + e.CaseID + ", scope " + string(e.Scope) + ") blocks " + e.Command + " until it is resolved or withdrawn"
+}
+
+func (e DisputeBlocks) Is(target error) bool { return target == ErrDisputeOpen }
+
+// DisputeScope names what a case disputes. It decides which ordinary commands the open case blocks (Blocks).
+type DisputeScope string
+
+const (
+	ScopeObligation DisputeScope = "OBLIGATION"
+	ScopeBreach     DisputeScope = "BREACH"
+	ScopeFulfilment DisputeScope = "FULFILMENT"
+	ScopeDueDate    DisputeScope = "DUE_DATE"
+)
+
+func (s DisputeScope) Valid() bool {
+	switch s {
+	case ScopeObligation, ScopeBreach, ScopeFulfilment, ScopeDueDate:
+		return true
+	}
+	return false
+}
+
+// Ordinary commands an open case can block.
+const (
+	CmdComplete  = "Complete"
+	CmdWaive     = "Waive"
+	CmdSupersede = "Supersede"
+	CmdBreach    = "RecordBreach"
+)
+
+// Blocks reports whether an unresolved case on this scope denies the ordinary command. Waive, Supersede and the
+// final adverse breach adjudication are denied for every scope (each presupposes the disputed facts); Complete is
+// denied only when the fulfilment itself is in question (OBLIGATION or FULFILMENT). Evidence, notices, mitigation,
+// escalation, the due sweep and overdue reporting are never blocked.
+func (s DisputeScope) Blocks(command string) bool {
+	switch command {
+	case CmdSupersede, CmdWaive, CmdBreach:
+		return true
+	case CmdComplete:
+		return s == ScopeObligation || s == ScopeFulfilment
+	}
+	return false
+}
+
+// BlockedCommands lists what this scope denies.
+func (s DisputeScope) BlockedCommands() []string {
+	out := []string{}
+	for _, c := range []string{CmdComplete, CmdWaive, CmdSupersede, CmdBreach} {
+		if s.Blocks(c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// OutcomeCode is how a case was decided.
+type OutcomeCode string
+
+const (
+	OutcomeUpheld          OutcomeCode = "UPHELD"
+	OutcomeRejected        OutcomeCode = "REJECTED"
+	OutcomePartiallyUpheld OutcomeCode = "PARTIALLY_UPHELD"
+	OutcomeSettled         OutcomeCode = "SETTLED"
+	OutcomeWithdrawn       OutcomeCode = "WITHDRAWN"
+)
+
+func (o OutcomeCode) Valid() bool {
+	switch o {
+	case OutcomeUpheld, OutcomeRejected, OutcomePartiallyUpheld, OutcomeSettled, OutcomeWithdrawn:
+		return true
+	}
+	return false
+}
 
 type DisputeStatus string
 
@@ -41,6 +150,18 @@ const (
 // IsOpen reports whether the dispute still holds its obligation.
 func (s DisputeStatus) IsOpen() bool {
 	return s == DisputeRaised || s == DisputeUnderReview || s == DisputeEscalated
+}
+
+// CaseState is the directive's lifecycle name for a stored status: OPEN, IN_REVIEW, ESCALATED, RESOLVED, WITHDRAWN.
+// The stored names (RAISED, UNDER_REVIEW) are kept for existing clients.
+func (s DisputeStatus) CaseState() string {
+	switch s {
+	case DisputeRaised:
+		return "OPEN"
+	case DisputeUnderReview:
+		return "IN_REVIEW"
+	}
+	return string(s)
 }
 
 type Dispute struct {
@@ -68,6 +189,59 @@ type Dispute struct {
 	UpdatedAt            time.Time     `json:"updated_at"`
 	// RowVersion is the dispute's optimistic-concurrency token (1 on creation, +1 per change).
 	RowVersion int64 `json:"row_version"`
+
+	// CaseState is Status under the directive's names. Derived.
+	CaseState string `json:"case_state"`
+	// ObligationRevision is the obligation row_version the case was raised against; nil for cases that pre-date it.
+	ObligationRevision      *int64  `json:"obligation_revision,omitempty"`
+	ObligationStatusAtRaise *string `json:"obligation_status_at_raise,omitempty"`
+	// BreachSnapshot preserves the breach fact (breached_at, breached_by, breach_note, due_date) as it stood when a
+	// BREACHED occurrence was challenged. A case never changes the obligation's own breach fields.
+	BreachSnapshot    json.RawMessage `json:"breach_snapshot,omitempty"`
+	DisputedScope     DisputeScope    `json:"disputed_scope"`
+	OriginatorSubject *string         `json:"originator_subject,omitempty"`
+	ReviewerID        *string         `json:"reviewer_id,omitempty"`
+	ReviewerSubject   *string         `json:"reviewer_subject,omitempty"`
+	ResolvedSubject   *string         `json:"resolved_subject,omitempty"`
+	OutcomeCode       *OutcomeCode    `json:"outcome_code,omitempty"`
+	ResolutionScope   *DisputeScope   `json:"resolution_scope,omitempty"`
+	PolicyVersion     *string         `json:"policy_version,omitempty"`
+	// RemedyCommandRefs only REFERENCE separate remedy commands (own authorisation, evidence and revision).
+	// Resolving a case never applies a remedy.
+	RemedyCommandRefs []string          `json:"remedy_command_refs"`
+	DeadlineOverride  *DeadlineOverride `json:"deadline_override,omitempty"`
+
+	LegacyOrigin         bool       `json:"legacy_origin"`
+	ReconciliationStatus string     `json:"reconciliation_status"`
+	ReconciliationNote   *string    `json:"reconciliation_note,omitempty"`
+	ReconciledBy         *string    `json:"reconciled_by,omitempty"`
+	ReconciledAt         *time.Time `json:"reconciled_at,omitempty"`
+}
+
+// DeadlineOverride is the recorded, authorised exception to a due date. It lives on the case only: no deadline is
+// tolled or paused automatically and the obligation's due_date is not rewritten.
+type DeadlineOverride struct {
+	OriginalDueDate string    `json:"original_due_date"`
+	RevisedDueDate  string    `json:"revised_due_date"`
+	Authority       string    `json:"authority_reference"`
+	EvidenceRefs    []string  `json:"evidence_refs"`
+	By              string    `json:"overridden_by"`
+	At              time.Time `json:"overridden_at"`
+}
+
+// DisputeOverlay is how an open case shows on the obligation. DISPUTED is derived from it, never stored as a
+// terminal flag that could contradict the case.
+type DisputeOverlay struct {
+	CaseID                 string            `json:"case_id"`
+	CaseState              string            `json:"case_state"`
+	DisputedScope          DisputeScope      `json:"disputed_scope"`
+	RaisedAt               time.Time         `json:"raised_at"`
+	ObligationRevision     *int64            `json:"obligation_revision,omitempty"`
+	BreachChallengePending bool              `json:"breach_challenge_pending"`
+	ReconciliationStatus   string            `json:"reconciliation_status"`
+	DeadlineOverride       *DeadlineOverride `json:"deadline_override,omitempty"`
+	// BlockedCommands lists the ordinary commands this case currently denies.
+	BlockedCommands []string `json:"blocked_commands"`
 }
 
 // DisputeEvent is one append-only history row.
@@ -89,10 +263,12 @@ type DisputeDetail struct {
 }
 
 type RaiseDisputeRequest struct {
-	RaisedBy             string   `json:"raised_by,omitempty"`
-	Reason               string   `json:"reason"`
-	CounterpartyPosition string   `json:"counterparty_position,omitempty"`
-	EvidenceRefs         []string `json:"evidence_refs"`
+	// DisputedScope defaults to BREACH for a BREACHED obligation and OBLIGATION otherwise.
+	DisputedScope        DisputeScope `json:"disputed_scope,omitempty"`
+	RaisedBy             string       `json:"raised_by,omitempty"`
+	Reason               string       `json:"reason"`
+	CounterpartyPosition string       `json:"counterparty_position,omitempty"`
+	EvidenceRefs         []string     `json:"evidence_refs"`
 }
 
 type StartDisputeReviewRequest struct {
@@ -101,9 +277,37 @@ type StartDisputeReviewRequest struct {
 }
 
 type ResolveDisputeRequest struct {
-	ResolvedBy   string   `json:"resolved_by,omitempty"`
-	Resolution   string   `json:"resolution"`
-	EvidenceRefs []string `json:"evidence_refs"`
+	ResolvedBy string `json:"resolved_by,omitempty"`
+	// Resolution is the reason for the decision.
+	Resolution   string      `json:"resolution"`
+	OutcomeCode  OutcomeCode `json:"outcome_code"`
+	EvidenceRefs []string    `json:"evidence_refs"`
+	// PolicyVersion is the version of the dispute policy the decision was taken under.
+	PolicyVersion string `json:"policy_version"`
+	// ResolutionScope defaults to the case's disputed scope; it must lie within it.
+	ResolutionScope DisputeScope `json:"resolution_scope,omitempty"`
+	// RemedyCommandRefs optionally names remedy commands issued separately; they are recorded, never applied.
+	RemedyCommandRefs []string `json:"remedy_command_refs,omitempty"`
+}
+
+// DeadlineOverrideRequest records an authorised deadline exception on an open case.
+type DeadlineOverrideRequest struct {
+	OverriddenBy string `json:"overridden_by,omitempty"`
+	// OriginalDueDate is optional; when sent it must equal the obligation's current due date, which is what is stored.
+	OriginalDueDate    string   `json:"original_due_date,omitempty"`
+	RevisedDueDate     string   `json:"revised_due_date"`
+	AuthorityReference string   `json:"authority_reference"`
+	EvidenceRefs       []string `json:"evidence_refs"`
+}
+
+// ReconcileDisputeRequest is a reviewer's reconciliation of a legacy case. UnderlyingStatus is required when the
+// obligation still carries the legacy terminal DISPUTED status (the status before it was never recorded, so the
+// reviewer states it); it is one of ACTIVE, DUE, IN_PROGRESS, BREACHED.
+type ReconcileDisputeRequest struct {
+	ReconciledBy     string   `json:"reconciled_by,omitempty"`
+	UnderlyingStatus string   `json:"underlying_status,omitempty"`
+	Note             string   `json:"note"`
+	EvidenceRefs     []string `json:"evidence_refs"`
 }
 
 type EscalateDisputeRequest struct {
@@ -127,6 +331,10 @@ func cleanRefs(refs []string) []string {
 }
 
 func (r *RaiseDisputeRequest) Validate() error {
+	r.DisputedScope = DisputeScope(strings.ToUpper(strings.TrimSpace(string(r.DisputedScope))))
+	if r.DisputedScope != "" && !r.DisputedScope.Valid() {
+		return InvalidFact("disputed_scope must be one of OBLIGATION, BREACH, FULFILMENT, DUE_DATE")
+	}
 	r.Reason, r.CounterpartyPosition = strings.TrimSpace(r.Reason), strings.TrimSpace(r.CounterpartyPosition)
 	r.EvidenceRefs = cleanRefs(r.EvidenceRefs)
 	if r.Reason == "" {
@@ -139,10 +347,58 @@ func (r *RaiseDisputeRequest) Validate() error {
 }
 
 func (r *ResolveDisputeRequest) Validate() error {
-	r.Resolution = strings.TrimSpace(r.Resolution)
-	r.EvidenceRefs = cleanRefs(r.EvidenceRefs)
+	r.Resolution, r.PolicyVersion = strings.TrimSpace(r.Resolution), strings.TrimSpace(r.PolicyVersion)
+	r.EvidenceRefs, r.RemedyCommandRefs = cleanRefs(r.EvidenceRefs), cleanRefs(r.RemedyCommandRefs)
+	r.OutcomeCode = OutcomeCode(strings.ToUpper(strings.TrimSpace(string(r.OutcomeCode))))
+	r.ResolutionScope = DisputeScope(strings.ToUpper(strings.TrimSpace(string(r.ResolutionScope))))
 	if r.Resolution == "" {
-		return InvalidFact("resolution is required")
+		return InvalidFact("resolution (the reason) is required")
+	}
+	if !r.OutcomeCode.Valid() {
+		return InvalidFact("outcome_code must be one of UPHELD, REJECTED, PARTIALLY_UPHELD, SETTLED, WITHDRAWN")
+	}
+	if r.PolicyVersion == "" {
+		return InvalidFact("policy_version is required")
+	}
+	if r.ResolutionScope != "" && !r.ResolutionScope.Valid() {
+		return InvalidFact("resolution_scope must be one of OBLIGATION, BREACH, FULFILMENT, DUE_DATE")
+	}
+	if len(r.EvidenceRefs) == 0 {
+		return ErrEvidenceRequired
+	}
+	return nil
+}
+
+func (r *DeadlineOverrideRequest) Validate() error {
+	r.AuthorityReference, r.OriginalDueDate, r.RevisedDueDate = strings.TrimSpace(r.AuthorityReference), strings.TrimSpace(r.OriginalDueDate), strings.TrimSpace(r.RevisedDueDate)
+	r.EvidenceRefs = cleanRefs(r.EvidenceRefs)
+	if _, err := time.Parse(DateLayout, r.RevisedDueDate); err != nil {
+		return InvalidFact("revised_due_date is required as YYYY-MM-DD")
+	}
+	if r.OriginalDueDate != "" {
+		if _, err := time.Parse(DateLayout, r.OriginalDueDate); err != nil {
+			return InvalidFact("original_due_date must be YYYY-MM-DD")
+		}
+	}
+	if r.AuthorityReference == "" {
+		return InvalidFact("authority_reference is required")
+	}
+	if len(r.EvidenceRefs) == 0 {
+		return ErrEvidenceRequired
+	}
+	return nil
+}
+
+func (r *ReconcileDisputeRequest) Validate() error {
+	r.Note, r.UnderlyingStatus = strings.TrimSpace(r.Note), strings.ToUpper(strings.TrimSpace(r.UnderlyingStatus))
+	r.EvidenceRefs = cleanRefs(r.EvidenceRefs)
+	switch r.UnderlyingStatus {
+	case "", "ACTIVE", "DUE", "IN_PROGRESS", "BREACHED":
+	default:
+		return InvalidFact("underlying_status must be one of ACTIVE, DUE, IN_PROGRESS, BREACHED")
+	}
+	if r.Note == "" {
+		return InvalidFact("note is required")
 	}
 	if len(r.EvidenceRefs) == 0 {
 		return ErrEvidenceRequired

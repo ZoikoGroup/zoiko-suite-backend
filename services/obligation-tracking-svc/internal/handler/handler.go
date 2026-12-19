@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
@@ -15,6 +16,10 @@ import (
 	"zoiko.io/obligation-tracking-svc/internal/middleware"
 	"zoiko.io/obligation-tracking-svc/internal/store"
 )
+
+// headerOnBehalfOf optionally names the human subject a delegate acts for. Dispute independence is checked on it as
+// well as on X-Principal-Id, so a delegate of the originator cannot review or resolve the originator's case.
+const headerOnBehalfOf = "X-On-Behalf-Of"
 
 const (
 	actionObligationCreate     = "OBLIGATION_CREATE"
@@ -86,8 +91,22 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 		writeCoded(w, http.StatusForbidden, "withdraw_requires_raiser", err.Error())
 	case errors.Is(err, domain.ErrDisputeNotFound):
 		writeCoded(w, http.StatusNotFound, "dispute_not_found", err.Error())
+	case errors.As(err, new(domain.DisputeBlocks)):
+		writeCoded(w, http.StatusConflict, "dispute_blocks_command", err.Error())
 	case errors.Is(err, domain.ErrDisputeOpen):
 		writeCoded(w, http.StatusConflict, "dispute_open", err.Error())
+	case errors.Is(err, domain.ErrDisputeTargetClosed):
+		writeCoded(w, http.StatusConflict, "obligation_closed", err.Error())
+	case errors.Is(err, domain.ErrDisputeNeedsReconciliation):
+		writeCoded(w, http.StatusConflict, "dispute_needs_reconciliation", err.Error())
+	case errors.Is(err, domain.ErrDisputeNotReconcilable):
+		writeCoded(w, http.StatusConflict, "dispute_not_reconcilable", err.Error())
+	case errors.Is(err, domain.ErrDisputeOverrideExists):
+		writeCoded(w, http.StatusConflict, "deadline_override_exists", err.Error())
+	case errors.Is(err, domain.ErrDisputeOverrideMismatch):
+		writeCoded(w, http.StatusConflict, "original_due_date_mismatch", err.Error())
+	case errors.Is(err, domain.ErrDisputeResolutionScope):
+		writeCoded(w, http.StatusUnprocessableEntity, "resolution_scope_outside_dispute", err.Error())
 	case errors.Is(err, domain.ErrDisputeWrongStatus):
 		writeCoded(w, http.StatusConflict, "dispute_wrong_status", err.Error())
 	case errors.Is(err, domain.ErrTenantMissing):
@@ -623,7 +642,8 @@ func requireActor(w http.ResponseWriter, principalID, bodyActor string) bool {
 // auditCtx attaches the write attribution (principal + correlation id) that
 // the store stamps on the outbox event it writes in the same transaction.
 func auditCtx(r *http.Request, principalID string) context.Context {
-	return store.WithAudit(r.Context(), store.Audit{ActorID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID")})
+	return store.WithAudit(r.Context(), store.Audit{ActorID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID"),
+		SubjectID: strings.TrimSpace(r.Header.Get(headerOnBehalfOf))})
 }
 
 // writeCoded is writeError plus a stable machine-readable code.

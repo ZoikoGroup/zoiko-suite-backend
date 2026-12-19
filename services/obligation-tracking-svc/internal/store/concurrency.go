@@ -32,5 +32,9 @@ func checkVersion(ctx context.Context, o *domain.Obligation) error {
 
 // execUpdate runs an UPDATE of the obligations row and reads back the row_version the trigger assigned into o.
 func execUpdate(ctx context.Context, tx pgx.Tx, o *domain.Obligation, sql string, args ...any) error {
-	return tx.QueryRow(ctx, sql+" RETURNING row_version", args...).Scan(&o.RowVersion)
+	if err := tx.QueryRow(ctx, sql+" RETURNING row_version", args...).Scan(&o.RowVersion); err != nil {
+		return err
+	}
+	o.SettleOverlay()
+	return nil
 }

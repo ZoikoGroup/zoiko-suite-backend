@@ -86,7 +86,8 @@ type DueSchedule struct {
 	DueSoon    []Obligation `json:"due_soon"`
 	// Later counts open obligations due after the window; they are not listed.
 	Later int `json:"later"`
-	// HeldByDispute counts overdue obligations left out of Overdue because an open dispute holds them.
+	// HeldByDispute counts the overdue obligations that carry an open dispute case. They are still listed in Overdue, with
+	// their dispute_overlay badge; an open case never hides an overdue obligation.
 	HeldByDispute int `json:"held_by_dispute"`
 }
 

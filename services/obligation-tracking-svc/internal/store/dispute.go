@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,14 +14,16 @@ import (
 	"zoiko.io/obligation-tracking-svc/internal/domain"
 )
 
-// DisputeStore is the persistence of the dispute resolution path (migration 000007). It is separate from Store and
-// ExtStore so the existing handlers and their doubles are untouched.
+// DisputeStore is the persistence of the dispute case aggregate (migrations 000007 and 000008). It is separate from
+// Store and ExtStore so the existing handlers and their doubles are untouched.
 type DisputeStore interface {
 	RaiseDispute(ctx context.Context, obligationID string, req domain.RaiseDisputeRequest) (*domain.Dispute, error)
 	StartDisputeReview(ctx context.Context, disputeID string, req domain.StartDisputeReviewRequest) (*domain.Dispute, error)
 	EscalateDispute(ctx context.Context, disputeID string, req domain.EscalateDisputeRequest) (*domain.Dispute, error)
 	ResolveDispute(ctx context.Context, disputeID string, req domain.ResolveDisputeRequest) (*domain.Dispute, error)
 	WithdrawDispute(ctx context.Context, disputeID string, req domain.WithdrawDisputeRequest) (*domain.Dispute, error)
+	RecordDeadlineOverride(ctx context.Context, disputeID string, req domain.DeadlineOverrideRequest) (*domain.Dispute, error)
+	ReconcileDispute(ctx context.Context, disputeID string, req domain.ReconcileDisputeRequest) (*domain.Dispute, error)
 	GetDispute(ctx context.Context, disputeID string) (*domain.DisputeDetail, error)
 	ListDisputes(ctx context.Context, obligationID string) ([]domain.Dispute, error)
 }
@@ -28,6 +31,7 @@ type DisputeStore interface {
 var _ DisputeStore = (*PgStore)(nil)
 
 type expectedDisputeVersionKey struct{}
+type expectedObligationVersionKey struct{}
 
 // WithExpectedDisputeVersion makes the next dispute command check, under the dispute's row lock, that the dispute's
 // row_version is v before changing anything; a mismatch fails with domain.VersionConflict.
@@ -35,17 +39,46 @@ func WithExpectedDisputeVersion(ctx context.Context, v int64) context.Context {
 	return context.WithValue(ctx, expectedDisputeVersionKey{}, v)
 }
 
+// WithExpectedObligationVersion makes the next dispute command also check the obligation's row_version (the other
+// aggregate it touches), under the obligation's row lock.
+func WithExpectedObligationVersion(ctx context.Context, v int64) context.Context {
+	return context.WithValue(ctx, expectedObligationVersionKey{}, v)
+}
+
 const disputeColumns = `dispute_id, tenant_id, obligation_id, legal_entity_id, status, reason, counterparty_position, evidence_refs,
 	raised_by, raised_at, review_started_by, review_started_at, escalated_by, escalated_at, escalation_reason,
-	resolved_by, resolved_at, resolution, withdrawn_by, withdrawn_at, withdrawal_reason, updated_at, row_version`
+	resolved_by, resolved_at, resolution, withdrawn_by, withdrawn_at, withdrawal_reason, updated_at, row_version,
+	obligation_revision, obligation_status_at_raise, breach_snapshot, disputed_scope, originator_subject, reviewer_id, reviewer_subject,
+	resolved_subject, outcome_code, resolution_scope, policy_version, remedy_command_refs,
+	TO_CHAR(override_original_due_date,'YYYY-MM-DD'), TO_CHAR(override_revised_due_date,'YYYY-MM-DD'), override_authority,
+	override_evidence_refs, override_by, override_at,
+	legacy_origin, reconciliation_status, reconciliation_note, reconciled_by, reconciled_at`
+
+func overrideFrom(orig, revised, authority *string, evidence []byte, by *string, at *time.Time) *domain.DeadlineOverride {
+	if at == nil || orig == nil || revised == nil || authority == nil || by == nil {
+		return nil
+	}
+	o := &domain.DeadlineOverride{OriginalDueDate: *orig, RevisedDueDate: *revised, Authority: *authority, By: *by, At: *at, EvidenceRefs: []string{}}
+	if len(evidence) > 0 {
+		_ = json.Unmarshal(evidence, &o.EvidenceRefs)
+	}
+	return o
+}
 
 func scanDispute(row pgx.Row) (*domain.Dispute, error) {
 	var d domain.Dispute
-	var status string
-	var refs []byte
+	var status, scope string
+	var outcome, resScope *string
+	var refs, remedy, ovEvidence []byte
+	var ovOrig, ovRevised, ovAuthority, ovBy *string
+	var ovAt *time.Time
 	err := row.Scan(&d.DisputeID, &d.TenantID, &d.ObligationID, &d.LegalEntityID, &status, &d.Reason, &d.CounterpartyPosition, &refs,
 		&d.RaisedBy, &d.RaisedAt, &d.ReviewStartedBy, &d.ReviewStartedAt, &d.EscalatedBy, &d.EscalatedAt, &d.EscalationReason,
-		&d.ResolvedBy, &d.ResolvedAt, &d.Resolution, &d.WithdrawnBy, &d.WithdrawnAt, &d.WithdrawalReason, &d.UpdatedAt, &d.RowVersion)
+		&d.ResolvedBy, &d.ResolvedAt, &d.Resolution, &d.WithdrawnBy, &d.WithdrawnAt, &d.WithdrawalReason, &d.UpdatedAt, &d.RowVersion,
+		&d.ObligationRevision, &d.ObligationStatusAtRaise, &d.BreachSnapshot, &scope, &d.OriginatorSubject, &d.ReviewerID, &d.ReviewerSubject,
+		&d.ResolvedSubject, &outcome, &resScope, &d.PolicyVersion, &remedy,
+		&ovOrig, &ovRevised, &ovAuthority, &ovEvidence, &ovBy, &ovAt,
+		&d.LegacyOrigin, &d.ReconciliationStatus, &d.ReconciliationNote, &d.ReconciledBy, &d.ReconciledAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrDisputeNotFound
@@ -53,19 +86,82 @@ func scanDispute(row pgx.Row) (*domain.Dispute, error) {
 		return nil, err
 	}
 	d.Status = domain.DisputeStatus(status)
-	d.EvidenceRefs = []string{}
+	d.CaseState = d.Status.CaseState()
+	d.DisputedScope = domain.DisputeScope(scope)
+	if outcome != nil {
+		oc := domain.OutcomeCode(*outcome)
+		d.OutcomeCode = &oc
+	}
+	if resScope != nil {
+		rs := domain.DisputeScope(*resScope)
+		d.ResolutionScope = &rs
+	}
+	d.EvidenceRefs, d.RemedyCommandRefs = []string{}, []string{}
 	if len(refs) > 0 {
 		_ = json.Unmarshal(refs, &d.EvidenceRefs)
 	}
+	if len(remedy) > 0 {
+		_ = json.Unmarshal(remedy, &d.RemedyCommandRefs)
+	}
+	d.DeadlineOverride = overrideFrom(ovOrig, ovRevised, ovAuthority, ovEvidence, ovBy, ovAt)
 	return &d, nil
 }
 
-// hasOpenDispute reports whether an open dispute holds the obligation. Callers hold the obligation lock.
+// hasOpenDispute reports whether an open dispute exists on the obligation. Callers hold the obligation lock.
 func hasOpenDispute(ctx context.Context, tx pgx.Tx, tenantID, obligationID string) (bool, error) {
 	var held bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM obligation_disputes WHERE tenant_id=$1 AND obligation_id=$2
 		AND status IN ('RAISED','UNDER_REVIEW','ESCALATED'))`, tenantID, obligationID).Scan(&held)
 	return held, err
+}
+
+// attachOverlays loads the open case of each obligation (at most one: uq_obl_dispute_one_open) into its
+// DisputeOverlay and settles EffectiveStatus. An obligation with no open case gets a nil overlay.
+func attachOverlays(ctx context.Context, tx pgx.Tx, tenantID string, objs ...*domain.Obligation) error {
+	if len(objs) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(objs))
+	by := map[string][]*domain.Obligation{}
+	for _, o := range objs {
+		o.DisputeOverlay = nil
+		ids = append(ids, o.ObligationID)
+		by[o.ObligationID] = append(by[o.ObligationID], o)
+	}
+	rows, err := tx.Query(ctx, `SELECT obligation_id, dispute_id, status, disputed_scope, raised_at, obligation_revision,
+		(breach_snapshot IS NOT NULL), reconciliation_status,
+		TO_CHAR(override_original_due_date,'YYYY-MM-DD'), TO_CHAR(override_revised_due_date,'YYYY-MM-DD'), override_authority,
+		override_evidence_refs, override_by, override_at
+		FROM obligation_disputes WHERE tenant_id=$1 AND obligation_id = ANY($2) AND status IN ('RAISED','UNDER_REVIEW','ESCALATED')`, tenantID, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var obID, status, scope string
+		var ov domain.DisputeOverlay
+		var ovOrig, ovRevised, ovAuthority, ovBy *string
+		var ovEvidence []byte
+		var ovAt *time.Time
+		if err := rows.Scan(&obID, &ov.CaseID, &status, &scope, &ov.RaisedAt, &ov.ObligationRevision, &ov.BreachChallengePending,
+			&ov.ReconciliationStatus, &ovOrig, &ovRevised, &ovAuthority, &ovEvidence, &ovBy, &ovAt); err != nil {
+			return err
+		}
+		ov.CaseState, ov.DisputedScope = domain.DisputeStatus(status).CaseState(), domain.DisputeScope(scope)
+		ov.BlockedCommands = ov.DisputedScope.BlockedCommands()
+		ov.DeadlineOverride = overrideFrom(ovOrig, ovRevised, ovAuthority, ovEvidence, ovBy, ovAt)
+		for _, o := range by[obID] {
+			c := ov
+			o.DisputeOverlay = &c
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, o := range objs {
+		o.SettleOverlay()
+	}
+	return nil
 }
 
 func (s *PgStore) lockDispute(ctx context.Context, tx pgx.Tx, id, tenantID string) (*domain.Dispute, error) {
@@ -110,10 +206,162 @@ func insertDisputeEvidence(ctx context.Context, tx pgx.Tx, d *domain.Dispute, re
 	return nil
 }
 
+// sameParty reports whether the acting principal or subject is the originator, by actor id or by subject identity,
+// so a delegate acting for the originator counts as the same person.
+func sameParty(d *domain.Dispute, a Audit) bool {
+	orig := []string{d.RaisedBy}
+	if d.OriginatorSubject != nil {
+		orig = append(orig, *d.OriginatorSubject)
+	}
+	for _, o := range orig {
+		for _, x := range []string{a.ActorID, a.Subject()} {
+			if o != "" && strings.EqualFold(strings.TrimSpace(o), strings.TrimSpace(x)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// raiseDispute is the one canonical way a case is opened; the legacy Dispute command and POST .../disputes both
+// run through it. It returns the case and the obligation as left by the transaction.
+func (s *PgStore) raiseDispute(ctx context.Context, obligationID string, req domain.RaiseDisputeRequest, legacy *domain.DisputeObligationRequest) (*domain.Dispute, *domain.Obligation, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tenantID, err := s.setRLS(ctx, tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	a, ok := AuditFrom(ctx)
+	if !ok {
+		return nil, nil, ErrAuditMissing
+	}
+	// The obligation lock serialises this with every ordinary command and with another case being raised; the
+	// obligation's expected_version (if sent) is checked on the locked row.
+	o, err := s.lockObligation(ctx, tx, obligationID, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if o.DisputeOverlay != nil {
+		return nil, nil, domain.ErrDisputeOpen
+	}
+	switch o.Status {
+	case domain.ObligationStatusActive, domain.ObligationStatusDue, domain.ObligationStatusInProgress, domain.ObligationStatusBreached:
+	case domain.ObligationStatusSatisfied, domain.ObligationStatusWaived, domain.ObligationStatusSuperseded:
+		return nil, nil, domain.ErrDisputeTargetClosed
+	default:
+		return nil, nil, domain.ErrWrongStatus
+	}
+	scope := req.DisputedScope
+	if scope == "" {
+		scope = domain.ScopeObligation
+		if o.Status == domain.ObligationStatusBreached {
+			scope = domain.ScopeBreach
+		}
+	}
+	revision, statusAtRaise := o.RowVersion, string(o.Status)
+	var snapshot []byte
+	if o.Status == domain.ObligationStatusBreached {
+		// Preserve the original breach fact and its observation date: the case never rewrites them.
+		snapshot, _ = json.Marshal(map[string]any{"breached_at": o.BreachedAt, "breached_by": o.BreachedBy, "breach_note": o.BreachNote, "due_date": o.DueDate})
+	}
+	now := time.Now().UTC()
+	subject := a.Subject()
+	d := &domain.Dispute{DisputeID: "dsp-" + uuid.NewString(), TenantID: tenantID, ObligationID: obligationID, LegalEntityID: o.LegalEntityID,
+		Status: domain.DisputeRaised, CaseState: domain.DisputeRaised.CaseState(), Reason: req.Reason, CounterpartyPosition: req.CounterpartyPosition,
+		EvidenceRefs: req.EvidenceRefs, RaisedBy: a.ActorID, RaisedAt: now, UpdatedAt: now, RowVersion: 1,
+		ObligationRevision: &revision, ObligationStatusAtRaise: &statusAtRaise, BreachSnapshot: snapshot, DisputedScope: scope,
+		OriginatorSubject: &subject, RemedyCommandRefs: []string{}, ReconciliationStatus: "NONE"}
+	if _, err := tx.Exec(ctx, `INSERT INTO obligation_disputes
+		(dispute_id, tenant_id, obligation_id, legal_entity_id, status, reason, counterparty_position, evidence_refs, raised_by, raised_at, updated_at,
+		 obligation_revision, obligation_status_at_raise, breach_snapshot, disputed_scope, originator_subject)
+		VALUES ($1,$2,$3,$4,'RAISED',$5,$6,$7,$8,$9,$9,$10,$11,$12,$13,$14)`,
+		d.DisputeID, tenantID, obligationID, d.LegalEntityID, d.Reason, d.CounterpartyPosition, refsJSON(d.EvidenceRefs), a.ActorID, now,
+		revision, statusAtRaise, snapshot, string(scope), subject); err != nil {
+		return nil, nil, fmt.Errorf("insert dispute: %w", err)
+	}
+	if err := insertDisputeEvidence(ctx, tx, d, d.EvidenceRefs, "dispute "+d.DisputeID+" raised", a.ActorID); err != nil {
+		return nil, nil, err
+	}
+	if err := appendDisputeEvent(ctx, tx, d, "", domain.DisputeRaised, a.ActorID, d.Reason, d.EvidenceRefs); err != nil {
+		return nil, nil, err
+	}
+	// The obligation's own state is not changed; the update only moves its row_version so a stale reader is refused
+	// (and, for the legacy command, records the legacy disputed_* facts it always recorded).
+	if legacy != nil {
+		err = execUpdate(ctx, tx, o, `UPDATE obligations SET disputed_by=$1, disputed_at=$2, dispute_reason=$3, updated_at=$2
+			WHERE obligation_id=$4 AND tenant_id=$5`, a.ActorID, now, legacy.DisputeReason, obligationID, tenantID)
+		o.DisputedBy, o.DisputedAt, o.DisputeReason = &a.ActorID, &now, &legacy.DisputeReason
+	} else {
+		err = execUpdate(ctx, tx, o, `UPDATE obligations SET updated_at=$1 WHERE obligation_id=$2 AND tenant_id=$3`, now, obligationID, tenantID)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := attachOverlays(ctx, tx, tenantID, o); err != nil {
+		return nil, nil, err
+	}
+	if err := s.emit(ctx, tx, tenantID, "obligation.dispute_raised", obligationID, d.LegalEntityID, d); err != nil {
+		return nil, nil, err
+	}
+	if legacy != nil {
+		if err := s.emit(ctx, tx, tenantID, "obligation.disputed", obligationID, o.LegalEntityID, o); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, err
+	}
+	return d, o, nil
+}
+
 func (s *PgStore) RaiseDispute(ctx context.Context, obligationID string, req domain.RaiseDisputeRequest) (*domain.Dispute, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
+	d, _, err := s.raiseDispute(ctx, obligationID, req, nil)
+	return d, err
+}
+
+// Dispute is the legacy "mark DISPUTED" command. It opens a case through raiseDispute (evidence optional here, as it
+// always was) and returns the obligation with the dispute overlay; the underlying status is not rewritten.
+func (s *PgStore) Dispute(ctx context.Context, id string, req *domain.DisputeObligationRequest) (*domain.Obligation, error) {
+	r := domain.RaiseDisputeRequest{DisputedScope: domain.DisputeScope(strings.ToUpper(strings.TrimSpace(string(req.DisputedScope)))),
+		Reason: strings.TrimSpace(req.DisputeReason), EvidenceRefs: []string{}}
+	for _, e := range req.EvidenceRefs {
+		if e = strings.TrimSpace(e); e != "" {
+			r.EvidenceRefs = append(r.EvidenceRefs, e)
+		}
+	}
+	if r.DisputedScope != "" && !r.DisputedScope.Valid() {
+		return nil, domain.InvalidFact("disputed_scope must be one of OBLIGATION, BREACH, FULFILMENT, DUE_DATE")
+	}
+	if r.Reason == "" {
+		return nil, domain.InvalidFact("dispute_reason is required")
+	}
+	_, o, err := s.raiseDispute(ctx, id, r, req)
+	return o, err
+}
+
+// disputeCmd is the shared shape of the dispute commands that act on an existing case: lock the obligation (so the
+// case serialises with every ordinary command), lock the case, check both expected versions, check the case is in
+// one of from, run check and apply, then append history, emit the event and commit, all in one transaction.
+type disputeCmd struct {
+	from      []domain.DisputeStatus
+	to        domain.DisputeStatus // empty: the status does not change
+	eventType string
+	note      string
+	refs      []string
+	// touch moves the obligation's row_version (case closed). apply may update the obligation itself instead.
+	touch bool
+	check func(d *domain.Dispute, o *domain.Obligation, a Audit) error
+	apply func(tx pgx.Tx, d *domain.Dispute, o *domain.Obligation, a Audit, now time.Time) error
+}
+
+func (s *PgStore) transition(ctx context.Context, disputeID string, c disputeCmd) (*domain.Dispute, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -123,160 +371,263 @@ func (s *PgStore) RaiseDispute(ctx context.Context, obligationID string, req dom
 	if err != nil {
 		return nil, err
 	}
-	actor, err := actorOf(ctx)
-	if err != nil {
+	a, ok := AuditFrom(ctx)
+	if !ok {
+		return nil, ErrAuditMissing
+	}
+	var obligationID string
+	if err := tx.QueryRow(ctx, `SELECT obligation_id FROM obligation_disputes WHERE dispute_id=$1 AND tenant_id=$2`, disputeID, tenantID).Scan(&obligationID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, domain.ErrDisputeNotFound
+		}
 		return nil, err
 	}
-	// The obligation lock serialises this with RecordBreach and with another dispute being raised.
+	// Lock order is always obligation, then case.
 	o, err := s.lockObligation(ctx, tx, obligationID, tenantID)
 	if err != nil {
 		return nil, err
 	}
-	switch o.Status {
-	case domain.ObligationStatusActive, domain.ObligationStatusDue, domain.ObligationStatusInProgress:
-	default:
-		return nil, domain.ErrWrongStatus
-	}
-	if held, err := hasOpenDispute(ctx, tx, tenantID, obligationID); err != nil {
-		return nil, err
-	} else if held {
-		return nil, domain.ErrDisputeOpen
-	}
-	now := time.Now().UTC()
-	d := &domain.Dispute{DisputeID: "dsp-" + uuid.NewString(), TenantID: tenantID, ObligationID: obligationID, LegalEntityID: o.LegalEntityID,
-		Status: domain.DisputeRaised, Reason: req.Reason, CounterpartyPosition: req.CounterpartyPosition, EvidenceRefs: req.EvidenceRefs,
-		RaisedBy: actor, RaisedAt: now, UpdatedAt: now, RowVersion: 1}
-	if _, err := tx.Exec(ctx, `INSERT INTO obligation_disputes
-		(dispute_id, tenant_id, obligation_id, legal_entity_id, status, reason, counterparty_position, evidence_refs, raised_by, raised_at, updated_at)
-		VALUES ($1,$2,$3,$4,'RAISED',$5,$6,$7,$8,$9,$9)`,
-		d.DisputeID, tenantID, obligationID, d.LegalEntityID, d.Reason, d.CounterpartyPosition, refsJSON(d.EvidenceRefs), actor, now); err != nil {
-		return nil, fmt.Errorf("insert dispute: %w", err)
-	}
-	if err := insertDisputeEvidence(ctx, tx, d, d.EvidenceRefs, "dispute "+d.DisputeID+" raised", actor); err != nil {
-		return nil, err
-	}
-	if err := appendDisputeEvent(ctx, tx, d, "", domain.DisputeRaised, actor, d.Reason, d.EvidenceRefs); err != nil {
-		return nil, err
-	}
-	if err := s.emit(ctx, tx, tenantID, "obligation.dispute_raised", obligationID, d.LegalEntityID, d); err != nil {
-		return nil, err
-	}
-	return d, tx.Commit(ctx)
-}
-
-// transition is the shared shape of the four dispute commands: lock the dispute, check it is in one of from, apply
-// the change, append the history row and emit the event.
-func (s *PgStore) transition(ctx context.Context, disputeID string, from []domain.DisputeStatus, to domain.DisputeStatus, eventType, note string, refs []string,
-	check func(d *domain.Dispute, actor string) error, apply func(d *domain.Dispute, actor string, now time.Time) error) (*domain.Dispute, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	tenantID, err := s.setRLS(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	actor, err := actorOf(ctx)
-	if err != nil {
-		return nil, err
+	if exp, ok := ctx.Value(expectedObligationVersionKey{}).(int64); ok && exp != o.RowVersion {
+		return nil, domain.VersionConflict{Current: o.RowVersion}
 	}
 	d, err := s.lockDispute(ctx, tx, disputeID, tenantID)
 	if err != nil {
 		return nil, err
 	}
-	ok := false
-	for _, f := range from {
-		ok = ok || d.Status == f
+	allowed := false
+	for _, f := range c.from {
+		allowed = allowed || d.Status == f
 	}
-	if !ok {
+	if !allowed {
 		return nil, domain.ErrDisputeWrongStatus
 	}
-	if err := check(d, actor); err != nil {
-		return nil, err
-	}
-	prev := d.Status
-	now := time.Now().UTC()
-	d.Status, d.UpdatedAt = to, now
-	if err := apply(d, actor, now); err != nil {
-		return nil, err
-	}
-	if err := tx.QueryRow(ctx, `UPDATE obligation_disputes SET status=$1, review_started_by=$2, review_started_at=$3, escalated_by=$4, escalated_at=$5,
-		escalation_reason=$6, resolved_by=$7, resolved_at=$8, resolution=$9, withdrawn_by=$10, withdrawn_at=$11, withdrawal_reason=$12, updated_at=$13
-		WHERE dispute_id=$14 AND tenant_id=$15 RETURNING row_version`,
-		string(d.Status), d.ReviewStartedBy, d.ReviewStartedAt, d.EscalatedBy, d.EscalatedAt, d.EscalationReason,
-		d.ResolvedBy, d.ResolvedAt, d.Resolution, d.WithdrawnBy, d.WithdrawnAt, d.WithdrawalReason, d.UpdatedAt, disputeID, tenantID).Scan(&d.RowVersion); err != nil {
-		return nil, fmt.Errorf("update dispute: %w", err)
-	}
-	if len(refs) > 0 {
-		if err := insertDisputeEvidence(ctx, tx, d, refs, "dispute "+d.DisputeID+" "+string(to), actor); err != nil {
+	if c.check != nil {
+		if err := c.check(d, o, a); err != nil {
 			return nil, err
 		}
 	}
-	if err := appendDisputeEvent(ctx, tx, d, prev, to, actor, note, refs); err != nil {
+	prev := d.Status
+	now := time.Now().UTC()
+	if c.to != "" {
+		d.Status = c.to
+	}
+	d.UpdatedAt = now
+	if err := c.apply(tx, d, o, a, now); err != nil {
 		return nil, err
 	}
-	if err := s.emit(ctx, tx, tenantID, eventType, d.ObligationID, d.LegalEntityID, d); err != nil {
+	d.CaseState = d.Status.CaseState()
+	var ovOrig, ovRevised, ovAuthority, ovBy, ovEvidence, ovAt any
+	if d.DeadlineOverride != nil {
+		ovOrig, ovRevised, ovAuthority, ovBy, ovAt = d.DeadlineOverride.OriginalDueDate, d.DeadlineOverride.RevisedDueDate, d.DeadlineOverride.Authority, d.DeadlineOverride.By, d.DeadlineOverride.At
+		ovEvidence = refsJSON(d.DeadlineOverride.EvidenceRefs)
+	}
+	var outcome, resScope any
+	if d.OutcomeCode != nil {
+		outcome = string(*d.OutcomeCode)
+	}
+	if d.ResolutionScope != nil {
+		resScope = string(*d.ResolutionScope)
+	}
+	if err := tx.QueryRow(ctx, `UPDATE obligation_disputes SET status=$1, review_started_by=$2, review_started_at=$3, escalated_by=$4, escalated_at=$5,
+		escalation_reason=$6, resolved_by=$7, resolved_at=$8, resolution=$9, withdrawn_by=$10, withdrawn_at=$11, withdrawal_reason=$12, updated_at=$13,
+		reviewer_id=$14, reviewer_subject=$15, resolved_subject=$16, outcome_code=$17, resolution_scope=$18, policy_version=$19, remedy_command_refs=$20,
+		override_original_due_date=$21::date, override_revised_due_date=$22::date, override_authority=$23, override_evidence_refs=$24, override_by=$25, override_at=$26,
+		reconciliation_status=$27, reconciliation_note=$28, reconciled_by=$29, reconciled_at=$30
+		WHERE dispute_id=$31 AND tenant_id=$32 RETURNING row_version`,
+		string(d.Status), d.ReviewStartedBy, d.ReviewStartedAt, d.EscalatedBy, d.EscalatedAt, d.EscalationReason,
+		d.ResolvedBy, d.ResolvedAt, d.Resolution, d.WithdrawnBy, d.WithdrawnAt, d.WithdrawalReason, d.UpdatedAt,
+		d.ReviewerID, d.ReviewerSubject, d.ResolvedSubject, outcome, resScope, d.PolicyVersion, refsJSON(d.RemedyCommandRefs),
+		ovOrig, ovRevised, ovAuthority, ovEvidence, ovBy, ovAt,
+		d.ReconciliationStatus, d.ReconciliationNote, d.ReconciledBy, d.ReconciledAt, disputeID, tenantID).Scan(&d.RowVersion); err != nil {
+		return nil, fmt.Errorf("update dispute: %w", err)
+	}
+	if c.touch {
+		if err := execUpdate(ctx, tx, o, `UPDATE obligations SET updated_at=$1 WHERE obligation_id=$2 AND tenant_id=$3`, now, obligationID, tenantID); err != nil {
+			return nil, err
+		}
+	}
+	if len(c.refs) > 0 {
+		if err := insertDisputeEvidence(ctx, tx, d, c.refs, "dispute "+d.DisputeID+" "+string(d.Status), a.ActorID); err != nil {
+			return nil, err
+		}
+	}
+	if err := appendDisputeEvent(ctx, tx, d, prev, d.Status, a.ActorID, c.note, c.refs); err != nil {
+		return nil, err
+	}
+	if err := s.emit(ctx, tx, tenantID, c.eventType, d.ObligationID, d.LegalEntityID, d); err != nil {
 		return nil, err
 	}
 	return d, tx.Commit(ctx)
 }
 
-func noCheck(*domain.Dispute, string) error { return nil }
-
-// notRaiser is the maker-checker rule: the deciding principal is not the one who raised the dispute.
-func notRaiser(d *domain.Dispute, actor string) error {
-	if d.RaisedBy == actor {
+// independent is the maker-checker rule on actor and subject identity.
+func independent(d *domain.Dispute, _ *domain.Obligation, a Audit) error {
+	if sameParty(d, a) {
 		return domain.ErrDisputeSegregationOfDuties
 	}
 	return nil
 }
 
+func notReconcilable(d *domain.Dispute) error {
+	if d.ReconciliationStatus == "NEEDS_RECONCILIATION" {
+		return domain.ErrDisputeNeedsReconciliation
+	}
+	return nil
+}
+
+var openCaseStatuses = []domain.DisputeStatus{domain.DisputeRaised, domain.DisputeUnderReview, domain.DisputeEscalated}
+
 func (s *PgStore) StartDisputeReview(ctx context.Context, id string, req domain.StartDisputeReviewRequest) (*domain.Dispute, error) {
-	return s.transition(ctx, id, []domain.DisputeStatus{domain.DisputeRaised}, domain.DisputeUnderReview, "obligation.dispute_review_started", req.Note, nil,
-		notRaiser, func(d *domain.Dispute, actor string, now time.Time) error {
-			d.ReviewStartedBy, d.ReviewStartedAt = &actor, &now
+	return s.transition(ctx, id, disputeCmd{from: []domain.DisputeStatus{domain.DisputeRaised}, to: domain.DisputeUnderReview,
+		eventType: "obligation.dispute_review_started", note: req.Note, check: independent,
+		apply: func(_ pgx.Tx, d *domain.Dispute, _ *domain.Obligation, a Audit, now time.Time) error {
+			sub := a.Subject()
+			d.ReviewStartedBy, d.ReviewStartedAt, d.ReviewerID, d.ReviewerSubject = &a.ActorID, &now, &a.ActorID, &sub
 			return nil
-		})
+		}})
 }
 
 func (s *PgStore) EscalateDispute(ctx context.Context, id string, req domain.EscalateDisputeRequest) (*domain.Dispute, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
-	return s.transition(ctx, id, []domain.DisputeStatus{domain.DisputeRaised, domain.DisputeUnderReview}, domain.DisputeEscalated, "obligation.dispute_escalated",
-		req.EscalationReason, nil, noCheck, func(d *domain.Dispute, actor string, now time.Time) error {
-			d.EscalatedBy, d.EscalatedAt, d.EscalationReason = &actor, &now, &req.EscalationReason
+	return s.transition(ctx, id, disputeCmd{from: []domain.DisputeStatus{domain.DisputeRaised, domain.DisputeUnderReview}, to: domain.DisputeEscalated,
+		eventType: "obligation.dispute_escalated", note: req.EscalationReason,
+		apply: func(_ pgx.Tx, d *domain.Dispute, _ *domain.Obligation, a Audit, now time.Time) error {
+			d.EscalatedBy, d.EscalatedAt, d.EscalationReason = &a.ActorID, &now, &req.EscalationReason
 			return nil
-		})
+		}})
 }
 
 func (s *PgStore) ResolveDispute(ctx context.Context, id string, req domain.ResolveDisputeRequest) (*domain.Dispute, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
-	return s.transition(ctx, id, []domain.DisputeStatus{domain.DisputeUnderReview, domain.DisputeEscalated}, domain.DisputeResolved, "obligation.dispute_resolved",
-		req.Resolution, req.EvidenceRefs, notRaiser, func(d *domain.Dispute, actor string, now time.Time) error {
-			d.ResolvedBy, d.ResolvedAt, d.Resolution = &actor, &now, &req.Resolution
+	return s.transition(ctx, id, disputeCmd{from: []domain.DisputeStatus{domain.DisputeUnderReview, domain.DisputeEscalated}, to: domain.DisputeResolved,
+		eventType: "obligation.dispute_resolved", note: req.Resolution, refs: req.EvidenceRefs, touch: true,
+		check: func(d *domain.Dispute, o *domain.Obligation, a Audit) error {
+			if err := independent(d, o, a); err != nil {
+				return err
+			}
+			if err := notReconcilable(d); err != nil {
+				return err
+			}
+			if d.DisputedScope != domain.ScopeObligation && req.ResolutionScope != "" && req.ResolutionScope != d.DisputedScope {
+				return domain.ErrDisputeResolutionScope
+			}
 			return nil
-		})
+		},
+		apply: func(_ pgx.Tx, d *domain.Dispute, _ *domain.Obligation, a Audit, now time.Time) error {
+			// Only the case changes. No completion, waiver, breach correction or due-date change is applied; a remedy is
+			// a separate authorised command whose reference may be recorded here.
+			sub := a.Subject()
+			scope := req.ResolutionScope
+			if scope == "" {
+				scope = d.DisputedScope
+			}
+			oc := req.OutcomeCode
+			d.ResolvedBy, d.ResolvedAt, d.Resolution, d.ResolvedSubject = &a.ActorID, &now, &req.Resolution, &sub
+			d.OutcomeCode, d.ResolutionScope, d.PolicyVersion = &oc, &scope, &req.PolicyVersion
+			d.RemedyCommandRefs = req.RemedyCommandRefs
+			if d.ReviewerID == nil {
+				d.ReviewerID, d.ReviewerSubject = &a.ActorID, &sub
+			}
+			return nil
+		}})
 }
 
 func (s *PgStore) WithdrawDispute(ctx context.Context, id string, req domain.WithdrawDisputeRequest) (*domain.Dispute, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
-	return s.transition(ctx, id, []domain.DisputeStatus{domain.DisputeRaised, domain.DisputeUnderReview, domain.DisputeEscalated}, domain.DisputeWithdrawn,
-		"obligation.dispute_withdrawn", req.WithdrawalReason, nil,
-		func(d *domain.Dispute, actor string) error {
-			if d.RaisedBy != actor {
+	// Withdrawal closes the case only; the obligation, its facts and its due date are untouched.
+	return s.transition(ctx, id, disputeCmd{from: openCaseStatuses, to: domain.DisputeWithdrawn,
+		eventType: "obligation.dispute_withdrawn", note: req.WithdrawalReason, touch: true,
+		check: func(d *domain.Dispute, _ *domain.Obligation, a Audit) error {
+			if !sameParty(d, a) {
 				return domain.ErrDisputeWithdrawOnlyRaiser
 			}
+			return notReconcilable(d)
+		},
+		apply: func(_ pgx.Tx, d *domain.Dispute, _ *domain.Obligation, a Audit, now time.Time) error {
+			wo := domain.OutcomeWithdrawn
+			d.WithdrawnBy, d.WithdrawnAt, d.WithdrawalReason, d.OutcomeCode = &a.ActorID, &now, &req.WithdrawalReason, &wo
 			return nil
-		}, func(d *domain.Dispute, actor string, now time.Time) error {
-			d.WithdrawnBy, d.WithdrawnAt, d.WithdrawalReason = &actor, &now, &req.WithdrawalReason
+		}})
+}
+
+// RecordDeadlineOverride records an authorised exception to the due date on the case: original date (read from the
+// obligation), revised date, authority and evidence. Nothing is tolled or paused automatically and the obligation's
+// due_date is not rewritten; automatic due and overdue handling carries on from the original date.
+func (s *PgStore) RecordDeadlineOverride(ctx context.Context, id string, req domain.DeadlineOverrideRequest) (*domain.Dispute, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	return s.transition(ctx, id, disputeCmd{from: openCaseStatuses, eventType: "obligation.dispute_deadline_overridden",
+		note: "deadline override to " + req.RevisedDueDate + " under " + req.AuthorityReference, refs: req.EvidenceRefs,
+		check: func(d *domain.Dispute, o *domain.Obligation, a Audit) error {
+			if err := independent(d, o, a); err != nil {
+				return err
+			}
+			if d.DeadlineOverride != nil {
+				return domain.ErrDisputeOverrideExists
+			}
+			if req.OriginalDueDate != "" && req.OriginalDueDate != o.DueDate {
+				return domain.ErrDisputeOverrideMismatch
+			}
+			if req.RevisedDueDate == o.DueDate {
+				return domain.InvalidFact("revised_due_date must differ from the original due date")
+			}
 			return nil
-		})
+		},
+		apply: func(_ pgx.Tx, d *domain.Dispute, o *domain.Obligation, a Audit, now time.Time) error {
+			d.DeadlineOverride = &domain.DeadlineOverride{OriginalDueDate: o.DueDate, RevisedDueDate: req.RevisedDueDate,
+				Authority: req.AuthorityReference, EvidenceRefs: req.EvidenceRefs, By: a.ActorID, At: now}
+			return nil
+		}})
+}
+
+// ReconcileDispute is a reviewer's reconciliation of a case flagged NEEDS_RECONCILIATION (legacy data). When the
+// obligation still carries the legacy terminal DISPUTED status the reviewer states the underlying status and it is
+// restored (evidence and note recorded); otherwise only the flag is cleared.
+func (s *PgStore) ReconcileDispute(ctx context.Context, id string, req domain.ReconcileDisputeRequest) (*domain.Dispute, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	return s.transition(ctx, id, disputeCmd{from: openCaseStatuses, eventType: "obligation.dispute_reconciled",
+		note: req.Note, refs: req.EvidenceRefs,
+		check: func(d *domain.Dispute, o *domain.Obligation, a Audit) error {
+			if err := independent(d, o, a); err != nil {
+				return err
+			}
+			if d.ReconciliationStatus != "NEEDS_RECONCILIATION" {
+				return domain.ErrDisputeNotReconcilable
+			}
+			if o.Status == domain.ObligationStatusDisputed {
+				if req.UnderlyingStatus == "" {
+					return domain.InvalidFact("underlying_status is required: the obligation still carries the legacy DISPUTED status")
+				}
+				if req.UnderlyingStatus == string(domain.ObligationStatusBreached) && o.BreachedAt == nil {
+					return domain.InvalidFact("the obligation has no recorded breach, so BREACHED cannot be restored")
+				}
+			} else if req.UnderlyingStatus != "" {
+				return domain.InvalidFact("underlying_status applies only to an obligation still in the legacy DISPUTED status")
+			}
+			return nil
+		},
+		apply: func(tx pgx.Tx, d *domain.Dispute, o *domain.Obligation, a Audit, now time.Time) error {
+			if o.Status == domain.ObligationStatusDisputed {
+				o.Status = domain.ObligationStatus(req.UnderlyingStatus)
+				if err := execUpdate(ctx, tx, o, `UPDATE obligations SET status=$1, updated_at=$2 WHERE obligation_id=$3 AND tenant_id=$4`,
+					string(o.Status), now, o.ObligationID, d.TenantID); err != nil {
+					return err
+				}
+			} else if err := execUpdate(ctx, tx, o, `UPDATE obligations SET updated_at=$1 WHERE obligation_id=$2 AND tenant_id=$3`, now, o.ObligationID, d.TenantID); err != nil {
+				return err
+			}
+			d.ReconciliationStatus, d.ReconciliationNote, d.ReconciledBy, d.ReconciledAt = "RECONCILED", &req.Note, &a.ActorID, &now
+			return nil
+		}})
 }
 
 func (s *PgStore) GetDispute(ctx context.Context, id string) (*domain.DisputeDetail, error) {

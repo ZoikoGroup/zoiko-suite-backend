@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"sort"
 	"testing"
 	"time"
 
@@ -83,12 +84,17 @@ func TestOutbox_EveryWriteEmitsItsEvent(t *testing.T) {
 		t.Fatalf("dispute: %v", err)
 	}
 	want := []string{"obligation.created", "obligation.updated", "obligation.validated", "obligation.activated",
-		"obligation.due", "obligation.in_progress", "obligation.disputed"}
-	if got := outboxTypes(t, pool, o.ObligationID); !equal(got, want) {
+		"obligation.due", "obligation.in_progress", "obligation.dispute_raised", "obligation.disputed"}
+	// the two dispute events share one transaction (one timestamp), so their order is not defined
+	got := outboxTypes(t, pool, o.ObligationID)
+	if n := len(got); n >= 2 {
+		sort.Strings(got[n-2:])
+	}
+	if !equal(got, want) {
 		t.Fatalf("events = %v, want %v", got, want)
 	}
 
-	// DISPUTED is final, so supersede is exercised on a second, live obligation.
+	// Supersede is exercised on a second, live obligation.
 	o2 := newObligation("le-us", "drafter-1")
 	if err := s.CreateObligation(ctx, o2); err != nil {
 		t.Fatalf("create second: %v", err)

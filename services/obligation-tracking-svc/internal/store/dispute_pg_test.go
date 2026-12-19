@@ -15,6 +15,10 @@ func raiseReq() domain.RaiseDisputeRequest {
 		EvidenceRefs: []string{"vault://acceptance-note-1", "vault://email-2"}}
 }
 
+func resolveReq(reason string) domain.ResolveDisputeRequest {
+	return domain.ResolveDisputeRequest{Resolution: reason, OutcomeCode: domain.OutcomeRejected, PolicyVersion: "dp-1", EvidenceRefs: []string{"v://1"}}
+}
+
 func TestDispute_FullPath_MakerChecker_History_AndEvents(t *testing.T) {
 	pool := openTestPool(t)
 	s := store.NewPgStore(pool)
@@ -46,19 +50,19 @@ func TestDispute_FullPath_MakerChecker_History_AndEvents(t *testing.T) {
 	if _, err := s.StartDisputeReview(alice, d.DisputeID, domain.StartDisputeReviewRequest{}); !errors.Is(err, domain.ErrDisputeSegregationOfDuties) {
 		t.Fatalf("raiser starting review = %v, want segregation of duties", err)
 	}
-	if _, err := s.ResolveDispute(bob, d.DisputeID, domain.ResolveDisputeRequest{Resolution: "x", EvidenceRefs: []string{"v://1"}}); !errors.Is(err, domain.ErrDisputeWrongStatus) {
+	if _, err := s.ResolveDispute(bob, d.DisputeID, resolveReq("x")); !errors.Is(err, domain.ErrDisputeWrongStatus) {
 		t.Fatalf("resolve from RAISED = %v, want wrong status", err)
 	}
 	if d, err = s.StartDisputeReview(bob, d.DisputeID, domain.StartDisputeReviewRequest{Note: "taking it"}); err != nil || d.Status != domain.DisputeUnderReview || d.RowVersion != 2 {
 		t.Fatalf("start review = %+v, %v", d, err)
 	}
-	if _, err := s.ResolveDispute(alice, d.DisputeID, domain.ResolveDisputeRequest{Resolution: "mine", EvidenceRefs: []string{"v://1"}}); !errors.Is(err, domain.ErrDisputeSegregationOfDuties) {
+	if _, err := s.ResolveDispute(alice, d.DisputeID, resolveReq("mine")); !errors.Is(err, domain.ErrDisputeSegregationOfDuties) {
 		t.Fatalf("raiser resolving = %v, want segregation of duties", err)
 	}
-	if _, err := s.ResolveDispute(bob, d.DisputeID, domain.ResolveDisputeRequest{Resolution: "upheld"}); !errors.Is(err, domain.ErrEvidenceRequired) {
+	if _, err := s.ResolveDispute(bob, d.DisputeID, domain.ResolveDisputeRequest{Resolution: "upheld", OutcomeCode: domain.OutcomeUpheld, PolicyVersion: "dp-1"}); !errors.Is(err, domain.ErrEvidenceRequired) {
 		t.Fatalf("resolve without evidence = %v, want ErrEvidenceRequired", err)
 	}
-	if d, err = s.ResolveDispute(bob, d.DisputeID, domain.ResolveDisputeRequest{Resolution: "acceptance note confirms on-time delivery", EvidenceRefs: []string{"v://decision-9"}}); err != nil {
+	if d, err = s.ResolveDispute(bob, d.DisputeID, domain.ResolveDisputeRequest{Resolution: "acceptance note confirms on-time delivery", OutcomeCode: domain.OutcomeUpheld, PolicyVersion: "dp-1", EvidenceRefs: []string{"v://decision-9"}}); err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
 	if d.Status != domain.DisputeResolved || d.ResolvedBy == nil || *d.ResolvedBy != "bob" {
@@ -122,42 +126,50 @@ func contains(got []string, want ...string) bool {
 	return true
 }
 
-func TestDispute_OpenDisputeHoldsObligation_UntilClosed(t *testing.T) {
+func TestDispute_OpenCaseDoesNotHideOverdueOrStopTheSweep_ButDeniesBreachUntilClosed(t *testing.T) {
 	pool := openTestPool(t)
 	s := store.NewPgStore(pool)
 	ctx := tenantCtx("tenant-a")
 	now := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
-	held := activeObligation(t, s, ctx, "tenant-a", "le-us", "2026-12-01", "CRITICAL", domain.ScheduleBasis{})
+	disputed := activeObligation(t, s, ctx, "tenant-a", "le-us", "2026-12-01", "CRITICAL", domain.ScheduleBasis{})
 	free := activeObligation(t, s, ctx, "tenant-a", "le-us", "2026-12-02", "CRITICAL", domain.ScheduleBasis{})
 	alice, bob := asActor("tenant-a", "alice"), asActor("tenant-a", "bob")
 
-	d, err := s.RaiseDispute(alice, held.ObligationID, raiseReq())
+	d, err := s.RaiseDispute(alice, disputed.ObligationID, raiseReq())
 	if err != nil {
 		t.Fatalf("raise: %v", err)
 	}
-	if _, err := s.RecordBreach(alice, held.ObligationID, &domain.RecordBreachRequest{BreachNote: "late"}); !errors.Is(err, domain.ErrDisputeOpen) {
+	if _, err := s.RecordBreach(alice, disputed.ObligationID, &domain.RecordBreachRequest{BreachNote: "late"}); !errors.Is(err, domain.ErrDisputeOpen) {
 		t.Fatalf("breach while disputed = %v, want ErrDisputeOpen", err)
 	}
+	// Overdue health is automatic: both stay listed, the disputed one carries the badge.
 	crit, _ := s.GetOverdueCritical(ctx, "", now)
-	if len(crit) != 1 || crit[0].ObligationID != free.ObligationID {
-		t.Fatalf("overdue critical = %d rows, want only the undisputed one", len(crit))
+	if len(crit) != 2 {
+		t.Fatalf("overdue critical = %d rows, want 2 (an open case never hides overdue)", len(crit))
+	}
+	for _, o := range crit {
+		if (o.ObligationID == disputed.ObligationID) != (o.DisputeOverlay != nil) {
+			t.Fatalf("overlay badge wrong on %s: %+v", o.ObligationID, o.DisputeOverlay)
+		}
 	}
 	ds, _ := s.GetDueSchedule(ctx, "", 30, now)
-	if len(ds.Overdue) != 1 || ds.HeldByDispute != 1 {
-		t.Fatalf("schedule overdue=%d held=%d, want 1 and 1", len(ds.Overdue), ds.HeldByDispute)
+	if len(ds.Overdue) != 2 || ds.HeldByDispute != 1 {
+		t.Fatalf("schedule overdue=%d disputed=%d, want 2 and 1", len(ds.Overdue), ds.HeldByDispute)
 	}
-	if n, err := s.MarkDueSweep(context.Background(), now, 100); err != nil || n != 1 {
-		t.Fatalf("sweep announced %d (%v), want 1: the disputed one is held", n, err)
+	if n, err := s.MarkDueSweep(context.Background(), now, 100); err != nil || n != 2 {
+		t.Fatalf("sweep announced %d (%v), want 2: no automatic pause for a case", n, err)
 	}
-	if got, _ := s.GetObligation(ctx, held.ObligationID); got.Status != domain.ObligationStatusActive {
-		t.Fatalf("held obligation status = %s, want ACTIVE", got.Status)
+	got, _ := s.GetObligation(ctx, disputed.ObligationID)
+	if got.Status != domain.ObligationStatusDue || got.EffectiveStatus != "DISPUTED" {
+		t.Fatalf("status=%s effective=%s, want DUE underneath and DISPUTED overlaid", got.Status, got.EffectiveStatus)
 	}
+	_ = free
 
-	// escalation keeps the hold; withdrawal is the raiser's alone
+	// escalation keeps the case open; withdrawal is the raiser's alone
 	if d, err = s.EscalateDispute(bob, d.DisputeID, domain.EscalateDisputeRequest{EscalationReason: "needs the general counsel"}); err != nil || d.Status != domain.DisputeEscalated {
 		t.Fatalf("escalate = %+v, %v", d, err)
 	}
-	if _, err := s.RecordBreach(alice, held.ObligationID, &domain.RecordBreachRequest{}); !errors.Is(err, domain.ErrDisputeOpen) {
+	if _, err := s.RecordBreach(alice, disputed.ObligationID, &domain.RecordBreachRequest{}); !errors.Is(err, domain.ErrDisputeOpen) {
 		t.Fatalf("breach while escalated = %v, want ErrDisputeOpen", err)
 	}
 	if _, err := s.WithdrawDispute(bob, d.DisputeID, domain.WithdrawDisputeRequest{WithdrawalReason: "x"}); !errors.Is(err, domain.ErrDisputeWithdrawOnlyRaiser) {
@@ -166,16 +178,9 @@ func TestDispute_OpenDisputeHoldsObligation_UntilClosed(t *testing.T) {
 	if d, err = s.WithdrawDispute(alice, d.DisputeID, domain.WithdrawDisputeRequest{WithdrawalReason: "settled out of band"}); err != nil || d.Status != domain.DisputeWithdrawn {
 		t.Fatalf("withdraw = %+v, %v", d, err)
 	}
-	// released: the sweep announces it and a breach may be recorded
-	if n, _ := s.MarkDueSweep(context.Background(), now, 100); n != 1 {
-		t.Fatalf("sweep after release announced %d, want 1", n)
-	}
-	if _, err := s.RecordBreach(alice, held.ObligationID, &domain.RecordBreachRequest{BreachNote: "late"}); err != nil {
-		t.Fatalf("breach after release: %v", err)
-	}
-	// a dispute needs an open obligation
-	if _, err := s.RaiseDispute(alice, held.ObligationID, raiseReq()); !errors.Is(err, domain.ErrWrongStatus) {
-		t.Fatalf("dispute on a breached obligation = %v, want ErrWrongStatus", err)
+	// closed: a breach may now be recorded; withdrawal never erased or cancelled anything
+	if _, err := s.RecordBreach(alice, disputed.ObligationID, &domain.RecordBreachRequest{BreachNote: "late"}); err != nil {
+		t.Fatalf("breach after withdrawal: %v", err)
 	}
 }
 
@@ -198,11 +203,11 @@ func TestDispute_ExpectedVersion(t *testing.T) {
 	if d, err = s.StartDisputeReview(store.WithExpectedDisputeVersion(bob, 1), d.DisputeID, domain.StartDisputeReviewRequest{}); err != nil || d.RowVersion != 2 {
 		t.Fatalf("matching version = %+v, %v", d, err)
 	}
-	// the obligation's own expected version still guards raising
-	cur, _ := s.GetObligation(bob, o.ObligationID)
+	// the obligation's own expected version still guards raising (withdrawing moved it, so read it after)
 	if _, err := s.WithdrawDispute(alice, d.DisputeID, domain.WithdrawDisputeRequest{WithdrawalReason: "r"}); err != nil {
 		t.Fatalf("withdraw: %v", err)
 	}
+	cur, _ := s.GetObligation(bob, o.ObligationID)
 	if _, err := s.RaiseDispute(store.WithExpectedVersion(alice, cur.RowVersion+5), o.ObligationID, raiseReq()); !errors.As(err, &vc) {
 		t.Fatalf("raise with stale obligation version = %v, want conflict", err)
 	}

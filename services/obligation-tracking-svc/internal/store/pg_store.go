@@ -40,6 +40,17 @@ import (
 type Audit struct {
 	ActorID       string
 	CorrelationID string
+	// SubjectID is the human subject the actor acts for when the call is delegated (X-On-Behalf-Of); empty means the
+	// actor is the subject. Dispute independence is checked on both.
+	SubjectID string
+}
+
+// Subject is the identity the write is attributed to for independence checks.
+func (a Audit) Subject() string {
+	if a.SubjectID != "" {
+		return a.SubjectID
+	}
+	return a.ActorID
 }
 
 type auditKey struct{}
@@ -164,6 +175,7 @@ func scanObligation(row pgx.Row) (*domain.Obligation, error) {
 	o.ObligationType = domain.ObligationType(otype)
 	o.RiskLevel = domain.RiskLevel(risk)
 	o.Status = domain.ObligationStatus(status)
+	o.SettleOverlay()
 	return &o, nil
 }
 
@@ -257,6 +269,9 @@ func (s *PgStore) GetObligation(ctx context.Context, id string) (*domain.Obligat
 	if err != nil {
 		return nil, err
 	}
+	if err := attachOverlays(ctx, tx, tenantID, o); err != nil {
+		return nil, err
+	}
 	_ = tx.Commit(ctx)
 	return o, nil
 }
@@ -271,6 +286,9 @@ func (s *PgStore) lockObligation(ctx context.Context, tx pgx.Tx, id, tenantID st
 	}
 	// Optimistic concurrency: refuse a stale write on the locked row, before anything changes.
 	if err := checkVersion(ctx, o); err != nil {
+		return nil, err
+	}
+	if err := attachOverlays(ctx, tx, tenantID, o); err != nil {
 		return nil, err
 	}
 	return o, nil
@@ -546,6 +564,10 @@ func (s *PgStore) Complete(ctx context.Context, id, satisfiedBy string) (*domain
 	if err != nil {
 		return nil, err
 	}
+	// An unresolved case on the fulfilment scope denies an ordinary completion.
+	if err := o.BlockedBy(domain.CmdComplete); err != nil {
+		return nil, err
+	}
 
 	now := time.Now().UTC()
 	o.Status = domain.ObligationStatusSatisfied
@@ -588,6 +610,9 @@ func (s *PgStore) Waive(ctx context.Context, id string, req *domain.WaiveObligat
 
 	o, err := s.lockActionable(ctx, tx, id, tenantID)
 	if err != nil {
+		return nil, err
+	}
+	if err := o.BlockedBy(domain.CmdWaive); err != nil {
 		return nil, err
 	}
 
@@ -640,11 +665,9 @@ func (s *PgStore) RecordBreach(ctx context.Context, id string, req *domain.Recor
 	if err != nil {
 		return nil, err
 	}
-	// An open dispute holds the obligation: no breach is recorded until it is resolved or withdrawn.
-	if held, err := hasOpenDispute(ctx, tx, tenantID, id); err != nil {
+	// An unresolved case denies the final adverse breach adjudication (matches domain.ErrDisputeOpen).
+	if err := o.BlockedBy(domain.CmdBreach); err != nil {
 		return nil, err
-	} else if held {
-		return nil, domain.ErrDisputeOpen
 	}
 
 	now := time.Now().UTC()
@@ -676,48 +699,8 @@ func (s *PgStore) RecordBreach(ctx context.Context, id string, req *domain.Recor
 	return o, nil
 }
 
-func (s *PgStore) Dispute(ctx context.Context, id string, req *domain.DisputeObligationRequest) (*domain.Obligation, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	tenantID, err := s.setRLS(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-
-	o, err := s.lockActionable(ctx, tx, id, tenantID)
-	if err != nil {
-		return nil, err
-	}
-
-	now := time.Now().UTC()
-	o.Status = domain.ObligationStatusDisputed
-	actor, err := actorOf(ctx)
-	if err != nil {
-		return nil, err
-	}
-	o.DisputedBy = &actor
-	o.DisputedAt = &now
-	o.DisputeReason = &req.DisputeReason
-	o.UpdatedAt = now
-
-	if err := execUpdate(ctx, tx, o, `
-		UPDATE obligations SET status=$1, disputed_by=$2, disputed_at=$3, dispute_reason=$4, updated_at=$5
-		WHERE obligation_id=$6 AND tenant_id=$7`,
-		string(o.Status), o.DisputedBy, o.DisputedAt, o.DisputeReason, o.UpdatedAt, id, tenantID,
-	); err != nil {
-		return nil, err
-	}
-	if err := s.emit(ctx, tx, tenantID, "obligation.disputed", o.ObligationID, o.LegalEntityID, o); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	return o, nil
-}
+// Dispute (the legacy "mark DISPUTED" command) lives in dispute.go: it opens a case through the canonical path and
+// no longer rewrites the obligation status.
 
 // Supersede may act from any non-final status — a later obligation can
 // replace an earlier one before it ever reaches a terminal outcome of its
@@ -739,6 +722,9 @@ func (s *PgStore) Supersede(ctx context.Context, id, supersededBy string) (*doma
 	}
 	if o.Status.IsFinal() {
 		return nil, domain.ErrWrongStatus
+	}
+	if err := o.BlockedBy(domain.CmdSupersede); err != nil {
+		return nil, err
 	}
 
 	now := time.Now().UTC()

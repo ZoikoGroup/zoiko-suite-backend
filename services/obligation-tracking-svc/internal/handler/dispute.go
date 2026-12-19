@@ -2,6 +2,8 @@ package handler
 
 import (
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -16,6 +18,10 @@ const (
 	actionDisputeEscalate = "OBLIGATION_DISPUTE_ESCALATE"
 	actionDisputeResolve  = "OBLIGATION_DISPUTE_RESOLVE"
 	actionDisputeWithdraw = "OBLIGATION_DISPUTE_WITHDRAW"
+	// The deadline override is a resolution-level decision and the reconciliation a review-level one; both reuse the
+	// existing actions rather than adding new ones.
+	actionDisputeDeadlineOverride = actionDisputeResolve
+	actionDisputeReconcile        = actionDisputeReview
 )
 
 // WithDisputes enables the dispute resolution routes.
@@ -29,6 +35,8 @@ func registerDisputes(r chi.Router, h *Handler) {
 	r.Post("/v1/obligation-disputes/{dispute_id}/escalate", h.EscalateDispute)
 	r.Post("/v1/obligation-disputes/{dispute_id}/resolve", h.ResolveDispute)
 	r.Post("/v1/obligation-disputes/{dispute_id}/withdraw", h.WithdrawDispute)
+	r.Post("/v1/obligation-disputes/{dispute_id}/deadline-override", h.RecordDeadlineOverride)
+	r.Post("/v1/obligation-disputes/{dispute_id}/reconcile", h.ReconcileDispute)
 }
 
 // bindDisputeWrite decodes the body into req and attaches the optional expected_version / X-Expected-Version to the
@@ -39,11 +47,21 @@ func bindDisputeWrite(w http.ResponseWriter, r *http.Request, req any) (*http.Re
 		return r, false
 	}
 	// bindWrite attached the version to the obligation key; re-attach it to the dispute key instead.
-	v, present := store.ExpectedVersionFrom(probe.Context())
-	if !present {
-		return probe, true
+	ctx := r.Context()
+	// The other aggregate the command touches: optional X-Expected-Obligation-Version.
+	if hv := strings.TrimSpace(r.Header.Get("X-Expected-Obligation-Version")); hv != "" {
+		n, err := strconv.ParseInt(hv, 10, 64)
+		if err != nil || n < 1 {
+			writeCoded(w, http.StatusBadRequest, "invalid_expected_version", "X-Expected-Obligation-Version must be an integer >= 1")
+			return r, false
+		}
+		ctx = store.WithExpectedObligationVersion(ctx, n)
 	}
-	return r.WithContext(store.WithExpectedDisputeVersion(r.Context(), v)), true
+	v, present := store.ExpectedVersionFrom(probe.Context())
+	if present {
+		ctx = store.WithExpectedDisputeVersion(ctx, v)
+	}
+	return r.WithContext(ctx), true
 }
 
 // RaiseDispute serves POST /v1/obligations/{id}/disputes. expected_version, when sent, is the obligation's.
@@ -168,5 +186,23 @@ func (h *Handler) WithdrawDispute(w http.ResponseWriter, r *http.Request) {
 	h.disputeCommand(w, r, &req, func() string { return req.WithdrawnBy }, func() error { return req.Validate() }, actionDisputeWithdraw,
 		func(r *http.Request, p, id string) (*domain.Dispute, error) {
 			return h.disputes.WithdrawDispute(auditCtx(r, p), id, req)
+		})
+}
+
+// RecordDeadlineOverride serves POST /v1/obligation-disputes/{dispute_id}/deadline-override.
+func (h *Handler) RecordDeadlineOverride(w http.ResponseWriter, r *http.Request) {
+	var req domain.DeadlineOverrideRequest
+	h.disputeCommand(w, r, &req, func() string { return req.OverriddenBy }, func() error { return req.Validate() }, actionDisputeDeadlineOverride,
+		func(r *http.Request, p, id string) (*domain.Dispute, error) {
+			return h.disputes.RecordDeadlineOverride(auditCtx(r, p), id, req)
+		})
+}
+
+// ReconcileDispute serves POST /v1/obligation-disputes/{dispute_id}/reconcile.
+func (h *Handler) ReconcileDispute(w http.ResponseWriter, r *http.Request) {
+	var req domain.ReconcileDisputeRequest
+	h.disputeCommand(w, r, &req, func() string { return req.ReconciledBy }, func() error { return req.Validate() }, actionDisputeReconcile,
+		func(r *http.Request, p, id string) (*domain.Dispute, error) {
+			return h.disputes.ReconcileDispute(auditCtx(r, p), id, req)
 		})
 }

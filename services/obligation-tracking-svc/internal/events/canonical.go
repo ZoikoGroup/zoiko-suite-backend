@@ -35,6 +35,8 @@ var canonicalType = map[string]string{
 	"obligation.dispute_escalated":      "com.zoikosuite.legal.obligation-dispute.escalated",
 	"obligation.dispute_resolved":       "com.zoikosuite.legal.obligation-dispute.resolved",
 	"obligation.dispute_withdrawn":      "com.zoikosuite.legal.obligation-dispute.withdrawn",
+	"obligation.dispute_deadline_overridden": "com.zoikosuite.legal.obligation-dispute.deadline-overridden",
+	"obligation.dispute_reconciled":          "com.zoikosuite.legal.obligation-dispute.reconciled",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.

@@ -167,6 +167,12 @@ type Obligation struct {
 
 	SupersededBy *string `json:"superseded_by,omitempty"`
 
+	// EffectiveStatus is Status with the dispute overlay applied: DISPUTED while a case is open (or the legacy terminal
+	// DISPUTED status is still stored), otherwise Status. Derived, never stored. Status itself stays the underlying
+	// fulfilment/breach state.
+	EffectiveStatus string          `json:"effective_status"`
+	DisputeOverlay  *DisputeOverlay `json:"dispute_overlay,omitempty"`
+
 	EffectiveFrom string    `json:"effective_from"`
 	EffectiveTo   *string   `json:"effective_to,omitempty"`
 	CreatedBy     string    `json:"created_by"`
@@ -248,6 +254,10 @@ type RecordBreachRequest struct {
 type DisputeObligationRequest struct {
 	DisputedBy    string `json:"disputed_by"`
 	DisputeReason string `json:"dispute_reason"`
+	// EvidenceRefs and DisputedScope are optional on this legacy command; it opens a case through the same path as
+	// POST /v1/obligations/{id}/disputes.
+	EvidenceRefs  []string     `json:"evidence_refs,omitempty"`
+	DisputedScope DisputeScope `json:"disputed_scope,omitempty"`
 }
 
 type SupersedeObligationRequest struct {

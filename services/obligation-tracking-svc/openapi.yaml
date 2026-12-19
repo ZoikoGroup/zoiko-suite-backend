@@ -45,7 +45,7 @@ tags:
   - name: obligations
     description: LEG-07 obligation register, lifecycle commands and reads
   - name: disputes
-    description: LEG-07 dispute resolution path for obligations; an open dispute holds the obligation
+    description: LEG-07 dispute cases for obligations; an open case shows DISPUTED as an overlay and denies Complete, Waive, Supersede and final breach adjudication on its scope
   - name: evidence
     description: LEG-07 append-only obligation evidence
   - name: schedule
@@ -459,7 +459,11 @@ paths:
     post:
       tags: [obligations]
       operationId: disputeObligation
-      summary: ACTIVE, DUE or IN_PROGRESS -> DISPUTED
+      summary: Legacy mark-DISPUTED command; opens a dispute case through the canonical path
+      description: |
+        Backward-compatible. Delegates to the same case-creation path as POST /v1/obligations/{id}/disputes (evidence_refs
+        are optional here). The obligation's underlying status is NOT rewritten: the response carries `effective_status:
+        DISPUTED` and a `dispute_overlay`. Also emits the legacy obligation.disputed event beside obligation.dispute_raised.
       x-required-action: OBLIGATION_DISPUTE
       x-supports-expected-version: true
       parameters: *commandHeaders
@@ -539,11 +543,16 @@ paths:
       summary: Raise a dispute on an obligation (RAISED)
       description: |
         Evidence-gated: reason and at least one evidence reference are required (422 `evidence_required` without one);
-        each reference is also recorded as DISPUTE evidence on the obligation. The obligation must be ACTIVE, DUE or
-        IN_PROGRESS and may have only one open dispute (409 `dispute_open`). The obligation's status does not change;
-        while the dispute is open the obligation is held: record-breach is refused 409 `dispute_open`, the due sweep does
-        not announce it due, and it is left out of the overdue lists (counted in due-schedule held_by_dispute).
-        expected_version here is the obligation's row_version.
+        each reference is also recorded as DISPUTE evidence on the obligation. The case is linked to the obligation and
+        the exact row_version it was raised against (`obligation_revision`). The obligation may be ACTIVE, DUE,
+        IN_PROGRESS or BREACHED (a breach challenge: the breach fact and its observation date are preserved in
+        `breach_snapshot` and never rewritten). SATISFIED, WAIVED or SUPERSEDED is refused 409 `obligation_closed`
+        (controlled reopen or successor cases are not supported). One open case per obligation (409 `dispute_open`).
+        The obligation's status does not change; DISPUTED is exposed as `effective_status` / `dispute_overlay`.
+        While the case is unresolved, Complete, Waive, Supersede and record-breach on its scope are refused 409
+        `dispute_blocks_command`; evidence, notices, mitigation, escalation, the due sweep and overdue reporting are not
+        blocked, and overdue obligations stay in the overdue lists with the overlay badge. expected_version here is the
+        obligation's row_version.
       x-required-action: OBLIGATION_DISPUTE_RAISE
       x-supports-expected-version: true
       parameters: *commandHeaders
@@ -607,7 +616,7 @@ paths:
       tags: [disputes]
       operationId: startDisputeReview
       summary: RAISED to UNDER_REVIEW
-      description: Maker-checker, the principal must differ from the raiser (403 `segregation_of_duties`). expected_version is the dispute's row_version.
+      description: Independent decision-maker, checked on actor and subject identity (X-Principal-Id and optional X-On-Behalf-Of) against the originator (403 `segregation_of_duties`). expected_version is the dispute's row_version; X-Expected-Obligation-Version optionally checks the obligation.
       x-required-action: OBLIGATION_DISPUTE_REVIEW
       x-supports-expected-version: true
       parameters:
@@ -662,9 +671,14 @@ paths:
       operationId: resolveDispute
       summary: UNDER_REVIEW or ESCALATED to RESOLVED
       description: |
-        Maker-checker, the principal must differ from the raiser (403 `segregation_of_duties`). Evidence-gated: a
-        resolution and at least one evidence reference are required (422 `evidence_required`). Resolving releases the
-        hold; it does not change the obligation's status. expected_version is the dispute's row_version.
+        Independent decision-maker: the principal and the subject (X-On-Behalf-Of) must both differ from the originator
+        (403 `segregation_of_duties`). Requires outcome_code, resolution (the reason), policy_version and at least one
+        evidence reference (400 `invalid_request` / 422 `evidence_required`); resolution_scope must lie within the
+        disputed scope (422 `resolution_scope_outside_dispute`). A legacy case flagged NEEDS_RECONCILIATION is refused
+        409 `dispute_needs_reconciliation` until reconciled. Resolving only closes the case: it never completes, waives,
+        corrects a breach or changes the due date; any remedy is a separate authorised command whose reference may be
+        recorded in remedy_command_refs. expected_version is the dispute's row_version; X-Expected-Obligation-Version
+        optionally checks the obligation's.
       x-required-action: OBLIGATION_DISPUTE_RESOLVE
       x-supports-expected-version: true
       parameters:
@@ -696,6 +710,53 @@ paths:
         content:
           application/json:
             schema: {$ref: '#/components/schemas/WithdrawDisputeRequest'}
+      responses: *disputeResponses
+  /v1/obligation-disputes/{dispute_id}/deadline-override:
+    post:
+      tags: [disputes]
+      operationId: recordDisputeDeadlineOverride
+      summary: Record an authorised deadline override on an open case
+      description: |
+        Records, on the case, the original due date (read from the obligation; original_due_date is optional and must
+        match, else 409 `original_due_date_mismatch`), the revised date, the authority reference and evidence (422
+        `evidence_required`). One override per case (409 `deadline_override_exists`); the actor must be independent of
+        the originator. Nothing is tolled or paused automatically and the obligation's due_date is not rewritten:
+        automatic due and overdue handling continues from the original date; the override is exposed in dispute_overlay.
+      x-required-action: OBLIGATION_DISPUTE_RESOLVE
+      x-supports-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/DisputeID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeadlineOverrideRequest'}
+      responses: *disputeResponses
+  /v1/obligation-disputes/{dispute_id}/reconcile:
+    post:
+      tags: [disputes]
+      operationId: reconcileDispute
+      summary: Reviewer reconciliation of a legacy case flagged NEEDS_RECONCILIATION
+      description: |
+        For cases created from the legacy terminal DISPUTED status (migration 000008). When the obligation still carries
+        the legacy DISPUTED status the reviewer states underlying_status (ACTIVE, DUE, IN_PROGRESS or BREACHED) and it is
+        restored; the note and evidence are recorded. The case stays open and is then decided normally. Independent of the
+        originator; 409 `dispute_not_reconcilable` when the case is not flagged.
+      x-required-action: OBLIGATION_DISPUTE_REVIEW
+      x-supports-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/DisputeID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReconcileDisputeRequest'}
       responses: *disputeResponses
 components:
   securitySchemes:
@@ -853,6 +914,10 @@ components:
         disputed_by: {type: string}
         dispute_reason: {type: string}
         superseded_by: {type: string}
+        effective_status:
+          type: string
+          description: Status with the dispute overlay applied (DISPUTED while a case is open or the legacy DISPUTED status is stored); otherwise equals status. Derived, never stored. `status` stays the underlying fulfilment/breach state.
+        dispute_overlay: {$ref: '#/components/schemas/DisputeOverlay'}
         effective_from: {type: string, format: date}
         effective_to: {type: string, format: date}
         created_by: {type: string}
@@ -920,6 +985,8 @@ components:
       properties:
         dispute_reason: {type: string}
         disputed_by: {type: string, description: Must equal the authenticated principal when present}
+        evidence_refs: {type: array, items: {type: string}, description: Optional on this legacy command}
+        disputed_scope: {$ref: '#/components/schemas/DisputeScope'}
         expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
     SupersedeObligationRequest:
       type: object
@@ -997,7 +1064,7 @@ components:
         overdue: {type: array, items: {$ref: '#/components/schemas/Obligation'}}
         due_soon: {type: array, items: {$ref: '#/components/schemas/Obligation'}}
         later: {type: integer, description: Open obligations due after the window; not listed}
-        held_by_dispute: {type: integer, description: Overdue obligations left out of overdue because an open dispute holds them}
+        held_by_dispute: {type: integer, description: Overdue obligations that carry an open dispute case; they are still listed in overdue, with dispute_overlay}
     ContractObligationMap:
       type: object
       properties:
@@ -1015,7 +1082,36 @@ components:
     DisputeStatus:
       type: string
       enum: [RAISED, UNDER_REVIEW, ESCALATED, RESOLVED, WITHDRAWN]
-      description: RAISED, UNDER_REVIEW and ESCALATED are open and hold the obligation; RESOLVED and WITHDRAWN are closed
+      description: RAISED (case state OPEN), UNDER_REVIEW (IN_REVIEW) and ESCALATED are open; RESOLVED and WITHDRAWN are closed. case_state carries the directive names.
+    DisputeScope:
+      type: string
+      enum: [OBLIGATION, BREACH, FULFILMENT, DUE_DATE]
+      description: What the case disputes. Waive, Supersede and record-breach are denied while a case is open on any scope; Complete is denied for OBLIGATION and FULFILMENT.
+    OutcomeCode:
+      type: string
+      enum: [UPHELD, REJECTED, PARTIALLY_UPHELD, SETTLED, WITHDRAWN]
+    DeadlineOverride:
+      type: object
+      properties:
+        original_due_date: {type: string, format: date}
+        revised_due_date: {type: string, format: date}
+        authority_reference: {type: string}
+        evidence_refs: {type: array, items: {type: string}}
+        overridden_by: {type: string}
+        overridden_at: {type: string, format: date-time}
+    DisputeOverlay:
+      type: object
+      description: The open case as it shows on the obligation (DISPUTED overlay)
+      properties:
+        case_id: {type: string}
+        case_state: {type: string, enum: [OPEN, IN_REVIEW, ESCALATED]}
+        disputed_scope: {$ref: '#/components/schemas/DisputeScope'}
+        raised_at: {type: string, format: date-time}
+        obligation_revision: {type: integer}
+        breach_challenge_pending: {type: boolean, description: True while a challenge to a recorded breach is unresolved; the breach fact itself is never altered by the case}
+        reconciliation_status: {type: string, enum: [NONE, NEEDS_RECONCILIATION, RECONCILED]}
+        deadline_override: {$ref: '#/components/schemas/DeadlineOverride'}
+        blocked_commands: {type: array, items: {type: string}}
     Dispute:
       type: object
       required: [dispute_id, obligation_id, legal_entity_id, status, reason, evidence_refs, raised_by, raised_at, row_version]
@@ -1043,6 +1139,25 @@ components:
         withdrawal_reason: {type: string}
         updated_at: {type: string, format: date-time}
         row_version: {type: integer, description: The dispute's optimistic-concurrency token}
+        case_state: {type: string, enum: [OPEN, IN_REVIEW, ESCALATED, RESOLVED, WITHDRAWN], description: status under the directive's names}
+        obligation_revision: {type: integer, description: The obligation row_version the case was raised against; absent for cases that pre-date migration 000008}
+        obligation_status_at_raise: {type: string}
+        breach_snapshot: {type: object, description: The breach fact (breached_at, breached_by, breach_note, due_date) as it stood when a BREACHED obligation was challenged}
+        disputed_scope: {$ref: '#/components/schemas/DisputeScope'}
+        originator_subject: {type: string}
+        reviewer_id: {type: string}
+        reviewer_subject: {type: string}
+        resolved_subject: {type: string}
+        outcome_code: {$ref: '#/components/schemas/OutcomeCode'}
+        resolution_scope: {$ref: '#/components/schemas/DisputeScope'}
+        policy_version: {type: string}
+        remedy_command_refs: {type: array, items: {type: string}, description: References to separately authorised remedy commands; recorded only, never applied}
+        deadline_override: {$ref: '#/components/schemas/DeadlineOverride'}
+        legacy_origin: {type: boolean, description: Pre-dates migration 000008}
+        reconciliation_status: {type: string, enum: [NONE, NEEDS_RECONCILIATION, RECONCILED]}
+        reconciliation_note: {type: string}
+        reconciled_by: {type: string}
+        reconciled_at: {type: string, format: date-time}
     DisputeEvent:
       type: object
       properties:
@@ -1064,6 +1179,7 @@ components:
       type: object
       required: [reason, evidence_refs]
       properties:
+        disputed_scope: {$ref: '#/components/schemas/DisputeScope', description: Defaults to BREACH for a BREACHED obligation, otherwise OBLIGATION}
         raised_by: {type: string, description: Optional; when present it must equal the authenticated principal}
         reason: {type: string}
         counterparty_position: {type: string}
@@ -1084,10 +1200,14 @@ components:
         expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
     ResolveDisputeRequest:
       type: object
-      required: [resolution, evidence_refs]
+      required: [resolution, outcome_code, policy_version, evidence_refs]
       properties:
         resolved_by: {type: string}
-        resolution: {type: string}
+        resolution: {type: string, description: The reason for the decision}
+        outcome_code: {$ref: '#/components/schemas/OutcomeCode'}
+        policy_version: {type: string, description: Version of the dispute policy the decision was taken under}
+        resolution_scope: {$ref: '#/components/schemas/DisputeScope', description: Defaults to the disputed scope; must lie within it}
+        remedy_command_refs: {type: array, items: {type: string}, description: Optional references to separately issued remedy commands; recorded, never applied}
         evidence_refs: {type: array, minItems: 1, items: {type: string}}
         expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
     WithdrawDisputeRequest:
@@ -1096,4 +1216,23 @@ components:
       properties:
         withdrawn_by: {type: string}
         withdrawal_reason: {type: string}
+        expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
+    DeadlineOverrideRequest:
+      type: object
+      required: [revised_due_date, authority_reference, evidence_refs]
+      properties:
+        overridden_by: {type: string}
+        original_due_date: {type: string, format: date, description: Optional; must equal the obligation's current due date}
+        revised_due_date: {type: string, format: date}
+        authority_reference: {type: string}
+        evidence_refs: {type: array, minItems: 1, items: {type: string}}
+        expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
+    ReconcileDisputeRequest:
+      type: object
+      required: [note, evidence_refs]
+      properties:
+        reconciled_by: {type: string}
+        underlying_status: {type: string, enum: [ACTIVE, DUE, IN_PROGRESS, BREACHED], description: Required when the obligation still carries the legacy DISPUTED status}
+        note: {type: string}
+        evidence_refs: {type: array, minItems: 1, items: {type: string}}
         expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
