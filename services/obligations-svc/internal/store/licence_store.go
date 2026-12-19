@@ -39,6 +39,7 @@ func scanLicence(row pgx.Row) (*domain.LicenceEvaluation, error) {
 	e.EvidenceRequired = []string{}
 	_ = json.Unmarshal(ev, &e.EvidenceRequired)
 	e.DerivedMilestones = domain.LicenceMilestones(e.RenewalOffsetDays, e.GraceOffsetDays)
+	e.CertificationStatus = domain.CertificationLegacy
 	return &e, nil
 }
 
@@ -83,6 +84,7 @@ func scanLicenceWithHash(row pgx.Row, hash *string) (*domain.LicenceEvaluation, 
 	e.EvidenceRequired = []string{}
 	_ = json.Unmarshal(ev, &e.EvidenceRequired)
 	e.DerivedMilestones = domain.LicenceMilestones(e.RenewalOffsetDays, e.GraceOffsetDays)
+	e.CertificationStatus = domain.CertificationLegacy
 	return &e, nil
 }
 

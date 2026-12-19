@@ -47,6 +47,10 @@ type Config struct {
 	// local/dev/test allows.
 	TenantRegistryURL string
 
+	// FilingTrackerURL is filing-tracker-svc's base URL: the LEG-10 permits register read by licence deadline
+	// evaluations. Empty leaves that connector NOT_CONFIGURED (no deadline is certified).
+	FilingTrackerURL string
+
 	// EvidenceRequirementsURL is evidence-requirements-svc's base URL. Called
 	// before CLOSED transition to verify evidence sufficiency (Doc 03 §8.6).
 	// Empty disables the check, which only ENV local/dev/test allows.

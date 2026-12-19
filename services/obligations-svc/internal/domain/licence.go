@@ -82,6 +82,10 @@ type LicenceEvaluation struct {
 	CorrelationID      string          `json:"correlation_id,omitempty"`
 	CreatedBy          string          `json:"created_by"`
 	CreatedAt          time.Time       `json:"created_at"`
+	// CertificationStatus is always LEGACY_UNVERIFIED: this record is the upstream licence window verbatim and never certified
+	// a clock. Certified deadlines are licence deadline evaluations (migration 000021).
+	CertificationStatus string `json:"certification_status"`
+	Certified           bool   `json:"certified"`
 	// DerivedMilestones are the clock milestones the offsets imply, relative to valid_until. Computed on read.
 	DerivedMilestones []MilestoneSpec `json:"derived_milestones,omitempty"`
 }

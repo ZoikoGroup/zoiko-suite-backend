@@ -1156,6 +1156,103 @@ paths:
         '403': {$ref: '#/components/responses/Problem'}
         '404': {$ref: '#/components/responses/Problem'}
         '503': {$ref: '#/components/responses/Problem'}
+  /v1/licence-deadline-evaluations:
+    post:
+      tags: [licences]
+      operationId: createLicenceDeadlineEvaluation
+      summary: Evaluate a permit's renewal deadline from certified inputs and record it, as the first evaluation or a successor (OBLIGATION_CLOCK_CREATE on the entity)
+      description: |
+        CTO directive Q8/Q9. A CERTIFIED deadline is derived only from the LEG-10 permit facts (filing-tracker-svc), the applicability
+        decision, a certified rule resolution from the rule pack (jurisdiction-rules-svc) and the REF-10 calendar version that rule names.
+        The request carries IDENTIFIERS ONLY: naming a date, offset, direction, calendar, time zone, rule or as_of is refused with 422
+        legal_clock_input_not_accepted. The evaluation instant is the server clock.
+
+        Results: CERTIFIED (the only one with base_date, adjustments, due_instant, calculation_receipt, rule_hash); NOT_CONFIGURED (a
+        required rule member, calendar, permit fact or connector is missing); NOT_CHECKED (no certified pack/rule for a well-formed
+        jurisdiction, a provisional permit, an unpublished calendar: nothing certified was checked); BLOCKED (inputs contradict each other
+        or are ambiguous). Every uncertified result holds reasons[] and an action_required (assigned action; also announced as
+        obligation.licence_deadline.action_required) and NEVER a deadline. These are recorded and answer 201: they are not errors.
+
+        Jurisdiction classification: a malformed identifier (not an upper-case ISO 3166-1 alpha-2 / 3166-2 code, or contradicting the permit's)
+        is 422; a well-formed one with no certified applicable pack is a recorded NOT_CHECKED; an unavailable rules, calendar or permits-register
+        dependency is 503 rules_dependency_unavailable (nothing is recorded; use :preview to draft).
+
+        Evaluations of one permit form an append-only chain. expected_version is the `sequence` of the latest evaluation the caller has seen
+        (0 = none): a stale value is 409 version_conflict. A change of the permit's status/expiry/version or of the rule/calendar version
+        creates a SUCCESSOR (sequence+1, predecessor_evaluation_id, change_reasons derived by the server) and keeps every earlier evaluation.
+        Re-evaluating with nothing changed answers 200 with the head and unchanged=true. 200 also replays an identical Idempotency-Key.
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateLicenceDeadlineEvaluation'}
+      responses:
+        '200':
+          description: Replay of an identical request, or a re-evaluation that found nothing changed (unchanged=true, the head is returned)
+          content: {application/json: {schema: {$ref: '#/components/schemas/LicenceDeadlineEvaluation'}}}
+        '201':
+          description: Recorded (any result, including NOT_CONFIGURED / NOT_CHECKED / BLOCKED)
+          headers: {Location: {schema: {type: string}}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/LicenceDeadlineEvaluation'}}}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '409': {description: 'version_conflict (stale expected_version) or idempotency_key_conflict', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+        '422': {description: 'legal_clock_input_not_accepted, invalid_jurisdiction_identifier, jurisdiction_mismatch or permit_entity_mismatch', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+        '503': {description: 'rules_dependency_unavailable: the rule pack, calendar or permits register could not answer; nothing recorded', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+    get:
+      tags: [licences]
+      operationId: listLicenceDeadlineEvaluations
+      summary: A legal entity's deadline evaluations, newest first per permit (OBLIGATION_READ)
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string, format: uuid}}
+        - {name: permit_id, in: query, schema: {type: string, format: uuid}, description: 'Narrow to one permit''s chain (full history, newest first)'}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200}}
+      responses:
+        '200':
+          description: Evaluations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/LicenceDeadlineEvaluation'}}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+  /v1/licence-deadline-evaluations:preview:
+    post:
+      tags: [licences]
+      operationId: previewLicenceDeadlineEvaluation
+      summary: Draft a deadline evaluation without recording or announcing it (OBLIGATION_READ). Never certified.
+      description: |
+        Same body and validation as the protected evaluation (identifiers only; 422 for clock inputs and malformed jurisdictions) but nothing is
+        recorded or emitted, and `certified` is always false with `preview` true and warnings. A would-be certified answer reads result
+        PREVIEW_CALCULATED. When the rules, calendar or permits-register dependency is unavailable this answers 200 with result NOT_CHECKED and
+        a warning that nothing was checked (the protected action would be 503). Unchecked is never reported as checked.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateLicenceDeadlineEvaluation'}
+      responses:
+        '200':
+          description: The preview
+          content: {application/json: {schema: {$ref: '#/components/schemas/LicenceDeadlineEvaluation'}}}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '422': {description: 'legal_clock_input_not_accepted, invalid_jurisdiction_identifier, jurisdiction_mismatch or permit_entity_mismatch', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+  /v1/licence-deadline-evaluations/{evaluation_id}:
+    get:
+      tags: [licences]
+      operationId: getLicenceDeadlineEvaluation
+      summary: One deadline evaluation (OBLIGATION_READ on its entity)
+      parameters: [{name: evaluation_id, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses:
+        '200':
+          description: The evaluation
+          content: {application/json: {schema: {$ref: '#/components/schemas/LicenceDeadlineEvaluation'}}}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
   /v1/escalation-policies:
     post:
       tags: [clocks]
@@ -1833,3 +1930,82 @@ components:
               offset_seconds: {type: integer}
               action: {type: string}
               params: {type: object}
+        certification_status: {type: string, enum: [LEGACY_UNVERIFIED], description: 'Always LEGACY_UNVERIFIED: this is the upstream licence window recorded verbatim (migration 000020) and never certified a clock. Certified deadlines are licence deadline evaluations.'}
+        certified: {type: boolean, const: false}
+    CreateLicenceDeadlineEvaluation:
+      type: object
+      description: Identifiers only. Any member naming a date, offset, direction, calendar, time zone, rule, hash, as_of, result or status is refused (422 legal_clock_input_not_accepted).
+      required: [legal_entity_id, permit_id]
+      additionalProperties: false
+      properties:
+        legal_entity_id: {type: string, format: uuid}
+        permit_id: {type: string, format: uuid, description: 'The LEG-10 permit; its facts are read from the permits register'}
+        applicability_decision_id: {type: string, format: uuid, description: 'The governed applicability decision naming the licence rule; absent -> NOT_CONFIGURED'}
+        jurisdiction: {type: string, description: 'Optional assertion, checked (422 if malformed or different from the permit''s), never used as the source'}
+        expected_version: {type: integer, minimum: 0, description: 'sequence of the latest evaluation of this permit the caller has seen; 0 = none yet. Stale -> 409'}
+        note: {type: string, maxLength: 500}
+    LicenceDeadlineEvaluation:
+      type: object
+      description: One evaluation in a permit's append-only chain. due_instant, base_date, adjustments, calculation_receipt, rule_hash exist only when result is CERTIFIED.
+      properties:
+        evaluation_id: {type: string, format: uuid}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        permit_id: {type: string}
+        permit_version: {type: integer}
+        permit_status: {type: string}
+        permit_expiry_date: {type: string, format: date}
+        jurisdiction_code: {type: string}
+        applicability_decision_id: {type: string}
+        sequence: {type: integer, minimum: 1, description: 'The version to send back as expected_version'}
+        predecessor_evaluation_id: {type: string, format: uuid}
+        change_reasons: {type: array, items: {type: string, enum: [INITIAL, PERMIT_STATUS_CHANGED, PERMIT_EXPIRY_CHANGED, PERMIT_VERSION_CHANGED, RULE_VERSION_CHANGED, APPLICABILITY_CHANGED, CALENDAR_VERSION_CHANGED, RESULT_CHANGED]}}
+        note: {type: string}
+        result: {type: string, enum: [CERTIFIED, NOT_CONFIGURED, NOT_CHECKED, BLOCKED, PREVIEW_CALCULATED], description: 'PREVIEW_CALCULATED appears only in previews'}
+        certified: {type: boolean}
+        preview: {type: boolean}
+        unchanged: {type: boolean}
+        warnings: {type: array, items: {type: string}}
+        reasons:
+          type: array
+          items:
+            type: object
+            properties:
+              result: {type: string}
+              code: {type: string}
+              field: {type: string}
+              detail: {type: string}
+        action_required:
+          type: object
+          properties:
+            action_type: {type: string, enum: [VERIFY_PERMIT_FACTS, RESOLVE_APPLICABILITY, AWAIT_CERTIFIED_RULE_PACK, RESOLVE_RULE_AMBIGUITY, CONFIGURE_LICENCE_DEADLINE_RULE]}
+            assignee: {type: string, description: 'A role to route to, resolved downstream; never a person'}
+            summary: {type: string}
+            reason_codes: {type: array, items: {type: string}}
+        rule_resolution:
+          type: object
+          description: The certified rule resolution as received (rule id/version/hash, pack, regime, anchor kind/precision, direction, magnitude, unit, business-day convention, calendar code/version, time zone, cutoff, effective date, citation, approver)
+          additionalProperties: true
+        resolution_hash: {type: string}
+        rule_hash: {type: string}
+        anchor_date: {type: string, format: date}
+        anchor_source: {type: string}
+        base_date: {type: string, format: date}
+        adjustments:
+          type: array
+          items:
+            type: object
+            properties:
+              kind: {type: string}
+              from: {type: string, format: date}
+              to: {type: string, format: date}
+              reason: {type: string}
+        due_instant: {type: string, format: date-time}
+        calculation_receipt: {type: object, additionalProperties: true}
+        receipt_hash: {type: string}
+        content_hash: {type: string}
+        as_of: {type: string, format: date-time}
+        idempotency_key: {type: string}
+        correlation_id: {type: string}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}

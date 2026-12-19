@@ -44,6 +44,7 @@ import (
 	"zoiko.io/obligations-svc/internal/handler"
 	"zoiko.io/obligations-svc/internal/health"
 	"zoiko.io/obligations-svc/internal/jurisdiction"
+	"zoiko.io/obligations-svc/internal/legregister"
 	"zoiko.io/obligations-svc/internal/ledgermetrics"
 	svcmiddleware "zoiko.io/obligations-svc/internal/middleware"
 	"zoiko.io/obligations-svc/internal/outbox"
@@ -309,6 +310,10 @@ func main() {
 	// LEG-12 licences: jurisdiction-rules-svc licences:evaluate answers are recorded with provenance (migration 000020).
 	// An empty JURISDICTION_RULES_URL leaves the connector NOT_CONFIGURED: the route answers 503, nothing is invented.
 	h.WithLicenceEvaluations(pgStore, jurisdiction.NewHTTPLicenceEvaluator(cfg.JurisdictionRulesURL, log))
+	// LEG-12 certified licence deadlines (migration 000021): LEG-10 permit facts + certified rule resolution + REF-10 calendar.
+	// An unset FILING_TRACKER_URL or JURISDICTION_RULES_URL leaves a connector NOT_CONFIGURED and no deadline is certified.
+	deadlineRules := jurisdiction.NewHTTPDeadlineRules(cfg.JurisdictionRulesURL, log)
+	h.WithLicenceDeadlines(pgStore, legregister.NewHTTP(cfg.FilingTrackerURL, log), deadlineRules, deadlineRules, nil)
 	if len(cfg.RegisterFeedTopics) > 0 {
 		feedReader := kafka.NewReader(kafka.ReaderConfig{
 			Brokers: cfg.Kafka.Brokers, GroupID: cfg.Kafka.GroupID + "-register-feed", GroupTopics: cfg.RegisterFeedTopics,
