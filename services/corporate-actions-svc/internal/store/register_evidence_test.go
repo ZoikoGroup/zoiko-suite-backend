@@ -143,43 +143,62 @@ func TestShareFilings_LifecycleGuardsAndDerivedCapital(t *testing.T) {
 	if _, err := f.s.SubmitShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, "secretary", sub); !errors.Is(err, domain.ErrShareFilingOpen) {
 		t.Fatalf("second open submission: %v", err)
 	}
-	// The answer must belong to this change, be to a submission, and is given once.
+	// The answer must belong to this change, be to a submission, and is given once. It is a manual attestation: a
+	// second person's review of the source artifact comes first, and the attestor is a third person.
 	if _, err := f.s.AcknowledgeShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, "sfl-missing", "clerk",
-		domain.AcknowledgeShareFilingRequest{Outcome: domain.FilingRejected, RegistryRef: "A", DecidedOn: "2026-01-25", Reason: "r"}); !errors.Is(err, domain.ErrShareFilingNotFound) {
+		attestation("srv-x", "sfl-missing", domain.FilingRejected, "A")); !errors.Is(err, domain.ErrShareFilingNotFound) {
 		t.Fatalf("unknown submission: %v", err)
 	}
+	rv := f.review(t, issue.TxnID, first.FilingID, "reviewer")
 	rej, err := f.s.AcknowledgeShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, first.FilingID, "clerk",
-		domain.AcknowledgeShareFilingRequest{Outcome: domain.FilingRejected, RegistryRef: "ACK-1", DecidedOn: "2026-01-25", Reason: "form incomplete"})
-	if err != nil || rej.Kind != "ACKNOWLEDGEMENT" || rej.AnswersFilingID != first.FilingID || rej.Outcome != domain.FilingRejected {
+		attestation(rv.ReviewID, first.FilingID, domain.FilingRejected, "ACK-1"))
+	if err != nil || rej.Kind != "ACKNOWLEDGEMENT" || rej.AnswersFilingID != first.FilingID || rej.Outcome != domain.FilingRejected ||
+		rej.ReviewID != rv.ReviewID || rej.ReviewedBy != "reviewer" || rej.DocumentHash != evDigest || rej.ReceivedAt == nil {
 		t.Fatalf("rejection: %+v %v", rej, err)
 	}
 	if _, err := f.s.AcknowledgeShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, first.FilingID, "clerk",
-		domain.AcknowledgeShareFilingRequest{Outcome: domain.FilingAccepted, RegistryRef: "ACK-2", DecidedOn: "2026-01-26"}); !errors.Is(err, domain.ErrShareFilingAnswered) {
+		attestation(rv.ReviewID, first.FilingID, domain.FilingAccepted, "ACK-2")); !errors.Is(err, domain.ErrShareFilingAnswered) {
 		t.Fatalf("answered twice: %v", err)
 	}
 	if _, err := f.s.AcknowledgeShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, rej.FilingID, "clerk",
-		domain.AcknowledgeShareFilingRequest{Outcome: domain.FilingAccepted, RegistryRef: "ACK-3", DecidedOn: "2026-01-26"}); !errors.Is(err, domain.ErrShareFilingNotASubmit) {
+		attestation(rv.ReviewID, rej.FilingID, domain.FilingAccepted, "ACK-3")); !errors.Is(err, domain.ErrShareFilingNotASubmit) {
 		t.Fatalf("answering an answer: %v", err)
 	}
-	// After a rejection the change is filed again; a timeout (PENDING) can be retried, an acceptance closes it.
+	// After a rejection the change is filed again. A timeout leaves the outcome unknown (PENDING): the original attempt
+	// has to be resolved before another is made, and an acceptance closes the change to further filings.
 	pend, err := f.s.SubmitShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, "secretary",
 		domain.SubmitShareFilingRequest{Outcome: domain.FilingPending, SubmittedOn: "2026-01-27", Reason: "registry timed out"})
 	if err != nil || pend.Outcome != domain.FilingPending {
 		t.Fatalf("resubmit after rejection: %+v %v", pend, err)
 	}
+	if _, err := f.s.SubmitShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, "secretary", sub); !errors.Is(err, domain.ErrShareFilingOpen) {
+		t.Fatalf("retry before the unknown outcome is resolved: %v", err)
+	}
+	res := domain.ResolveShareFilingRequest{Outcome: domain.FilingNotReceived, Reason: "registry confirms it holds nothing", ResolvedOn: "2026-01-28"}
+	if _, err := f.s.ResolveShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, pend.FilingID, "secretary", res); !errors.Is(err, domain.ErrAttestationNotIndependent) {
+		t.Fatalf("the person who recorded the timeout resolving it: %v", err)
+	}
+	if _, err := f.s.ResolveShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, first.FilingID, "clerk", res); !errors.Is(err, domain.ErrShareFilingNotPending) {
+		t.Fatalf("resolving a submission that is not PENDING: %v", err)
+	}
+	resolved, err := f.s.ResolveShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, pend.FilingID, "clerk", res)
+	if err != nil || resolved.Kind != domain.FilingKindResolution || resolved.Outcome != domain.FilingNotReceived {
+		t.Fatalf("resolve: %+v %v", resolved, err)
+	}
 	third, err := f.s.SubmitShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, "secretary", sub)
 	if err != nil {
-		t.Fatalf("retry after a timeout: %v", err)
+		t.Fatalf("retry once the original attempt is resolved: %v", err)
 	}
+	rv3 := f.review(t, issue.TxnID, third.FilingID, "reviewer")
 	if _, err := f.s.AcknowledgeShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, third.FilingID, "clerk",
-		domain.AcknowledgeShareFilingRequest{Outcome: domain.FilingAccepted, RegistryRef: "ACK-4", DecidedOn: "2026-01-28"}); err != nil {
+		attestation(rv3.ReviewID, third.FilingID, domain.FilingAccepted, "ACK-4")); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
 	if _, err := f.s.SubmitShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, "secretary", sub); !errors.Is(err, domain.ErrShareFilingOpen) {
 		t.Fatalf("submit after acceptance: %v", err)
 	}
 	list, err := f.s.ListShareFilings(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID)
-	if err != nil || len(list) != 5 {
+	if err != nil || len(list) != 6 {
 		t.Fatalf("history keeps every fact: %d %v", len(list), err)
 	}
 	if got, err := f.s.GetShareFiling(f.ctx, first.FilingID); err != nil || got.FilingID != first.FilingID {

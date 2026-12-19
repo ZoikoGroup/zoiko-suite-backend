@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -37,6 +38,9 @@ type RegisterEvidenceHandler struct {
 	*ShareRegisterHandler
 	reg    store.RegisterEvidenceStore
 	checks DocumentChecker
+	// callbackSecret signs registry callbacks (HMAC-SHA256 over the body). Empty means callbacks are not configured
+	// and the callback endpoint refuses everything: it fails closed.
+	callbackSecret []byte
 }
 
 // NewRegisterEvidenceHandler starts with no vault connected, so every attachment reads NOT_CHECKED (NOT_CONFIGURED)
@@ -48,6 +52,12 @@ func NewRegisterEvidenceHandler(base *ShareRegisterHandler, reg store.RegisterEv
 // WithChecks connects the document check.
 func (h *RegisterEvidenceHandler) WithChecks(c DocumentChecker) *RegisterEvidenceHandler {
 	h.checks = c
+	return h
+}
+
+// WithCallbackSecret configures the shared secret that authenticates registry callbacks.
+func (h *RegisterEvidenceHandler) WithCallbackSecret(secret string) *RegisterEvidenceHandler {
+	h.callbackSecret = []byte(secret)
 	return h
 }
 
@@ -75,6 +85,18 @@ func RegisterRegisterEvidenceRoutes(r chi.Router, h *RegisterEvidenceHandler) {
 
 	r.Get("/v1/beneficial-owners/{id}/evidence-attachments", h.listEvidence(bo, actionBeneficialOwnerRead))
 	r.With(expectVersion).Post("/v1/beneficial-owners/{id}/evidence-attachments", h.attachEvidence(bo))
+
+	// Q5: second-person review, resolution of an unknown outcome, and registry callbacks (transport evidence only).
+	r.Post("/v1/share-classes/{id}/filings/{filing_id}/acknowledgement-reviews", h.reviewShareFiling(domain.ShareFilingSubjectClass))
+	r.Post("/v1/share-classes/{id}/filings/{filing_id}/resolve", h.resolveShareFiling(domain.ShareFilingSubjectClass))
+	r.With(expectVersion).Post("/v1/share-transactions/{id}/filings/{filing_id}/acknowledgement-reviews", h.reviewShareFiling(domain.ShareFilingSubjectTxn))
+	r.With(expectVersion).Post("/v1/share-transactions/{id}/filings/{filing_id}/resolve", h.resolveShareFiling(domain.ShareFilingSubjectTxn))
+	r.Post("/v1/registry-callbacks/share-filings", h.RegistryCallback)
+
+	// Q6: supersede or restrict an evidence link. The version here is the link's link_version.
+	r.With(expectVersion).Post("/v1/evidence-links/{id}/supersessions", h.proposeSupersession)
+	r.With(expectVersion).Post("/v1/evidence-links/{id}/supersessions/{supersession_id}/approve", h.approveSupersession)
+	r.With(expectVersion).Post("/v1/evidence-links/{id}/restrict", h.restrictEvidenceLink)
 }
 
 func (h *RegisterEvidenceHandler) regErr(w http.ResponseWriter, err error, what string) {
@@ -83,12 +105,17 @@ func (h *RegisterEvidenceHandler) regErr(w http.ResponseWriter, err error, what 
 	}
 	switch {
 	case errors.Is(err, domain.ErrOfficerNotFound), errors.Is(err, domain.ErrBeneficialOwnerNotFound),
-		errors.Is(err, domain.ErrShareFilingNotFound):
+		errors.Is(err, domain.ErrShareFilingNotFound), errors.Is(err, domain.ErrEvidenceLinkNotFound), errors.Is(err, domain.ErrSupersessionNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, domain.ErrEvidenceDuplicate), errors.Is(err, domain.ErrShareFilingStatus),
-		errors.Is(err, domain.ErrShareFilingOpen), errors.Is(err, domain.ErrShareFilingAnswered):
+		errors.Is(err, domain.ErrShareFilingOpen), errors.Is(err, domain.ErrShareFilingAnswered), errors.Is(err, domain.ErrShareFilingNotPending),
+		errors.Is(err, domain.ErrFilingCorrelation), errors.Is(err, domain.ErrCallbackCorrelation), errors.Is(err, domain.ErrEvidenceLinkNotActive),
+		errors.Is(err, domain.ErrSupersessionDecided), errors.Is(err, domain.ErrSupersessionMismatch):
 		writeError(w, http.StatusConflict, err.Error())
-	case errors.Is(err, domain.ErrShareFilingNotASubmit):
+	case errors.Is(err, domain.ErrAttestationNotIndependent), errors.Is(err, domain.ErrAttestationNotHuman):
+		writeError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, domain.ErrShareFilingNotASubmit), errors.Is(err, domain.ErrAckReviewRequired), errors.Is(err, domain.ErrAckReviewMismatch),
+		errors.Is(err, domain.ErrFilingSourceUnverified):
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	default:
 		h.shareErr(w, err, what)
@@ -177,6 +204,7 @@ func (h *RegisterEvidenceHandler) listEvidence(subject domain.EvidenceSubject, r
 			h.regErr(w, err, "failed to list the evidence")
 			return
 		}
+		list = visibleEvidence(list)
 		writeJSON(w, http.StatusOK, map[string]interface{}{"subject_type": subject, "subject_id": ref.ID,
 			"evidence": list, "count": len(list)})
 	}
@@ -196,6 +224,7 @@ func (h *RegisterEvidenceHandler) submitShareFiling(subject domain.ShareFilingSu
 		if !ok {
 			return
 		}
+		req.ActingFor = actingFor(r)
 		if ref.RowVersion > 0 && !checkExpected(w, r, ref.RowVersion) {
 			return
 		}
@@ -209,6 +238,37 @@ func (h *RegisterEvidenceHandler) submitShareFiling(subject domain.ShareFilingSu
 	}
 }
 
+// actingForHeader is the subject a caller says they are acting for (a delegation). The service has no delegation
+// model of its own, so this is a caller assertion: it can only widen who is excluded from attesting, never narrow it.
+const actingForHeader = "X-Acting-For-Subject-Id"
+
+func actingFor(r *http.Request) string { return strings.TrimSpace(r.Header.Get(actingForHeader)) }
+
+// humanAttestor is subject() for a command that attests to something: it also refuses a workload identity, so a
+// registry callback identity (or any workload) cannot be used to attest in place of an independent human.
+func (h *RegisterEvidenceHandler) humanAttestor(w http.ResponseWriter, r *http.Request, subject domain.ShareFilingSubject, action string) (*store.EvidenceSubjectRef, string, bool) {
+	if strings.TrimSpace(r.Header.Get("X-Workload-Id")) != "" {
+		h.regErr(w, domain.ErrAttestationNotHuman, "")
+		return nil, "", false
+	}
+	return h.subject(w, r, evidenceSubjectFor(subject), action)
+}
+
+// requireIndependent refuses an attestor who is the submitter, a preparer, a registry callback identity, or acted for
+// any of them. The store repeats it under the lock and the database guards it as well.
+func (h *RegisterEvidenceHandler) requireIndependent(w http.ResponseWriter, r *http.Request, subject domain.ShareFilingSubject, id, filingID, principalID, acting string) bool {
+	fc, err := h.reg.FilingAttestationContext(r.Context(), subject, id, filingID)
+	if err != nil {
+		h.regErr(w, err, "failed to read the filing")
+		return false
+	}
+	if err := domain.CheckIndependentAttestation(domain.Identity{Subject: principalID, ActingFor: acting}, fc.Involved()); err != nil {
+		h.regErr(w, err, "")
+		return false
+	}
+	return true
+}
+
 func (h *RegisterEvidenceHandler) acknowledgeShareFiling(subject domain.ShareFilingSubject) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req domain.AcknowledgeShareFilingRequest
@@ -219,11 +279,20 @@ func (h *RegisterEvidenceHandler) acknowledgeShareFiling(subject domain.ShareFil
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		ref, principalID, ok := h.subject(w, r, evidenceSubjectFor(subject), actionShareFilingAcknowledge)
+		ref, principalID, ok := h.humanAttestor(w, r, subject, actionShareFilingAcknowledge)
 		if !ok {
 			return
 		}
+		req.ActingFor = actingFor(r)
+		filingID := chi.URLParam(r, "filing_id")
+		if req.SubmissionID != filingID {
+			h.regErr(w, domain.ErrFilingCorrelation, "")
+			return
+		}
 		if ref.RowVersion > 0 && !checkExpected(w, r, ref.RowVersion) {
+			return
+		}
+		if !h.requireIndependent(w, r, subject, ref.ID, filingID, principalID, req.ActingFor) {
 			return
 		}
 		// The event is named for the registry's answer, which is known only from what was recorded.
@@ -236,9 +305,92 @@ func (h *RegisterEvidenceHandler) acknowledgeShareFiling(subject domain.ShareFil
 			return []store.EventDraft{{EventType: event, AggregateID: f.FilingID, LegalEntityID: f.LegalEntityID,
 				ActorID: principalID, CorrelationID: corr, Payload: f}}
 		})
-		f, err := h.reg.AcknowledgeShareFiling(ctx, subject, ref.ID, chi.URLParam(r, "filing_id"), principalID, req)
+		f, err := h.reg.AcknowledgeShareFiling(ctx, subject, ref.ID, filingID, principalID, req)
 		if err != nil {
 			h.regErr(w, err, "failed to record the registry acknowledgement")
+			return
+		}
+		writeJSON(w, http.StatusCreated, newFilingView(f))
+	}
+}
+
+func pickShareFilingReview(v *domain.ShareFilingReview) (string, string, interface{}) {
+	return v.ReviewID, v.LegalEntityID, v
+}
+
+// reviewShareFiling records the second person's review of the source artifact. The vault has to confirm the artifact
+// and its hash: a review that could not be verified is refused, because the acknowledgement rests on it.
+func (h *RegisterEvidenceHandler) reviewShareFiling(subject domain.ShareFilingSubject) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req domain.ReviewShareFilingRequest
+		if !decodeBody(w, r, &req) {
+			return
+		}
+		if err := req.Validate(); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		ref, principalID, ok := h.humanAttestor(w, r, subject, actionShareFilingAcknowledge)
+		if !ok {
+			return
+		}
+		req.ActingFor = actingFor(r)
+		filingID := chi.URLParam(r, "filing_id")
+		if req.SubmissionID != filingID {
+			h.regErr(w, domain.ErrFilingCorrelation, "")
+			return
+		}
+		if ref.RowVersion > 0 && !checkExpected(w, r, ref.RowVersion) {
+			return
+		}
+		if !h.requireIndependent(w, r, subject, ref.ID, filingID, principalID, req.ActingFor) {
+			return
+		}
+		res := h.checks.Document(r.Context(), recordchecks.Caller{TenantID: middleware.GetTenantID(r.Context()),
+			PrincipalID: principalID, CorrelationID: r.Header.Get("X-Correlation-ID")}, req.SourceArtifactRef, req.DocumentHash)
+		if res.Result != domain.CheckVerified {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{"error": domain.ErrFilingSourceUnverified.Error(),
+				"document_check": res.Result, "detail": res.Detail})
+			return
+		}
+		ctx := announce(r.Context(), r, principalID, "share_filing.reviewed", pickShareFilingReview)
+		rv, err := h.reg.ReviewShareFiling(ctx, subject, ref.ID, filingID, principalID, req)
+		if err != nil {
+			h.regErr(w, err, "failed to record the review")
+			return
+		}
+		writeJSON(w, http.StatusCreated, rv)
+	}
+}
+
+// resolveShareFiling closes a submission whose outcome is unknown as never received, which is what allows the change
+// to be filed again. The person who recorded the timeout cannot be the one who declares it resolved.
+func (h *RegisterEvidenceHandler) resolveShareFiling(subject domain.ShareFilingSubject) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req domain.ResolveShareFilingRequest
+		if !decodeBody(w, r, &req) {
+			return
+		}
+		if err := req.Validate(); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		ref, principalID, ok := h.humanAttestor(w, r, subject, actionShareFilingAcknowledge)
+		if !ok {
+			return
+		}
+		req.ActingFor = actingFor(r)
+		filingID := chi.URLParam(r, "filing_id")
+		if ref.RowVersion > 0 && !checkExpected(w, r, ref.RowVersion) {
+			return
+		}
+		if !h.requireIndependent(w, r, subject, ref.ID, filingID, principalID, req.ActingFor) {
+			return
+		}
+		ctx := announce(r.Context(), r, principalID, "share_filing.resolved", pickShareFiling)
+		f, err := h.reg.ResolveShareFiling(ctx, subject, ref.ID, filingID, principalID, req)
+		if err != nil {
+			h.regErr(w, err, "failed to resolve the filing")
 			return
 		}
 		writeJSON(w, http.StatusCreated, newFilingView(f))
@@ -260,7 +412,9 @@ type filingView struct {
 }
 
 func newFilingView(f *domain.ShareFiling) filingView {
-	return filingView{ShareFiling: f, RegistryAdapter: registryAdapterNotConnected}
+	one := []domain.ShareFiling{*f}
+	domain.DescribeFilings(one)
+	return filingView{ShareFiling: &one[0], RegistryAdapter: registryAdapterNotConnected}
 }
 
 func (h *RegisterEvidenceHandler) listShareFilings(subject domain.ShareFilingSubject) http.HandlerFunc {
@@ -274,8 +428,17 @@ func (h *RegisterEvidenceHandler) listShareFilings(subject domain.ShareFilingSub
 			h.regErr(w, err, "failed to list the filings")
 			return
 		}
+		transport, err := h.reg.ListFilingTransportEvents(r.Context(), subject, ref.ID)
+		if err != nil {
+			h.regErr(w, err, "failed to list the filings")
+			return
+		}
+		domain.DescribeFilings(list)
+		// The filing's stages are separate from the register change's: acceptance of a filing says nothing about when
+		// the change became legally effective, which stays UNVERIFIED here and is read from the change itself.
 		writeJSON(w, http.StatusOK, map[string]interface{}{"subject_type": subject, "subject_id": ref.ID, "filings": list,
-			"count": len(list), "registry_adapter": registryAdapterNotConnected, "registry_ref_verified": false})
+			"count": len(list), "transport_events": transport, "register_change_status": ref.Status,
+			"legal_effectiveness": "UNVERIFIED", "registry_adapter": registryAdapterNotConnected, "registry_ref_verified": false})
 	}
 }
 

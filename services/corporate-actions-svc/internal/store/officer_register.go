@@ -439,14 +439,14 @@ func (s *PgStore) GetEvidence(ctx context.Context, id string) (*domain.Appointme
 	}
 	erows.Close()
 
-	arows, err := tx.Query(ctx, `SELECT `+evidenceColumns+` FROM register_evidence
-		WHERE tenant_id = $1 AND subject_type = $2 AND subject_id = $3 ORDER BY recorded_at, evidence_id`,
+	arows, err := tx.Query(ctx, `SELECT `+evidenceLinkColumns+` FROM register_evidence_links
+		WHERE tenant_id = $1 AND subject_type = $2 AND subject_id = $3 AND link_status <> 'RESTRICTED' ORDER BY recorded_at, evidence_id`,
 		tenant, string(domain.EvidenceSubjectOfficer), id)
 	if err != nil {
 		return nil, err
 	}
 	for arows.Next() {
-		e, err := scanEvidence(arows)
+		e, err := scanEvidenceLink(arows)
 		if err != nil {
 			arows.Close()
 			return nil, err

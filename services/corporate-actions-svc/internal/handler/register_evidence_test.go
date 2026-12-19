@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -70,6 +71,12 @@ func (f *fakeRegEvidence) AcknowledgeShareFiling(ctx context.Context, s domain.S
 }
 func (f *fakeRegEvidence) ListShareFilings(_ context.Context, _ domain.ShareFilingSubject, _ string) ([]domain.ShareFiling, error) {
 	return []domain.ShareFiling{{FilingID: "sfl-1"}}, nil
+}
+func (f *fakeRegEvidence) FilingAttestationContext(_ context.Context, _ domain.ShareFilingSubject, _, filingID string) (*domain.FilingContext, error) {
+	return &domain.FilingContext{Submission: domain.ShareFiling{FilingID: filingID, Kind: domain.FilingKindSubmission, RecordedBy: "submitter-1"}}, nil
+}
+func (f *fakeRegEvidence) ListFilingTransportEvents(_ context.Context, _ domain.ShareFilingSubject, _ string) ([]domain.TransportEvent, error) {
+	return []domain.TransportEvent{}, nil
 }
 func (f *fakeRegEvidence) ListOfficerFilings(_ context.Context, _ string) ([]domain.OfficerFiling, error) {
 	return []domain.OfficerFiling{{FilingID: "ofl-1"}}, nil
@@ -225,8 +232,8 @@ func TestShareFilings_SubmitAcknowledgeAndNotConnected(t *testing.T) {
 	for outcome, event := range map[string]string{"ACCEPTED": "share_filing.accepted", "REJECTED": "share_filing.rejected"} {
 		fr.drafts = nil
 		az.asked = nil
-		req := map[string]interface{}{"outcome": outcome, "registry_ref": "ACK-1", "decided_on": "2026-02-03", "reason": "incomplete"}
-		if rr := do(h, "POST", "/v1/share-transactions/t1/filings/sfl-1/acknowledge", req); rr.Code != http.StatusCreated {
+		req := ackBody("sfl-1", outcome)
+		if rr := doAs(h, "clerk-2", "POST", "/v1/share-transactions/t1/filings/sfl-1/acknowledge", req, nil); rr.Code != http.StatusCreated {
 			t.Fatalf("%s: %d %s", outcome, rr.Code, rr.Body)
 		}
 		if len(fr.drafts) != 1 || fr.drafts[0].EventType != event || az.asked[0] != "SHARE_FILING_ACKNOWLEDGE" {
@@ -256,8 +263,8 @@ func TestShareFilings_SubmitAcknowledgeAndNotConnected(t *testing.T) {
 		domain.ErrShareFilingNotASubmit: http.StatusUnprocessableEntity,
 	} {
 		f2 := &fakeRegEvidence{ref: ref, ackE: err}
-		if rr := do(evidenceRouter(f2, &recordingAuthz{}, &fakeDocChecker{}), "POST", "/v1/share-transactions/t1/filings/x/acknowledge",
-			map[string]interface{}{"outcome": "ACCEPTED", "registry_ref": "A", "decided_on": "2026-02-03"}); rr.Code != want {
+		if rr := doAs(evidenceRouter(f2, &recordingAuthz{}, &fakeDocChecker{}), "clerk-2", "POST", "/v1/share-transactions/t1/filings/x/acknowledge",
+			ackBody("x", "ACCEPTED"), nil); rr.Code != want {
 			t.Errorf("%v: %d want %d", err, rr.Code, want)
 		}
 	}
@@ -293,4 +300,23 @@ func TestSubRoutersStillAnswerBesideTheEvidenceRoutes(t *testing.T) {
 	if rr := do(r, "GET", "/v1/share-transactions/t1", nil); rr.Code != http.StatusOK {
 		t.Fatalf("transaction detail is shadowed: %d %s", rr.Code, rr.Body)
 	}
+}
+
+// doAs sends a request as another principal, with extra headers.
+func doAs(h http.Handler, principal, method, path string, body interface{}, headers map[string]string) *httptest.ResponseRecorder {
+	rr := httptest.NewRecorder()
+	req := buildRequest(method, path, body)
+	req.Header.Set("X-Principal-Id", principal)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	h.ServeHTTP(rr, req)
+	return rr
+}
+
+// ackBody is a complete manual acknowledgement of submission filingID (the transaction filings are SHARE_ISSUE).
+func ackBody(filingID, outcome string) map[string]interface{} {
+	return map[string]interface{}{"outcome": outcome, "registry_ref": "ACK-1", "decided_on": "2026-02-03", "reason": "incomplete",
+		"review_id": "srv-1", "submission_id": filingID, "scope": "SHARE_ISSUE", "authority_reference": "AUTH-1",
+		"received_at": "2026-02-02T10:00:00Z", "document_hash": testDigest, "source_artifact_ref": "vault://documents/versions/v9"}
 }

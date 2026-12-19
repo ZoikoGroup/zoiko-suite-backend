@@ -134,3 +134,62 @@ func TestSnapshotDrift_ReportsOnlyChangesToOwnershipPositions(t *testing.T) {
 		t.Fatalf("a class with shares that the certification does not show: %v", d)
 	}
 }
+
+func TestReconcileLedger_NoNegativePositionsAndNoUnexplainedCapitalDelta(t *testing.T) {
+	ledger := []ShareTransaction{
+		tx("1", ShareTxnIssue, 100, "", "a", "2026-01-01", 1),
+		tx("2", ShareTxnTransfer, 30, "a", "b", "2026-01-02", 2),
+		tx("3", ShareTxnCancel, 20, "a", "", "2026-01-03", 3),
+	}
+	rec, err := ReconcileLedger(ledger, 100)
+	if err != nil || rec.Issued != 80 || rec.HeldTotal != 80 || rec.Cancelled != 20 || rec.Delta != 0 {
+		t.Fatalf("reconciliation: %+v %v", rec, err)
+	}
+	// Cancelling more than a holder has, transferring more than they have, or transferring before they were issued
+	// anything would leave a negative position: refused.
+	for name, bad := range map[string][]ShareTransaction{
+		"cancel more than held":              append(append([]ShareTransaction(nil), ledger...), tx("4", ShareTxnCancel, 51, "a", "", "2026-01-04", 4)),
+		"transfer more than held":            append(append([]ShareTransaction(nil), ledger...), tx("4", ShareTxnTransfer, 51, "a", "c", "2026-01-04", 4)),
+		"transfer before the issue":          {tx("1", ShareTxnTransfer, 5, "a", "b", "2025-12-31", 1), tx("2", ShareTxnIssue, 10, "", "a", "2026-01-01", 2)},
+		"issue past the authorised quantity": append(append([]ShareTransaction(nil), ledger...), tx("4", ShareTxnIssue, 21, "", "c", "2026-01-04", 4)),
+	} {
+		if _, err := ReconcileLedger(bad, 100); !errors.Is(err, ErrShareRegisterInvariant) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err := CheckLedgerWith(bad[:len(bad)-1], &bad[len(bad)-1], "", 100); name != "transfer before the issue" && !errors.Is(err, ErrShareRegisterInvariant) {
+			t.Errorf("%s via CheckLedgerWith: %v", name, err)
+		}
+	}
+}
+
+func TestPositionsAsOf_ReconstructsTheRegisterAtEachDate(t *testing.T) {
+	ledger := []ShareTransaction{
+		tx("1", ShareTxnIssue, 100, "", "a", "2026-01-01", 1),
+		tx("2", ShareTxnTransfer, 40, "a", "b", "2026-02-01", 2),
+		tx("3", ShareTxnCancel, 10, "b", "", "2026-03-01", 3),
+	}
+	cases := map[string]struct {
+		issued int64
+		a, b   int64
+	}{
+		"2025-12-31": {0, 0, 0}, "2026-01-01": {100, 100, 0}, "2026-01-31": {100, 100, 0},
+		"2026-02-01": {100, 60, 40}, "2026-03-01": {90, 60, 30}, "2027-01-01": {90, 60, 30},
+	}
+	for asOf, want := range cases {
+		issued, pos, err := PositionsAsOf(ledger, asOf, 100)
+		if err != nil || issued != want.issued || pos["a"] != want.a || pos["b"] != want.b {
+			t.Errorf("%s: issued %d positions %v err %v", asOf, issued, pos, err)
+		}
+		var sum int64
+		for _, q := range pos {
+			sum += q
+		}
+		if sum != issued {
+			t.Errorf("%s: positions %d do not add up to issued capital %d", asOf, sum, issued)
+		}
+	}
+	// A reversal removes the original from every date it covered, and is refused if later transactions depended on it.
+	if err := CheckLedgerWith(ledger, nil, "1", 100); !errors.Is(err, ErrShareRegisterInvariant) {
+		t.Fatalf("reversing the issue everything else depends on: %v", err)
+	}
+}

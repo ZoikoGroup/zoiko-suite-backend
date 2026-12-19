@@ -1515,8 +1515,11 @@ paths:
       description: |
         Append-only and separate from the register change: it never changes the change's status or effective date.
         The class has no row_version, so no expected_version applies.
-        A new submission is refused (409) while the latest one awaits an answer or after it was accepted; a PENDING
-        submission (the registry timed out, outcome unknown) or a rejected one can be filed again.
+        A new submission is refused (409) while the latest one awaits an answer, while its outcome is unknown (PENDING,
+        external_status PENDING_UNKNOWN after a timeout: the original attempt must be resolved first, by the registry's
+        answer or by POST .../resolve), and after it was accepted; a rejected one, or one resolved as not received, can be
+        filed again. form_code and due_date are never defaulted here: they are accepted only with the rule_pack_ref they
+        come from, and rule_check reads NOT_CHECKED when none was given and UNVERIFIED when one was.
         Nothing here reaches a registry: registry_adapter is NOT_CONNECTED.
       x-required-action: SHARE_FILING_RECORD
       requestBody:
@@ -1547,9 +1550,16 @@ paths:
       operationId: acknowledgeShareClassFiling
       summary: Record the registry's answer to a submission
       description: |
-        Records what the caller says the registry answered (ACCEPTED or REJECTED, with the registry's reference). It is
-        not checked against a registry. A submission is answered once (409 afterwards); only a submission can be
-        answered (422). Acceptance or rejection never changes when the register change took effect.
+        Records what a human says the registry answered (ACCEPTED or REJECTED, with the registry's reference). It is not
+        checked against a registry. CTO directive Q5: this is a manual attestation. It needs a second-person review of the
+        source artifact (POST .../acknowledgement-reviews, cited by review_id, 422 without it) and must state exactly what
+        that review verified: original authority reference, received time, submission id (this filing, 409 otherwise),
+        scope (the filing type, 409 otherwise), document hash and verified source artifact reference (422 on a
+        mismatch). The attestor must be a different human from the submitter, the preparers, anyone they acted for, the
+        reviewer, and any registry callback identity (403), decided on subject ids from X-Principal-Id and the optional
+        X-Acting-For-Subject-Id, never on roles; a workload identity is refused (403). A registry callback can never stand
+        in for it. A submission is answered once (409 afterwards); only a submission can be answered (422). Acceptance or
+        rejection never changes when the register change took effect.
       x-required-action: SHARE_FILING_ACKNOWLEDGE
       requestBody:
         required: true
@@ -1644,8 +1654,11 @@ paths:
       description: |
         Append-only and separate from the register change: it never changes the change's status or effective date.
         The transaction must be EFFECTIVE or REGISTERED (409 otherwise): a filing about an unapproved change would describe something that has not happened. filing_type follows the transaction type (SHARE_ISSUE, SHARE_TRANSFER, SHARE_CANCELLATION). An optional expected_version is compared with the transaction's row_version.
-        A new submission is refused (409) while the latest one awaits an answer or after it was accepted; a PENDING
-        submission (the registry timed out, outcome unknown) or a rejected one can be filed again.
+        A new submission is refused (409) while the latest one awaits an answer, while its outcome is unknown (PENDING,
+        external_status PENDING_UNKNOWN after a timeout: the original attempt must be resolved first, by the registry's
+        answer or by POST .../resolve), and after it was accepted; a rejected one, or one resolved as not received, can be
+        filed again. form_code and due_date are never defaulted here: they are accepted only with the rule_pack_ref they
+        come from, and rule_check reads NOT_CHECKED when none was given and UNVERIFIED when one was.
         Nothing here reaches a registry: registry_adapter is NOT_CONNECTED.
       x-required-action: SHARE_FILING_RECORD
       parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
@@ -1677,9 +1690,16 @@ paths:
       operationId: acknowledgeShareTransactionFiling
       summary: Record the registry's answer to a submission
       description: |
-        Records what the caller says the registry answered (ACCEPTED or REJECTED, with the registry's reference). It is
-        not checked against a registry. A submission is answered once (409 afterwards); only a submission can be
-        answered (422). Acceptance or rejection never changes when the register change took effect.
+        Records what a human says the registry answered (ACCEPTED or REJECTED, with the registry's reference). It is not
+        checked against a registry. CTO directive Q5: this is a manual attestation. It needs a second-person review of the
+        source artifact (POST .../acknowledgement-reviews, cited by review_id, 422 without it) and must state exactly what
+        that review verified: original authority reference, received time, submission id (this filing, 409 otherwise),
+        scope (the filing type, 409 otherwise), document hash and verified source artifact reference (422 on a
+        mismatch). The attestor must be a different human from the submitter, the preparers, anyone they acted for, the
+        reviewer, and any registry callback identity (403), decided on subject ids from X-Principal-Id and the optional
+        X-Acting-For-Subject-Id, never on roles; a workload identity is refused (403). A registry callback can never stand
+        in for it. A submission is answered once (409 afterwards); only a submission can be answered (422). Acceptance or
+        rejection never changes when the register change took effect.
       x-required-action: SHARE_FILING_ACKNOWLEDGE
       parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody:
@@ -1699,6 +1719,272 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-classes/{id}/filings/{filing_id}/acknowledgement-reviews:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+      - {name: filing_id, in: path, required: true, description: The submission the review is for, schema: {type: string}}
+    post:
+      tags: [LEG-03 share-register]
+      operationId: reviewShareClassFiling
+      summary: Second-person review of the source artifact an acknowledgement will rest on
+      description: &reviewDescription |
+        CTO directive Q5. A human who is neither the submitter, a preparer, a person acting for them, nor a registry
+        callback identity reviews the source artifact (document-vault-svc must confirm the artifact and its hash: an
+        unverified artifact is refused with 422). Independence is decided on subject ids (X-Principal-Id and the optional
+        X-Acting-For-Subject-Id), never on roles: the same human is refused (403) whatever roles they hold, and a workload
+        identity is refused (403). submission_id must be this submission and scope its filing type (409 otherwise).
+        Reuses SHARE_FILING_ACKNOWLEDGE.
+      x-required-action: SHARE_FILING_ACKNOWLEDGE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReviewShareFiling'}
+      responses:
+        '201':
+          description: The review as recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFilingReview'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions/{id}/filings/{filing_id}/acknowledgement-reviews:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+      - {name: filing_id, in: path, required: true, description: The submission the review is for, schema: {type: string}}
+    post:
+      tags: [LEG-03 share-register]
+      operationId: reviewShareTransactionFiling
+      summary: Second-person review of the source artifact an acknowledgement will rest on
+      description: *reviewDescription
+      x-required-action: SHARE_FILING_ACKNOWLEDGE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReviewShareFiling'}
+      responses:
+        '201':
+          description: The review as recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFilingReview'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-classes/{id}/filings/{filing_id}/resolve:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+      - {name: filing_id, in: path, required: true, description: The PENDING submission being resolved, schema: {type: string}}
+    post:
+      tags: [LEG-03 share-register]
+      operationId: resolveShareClassFiling
+      summary: Resolve a submission whose outcome is unknown as not received, so it can be filed again
+      description: &resolveDescription |
+        CTO directive Q5. After a timeout a submission is PENDING (external_status PENDING_UNKNOWN). The original attempt
+        has to be resolved before another submission is allowed (409 on retry): either the registry's answer is
+        acknowledged, or it is established that the registry never received it and this command records that. It is not
+        an acceptance. The same independence rule as an acknowledgement applies: the person who recorded the timeout
+        cannot resolve it. Only a PENDING submission can be resolved (409). Reuses SHARE_FILING_ACKNOWLEDGE.
+      x-required-action: SHARE_FILING_ACKNOWLEDGE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveShareFiling'}
+      responses:
+        '201':
+          description: The resolution as recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFiling'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions/{id}/filings/{filing_id}/resolve:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+      - {name: filing_id, in: path, required: true, description: The PENDING submission being resolved, schema: {type: string}}
+    post:
+      tags: [LEG-03 share-register]
+      operationId: resolveShareTransactionFiling
+      summary: Resolve a submission whose outcome is unknown as not received, so it can be filed again
+      description: *resolveDescription
+      x-required-action: SHARE_FILING_ACKNOWLEDGE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveShareFiling'}
+      responses:
+        '201':
+          description: The resolution as recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFiling'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/registry-callbacks/share-filings:
+    post:
+      tags: [LEG-03 share-register]
+      operationId: receiveShareFilingRegistryCallback
+      summary: Record transport evidence from an authenticated registry callback
+      description: |
+        CTO directive Q5. Transport evidence only. The body must be signed (X-Registry-Signature: hex HMAC-SHA256 of the
+        raw body under REGISTRY_CALLBACK_SECRET; unsigned or wrongly signed is 401, and with no secret configured every
+        callback is 503) and must come from a workload identity (X-Workload-Id): a request carrying a human principal is
+        refused (403). A callback never creates an acknowledgement, acceptance or rejection and never satisfies the
+        second-person review: reported_outcome is kept as the registry's unverified claim. It must name a submission of
+        this tenant, for the same register change and, when both have one, the same registry reference (409 otherwise).
+        The same callback_id again records nothing and returns 200 with duplicate true. Not an access-controlled human
+        action: no authorization action is checked; the signature and the workload identity are the control.
+      x-required-action: NONE (signature and workload identity)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RegistryCallback'}
+      responses:
+        '200':
+          description: Duplicate callback_id; nothing was recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegistryCallbackResult'}
+        '201':
+          description: Transport evidence recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegistryCallbackResult'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {description: Body too large, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/evidence-links/{id}/supersessions:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 share-register]
+      operationId: proposeEvidenceLinkSupersession
+      summary: Propose superseding or disputing an evidence link (SupersedeEvidenceLink)
+      description: |
+        CTO directive Q6. Append-only: the incorrect historical reference, its file and its digest are preserved exactly as
+        recorded. This records a proposal with the successor reference (document_ref, digest, vault check), effective_date,
+        the recorded date, reason, source and audit correlation (X-Correlation-ID); the link does not change until a second
+        person approves. disposition SUPERSEDED needs a successor; DISPUTED has none yet. {id} is an evidence_id. The
+        optional expected_version is the link's link_version (409 version_conflict when stale). A superseded or restricted
+        link cannot be proposed again (409; a restricted link is 404). Reuses REGISTER_EVIDENCE_RECORD.
+      x-required-action: REGISTER_EVIDENCE_RECORD
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SupersedeEvidenceLink'}
+      responses:
+        '201':
+          description: The proposal as recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EvidenceSupersession'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/evidence-links/{id}/supersessions/{supersession_id}/approve:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+      - {name: supersession_id, in: path, required: true, description: The proposal being approved, schema: {type: string}}
+    post:
+      tags: [LEG-03 share-register]
+      operationId: approveEvidenceLinkSupersession
+      summary: Second-person approval of a supersession proposal
+      description: |
+        CTO directive Q6. The approver must be a different human from the proposer, decided on subject ids and not roles
+        (403 otherwise). It marks the prior link SUPERSEDED or DISPUTED (never deleted; no longer actively relied upon),
+        attaches the successor as a new link, and emits register_evidence.superseded with manifest_rebuild_required.
+        Coordination point with evidence-manifest-svc (not called from here): it rebuilds readiness manifests that cited the
+        link as NEW versions; manifests already certified, and ownership snapshots, are not touched, and the replacement does
+        not revalidate past decisions or cure incomplete evidence. A link that changed since the proposal is a 409
+        version_conflict (propose again); a stale expected_version is too. A proposal is decided once (409).
+        Reuses REGISTER_EVIDENCE_RECORD.
+      x-required-action: REGISTER_EVIDENCE_RECORD
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      responses:
+        '201':
+          description: The supersession as approved
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EvidenceSupersession'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/evidence-links/{id}/restrict:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 share-register]
+      operationId: restrictEvidenceLink
+      summary: Mark an evidence link as holding restricted or personal data (RESTRICTED)
+      description: |
+        CTO directive Q6. Immediate and single-person (a misattachment is an incident). The link leaves every normal read,
+        search and derivative at once (the evidence lists, the capital counts and officer attachments no longer include it,
+        and the link then answers 404). Nothing is deleted: deletion belongs to the retention / privacy workflow, which acts
+        on the register_evidence.restricted event (its payload carries no document reference or digest). The event also
+        carries manifest_rebuild_required for evidence-manifest-svc, which is not called from here. The optional
+        expected_version is the link's link_version. Reuses REGISTER_EVIDENCE_RECORD.
+      x-required-action: REGISTER_EVIDENCE_RECORD
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RestrictEvidenceLink'}
+      responses:
+        '201':
+          description: The restriction marker
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EvidenceRestriction'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/Unavailable'}
   /v1/officers/{id}/evidence-attachments:
@@ -2109,8 +2395,22 @@ components:
       properties:
         filing_id: {type: string}
         record_id: {type: string}
-        kind: {type: string, enum: [SUBMISSION, ACKNOWLEDGEMENT]}
-        outcome: {type: string, enum: [SUBMITTED, PENDING, ACCEPTED, REJECTED]}
+        kind: {type: string, enum: [SUBMISSION, ACKNOWLEDGEMENT, RESOLUTION]}
+        outcome: {type: string, enum: [SUBMITTED, PENDING, ACCEPTED, REJECTED, NOT_RECEIVED]}
+        stage: {type: string, description: 'Derived on read, one of SUBMISSION_ATTEMPT, SUBMISSION_OUTCOME_UNKNOWN, SUBMISSION_RESOLVED_NOT_RECEIVED, ACCEPTANCE, REJECTION (on a submission), ACKNOWLEDGEMENT, RESOLUTION. Never legal effectiveness'}
+        external_status: {type: string, description: 'Derived: AWAITING_ANSWER, PENDING_UNKNOWN, ACCEPTED, REJECTED or NOT_RECEIVED'}
+        on_behalf_of: {type: string, description: The subject the recorder said they acted for}
+        prepared_by: {type: string}
+        form_code: {type: string}
+        due_date: {type: string, format: date}
+        rule_pack_ref: {type: string}
+        rule_check: {type: string, enum: [NOT_CHECKED, UNVERIFIED]}
+        review_id: {type: string}
+        reviewed_by: {type: string}
+        authority_reference: {type: string}
+        received_at: {type: string, format: date-time}
+        document_hash: {type: string}
+        source_artifact_ref: {type: string}
         registry_ref: {type: string}
         occurred_on: {type: string, format: date}
         reason: {type: string}
@@ -2585,6 +2885,10 @@ components:
         document_check_reason: {type: string, description: 'Why it was NOT_CHECKED (NOT_CONFIGURED, UNAVAILABLE, ACCESS_DENIED, NOT_A_VAULT_REFERENCE, VERSION_NOT_COMMITTED)'}
         recorded_by: {type: string}
         recorded_at: {type: string, format: date-time}
+        link_status: {type: string, enum: [ACTIVE, SUPERSEDED, DISPUTED], description: 'Derived from the append-only state events; RESTRICTED links are not returned'}
+        link_version: {type: integer, format: int64, description: What expected_version means on the supersede and restrict commands}
+        actively_relied_upon: {type: boolean, description: False once superseded or disputed (the link is kept as recorded)}
+        superseded_by_evidence_id: {type: string}
     RegisterEvidenceList:
       type: object
       properties:
@@ -2600,15 +2904,26 @@ components:
         registry_ref: {type: string}
         submitted_on: {type: string, format: date}
         reason: {type: string, description: Required for PENDING}
+        prepared_by: {type: string, description: The person who prepared the filing when that is not the submitter (excluded from attesting its answer)}
+        form_code: {type: string, description: 'From rule / pack data only; requires rule_pack_ref. Never defaulted by this service'}
+        due_date: {type: string, format: date, description: 'From rule / pack data only; requires rule_pack_ref. Never computed by this service'}
+        rule_pack_ref: {type: string, description: The rule / pack the form and due date come from}
         expected_version: {type: integer, minimum: 1}
     AcknowledgeShareFiling:
       type: object
-      required: [outcome, registry_ref, decided_on]
+      required: [outcome, registry_ref, decided_on, review_id, submission_id, scope, authority_reference, received_at, document_hash, source_artifact_ref]
       properties:
         outcome: {type: string, enum: [ACCEPTED, REJECTED]}
         registry_ref: {type: string, description: "The registry's reference, as the caller reports it"}
         decided_on: {type: string, format: date}
         reason: {type: string, description: Required for REJECTED}
+        review_id: {type: string, description: The second-person review of the source artifact}
+        submission_id: {type: string, description: Must equal the path filing_id}
+        scope: {type: string, description: Must equal the submission's filing_type}
+        authority_reference: {type: string}
+        received_at: {type: string, format: date-time}
+        document_hash: {type: string, pattern: '^[0-9a-fA-F]{64}$'}
+        source_artifact_ref: {type: string}
         expected_version: {type: integer, minimum: 1}
     ShareFiling:
       type: object
@@ -2636,8 +2951,141 @@ components:
         subject_id: {type: string}
         filings: {type: array, items: {$ref: '#/components/schemas/ShareFiling'}}
         count: {type: integer}
+        transport_events: {type: array, items: {$ref: '#/components/schemas/TransportEvent'}, description: Registry callback transport evidence; never an attestation}
+        register_change_status: {type: string, description: "The register change's own status (registration), separate from any filing stage"}
+        legal_effectiveness: {type: string, enum: [UNVERIFIED], description: Not inferred from any filing}
         registry_adapter: {type: string, enum: [NOT_CONNECTED]}
         registry_ref_verified: {type: boolean, enum: [false]}
+    ReviewShareFiling:
+      type: object
+      required: [submission_id, scope, authority_reference, received_at, document_hash, source_artifact_ref]
+      properties:
+        submission_id: {type: string, description: The submission being answered; must equal the path filing_id}
+        scope: {type: string, description: What the answer covers; must equal the submission's filing_type}
+        authority_reference: {type: string, description: "The original authority's reference"}
+        received_at: {type: string, format: date-time, description: When the answer was received}
+        document_hash: {type: string, pattern: '^[0-9a-fA-F]{64}$', description: SHA-256 of the source artifact}
+        source_artifact_ref: {type: string, description: 'The stored source artifact; document-vault-svc must verify it with the hash'}
+        expected_version: {type: integer, minimum: 1}
+    ShareFilingReview:
+      type: object
+      properties:
+        review_id: {type: string}
+        filing_id: {type: string}
+        subject_type: {type: string}
+        subject_id: {type: string}
+        submission_id: {type: string}
+        scope: {type: string}
+        authority_reference: {type: string}
+        received_at: {type: string, format: date-time}
+        document_hash: {type: string}
+        source_artifact_ref: {type: string}
+        document_check: {type: string, enum: [VERIFIED]}
+        reviewed_by: {type: string}
+        on_behalf_of: {type: string}
+        recorded_at: {type: string, format: date-time}
+    ResolveShareFiling:
+      type: object
+      required: [outcome, reason, resolved_on]
+      properties:
+        outcome: {type: string, enum: [NOT_RECEIVED]}
+        reason: {type: string, description: How it was established that the registry never received the submission}
+        registry_ref: {type: string, description: "The registry's statement of non-receipt, if any"}
+        resolved_on: {type: string, format: date}
+        expected_version: {type: integer, minimum: 1}
+    RegistryCallback:
+      type: object
+      required: [callback_id, filing_id, subject_id, transport_status, occurred_at]
+      properties:
+        callback_id: {type: string, description: "The registry's unique id for this callback (duplicates record nothing)"}
+        filing_id: {type: string, description: The submission this concerns}
+        subject_id: {type: string, description: The register change the submission was for; must match it}
+        registry_ref: {type: string, description: Must match the submission's registry_ref when both have one}
+        transport_status: {type: string, enum: [DELIVERED, RECEIVED, DELIVERY_FAILED, STATUS_REPORTED]}
+        reported_outcome: {type: string, description: "What the registry claims (kept as received, unverified, never acted on)"}
+        occurred_at: {type: string, format: date-time}
+    TransportEvent:
+      type: object
+      properties:
+        transport_event_id: {type: string}
+        filing_id: {type: string}
+        callback_id: {type: string}
+        registry_ref: {type: string}
+        transport_status: {type: string}
+        reported_outcome: {type: string}
+        occurred_at: {type: string, format: date-time}
+        payload_digest: {type: string}
+        source_workload: {type: string}
+        correlation_id: {type: string}
+        recorded_at: {type: string, format: date-time}
+    RegistryCallbackResult:
+      type: object
+      properties:
+        transport_event: {$ref: '#/components/schemas/TransportEvent'}
+        duplicate: {type: boolean}
+        evidence_kind: {type: string, enum: [TRANSPORT_ONLY]}
+        acknowledgement_created: {type: boolean, enum: [false]}
+    SupersedeEvidenceLink:
+      type: object
+      required: [disposition, reason, effective_date, source]
+      properties:
+        disposition: {type: string, enum: [SUPERSEDED, DISPUTED]}
+        reason: {type: string}
+        effective_date: {type: string, format: date, description: When the correction takes effect for reliance (the recorded date is set by the service)}
+        source: {type: string, description: Where the correction comes from}
+        successor:
+          type: object
+          description: Required for SUPERSEDED, absent for DISPUTED
+          required: [evidence_type, document_ref, digest_sha256]
+          properties:
+            evidence_type: {type: string}
+            description: {type: string}
+            document_ref: {type: string}
+            digest_sha256: {type: string, pattern: '^[0-9a-fA-F]{64}$'}
+        expected_version: {type: integer, minimum: 1, description: The link's link_version}
+    EvidenceSupersession:
+      type: object
+      properties:
+        supersession_id: {type: string}
+        evidence_id: {type: string}
+        status: {type: string, enum: [PROPOSED, APPROVED]}
+        disposition: {type: string, enum: [SUPERSEDED, DISPUTED]}
+        prior_document_ref: {type: string, description: The incorrect historical reference (preserved)}
+        prior_digest_sha256: {type: string}
+        successor: {type: object}
+        successor_document_check: {type: string, enum: [VERIFIED, NOT_CHECKED]}
+        successor_evidence_id: {type: string, description: Set once approved}
+        reason: {type: string}
+        source: {type: string}
+        effective_date: {type: string, format: date}
+        recorded_at: {type: string, format: date-time}
+        audit_correlation_id: {type: string}
+        proposed_by: {type: string}
+        approved_by: {type: string}
+        approved_at: {type: string, format: date-time}
+        link_version: {type: integer, format: int64}
+        manifest_rebuild_required: {type: boolean, description: 'True once approved: evidence-manifest-svc rebuilds readiness manifests as new versions'}
+    RestrictEvidenceLink:
+      type: object
+      required: [restriction_class, reason]
+      properties:
+        restriction_class: {type: string, enum: [PERSONAL_DATA, RESTRICTED_DATA, OTHER_SENSITIVE]}
+        reason: {type: string, description: Do not repeat the sensitive content here}
+        expected_version: {type: integer, minimum: 1, description: The link's link_version}
+    EvidenceRestriction:
+      type: object
+      properties:
+        restriction_id: {type: string}
+        evidence_id: {type: string}
+        subject_type: {type: string}
+        subject_id: {type: string}
+        restriction_class: {type: string}
+        reason: {type: string}
+        restricted_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+        link_version: {type: integer, format: int64}
+        deletion_performed: {type: boolean, enum: [false]}
+        manifest_rebuild_required: {type: boolean}
     ShareClassCapital:
       type: object
       properties:
@@ -2651,5 +3099,6 @@ components:
         pending_transactions: {type: integer}
         pending_quantity: {type: integer, format: int64}
         evidence_count: {type: integer}
+        active_evidence_count: {type: integer, description: Links not superseded or disputed (restricted links are in neither count)}
         filing_count: {type: integer, description: Submissions recorded for the class}
         holder_identity: {type: string, enum: [UNVERIFIED]}

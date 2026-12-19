@@ -23,6 +23,9 @@ type Config struct {
 	// legal-hold checks on corporate records. They have NO default: unset, the checks read NOT_CHECKED (NOT_CONFIGURED).
 	DocumentVaultURL     string
 	RetentionRegistryURL string
+	// RegistryCallbackSecret (REGISTRY_CALLBACK_SECRET) authenticates registry callbacks (HMAC-SHA256 over the body).
+	// It has NO default: unset, the callback endpoint refuses every callback (503).
+	RegistryCallbackSecret string
 
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
@@ -47,17 +50,18 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
 	return &Config{
-		EventResidencyRegion: region,
-		Port:                 port,
-		DatabaseURL:          dbURL,
-		KafkaBrokers:         getEnvOrDefault("KAFKA_BROKERS", "kafka:9092"),
-		KafkaEventsTopic:     getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.corporate-actions.events"),
-		AuthzServiceURL:      getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
-		JurisdictionRulesURL: getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
-		EvidenceReqURL:       getEnvOrDefault("EVIDENCE_REQ_URL", "http://evidence-requirements-svc:8130"),
-		BoardResolutionsURL:  getEnvOrDefault("BOARD_RESOLUTIONS_URL", "http://board-resolutions-svc:8122"),
-		DocumentVaultURL:     os.Getenv("DOCUMENT_VAULT_URL"),
-		RetentionRegistryURL: os.Getenv("RETENTION_REGISTRY_URL"),
+		EventResidencyRegion:   region,
+		Port:                   port,
+		DatabaseURL:            dbURL,
+		KafkaBrokers:           getEnvOrDefault("KAFKA_BROKERS", "kafka:9092"),
+		KafkaEventsTopic:       getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.corporate-actions.events"),
+		AuthzServiceURL:        getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
+		JurisdictionRulesURL:   getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
+		EvidenceReqURL:         getEnvOrDefault("EVIDENCE_REQ_URL", "http://evidence-requirements-svc:8130"),
+		BoardResolutionsURL:    getEnvOrDefault("BOARD_RESOLUTIONS_URL", "http://board-resolutions-svc:8122"),
+		DocumentVaultURL:       os.Getenv("DOCUMENT_VAULT_URL"),
+		RetentionRegistryURL:   os.Getenv("RETENTION_REGISTRY_URL"),
+		RegistryCallbackSecret: os.Getenv("REGISTRY_CALLBACK_SECRET"),
 
 		AuthzMTLSEnabled:         getEnvOrDefault("AUTHZ_MTLS_ENABLED", "false") == "true",
 		AuthzMTLSURL:             getEnvOrDefault("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),

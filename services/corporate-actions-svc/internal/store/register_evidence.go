@@ -29,6 +29,19 @@ type RegisterEvidenceStore interface {
 	ListOfficerFilings(ctx context.Context, appointmentID string) ([]domain.OfficerFiling, error)
 
 	ShareClassCapital(ctx context.Context, shareClassID, asOf string) (*domain.ShareClassCapital, error)
+
+	// Q5: independent attestation of share register filings.
+	FilingAttestationContext(ctx context.Context, subject domain.ShareFilingSubject, id, filingID string) (*domain.FilingContext, error)
+	ReviewShareFiling(ctx context.Context, subject domain.ShareFilingSubject, id, filingID, principalID string, req domain.ReviewShareFilingRequest) (*domain.ShareFilingReview, error)
+	ResolveShareFiling(ctx context.Context, subject domain.ShareFilingSubject, id, filingID, principalID string, req domain.ResolveShareFilingRequest) (*domain.ShareFiling, error)
+	RecordRegistryCallback(ctx context.Context, cb domain.RegistryCallback, workloadID, payloadDigest, correlationID string) (ev *domain.TransportEvent, duplicate bool, err error)
+	ListFilingTransportEvents(ctx context.Context, subject domain.ShareFilingSubject, id string) ([]domain.TransportEvent, error)
+
+	// Q6: evidence link supersession and restriction. Append-only; nothing here edits or deletes a link.
+	GetEvidenceLink(ctx context.Context, evidenceID string) (*domain.RegisterEvidence, error)
+	ProposeEvidenceSupersession(ctx context.Context, evidenceID, principalID, correlationID string, req domain.SupersedeEvidenceLinkRequest, successorCheck, successorCheckReason string) (*domain.EvidenceSupersession, error)
+	ApproveEvidenceSupersession(ctx context.Context, evidenceID, proposalID, principalID, actingFor, correlationID string) (*domain.EvidenceSupersession, error)
+	RestrictEvidenceLink(ctx context.Context, evidenceID, principalID, correlationID string, req domain.RestrictEvidenceLinkRequest) (*domain.EvidenceRestriction, error)
 }
 
 var _ RegisterEvidenceStore = (*PgStore)(nil)
@@ -40,6 +53,8 @@ type EvidenceSubjectRef struct {
 	LegalEntityID string
 	// RowVersion is the record's row_version, or 0 when the record has none (a share class is never changed).
 	RowVersion int64
+	// PreparedBy is who created the register change (a transaction's proposer, or a class's creator), when known.
+	PreparedBy string
 	// Status and TxnType are set for a share transaction.
 	Status  string
 	TxnType domain.ShareTxnType
@@ -67,15 +82,15 @@ func loadSubject(ctx context.Context, tx pgx.Tx, subject domain.EvidenceSubject,
 	var dest []any
 	switch subject {
 	case domain.EvidenceSubjectShareClass:
-		q = `SELECT legal_entity_id FROM share_classes WHERE share_class_id = $1 AND tenant_id = $2`
-		dest = []any{&ref.LegalEntityID}
+		q = `SELECT legal_entity_id, created_by FROM share_classes WHERE share_class_id = $1 AND tenant_id = $2`
+		dest = []any{&ref.LegalEntityID, &ref.PreparedBy}
 		if lock {
 			q += ` FOR SHARE`
 		}
 	case domain.EvidenceSubjectShareTxn:
-		q = `SELECT legal_entity_id, row_version, status, txn_type FROM share_transactions WHERE txn_id = $1 AND tenant_id = $2`
+		q = `SELECT legal_entity_id, row_version, status, txn_type, created_by FROM share_transactions WHERE txn_id = $1 AND tenant_id = $2`
 		var tt string
-		dest = []any{&ref.LegalEntityID, &ref.RowVersion, &ref.Status, &tt}
+		dest = []any{&ref.LegalEntityID, &ref.RowVersion, &ref.Status, &tt, &ref.PreparedBy}
 		defer func() { ref.TxnType = domain.ShareTxnType(tt) }()
 		if lock {
 			q += ` FOR UPDATE`
@@ -116,6 +131,24 @@ func (s *PgStore) ResolveSubject(ctx context.Context, subject domain.EvidenceSub
 const evidenceColumns = `evidence_id, tenant_id, legal_entity_id, subject_type, subject_id, evidence_type, COALESCE(description,''),
 	document_ref, digest_sha256, document_check, COALESCE(document_check_reason,''), recorded_by, recorded_at`
 
+// evidenceLinkColumns reads an evidence link through register_evidence_links, which adds its derived standing.
+const evidenceLinkColumns = evidenceColumns + `, link_status, link_version, COALESCE(superseded_by_evidence_id,'')`
+
+// scanEvidenceLink scans evidenceLinkColumns. Reads built on it select WHERE link_status <> 'RESTRICTED', so a
+// restricted link never reaches a normal read, search or derivative.
+func scanEvidenceLink(r rowScanner) (*domain.RegisterEvidence, error) {
+	var e domain.RegisterEvidence
+	var subject string
+	if err := r.Scan(&e.EvidenceID, &e.TenantID, &e.LegalEntityID, &subject, &e.SubjectID, &e.EvidenceType, &e.Description,
+		&e.DocumentRef, &e.DigestSHA256, &e.DocumentCheck, &e.DocumentCheckReason, &e.RecordedBy, &e.RecordedAt,
+		&e.LinkStatus, &e.LinkVersion, &e.SupersededByEvidenceID); err != nil {
+		return nil, err
+	}
+	e.SubjectType = domain.EvidenceSubject(subject)
+	e.ActivelyRelied = e.LinkStatus == domain.LinkActive
+	return &e, nil
+}
+
 func scanEvidence(r rowScanner) (*domain.RegisterEvidence, error) {
 	var e domain.RegisterEvidence
 	var subject string
@@ -124,6 +157,8 @@ func scanEvidence(r rowScanner) (*domain.RegisterEvidence, error) {
 		return nil, err
 	}
 	e.SubjectType = domain.EvidenceSubject(subject)
+	// A link that has just been attached has no state events: it is ACTIVE at version 1.
+	e.LinkStatus, e.LinkVersion, e.ActivelyRelied = domain.LinkActive, 1, true
 	return &e, nil
 }
 
@@ -178,8 +213,8 @@ func (s *PgStore) ListEvidence(ctx context.Context, subject domain.EvidenceSubje
 	if _, err := loadSubject(ctx, tx, subject, id, false); err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(ctx, `SELECT `+evidenceColumns+` FROM register_evidence
-		WHERE tenant_id = $1 AND subject_type = $2 AND subject_id = $3 ORDER BY recorded_at, evidence_id`,
+	rows, err := tx.Query(ctx, `SELECT `+evidenceLinkColumns+` FROM register_evidence_links
+		WHERE tenant_id = $1 AND subject_type = $2 AND subject_id = $3 AND link_status <> 'RESTRICTED' ORDER BY recorded_at, evidence_id`,
 		middleware.GetTenantID(ctx), string(subject), id)
 	if err != nil {
 		return nil, err
@@ -187,7 +222,7 @@ func (s *PgStore) ListEvidence(ctx context.Context, subject domain.EvidenceSubje
 	defer rows.Close()
 	out := []domain.RegisterEvidence{}
 	for rows.Next() {
-		e, err := scanEvidence(rows)
+		e, err := scanEvidenceLink(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -198,13 +233,17 @@ func (s *PgStore) ListEvidence(ctx context.Context, subject domain.EvidenceSubje
 
 const shareFilingColumns = `filing_id, tenant_id, legal_entity_id, subject_type, subject_id, filing_type, kind, outcome,
 	COALESCE(registry_ref,''), TO_CHAR(occurred_on,'YYYY-MM-DD'), COALESCE(reason,''), COALESCE(answers_filing_id,''),
-	recorded_by, recorded_at`
+	recorded_by, recorded_at, COALESCE(on_behalf_of,''), COALESCE(prepared_by,''), COALESCE(form_code,''),
+	COALESCE(TO_CHAR(due_date,'YYYY-MM-DD'),''), COALESCE(rule_pack_ref,''), COALESCE(review_id,''), COALESCE(reviewed_by,''),
+	COALESCE(authority_reference,''), received_at, COALESCE(document_hash,''), COALESCE(source_artifact_ref,'')`
 
 func scanShareFiling(r rowScanner) (*domain.ShareFiling, error) {
 	var f domain.ShareFiling
 	var subject string
 	if err := r.Scan(&f.FilingID, &f.TenantID, &f.LegalEntityID, &subject, &f.SubjectID, &f.FilingType, &f.Kind, &f.Outcome,
-		&f.RegistryRef, &f.OccurredOn, &f.Reason, &f.AnswersFilingID, &f.RecordedBy, &f.RecordedAt); err != nil {
+		&f.RegistryRef, &f.OccurredOn, &f.Reason, &f.AnswersFilingID, &f.RecordedBy, &f.RecordedAt, &f.OnBehalfOf, &f.PreparedBy,
+		&f.FormCode, &f.DueDate, &f.RulePackRef, &f.ReviewID, &f.ReviewedBy, &f.AuthorityReference, &f.ReceivedAt, &f.DocumentHash,
+		&f.SourceArtifactRef); err != nil {
 		return nil, err
 	}
 	f.SubjectType = domain.ShareFilingSubject(subject)
@@ -270,14 +309,18 @@ func (s *PgStore) SubmitShareFiling(ctx context.Context, subject domain.ShareFil
 		return nil, err
 	case answer != nil && *answer == domain.FilingAccepted:
 		return nil, domain.ErrShareFilingOpen
-	case answer == nil && lastOutcome == domain.FilingSubmitted:
+	case answer == nil:
+		// Awaiting an answer (SUBMITTED), or outcome unknown (PENDING_UNKNOWN after a timeout): the original attempt has to
+		// be resolved, by the registry's answer or by a resolution as not received, before another is made.
 		return nil, domain.ErrShareFilingOpen
 	}
 	f, err := scanShareFiling(tx.QueryRow(ctx, `INSERT INTO share_register_filings (filing_id, tenant_id, legal_entity_id, subject_type,
-		subject_id, filing_type, kind, outcome, registry_ref, occurred_on, reason, recorded_by)
-		VALUES ($1,$2,$3,$4,$5,$6,'SUBMISSION',$7,NULLIF($8,''),$9::date,NULLIF($10,''),$11) RETURNING `+shareFilingColumns,
+		subject_id, filing_type, kind, outcome, registry_ref, occurred_on, reason, recorded_by, on_behalf_of, prepared_by,
+		form_code, due_date, rule_pack_ref)
+		VALUES ($1,$2,$3,$4,$5,$6,'SUBMISSION',$7,NULLIF($8,''),$9::date,NULLIF($10,''),$11,NULLIF($12,''),NULLIF($13,''),
+		NULLIF($14,''),NULLIF($15,'')::date,NULLIF($16,'')) RETURNING `+shareFilingColumns,
 		"sfl-"+uuid.New().String(), tenant, ref.LegalEntityID, string(subject), id, filingType, req.Outcome, req.RegistryRef,
-		req.SubmittedOn, req.Reason, principalID))
+		req.SubmittedOn, req.Reason, principalID, req.ActingFor, req.PreparedBy, req.FormCode, req.DueDate, req.RulePackRef))
 	if err != nil {
 		return nil, fmt.Errorf("insert share filing: %w", err)
 	}
@@ -302,50 +345,6 @@ func (s *PgStore) GetShareFiling(ctx context.Context, filingID string) (*domain.
 		return nil, domain.ErrShareFilingNotFound
 	}
 	return f, err
-}
-
-// AcknowledgeShareFiling records the registry's answer to one submission, as the caller reports it. The submission
-// must be the one of this change, and is answered once.
-func (s *PgStore) AcknowledgeShareFiling(ctx context.Context, subject domain.ShareFilingSubject, id, filingID, principalID string, req domain.AcknowledgeShareFilingRequest) (*domain.ShareFiling, error) {
-	tx, err := s.beginTenant(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	ref, filingType, err := lockFilingSubject(ctx, tx, subject, id)
-	if err != nil {
-		return nil, err
-	}
-	tenant := middleware.GetTenantID(ctx)
-	sub, err := scanShareFiling(tx.QueryRow(ctx, `SELECT `+shareFilingColumns+` FROM share_register_filings
-		WHERE filing_id = $1 AND tenant_id = $2 AND subject_type = $3 AND subject_id = $4`, filingID, tenant, string(subject), id))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, domain.ErrShareFilingNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	if sub.Kind != "SUBMISSION" {
-		return nil, domain.ErrShareFilingNotASubmit
-	}
-	f, err := scanShareFiling(tx.QueryRow(ctx, `INSERT INTO share_register_filings (filing_id, tenant_id, legal_entity_id, subject_type,
-		subject_id, filing_type, kind, outcome, registry_ref, occurred_on, reason, answers_filing_id, recorded_by)
-		VALUES ($1,$2,$3,$4,$5,$6,'ACKNOWLEDGEMENT',$7,$8,$9::date,NULLIF($10,''),$11,$12) RETURNING `+shareFilingColumns,
-		"sfl-"+uuid.New().String(), tenant, ref.LegalEntityID, string(subject), id, filingType, req.Outcome, req.RegistryRef,
-		req.DecidedOn, req.Reason, filingID, principalID))
-	if err != nil {
-		if isUniqueViolation(err, "uq_share_filing_answer") {
-			return nil, domain.ErrShareFilingAnswered
-		}
-		return nil, fmt.Errorf("insert share filing acknowledgement: %w", err)
-	}
-	if err := s.flushEvents(ctx, tx, f); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	return f, nil
 }
 
 func (s *PgStore) ListShareFilings(ctx context.Context, subject domain.ShareFilingSubject, id string) ([]domain.ShareFiling, error) {
@@ -434,8 +433,9 @@ func (s *PgStore) ShareClassCapital(ctx context.Context, shareClassID, asOf stri
 		Scan(&out.PendingTransactions, &out.PendingQuantity); err != nil {
 		return nil, err
 	}
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM register_evidence WHERE tenant_id = $1 AND subject_type = 'SHARE_CLASS' AND subject_id = $2`,
-		tenant, shareClassID).Scan(&out.EvidenceCount); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE link_status = 'ACTIVE'), count(*) FILTER (WHERE link_status <> 'RESTRICTED')
+		FROM register_evidence_links WHERE tenant_id = $1 AND subject_type = 'SHARE_CLASS' AND subject_id = $2`,
+		tenant, shareClassID).Scan(&out.ActiveEvidenceCount, &out.EvidenceCount); err != nil {
 		return nil, err
 	}
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM share_register_filings WHERE tenant_id = $1 AND subject_type = 'SHARE_CLASS'

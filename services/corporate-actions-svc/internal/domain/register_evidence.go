@@ -17,7 +17,7 @@ var (
 	ErrShareFilingNotFound   = errors.New("share filing not found")
 	ErrShareFilingStatus     = errors.New("the register change is not in a status that can be filed against")
 	ErrShareFilingAnswered   = errors.New("this submission has already been answered")
-	ErrShareFilingOpen       = errors.New("a filing for this change is already awaiting the registry's answer, or was accepted")
+	ErrShareFilingOpen       = errors.New("a filing for this change is already awaiting the registry's answer, its outcome is unknown and must be resolved first, or it was accepted")
 	ErrShareFilingNotASubmit = errors.New("only a submission can be answered")
 	// ErrEvidenceDocument is returned when the vault contradicts the document being attached.
 	ErrEvidenceDocument = errors.New("the vault contradicts the document being attached")
@@ -61,6 +61,13 @@ type RegisterEvidence struct {
 	DocumentCheckReason string    `json:"document_check_reason,omitempty"`
 	RecordedBy          string    `json:"recorded_by"`
 	RecordedAt          time.Time `json:"recorded_at"`
+	// LinkStatus is the link's standing, derived from its append-only state events: ACTIVE, SUPERSEDED or DISPUTED
+	// (RESTRICTED links are not returned by normal reads). LinkVersion is what expected_version means on the
+	// supersede and restrict commands. A link that is not ACTIVE is kept as recorded but is not actively relied upon.
+	LinkStatus             string `json:"link_status"`
+	LinkVersion            int64  `json:"link_version"`
+	ActivelyRelied         bool   `json:"actively_relied_upon"`
+	SupersededByEvidenceID string `json:"superseded_by_evidence_id,omitempty"`
 }
 
 type AttachEvidenceRequest struct {
@@ -133,6 +140,27 @@ type ShareFiling struct {
 	AnswersFilingID string             `json:"answers_filing_id,omitempty"`
 	RecordedBy      string             `json:"recorded_by"`
 	RecordedAt      time.Time          `json:"recorded_at"`
+
+	// Subject identities behind the row: who the recorder says they acted for, and who prepared the filing.
+	OnBehalfOf string `json:"on_behalf_of,omitempty"`
+	PreparedBy string `json:"prepared_by,omitempty"`
+	// FormCode and DueDate come from rule / pack data supplied by the caller with RulePackRef; this service neither
+	// defaults nor computes them. RuleCheck is NOT_CHECKED when none was supplied and UNVERIFIED when one was
+	// (this service does not check it against the rule pack).
+	FormCode    string `json:"form_code,omitempty"`
+	DueDate     string `json:"due_date,omitempty"`
+	RulePackRef string `json:"rule_pack_ref,omitempty"`
+	RuleCheck   string `json:"rule_check,omitempty"`
+	// The manual-acknowledgement record, on an ACKNOWLEDGEMENT row.
+	ReviewID           string     `json:"review_id,omitempty"`
+	ReviewedBy         string     `json:"reviewed_by,omitempty"`
+	AuthorityReference string     `json:"authority_reference,omitempty"`
+	ReceivedAt         *time.Time `json:"received_at,omitempty"`
+	DocumentHash       string     `json:"document_hash,omitempty"`
+	SourceArtifactRef  string     `json:"source_artifact_ref,omitempty"`
+	// Stage and ExternalStatus are derived on read from the whole history (DescribeFilings); never stored.
+	Stage          string `json:"stage,omitempty"`
+	ExternalStatus string `json:"external_status,omitempty"`
 }
 
 type SubmitShareFilingRequest struct {
@@ -141,11 +169,22 @@ type SubmitShareFilingRequest struct {
 	RegistryRef string `json:"registry_ref,omitempty"`
 	SubmittedOn string `json:"submitted_on"`
 	Reason      string `json:"reason,omitempty"`
+	// PreparedBy is the person who prepared the filing, when that is not the person submitting it.
+	PreparedBy string `json:"prepared_by,omitempty"`
+	// FormCode and DueDate are accepted only with the rule pack they come from (RulePackRef).
+	FormCode    string `json:"form_code,omitempty"`
+	DueDate     string `json:"due_date,omitempty"`
+	RulePackRef string `json:"rule_pack_ref,omitempty"`
+
+	// ActingFor is the subject the submitter says they act for. Set from the request header, never from the body.
+	ActingFor string `json:"-"`
 }
 
 func (r *SubmitShareFilingRequest) Validate() error {
 	r.RegistryRef = strings.TrimSpace(r.RegistryRef)
 	r.Reason = strings.TrimSpace(r.Reason)
+	r.PreparedBy, r.FormCode = strings.TrimSpace(r.PreparedBy), strings.TrimSpace(r.FormCode)
+	r.DueDate, r.RulePackRef = strings.TrimSpace(r.DueDate), strings.TrimSpace(r.RulePackRef)
 	if r.Outcome == "" {
 		r.Outcome = FilingSubmitted
 	}
@@ -156,16 +195,35 @@ func (r *SubmitShareFilingRequest) Validate() error {
 		return errors.New("submitted_on must be a date (YYYY-MM-DD)")
 	case r.Outcome == FilingPending && r.Reason == "":
 		return errors.New("reason is required for a PENDING submission (for example, the registry timed out)")
+	case (r.FormCode != "" || r.DueDate != "") && r.RulePackRef == "":
+		return errors.New("form_code and due_date come from rule / pack data: rule_pack_ref is required with them")
+	case r.DueDate != "" && !validDate(r.DueDate):
+		return errors.New("due_date must be a date (YYYY-MM-DD)")
 	}
 	return nil
 }
 
 // AcknowledgeShareFilingRequest is the caller's record of the registry's answer. It is not checked against a registry.
+//
+// It is a manual attestation: it names the second-person review (ReviewID) that verified the source artifact and
+// repeats what that review verified, which must match it exactly. Only a human can make it: a registry callback
+// records transport evidence and can never stand in for it.
 type AcknowledgeShareFilingRequest struct {
 	Outcome     string `json:"outcome"` // ACCEPTED or REJECTED
 	RegistryRef string `json:"registry_ref"`
 	DecidedOn   string `json:"decided_on"`
 	Reason      string `json:"reason,omitempty"`
+
+	ReviewID           string `json:"review_id"`
+	SubmissionID       string `json:"submission_id"`
+	Scope              string `json:"scope"`
+	AuthorityReference string `json:"authority_reference"`
+	ReceivedAt         string `json:"received_at"`
+	DocumentHash       string `json:"document_hash"`
+	SourceArtifactRef  string `json:"source_artifact_ref"`
+
+	// ActingFor is the subject the attestor says they act for. Set from the request header, never from the body.
+	ActingFor string `json:"-"`
 }
 
 func (r *AcknowledgeShareFilingRequest) Validate() error {
@@ -181,7 +239,11 @@ func (r *AcknowledgeShareFilingRequest) Validate() error {
 	case r.Outcome == FilingRejected && r.Reason == "":
 		return errors.New("reason is required for a rejection")
 	}
-	return nil
+	r.ReviewID = strings.TrimSpace(r.ReviewID)
+	if r.ReviewID == "" {
+		return errors.New("review_id is required (the second-person review of the source artifact)")
+	}
+	return validateAttestationFields(&r.SubmissionID, &r.Scope, &r.AuthorityReference, &r.ReceivedAt, &r.DocumentHash, &r.SourceArtifactRef)
 }
 
 // ShareClassCapital is a share class with what the ledger says about it at a date. Everything but the definition is
@@ -199,7 +261,10 @@ type ShareClassCapital struct {
 	PendingTransactions int   `json:"pending_transactions"`
 	PendingQuantity     int64 `json:"pending_quantity"`
 	EvidenceCount       int   `json:"evidence_count"`
-	FilingCount         int   `json:"filing_count"`
+	// ActiveEvidenceCount is the evidence links still actively relied upon: not superseded or disputed (restricted
+	// links are in neither count).
+	ActiveEvidenceCount int `json:"active_evidence_count"`
+	FilingCount         int `json:"filing_count"`
 	// HolderIdentity is always UNVERIFIED: holder ids are carried as given.
 	HolderIdentity string `json:"holder_identity"`
 }

@@ -239,7 +239,9 @@ func CheckLedgerWith(counted []ShareTransaction, candidate *ShareTransaction, re
 	if candidate != nil {
 		next = append(next, *candidate)
 	}
-	_, _, err := ReplayLedger(next, authorized)
+	// The replay proves no position goes negative at any date; the reconciliation proves the quantities agree, so a
+	// change can never leave an unexplained capital delta.
+	_, err := ReconcileLedger(next, authorized)
 	return err
 }
 
@@ -396,4 +398,45 @@ func SnapshotDrift(certified, current CapTable) []string {
 		}
 	}
 	return out
+}
+
+// LedgerReconciliation is the quantity trail of one class's counted ledger: where issued capital came from and where
+// every share is held. Delta is issued capital less what the ledger explains (issues less cancellations); anything
+// but zero is an unexplained capital delta.
+type LedgerReconciliation struct {
+	Issued, Cancelled, HeldTotal, Delta int64
+}
+
+// ReconcileLedger replays the ledger and proves its quantities agree with each other: no holder is negative at any
+// date, issued capital equals issues less cancellations, and the holder positions add up to issued capital. It
+// returns ErrShareRegisterInvariant for a negative position or an over-issue and ErrShareRegisterUnreconciled for an
+// unexplained capital delta.
+func ReconcileLedger(txns []ShareTransaction, authorized int64) (LedgerReconciliation, error) {
+	issued, positions, err := ReplayLedger(txns, authorized)
+	if err != nil {
+		return LedgerReconciliation{}, err
+	}
+	var rec LedgerReconciliation
+	var issues int64
+	for _, t := range txns {
+		switch t.TxnType {
+		case ShareTxnIssue:
+			issues += t.Quantity
+		case ShareTxnCancel:
+			rec.Cancelled += t.Quantity
+		}
+	}
+	rec.Issued = issued
+	for h, q := range positions {
+		if q < 0 {
+			return LedgerReconciliation{}, negativeErr(h, q, "the ledger's end")
+		}
+		rec.HeldTotal += q
+	}
+	rec.Delta = issued - (issues - rec.Cancelled)
+	if rec.Delta != 0 || rec.HeldTotal != issued {
+		return rec, fmt.Errorf("%w: issued %d, issues less cancellations %d, held %d",
+			ErrShareRegisterUnreconciled, issued, issues-rec.Cancelled, rec.HeldTotal)
+	}
+	return rec, nil
 }
