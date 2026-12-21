@@ -358,6 +358,13 @@ func (s *PgStore) statusChange(ctx context.Context, id string, r domain.StatusCh
 			WHERE permit_id = $1 AND tenant_id = $2`, p.PermitID, p.TenantID, string(to), r.Reason, r.EffectiveOn, meta.ActorID); err != nil {
 			return "", nil, err
 		}
+		// Evidence given with a status change is linked to the permit, so it reads back as authority evidence.
+		if r.EvidenceRef != "" {
+			if _, err := tx.Exec(ctx, `INSERT INTO permit_evidence (evidence_id, tenant_id, permit_id, document_ref, description, added_by)
+				VALUES ($1,$2,$3,$4,$5,$6)`, "pre-"+uuid.NewString(), p.TenantID, p.PermitID, r.EvidenceRef, "Evidence recorded with "+event, meta.ActorID); err != nil {
+				return "", nil, err
+			}
+		}
 		return event, map[string]interface{}{"reason": r.Reason, "effective_on": r.EffectiveOn, "evidence_ref": r.EvidenceRef}, nil
 	})
 }
@@ -511,11 +518,13 @@ func (s *PgStore) ListPermitScope(ctx context.Context, id string) ([]domain.Perm
 }
 
 const conditionColumns = `condition_id, permit_id, description, COALESCE(TO_CHAR(due_date,'YYYY-MM-DD'),''), status,
-	COALESCE(TO_CHAR(met_on,'YYYY-MM-DD'),''), COALESCE(met_by,''), COALESCE(evidence_ref,''), created_by, created_at`
+	COALESCE(TO_CHAR(met_on,'YYYY-MM-DD'),''), COALESCE(met_by,''), COALESCE(evidence_ref,''), created_by, created_at,
+	COALESCE(TO_CHAR(waived_on,'YYYY-MM-DD'),''), COALESCE(waived_by,''), COALESCE(waive_reason,''), COALESCE(waive_evidence_ref,'')`
 
 func scanCondition(r pgx.Row, today string) (*domain.PermitCondition, error) {
 	var c domain.PermitCondition
-	if err := r.Scan(&c.ConditionID, &c.PermitID, &c.Description, &c.DueDate, &c.Status, &c.MetOn, &c.MetBy, &c.EvidenceRef, &c.CreatedBy, &c.CreatedAt); err != nil {
+	if err := r.Scan(&c.ConditionID, &c.PermitID, &c.Description, &c.DueDate, &c.Status, &c.MetOn, &c.MetBy, &c.EvidenceRef, &c.CreatedBy, &c.CreatedAt,
+		&c.WaivedOn, &c.WaivedBy, &c.WaiveReason, &c.WaiveEvidenceRef); err != nil {
 		return nil, err
 	}
 	c.Derive(today)
@@ -570,6 +579,9 @@ func (s *PgStore) MeetPermitCondition(ctx context.Context, id, conditionID strin
 	}
 	if c.Status == "MET" {
 		return nil, domain.ErrPermitConditionMet
+	}
+	if c.Status == "WAIVED" {
+		return nil, domain.ErrPermitConditionWaived
 	}
 	if p.Status.Final() {
 		return nil, domain.ErrPermitWrongStatus

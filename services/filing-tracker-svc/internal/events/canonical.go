@@ -25,6 +25,7 @@ var canonicalType = map[string]string{
 	"permit.applied":             "com.zoikosuite.legal.license.applied",
 	"permit.condition_added":     "com.zoikosuite.legal.license.condition-added",
 	"permit.condition_met":       "com.zoikosuite.legal.license.condition-met",
+	"permit.condition_waived":    "com.zoikosuite.legal.license.condition-waived",
 	"permit.evidence_linked":     "com.zoikosuite.legal.license.evidence-linked",
 	"permit.expired":             "com.zoikosuite.legal.license.expired",
 	"permit.issued":              "com.zoikosuite.legal.license.issued",

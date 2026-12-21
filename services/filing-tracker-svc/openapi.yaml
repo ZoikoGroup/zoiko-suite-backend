@@ -663,6 +663,57 @@ paths:
         '404': {$ref: '#/components/responses/Error'}
         '409': {description: 'The condition is already met, or the permit is final', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '503': {$ref: '#/components/responses/Error'}
+  /v1/permits/{id}/conditions/{condition_id}/waive:
+    parameters: [{$ref: '#/components/parameters/PermitID'}, {name: condition_id, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [permit-conditions]
+      operationId: waivePermitCondition
+      summary: Record a condition as waived or removed by the authority, against its evidence
+      description: Final, never deleted. The evidence is also linked to the permit. Emits permit.condition_waived.
+      x-required-action: PERMIT_STATUS_CHANGE
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WaiveCondition'}
+      responses:
+        '200': {description: Waived, content: {application/json: {schema: {$ref: '#/components/schemas/PermitCondition'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {description: 'The condition is already met or waived, or the permit is final', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/permit-renewal-schedule:
+    get:
+      tags: [permits]
+      operationId: getPermitRenewalSchedule
+      summary: The entity's ACTIVE permits by expiry date, with when each renewal notice falls due
+      description: Dates are the register's own (date_basis DATE_ONLY); they are not the authority's word on validity. Lead time is the entity's jurisdiction profile, else its entity-wide profile, else the stated default (lead_source says which).
+      x-required-action: PERMIT_READ
+      parameters:
+        - {$ref: '#/components/parameters/TenantID'}
+        - {$ref: '#/components/parameters/PrincipalID'}
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: within_days, in: query, description: 'Only permits expiring within this many days; omit for all', schema: {type: integer, minimum: 1, maximum: 3650}}
+      responses:
+        '200':
+          description: Schedule
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  schedule: {type: array, items: {$ref: '#/components/schemas/RenewalScheduleItem'}}
+                  count: {type: integer}
+                  authority_verified: {type: boolean}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
   /v1/permits/{id}/evidence:
     parameters: [{$ref: '#/components/parameters/PermitID'}]
     post:
@@ -1073,6 +1124,29 @@ components:
       properties:
         met_on: {type: string, format: date, description: Defaults to today}
         evidence_ref: {type: string}
+    WaiveCondition:
+      type: object
+      required: [reason, evidence_ref]
+      properties:
+        reason: {type: string}
+        waived_on: {type: string, format: date, description: Defaults to today; not in the future}
+        evidence_ref: {type: string, description: The authority's evidence for the waiver}
+    RenewalScheduleItem:
+      type: object
+      properties:
+        permit_id: {type: string}
+        title: {type: string}
+        authority: {type: string}
+        jurisdiction_id: {type: string}
+        status: {type: string}
+        expires_on: {type: string, format: date}
+        days_to_expiry: {type: integer}
+        lead_days: {type: integer}
+        lead_source: {type: string, enum: [JURISDICTION_PROFILE, ENTITY_PROFILE, DEFAULT]}
+        notice_from: {type: string, format: date, description: expires_on less lead_days}
+        renewal_applied: {type: boolean}
+        renewal_application_ref: {type: string}
+        date_basis: {type: string, enum: [DATE_ONLY]}
     PermitCondition:
       type: object
       properties:
@@ -1080,13 +1154,17 @@ components:
         permit_id: {type: string}
         description: {type: string}
         due_date: {type: string, format: date}
-        status: {type: string, enum: [OPEN, MET]}
-        effective_status: {type: string, enum: [OPEN, OVERDUE, MET], description: Derived on read; OVERDUE is a dated open condition past its date}
+        status: {type: string, enum: [OPEN, MET, WAIVED]}
+        effective_status: {type: string, enum: [OPEN, OVERDUE, MET, WAIVED], description: Derived on read; OVERDUE is a dated open condition past its date}
         met_on: {type: string, format: date}
         met_by: {type: string}
         evidence_ref: {type: string}
         created_by: {type: string}
         created_at: {type: string, format: date-time}
+        waived_on: {type: string, format: date}
+        waived_by: {type: string}
+        waive_reason: {type: string}
+        waive_evidence_ref: {type: string}
         permit_title: {type: string, description: Filled on the register-wide list only}
     AddEvidence:
       type: object

@@ -18,6 +18,7 @@ var (
 	ErrPermitWrongStatus       = errors.New("permit is not in a status that allows this step")
 	ErrPermitConditionNotFound = errors.New("permit condition not found")
 	ErrPermitConditionMet      = errors.New("permit condition is already met")
+	ErrPermitConditionWaived   = errors.New("permit condition has already been waived")
 	ErrPermitScopeNotFound     = errors.New("permit scope item not found")
 	ErrPermitScopeEnded        = errors.New("permit scope item has already ended")
 	ErrPermitRenewalNotExtend  = errors.New("a renewal must move the expiry date later")
@@ -140,12 +141,68 @@ type PermitCondition struct {
 	EvidenceRef     string    `json:"evidence_ref,omitempty"`
 	CreatedBy       string    `json:"created_by"`
 	CreatedAt       time.Time `json:"created_at"`
+	// A WAIVED condition was waived or removed by the authority, against its evidence. It is final.
+	WaivedOn         string `json:"waived_on,omitempty"`
+	WaivedBy         string `json:"waived_by,omitempty"`
+	WaiveReason      string `json:"waive_reason,omitempty"`
+	WaiveEvidenceRef string `json:"waive_evidence_ref,omitempty"`
 	// PermitTitle is filled on the register-wide condition list.
 	PermitTitle string `json:"permit_title,omitempty"`
 }
 
+// WaiveConditionRequest records that the authority waived or removed a condition. It rests on the authority's
+// evidence: an entity does not release itself from a condition by saying so.
+type WaiveConditionRequest struct {
+	Reason      string `json:"reason"`
+	WaivedOn    string `json:"waived_on,omitempty"`
+	EvidenceRef string `json:"evidence_ref"`
+}
+
+func (r *WaiveConditionRequest) Validate(today string) error {
+	r.Reason, r.EvidenceRef = strings.TrimSpace(r.Reason), strings.TrimSpace(r.EvidenceRef)
+	if r.Reason == "" {
+		return errors.New("reason is required")
+	}
+	if r.EvidenceRef == "" {
+		return errors.New("evidence_ref is required: a condition is waived against the authority's evidence")
+	}
+	if r.WaivedOn == "" {
+		r.WaivedOn = today
+	}
+	if !isDate(r.WaivedOn) {
+		return errors.New("waived_on must be a date (YYYY-MM-DD)")
+	}
+	if r.WaivedOn > today {
+		return errors.New("waived_on cannot be in the future")
+	}
+	return nil
+}
+
+// RenewalScheduleItem is one live permit with an expiry date and when its renewal notice falls due. The lead time is
+// the entity's own (profile) or the stated default; it is configuration, not a legal rule (LeadSource says which).
+type RenewalScheduleItem struct {
+	PermitID       string `json:"permit_id"`
+	Title          string `json:"title"`
+	Authority      string `json:"authority"`
+	JurisdictionID string `json:"jurisdiction_id"`
+	Status         string `json:"status"`
+	ExpiresOn      string `json:"expires_on"`
+	DaysToExpiry   int    `json:"days_to_expiry"`
+	LeadDays       int    `json:"lead_days"`
+	// LeadSource is JURISDICTION_PROFILE, ENTITY_PROFILE or DEFAULT.
+	LeadSource string `json:"lead_source"`
+	// NoticeFrom is the date the renewal notice falls due: expires_on less the lead days.
+	NoticeFrom            string `json:"notice_from"`
+	RenewalApplied        bool   `json:"renewal_applied"`
+	RenewalApplicationRef string `json:"renewal_application_ref,omitempty"`
+	// DateBasis is always DATE_ONLY: the schedule is the stored expiry date, not the authority's word (spec 12.1).
+	DateBasis string `json:"date_basis"`
+}
+
 func (c *PermitCondition) Derive(today string) {
 	switch {
+	case c.Status == "WAIVED":
+		c.EffectiveStatus = "WAIVED"
 	case c.Status == "MET":
 		c.EffectiveStatus = "MET"
 	case c.DueDate != "" && c.DueDate < today:

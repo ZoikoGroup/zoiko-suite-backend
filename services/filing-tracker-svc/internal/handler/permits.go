@@ -29,11 +29,14 @@ const (
 type PermitHandler struct {
 	*Handler
 	permits store.PermitStore
-	now     func() time.Time
+	// waiver is the optional condition-waiver and renewal-schedule store (nil when ps does not provide it).
+	waiver store.PermitConditionWaiverStore
+	now    func() time.Time
 }
 
 func NewPermitHandler(h *Handler, ps store.PermitStore) *PermitHandler {
-	return &PermitHandler{Handler: h, permits: ps, now: time.Now}
+	w, _ := ps.(store.PermitConditionWaiverStore)
+	return &PermitHandler{Handler: h, permits: ps, waiver: w, now: time.Now}
 }
 
 func (p *PermitHandler) todayStr() string { return p.now().UTC().Format("2006-01-02") }
@@ -41,6 +44,7 @@ func (p *PermitHandler) todayStr() string { return p.now().UTC().Format("2006-01
 // RegisterPermitRoutes mounts the permits register routes.
 func RegisterPermitRoutes(r chi.Router, p *PermitHandler) {
 	r.Get("/v1/permit-conditions", p.RegisterConditions)
+	r.Get("/v1/permit-renewal-schedule", p.RenewalSchedule)
 	r.Route("/v1/permits", func(r chi.Router) {
 		r.Post("/", p.Create)
 		r.Get("/", p.List)
@@ -62,6 +66,7 @@ func RegisterPermitRoutes(r chi.Router, p *PermitHandler) {
 		r.Post("/{id}/conditions", p.AddCondition)
 		r.Get("/{id}/conditions", p.ListConditions)
 		r.Post("/{id}/conditions/{condition_id}/meet", p.MeetCondition)
+		r.Post("/{id}/conditions/{condition_id}/waive", p.WaiveCondition)
 		r.Post("/{id}/evidence", p.AddEvidence)
 		r.Get("/{id}/evidence", p.ListEvidence)
 		r.Get("/{id}/events", p.Events)
@@ -75,7 +80,7 @@ func (p *PermitHandler) writePermitErr(w http.ResponseWriter, what string, err e
 	switch {
 	case errors.Is(err, domain.ErrPermitNotFound), errors.Is(err, domain.ErrPermitConditionNotFound), errors.Is(err, domain.ErrPermitScopeNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, domain.ErrPermitWrongStatus), errors.Is(err, domain.ErrPermitConditionMet), errors.Is(err, domain.ErrPermitScopeEnded):
+	case errors.Is(err, domain.ErrPermitWrongStatus), errors.Is(err, domain.ErrPermitConditionMet), errors.Is(err, domain.ErrPermitConditionWaived), errors.Is(err, domain.ErrPermitScopeEnded):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, domain.ErrPermitRenewalNotExtend), errors.Is(err, domain.ErrPermitNotRenewable):
 		writeCoded(w, http.StatusUnprocessableEntity, "invalid_renewal", err.Error())
