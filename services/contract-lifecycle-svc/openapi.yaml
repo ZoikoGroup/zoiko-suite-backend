@@ -99,6 +99,8 @@ tags:
     description: Legal matter register (LEG-09)
   - name: matter-access
     description: Matter pause, archive, intake decision and explicit access list
+  - name: contract-execution
+    description: Q11 execution policy, external execution evidence and its independent review
 paths:
   /v1/contracts:
     parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
@@ -351,6 +353,13 @@ paths:
         required, an error, timeout, `ready=false` or unreachable service blocks and the manifest service's reason
         codes are in the check's `reasons`. A `document_vault_id` the vault says is not what is claimed is
         422 `reference_mismatch`.
+        Execution policy (Q11): the gate also has a mandatory `execution_policy` check (never advisory). With no APPROVED
+        PROVIDER_ESIGN policy in force for the contract's type x governing-law jurisdiction the refusal is 422
+        `execution_policy_required`; a policy that demands a formality the provider path cannot evidence (anything beyond
+        a signature) is 422 `execution_formalities_unmet`: a missing or unavailable provider never waives a mandatory
+        formality. Execution policies not configured is 503 `execution_gate_unavailable` (NOT_CONFIGURED). A different
+        lawful method (wet-ink or external e-signature evidence, no-signature profile) goes through
+        `POST /v1/contracts/{id}/execution-evidence`. The execution is recorded with provenance (`execution_record`).
       x-required-action: CONTRACT_RECORD_EXECUTION
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody:
@@ -2545,6 +2554,406 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/execution-gate:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contract-execution]
+      operationId: getContractExecutionGate
+      summary: Explain which requirement blocks verified execution (read-only)
+      description: |
+        Lists the contract-level requirements (approved and unexecuted, jurisdiction certified for EXECUTE, deviations
+        cleared), the execution forms an APPROVED execution policy permits for the contract's type x governing-law
+        jurisdiction (with `usable` / `blockers` per form), the state of the live-provider path and any pending
+        evidence submission. With no APPROVED policy `verified_execution_allowed` is false and `blocking` names
+        `execution_policy`. The provider connection is reported `NOT_CHECKED`: this service neither enables nor
+        simulates a provider. approved, signed, executed and effective stay separate fields.
+      x-required-action: none
+      responses:
+        '200':
+          description: The explanation
+          content: {application/json: {schema: {$ref: '#/components/schemas/ExecutionGate'}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/contracts/{id}/execution-evidence:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contract-execution]
+      operationId: listContractExecutionEvidence
+      summary: Every submission of external execution evidence for the contract, with its review (append-only history)
+      x-required-action: none
+      responses:
+        '200':
+          description: The submissions, oldest first
+          content: {application/json: {schema: {type: object, properties: {submissions: {type: array, items: {$ref: '#/components/schemas/ExecutionSubmission'}}, total: {type: integer}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [contract-execution]
+      operationId: submitContractExecutionEvidence
+      summary: Submit verified external wet-ink / external e-signature / no-signature-profile evidence (status EXECUTION_EVIDENCE_SUBMITTED; the contract is NOT executed)
+      description: |
+        The contract must be APPROVED and unexecuted, jurisdiction CERTIFIED for EXECUTE, deviations cleared, and an
+        APPROVED execution policy for its type x governing-law jurisdiction x `execution_form` must be in force on the
+        execution date the evidence states (422 `execution_policy_required` otherwise). Every mandatory formality of
+        that policy must be evidenced (422 `execution_formalities_unmet`, with `unmet`); none is ever waived. A policy
+        whose authority requirement is PLATFORM_SIGNER_AUTHORITY needs `signatory_principal_id` whose CONTRACT_SIGN
+        authority is checked (422 `execution_blocked` / 503). Shape errors are 422 `execution_evidence_invalid`.
+        `expected_version` (the contract's row_version) is ALWAYS required, regardless of REQUIRE_EXPECTED_VERSION:
+        missing 428 `expected_version_required`, malformed 400, stale 409 `version_conflict`. The response carries the
+        new row_version. Artefact references are checked against document-vault-svc where configured (a mismatch is
+        422 `reference_mismatch`; otherwise `check` is NOT_CHECKED, never VERIFIED).
+      x-required-action: CONTRACT_EXECUTION_EVIDENCE_SUBMIT
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/SubmitExecutionEvidenceRequest'}}}
+      responses:
+        '201':
+          description: Recorded as EXECUTION_EVIDENCE_SUBMITTED
+          content: {application/json: {schema: {type: object, properties: {submission: {$ref: '#/components/schemas/ExecutionSubmission'}, execution_state: {type: string, enum: [EXECUTION_EVIDENCE_SUBMITTED]}, contract_status: {type: string}, row_version: {type: integer}}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '428': {$ref: '#/components/responses/ExpectedVersionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/execution-evidence/{submission_id}/review:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}, {$ref: '#/components/parameters/SubmissionID'}]
+    post:
+      tags: [contract-execution]
+      operationId: reviewContractExecutionEvidence
+      summary: Independently review submitted execution evidence - ACCEPT records the execution with provenance, REJECT leaves the contract unexecuted
+      description: |
+        The reviewer must be a different subject (X-Principal-Id) than the submitter, the platform signatory and any
+        platform principal named among the signatories (403 `execution_reviewer_not_independent`). ACCEPT re-checks, under
+        the contract row lock, the status, jurisdiction gate, deviations, sealed digest and that the policy the evidence
+        was submitted under is still APPROVED and satisfied (422 `execution_policy_required` /
+        `execution_formalities_unmet`; 409 `execution_submission_stale` when the contract changed after submission).
+        On ACCEPT the contract records execution with provenance (`execution_record`: method, policy, evidence,
+        reviewer): status EFFECTIVE and executed_at / effective_at = the time of recording, exactly as the provider path
+        derives them; `effective_from` is untouched, `signature_status` is not changed, and the execution date the
+        evidence states is kept separately (`execution_date_stated`). REJECT needs a `note`. 409
+        `execution_submission_not_pending` when already reviewed. `expected_version` is ALWAYS required (see submit).
+      x-required-action: CONTRACT_EXECUTION_EVIDENCE_REVIEW
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ReviewExecutionEvidenceRequest'}}}
+      responses:
+        '200':
+          description: Reviewed
+          content: {application/json: {schema: {type: object, properties: {submission: {$ref: '#/components/schemas/ExecutionSubmission'}, execution_state: {type: string, enum: [EXECUTED, NOT_EXECUTED]}, contract: {$ref: '#/components/schemas/Contract'}, row_version: {type: integer}}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '428': {$ref: '#/components/responses/ExpectedVersionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/execution-policies:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    get:
+      tags: [contract-execution]
+      operationId: listExecutionPolicies
+      summary: Execution policies (all versions), oldest key first
+      x-required-action: none
+      parameters:
+        - {name: status, in: query, schema: {type: string, enum: [DRAFT, APPROVED, RETIRED]}}
+        - {name: contract_type, in: query, schema: {$ref: '#/components/schemas/ContractType'}}
+        - {name: jurisdiction, in: query, schema: {type: string}}
+        - {name: policy_key, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: The policies
+          content: {application/json: {schema: {type: object, properties: {policies: {type: array, items: {$ref: '#/components/schemas/ExecutionPolicy'}}, total: {type: integer}}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+    post:
+      tags: [contract-execution]
+      operationId: createExecutionPolicy
+      summary: Draft an execution policy (or the next policy_version of an existing policy_key). Content is supplied by Legal/counsel; this service ships none
+      description: |
+        A policy is exact (contract type x governing-law jurisdiction x execution form): there is no wildcard and no default.
+        `legal_source_ref` (the counsel reference the content comes from) is required. A NO_SIGNATURE_PROFILE policy
+        needs `profile_basis_ref` (the legal approval of the alternative formation profile) and
+        `alternative_evidence_required`; every other form needs `required_formalities`. Content is immutable once drafted.
+      x-required-action: CONTRACT_EXECUTION_POLICY_AUTHOR
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/PolicyLegalEntityQuery'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CreateExecutionPolicyRequest'}}}
+      responses:
+        '201': {description: Drafted, content: {application/json: {schema: {$ref: '#/components/schemas/ExecutionPolicy'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/execution-policies/{policy_id}:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/PolicyID'}]
+    get:
+      tags: [contract-execution]
+      operationId: getExecutionPolicy
+      summary: One execution policy version
+      x-required-action: none
+      responses:
+        '200': {description: The policy, content: {application/json: {schema: {$ref: '#/components/schemas/ExecutionPolicy'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/execution-policies/{policy_id}/approve:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/PolicyID'}]
+    post:
+      tags: [contract-execution]
+      operationId: approveExecutionPolicy
+      summary: Approve a DRAFT execution policy (maker-checker); supersedes the APPROVED policy for the same type x jurisdiction x form
+      description: The approver must be a different subject than the author (403 `execution_policy_self_approval`). `expected_version` (the policy's row_version) is ALWAYS required.
+      x-required-action: CONTRACT_EXECUTION_POLICY_APPROVE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/PolicyLegalEntityQuery'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, properties: {note: {type: string}, approved_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
+      responses:
+        '200': {description: Approved, content: {application/json: {schema: {$ref: '#/components/schemas/ExecutionPolicy'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '428': {$ref: '#/components/responses/ExpectedVersionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/execution-policies/{policy_id}/retire:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/PolicyID'}]
+    post:
+      tags: [contract-execution]
+      operationId: retireExecutionPolicy
+      summary: Retire an execution policy; with no APPROVED policy left, verified execution is blocked
+      description: '`reason` is required. `expected_version` (the policy''s row_version) is ALWAYS required.'
+      x-required-action: CONTRACT_EXECUTION_POLICY_RETIRE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/PolicyLegalEntityQuery'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [reason], properties: {reason: {type: string}, retired_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
+      responses:
+        '200': {description: Retired, content: {application/json: {schema: {$ref: '#/components/schemas/ExecutionPolicy'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '428': {$ref: '#/components/responses/ExpectedVersionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-review-policies:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    post:
+      tags: [ip-review-cadence]
+      operationId: createIPReviewPolicy
+      summary: Draft an IP review-cadence policy (or the next version of an existing policy_key)
+      description: 'CTO directive Q15. The cadence of the INTERNAL encumbrance review, in MONTHS or DAYS, for a tenant, optionally narrowed to a legal entity, an IP type and/or a risk tier. `reason` and `effective_from` are required. It is internal housekeeping: it never changes, replaces or weakens a renewal, licensing, office or other mandatory deadline. With no APPROVED policy in force the labelled internal default of 12 months applies (not statutory). The permission is checked on the body `legal_entity_id`, else on `?legal_entity_id`.'
+      x-required-action: IP_REVIEW_POLICY_AUTHOR
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CreateIPReviewPolicyRequest'}}}
+      responses:
+        '201': {description: Drafted, content: {application/json: {schema: {$ref: '#/components/schemas/IPReviewPolicy'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [ip-review-cadence]
+      operationId: listIPReviewPolicies
+      summary: List review-cadence policies, with the internal default that applies when none is in force
+      x-required-action: IP_ASSET_READ
+      parameters:
+        - {$ref: '#/components/parameters/IPReviewEntityQuery'}
+        - {name: status, in: query, schema: {type: string, enum: [DRAFT, APPROVED, RETIRED]}}
+        - {name: policy_key, in: query, schema: {type: string}}
+        - {name: ip_type, in: query, schema: {type: string}}
+        - {name: risk_tier, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: The policies
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  policies: {type: array, items: {$ref: '#/components/schemas/IPReviewPolicy'}}
+                  total: {type: integer}
+                  internal_default: {type: object, additionalProperties: true}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-review-policies/{policy_id}:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/PolicyID'}]
+    get:
+      tags: [ip-review-cadence]
+      operationId: getIPReviewPolicy
+      summary: A review-cadence policy with its append-only history (who, when, why, content at the time)
+      x-required-action: IP_ASSET_READ
+      parameters: [{$ref: '#/components/parameters/IPReviewEntityQuery'}]
+      responses:
+        '200':
+          description: The policy and its history
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  policy: {$ref: '#/components/schemas/IPReviewPolicy'}
+                  history: {type: array, items: {$ref: '#/components/schemas/IPReviewPolicyHistory'}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-review-policies/{policy_id}/approve:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/PolicyID'}]
+    post:
+      tags: [ip-review-cadence]
+      operationId: approveIPReviewPolicy
+      summary: Approve a DRAFT review policy (maker-checker)
+      description: The approver must be a different subject than the author (403 `ip_review_policy_self_approval`). Approval changes no schedule; run the backfill to apply it. `expected_version` (the policy's row_version) is ALWAYS required.
+      x-required-action: IP_REVIEW_POLICY_APPROVE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, properties: {note: {type: string}, approved_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
+      responses:
+        '200': {description: Approved, content: {application/json: {schema: {$ref: '#/components/schemas/IPReviewPolicy'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '428': {$ref: '#/components/responses/ExpectedVersionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-review-policies/{policy_id}/retire:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/PolicyID'}]
+    post:
+      tags: [ip-review-cadence]
+      operationId: retireIPReviewPolicy
+      summary: Retire a review policy
+      description: '`reason` is required. `expected_version` (the policy''s row_version) is ALWAYS required. Existing schedules keep their dates until a backfill under the policy then in force (or the internal default).'
+      x-required-action: IP_REVIEW_POLICY_RETIRE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [reason], properties: {reason: {type: string}, retired_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
+      responses:
+        '200': {description: Retired, content: {application/json: {schema: {$ref: '#/components/schemas/IPReviewPolicy'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '428': {$ref: '#/components/responses/ExpectedVersionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-review-policies/{policy_id}/backfill:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/PolicyID'}]
+    post:
+      tags: [ip-review-cadence]
+      operationId: backfillIPReviewPolicy
+      summary: Recompute next-review dates of the live assets an APPROVED policy governs (idempotent)
+      description: 'Only for an APPROVED policy whose effective_from has begun (409 `ip_review_policy_not_in_force`). Only assets for which this policy is the one in force are touched. A date already past is never moved (outcome PRESERVED_OVERDUE); a date still ahead may move earlier or later and the change is recorded. A repeat changes nothing and writes nothing. Reads and writes no renewal, licensing or office deadline, and creates no task: reminders come from the review sweep, one per review cycle. `dry_run` writes nothing. Page with `after_asset_id` = `next_cursor`.'
+      x-required-action: IP_REVIEW_POLICY_BACKFILL
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/BackfillIPReviewRequest'}}}
+      responses:
+        '200': {description: Summary, content: {application/json: {schema: {$ref: '#/components/schemas/BackfillIPReviewResult'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/review-schedule:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    get:
+      tags: [ip-review-cadence]
+      operationId: getIPReviewSchedule
+      summary: The asset's next internal review date, the policy version it came from and whether it is overdue
+      description: 'When nothing is stored yet this is a preview (`stored: false`) from the policy in force, or the labelled internal default. It is an internal reminder date (`statutory: false`), not a renewal, licensing or office deadline.'
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200': {description: The schedule, content: {application/json: {schema: {$ref: '#/components/schemas/IPReviewSchedule'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/review-schedule/changes:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    get:
+      tags: [ip-review-cadence]
+      operationId: listIPReviewScheduleChanges
+      summary: Append-only record of every change of the asset's review schedule
+      x-required-action: IP_ASSET_READ
+      responses:
+        '200':
+          description: The changes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  changes: {type: array, items: {$ref: '#/components/schemas/IPReviewScheduleChange'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/reviews:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-review-cadence]
+      operationId: recordIPReview
+      summary: Record that an internal review was done; starts the next review cycle
+      description: '`expected_version` is optional and is the schedule''s row_version. The next date is counted from `reviewed_on` under the policy in force (or the internal default).'
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/RecordIPReviewRequest'}}}
+      responses:
+        '201': {description: Recorded, content: {application/json: {schema: {$ref: '#/components/schemas/IPReviewSchedule'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-assets/{id}/review-risk-tier:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/AssetID'}]
+    post:
+      tags: [ip-review-cadence]
+      operationId: setIPReviewRiskTier
+      summary: State the asset's risk tier (tenant data, append-only); moves no date until a backfill applies it
+      x-required-action: IP_ASSET_UPDATE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/SetIPRiskTierRequest'}}}
+      responses:
+        '201': {description: Stated, content: {application/json: {schema: {$ref: '#/components/schemas/IPReviewSchedule'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
 components:
   securitySchemes:
     identityEnvelope:
@@ -2586,6 +2995,9 @@ components:
     ContractFilterJurisdiction: {name: jurisdiction, in: query, schema: {type: string}}
     ContractFilterRenewal: {name: renewal_within_days, in: query, schema: {type: integer, minimum: 0}}
     ContractFilterDeviations: {name: has_open_deviations, in: query, schema: {type: boolean}}
+    MandatoryExpectedVersionHeader: {name: X-Expected-Version, in: header, required: false, description: 'MANDATORY on this command, whatever REQUIRE_EXPECTED_VERSION says: the row_version the caller read (integer >= 1), sent here or as expected_version in the body (they must agree). Missing => 428 expected_version_required; malformed => 400 invalid_expected_version; stale => 409 version_conflict', schema: {$ref: '#/components/schemas/ExpectedVersion'}}
+    SubmissionID: {name: submission_id, in: path, required: true, schema: {type: string}}
+    IPReviewEntityQuery: {name: legal_entity_id, in: query, required: true, description: The entity the permission is checked on (a policy scoped to an entity uses its own), schema: {type: string}}
   requestBodies:
     OptionalExpectedVersion:
       required: false
@@ -2645,6 +3057,9 @@ components:
     GateRefusal:
       description: 'Execution gate refused: 422 execution_blocked (a check was made and refused) or 503 execution_gate_unavailable (a check could not be made); body carries the full readiness'
       content: {application/json: {schema: {$ref: '#/components/schemas/GateRefusal'}}}
+    ExpectedVersionRequired:
+      description: 'expected_version (body) or X-Expected-Version (header) is mandatory on this command and was not sent (code expected_version_required); nothing was changed'
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     Unavailable:
       description: authorization-svc, the governance decision log or another fail-closed dependency is unreachable
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
@@ -2838,6 +3253,8 @@ components:
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
         reference_checks: {type: array, items: {$ref: '#/components/schemas/ReferenceCheck'}, description: Latest check of each reference (template_id, document_vault_id, jurisdiction)}
+        execution_state: {type: string, enum: [NOT_EXECUTED, EXECUTION_EVIDENCE_SUBMITTED, EXECUTED], description: 'Derived on GET /v1/contracts/{id}; distinct from status, signature_status and effective_at'}
+        execution_record: {$ref: '#/components/schemas/ExecutionRecord'}
     ContractVersion:
       type: object
       properties:
@@ -3750,3 +4167,300 @@ components:
         access_until: {type: string, format: date}
         reason: {type: string}
     MatterAccess: {type: object, additionalProperties: true, properties: {access_id: {type: string}, matter_id: {type: string}, principal_id: {type: string}, role: {type: string, enum: [VIEW, EDIT]}, access_from: {type: string}, access_until: {type: string}, revoked_at: {type: [string, 'null']}}}
+    ExecutionPolicy:
+      type: object
+      description: One version of an execution policy. Supplied by Legal/counsel; this service ships none.
+      properties:
+        policy_id: {type: string}
+        policy_key: {type: string}
+        policy_version: {type: integer}
+        contract_type: {$ref: '#/components/schemas/ContractType'}
+        jurisdiction: {type: string, description: Governing-law code the policy applies to (exact match)}
+        execution_form: {$ref: '#/components/schemas/ExecutionForm'}
+        required_formalities: {type: array, items: {$ref: '#/components/schemas/Formality'}}
+        alternative_evidence_required: {type: array, items: {type: string}}
+        authority_requirement: {type: string, enum: [PLATFORM_SIGNER_AUTHORITY, EVIDENCED_CAPACITY]}
+        profile_basis_ref: {type: string}
+        legal_source_ref: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: [string, 'null'], format: date}
+        status: {type: string, enum: [DRAFT, APPROVED, RETIRED]}
+        authored_by: {type: string}
+        authored_at: {type: string, format: date-time}
+        approved_by: {type: [string, 'null']}
+        approved_at: {type: [string, 'null'], format: date-time}
+        approval_note: {type: [string, 'null']}
+        retired_by: {type: [string, 'null']}
+        retired_at: {type: [string, 'null'], format: date-time}
+        retirement_reason: {type: [string, 'null']}
+        row_version: {type: integer}
+    ExecutionForm:
+      type: string
+      enum: [PROVIDER_ESIGN, EXTERNAL_ESIGN_EVIDENCE, WET_INK_EVIDENCE, NO_SIGNATURE_PROFILE]
+    Formality:
+      type: string
+      enum: [SIGNATURE, WITNESS, NOTARY, SEAL, QUALIFIED_SIGNATURE]
+      description: Mandatory formalities; none can be waived because a provider is unavailable
+    CreateExecutionPolicyRequest:
+      type: object
+      required: [policy_key, contract_type, jurisdiction, execution_form, authority_requirement, legal_source_ref, effective_from]
+      properties:
+        policy_key: {type: string}
+        contract_type: {$ref: '#/components/schemas/ContractType'}
+        jurisdiction: {type: string}
+        execution_form: {$ref: '#/components/schemas/ExecutionForm'}
+        required_formalities: {type: array, items: {$ref: '#/components/schemas/Formality'}, description: Required unless the form is NO_SIGNATURE_PROFILE}
+        alternative_evidence_required: {type: array, items: {type: string}, description: Only for NO_SIGNATURE_PROFILE}
+        authority_requirement: {type: string, enum: [PLATFORM_SIGNER_AUTHORITY, EVIDENCED_CAPACITY]}
+        profile_basis_ref: {type: string, description: Only for NO_SIGNATURE_PROFILE - the legal approval of the alternative formation profile}
+        legal_source_ref: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: string, format: date}
+        authored_by: {type: string}
+    EvidenceArtefact:
+      type: object
+      required: [ref, sha256]
+      properties:
+        ref: {type: string, description: Reference to the artefact (a document-vault version reference where available)}
+        sha256: {type: string, description: sha-256 hex of the artefact}
+        kind: {type: string}
+        check: {type: string, enum: [VERIFIED, NOT_CHECKED], description: Set by the service; VERIFIED only when document-vault-svc confirmed the reference and hash}
+    ExecutionSignatory:
+      type: object
+      required: [name, capacity, party]
+      properties:
+        name: {type: string}
+        capacity: {type: string, description: The capacity the evidence states}
+        party: {type: string, enum: [OWN_ENTITY, COUNTERPARTY, OTHER]}
+        principal_id: {type: string}
+    SubmitExecutionEvidenceRequest:
+      type: object
+      required: [expected_version, execution_form, evidence_artefacts, execution_date]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        execution_form: {type: string, enum: [EXTERNAL_ESIGN_EVIDENCE, WET_INK_EVIDENCE, NO_SIGNATURE_PROFILE]}
+        evidence_artefacts: {type: array, minItems: 1, maxItems: 20, items: {$ref: '#/components/schemas/EvidenceArtefact'}}
+        document_hash: {type: string, description: sha-256 hex of the document text that was executed; required when a digest was sealed at approval, and must equal it}
+        signatories: {type: array, maxItems: 20, items: {$ref: '#/components/schemas/ExecutionSignatory'}, description: Required for the signed forms}
+        signatory_principal_id: {type: string, description: Required when the policy's authority requirement is PLATFORM_SIGNER_AUTHORITY}
+        execution_date: {type: string, format: date, description: The date the evidence states the instrument was executed; not the effective date}
+        formalities_satisfied: {type: array, items: {$ref: '#/components/schemas/Formality'}}
+        alternative_evidence_satisfied: {type: array, items: {type: string}}
+        note: {type: string, maxLength: 2000}
+        submitted_by: {type: string}
+    ReviewExecutionEvidenceRequest:
+      type: object
+      required: [expected_version, decision]
+      properties:
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+        decision: {type: string, enum: [ACCEPT, REJECT]}
+        note: {type: string, description: Required for REJECT}
+        reviewed_by: {type: string}
+    ExecutionReview:
+      type: object
+      properties:
+        review_id: {type: string}
+        decision: {type: string, enum: [ACCEPT, REJECT]}
+        reviewed_by: {type: string}
+        reviewed_at: {type: string, format: date-time}
+        note: {type: string}
+    ExecutionSubmission:
+      type: object
+      properties:
+        submission_id: {type: string}
+        contract_id: {type: string}
+        contract_version: {type: integer}
+        policy_id: {type: string}
+        policy_key: {type: string}
+        policy_version: {type: integer}
+        execution_form: {$ref: '#/components/schemas/ExecutionForm'}
+        status: {type: string, enum: [EXECUTION_EVIDENCE_SUBMITTED, EXECUTION_EVIDENCE_ACCEPTED, EXECUTION_EVIDENCE_REJECTED]}
+        evidence_artefacts: {type: array, items: {$ref: '#/components/schemas/EvidenceArtefact'}}
+        document_hash: {type: string}
+        signatories: {type: array, items: {$ref: '#/components/schemas/ExecutionSignatory'}}
+        signatory_principal_id: {type: string}
+        execution_date_stated: {type: string, format: date}
+        formalities_satisfied: {type: array, items: {$ref: '#/components/schemas/Formality'}}
+        alternative_evidence_satisfied: {type: array, items: {type: string}}
+        note: {type: string}
+        submitted_by: {type: string}
+        submitted_at: {type: string, format: date-time}
+        review: {$ref: '#/components/schemas/ExecutionReview'}
+    ExecutionRecord:
+      type: object
+      description: Execution provenance, written once in the transaction that records the execution
+      properties:
+        execution_method: {$ref: '#/components/schemas/ExecutionForm'}
+        policy_id: {type: string}
+        policy_key: {type: string}
+        policy_version: {type: integer}
+        submission_id: {type: string}
+        evidence_artefacts: {type: array, items: {$ref: '#/components/schemas/EvidenceArtefact'}}
+        execution_date_stated: {type: string, format: date, description: Date stated by the evidence (external forms only); not executed_at and not the effective date}
+        recorded_by: {type: string}
+        reviewed_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+    ExecutionGate:
+      type: object
+      properties:
+        contract_id: {type: string}
+        contract_type: {type: string}
+        governing_law_jurisdiction: {type: string}
+        contract_status: {type: string}
+        signature_status: {type: string}
+        execution_state: {type: string, enum: [NOT_EXECUTED, EXECUTION_EVIDENCE_SUBMITTED, EXECUTED]}
+        executed_at: {type: [string, 'null'], format: date-time}
+        effective_at: {type: [string, 'null'], format: date-time}
+        effective_from: {type: string, format: date}
+        row_version: {type: integer}
+        note: {type: string}
+        execution_record: {$ref: '#/components/schemas/ExecutionRecord'}
+        requirements: {type: array, items: {type: object, additionalProperties: true, properties: {code: {type: string}, status: {type: string, enum: [PASS, BLOCKED, UNAVAILABLE, NOT_EVALUATED, NOT_CONFIGURED]}, detail: {type: string}, reasons: {type: array, items: {type: string}}}}}
+        permitted_forms: {type: array, items: {type: object, additionalProperties: true, properties: {execution_form: {$ref: '#/components/schemas/ExecutionForm'}, policy_id: {type: string}, policy_key: {type: string}, policy_version: {type: integer}, required_formalities: {type: array, items: {type: string}}, alternative_evidence_required: {type: array, items: {type: string}}, authority_requirement: {type: string}, effective_from: {type: string}, effective_to: {type: [string, 'null']}, in_force_today: {type: boolean}, usable: {type: boolean}, blockers: {type: array, items: {type: string}}}}}
+        provider_path:
+          type: object
+          additionalProperties: true
+          properties:
+            provider_connection: {type: string, enum: [NOT_CHECKED]}
+            detail: {type: string}
+            signature_completed: {type: object, additionalProperties: true}
+        evidence_path: {type: object, properties: {pending_submission_id: {type: string}}}
+        verified_execution_allowed: {type: boolean}
+        blocking: {type: array, items: {type: string}, description: Codes of the requirements that do not pass}
+    CreateIPReviewPolicyRequest:
+      type: object
+      required: [policy_key, cadence_unit, cadence_value, effective_from, reason]
+      properties:
+        policy_key: {type: string}
+        legal_entity_id: {type: string, description: Optional scope}
+        ip_type: {type: string, description: Optional scope}
+        risk_tier: {type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL], description: Optional scope}
+        cadence_unit: {type: string, enum: [MONTHS, DAYS]}
+        cadence_value: {type: integer, minimum: 1, description: 1-120 for MONTHS, 1-3660 for DAYS}
+        effective_from: {type: string, format: date}
+        reason: {type: string}
+        authored_by: {type: string}
+    IPReviewPolicy:
+      type: object
+      properties:
+        policy_id: {type: string}
+        tenant_id: {type: string}
+        policy_key: {type: string}
+        policy_version: {type: integer}
+        legal_entity_id: {type: string}
+        ip_type: {type: string}
+        risk_tier: {type: string}
+        cadence_unit: {type: string, enum: [MONTHS, DAYS]}
+        cadence_value: {type: integer}
+        effective_from: {type: string, format: date}
+        reason: {type: string}
+        status: {type: string, enum: [DRAFT, APPROVED, RETIRED]}
+        authored_by: {type: string}
+        authored_at: {type: string, format: date-time}
+        approved_by: {type: string}
+        approved_at: {type: string, format: date-time}
+        approval_note: {type: string}
+        retired_by: {type: string}
+        retired_at: {type: string, format: date-time}
+        retirement_reason: {type: string}
+        row_version: {type: integer, format: int64}
+        notice: {type: string}
+    IPReviewPolicyHistory:
+      type: object
+      properties:
+        history_id: {type: string}
+        policy_id: {type: string}
+        policy_key: {type: string}
+        policy_version: {type: integer}
+        action: {type: string, enum: [DRAFTED, APPROVED, RETIRED]}
+        actor_id: {type: string}
+        reason: {type: string}
+        snapshot: {type: object, additionalProperties: true}
+        occurred_at: {type: string, format: date-time}
+    BackfillIPReviewRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+        limit: {type: integer, minimum: 1, maximum: 5000, default: 500}
+        after_asset_id: {type: string}
+        dry_run: {type: boolean}
+    BackfillIPReviewResult:
+      type: object
+      properties:
+        policy_id: {type: string}
+        policy_key: {type: string}
+        policy_version: {type: integer}
+        dry_run: {type: boolean}
+        examined: {type: integer}
+        governed: {type: integer}
+        created: {type: integer}
+        moved_earlier: {type: integer}
+        moved_later: {type: integer}
+        preserved_overdue: {type: integer}
+        unchanged: {type: integer}
+        skipped_other_policy: {type: integer}
+        skipped_ended_asset: {type: integer}
+        became_overdue: {type: integer}
+        next_cursor: {type: string}
+        changes: {type: array, items: {$ref: '#/components/schemas/IPReviewScheduleChange'}}
+        notice: {type: string}
+    IPReviewSchedule:
+      type: object
+      properties:
+        tenant_id: {type: string}
+        asset_id: {type: string}
+        next_review_on: {type: string, format: date}
+        anchor_on: {type: string, format: date}
+        anchor_kind: {type: string, enum: [LAST_REVIEW, POLICY_EFFECTIVE, ASSET_CREATED]}
+        review_cycle: {type: integer}
+        last_reviewed_on: {type: string, format: date}
+        last_reviewed_by: {type: string}
+        cadence_basis: {type: string, enum: [POLICY, INTERNAL_DEFAULT]}
+        cadence_unit: {type: string, enum: [MONTHS, DAYS]}
+        cadence_value: {type: integer}
+        policy_id: {type: string}
+        policy_key: {type: string}
+        policy_version: {type: integer}
+        notice: {type: string, description: Present when the cadence is the internal default}
+        risk_tier: {type: string}
+        overdue: {type: boolean}
+        row_version: {type: integer, format: int64}
+        stored: {type: boolean}
+        kind: {type: string, enum: [INTERNAL_REVIEW_REMINDER]}
+        statutory: {type: boolean, description: Always false}
+    IPReviewScheduleChange:
+      type: object
+      properties:
+        change_id: {type: string}
+        asset_id: {type: string}
+        change_kind: {type: string, enum: [INITIAL, BACKFILL, REVIEW_COMPLETED]}
+        outcome: {type: string, enum: [SET, MOVED_EARLIER, MOVED_LATER, UNCHANGED, PRESERVED_OVERDUE, REVIEW_COMPLETED]}
+        previous_next_review: {type: string, format: date}
+        computed_next_review: {type: string, format: date}
+        applied_next_review: {type: string, format: date}
+        was_overdue: {type: boolean}
+        previous_policy_id: {type: string}
+        previous_policy_version: {type: integer}
+        previous_basis: {type: string}
+        new_policy_id: {type: string}
+        new_policy_version: {type: integer}
+        new_basis: {type: string}
+        cadence_unit: {type: string}
+        cadence_value: {type: integer}
+        reason: {type: string}
+        actor_id: {type: string}
+        occurred_at: {type: string, format: date-time}
+    RecordIPReviewRequest:
+      type: object
+      required: [reviewed_on, note]
+      properties:
+        reviewed_on: {type: string, format: date}
+        note: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    SetIPRiskTierRequest:
+      type: object
+      required: [risk_tier, reason]
+      properties:
+        risk_tier: {type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL]}
+        reason: {type: string}

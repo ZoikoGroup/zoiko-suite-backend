@@ -706,6 +706,12 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 	if err := jurisdictionGateTx(ctx, tx, c, domain.ActionExecute); err != nil {
 		return nil, err
 	}
+	// Q11: no APPROVED execution policy for this contract type x jurisdiction x PROVIDER_ESIGN blocks verified
+	// execution, and a mandatory formality the provider path cannot evidence is never waived.
+	policy, err := providerPolicyGateTx(ctx, tx, c)
+	if err != nil {
+		return nil, err
+	}
 	// The execution gate's deviation check, repeated here under the contract row
 	// lock. The handler checks it too, to tell the caller why; this is the check
 	// that cannot be raced, because CreateDeviation and DecideDeviation lock the
@@ -770,6 +776,16 @@ func (s *PgStore) RecordExecution(ctx context.Context, id string, req *domain.Re
 		c.DocumentHash,
 	); err != nil {
 		return nil, err
+	}
+	provArts := []domain.EvidenceArtefact{}
+	if c.DocumentVaultID != nil && c.DocumentHash != nil {
+		provArts = append(provArts, domain.EvidenceArtefact{Ref: *c.DocumentVaultID, SHA256: *c.DocumentHash})
+	}
+	if err := insertExecutionRecordTx(ctx, tx, c, &domain.ExecutionRecord{
+		ExecutionMethod: domain.FormProviderESign, PolicyID: policy.PolicyID, PolicyKey: policy.PolicyKey, PolicyVersion: policy.PolicyVersion,
+		EvidenceArtefacts: provArts, RecordedBy: a.ActorID, RecordedAt: now,
+	}); err != nil {
+		return nil, fmt.Errorf("insert execution record: %w", err)
 	}
 	summary := "Contract executed and effective"
 	if req.SignatoryPrincipalID != "" {

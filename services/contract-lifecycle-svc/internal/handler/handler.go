@@ -84,6 +84,8 @@ type Handler struct {
 	refs *referenceVerifiers
 	// jprofiles reads contract jurisdiction profiles (separate jurisdiction fields and review state); nil means none.
 	jprofiles store.JurisdictionProfileStore
+	// exec serves execution policies and external execution evidence (Q11); nil leaves the gate NOT_CONFIGURED (blocking).
+	exec store.ExecutionStore
 }
 
 // New creates a new Handler. Events are not published from here: each store
@@ -130,6 +132,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 
 		if h.ext != nil {
 			registerLifecycleExt(r, h)
+		}
+		if h.exec != nil {
+			registerExecution(r, h)
 		}
 	})
 }
@@ -229,6 +234,7 @@ func (h *Handler) GetContract(w http.ResponseWriter, r *http.Request) {
 	}
 	h.attachReferenceChecks(r.Context(), c)
 	h.attachJurisdiction(r.Context(), c)
+	h.attachExecution(r, c)
 	writeJSON(w, http.StatusOK, c)
 }
 
@@ -730,6 +736,9 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 		return
 	}
 	if writeJurisdictionBlock(w, err) {
+		return
+	}
+	if writeExecutionErr(w, err) {
 		return
 	}
 	switch {

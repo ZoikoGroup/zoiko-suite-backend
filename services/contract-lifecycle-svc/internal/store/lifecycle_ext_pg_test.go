@@ -45,6 +45,7 @@ func TestLifecycleExt_ApprovalTrailAndExecutedArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := "vault-1"
+	allowExec(t, ctx, c)
 	if _, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "cp", DocumentVaultID: &v, DocumentHash: hashA},
 		store.Audit{ActorID: "legal-lead-1"}); err != nil {
 		t.Fatalf("execute with the approved digest: %v", err)
@@ -104,6 +105,7 @@ func TestLifecycleExt_DigestChangeInvalidatesApproval(t *testing.T) {
 	v := "vault-1"
 
 	// No digest presented while one is sealed: refused, approval untouched.
+	allowExec(t, ctx, c)
 	if _, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "cp", DocumentVaultID: &v}, au); !errors.Is(err, domain.ErrDocumentDigestRequired) {
 		t.Fatalf("no digest: %v", err)
 	}
@@ -213,6 +215,7 @@ func TestLifecycleExt_Novation(t *testing.T) {
 	if _, err := s.SendForSignature(ctx, c.ContractID, au); err != nil {
 		t.Fatal(err)
 	}
+	allowExec(t, ctx, c)
 	if _, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "cp"}, au); err != nil {
 		t.Fatal(err)
 	}
@@ -424,6 +427,7 @@ func TestLifecycleExt_Archive(t *testing.T) {
 	if _, err := s.SendForSignature(ctx, c.ContractID, au); err != nil {
 		t.Fatal(err)
 	}
+	allowExec(t, ctx, c)
 	if _, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "cp"}, au); err != nil {
 		t.Fatal(err)
 	}

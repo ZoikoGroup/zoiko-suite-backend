@@ -170,6 +170,7 @@ func TestJurisdictionProfile_ProtectedTransitionsBlockedUntilCertified(t *testin
 	if _, err := s.SendForSignature(ctx, c.ContractID, lead); err != nil {
 		t.Fatalf("send once certified: %v", err)
 	}
+	allowExec(t, ctx, c)
 	if _, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "x"}, lead); err != nil {
 		t.Fatalf("execute once certified: %v", err)
 	}

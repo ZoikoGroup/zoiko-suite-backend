@@ -126,6 +126,10 @@ func (h *Handler) evaluateGate(ctx context.Context, c *domain.Contract, in gateI
 	// 6. Sealed legal evidence manifest (advisory unless CONTRACT_REQUIRE_EVIDENCE_MANIFEST is on).
 	out.Checks = append(out.Checks, h.contractManifestCheck(ctx, c, in))
 
+	// 7. Execution policy (Q11, mandatory and never advisory): no APPROVED policy for this contract type x jurisdiction x
+	// PROVIDER_ESIGN blocks, and a formality the provider path cannot evidence is never waived.
+	out.Checks = append(out.Checks, h.executionPolicyCheck(ctx, c))
+
 	if h.ext != nil {
 		if links, err := h.ext.ListClauseLinks(ctx, c.ContractID, false); err == nil {
 			n := domain.HighRiskClauseCount(links)
@@ -230,6 +234,13 @@ func writeGateRefusal(w http.ResponseWriter, r *domain.ExecutionReadiness) {
 	status, code, msg := http.StatusUnprocessableEntity, "execution_blocked", "contract cannot be executed: one or more gate checks did not pass"
 	if r.Unavailable() {
 		status, code, msg = http.StatusServiceUnavailable, "execution_gate_unavailable", "execution gate could not be evaluated, so execution was refused"
+	} else {
+		// A blocked execution policy carries its own stable code (execution_policy_required, execution_formalities_unmet).
+		for _, ck := range r.Checks {
+			if ck.Code == domain.CheckExecutionPolicy && ck.Status == domain.CheckBlocked && len(ck.Reasons) > 0 {
+				code = ck.Reasons[0]
+			}
+		}
 	}
 	writeJSON(w, status, map[string]interface{}{"error": msg, "code": code, "readiness": r})
 }

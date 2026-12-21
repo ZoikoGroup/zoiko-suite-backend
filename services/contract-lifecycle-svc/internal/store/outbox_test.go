@@ -56,6 +56,7 @@ func effective(t *testing.T, s *store.PgStore, ctx context.Context) *domain.Cont
 			return err
 		},
 		func() error {
+			allowExec(t, ctx, c)
 			_, err := s.RecordExecution(ctx, c.ContractID, &domain.RecordExecutionRequest{SignedBy: "Jane Counterparty"}, store.Audit{ActorID: "recorder-1"})
 			return err
 		},

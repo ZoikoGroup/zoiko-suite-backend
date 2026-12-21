@@ -150,6 +150,11 @@ type Contract struct {
 	// jurisdiction): VERIFIED, MISMATCH or NOT_CHECKED with a reason. It is read from contract_reference_checks and
 	// is not a column of contracts; absent when none has been recorded.
 	ReferenceChecks []ReferenceCheck `json:"reference_checks,omitempty"`
+	// ExecutionState (NOT_EXECUTED / EXECUTION_EVIDENCE_SUBMITTED / EXECUTED) and ExecutionRecord (how the execution was
+	// evidenced: method, policy, evidence, reviewer) are derived on read from contract_execution_* tables; they are not
+	// columns of contracts and are distinct from status, signature_status and effective_at.
+	ExecutionState  string           `json:"execution_state,omitempty"`
+	ExecutionRecord *ExecutionRecord `json:"execution_record,omitempty"`
 }
 
 // ContractVersion is an immutable snapshot of a contract at a point in time.

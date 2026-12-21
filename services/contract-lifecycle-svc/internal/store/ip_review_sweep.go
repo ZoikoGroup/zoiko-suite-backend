@@ -93,6 +93,7 @@ SELECT tenant_id, asset_id, event_type, reason, review_key, subject_kind, subjec
     FROM ip_assets a JOIN ip_encumbrances e ON e.tenant_id = a.tenant_id AND e.asset_id = a.asset_id
    CROSS JOIN LATERAL (SELECT (EXTRACT(YEAR FROM age($1::date, e.granted_on)))::int AS n) y
    WHERE e.status = 'ACTIVE' AND ($3 = '' OR a.asset_id = $3) AND y.n >= 1
+     AND NOT EXISTS (SELECT 1 FROM ip_review_schedules rs WHERE rs.tenant_id = a.tenant_id AND rs.asset_id = a.asset_id AND rs.cadence_basis = 'POLICY') -- Q15: a tenant policy replaces the fixed annual default
      AND (a.status IN ('UNREGISTERED','PENDING') OR (a.status = 'REGISTERED' AND (a.expires_on IS NULL OR a.expires_on >= $1::date)))
   UNION ALL
   -- a licence past its end date that nobody closed on the register
@@ -107,6 +108,16 @@ SELECT tenant_id, asset_id, event_type, reason, review_key, subject_kind, subjec
     FROM ip_assets a JOIN ip_licences l ON l.tenant_id = a.tenant_id AND l.asset_id = a.asset_id
    WHERE l.terminated_on IS NULL AND (l.ends_on IS NULL OR l.ends_on >= $1::date) AND ($3 = '' OR a.asset_id = $3)
      AND (a.status IN ('EXPIRED','CANCELLED','ABANDONED','ASSIGNED_OUT') OR (a.status = 'REGISTERED' AND a.expires_on < $1::date))
+  UNION ALL
+  -- Q15: an internal review (cadence from an approved policy, or the labelled internal default) has come due. One
+  -- reminder per review cycle. It is a reminder of a separate kind, never a renewal, licensing or office deadline.
+  SELECT a.tenant_id, a.asset_id, 'ip.review_due', 'REVIEW_DUE', 'REVIEW_DUE:' || s.review_cycle, 'ASSET', a.asset_id,
+         jsonb_build_object('kind', 'INTERNAL_REVIEW_REMINDER', 'internal_only', true, 'statutory', false,
+                            'next_review_on', TO_CHAR(s.next_review_on,'YYYY-MM-DD'), 'review_cycle', s.review_cycle,
+                            'cadence_basis', s.cadence_basis, 'policy_id', s.policy_id, 'policy_version', s.policy_version,
+                            'cadence_unit', s.cadence_unit, 'cadence_value', s.cadence_value), a.created_at
+    FROM ip_assets a JOIN ip_review_schedules s ON s.tenant_id = a.tenant_id AND s.asset_id = a.asset_id
+   WHERE s.next_review_on <= $1::date AND ($3 = '' OR a.asset_id = $3) AND a.status IN ('UNREGISTERED','PENDING','REGISTERED')
 ) c
 WHERE NOT EXISTS (SELECT 1 FROM ip_events ev WHERE ev.tenant_id = c.tenant_id AND ev.asset_id = c.asset_id
                     AND ev.event_type = c.event_type AND ev.detail->>'review_key' = c.review_key)

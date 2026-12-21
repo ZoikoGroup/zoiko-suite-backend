@@ -115,6 +115,7 @@ func main() {
 		WithJurisdictions(jurisdictions.NewClient(cfg.JurisdictionRulesURL)).
 		WithLifecycleExt(pgStore).
 		WithJurisdictionProfiles(pgStore).
+		WithExecution(pgStore).
 		WithClauses(clauses.NewClient(cfg.ClauseTemplateURL)).
 		WithReferenceChecks(clauses.NewClient(cfg.ClauseTemplateURL), vault.NewClient(cfg.DocumentVaultURL)).
 		WithEvidenceManifest(evidencemanifest.NewClient(cfg.EvidenceManifestURL), cfg.RequireContractEvidenceManifest, cfg.RequireMatterEvidenceManifest).
@@ -160,6 +161,7 @@ func main() {
 
 	handler.RegisterRoutes(r, h)
 	handler.RegisterLifecycleExtRoutes(r, h)
+	handler.RegisterExecutionPolicyRoutes(r, h)
 	matterH := handler.NewMatterHandler(h, pgStore, retention.NewClient(cfg.RetentionRegistryURL)).
 		WithCloseBlockers(cfg.MatterCloseBlockers)
 	handler.RegisterMatterRoutes(r, matterH)
@@ -171,6 +173,7 @@ func main() {
 	handler.RegisterIPFeeRoutes(r, handler.NewIPFeeHandler(ipH, pgStore))
 	handler.RegisterIPModelRoutes(r, handler.NewIPModelHandler(ipH, pgStore))
 	handler.RegisterIPBackfillRoutes(r, handler.NewIPBackfillHandler(ipH, pgStore))
+	handler.RegisterIPReviewRoutes(r, handler.NewIPReviewHandler(ipH, pgStore))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
