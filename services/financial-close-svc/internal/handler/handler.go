@@ -281,6 +281,11 @@ type Clients interface {
 	// GetCloseGate is financial-control-svc's period-end close gate — see its
 	// doc comment in internal/clients. Only consulted when the gate is enforced.
 	GetCloseGate(ctx context.Context, tenantID, principalID, legalEntityID, periodID string) (*domain.CloseGateResponse, error)
+	// Tracker PC-05a: the ZS-CONTROL engine's AP and AR runs — see internal/clients/pc05a_engine.go.
+	EngineControlDefinitionID(ctx context.Context, tenantID, principalID, controlCode string) (string, error)
+	FindCurrentEngineRun(ctx context.Context, tenantID, principalID, defID, legalEntityID, periodID string) (*domain.EngineRun, error)
+	GetEngineRun(ctx context.Context, tenantID, principalID, runID string) (*domain.EngineRun, error)
+	GetEnginePopulations(ctx context.Context, tenantID, principalID, runID string) ([]domain.EnginePopulation, error)
 	// GetInventoryValueTotal is ACC-06's INVENTORY_VALUE source — see its
 	// doc comment in internal/clients.
 	GetInventoryValueTotal(ctx context.Context, tenantID, legalEntityID string) (float64, error)
@@ -1515,8 +1520,12 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 	// checks, not GL balance comparisons (see writeup below) — neither
 	// ever resolves a control account or compiles a trial balance, so no
 	// mapping key applies to either.
+	engineCode, fromEngine, ok := engineProjectionRequested(w, req)
+	if !ok {
+		return
+	}
 	isCompletenessType := req.Subledger == "DEPRECIATION_COMPLETENESS" || req.Subledger == "INVENTORY_QUANTITY" || req.Subledger == "STOCK_COUNT"
-	if !isCompletenessType && req.ControlAccountMappingKey == "" {
+	if !isCompletenessType && !fromEngine && req.ControlAccountMappingKey == "" {
 		writeError(w, http.StatusBadRequest, "missing_fields", "control_account_mapping_key is required")
 		return
 	}
@@ -1550,6 +1559,11 @@ func (h *Handler) RunSubledgerControl(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if prior != nil {
 		writeCreateResult(w, true, prior)
+		return
+	}
+	// Tracker PC-05a (ZS-FIN-CTO-002 D1/D2): AP and AR mirror the engine's run; ACC-06 measures nothing itself.
+	if fromEngine {
+		h.recordEngineProjection(w, r, idemKey, idemFP, correlationID, principalID, tenantID, engineCode, req)
 		return
 	}
 
@@ -1767,6 +1781,11 @@ func (h *Handler) ReperformControl(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	// Tracker PC-05a: the engine reperforms its own runs (the store refuses it too).
+	if prior.Engine != nil {
+		h.writeControlGovernanceErr(w, domain.ErrControlEngineOwnsLifecycle)
+		return
+	}
 	idemKey, ok := requireIdempotencyKey(w, r)
 	if !ok {
 		return
@@ -1865,6 +1884,8 @@ func (h *Handler) writeControlGovernanceErr(w http.ResponseWriter, err error) bo
 		writeError(w, http.StatusConflict, "control_run_not_latest", err.Error())
 	case errors.Is(err, domain.ErrControlPopulationNotAsserted):
 		writeError(w, http.StatusConflict, "population_not_asserted", err.Error())
+	case errors.Is(err, domain.ErrControlEngineOwnsLifecycle):
+		writeError(w, http.StatusConflict, "engine_owns_control_lifecycle", err.Error())
 	default:
 		return false
 	}
@@ -2031,6 +2052,18 @@ func (h *Handler) GetCloseBlockingControls(w http.ResponseWriter, r *http.Reques
 	out := []domain.CloseBlockingControl{}
 	for _, finding := range controlFindings(required, runs, fiscalPeriod, notBefore) {
 		if finding.Kind == controlFindingMatched {
+			// Tracker PC-05a: a control mirroring an engine run blocks unless the engine confirms it now.
+			if finding.Run.Engine == nil {
+				continue
+			}
+			issue, _ := h.engineRelianceIssue(r.Context(), svcmiddleware.TenantFromContext(r.Context()), principalID, *finding.Run)
+			if issue == "" {
+				continue
+			}
+			finding.Issue = issue
+			out = append(out, domain.CloseBlockingControl{LegalEntityID: legalEntityID, Subledger: finding.Key.Subledger, BookID: finding.Key.BookID,
+				Baseline: baseline[finding.Key.Subledger] && requirementByKey[finding.Key].RequirementID == "", RequirementID: requirementByKey[finding.Key].RequirementID,
+				Issue: issue, LatestRun: finding.Run, BlockingReason: domain.CloseBlockingReasonEngineNotReliable})
 			continue
 		}
 		item := domain.CloseBlockingControl{
@@ -2230,6 +2263,11 @@ func (h *Handler) certifyOrReject(w http.ResponseWriter, r *http.Request, contro
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, run.LegalEntityID, actionSubledgerControlCertify); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	// Tracker PC-05a: an engine-mirrored run is certified or rejected in the engine (the store refuses it too).
+	if run.Engine != nil {
+		h.writeControlGovernanceErr(w, domain.ErrControlEngineOwnsLifecycle)
 		return
 	}
 	updated, err := h.store.CertifyControlRun(r.Context(), controlRunID, certificationStatus, note, principalID, principalID, r.Header.Get("X-Correlation-ID"))
@@ -5617,6 +5655,9 @@ func (h *Handler) checkReadiness(ctx context.Context, tenantID, principalID stri
 		}
 		controlIssues, matched := requiredControlIssues(requiredControls(checklist), runs, fp.PeriodName, notBefore)
 		issues = append(issues, controlIssues...)
+		// Tracker PC-05a: a control mirroring an engine run is relied on only if the engine confirms it now.
+		engineIssues, matched := h.confirmEngineReliance(ctx, tenantID, principalID, runs, matched)
+		issues = append(issues, engineIssues...)
 		reliance.SubledgerControls = append(reliance.SubledgerControls, matched...)
 		removed, err := h.store.ListRemovedSubledgerControls(ctx, fp.LegalEntityID)
 		if err != nil {
@@ -5993,6 +6034,12 @@ func controlFindings(required []controlKey, runs []domain.SubledgerControlRun, p
 				key.label(), run.ControlRunID)
 		case run.Status == "MATCHED":
 			f.Kind = controlFindingMatched
+		case run.Engine != nil:
+			// Tracker PC-05a: the engine's exception, resolved in the engine (ZS-FIN-CTO-002 D2).
+			f.Kind = controlFindingException
+			f.Issue = fmt.Sprintf(
+				"subledger_control_engine_exception: the %s control (run %s) mirrors engine run %s, which is %s with result %s and population %s; resolve it in financial-control-svc and record the control again",
+				key.label(), run.ControlRunID, run.Engine.EngineRunID, run.Engine.LifecycleState, run.Engine.ResultState, run.PopulationAssertion)
 		case completenessControls[key.Subledger]:
 			f.Kind = controlFindingException
 			f.Issue = fmt.Sprintf("subledger_control_exception: %s: %s (run %s)",

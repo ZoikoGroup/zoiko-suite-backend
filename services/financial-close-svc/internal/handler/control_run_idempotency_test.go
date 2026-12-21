@@ -21,7 +21,7 @@ func TestRunSubledgerControl_RetryUnderSameKeyReturnsTheOriginalRun(t *testing.T
 		trialBalances:       map[string]float64{"2000-AP": 5000.00},
 	}
 	r := newRouter(s, &stubAuthZ{}, cl)
-	req := domain.RunSubledgerControlRequest{LegalEntityID: "le-1", FiscalPeriod: "2026-08", Subledger: "AP", ControlAccountMappingKey: "AP_CONTROL"}
+	req := domain.RunSubledgerControlRequest{LegalEntityID: "le-1", FiscalPeriod: "2026-08", Subledger: "AP", ControlAccountMappingKey: "AP_CONTROL", Source: domain.ControlSourceTotalsDiagnostic}
 
 	first := doReqKeyed(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1", testTenantID, "key-1")
 	if first.Code != http.StatusCreated {

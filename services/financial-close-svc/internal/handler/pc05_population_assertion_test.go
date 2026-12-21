@@ -26,7 +26,7 @@ func TestPC05_ARecordedRunIsLabelledNotAsserted(t *testing.T) {
 	cl := &stubClients{arSubledgerTotal: 1200, trialBalances: map[string]float64{"CTRL-AR": 1200},
 		controlAccountCodes: map[string]string{"AR_CONTROL": "CTRL-AR"}}
 	r := newRouter(s, &stubAuthZ{}, cl)
-	start := domain.RunSubledgerControlRequest{LegalEntityID: "le-1", FiscalPeriod: "2026-10", Subledger: "AR", ControlAccountMappingKey: "AR_CONTROL"}
+	start := domain.RunSubledgerControlRequest{LegalEntityID: "le-1", FiscalPeriod: "2026-10", Subledger: "AR", ControlAccountMappingKey: "AR_CONTROL", Source: domain.ControlSourceTotalsDiagnostic}
 	rr := doReqKeyed(r, http.MethodPost, "/v1/subledger-control/runs", start, "preparer-1", testTenantID, "k-pc05-1")
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("run: %d %s", rr.Code, rr.Body.String())

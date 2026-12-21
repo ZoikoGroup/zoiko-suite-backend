@@ -618,7 +618,7 @@ func TestPC04_TheLifecycleOverHTTP(t *testing.T) {
 		return rr.Code, out
 	}
 	entity := uuid.NewString()
-	start := domain.RunSubledgerControlRequest{LegalEntityID: entity, FiscalPeriod: "2026-10", Subledger: "AR", ControlAccountMappingKey: "AR_CONTROL"}
+	start := domain.RunSubledgerControlRequest{LegalEntityID: entity, FiscalPeriod: "2026-10", Subledger: "AR", ControlAccountMappingKey: "AR_CONTROL", Source: domain.ControlSourceTotalsDiagnostic}
 
 	code, broke := post("/v1/subledger-control/runs/", "k-1", "preparer-1", start)
 	if code != http.StatusCreated || broke["status"] != "EXCEPTION" {

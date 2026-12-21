@@ -543,7 +543,7 @@ func (s *stubStore) CreateControlRun(_ context.Context, run *domain.SubledgerCon
 	s.controlRuns = append(s.controlRuns, *run)
 	// Mirror the real store's transaction: a run that lands EXCEPTION gets
 	// exactly one OPEN resolution-workflow row.
-	if run.Status == "EXCEPTION" {
+	if run.Status == "EXCEPTION" && run.Engine == nil { // PC-05a: an engine run's exception is the engine's
 		exc := &domain.ControlException{
 			ControlExceptionID: uuid.NewString(),
 			TenantID:           run.TenantID,
@@ -1618,6 +1618,8 @@ type stubAuthZ struct{ err error }
 func (a *stubAuthZ) CheckAllowed(_ context.Context, _, _, _ string) error { return a.err }
 
 type stubClients struct {
+	eng engineStub // tracker PC-05a: the ZS-CONTROL engine (pc05a_engine_projection_test.go)
+
 	// lastJournalMeta is the ACC-03 context (journal_type, dates, currency) the
 	// most recent posting carried, whichever path posted it; metaCalls counts
 	// postings that carried one.
@@ -2354,6 +2356,7 @@ func TestRunSubledgerControl_APMatched_RecordsRunAndDoesNotPublish(t *testing.T)
 		LegalEntityID:            "le-1",
 		FiscalPeriod:             "2026-08",
 		Subledger:                "AP",
+		Source:                   domain.ControlSourceTotalsDiagnostic,
 		ControlAccountMappingKey: "AP_CONTROL",
 	}
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
@@ -2390,6 +2393,7 @@ func TestRunSubledgerControl_ARMismatch_RecordsExceptionAndPublishes(t *testing.
 		LegalEntityID:            "le-1",
 		FiscalPeriod:             "2026-08",
 		Subledger:                "AR",
+		Source:                   domain.ControlSourceTotalsDiagnostic,
 		ControlAccountMappingKey: "AR_CONTROL",
 	}
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
@@ -2461,7 +2465,7 @@ func TestRunSubledgerControl_NonAssetRunRecordsNoBook(t *testing.T) {
 	r := newRouter(s, &stubAuthZ{}, cl)
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", domain.RunSubledgerControlRequest{
 		LegalEntityID: "le-1", FiscalPeriod: "2026-08", Subledger: "AR",
-		ControlAccountMappingKey: "AR_CONTROL", BookID: "GAAP",
+		ControlAccountMappingKey: "AR_CONTROL", BookID: "GAAP", Source: domain.ControlSourceTotalsDiagnostic,
 	}, "principal-1")
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("expected 201 got %d: %s", rr.Code, rr.Body.String())
@@ -2798,7 +2802,7 @@ func TestRunSubledgerControl_StockCount_NoMappingKeyRequired(t *testing.T) {
 
 func TestRunSubledgerControl_APMissingMappingKey_Returns400(t *testing.T) {
 	r := newRouter(newStubStore(), &stubAuthZ{}, &stubClients{})
-	req := domain.RunSubledgerControlRequest{LegalEntityID: "le-1", FiscalPeriod: "2026-08", Subledger: "AP"}
+	req := domain.RunSubledgerControlRequest{LegalEntityID: "le-1", FiscalPeriod: "2026-08", Subledger: "AP", Source: domain.ControlSourceTotalsDiagnostic}
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 missing control_account_mapping_key, got %d: %s", rr.Code, rr.Body.String())
@@ -2843,6 +2847,7 @@ func TestRunSubledgerControl_UnmappedControlAccount_Returns422(t *testing.T) {
 		LegalEntityID:            "le-1",
 		FiscalPeriod:             "2026-08",
 		Subledger:                "AP",
+		Source:                   domain.ControlSourceTotalsDiagnostic,
 		ControlAccountMappingKey: "NEVER_SET",
 	}
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
@@ -2863,6 +2868,7 @@ func TestRunSubledgerControl_NoTrialBalanceLineForControlAccount_Returns422(t *t
 		LegalEntityID:            "le-1",
 		FiscalPeriod:             "2026-08",
 		Subledger:                "AP",
+		Source:                   domain.ControlSourceTotalsDiagnostic,
 		ControlAccountMappingKey: "AP_CONTROL",
 	}
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
@@ -2881,6 +2887,7 @@ func TestRunSubledgerControl_SubledgerPageTruncated_Returns503(t *testing.T) {
 		LegalEntityID:            "le-1",
 		FiscalPeriod:             "2026-08",
 		Subledger:                "AP",
+		Source:                   domain.ControlSourceTotalsDiagnostic,
 		ControlAccountMappingKey: "AP_CONTROL",
 	}
 	rr := doReq(r, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")
@@ -2904,6 +2911,7 @@ func TestRunSubledgerControl_UsesDistinctAuthorizationAction(t *testing.T) {
 		LegalEntityID:            "le-1",
 		FiscalPeriod:             "2026-08",
 		Subledger:                "AP",
+		Source:                   domain.ControlSourceTotalsDiagnostic,
 		ControlAccountMappingKey: "AP_CONTROL",
 	}
 	rr := doReq(rt, http.MethodPost, "/v1/subledger-control/runs/", req, "principal-1")

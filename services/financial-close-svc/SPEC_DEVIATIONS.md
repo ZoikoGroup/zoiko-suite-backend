@@ -271,6 +271,15 @@ matches it, ACC-06 projects the engine's run) and the per-entity/book gate mode
 entity** whose required controls are measured here. Assets, inventory and
 project revenue populations belong to their owning services (D3 option B).
 
+**Update (2026-12-21, tracker PC-05a, B44): AP and AR mirror the engine.** D1/D2 are
+built: an AP or AR control run is a projection of financial-control-svc's
+FIN-CTRL-002/001 run (its id, states, rule and frozen populations by reference),
+MATCHED and POPULATION_ASSERTED only for an engine pass on frozen populations, and
+the close relies on it only when the engine confirms it live. Hard close is no
+longer blocked for AP and AR where the engine's runs are certified. Still open: the
+per-entity/book gate mode (D4, PC-05b) and the asset, inventory and project
+populations (D3).
+
 ### A3. ACC-07/08 amendments mis-spread after recognition and bypass approval
 
 §11 (ACC-08) requires:
@@ -2052,3 +2061,67 @@ currency, and the platform has nothing to backfill it from.
   kind, entity, tenant, order, active rows excluded, no tenant refused). Existing close fixtures now carry the exclusion's
   approver, as the database requires. Mutation checks: 19 of 20 caught; the survivor removes the handler's kind filter,
   which the store's own `kind` predicate makes unobservable.
+- **B44. ACC-06's AP and AR controls mirror the ZS-CONTROL engine's runs; the close relies on them only when the engine
+  confirms them live (tracker PC-05a; CTO directive ZS-FIN-CTO-002 D1/D2; migration `000037`).** D1: "financial-control-svc
+  owns FIN-CTRL-001 AR and FIN-CTRL-002 AP, matching, frozen population and certified exception decisions ... ACC-06
+  records run ID, snapshot references, counts, totals, watermark, hashes and result; never stores a parallel population
+  or computes a competing result." D2: "Engine is the only lifecycle authority for AP/AR ... ACC-06 mirrors MATCH as
+  MATCHED only when population asserted; VARIANCE/PARTIAL/INDETERMINATE as EXCEPTION with reasons; certification is a
+  read-only reliance on the current certified engine run (no second certification) ... projection lag cannot grant
+  close. Hard close must validate live authoritative certificate/version and watermarks ... A timeout or incompatible
+  contract denies close."
+  1. **Projection.** `POST /v1/subledger-control/runs` for AP or AR (`source` ENGINE, the default) measures nothing: it
+     asks financial-control-svc for the control's definition (FIN-CTRL-002 AP, FIN-CTRL-001 AR) and its current run for
+     the entity and period (the latest not superseded; or `engine_run_id`, checked to be that control, entity and
+     period), reads the run and its frozen populations, and records a run carrying the engine run id, rule version and
+     digest, lifecycle, result and certification states, version, prior run, and per side the population id, row count,
+     control totals, hash and source watermark. No population records are copied.
+  2. **What it shows.** PASS or PASS_WITH_APPROVED_EXCEPTIONS with both sides frozen (hash and watermark) is MATCHED and
+     `POPULATION_ASSERTED`; FAIL is EXCEPTION (asserted); INDETERMINATE, NOT_EVALUATED or a side not frozen is EXCEPTION
+     and not asserted; a SUPERSEDED, FAILED or EXPIRED engine run is EXCEPTION; each with its reasons. The subledger and
+     GL figures are the two sides' totals when each is one and the same currency, else 0 (the totals per currency stay
+     in the populations). Asking again records a new projection; the latest is the one the close reads.
+  3. **Lifecycle in the engine.** A mirrored run opens no ACC-06 exception and is never certified, rejected or
+     reperformed here (409 `engine_owns_control_lifecycle`); that happens in financial-control-svc.
+  4. **Close.** Hard close, reclose and the readiness views rely on a mirrored MATCHED control only after asking the
+     engine again at that moment: the run must still be certified, passing, not superseded, at the version and rule
+     recorded, with the same populations (ids, counts, hashes, watermarks). Anything else is a blocker
+     (`subledger_control_engine_not_reliable`, blocking reason `ENGINE_NOT_RELIABLE`); no answer is
+     `subledger_control_engine_unavailable` (close denied). A mirrored EXCEPTION blocks as
+     `subledger_control_engine_exception`. What was relied on, as the engine answered, is in the close's signed reliance
+     (`subledger_controls[].engine`).
+  5. **Database** (migration `000037`): only a projection may be `POPULATION_ASSERTED`; a projection is whole (every
+     engine column, populations an array; NULLs refuse, not pass), AP is FIN-CTRL-002 and AR FIN-CTRL-001, never an
+     ACC-06 reperformance, never certified here; every engine column is part of the append-only finding. Down is
+     refused once a projection is recorded. `control-run.started` 1.2.0 carries `engine` for a projection.
+  **Interpretations a reviewer may reverse:** (a) ACC-06 does not create or execute engine runs; it takes the run the
+  engine's own workflow produced (D1's "requests existing engine run" read as asking the engine for its run). Scope
+  beyond tenant, entity, period and control (book, control-account set, currency, cut-off) is the engine run's own,
+  recorded through its rule version and digest. (b) The engine's period id is ACC-06's fiscal period name, as the close
+  gate already uses; the engine reads it as a calendar month (`YYYY-MM`), so a non-calendar fiscal period finds no
+  engine run and the close stays blocked (fail closed). (c) AP and AR default to the engine; `source
+  TOTALS_DIAGNOSTIC` keeps the old live-totals measurement as a POPULATION_NOT_ASSERTED diagnostic. (d) The live check
+  is a read immediately before the close commits, not a cross-service lock: an engine change in between is caught by
+  the next read (the engine's certified runs change only by supersession or revocation). Engine events are not
+  consumed; nothing depends on them, since the close always asks live.
+  **Not in this row:** D4's per-entity/book OFF/OBSERVE/ENFORCE mode (PC-05b); asset, inventory and project populations
+  (D3, owning services).
+  **Deploy:** migration `000037`; `FINCTRL_SERVICE_URL` must reach financial-control-svc; the closing principal needs
+  the engine's read permission for runs and definitions; FIN-CTRL-001/002 seeded and run (PERIOD_END) and certified per
+  entity in financial-control-svc, or hard close stays blocked.
+  **Frontend:** the AP/AR control panel runs "Record from engine" (no mapping key), shows the engine run, its states,
+  rule version and each side's count, totals, hash and watermark, and links to financial-control-svc for exceptions,
+  reperformance and certification; certify/reject/reperform buttons are hidden for mirrored runs (409
+  `engine_owns_control_lifecycle`); new blockers `ENGINE_NOT_RELIABLE`, `subledger_control_engine_unavailable` and
+  `subledger_control_engine_exception`; errors 409 `engine_run_not_found`, `engine_run_mismatch`, 503
+  `financial_control_unavailable`, 400 `invalid_source`.
+  Tests: `internal/domain/pc05a_engine_projection_test.go` (mapping, sorting, exact totals, multi-currency, mismatch,
+  every reliance check), `internal/clients/pc05a_engine_test.go` (definition, current-run choice, echoes, 404, no
+  answer), `internal/handler/pc05a_engine_projection_test.go` (projection and replay without asking the engine again,
+  each engine answer, no run or wrong run, source checks, lifecycle refusals, hard close confirmed or blocked for each
+  change and for no answer, engine exception wording, the blocking view), `internal/store/pc05a_engine_projection_integration_test.go`
+  (round trip, no ACC-06 exception, not blocked by an ACC-06 break, event 1.2.0, certify refused, every database rule
+  by raw SQL with valid controls, down refused then down/up). Mutation checks: 49 of 50 caught; the first pass left
+  four survivors (sides in different currencies, a recorded population missing live, the domain's reperform refusal,
+  the engine evidence in the signed reliance), each closed by a test above. The one equivalent: the handler's reperform
+  refusal, which the domain rule repeats with the same answer (kept so the refusal follows authorization).

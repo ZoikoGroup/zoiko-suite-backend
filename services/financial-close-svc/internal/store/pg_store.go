@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -180,8 +181,10 @@ func (s *PgStore) enqueueScheduleEvent(ctx context.Context, tx pgx.Tx, aggregate
 // PC-05 D3 (population_assertion), 1.0.0 otherwise.
 func factSchemaVersion(aggregate, fact string) string {
 	switch aggregate + "." + fact {
-	case "prepayment-schedule.future-periods-amended", "control-run.started":
+	case "prepayment-schedule.future-periods-amended":
 		return "1.1.0"
+	case "control-run.started": // 1.2.0: PC-05a's engine projection fields
+		return "1.2.0"
 	}
 	return "1.0.0"
 }
@@ -625,8 +628,19 @@ func (s *PgStore) insertControlRun(ctx context.Context, tx pgx.Tx, run *domain.S
 	if err != nil {
 		return err
 	}
-	if run.ReperformanceOfRunID == "" {
+	// An engine projection (tracker PC-05a) mirrors the engine, which owns the control's exceptions and reperformance
+	// (ZS-FIN-CTO-002 D2): a new projection is never blocked by an ACC-06 break, and opens no ACC-06 exception.
+	if run.ReperformanceOfRunID == "" && run.Engine == nil {
 		if err := domain.ControlStartBlock(latest, exc, reperformed); err != nil {
+			return err
+		}
+	}
+	assertion := domain.PopulationNotAsserted
+	var eng engineColumns
+	if run.Engine != nil {
+		assertion = run.PopulationAssertion
+		var err error
+		if eng, err = engineColumnValues(run.Engine); err != nil {
 			return err
 		}
 	}
@@ -642,16 +656,20 @@ func (s *PgStore) insertControlRun(ctx context.Context, tx pgx.Tx, run *domain.S
 			INSERT INTO subledger_control_runs (
 				control_run_id, tenant_id, legal_entity_id, fiscal_period, subledger,
 				control_account_code, subledger_total_amount, gl_control_balance_amount,
-				difference_amount, status, run_at, run_by_principal_id, book_id, reperformance_of_run_id, population_assertion
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULLIF($13, ''), NULLIF($14, '')::uuid, $15)
+				difference_amount, status, run_at, run_by_principal_id, book_id, reperformance_of_run_id, population_assertion,
+				engine_run_id, engine_control_code, engine_rule_version, engine_rule_digest, engine_lifecycle_state,
+				engine_result_state, engine_certification_state, engine_run_version, engine_prior_run_id, engine_populations
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULLIF($13, ''), NULLIF($14, '')::uuid, $15,
+				$16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
 		`, run.ControlRunID, tenantID, run.LegalEntityID, run.FiscalPeriod, run.Subledger,
 			run.ControlAccountCode, run.SubledgerTotalAmount, run.GLControlBalanceAmount,
 			run.DifferenceAmount, run.Status, run.RunAt, run.RunByPrincipalID, run.BookID, run.ReperformanceOfRunID,
-			domain.PopulationNotAsserted)
+			assertion, eng.runID, eng.code, eng.ruleVersion, eng.ruleDigest, eng.lifecycle, eng.result, eng.cert, eng.version,
+			eng.prior, eng.populations)
 		if err != nil {
 			return err
 		}
-		if err := s.enqueueFact(ctx, tx, "control-run", "started", tenantID, run.LegalEntityID, run.ControlRunID, correlationID, actorID, map[string]any{
+		started := map[string]any{
 			"control_run_id":          run.ControlRunID,
 			"legal_entity_id":         run.LegalEntityID,
 			"fiscal_period":           run.FiscalPeriod,
@@ -661,12 +679,18 @@ func (s *PgStore) insertControlRun(ctx context.Context, tx pgx.Tx, run *domain.S
 			"reperformance_of_run_id": run.ReperformanceOfRunID,
 			"run_by_principal_id":     run.RunByPrincipalID,
 			"started_at":              run.RunAt,
-			"population_assertion":    domain.PopulationNotAsserted,
-		}); err != nil {
+			"population_assertion":    assertion,
+		}
+		// PC-05a (schema 1.2.0): the engine run an AP or AR run mirrors; absent for a run ACC-06 measured itself.
+		if run.Engine != nil {
+			started["engine"] = run.Engine
+		}
+		if err := s.enqueueFact(ctx, tx, "control-run", "started", tenantID, run.LegalEntityID, run.ControlRunID, correlationID, actorID, started); err != nil {
 			return err
 		}
-		// Enqueue subledger control exception event if status is EXCEPTION.
-		if run.Status == "EXCEPTION" {
+		// Enqueue subledger control exception event if status is EXCEPTION. An engine projection's exception is the
+		// engine's: it is handled there (ZS-FIN-CTO-002 D2), so ACC-06 opens none.
+		if run.Status == "EXCEPTION" && run.Engine == nil {
 			if err := s.enqueuePeriodEvent(ctx, tx, "subledger-control-exception", "subledger.control.exception", tenantID, run.LegalEntityID, run.ControlRunID, actorID, correlationID, map[string]any{
 				"control_run_id":            run.ControlRunID,
 				"tenant_id":                 run.TenantID,
@@ -703,18 +727,33 @@ const subledgerControlRunColumns = `
 	control_account_code, subledger_total_amount, gl_control_balance_amount,
 	difference_amount, status, run_at, run_by_principal_id, COALESCE(book_id, ''),
 	certification_status, certified_at, certified_by_principal_id, COALESCE(certification_note, ''),
-	COALESCE(reperformance_of_run_id::text, ''), population_assertion`
+	COALESCE(reperformance_of_run_id::text, ''), population_assertion,
+	engine_run_id, COALESCE(engine_control_code, ''), COALESCE(engine_rule_version, 0), COALESCE(engine_rule_digest, ''),
+	COALESCE(engine_lifecycle_state, ''), COALESCE(engine_result_state, ''), COALESCE(engine_certification_state, ''),
+	COALESCE(engine_run_version, 0), COALESCE(engine_prior_run_id, ''), engine_populations`
 
 func scanSubledgerControlRun(row pgx.Row) (*domain.SubledgerControlRun, error) {
 	var run domain.SubledgerControlRun
+	var engineRunID *string
+	var eng domain.EngineProjection
+	var pops []byte
 	if err := row.Scan(
 		&run.ControlRunID, &run.TenantID, &run.LegalEntityID, &run.FiscalPeriod, &run.Subledger,
 		&run.ControlAccountCode, &run.SubledgerTotalAmount, &run.GLControlBalanceAmount,
 		&run.DifferenceAmount, &run.Status, &run.RunAt, &run.RunByPrincipalID, &run.BookID,
 		&run.CertificationStatus, &run.CertifiedAt, &run.CertifiedByPrincipalID, &run.CertificationNote,
 		&run.ReperformanceOfRunID, &run.PopulationAssertion,
+		&engineRunID, &eng.ControlCode, &eng.RuleVersion, &eng.RuleDigest, &eng.LifecycleState, &eng.ResultState,
+		&eng.CertificationState, &eng.RunVersion, &eng.PriorRunID, &pops,
 	); err != nil {
 		return nil, err
+	}
+	if engineRunID != nil {
+		eng.EngineRunID = *engineRunID
+		if err := json.Unmarshal(pops, &eng.Populations); err != nil {
+			return nil, fmt.Errorf("decode engine populations of control run %s: %w", run.ControlRunID, err)
+		}
+		run.Engine = &eng
 	}
 	return &run, nil
 }
@@ -1157,6 +1196,10 @@ func (s *PgStore) CertifyControlRun(ctx context.Context, controlRunID, certifica
 		}
 		if run.CertificationStatus != nil {
 			return domain.ErrControlAlreadyCertified
+		}
+		// Tracker PC-05a (ZS-FIN-CTO-002 D2): an engine projection is certified or rejected in the engine, never here.
+		if run.Engine != nil {
+			return domain.ErrControlEngineOwnsLifecycle
 		}
 		// Tracker PC-04: a reperformed run is superseded by its reperformance, which is what is certified. The reperformance
 		// locks this row too, so the two cannot interleave.

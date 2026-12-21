@@ -56,7 +56,7 @@ func TestPC05_ARunIsADiagnosticUntilItsPopulationIsAsserted(t *testing.T) {
 		t.Fatalf("stored run: status %q population_assertion %q", stored.Status, stored.PopulationAssertion)
 	}
 	env, data := pc03dOne(t, pool, tenantID, run.ControlRunID, pc04Started)
-	if data["population_assertion"] != domain.PopulationNotAsserted || env["schemaversion"] != "1.1.0" {
+	if data["population_assertion"] != domain.PopulationNotAsserted || env["schemaversion"] != "1.2.0" { // 1.2.0 since PC-05a
 		t.Fatalf("control-run.started: schemaversion %v population_assertion %v", env["schemaversion"], data["population_assertion"])
 	}
 
@@ -99,8 +99,9 @@ func TestPC05_TheDatabaseHoldsTheRules(t *testing.T) {
 		name, sql, want string
 		replica         bool
 	}{
+		// Since PC-05a (000037) only an engine projection may be asserted.
 		{"claim an assertion", `UPDATE subledger_control_runs SET population_assertion = 'POPULATION_ASSERTED' WHERE control_run_id = $1`,
-			"23514 subledger_control_runs_population_assertion_known", true},
+			"23514 subledger_control_runs_asserted_from_engine", true},
 		{"an unknown label", `UPDATE subledger_control_runs SET population_assertion = 'ANYTHING' WHERE control_run_id = $1`,
 			"23514 subledger_control_runs_population_assertion_known", true},
 		{"certify a not-asserted run", `UPDATE subledger_control_runs SET certification_status = 'CERTIFIED', certified_at = now(),

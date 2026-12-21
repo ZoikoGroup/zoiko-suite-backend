@@ -77,6 +77,14 @@ type SubledgerControlRun struct {
 	// Every run ACC-06 measures today compares live totals or live counts, so it is PopulationNotAsserted: a diagnostic that
 	// can be read, rejected or reperformed, never certified, and never satisfies a required control at close.
 	PopulationAssertion string `json:"population_assertion"`
+
+	// Engine (tracker PC-05a, migration 000037) is set when the run mirrors a ZS-CONTROL engine run (AP: FIN-CTRL-002, AR:
+	// FIN-CTRL-001): the engine run, its states when it was recorded and references to its frozen populations. Such a run
+	// is never certified, rejected or reperformed in ACC-06; the close relies on the engine's certification, read again
+	// live at hard close.
+	Engine *EngineProjection `json:"engine,omitempty"`
+	// EngineReasons are why an engine projection is EXCEPTION or not asserted (not stored; derived when it is recorded).
+	EngineReasons []string `json:"engine_reasons,omitempty"`
 }
 
 // PopulationNotAsserted labels a control run measured without an asserted population (ZS-FIN-CTO-002 D3: "Keep existing
@@ -112,6 +120,9 @@ func ControlStartBlock(latest *SubledgerControlRun, exc *ControlException, reper
 // (latestID), not yet certified, failed or reperformed, and, when it found an exception, only once that is resolved.
 func ControlReperformBlock(run *SubledgerControlRun, latestID string, exc *ControlException, reperformed bool) error {
 	switch {
+	case run.Engine != nil:
+		// Tracker PC-05a: the engine reperforms its own runs (ZS-FIN-CTO-002 D2); ACC-06 records the successor's projection.
+		return ErrControlEngineOwnsLifecycle
 	case run.CertificationStatus != nil:
 		return ErrControlAlreadyCertified
 	case reperformed:
@@ -195,6 +206,9 @@ const (
 	CloseBlockingReasonNotReperformed      = "NOT_REPERFORMED"
 	// CloseBlockingReasonPopulationNotAsserted (tracker PC-05 D3): the latest run matched, but on totals alone.
 	CloseBlockingReasonPopulationNotAsserted = "POPULATION_NOT_ASSERTED"
+	// CloseBlockingReasonEngineNotReliable (tracker PC-05a): the latest run mirrors an engine run the close cannot rely on
+	// now (not certified, changed, superseded, or the engine could not be asked).
+	CloseBlockingReasonEngineNotReliable = "ENGINE_NOT_RELIABLE"
 )
 
 // CloseBlockingControl is one required SUBLEDGER_CONTROL that is currently
@@ -244,7 +258,19 @@ type RunSubledgerControlRequest struct {
 	// BookID is required only when Subledger is ASSETS — see
 	// ErrBookIDRequiredForAssets.
 	BookID string `json:"book_id,omitempty"`
+	// Source (tracker PC-05a) is ENGINE (the default for AP and AR: the run mirrors the ZS-CONTROL engine's run) or
+	// TOTALS_DIAGNOSTIC (ACC-06 measures live totals itself, POPULATION_NOT_ASSERTED). Other subledgers are always
+	// measured by ACC-06.
+	Source string `json:"source,omitempty"`
+	// EngineRunID names the engine run to mirror; empty takes the engine's current run for the entity and period.
+	EngineRunID string `json:"engine_run_id,omitempty"`
 }
+
+// Control run sources (tracker PC-05a).
+const (
+	ControlSourceEngine           = "ENGINE"
+	ControlSourceTotalsDiagnostic = "TOTALS_DIAGNOSTIC"
+)
 
 // Accrual schedule lifecycle states (ACC-07's state model, verbatim from
 // spec: "Draft -> PendingApproval -> Approved -> Active ->
@@ -1099,6 +1125,9 @@ type RelianceControlRun struct {
 	BookID       string    `json:"book_id,omitempty"`
 	ControlRunID string    `json:"control_run_id"`
 	RunAt        time.Time `json:"run_at"`
+	// Engine (tracker PC-05a) is what the close relied on when the run mirrors an engine run: the engine run, its version,
+	// rule and frozen populations as the engine answered at that moment.
+	Engine *EngineProjection `json:"engine,omitempty"`
 }
 
 // RelianceBankRecon is the certified reconciliation that proved one account.
@@ -1286,6 +1315,10 @@ var (
 	ErrControlRunNotLatest          = errorString("only the control's latest run for the period can be reperformed")
 	// ErrControlPopulationNotAsserted (tracker PC-05 D3): a totals-only run is a diagnostic; it cannot be certified.
 	ErrControlPopulationNotAsserted = errorString("this control run compared live totals with no asserted population (POPULATION_NOT_ASSERTED); it is a diagnostic and cannot be certified")
+
+	// ErrControlEngineOwnsLifecycle (tracker PC-05a, ZS-FIN-CTO-002 D2): an AP/AR run mirrors the ZS-CONTROL engine, which
+	// alone handles its exceptions, reperformance and certification.
+	ErrControlEngineOwnsLifecycle = errorString("this control run mirrors a financial-control-svc engine run; certify, reject or reperform it in the engine")
 
 	// ErrControlAccountMappingNotFound is returned when
 	// control_account_mapping_key names no current mapping — ACC-06 must

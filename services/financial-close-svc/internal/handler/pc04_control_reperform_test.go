@@ -29,7 +29,7 @@ func TestPC04Handler_ABreakIsReperformedNotRunAgain(t *testing.T) {
 		return nil
 	}}
 	r := newRouterWithAuthZ(s, authz, cl)
-	start := domain.RunSubledgerControlRequest{LegalEntityID: "le-1", FiscalPeriod: "2026-10", Subledger: "AR", ControlAccountMappingKey: "AR_CONTROL"}
+	start := domain.RunSubledgerControlRequest{LegalEntityID: "le-1", FiscalPeriod: "2026-10", Subledger: "AR", ControlAccountMappingKey: "AR_CONTROL", Source: domain.ControlSourceTotalsDiagnostic}
 	runs := "/v1/subledger-control/runs/"
 	reperform := runs + broke.ControlRunID + "/reperform"
 	expect := func(what string, status int, errCode string, rr *http.Response, body []byte) {
