@@ -103,6 +103,11 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckInternalLinks(Environment(), PlaintextAllowed(os.Getenv),
+		Link{Env: "ESIGNATURE_SERVICE_URL", URL: getEnvOrDefault("ESIGNATURE_SERVICE_URL", "http://esignature-integration-svc:8148")},
+	); err != nil {
+		return nil, err
+	}
 	return &Config{
 		EventResidencyRegion: region,
 		MatterCloseBlockers: closeBlockers,
