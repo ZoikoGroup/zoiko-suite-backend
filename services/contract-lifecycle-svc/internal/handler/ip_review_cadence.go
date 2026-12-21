@@ -62,7 +62,11 @@ func (h *IPReviewHandler) reviewErr(w http.ResponseWriter, what string, err erro
 
 // policyEntity names the legal entity a permission is checked on: the policy's own entity, else ?legal_entity_id.
 func (h *IPReviewHandler) policyEntity(w http.ResponseWriter, r *http.Request, own string) (string, bool) {
-	q := strings.TrimSpace(r.URL.Query().Get("legal_entity_id"))
+	q, same := requestEntity(r)
+	if !same {
+		writeError(w, http.StatusBadRequest, "legal_entity_id and X-Legal-Entity-Id name different entities")
+		return "", false
+	}
 	switch {
 	case own != "" && q != "" && own != q:
 		writeError(w, http.StatusBadRequest, "legal_entity_id does not match the policy's legal entity")
@@ -70,7 +74,7 @@ func (h *IPReviewHandler) policyEntity(w http.ResponseWriter, r *http.Request, o
 	case own != "":
 		return own, true
 	case q == "":
-		writeError(w, http.StatusBadRequest, "legal_entity_id is required: the entity the permission is checked on")
+		writeError(w, http.StatusBadRequest, "legal_entity_id (query) or X-Legal-Entity-Id (header) is required: the entity the permission is checked on")
 		return "", false
 	}
 	return q, true
@@ -140,7 +144,7 @@ func (h *IPReviewHandler) ListPolicies(w http.ResponseWriter, r *http.Request) {
 		h.reviewErr(w, "failed to list review policies", err)
 		return
 	}
-	entity := strings.TrimSpace(r.URL.Query().Get("legal_entity_id"))
+	entity, _ := requestEntity(r)
 	visible := ps[:0]
 	for _, p := range ps {
 		if p.LegalEntityID == "" || p.LegalEntityID == entity {

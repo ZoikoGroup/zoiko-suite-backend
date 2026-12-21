@@ -100,14 +100,33 @@ func today() string { return time.Now().UTC().Format("2006-01-02") }
 
 // execPolicyGuard checks the action on the legal entity named in ?legal_entity_id: a policy is the tenant's, but
 // permission is granted per entity (same convention as the review policies).
+// requestEntity is the legal entity a policy route authorizes on: ?legal_entity_id, else the X-Legal-Entity-Id header
+// every other route of this service already honours. Naming both with different values is ambiguous, so it is refused
+// (ok=false) instead of one being picked.
+func requestEntity(r *http.Request) (entity string, ok bool) {
+	q := strings.TrimSpace(r.URL.Query().Get("legal_entity_id"))
+	hd := strings.TrimSpace(r.Header.Get("X-Legal-Entity-Id"))
+	if q != "" && hd != "" && q != hd {
+		return "", false
+	}
+	if q != "" {
+		return q, true
+	}
+	return hd, true
+}
+
 func (h *Handler) execPolicyGuard(w http.ResponseWriter, r *http.Request, action string) (string, bool) {
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
 		return "", false
 	}
-	le := r.URL.Query().Get("legal_entity_id")
+	le, same := requestEntity(r)
+	if !same {
+		writeError(w, http.StatusBadRequest, "legal_entity_id and X-Legal-Entity-Id name different entities")
+		return "", false
+	}
 	if le == "" {
-		writeError(w, http.StatusBadRequest, "legal_entity_id is required: the entity the permission is checked on")
+		writeError(w, http.StatusBadRequest, "legal_entity_id (query) or X-Legal-Entity-Id (header) is required: the entity the permission is checked on")
 		return "", false
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, le, action); err != nil {

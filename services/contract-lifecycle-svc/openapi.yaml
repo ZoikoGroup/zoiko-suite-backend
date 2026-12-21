@@ -2986,7 +2986,7 @@ components:
     WorkstreamID: {name: workstream_id, in: path, required: true, schema: {type: string}}
     Limit: {name: limit, in: query, schema: {type: integer, minimum: 0}}
     Offset: {name: offset, in: query, schema: {type: integer, minimum: 0}}
-    PolicyLegalEntityQuery: {name: legal_entity_id, in: query, required: true, description: The entity the CONTRACT_REVIEW_POLICY_MANAGE permission is checked on, schema: {type: string}}
+    PolicyLegalEntityQuery: {name: legal_entity_id, in: query, required: true, description: The entity the CONTRACT_REVIEW_POLICY_MANAGE permission is checked on (the execution and IP review policy routes also accept the X-Legal-Entity-Id header; naming both with different values is 400), schema: {type: string}}
     ContractFilterLegalEntity: {name: legal_entity_id, in: query, schema: {type: string}}
     ContractFilterQ: {name: q, in: query, description: Free-text match, schema: {type: string}}
     ContractFilterStatus: {name: status, in: query, description: Comma-separated ContractStatus values; an unknown one is 400 invalid_status, schema: {type: string}}
