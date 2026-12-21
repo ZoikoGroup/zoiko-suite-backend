@@ -427,9 +427,9 @@ paths:
         The resolution's creator may not close it (403). Required evidence is evaluated by evidence-requirements-svc
         first (422 when missing, 503 when unavailable). BREAKING (Q10): an OPEN resolution without a frozen policy is 422
         voting_policy_required. For a policy-bound resolution this is the independent certification: the certifier must be
-        neither the opener nor the creator; the text digest, policy hash and status (retired mid-vote is refused with
-        voting_policy_changed), entitlement hash and each ballot's binding validity at cast time are rechecked
-        (422 proposal_text_changed, voting_policy_changed, entitlement_snapshot_changed, identity_binding_unverified). Exact integer/rational tally;
+        neither the opener nor the creator; the text digest, policy hash and status (a policy retired mid-vote is refused with
+        voting_policy_not_approved, and the resolution needs a controlled restart; a changed policy hash is voting_policy_changed), entitlement hash and each ballot's binding validity at cast time are rechecked
+        (422 proposal_text_changed, voting_policy_not_approved, voting_policy_changed, entitlement_snapshot_changed, identity_binding_unverified). Exact integer/rational tally;
         the response is the resolution plus `certification` and authority_evidence_only: true. A passed resolution is authority evidence only.
       x-required-action: RESOLUTION_CLOSE_VOTING
       parameters: *resolutionWrite
@@ -1764,7 +1764,7 @@ components:
         legal_entity_id: {type: string}
         party_id: {type: string, description: Canonical ORG party id (never a register person id)}
         principal_id: {type: string, description: IAM human principal}
-        binding_kind: {type: string, enum: [SELF, REPRESENTATIVE]}
+        binding_kind: {type: string, enum: [PRINCIPAL, REPRESENTATIVE], description: PRINCIPAL means the bound person votes for the party themself; REPRESENTATIVE needs authority_evidence_ref}
         authority_evidence_ref: {type: string, description: Required for REPRESENTATIVE}
         valid_from: {type: string, format: date-time}
         valid_to: {type: [string, 'null'], format: date-time}
@@ -2031,7 +2031,7 @@ components:
       additionalProperties: false
       required: [adoption_method, adopted_on, evidence_vault_id, statement]
       properties:
-        adoption_method: {type: string}
+        adoption_method: {type: string, enum: [MINUTED_MEETING, PAPER_WRITTEN_RESOLUTION, OTHER_EXTERNAL], description: How the decision was adopted outside this service. Any other value is 400 with the allowed values named}
         adopted_on: {type: string, format: date}
         evidence_vault_id: {type: string}
         evidence_digest: {type: string}

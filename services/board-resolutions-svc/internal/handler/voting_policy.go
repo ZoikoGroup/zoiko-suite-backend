@@ -186,7 +186,7 @@ func (h *Handler) ApproveVotingPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if existing.AuthoredBy == principalID {
-		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
+		writeSelfApprovalRefused(w)
 		return
 	}
 	if !h.gateEvidence(w, r, tenantID, existing.LegalEntityID, "GOVERNANCE", actionVotingPolicyApprove, principalID,
@@ -327,7 +327,7 @@ func (h *Handler) VerifyIdentityBinding(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if principalID == existing.RecordedBy || principalID == existing.PrincipalID {
-		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
+		writeSelfApprovalRefused(w)
 		return
 	}
 	if !h.gateEvidence(w, r, tenantID, existing.LegalEntityID, "GOVERNANCE", actionIdentityBindingVerify, principalID,

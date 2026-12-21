@@ -294,7 +294,7 @@ func (h *Handler) VerifyExternalAdoption(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if existing.CreatedBy == principalID {
-		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
+		writeSelfApprovalRefused(w)
 		return
 	}
 	arts := []evidencereq.Artifact{{EvidenceType: "SUPPORTING_DOCUMENT", ReferenceID: req.VerificationEvidenceRef}}

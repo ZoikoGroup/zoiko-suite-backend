@@ -168,7 +168,7 @@ func (h *Handler) ExecuteResolution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if existing.CreatedBy == principalID {
-		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
+		writeSelfApprovalRefused(w)
 		return
 	}
 	// A stale expected version is refused before evidence is evaluated; the store re-checks it under the row lock.

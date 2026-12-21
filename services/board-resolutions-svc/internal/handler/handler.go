@@ -170,7 +170,14 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, what string, err error) {
 	case errors.Is(err, domain.ErrTenantMissing):
 		writeError(w, http.StatusUnauthorized, "tenant scope missing")
 	case errors.Is(err, domain.ErrInvalidField):
-		writeError(w, http.StatusBadRequest, "a submitted field is not a valid value")
+		// A validator in this service wraps the sentinel with the reason it refused (which field and what it may
+		// be). That text is authored here, never a database message, so the caller is told it. A bare sentinel is
+		// a value Postgres could not accept, and says only that.
+		msg := err.Error()
+		if msg == domain.ErrInvalidField.Error() {
+			msg = "a submitted field is not a valid value"
+		}
+		writeError(w, http.StatusBadRequest, msg)
 	case errors.Is(err, domain.ErrMeetingNotFound):
 		writeError(w, http.StatusNotFound, "board meeting not found")
 	case errors.Is(err, domain.ErrMeetingClosed):
@@ -180,7 +187,7 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, what string, err error) {
 	case errors.Is(err, domain.ErrResolutionAlreadyFinalized):
 		writeError(w, http.StatusConflict, "resolution is already finalized")
 	case errors.Is(err, domain.ErrSelfApprovalNotAllowed):
-		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
+		writeSelfApprovalRefused(w)
 	case errors.Is(err, domain.ErrResolutionNotOpen):
 		writeError(w, http.StatusConflict, domain.ErrResolutionNotOpen.Error())
 	case errors.Is(err, domain.ErrNotEligibleVoter):
@@ -693,7 +700,7 @@ func (h *Handler) CloseVoting(w http.ResponseWriter, r *http.Request) {
 	// it. Checked here (pre-evidence-check) and again inside the store
 	// against the locked row, same two-layer pattern PassResolution used.
 	if existing.CreatedBy == principalID {
-		writeError(w, http.StatusForbidden, domain.ErrSelfApprovalNotAllowed.Error())
+		writeSelfApprovalRefused(w)
 		return
 	}
 
@@ -923,4 +930,10 @@ func writeVersionConflict(w http.ResponseWriter, vc *domain.VersionConflictError
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// writeSelfApprovalRefused is the 403 for a principal acting on their own submission. It carries a stable code so a
+// client does not have to match the message.
+func writeSelfApprovalRefused(w http.ResponseWriter) {
+	writeJSON(w, http.StatusForbidden, map[string]string{"error": domain.ErrSelfApprovalNotAllowed.Error(), "code": "self_approval_not_allowed"})
 }
