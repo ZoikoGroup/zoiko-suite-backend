@@ -46,6 +46,12 @@ func Load() *Config {
 	}
 }
 
+// Validate refuses a configuration that sends the caller's identity over plain HTTP outside a developer environment
+// (see CheckInternalLinks).
+func (c *Config) Validate() error {
+	return CheckInternalLinks(Environment(), PlaintextAllowed(os.Getenv), Link{Env: "CONTRACT_LIFECYCLE_URL", URL: c.ContractLifecycleURL})
+}
+
 func getEnv(key, fallback string) string {
 	if val := os.Getenv(key); val != "" {
 		return val
