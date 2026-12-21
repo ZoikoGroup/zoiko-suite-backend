@@ -562,3 +562,16 @@ A later pass closed A6.
   Mutation checks: 26 of 33 caught. Each of the 7 survivors removes one of two layers (a service check whose database rule,
   unique index or guarded UPDATE still refuses the same thing with the same error); every such pair removed together is
   caught.
+- **B18. P0 containment: the stub adapter never sends outside development, and an unknown outcome is never resent from
+  the legacy path (CTO directive ZS-FIN-CTO-003 P0: "Disable ... stub-to-production paths, blind retry of unknown
+  outcomes"; Q17: "Never resend UNKNOWN merely because a request timed out").**
+  1. **Stub.** With no live provider for an attempt, `submit` is refused with 503 `no_payment_provider` and nothing
+     changes (the attempt stays PREPARED, the stub is not called), unless `PAYMENT_STUB_PROVIDER_ALLOWED=true`, which
+     only local development (docker-compose, with a warning at start) and tests set.
+  2. **Retry.** `retry` of a PENDING_UNKNOWN attempt on the legacy path is refused with 409
+     `unknown_outcome_requires_resolution`, stub allowed or not: that path cannot ask the provider what it has. The
+     attempt is resolved from provider evidence by two people (`resolve-ambiguous`, B17). The provider-engine path is
+     unchanged: it asks the provider before any resend.
+  Errors carry `code` beside `error`. **Deploy:** never set `PAYMENT_STUB_PROVIDER_ALLOWED` in a real environment.
+  Tests: `internal/handler/r3_containment_test.go`; existing handler tests run as development (stub allowed); the retry
+  test now expects the refusal and an unchanged attempt.

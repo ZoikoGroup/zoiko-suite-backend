@@ -58,7 +58,7 @@ func TestTR16c_TheApproverCannotAuthorize(t *testing.T) {
 func TestTR16c_ALegacySelfAuthorizationIsNotSent(t *testing.T) {
 	s := tr16cStore(domain.TransferAuthorized, "checker-1")
 	tc := &capturingTransferClients{}
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -81,7 +81,7 @@ func TestTR16c_ALegacySelfAuthorizationIsNotSent(t *testing.T) {
 	// Valid control: the same transfer authorized by a third person is sent.
 	s2 := tr16cStore(domain.TransferAuthorized, "authorizer-1")
 	tc2 := &capturingTransferClients{}
-	h2 := handler.New(s2, &mockAuthz{allowed: true}, &mockClients{}, tc2, nil, zap.NewNop(), defaultMockCurrency())
+	h2 := newTestHandler(s2, &mockAuthz{allowed: true}, &mockClients{}, tc2, nil, zap.NewNop(), defaultMockCurrency())
 	r2 := chi.NewRouter()
 	handler.RegisterRoutes(r2, h2)
 	if rr := doTransferJSONRequest(t, r2, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "ops-1"); rr.Code != http.StatusOK || tc2.lastFingerprint == "" {

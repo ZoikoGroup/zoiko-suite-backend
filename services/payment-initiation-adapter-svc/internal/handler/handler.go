@@ -66,6 +66,9 @@ type Handler struct {
 	// PrepareAttempt's decimal-places check — see CurrencyClient. Nil means
 	// that check fails closed rather than silently skips.
 	currency CurrencyClient
+	// stubAllowed (ZS-FIN-CTO-003 P0 containment) lets the legacy stub adapter send, for development and tests only
+	// (PAYMENT_STUB_PROVIDER_ALLOWED). Off, an attempt with no live provider is refused before anything changes.
+	stubAllowed bool
 }
 
 // WithPayroll enables the PAYROLL_RUN_SVC authorization source.
@@ -437,6 +440,13 @@ func (h *Handler) SubmitAttempt(w http.ResponseWriter, r *http.Request) {
 	if h.sendViaEngine(w, r, a, principalID) {
 		return
 	}
+	// ZS-FIN-CTO-003 P0 containment: without a live provider the stub would record a payment as SUBMITTED that no bank
+	// ever received. Refused unless the stub is allowed (development and tests only); nothing changes.
+	if !h.stubAllowed {
+		writeErrorCode(w, http.StatusServiceUnavailable, "no_payment_provider",
+			"no certified payment provider is configured for this attempt; nothing was sent")
+		return
+	}
 
 	updated, err := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
 	if errors.Is(err, domain.ErrInvalidTransition) {
@@ -516,18 +526,10 @@ func (h *Handler) RetrySameAttempt(w http.ResponseWriter, r *http.Request) {
 	if h.sendViaEngine(w, r, a, principalID) {
 		return
 	}
-
-	updated, err := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
-	if errors.Is(err, domain.ErrInvalidTransition) {
-		// Tracker PY-02: another caller put this attempt in flight (or finished it) between our read and our claim. Nothing was sent.
-		writeError(w, http.StatusConflict, "a submission of this attempt is already in flight or has finished")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "the attempt could not be put in flight; nothing was sent")
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
+	// ZS-FIN-CTO-003 P0 containment: the legacy path cannot ask the provider what it already has, so an unknown outcome
+	// is never resent from it; it is resolved by two people from provider evidence (resolve-ambiguous, PY-03).
+	writeErrorCode(w, http.StatusConflict, "unknown_outcome_requires_resolution",
+		"no live provider can be asked about this attempt; resolve it with provider evidence (resolve-ambiguous), never by resending")
 }
 
 func (h *Handler) CancelBeforeSubmission(w http.ResponseWriter, r *http.Request) {

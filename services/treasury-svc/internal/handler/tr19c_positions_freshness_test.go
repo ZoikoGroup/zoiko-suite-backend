@@ -25,7 +25,7 @@ import (
 
 func tr19cGet(t *testing.T, s *mockStore) (*httptest.ResponseRecorder, map[string]map[string]any) {
 	t.Helper()
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	req := httptest.NewRequest(http.MethodGet, "/v1/treasury/positions?legal_entity_id=ent-123", nil)

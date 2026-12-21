@@ -49,7 +49,7 @@ func tr05aCrossEntity(s *mockStore, status string) *domain.TreasuryTransfer {
 		TransferID: "t1", TenantID: "tenant-abc", Status: status, IsCrossEntity: true,
 		Amount: "100", CurrencyCode: "USD", SourceBankAccountID: "src-1", TargetBankAccountID: "tgt-2",
 		MakerPrincipalID: "maker-1", CheckerPrincipalID: "checker-1", AuthorizerPrincipalID: "authorizer-1",
-		ValueDate: "2099-12-31", Purpose: "fund subsidiary", PaymentGeneration: 1,
+		ValueDate: time.Now().UTC().Format(time.DateOnly), Purpose: "fund subsidiary", PaymentGeneration: 1,
 	}
 	s.transfers["t1"] = tr
 	return tr

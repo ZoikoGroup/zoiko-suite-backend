@@ -203,6 +203,10 @@ type Handler struct {
 	// cashRates (TR-08) is REF-03's direct SPOT rate cash positions
 	// translate other currencies at; nil excludes them (partial position).
 	cashRates CashTranslationRates
+	// dispatch and bankValueDates (ZS-FIN-CTO-003 containment, r3_containment.go): nil refuses dispatch and holds
+	// cross-entity journals.
+	dispatch       DispatchPolicy
+	bankValueDates BankValueDates
 }
 
 func New(store Store, authz AuthZClient, clients Clients, transferClients TransferClients, banking BankingConnector, log *zap.Logger, currency CurrencyClient) *Handler {

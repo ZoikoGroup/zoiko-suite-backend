@@ -18,7 +18,7 @@ func TestTR16_ExecuteRecordsEachStepWithTheExecutor(t *testing.T) {
 	s.transfers["t1"] = withAccounts(s, &domain.TreasuryTransfer{
 		TransferID: "t1", TenantID: "tenant-abc", Status: domain.TransferAuthorized, IsCrossEntity: true,
 		Amount: "100", CurrencyCode: "USD", MakerPrincipalID: "maker-1", CheckerPrincipalID: "checker-1",
-		AuthorizerPrincipalID: "authorizer-1", ValueDate: "2099-12-31", Purpose: "fund subsidiary",
+		AuthorizerPrincipalID: "authorizer-1", ValueDate: time.Now().UTC().Format(time.DateOnly), Purpose: "fund subsidiary",
 	})
 	r := newTransferRouter(s, &mockAuthz{allowed: true}, &mockTransferClients{})
 	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-7")

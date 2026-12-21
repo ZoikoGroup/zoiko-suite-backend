@@ -65,7 +65,7 @@ func (c *bnk06Callback) SubmitTreasuryPayment(ctx context.Context, tenantID, pri
 
 func xc16Router(s *mockStore) (chi.Router, *bnk06Callback) {
 	cb := &bnk06Callback{}
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, cb, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, cb, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	cb.router = r

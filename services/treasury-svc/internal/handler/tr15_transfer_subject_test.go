@@ -152,15 +152,17 @@ func tr15Approved(s *mockStore, valueDate, purpose string) {
 	})
 }
 
+// Sent on its value date (ZS-FIN-CTO-003 Q3: never before it; r3_containment_test.go).
 func TestTR15_ExecuteSendsTheValueDateAsTheExecutionDate(t *testing.T) {
 	s := newMockStore()
-	tr15Approved(s, "2099-12-31", "fund payroll")
+	today := time.Now().UTC().Format(time.DateOnly)
+	tr15Approved(s, today, "fund payroll")
 	clients := &capturingTransferClients{}
 	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("execute: %d %s", rr.Code, rr.Body.String())
 	}
-	if want := time.Date(2099, 12, 31, 0, 0, 0, 0, time.UTC); !clients.lastExecutionDate.Equal(want) {
+	if want, _ := time.Parse(time.DateOnly, today); !clients.lastExecutionDate.Equal(want) {
 		t.Fatalf("execution date sent %v, want the value date %v", clients.lastExecutionDate, want)
 	}
 }
@@ -216,7 +218,7 @@ func TestTR15_ExecuteRefusesAChangedSubject(t *testing.T) {
 
 func TestTR15_ExecuteRefusesACurrencyTheAccountsAreNotIn(t *testing.T) {
 	s := newMockStore()
-	tr15Approved(s, "2099-12-31", "fund payroll")
+	tr15Approved(s, time.Now().UTC().Format(time.DateOnly), "fund payroll")
 	s.bankAccounts["acct-tgt-t1"].CurrencyCode = "EUR"
 	clients := &capturingTransferClients{}
 	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")

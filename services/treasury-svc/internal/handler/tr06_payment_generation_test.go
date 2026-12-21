@@ -41,7 +41,7 @@ func tr06Router(t *testing.T, generation int, priorOpen bool) (chi.Router, *keyC
 		PaymentGeneration: generation, PriorPaymentOpen: priorOpen,
 	})
 	tc := &keyCapturingTransferClients{}
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	return r, tc

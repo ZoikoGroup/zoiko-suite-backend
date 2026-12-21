@@ -77,7 +77,7 @@ func tr08Account(s *mockStore, id, currency, balance string) {
 }
 
 func tr08Router(st handler.Store, c handler.Clients, cur handler.CurrencyClient, rates handler.CashTranslationRates) chi.Router {
-	h := handler.New(st, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), cur)
+	h := newTestHandler(st, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), cur)
 	if rates != nil {
 		h.WithCashTranslationRates(rates)
 	}

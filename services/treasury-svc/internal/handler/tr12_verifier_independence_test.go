@@ -46,7 +46,7 @@ func TestTR12_VerifyOwnership_VerifierIndependence(t *testing.T) {
 				AccountStatus: domain.BankAccountPendingVerification, CreatedByPrincipalID: tc.creator,
 			}
 			s.bnk01Err = tc.storeErr
-			h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+			h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 			r := chi.NewRouter()
 			handler.RegisterRoutes(r, h)
 

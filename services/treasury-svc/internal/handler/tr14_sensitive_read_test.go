@@ -41,7 +41,7 @@ func (checkOnlyAuthz) CheckAllowed(context.Context, string, string, string) erro
 
 func tr14Read(t *testing.T, s *mockStore, az handler.AuthZClient, v *tr14Vault, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
-	h := handler.New(s, az, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency()).WithTokenization(v, true)
+	h := newTestHandler(s, az, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency()).WithTokenization(v, true)
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	req := httptest.NewRequest(http.MethodGet, "/v1/treasury/accounts/acct-1/account-number", nil)

@@ -30,7 +30,7 @@ func tr07Router(t *testing.T, amount domain.Decimal, currency string, cur handle
 		Amount: amount, CurrencyCode: currency, SourceBankAccountID: "src-1", TargetBankAccountID: "tgt-2",
 		MakerPrincipalID: "maker-1", CheckerPrincipalID: "checker-1", PaymentGeneration: 1,
 	})
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), cur)
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), cur)
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	return r

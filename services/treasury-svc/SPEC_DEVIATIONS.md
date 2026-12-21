@@ -2258,6 +2258,31 @@ These BNK-10 rules are met and verified in the code:
   recorded: the sum over other verified returns (one return per transfer today) and the list query's explicit tenant
   filter (the transfer is read tenant-filtered first; the filter stays as doctrine).
 
+- **B43. P0 containment: nothing is dispatched before its value date, untyped, or without a certified calendar, and no
+  cross-entity journal is posted on BNK-07's status date (CTO directive ZS-FIN-CTO-003 P0, Q1, Q3, Q4, Q18).** The
+  directive: "Disable early future-dated dispatch, unverified cut-off execution ... untyped/unapproved routes"; Q18:
+  "UTC BNK-07 status receipt date is not the accounting or bank value date ... Hold PENDING_ACCOUNTING; do not fabricate
+  date."
+  1. **Dispatch.** Before anything leaves for BNK-06, Execute refuses, with no outbound call: a value date after today's
+     UTC date (409 `value_date_not_reached`; a transfer is sent on its date, never earlier, and never rolled); then,
+     with no dispatch policy, every transfer (409 `transfer_type_required`, naming the missing certified calendar too).
+     The policy is the seam for the governed type register (TR-15b, Q1) and banking-connector-svc's certified calendar
+     (Q4); production wires none, so **no treasury payment is dispatched until both exist and their owners enable them**.
+     A policy may refuse with 409 `cutoff_unverified`. A transfer with no value date (before TR-15) is not future-dated.
+  2. **Journal hold (TR-16b).** A settled cross-entity transfer's journal is posted only on an evidenced bank value date
+     (the seam for TR-05c). Without one, Execute answers 409 `bank_value_date_required`, posts nothing, resolves no
+     period, pairs nothing, and the transfer stays SUBMITTED (the PENDING_ACCOUNTING hold); a journal general-ledger-svc
+     had already committed for it is still found and recorded. B40's period logic is unchanged, applied to the value date.
+  **Deploy:** nothing to configure; dispatch and cross-entity posting stop on release. In-flight transfers already
+  SUBMITTED keep receiving BNK-07 settlement and returns. **Frontend:** Execute can answer `value_date_not_reached`
+  (show the date), `transfer_type_required` / `cutoff_unverified` (not executable: no governed type or certified
+  calendar yet) and `bank_value_date_required` (accounting held until the bank's value date is evidenced).
+  Tests: `internal/handler/r3_containment_test.go` (production wiring dispatches nothing and asks nothing; future date
+  refused under any policy and sent on the day; UTC day boundary; a policy refusal; journal held, recovery recorded,
+  lookup outage 503; posted on the bank value date; a source with no date holds). Handler tests about what follows
+  dispatch use a permissive stand-in policy (`r3_test_seams_test.go`). Mutation checks: 11 of 11 caught (with the
+  payment-adapter guard, B18 there).
+
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
 REF-03 rate reads can go to the registry's mTLS listener with this service's own

@@ -30,7 +30,7 @@ func tr09Store() *mockStore {
 
 func tr09Do(t *testing.T, s *mockStore, a handler.AuthZClient, cur *mockCurrency, method, path, key string, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	h := handler.New(s, a, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), cur)
+	h := newTestHandler(s, a, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), cur)
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	req := httptest.NewRequest(method, path, bytes.NewReader([]byte(body)))
@@ -226,7 +226,7 @@ func TestTR09_EffectiveCashDeductsRestrictionsAndFlagsUnknown(t *testing.T) {
 	s := tr09Store()
 	s.cashBalances["acct-1"] = &domain.CashBalance{BankAccountID: "acct-1", AvailableBalance: "1000", AsOfTimestamp: time.Now().UTC()}
 	s.restricted = domain.EntityRestrictions{RestrictedAmount: "300", UnknownAccounts: []string{"acct-1"}}
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{apCommitments: "100", payroll: "0", tax: "0"}, &mockTransferClients{}, nil, zap.NewNop(), realISOMinorUnits())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{apCommitments: "100", payroll: "0", tax: "0"}, &mockTransferClients{}, nil, zap.NewNop(), realISOMinorUnits())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	get := func() *httptest.ResponseRecorder {

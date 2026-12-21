@@ -238,7 +238,7 @@ func TestTR05e_UnknownTransfer(t *testing.T) {
 }
 
 func tr08RouterWithAuthz(s *mockStore, az *mockAuthz) http.Handler {
-	h := handler.New(s, az, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), realISOMinorUnits())
+	h := newTestHandler(s, az, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), realISOMinorUnits())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	return r

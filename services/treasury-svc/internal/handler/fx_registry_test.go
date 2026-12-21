@@ -34,7 +34,7 @@ func (s *stubREF03) Latest(_ context.Context, tenant, base, quote string) (*doma
 }
 
 func registryRouter(s *mockStore, c *mockClients, rates handler.FXRates) chi.Router {
-	h := handler.New(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency()).WithFXRates(rates)
+	h := newTestHandler(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency()).WithFXRates(rates)
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	return r

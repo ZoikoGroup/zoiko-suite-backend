@@ -20,10 +20,29 @@ import (
 //     before the transfer recorded it): that journal is recorded, not refused and not posted twice.
 //   - accounting-period-svc not answering refuses too (503 accounting_period_unavailable); it never defaults to open.
 func (h *Handler) postTransferJournal(r *http.Request, tenantID, principalID, correlationID, legalEntityID string, transfer *domain.TreasuryTransfer) (string, error) {
-	postingDate, ok := domain.TransferPostingDate(transfer)
-	if !ok {
+	if _, ok := domain.TransferPostingDate(transfer); !ok {
 		return "", fmt.Errorf("%w: the transfer has no settlement date", domain.ErrTransferAwaitingSettlement)
 	}
+	// ZS-FIN-CTO-003 Q18: BNK-07's status date is not a posting date. Until the bank's value date is evidenced (TR-05c)
+	// the journal is held; one general-ledger-svc already committed for the transfer is still recorded.
+	if h.bankValueDates == nil {
+		journalID, found, err := h.transferClients.FindTreasuryTransferJournal(r.Context(), tenantID, principalID, correlationID, transfer.TransferID)
+		if err != nil {
+			return "", err
+		}
+		if found {
+			return journalID, nil
+		}
+		return "", domain.ErrBankValueDateRequired
+	}
+	valueDate, ok, err := h.bankValueDates.BankValueDate(r.Context(), transfer)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", domain.ErrBankValueDateRequired
+	}
+	postingDate := domain.UTCDate(valueDate)
 	period, err := h.transferClients.ResolvePostingPeriod(r.Context(), tenantID, legalEntityID, postingDate)
 	if err == nil && !period.PostingAllowed {
 		err = fmt.Errorf("%w: period %s is %s (%s)", domain.ErrAccountingPeriodNotOpen, period.Key, period.State, period.Reason)

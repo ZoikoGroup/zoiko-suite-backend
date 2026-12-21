@@ -213,7 +213,7 @@ func doReq(r http.Handler, method, path string, body any, tenant, principal stri
 }
 
 func newRouter(st *store.PgStore, tokenizer tokenization.Tokenizer, enforced bool) http.Handler {
-	h := handler.New(st, allowAllAuthz{}, nil, nil, nil, zap.NewNop(), nil).WithTokenization(tokenizer, enforced)
+	h := newTestHandler(st, allowAllAuthz{}, nil, nil, nil, zap.NewNop(), nil).WithTokenization(tokenizer, enforced)
 	r := chi.NewRouter()
 	r.Use(svcmiddleware.TenantContext())
 	handler.RegisterRoutes(r, h)

@@ -36,7 +36,7 @@ func (a *grantsAuthz) CheckAllowed(ctx context.Context, principalID, legalEntity
 func runScenario(t *testing.T, a *grantsAuthz) int {
 	t.Helper()
 	s := newMockStore()
-	h := handler.New(s, a, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, a, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	body := []byte(`{"legal_entity_id":"ent-123","exposure_currency":"EUR","functional_currency":"USD","hypothetical_rate":1.20}`)

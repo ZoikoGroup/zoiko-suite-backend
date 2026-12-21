@@ -45,7 +45,7 @@ func tr18Store(status string, version int64) *mockStore {
 }
 
 func tr18Do(s *mockStore, method, path, body, principal string, headers map[string]string) *httptest.ResponseRecorder {
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	req := httptest.NewRequest(method, path, bytes.NewReader([]byte(body)))

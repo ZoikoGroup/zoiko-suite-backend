@@ -69,7 +69,7 @@ func TestPrepareAttempt_PayeeNotInAuthorizedProposal(t *testing.T) {
 
 // An upstream that answers without a subject cannot vouch for the payment: fail closed.
 func TestPrepareAttempt_NilSubjectFailsClosed(t *testing.T) {
-	h := handler.New(newStubStore(), &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, nilAuthorization{}, zap.NewNop()).
+	h := handler.New(newStubStore(), &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, nilAuthorization{}, zap.NewNop()).WithStubProviderAllowed(true).
 		WithCurrency(&stubCurrency{})
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContext())
@@ -104,7 +104,7 @@ func (s *stubReceivables) AuthorizedRefundSubject(_ context.Context, _, _, _, _ 
 }
 
 func allSourcesRouter(st *stubStore) chi.Router {
-	h := handler.New(st, &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, &stubAuthorization{}, zap.NewNop()).
+	h := handler.New(st, &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, &stubAuthorization{}, zap.NewNop()).WithStubProviderAllowed(true).
 		WithCurrency(&stubCurrency{}).WithPayroll(&stubPayroll{}).WithReceivables(&stubReceivables{})
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContext())
@@ -113,7 +113,7 @@ func allSourcesRouter(st *stubStore) chi.Router {
 }
 
 func receivablesRouter(rc clients.ReceivablesClient) chi.Router {
-	h := handler.New(newStubStore(), &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, &stubAuthorization{}, zap.NewNop()).
+	h := handler.New(newStubStore(), &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, &stubAuthorization{}, zap.NewNop()).WithStubProviderAllowed(true).
 		WithCurrency(&stubCurrency{})
 	if rc != nil {
 		h.WithReceivables(rc)

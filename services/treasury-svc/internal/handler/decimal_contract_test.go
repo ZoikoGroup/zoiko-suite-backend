@@ -38,7 +38,7 @@ func transferBodyCurrency(amount, currencyCode string) json.RawMessage {
 // CurrencyClient, for the real-currency-precision tests below that need
 // more than one currency's answer in the same test.
 func newTransferRouterWithCurrency(s *mockStore, authz *mockAuthz, tc handler.TransferClients, cur handler.CurrencyClient) chi.Router {
-	h := handler.New(s, authz, &mockClients{}, tc, nil, zap.NewNop(), cur)
+	h := newTestHandler(s, authz, &mockClients{}, tc, nil, zap.NewNop(), cur)
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	return r

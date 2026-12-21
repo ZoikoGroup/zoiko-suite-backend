@@ -127,6 +127,14 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusPreconditionFailed, "minimum_balance_breach", err.Error())
 	case errors.Is(err, domain.ErrValueDatePassed):
 		writeError(w, http.StatusConflict, "value_date_passed", err.Error())
+	case errors.Is(err, domain.ErrValueDateNotReached):
+		writeError(w, http.StatusConflict, "value_date_not_reached", err.Error())
+	case errors.Is(err, domain.ErrTransferTypeRequired):
+		writeError(w, http.StatusConflict, "transfer_type_required", err.Error())
+	case errors.Is(err, domain.ErrDispatchCutoffUnverified):
+		writeError(w, http.StatusConflict, "cutoff_unverified", err.Error())
+	case errors.Is(err, domain.ErrBankValueDateRequired):
+		writeError(w, http.StatusConflict, "bank_value_date_required", err.Error())
 	case errors.Is(err, domain.ErrCrossCurrencyTransfer):
 		writeError(w, http.StatusUnprocessableEntity, "cross_currency_not_supported", err.Error())
 	default:
@@ -690,6 +698,12 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		// raises a new one.
 		if domain.ValueDatePassed(transfer.ValueDate, time.Now()) {
 			h.writeTransferErr(w, domain.ErrValueDatePassed)
+			return
+		}
+		// ZS-FIN-CTO-003 P0 containment: not before the value date, not untyped, not without a certified calendar.
+		// Checked before anything else is asked, so a refused transfer makes no outbound call.
+		if err := h.checkDispatch(r.Context(), transfer, time.Now()); err != nil {
+			h.writeTransferErr(w, err)
 			return
 		}
 		if !h.transferCurrencyMatchesAccounts(w, transfer.CurrencyCode, srcAcct, tgtAcct) {

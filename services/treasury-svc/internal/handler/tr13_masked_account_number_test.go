@@ -23,7 +23,7 @@ import (
 
 func tr13Do(t *testing.T, s *mockStore, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	req := httptest.NewRequest(method, path, bytes.NewReader([]byte(body)))

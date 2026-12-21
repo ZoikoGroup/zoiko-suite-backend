@@ -17,7 +17,7 @@ import (
 // governed restrictions, never a figure carried from an earlier snapshot.
 
 func tr19Handler(s *mockStore, c *mockClients) *handler.Handler {
-	return handler.New(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	return newTestHandler(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 }
 
 func tr19Seed(s *mockStore) {

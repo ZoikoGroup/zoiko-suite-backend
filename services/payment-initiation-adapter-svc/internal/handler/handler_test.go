@@ -154,7 +154,7 @@ func newTestRouterWithTreasury(st *stubStore, az *stubAuthz, provider *providera
 
 func newTestRouterFull(st *stubStore, az *stubAuthz, provider *provideradapter.StubProviderAdapter, treasury *stubTreasury, authorization *stubAuthorization) chi.Router {
 	logger := zap.NewNop()
-	h := handler.New(st, az, provider, treasury, authorization, logger).WithCurrency(&stubCurrency{})
+	h := handler.New(st, az, provider, treasury, authorization, logger).WithStubProviderAllowed(true).WithCurrency(&stubCurrency{})
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContext())
 	handler.RegisterRoutes(r, h)
@@ -505,14 +505,17 @@ func TestRetrySameAttempt_ReusesSameAttemptID(t *testing.T) {
 	a := prepareAttempt(t, r, newPrepareReq("idem-7", "SIMULATE_TIMEOUT-invoice-payment"))
 	doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/submit", nil, testTenant)
 
+	// ZS-FIN-CTO-003 P0 containment: the legacy path cannot ask the provider, so an unknown outcome is never resent;
+	// it is resolved from provider evidence by two people (PY-03). The attempt is left as it was.
 	w := doRequest(r, http.MethodPost, "/bnk06/attempts/"+a.AttemptID+"/retry", nil, testTenant)
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 retrying, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"unknown_outcome_requires_resolution"`) {
+		t.Fatalf("expected 409 unknown_outcome_requires_resolution, got %d: %s", w.Code, w.Body.String())
 	}
-	var retried domain.PaymentInitiationAttempt
-	_ = json.Unmarshal(w.Body.Bytes(), &retried)
-	if retried.AttemptID != a.AttemptID {
-		t.Fatalf("expected retry to reuse the SAME attempt ID, got a different one")
+	g := doRequest(r, http.MethodGet, "/bnk06/attempts/"+a.AttemptID, nil, testTenant)
+	var still domain.PaymentInitiationAttempt
+	_ = json.Unmarshal(g.Body.Bytes(), &still)
+	if still.AttemptID != a.AttemptID || still.Status != domain.StatusPendingUnknown {
+		t.Fatalf("attempt after a refused retry: %+v", still)
 	}
 }
 
