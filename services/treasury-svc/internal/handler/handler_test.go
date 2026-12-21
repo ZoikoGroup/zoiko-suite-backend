@@ -676,6 +676,14 @@ func (m *mockStore) CreateCashPositionSnapshot(ctx context.Context, p domain.Cal
 		RestrictionsUnknown: len(restricted.UnknownAccounts) > 0, DeclaredRestrictedAmount: p.DeclaredRestrictedAmount,
 		Status: domain.CashPositionCalculated, EffectiveStatus: domain.CashPositionCalculated, HasStaleComponent: calc.HasStaleComponent,
 		CalculatedByPrincipalID: p.ActorPrincipalID, CorrelationID: p.CorrelationID, CreatedAt: time.Now().UTC(),
+		TranslationExclusions: []domain.TranslationExclusion{},
+	}
+	if t := calc.Translation; t != nil { // as the store records it (TR-08)
+		if len(t.Rates) > 0 || t.Partial() {
+			snap.TranslationPolicyVersion = t.PolicyVersion
+		}
+		snap.NativeBankTotals, snap.TranslationExclusions = t.NativeBankTotals, t.Exclusions
+		snap.TranslationPartial, snap.TranslationRoundingResidual = t.Partial(), t.RoundingResidual
 	}
 	m.cashPositions[snap.SnapshotID] = snap
 	return snap, nil
@@ -796,6 +804,9 @@ func (m *mockStore) PublishCashPositionSnapshot(ctx context.Context, p domain.Pu
 	}
 	if snap.RestrictionsUnknown {
 		return nil, domain.ErrCashPositionRestrictionsUnknown
+	}
+	if snap.TranslationPartial {
+		return nil, domain.ErrCashPositionTranslationPartial
 	}
 	snap.Status = domain.CashPositionPublished
 	snap.PublishedByPrincipalID = p.ActorPrincipalID

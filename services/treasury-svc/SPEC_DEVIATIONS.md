@@ -108,7 +108,7 @@ listed below; **Missing** = no route.
 
 | Spec command / query | Route | Status |
 |---|---|---|
-| CalculateCashPosition | `POST /cash-position/calculate` | Partial — no real bank-balance source (A9), single currency (A15) |
+| CalculateCashPosition | `POST /cash-position/calculate` | Partial — no real bank-balance source (A9); translation done after A15/B41 |
 | RefreshCashPosition | `POST /cash-position/refresh` | Done after A13 |
 | PublishCashPositionSnapshot | `POST /cash-position/{id}/publish` | Done after A10 |
 | SupersedeCashPositionSnapshot | `POST /cash-position/{id}/supersede` | Done after A13 |
@@ -116,7 +116,7 @@ listed below; **Missing** = no route.
 | GetCashPositionAsOf | `GET /cash-position/as-of` | Done |
 | GetSourceFreshness | `GET /cash-position/{id}/freshness` | Done after A10/A12 |
 | GetAccountDrilldown | `GET /cash-position/{id}/drilldown` | Done after A12 |
-| GetCurrencyBreakdown | `GET /cash-position/currency-breakdown` | Partial — latest snapshot per currency, no translation (A15) |
+| GetCurrencyBreakdown | `GET /cash-position/currency-breakdown` | Partial — latest snapshot per reporting currency; each translated since B41 |
 
 ### BNK-09 — Treasury Transfer
 
@@ -381,6 +381,10 @@ listed below; **Missing** = no route.
 
   *Why not fixed:* reporting-currency translation needs the FX source/version
   decision BNK-10 also lacks (A31).
+  *Translation closed 2026-12-21 (tracker TR-08, B41, CTO directive T11):* every
+  active account counts, other currencies at REF-03's direct SPOT rate, rounded
+  once; what cannot be translated is listed and the position is partial. Pending
+  receipts, in-flight transfers and weighting remain open.
 - **A16. `CashPositionBecameStale` fires only at calculation.** A snapshot
   that ages into STALE (A10) emits no event, because nothing runs when it
   crosses the threshold. That needs a scheduler or a read-side emitter.
@@ -2146,6 +2150,61 @@ These BNK-10 rules are met and verified in the code:
   without posting then posted after reopen for each refusal, a journal committed before the period closed is
   recorded and paired, no answer posts nothing, nothing resolved before settlement), `internal/domain` (posting
   date at the UTC day boundary). Mutation checks: 33/33 caught.
+- **B41. A cash position counts every active account, other currencies translated at REF-03's direct SPOT rate
+  (tracker TR-08, A15; CTO directive ZS-FIN-CTO-002 T11).** T11: "Use REF-03 approved SPOT rate at position as-of,
+  per-line source, rate ID/version, quote time, base/quote orientation, freshness policy; preserve native totals, exact
+  decimals, currency-registry minor units, half away from zero (Controller ratifies); avoid double rounding; explicit
+  rounding residual; missing/invalid rates excluded and listed; stale only as labeled indicative; never use a rate
+  after as-of, never silently invert/triangulate without approved rule, never present partial as complete; payment
+  authorization uses native currency."
+  1. **Rate.** For each other currency, the REF-03 SPOT rate quoted directly as currency/reporting
+     (`/v1/fx/rates:latest`, `market_date` = the position's UTC day, `max_age_days` = `FX_RATE_MAX_AGE_DAYS`, the
+     freshness policy BNK-10 already uses). The rate is kept exactly as REF-03 published it. Never inverted, never
+     triangulated: only the opposite pair published is a missing rate (no approved inversion rule exists).
+  2. **Lines.** Every account line now carries its `currency` and native `balance`; a translated line also carries
+     `translation` (rate id `ref03:<observation>`, source, rate type, base, quote, exact rate, market date, and the
+     translated balance rounded for display).
+  3. **Figures.** Bank balance, pending AP, payroll and tax are each the exact sum of the native amounts times their
+     rates, rounded once to the reporting currency's minor units (currency-registry-svc), half away from zero. The
+     lines are rounded separately for display; `translation_rounding_residual` is the total minus the displayed
+     lines, so the difference is shown, not hidden. A position in the reporting currency only is exact and unrounded
+     as before. Restrictions (TR-09) are read in every counted currency and translated the same way.
+  4. **Exclusions.** A currency whose rate is missing (`RATE_MISSING`), not a decimal (`RATE_INVALID`), unreadable
+     because REF-03 is down (`RATE_UNAVAILABLE`), or with no approved source configured (`RATE_SOURCE_DISABLED`,
+     `FX_RATE_SOURCE_MODE` not `registry`) is excluded from every figure, with its pending flows and restrictions, and
+     each of its accounts is listed in `translation_exclusions` (account, currency, native balance, as-of, reason,
+     detail). `native_bank_totals` still shows every currency's balance, excluded or not.
+  5. **Partial.** A position with an exclusion is `translation_partial`: it is recorded and shown, never published
+     (409 `translation_partial`; a recalculation supersedes the prior position but leaves the partial one
+     CALCULATED), and the database refuses a PUBLISHED partial row.
+  6. **Evidence.** The snapshot records `translation_policy_version` (`ZS-TR-T11-interim-v1`, also in
+     `fx_rate_version` when a rate was used or something excluded), native totals, exclusions, partial flag and
+     residual (migration `000030`), all immutable once written; CHECKs keep partial equal to "something is listed"
+     and require the policy whenever there is an exclusion or a residual. `cash-position.calculated` 1.2.0 adds
+     `translation_partial` and `translation_policy_version`.
+  7. **Unchanged.** Payment authorization and effective cash (TR-02, TR-03) still use native-currency balances only.
+  **Interim, recorded (reversible):** half away from zero awaits the Controller's ratification. A stale rate (older
+  than the freshness window) is excluded, not shown as labeled indicative (T11 permits, does not require, an
+  indicative figure). A REF-03 outage excludes the currency rather than refusing the calculation, so the position
+  is shown partial instead of 503. The reporting currency's minor units are fail-closed: unreadable is 503
+  `currency_registry_unavailable`; more than four is 422 `reporting_currency_too_precise` (the figure columns are
+  NUMERIC(20,4)). Pending flows in a currency with no active account are still not read (A15's earlier gap).
+  **Deploy:** `FX_RATE_SOURCE_MODE=registry` for entities with accounts in several currencies; with it off their
+  positions become partial and cannot be published. Migration `000030` (down refused once a translation is recorded).
+  **Frontend:** show each line's native and translated balance with its rate; list `translation_exclusions` with
+  their reason; a `translation_partial` banner ("not complete: N accounts could not be translated"), and no publish
+  button for it; show `native_bank_totals` and the rounding residual.
+  Tests: `internal/domain/tr08_translation_test.go` (one rounding of the exact sum, negatives, zero-decimal,
+  reporting-only exact, no invented rate), `internal/ref03/tr08_spot_test.go` (direct pair only, exact and named,
+  never inverted, invalid, missing and unavailable distinct), `internal/handler/tr08_translation_test.go` (USD, EUR
+  and JPY translated with flows; residual; each exclusion reason with no flows read for it; no source; reporting
+  only unchanged; registry down 503, six minor units 422; JPY reporting; partial shown and refused publication),
+  `internal/store/tr08_translation_test.go` (restrictions translated and unknown in any counted currency, recorded
+  translation and event, partial never published by route or recalculation, every CHECK and immutable column by raw
+  SQL with valid controls, down refused then down/up/down; the publish UPDATE alone matches no partial row, through
+  `internal/store/tr08_export_test.go`). Mutation checks: 48/48 caught (the first pass caught 47; the publish
+  UPDATE's `NOT translation_partial` survived until the hook test above; a translation sentinel that no transaction
+  could return was removed from `cashPositionStoreErr` instead of kept as dead code).
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

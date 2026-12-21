@@ -29,6 +29,9 @@ func (h *Handler) writeCashPositionErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "stale_cannot_publish", err.Error())
 	case errors.Is(err, domain.ErrCashPositionRestrictionsUnknown):
 		writeError(w, http.StatusConflict, "restrictions_unknown", err.Error())
+	case errors.Is(err, domain.ErrCashPositionTranslationPartial):
+		// TR-08: a position that excludes balances it could not translate is never published.
+		writeError(w, http.StatusConflict, "translation_partial", err.Error())
 	case errors.Is(err, domain.ErrCashPositionScopeMismatch):
 		writeError(w, http.StatusConflict, "snapshot_scope_mismatch", err.Error())
 	default:
@@ -85,26 +88,28 @@ func (h *Handler) writeComposeErr(w http.ResponseWriter, err error) {
 // (RecalculateAndPublishCashPosition) rather than duplicated — a plain
 // context.Context dependency so none of those three call sites need an
 // *http.Request.
+//
+// TR-08 (directive T11): every active account counts, other currencies
+// translated at REF-03's SPOT rate (tr08_translation.go), and the pending
+// flows of every counted currency with them.
 func (h *Handler) composeCashPositionCtx(ctx context.Context, tenantID, legalEntityID, currencyCode string) (*domain.CashPositionCalculation, error) {
-	breakdown, bankSum, bankBalanceStale, err := h.composeBankBalancesCtx(ctx, legalEntityID, currencyCode)
+	asOf := time.Now().UTC()
+	tr, breakdown, bankSum, bankBalanceStale, err := h.composeTranslatedBankBalances(ctx, tenantID, legalEntityID, currencyCode, asOf)
 	if err != nil {
 		return nil, err
 	}
-
-	apSum, err := h.clients.GetPendingAPCommitments(ctx, tenantID, legalEntityID, currencyCode)
+	apSum, payrollSum, taxSum, err := h.translatedFlows(ctx, tr, tenantID, legalEntityID, currencyCode)
 	if err != nil {
-		return nil, &composeErr{http.StatusServiceUnavailable, "upstream_dependency_unavailable",
-			fmt.Errorf("accounts-payable-svc is unreachable; cash position cannot be calculated reliably: %w", err)}
+		return nil, err
 	}
-	payrollSum, taxSum, err := h.clients.GetOutstandingObligations(ctx, tenantID, legalEntityID, currencyCode)
-	if err != nil {
-		return nil, &composeErr{http.StatusServiceUnavailable, "upstream_dependency_unavailable",
-			fmt.Errorf("obligations-svc is unreachable; cash position cannot be calculated reliably: %w", err)}
+	fxVersion := ""
+	if len(tr.Rates) > 0 || tr.Partial() {
+		fxVersion = tr.PolicyVersion
 	}
-
 	return &domain.CashPositionCalculation{
 		BankBalance: bankSum, PendingAPCommitments: apSum, PayrollObligations: payrollSum, TaxLiabilities: taxSum,
-		AccountBreakdown: breakdown, HasStaleComponent: bankBalanceStale, AsOfTimestamp: time.Now().UTC(),
+		AccountBreakdown: breakdown, HasStaleComponent: bankBalanceStale, AsOfTimestamp: asOf,
+		FXRateVersion: fxVersion, Translation: tr,
 	}, nil
 }
 

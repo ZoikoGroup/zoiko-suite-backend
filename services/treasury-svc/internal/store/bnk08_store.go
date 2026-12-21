@@ -21,21 +21,38 @@ const cashPositionColumns = `
 	fx_rate_version, account_breakdown,
 	status, has_stale_component, published_by_principal_id, published_at, superseded_by,
 	calculated_by_principal_id, correlation_id, created_at,
-	restrictions_unknown, declared_restricted_amount::text`
+	restrictions_unknown, declared_restricted_amount::text,
+	translation_policy_version, native_bank_totals, translation_exclusions, translation_partial, translation_rounding_residual::text`
 
 func scanCashPosition(row pgx.Row, s *domain.CashPositionSnapshot) error {
-	var breakdown []byte
+	var breakdown, nativeTotals, exclusions []byte
+	var policy *string
 	if err := row.Scan(&s.SnapshotID, &s.TenantID, &s.LegalEntityID, &s.ReportingCurrency, &s.AsOfTimestamp,
 		&s.BankBalance, &s.RestrictedAmount, &s.PendingAPCommitments, &s.PayrollObligations, &s.TaxLiabilities, &s.AvailableCash,
 		&s.FXRateVersion, &breakdown,
 		&s.Status, &s.HasStaleComponent, &s.PublishedByPrincipalID, &s.PublishedAt, &s.SupersededBy,
 		&s.CalculatedByPrincipalID, &s.CorrelationID, &s.CreatedAt,
 		&s.RestrictionsUnknown, &s.DeclaredRestrictedAmount,
+		&policy, &nativeTotals, &exclusions, &s.TranslationPartial, &s.TranslationRoundingResidual,
 	); err != nil {
 		return err
 	}
 	if len(breakdown) > 0 {
 		if err := json.Unmarshal(breakdown, &s.AccountBreakdown); err != nil {
+			return err
+		}
+	}
+	if policy != nil {
+		s.TranslationPolicyVersion = *policy
+	}
+	s.NativeBankTotals, s.TranslationExclusions = nil, []domain.TranslationExclusion{}
+	if len(nativeTotals) > 0 {
+		if err := json.Unmarshal(nativeTotals, &s.NativeBankTotals); err != nil {
+			return err
+		}
+	}
+	if len(exclusions) > 0 {
+		if err := json.Unmarshal(exclusions, &s.TranslationExclusions); err != nil {
 			return err
 		}
 	}
@@ -110,11 +127,23 @@ func (s *PgStore) insertCashPositionSnapshot(ctx context.Context, tx pgx.Tx, p d
 	if at.IsZero() {
 		at = time.Now()
 	}
-	restrictions, err := entityRestrictions(ctx, tx, p.TenantID, p.LegalEntityID, p.ReportingCurrency, at)
+	// TR-08: the restrictions of every counted currency, translated at the
+	// rates the balances were, their exact sum rounded once.
+	restrictedBy := map[string]domain.Decimal{}
+	unknown := false
+	for _, c := range calc.Translation.Currencies(p.ReportingCurrency) {
+		r, err := entityRestrictions(ctx, tx, p.TenantID, p.LegalEntityID, c, at)
+		if err != nil {
+			return err
+		}
+		restrictedBy[c] = r.RestrictedAmount
+		unknown = unknown || len(r.UnknownAccounts) > 0
+	}
+	restricted, err := calc.Translation.TranslateSum(restrictedBy, p.ReportingCurrency)
 	if err != nil {
 		return err
 	}
-	available, err := domain.NetDecimals(calc.BankBalance.OrZero(), restrictions.RestrictedAmount, calc.PendingAPCommitments.OrZero(), calc.PayrollObligations.OrZero(), calc.TaxLiabilities.OrZero())
+	available, err := domain.NetDecimals(calc.BankBalance.OrZero(), restricted, calc.PendingAPCommitments.OrZero(), calc.PayrollObligations.OrZero(), calc.TaxLiabilities.OrZero())
 	if err != nil {
 		return err
 	}
@@ -122,20 +151,40 @@ func (s *PgStore) insertCashPositionSnapshot(ctx context.Context, tx pgx.Tx, p d
 	if p.DeclaredRestrictedAmount != "" {
 		declared = string(p.DeclaredRestrictedAmount)
 	}
+	var policy, residual any
+	nativeTotals, exclusions := []byte("{}"), []byte("[]")
+	if t := calc.Translation; t != nil {
+		if len(t.Rates) > 0 || t.Partial() {
+			policy = t.PolicyVersion
+		}
+		if len(t.Rates) > 0 {
+			residual = string(t.RoundingResidual.OrZero())
+		}
+		if nativeTotals, err = json.Marshal(t.NativeBankTotals); err != nil {
+			return err
+		}
+		if t.Exclusions != nil {
+			if exclusions, err = json.Marshal(t.Exclusions); err != nil {
+				return err
+			}
+		}
+	}
 	row := tx.QueryRow(ctx, `
 		INSERT INTO cash_position_snapshots (
 			snapshot_id, tenant_id, legal_entity_id, reporting_currency, as_of_timestamp,
 			bank_balance, restricted_amount, pending_ap_commitments, payroll_obligations, tax_liabilities, available_cash,
 			fx_rate_version, account_breakdown,
 			status, has_stale_component, calculated_by_principal_id, correlation_id,
-			restrictions_unknown, declared_restricted_amount
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'CALCULATED',$14,$15,$16,$17,$18::numeric)
+			restrictions_unknown, declared_restricted_amount,
+			translation_policy_version, native_bank_totals, translation_exclusions, translation_partial, translation_rounding_residual
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'CALCULATED',$14,$15,$16,$17,$18::numeric,$19,$20,$21,$22,$23::numeric)
 		RETURNING `+cashPositionColumns,
 		uuid.New().String(), p.TenantID, p.LegalEntityID, p.ReportingCurrency, calc.AsOfTimestamp,
-		calc.BankBalance.OrZero(), restrictions.RestrictedAmount, calc.PendingAPCommitments.OrZero(), calc.PayrollObligations.OrZero(), calc.TaxLiabilities.OrZero(), available,
+		calc.BankBalance.OrZero(), restricted, calc.PendingAPCommitments.OrZero(), calc.PayrollObligations.OrZero(), calc.TaxLiabilities.OrZero(), available,
 		calc.FXRateVersion, breakdown,
 		calc.HasStaleComponent, p.ActorPrincipalID, p.CorrelationID,
-		len(restrictions.UnknownAccounts) > 0, declared,
+		unknown, declared,
+		policy, nativeTotals, exclusions, calc.Translation.Partial(), residual,
 	)
 	if err := scanCashPosition(row, snap); err != nil {
 		return err
@@ -149,6 +198,9 @@ func (s *PgStore) insertCashPositionSnapshot(ctx context.Context, tx pgx.Tx, p d
 		"status":               snap.Status,
 		"has_stale_component":  snap.HasStaleComponent,
 		"restrictions_unknown": snap.RestrictionsUnknown,
+		// TR-08 (1.2.0): a partial translation is never published.
+		"translation_partial":        snap.TranslationPartial,
+		"translation_policy_version": snap.TranslationPolicyVersion,
 	}); err != nil {
 		return err
 	}
@@ -278,6 +330,9 @@ func (s *PgStore) PublishCashPositionSnapshot(ctx context.Context, p domain.Publ
 	if existing.RestrictionsUnknown {
 		return nil, domain.ErrCashPositionRestrictionsUnknown
 	}
+	if existing.TranslationPartial {
+		return nil, domain.ErrCashPositionTranslationPartial
+	}
 	var snap domain.CashPositionSnapshot
 	err = s.withRLS(ctx, p.TenantID, func(tx pgx.Tx) error {
 		return s.publishCashPositionTx(ctx, tx, p.TenantID, p.SnapshotID, p.ActorPrincipalID, &snap)
@@ -297,7 +352,7 @@ func (s *PgStore) PublishCashPositionSnapshot(ctx context.Context, p domain.Publ
 func (s *PgStore) publishCashPositionTx(ctx context.Context, tx pgx.Tx, tenantID, snapshotID, actorPrincipalID string, snap *domain.CashPositionSnapshot) error {
 	row := tx.QueryRow(ctx, `
 		UPDATE cash_position_snapshots SET status='PUBLISHED', published_by_principal_id=$3, published_at=now()
-		WHERE snapshot_id=$1 AND tenant_id=$2 AND status='CALCULATED' AND NOT restrictions_unknown
+		WHERE snapshot_id=$1 AND tenant_id=$2 AND status='CALCULATED' AND NOT restrictions_unknown AND NOT translation_partial
 		RETURNING `+cashPositionColumns,
 		snapshotID, tenantID, actorPrincipalID)
 	if err := scanCashPosition(row, snap); err != nil {
@@ -368,7 +423,7 @@ func (s *PgStore) RecalculateCashPosition(ctx context.Context, p domain.Calculat
 				return err
 			}
 		}
-		if snap.HasStaleComponent || snap.RestrictionsUnknown {
+		if snap.HasStaleComponent || snap.RestrictionsUnknown || snap.TranslationPartial {
 			return nil
 		}
 		return s.publishCashPositionTx(ctx, tx, p.TenantID, snap.SnapshotID, p.ActorPrincipalID, &snap)

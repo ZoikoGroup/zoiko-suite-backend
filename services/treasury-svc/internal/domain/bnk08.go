@@ -79,6 +79,11 @@ type CashPositionAccountLine struct {
 	AccountName   string    `json:"account_name"`
 	Balance       Decimal   `json:"balance"`
 	AsOfTimestamp time.Time `json:"as_of_timestamp"`
+	// Currency is Balance's currency (TR-08; empty on positions calculated
+	// before, which counted the reporting currency only). Translation is set
+	// when it is not the reporting currency.
+	Currency    string           `json:"currency,omitempty"`
+	Translation *LineTranslation `json:"translation,omitempty"`
 }
 
 // CashPositionSnapshot is BNK-08's real persisted entity.
@@ -101,6 +106,16 @@ type CashPositionSnapshot struct {
 
 	FXRateVersion    string                    `json:"fx_rate_version,omitempty"`
 	AccountBreakdown []CashPositionAccountLine `json:"account_breakdown"`
+
+	// TR-08 (directive T11): the translation rule, the native totals of every
+	// account counted or excluded, the balances excluded because they could
+	// not be translated (TranslationPartial: the position cannot be
+	// published), and the rounded total minus its rounded lines.
+	TranslationPolicyVersion    string                 `json:"translation_policy_version,omitempty"`
+	NativeBankTotals            map[string]Decimal     `json:"native_bank_totals,omitempty"`
+	TranslationExclusions       []TranslationExclusion `json:"translation_exclusions"`
+	TranslationPartial          bool                   `json:"translation_partial"`
+	TranslationRoundingResidual Decimal                `json:"translation_rounding_residual,omitempty"`
 
 	// RestrictionsUnknown (TR-09): an account in the position has no
 	// approved restriction attestation in force, so RestrictedAmount may
@@ -156,6 +171,9 @@ type CashPositionCalculation struct {
 	HasStaleComponent    bool
 	AsOfTimestamp        time.Time
 	FXRateVersion        string
+	// Translation (TR-08) is nil only for callers that compose a single
+	// currency; the store then counts the reporting currency alone.
+	Translation *CashTranslation
 }
 
 // RefreshCashPositionParams recalculates and, if PriorSnapshotID is set,

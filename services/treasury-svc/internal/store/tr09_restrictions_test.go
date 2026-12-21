@@ -584,8 +584,8 @@ func TestTR09_CashPositionsUseTheGovernedRestrictions(t *testing.T) {
 
 	var schema string
 	if err := testPool.QueryRow(context.Background(), `SELECT convert_from(payload, 'UTF8')::jsonb->>'dataschema' FROM eventing_outbox
-		WHERE aggregate_id = $1 AND event_type = 'com.zoikosuite.treasury.cash-position.calculated'`, snap.SnapshotID).Scan(&schema); err != nil || !strings.HasSuffix(schema, ":1.1.0") {
-		t.Fatalf("calculated event schema %q (%v), want 1.1.0", schema, err)
+		WHERE aggregate_id = $1 AND event_type = 'com.zoikosuite.treasury.cash-position.calculated'`, snap.SnapshotID).Scan(&schema); err != nil || !strings.HasSuffix(schema, ":1.2.0") {
+		t.Fatalf("calculated event schema %q (%v), want 1.2.0 (TR-08)", schema, err)
 	}
 
 	// Effective cash: the same restriction. Accounts a position does not

@@ -248,9 +248,14 @@ func main() {
 		} else {
 			log.Warn("exchange rates are read from tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one every read is refused (set TENANT_REGISTRY_MTLS_URL and MTLS_BOOTSTRAP_TOKEN_PATH)")
 		}
-		h.WithFXRates(ref03.New(registryURL, hc, cfg.FXRateMaxAgeDays))
-		log.Warn("FX_RATE_SOURCE_MODE=registry: FX exposure is translated at REF-03's approved SPOT rate; treasury's own fx_rates take no new rates",
+		rates := ref03.New(registryURL, hc, cfg.FXRateMaxAgeDays)
+		h.WithFXRates(rates)
+		// TR-08: cash positions translate other currencies at the same source (direct pair only).
+		h.WithCashTranslationRates(rates)
+		log.Warn("FX_RATE_SOURCE_MODE=registry: FX exposure and cash positions are translated at REF-03's approved SPOT rate; treasury's own fx_rates take no new rates",
 			zap.Int("max_age_days", cfg.FXRateMaxAgeDays))
+	} else {
+		log.Warn("FX_RATE_SOURCE_MODE is not registry: a cash position excludes every balance not in its reporting currency and cannot be published while it holds one (TR-08)")
 	}
 	handler.RegisterRoutes(r, h)
 

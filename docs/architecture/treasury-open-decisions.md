@@ -401,7 +401,12 @@ EUR translated at 1.10 it would be 1,550,000. Nothing on the snapshot says the E
 list it, mark the position partial. (5) Use and mark stale, as BNK-10 does. (6) Per line. Until decided, the safe step is
 to list the accounts left out on every snapshot, so the figure is not presented as complete.
 
-Decision: ____________  Decided by: ____________  Date: ______
+Decision: answered by CTO directive ZS-FIN-CTO-002 T11 (2026-12-19, technical recommendation; half away from zero for the
+Controller to ratify): REF-03 SPOT at the position's as-of, per-line rate evidence, exact decimals rounded once at the
+reporting currency's minor units, explicit rounding residual, missing or invalid rates excluded and listed, never inverted
+or triangulated without an approved rule, partial never presented as complete, payment authorization in native currency.
+Built as TR-08 (treasury B41, 2026-12-21). Stale rates are excluded rather than shown as indicative, and a REF-03 outage
+makes the position partial rather than refusing it; both are recorded as interim in B41.
 
 ### T12. Restricted cash
 
