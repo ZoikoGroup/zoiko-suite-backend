@@ -187,7 +187,7 @@ func TestTR16c_TheDatabaseHoldsTheRule(t *testing.T) {
 		if _, err := tx.Exec(bg, `SET LOCAL session_replication_role = origin`); err != nil {
 			return err
 		}
-		_, err := tx.Exec(bg, `UPDATE treasury_transfers SET status = 'SUBMITTED', updated_at = now() WHERE tenant_id = $1 AND transfer_id = $2`, tenantID, id)
+		_, err := tx.Exec(bg, `UPDATE treasury_transfers SET status = 'SUBMITTED', submitted_by_principal_id = 'executor-1', updated_at = now() WHERE tenant_id = $1 AND transfer_id = $2`, tenantID, id)
 		return err
 	}); err != nil {
 		t.Fatalf("a legacy row moving on: %v", err)

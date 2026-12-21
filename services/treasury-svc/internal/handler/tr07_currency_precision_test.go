@@ -54,7 +54,7 @@ func TestTR07_ExecuteRechecksTheCurrencysDecimals(t *testing.T) {
 	} {
 		tc := &keyCapturingTransferClients{}
 		r := tr07Router(t, c.amount, c.currency, realISOMinorUnits(), tc)
-		rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+		rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 		if rr.Code != c.want {
 			t.Fatalf("%s %s: %d %s, want %d", c.amount, c.currency, rr.Code, rr.Body.String(), c.want)
 		}
@@ -75,7 +75,7 @@ func TestTR07_ExecuteFailsClosedWithoutTheCurrencyRegistry(t *testing.T) {
 		"not configured": nil,
 	} {
 		tc := &keyCapturingTransferClients{}
-		rr := doTransferJSONRequest(t, tr07Router(t, "10.05", "USD", cur, tc), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+		rr := doTransferJSONRequest(t, tr07Router(t, "10.05", "USD", cur, tc), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 		if rr.Code != http.StatusServiceUnavailable || len(tc.keys) != 0 {
 			t.Fatalf("%s: %d, sent %d", name, rr.Code, len(tc.keys))
 		}
@@ -101,7 +101,7 @@ func TestTR07_ARefusalByBNK06IsReportedAsARefusal(t *testing.T) {
 		{domain.ErrPaymentAdapterUnavailable, http.StatusServiceUnavailable, "dependency_unavailable"},
 	} {
 		rr := doTransferJSONRequest(t, tr07Router(t, "10.05", "USD", realISOMinorUnits(), &refusingTransferClients{err: c.err}),
-			http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+			http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 		if rr.Code != c.code || !strings.Contains(rr.Body.String(), c.body) {
 			t.Fatalf("%v: %d %s", c.err, rr.Code, rr.Body.String())
 		}

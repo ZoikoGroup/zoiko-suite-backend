@@ -29,7 +29,7 @@ func productionRouter(s *mockStore, tc handler.TransferClients) chi.Router {
 
 func r3Execute(t *testing.T, r chi.Router) (int, string, string) {
 	t.Helper()
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	var body struct {
 		Error   string `json:"error"`
 		Message string `json:"message"`

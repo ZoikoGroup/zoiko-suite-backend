@@ -57,7 +57,14 @@ var (
 	ErrTypeEnablementSelfApproval  = errorString("a transfer type enablement is approved by someone other than its proposer")
 	ErrTypeEnablementPending       = errorString("a change to this transfer type's enablement is already pending")
 	ErrTypeEnablementInvalid       = errorString("invalid transfer type enablement")
+	// ErrExecutorNotIndependent (Q3): the person who releases a transfer is none of its maker, approver or authorizer.
+	ErrExecutorNotIndependent = errorString("a transfer is released by someone other than its maker, approver and authorizer")
 )
+
+// ExecutorIndependent reports whether principal may release t (Q3 three-person separation, rechecked at release).
+func ExecutorIndependent(t *TreasuryTransfer, principal string) bool {
+	return principal != "" && principal != t.MakerPrincipalID && principal != t.CheckerPrincipalID && principal != t.AuthorizerPrincipalID
+}
 
 // ValidateTransferTypeForAccounts is Q2's account rule, checked at approval and again at release.
 func ValidateTransferTypeForAccounts(transferType string, crossEntity bool) error {

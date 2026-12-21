@@ -2248,7 +2248,7 @@ func TestHandler_ExecuteTreasuryTransfer_SendsMatchingFingerprint(t *testing.T) 
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -2274,7 +2274,7 @@ func TestHandler_ExecuteTreasuryTransfer_CrossEntityApproved_RequiresAuthorizati
 	})
 	r := newWave12Router(s)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("expected 409 executing a cross-entity APPROVED transfer without authorization, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -2310,7 +2310,7 @@ func TestHandler_AuthorizeTreasuryTransfer_ThenExecute_Succeeds(t *testing.T) {
 	// Publisher assertion removed — event now enqueued in store layer.
 	// See store integration tests for verification.
 
-	execRR := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	execRR := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if execRR.Code != http.StatusOK {
 		t.Fatalf("expected 200 executing after authorization, got %d: %s", execRR.Code, execRR.Body.String())
 	}
@@ -2398,7 +2398,7 @@ func TestHandler_ExecuteTreasuryTransfer_SameEntity_PublishesSettled(t *testing.
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -2407,7 +2407,7 @@ func TestHandler_ExecuteTreasuryTransfer_SameEntity_PublishesSettled(t *testing.
 	}
 	settled := time.Now().UTC()
 	s.transfers["t1"].SettledAt = &settled
-	rr = doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr = doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusOK || s.transfers["t1"].Status != domain.TransferCompleted {
 		t.Fatalf("with settlement on file: %d %s, status %s", rr.Code, rr.Body.String(), s.transfers["t1"].Status)
 	}
@@ -2429,7 +2429,7 @@ func TestHandler_InitiateTreasuryTransfer_IsAliasForExecute(t *testing.T) {
 	})
 	r := newWave12Router(s)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/initiate", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/initiate", nil, "executor-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}

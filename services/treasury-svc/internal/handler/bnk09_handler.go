@@ -127,6 +127,8 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusPreconditionFailed, "minimum_balance_breach", err.Error())
 	case errors.Is(err, domain.ErrValueDatePassed):
 		writeError(w, http.StatusConflict, "value_date_passed", err.Error())
+	case errors.Is(err, domain.ErrExecutorNotIndependent):
+		writeError(w, http.StatusForbidden, "executor_not_independent", err.Error())
 	case errors.Is(err, domain.ErrTransferTypeNotEnabled):
 		writeError(w, http.StatusConflict, "transfer_type_not_enabled", err.Error())
 	case errors.Is(err, domain.ErrTypeEnablementNotActive):
@@ -716,6 +718,11 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		}
 		// ZS-FIN-CTO-003 P0 containment: not before the value date, not untyped, not without a certified calendar.
 		// Checked before anything else is asked, so a refused transfer makes no outbound call.
+		// ZS-FIN-CTO-003 Q3: released by someone other than its maker, approver and authorizer.
+		if !domain.ExecutorIndependent(transfer, principalID) {
+			h.writeTransferErr(w, domain.ErrExecutorNotIndependent)
+			return
+		}
 		if err := h.checkDispatch(r.Context(), transfer, time.Now()); err != nil {
 			h.writeTransferErr(w, err)
 			return

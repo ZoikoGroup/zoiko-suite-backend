@@ -2326,6 +2326,31 @@ These BNK-10 rules are met and verified in the code:
   create typed transfers and approve through `approveTyped`, which seeds the needed enablements. Mutation checks: 26 of
   26 caught (the first pass left a typed row with a v3 hash; closed by the test above).
 
+- **B45. A transfer is released by an independent executor, recorded on the transfer (tracker TR-15b, part Q3; CTO
+  directive ZS-FIN-CTO-003 Q3; migration `000033`).** Q3: "Forward-dated instructions may be drafted and conditionally
+  approved but must never dispatch early ... Establish APPROVED_AWAITING_RELEASE (or equivalent existing state), bind
+  requested date, expiration, route and fingerprint. No background scheduling at launch. Manual distinct executor
+  releases only within certified dispatch window; changed date or material facts require new approval; expired
+  instructions do not roll."
+  1. **Awaiting release.** APPROVED (same entity) and AUTHORIZED (cross entity) are the equivalent existing state; the
+     value date, type and subject are bound by the protected hash (v4, B44); nothing schedules a release (Execute is
+     the manual release); before the value date it is refused (B43); after it, `value_date_passed`, never rolled.
+  2. **Executor.** Execute (the release) by the transfer's maker, approver or authorizer is refused 403
+     `executor_not_independent` before anything is sent; the store rechecks under the row lock; the executor is
+     recorded as `submitted_by_principal_id`. The database (migration `000033`) refuses the move into SUBMITTED without
+     a named executor or with one of the three; rows submitted before keep their history.
+  3. **Rechecks at release** already in place: account status and ownership (mandate), three distinct people (TR-16c),
+     restrictions and liquidity (TR-09, TR-02), balance freshness (TR-03), type enablement (B44), subject hash;
+     concurrent releases send one instruction (status compare-and-set and the BNK-06 idempotency key).
+  **Interpretation a reviewer may reverse:** the approval's expiry is the end of its value date (UTC). **Not built:**
+  the "certified dispatch window" (needs the Q4 calendar), route binding (no routes are modelled yet), limits, and fee
+  reservation (Q5–Q7).
+  **Frontend:** Execute by the maker, approver or authorizer is 403 `executor_not_independent` (show who may release);
+  transfers show `submitted_by_principal_id`.
+  Tests: `internal/handler/r3q1_transfer_types_test.go` (TestR3Q3), `internal/store/r3q1_transfer_types_test.go`
+  (TestR3Q3: store refusal, database refusals for an approver and for no executor, recorded executor). Handler tests
+  now release as a distinct executor. Mutation checks: 5 of 5 caught.
+
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
 REF-03 rate reads can go to the registry's mTLS listener with this service's own

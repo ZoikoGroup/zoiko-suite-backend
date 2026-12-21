@@ -114,7 +114,7 @@ func TestHandler_ExecuteTreasuryTransfer_RefusesInactiveAccount(t *testing.T) {
 	tc := &capturingTransferClients{}
 	r := newTransferRouter(s, &mockAuthz{allowed: true}, tc)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusPreconditionFailed {
 		t.Fatalf("execute from a suspended account: %d %s, want 412", rr.Code, rr.Body.String())
 	}
@@ -141,7 +141,7 @@ func TestHandler_ExecuteTreasuryTransfer_RefusesMisclassifiedTransfer(t *testing
 	tc := &capturingTransferClients{}
 	r := newTransferRouter(s, &mockAuthz{allowed: true}, tc)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("execute a misclassified cross-entity transfer: %d %s, want 409", rr.Code, rr.Body.String())
 	}

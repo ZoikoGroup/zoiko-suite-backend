@@ -158,7 +158,7 @@ func TestTR15_ExecuteSendsTheValueDateAsTheExecutionDate(t *testing.T) {
 	today := time.Now().UTC().Format(time.DateOnly)
 	tr15Approved(s, today, "fund payroll")
 	clients := &capturingTransferClients{}
-	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("execute: %d %s", rr.Code, rr.Body.String())
 	}
@@ -174,7 +174,7 @@ func TestTR15_ExecuteWithoutAValueDateSendsToday(t *testing.T) {
 	tr15Approved(s, "", "")
 	clients := &capturingTransferClients{}
 	before := time.Now().UTC()
-	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("execute: %d %s", rr.Code, rr.Body.String())
 	}
@@ -187,7 +187,7 @@ func TestTR15_ExecuteRefusesAPassedValueDate(t *testing.T) {
 	s := newMockStore()
 	tr15Approved(s, time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly), "fund payroll")
 	clients := &capturingTransferClients{}
-	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), `"value_date_passed"`) {
 		t.Fatalf("execute: %d %s, want 409 value_date_passed", rr.Code, rr.Body.String())
 	}
@@ -196,7 +196,7 @@ func TestTR15_ExecuteRefusesAPassedValueDate(t *testing.T) {
 	}
 	// Today is still executable.
 	tr15Approved(s, time.Now().UTC().Format(time.DateOnly), "fund payroll")
-	rr = doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr = doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("execute on the value date: %d %s", rr.Code, rr.Body.String())
 	}
@@ -207,7 +207,7 @@ func TestTR15_ExecuteRefusesAChangedSubject(t *testing.T) {
 	tr15Approved(s, "2099-12-31", "fund payroll")
 	s.subjectErr = domain.ErrTransferHashMismatch
 	clients := &capturingTransferClients{}
-	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), `"protected_fields_changed"`) {
 		t.Fatalf("execute: %d %s, want 409 protected_fields_changed", rr.Code, rr.Body.String())
 	}
@@ -221,7 +221,7 @@ func TestTR15_ExecuteRefusesACurrencyTheAccountsAreNotIn(t *testing.T) {
 	tr15Approved(s, time.Now().UTC().Format(time.DateOnly), "fund payroll")
 	s.bankAccounts["acct-tgt-t1"].CurrencyCode = "EUR"
 	clients := &capturingTransferClients{}
-	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), `"cross_currency_not_supported"`) {
 		t.Fatalf("execute: %d %s, want 422 cross_currency_not_supported", rr.Code, rr.Body.String())
 	}

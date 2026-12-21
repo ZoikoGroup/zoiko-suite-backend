@@ -24,7 +24,7 @@ func TestTR03_AStaleSourceBalanceIsCashSourceStale(t *testing.T) {
 	s.liquidityErr = stale
 	clients := &capturingTransferClients{}
 	r := newTransferRouter(s, &mockAuthz{allowed: true}, clients)
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusPreconditionFailed || !strings.Contains(rr.Body.String(), `"cash_source_stale"`) {
 		t.Fatalf("execute: %d %s, want 412 cash_source_stale", rr.Code, rr.Body.String())
 	}

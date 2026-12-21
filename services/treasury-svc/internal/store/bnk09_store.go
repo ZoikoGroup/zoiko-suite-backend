@@ -43,6 +43,7 @@ const treasuryTransferColumns = `
 	payment_generation, return_source, prior_payment_open,
 	COALESCE(to_char(value_date, 'YYYY-MM-DD'), ''), purpose,
 	COALESCE(transfer_type, ''), COALESCE(source_type_enablement_id::text, ''), COALESCE(target_type_enablement_id::text, ''),
+	COALESCE(submitted_by_principal_id, ''),
 	created_at, updated_at`
 
 func scanTreasuryTransfer(row pgx.Row, t *domain.TreasuryTransfer) error {
@@ -54,6 +55,7 @@ func scanTreasuryTransfer(row pgx.Row, t *domain.TreasuryTransfer) error {
 		&t.PaymentGeneration, &t.ReturnSource, &t.PriorPaymentOpen,
 		&t.ValueDate, &t.Purpose,
 		&t.TransferType, &t.SourceTypeEnablementID, &t.TargetTypeEnablementID,
+		&t.SubmittedByPrincipalID,
 		&t.CreatedAt, &t.UpdatedAt)
 }
 
@@ -495,12 +497,21 @@ func (s *PgStore) RejectTreasuryTransfer(ctx context.Context, p domain.RejectTre
 func (s *PgStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
 	var t domain.TreasuryTransfer
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		// ZS-FIN-CTO-003 Q3: the executor is none of the maker, approver or authorizer (rechecked under the row lock).
+		var maker, checker, authorizer string
+		if err := tx.QueryRow(ctx, `SELECT maker_principal_id, checker_principal_id, authorizer_principal_id FROM treasury_transfers
+			WHERE transfer_id=$1 AND tenant_id=$2 FOR UPDATE`, transferID, tenantID).Scan(&maker, &checker, &authorizer); err != nil {
+			return err
+		}
+		if !domain.ExecutorIndependent(&domain.TreasuryTransfer{MakerPrincipalID: maker, CheckerPrincipalID: checker, AuthorizerPrincipalID: authorizer}, actorPrincipalID) {
+			return domain.ErrExecutorNotIndependent
+		}
 		row := tx.QueryRow(ctx, `
-			UPDATE treasury_transfers SET status=$3, payment_attempt_id=$4, updated_at=now()
+			UPDATE treasury_transfers SET status=$3, payment_attempt_id=$4, submitted_by_principal_id=$5, updated_at=now()
 			WHERE transfer_id=$1 AND tenant_id=$2
 				AND ((status='APPROVED' AND NOT is_cross_entity) OR (status='AUTHORIZED' AND is_cross_entity))
 			RETURNING `+treasuryTransferColumns,
-			transferID, tenantID, domain.TransferSubmitted, paymentAttemptID)
+			transferID, tenantID, domain.TransferSubmitted, paymentAttemptID, actorPrincipalID)
 		if err := scanTreasuryTransfer(row, &t); err != nil {
 			return err
 		}

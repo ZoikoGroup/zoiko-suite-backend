@@ -94,7 +94,7 @@ func TestXC16_CrossEntityPaymentPassesBNK06Verification(t *testing.T) {
 	if rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/authorize", nil, "authorizer-1"); rr.Code != http.StatusOK {
 		t.Fatalf("authorize: %d %s", rr.Code, rr.Body.String())
 	}
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusOK || !cb.accepted {
 		t.Fatalf("execute: %d %s; BNK-06 accepted=%v, treasury answered %v", rr.Code, rr.Body.String(), cb.accepted, cb.answer)
 	}
@@ -108,7 +108,7 @@ func TestXC16_SameEntityPaymentPassesBNK06Verification(t *testing.T) {
 	s := newMockStore()
 	xc16Seed(s, false)
 	r, cb := xc16Router(s)
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusOK || !cb.accepted {
 		t.Fatalf("execute: %d %s; BNK-06 accepted=%v, treasury answered %v", rr.Code, rr.Body.String(), cb.accepted, cb.answer)
 	}

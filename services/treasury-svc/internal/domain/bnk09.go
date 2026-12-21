@@ -192,6 +192,8 @@ type TreasuryTransfer struct {
 	// TransferType (ZS-FIN-CTO-003 Q1) is the governed type; empty for a transfer raised before it (not approvable).
 	// The enablement ids are the register entries its approval relied on (Q1: revoking one blocks its release).
 	TransferType           string `json:"transfer_type,omitempty"`
+	// SubmittedByPrincipalID (Q3) is who released the transfer to the bank; empty before release or before 000033.
+	SubmittedByPrincipalID string `json:"submitted_by_principal_id,omitempty"`
 	SourceTypeEnablementID string `json:"source_type_enablement_id,omitempty"`
 	TargetTypeEnablementID string `json:"target_type_enablement_id,omitempty"`
 }

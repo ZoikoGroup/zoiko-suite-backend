@@ -53,7 +53,7 @@ func TestTR06_EachSubmissionSendsItsOwnPaymentKey(t *testing.T) {
 		want       string
 	}{{1, "t1"}, {2, "t1:2"}, {7, "t1:7"}} {
 		r, tc := tr06Router(t, c.generation, false)
-		rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+		rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 		if rr.Code != http.StatusOK {
 			t.Fatalf("generation %d: %d %s", c.generation, rr.Code, rr.Body.String())
 		}
@@ -67,7 +67,7 @@ func TestTR06_EachSubmissionSendsItsOwnPaymentKey(t *testing.T) {
 // unresolved.
 func TestTR06_ANewPaymentWaitsForThePreviousOne(t *testing.T) {
 	r, tc := tr06Router(t, 2, true)
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "prior_payment_unresolved") {
 		t.Fatalf("previous payment unresolved: %d %s", rr.Code, rr.Body.String())
 	}

@@ -225,3 +225,17 @@ func doTransferJSONRequestKeyed(t *testing.T, r http.Handler, method, path strin
 	r.ServeHTTP(rr, req.WithContext(svcmiddleware.WithTenant(req.Context(), "tenant-abc")))
 	return rr
 }
+
+// Q3: the release is by someone other than the maker, approver and authorizer; refused before anything is sent.
+func TestR3Q3_TheExecutorIsIndependent(t *testing.T) {
+	for _, who := range []string{"maker-1", "checker-1", "authorizer-1"} {
+		s := newMockStore()
+		tr15Approved(s, time.Now().UTC().Format(time.DateOnly), "fund payroll")
+		s.transfers["t1"].AuthorizerPrincipalID = "authorizer-1"
+		clients := &capturingTransferClients{}
+		rr := doTransferJSONRequest(t, newTransferRouter(s, &mockAuthz{allowed: true}, clients), http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, who)
+		if rr.Code != http.StatusForbidden || r3q1Code(rr.Body.String()) != "executor_not_independent" || clients.lastFingerprint != "" || len(s.liquidityChecks) != 0 {
+			t.Fatalf("%s: %d %s", who, rr.Code, rr.Body.String())
+		}
+	}
+}

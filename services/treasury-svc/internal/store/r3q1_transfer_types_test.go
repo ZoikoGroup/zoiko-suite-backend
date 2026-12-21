@@ -307,3 +307,34 @@ func TestR3Q1_MigrationDownAndUp(t *testing.T) {
 	}
 	_ = pgx.ErrNoRows
 }
+
+// Q3: the store and the database refuse a release by the maker, approver or authorizer, and record the executor.
+func TestR3Q3_TheExecutorIsIndependentAndRecorded(t *testing.T) {
+	cleanTables(t)
+	tenantID := uuid.NewString()
+	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
+	src, tgt := seedTransferPair(t, ctx, tenantID)
+	tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep, ValueDate: tr15ValueDate, Purpose: tr15Purpose,
+		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "1", CurrencyCode: "USD", CorrelationID: "q3", MakerPrincipalID: "maker-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, who := range []string{"maker-1", "checker-1"} {
+		if _, err := testStore.MarkTransferSubmitted(ctx, tenantID, tr.TransferID, "att", who); !errors.Is(err, domain.ErrExecutorNotIndependent) {
+			t.Fatalf("%s: %v", who, err)
+		}
+	}
+	if _, err := testPool.Exec(context.Background(), `UPDATE treasury_transfers SET status = 'SUBMITTED', payment_attempt_id = 'a', submitted_by_principal_id = 'checker-1' WHERE transfer_id = $1`, tr.TransferID); err == nil || !strings.Contains(err.Error(), "executor is not its maker") {
+		t.Fatalf("raw release by the approver: %v", err)
+	}
+	if _, err := testPool.Exec(context.Background(), `UPDATE treasury_transfers SET status = 'SUBMITTED', payment_attempt_id = 'a' WHERE transfer_id = $1`, tr.TransferID); err == nil || !strings.Contains(err.Error(), "named executor") {
+		t.Fatalf("raw release with no executor: %v", err)
+	}
+	got, err := testStore.MarkTransferSubmitted(ctx, tenantID, tr.TransferID, "att", "executor-1")
+	if err != nil || got.SubmittedByPrincipalID != "executor-1" {
+		t.Fatalf("release: %+v %v", got, err)
+	}
+}

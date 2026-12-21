@@ -32,7 +32,7 @@ func TestTR02_ExecuteRefusesATransferTheAccountCannotCover(t *testing.T) {
 			clients := &capturingTransferClients{}
 			r := newTransferRouter(s, &mockAuthz{allowed: true}, clients)
 
-			rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+			rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 			if rr.Code != http.StatusPreconditionFailed || !strings.Contains(rr.Body.String(), `"`+tc.code+`"`) {
 				t.Fatalf("execute: %d %s, want 412 %s", rr.Code, rr.Body.String(), tc.code)
 			}
@@ -57,7 +57,7 @@ func TestTR02_ExecuteChecksLiquidityOnlyBeforeThePaymentLeaves(t *testing.T) {
 	clients := &capturingTransferClients{}
 	r := newTransferRouter(s, &mockAuthz{allowed: true}, clients)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("execute: %d %s", rr.Code, rr.Body.String())
 	}
@@ -72,7 +72,7 @@ func TestTR02_ExecuteChecksLiquidityOnlyBeforeThePaymentLeaves(t *testing.T) {
 	// has already moved, so it is not asked.
 	s.liquidityErr = domain.ErrInsufficientLiquidity
 	s.liquidityChecks = nil
-	rr = doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr = doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("re-execute: %d %s", rr.Code, rr.Body.String())
 	}
