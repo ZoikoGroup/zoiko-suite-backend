@@ -161,6 +161,7 @@ func Load() (*Config, error) {
 		},
 		JurisdictionRulesURL:      env("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8082"),
 		AuthZServiceURL:           env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
+		FilingTrackerURL:          os.Getenv("FILING_TRACKER_URL"),
 		TenantRegistryURL:         os.Getenv("TENANT_REGISTRY_URL"),
 		EvidenceRequirementsURL:   os.Getenv("EVIDENCE_REQUIREMENTS_URL"),
 		PolicyServiceURL:          os.Getenv("POLICY_SERVICE_URL"),
