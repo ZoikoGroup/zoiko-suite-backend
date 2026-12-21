@@ -446,10 +446,11 @@ var (
 	// same freshness rule BNK-08 applies to cash positions, so it cannot
 	// stand as the account's cash now.
 	ErrCashSourceStale = errorString("action blocked: the source account's latest bank balance is older than the freshness threshold")
-	// TR-05: BNK-07 reports a settled treasury transfer as returned,
-	// rejected or cancelled. A COMPLETED transfer cannot change, and the
-	// reversal (§8 "return/reversal business event and accounting
-	// correction") is not built (A23), so the report is held for repair.
+	// TR-05: BNK-07 reports a settled treasury transfer as rejected or
+	// cancelled, or another payment than the one that settled it as
+	// returned. A COMPLETED transfer cannot change, and such a report
+	// contradicts its settlement, so it is held for repair. The return of
+	// the settling payment is a linked return aggregate (TR-05e).
 	ErrSettledTransferReversed = errorString("bank reports a completed treasury transfer as reversed; it needs a governed reversal")
 
 	// ErrTransferAwaitingSettlement: T8 containment (ZS-FIN-CTO-002). A

@@ -183,7 +183,7 @@ func (c *PaymentStatusConsumer) Handle(ctx context.Context, raw []byte) error {
 			if decodeErr != nil {
 				return "", inbox.Poison(fmt.Errorf("undecodable payload: %w", decodeErr))
 			}
-			return c.apply(hctx, tx, msg.TenantID, state)
+			return c.apply(hctx, tx, msg, state)
 		})
 		switch {
 		case err == nil:
@@ -212,7 +212,8 @@ func (c *PaymentStatusConsumer) Handle(ctx context.Context, raw []byte) error {
 // it to the store. A report treasury cannot act on safely — another
 // tenant's, an unknown transfer, a settled transfer reversed, a payment on
 // a transfer not recorded as sent — is quarantined with its evidence.
-func (c *PaymentStatusConsumer) apply(ctx context.Context, tx pgx.Tx, envelopeTenant string, st paymentExecutionState) (string, error) {
+func (c *PaymentStatusConsumer) apply(ctx context.Context, tx pgx.Tx, msg inbox.Message, st paymentExecutionState) (string, error) {
+	envelopeTenant := msg.TenantID
 	if st.TenantID == nil || *st.TenantID != envelopeTenant {
 		return "", inbox.Poison(fmt.Errorf("payment %s: payload tenant is not the event's tenant %q", st.PaymentID, envelopeTenant))
 	}
@@ -229,7 +230,7 @@ func (c *PaymentStatusConsumer) apply(ctx context.Context, tx pgx.Tx, envelopeTe
 	}
 	ref, err := c.writer.ApplyPaymentFinalityInTx(ctx, tx, envelopeTenant, domain.PaymentFinality{
 		TransferID: transferID, Generation: generation, PaymentID: st.PaymentID, Status: st.Status, HasOpenConflict: st.HasOpenConflict,
-		FinalitySource: st.FinalitySource, ObservedAt: st.UpdatedAt,
+		FinalitySource: st.FinalitySource, ObservedAt: st.UpdatedAt, SourceEventID: msg.EventID, SourcePayloadHash: msg.PayloadHash,
 	})
 	switch {
 	case errors.Is(err, domain.ErrTransferNotFound),

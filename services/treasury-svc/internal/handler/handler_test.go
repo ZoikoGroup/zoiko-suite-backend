@@ -43,6 +43,8 @@ type mockStore struct {
 
 	pop popStub // control-population stub state (control_population_test.go)
 
+	ret returnStub // TR-05e: transfer-return stub state (tr05e_transfer_return_test.go)
+
 	// TR-02: what the store decides about a transfer's liquidity, and the
 	// transfers it was asked about.
 	liquidityErr    error

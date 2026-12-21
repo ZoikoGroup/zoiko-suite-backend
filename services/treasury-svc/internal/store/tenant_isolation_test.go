@@ -125,6 +125,7 @@ func TestMain(m *testing.M) {
 		"000028_transfer_three_distinct_people.up.sql",
 		"000029_cash_position_stale_timers.up.sql",
 		"000030_cash_position_translation.up.sql",
+		"000031_transfer_returns.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
@@ -177,6 +178,9 @@ func cleanTables(t *testing.T) {
 		"DELETE FROM bank_account_restriction_requests",
 		"ALTER TABLE cash_position_stale_timers DISABLE TRIGGER trg_guard_cash_position_stale_timer",
 		"DELETE FROM cash_position_stale_timers",
+		"ALTER TABLE treasury_transfer_returns DISABLE TRIGGER trg_guard_treasury_transfer_return",
+		"DELETE FROM treasury_transfer_returns",
+		"ALTER TABLE treasury_transfer_returns ENABLE TRIGGER trg_guard_treasury_transfer_return",
 		"ALTER TABLE cash_position_stale_timers ENABLE TRIGGER trg_guard_cash_position_stale_timer",
 		"ALTER TABLE bank_account_restriction_requests ENABLE TRIGGER trg_guard_bank_account_restriction_request",
 		"DELETE FROM treasury_transfers; DELETE FROM cash_balances; DELETE FROM bank_account_identifier_tokens; DELETE FROM bank_account_ownership_evidence; DELETE FROM bank_account_history; DELETE FROM cash_position_snapshots; DELETE FROM fx_exposure_snapshots; DELETE FROM bank_accounts; DELETE FROM liquidity_thresholds;",

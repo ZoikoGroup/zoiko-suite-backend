@@ -944,7 +944,10 @@ func (s *PgStore) ApplyPaymentFinalityInTx(ctx context.Context, tx pgx.Tx, tenan
 			}
 			return "returned", nil
 		case t.Status == domain.TransferCompleted:
-			return "", fmt.Errorf("%w: transfer %s, BNK-07 payment %s is %s", domain.ErrSettledTransferReversed, t.TransferID, f.PaymentID, f.Status)
+			// TR-05e (T10): the transfer stays COMPLETED; a return of its settling payment is a linked return
+			// aggregate. A rejection, a cancellation or another payment's return contradicts the settlement and is
+			// refused (quarantined).
+			return s.reportTransferReturnInTx(ctx, tx, &t, gen, f)
 		case t.Status == domain.TransferReturned && t.ReturnSource != domain.ReturnSourceBank:
 			// TR-06: the bank confirms an operator's return, so the
 			// payment is resolved and a resubmission need not wait.

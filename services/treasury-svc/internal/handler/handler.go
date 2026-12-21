@@ -46,6 +46,11 @@ type Store interface {
 	SubmitTransferForApproval(ctx context.Context, p domain.SubmitTransferForApprovalParams) (*domain.TreasuryTransfer, error)
 	CancelBeforeSubmission(ctx context.Context, p domain.CancelBeforeSubmissionParams) (*domain.TreasuryTransfer, error)
 	MarkTransferReturned(ctx context.Context, p domain.MarkTransferReturnedParams) (*domain.TreasuryTransfer, error)
+	// TR-05e (T10): a COMPLETED transfer's linked returns.
+	ListTransferReturns(ctx context.Context, tenantID, transferID string) (*domain.TransferReturns, error)
+	RecordReturnEvidence(ctx context.Context, p domain.RecordReturnEvidenceParams) (*domain.TransferReturn, error)
+	VerifyTransferReturn(ctx context.Context, p domain.VerifyReturnParams) (*domain.TransferReturn, error)
+	DisputeTransferReturn(ctx context.Context, p domain.DisputeReturnParams) (*domain.TransferReturn, error)
 	ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveTreasuryTransferParams) (*domain.TreasuryTransfer, error)
 	CheckTransferLiquidity(ctx context.Context, tenantID, transferID string) error
 	// VerifyTransferSubject (TR-15) reports domain.ErrTransferHashMismatch
@@ -256,6 +261,11 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/transfers/{transferID}/cancel", h.CancelBeforeSubmission)
 		r.Post("/transfers/{transferID}/mark-returned", h.MarkTransferReturned)
 		r.Post("/transfers/{transferID}/resolve", h.ResolveTreasuryTransfer)
+		// TR-05e (T10): a COMPLETED transfer's linked returns.
+		r.Get("/transfers/{transferID}/returns", h.ListTransferReturns)
+		r.Post("/transfers/{transferID}/returns/{returnID}/evidence", h.RecordTransferReturnEvidence)
+		r.Post("/transfers/{transferID}/returns/{returnID}/verify", h.VerifyTransferReturn)
+		r.Post("/transfers/{transferID}/returns/{returnID}/dispute", h.DisputeTransferReturn)
 		// Wave 11b — the live fingerprint payment-initiation-adapter-svc
 		// re-fetches to verify a BNK-09-originated PrepareAttempt, same
 		// idiom as payment-authorization-svc's own GET /authorizations/{id}.

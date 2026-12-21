@@ -228,18 +228,19 @@ func TestTR05_AnOpenConflictDecidesNothing(t *testing.T) {
 }
 
 // Reports treasury must not act on are quarantined, with the transfer
-// untouched: a settled transfer reversed (no governed reversal exists,
-// A23), another tenant's payload, an unknown transfer, a payment on a
-// transfer not recorded as sent. Another domain's payment is ignored.
+// untouched: a settled transfer rejected (a contradiction; its return is
+// a linked return, TR-05e), another tenant's payload, an unknown transfer,
+// a payment on a transfer not recorded as sent. Another domain's payment
+// is ignored.
 func TestTR05_UnsafeReportsAreQuarantined(t *testing.T) {
 	x := newTR05(t)
 
 	settled := x.submitted(false)
 	x.report(uuid.NewString(), settled.TransferID, "SETTLED", false)
 	ev := uuid.NewString()
-	x.report(ev, settled.TransferID, "RETURNED", false)
+	x.report(ev, settled.TransferID, "REJECTED", false)
 	if st := x.inboxState(x.tenantID, ev); st != string(inbox.StateQuarantine) {
-		t.Fatalf("a completed transfer reported returned: inbox %q, want quarantine", st)
+		t.Fatalf("a completed transfer reported rejected: inbox %q, want quarantine", st)
 	}
 	if got := x.get(settled.TransferID); got.Status != domain.TransferCompleted {
 		t.Fatalf("completed transfer changed to %s", got.Status)

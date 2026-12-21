@@ -1,0 +1,70 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.transfer-return.evidence-recorded (treasury-svc, schema 1.0.0). Declared contract (TR-05e, ZS-FIN-CTO-002 T10): A person recorded (or, before verification, replaced) the evidence of a transfer return. It changes nothing until someone else verifies it.",
+  "properties": {
+    "currency_code": {
+      "type": "string",
+      "description": "The transfer's currency (ISO 4217)."
+    },
+    "evidence_recorded_by": {
+      "type": "string",
+      "description": "Who recorded the evidence."
+    },
+    "evidence_ref": {
+      "type": "string",
+      "description": "The statement line, advice or message the amount comes from."
+    },
+    "evidence_version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Which recording of the evidence this is; a verifier verifies one recording."
+    },
+    "reason": {
+      "type": "string",
+      "description": "Why the funds came back."
+    },
+    "return_id": {
+      "type": "string",
+      "description": "The return aggregate's id."
+    },
+    "returned_amount": {
+      "type": "string",
+      "description": "The returned amount, in the transfer's currency. An exact decimal string."
+    },
+    "status": {
+      "type": "string",
+      "description": "The return's state.",
+      "enum": [
+        "REPORTED",
+        "VERIFIED",
+        "CORRECTION_PENDING",
+        "RECONCILED",
+        "DISPUTED"
+      ]
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "transfer_id": {
+      "type": "string",
+      "description": "The COMPLETED transfer it returns; the transfer itself never changes."
+    },
+    "value_date": {
+      "type": "string",
+      "description": "YYYY-MM-DD: the bank's value date of the returned funds."
+    }
+  },
+  "required": [
+    "currency_code",
+    "evidence_recorded_by",
+    "evidence_ref",
+    "evidence_version",
+    "reason",
+    "return_id",
+    "returned_amount",
+    "status",
+    "tenant_id",
+    "transfer_id",
+    "value_date"
+  ],
+  "type": "object"
+}

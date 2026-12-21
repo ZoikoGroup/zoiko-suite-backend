@@ -137,6 +137,7 @@ listed below; **Missing** = no route.
 | GetAvailableActions | `GET /transfers/{id}/available-actions` | Done after A22 |
 | ListTransfers | `GET /transfers` | Done after A22 |
 | (operator) | `POST /transfers/{id}/mark-returned` | Manual, and from BNK-07 reports (B20) |
+| (returns) | `GET /transfers/{id}/returns`, `POST /transfers/{id}/returns/{returnId}/evidence\|verify\|dispute` | Done (B42): a completed transfer's linked returns |
 
 ### BNK-10 — FX Exposure
 
@@ -511,6 +512,11 @@ trigger.
   dates per leg and the receiving entity's side (TR-05c), the correction of a
   posted transfer that is returned (T9, TR-05d) and the return record after
   completion (T10, TR-05e).
+
+  *Return after completion built (TR-05e, 2026-12-21, B42):* BNK-07's return of
+  a completed transfer's settling payment is a linked return record (reported,
+  evidenced, verified by a second person or disputed); the transfer stays
+  COMPLETED. The accounting correction is TR-05d.
 - **A24. A returned transfer that is resubmitted reuses its original payment
   attempt.**
   - `SubmitTreasuryPayment` always uses `IdempotencyKey = transferID`.
@@ -2205,6 +2211,52 @@ These BNK-10 rules are met and verified in the code:
   `internal/store/tr08_export_test.go`). Mutation checks: 48/48 caught (the first pass caught 47; the publish
   UPDATE's `NOT translation_partial` survived until the hook test above; a translation sentinel that no transaction
   could return was removed from `cashPositionStoreErr` instead of kept as dead code).
+- **B42. A completed transfer whose payment the bank returns keeps COMPLETED and gains a linked return record
+  (tracker TR-05e, A23; CTO directive ZS-FIN-CTO-002 T10).** T10: "Preserve COMPLETED as immutable original
+  lifecycle; create linked return aggregate with proposed states REPORTED, VERIFIED, CORRECTION_PENDING, RECONCILED
+  or DISPUTED. Model child amount/currency, event IDs, reason, evidenced dates and residual. Distinguish payment
+  finality from accounting/reconciliation status. Maintain original completion and net economic position as separate
+  fields. Quarantine contradictory events; retry correction commands, not bank payment." Until now such a report was
+  quarantined and nothing was recorded.
+  1. **Reported.** BNK-07 RETURNED for the payment that settled a COMPLETED transfer (same payment id and generation)
+     records a return REPORTED, linked to the transfer, the payment, the BNK-07 event id and payload hash, and BNK-07's
+     time; `transfer-return.reported` is emitted. One return per payment: a second report finds it. The transfer is not
+     touched. BNK-07 carries no amount, value date or reason, so none is invented.
+  2. **Contradictions stay quarantined,** refused at once (poison, not retried): REJECTED or CANCELLED after
+     settlement, another payment's return, a return with no time or event id, and a legacy completion with no recorded
+     settling payment. An open BNK-07 conflict decides nothing, as before.
+  3. **Evidence and verification.** `POST /transfers/{id}/returns/{returnId}/evidence` records the returned amount (in
+     the transfer's currency, within its minor units; an FX difference is T9's), the bank's value date (from the
+     settlement's UTC day to today), a reference and a reason; re-recording before verification raises
+     `evidence_version`. `.../verify` names the version reviewed and must be someone other than its recorder; it
+     records the residual (the transfer amount less every verified return), refused if negative. `.../dispute` (with a
+     reason) takes a REPORTED or VERIFIED return out of the count. All three need `TREASURY_TRANSFER_RESOLVE`.
+  4. **Positions kept apart.** `GET /transfers/{id}/returns` (positions view permission) shows the original completion
+     (status, amount, settlement payment, settled time) unchanged, and separately the verified returned amount, the net
+     economic amount and the count of unverified returns. Unverified evidence is listed, never deducted.
+  5. **Database rules** (migration `000031`): rows never deleted; the BNK-07 report never changes; a return is created
+     only REPORTED, for a COMPLETED transfer's settling payment, in its tenant and paying entity; transitions REPORTED →
+     VERIFIED/DISPUTED, VERIFIED → CORRECTION_PENDING/RECONCILED/DISPUTED, CORRECTION_PENDING → RECONCILED; evidence
+     whole, in the transfer's currency, changed only while REPORTED by raising its version; verification once, by
+     someone else, with the residual derived under a lock on the transfer and never negative; DISPUTED and RECONCILED
+     final; RLS forced. Down is refused once a return is recorded.
+  **Not in this row:** the accounting correction (CORRECTION_PENDING, RECONCILED) is TR-05d (T9). A transfer has one
+  settling payment, so at most one return today; the sum over verified returns already allows several. A disputed
+  return cannot be reopened (a new BNK-07 report of the same payment finds it). Returns of transfers still in progress
+  keep the existing path (RETURNED status, A23).
+  **Frontend:** on a completed transfer, a returns panel: each return's state, BNK-07 report, evidence form (amount,
+  currency, value date, reference, reason), verify (shows the evidence version, refused for its recorder) and dispute;
+  show original completion and net economic amount side by side, unverified returns flagged.
+  Tests: `internal/domain/tr05e_transfer_return_test.go` (states, net position, evidence checks at the UTC day
+  boundaries), `internal/handler/tr05e_transfer_return_test.go` (routes, permissions, body checks, currency
+  precision, every refusal mapped), `internal/store/tr05e_transfer_return_test.go` (the consumer path, redelivery,
+  late settlement, contradictions poisoned at once, two people and evidence versions, residual limits, dispute,
+  concurrent verifiers, tenant isolation as the application role, every database rule by raw SQL with valid
+  controls, down refused then down/up). Mutation checks: 47 of 49 caught; the first pass left eight
+  survivors (another payment's return, a return without a time, the evidence-state message, the settlement's UTC day,
+  a row inserted in another entity or already verified), each closed by the tests above. Two are equivalent and
+  recorded: the sum over other verified returns (one return per transfer today) and the list query's explicit tenant
+  filter (the transfer is read tenant-filtered first; the filter stays as doctrine).
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

@@ -1,0 +1,50 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.transfer-return.disputed (treasury-svc, schema 1.0.0). Declared contract (TR-05e, ZS-FIN-CTO-002 T10): A transfer return's report or evidence is contested. A disputed return no longer counts against the transfer.",
+  "properties": {
+    "dispute_reason": {
+      "type": "string"
+    },
+    "disputed_by": {
+      "type": "string"
+    },
+    "previous_status": {
+      "type": "string",
+      "enum": [
+        "REPORTED",
+        "VERIFIED"
+      ]
+    },
+    "return_id": {
+      "type": "string",
+      "description": "The return aggregate's id."
+    },
+    "status": {
+      "type": "string",
+      "description": "The return's state.",
+      "enum": [
+        "REPORTED",
+        "VERIFIED",
+        "CORRECTION_PENDING",
+        "RECONCILED",
+        "DISPUTED"
+      ]
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "transfer_id": {
+      "type": "string",
+      "description": "The COMPLETED transfer it returns; the transfer itself never changes."
+    }
+  },
+  "required": [
+    "dispute_reason",
+    "disputed_by",
+    "previous_status",
+    "return_id",
+    "status",
+    "tenant_id",
+    "transfer_id"
+  ],
+  "type": "object"
+}

@@ -202,6 +202,10 @@ type PaymentFinality struct {
 	HasOpenConflict bool
 	FinalitySource  string
 	ObservedAt      time.Time // BNK-07's UpdatedAt for the state
+	// SourceEventID and SourcePayloadHash identify the BNK-07 event that carried the report (TR-05e: a return is
+	// linked to the event that reported it).
+	SourceEventID     string
+	SourcePayloadHash string
 }
 
 // Who recorded a transfer's return (TR-06).

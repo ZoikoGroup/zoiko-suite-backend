@@ -357,7 +357,11 @@ correction. (b) A separate return record linked to the completed transfer, leavi
 
 **Engineering proposal.** (b): history is not rewritten, and the return gets its own evidence and correction.
 
-Decision: ____________  Decided by: ____________  Date: ______
+Decision: answered by CTO directive ZS-FIN-CTO-002 T10 (2026-12-19, option B for Treasury, Accounting and Banking to
+ratify): COMPLETED stays; a linked return aggregate (REPORTED, VERIFIED, CORRECTION_PENDING, RECONCILED, DISPUTED) with
+its own amount, currency, event ids, reason, evidenced dates and residual; original completion and net economic position
+kept apart; contradictory events quarantined. Built as TR-05e (treasury B42, 2026-12-21); the correction states are
+TR-05d's (T9).
 
 ---
 
