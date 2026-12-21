@@ -1,10 +1,13 @@
 # Decisions requested from the CTO (round 3)
 
-Date: 2026-12-21. From: Phase 3 financial engineering (treasury). For: Global CTO.
+Date: 2026-12-21 (Q13–Q19, earlier open decisions, added the same day). From: Phase 3 financial engineering
+(treasury, payments, financial close, general ledger, bank reconciliation). For: Global CTO.
 
 Follows ZS-FIN-CTO-002 v1.2 (round 2, `ZoikoSuite Financial Engineering Round 2 CTO Decision Directive.docx`, this
 folder). That directive set the rules for transfer types, cut-off and fees (T13a–d) and for correcting a returned
-transfer (T9). Building them showed choices the directive does not make. This document asks only those. Each item can be
+transfer (T9). Building them showed choices the directive does not make: Q1–Q12. Q13–Q19 are earlier decisions that are
+still open: two round-2 items the directive did not answer (S1, S2), three tracker rows blocked on owners since before
+round 2, interim choices recent rows made that need ratifying, and owner sign-offs on built bank-reconciliation work. Each item can be
 decided from this document alone; background is in `docs/architecture/phase3-financial-engine-tracker.md` (rows TR-15b,
 TR-05d) and `docs/architecture/treasury-open-decisions.md` (T9, T13).
 
@@ -30,6 +33,13 @@ stays; it is always the refusing or restricting one.
 | Q10 | How intercompany-accounting-svc corrects a paired entry | A correction entry linked to the original; intercompany owner builds | Intercompany, Accounting | TR-05d |
 | Q11 | Which period a correction posts to when the original period is closed | The return's value-date period if open, else the current open period, referencing the original | Controller, Accounting | TR-05d |
 | Q12 | The service identity treasury posts corrections (and settlement journals) with | A workload identity granted GL posting and intercompany entry only for treasury sources | Security, Accounting | TR-05d, TR-05b |
+| Q13 | (round 2 S1, unanswered) How a schedule is re-spread after some periods are recognized | Remaining balance over the remaining periods; residual to the last | Accounting, Controller | PC-06a |
+| Q14 | (round 2 S2, unanswered) Which schedule amendments need a second approver | Every one, until Finance Controls publishes entity thresholds | Finance Controls, Controller | PC-06a |
+| Q15 | Must an EXCEPTION control run be reperformed before it is certified | Yes, from a cut-over date; explained timing items move into the reperformance | Accounting, Finance Controls | PC-04a |
+| Q16 | May a journal post to an account code the chart of accounts has never registered | No: block, after measuring real usage and registering the close configuration's codes | Accounting, GL owner, Controller | PC-13 |
+| Q17 | Which bank or PSP is connected first, and under what contract | One provider in sandbox end to end before any production claim | Treasury, Banking, Security | PY-05, PY-04, PY-02 |
+| Q18 | Ratify interim choices made in TR-08, TR-16b and TR-05e | Ratify as built | Controller, Treasury, Accounting | Production enablement of those rows |
+| Q19 | Owner sign-off of built bank-reconciliation controls (BR-17f, h, j) and two open points | Sign as built; set a reconciliation cadence; refuse partial clearance for now | Accounting, Finance Controls, financial-close owner | BR-17f, BR-17h, BR-17j |
 
 ---
 
@@ -205,5 +215,149 @@ principal who pressed Execute. An automatic correction (and the automatic settle
 **Recommendation.** A workload identity for treasury-svc, granted by access-control only GL posting and intercompany
 entry creation for treasury sources, with every request carrying the return id and the verifier as the accountable
 person.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+---
+
+# Earlier decisions still open
+
+## Q13. How a schedule is re-spread after some periods are recognized (round 2 S1; tracker PC-06a)
+
+**Deciders:** Accounting, Controller. Asked in round 2 as S1; ZS-FIN-CTO-002 does not answer it.
+
+**Situation.** An accrual or prepayment schedule amended after some months were recognized used to be recomputed from
+the new totals, ignoring what was already recognized, so it never reached its new total. PC-06 now refuses any
+amendment once a month is recognized (409 `schedule_has_recognized_periods`): safe, but a real change of estimate
+halfway through cannot be entered; the user must cancel and re-create the schedule, losing the link.
+
+**Example.** 1,200 over 12 months, 3 months recognized at 100 (300). The estimate rises to 2,400 over the same months.
+
+| Option | The remaining 9 months | Consequence |
+|---|---|---|
+| **a. Remaining balance, prospective** (recommended) | (2,400 − 300) / 9 = 233.33; the last month takes the rounding residual (233.36) | Past months untouched; the change of estimate is spread forward (IAS 8 change in estimate) |
+| b. Catch-up in the month of change | Month 4: 200 + 300 catch-up = 500; months 5–12: 200 | One large month; needs a catch-up line and its explanation |
+| c. Keep refusing | None | Users cancel and re-create schedules |
+
+**Until decided.** Amending a schedule with a recognized month is refused.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+## Q14. Which schedule amendments need a second approver (round 2 S2; tracker PC-06a)
+
+**Deciders:** Finance Controls, Controller. Asked in round 2 as S2; not answered.
+
+**Situation.** The spec asks for independent approval of *material* manual schedule changes; no materiality threshold
+exists, so every amendment needs a second approver.
+
+| Option | Consequence |
+|---|---|
+| **a. Every amendment** (recommended until a threshold exists) | Today's behaviour; a 15.00 correction needs a second person like a 10,000 change |
+| b. A per-entity threshold (amount and/or percentage), as approved versioned policy data read by the server | Less work; needs Finance Controls to publish thresholds |
+| c. A risk matrix by schedule type and amount | Needs the R2R §29 matrix first |
+
+**Until decided.** Every amendment needs an approver other than the requester.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+## Q15. Must an EXCEPTION control run be reperformed before certification (tracker PC-04a)
+
+**Deciders:** Accounting, Finance Controls.
+
+**Situation.** ACC-06's state model routes Exception → Reperformed → Certified. Since 2026-11-05 a run that ended in
+EXCEPTION, once its differences are explained and the exception RESOLVED (for example timing items), can be certified
+without being reperformed. PC-04 built reperformance (a broken control is reperformed from its frozen evidence, not
+re-run).
+
+**Example.** A bank-to-GL control finds a 4,000 difference: a payment booked on the 31st and cleared by the bank on the
+1st. The preparer explains it as timing; today the run is certified with that explanation.
+
+| Option | Consequence |
+|---|---|
+| a. Keep allowing certification of a resolved EXCEPTION run | Faster close; the explanation is the evidence; deviates from the spec's state model |
+| **b. Require reperformance** (recommended, from a cut-over date) | `CertifyControlRun` refuses an EXCEPTION run; the explanation becomes the reperformance's evidence; runs certified before the cut-over stay as they are |
+
+**Until decided.** Allowed (a), recorded as financial-close A1.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+## Q16. Posting to an account code the chart has never registered (tracker PC-13; general-ledger A9)
+
+**Deciders:** Accounting, general-ledger owner, Controller.
+
+**Situation.** The failure rules say an inactive or non-posting account blocks posting, but ACC-04 lets a code the chart
+of accounts has never seen post (a bootstrap allowance). Posting events (`/v1/postings/events`, used by nine services)
+are safe: they resolve accounts through mappings, which already refuse unregistered accounts. The exposure is the raw
+`account_code` path of `CreateJournal`, whose one real caller is financial-close-svc (accrual, prepayment,
+FX-revaluation and allocation entries configured with literal account codes). Since 2026-11-07 such postings are
+observable (`registered=false` in eligibility answers), not blocked.
+
+| Option | Consequence |
+|---|---|
+| a. Keep allowing; observe | No change; a mistyped code creates a balance on an account no report knows |
+| **b. Block, after a cut-over** (recommended) | Measure usage from the observable signal, register every code financial-close configurations use in each tenant's chart, then refuse unregistered codes (`account_not_registered`) |
+| c. Block now | Any close configuration with an unregistered code stops posting immediately |
+
+**Until decided.** Allowed and observable.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+## Q17. The first bank or payment provider, and its contract (tracker PY-05; blocks PY-04 and PY-02)
+
+**Deciders:** Treasury, Banking, Security.
+
+**Situation.** There is no real bank or PSP integration. The payment adapter's default is a stub that never calls
+anything external, and no deployment enables provider adapters. The chain from AP payment runs and treasury transfers
+through BNK-06 (initiation) and BNK-07 (status) has only run against the stub. Consequences: status polling is
+caller-attested, not a provider query (PY-04); a retry from an unknown outcome resends without asking the provider
+(PY-02); manual finality accepts an assertion rather than provider evidence.
+
+**Questions.** 1. Which provider (bank API, SWIFT gateway or PSP) and which rail first? 2. Who signs its contract and
+certifies its sandbox? 3. Which security model (mTLS, signed callbacks, key custody)?
+
+**Recommendation.** Choose one provider and rail; connect it in sandbox end to end (prepare, submit, ambiguous timeout,
+callback, poll, settle, return) before any production claim; then build PY-04 (authenticated provider poll with durable
+state) and close PY-02's resend-without-query.
+
+**Until decided.** Stub only; nothing is claimed as production payment execution.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+## Q18. Ratify interim choices made in recent rows
+
+**Deciders:** Controller, Treasury, Accounting. Each was built to the directive's words where they were clear, and the
+safer reading where they were not; each is recorded in treasury SPEC_DEVIATIONS and reversible.
+
+| Row | Interim choice | Alternative |
+|---|---|---|
+| TR-08 (B41) | Rounding half away from zero (T11: "Controller ratifies") | Half-even |
+| TR-08 | A rate older than the freshness window (`FX_RATE_MAX_AGE_DAYS`) is excluded and listed, not shown as "indicative" (T11 permits indicative) | Show an indicative figure, labelled, never publishable |
+| TR-08 | A REF-03 outage makes the position partial (shown, not publishable) rather than refusing the calculation | Refuse with 503 |
+| TR-08 | With `FX_RATE_SOURCE_MODE` off, a multi-currency entity's position is partial and cannot be published | Allow publishing the reporting-currency part |
+| TR-16b (B40) | A cross-entity journal's posting date is the UTC date BNK-07 reported settlement, until TR-05c brings the bank's value date | Wait for TR-05c |
+| TR-05e (B42) | A disputed return is final; a new BNK-07 report of the same payment finds it rather than reopening it | A reopen command with its own approval |
+| TR-05e | Evidence may be re-recorded before verification (each recording versioned); the verifier names the version | Evidence fixed at first recording |
+
+**Recommendation.** Ratify as built.
+
+Decision: ____________  Decided by: ____________  Date: ______
+
+## Q19. Sign-off of built bank-reconciliation controls, and two open points (tracker BR-17f, BR-17h, BR-17j)
+
+**Deciders:** Accounting, Finance Controls, financial-close owner.
+
+**Situation.** Built to the earlier bank-reconciliation CTO directive, each behind a default-off flag, waiting for the
+owners to record the decision before production enablement:
+- **BR-17f** item clearing rules (D2): strictly-later clearing, certified origins only, no post-certification approval,
+  no double counting; predecessor-chain completeness check (`BANKREC_REQUIRE_PREDECESSOR_CHAIN`).
+- **BR-17h** governed supersession of a certified reconciliation (D3): request, independent approval, execution,
+  successor certification under a fresh period grant; roles for the period authority still to be named.
+- **BR-17j** certification authority evidence: the authorization decision recorded with each certificate.
+
+**Open points.** 1. The reconciliation cadence: without it, a day with no statement and no run is invisible to the
+predecessor-chain check. Recommendation: daily per active account, with "no statement received" recorded as its own
+state. 2. Partial clearance of a reconciling item. Recommendation: refuse until Accounting defines it.
+
+**Recommendation.** Sign as built; adopt the cadence; refuse partial clearance for now; name the period-authority roles.
 
 Decision: ____________  Decided by: ____________  Date: ______

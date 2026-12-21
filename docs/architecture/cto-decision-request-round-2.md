@@ -5,7 +5,8 @@ Date: 2026-12-18; D1 to D4 added and every item expanded 2026-12-19; S1 and S2 a
 **Answered (2026-12-19):** R1 to D4 by the CTO directive ZS-FIN-CTO-002 v1.2
 (`ZoikoSuite Financial Engineering Round 2 CTO Decision Directive.docx`, this folder), as
 technical recommendations for the named owners to ratify; non-production engineering may
-proceed. S1 and S2 were added after it and are still open. Work started: T8 containment
+proceed. S1 and S2 were added after it and are still open; they are asked again as Q13 and Q14 in
+`cto-decision-request-round-3.md` (2026-12-21). Work started: T8 containment
 (tracker TR-05a).
 From: Phase 3 financial engineering (treasury, payments, financial close). For: Global CTO.
 
