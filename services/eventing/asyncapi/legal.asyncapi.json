@@ -176,6 +176,34 @@
         }
       }
     },
+    "contract-execution-evidence": {
+      "address": "zoikosuite.legal.contract-execution-evidence.v1",
+      "messages": {
+        "accepted": {
+          "$ref": "#/components/messages/contract-execution-evidence.accepted"
+        },
+        "rejected": {
+          "$ref": "#/components/messages/contract-execution-evidence.rejected"
+        },
+        "submitted": {
+          "$ref": "#/components/messages/contract-execution-evidence.submitted"
+        }
+      }
+    },
+    "contract-execution-policy": {
+      "address": "zoikosuite.legal.contract-execution-policy.v1",
+      "messages": {
+        "approved": {
+          "$ref": "#/components/messages/contract-execution-policy.approved"
+        },
+        "drafted": {
+          "$ref": "#/components/messages/contract-execution-policy.drafted"
+        },
+        "retired": {
+          "$ref": "#/components/messages/contract-execution-policy.retired"
+        }
+      }
+    },
     "contract-variation": {
       "address": "zoikosuite.legal.contract-variation.v1",
       "messages": {
@@ -251,6 +279,12 @@
         "archived": {
           "$ref": "#/components/messages/corporate-resolution.archived"
         },
+        "ballot-recorded": {
+          "$ref": "#/components/messages/corporate-resolution.ballot-recorded"
+        },
+        "certified": {
+          "$ref": "#/components/messages/corporate-resolution.certified"
+        },
         "conflict-declared": {
           "$ref": "#/components/messages/corporate-resolution.conflict-declared"
         },
@@ -260,8 +294,20 @@
         "created": {
           "$ref": "#/components/messages/corporate-resolution.created"
         },
+        "entitlement-conflict-declared": {
+          "$ref": "#/components/messages/corporate-resolution.entitlement-conflict-declared"
+        },
+        "entitlement-snapshot-created": {
+          "$ref": "#/components/messages/corporate-resolution.entitlement-snapshot-created"
+        },
         "executed": {
           "$ref": "#/components/messages/corporate-resolution.executed"
+        },
+        "external-adoption-recorded": {
+          "$ref": "#/components/messages/corporate-resolution.external-adoption-recorded"
+        },
+        "external-adoption-verified": {
+          "$ref": "#/components/messages/corporate-resolution.external-adoption-verified"
         },
         "failed": {
           "$ref": "#/components/messages/corporate-resolution.failed"
@@ -271,6 +317,12 @@
         },
         "proposed": {
           "$ref": "#/components/messages/corporate-resolution.proposed"
+        },
+        "proxy-recorded": {
+          "$ref": "#/components/messages/corporate-resolution.proxy-recorded"
+        },
+        "proxy-verified": {
+          "$ref": "#/components/messages/corporate-resolution.proxy-verified"
         },
         "quorum-satisfied": {
           "$ref": "#/components/messages/corporate-resolution.quorum-satisfied"
@@ -289,6 +341,9 @@
         },
         "voting-opened": {
           "$ref": "#/components/messages/corporate-resolution.voting-opened"
+        },
+        "voting-restarted": {
+          "$ref": "#/components/messages/corporate-resolution.voting-restarted"
         }
       }
     },
@@ -323,6 +378,20 @@
         },
         "submitted": {
           "$ref": "#/components/messages/filing.submitted"
+        }
+      }
+    },
+    "identity-binding": {
+      "address": "zoikosuite.legal.identity-binding.v1",
+      "messages": {
+        "recorded": {
+          "$ref": "#/components/messages/identity-binding.recorded"
+        },
+        "revoked": {
+          "$ref": "#/components/messages/identity-binding.revoked"
+        },
+        "verified": {
+          "$ref": "#/components/messages/identity-binding.verified"
         }
       }
     },
@@ -401,6 +470,18 @@
         "renewed": {
           "$ref": "#/components/messages/ip-registration.renewed"
         },
+        "review-completed": {
+          "$ref": "#/components/messages/ip-registration.review-completed"
+        },
+        "review-reminder-issued": {
+          "$ref": "#/components/messages/ip-registration.review-reminder-issued"
+        },
+        "review-risk-tier-set": {
+          "$ref": "#/components/messages/ip-registration.review-risk-tier-set"
+        },
+        "review-schedule-changed": {
+          "$ref": "#/components/messages/ip-registration.review-schedule-changed"
+        },
         "territory-added": {
           "$ref": "#/components/messages/ip-registration.territory-added"
         },
@@ -409,6 +490,20 @@
         },
         "territory-status-recorded": {
           "$ref": "#/components/messages/ip-registration.territory-status-recorded"
+        }
+      }
+    },
+    "ip-review-policy": {
+      "address": "zoikosuite.legal.ip-review-policy.v1",
+      "messages": {
+        "approved": {
+          "$ref": "#/components/messages/ip-review-policy.approved"
+        },
+        "drafted": {
+          "$ref": "#/components/messages/ip-review-policy.drafted"
+        },
+        "retired": {
+          "$ref": "#/components/messages/ip-review-policy.retired"
         }
       }
     },
@@ -447,6 +542,9 @@
         },
         "condition-met": {
           "$ref": "#/components/messages/license.condition-met"
+        },
+        "condition-waived": {
+          "$ref": "#/components/messages/license.condition-waived"
         },
         "evidence-linked": {
           "$ref": "#/components/messages/license.evidence-linked"
@@ -930,6 +1028,20 @@
           "$ref": "#/components/messages/template.draft-revised"
         }
       }
+    },
+    "voting-policy": {
+      "address": "zoikosuite.legal.voting-policy.v1",
+      "messages": {
+        "approved": {
+          "$ref": "#/components/messages/voting-policy.approved"
+        },
+        "created": {
+          "$ref": "#/components/messages/voting-policy.created"
+        },
+        "retired": {
+          "$ref": "#/components/messages/voting-policy.retired"
+        }
+      }
     }
   },
   "components": {
@@ -1292,6 +1404,78 @@
         "summary": "Contract Deviation: withdrawn.",
         "title": "contract-deviation withdrawn",
         "x-zoiko-event-type": "com.zoikosuite.legal.contract-deviation.withdrawn",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-execution-evidence.accepted": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-execution-evidence.accepted",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Execution Evidence: accepted.",
+        "title": "contract-execution-evidence accepted",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-execution-evidence.accepted",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-execution-evidence.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-execution-evidence.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Execution Evidence: rejected.",
+        "title": "contract-execution-evidence rejected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-execution-evidence.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-execution-evidence.submitted": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-execution-evidence.submitted",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Execution Evidence: submitted.",
+        "title": "contract-execution-evidence submitted",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-execution-evidence.submitted",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-execution-policy.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-execution-policy.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Execution Policy: approved.",
+        "title": "contract-execution-policy approved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-execution-policy.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-execution-policy.drafted": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-execution-policy.drafted",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Execution Policy: drafted.",
+        "title": "contract-execution-policy drafted",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-execution-policy.drafted",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-execution-policy.retired": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-execution-policy.retired",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Execution Policy: retired.",
+        "title": "contract-execution-policy retired",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-execution-policy.retired",
         "x-zoiko-origin": "extension"
       },
       "contract-variation.applied": {
@@ -1762,6 +1946,30 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.archived",
         "x-zoiko-origin": "extension"
       },
+      "corporate-resolution.ballot-recorded": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-resolution.ballot-recorded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Resolution: ballot-recorded.",
+        "title": "corporate-resolution ballot-recorded",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.ballot-recorded",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-resolution.certified": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-resolution.certified",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Resolution: certified.",
+        "title": "corporate-resolution certified",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.certified",
+        "x-zoiko-origin": "extension"
+      },
       "corporate-resolution.conflict-declared": {
         "contentType": "application/json",
         "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -1798,6 +2006,30 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.created",
         "x-zoiko-origin": "extension"
       },
+      "corporate-resolution.entitlement-conflict-declared": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-resolution.entitlement-conflict-declared",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Resolution: entitlement-conflict-declared.",
+        "title": "corporate-resolution entitlement-conflict-declared",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.entitlement-conflict-declared",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-resolution.entitlement-snapshot-created": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-resolution.entitlement-snapshot-created",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Resolution: entitlement-snapshot-created.",
+        "title": "corporate-resolution entitlement-snapshot-created",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.entitlement-snapshot-created",
+        "x-zoiko-origin": "extension"
+      },
       "corporate-resolution.executed": {
         "contentType": "application/json",
         "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -1808,6 +2040,30 @@
         "summary": "Corporate Resolution: executed.",
         "title": "corporate-resolution executed",
         "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.executed",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-resolution.external-adoption-recorded": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-resolution.external-adoption-recorded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Resolution: external-adoption-recorded.",
+        "title": "corporate-resolution external-adoption-recorded",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.external-adoption-recorded",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-resolution.external-adoption-verified": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-resolution.external-adoption-verified",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Resolution: external-adoption-verified.",
+        "title": "corporate-resolution external-adoption-verified",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.external-adoption-verified",
         "x-zoiko-origin": "extension"
       },
       "corporate-resolution.failed": {
@@ -1844,6 +2100,30 @@
         "summary": "Corporate Resolution: proposed.",
         "title": "corporate-resolution proposed",
         "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.proposed",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-resolution.proxy-recorded": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-resolution.proxy-recorded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Resolution: proxy-recorded.",
+        "title": "corporate-resolution proxy-recorded",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.proxy-recorded",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-resolution.proxy-verified": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-resolution.proxy-verified",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Resolution: proxy-verified.",
+        "title": "corporate-resolution proxy-verified",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.proxy-verified",
         "x-zoiko-origin": "extension"
       },
       "corporate-resolution.quorum-satisfied": {
@@ -1916,6 +2196,18 @@
         "summary": "Corporate Resolution: voting-opened.",
         "title": "corporate-resolution voting-opened",
         "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.voting-opened",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-resolution.voting-restarted": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-resolution.voting-restarted",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Resolution: voting-restarted.",
+        "title": "corporate-resolution voting-restarted",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.voting-restarted",
         "x-zoiko-origin": "extension"
       },
       "deviation-rule.created": {
@@ -2012,6 +2304,42 @@
         "summary": "Filing: submitted.",
         "title": "filing submitted",
         "x-zoiko-event-type": "com.zoikosuite.legal.filing.submitted",
+        "x-zoiko-origin": "extension"
+      },
+      "identity-binding.recorded": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.identity-binding.recorded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Identity Binding: recorded.",
+        "title": "identity-binding recorded",
+        "x-zoiko-event-type": "com.zoikosuite.legal.identity-binding.recorded",
+        "x-zoiko-origin": "extension"
+      },
+      "identity-binding.revoked": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.identity-binding.revoked",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Identity Binding: revoked.",
+        "title": "identity-binding revoked",
+        "x-zoiko-event-type": "com.zoikosuite.legal.identity-binding.revoked",
+        "x-zoiko-origin": "extension"
+      },
+      "identity-binding.verified": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.identity-binding.verified",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Identity Binding: verified.",
+        "title": "identity-binding verified",
+        "x-zoiko-event-type": "com.zoikosuite.legal.identity-binding.verified",
         "x-zoiko-origin": "extension"
       },
       "ip-registration.abandoned": {
@@ -2302,6 +2630,54 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.ip-registration.renewed",
         "x-zoiko-origin": "spec"
       },
+      "ip-registration.review-completed": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.ip-registration.review-completed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Ip Registration: review-completed.",
+        "title": "ip-registration review-completed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.ip-registration.review-completed",
+        "x-zoiko-origin": "extension"
+      },
+      "ip-registration.review-reminder-issued": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.ip-registration.review-reminder-issued",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Ip Registration: review-reminder-issued.",
+        "title": "ip-registration review-reminder-issued",
+        "x-zoiko-event-type": "com.zoikosuite.legal.ip-registration.review-reminder-issued",
+        "x-zoiko-origin": "extension"
+      },
+      "ip-registration.review-risk-tier-set": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.ip-registration.review-risk-tier-set",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Ip Registration: review-risk-tier-set.",
+        "title": "ip-registration review-risk-tier-set",
+        "x-zoiko-event-type": "com.zoikosuite.legal.ip-registration.review-risk-tier-set",
+        "x-zoiko-origin": "extension"
+      },
+      "ip-registration.review-schedule-changed": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.ip-registration.review-schedule-changed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Ip Registration: review-schedule-changed.",
+        "title": "ip-registration review-schedule-changed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.ip-registration.review-schedule-changed",
+        "x-zoiko-origin": "extension"
+      },
       "ip-registration.territory-added": {
         "contentType": "application/json",
         "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2336,6 +2712,42 @@
         "summary": "IP registration: territory-status-recorded.",
         "title": "ip-registration territory-status-recorded",
         "x-zoiko-event-type": "com.zoikosuite.legal.ip-registration.territory-status-recorded",
+        "x-zoiko-origin": "extension"
+      },
+      "ip-review-policy.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.ip-review-policy.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Ip Review Policy: approved.",
+        "title": "ip-review-policy approved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.ip-review-policy.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "ip-review-policy.drafted": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.ip-review-policy.drafted",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Ip Review Policy: drafted.",
+        "title": "ip-review-policy drafted",
+        "x-zoiko-event-type": "com.zoikosuite.legal.ip-review-policy.drafted",
+        "x-zoiko-origin": "extension"
+      },
+      "ip-review-policy.retired": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.ip-review-policy.retired",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Ip Review Policy: retired.",
+        "title": "ip-review-policy retired",
+        "x-zoiko-event-type": "com.zoikosuite.legal.ip-review-policy.retired",
         "x-zoiko-origin": "extension"
       },
       "licence-deadline-action.required": {
@@ -2408,6 +2820,18 @@
         "summary": "License: condition-met.",
         "title": "license condition-met",
         "x-zoiko-event-type": "com.zoikosuite.legal.license.condition-met",
+        "x-zoiko-origin": "extension"
+      },
+      "license.condition-waived": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.license.condition-waived",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "License: condition-waived.",
+        "title": "license condition-waived",
+        "x-zoiko-event-type": "com.zoikosuite.legal.license.condition-waived",
         "x-zoiko-origin": "extension"
       },
       "license.evidence-linked": {
@@ -3933,6 +4357,42 @@
         "title": "template draft-revised",
         "x-zoiko-event-type": "com.zoikosuite.legal.template.draft-revised",
         "x-zoiko-origin": "extension"
+      },
+      "voting-policy.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.voting-policy.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Voting Policy: approved.",
+        "title": "voting-policy approved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.voting-policy.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "voting-policy.created": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.voting-policy.created",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Voting Policy: created.",
+        "title": "voting-policy created",
+        "x-zoiko-event-type": "com.zoikosuite.legal.voting-policy.created",
+        "x-zoiko-origin": "extension"
+      },
+      "voting-policy.retired": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.voting-policy.retired",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Voting Policy: retired.",
+        "title": "voting-policy retired",
+        "x-zoiko-event-type": "com.zoikosuite.legal.voting-policy.retired",
+        "x-zoiko-origin": "extension"
       }
     },
     "schemas": {
@@ -4255,6 +4715,44 @@
       ],
       "summary": "Publish contract-deviation facts after the authoritative commit (transactional outbox)."
     },
+    "publish.contract-execution-evidence": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/contract-execution-evidence"
+      },
+      "description": "Producer(s): Contract Lifecycle Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/contract-execution-evidence/messages/accepted"
+        },
+        {
+          "$ref": "#/channels/contract-execution-evidence/messages/rejected"
+        },
+        {
+          "$ref": "#/channels/contract-execution-evidence/messages/submitted"
+        }
+      ],
+      "summary": "Publish contract-execution-evidence facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.contract-execution-policy": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/contract-execution-policy"
+      },
+      "description": "Producer(s): Contract Lifecycle Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/contract-execution-policy/messages/approved"
+        },
+        {
+          "$ref": "#/channels/contract-execution-policy/messages/drafted"
+        },
+        {
+          "$ref": "#/channels/contract-execution-policy/messages/retired"
+        }
+      ],
+      "summary": "Publish contract-execution-policy facts after the authoritative commit (transactional outbox)."
+    },
     "publish.contract-variation": {
       "action": "send",
       "channel": {
@@ -4350,6 +4848,12 @@
           "$ref": "#/channels/corporate-resolution/messages/archived"
         },
         {
+          "$ref": "#/channels/corporate-resolution/messages/ballot-recorded"
+        },
+        {
+          "$ref": "#/channels/corporate-resolution/messages/certified"
+        },
+        {
           "$ref": "#/channels/corporate-resolution/messages/conflict-declared"
         },
         {
@@ -4359,7 +4863,19 @@
           "$ref": "#/channels/corporate-resolution/messages/created"
         },
         {
+          "$ref": "#/channels/corporate-resolution/messages/entitlement-conflict-declared"
+        },
+        {
+          "$ref": "#/channels/corporate-resolution/messages/entitlement-snapshot-created"
+        },
+        {
           "$ref": "#/channels/corporate-resolution/messages/executed"
+        },
+        {
+          "$ref": "#/channels/corporate-resolution/messages/external-adoption-recorded"
+        },
+        {
+          "$ref": "#/channels/corporate-resolution/messages/external-adoption-verified"
         },
         {
           "$ref": "#/channels/corporate-resolution/messages/failed"
@@ -4369,6 +4885,12 @@
         },
         {
           "$ref": "#/channels/corporate-resolution/messages/proposed"
+        },
+        {
+          "$ref": "#/channels/corporate-resolution/messages/proxy-recorded"
+        },
+        {
+          "$ref": "#/channels/corporate-resolution/messages/proxy-verified"
         },
         {
           "$ref": "#/channels/corporate-resolution/messages/quorum-satisfied"
@@ -4387,6 +4909,9 @@
         },
         {
           "$ref": "#/channels/corporate-resolution/messages/voting-opened"
+        },
+        {
+          "$ref": "#/channels/corporate-resolution/messages/voting-restarted"
         }
       ],
       "summary": "Publish corporate-resolution facts after the authoritative commit (transactional outbox)."
@@ -4434,6 +4959,25 @@
         }
       ],
       "summary": "Publish filing facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.identity-binding": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/identity-binding"
+      },
+      "description": "Producer(s): Board Resolutions Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/identity-binding/messages/recorded"
+        },
+        {
+          "$ref": "#/channels/identity-binding/messages/revoked"
+        },
+        {
+          "$ref": "#/channels/identity-binding/messages/verified"
+        }
+      ],
+      "summary": "Publish identity-binding facts after the authoritative commit (transactional outbox)."
     },
     "publish.ip-registration": {
       "action": "send",
@@ -4515,6 +5059,18 @@
           "$ref": "#/channels/ip-registration/messages/renewed"
         },
         {
+          "$ref": "#/channels/ip-registration/messages/review-completed"
+        },
+        {
+          "$ref": "#/channels/ip-registration/messages/review-reminder-issued"
+        },
+        {
+          "$ref": "#/channels/ip-registration/messages/review-risk-tier-set"
+        },
+        {
+          "$ref": "#/channels/ip-registration/messages/review-schedule-changed"
+        },
+        {
           "$ref": "#/channels/ip-registration/messages/territory-added"
         },
         {
@@ -4525,6 +5081,25 @@
         }
       ],
       "summary": "Publish ip-registration facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.ip-review-policy": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/ip-review-policy"
+      },
+      "description": "Producer(s): Contract Lifecycle Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/ip-review-policy/messages/approved"
+        },
+        {
+          "$ref": "#/channels/ip-review-policy/messages/drafted"
+        },
+        {
+          "$ref": "#/channels/ip-review-policy/messages/retired"
+        }
+      ],
+      "summary": "Publish ip-review-policy facts after the authoritative commit (transactional outbox)."
     },
     "publish.licence-deadline-action": {
       "action": "send",
@@ -4580,6 +5155,9 @@
         },
         {
           "$ref": "#/channels/license/messages/condition-met"
+        },
+        {
+          "$ref": "#/channels/license/messages/condition-waived"
         },
         {
           "$ref": "#/channels/license/messages/evidence-linked"
@@ -5164,6 +5742,25 @@
         }
       ],
       "summary": "Publish template facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.voting-policy": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/voting-policy"
+      },
+      "description": "Producer(s): Board Resolutions Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/voting-policy/messages/approved"
+        },
+        {
+          "$ref": "#/channels/voting-policy/messages/created"
+        },
+        {
+          "$ref": "#/channels/voting-policy/messages/retired"
+        }
+      ],
+      "summary": "Publish voting-policy facts after the authoritative commit (transactional outbox)."
     }
   }
 }
