@@ -108,6 +108,35 @@ func TestCheckAllowed_ScopeRefusalIsADenialAndKeepsTheBreakerClosed(t *testing.T
 	}
 }
 
+// authorization-svc answers HTTP 400 when the request itself is malformed (a
+// legal_entity_id that is not a UUID). That says nothing about its health: it
+// still fails closed for that one request, but it must not be counted by the
+// breaker, or five requests with ?legal_entity_id=not-a-uuid made every
+// obligation read and write answer 503 for 30 s, for every caller (live test
+// 21 Dec 2026).
+func TestCheckAllowed_RequestRejectionsKeepTheBreakerClosed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("X-Principal-Id") == "granted" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"decision_outcome": "GRANTED"})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_legal_entity_id"})
+	}))
+	defer srv.Close()
+
+	c := NewHTTPClient(srv.URL, zap.NewNop())
+	for i := 0; i < 10; i++ {
+		if err := c.CheckAllowed(context.Background(), "someone", "not-a-uuid", "", "SOME_ACTION", ""); err != domain.ErrAuthorizationUnavailable {
+			t.Fatalf("call %d: expected ErrAuthorizationUnavailable (fail closed), got %v", i, err)
+		}
+	}
+	if err := c.CheckAllowed(context.Background(), "granted", "le-1", "", "SOME_ACTION", ""); err != nil {
+		t.Fatalf("a granted caller after ten rejected requests: expected nil, got %v (breaker opened by bad requests)", err)
+	}
+}
+
 // A real outage (5xx) still fails closed as unavailable and opens the breaker.
 func TestCheckAllowed_ServerErrorsStillOpenBreaker(t *testing.T) {
 	calls := 0

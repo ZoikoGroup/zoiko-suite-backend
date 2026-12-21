@@ -217,6 +217,7 @@ func (c *HTTPClient) CheckAllowed(ctx context.Context, principalID, legalEntityI
 	// (a person without a grant opening a page) can never open the breaker and
 	// fail every other caller's reads closed for its timeout.
 	denied := false
+	rejected := false
 	err = c.breaker.Execute(ctx, func() error {
 		resp, err := c.http.Do(req)
 		if err != nil {
@@ -239,6 +240,21 @@ func (c *HTTPClient) CheckAllowed(ctx context.Context, principalID, legalEntityI
 				zap.String("action_type", actionType),
 				zap.String("legal_entity_id", legalEntityID))
 			denied = true
+			return nil
+		}
+		// Any other 4xx but 429 is authorization-svc rejecting this one request
+		// (400: a legal_entity_id that is not a UUID). This request still fails
+		// closed, but the answer says nothing about the service's health, so it
+		// is kept out of the breaker: five requests with
+		// ?legal_entity_id=not-a-uuid failed every caller's reads and writes
+		// closed for 30 s (live test 21 Dec 2026).
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			c.log.Warn("authorization-svc rejected the request — failing this request closed",
+				zap.Int("status", resp.StatusCode),
+				zap.String("principal_id", principalID),
+				zap.String("action_type", actionType),
+				zap.String("legal_entity_id", legalEntityID))
+			rejected = true
 			return nil
 		}
 		if resp.StatusCode != http.StatusOK {
@@ -276,6 +292,9 @@ func (c *HTTPClient) CheckAllowed(ctx context.Context, principalID, legalEntityI
 	}
 	if err == nil && denied {
 		return domain.ErrAuthorizationDenied
+	}
+	if err == nil && rejected {
+		return domain.ErrAuthorizationUnavailable
 	}
 
 	return err

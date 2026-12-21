@@ -153,3 +153,44 @@ legal.counsel@, hr.director@) **233 pass, 0 fail** — probes and identity gate 
 LEGACY machine 14, workflow link 7, filing 16, EXTENDED machine 12, applicability 13, definitions/mappings 23,
 escalation policies 11, clocks 53, evaluate 5, control links 13, events + ledger 6, breakers 5, escalation worker 4,
 dependency outages 9. Console spec `playwright.obligations.config.ts` 8/8 on :3000.
+
+## Live feature test (21 Dec 2026) — fourteen faults found and fixed
+
+Same 14-container stack as 17 Dec. The 17 Dec e2e still passed (233/233) before any change, so the
+search went to edge cases it never sent: column widths, malformed ids, replays naming other
+attributes, idempotency on every create, attribution, the EXTENDED machine past FULFILLED, finality,
+concurrency, events, metrics, the overdue sweep. Image rebuilt from host binaries (rollback
+`deployments-obligations-svc:pre-21dec`, build dir `D:/zoikocomp/.cache/ob-img`); no migration.
+
+| # | Fault (found live) | Fix | Test |
+|---|---|---|---|
+| 1 | `?legal_entity_id=not-a-uuid`: authorization-svc answers 400, the client read it as an outage (503) and counted it; five of them opened the breaker and every caller got 503 for 30 s | `refuseMalformedEntity` (400 before authz) on list, create, mapping; `authz/client.go` keeps other 4xx out of the breaker | `TestMalformedLegalEntityIsRefusedBeforeAuthorization`, `TestCheckAllowed_RequestRejectionsKeepTheBreakerClosed` |
+| 2 | A value longer than its column (obligation_code, severity, type, source type, filing fields, applicability fields, definition code/severity, PATCH severity) and a non-UUID `jurisdiction_id` filter or clock id answered 503: 114 store wraps used `%w: %v`, dropping the SQLSTATE | wraps are `%w: %w`; `writeCallerDataErr` answers 22001/22P02/22007/22008 as 400 | `TestStoreCallerMistakesAre400NotOutages` |
+| 3 | Same obligation_code naming another lifecycle_model, clock_class, source type/id, extracted_by_ai or source_clause_id answered 200 with the stored row | store replay comparison covers them (optional ones match when left out) | `TestPgStore_CreateObligation_ReplayNamingOtherAttributesIs409` |
+| 4 | An Idempotency-Key replay of `POST /v1/obligations` answered before authorization: hr.director@ (no grant) read admin@'s obligation | replay only for the creator (else 409) and only with OBLIGATION_CREATE | `TestCreateObligation_KeyReplayIsOnlyForTheCreator` |
+| 5 | `effective_to` before `effective_from` stored | 400 `effective_to` | `TestCreateObligation_EffectivePeriodMustEndAfterItStarts` |
+| 6 | Applicability `confidence` 1.7 stored (NUMERIC(5,4); 12 would overflow to 503) | 0 ≤ confidence ≤ 1 | `TestCreateApplicabilityDecision_ConfidenceIsBetweenZeroAndOne` |
+| 7 | Filing create ignored Idempotency-Key: same key + other body made a second requirement | key honoured (retry 200, mismatch 409) | `TestCreateFilingRequirement_HonoursIdempotencyKey` |
+| 8 | Escalation policy create required the key and ignored it: a retry made v2 | key honoured | `TestEscalationPolicy_CreateHonoursIdempotencyKey` |
+| 9 | `validate` stored the body's `validated_by`: admin@ recorded legal.counsel@ as the validator of an AI extraction | must be the caller (400 `validated_by_mismatch`) | `TestValidateExtractedObligation_ValidatorIsTheCaller` |
+| 10 | Filing `…/status` reached SUBMITTED and CONFIRMED with no reference, bypassing `…/submit` / `…/confirm` | 409 `use_named_command` | `TestFilingStatus_SubmittedAndConfirmedNeedTheirCommands` |
+| 11 | EXTENDED SUPERSEDED accepted with no successor, an unknown one or itself (spec §7.1 successor link); BREACHED with no note, DISPUTED with no reason | 409 `successor_required` / 422 `successor_not_found` / 400; 409 `breach_note_required`, `dispute_reason_required` | `TestPgStore_ExtendedLifecycle_SupersedeBreachAndDisputeNeedTheirFacts`, `TestTransitionExtended_RefusalsAndStaleVersion` |
+| 12 | `…/transition` stale If-Match answered 409 (openapi and every other route: 412) | 412 | same |
+| 13 | "Final" was spelled `CLOSED` everywhere: a SUPERSEDED/FULFILLED obligation was editable (PATCH 200), could take a control link, and the summary counted it (and unvalidated CANDIDATEs) in `applicable_obligations` / `due_within_30_days` | `domain.IsFinalObligationStatus`, `domain.IsOpenDuty`; EXTENDED table moved to `domain.ExtendedTransitions` | `TestPgStore_ExtendedFinalStatusesAreFinal` |
+| 14 | `available-actions` on an EXTENDED obligation offered no `…/transition` move or `validate`, LEGACY `status:*` moves where names coincide, and edits/clocks on final ones | lifecycle-aware: `transition:<target>`, `validate`, nothing when final | `TestObligationAvailableActions_FollowTheExtendedMachine` |
+
+Console (frontend): the move-status form collects `breach_note`, `dispute_reason`,
+`superseded_by_obligation_id` (it offered those moves but never sent them).
+
+Proof: `go test -count=1 -p 1 ./...` on scratch DB `obligations_test_ob` **184 pass, 0 fail, 0 skip**;
+`e2e-obligations-deps.py --workers --outages` **254 pass, 0 fail** (new section R, 20 regression checks;
+G now validates as the caller; F's stale-If-Match check uses SCHEDULED); console spec
+`playwright.obligations.config.ts` 8/8 plus a one-off form check (BREACHED/DISPUTED through the console,
+note and reason stored). Verified fine with no change: LEGACY overdue sweep (past-due OPEN → OVERDUE within a
+minute), concurrent writers on one version (one 200, one 412), `/metrics`, event envelope keys
+(tenant, entity, jurisdiction, actor, correlation, source_service, schema_version).
+
+Open (needs a decision): EXTENDED `WAIVED` on the obligation itself needs only free-text
+`waiver_authority_reference` + `waiver_reason_code`; spec §7.1 says a waiver "requires policy authority,
+reason code, approver and evidence". Clock waivers already verify an approved workflow decided by another
+person; the obligation-level one does not.

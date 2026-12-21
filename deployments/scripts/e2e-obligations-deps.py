@@ -317,7 +317,7 @@ def sec_f():
     s, _, b = call("POST", base + f"/{fid}/status", H(write=True), {"filing_status": "IN_PREPARATION"})
     check("F", "PENDING -> IN_PREPARATION 200", s == 200 and b.get("filing_status") == "IN_PREPARATION", f"{s} {b}")
     v = b.get("row_version")
-    s, _, b = call("POST", base + f"/{fid}/status", H(write=True, extra={"If-Match": '"99"'}), {"filing_status": "SUBMITTED"})
+    s, _, b = call("POST", base + f"/{fid}/status", H(write=True, extra={"If-Match": '"99"'}), {"filing_status": "SCHEDULED"})
     check("F", "stale If-Match -> 412", s == 412, f"{s} {b}")
     s, _, b = call("POST", base + f"/{fid}/submit", H(write=True), {})
     check("F", "submit without reference -> 400", s == 400, f"{s} {b}")
@@ -352,8 +352,10 @@ def sec_g():
     s, _, b = call("POST", OB + f"/v1/obligations/{oid}/status", H(write=True), {"obligation_status": "IN_PROGRESS"})
     check("G", "legacy /status on EXTENDED -> 409/400", s in (400, 409), f"{s} {b}")
     s, _, b = call("POST", OB + f"/v1/obligations/{oid}/validate", H(write=True), {"validated_by": LEGAL})
+    check("G", "validate naming someone else as validator -> 400 validated_by_mismatch", s == 400 and E(b) == "validated_by_mismatch", f"{s} {b}")
+    s, _, b = call("POST", OB + f"/v1/obligations/{oid}/validate", H(write=True), {"validated_by": ADMIN})
     check("G", "validate -> 200 PLANNED", s == 200 and b.get("obligation_status") == "PLANNED", f"{s} {b}")
-    s, _, b = call("POST", OB + f"/v1/obligations/{oid}/validate", H(write=True), {"validated_by": LEGAL})
+    s, _, b = call("POST", OB + f"/v1/obligations/{oid}/validate", H(write=True), {"validated_by": ADMIN})
     check("G", "validate twice -> 409", s == 409, f"{s} {b}")
     s, _, b = tr({"obligation_status": "ACTIVE"})
     check("G", "PLANNED -> ACTIVE without trigger/calculation -> 400", s in (400, 409), f"{s} {b}")
@@ -367,7 +369,7 @@ def sec_g():
     check("G", "FULFILLED -> ACTIVE -> 409", s == 409, f"{s} {b}")
     s, _, o2 = create(ob_body(f"E2E-OB-{RUN}-004", gb, lifecycle_model="EXTENDED", clock_class="INTERNAL_SLA"))
     check("G", "create EXTENDED not AI -> PLANNED", s == 201 and o2.get("obligation_status") == "PLANNED", f"{s} {o2}")
-    s, _, b = call("POST", OB + f"/v1/obligations/{o2['obligation_id']}/validate", H(write=True), {"validated_by": LEGAL})
+    s, _, b = call("POST", OB + f"/v1/obligations/{o2['obligation_id']}/validate", H(write=True), {"validated_by": ADMIN})
     check("G", "validate a non-CANDIDATE -> 409", s == 409, f"{s} {b}")
 
 
@@ -907,6 +909,80 @@ def sec_p():
           and LEGAL in (g.get("additional_owners") or []) and g.get("clock_state") == "OVERDUE" and g.get("due_at") == c.get("due_at"), g)
 
 
+# ── R. regressions of the 21 Dec 2026 live test ───────────────────────────
+def sec_r():
+    gb = STATE["GB"]
+    ob = lambda code, **kw: ob_body(code, gb, **kw)
+    # caller mistakes are 400, never an outage, and never open a breaker
+    for _ in range(6):
+        s, _, b = call("GET", OB + "/v1/obligations?legal_entity_id=not-a-uuid", H())
+    check("R", "?legal_entity_id=not-a-uuid -> 400 invalid_field", s == 400, f"{s} {b}")
+    s, _, b = call("GET", OB + f"/v1/obligations?legal_entity_id={ENTITY}&limit=1", H())
+    check("R", "after 6 malformed entities own reads still 200 (authz breaker closed)", s == 200, f"{s} {b}")
+    s, _, b = create(ob(f"E2E-OB-{RUN}-R01", severity_level="S" * 40))
+    check("R", "severity_level longer than its column -> 400 (not 503)", s == 400, f"{s} {b}")
+    s, _, b = call("GET", OB + f"/v1/obligations?legal_entity_id={ENTITY}&jurisdiction_id=x", H())
+    check("R", "?jurisdiction_id=x -> 400 (not 503)", s == 400, f"{s} {b}")
+    s, _, b = create(ob(f"E2E-OB-{RUN}-R02", effective_from=now_iso(10), effective_to=now_iso(1)))
+    check("R", "effective_to before effective_from -> 400", s == 400, f"{s} {b}")
+    # replays
+    key = str(uuid.uuid4())
+    body = ob(f"E2E-OB-{RUN}-R03")
+    s, _, o = create(body, key=key)
+    oid = o.get("obligation_id")
+    s, _, b = create(dict(body, lifecycle_model="EXTENDED"))
+    check("R", "same code, other lifecycle_model -> 409", s == 409, f"{s} {brief(b)}")
+    s, _, b = create(body, p=HR, key=key)
+    check("R", "hr replays admin's Idempotency-Key + body -> refused without the record", s in (400, 403, 409) and not b.get("obligation_id"), f"{s} {brief(b)}")
+    fb = {"filing_type": "VAT_RETURN", "filing_authority": "HMRC", "submission_channel": "MTD_API", "period_key": "R" + RUN[:4]}
+    fkey = {"Idempotency-Key": str(uuid.uuid4())}
+    base = OB + f"/v1/obligations/{oid}/filing-requirements"
+    s, _, f1 = call("POST", base, H(write=True, extra=fkey), fb)
+    s, _, f2 = call("POST", base, H(write=True, extra=fkey), fb)
+    check("R", "filing retry with the same key -> 200 the first requirement", s == 200 and f2.get("filing_requirement_id") == f1.get("filing_requirement_id"), f"{s} {brief(f2)}")
+    s, _, b = call("POST", base, H(write=True, extra=fkey), dict(fb, filing_type="EC_SALES_LIST"))
+    check("R", "filing same key, other body -> 409", s == 409, f"{s} {brief(b)}")
+    fid = f1.get("filing_requirement_id")
+    s, _, b = call("POST", base + f"/{fid}/status", H(write=True), {"filing_status": "SUBMITTED"})
+    check("R", "/status -> SUBMITTED -> 409 use_named_command (needs /submit)", s == 409 and E(b) == "use_named_command", f"{s} {b}")
+    ekey = {"Idempotency-Key": str(uuid.uuid4())}
+    eb = {"policy_code": f"E2E_ESC_R_{RUN}", "milestones": [{"kind": "WARNING", "offset_seconds": -86400, "action": "MARK_DUE_SOON"}]}
+    s, _, p1 = call("POST", OB + "/v1/escalation-policies", H(write=True, extra=ekey), eb)
+    s, _, p2 = call("POST", OB + "/v1/escalation-policies", H(write=True, extra=ekey), eb)
+    check("R", "escalation policy retry with the same key -> 200 v1, no v2", s == 200 and p2.get("escalation_policy_id") == p1.get("escalation_policy_id") and p2.get("version") == 1, f"{s} {brief(p2)}")
+    d = {"jurisdiction_code": "GB", "entity_ref": ENTITY, "decision": "APPLICABLE", "source_rule_ref": "HMRC-VAT-MTD",
+         "source_rule_version": "1", "effective_from": now_iso(-1), "decided_by_principal_id": ADMIN, "created_by_principal_id": ADMIN, "confidence": 1.7}
+    s, _, b = call("POST", OB + f"/v1/obligations/{oid}/applicability-decisions", H(write=True), d)
+    check("R", "applicability confidence 1.7 -> 400", s == 400, f"{s} {b}")
+    # EXTENDED facts, finality and actions
+    def active(code):
+        s, _, x = create(ob(code, lifecycle_model="EXTENDED", clock_class="REGULATORY"))
+        call("POST", OB + f"/v1/obligations/{x['obligation_id']}/transition", H(write=True),
+             {"obligation_status": "ACTIVE", "trigger_description": "Quarter end", "calculation_method": "1 month 7 days after period end"})
+        return x["obligation_id"]
+    tr = lambda xid, body, extra=None: call("POST", OB + f"/v1/obligations/{xid}/transition", H(write=True, extra=extra), body)
+    a, succ = active(f"E2E-OB-{RUN}-R10"), active(f"E2E-OB-{RUN}-R11")
+    s, _, b = tr(a, {"obligation_status": "SUPERSEDED"})
+    check("R", "SUPERSEDED without a successor -> 409 successor_required", s == 409 and E(b) == "successor_required", f"{s} {b}")
+    s, _, b = tr(a, {"obligation_status": "SUPERSEDED", "superseded_by_obligation_id": str(uuid.uuid4())})
+    check("R", "SUPERSEDED naming an unknown successor -> 422", s == 422, f"{s} {b}")
+    s, _, b = tr(a, {"obligation_status": "IN_PROGRESS"}, {"If-Match": '"1"'})
+    check("R", "/transition stale If-Match -> 412", s == 412, f"{s} {b}")
+    s, _, b = call("GET", OB + f"/v1/obligations/{a}/available-actions", H())
+    cmds = {x["command"] for x in (b or {}).get("actions", [])}
+    check("R", "EXTENDED available-actions offer transition:* and no status:*", "transition:FULFILLED" in cmds and not any(c.startswith("status:") for c in cmds), f"{s} {sorted(cmds)}")
+    s, _, b = tr(a, {"obligation_status": "SUPERSEDED", "superseded_by_obligation_id": succ})
+    check("R", "SUPERSEDED naming a real successor -> 200", s == 200 and b.get("obligation_status") == "SUPERSEDED", f"{s} {brief(b)}")
+    s, _, b = call("PATCH", OB + f"/v1/obligations/{a}", H(write=True, extra={"If-Match": f'"{b.get("version")}"'}), {"title": "edit after final"})
+    check("R", "PATCH a SUPERSEDED obligation -> 409 already_closed", s == 409, f"{s} {b}")
+    s, _, b = call("GET", OB + f"/v1/obligations/{a}/available-actions", H())
+    check("R", "a final EXTENDED obligation offers no actions", s == 200 and b.get("actions") == [], f"{s} {b}")
+    c = active(f"E2E-OB-{RUN}-R12")
+    tr(c, {"obligation_status": "OVERDUE"})
+    s, _, b = tr(c, {"obligation_status": "BREACHED"})
+    check("R", "BREACHED without breach_note -> 409", s == 409 and E(b) == "breach_note_required", f"{s} {b}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")
@@ -921,7 +997,7 @@ def main():
     STATE["other_ob"] = rows[0]["obligation_id"] if s == 200 and rows else None
     print(f"run {RUN}  GB={STATE['GB']}")
     secs = [("A", sec_a), ("B", sec_b), ("C", sec_c), ("D", sec_d), ("E", sec_e), ("F", sec_f), ("G", sec_g), ("H", sec_h),
-            ("I", sec_i), ("J", sec_j), ("K", sec_k), ("K2", sec_k2), ("L", sec_l), ("M", sec_m), ("N", sec_n)]
+            ("I", sec_i), ("J", sec_j), ("K", sec_k), ("K2", sec_k2), ("L", sec_l), ("M", sec_m), ("N", sec_n), ("R", sec_r)]
     if a.workers:
         secs.append(("P", sec_p))
     if a.outages:

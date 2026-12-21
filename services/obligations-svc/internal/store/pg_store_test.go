@@ -214,6 +214,49 @@ func TestPgStore_CreateObligation_IdempotencyAnd409(t *testing.T) {
 	}
 }
 
+// A repeat of the same obligation_code that names a different lifecycle, clock
+// class, source or AI-extraction fact is a different obligation, not a retry:
+// it used to answer 200 with the stored row, silently dropping what the caller
+// asked to record (live test 21 Dec 2026). A repeat that leaves the optional
+// ones out (callers written before they existed) still matches.
+func TestPgStore_CreateObligation_ReplayNamingOtherAttributesIs409(t *testing.T) {
+	pool := getTestPool(t)
+	defer pool.Close()
+	setupTestDB(t, pool)
+
+	s := store.New(pool, zap.NewNop())
+	ctx := tenantCtx(testTenantID)
+	params := validParams()
+	params.LifecycleModel = domain.LifecycleModelExtended
+	params.ClockClass = domain.ClockClassHardLegal
+	params.SourceClauseID = "cl-1"
+	if _, _, err := s.CreateObligation(ctx, params); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	for name, mutate := range map[string]func(*domain.CreateObligationParams){
+		"lifecycle_model":        func(p *domain.CreateObligationParams) { p.LifecycleModel = domain.LifecycleModelLegacy },
+		"clock_class":            func(p *domain.CreateObligationParams) { p.ClockClass = domain.ClockClassAdvisory },
+		"obligation_source_type": func(p *domain.CreateObligationParams) { p.ObligationSourceType = "CONTRACT_CLAUSE" },
+		"obligation_source_id":   func(p *domain.CreateObligationParams) { p.ObligationSourceID = "rule-2" },
+		"extracted_by_ai":        func(p *domain.CreateObligationParams) { p.ExtractedByAI = true },
+		"source_clause_id":       func(p *domain.CreateObligationParams) { p.SourceClauseID = "cl-2" },
+	} {
+		p := params
+		mutate(&p)
+		if _, _, err := s.CreateObligation(ctx, p); !errors.Is(err, domain.ErrConflict) {
+			t.Errorf("same code, other %s: expected ErrConflict, got %v", name, err)
+		}
+	}
+	omitting := params
+	omitting.LifecycleModel, omitting.ClockClass, omitting.SourceClauseID = "", "", ""
+	if _, created, err := s.CreateObligation(ctx, omitting); err != nil || created {
+		t.Fatalf("a repeat leaving the optional attributes out must still match: created=%v err=%v", created, err)
+	}
+	if _, created, err := s.CreateObligation(ctx, params); err != nil || created {
+		t.Fatalf("an exact repeat must match: created=%v err=%v", created, err)
+	}
+}
+
 func TestPgStore_FindObligationByID_NotFound(t *testing.T) {
 	pool := getTestPool(t)
 	defer pool.Close()

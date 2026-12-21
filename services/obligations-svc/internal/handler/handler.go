@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
 	apicontract "zoiko.io/identity-envelope/apicontract"
 
@@ -160,6 +162,21 @@ func (h *Handler) requireTenant(w http.ResponseWriter, r *http.Request) (string,
 		return "", false
 	}
 	return tenantID, true
+}
+
+// refuseMalformedEntity answers 400 when a caller-supplied legal_entity_id is
+// not a UUID, and reports whether it did. Such an id can name no entity; asked
+// about it, authorization-svc answers 400, which reached the caller as 503
+// authorization_unavailable and, five times over, opened the breaker for every
+// caller (live test 21 Dec 2026). Called before authorize on every input that
+// carries the entity (list query, create body, mapping body).
+func refuseMalformedEntity(w http.ResponseWriter, r *http.Request, legalEntityID string) bool {
+	if _, err := uuid.Parse(legalEntityID); err != nil {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_field", "field": "legal_entity_id",
+			"detail": "legal_entity_id must be a UUID"})
+		return true
+	}
+	return false
 }
 
 // authorize gates a mutation, failing closed.
@@ -310,10 +327,39 @@ func (h *Handler) writeStoreErr(w http.ResponseWriter, r *http.Request, what str
 		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "control_already_linked", "detail": err.Error()})
 	case errors.Is(err, domain.ErrControlLinkEnded):
 		writeJSON(w, r, http.StatusConflict, map[string]string{"error": "control_link_ended", "detail": err.Error()})
+	case writeCallerDataErr(w, r, err):
 	default:
 		h.log.Error(what, zap.Error(err))
 		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": string(svcerrors.ErrCodeStoreUnavailable)})
 	}
+}
+
+// writeCallerDataErr answers 400 for a Postgres refusal that is about the
+// request's own data, and reports whether it did. The store wraps every
+// failure as "store unavailable" (keeping the Postgres error underneath), so
+// without this a value longer than its column (22001), an identifier that is
+// not a UUID (22P02) or a malformed date (22007/22008) answered a retryable
+// 503 — an outage status for a typo (live test 21 Dec 2026). Nothing about the
+// database is exposed beyond Postgres's own one-line message.
+func writeCallerDataErr(w http.ResponseWriter, r *http.Request, err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	switch pgErr.Code {
+	case "22P02":
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": string(svcerrors.ErrCodeInvalidIdentifier),
+			"detail": "an identifier in the request is not valid: " + pgErr.Message})
+	case "22001":
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": string(svcerrors.ErrCodeInvalidField),
+			"detail": "a value in the request is longer than its field allows: " + pgErr.Message})
+	case "22007", "22008":
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": string(svcerrors.ErrCodeInvalidField),
+			"detail": "a date or time in the request is not valid: " + pgErr.Message})
+	default:
+		return false
+	}
+	return true
 }
 
 // statusForCode returns the appropriate HTTP status code for a stable error code.
@@ -561,6 +607,21 @@ func (h *Handler) CreateObligation(w http.ResponseWriter, r *http.Request) {
 				h.writeStoreErr(w, r, "CreateObligation: replay lookup failed", err)
 				return
 			}
+			// A replay answers the person who made the request, and only
+			// while they may still create at that entity. Answered before
+			// any authorization, it handed the stored obligation to anyone
+			// in the tenant who held the key and the body (hr.director@,
+			// with no obligation grant, read admin@'s; live test 21 Dec 2026).
+			if existing.CreatedByPrincipalID != principalID {
+				writeJSON(w, r, http.StatusConflict, map[string]string{
+					"error":  "idempotency_key_conflict",
+					"detail": "idempotency key already used by another caller's request",
+				})
+				return
+			}
+			if !h.authorize(w, r, principalID, existing.LegalEntityID, authz.ActionObligationCreate) {
+				return
+			}
 			h.log.Info("idempotent replay: obligation already exists",
 				zap.String("obligation_id", existing.ObligationID),
 				zap.String("idempotency_key", idempotencyKey),
@@ -610,6 +671,9 @@ func (h *Handler) CreateObligation(w http.ResponseWriter, r *http.Request) {
 			"error": "missing_field",
 			"field": missing,
 		})
+		return
+	}
+	if refuseMalformedEntity(w, r, req.LegalEntityID) {
 		return
 	}
 	// Envelope LegalEntityID (from X-Legal-Entity-Id header) must match the
@@ -668,6 +732,16 @@ func (h *Handler) CreateObligation(w http.ResponseWriter, r *http.Request) {
 
 	if field, detail := attributeProblem(&req.Title, &req.Description, &req.OwnerPrincipalID); field != "" {
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_field", "field": field, "detail": detail})
+		return
+	}
+	// Effective dating (Doc 04 §19): a period ends after it starts, as
+	// mappings and applicability decisions already require. It used to be
+	// stored as given (live test 21 Dec 2026).
+	if req.EffectiveFrom != nil && req.EffectiveTo != nil && !req.EffectiveTo.After(*req.EffectiveFrom) {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{
+			"error": "invalid_field", "field": "effective_to",
+			"detail": "effective_to must be after effective_from",
+		})
 		return
 	}
 	if req.LifecycleModel != "" && req.LifecycleModel != domain.LifecycleModelLegacy && req.LifecycleModel != domain.LifecycleModelExtended {
@@ -854,6 +928,9 @@ func (h *Handler) ListObligations(w http.ResponseWriter, r *http.Request) {
 			"error": "missing_field",
 			"field": "legal_entity_id query parameter required for authorization",
 		})
+		return
+	}
+	if refuseMalformedEntity(w, r, legalEntityID) {
 		return
 	}
 	// Asking for one's own rows only: ownership may stand in for the grant,
@@ -1164,6 +1241,18 @@ func (h *Handler) ValidateExtractedObligation(w http.ResponseWriter, r *http.Req
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "missing_field", "field": field})
 		return
 	}
+	// The validator is the person making this call (LEG-07 §9.1: a person
+	// validates an AI extraction). Taken from the body, the caller could
+	// record a colleague as the validator — admin@ recorded legal.counsel@
+	// (live test 21 Dec 2026); created_by and decided_by were closed the
+	// same way.
+	if req.ValidatedBy != principalID {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{
+			"error":  "validated_by_mismatch",
+			"detail": "validated_by must be the authenticated principal — attribution comes from X-Principal-Id, not the request body",
+		})
+		return
+	}
 
 	existing, err := h.store.FindObligationByID(r.Context(), obligationID)
 	if err != nil {
@@ -1283,7 +1372,21 @@ func (h *Handler) TransitionExtended(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, domain.ErrInvalidTransition):
 			writeJSON(w, r, http.StatusConflict, map[string]string{"error": "invalid_transition"})
 		case errors.Is(err, domain.ErrVersionMismatch):
-			writeJSON(w, r, http.StatusConflict, map[string]string{"error": "version_mismatch"})
+			// 412 as on every other route and as openapi documents; it was 409.
+			writeJSON(w, r, http.StatusPreconditionFailed, map[string]string{"error": "version_mismatch",
+				"detail": "the obligation changed since it was read; reload"})
+		case errors.Is(err, domain.ErrSuccessorRequired):
+			writeJSON(w, r, http.StatusConflict, map[string]string{"error": "successor_required",
+				"detail": "SUPERSEDED needs superseded_by_obligation_id, the obligation that replaces this one (spec §7.1)"})
+		case errors.Is(err, domain.ErrSuccessorNotFound):
+			writeJSON(w, r, http.StatusUnprocessableEntity, map[string]string{"error": "successor_not_found",
+				"detail": err.Error()})
+		case errors.Is(err, domain.ErrBreachNoteRequired):
+			writeJSON(w, r, http.StatusConflict, map[string]string{"error": "breach_note_required",
+				"detail": "BREACHED needs breach_note, what was breached"})
+		case errors.Is(err, domain.ErrDisputeReasonRequired):
+			writeJSON(w, r, http.StatusConflict, map[string]string{"error": "dispute_reason_required",
+				"detail": "DISPUTED needs dispute_reason"})
 		case errors.Is(err, domain.ErrAmbiguousDueDateBasis):
 			writeJSON(w, r, http.StatusConflict, map[string]string{"error": "ambiguous_due_date_basis",
 				"detail": "trigger_description and calculation_method are required to certify a due date"})
@@ -1513,6 +1616,36 @@ func (h *Handler) CreateFilingRequirement(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Idempotency-Key (03 §3.7): this route used to ignore it, so the same key
+	// with a different body made a second requirement (live test 21 Dec 2026).
+	// The hash covers the obligation and the decoded request, so a retry of
+	// the same request matches however its JSON was spaced.
+	key := idempotencyKeyOf(r)
+	var requestHash string
+	if key != "" {
+		canonical, _ := json.Marshal(req)
+		requestHash = store.ComputeRequestHash(append([]byte(obligationID+"|"), canonical...))
+		replayed, resourceID, resourceType, err := h.store.CheckIdempotencyKey(r.Context(), key, requestHash)
+		if err != nil {
+			h.writeStoreErr(w, r, "CreateFilingRequirement: idempotency check failed", err)
+			return
+		}
+		if replayed {
+			if resourceType != "filing_requirement" {
+				writeJSON(w, r, http.StatusConflict, map[string]string{"error": "idempotency_key_conflict",
+					"detail": "idempotency key already used for a different resource type"})
+				return
+			}
+			existing, err := h.store.FindFilingRequirement(r.Context(), obligationID, resourceID)
+			if err != nil {
+				h.writeStoreErr(w, r, "CreateFilingRequirement: replay lookup failed", err)
+				return
+			}
+			writeJSON(w, r, http.StatusOK, existing)
+			return
+		}
+	}
+
 	f, err := h.store.CreateFilingRequirement(r.Context(), domain.CreateFilingRequirementParams{
 		FilingRequirementID: req.FilingRequirementID,
 		ObligationID:        obligationID,
@@ -1526,6 +1659,12 @@ func (h *Handler) CreateFilingRequirement(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		h.writeStoreErr(w, r, "CreateFilingRequirement: store unavailable", err)
 		return
+	}
+	if key != "" {
+		if err := h.store.StoreIdempotencyKey(r.Context(), key, requestHash, f.FilingRequirementID, "filing_requirement"); err != nil {
+			h.log.Error("CreateFilingRequirement: failed to store idempotency key",
+				zap.String("filing_requirement_id", f.FilingRequirementID), zap.Error(err))
+		}
 	}
 
 	h.log.Info("filing requirement created",

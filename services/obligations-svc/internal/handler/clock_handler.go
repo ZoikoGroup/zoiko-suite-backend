@@ -723,10 +723,25 @@ func (h *Handler) ObligationAvailableActions(w http.ResponseWriter, r *http.Requ
 	base := "/v1/obligations/" + o.ObligationID
 	type cand struct{ command, method, path, action string }
 	var cands []cand
-	for _, next := range domain.ObligationTransitions[o.ObligationStatus] {
-		cands = append(cands, cand{"status:" + next, http.MethodPost, base + "/status", authz.ActionObligationStatusUpdate})
+	// Each lifecycle offers its own machine: an EXTENDED obligation was offered
+	// the LEGACY status:* moves where the names coincide (OVERDUE, IN_PROGRESS)
+	// and none of its own (live test 21 Dec 2026).
+	if o.LifecycleModel == domain.LifecycleModelExtended {
+		if o.ObligationStatus == domain.ExtendedStatusCandidate {
+			cands = append(cands, cand{"validate", http.MethodPost, base + "/validate", authz.ActionObligationStatusUpdate})
+		}
+		for _, next := range domain.ExtendedTransitions[o.ObligationStatus] {
+			if o.ObligationStatus == domain.ExtendedStatusCandidate && next == domain.ExtendedStatusPlanned {
+				continue // a candidate reaches PLANNED only through validate
+			}
+			cands = append(cands, cand{"transition:" + next, http.MethodPost, base + "/transition", authz.ActionObligationStatusUpdate})
+		}
+	} else {
+		for _, next := range domain.ObligationTransitions[o.ObligationStatus] {
+			cands = append(cands, cand{"status:" + next, http.MethodPost, base + "/status", authz.ActionObligationStatusUpdate})
+		}
 	}
-	if o.ObligationStatus != "CLOSED" {
+	if !domain.IsFinalObligationStatus(o.ObligationStatus) {
 		cands = append(cands,
 			cand{"update", http.MethodPatch, base, authz.ActionObligationUpdate},
 			cand{"add-filing-requirement", http.MethodPost, base + "/filing-requirements", authz.ActionFilingRequirementAdd},
@@ -1275,7 +1290,8 @@ func (h *Handler) CreateEscalationPolicy(w http.ResponseWriter, r *http.Request)
 	if _, ok := h.requireTenant(w, r); !ok {
 		return
 	}
-	if _, ok := h.requireIdempotencyKey(w, r); !ok {
+	key, ok := h.requireIdempotencyKey(w, r)
+	if !ok {
 		return
 	}
 	var req escalationPolicyRequest
@@ -1300,10 +1316,39 @@ func (h *Handler) CreateEscalationPolicy(w http.ResponseWriter, r *http.Request)
 	if !h.authorize(w, r, principalID, authz.PlatformScope, authz.ActionEscalationPolicyManage) {
 		return
 	}
+	// The key was required and then ignored: a retry of the same request made
+	// the next version (live test 21 Dec 2026). A retry now answers the
+	// version the first call made; the same key on another body is 409.
+	canonical, _ := json.Marshal(req)
+	requestHash := store.ComputeRequestHash(append([]byte("escalation_policy|"), canonical...))
+	replayed, resourceID, resourceType, err := h.store.CheckIdempotencyKey(r.Context(), key, requestHash)
+	if err != nil {
+		h.writeStoreErr(w, r, "CreateEscalationPolicy: idempotency check failed", err)
+		return
+	}
+	if replayed {
+		if resourceType != "escalation_policy" {
+			writeJSON(w, r, http.StatusConflict, map[string]string{"error": "idempotency_key_conflict",
+				"detail": "idempotency key already used for a different resource type"})
+			return
+		}
+		prior, err := h.clocks.store.GetEscalationPolicy(r.Context(), resourceID)
+		if err != nil {
+			h.writeClockErr(w, r, "CreateEscalationPolicy: replay lookup failed", err)
+			return
+		}
+		w.Header().Set("ETag", strconv.Quote(strconv.Itoa(prior.RowVersion)))
+		writeJSON(w, r, http.StatusOK, prior)
+		return
+	}
 	p, err := h.clocks.store.CreateEscalationPolicy(r.Context(), req.PolicyCode, req.Milestones, principalID, correlationOf(r))
 	if err != nil {
 		h.writeClockErr(w, r, "CreateEscalationPolicy failed", err)
 		return
+	}
+	if err := h.store.StoreIdempotencyKey(r.Context(), key, requestHash, p.EscalationPolicyID, "escalation_policy"); err != nil {
+		h.log.Error("CreateEscalationPolicy: failed to store idempotency key",
+			zap.String("escalation_policy_id", p.EscalationPolicyID), zap.Error(err))
 	}
 	w.Header().Set("Location", "/v1/escalation-policies/"+p.EscalationPolicyID)
 	w.Header().Set("ETag", strconv.Quote(strconv.Itoa(p.RowVersion)))

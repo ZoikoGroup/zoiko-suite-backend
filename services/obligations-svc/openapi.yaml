@@ -215,6 +215,7 @@ paths:
         '404': {$ref: '#/components/responses/Problem'}
         '409': {$ref: '#/components/responses/Problem'}
         '412': {$ref: '#/components/responses/Problem'}
+        '422': {$ref: '#/components/responses/Problem'}
         '503': {$ref: '#/components/responses/Problem'}
   /v1/obligations/{obligation_id}/workflow:
     parameters: [{$ref: '#/components/parameters/ObligationID'}]
@@ -299,6 +300,9 @@ paths:
     post:
       tags: [filing]
       operationId: updateFilingStatus
+      description: >-
+        SUBMITTED and CONFIRMED are reached only through …/submit and …/confirm, which record
+        their references; naming either here is 409 use_named_command (since 21 Dec 2026).
       summary: 'PENDING → IN_PREPARATION → SUBMITTED → ACCEPTED | REJECTED; WITHDRAWN as an exit'
       parameters: [{$ref: '#/components/parameters/IfMatchOptional'}]
       requestBody:
@@ -660,6 +664,10 @@ paths:
       tags: [obligations]
       operationId: obligationAvailableActions
       summary: ST-2 — the commands the obligation's state allows, each checked against the caller's grant
+      description: >-
+        A LEGACY obligation offers status:<target> (POST …/status); an EXTENDED one offers
+        transition:<target> (POST …/transition) and, as a CANDIDATE, validate. A final obligation
+        (CLOSED, FULFILLED, WAIVED, NOT_APPLICABLE, SUPERSEDED) offers nothing.
       responses:
         '200': {description: Actions, content: {application/json: {schema: {$ref: '#/components/schemas/AvailableActions'}}}}
         '403': {$ref: '#/components/responses/Problem'}
@@ -1024,7 +1032,9 @@ components:
       required: [validated_by]
       additionalProperties: false
       properties:
-        validated_by: {type: string}
+        validated_by:
+          type: string
+          description: The caller's own principal id (X-Principal-Id). Any other value is 400 validated_by_mismatch.
     TransitionExtendedRequest:
       type: object
       required: [obligation_status]
@@ -1038,9 +1048,14 @@ components:
         waiver_authority_reference: {type: string}
         waiver_reason_code: {type: string}
         not_applicable_reason: {type: string}
-        breach_note: {type: string}
-        dispute_reason: {type: string}
-        superseded_by_obligation_id: {type: string, format: uuid}
+        breach_note: {type: string, description: 'Required for BREACHED; without it 409 breach_note_required'}
+        dispute_reason: {type: string, description: 'Required for DISPUTED; without it 409 dispute_reason_required'}
+        superseded_by_obligation_id:
+          type: string
+          format: uuid
+          description: >-
+            Required for SUPERSEDED (spec §7.1 successor link): another obligation of this tenant.
+            Missing is 409 successor_required, unknown 422 successor_not_found, itself 400.
     FilingStatus: {type: string, enum: [PENDING, IN_PREPARATION, SCHEDULED, DRAFT_READY, OVERDUE, SUBMITTED, ACCEPTED, REJECTED, CONFIRMED, WITHDRAWN]}
     Obligation:
       type: object

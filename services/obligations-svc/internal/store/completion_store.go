@@ -42,12 +42,12 @@ func (s *PgStore) UpdateObligation(ctx context.Context, p domain.UpdateObligatio
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrObligationNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if current.Version != p.ExpectedVersion {
 			return domain.ErrVersionMismatch
 		}
-		if current.ObligationStatus == "CLOSED" {
+		if domain.IsFinalObligationStatus(current.ObligationStatus) {
 			return domain.ErrObligationClosed
 		}
 
@@ -100,7 +100,7 @@ func (s *PgStore) UpdateObligation(ctx context.Context, p domain.UpdateObligatio
 			RETURNING `+obligationColumns+`;`,
 			dueDate, severity, function, title, description, owner, p.ObligationID, tenantID))
 		if err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		changed = true
 		return insertOutboxEventTx(ctx, tx, tenantID, "obligation.updated", p.CorrelationID,
@@ -140,7 +140,7 @@ func (s *PgStore) FindFilingRequirement(ctx context.Context, obligationID, filin
 		if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 			return nil, domain.ErrFilingRequirementNotFound
 		}
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	return f, nil
 }
@@ -160,7 +160,7 @@ func (s *PgStore) UpdateFilingStatus(ctx context.Context, p domain.UpdateFilingS
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrObligationNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		current, err := scanFilingRequirement(tx.QueryRow(ctx, `
 			SELECT `+filingRequirementColumns+` FROM filing_requirements
@@ -170,7 +170,7 @@ func (s *PgStore) UpdateFilingStatus(ctx context.Context, p domain.UpdateFilingS
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrFilingRequirementNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if p.ExpectedVersion > 0 && current.RowVersion != p.ExpectedVersion {
 			return domain.ErrVersionMismatch
@@ -195,7 +195,7 @@ func (s *PgStore) UpdateFilingStatus(ctx context.Context, p domain.UpdateFilingS
 			WHERE filing_requirement_id = $2 AND tenant_id = $3
 			RETURNING `+filingRequirementColumns+`;`, p.NewStatus, p.FilingRequirementID, tenantID))
 		if err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO filing_requirement_transitions
@@ -203,7 +203,7 @@ func (s *PgStore) UpdateFilingStatus(ctx context.Context, p domain.UpdateFilingS
 			VALUES ($1, $2, $3, $4, $5, $6, $7);`,
 			tenantID, p.FilingRequirementID, current.FilingStatus, p.NewStatus, nullableStr(p.Reason),
 			p.ActorPrincipalID, p.CorrelationID); err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		moved = true
 		return insertOutboxEventTx(ctx, tx, tenantID, "obligation.updated", p.CorrelationID,
@@ -254,7 +254,7 @@ func (s *PgStore) SubmitFiling(ctx context.Context, p domain.SubmitFilingParams)
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrObligationNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		current, err := scanFilingRequirement(tx.QueryRow(ctx, `
 			SELECT `+filingRequirementColumns+` FROM filing_requirements
@@ -264,7 +264,7 @@ func (s *PgStore) SubmitFiling(ctx context.Context, p domain.SubmitFilingParams)
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrFilingRequirementNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if p.ExpectedVersion > 0 && current.RowVersion != p.ExpectedVersion {
 			return domain.ErrVersionMismatch
@@ -285,7 +285,7 @@ func (s *PgStore) SubmitFiling(ctx context.Context, p domain.SubmitFilingParams)
 			RETURNING `+filingRequirementColumns+`;`,
 			p.SubmissionReference, p.ActorPrincipalID, p.FilingRequirementID, tenantID))
 		if err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO filing_requirement_transitions
@@ -293,7 +293,7 @@ func (s *PgStore) SubmitFiling(ctx context.Context, p domain.SubmitFilingParams)
 			VALUES ($1, $2, $3, 'SUBMITTED', $4, $5, $6);`,
 			tenantID, p.FilingRequirementID, current.FilingStatus, "submitted: "+p.SubmissionReference,
 			p.ActorPrincipalID, p.CorrelationID); err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		moved = true
 		return insertOutboxEventTx(ctx, tx, tenantID, "obligation.updated", p.CorrelationID,
@@ -331,7 +331,7 @@ func (s *PgStore) ConfirmFiling(ctx context.Context, p domain.ConfirmFilingParam
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrObligationNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		current, err := scanFilingRequirement(tx.QueryRow(ctx, `
 			SELECT `+filingRequirementColumns+` FROM filing_requirements
@@ -341,7 +341,7 @@ func (s *PgStore) ConfirmFiling(ctx context.Context, p domain.ConfirmFilingParam
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrFilingRequirementNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if p.ExpectedVersion > 0 && current.RowVersion != p.ExpectedVersion {
 			return domain.ErrVersionMismatch
@@ -361,7 +361,7 @@ func (s *PgStore) ConfirmFiling(ctx context.Context, p domain.ConfirmFilingParam
 			RETURNING `+filingRequirementColumns+`;`,
 			p.ConfirmationReference, p.FilingRequirementID, tenantID))
 		if err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO filing_requirement_transitions
@@ -369,7 +369,7 @@ func (s *PgStore) ConfirmFiling(ctx context.Context, p domain.ConfirmFilingParam
 			VALUES ($1, $2, $3, 'CONFIRMED', $4, $5, $6);`,
 			tenantID, p.FilingRequirementID, current.FilingStatus, "confirmed: "+p.ConfirmationReference,
 			p.ActorPrincipalID, p.CorrelationID); err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		moved = true
 		return insertOutboxEventTx(ctx, tx, tenantID, "obligation.updated", p.CorrelationID,
@@ -403,14 +403,14 @@ func (s *PgStore) ListFilingTransitions(ctx context.Context, obligationID, filin
 			WHERE filing_requirement_id = $1 AND tenant_id = $2
 			ORDER BY created_at ASC, transition_id ASC;`, filingRequirementID, tenantID)
 		if err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		defer rows.Close()
 		for rows.Next() {
 			t := &domain.FilingTransition{}
 			if err := rows.Scan(&t.TransitionID, &t.FilingRequirementID, &t.FromStatus, &t.ToStatus, &t.Reason,
 				&t.ActorPrincipalID, &t.CorrelationID, &t.CreatedAt); err != nil {
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 			}
 			out = append(out, t)
 		}
@@ -458,7 +458,7 @@ func insertDefinitionVersionTx(ctx context.Context, tx pgx.Tx, tenantID, definit
 		if errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 			return domain.ErrInvalidIdentifier
 		}
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	return nil
 }
@@ -491,7 +491,7 @@ func (s *PgStore) getDefinitionTx(ctx context.Context, tx pgx.Tx, tenantID, id s
 		if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 			return nil, domain.ErrDefinitionNotFound
 		}
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	return d, nil
 }
@@ -509,14 +509,14 @@ func (s *PgStore) CreateDefinition(ctx context.Context, p domain.CreateDefinitio
 			VALUES ($1, $2, $3, $4)
 			ON CONFLICT (tenant_id, definition_code) DO NOTHING;`, id, tenantID, p.DefinitionCode, p.CreatedByPrincipalID)
 		if err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if tag.RowsAffected() == 0 {
 			existing, err := scanDefinition(tx.QueryRow(ctx,
 				`SELECT `+definitionColumns+definitionFrom+` WHERE d.definition_code = $1 AND d.tenant_id = $2`,
 				p.DefinitionCode, tenantID))
 			if err != nil {
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 			}
 			if !sameContent(existing.Current, p.Content) {
 				return domain.ErrDefinitionCodeConflict
@@ -558,13 +558,13 @@ func (s *PgStore) ListDefinitions(ctx context.Context, status string, limit int,
 			WHERE d.tenant_id = $1 AND ($2 = '' OR d.definition_status = $2) AND d.definition_code > $3
 			ORDER BY d.definition_code ASC LIMIT $4;`, tenantID, status, afterCode, limit)
 		if err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		defer rows.Close()
 		for rows.Next() {
 			d, err := scanDefinition(rows)
 			if err != nil {
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 			}
 			out = append(out, d)
 		}
@@ -588,7 +588,7 @@ func (s *PgStore) ListDefinitionVersions(ctx context.Context, id string) ([]*dom
 			WHERE obligation_definition_id = $1 AND tenant_id = $2
 			ORDER BY version DESC;`, id, tenantID)
 		if err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		defer rows.Close()
 		for rows.Next() {
@@ -596,7 +596,7 @@ func (s *PgStore) ListDefinitionVersions(ctx context.Context, id string) ([]*dom
 			if err := rows.Scan(&v.ObligationDefinitionID, &v.Version, &v.JurisdictionID, &v.ObligationType,
 				&v.ObligationSourceType, &v.ObligationSourceID, &v.SourceReference, &v.SeverityLevel,
 				&v.ResponsibleFunction, &v.Description, &v.ChangeReason, &v.CreatedAt, &v.CreatedByPrincipalID); err != nil {
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 			}
 			out = append(out, v)
 		}
@@ -627,7 +627,7 @@ func (s *PgStore) NewDefinitionVersion(ctx context.Context, p domain.NewDefiniti
 		}
 		if _, err := tx.Exec(ctx, `UPDATE obligation_definitions SET current_version = $1, updated_at = NOW()
 			WHERE obligation_definition_id = $2 AND tenant_id = $3;`, next, d.ObligationDefinitionID, tenantID); err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if out, err = s.getDefinitionTx(ctx, tx, tenantID, d.ObligationDefinitionID, false); err != nil {
 			return err
@@ -655,7 +655,7 @@ func (s *PgStore) RetireDefinition(ctx context.Context, id string, expectedVersi
 		}
 		if _, err := tx.Exec(ctx, `UPDATE obligation_definitions SET definition_status = 'RETIRED', retired_at = NOW(), updated_at = NOW()
 			WHERE obligation_definition_id = $1 AND tenant_id = $2;`, id, tenantID); err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if out, err = s.getDefinitionTx(ctx, tx, tenantID, id, false); err != nil {
 			return err
@@ -713,7 +713,7 @@ func (s *PgStore) CreateMapping(ctx context.Context, p domain.CreateMappingParam
 			if errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrInvalidIdentifier
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		return mappingEvent(ctx, tx, tenantID, "created", p.ActorPrincipalID, p.CorrelationID, out)
 	})
@@ -731,13 +731,13 @@ func (s *PgStore) ListMappings(ctx context.Context, definitionID string) ([]*dom
 			WHERE obligation_definition_id = $1 AND tenant_id = $2
 			ORDER BY effective_from DESC, mapping_id DESC;`, definitionID, tenantID)
 		if err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		defer rows.Close()
 		for rows.Next() {
 			m, err := scanMapping(rows)
 			if err != nil {
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 			}
 			out = append(out, m)
 		}
@@ -759,7 +759,7 @@ func (s *PgStore) FindMapping(ctx context.Context, definitionID, mappingID strin
 		if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 			return nil, domain.ErrMappingNotFound
 		}
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	return out, nil
 }
@@ -776,7 +776,7 @@ func (s *PgStore) EndMapping(ctx context.Context, definitionID, mappingID string
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrMappingNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if m.EffectiveTo != nil {
 			out = m
@@ -790,7 +790,7 @@ func (s *PgStore) EndMapping(ctx context.Context, definitionID, mappingID string
 			WHERE mapping_id = $3 AND tenant_id = $4
 			RETURNING `+mappingColumns+`;`, effectiveTo, actor, mappingID, tenantID))
 		if err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		return mappingEvent(ctx, tx, tenantID, "ended", actor, correlationID, out)
 	})
@@ -819,7 +819,7 @@ func (s *PgStore) pinDefinitionTx(ctx context.Context, tx pgx.Tx, tenantID, defi
 			return 0, domain.ErrInvalidIdentifier
 		}
 		s.log.Error("pg pinDefinition mapping check failed", zap.Error(err))
-		return 0, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return 0, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	if !mapped {
 		return 0, domain.ErrEntityNotMapped
