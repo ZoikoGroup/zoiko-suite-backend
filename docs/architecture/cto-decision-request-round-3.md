@@ -11,6 +11,33 @@ round 2, interim choices recent rows made that need ratifying, and owner sign-of
 decided from this document alone; background is in `docs/architecture/phase3-financial-engine-tracker.md` (rows TR-15b,
 TR-05d) and `docs/architecture/treasury-open-decisions.md` (T9, T13).
 
+**Answered (2026-12-21):** CTO directive ZS-FIN-CTO-003 v1.0
+(`ZoikoSuite_Financial_Engineering_Round_3_CTO_Decision_Directive.docx`, this folder), as technical decisions; each
+still needs its named owners' scoped sign-off in the decision register before anything is enabled, and none of Q1–Q19
+counts as signed from the directive alone. Outcomes:
+
+| # | Outcome | What changes from the recommendation |
+|---|---|---|
+| Q1 | Amended to B | All five types OFF by default; SWEEP first, INTERCOMPANY_FUNDING only with authority, route, limits, mappings and legal/tax evidence; untyped drafts re-classified and re-approved |
+| Q2 | Accepted with safeguards | Ownership from the account master; checks at creation and release |
+| Q3 | Amended to A | APPROVED_AWAITING_RELEASE; manual release by a distinct executor; no scheduler; disable the early-send path now |
+| Q4 | Recommendation rejected | No real dispatch at all until a certified calendar exists (banking-connector-svc owns it) |
+| Q5 | Accepted A, amended | Caps by route/bank/rail/entity/currency/amount band/bearer/window, approved by CFO or an independent checker |
+| Q6 | Accepted B | Same bank is not evidence of zero fees; certified zero-fee routes only |
+| Q7 | Amended | OUR/SHA/BEN mapped to rail codes; QUOTED/CAPPED/CERTIFIED_ZERO; reserve principal plus max payer debit once |
+| Q8 | Amended | GL posting event gains corrects_journal_id and original line allocations; residual locked per line and currency |
+| Q9 | Amended | Reverse the original journal lines, never re-resolve mappings; fee and FX on their own mappings; net-only evidence infers no gross |
+| Q10 | Amended | Correction entry linked to the original pair; ≤ uncorrected principal; partial success stays incomplete |
+| Q11 | Amended | A closed period goes to the Controller; never moved automatically to the open period |
+| Q12 | Accepted with safeguards | Short-lived treasury workload credentials, narrow audience and scope |
+| Q13 | Accepted A, qualified | Straight-line estimate changes only; otherwise the Controller decides |
+| Q14 | Accepted A | Every amendment needs an independent approver |
+| Q15 | Accepted B | Reperformance required before certifying an EXCEPTION run, from a cut-over |
+| Q16 | Accepted B with containment | Stop new raw codes now; inventory; reject at cut-over |
+| Q17 | Pilot approved, provider not named | Treasury/Banking submit a provider matrix and contract; sandbox first |
+| Q18 | Not ratified en bloc | TR-08 conditional/accepted; **TR-16b date rejected** (hold PENDING_ACCOUNTING until bank value date, TR-05c); TR-05e dispute amended (governed successor), evidence versions accepted |
+| Q19 | Conditional ratification proposed | Owners must record sign-off; cadence EXPECTED_NO_STATEMENT/MISSING_STATEMENT; named period roles |
+
 ## How to answer
 
 Each item ends with `Decision / Decided by / Date`. "Accept the recommendation", an option letter, or "ask <owner>" is
