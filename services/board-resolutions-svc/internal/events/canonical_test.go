@@ -13,7 +13,7 @@ func TestEveryEmittedEventHasACataloguedCanonicalType(t *testing.T) {
 	mappingtest.Assert(t, mappingtest.Producer{
 		Root:     "../..",
 		Service:  "board-resolutions-svc",
-		Prefixes: []string{"meeting", "resolution"},
+		Prefixes: []string{"meeting", "resolution", "voting_policy", "identity_binding"},
 		Lookup:   events.CanonicalType,
 	})
 }

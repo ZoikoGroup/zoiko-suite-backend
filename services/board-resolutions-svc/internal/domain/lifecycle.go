@@ -66,17 +66,25 @@ type ResolutionLifecycle struct {
 	RosterVerification string     `json:"roster_verification,omitempty"`
 	RosterSnapshotID   *string    `json:"roster_snapshot_id,omitempty"`
 	QuorumMetAt        *time.Time `json:"quorum_met_at,omitempty"`
-	MinutesVaultID     *string    `json:"minutes_vault_id,omitempty"`
-	MinutesDigest      *string    `json:"minutes_digest,omitempty"`
-	MinutesApprovedBy  *string    `json:"minutes_approved_by,omitempty"`
-	MinutesApprovedAt  *time.Time `json:"minutes_approved_at,omitempty"`
-	ExecutedBy         *string    `json:"executed_by,omitempty"`
-	ExecutedAt         *time.Time `json:"executed_at,omitempty"`
-	ExecutionVaultID   *string    `json:"execution_vault_id,omitempty"`
-	ExecutionReference *string    `json:"execution_reference,omitempty"`
-	ArchivedBy         *string    `json:"archived_by,omitempty"`
-	ArchivedAt         *time.Time `json:"archived_at,omitempty"`
-	ArchiveReason      *string    `json:"archive_reason,omitempty"`
+	// Q10: set when voting was opened under a voting policy and an entitlement snapshot.
+	VotingPolicyID        *string    `json:"voting_policy_id,omitempty"`
+	EntitlementSnapshotID *string    `json:"entitlement_snapshot_id,omitempty"`
+	VotingRound           int        `json:"voting_round"`
+	VotingOpenedBy        *string    `json:"voting_opened_by,omitempty"`
+	OpenedContentDigest   *string    `json:"opened_content_digest,omitempty"`
+	OpenedPolicyHash      *string    `json:"opened_policy_hash,omitempty"`
+	OpenedEntitlementHash *string    `json:"opened_entitlement_hash,omitempty"`
+	MinutesVaultID        *string    `json:"minutes_vault_id,omitempty"`
+	MinutesDigest         *string    `json:"minutes_digest,omitempty"`
+	MinutesApprovedBy     *string    `json:"minutes_approved_by,omitempty"`
+	MinutesApprovedAt     *time.Time `json:"minutes_approved_at,omitempty"`
+	ExecutedBy            *string    `json:"executed_by,omitempty"`
+	ExecutedAt            *time.Time `json:"executed_at,omitempty"`
+	ExecutionVaultID      *string    `json:"execution_vault_id,omitempty"`
+	ExecutionReference    *string    `json:"execution_reference,omitempty"`
+	ArchivedBy            *string    `json:"archived_by,omitempty"`
+	ArchivedAt            *time.Time `json:"archived_at,omitempty"`
+	ArchiveReason         *string    `json:"archive_reason,omitempty"`
 	// EffectiveState is derived on read, never stored.
 	EffectiveState string `json:"effective_state"`
 }
@@ -116,6 +124,9 @@ type AmendTextRequest struct {
 type RecordConsentRequest struct {
 	// Consent is GIVEN, DECLINED or ABSTAIN; it is stored in the same ledger as a vote (FOR, AGAINST, ABSTAIN).
 	Consent string `json:"consent"`
+	// EntitlementID and ProxyDelegationID: see CastVoteRequest.
+	EntitlementID     string `json:"entitlement_id,omitempty"`
+	ProxyDelegationID string `json:"proxy_delegation_id,omitempty"`
 }
 
 // ToVote maps a consent answer onto the ledger's vote values.
@@ -204,6 +215,9 @@ type ResolutionEvidence struct {
 	Verification EvidenceVerification `json:"verification"`
 	// AuthorizationEvidenceOnly: a passed or executed resolution authorises a target action; it does not perform it.
 	AuthorizationEvidenceOnly bool `json:"authorization_evidence_only"`
+	// PolicyVoting is the Q10 evidence: policy, entitlement snapshot, ballot and rejection ledgers, proxies, conflicts,
+	// certification and external adoption.
+	PolicyVoting *PolicyVotingEvidence `json:"policy_voting,omitempty"`
 }
 
 type EvidenceVerification struct {

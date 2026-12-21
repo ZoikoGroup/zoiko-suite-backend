@@ -35,6 +35,9 @@ func (s *stubStore) AmendResolutionText(_ context.Context, id, _ string, req dom
 	if r.Status.IsFinal() {
 		return nil, 0, domain.ErrTextLocked
 	}
+	if r.Status == domain.ResolutionStatusOpen && r.Lifecycle.VotingPolicyID != nil {
+		return nil, 0, domain.ErrControlledRestartRequired
+	}
 	n := len(s.votes[id])
 	s.votes[id] = nil
 	r.Content = req.Content
@@ -177,10 +180,23 @@ func TestAmendText_PublishesInvalidationCount_AndLockedIs409(t *testing.T) {
 	created := createResolution(t, r, "drafter-1")
 	openAndVote(t, r, created.ResolutionID, "voter-1")
 
+	// Voting is open under a frozen policy and population: the text may not move under the ballots.
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, buildRequest(http.MethodPost, "/v1/resolutions/"+created.ResolutionID+"/amend-text",
 		domain.AmendTextRequest{Content: "new text", Reason: "typo"}))
-	if w.Code != http.StatusOK || !contains(w.Body.String(), `"votes_invalidated":1`) {
+	if w.Code != http.StatusConflict || !contains(w.Body.String(), `"code":"controlled_restart_required"`) {
+		t.Fatalf("amend while open under a policy: expected 409 controlled_restart_required, got %d %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, buildRequest(http.MethodPost, "/v1/resolutions/"+created.ResolutionID+"/restart-voting",
+		domain.RestartVotingRequest{Reason: "text correction"}))
+	if w.Code != http.StatusOK || !hasEvent(pub, "resolution.voting_restarted") {
+		t.Fatalf("restart returned %d %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, buildRequest(http.MethodPost, "/v1/resolutions/"+created.ResolutionID+"/amend-text",
+		domain.AmendTextRequest{Content: "new text", Reason: "typo"}))
+	if w.Code != http.StatusOK {
 		t.Fatalf("amend returned %d %s", w.Code, w.Body.String())
 	}
 	if !hasEvent(pub, "resolution.text_amended") {

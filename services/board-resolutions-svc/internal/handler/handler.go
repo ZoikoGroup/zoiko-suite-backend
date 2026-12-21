@@ -158,8 +158,13 @@ func requireSelfAttribution(w http.ResponseWriter, field, value, principalID str
 // used to answer 500 "failed to …", which reports a caller's bad date or a
 // missing tenant as an outage.
 func (h *Handler) writeStoreErr(w http.ResponseWriter, what string, err error) {
+	var ce *domain.CodedError
 	var vc *domain.VersionConflictError
 	switch {
+	case errors.As(err, &ce):
+		writeCoded(w, ce)
+	case errors.Is(err, domain.ErrExternalAdoptionExists):
+		writeError(w, http.StatusConflict, err.Error())
 	case errors.As(err, &vc):
 		writeVersionConflict(w, vc)
 	case errors.Is(err, domain.ErrTenantMissing):
@@ -223,6 +228,7 @@ func (h *Handler) writeEvidenceErr(w http.ResponseWriter, err error) {
 }
 
 func RegisterRoutes(r chi.Router, h *Handler) {
+	registerVotingPolicyRoutes(r, h)
 	r.Route("/v1/meetings", func(r chi.Router) {
 		r.Post("/", h.CreateMeeting)
 		r.Get("/", h.ListMeetings)
@@ -243,6 +249,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/{id}/quorum", h.GetQuorumEvidence)
 		registerLifecycleRoutes(r, h)
 		registerRosterRoutes(r, h)
+		registerPolicyVotingRoutes(r, h)
 	})
 }
 
@@ -515,24 +522,22 @@ func (h *Handler) OpenVoting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.AsOf != "" {
-		if _, perr := time.Parse("2006-01-02", req.AsOf); perr != nil {
-			writeError(w, http.StatusBadRequest, "as_of must be YYYY-MM-DD")
-			return
-		}
+	// Q10: voting opens only under an APPROVED voting policy and a frozen entitlement snapshot. The legacy asserted
+	// roster (voter_principal_ids / roster_snapshot_id: one vote per principal) is no longer a way to open voting; it
+	// survives as draft and roster preview only, so a request that names no policy is refused, closed.
+	if req.VotingPolicyID == "" {
+		writeCoded(w, domain.ErrVotingPolicyRequired)
+		return
 	}
-
-	var res *domain.BoardResolution
-	if req.RosterSnapshotID != "" {
-		// A register-sourced roster: the voters and as-of come from the snapshot, never from the caller.
-		if len(req.VoterPrincipalIDs) > 0 || req.AsOf != "" {
-			writeError(w, http.StatusBadRequest, domain.ErrRosterInputConflict.Error())
-			return
-		}
-		res, err = h.store.OpenVotingFromSnapshot(ctx, id, req.RosterSnapshotID, req.QuorumThreshold)
-	} else {
-		res, err = h.store.OpenVoting(ctx, id, req.VoterPrincipalIDs, req.QuorumThreshold, req.AsOf)
+	if len(req.VoterPrincipalIDs) > 0 || req.RosterSnapshotID != "" || req.AsOf != "" || req.QuorumThreshold != 0 {
+		writeError(w, http.StatusBadRequest, "voter_principal_ids, roster_snapshot_id, as_of and quorum_threshold cannot be combined with voting_policy_id: the policy and the entitlement snapshot define the population, quorum and threshold")
+		return
 	}
+	if req.EntitlementSnapshotID == "" {
+		writeCoded(w, domain.ErrEntitlementSnapshotRequired)
+		return
+	}
+	res, err := h.store.OpenPolicyVoting(ctx, id, principalID, req.VotingPolicyID, req.EntitlementSnapshotID)
 	if err != nil {
 		h.writeStoreErr(w, "failed to open voting", err)
 		return
@@ -577,6 +582,7 @@ func (h *Handler) castVote(w http.ResponseWriter, r *http.Request, viaConsent bo
 			return
 		}
 		req.Vote = v
+		req.EntitlementID, req.ProxyDelegationID = creq.EntitlementID, creq.ProxyDelegationID
 	} else {
 		if !decodeJSON(w, r, &req) {
 			return
@@ -595,6 +601,25 @@ func (h *Handler) castVote(w http.ResponseWriter, r *http.Request, viaConsent bo
 
 	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionResolutionVote); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+
+	// Q10: a resolution opened under a voting policy is decided by entitlement, not by user. One human may hold
+	// several legally distinct entitlements; each gets its own ballot, and the same entitlement is never counted twice.
+	if existing.Lifecycle.VotingPolicyID != nil {
+		b, err := h.store.CastBallot(r.Context(), id, principalID, domain.CastBallotRequest{
+			EntitlementID: req.EntitlementID, Vote: req.Vote, ProxyDelegationID: req.ProxyDelegationID,
+		}, viaConsent)
+		if err != nil {
+			h.writeStoreErr(w, "failed to cast ballot", err)
+			return
+		}
+		h.publish(r.Context(), "resolution.ballot_cast", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), b)
+		writeJSON(w, http.StatusOK, b)
+		return
+	}
+	if req.EntitlementID != "" || req.ProxyDelegationID != "" {
+		writeCoded(w, domain.ErrVotingPolicyRequired)
 		return
 	}
 
@@ -655,6 +680,13 @@ func (h *Handler) CloseVoting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Q10: closing voting is certification, and certification needs the approved policy voting opened under. An OPEN
+	// resolution with none (legacy, asserted roster) cannot be certified: fail closed.
+	if existing.Status == domain.ResolutionStatusOpen && existing.Lifecycle.VotingPolicyID == nil {
+		writeCoded(w, domain.ErrVotingPolicyRequired)
+		return
+	}
+
 	// Segregation of Duties (docs/original_doc/zoiko_suite_doc1.txt §12.3):
 	// closing voting is the action that finalizes a resolution into force —
 	// the resolution's drafter/creator may not be the principal who closes
@@ -701,6 +733,22 @@ func (h *Handler) CloseVoting(w http.ResponseWriter, r *http.Request) {
 	if err := h.evidenceReq.EvaluateSufficient(r.Context(), tenantID, existing.LegalEntityID,
 		string(existing.Category), actionResolutionClose, correlationID, principalID, artifacts); err != nil {
 		h.writeEvidenceErr(w, err)
+		return
+	}
+
+	if existing.Lifecycle.VotingPolicyID != nil {
+		res, cert, err := h.store.CertifyVoting(ctx, id, principalID, &req)
+		if err != nil {
+			h.writeStoreErr(w, "failed to certify voting", err)
+			return
+		}
+		h.publish(r.Context(), "resolution.certified", id, tenantID, res.LegalEntityID, principalID, correlationID, cert)
+		outcome := "resolution.failed"
+		if res.Status == domain.ResolutionStatusPassed {
+			outcome = "resolution.passed"
+		}
+		h.publish(r.Context(), outcome, id, tenantID, res.LegalEntityID, principalID, correlationID, res)
+		writeJSON(w, http.StatusOK, certifiedResponse{BoardResolution: res, Certification: cert, AuthorityEvidenceOnly: true})
 		return
 	}
 

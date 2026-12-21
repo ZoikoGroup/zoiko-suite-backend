@@ -37,11 +37,26 @@ info:
     NOT_EVALUATED (conflict/recusal rules are not held here), and NOT_CONFIGURED when roster-sync is called with no register
     wired in (CORPORATE_ACTIONS_URL unset). NOT_CONNECTED is part of the platform marker vocabulary but is not emitted.
 
+    Q10 voting model (BREAKING): voting is governed by versioned, maker-checked voting policies (rules are data supplied by
+    the company secretary or counsel; no jurisdictional defaults ship), a frozen entitlement snapshot (seat or holding,
+    class, exact rational weight, rights, restrictions, exclusions, exact source register version), and verified bindings
+    from canonical ORG parties to IAM principals. One human may act in several capacities; a ballot is unique per
+    entitlement and voting round, never per user. Without an approved policy and verified mappings, drafting and roster
+    preview work but opening and certifying voting are refused (stable 422 codes: voting_policy_required,
+    identity_binding_unverified, ...). Refusals carry `code` in the error body. IAM existence of a bound principal is
+    NOT_CHECKED (attested by verification evidence); snapshot entries are not cross-checked against the register
+    (entries_cross_checked NOT_CHECKED). A paper or minuted decision is recorded as external adoption and, once
+    independently verified, takes the distinct status ADOPTED_EXTERNAL.
+
     Events (topic from KAFKA_EVENTS_TOPIC): meeting.created, meeting.started, meeting.adjourned, meeting.resumed,
     meeting.cancelled, meeting.completed, resolution.created, resolution.proposed, resolution.voting_opened,
     resolution.vote_cast, resolution.consent_recorded, resolution.quorum_satisfied, resolution.conflict_declared,
     resolution.text_amended, resolution.passed, resolution.failed, resolution.minutes_approved, resolution.executed,
-    resolution.superseded, resolution.archived, resolution.roster_synced. `resolution.executed` is authorization evidence only; the target action
+    resolution.superseded, resolution.archived, resolution.roster_synced, and (Q10) resolution.entitlement_snapshot_created,
+    resolution.proxy_recorded, resolution.proxy_verified, resolution.entitlement_conflict_declared, resolution.ballot_cast,
+    resolution.certified, resolution.voting_restarted, resolution.external_adoption_recorded,
+    resolution.external_adoption_verified, voting_policy.created, voting_policy.approved, voting_policy.retired,
+    identity_binding.recorded, identity_binding.verified, identity_binding.revoked. `resolution.executed` is authorization evidence only; the target action
     belongs to its owning domain.
 servers:
   - url: http://localhost:8122
@@ -57,6 +72,10 @@ tags:
     description: LEG-04 frozen roster, vote ledger, quorum, written consent, conflicts
   - name: lifecycle
     description: LEG-04 lifecycle commands (propose, amend text, minutes, execute, supersede, archive)
+  - name: voting-policy
+    description: LEG-04 versioned voting policies, entitlement snapshots, proxies, ballots, tally, certification, external adoption
+  - name: identity-binding
+    description: LEG-04 verified ORG party to IAM principal bindings
   - name: evidence
     description: LEG-04 evidence package
   - name: probes
@@ -292,7 +311,13 @@ paths:
       tags: [voting]
       operationId: openVoting
       summary: Freeze the voter roster and quorum threshold and open voting (PROPOSED -> OPEN)
-      description: The roster is either asserted by the caller (voter_principal_ids; stored with roster_verification UNVERIFIED) or frozen from a register snapshot made by roster-sync (roster_snapshot_id; stored REGISTER_SOURCED with the snapshot's as-of date and id). The two are mutually exclusive (400). A snapshot must be a successful register read (status REGISTER) of the resolution's own legal entity, no older than 24 hours; otherwise 422.
+      description: |
+        BREAKING (Q10): voting opens only under an APPROVED versioned voting policy and an entitlement snapshot. Without
+        voting_policy_id: 422 voting_policy_required. Legacy fields (voter_principal_ids, roster_snapshot_id, as_of,
+        quorum_threshold) combined with a policy are 400. Opening is refused with a stable 422 code while any blocker remains:
+        voting_policy_not_approved, voting_policy_not_applicable, entitlement_snapshot_required, stale_register,
+        register_not_verified, identity_binding_unverified (an eligible entitlement has no verified, currently valid binding),
+        conflicted_voter_blocked. Freezes the proposal text digest, policy hash and entitlement hash.
       x-required-action: RESOLUTION_OPEN_VOTING
       parameters: &resolutionWrite
         - {$ref: '#/components/parameters/Id'}
@@ -400,7 +425,12 @@ paths:
       summary: Tally the ledger against the frozen roster and quorum; resolve PASSED or FAILED
       description: |
         The resolution's creator may not close it (403). Required evidence is evaluated by evidence-requirements-svc
-        first (422 when missing, 503 when unavailable). The stored text must still match its frozen digest (422).
+        first (422 when missing, 503 when unavailable). BREAKING (Q10): an OPEN resolution without a frozen policy is 422
+        voting_policy_required. For a policy-bound resolution this is the independent certification: the certifier must be
+        neither the opener nor the creator; the text digest, policy hash and status (retired mid-vote is refused with
+        voting_policy_changed), entitlement hash and each ballot's binding validity at cast time are rechecked
+        (422 proposal_text_changed, voting_policy_changed, entitlement_snapshot_changed, identity_binding_unverified). Exact integer/rational tally;
+        the response is the resolution plus `certification` and authority_evidence_only: true. A passed resolution is authority evidence only.
       x-required-action: RESOLUTION_CLOSE_VOTING
       parameters: *resolutionWrite
       requestBody:
@@ -685,6 +715,562 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/voting-policies:
+    post:
+      tags: [voting-policy]
+      operationId: createVotingPolicy
+      summary: Author a DRAFT versioned voting policy (rules are DATA supplied by the company secretary or counsel)
+      description: |
+        The service ships NO default jurisdictional rules. `rules` must state every field explicitly (a missing rule is 400
+        `voting_policy_invalid`); nothing is defaulted. Content is hashed (`content_hash`) and immutable once written; a change is a new
+        policy version. The author is the authenticated principal and can never approve the policy (maker-checker).
+      x-required-action: VOTING_POLICY_CREATE
+      parameters: &policyWrite
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateVotingPolicyRequest'}
+      responses:
+        '201':
+          description: DRAFT policy
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VotingPolicy'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [voting-policy]
+      operationId: listVotingPolicies
+      summary: List voting policies (filters legal_entity_id, decision_type, jurisdiction, status)
+      parameters:
+        - {name: legal_entity_id, in: query, schema: {type: string}}
+        - {name: decision_type, in: query, schema: {type: string}}
+        - {name: jurisdiction, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string, enum: [DRAFT, APPROVED, RETIRED]}}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Offset'}
+      responses:
+        '200':
+          description: Policies
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [policies]
+                properties:
+                  policies: {type: array, items: {$ref: '#/components/schemas/VotingPolicy'}}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/voting-policies/{id}:
+    get:
+      tags: [voting-policy]
+      operationId: getVotingPolicy
+      summary: One voting policy
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: The policy
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VotingPolicy'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/voting-policies/{id}/approve:
+    post:
+      tags: [voting-policy]
+      operationId: approveVotingPolicy
+      summary: Approve a DRAFT policy (DRAFT -> APPROVED); the approver must not be the author
+      description: Required evidence is evaluated by evidence-requirements-svc first (422 when missing, 503 when unavailable). Approver equal to author is 403.
+      x-required-action: VOTING_POLICY_APPROVE
+      parameters: &policyIdWrite
+        - {$ref: '#/components/parameters/Id'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationId'}
+        - {$ref: '#/components/parameters/ExpectedVersionHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ApproveVotingPolicyRequest'}
+      responses: &policyResponses
+        '200':
+          description: The policy after the command
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VotingPolicy'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/voting-policies/{id}/retire:
+    post:
+      tags: [voting-policy]
+      operationId: retireVotingPolicy
+      summary: Retire an APPROVED policy (APPROVED -> RETIRED). A policy retired while a vote it governs is OPEN blocks certification.
+      x-required-action: VOTING_POLICY_RETIRE
+      parameters: *policyIdWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RetireVotingPolicyRequest'}
+      responses: *policyResponses
+  /v1/identity-bindings:
+    post:
+      tags: [identity-binding]
+      operationId: recordIdentityBinding
+      summary: Record an UNVERIFIED binding of a canonical ORG party to an IAM human principal or authorized representative
+      description: A REPRESENTATIVE binding needs authority_evidence_ref. Recording never makes a binding usable; it must be verified by a third principal.
+      x-required-action: IDENTITY_BINDING_RECORD
+      parameters: *policyWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordIdentityBindingRequest'}
+      responses:
+        '201':
+          description: Binding (verification UNVERIFIED)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IdentityBinding'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [identity-binding]
+      operationId: listIdentityBindings
+      summary: List bindings of a legal entity (legal_entity_id required; optional party_id, principal_id, status)
+      x-required-action: IDENTITY_BINDING_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: party_id, in: query, schema: {type: string}}
+        - {name: principal_id, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string, enum: [UNVERIFIED, VERIFIED, REVOKED]}}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Offset'}
+      responses:
+        '200':
+          description: Bindings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [bindings]
+                properties:
+                  bindings: {type: array, items: {$ref: '#/components/schemas/IdentityBinding'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/identity-bindings/{id}:
+    get:
+      tags: [identity-binding]
+      operationId: getIdentityBinding
+      summary: One identity binding
+      x-required-action: IDENTITY_BINDING_READ
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: The binding
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IdentityBinding'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/identity-bindings/{id}/verify:
+    post:
+      tags: [identity-binding]
+      operationId: verifyIdentityBinding
+      summary: Verify a binding; the verifier must be neither the recorder nor the bound principal
+      description: Required evidence is evaluated by evidence-requirements-svc first. The service does NOT check that the principal exists in IAM; that remains NOT_CHECKED and is attested by the verification evidence.
+      x-required-action: IDENTITY_BINDING_VERIFY
+      parameters: *policyIdWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VerifyIdentityBindingRequest'}
+      responses: &bindingResponses
+        '200':
+          description: The binding after the command
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IdentityBinding'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/identity-bindings/{id}/revoke:
+    post:
+      tags: [identity-binding]
+      operationId: revokeIdentityBinding
+      summary: Revoke a binding from effective_at (default now). A revocation effective before a ballot was cast invalidates that ballot at certification.
+      x-required-action: IDENTITY_BINDING_REVOKE
+      parameters: *policyIdWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RevokeIdentityBindingRequest'}
+      responses: *bindingResponses
+  /v1/resolutions/{id}/entitlement-snapshots:
+    post:
+      tags: [voting-policy]
+      operationId: createEntitlementSnapshot
+      summary: Freeze the entitlement population (record date, seats/holdings, weights, rights, restrictions, exclusions, exact source register version)
+      description: Weights are exact decimal-string integers (numerator/denominator), never floats. The same seat or holding twice is 400 `invalid_entitlement`. entries_cross_checked is NOT_CHECKED unless a referenced roster snapshot is later reconciled.
+      x-required-action: RESOLUTION_ROSTER_SYNC
+      parameters: *resolutionWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateEntitlementSnapshotRequest'}
+      responses:
+        '201':
+          description: Snapshot
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EntitlementSnapshot'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [voting-policy]
+      operationId: listEntitlementSnapshots
+      summary: Entitlement snapshots of the resolution, oldest first
+      x-required-action: RESOLUTION_ROSTER_SYNC
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: Snapshots
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshots]
+                properties:
+                  snapshots: {type: array, items: {$ref: '#/components/schemas/EntitlementSnapshot'}}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/entitlement-snapshots/{snapshotId}:
+    get:
+      tags: [voting-policy]
+      operationId: getEntitlementSnapshot
+      summary: One entitlement snapshot with its entitlements
+      x-required-action: RESOLUTION_ROSTER_SYNC
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {name: snapshotId, in: path, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: Snapshot
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EntitlementSnapshot'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/entitlement-snapshots/{snapshotId}/preview:
+    get:
+      tags: [voting-policy]
+      operationId: previewEntitlementSnapshot
+      summary: Roster preview - eligibility, binding status and blockers - with no state change. Allowed before a policy or mapping is approved.
+      x-required-action: RESOLUTION_ROSTER_SYNC
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {name: snapshotId, in: path, required: true, schema: {type: string}}
+        - {name: policy_id, in: query, required: false, schema: {type: string}}
+      responses:
+        '200':
+          description: Preview; open_ready is false while any blocker remains
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SnapshotPreview'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/proxy-delegations:
+    post:
+      tags: [voting-policy]
+      operationId: recordProxyDelegation
+      summary: Record an UNVERIFIED proxy delegation of one entitlement to another party
+      x-required-action: RESOLUTION_PROXY_RECORD
+      parameters: *resolutionWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordProxyDelegationRequest'}
+      responses:
+        '201':
+          description: Delegation
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProxyDelegation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [voting-policy]
+      operationId: listProxyDelegations
+      summary: Proxy delegations of the resolution
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: Delegations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [proxy_delegations]
+                properties:
+                  proxy_delegations: {type: array, items: {$ref: '#/components/schemas/ProxyDelegation'}}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/proxy-delegations/{delegationId}/verify:
+    post:
+      tags: [voting-policy]
+      operationId: verifyProxyDelegation
+      summary: Verify a proxy delegation; the verifier must not be its recorder
+      x-required-action: RESOLUTION_PROXY_VERIFY
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {name: delegationId, in: path, required: true, schema: {type: string}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationId'}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: true}
+      responses:
+        '200':
+          description: Verified delegation
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProxyDelegation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/entitlement-conflicts:
+    post:
+      tags: [voting-policy]
+      operationId: declareEntitlementConflict
+      summary: Declare a conflict against an entitlement; the policy decides whether it is excluded, blocked or only recorded
+      x-required-action: RESOLUTION_VOTE
+      parameters: *resolutionWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeclareEntitlementConflictRequest'}
+      responses:
+        '201':
+          description: Conflict recorded (append-only)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EntitlementConflict'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [voting-policy]
+      operationId: listEntitlementConflicts
+      summary: Entitlement conflicts of the resolution
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: Conflicts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [conflicts]
+                properties:
+                  conflicts: {type: array, items: {$ref: '#/components/schemas/EntitlementConflict'}}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/ballots:
+    get:
+      tags: [voting-policy]
+      operationId: listBallots
+      summary: The preserved ballot ledger - accepted ballots and rejected (late, invalid, duplicate) attempts - of every voting round
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: Ledger
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BallotLedger'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/tally:
+    get:
+      tags: [voting-policy]
+      operationId: getPolicyTally
+      summary: Authoritative exact tally of the current round under the frozen policy (quorum, abstentions, threshold, rounding, tie rule)
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: Tally. Rational values are decimal strings or numerator/denominator pairs, never floats.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TallyReport'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/certification:
+    get:
+      tags: [voting-policy]
+      operationId: getCertification
+      summary: The independent certification of the decided vote
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: Certification
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Certification'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/restart-voting:
+    post:
+      tags: [voting-policy]
+      operationId: restartVoting
+      summary: Controlled restart - release the frozen policy and snapshot and return an OPEN resolution to PROPOSED under a new voting round; earlier ballots are preserved
+      description: Required after a material change (text, policy, population) while voting is OPEN. Amending text of an OPEN policy-bound resolution is 409 `controlled_restart_required`.
+      x-required-action: RESOLUTION_RESTART_VOTING
+      parameters: *resolutionWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RestartVotingRequest'}
+      responses:
+        '200':
+          description: The restart record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VotingRestart'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/external-adoption:
+    post:
+      tags: [voting-policy]
+      operationId: recordExternalAdoption
+      summary: Record evidence of a paper or minuted decision adopted outside this service (UNVERIFIED until independently verified)
+      x-required-action: RESOLUTION_EXTERNAL_ADOPTION_RECORD
+      parameters: *resolutionWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordExternalAdoptionRequest'}
+      responses: &adoptionResponses
+        '200':
+          description: The adoption record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ExternalAdoption'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [voting-policy]
+      operationId: getExternalAdoption
+      summary: The external adoption record
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: The adoption record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ExternalAdoption'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/external-adoption/verify:
+    post:
+      tags: [voting-policy]
+      operationId: verifyExternalAdoption
+      summary: Independently verify the external adoption (verifier must not be the recorder); the resolution becomes ADOPTED_EXTERNAL
+      description: Required evidence is evaluated by evidence-requirements-svc first. ADOPTED_EXTERNAL is distinct from PASSED and is authority evidence only.
+      x-required-action: RESOLUTION_EXTERNAL_ADOPTION_VERIFY
+      parameters: *resolutionWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VerifyExternalAdoptionRequest'}
+      responses: *adoptionResponses
   /healthz:
     get:
       tags: [probes]
@@ -761,6 +1347,7 @@ components:
       required: [error]
       properties:
         error: {type: string}
+        code: {type: string, description: Stable machine code for coded refusals (voting_policy_required, identity_binding_unverified, duplicate_ballot, ...)}
     VersionConflict:
       type: object
       required: [error, code, row_version]
@@ -779,7 +1366,7 @@ components:
       description: A verification marker. This service emits UNVERIFIED, NOT_CHECKED, NOT_EVALUATED, REGISTER_SOURCED (roster read from the registers) and NOT_CONFIGURED (roster-sync with no register wired in); NOT_CONNECTED is a reserved platform value it does not emit.
       enum: [UNVERIFIED, NOT_CHECKED, NOT_CONNECTED, NOT_CONFIGURED, NOT_EVALUATED, REGISTER_SOURCED]
     MeetingStatus: {type: string, enum: [SCHEDULED, IN_PROGRESS, ADJOURNED, CANCELLED, COMPLETED]}
-    ResolutionStatus: {type: string, enum: [DRAFT, PROPOSED, OPEN, PASSED, FAILED, EXECUTED, SUPERSEDED, ARCHIVED]}
+    ResolutionStatus: {type: string, enum: [DRAFT, PROPOSED, OPEN, PASSED, FAILED, EXECUTED, SUPERSEDED, ARCHIVED, ADOPTED_EXTERNAL]}
     ResolutionCategory: {type: string, enum: [GOVERNANCE, FINANCIAL, OPERATIONAL, EXECUTIVE, STATUTORY]}
     Vote: {type: string, enum: [FOR, AGAINST, ABSTAIN]}
     CreateMeetingRequest:
@@ -951,12 +1538,14 @@ components:
     OpenVotingRequest:
       type: object
       additionalProperties: false
-      required: [quorum_threshold]
+      required: [voting_policy_id, entitlement_snapshot_id]
       properties:
-        voter_principal_ids: {type: array, minItems: 1, items: {type: string}, description: Caller-asserted roster (UNVERIFIED). Required unless roster_snapshot_id is given}
-        roster_snapshot_id: {type: string, format: uuid, description: Freeze the roster from this REGISTER snapshot instead of voter_principal_ids/as_of}
-        quorum_threshold: {type: integer, minimum: 1, description: At most the roster size}
-        as_of: {type: string, format: date, description: Date the population is entitled as of; defaults to today}
+        voting_policy_id: {type: string, description: An APPROVED, currently effective voting policy for the resolution's entity. Absent is 422 voting_policy_required}
+        entitlement_snapshot_id: {type: string, description: An entitlement snapshot of this resolution. Absent is 422 entitlement_snapshot_required}
+        voter_principal_ids: {type: array, items: {type: string}, deprecated: true, description: REMOVED. Combining with voting_policy_id is 400; alone it is 422 voting_policy_required}
+        roster_snapshot_id: {type: string, deprecated: true, description: REMOVED. Same handling as voter_principal_ids; reference the roster snapshot from the entitlement snapshot instead}
+        quorum_threshold: {type: integer, deprecated: true, description: REMOVED. The quorum is stated by the policy}
+        as_of: {type: string, format: date, deprecated: true, description: REMOVED. The record date is stated by the entitlement snapshot}
         expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
     CastVoteRequest:
       type: object
@@ -964,12 +1553,16 @@ components:
       required: [vote]
       properties:
         vote: {$ref: '#/components/schemas/Vote'}
+        entitlement_id: {type: string, description: Required when the resolution is policy-bound (400 entitlement_required); duplicates are prevented per entitlement and voting round, not per user}
+        proxy_delegation_id: {type: string, description: Cast as the verified proxy of the entitlement}
     RecordConsentRequest:
       type: object
       additionalProperties: false
       required: [consent]
       properties:
         consent: {type: string, enum: [GIVEN, DECLINED, ABSTAIN]}
+        entitlement_id: {type: string}
+        proxy_delegation_id: {type: string}
     CastVoteRecord:
       type: object
       properties:
@@ -1103,3 +1696,365 @@ components:
             minutes_document: {$ref: '#/components/schemas/Marker'}
             execution_document: {$ref: '#/components/schemas/Marker'}
             text_digest: {type: string, enum: [MATCHES, MISMATCH], description: Computed from the stored text}
+    PolicyRules:
+      type: object
+      additionalProperties: true
+      description: |
+        Policy content supplied by the company secretary or counsel; every field is required and nothing is defaulted.
+        Fields: voting_method, weight_basis, permitted_capacities, eligible_share_class_ids, quorum (population and numerator as
+        exact rationals), abstentions_count_toward_quorum, threshold (numerator/denominator, consent denominator, rounding
+        EXACT|UP_TO_WHOLE_UNIT|DOWN_TO_WHOLE_UNIT), conflicted_voters, proxies_allowed, joint_holder_rule,
+        require_register_sourced, tie (FAIL or CASTING_VOTE with a named seat). The service ships no default rules.
+    CreateVotingPolicyRequest:
+      type: object
+      additionalProperties: false
+      required: [policy_key, legal_entity_id, decision_type, jurisdiction, instrument_ref, instrument_version, effective_from, rules]
+      properties:
+        policy_key: {type: string}
+        legal_entity_id: {type: string}
+        decision_type: {type: string, description: "Board, committee, shareholder class, general meeting or written consent (as configured)"}
+        jurisdiction: {type: string}
+        instrument_ref: {type: string, description: Governing instrument reference}
+        instrument_version: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: [string, 'null'], format: date}
+        rules: {$ref: '#/components/schemas/PolicyRules'}
+        authored_by: {type: string, description: Must be absent or the caller}
+    VotingPolicy:
+      type: object
+      additionalProperties: true
+      required: [policy_id, status, content_hash, row_version]
+      properties:
+        policy_id: {type: string}
+        policy_key: {type: string}
+        version: {type: integer}
+        legal_entity_id: {type: string}
+        decision_type: {type: string}
+        jurisdiction: {type: string}
+        instrument_ref: {type: string}
+        instrument_version: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: [string, 'null'], format: date}
+        rules: {$ref: '#/components/schemas/PolicyRules'}
+        content_hash: {type: string}
+        status: {type: string, enum: [DRAFT, APPROVED, RETIRED]}
+        authored_by: {type: string}
+        approved_by: {type: [string, 'null']}
+        approval_evidence_ref: {type: [string, 'null']}
+        row_version: {type: integer}
+    ApproveVotingPolicyRequest:
+      type: object
+      additionalProperties: false
+      required: [approval_evidence_ref]
+      properties:
+        approval_evidence_ref: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    RetireVotingPolicyRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    RecordIdentityBindingRequest:
+      type: object
+      additionalProperties: false
+      required: [legal_entity_id, party_id, principal_id, binding_kind, valid_from, provenance]
+      properties:
+        legal_entity_id: {type: string}
+        party_id: {type: string, description: Canonical ORG party id (never a register person id)}
+        principal_id: {type: string, description: IAM human principal}
+        binding_kind: {type: string, enum: [SELF, REPRESENTATIVE]}
+        authority_evidence_ref: {type: string, description: Required for REPRESENTATIVE}
+        valid_from: {type: string, format: date-time}
+        valid_to: {type: [string, 'null'], format: date-time}
+        provenance: {type: string}
+    IdentityBinding:
+      type: object
+      additionalProperties: true
+      required: [binding_id, verification_status, row_version]
+      properties:
+        binding_id: {type: string}
+        legal_entity_id: {type: string}
+        party_id: {type: string}
+        principal_id: {type: string}
+        binding_kind: {type: string}
+        authority_evidence_ref: {type: [string, 'null']}
+        valid_from: {type: string, format: date-time}
+        valid_to: {type: [string, 'null'], format: date-time}
+        provenance: {type: string}
+        verification_status: {type: string, enum: [UNVERIFIED, VERIFIED, REVOKED]}
+        recorded_by: {type: string}
+        verified_by: {type: [string, 'null']}
+        verification_evidence_ref: {type: [string, 'null']}
+        revoked_at: {type: [string, 'null'], format: date-time}
+        iam_principal_exists: {$ref: '#/components/schemas/Marker'}
+        row_version: {type: integer}
+    VerifyIdentityBindingRequest:
+      type: object
+      additionalProperties: false
+      required: [verification_evidence_ref]
+      properties:
+        verification_evidence_ref: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    RevokeIdentityBindingRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: {type: string}
+        effective_at: {type: [string, 'null'], format: date-time}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    Weight:
+      type: object
+      additionalProperties: false
+      required: [numerator, denominator]
+      properties:
+        numerator: {type: string, pattern: '^[0-9]+$', description: Exact non-negative integer as a decimal string}
+        denominator: {type: string, pattern: '^[1-9][0-9]*$'}
+    EntitlementInput:
+      type: object
+      additionalProperties: false
+      required: [party_id, capacity_kind, voting_rights, weight]
+      properties:
+        party_id: {type: string}
+        joint_party_ids: {type: array, items: {type: string}}
+        capacity_kind: {type: string, enum: [SEAT, HOLDING]}
+        seat_id: {type: string}
+        holding_id: {type: string}
+        share_class_id: {type: string}
+        voting_rights: {type: string, enum: [VOTING, NON_VOTING]}
+        weight: {$ref: '#/components/schemas/Weight'}
+        restrictions: {type: array, items: {type: object, additionalProperties: true}}
+        excluded: {type: boolean}
+        exclusion_reason: {type: string}
+    Entitlement:
+      allOf:
+        - {$ref: '#/components/schemas/EntitlementInput'}
+        - type: object
+          properties:
+            entitlement_id: {type: string}
+    CreateEntitlementSnapshotRequest:
+      type: object
+      additionalProperties: false
+      required: [record_date, source_register_version, entitlements]
+      properties:
+        policy_id: {type: string}
+        record_date: {type: string, format: date}
+        source_register_version: {type: string}
+        source_register_ref: {type: string}
+        roster_snapshot_id: {type: string, format: uuid, description: Optional register roster snapshot this population is sourced from (must be REGISTER, same entity, record_date equal to its as_of)}
+        entitlements: {type: array, minItems: 1, items: {$ref: '#/components/schemas/EntitlementInput'}}
+    EntitlementSnapshot:
+      type: object
+      additionalProperties: true
+      properties:
+        snapshot_id: {type: string}
+        resolution_id: {type: string}
+        legal_entity_id: {type: string}
+        policy_id: {type: [string, 'null']}
+        record_date: {type: string, format: date}
+        source_register_version: {type: string}
+        source_register_ref: {type: string}
+        roster_snapshot_id: {type: [string, 'null']}
+        register_basis: {type: string, enum: [ASSERTED, REFERENCED]}
+        entitlement_hash: {type: string}
+        entries_cross_checked: {$ref: '#/components/schemas/Marker'}
+        entitlements: {type: array, items: {$ref: '#/components/schemas/Entitlement'}}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+    SnapshotPreview:
+      type: object
+      additionalProperties: true
+      required: [preview, open_ready, blockers]
+      properties:
+        preview: {type: boolean}
+        resolution_id: {type: string}
+        snapshot_id: {type: string}
+        policy_id: {type: [string, 'null']}
+        policy_status: {type: string}
+        register_basis: {type: string}
+        eligible_entitlements: {type: integer}
+        quorum_population: {type: string}
+        entitlements:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              eligibility: {type: string, enum: [ELIGIBLE, INELIGIBLE]}
+              ineligible_reason: {type: string}
+              binding_status: {type: string, description: "VERIFIED, NOT_BOUND, EXPIRED or similar; never assumed"}
+              bound_principal_ids: {type: array, items: {type: string}}
+              conflict_declared: {type: boolean}
+        open_ready: {type: boolean}
+        blockers:
+          type: array
+          items:
+            type: object
+            properties:
+              code: {type: string}
+              detail: {type: string}
+              entitlement_ids: {type: array, items: {type: string}}
+    RecordProxyDelegationRequest:
+      type: object
+      additionalProperties: false
+      required: [entitlement_id, proxy_party_id, instrument_evidence_ref, valid_from]
+      properties:
+        entitlement_id: {type: string}
+        proxy_party_id: {type: string}
+        instruction: {type: string}
+        instrument_evidence_ref: {type: string}
+        valid_from: {type: string, format: date-time}
+        valid_to: {type: [string, 'null'], format: date-time}
+    ProxyDelegation:
+      type: object
+      additionalProperties: true
+      properties:
+        delegation_id: {type: string}
+        resolution_id: {type: string}
+        entitlement_id: {type: string}
+        proxy_party_id: {type: string}
+        instruction: {type: string}
+        instrument_evidence_ref: {type: string}
+        valid_from: {type: string, format: date-time}
+        valid_to: {type: [string, 'null'], format: date-time}
+        verification_status: {type: string, enum: [UNVERIFIED, VERIFIED]}
+        recorded_by: {type: string}
+        verified_by: {type: [string, 'null']}
+    DeclareEntitlementConflictRequest:
+      type: object
+      additionalProperties: false
+      required: [entitlement_id, nature]
+      properties:
+        entitlement_id: {type: string}
+        nature: {type: string}
+        evidence_ref: {type: string}
+    EntitlementConflict:
+      type: object
+      additionalProperties: true
+      properties:
+        conflict_id: {type: string}
+        resolution_id: {type: string}
+        entitlement_id: {type: string}
+        nature: {type: string}
+        evidence_ref: {type: string}
+        declared_by: {type: string}
+        declared_at: {type: string, format: date-time}
+    Ballot:
+      type: object
+      additionalProperties: true
+      properties:
+        ballot_id: {type: string}
+        resolution_id: {type: string}
+        voting_round: {type: integer}
+        entitlement_id: {type: string}
+        vote: {$ref: '#/components/schemas/Vote'}
+        cast_by: {type: string}
+        on_behalf_of_party_id: {type: string}
+        proxy_delegation_id: {type: [string, 'null']}
+        cast_at: {type: string, format: date-time}
+    BallotLedger:
+      type: object
+      additionalProperties: true
+      properties:
+        ballots: {type: array, items: {$ref: '#/components/schemas/Ballot'}}
+        rejections:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              reason_code: {type: string}
+              attempted_by: {type: string}
+              entitlement_id: {type: string}
+              attempted_at: {type: string, format: date-time}
+        ledger_hash: {type: string}
+    TallyReport:
+      type: object
+      additionalProperties: true
+      properties:
+        voting_round: {type: integer}
+        policy_id: {type: string}
+        policy_hash: {type: string}
+        quorum_met: {type: boolean}
+        outcome: {type: string, enum: [PASS, FAIL]}
+        for_weight: {type: string, description: Exact rational as decimal string or n/d}
+        against_weight: {type: string}
+        abstain_weight: {type: string}
+        eligible_weight: {type: string}
+        threshold_required: {type: string}
+        rounding: {type: string}
+        tie: {type: boolean}
+        ledger_hash: {type: string}
+        authority_evidence_only: {type: boolean}
+    Certification:
+      type: object
+      additionalProperties: true
+      properties:
+        certification_id: {type: string}
+        resolution_id: {type: string}
+        voting_round: {type: integer}
+        outcome: {type: string, enum: [PASSED, FAILED]}
+        certified_by: {type: string}
+        opened_by: {type: string}
+        text_digest: {type: string}
+        policy_hash: {type: string}
+        entitlement_hash: {type: string}
+        ledger_hash: {type: string}
+        tally: {$ref: '#/components/schemas/TallyReport'}
+        certified_at: {type: string, format: date-time}
+        authority_evidence_only: {type: boolean}
+    RestartVotingRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    VotingRestart:
+      type: object
+      additionalProperties: true
+      properties:
+        restart_id: {type: string}
+        resolution_id: {type: string}
+        from_round: {type: integer}
+        reason: {type: string}
+        restarted_by: {type: string}
+        restarted_at: {type: string, format: date-time}
+        ballots_invalidated: {type: integer}
+        prior_policy_id: {type: string}
+        prior_snapshot_id: {type: string}
+        prior_text_digest: {type: string}
+    RecordExternalAdoptionRequest:
+      type: object
+      additionalProperties: false
+      required: [adoption_method, adopted_on, evidence_vault_id, statement]
+      properties:
+        adoption_method: {type: string}
+        adopted_on: {type: string, format: date}
+        evidence_vault_id: {type: string}
+        evidence_digest: {type: string}
+        statement: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    VerifyExternalAdoptionRequest:
+      type: object
+      additionalProperties: false
+      required: [verification_evidence_ref]
+      properties:
+        verification_evidence_ref: {type: string}
+        expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
+    ExternalAdoption:
+      type: object
+      additionalProperties: true
+      properties:
+        resolution_id: {type: string}
+        adoption_method: {type: string}
+        adopted_on: {type: string, format: date}
+        evidence_vault_id: {type: string}
+        evidence_digest: {type: string}
+        statement: {type: string}
+        recorded_by: {type: string}
+        verification_status: {type: string, enum: [UNVERIFIED, VERIFIED]}
+        verified_by: {type: [string, 'null']}
+        verification_evidence_ref: {type: [string, 'null']}

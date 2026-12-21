@@ -99,7 +99,7 @@ const (
 // transitioned again.
 func (s ResolutionStatus) IsFinal() bool {
 	return s == ResolutionStatusPassed || s == ResolutionStatusFailed || s == ResolutionStatusSuperseded ||
-		s == ResolutionStatusExecuted || s == ResolutionStatusArchived
+		s == ResolutionStatusExecuted || s == ResolutionStatusArchived || s == ResolutionStatusAdoptedExternal
 }
 
 type Vote string
@@ -169,10 +169,19 @@ type OpenVotingRequest struct {
 	// RosterSnapshotID freezes the roster from a REGISTER snapshot made by roster-sync instead of an asserted
 	// voter_principal_ids list (the two are mutually exclusive). The roster is then labelled REGISTER_SOURCED.
 	RosterSnapshotID string `json:"roster_snapshot_id,omitempty"`
+	// VotingPolicyID and EntitlementSnapshotID open voting under an APPROVED voting policy and a frozen entitlement
+	// snapshot (Q10). They are required: opening without them is refused 422 voting_policy_required, and they cannot
+	// be combined with the legacy voter_principal_ids / roster_snapshot_id fields.
+	VotingPolicyID        string `json:"voting_policy_id,omitempty"`
+	EntitlementSnapshotID string `json:"entitlement_snapshot_id,omitempty"`
 }
 
 type CastVoteRequest struct {
 	Vote Vote `json:"vote"`
+	// EntitlementID and ProxyDelegationID are used on a resolution opened under a voting policy: the ballot is
+	// per entitlement, not per user.
+	EntitlementID     string `json:"entitlement_id,omitempty"`
+	ProxyDelegationID string `json:"proxy_delegation_id,omitempty"`
 }
 
 type SupersedeResolutionRequest struct {

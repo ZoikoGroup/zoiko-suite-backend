@@ -87,6 +87,11 @@ func (s *PgStore) AmendResolutionText(ctx context.Context, id, actorID string, r
 	default:
 		return nil, 0, domain.ErrTextLocked
 	}
+	if r.Status == domain.ResolutionStatusOpen && r.Lifecycle.VotingPolicyID != nil {
+		// Voting is open under a frozen policy and population: the text may not move under the ballots. A controlled
+		// restart releases them first.
+		return nil, 0, domain.ErrControlledRestartRequired
+	}
 	digest := domain.ContentDigest(req.Content)
 	if digest == r.Lifecycle.ContentDigest {
 		return nil, 0, domain.ErrTextUnchanged
@@ -185,7 +190,8 @@ func (s *PgStore) ApproveMinutes(ctx context.Context, id, actorID string, req do
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	switch r.Status {
-	case domain.ResolutionStatusPassed, domain.ResolutionStatusFailed, domain.ResolutionStatusExecuted, domain.ResolutionStatusSuperseded:
+	case domain.ResolutionStatusPassed, domain.ResolutionStatusFailed, domain.ResolutionStatusExecuted, domain.ResolutionStatusSuperseded,
+		domain.ResolutionStatusAdoptedExternal:
 	case domain.ResolutionStatusArchived:
 		return nil, domain.ErrResolutionAlreadyFinalized
 	default:
@@ -230,7 +236,7 @@ func (s *PgStore) ExecuteResolution(ctx context.Context, id, actorID string, req
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if r.Status != domain.ResolutionStatusPassed {
+	if r.Status != domain.ResolutionStatusPassed && r.Status != domain.ResolutionStatusAdoptedExternal {
 		return nil, domain.ErrNotPassedForExecution
 	}
 	if r.CreatedBy == actorID {
@@ -409,6 +415,11 @@ func (s *PgStore) GetResolutionEvidence(ctx context.Context, id string) (*domain
 			TextDigest:        textState,
 		},
 	}
+	pv, err := s.GetPolicyVotingEvidence(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	ev.PolicyVoting = pv
 	return ev, nil
 }
 

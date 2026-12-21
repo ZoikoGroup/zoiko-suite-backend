@@ -206,47 +206,39 @@ func TestRosterSync_Refusals(t *testing.T) {
 	}
 }
 
-func TestOpenVoting_FromSnapshot_RosterIsRegisterSourced(t *testing.T) {
+func TestOpenVoting_LegacyRosterSnapshot_IsNoLongerAWayToOpenVoting(t *testing.T) {
 	reg := &stubRegister{result: okResult()}
 	h, s, _ := rosterFixture(t, reg, &stubAuthz{}, domain.ResolutionStatusProposed)
 	h.ServeHTTP(httptest.NewRecorder(), buildRequest(http.MethodPost, "/v1/resolutions/r1/roster-sync", nil))
 	id := s.snapshots["r1"][0].SnapshotID
 
-	// Mixing a caller roster with a snapshot is refused.
+	// A register-sourced roster snapshot is roster preview only now: without a voting policy it cannot open voting.
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, buildRequest(http.MethodPost, "/v1/resolutions/r1/open-voting",
-		map[string]interface{}{"roster_snapshot_id": id, "voter_principal_ids": []string{"x"}, "quorum_threshold": 1}))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("want 400 for mixed roster inputs, got %d %s", w.Code, w.Body.String())
+		map[string]interface{}{"roster_snapshot_id": id, "quorum_threshold": 2}))
+	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), `"code":"voting_policy_required"`) {
+		t.Fatalf("want 422 voting_policy_required, got %d %s", w.Code, w.Body.String())
+	}
+	if len(s.roster["r1"]) != 0 || s.resolutions["r1"].Status != domain.ResolutionStatusProposed {
+		t.Fatalf("a refused open must freeze nothing: %v %s", s.roster["r1"], s.resolutions["r1"].Status)
 	}
 
+	// With a policy, the legacy roster fields may not be mixed in.
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, buildRequest(http.MethodPost, "/v1/resolutions/r1/open-voting",
-		map[string]interface{}{"roster_snapshot_id": id, "quorum_threshold": 2}))
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"roster_verification":"REGISTER_SOURCED"`) || !strings.Contains(w.Body.String(), `"roster_snapshot_id":"`+id+`"`) {
-		t.Fatalf("want 200 REGISTER_SOURCED, got %d %s", w.Code, w.Body.String())
-	}
-	if !s.roster["r1"]["p-a"] || !s.roster["r1"]["p-b"] || len(s.roster["r1"]) != 2 {
-		t.Fatalf("roster must be the snapshot's voters: %v", s.roster["r1"])
-	}
-
-	// Unknown snapshot.
-	s.resolutions["r2"] = &domain.BoardResolution{ResolutionID: "r2", LegalEntityID: "le-1", Status: domain.ResolutionStatusProposed}
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, buildRequest(http.MethodPost, "/v1/resolutions/r2/open-voting",
-		map[string]interface{}{"roster_snapshot_id": "nope", "quorum_threshold": 1}))
-	if w.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("want 422 for unknown snapshot, got %d", w.Code)
+		map[string]interface{}{"voting_policy_id": "pol-1", "entitlement_snapshot_id": "snap-1", "roster_snapshot_id": id}))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("want 400 for mixed inputs, got %d %s", w.Code, w.Body.String())
 	}
 }
 
-func TestOpenVoting_AssertedRoster_StillWorksWithoutRegister(t *testing.T) {
+func TestOpenVoting_AssertedRoster_FailsClosedWithoutPolicy(t *testing.T) {
 	h, s, _ := rosterFixture(t, nil, &stubAuthz{}, domain.ResolutionStatusProposed)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, buildRequest(http.MethodPost, "/v1/resolutions/r1/open-voting",
 		map[string]interface{}{"voter_principal_ids": []string{"d1", "d2"}, "quorum_threshold": 1}))
-	if w.Code != http.StatusOK || len(s.roster["r1"]) != 2 {
-		t.Fatalf("asserted roster path regressed: %d %s", w.Code, w.Body.String())
+	if w.Code != http.StatusUnprocessableEntity || len(s.roster["r1"]) != 0 {
+		t.Fatalf("an asserted roster must no longer open voting: %d %s", w.Code, w.Body.String())
 	}
 }
 

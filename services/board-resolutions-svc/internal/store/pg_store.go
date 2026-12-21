@@ -22,6 +22,7 @@ type Store interface {
 	MeetingTransitionStore
 	LifecycleStore
 	RosterStore
+	VotingStore
 
 	CreateResolution(ctx context.Context, r *domain.BoardResolution) error
 	GetResolution(ctx context.Context, id string) (*domain.BoardResolution, error)
@@ -75,7 +76,9 @@ const resolutionColumns = `resolution_id, meeting_id, tenant_id, legal_entity_id
 	       mode, COALESCE(content_digest,''), text_version, proposed_at, TO_CHAR(roster_as_of,'YYYY-MM-DD'), roster_verification,
 	       quorum_met_at, minutes_vault_id, minutes_digest, minutes_approved_by, minutes_approved_at,
 	       executed_by, executed_at, execution_vault_id, execution_reference, archived_by, archived_at, archive_reason,
-	       ` + effectiveDateColumns + `, created_by, created_at, updated_at, row_version, roster_snapshot_id::text`
+	       ` + effectiveDateColumns + `, created_by, created_at, updated_at, row_version, roster_snapshot_id::text,
+	       voting_policy_id::text, entitlement_snapshot_id::text, voting_round, voting_opened_by, opened_content_digest,
+	       opened_policy_hash, opened_entitlement_hash`
 
 // mapPgError translates the Postgres failures that are really caller mistakes
 // into domain errors, so they stop arriving at the handler as a generic
@@ -419,6 +422,8 @@ func scanResolutionRow(row pgx.Row, r *domain.BoardResolution) error {
 		&lc.ExecutedBy, &lc.ExecutedAt, &lc.ExecutionVaultID, &lc.ExecutionReference, &lc.ArchivedBy, &lc.ArchivedAt, &lc.ArchiveReason,
 		&r.EffectiveFrom, &r.EffectiveTo, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt, &r.RowVersion,
 		&lc.RosterSnapshotID,
+		&lc.VotingPolicyID, &lc.EntitlementSnapshotID, &lc.VotingRound, &lc.VotingOpenedBy, &lc.OpenedContentDigest,
+		&lc.OpenedPolicyHash, &lc.OpenedEntitlementHash,
 	)
 	if err != nil {
 		return err
@@ -937,6 +942,14 @@ func (s *PgStore) GetQuorumEvidence(ctx context.Context, id string) (*domain.Quo
 	r, err := scanResolution(ctx, tx, id, tenantID, false)
 	if err != nil {
 		return nil, err
+	}
+
+	if r.Lifecycle.VotingPolicyID != nil {
+		// Decided by entitlement under a voting policy: the head-count fields below do not apply, and a NOT_EVALUATED
+		// answer is truer than a zero-based "quorum met". The tally endpoint carries the real figures.
+		return &domain.QuorumEvidence{
+			ResolutionID: id, RosterAsOf: derefStr(r.Lifecycle.RosterAsOf), RosterBasis: "ENTITLEMENT_SNAPSHOT_SEE_TALLY",
+		}, nil
 	}
 
 	var rosterSize int
