@@ -55,7 +55,7 @@ func TestPgStore_AuthorizeTreasuryTransfer_CrossEntityOnly(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: typeFor(false),
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "50", CurrencyCode: "USD", IsCrossEntity: false, CorrelationID: "corr-auth-same-entity", MakerPrincipalID: "maker-1",
@@ -63,7 +63,7 @@ func TestPgStore_AuthorizeTreasuryTransfer_CrossEntityOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 
@@ -82,7 +82,7 @@ func TestPgStore_AuthorizeTreasuryTransfer_RejectsSelfAuthorization(t *testing.T
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: typeFor(true),
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "300", CurrencyCode: "USD", IsCrossEntity: true, CorrelationID: "corr-auth-self", MakerPrincipalID: "maker-1",
@@ -90,7 +90,7 @@ func TestPgStore_AuthorizeTreasuryTransfer_RejectsSelfAuthorization(t *testing.T
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 
@@ -123,7 +123,7 @@ func TestPgStore_ListTransfers_FiltersByLegalEntityAndStatus(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 
 	srcA, tgtA := seedTransferPair(t, ctx, tenantID)
-	transferA, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transferA, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: srcA, TargetBankAccountID: tgtA,
 		Amount: "10", CurrencyCode: "USD", CorrelationID: "corr-list-a", MakerPrincipalID: "maker-1",
@@ -137,7 +137,7 @@ func TestPgStore_ListTransfers_FiltersByLegalEntityAndStatus(t *testing.T) {
 	}
 
 	srcB, tgtB := seedTransferPair(t, ctx, tenantID)
-	if _, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	if _, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: srcB, TargetBankAccountID: tgtB,
 		Amount: "20", CurrencyCode: "USD", CorrelationID: "corr-list-b", MakerPrincipalID: "maker-2",
@@ -168,7 +168,7 @@ func TestPgStore_ListTransfers_FiltersByLegalEntityAndStatus(t *testing.T) {
 	if len(byStatus) != 2 {
 		t.Fatalf("expected 2 PENDING_APPROVAL transfers, got %d", len(byStatus))
 	}
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transferA.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transferA.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve A: %v", err)
 	}
 	byStatus, err = s.ListTransfers(ctx, domain.ListTransfersParams{TenantID: tenantID, Status: domain.TransferApproved})
@@ -190,7 +190,7 @@ func TestPgStore_ApproveTreasuryTransfer_RejectsSelfApproval(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "100", CurrencyCode: "USD", CorrelationID: "corr-self-approve", MakerPrincipalID: "maker-1",
@@ -199,14 +199,14 @@ func TestPgStore_ApproveTreasuryTransfer_RejectsSelfApproval(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{
 		TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "maker-1",
 	}); err != domain.ErrTransferSelfApproval {
 		t.Fatalf("expected ErrTransferSelfApproval, got %v", err)
 	}
 
 	// A different principal approving must succeed.
-	approved, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{
+	approved, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{
 		TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1",
 	})
 	if err != nil || approved.Status != domain.TransferApproved {
@@ -234,7 +234,7 @@ func TestPgStore_ApproveTreasuryTransfer_RejectsProtectedFieldTampering(t *testi
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "100", CurrencyCode: "USD", CorrelationID: "corr-tamper", MakerPrincipalID: "maker-1",
@@ -251,7 +251,7 @@ func TestPgStore_ApproveTreasuryTransfer_RejectsProtectedFieldTampering(t *testi
 		t.Fatalf("tamper with amount: %v", err)
 	}
 
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{
 		TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1",
 	}); err != domain.ErrTransferHashMismatch {
 		t.Fatalf("expected ErrTransferHashMismatch after tampering with amount, got %v", err)
@@ -270,6 +270,7 @@ func TestPgStore_ApproveTreasuryTransfer_AcceptsPreA34Hash(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
 	const amount = domain.Decimal("596267352650.6170")
+	// A row that old has no type either (ZS-FIN-CTO-003 Q1).
 	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
@@ -289,11 +290,13 @@ func TestPgStore_ApproveTreasuryTransfer_AcceptsPreA34Hash(t *testing.T) {
 		t.Fatalf("write legacy hash: %v", err)
 	}
 
-	approved, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{
+	approved, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{
 		TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1",
 	})
-	if err != nil || approved.Status != domain.TransferApproved {
-		t.Fatalf("approve with a pre-A34 hash: status=%v err=%v", approved, err)
+	// The legacy hash still verifies (a mismatch would be ErrTransferHashMismatch); since ZS-FIN-CTO-003 Q1 the untyped
+	// row is then refused as untyped: it is re-raised with a type and approved afresh.
+	if !errors.Is(err, domain.ErrTransferTypeRequired) || approved != nil {
+		t.Fatalf("approve with a pre-A34 hash: status=%v err=%v, want ErrTransferTypeRequired", approved, err)
 	}
 }
 
@@ -307,7 +310,7 @@ func TestPgStore_TreasuryTransfer_CompletedIsImmutable(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "50", CurrencyCode: "USD", CorrelationID: "corr-terminal", MakerPrincipalID: "maker-1",
@@ -315,7 +318,7 @@ func TestPgStore_TreasuryTransfer_CompletedIsImmutable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); err != nil {
@@ -362,7 +365,7 @@ func TestPgStore_TreasuryTransfer_SameEntitySkipsIntercompanySteps(t *testing.T)
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: typeFor(false),
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "75", CurrencyCode: "USD", IsCrossEntity: false, CorrelationID: "corr-same-entity", MakerPrincipalID: "maker-1",
@@ -370,7 +373,7 @@ func TestPgStore_TreasuryTransfer_SameEntitySkipsIntercompanySteps(t *testing.T)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); err != nil {
@@ -407,7 +410,7 @@ func TestPgStore_TreasuryTransfer_DraftLifecycle_FullWalk(t *testing.T) {
 	src2, tgt2 := seedTransferPair(t, ctx, tenantID)
 
 	// 1. Create as DRAFT.
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "50000", CurrencyCode: "USD", CorrelationID: "corr-draft-1", MakerPrincipalID: "maker-1", SaveAsDraft: true,
@@ -417,7 +420,7 @@ func TestPgStore_TreasuryTransfer_DraftLifecycle_FullWalk(t *testing.T) {
 	}
 
 	// 2. Amend while DRAFT — the maker corrects the amount.
-	amended, err := s.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{
+	amended, err := s.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, TransferID: transfer.TransferID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "45000", CurrencyCode: "USD", ActorPrincipalID: "maker-1",
@@ -427,7 +430,7 @@ func TestPgStore_TreasuryTransfer_DraftLifecycle_FullWalk(t *testing.T) {
 	}
 
 	// Negative control: a different principal cannot amend the maker's draft.
-	if _, err := s.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{
+	if _, err := s.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, TransferID: transfer.TransferID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "1", CurrencyCode: "USD", ActorPrincipalID: "someone-else",
@@ -444,7 +447,7 @@ func TestPgStore_TreasuryTransfer_DraftLifecycle_FullWalk(t *testing.T) {
 	}
 
 	// Negative control: amending after leaving DRAFT must be refused.
-	if _, err := s.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{
+	if _, err := s.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, TransferID: transfer.TransferID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "1", CurrencyCode: "USD", ActorPrincipalID: "maker-1",
@@ -454,7 +457,7 @@ func TestPgStore_TreasuryTransfer_DraftLifecycle_FullWalk(t *testing.T) {
 
 	// 4. Approve, then submit to the bank (MarkTransferSubmitted — a
 	// different, later transition from SubmitTransferForApproval above).
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); err != nil {
@@ -471,7 +474,7 @@ func TestPgStore_TreasuryTransfer_DraftLifecycle_FullWalk(t *testing.T) {
 
 	// 5. Positive control on a SEPARATE, still-DRAFT transfer: cancel is
 	// allowed before any submission.
-	draft2, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	draft2, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src2, TargetBankAccountID: tgt2,
 		Amount: "100", CurrencyCode: "USD", CorrelationID: "corr-draft-2", MakerPrincipalID: "maker-2", SaveAsDraft: true,
@@ -497,7 +500,7 @@ func TestPgStore_TreasuryTransfer_CancelBeforeSubmission_OnlyMaker(t *testing.T)
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "10", CurrencyCode: "USD", CorrelationID: "corr-only-maker", MakerPrincipalID: "maker-1",
@@ -522,7 +525,7 @@ func TestPgStore_TreasuryTransfer_CancelledIsImmutable(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "10", CurrencyCode: "USD", CorrelationID: "corr-cancel-immutable", MakerPrincipalID: "maker-1",
@@ -565,7 +568,7 @@ func TestPgStore_TreasuryTransfer_ReturnedThenResolved_Resubmit(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "200", CurrencyCode: "USD", CorrelationID: "corr-returned-1", MakerPrincipalID: "maker-1",
@@ -573,7 +576,7 @@ func TestPgStore_TreasuryTransfer_ReturnedThenResolved_Resubmit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); err != nil {
@@ -583,7 +586,7 @@ func TestPgStore_TreasuryTransfer_ReturnedThenResolved_Resubmit(t *testing.T) {
 	// Negative control: cannot mark returned before the bank has seen it —
 	// use a fresh PENDING_APPROVAL transfer to prove this without
 	// disturbing the one under test.
-	other, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	other, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "1", CurrencyCode: "USD", CorrelationID: "corr-not-yet-submitted", MakerPrincipalID: "maker-1",
@@ -618,7 +621,7 @@ func TestPgStore_TreasuryTransfer_ReturnedThenResolved_Resubmit(t *testing.T) {
 	// checker-1 approval is gone, so even re-approving with checker-1 is
 	// allowed here (it's now a NEW approval decision), but self-approval
 	// by the maker is still refused.
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "maker-1"}); err != domain.ErrTransferSelfApproval {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "maker-1"}); err != domain.ErrTransferSelfApproval {
 		t.Fatalf("expected ErrTransferSelfApproval on the resubmitted transfer, got %v", err)
 	}
 }
@@ -632,7 +635,7 @@ func TestPgStore_TreasuryTransfer_ReturnedThenResolved_Cancel(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "200", CurrencyCode: "USD", CorrelationID: "corr-returned-2", MakerPrincipalID: "maker-1",
@@ -640,7 +643,7 @@ func TestPgStore_TreasuryTransfer_ReturnedThenResolved_Cancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); err != nil {
@@ -679,7 +682,7 @@ func TestPgStore_TreasuryTransfer_CrossEntitySagaIsResumable(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: typeFor(true),
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "300", CurrencyCode: "USD", IsCrossEntity: true, CorrelationID: "corr-cross-entity", MakerPrincipalID: "maker-1",
@@ -693,7 +696,7 @@ func TestPgStore_TreasuryTransfer_CrossEntitySagaIsResumable(t *testing.T) {
 		t.Fatal("expected MarkTransferLedgerPosted to fail before the transfer is SUBMITTED")
 	}
 
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	// Cross-entity: AUTHORIZED is the only state it is submitted from.
@@ -745,7 +748,7 @@ func approvedAndAuthorizedCrossEntity(t *testing.T, ctx context.Context, tenantI
 	t.Helper()
 	s := testStore
 	src, tgt := seedTransferPair(t, ctx, tenantID)
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: typeFor(true),
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "300", CurrencyCode: "USD", IsCrossEntity: true, CorrelationID: correlationID, MakerPrincipalID: "maker-1",
@@ -753,7 +756,7 @@ func approvedAndAuthorizedCrossEntity(t *testing.T, ctx context.Context, tenantI
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	authorized, err := s.AuthorizeTreasuryTransfer(ctx, domain.AuthorizeTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, AuthorizerPrincipalID: "authorizer-1"})
@@ -791,7 +794,7 @@ func TestPgStore_CrossEntityTransfer_NotSubmittedWithoutAuthorization(t *testing
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: typeFor(true),
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "300", CurrencyCode: "USD", IsCrossEntity: true, CorrelationID: "corr-cross-unauthorized", MakerPrincipalID: "maker-1",
@@ -799,7 +802,7 @@ func TestPgStore_CrossEntityTransfer_NotSubmittedWithoutAuthorization(t *testing
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := s.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: transfer.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	if _, err := s.MarkTransferSubmitted(ctx, tenantID, transfer.TransferID, "attempt-1", "executor-1"); !errors.Is(err, domain.ErrInvalidTransferTransition) {
@@ -833,7 +836,7 @@ func TestPgStore_AmendTreasuryTransfer_StoresReclassification(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	draft, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	draft, _, err := s.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "10", CurrencyCode: "USD", CorrelationID: "corr-amend-reclassify", MakerPrincipalID: "maker-1", SaveAsDraft: true,
@@ -841,7 +844,7 @@ func TestPgStore_AmendTreasuryTransfer_StoresReclassification(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	amended, err := s.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{
+	amended, err := s.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{TransferType: typeFor(true),
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, TransferID: draft.TransferID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "10", CurrencyCode: "USD", IsCrossEntity: true, ActorPrincipalID: "maker-1",

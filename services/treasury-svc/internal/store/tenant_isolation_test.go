@@ -126,6 +126,7 @@ func TestMain(m *testing.M) {
 		"000029_cash_position_stale_timers.up.sql",
 		"000030_cash_position_translation.up.sql",
 		"000031_transfer_returns.up.sql",
+		"000032_transfer_types.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
@@ -178,12 +179,15 @@ func cleanTables(t *testing.T) {
 		"DELETE FROM bank_account_restriction_requests",
 		"ALTER TABLE cash_position_stale_timers DISABLE TRIGGER trg_guard_cash_position_stale_timer",
 		"DELETE FROM cash_position_stale_timers",
+		"ALTER TABLE transfer_type_enablements DISABLE TRIGGER trg_guard_transfer_type_enablement",
 		"ALTER TABLE treasury_transfer_returns DISABLE TRIGGER trg_guard_treasury_transfer_return",
 		"DELETE FROM treasury_transfer_returns",
 		"ALTER TABLE treasury_transfer_returns ENABLE TRIGGER trg_guard_treasury_transfer_return",
 		"ALTER TABLE cash_position_stale_timers ENABLE TRIGGER trg_guard_cash_position_stale_timer",
 		"ALTER TABLE bank_account_restriction_requests ENABLE TRIGGER trg_guard_bank_account_restriction_request",
 		"DELETE FROM treasury_transfers; DELETE FROM cash_balances; DELETE FROM bank_account_identifier_tokens; DELETE FROM bank_account_ownership_evidence; DELETE FROM bank_account_history; DELETE FROM cash_position_snapshots; DELETE FROM fx_exposure_snapshots; DELETE FROM bank_accounts; DELETE FROM liquidity_thresholds;",
+		"DELETE FROM transfer_type_enablements",
+		"ALTER TABLE transfer_type_enablements ENABLE TRIGGER trg_guard_transfer_type_enablement",
 		"ALTER TABLE bank_accounts ENABLE TRIGGER trg_reject_bank_account_mutation",
 		"ALTER TABLE bank_account_ownership_evidence ENABLE TRIGGER trg_reject_ownership_evidence_mutation",
 		"ALTER TABLE bank_account_history ENABLE TRIGGER trg_reject_account_history_mutation",
@@ -235,7 +239,7 @@ func TestPgStore_CreateTreasuryTransfer_RetriedCorrelationID_DoesNotCreateASecon
 	}
 	fundAccount(t, ctx, src.TenantID, src.BankAccountID, "1000000000", time.Now().UTC().Add(-time.Hour)) // TR-02
 
-	params := domain.CreateTreasuryTransferParams{
+	params := domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src.BankAccountID, TargetBankAccountID: tgt.BankAccountID,
 		Amount: "200", CurrencyCode: "USD", CorrelationID: "corr-retry-1", MakerPrincipalID: "maker-1",
@@ -346,7 +350,7 @@ func TestPgStore_CreateTreasuryTransfer_Isolation(t *testing.T) {
 	}
 	fundAccount(t, ctxA, acctA1.TenantID, acctA1.BankAccountID, "1000000000", time.Now().UTC().Add(-time.Hour)) // TR-02
 
-	created, _, err := s.CreateTreasuryTransfer(ctxA, domain.CreateTreasuryTransferParams{
+	created, _, err := s.CreateTreasuryTransfer(ctxA, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantA, SourceBankAccountID: acctA1.BankAccountID, TargetBankAccountID: acctA2.BankAccountID,
 		Amount: "200", CurrencyCode: "USD", CorrelationID: "valid-transfer", MakerPrincipalID: "maker-1",

@@ -31,6 +31,9 @@ const protectedHashV2Prefix = "v2:"
 // fits VARCHAR(64).
 const protectedHashV3Prefix = "v3:"
 
+// protectedHashV4Prefix (ZS-FIN-CTO-003 Q1) marks a hash that also covers the transfer type.
+const protectedHashV4Prefix = "v4:"
+
 const treasuryTransferColumns = `
 	transfer_id, tenant_id, source_bank_account_id, target_bank_account_id, amount::text, currency_code, correlation_id, is_cross_entity,
 	protected_field_hash, status, maker_principal_id, checker_principal_id, authorizer_principal_id, reject_reason, payment_attempt_id, source_journal_id, intercompany_entry_id,
@@ -39,6 +42,7 @@ const treasuryTransferColumns = `
 	CASE WHEN accounting_basis IS NOT NULL THEN accounting_basis WHEN source_journal_id <> '' THEN 'SUBMISSION' ELSE '' END,
 	payment_generation, return_source, prior_payment_open,
 	COALESCE(to_char(value_date, 'YYYY-MM-DD'), ''), purpose,
+	COALESCE(transfer_type, ''), COALESCE(source_type_enablement_id::text, ''), COALESCE(target_type_enablement_id::text, ''),
 	created_at, updated_at`
 
 func scanTreasuryTransfer(row pgx.Row, t *domain.TreasuryTransfer) error {
@@ -49,6 +53,7 @@ func scanTreasuryTransfer(row pgx.Row, t *domain.TreasuryTransfer) error {
 		&t.AccountingBasis,
 		&t.PaymentGeneration, &t.ReturnSource, &t.PriorPaymentOpen,
 		&t.ValueDate, &t.Purpose,
+		&t.TransferType, &t.SourceTypeEnablementID, &t.TargetTypeEnablementID,
 		&t.CreatedAt, &t.UpdatedAt)
 }
 
@@ -59,7 +64,13 @@ func scanTreasuryTransfer(row pgx.Row, t *domain.TreasuryTransfer) error {
 // separator, while every field before it cannot (exact decimal, currency
 // code, account UUIDs, a YYYY-MM-DD date), so no two subjects share a
 // pre-image.
-func transferSubjectHash(amount domain.Decimal, currencyCode, srcAcctID, tgtAcctID, valueDate, purpose string) string {
+func transferSubjectHash(amount domain.Decimal, currencyCode, srcAcctID, tgtAcctID, valueDate, purpose, transferType string) string {
+	if transferType != "" {
+		// ZS-FIN-CTO-003 Q1: the type binds the approval too (v4). The type is a fixed code, hashed before the free-text
+		// purpose so no two subjects share a pre-image.
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s", amount.MoneyText(), currencyCode, srcAcctID, tgtAcctID, valueDate, transferType, purpose)))
+		return protectedHashV4Prefix + base64.RawURLEncoding.EncodeToString(sum[:])
+	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%s|%s|%s", amount.MoneyText(), currencyCode, srcAcctID, tgtAcctID, valueDate, purpose)))
 	return protectedHashV3Prefix + base64.RawURLEncoding.EncodeToString(sum[:])
 }
@@ -70,10 +81,14 @@ func transferSubjectHash(amount domain.Decimal, currencyCode, srcAcctID, tgtAcct
 // the row still has neither: one appearing on such a row is a change the
 // approval never saw.
 func transferSubjectHashMatches(t *domain.TreasuryTransfer) bool {
-	if strings.HasPrefix(t.ProtectedFieldHash, protectedHashV3Prefix) {
-		return transferSubjectHash(t.Amount, t.CurrencyCode, t.SourceBankAccountID, t.TargetBankAccountID, t.ValueDate, t.Purpose) == t.ProtectedFieldHash
+	if strings.HasPrefix(t.ProtectedFieldHash, protectedHashV4Prefix) {
+		return t.TransferType != "" && transferSubjectHash(t.Amount, t.CurrencyCode, t.SourceBankAccountID, t.TargetBankAccountID, t.ValueDate, t.Purpose, t.TransferType) == t.ProtectedFieldHash
 	}
-	if t.ValueDate != "" || t.Purpose != "" {
+	if strings.HasPrefix(t.ProtectedFieldHash, protectedHashV3Prefix) {
+		// A v3 hash never covered a type: one appearing on the row is a change the approval never saw.
+		return t.TransferType == "" && transferSubjectHash(t.Amount, t.CurrencyCode, t.SourceBankAccountID, t.TargetBankAccountID, t.ValueDate, t.Purpose, "") == t.ProtectedFieldHash
+	}
+	if t.ValueDate != "" || t.Purpose != "" || t.TransferType != "" {
 		return false
 	}
 	return protectedFieldHashMatches(t.Amount, t.CurrencyCode, t.SourceBankAccountID, t.TargetBankAccountID, t.ProtectedFieldHash)
@@ -166,7 +181,7 @@ func (s *PgStore) VerifyTransferSubject(t *domain.TreasuryTransfer) error {
 func (s *PgStore) CreateTreasuryTransfer(ctx context.Context, p domain.CreateTreasuryTransferParams) (*domain.TreasuryTransfer, bool, error) {
 	created := false
 	var t domain.TreasuryTransfer
-	hash := transferSubjectHash(p.Amount, p.CurrencyCode, p.SourceBankAccountID, p.TargetBankAccountID, p.ValueDate, p.Purpose)
+	hash := transferSubjectHash(p.Amount, p.CurrencyCode, p.SourceBankAccountID, p.TargetBankAccountID, p.ValueDate, p.Purpose, p.TransferType)
 	initialStatus := domain.TransferPendingApproval
 	if p.SaveAsDraft {
 		initialStatus = domain.TransferDraft
@@ -192,12 +207,12 @@ func (s *PgStore) CreateTreasuryTransfer(ctx context.Context, p domain.CreateTre
 		row := tx.QueryRow(ctx, `
 			INSERT INTO treasury_transfers (
 				tenant_id, source_bank_account_id, target_bank_account_id, amount, currency_code, correlation_id, is_cross_entity,
-				protected_field_hash, status, maker_principal_id, value_date, purpose
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::date,$12)
+				protected_field_hash, status, maker_principal_id, value_date, purpose, transfer_type
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::date,$12,NULLIF($13, ''))
 			ON CONFLICT (tenant_id, correlation_id) WHERE correlation_id <> '' DO NOTHING
 			RETURNING `+treasuryTransferColumns,
 			p.TenantID, p.SourceBankAccountID, p.TargetBankAccountID, p.Amount, p.CurrencyCode, p.CorrelationID, p.IsCrossEntity,
-			hash, initialStatus, p.MakerPrincipalID, p.ValueDate, p.Purpose)
+			hash, initialStatus, p.MakerPrincipalID, p.ValueDate, p.Purpose, p.TransferType)
 		err := scanTreasuryTransfer(row, &t)
 		if err == nil {
 			created = true
@@ -286,13 +301,30 @@ func (s *PgStore) ApproveTreasuryTransfer(ctx context.Context, p domain.ApproveT
 		return nil, domain.ErrValueDatePassed
 	}
 
+	// ZS-FIN-CTO-003 Q1/Q2: a typed transfer whose type fits its accounts and is enabled for its entities.
+	// A transfer not pending approval is refused below as an invalid transition, whatever its type.
+	pending := existing.Status == domain.TransferPendingApproval
+	if pending {
+		if err := domain.ValidateTransferTypeForAccounts(existing.TransferType, existing.IsCrossEntity); err != nil {
+			return nil, err
+		}
+	}
+
 	var t domain.TreasuryTransfer
 	err = s.withRLS(ctx, p.TenantID, func(tx pgx.Tx) error {
+		var srcEnablement, tgtEnablement string
+		if pending {
+			var err error
+			if srcEnablement, tgtEnablement, err = lockTypeEnablementsForTransfer(ctx, tx, existing); err != nil {
+				return err
+			}
+		}
 		row := tx.QueryRow(ctx, `
-			UPDATE treasury_transfers SET status=$3, checker_principal_id=$4, updated_at=now()
+			UPDATE treasury_transfers SET status=$3, checker_principal_id=$4, source_type_enablement_id=NULLIF($5, '')::uuid,
+			    target_type_enablement_id=NULLIF($6, '')::uuid, updated_at=now()
 			WHERE transfer_id=$1 AND tenant_id=$2 AND status='PENDING_APPROVAL'
 			RETURNING `+treasuryTransferColumns,
-			p.TransferID, p.TenantID, domain.TransferApproved, p.CheckerPrincipalID)
+			p.TransferID, p.TenantID, domain.TransferApproved, p.CheckerPrincipalID, srcEnablement, tgtEnablement)
 		if err := scanTreasuryTransfer(row, &t); err != nil {
 			return err
 		}
@@ -584,16 +616,16 @@ func (s *PgStore) AmendTreasuryTransfer(ctx context.Context, p domain.AmendTreas
 	if existing.MakerPrincipalID != p.ActorPrincipalID {
 		return nil, domain.ErrOnlyMakerMayModifyTransfer
 	}
-	hash := transferSubjectHash(p.Amount, p.CurrencyCode, p.SourceBankAccountID, p.TargetBankAccountID, p.ValueDate, p.Purpose)
+	hash := transferSubjectHash(p.Amount, p.CurrencyCode, p.SourceBankAccountID, p.TargetBankAccountID, p.ValueDate, p.Purpose, p.TransferType)
 	var t domain.TreasuryTransfer
 	err = s.withRLS(ctx, p.TenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
 			UPDATE treasury_transfers
 			SET source_bank_account_id=$3, target_bank_account_id=$4, amount=$5, currency_code=$6, protected_field_hash=$7,
-			    is_cross_entity=$8, value_date=$9::date, purpose=$10, updated_at=now()
+			    is_cross_entity=$8, value_date=$9::date, purpose=$10, transfer_type=NULLIF($11, ''), updated_at=now()
 			WHERE transfer_id=$1 AND tenant_id=$2 AND status='DRAFT'
 			RETURNING `+treasuryTransferColumns,
-			p.TransferID, p.TenantID, p.SourceBankAccountID, p.TargetBankAccountID, p.Amount, p.CurrencyCode, hash, p.IsCrossEntity, p.ValueDate, p.Purpose)
+			p.TransferID, p.TenantID, p.SourceBankAccountID, p.TargetBankAccountID, p.Amount, p.CurrencyCode, hash, p.IsCrossEntity, p.ValueDate, p.Purpose, p.TransferType)
 		return scanTreasuryTransfer(row, &t)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {

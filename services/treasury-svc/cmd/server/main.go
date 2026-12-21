@@ -237,7 +237,11 @@ func main() {
 	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
 
 	h := handler.New(pgStore, authzClient, clientsWrapper, transferClients, bankingConnectorClient, log, currencyClient).
-		WithTokenization(tokenizer, cfg.TokenizationEnforced)
+		WithTokenization(tokenizer, cfg.TokenizationEnforced).
+		// ZS-FIN-CTO-003 Q1/Q4: release checks the transfer type register; with no certified calendar yet, a transfer
+		// whose type is in order is still refused (cutoff_unverified). No bank value dates yet: cross-entity journals
+		// are held (Q18).
+		WithDispatchPolicy(handler.NewTypeRegisterDispatchPolicy(pgStore))
 	// BNK-10 exchange rates: REF-03 (FX_RATE_SOURCE_MODE=registry) or treasury's own fx_rates (off).
 	if cfg.FXRateSourceMode == "registry" {
 		registryURL, hc := cfg.TenantRegistryURL, &http.Client{Timeout: cfg.FXRateRegistryTimeout}

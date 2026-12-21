@@ -127,6 +127,16 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusPreconditionFailed, "minimum_balance_breach", err.Error())
 	case errors.Is(err, domain.ErrValueDatePassed):
 		writeError(w, http.StatusConflict, "value_date_passed", err.Error())
+	case errors.Is(err, domain.ErrTransferTypeNotEnabled):
+		writeError(w, http.StatusConflict, "transfer_type_not_enabled", err.Error())
+	case errors.Is(err, domain.ErrTypeEnablementNotActive):
+		writeError(w, http.StatusConflict, "transfer_type_revoked", err.Error())
+	case errors.Is(err, domain.ErrTransferTypeAccountMismatch):
+		writeError(w, http.StatusUnprocessableEntity, "transfer_type_account_mismatch", err.Error())
+	case errors.Is(err, domain.ErrTransferTypeDisabled):
+		writeError(w, http.StatusUnprocessableEntity, "transfer_type_disabled", err.Error())
+	case errors.Is(err, domain.ErrTransferTypeInvalid):
+		writeError(w, http.StatusBadRequest, "invalid_transfer_type", err.Error())
 	case errors.Is(err, domain.ErrValueDateNotReached):
 		writeError(w, http.StatusConflict, "value_date_not_reached", err.Error())
 	case errors.Is(err, domain.ErrTransferTypeRequired):
@@ -322,6 +332,10 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	isCrossEntity := tgtAcct.LegalEntityID != srcAcct.LegalEntityID
+	transferType, ok := requestedTransferType(w, req.TransferType, isCrossEntity)
+	if !ok {
+		return
+	}
 
 	// BNK-01's own negative path ("unverified account used for payment")
 	// — a treasury transfer is exactly the protected outbound use
@@ -342,7 +356,7 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 		TenantID: srcAcct.TenantID, SourceBankAccountID: req.SourceBankAccountID, TargetBankAccountID: req.TargetBankAccountID,
 		Amount: req.Amount, CurrencyCode: req.CurrencyCode, IsCrossEntity: isCrossEntity,
 		CorrelationID: correlationID, MakerPrincipalID: principalID, SaveAsDraft: req.SaveAsDraft,
-		ValueDate: valueDate, Purpose: purpose,
+		ValueDate: valueDate, Purpose: purpose, TransferType: transferType,
 	})
 	if err != nil {
 		h.writeTransferErr(w, err)
@@ -877,12 +891,16 @@ func (h *Handler) AmendTreasuryTransfer(w http.ResponseWriter, r *http.Request) 
 	if !h.transferCurrencyMatchesAccounts(w, req.CurrencyCode, srcAcct, tgtAcct) {
 		return
 	}
+	amendType, ok := requestedTransferType(w, req.TransferType, srcAcct.LegalEntityID != tgtAcct.LegalEntityID)
+	if !ok {
+		return
+	}
 	updated, err := h.store.AmendTreasuryTransfer(r.Context(), domain.AmendTreasuryTransferParams{
 		TenantID: tenantID, TransferID: transferID, SourceBankAccountID: req.SourceBankAccountID,
 		TargetBankAccountID: req.TargetBankAccountID, Amount: req.Amount, CurrencyCode: req.CurrencyCode,
 		IsCrossEntity:    srcAcct.LegalEntityID != tgtAcct.LegalEntityID,
 		ActorPrincipalID: principalID,
-		ValueDate:        valueDate, Purpose: purpose,
+		ValueDate:        valueDate, Purpose: purpose, TransferType: amendType,
 	})
 	if err != nil {
 		h.writeTransferErr(w, err)

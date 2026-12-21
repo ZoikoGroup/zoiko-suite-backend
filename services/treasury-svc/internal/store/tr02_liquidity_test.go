@@ -66,7 +66,7 @@ func newTR02Fixture(t *testing.T, available domain.Decimal) *tr02Fixture {
 
 func (f *tr02Fixture) create(amount domain.Decimal, draft bool) (*domain.TreasuryTransfer, error) {
 	f.n++
-	tr, _, err := testStore.CreateTreasuryTransfer(f.ctx, domain.CreateTreasuryTransferParams{
+	tr, _, err := testStore.CreateTreasuryTransfer(f.ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: f.tenantID, SourceBankAccountID: f.src, TargetBankAccountID: f.tgt,
 		Amount: amount, CurrencyCode: "USD", CorrelationID: fmt.Sprintf("tr02-%d", f.n), MakerPrincipalID: "maker-1", SaveAsDraft: draft,
@@ -117,13 +117,13 @@ func TestTR02_NoBalanceOnFileIsUncertainLiquidity(t *testing.T) {
 // from: its liquidity cannot be established.
 func TestTR02_ATransferNotInTheAccountsCurrencyIsUncertain(t *testing.T) {
 	f := newTR02Fixture(t, "1000")
-	_, _, err := testStore.CreateTreasuryTransfer(f.ctx, domain.CreateTreasuryTransferParams{
+	_, _, err := testStore.CreateTreasuryTransfer(f.ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: f.tenantID, SourceBankAccountID: f.src, TargetBankAccountID: f.tgt,
 		Amount: "10", CurrencyCode: "EUR", CorrelationID: "tr02-eur", MakerPrincipalID: "maker-1",
 	})
 	mustRefuse(t, err, domain.ErrLiquidityUncertain, "EUR from a USD account")
-	if _, _, err := testStore.CreateTreasuryTransfer(f.ctx, domain.CreateTreasuryTransferParams{
+	if _, _, err := testStore.CreateTreasuryTransfer(f.ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: f.tenantID, SourceBankAccountID: f.src, TargetBankAccountID: f.tgt,
 		Amount: "10", CurrencyCode: "usd", CorrelationID: "tr02-usd-lower", MakerPrincipalID: "maker-1",
@@ -219,7 +219,7 @@ func TestTR02_TheMinimumBalanceMustRemain(t *testing.T) {
 // account has nothing left: its reservation is its own.
 func TestTR02_ARetriedCreateIsNotCountedTwice(t *testing.T) {
 	f := newTR02Fixture(t, "100")
-	p := domain.CreateTreasuryTransferParams{
+	p := domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: f.tenantID, SourceBankAccountID: f.src, TargetBankAccountID: f.tgt,
 		Amount: "100", CurrencyCode: "USD", CorrelationID: "tr02-retry", MakerPrincipalID: "maker-1",
@@ -242,7 +242,7 @@ func TestTR02_AResubmittedTransferIsCheckedAgain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := testStore.ApproveTreasuryTransfer(f.ctx, domain.ApproveTreasuryTransferParams{TenantID: f.tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(f.ctx, domain.ApproveTreasuryTransferParams{TenantID: f.tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	if _, err := testStore.MarkTransferSubmitted(f.ctx, f.tenantID, tr.TransferID, "attempt-1", "executor-1"); err != nil {
@@ -302,7 +302,7 @@ func TestTR02_ConcurrentTransfersCannotSpendTheSameCash(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, _, errs[i] = testStore.CreateTreasuryTransfer(f.ctx, domain.CreateTreasuryTransferParams{
+			_, _, errs[i] = testStore.CreateTreasuryTransfer(f.ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 				ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 				TenantID: f.tenantID, SourceBankAccountID: f.src, TargetBankAccountID: f.tgt,
 				Amount: "60", CurrencyCode: "USD", CorrelationID: fmt.Sprintf("tr02-race-%d", i), MakerPrincipalID: "maker-1",

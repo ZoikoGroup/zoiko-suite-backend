@@ -60,7 +60,7 @@ func TestTR06_AResubmissionIsANewPayment(t *testing.T) {
 	if again.PaymentGeneration != 2 || again.PriorPaymentOpen || again.ReturnSource != "" {
 		t.Fatalf("resubmitted after the bank's return: %+v", again)
 	}
-	if _, err := testStore.ApproveTreasuryTransfer(x.ctx, domain.ApproveTreasuryTransferParams{TenantID: x.tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(x.ctx, domain.ApproveTreasuryTransferParams{TenantID: x.tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := testStore.MarkTransferSubmitted(x.ctx, x.tenantID, tr.TransferID, "attempt-2", "executor-1"); err != nil {

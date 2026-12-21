@@ -13,7 +13,7 @@ import (
 func tr15Transfer() *domain.TreasuryTransfer {
 	t := &domain.TreasuryTransfer{Amount: "250.5", CurrencyCode: "USD", SourceBankAccountID: "src-1", TargetBankAccountID: "tgt-2",
 		ValueDate: "2027-01-04", Purpose: "sweep to operating"}
-	t.ProtectedFieldHash = transferSubjectHash(t.Amount, t.CurrencyCode, t.SourceBankAccountID, t.TargetBankAccountID, t.ValueDate, t.Purpose)
+	t.ProtectedFieldHash = transferSubjectHash(t.Amount, t.CurrencyCode, t.SourceBankAccountID, t.TargetBankAccountID, t.ValueDate, t.Purpose, t.TransferType)
 	return t
 }
 
@@ -23,7 +23,7 @@ func TestTR15_SubjectHashFormat(t *testing.T) {
 		t.Fatalf("hash %q: want the %q marker and at most 64 characters (VARCHAR(64))", h, protectedHashV3Prefix)
 	}
 	// Same amount at the column's scale: the same hash, as A34 requires.
-	if transferSubjectHash("250.5000", "USD", "src-1", "tgt-2", "2027-01-04", "sweep to operating") != h {
+	if transferSubjectHash("250.5000", "USD", "src-1", "tgt-2", "2027-01-04", "sweep to operating", "") != h {
 		t.Fatal("the hash depends on the amount's rendering, not its value")
 	}
 }

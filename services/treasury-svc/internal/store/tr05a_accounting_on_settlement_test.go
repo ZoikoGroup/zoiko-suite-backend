@@ -189,7 +189,7 @@ func TestTR05a_AResubmissionKeepsTheEarlierJournal(t *testing.T) {
 			t.Fatalf("resubmitted %s: journal %q basis %q settled %v; want the earlier journal and basis kept, settlement cleared",
 				c.id, again.SourceJournalID, again.AccountingBasis, again.SettledAt)
 		}
-		if _, err := testStore.ApproveTreasuryTransfer(x.ctx, domain.ApproveTreasuryTransferParams{TenantID: x.tenantID, TransferID: c.id, CheckerPrincipalID: "checker-2"}); err != nil {
+		if _, err := approveTyped(x.ctx, domain.ApproveTreasuryTransferParams{TenantID: x.tenantID, TransferID: c.id, CheckerPrincipalID: "checker-2"}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := testStore.AuthorizeTreasuryTransfer(x.ctx, domain.AuthorizeTreasuryTransferParams{TenantID: x.tenantID, TransferID: c.id, AuthorizerPrincipalID: "authorizer-2"}); err != nil {

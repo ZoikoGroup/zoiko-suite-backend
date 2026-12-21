@@ -245,6 +245,10 @@ var registeredActionMigrations = []struct {
 		"TREASURY_RESTRICTION_MANAGE":   "STANDARD",
 		"TREASURY_RESTRICTION_APPROVE":  "HIGH",
 	}},
+	{"000076_register_treasury_transfer_types", "treasury-svc", map[string]string{
+		"TREASURY_TRANSFER_TYPE_MANAGE":  "STANDARD",
+		"TREASURY_TRANSFER_TYPE_APPROVE": "HIGH",
+	}},
 	{"000075_register_payment_attempt_actions", "payment-initiation-adapter-svc", map[string]string{
 		"PAYMENT_ATTEMPT_READ":     "STANDARD",
 		"PAYMENT_ATTEMPT_RESOLVE":  "HIGH",

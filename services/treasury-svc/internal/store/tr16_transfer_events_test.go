@@ -128,7 +128,7 @@ func TestTR16_RejectAndCancelNameTheirActor(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 	sourceEntity := tr16LegalEntity(t, ctx, src)
 	create := func(corr string) *domain.TreasuryTransfer {
-		tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+		tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 			TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "10", CurrencyCode: "USD",
 			CorrelationID: corr, MakerPrincipalID: "maker-1", ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		})
@@ -159,7 +159,7 @@ func TestTR16_RejectAndCancelNameTheirActor(t *testing.T) {
 	}
 
 	returned := create("corr-tr16-resolve")
-	if _, err := testStore.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: returned.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: returned.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := testStore.MarkTransferSubmitted(ctx, tenantID, returned.TransferID, "attempt-r", "executor-1"); err != nil {
@@ -187,7 +187,7 @@ func TestTR16_ATransferWithoutACorrelationIDIsTracedByItsID(t *testing.T) {
 	if _, err := testPool.Exec(ctx, `UPDATE treasury_transfers SET correlation_id = '' WHERE transfer_id = $1`, tr.TransferID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := testStore.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatal(err)
 	}
 	events := tr16Events(t, ctx, tenantID, tr.TransferID)

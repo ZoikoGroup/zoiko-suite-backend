@@ -2283,6 +2283,49 @@ These BNK-10 rules are met and verified in the code:
   dispatch use a permissive stand-in policy (`r3_test_seams_test.go`). Mutation checks: 11 of 11 caught (with the
   payment-adapter guard, B18 there).
 
+- **B44. Governed transfer types and the treasury type register (tracker TR-15b, part Q1/Q2; CTO directive
+  ZS-FIN-CTO-003 Q1, Q2; migration `000032`; access-control `000076`).** Q1: "All five types default OFF for every
+  tenant/entity/route. Treasury owns a versioned treasury-svc type register ... Enable SWEEP first and
+  INTERCOMPANY_FUNDING only with evidence ... Pooling, deposit and debt remain disabled." Acceptance: "Missing or inactive
+  configuration rejects approval/execute; policy revoked after approval blocks execution. No generic type or
+  tenant-global fallback." Q2: "SWEEP requires distinct accounts of the same legal entity. INTERCOMPANY_FUNDING requires
+  distinct authorized entities ... and both entities' books."
+  1. **Type.** A transfer carries `transfer_type` (SWEEP, INTERCOMPANY_FUNDING, POOLING, DEPOSIT_PLACEMENT,
+     DEBT_REPAYMENT). Optional while drafting; a type given at create or amend must be known (400
+     `invalid_transfer_type`), enableable (422 `transfer_type_disabled` for the other three) and fit the accounts (422
+     `transfer_type_account_mismatch`: SWEEP within one legal entity, INTERCOMPANY_FUNDING across two). The type is in
+     the protected hash (v4), so it binds the approval; it changes only in DRAFT.
+  2. **Register.** Per tenant, legal entity and type, versioned: proposed with an evidence reference and reason
+     (`POST /transfer-types/enablements`, Idempotency-Key, `TREASURY_TRANSFER_TYPE_MANAGE`), approved or rejected by
+     someone else (`.../approve|reject`, `TREASURY_TRANSFER_TYPE_APPROVE`), revoked with a reason (`.../revoke`, same
+     permission); one pending change and one active version at a time, a newly approved version replacing the old;
+     rows never deleted. Only SWEEP and INTERCOMPANY_FUNDING can be enabled. `GET /transfer-types/enablements` lists an
+     entity's versions.
+  3. **Approval.** An untyped transfer is refused (409 `transfer_type_required`); a typed one needs its type ACTIVE for
+     the paying entity, and for INTERCOMPANY_FUNDING the receiving entity too (409 `transfer_type_not_enabled`). The
+     enablements are locked against a concurrent revocation and recorded on the transfer.
+  4. **Release.** Execute's dispatch policy (B43) is now the register: untyped is refused, an enablement revoked or
+     replaced since approval is 409 `transfer_type_revoked` (a new approval is needed), and a transfer whose type is in
+     order is still refused 409 `cutoff_unverified` until a certified calendar exists (Q4).
+  5. **Database** (migration `000032`): the five types only; only SWEEP/INTERCOMPANY_FUNDING enableable; enablements
+     start pending, are decided once by someone other than the proposer, change only PENDING→ACTIVE/REJECTED and
+     ACTIVE→REVOKED (with a reason), and their proposal never changes; RLS forced. The move into APPROVED needs the type,
+     fitting the accounts, and the recorded enablements ACTIVE for the right tenant, entities and type; enablements are
+     recorded only at approval. Down is refused once a type or enablement is recorded.
+  **Legacy:** untyped transfers already past approval are not re-checked (they cannot be dispatched anyway, B43);
+  untyped ones not yet approved are cancelled and re-raised with a type (Q1 "reclassified and reapproved"). A pre-TR-15
+  hash still verifies.
+  **Not in this row:** Q3 (release state, distinct executor, approval expiry), Q5–Q7 (fees), Q4 (calendar).
+  **Interpretation a reviewer may reverse:** the database's account rule reads the transfer's stored `is_cross_entity`,
+  which the service derives from the accounts at create and amend.
+  **Frontend:** transfer form gains a type select (SWEEP, INTERCOMPANY_FUNDING; the others shown disabled); a type
+  register screen per entity (propose with evidence, approve/reject, revoke, version history); new errors above.
+  Tests: `internal/handler/r3q1_transfer_types_test.go`, `internal/store/r3q1_transfer_types_test.go` (register
+  lifecycle, approval binding and revocation, v4 hash and a v3 hash on a typed row refused, every database rule by raw
+  SQL with a valid control, tenant isolation as the application role, down refused then down/up). Existing store tests
+  create typed transfers and approve through `approveTyped`, which seeds the needed enablements. Mutation checks: 26 of
+  26 caught (the first pass left a typed row with a v3 hash; closed by the test above).
+
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
 REF-03 rate reads can go to the registry's mTLS listener with this service's own

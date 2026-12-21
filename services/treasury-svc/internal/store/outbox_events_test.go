@@ -143,7 +143,7 @@ func TestPgStore_Outbox_CreateTreasuryTransfer_EnqueuesCreatedEvent(t *testing.T
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, created, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, created, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: typeFor(false),
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "100", CurrencyCode: "USD", IsCrossEntity: false, CorrelationID: "corr-outbox-transfer-1", MakerPrincipalID: "maker-1",

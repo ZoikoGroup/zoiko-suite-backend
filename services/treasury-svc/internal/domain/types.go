@@ -415,6 +415,8 @@ type InitiateTransferRequest struct {
 	// TR-15: required, see ValidateTransferSubject.
 	ValueDate string `json:"value_date"`
 	Purpose   string `json:"purpose"`
+	// TransferType (ZS-FIN-CTO-003 Q1): SWEEP or INTERCOMPANY_FUNDING. Optional while drafting; required to approve.
+	TransferType string `json:"transfer_type,omitempty"`
 }
 
 type errorString string

@@ -37,7 +37,7 @@ func tr15Fixture(t *testing.T) (context.Context, string, string, string) {
 
 func tr15Create(t *testing.T, ctx context.Context, tenantID, src, tgt, corr, valueDate, purpose string, draft bool) *domain.TreasuryTransfer {
 	t.Helper()
-	tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "125.5", CurrencyCode: "USD",
 		CorrelationID: corr, MakerPrincipalID: "maker-1", SaveAsDraft: draft, ValueDate: valueDate, Purpose: purpose,
 	})
@@ -53,8 +53,9 @@ func TestTR15_CreatePersistsValueDateAndPurpose(t *testing.T) {
 	if tr.ValueDate != "2027-01-04" || tr.Purpose != "sweep | to operating" {
 		t.Fatalf("created %q / %q", tr.ValueDate, tr.Purpose)
 	}
-	if !strings.HasPrefix(tr.ProtectedFieldHash, "v3:") {
-		t.Fatalf("hash %q: a new transfer must carry the v3 hash", tr.ProtectedFieldHash)
+	// A typed transfer's hash also covers its type (v4, ZS-FIN-CTO-003 Q1); an untyped one keeps v3.
+	if !strings.HasPrefix(tr.ProtectedFieldHash, "v4:") {
+		t.Fatalf("hash %q: a new typed transfer must carry the v4 hash", tr.ProtectedFieldHash)
 	}
 	got, err := testStore.GetTreasuryTransfer(ctx, tenantID, tr.TransferID)
 	if err != nil || got.ValueDate != "2027-01-04" || got.Purpose != "sweep | to operating" {
@@ -66,7 +67,7 @@ func TestTR15_CreatePersistsValueDateAndPurpose(t *testing.T) {
 		t.Fatalf("value_date column type %q, %v", dataType, err)
 	}
 	// A retry of the create returns the original, value date and purpose included.
-	again, created, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	again, created, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "125.5", CurrencyCode: "USD",
 		CorrelationID: "tr15-create", MakerPrincipalID: "maker-1", ValueDate: "2027-01-04", Purpose: "sweep | to operating",
 	})
@@ -88,7 +89,7 @@ func TestTR15_CreatePersistsValueDateAndPurpose(t *testing.T) {
 func TestTR15_AmendRebindsValueDateAndPurpose(t *testing.T) {
 	ctx, tenantID, src, tgt := tr15Fixture(t)
 	draft := tr15Create(t, ctx, tenantID, src, tgt, "tr15-amend", "2027-01-04", "first", true)
-	amended, err := testStore.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{
+	amended, err := testStore.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
 		TenantID: tenantID, TransferID: draft.TransferID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "125.5", CurrencyCode: "USD", ActorPrincipalID: "maker-1", ValueDate: "2027-02-01", Purpose: "second",
 	})
@@ -101,7 +102,7 @@ func TestTR15_AmendRebindsValueDateAndPurpose(t *testing.T) {
 	if _, err := testStore.SubmitTransferForApproval(ctx, domain.SubmitTransferForApprovalParams{TenantID: tenantID, TransferID: draft.TransferID, ActorPrincipalID: "maker-1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := testStore.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: draft.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: draft.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approving the amended transfer: %v", err)
 	}
 }
@@ -120,7 +121,7 @@ func TestTR15_ApproveRefusesAChangedValueDateOrPurpose(t *testing.T) {
 		if _, err := testPool.Exec(ctx, `UPDATE treasury_transfers SET `+change+` WHERE transfer_id = $1`, tr.TransferID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := testStore.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); !errors.Is(err, domain.ErrTransferHashMismatch) {
+		if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); !errors.Is(err, domain.ErrTransferHashMismatch) {
 			t.Errorf("%s: approve err = %v, want ErrTransferHashMismatch", change, err)
 		}
 		got, _ := testStore.GetTreasuryTransfer(ctx, tenantID, tr.TransferID)
@@ -139,39 +140,50 @@ func TestTR15_ApproveRefusesAPassedValueDate(t *testing.T) {
 	today := time.Now().UTC().Format(time.DateOnly)
 	setDate := func(d string) {
 		t.Helper()
-		hash := store.TransferSubjectHashForTest(tr.Amount, tr.CurrencyCode, tr.SourceBankAccountID, tr.TargetBankAccountID, d, tr.Purpose)
+		hash := store.TransferSubjectHashForTest(tr.Amount, tr.CurrencyCode, tr.SourceBankAccountID, tr.TargetBankAccountID, d, tr.Purpose, tr.TransferType)
 		if _, err := testPool.Exec(ctx, `UPDATE treasury_transfers SET value_date = $2::date, protected_field_hash = $3 WHERE transfer_id = $1`, tr.TransferID, d, hash); err != nil {
 			t.Fatal(err)
 		}
 	}
 	setDate(yesterday)
-	if _, err := testStore.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); !errors.Is(err, domain.ErrValueDatePassed) {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); !errors.Is(err, domain.ErrValueDatePassed) {
 		t.Fatalf("approve with value date %s: err = %v, want ErrValueDatePassed", yesterday, err)
 	}
 	if got, _ := testStore.GetTreasuryTransfer(ctx, tenantID, tr.TransferID); got.Status != domain.TransferPendingApproval {
 		t.Fatalf("status %s after a refused approval", got.Status)
 	}
 	setDate(today)
-	if _, err := testStore.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("a value date of today is approvable: %v", err)
 	}
 }
 
-// A transfer created before TR-15 (v2 hash, no value date, no purpose)
-// still approves and verifies.
+// A transfer created before TR-15 (v2 hash, no value date, no purpose, no type) still verifies, and since
+// ZS-FIN-CTO-003 Q1 is refused approval as untyped: it is re-raised with a type.
 func TestTR15_PreTR15TransferStillApproves(t *testing.T) {
 	ctx, tenantID, src, tgt := tr15Fixture(t)
 	tr := tr15Create(t, ctx, tenantID, src, tgt, "tr15-legacy", "2027-01-04", "original", false)
 	v2 := legacyTransferHash("125.5", "USD", src, tgt)
-	if _, err := testPool.Exec(ctx, `UPDATE treasury_transfers SET value_date = NULL, purpose = '', protected_field_hash = $2 WHERE transfer_id = $1`, tr.TransferID, v2); err != nil {
+	tx, err := testPool.Begin(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := testStore.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"})
-	if err != nil || got.ValueDate != "" || got.Purpose != "" {
-		t.Fatalf("pre-TR-15 transfer: %+v, %v", got, err)
+	for _, q := range []string{`SET LOCAL session_replication_role = replica`,
+		`UPDATE treasury_transfers SET value_date = NULL, purpose = '', transfer_type = NULL, protected_field_hash = '` + v2 + `' WHERE transfer_id = '` + tr.TransferID + `'`} {
+		if _, err := tx.Exec(ctx, q); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatal(err)
+		}
 	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := testStore.GetTreasuryTransfer(ctx, tenantID, tr.TransferID)
 	if err := testStore.VerifyTransferSubject(got); err != nil {
-		t.Fatalf("pre-TR-15 transfer must verify at execution: %v", err)
+		t.Fatalf("pre-TR-15 transfer must still verify: %v", err)
+	}
+	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); !errors.Is(err, domain.ErrTransferTypeRequired) {
+		t.Fatalf("pre-TR-15 untyped transfer approved: %v", err)
 	}
 }
 

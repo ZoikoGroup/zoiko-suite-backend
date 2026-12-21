@@ -77,14 +77,14 @@ func TestTR03_EveryStepThatCommitsCashRefusesAStaleBalance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := testStore.ApproveTreasuryTransfer(f.ctx, domain.ApproveTreasuryTransferParams{TenantID: f.tenantID, TransferID: approved.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(f.ctx, domain.ApproveTreasuryTransferParams{TenantID: f.tenantID, TransferID: approved.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	returned, err := f.create("100", false)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := testStore.ApproveTreasuryTransfer(f.ctx, domain.ApproveTreasuryTransferParams{TenantID: f.tenantID, TransferID: returned.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(f.ctx, domain.ApproveTreasuryTransferParams{TenantID: f.tenantID, TransferID: returned.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	if _, err := testStore.MarkTransferSubmitted(f.ctx, f.tenantID, returned.TransferID, "attempt-1", "executor-1"); err != nil {

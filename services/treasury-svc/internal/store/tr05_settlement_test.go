@@ -47,7 +47,7 @@ func newTR05(t *testing.T) *tr05 {
 func (x *tr05) submitted(crossEntity bool) *domain.TreasuryTransfer {
 	x.t.Helper()
 	x.n++
-	tr, _, err := testStore.CreateTreasuryTransfer(x.ctx, domain.CreateTreasuryTransferParams{
+	tr, _, err := testStore.CreateTreasuryTransfer(x.ctx, domain.CreateTreasuryTransferParams{TransferType: typeFor(crossEntity),
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: x.tenantID, SourceBankAccountID: x.src, TargetBankAccountID: x.tgt, Amount: "100", CurrencyCode: "USD",
 		IsCrossEntity: crossEntity, CorrelationID: uuid.NewString(), MakerPrincipalID: "maker-1",
@@ -55,7 +55,7 @@ func (x *tr05) submitted(crossEntity bool) *domain.TreasuryTransfer {
 	if err != nil {
 		x.t.Fatal(err)
 	}
-	if _, err := testStore.ApproveTreasuryTransfer(x.ctx, domain.ApproveTreasuryTransferParams{TenantID: x.tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(x.ctx, domain.ApproveTreasuryTransferParams{TenantID: x.tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		x.t.Fatal(err)
 	}
 	if crossEntity {
@@ -301,7 +301,7 @@ func TestTR05_SettlementReportedBeforeSubmissionIsRecorded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := testStore.ApproveTreasuryTransfer(x.ctx, domain.ApproveTreasuryTransferParams{TenantID: x.tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
+	if _, err := approveTyped(x.ctx, domain.ApproveTreasuryTransferParams{TenantID: x.tenantID, TransferID: tr.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatal(err)
 	}
 	x.report(uuid.NewString(), tr.TransferID, "SETTLED", false)

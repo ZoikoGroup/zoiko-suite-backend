@@ -188,6 +188,12 @@ type TreasuryTransfer struct {
 	// executes on submission.
 	ValueDate string `json:"value_date,omitempty"`
 	Purpose   string `json:"purpose,omitempty"`
+
+	// TransferType (ZS-FIN-CTO-003 Q1) is the governed type; empty for a transfer raised before it (not approvable).
+	// The enablement ids are the register entries its approval relied on (Q1: revoking one blocks its release).
+	TransferType           string `json:"transfer_type,omitempty"`
+	SourceTypeEnablementID string `json:"source_type_enablement_id,omitempty"`
+	TargetTypeEnablementID string `json:"target_type_enablement_id,omitempty"`
 }
 
 // PaymentFinality is what payment-status-svc (BNK-07) reports about the
@@ -277,6 +283,7 @@ type CreateTreasuryTransferParams struct {
 	Amount                                             Decimal
 	CurrencyCode                                       string
 	ValueDate, Purpose                                 string // TR-15, validated by ValidateTransferSubject
+	TransferType                                       string // ZS-FIN-CTO-003 Q1; optional until approval
 	IsCrossEntity                                      bool
 	CorrelationID                                      string
 	MakerPrincipalID                                   string
@@ -316,6 +323,7 @@ type AmendTreasuryTransferParams struct {
 	Amount                                   Decimal
 	CurrencyCode                             string
 	ValueDate, Purpose                       string // TR-15, validated by ValidateTransferSubject
+	TransferType                             string // ZS-FIN-CTO-003 Q1
 	IsCrossEntity                            bool
 	ActorPrincipalID                         string
 }

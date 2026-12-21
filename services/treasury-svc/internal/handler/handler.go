@@ -46,6 +46,13 @@ type Store interface {
 	SubmitTransferForApproval(ctx context.Context, p domain.SubmitTransferForApprovalParams) (*domain.TreasuryTransfer, error)
 	CancelBeforeSubmission(ctx context.Context, p domain.CancelBeforeSubmissionParams) (*domain.TreasuryTransfer, error)
 	MarkTransferReturned(ctx context.Context, p domain.MarkTransferReturnedParams) (*domain.TreasuryTransfer, error)
+	// ZS-FIN-CTO-003 Q1: the transfer type register.
+	ProposeTypeEnablement(ctx context.Context, p domain.ProposeTypeEnablementParams) (*domain.TransferTypeEnablement, bool, error)
+	DecideTypeEnablement(ctx context.Context, p domain.DecideTypeEnablementParams) (*domain.TransferTypeEnablement, error)
+	RevokeTypeEnablement(ctx context.Context, p domain.RevokeTypeEnablementParams) (*domain.TransferTypeEnablement, error)
+	GetTypeEnablement(ctx context.Context, tenantID, id string) (*domain.TransferTypeEnablement, error)
+	ListTypeEnablements(ctx context.Context, tenantID, legalEntityID string) ([]domain.TransferTypeEnablement, error)
+	TransferTypeEnablementsActive(ctx context.Context, tenantID string, ids ...string) (bool, error)
 	// TR-05e (T10): a COMPLETED transfer's linked returns.
 	ListTransferReturns(ctx context.Context, tenantID, transferID string) (*domain.TransferReturns, error)
 	RecordReturnEvidence(ctx context.Context, p domain.RecordReturnEvidenceParams) (*domain.TransferReturn, error)
@@ -265,6 +272,12 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/transfers/{transferID}/cancel", h.CancelBeforeSubmission)
 		r.Post("/transfers/{transferID}/mark-returned", h.MarkTransferReturned)
 		r.Post("/transfers/{transferID}/resolve", h.ResolveTreasuryTransfer)
+		// ZS-FIN-CTO-003 Q1: the transfer type register.
+		r.Get("/transfer-types/enablements", h.ListTypeEnablements)
+		r.Post("/transfer-types/enablements", h.ProposeTypeEnablement)
+		r.Post("/transfer-types/enablements/{enablementID}/approve", h.ApproveTypeEnablement)
+		r.Post("/transfer-types/enablements/{enablementID}/reject", h.RejectTypeEnablement)
+		r.Post("/transfer-types/enablements/{enablementID}/revoke", h.RevokeTypeEnablement)
 		// TR-05e (T10): a COMPLETED transfer's linked returns.
 		r.Get("/transfers/{transferID}/returns", h.ListTransferReturns)
 		r.Post("/transfers/{transferID}/returns/{returnID}/evidence", h.RecordTransferReturnEvidence)
