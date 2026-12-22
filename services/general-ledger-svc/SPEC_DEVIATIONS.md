@@ -1562,3 +1562,31 @@ decisions a reviewer may want to reverse are B1–B19.
   Found, not changed here (tracker PC-03k): Reconcile takes no
   Idempotency-Key. A retried request that finds a break records a second
   RECONCILIATION_BREAK history row and publishes a second break-raised.
+
+- **B33. From an approved cut-over an unregistered account code can no longer be posted to (tracker PC-13, A9; CTO
+  directive ZS-FIN-CTO-003 Q16).** Q16: "Stop new unregistered raw-code configurations immediately; inventory each
+  tenant/entity/book's raw CreateJournal callers and historical registered=false entries. Register legitimate codes through
+  approved COA process ... activate reject account_not_registered at approved cutover. No bootstrap exception in
+  production ... Block unknown, inactive, nonposting, control-account restricted and wrong-book accounts on all posting
+  endpoints, imports and jobs ... Cutover only after dry run shows no unmapped eligible configurations; no rewriting
+  historic journals."
+  1. **Cut-over.** With `GL_REJECT_UNREGISTERED_ACCOUNTS_FROM` (YYYY-MM-DD) set, from that date (UTC) a journal line on
+     a code the chart does not register is refused 422 `account_not_registered`, naming the code, at the one choke
+     point every posting path uses (`checkAccountRestrictions`: create, copy, recurring generation, the journal controls,
+     and the accounting-event posting that creates journals); inactive, control-restricted and the rest keep their own
+     refusals. `GET .../posting-eligibility` answers `eligible=false` for an unregistered code from the same date.
+     Unset (the default) is off: the cut-over is the owners' to approve, after the dry run below; an unreadable date
+     stops the service. Historic journals are never touched.
+  2. **Already closed:** mapped postings (the nine services on `/v1/postings/events`) cannot reach an unregistered account
+     (mapping creation refuses it, ACC-02); and a journal that is already posted is not rewritten.
+  **Not built here (owners' steps before the date is set):** the inventory of raw-code callers and historic
+  `registered=false` postings (the observable signal from B19 is the source), registering the legitimate codes through the
+  chart's approval process, migrating financial-close's configured literal account codes to mappings, and the dry run. The
+  "stop new raw-code configurations immediately" part needs financial-close-svc to validate a configured code against
+  this eligibility answer when a schedule or rule is created: not built (tracker PC-13 follow-up). Wrong-book accounts
+  are refused by the existing scoped status check.
+  **Deploy:** set `GL_REJECT_UNREGISTERED_ACCOUNTS_FROM` at the approved cut-over. **Frontend:** journal create and copy
+  can answer 422 `account_not_registered`; show which code.
+  Tests: `internal/handler/pc13_unregistered_accounts_test.go` (off, before, at and after the cut-over; one
+  unregistered line among registered ones; registered codes unaffected; the eligibility answer), `internal/config/
+  config_unregistered_test.go`. Mutation checks: 4 of 4 caught.

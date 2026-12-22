@@ -304,6 +304,10 @@ type Handler struct {
 
 	// legacyPostings counts calls to the deprecated /v1/postings write routes; nil counts nothing.
 	legacyPostings LegacyPostingObserver
+
+	// rejectUnregisteredFrom (ZS-FIN-CTO-003 Q16, GL_REJECT_UNREGISTERED_ACCOUNTS_FROM): from this date a line on an
+	// unregistered account code is refused. Zero is off.
+	rejectUnregisteredFrom time.Time
 }
 
 // CurrencyUnits is the REF-02 read the journal API needs: a currency's minor units in force at a date. Implemented by
@@ -360,6 +364,18 @@ func journalLineAmounts(lines []domain.CreateJournalLineInput) []domain.Amount {
 
 func New(store Store, publisher Publisher, authz AuthZClient, closeClient close.Client, log *zap.Logger) *Handler {
 	return &Handler{store: store, publisher: publisher, authz: authz, closeClient: closeClient, log: log}
+}
+
+// WithRejectUnregisteredAccountsFrom sets the approved cut-over from which an account code the chart does not
+// register can no longer be posted to (ZS-FIN-CTO-003 Q16: "No bootstrap exception in production").
+func (h *Handler) WithRejectUnregisteredAccountsFrom(from time.Time) *Handler {
+	h.rejectUnregisteredFrom = from
+	return h
+}
+
+// unregisteredAccountsRefused reports whether, now, a posting to an account the chart does not register is refused.
+func (h *Handler) unregisteredAccountsRefused() bool {
+	return !h.rejectUnregisteredFrom.IsZero() && !h.now().UTC().Before(h.rejectUnregisteredFrom)
 }
 
 // WithClock returns h with its clock replaced, for tests.
@@ -785,7 +801,13 @@ func (h *Handler) checkAccountRestrictions(w http.ResponseWriter, r *http.Reques
 
 		acct, err := h.store.GetAccountByCode(r.Context(), req.TenantID, l.AccountCode)
 		if errors.Is(err, domain.ErrAccountNotFound) {
-			continue // unregistered legacy account code — deliberately allowed, see caller comment
+			// ZS-FIN-CTO-003 Q16: from the approved cut-over an unregistered code is refused, on every posting path.
+			if h.unregisteredAccountsRefused() {
+				writeError(w, http.StatusUnprocessableEntity, "account_not_registered",
+					domain.ErrAccountNotRegistered.Error()+": "+l.AccountCode)
+				return false
+			}
+			continue // unregistered legacy account code — allowed until the cut-over, see caller comment
 		}
 		if err != nil {
 			h.log.Error("checkAccountRestrictions: store unavailable", zap.Error(err))
@@ -1484,7 +1506,11 @@ func (h *Handler) ResolvePostingEligibility(w http.ResponseWriter, r *http.Reque
 
 	acct, err := h.store.GetAccountByCode(r.Context(), tenantID, accountCode)
 	if errors.Is(err, domain.ErrAccountNotFound) {
-		writeJSON(w, http.StatusOK, domain.EvaluatePostingEligibility(accountCode, nil, false))
+		e := domain.EvaluatePostingEligibility(accountCode, nil, false)
+		if h.unregisteredAccountsRefused() {
+			e.Eligible, e.Reason = false, domain.ErrAccountNotRegistered.Error()
+		}
+		writeJSON(w, http.StatusOK, e)
 		return
 	}
 	if err != nil {

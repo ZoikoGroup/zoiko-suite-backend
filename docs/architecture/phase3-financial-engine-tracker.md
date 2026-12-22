@@ -196,7 +196,7 @@ would bake the error into the new code.
 | PC-10 | financial-close-svc#A10 | ACC-18 lineage is one hop and has no report-fact trace. | Not Started | |
 | PC-11 | general-ledger-svc#A3 | ACC-01 accounts have no Draft → Approved state and no approver on the record. | Not Started | |
 | PC-12 | general-ledger-svc#A7 | The backdated-hierarchy guard is an approximation with no period linkage. | Not Started | |
-| PC-13 | general-ledger-svc#A9 | Unregistered account codes are still postable (observable only). | Blocked | Cross-service enforcement decision is open 2026-12-21: asked in `cto-decision-request-round-3.md` Q16. |
+| PC-13 | general-ledger-svc#A9 | Unregistered account codes are still postable (observable only). | In Progress (GL cut-over built; owners' inventory and dry run pending) | Cross-service enforcement decision is open 2026-12-21: asked in `cto-decision-request-round-3.md` Q16. **2026-12-22** (GL B33; ZS-FIN-CTO-003 Q16 accepted option B): from `GL_REJECT_UNREGISTERED_ACCOUNTS_FROM` an unregistered code is refused 422 `account_not_registered` on every posting path and by the eligibility answer; off until the date is set. Remaining: the raw-code inventory, registering codes, moving financial-close's literal codes to mappings (and validating a configured code when it is set), then the dry run and the date. |
 | PC-14 | general-ledger-svc#A12 | Parent-level balance aggregation is not defined. | Not Started | |
 
 ## P5 — Consolidation baseline: `consolidation-svc` (ACC-12/13)
@@ -421,3 +421,4 @@ Found while mapping the payment workflow (2026-12-05). `payment-initiation-adapt
 | 2026-12-21 | TR-15b Q3 built: a transfer is released by an independent executor, recorded on the transfer and enforced by the database (treasury B45, migration `000033`). |
 | 2026-12-22 | TR-15b Q5–Q7 built: bounded transfer fees (fee policy register, charge bearer in the approval, maximum payer debit reserved once, policy re-checked at release) (treasury B46, migration `000034`, access-control `000077`). |
 | 2026-12-22 | PC-04a built (Q15): from an approved cut-over date an ACC-06 EXCEPTION run is reperformed, not certified on its explanation (financial-close B45). |
+| 2026-12-22 | PC-13 cut-over built (Q16): from an approved date general-ledger-svc refuses a posting to an account code the chart does not register (GL B33); the inventory and dry run are the owners' next step. |

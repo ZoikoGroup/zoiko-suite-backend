@@ -694,6 +694,10 @@ type ResolvePostingEligibilityRequest struct {
 	OverrideControlAccountRestriction bool   `json:"override_control_account_restriction,omitempty"`
 }
 
+// ErrAccountNotRegistered (ZS-FIN-CTO-003 Q16, tracker PC-13): from the approved cut-over a posting to an account code
+// the chart of accounts does not register is refused.
+var ErrAccountNotRegistered = errorString("the account code is not registered in the Chart of Accounts")
+
 // PostingEligibility is the resolver's answer. It formalises the exact rules
 // PostAccountingEvent already enforces inline (see
 // handler.checkAccountRestrictions): an account the chart has never heard of

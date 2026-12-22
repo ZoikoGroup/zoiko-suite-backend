@@ -122,6 +122,12 @@ type Config struct {
 	// FXRateRegistryTimeout (FX_RATE_REGISTRY_TIMEOUT, default 2s) bounds one REF-03 read in registry mode; running
 	// out refuses the conversion (RATE_SOURCE_UNAVAILABLE).
 	FXRateRegistryTimeout time.Duration
+
+	// RejectUnregisteredAccountsFrom is GL_REJECT_UNREGISTERED_ACCOUNTS_FROM (YYYY-MM-DD; CTO directive ZS-FIN-CTO-003
+	// Q16): from this date a journal line on an account code the chart of accounts does not register is refused
+	// (account_not_registered). Zero (unset) keeps the bootstrap allowance until the approved cut-over; an unreadable value
+	// stops the service.
+	RejectUnregisteredAccountsFrom time.Time
 	// TenantRegistryURL is tenant-entity-registry-svc, owner of REF-03 exchange rates. TenantRegistryMTLSURL
 	// (TENANT_REGISTRY_MTLS_URL) is its mTLS listener: used, when set, with GL's own mTLS identity (provisioned with MTLS_BOOTSTRAP_TOKEN_PATH),
 	// because the registry's identity gate refuses unverified callers outside local.
@@ -186,6 +192,14 @@ func Load() (*Config, error) {
 	fxMode, err := ParseFXRateSourceMode(os.Getenv("FX_RATE_SOURCE_MODE"))
 	if err != nil {
 		return nil, err
+	}
+	var rejectUnregistered time.Time
+	if v := strings.TrimSpace(os.Getenv("GL_REJECT_UNREGISTERED_ACCOUNTS_FROM")); v != "" {
+		d, perr := time.Parse(time.DateOnly, v)
+		if perr != nil {
+			return nil, fmt.Errorf("GL_REJECT_UNREGISTERED_ACCOUNTS_FROM must be a date (YYYY-MM-DD), got %q", v)
+		}
+		rejectUnregistered = d
 	}
 	fxTimeout := 300 * time.Millisecond
 	if v := strings.TrimSpace(os.Getenv("FX_RATE_SHADOW_TIMEOUT")); v != "" {
@@ -261,6 +275,7 @@ func Load() (*Config, error) {
 		FXRateSourceMode:               fxMode,
 		FXRateShadowTimeout:            fxTimeout,
 		FXRateRegistryTimeout:          fxRegistryTimeout,
+		RejectUnregisteredAccountsFrom: rejectUnregistered,
 		TenantRegistryURL:              env("TENANT_REGISTRY_URL", "http://tenant-entity-registry-svc:8081"),
 		TenantRegistryMTLSURL:          os.Getenv("TENANT_REGISTRY_MTLS_URL"),
 		CertSweepInterval:              sweepInterval,

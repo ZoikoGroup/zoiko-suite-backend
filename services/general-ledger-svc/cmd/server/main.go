@@ -287,6 +287,7 @@ func main() {
 		log.Info("certification withdrawal consumer not started", zap.Bool("principal_configured", cfg.CertSweepPrincipalID != ""), zap.Bool("enabled", cfg.CertWithdrawalConsumer))
 	}
 	h := handler.New(pgStore, publisher, authzClient, closeClient, log).
+		WithRejectUnregisteredAccountsFrom(cfg.RejectUnregisteredAccountsFrom).
 		WithEvidenceGate(evidencereq.NewClient(cfg.EvidenceRequirementsURL).WithLogger(log)).
 		WithCertificationReliance(certRecorder).
 		WithCertificationWatch(certSweeper, certWatchRepo).
