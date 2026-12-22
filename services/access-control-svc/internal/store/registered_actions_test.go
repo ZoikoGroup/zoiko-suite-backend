@@ -249,6 +249,11 @@ var registeredActionMigrations = []struct {
 		"TREASURY_FEE_POLICY_MANAGE":  "STANDARD",
 		"TREASURY_FEE_POLICY_APPROVE": "HIGH",
 	}},
+	{"000078_register_close_gate_modes", "financial-close-svc", map[string]string{
+		"CLOSE_GATE_MODE_MANAGE":  "STANDARD",
+		"CLOSE_GATE_MODE_APPROVE": "HIGH",
+		"CLOSE_GATE_MODE_VIEW":    "STANDARD",
+	}},
 	{"000076_register_treasury_transfer_types", "treasury-svc", map[string]string{
 		"TREASURY_TRANSFER_TYPE_MANAGE":  "STANDARD",
 		"TREASURY_TRANSFER_TYPE_APPROVE": "HIGH",

@@ -2201,3 +2201,60 @@ currency, and the platform has nothing to backfill it from.
   is also refused by the positive-last-period check; the spread-basis read without its tenant filter still finds only
   this schedule (ids are UUID primary keys, and RLS applies); the respread CHECK's COALESCE cannot see NULL (every
   column it reads is NOT NULL).
+
+- **B47. The close gates are set per legal entity and book: OFF, OBSERVE or ENFORCE (tracker PC-05b; CTO directive
+  ZS-FIN-CTO-002 D4 option B; migration `000039`; access-control `000078`).** Replaces the deployment-wide
+  `FINCTRL_CLOSE_GATE_MODE` and `SUBLEDGER_CONTROL_GATE_MODE` as the deciding setting. D4 gives the Controller the
+  legal-entity/book readiness list, Finance Controls the evidence check, and Platform the versioned mode; it says "default
+  deny on missing mode/invalid policy or inaccessible gate" and "never use deployment-wide toggle to weaken an already
+  enforced entity". Interim choices, each reversible by the owner named:
+  1. **Scope** (Platform; D4 names "tenant/entity/book"). A mode is recorded for tenant, `legal_entity_id`, `book_id` and
+     gate. `book_id` `''` is the entity-wide scope, as control runs already use it. A close is per entity, so it applies
+     the strictest of the entity-wide mode and every book's mode for that gate.
+  2. **Gates** (Platform). `FINANCIAL_CONTROL` (financial-control-svc's close gate) and `SUBLEDGER_CONTROL` (ACC-06's
+     required AR/AP/asset/inventory/project controls, which since PC-05a includes the engine's live confirmation). The
+     bank reconciliation gate keeps B16's rule (off only in ENV=local) and is not part of this register.
+  3. **Default deny** (D4, CTO). With no entity-wide mode, outside ENV=local the gate is ENFORCE (source `default_deny`).
+     An unknown mode counts as ENFORCE. If the modes cannot be read the close is refused (503), never treated as OFF.
+  4. **Production** (D4: "OFF/OBSERVE are non-production or provisional diagnostic only"; Controller and CTO). Only
+     ENV=local is non-production, the same rule as `BANK_RECON_GATE_MODE`. Elsewhere an OFF or OBSERVE request must carry
+     a future `provisional_until` (422 `provisional_required`); ENFORCE must not carry one (400). When the date passes the
+     gate is ENFORCE again (source `... (provisional period over)`) without anyone acting. **Open for the Controller/CTO:**
+     whether a hard close (lock) may run under an approved provisional OBSERVE/OFF at all, or only a soft close; today it
+     may, and the close evidence names the mode it ran under.
+  5. **OBSERVE** (D4's "observe-mode dry run"). The gate's checks still run and its upstream services are still asked.
+     What would have blocked, and a check that could not be made (`<gate>: not checked: <error>`), is recorded in the
+     close evidence as `observed_issues`; nothing blocks.
+  6. **Changes** (D4 "versioned"; "gate removal requires formal change control"). `POST /v1/close/gate-modes` records a
+     PENDING_APPROVAL request as the scope's next version (202); one pending request per scope (409
+     `close_gate_mode_pending`). Another principal approves (`/{mode_id}/approve`; 403 `self_approval_forbidden`) or
+     anyone with approve permission rejects with a reason (`/{mode_id}/reject`). A weakening, including the first OFF or
+     OBSERVE (no mode counts as ENFORCE), needs a `change_control_ref` (422 `change_control_required`). The approval
+     publishes `accounting.close-gate-mode.changed` 1.0.0. Rows are append-only. The database enforces the version
+     sequence, the change-control rule, requester ≠ approver, the decision shape and the provisional rules for any writer.
+     Actions `CLOSE_GATE_MODE_MANAGE` (STANDARD), `CLOSE_GATE_MODE_APPROVE` (HIGH), `CLOSE_GATE_MODE_VIEW` (STANDARD);
+     no role template grants them (IAM's decision).
+  7. **Environment variables** (D4 "never use deployment-wide toggle to weaken"). `FINCTRL_CLOSE_GATE_MODE` and
+     `SUBLEDGER_CONTROL_GATE_MODE` set to `enforce` (or any unreadable value) raise every entity's gate to ENFORCE; unset
+     or `off` lowers nothing. In ENV=local they are also the default for an entity with no mode, as before.
+  **Not decided here:** which entities and books go to OBSERVE or ENFORCE and when (the Controller's readiness list,
+  verified by Finance Controls). No modes are seeded.
+  **Deploy:** `ENV` defaults to `local` and the Kubernetes manifest does not set it, so a production deployment must set
+  `ENV` to anything else (the same precondition as B16) or every rule above that depends on "outside local" is off.
+  Outside ENV=local, after `000039` every entity's financial-control gate is ENFORCE until a mode is recorded,
+  so `FINCTRL_SERVICE_URL` must be reachable and the mandatory controls certified, or a provisional mode approved, before
+  the next close. The Kubernetes and compose settings keep `SUBLEDGER_CONTROL_GATE_MODE=enforce`, which keeps the
+  subledger gate ENFORCE for every entity (as before); set it to `off` only when the Controller wants per-entity
+  subledger OBSERVE.
+  **Frontend:** `subledger_control_gate` and `financial_control_gate` in the close evidence can be `observe`; new
+  evidence fields `gate_modes` (gate, mode, source) and `observed_issues`; new endpoints under `/v1/close/gate-modes`
+  (list and `/effective` take `?legal_entity_id=`) and the error codes above. Evidence signed before PC-05b is unchanged
+  (both fields are omitted when empty).
+  Tests: `internal/domain/pc05b_gate_mode_test.go` (every resolution branch), `internal/config/config_pc05b_test.go`,
+  `internal/handler/pc05b_gate_mode_test.go` (default deny, local fallback per gate, OBSERVE on each gate, expiry,
+  strictest book, unreadable modes, raising only, request validation, idempotency, maker-checker, permissions),
+  `internal/store/pc05b_gate_mode_integration_test.go` (versioning, events against the contract, tenant isolation,
+  concurrent approvals and requests, raw-SQL attacks on every database guard, stale request, migration down refused with
+  rows and clean without), access-control `registered_actions_test.go`. Mutation checks: 48 of 51 caught. The 3 survivors are equivalent: the
+  store's pending check, self-approval check and scope lock each have a database guard that gives the same answer (the
+  one-pending unique index, the `sod_` CHECK, and the unique index plus `FOR UPDATE` plus the approval trigger).

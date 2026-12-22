@@ -146,6 +146,14 @@ type Store interface {
 	// ScheduleSpreadBasis is the approved re-spread a schedule at scheduleVersion recognizes by; nil for the even spread (PC-06a).
 	ScheduleSpreadBasis(ctx context.Context, kind, scheduleID string, scheduleVersion int) (*domain.SpreadBasis, error)
 
+	// Close gate modes by legal entity and book (tracker PC-05b, ZS-FIN-CTO-002 D4).
+	RequestCloseGateMode(ctx context.Context, m *domain.GateModeSetting, idempotencyKey, requestHash string) (replay bool, err error)
+	ApproveCloseGateMode(ctx context.Context, modeID, principalID, note string, now time.Time, m *domain.GateModeSetting, idempotencyKey, requestHash string) (replay bool, err error)
+	RejectCloseGateMode(ctx context.Context, modeID, principalID, reason string, now time.Time, m *domain.GateModeSetting, idempotencyKey, requestHash string) (replay bool, err error)
+	GetCloseGateMode(ctx context.Context, modeID string) (*domain.GateModeSetting, error)
+	ListCloseGateModes(ctx context.Context, legalEntityID string) ([]domain.GateModeSetting, error)
+	ApprovedCloseGateModes(ctx context.Context, legalEntityID, gate string) ([]domain.GateModeSetting, error)
+
 	// ACC-09 (Allocation Engine) — see domain.AllocationRule/AllocationRun's
 	// doc comments for the authority boundary these implement.
 	CreateAllocationRule(ctx context.Context, rule *domain.AllocationRule, idempotencyKey, requestHash string) (replay bool, err error)
@@ -467,6 +475,10 @@ type Handler struct {
 	grants ReperformGrantStore
 	workflowRefs       WorkflowRefReader
 	workflowRefCallers map[string]struct{}
+
+	// gateModes (tracker PC-05b, SetCloseGateModes): the close reads each gate's mode per legal entity from
+	// close_gate_modes. nil keeps the deployment-wide settings alone (behaviour before PC-05b).
+	gateModes *gateModeSettings
 }
 
 // KernelClose is what the period close asks of the accounting kernel.
@@ -568,6 +580,13 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	r.Route("/v1/close/reopen-requests", func(r chi.Router) {
 		r.Post("/{request_id}/approve", h.ApproveReopen)
 		r.Post("/{request_id}/reject", h.RejectReopen)
+	})
+	r.Route("/v1/close/gate-modes", func(r chi.Router) {
+		r.Get("/", h.ListCloseGateModes)
+		r.Post("/", h.RequestCloseGateMode)
+		r.Get("/effective", h.GetEffectiveCloseGateModes)
+		r.Post("/{mode_id}/approve", h.ApproveCloseGateMode)
+		r.Post("/{mode_id}/reject", h.RejectCloseGateMode)
 	})
 	r.Route("/v1/close/requirements", func(r chi.Router) {
 		r.Get("/", h.GetCloseChecklist)
@@ -5600,17 +5619,26 @@ func (h *Handler) GetPeriodReadiness(w http.ResponseWriter, r *http.Request) {
 // a service being down.
 func (h *Handler) checkReadiness(ctx context.Context, tenantID, principalID string, fp *domain.FiscalPeriod, notBefore *time.Time) ([]string, *domain.CloseReliance, error) {
 	var issues []string
+	// Tracker PC-05b: each gate's mode for this legal entity. Unreadable modes refuse the close; they are never OFF.
+	fin, sub, err := h.gateModesFor(ctx, fp.LegalEntityID)
+	if err != nil {
+		h.log.Error("failed to read the close gate modes", zap.Error(err))
+		return nil, nil, fmt.Errorf("close gate modes: %w", err)
+	}
 	reliance := &domain.CloseReliance{
-		SubledgerControlGate:         gateMode(!h.subledgerGateOff),
+		SubledgerControlGate:         strings.ToLower(sub.mode),
 		BankReconciliationGate:       gateMode(!h.bankReconGateOff),
 		BankReconciliationCutoffDays: h.bankReconCutoffDays,
-		FinancialControlGate:         gateMode(h.enforceCloseGate),
+		FinancialControlGate:         strings.ToLower(fin.mode),
 		PostingBacklogCutoff:         postingBacklogCutoff(fp),
 		ChecklistRequirementIDs:      []string{},
 		SubledgerControls:            []domain.RelianceControlRun{},
 		BankReconciliations:          []domain.RelianceBankRecon{},
 		ExcludedBankAccounts:         []domain.RelianceBankExclusion{},
 		ReperformedAfter:             notBefore,
+	}
+	if h.gateModes != nil {
+		reliance.GateModes = relianceGateModes(fin, sub)
 	}
 
 	unposted, err := h.clients.GetUnpostedJournalsCount(ctx, tenantID, fp.LegalEntityID, fp.PeriodName)
@@ -5633,7 +5661,7 @@ func (h *Handler) checkReadiness(ctx context.Context, tenantID, principalID stri
 	}
 
 	var checklist []domain.CloseRequirement
-	if !h.subledgerGateOff || !h.bankReconGateOff {
+	if sub.mode != domain.GateModeOff || !h.bankReconGateOff {
 		checklist, err = h.store.ListCloseRequirements(ctx, fp.LegalEntityID)
 		if err != nil {
 			h.log.Error("failed to read the close checklist", zap.Error(err))
@@ -5661,24 +5689,11 @@ func (h *Handler) checkReadiness(ctx context.Context, tenantID, principalID stri
 		reliance.ExcludedBankAccounts = append(reliance.ExcludedBankAccounts, waived...)
 	}
 
-	if !h.subledgerGateOff {
-		runs, err := h.store.ListControlRuns(ctx, fp.LegalEntityID, fp.PeriodName)
-		if err != nil {
-			h.log.Error("failed to read subledger control runs", zap.Error(err))
-			return nil, nil, fmt.Errorf("subledger control runs: %w", err)
+	if sub.mode != domain.GateModeOff {
+		found, err := h.subledgerControlIssues(ctx, tenantID, principalID, fp, checklist, notBefore, reliance)
+		if issues, err = applyGateMode(sub.mode, "subledger_control", issues, found, err, reliance); err != nil {
+			return nil, nil, err
 		}
-		controlIssues, matched := requiredControlIssues(requiredControls(checklist), runs, fp.PeriodName, notBefore)
-		issues = append(issues, controlIssues...)
-		// Tracker PC-05a: a control mirroring an engine run is relied on only if the engine confirms it now.
-		engineIssues, matched := h.confirmEngineReliance(ctx, tenantID, principalID, runs, matched)
-		issues = append(issues, engineIssues...)
-		reliance.SubledgerControls = append(reliance.SubledgerControls, matched...)
-		removed, err := h.store.ListRemovedSubledgerControls(ctx, fp.LegalEntityID)
-		if err != nil {
-			h.log.Error("failed to read the removed checklist controls", zap.Error(err))
-			return nil, nil, fmt.Errorf("close checklist: %w", err)
-		}
-		reliance.RemovedSubledgerControls = reliedRemovals(checklist, removed)
 	}
 
 	if h.kernel != nil && h.kernelGate {
@@ -5695,21 +5710,71 @@ func (h *Handler) checkReadiness(ctx context.Context, tenantID, principalID stri
 		}
 	}
 
-	if h.enforceCloseGate {
-		gate, err := h.clients.GetCloseGate(ctx, tenantID, principalID, fp.LegalEntityID, fp.PeriodName)
-		if err != nil {
-			h.log.Error("failed to verify financial control close gate", zap.Error(err))
-			return nil, nil, fmt.Errorf("financial-control-svc: %w", err)
-		}
-		if !gate.Open {
-			issues = append(issues, fmt.Sprintf("financial_controls: %d mandatory control(s) not certified", gate.BlockingCount))
-		}
-		if !gate.Configured {
-			issues = append(issues, "financial_controls: no mandatory controls configured for this entity")
+	if fin.mode != domain.GateModeOff {
+		found, err := h.financialControlIssues(ctx, tenantID, principalID, fp)
+		if issues, err = applyGateMode(fin.mode, "financial_controls", issues, found, err, reliance); err != nil {
+			return nil, nil, err
 		}
 	}
 
 	return issues, reliance, nil
+}
+
+// applyGateMode adds a gate's findings to the close (ENFORCE: blocking, and an unanswered check refuses the close) or to
+// the reliance as observations (OBSERVE, tracker PC-05b: the dry run D4 asks for records what ENFORCE would have
+// blocked, including a check that could not be made, and blocks nothing).
+func applyGateMode(mode, gate string, issues, found []string, checkErr error, reliance *domain.CloseReliance) ([]string, error) {
+	if mode != domain.GateModeObserve {
+		if checkErr != nil {
+			return issues, checkErr
+		}
+		return append(issues, found...), nil
+	}
+	if checkErr != nil {
+		reliance.ObservedIssues = append(reliance.ObservedIssues, gate+": not checked: "+checkErr.Error())
+	}
+	reliance.ObservedIssues = append(reliance.ObservedIssues, found...)
+	return issues, nil
+}
+
+// subledgerControlIssues is the ACC-06 required-controls check (with PC-05a's engine confirmation); it records what the
+// close relies on in reliance.
+func (h *Handler) subledgerControlIssues(ctx context.Context, tenantID, principalID string, fp *domain.FiscalPeriod,
+	checklist []domain.CloseRequirement, notBefore *time.Time, reliance *domain.CloseReliance) ([]string, error) {
+	runs, err := h.store.ListControlRuns(ctx, fp.LegalEntityID, fp.PeriodName)
+	if err != nil {
+		h.log.Error("failed to read subledger control runs", zap.Error(err))
+		return nil, fmt.Errorf("subledger control runs: %w", err)
+	}
+	issues, matched := requiredControlIssues(requiredControls(checklist), runs, fp.PeriodName, notBefore)
+	// Tracker PC-05a: a control mirroring an engine run is relied on only if the engine confirms it now.
+	engineIssues, matched := h.confirmEngineReliance(ctx, tenantID, principalID, runs, matched)
+	issues = append(issues, engineIssues...)
+	reliance.SubledgerControls = append(reliance.SubledgerControls, matched...)
+	removed, err := h.store.ListRemovedSubledgerControls(ctx, fp.LegalEntityID)
+	if err != nil {
+		h.log.Error("failed to read the removed checklist controls", zap.Error(err))
+		return nil, fmt.Errorf("close checklist: %w", err)
+	}
+	reliance.RemovedSubledgerControls = reliedRemovals(checklist, removed)
+	return issues, nil
+}
+
+// financialControlIssues is financial-control-svc's close gate (ZS-CONTROL-001 §22).
+func (h *Handler) financialControlIssues(ctx context.Context, tenantID, principalID string, fp *domain.FiscalPeriod) ([]string, error) {
+	gate, err := h.clients.GetCloseGate(ctx, tenantID, principalID, fp.LegalEntityID, fp.PeriodName)
+	if err != nil {
+		h.log.Error("failed to verify financial control close gate", zap.Error(err))
+		return nil, fmt.Errorf("financial-control-svc: %w", err)
+	}
+	var issues []string
+	if !gate.Open {
+		issues = append(issues, fmt.Sprintf("financial_controls: %d mandatory control(s) not certified", gate.BlockingCount))
+	}
+	if !gate.Configured {
+		issues = append(issues, "financial_controls: no mandatory controls configured for this entity")
+	}
+	return issues, nil
 }
 
 // assetBook is the book an ASSETS run reconciles; every other subledger has

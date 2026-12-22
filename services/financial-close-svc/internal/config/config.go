@@ -167,6 +167,13 @@ type Config struct {
 	WorkflowRefCallers []string
 
 	OTELExporterEndpoint string
+
+	// Tracker PC-05b (ZS-FIN-CTO-002 D4): the close gates are set per legal entity and book (close_gate_modes). The
+	// deployment-wide FINCTRL_CLOSE_GATE_MODE / SUBLEDGER_CONTROL_GATE_MODE now only raise: set to "enforce" by name, or
+	// to an unreadable value, they make every entity ENFORCE; unset or "off" they lower nothing, and outside ENV=local an
+	// entity with no recorded mode is ENFORCE. In ENV=local they remain the default of an entity with no recorded mode.
+	CloseGateModeCeiling     bool
+	SubledgerGateModeCeiling bool
 }
 
 // MaxPeriodMirrorReopenWindow is accounting-period-svc's REOPEN_MAX_WINDOW default.
@@ -335,7 +342,20 @@ func Load() (*Config, error) {
 		ExceptionReperformFrom:       reperformFrom,
 		EventResidencyRegion:         env("EVENT_RESIDENCY_REGION", ""),
 		OTELExporterEndpoint:         env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
+
+		CloseGateModeCeiling:     raisesToEnforce(os.Getenv("FINCTRL_CLOSE_GATE_MODE")),
+		SubledgerGateModeCeiling: raisesToEnforce(os.Getenv("SUBLEDGER_CONTROL_GATE_MODE")),
 	}, nil
+}
+
+// raisesToEnforce reports a deployment-wide gate setting that makes every entity ENFORCE (tracker PC-05b): "enforce" by
+// name, or any value that is neither empty nor "off" (an unreadable setting fails closed). Unset and "off" raise nothing.
+func raisesToEnforce(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "off":
+		return false
+	}
+	return true
 }
 
 // normalizeCloseGateMode maps FINCTRL_CLOSE_GATE_MODE to "off" or "enforce".

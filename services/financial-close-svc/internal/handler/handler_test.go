@@ -129,6 +129,10 @@ type stubStore struct {
 
 	// claims mirrors command_idempotency: key -> what it created.
 	claims map[string]stubClaim
+
+	// closeGateModes mirrors close_gate_modes (tracker PC-05b); closeGateModesErr fails every read of it.
+	closeGateModes    map[string]*domain.GateModeSetting
+	closeGateModesErr error
 }
 
 type stubClaim struct{ command, hash, id string }

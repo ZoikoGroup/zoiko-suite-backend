@@ -1128,6 +1128,19 @@ type CloseReliance struct {
 	// RemovedSubledgerControls are the checklist controls whose removal this close relies on: removed, and not required
 	// again since (tracker PC-02b). Absent from manifests signed before it.
 	RemovedSubledgerControls []RelianceRemovedControl `json:"removed_subledger_controls,omitempty"`
+
+	// GateModes (tracker PC-05b) is the mode each gate had for this close and what decided it (a close_gate_modes version,
+	// default_deny, or the deployment setting). ObservedIssues are the findings of a gate in OBSERVE mode: recorded, not
+	// blocking. Absent from manifests signed before PC-05b.
+	GateModes      []RelianceGateMode `json:"gate_modes,omitempty"`
+	ObservedIssues []string           `json:"observed_issues,omitempty"`
+}
+
+// RelianceGateMode is one gate's mode in a close's reliance (tracker PC-05b).
+type RelianceGateMode struct {
+	Gate   string `json:"gate"`
+	Mode   string `json:"mode"`
+	Source string `json:"source"`
 }
 
 // RelianceControlRun is the run that satisfied one required control.

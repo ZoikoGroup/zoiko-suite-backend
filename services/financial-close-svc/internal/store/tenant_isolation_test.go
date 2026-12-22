@@ -119,7 +119,7 @@ func TestMain(m *testing.M) {
 		migration_crosswalk_entries, migration_batches,
 		financial_snapshots,
 		lineage_edges, lineage_projection_status, lineage_trace_verifications, lineage_quarantined_gaps, lineage_gap_detections,
-		eventing_outbox, command_idempotency, schedule_amendments
+		eventing_outbox, command_idempotency, schedule_amendments, close_gate_modes
 		CASCADE;`)
 
 	migrations, err := filepath.Glob("../../deployments/migrations/*.up.sql")
