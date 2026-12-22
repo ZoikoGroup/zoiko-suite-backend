@@ -10,16 +10,16 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"zoiko.io/corporate-actions-svc/internal/middleware"
-	"zoiko.io/corporate-actions-svc/internal/outbox"
 )
 
-// Parked outbox events. After outbox.MaxPublishAttempts failed deliveries the relay parks an event so the events
-// behind it keep flowing; it stays in outbox_events until an operator, having fixed the cause, requeues it. Every
-// requeue is kept append-only in outbox_requeues (migration 000012).
+// Quarantined ("parked") outbox events. The relay retries a recoverable failure for as long as it takes (migration
+// 000016), so an event is quarantined only when it can never be delivered as it is, or, for the rows the old
+// ten-attempt cap stranded, with the reason LEGACY_ATTEMPT_CAP_STRANDED. It stays in outbox_events until an operator,
+// having fixed the cause, requeues it. Every requeue is kept append-only in outbox_requeues (migration 000012).
 
 var (
 	ErrOutboxEventNotFound  = errors.New("outbox event not found")
-	ErrOutboxEventNotParked = errors.New("outbox event is not parked: it is already published or is still being retried")
+	ErrOutboxEventNotParked = errors.New("outbox event is not quarantined: it is already published or the relay is still retrying it")
 	// ErrOutboxEventNoEntity: authorization is per legal entity, so an event that names none cannot be acted on here.
 	ErrOutboxEventNoEntity = errors.New("outbox event names no legal entity, so it cannot be authorized")
 )
@@ -33,9 +33,12 @@ type ParkedOutboxEvent struct {
 	LegalEntityID string    `json:"legal_entity_id"`
 	Attempts      int       `json:"publish_attempts"`
 	LastError     *string   `json:"last_error"`
-	CreatedAt     time.Time `json:"created_at"`
-	// ParkedAt is when the relay reached the attempt ceiling. It is null for a row parked before it was recorded
-	// (never an invented time).
+	// ErrorClass is TRANSIENT or PERMANENT; QuarantineReason says why the relay stopped (LEGACY_ATTEMPT_CAP_STRANDED
+	// for a row the old cap stranded).
+	ErrorClass       *string   `json:"last_error_class"`
+	QuarantineReason string    `json:"quarantine_reason"`
+	CreatedAt        time.Time `json:"created_at"`
+	// ParkedAt is when the event was quarantined (never an invented time).
 	ParkedAt *time.Time `json:"parked_at"`
 	// AgeSeconds is the age of the event itself (now - created_at).
 	AgeSeconds int64 `json:"age_seconds"`
@@ -80,12 +83,12 @@ func (s *PgStore) ListParkedOutboxEvents(ctx context.Context, legalEntityID stri
 	defer func() { _ = tx.Rollback(ctx) }()
 	rows, err := tx.Query(ctx, `
 		SELECT e.outbox_event_id::text, e.aggregate_type, e.aggregate_id, e.event_type, e.legal_entity_id,
-		       e.publish_attempts, e.last_error, e.created_at, e.parked_at,
+		       e.publish_attempts, e.last_error, e.last_error_class, e.quarantine_reason, e.created_at, e.quarantined_at,
 		       (SELECT count(*) FROM outbox_requeues q WHERE q.outbox_event_id = e.outbox_event_id AND q.tenant_id = e.tenant_id)
 		FROM outbox_events e
-		WHERE e.tenant_id = $1 AND e.legal_entity_id = $2 AND e.published_at IS NULL AND e.publish_attempts >= $3
+		WHERE e.tenant_id = $1 AND e.legal_entity_id = $2 AND e.published_at IS NULL AND e.quarantined_at IS NOT NULL
 		ORDER BY e.created_at ASC, e.outbox_event_id ASC
-		LIMIT $4 OFFSET $5`, middleware.GetTenantID(ctx), legalEntityID, outbox.MaxPublishAttempts, limit, offset)
+		LIMIT $3 OFFSET $4`, middleware.GetTenantID(ctx), legalEntityID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +98,7 @@ func (s *PgStore) ListParkedOutboxEvents(ctx context.Context, legalEntityID stri
 	for rows.Next() {
 		var p ParkedOutboxEvent
 		if err := rows.Scan(&p.OutboxEventID, &p.AggregateType, &p.AggregateID, &p.EventType, &p.LegalEntityID,
-			&p.Attempts, &p.LastError, &p.CreatedAt, &p.ParkedAt, &p.Requeues); err != nil {
+			&p.Attempts, &p.LastError, &p.ErrorClass, &p.QuarantineReason, &p.CreatedAt, &p.ParkedAt, &p.Requeues); err != nil {
 			return nil, err
 		}
 		p.AgeSeconds = int64(now.Sub(p.CreatedAt).Seconds())
@@ -131,9 +134,11 @@ func (s *PgStore) OutboxEventEntity(ctx context.Context, outboxEventID string) (
 	return *entity, nil
 }
 
-// RequeueOutboxEvent puts a parked event back in the relay's queue: its attempt count, last error and parked time
-// are reset, and the requeue is recorded with who asked, why and on what evidence, in the same transaction. Only a
-// parked event can be requeued; the row is locked, so two operators cannot requeue it twice.
+// RequeueOutboxEvent puts a quarantined event back in the relay's queue: its attempt count, last error and
+// quarantine are cleared and it becomes due now, and the requeue is recorded with who asked, why and on what
+// evidence, in the same transaction. The event id, aggregate, type and payload are untouched and the business
+// command is never re-run. Only a quarantined event can be requeued; the row is locked, so two operators cannot
+// requeue it twice.
 func (s *PgStore) RequeueOutboxEvent(ctx context.Context, outboxEventID, reason, evidenceRef, actor string) (*OutboxRequeue, error) {
 	id, err := uuid.Parse(outboxEventID)
 	if err != nil {
@@ -157,7 +162,7 @@ func (s *PgStore) RequeueOutboxEvent(ctx context.Context, outboxEventID, reason,
 		parkedAt  *time.Time
 		published *time.Time
 	)
-	err = tx.QueryRow(ctx, `SELECT legal_entity_id, event_type, publish_attempts, last_error, parked_at, published_at
+	err = tx.QueryRow(ctx, `SELECT legal_entity_id, event_type, publish_attempts, last_error, quarantined_at, published_at
 		FROM outbox_events WHERE outbox_event_id = $1 AND tenant_id = $2 FOR UPDATE`, id, tenant).
 		Scan(&entity, &eventType, &attempts, &lastError, &parkedAt, &published)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -166,7 +171,7 @@ func (s *PgStore) RequeueOutboxEvent(ctx context.Context, outboxEventID, reason,
 	if err != nil {
 		return nil, err
 	}
-	if published != nil || attempts < outbox.MaxPublishAttempts {
+	if published != nil || parkedAt == nil {
 		return nil, ErrOutboxEventNotParked
 	}
 	if entity == nil || *entity == "" {
@@ -188,7 +193,9 @@ func (s *PgStore) RequeueOutboxEvent(ctx context.Context, outboxEventID, reason,
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE outbox_events SET publish_attempts = 0, last_error = NULL, parked_at = NULL
+	if _, err := tx.Exec(ctx, `UPDATE outbox_events SET publish_attempts = 0, last_error = NULL, last_error_class = NULL, parked_at = NULL,
+		       quarantined_at = NULL, quarantine_reason = NULL, next_attempt_at = clock_timestamp(),
+		       lease_owner = NULL, lease_until = NULL
 		WHERE outbox_event_id = $1 AND tenant_id = $2`, id, tenant); err != nil {
 		return nil, err
 	}

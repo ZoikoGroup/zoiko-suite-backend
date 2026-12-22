@@ -1367,7 +1367,7 @@ paths:
       tags: [outbox-admin]
       operationId: listParkedOutboxEvents
       summary: Parked outbox events of an entity, oldest first
-      description: An event is parked after 10 failed deliveries; the relay then stops polling it.
+      description: An event is quarantined when it can never be delivered as it is (a permanent delivery error), or, for a row the old ten-attempt cap had stranded, with the reason LEGACY_ATTEMPT_CAP_STRANDED. The relay retries every recoverable failure for as long as it takes, so a broker outage never parks an event.
       x-required-action: OUTBOX_PARKED_READ
       parameters:
         - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
@@ -3004,7 +3004,7 @@ components:
         publish_attempts: {type: integer}
         last_error: {type: [string, 'null']}
         created_at: {type: string, format: date-time}
-        parked_at: {type: [string, 'null'], format: date-time, description: Null for a row parked before it was recorded; never an invented time}
+        parked_at: {type: [string, 'null'], format: date-time, description: When the event was quarantined; never an invented time}
         age_seconds: {type: integer, format: int64}
         requeues: {type: integer}
     OutboxRequeue:

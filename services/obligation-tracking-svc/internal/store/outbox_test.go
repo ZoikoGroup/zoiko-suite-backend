@@ -278,6 +278,10 @@ func TestOutboxRelay_DeliversAndRetries(t *testing.T) {
 		t.Fatalf("attempts=%d unpublished=%d, want 1/1", attempts, unpublished)
 	}
 	pub.fail = false
+	// the retry is on a stored backoff schedule; bring it forward
+	if _, err := pool.Exec(context.Background(), `UPDATE outbox_events SET next_attempt_at = now() - interval '1 second' WHERE published_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
 	if n := relay.RelayOnce(context.Background()); n != 1 {
 		t.Fatalf("delivered %d, want 1", n)
 	}

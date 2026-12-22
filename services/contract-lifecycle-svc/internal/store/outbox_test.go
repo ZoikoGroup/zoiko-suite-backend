@@ -225,6 +225,7 @@ func TestOutboxRelay_DeliversAndRetries(t *testing.T) {
 		t.Fatalf("attempts=%d unpublished=%d, want 1/1 (kept for retry)", attempts, unpublished)
 	}
 	pub.fail = false
+	makeDue(t, pool) // the retry is on a stored backoff schedule; bring it forward
 	if n := relay.RelayOnce(context.Background()); n != 1 {
 		t.Fatalf("delivered %d, want 1", n)
 	}

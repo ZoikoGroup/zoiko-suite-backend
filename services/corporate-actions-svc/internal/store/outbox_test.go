@@ -23,7 +23,7 @@ func applyOutbox(t *testing.T, pool *pgxpool.Pool) {
 	ctx := context.Background()
 	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS outbox_requeues, outbox_events CASCADE; DROP FUNCTION IF EXISTS corp_outbox_requeue_immutable()`)
 	_, filename, _, _ := runtime.Caller(0)
-	for _, name := range []string{"000010_outbox_events.up.sql", "000012_outbox_requeues.up.sql"} {
+	for _, name := range []string{"000010_outbox_events.up.sql", "000012_outbox_requeues.up.sql", "000016_durable_outbox_delivery.up.sql"} {
 		sql, err := os.ReadFile(filepath.Join(filepath.Dir(filename), "../../deployments/migrations", name))
 		if err != nil {
 			t.Fatal(err)
@@ -162,8 +162,8 @@ func (p *pub) PublishOutbox(_ context.Context, id, _ string, _ []byte) error {
 }
 
 // Delivery is at-least-once: a broker failure keeps the row and counts the attempt, a later success delivers it once,
-// and a row that keeps failing is parked (no longer polled) but stays in the table.
-func TestOutbox_RelayRetriesUntilTheBrokerAcceptsAndParksTheHopeless(t *testing.T) {
+// and a quarantined row is no longer polled but stays in the table.
+func TestOutbox_RelayRetriesUntilTheBrokerAcceptsAndQuarantinedRowsStay(t *testing.T) {
 	f, pool := outboxShareFixture(t)
 	ctx := store.WithDrafts(f.ctx, draft("share_class.created", "shc-1"))
 	if err := f.s.CreateShareClass(ctx, &domain.ShareClass{LegalEntityID: "le-1", ClassCode: "PREF", Name: "Preference", AuthorizedQuantity: 10, CreatedBy: "secretary"}); err != nil {
@@ -182,6 +182,10 @@ func TestOutbox_RelayRetriesUntilTheBrokerAcceptsAndParksTheHopeless(t *testing.
 
 	up := &pub{}
 	relay = outbox.NewRelay(pool, up, time.Second, 10, nil)
+	// the retry is on a stored backoff schedule; bring it forward
+	if _, err := pool.Exec(context.Background(), `UPDATE outbox_events SET next_attempt_at = now() - interval '1 second' WHERE published_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
 	if n := relay.RelayOnce(context.Background()); n != 1 || len(up.calls) != 1 {
 		t.Fatalf("delivered %d, calls %v", n, up.calls)
 	}
@@ -192,20 +196,20 @@ func TestOutbox_RelayRetriesUntilTheBrokerAcceptsAndParksTheHopeless(t *testing.
 		t.Fatalf("delivered event not marked: %+v", rows)
 	}
 
-	// parked: attempts at the ceiling, still unpublished, never polled again
+	// quarantined: still unpublished, never polled until an operator redrives it
 	ctx2 := store.WithDrafts(f.ctx, draft("share_class.created", "shc-2"))
 	if err := f.s.CreateShareClass(ctx2, &domain.ShareClass{LegalEntityID: "le-1", ClassCode: "C", Name: "C", AuthorizedQuantity: 1, CreatedBy: "secretary"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(context.Background(), `UPDATE outbox_events SET publish_attempts = $1 WHERE published_at IS NULL`, outbox.MaxPublishAttempts); err != nil {
+	if _, err := pool.Exec(context.Background(), `UPDATE outbox_events SET quarantined_at = now(), quarantine_reason = $1 WHERE published_at IS NULL`, "test"); err != nil {
 		t.Fatal(err)
 	}
 	up2 := &pub{}
 	if n := outbox.NewRelay(pool, up2, time.Second, 10, nil).RelayOnce(context.Background()); n != 0 || len(up2.calls) != 0 {
-		t.Fatalf("a parked event was polled: %d %v", n, up2.calls)
+		t.Fatalf("a quarantined event was polled: %d %v", n, up2.calls)
 	}
 	if rows := outboxRows(t, pool); len(rows) != 2 || rows[1].Published {
-		t.Fatalf("the parked event must stay in the table, unpublished: %+v", rows)
+		t.Fatalf("the quarantined event must stay in the table, unpublished: %+v", rows)
 	}
 }
 

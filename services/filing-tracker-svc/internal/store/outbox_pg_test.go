@@ -223,8 +223,8 @@ func TestRelay_PublishesAndMarks(t *testing.T) {
 	bg := context.Background()
 
 	failing := &fakePublisher{err: errors.New("broker down")}
-	if n, err := outbox.NewRelay(pool, failing, 0, 0, zap.NewNop()).RelayOnce(bg); err != nil || n != 0 {
-		t.Fatalf("failing relay: delivered=%d err=%v", n, err)
+	if n := outbox.NewRelay(pool, failing, 0, 0, zap.NewNop()).RelayOnce(bg); n != 0 {
+		t.Fatalf("failing relay: delivered=%d", n)
 	}
 	var attempts, pending int
 	if err := admin.QueryRow(bg, `SELECT COALESCE(min(publish_attempts),0), count(*) FROM outbox_events WHERE published_at IS NULL`).Scan(&attempts, &pending); err != nil {
@@ -236,8 +236,12 @@ func TestRelay_PublishesAndMarks(t *testing.T) {
 
 	ok := &fakePublisher{}
 	relay := outbox.NewRelay(pool, ok, 0, 0, zap.NewNop())
-	if n, err := relay.RelayOnce(bg); err != nil || n != 2 {
-		t.Fatalf("relay: delivered=%d err=%v, want 2 (both tenants)", n, err)
+	// the retry is on a stored backoff schedule; bring it forward
+	if _, err := admin.Exec(bg, `UPDATE outbox_events SET next_attempt_at = now() - interval '1 second' WHERE published_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if n := relay.RelayOnce(bg); n != 2 {
+		t.Fatalf("relay: delivered=%d, want 2 (both tenants)", n)
 	}
 	if err := admin.QueryRow(bg, `SELECT count(*) FROM outbox_events WHERE published_at IS NULL`).Scan(&pending); err != nil {
 		t.Fatal(err)
@@ -245,8 +249,8 @@ func TestRelay_PublishesAndMarks(t *testing.T) {
 	if pending != 0 {
 		t.Fatalf("%d rows still unpublished", pending)
 	}
-	if n, err := relay.RelayOnce(bg); err != nil || n != 0 {
-		t.Fatalf("second pass must deliver nothing: delivered=%d err=%v", n, err)
+	if n := relay.RelayOnce(bg); n != 0 {
+		t.Fatalf("second pass must deliver nothing: delivered=%d", n)
 	}
 	for id, payload := range ok.sent {
 		var env map[string]any
