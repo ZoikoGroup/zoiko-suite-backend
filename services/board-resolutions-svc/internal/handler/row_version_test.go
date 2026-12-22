@@ -201,3 +201,58 @@ func TestExpectedVersion_Execute_StaleIsRefusedBeforeEvidence(t *testing.T) {
 		t.Fatalf("matching execute: %d %s", w.Code, w.Body.String())
 	}
 }
+
+// REQUIRE_EXPECTED_VERSION on: a versioned command that states no version is refused with 428 and changes nothing; a
+// stated version still works, a stale one is 409 and a malformed one 400.
+func TestExpectedVersion_RequiredMode(t *testing.T) {
+	domain.SetRequireExpectedVersion(true)
+	defer domain.SetRequireExpectedVersion(false)
+	s := newStubStore()
+	r := versionRouter(s)
+	draft := func() {
+		s.resolutions["r1"] = &domain.BoardResolution{ResolutionID: "r1", LegalEntityID: "le-1", Status: domain.ResolutionStatusDraft, RowVersion: 3}
+	}
+	path := "/v1/resolutions/r1/propose"
+
+	draft()
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, versionedReq(path, nil, ""))
+	m := decodeMap(t, w)
+	if w.Code != http.StatusPreconditionRequired || m["code"] != "expected_version_required" {
+		t.Fatalf("absent: %d %s", w.Code, w.Body.String())
+	}
+	if s.resolutions["r1"].Status != domain.ResolutionStatusDraft || s.resolutions["r1"].RowVersion != 3 {
+		t.Fatalf("a refused command changed the resolution: %+v", s.resolutions["r1"])
+	}
+	for name, req := range map[string]*http.Request{
+		"body":   versionedReq(path, map[string]int{"expected_version": 3}, ""),
+		"header": versionedReq(path, nil, "3"),
+	} {
+		draft()
+		w = httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+	draft()
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, versionedReq(path, map[string]int{"expected_version": 2}, ""))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("stale: %d %s", w.Code, w.Body.String())
+	}
+	draft()
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, versionedReq(path, map[string]int{"expected_version": 0}, ""))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("malformed: %d %s", w.Code, w.Body.String())
+	}
+
+	// a meeting command is under the same rule
+	s.meetings["m1"] = &domain.BoardMeeting{MeetingID: "m1", RowVersion: 3}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, versionedReq("/v1/meetings/m1/start", nil, ""))
+	if w.Code != http.StatusPreconditionRequired {
+		t.Fatalf("meeting without a version: %d %s", w.Code, w.Body.String())
+	}
+}

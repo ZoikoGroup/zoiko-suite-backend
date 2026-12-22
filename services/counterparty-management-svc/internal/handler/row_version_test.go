@@ -145,6 +145,32 @@ func runVersionCase(t *testing.T, c versionCase) {
 			t.Fatalf("%s %s changed the aggregate", c.name, name)
 		}
 	}
+
+	// REQUIRE_EXPECTED_VERSION on: a command that states no version is refused (428) and changes nothing; a stated
+	// version still works, and a stale or malformed one is still 409 / 400.
+	domain.SetRequireExpectedVersion(true)
+	defer domain.SetRequireExpectedVersion(false)
+	for name, w := range map[string]*httptest.ResponseRecorder{"no version": send(body(nil), "")} {
+		m := asMap(t, w)
+		if w.Code != http.StatusPreconditionRequired || m["code"] != "expected_version_required" || m["error"] != "expected_version_required" {
+			t.Fatalf("%s required (%s): %d %s", c.name, name, w.Code, w.Body.String())
+		}
+		if !c.unchanged() {
+			t.Fatalf("%s required (%s) changed the aggregate", c.name, name)
+		}
+	}
+	if w := send(body(map[string]interface{}{"expected_version": 3}), ""); w.Code != http.StatusOK {
+		t.Fatalf("%s required, body version: %d %s", c.name, w.Code, w.Body.String())
+	}
+	if w := send(body(nil), "3"); w.Code != http.StatusOK {
+		t.Fatalf("%s required, header version: %d %s", c.name, w.Code, w.Body.String())
+	}
+	if w := send(body(map[string]interface{}{"expected_version": 2}), ""); w.Code != http.StatusConflict {
+		t.Fatalf("%s required, stale version: %d %s", c.name, w.Code, w.Body.String())
+	}
+	if w := send(body(map[string]interface{}{"expected_version": 0}), ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("%s required, malformed version: %d %s", c.name, w.Code, w.Body.String())
+	}
 }
 
 func TestExpectedVersion_Counterparty(t *testing.T) {

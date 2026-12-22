@@ -16,6 +16,7 @@ import (
 
 	"zoiko.io/board-resolutions-svc/internal/authz"
 	"zoiko.io/board-resolutions-svc/internal/config"
+	"zoiko.io/board-resolutions-svc/internal/domain"
 	svcenvelope "zoiko.io/board-resolutions-svc/internal/envelope"
 	"zoiko.io/board-resolutions-svc/internal/events"
 	"zoiko.io/board-resolutions-svc/internal/evidencereq"
@@ -46,6 +47,8 @@ func main() {
 		logger.Fatal("failed to load config", zap.Error(err))
 	}
 	events.SetResidencyRegion(cfg.EventResidencyRegion)
+	domain.SetRequireExpectedVersion(cfg.RequireExpectedVersion)
+	logger.Info("optimistic concurrency", zap.Bool("require_expected_version", cfg.RequireExpectedVersion))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -6,12 +6,25 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // Optional optimistic concurrency. counterparties, relationships and opportunities carry a row_version that a database
 // trigger increments on every update. A state-changing command may state the version it was based on (expected_version
 // in the body, or the X-Expected-Version header); the store compares it with the current version under the row lock,
 // before the change. A caller that states none gets exactly the behaviour it always had.
+
+// requireExpectedVersion is the REQUIRE_EXPECTED_VERSION switch (Round 2 directive Q12). It is process-wide, set once at
+// start-up, and OFF by default. When ON, a versioned command that states no expected version is refused with 428
+// expected_version_required instead of being applied to whatever the aggregate has become. It is never silently
+// bypassed: a malformed version is still 400 and a stale one is still 409 version_conflict either way.
+var requireExpectedVersion atomic.Bool
+
+// SetRequireExpectedVersion turns the mandatory-precondition behaviour on or off.
+func SetRequireExpectedVersion(on bool) { requireExpectedVersion.Store(on) }
+
+// RequireExpectedVersion reports whether a stated version is mandatory.
+func RequireExpectedVersion() bool { return requireExpectedVersion.Load() }
 
 // ErrExpectedVersionInvalid is a stated expected version that is not an integer >= 1.
 var ErrExpectedVersionInvalid = errors.New("expected_version must be an integer >= 1")

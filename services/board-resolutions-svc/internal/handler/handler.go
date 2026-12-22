@@ -905,7 +905,7 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// expectedVersion resolves the optional optimistic-concurrency guard from the request body value and the
+// expectedVersion resolves the optimistic-concurrency guard (optional unless REQUIRE_EXPECTED_VERSION is on) from the request body value and the
 // X-Expected-Version header. Absent: the context is returned unchanged and behaviour is exactly as before. Malformed:
 // 400. The store compares it with the row_version under the row lock.
 func expectedVersion(w http.ResponseWriter, r *http.Request, body *int64) (context.Context, bool) {
@@ -915,6 +915,13 @@ func expectedVersion(w http.ResponseWriter, r *http.Request, body *int64) (conte
 		return nil, false
 	}
 	if !ok {
+		if domain.RequireExpectedVersion() {
+			writeJSON(w, http.StatusPreconditionRequired, map[string]interface{}{
+				"error": "expected_version_required", "code": "expected_version_required",
+				"message": "expected_version (body) or X-Expected-Version (header) is required on this command; read the record's row_version first",
+			})
+			return nil, false
+		}
 		return r.Context(), true
 	}
 	return domain.WithExpectedVersion(r.Context(), v), true
