@@ -46,6 +46,7 @@ type mockStore struct {
 	ret returnStub // TR-05e: transfer-return stub state (tr05e_transfer_return_test.go)
 
 	types typeRegisterStub // ZS-FIN-CTO-003 Q1: transfer type register (r3q1_transfer_types_test.go)
+	fees  feeRegisterStub  // ZS-FIN-CTO-003 Q5-Q7: fee policy register (r3q5_fees_test.go)
 
 	// TR-02: what the store decides about a transfer's liquidity, and the
 	// transfers it was asked about.
@@ -391,7 +392,7 @@ func (m *mockStore) CreateTreasuryTransfer(ctx context.Context, p domain.CreateT
 		TransferID: id, TenantID: p.TenantID, SourceBankAccountID: p.SourceBankAccountID, TargetBankAccountID: p.TargetBankAccountID,
 		Amount: p.Amount, CurrencyCode: p.CurrencyCode, CorrelationID: p.CorrelationID, IsCrossEntity: p.IsCrossEntity,
 		Status: initialStatus, MakerPrincipalID: p.MakerPrincipalID,
-		ValueDate: p.ValueDate, Purpose: p.Purpose, TransferType: p.TransferType,
+		ValueDate: p.ValueDate, Purpose: p.Purpose, TransferType: p.TransferType, ChargeBearer: p.ChargeBearer,
 	}
 	m.transfers[id] = t
 	if p.CorrelationID != "" {
@@ -553,7 +554,7 @@ func (m *mockStore) AmendTreasuryTransfer(ctx context.Context, p domain.AmendTre
 	t.Amount = p.Amount
 	t.CurrencyCode = p.CurrencyCode
 	t.IsCrossEntity = p.IsCrossEntity
-	t.ValueDate, t.Purpose, t.TransferType = p.ValueDate, p.Purpose, p.TransferType
+	t.ValueDate, t.Purpose, t.TransferType, t.ChargeBearer = p.ValueDate, p.Purpose, p.TransferType, p.ChargeBearer
 	return t, nil
 }
 

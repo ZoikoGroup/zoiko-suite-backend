@@ -47,7 +47,7 @@ func newTR05(t *testing.T) *tr05 {
 func (x *tr05) submitted(crossEntity bool) *domain.TreasuryTransfer {
 	x.t.Helper()
 	x.n++
-	tr, _, err := testStore.CreateTreasuryTransfer(x.ctx, domain.CreateTreasuryTransferParams{TransferType: typeFor(crossEntity),
+	tr, _, err := testStore.CreateTreasuryTransfer(x.ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: typeFor(crossEntity),
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: x.tenantID, SourceBankAccountID: x.src, TargetBankAccountID: x.tgt, Amount: "100", CurrencyCode: "USD",
 		IsCrossEntity: crossEntity, CorrelationID: uuid.NewString(), MakerPrincipalID: "maker-1",

@@ -156,6 +156,7 @@ func TestR3Q1_TheRegisterEndpoints(t *testing.T) {
 func TestR3Q1_ReleaseChecksTheTypeRegister(t *testing.T) {
 	s := newMockStore()
 	s.types.rows = []*domain.TransferTypeEnablement{{EnablementID: "en-a", Status: domain.TypeEnablementActive}, {EnablementID: "en-b", Status: domain.TypeEnablementActive}}
+	s.fees.rows = []*domain.FeePolicy{{PolicyID: "fp-a", Status: domain.FeePolicyActive, EffectiveFrom: "2000-01-01", EffectiveTo: "2999-12-31"}}
 	p := handler.NewTypeRegisterDispatchPolicy(s)
 	now := time.Now()
 	for name, tc := range map[string]struct {
@@ -163,15 +164,19 @@ func TestR3Q1_ReleaseChecksTheTypeRegister(t *testing.T) {
 		edit func()
 		want error
 	}{
-		"untyped":           {domain.TreasuryTransfer{}, nil, domain.ErrTransferTypeRequired},
-		"sweep in order":    {domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep, SourceTypeEnablementID: "en-a"}, nil, domain.ErrDispatchCutoffUnverified},
-		"no enablement":     {domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep}, nil, domain.ErrTypeEnablementNotActive},
-		"funding, one side": {domain.TreasuryTransfer{TransferType: domain.TransferTypeIntercompanyFund, IsCrossEntity: true, SourceTypeEnablementID: "en-a"}, nil, domain.ErrTypeEnablementNotActive},
-		"funding in order":  {domain.TreasuryTransfer{TransferType: domain.TransferTypeIntercompanyFund, IsCrossEntity: true, SourceTypeEnablementID: "en-a", TargetTypeEnablementID: "en-b"}, nil, domain.ErrDispatchCutoffUnverified},
-		"revoked":           {domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep, SourceTypeEnablementID: "en-a"}, func() { s.types.rows[0].Status = domain.TypeEnablementRevoked }, domain.ErrTypeEnablementNotActive},
-		"mismatch":          {domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep, IsCrossEntity: true, SourceTypeEnablementID: "en-b"}, nil, domain.ErrTransferTypeAccountMismatch},
+		"untyped":            {domain.TreasuryTransfer{}, nil, domain.ErrTransferTypeRequired},
+		"sweep in order":     {domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep, SourceTypeEnablementID: "en-a", FeePolicyID: "fp-a"}, nil, domain.ErrDispatchCutoffUnverified},
+		"no fee policy":      {domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep, SourceTypeEnablementID: "en-a"}, nil, domain.ErrFeePolicyNotActive},
+		"fee policy revoked": {domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep, SourceTypeEnablementID: "en-a", FeePolicyID: "fp-a"}, func() { s.fees.rows[0].Status = domain.FeePolicyRevoked }, domain.ErrFeePolicyNotActive},
+		"fee policy expired": {domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep, SourceTypeEnablementID: "en-a", FeePolicyID: "fp-a"}, func() { s.fees.rows[0].EffectiveTo = "2000-12-31" }, domain.ErrFeePolicyNotActive},
+		"no enablement":      {domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep}, nil, domain.ErrTypeEnablementNotActive},
+		"funding, one side":  {domain.TreasuryTransfer{TransferType: domain.TransferTypeIntercompanyFund, IsCrossEntity: true, SourceTypeEnablementID: "en-a"}, nil, domain.ErrTypeEnablementNotActive},
+		"funding in order":   {domain.TreasuryTransfer{TransferType: domain.TransferTypeIntercompanyFund, IsCrossEntity: true, SourceTypeEnablementID: "en-a", TargetTypeEnablementID: "en-b", FeePolicyID: "fp-a"}, nil, domain.ErrDispatchCutoffUnverified},
+		"revoked":            {domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep, SourceTypeEnablementID: "en-a"}, func() { s.types.rows[0].Status = domain.TypeEnablementRevoked }, domain.ErrTypeEnablementNotActive},
+		"mismatch":           {domain.TreasuryTransfer{TransferType: domain.TransferTypeSweep, IsCrossEntity: true, SourceTypeEnablementID: "en-b"}, nil, domain.ErrTransferTypeAccountMismatch},
 	} {
 		s.types.rows[0].Status = domain.TypeEnablementActive
+		s.fees.rows[0].Status, s.fees.rows[0].EffectiveTo = domain.FeePolicyActive, "2999-12-31"
 		if tc.edit != nil {
 			tc.edit()
 		}
@@ -190,8 +195,9 @@ func TestR3Q1_ExecuteRefusesARevokedType(t *testing.T) {
 	s := newMockStore()
 	tr15Approved(s, time.Now().UTC().Format(time.DateOnly), "fund payroll")
 	tr := s.transfers["t1"]
-	tr.TransferType, tr.SourceTypeEnablementID = domain.TransferTypeSweep, "en-a"
+	tr.TransferType, tr.SourceTypeEnablementID, tr.FeePolicyID = domain.TransferTypeSweep, "en-a", "fp-a"
 	s.types.rows = []*domain.TransferTypeEnablement{{EnablementID: "en-a", Status: domain.TypeEnablementRevoked}}
+	s.fees.rows = []*domain.FeePolicy{{PolicyID: "fp-a", Status: domain.FeePolicyActive, EffectiveFrom: "2000-01-01", EffectiveTo: "2999-12-31"}}
 	r := productionRouterWithPolicy(s, handler.NewTypeRegisterDispatchPolicy(s))
 	if code, e, _ := r3Execute(t, r); code != http.StatusConflict || e != "transfer_type_revoked" {
 		t.Fatalf("revoked: %d %s", code, e)

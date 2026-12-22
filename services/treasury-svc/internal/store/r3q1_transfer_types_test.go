@@ -122,7 +122,7 @@ func TestR3Q1_ApprovalBindsTheEnabledType(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 	srcEntity, tgtEntity := entityOf(t, tenantID, src), entityOf(t, tenantID, tgt)
 	create := func(corr, typ string, cross bool) *domain.TreasuryTransfer {
-		tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: typ, ValueDate: tr15ValueDate, Purpose: tr15Purpose,
+		tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: typ, ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 			TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "10", CurrencyCode: "USD", IsCrossEntity: cross,
 			CorrelationID: corr, MakerPrincipalID: "maker-1"})
 		if err != nil {
@@ -131,6 +131,9 @@ func TestR3Q1_ApprovalBindsTheEnabledType(t *testing.T) {
 		return tr
 	}
 	approve := func(id string) (*domain.TreasuryTransfer, error) {
+		if err := seedFeePolicy(ctx, tenantID, src, "USD", domain.ChargeBearerOur); err != nil {
+			t.Fatal(err)
+		}
 		return testStore.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: id, CheckerPrincipalID: "checker-1"})
 	}
 	untyped := create("c-untyped", "", false)
@@ -175,11 +178,11 @@ func TestR3Q1_ApprovalBindsTheEnabledType(t *testing.T) {
 	}
 	// The type is bound: v4 hash, verified at release. The same row carrying its type-less (v3) hash is a change the
 	// approval never saw.
-	if !strings.HasPrefix(got.ProtectedFieldHash, "v4:") || testStore.VerifyTransferSubject(got) != nil {
+	if !strings.HasPrefix(got.ProtectedFieldHash, "v5:") || testStore.VerifyTransferSubject(got) != nil {
 		t.Fatalf("hash %q", got.ProtectedFieldHash)
 	}
 	v3 := *got
-	v3.ProtectedFieldHash = store.TransferSubjectHashForTest(got.Amount, got.CurrencyCode, got.SourceBankAccountID, got.TargetBankAccountID, got.ValueDate, got.Purpose, "")
+	v3.ProtectedFieldHash = store.TransferSubjectHashForTest(got.Amount, got.CurrencyCode, got.SourceBankAccountID, got.TargetBankAccountID, got.ValueDate, got.Purpose, "", "")
 	if err := testStore.VerifyTransferSubject(&v3); !errors.Is(err, domain.ErrTransferHashMismatch) {
 		t.Fatalf("a typed transfer with a v3 hash verified: %v", err)
 	}
@@ -193,17 +196,25 @@ func TestR3Q1_TheDatabaseHoldsTheRules(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 	srcEntity := entityOf(t, tenantID, src)
 	en := r3Enable(t, ctx, tenantID, srcEntity, domain.TransferTypeSweep)
-	untyped, _, _ := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ValueDate: tr15ValueDate, Purpose: tr15Purpose,
+	if err := seedFeePolicy(ctx, tenantID, src, "USD", domain.ChargeBearerOur); err != nil {
+		t.Fatal(err)
+	}
+	var policyID string
+	if err := testPool.QueryRow(context.Background(), `SELECT policy_id::text FROM transfer_fee_policies WHERE tenant_id = $1`, tenantID).Scan(&policyID); err != nil {
+		t.Fatal(err)
+	}
+	fee := ", fee_policy_id = '" + policyID + "', fee_method = 'CAPPED', max_fee = 1, additional_payer_debit = 1, max_payer_debit = 2"
+	untyped, _, _ := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "1", CurrencyCode: "USD", CorrelationID: "u", MakerPrincipalID: "maker-1"})
-	typed, _, _ := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep, ValueDate: tr15ValueDate, Purpose: tr15Purpose,
+	typed, _, _ := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: domain.TransferTypeSweep, ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "1", CurrencyCode: "USD", CorrelationID: "t", MakerPrincipalID: "maker-1"})
-	draft, _, _ := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep, ValueDate: tr15ValueDate, Purpose: tr15Purpose,
+	draft, _, _ := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: domain.TransferTypeSweep, ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "1", CurrencyCode: "USD", CorrelationID: "d", MakerPrincipalID: "maker-1", SaveAsDraft: true})
 	bg := context.Background()
 	eid := "'" + en.EnablementID + "'"
 	for name, tc := range map[string]struct{ q, want string }{
-		"approve untyped":             {`UPDATE treasury_transfers SET status = 'APPROVED', checker_principal_id = 'c' WHERE transfer_id = '` + untyped.TransferID + `'`, "an untyped transfer is not approved"},
-		"approve without enablement":  {`UPDATE treasury_transfers SET status = 'APPROVED', checker_principal_id = 'c' WHERE transfer_id = '` + typed.TransferID + `'`, "not enabled for the paying entity"},
+		"approve untyped":             {`UPDATE treasury_transfers SET status = 'APPROVED', checker_principal_id = 'c'` + fee + ` WHERE transfer_id = '` + untyped.TransferID + `'`, "an untyped transfer is not approved"},
+		"approve without enablement":  {`UPDATE treasury_transfers SET status = 'APPROVED', checker_principal_id = 'c'` + fee + ` WHERE transfer_id = '` + typed.TransferID + `'`, "not enabled for the paying entity"},
 		"type changed after drafting": {`UPDATE treasury_transfers SET transfer_type = 'INTERCOMPANY_FUNDING' WHERE transfer_id = '` + typed.TransferID + `'`, "changes only in DRAFT"},
 		"enablement outside approval": {`UPDATE treasury_transfers SET source_type_enablement_id = ` + eid + ` WHERE transfer_id = '` + typed.TransferID + `'`, "recorded only at its approval"},
 		"unknown type":                {`UPDATE treasury_transfers SET transfer_type = 'LOAN' WHERE transfer_id = '` + draft.TransferID + `'`, "treasury_transfers_type_known"},
@@ -220,7 +231,7 @@ func TestR3Q1_TheDatabaseHoldsTheRules(t *testing.T) {
 		}
 	}
 	// The valid raw approval is accepted: the refusals above are the rules.
-	if _, err := testPool.Exec(bg, `UPDATE treasury_transfers SET status = 'APPROVED', checker_principal_id = 'c', source_type_enablement_id = `+eid+` WHERE transfer_id = '`+typed.TransferID+`'`); err != nil {
+	if _, err := testPool.Exec(bg, `UPDATE treasury_transfers SET status = 'APPROVED', checker_principal_id = 'c', source_type_enablement_id = `+eid+fee+` WHERE transfer_id = '`+typed.TransferID+`'`); err != nil {
 		t.Fatalf("valid approval (control): %v", err)
 	}
 	// A self-approved proposal cannot be written as decided.
@@ -314,7 +325,7 @@ func TestR3Q3_TheExecutorIsIndependentAndRecorded(t *testing.T) {
 	tenantID := uuid.NewString()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
-	tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep, ValueDate: tr15ValueDate, Purpose: tr15Purpose,
+	tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: domain.TransferTypeSweep, ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "1", CurrencyCode: "USD", CorrelationID: "q3", MakerPrincipalID: "maker-1"})
 	if err != nil {
 		t.Fatal(err)

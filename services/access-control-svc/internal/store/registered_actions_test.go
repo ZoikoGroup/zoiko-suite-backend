@@ -245,6 +245,10 @@ var registeredActionMigrations = []struct {
 		"TREASURY_RESTRICTION_MANAGE":   "STANDARD",
 		"TREASURY_RESTRICTION_APPROVE":  "HIGH",
 	}},
+	{"000077_register_treasury_fee_policies", "treasury-svc", map[string]string{
+		"TREASURY_FEE_POLICY_MANAGE":  "STANDARD",
+		"TREASURY_FEE_POLICY_APPROVE": "HIGH",
+	}},
 	{"000076_register_treasury_transfer_types", "treasury-svc", map[string]string{
 		"TREASURY_TRANSFER_TYPE_MANAGE":  "STANDARD",
 		"TREASURY_TRANSFER_TYPE_APPROVE": "HIGH",

@@ -127,3 +127,111 @@ func (m *mockStore) TransferTypeEnablementsActive(_ context.Context, _ string, i
 	}
 	return want > 0 && want == active, nil
 }
+
+// feeRegisterStub is the fee policy register as the mock store keeps it, with the real store's rules.
+type feeRegisterStub struct {
+	rows []*domain.FeePolicy
+	keys map[string]string
+	err  error
+}
+
+func (m *mockStore) ProposeFeePolicy(_ context.Context, p domain.ProposeFeePolicyParams) (*domain.FeePolicy, bool, error) {
+	if m.fees.err != nil {
+		return nil, false, m.fees.err
+	}
+	if m.fees.keys == nil {
+		m.fees.keys = map[string]string{}
+	}
+	if id, ok := m.fees.keys[p.RequestKey]; ok {
+		e, _ := m.GetFeePolicy(context.Background(), p.TenantID, id)
+		return e, false, nil
+	}
+	e := &domain.FeePolicy{PolicyID: fmt.Sprintf("fp-%d", len(m.fees.rows)+1), TenantID: p.TenantID, LegalEntityID: p.LegalEntityID, SourceBankID: p.SourceBankID,
+		CurrencyCode: p.CurrencyCode, FeeCurrency: p.FeeCurrency, AmountMin: p.AmountMin, AmountMax: p.AmountMax, ChargeBearer: p.ChargeBearer,
+		FeeMethod: p.FeeMethod, MaxFee: p.MaxFee, EffectiveFrom: p.EffectiveFrom, EffectiveTo: p.EffectiveTo, EvidenceRef: p.EvidenceRef,
+		ContractRef: p.ContractRef, CoveredFeeTypes: p.CoveredFeeTypes, Reason: p.Reason, Status: domain.FeePolicyPending, ProposedBy: p.ProposedBy, CreatedAt: time.Now()}
+	m.fees.rows = append(m.fees.rows, e)
+	m.fees.keys[p.RequestKey] = e.PolicyID
+	cp := *e
+	return &cp, true, nil
+}
+
+func (m *mockStore) DecideFeePolicy(_ context.Context, p domain.DecideFeePolicyParams) (*domain.FeePolicy, error) {
+	for _, e := range m.fees.rows {
+		if e.PolicyID != p.PolicyID {
+			continue
+		}
+		switch {
+		case e.Status != domain.FeePolicyPending:
+			return nil, domain.ErrFeePolicyNotPending
+		case e.ProposedBy == p.DeciderID:
+			return nil, domain.ErrFeePolicySelfApproval
+		}
+		e.Status = domain.FeePolicyRejected
+		if p.Approve {
+			for _, o := range m.fees.rows {
+				if o != e && o.Status == domain.FeePolicyActive && o.LegalEntityID == e.LegalEntityID && o.SourceBankID == e.SourceBankID &&
+					o.CurrencyCode == e.CurrencyCode && o.ChargeBearer == e.ChargeBearer {
+					return nil, domain.ErrFeePolicyOverlap
+				}
+			}
+			e.Status = domain.FeePolicyActive
+		}
+		by := p.DeciderID
+		e.DecidedBy, e.DecisionNote = &by, p.Note
+		cp := *e
+		return &cp, nil
+	}
+	return nil, domain.ErrFeePolicyNotFound
+}
+
+func (m *mockStore) RevokeFeePolicy(_ context.Context, p domain.RevokeFeePolicyParams) (*domain.FeePolicy, error) {
+	for _, e := range m.fees.rows {
+		if e.PolicyID == p.PolicyID {
+			if e.Status != domain.FeePolicyActive {
+				return nil, domain.ErrFeePolicyNotRevocable
+			}
+			by := p.RevokedBy
+			e.Status, e.RevokedBy, e.RevokeReason = domain.FeePolicyRevoked, &by, p.Reason
+			cp := *e
+			return &cp, nil
+		}
+	}
+	return nil, domain.ErrFeePolicyNotFound
+}
+
+func (m *mockStore) GetFeePolicy(_ context.Context, _, id string) (*domain.FeePolicy, error) {
+	for _, e := range m.fees.rows {
+		if e.PolicyID == id {
+			cp := *e
+			return &cp, nil
+		}
+	}
+	return nil, domain.ErrFeePolicyNotFound
+}
+
+func (m *mockStore) ListFeePolicies(_ context.Context, _, entity string) ([]domain.FeePolicy, error) {
+	if m.fees.err != nil {
+		return nil, m.fees.err
+	}
+	out := []domain.FeePolicy{}
+	for _, e := range m.fees.rows {
+		if e.LegalEntityID == entity {
+			out = append(out, *e)
+		}
+	}
+	return out, nil
+}
+
+func (m *mockStore) TransferFeePolicyValid(_ context.Context, _, id string, now time.Time) (bool, error) {
+	if m.fees.err != nil {
+		return false, m.fees.err
+	}
+	for _, e := range m.fees.rows {
+		if e.PolicyID == id {
+			d := now.UTC().Format(time.DateOnly)
+			return e.Status == domain.FeePolicyActive && e.EffectiveFrom <= d && d <= e.EffectiveTo, nil
+		}
+	}
+	return false, nil
+}

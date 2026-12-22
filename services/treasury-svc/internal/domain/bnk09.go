@@ -197,6 +197,16 @@ type TreasuryTransfer struct {
 
 	// SubmittedByPrincipalID (Q3) is who released the transfer to the bank; empty before release or before 000033.
 	SubmittedByPrincipalID string `json:"submitted_by_principal_id,omitempty"`
+
+	// ChargeBearer is the maker's choice (OUR, SHA, BEN; ZS-FIN-CTO-003 Q7). The fee basis is fixed at approval: the
+	// policy it relied on, the cap, what the payer may be debited beyond the principal (reserved with it) and the
+	// maximum payer debit. Empty before approval.
+	ChargeBearer         string  `json:"charge_bearer,omitempty"`
+	FeePolicyID          string  `json:"fee_policy_id,omitempty"`
+	FeeMethod            string  `json:"fee_method,omitempty"`
+	MaxFee               Decimal `json:"max_fee,omitempty"`
+	AdditionalPayerDebit Decimal `json:"additional_payer_debit,omitempty"`
+	MaxPayerDebit        Decimal `json:"max_payer_debit,omitempty"`
 }
 
 // PaymentFinality is what payment-status-svc (BNK-07) reports about the
@@ -287,6 +297,7 @@ type CreateTreasuryTransferParams struct {
 	CurrencyCode                                       string
 	ValueDate, Purpose                                 string // TR-15, validated by ValidateTransferSubject
 	TransferType                                       string // ZS-FIN-CTO-003 Q1; optional until approval
+	ChargeBearer                                       string // ZS-FIN-CTO-003 Q7; optional until approval
 	IsCrossEntity                                      bool
 	CorrelationID                                      string
 	MakerPrincipalID                                   string
@@ -327,6 +338,7 @@ type AmendTreasuryTransferParams struct {
 	CurrencyCode                             string
 	ValueDate, Purpose                       string // TR-15, validated by ValidateTransferSubject
 	TransferType                             string // ZS-FIN-CTO-003 Q1
+	ChargeBearer                             string // ZS-FIN-CTO-003 Q7
 	IsCrossEntity                            bool
 	ActorPrincipalID                         string
 }

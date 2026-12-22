@@ -128,6 +128,7 @@ func TestMain(m *testing.M) {
 		"000031_transfer_returns.up.sql",
 		"000032_transfer_types.up.sql",
 		"000033_transfer_executor.up.sql",
+		"000034_transfer_fees.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
@@ -188,6 +189,9 @@ func cleanTables(t *testing.T) {
 		"ALTER TABLE bank_account_restriction_requests ENABLE TRIGGER trg_guard_bank_account_restriction_request",
 		"DELETE FROM treasury_transfers; DELETE FROM cash_balances; DELETE FROM bank_account_identifier_tokens; DELETE FROM bank_account_ownership_evidence; DELETE FROM bank_account_history; DELETE FROM cash_position_snapshots; DELETE FROM fx_exposure_snapshots; DELETE FROM bank_accounts; DELETE FROM liquidity_thresholds;",
 		"DELETE FROM transfer_type_enablements",
+		"ALTER TABLE transfer_fee_policies DISABLE TRIGGER trg_guard_transfer_fee_policy",
+		"DELETE FROM transfer_fee_policies",
+		"ALTER TABLE transfer_fee_policies ENABLE TRIGGER trg_guard_transfer_fee_policy",
 		"ALTER TABLE transfer_type_enablements ENABLE TRIGGER trg_guard_transfer_type_enablement",
 		"ALTER TABLE bank_accounts ENABLE TRIGGER trg_reject_bank_account_mutation",
 		"ALTER TABLE bank_account_ownership_evidence ENABLE TRIGGER trg_reject_ownership_evidence_mutation",
@@ -240,7 +244,7 @@ func TestPgStore_CreateTreasuryTransfer_RetriedCorrelationID_DoesNotCreateASecon
 	}
 	fundAccount(t, ctx, src.TenantID, src.BankAccountID, "1000000000", time.Now().UTC().Add(-time.Hour)) // TR-02
 
-	params := domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
+	params := domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src.BankAccountID, TargetBankAccountID: tgt.BankAccountID,
 		Amount: "200", CurrencyCode: "USD", CorrelationID: "corr-retry-1", MakerPrincipalID: "maker-1",
@@ -351,7 +355,7 @@ func TestPgStore_CreateTreasuryTransfer_Isolation(t *testing.T) {
 	}
 	fundAccount(t, ctxA, acctA1.TenantID, acctA1.BankAccountID, "1000000000", time.Now().UTC().Add(-time.Hour)) // TR-02
 
-	created, _, err := s.CreateTreasuryTransfer(ctxA, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
+	created, _, err := s.CreateTreasuryTransfer(ctxA, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: domain.TransferTypeSweep,
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantA, SourceBankAccountID: acctA1.BankAccountID, TargetBankAccountID: acctA2.BankAccountID,
 		Amount: "200", CurrencyCode: "USD", CorrelationID: "valid-transfer", MakerPrincipalID: "maker-1",

@@ -49,19 +49,21 @@ func requestedTransferType(w http.ResponseWriter, raw string, crossEntity bool) 
 // TypeRegisterDispatchPolicy is the release check of a transfer's type (Q1/Q2) followed by the calendar check (Q4).
 // No certified calendar exists yet, so a transfer whose type is in order is still refused with cutoff_unverified.
 type TypeRegisterDispatchPolicy struct {
-	store interface {
-		TransferTypeEnablementsActive(ctx context.Context, tenantID string, ids ...string) (bool, error)
-	}
+	store TypeRegisterStore
+}
+
+// TypeRegisterStore is what the release check reads: the enablements and the fee policy an approval relied on.
+type TypeRegisterStore interface {
+	TransferTypeEnablementsActive(ctx context.Context, tenantID string, ids ...string) (bool, error)
+	TransferFeePolicyValid(ctx context.Context, tenantID, policyID string, now time.Time) (bool, error)
 }
 
 // NewTypeRegisterDispatchPolicy builds the policy over the store.
-func NewTypeRegisterDispatchPolicy(store interface {
-	TransferTypeEnablementsActive(ctx context.Context, tenantID string, ids ...string) (bool, error)
-}) *TypeRegisterDispatchPolicy {
+func NewTypeRegisterDispatchPolicy(store TypeRegisterStore) *TypeRegisterDispatchPolicy {
 	return &TypeRegisterDispatchPolicy{store: store}
 }
 
-func (p *TypeRegisterDispatchPolicy) CheckDispatch(ctx context.Context, t *domain.TreasuryTransfer, _ time.Time) error {
+func (p *TypeRegisterDispatchPolicy) CheckDispatch(ctx context.Context, t *domain.TreasuryTransfer, now time.Time) error {
 	if err := domain.ValidateTransferTypeForAccounts(t.TransferType, t.IsCrossEntity); err != nil {
 		return err
 	}
@@ -74,6 +76,17 @@ func (p *TypeRegisterDispatchPolicy) CheckDispatch(ctx context.Context, t *domai
 	}
 	if !active {
 		return fmt.Errorf("%w: an enablement this transfer was approved under has been revoked or replaced; it needs a new approval", domain.ErrTypeEnablementNotActive)
+	}
+	// ZS-FIN-CTO-003 Q5: the fee policy the approval bound is resolved again at release.
+	if t.FeePolicyID == "" {
+		return fmt.Errorf("%w: the transfer's approval recorded no fee policy", domain.ErrFeePolicyNotActive)
+	}
+	valid, err := p.store.TransferFeePolicyValid(ctx, t.TenantID, t.FeePolicyID, now)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return fmt.Errorf("%w: it was revoked or has expired; the transfer needs a new approval", domain.ErrFeePolicyNotActive)
 	}
 	return domain.ErrDispatchCutoffUnverified
 }

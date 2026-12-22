@@ -70,6 +70,24 @@ func lockSourceAccountLiquidity(ctx context.Context, tx pgx.Tx, tenantID, source
 //   - ErrMinimumBalanceBreach: what would remain is below the legal
 //     entity's configured minimum for the currency.
 func checkTransferLiquidity(ctx context.Context, tx pgx.Tx, tenantID, sourceAccountID, currencyCode string, amount domain.Decimal, excludeTransferID string) error {
+	// ZS-FIN-CTO-003 Q7: a transfer already approved reserves what its fee may debit beyond the principal, once.
+	extraFee := domain.Decimal("0")
+	if excludeTransferID != "" {
+		var f string
+		err := tx.QueryRow(ctx, `SELECT additional_payer_debit::text FROM treasury_transfers WHERE tenant_id = $1 AND transfer_id::text = $2`, tenantID, excludeTransferID).Scan(&f)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			extraFee = domain.Decimal(f)
+		}
+	}
+	return checkTransferLiquidityWithFee(ctx, tx, tenantID, sourceAccountID, currencyCode, amount, extraFee, excludeTransferID)
+}
+
+// checkTransferLiquidityWithFee is checkTransferLiquidity for a transfer whose payer-borne fee, up to extraFee beyond
+// the principal, is reserved with it (ZS-FIN-CTO-003 Q7).
+func checkTransferLiquidityWithFee(ctx context.Context, tx pgx.Tx, tenantID, sourceAccountID, currencyCode string, amount, extraFee domain.Decimal, excludeTransferID string) error {
 	var legalEntityID, accountCurrency string
 	err := tx.QueryRow(ctx, `
 		SELECT legal_entity_id, currency_code FROM bank_accounts
@@ -128,7 +146,7 @@ func checkTransferLiquidity(ctx context.Context, tx pgx.Tx, tenantID, sourceAcco
 
 	var reserved domain.Decimal
 	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(SUM(amount), 0)::text FROM treasury_transfers
+		SELECT COALESCE(SUM(amount + additional_payer_debit), 0)::text FROM treasury_transfers
 		WHERE tenant_id = $1 AND source_bank_account_id = $2
 		  AND transfer_id::text <> $3
 		  AND upper(currency_code) = upper($4)
@@ -149,7 +167,7 @@ func checkTransferLiquidity(ctx context.Context, tx pgx.Tx, tenantID, sourceAcco
 		return err
 	}
 
-	remaining, err := domain.NetDecimals(available, reserved, restrictions.RestrictedAmount, amount)
+	remaining, err := domain.NetDecimals(available, reserved, restrictions.RestrictedAmount, amount, extraFee)
 	if err != nil {
 		return err
 	}

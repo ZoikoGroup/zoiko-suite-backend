@@ -37,7 +37,7 @@ func tr15Fixture(t *testing.T) (context.Context, string, string, string) {
 
 func tr15Create(t *testing.T, ctx context.Context, tenantID, src, tgt, corr, valueDate, purpose string, draft bool) *domain.TreasuryTransfer {
 	t.Helper()
-	tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
+	tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: domain.TransferTypeSweep,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "125.5", CurrencyCode: "USD",
 		CorrelationID: corr, MakerPrincipalID: "maker-1", SaveAsDraft: draft, ValueDate: valueDate, Purpose: purpose,
 	})
@@ -53,9 +53,9 @@ func TestTR15_CreatePersistsValueDateAndPurpose(t *testing.T) {
 	if tr.ValueDate != "2027-01-04" || tr.Purpose != "sweep | to operating" {
 		t.Fatalf("created %q / %q", tr.ValueDate, tr.Purpose)
 	}
-	// A typed transfer's hash also covers its type (v4, ZS-FIN-CTO-003 Q1); an untyped one keeps v3.
-	if !strings.HasPrefix(tr.ProtectedFieldHash, "v4:") {
-		t.Fatalf("hash %q: a new typed transfer must carry the v4 hash", tr.ProtectedFieldHash)
+	// A transfer's hash also covers its type (v4, Q1) and charge bearer (v5, Q7); an untyped, bearer-less one keeps v3.
+	if !strings.HasPrefix(tr.ProtectedFieldHash, "v5:") {
+		t.Fatalf("hash %q: a new typed transfer with a charge bearer must carry the v5 hash", tr.ProtectedFieldHash)
 	}
 	got, err := testStore.GetTreasuryTransfer(ctx, tenantID, tr.TransferID)
 	if err != nil || got.ValueDate != "2027-01-04" || got.Purpose != "sweep | to operating" {
@@ -67,7 +67,7 @@ func TestTR15_CreatePersistsValueDateAndPurpose(t *testing.T) {
 		t.Fatalf("value_date column type %q, %v", dataType, err)
 	}
 	// A retry of the create returns the original, value date and purpose included.
-	again, created, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
+	again, created, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: domain.TransferTypeSweep,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "125.5", CurrencyCode: "USD",
 		CorrelationID: "tr15-create", MakerPrincipalID: "maker-1", ValueDate: "2027-01-04", Purpose: "sweep | to operating",
 	})
@@ -89,7 +89,7 @@ func TestTR15_CreatePersistsValueDateAndPurpose(t *testing.T) {
 func TestTR15_AmendRebindsValueDateAndPurpose(t *testing.T) {
 	ctx, tenantID, src, tgt := tr15Fixture(t)
 	draft := tr15Create(t, ctx, tenantID, src, tgt, "tr15-amend", "2027-01-04", "first", true)
-	amended, err := testStore.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
+	amended, err := testStore.AmendTreasuryTransfer(ctx, domain.AmendTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: domain.TransferTypeSweep,
 		TenantID: tenantID, TransferID: draft.TransferID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "125.5", CurrencyCode: "USD", ActorPrincipalID: "maker-1", ValueDate: "2027-02-01", Purpose: "second",
 	})
@@ -140,7 +140,7 @@ func TestTR15_ApproveRefusesAPassedValueDate(t *testing.T) {
 	today := time.Now().UTC().Format(time.DateOnly)
 	setDate := func(d string) {
 		t.Helper()
-		hash := store.TransferSubjectHashForTest(tr.Amount, tr.CurrencyCode, tr.SourceBankAccountID, tr.TargetBankAccountID, d, tr.Purpose, tr.TransferType)
+		hash := store.TransferSubjectHashForTest(tr.Amount, tr.CurrencyCode, tr.SourceBankAccountID, tr.TargetBankAccountID, d, tr.Purpose, tr.TransferType, tr.ChargeBearer)
 		if _, err := testPool.Exec(ctx, `UPDATE treasury_transfers SET value_date = $2::date, protected_field_hash = $3 WHERE transfer_id = $1`, tr.TransferID, d, hash); err != nil {
 			t.Fatal(err)
 		}
@@ -169,7 +169,7 @@ func TestTR15_PreTR15TransferStillApproves(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{`SET LOCAL session_replication_role = replica`,
-		`UPDATE treasury_transfers SET value_date = NULL, purpose = '', transfer_type = NULL, protected_field_hash = '` + v2 + `' WHERE transfer_id = '` + tr.TransferID + `'`} {
+		`UPDATE treasury_transfers SET value_date = NULL, purpose = '', transfer_type = NULL, charge_bearer = NULL, protected_field_hash = '` + v2 + `' WHERE transfer_id = '` + tr.TransferID + `'`} {
 		if _, err := tx.Exec(ctx, q); err != nil {
 			_ = tx.Rollback(ctx)
 			t.Fatal(err)

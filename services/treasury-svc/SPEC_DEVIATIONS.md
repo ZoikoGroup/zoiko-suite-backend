@@ -2351,6 +2351,58 @@ These BNK-10 rules are met and verified in the code:
   (TestR3Q3: store refusal, database refusals for an approver and for no executor, recorded executor). Handler tests
   now release as a distinct executor. Mutation checks: 5 of 5 caught.
 
+- **B46. Transfer fees are bounded before approval, and the payer-borne part is reserved with the principal (tracker
+  TR-15b, part Q5–Q7; CTO directive ZS-FIN-CTO-003 Q5, Q6, Q7; migration `000034`; access-control `000077`).** Q5: "caps
+  must be evidenced, finite ... store source and expiry ... Resolve active policy at approval and release; bind id,
+  version, cap and maximum source-account debit. Missing/expired policy or fee currency conversion without approved
+  basis blocks." Q6: "External and internal routes block unless a binding valid quote, approved bounded fee policy or
+  explicitly certified zero-fee route exists. Same-bank is not itself evidence of zero fees." Q7: "OUR/SHA/BEN ... map
+  to actual rail code (DEBT/SHAR/CRED) ... QUOTED, CAPPED and CERTIFIED_ZERO ... reserve principal plus max additional
+  payer debit once, atomically under liquidity lock. For deducted charges do not double-reserve."
+  1. **Register.** A fee policy is proposed (`POST /fee-policies`, Idempotency-Key, `TREASURY_FEE_POLICY_MANAGE`) for a
+     legal entity, the bank of the paying account (`bank_identifier`), a currency, an amount band, a charge bearer and a
+     finite window (`effective_to` required), CAPPED (`max_fee` > 0) or CERTIFIED_ZERO (`max_fee` 0, naming the fee types
+     it covers), with evidence, the bank's contract reference and a reason; fee currency must be the transfer's (no
+     conversion). Approved or rejected by someone else, revoked with a reason (`TREASURY_FEE_POLICY_APPROVE`); terms
+     never change (propose a new one); rows never deleted. Approving is refused while another ACTIVE policy overlaps its
+     scope, band and window (409 `fee_policy_overlap`). QUOTED is refused: it needs a provider's authenticated quote
+     (Q17).
+  2. **Charge bearer.** The maker chooses OUR, SHA or BEN (optional while drafting, required to approve: 409
+     `charge_bearer_required`); it changes only in DRAFT and is in the protected hash (v5). `RailChargeCode` maps
+     OUR/SHA/BEN to DEBT/SHAR/CRED; nothing is inferred.
+  3. **Approval.** The one ACTIVE policy covering the transfer today (paying entity and bank, currency, bearer, band,
+     window) is resolved and locked; none is 409 `fee_policy_missing` (blocked: Q6), several 409
+     `fee_policy_ambiguous`. The approval records the policy, method, cap, the additional payer debit and the maximum
+     payer debit: OUR and SHA add the cap to the payer's debit, BEN deducts it from the principal (nothing more is
+     reserved; a cap that leaves the beneficiary no credit is 422 `fee_exceeds_principal`), a certified zero-fee route has
+     none. These are fixed from then on.
+  4. **Liquidity.** At approval, under the account's liquidity lock, the principal plus the additional payer debit is
+     checked and thereafter reserved once (other transfers reserve `amount + additional_payer_debit`; the release-time
+     check counts a transfer's own, once).
+  5. **Release.** The dispatch policy resolves the policy again: revoked or expired is 409 `fee_policy_not_active` (a new
+     approval is needed), before the calendar check (Q4).
+  6. **Database** (migration `000034`): the register's rules (finite window, cap rule, independent decision, terms
+     immutable, forced RLS); a transfer moves into APPROVED only with a bearer and an ACTIVE policy covering it today
+     and with the cap and debits the policy implies; the basis is recorded only then and never changes; the bearer
+     changes only in DRAFT. Down is refused once recorded.
+  **Not built / interpretations a reviewer may reverse:** QUOTED and fee quotes (Q17); the route and rail are not
+  modelled, so a policy is scoped by entity, bank, currency, band and bearer; the BNK-06 fingerprint does not yet
+  carry the fee basis (payment-initiation-adapter-svc change); the first-notice actual bank charge, over-cap audit and
+  suspending a zero-fee certification on a charged fee (Q6 acceptance) need the bank's charge evidence (TR-05c/PY).
+  **Legacy:** transfers approved before this have no fee basis and cannot be released (B43/B44).
+  **Frontend:** transfer form gains a charge bearer select; a fee policy screen per entity (propose with evidence and
+  contract reference, approve/reject, revoke); the transfer shows policy, cap and maximum payer debit; new errors
+  `charge_bearer_required`, `fee_policy_missing`, `fee_policy_ambiguous`, `fee_exceeds_principal`,
+  `fee_policy_not_active`, `fee_policy_overlap`, `invalid_charge_bearer`, `invalid_fee_policy`.
+  Tests: `internal/domain/r3q5_fees_test.go`, `internal/handler/r3q5_fees_test.go`, `internal/store/r3q5_fees_test.go`
+  (register lifecycle and overlap, the fee basis of each bearer and of a zero-fee route, every way a fee goes
+  unbounded, reservation once and the release-time recheck, every database rule by raw SQL with a valid control, tenant
+  isolation as the application role, down refused then down/up). Existing store tests create transfers with a bearer
+  and approve through `approveTyped`, which seeds the fee policy. Mutation checks: 33 of 36 caught; the first pass left
+  three survivors, two closed (a v4 hash verifying a row with a bearer; a policy decided by its proposer, written
+  directly); the third (the release check's empty-policy guard) is equivalent, since the policy lookup refuses an empty
+  id anyway, and a fourth that blanks the expiry check is refused by the window check that follows.
+
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
 REF-03 rate reads can go to the registry's mTLS listener with this service's own

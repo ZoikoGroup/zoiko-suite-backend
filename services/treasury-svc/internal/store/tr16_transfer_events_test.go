@@ -128,7 +128,7 @@ func TestTR16_RejectAndCancelNameTheirActor(t *testing.T) {
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 	sourceEntity := tr16LegalEntity(t, ctx, src)
 	create := func(corr string) *domain.TreasuryTransfer {
-		tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: domain.TransferTypeSweep,
+		tr, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: domain.TransferTypeSweep,
 			TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "10", CurrencyCode: "USD",
 			CorrelationID: corr, MakerPrincipalID: "maker-1", ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		})

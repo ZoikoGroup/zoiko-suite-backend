@@ -27,7 +27,7 @@ func tr16cApproved(t *testing.T) (context.Context, string, string) {
 	tenantID := uuid.NewString()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
-	transfer, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{TransferType: typeFor(true),
+	transfer, _, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: typeFor(true),
 		ValueDate: tr15ValueDate, Purpose: tr15Purpose, TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "5000000", CurrencyCode: "USD", IsCrossEntity: true, CorrelationID: "corr-tr16c", MakerPrincipalID: "maker-1",
 	})

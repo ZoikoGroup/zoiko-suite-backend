@@ -127,6 +127,16 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusPreconditionFailed, "minimum_balance_breach", err.Error())
 	case errors.Is(err, domain.ErrValueDatePassed):
 		writeError(w, http.StatusConflict, "value_date_passed", err.Error())
+	case errors.Is(err, domain.ErrChargeBearerRequired):
+		writeError(w, http.StatusConflict, "charge_bearer_required", err.Error())
+	case errors.Is(err, domain.ErrFeePolicyMissing):
+		writeError(w, http.StatusConflict, "fee_policy_missing", err.Error())
+	case errors.Is(err, domain.ErrFeePolicyAmbiguous):
+		writeError(w, http.StatusConflict, "fee_policy_ambiguous", err.Error())
+	case errors.Is(err, domain.ErrFeePolicyNotActive):
+		writeError(w, http.StatusConflict, "fee_policy_not_active", err.Error())
+	case errors.Is(err, domain.ErrFeeBeneficiaryCredit):
+		writeError(w, http.StatusUnprocessableEntity, "fee_exceeds_principal", err.Error())
 	case errors.Is(err, domain.ErrExecutorNotIndependent):
 		writeError(w, http.StatusForbidden, "executor_not_independent", err.Error())
 	case errors.Is(err, domain.ErrTransferTypeNotEnabled):
@@ -338,6 +348,10 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	chargeBearer, ok := requestedChargeBearer(w, req.ChargeBearer)
+	if !ok {
+		return
+	}
 
 	// BNK-01's own negative path ("unverified account used for payment")
 	// — a treasury transfer is exactly the protected outbound use
@@ -358,7 +372,7 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 		TenantID: srcAcct.TenantID, SourceBankAccountID: req.SourceBankAccountID, TargetBankAccountID: req.TargetBankAccountID,
 		Amount: req.Amount, CurrencyCode: req.CurrencyCode, IsCrossEntity: isCrossEntity,
 		CorrelationID: correlationID, MakerPrincipalID: principalID, SaveAsDraft: req.SaveAsDraft,
-		ValueDate: valueDate, Purpose: purpose, TransferType: transferType,
+		ValueDate: valueDate, Purpose: purpose, TransferType: transferType, ChargeBearer: chargeBearer,
 	})
 	if err != nil {
 		h.writeTransferErr(w, err)
@@ -902,12 +916,16 @@ func (h *Handler) AmendTreasuryTransfer(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	amendBearer, ok := requestedChargeBearer(w, req.ChargeBearer)
+	if !ok {
+		return
+	}
 	updated, err := h.store.AmendTreasuryTransfer(r.Context(), domain.AmendTreasuryTransferParams{
 		TenantID: tenantID, TransferID: transferID, SourceBankAccountID: req.SourceBankAccountID,
 		TargetBankAccountID: req.TargetBankAccountID, Amount: req.Amount, CurrencyCode: req.CurrencyCode,
 		IsCrossEntity:    srcAcct.LegalEntityID != tgtAcct.LegalEntityID,
 		ActorPrincipalID: principalID,
-		ValueDate:        valueDate, Purpose: purpose, TransferType: amendType,
+		ValueDate:        valueDate, Purpose: purpose, TransferType: amendType, ChargeBearer: amendBearer,
 	})
 	if err != nil {
 		h.writeTransferErr(w, err)

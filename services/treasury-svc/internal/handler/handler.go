@@ -53,6 +53,13 @@ type Store interface {
 	GetTypeEnablement(ctx context.Context, tenantID, id string) (*domain.TransferTypeEnablement, error)
 	ListTypeEnablements(ctx context.Context, tenantID, legalEntityID string) ([]domain.TransferTypeEnablement, error)
 	TransferTypeEnablementsActive(ctx context.Context, tenantID string, ids ...string) (bool, error)
+	// ZS-FIN-CTO-003 Q5-Q7: the fee policy register.
+	ProposeFeePolicy(ctx context.Context, p domain.ProposeFeePolicyParams) (*domain.FeePolicy, bool, error)
+	DecideFeePolicy(ctx context.Context, p domain.DecideFeePolicyParams) (*domain.FeePolicy, error)
+	RevokeFeePolicy(ctx context.Context, p domain.RevokeFeePolicyParams) (*domain.FeePolicy, error)
+	GetFeePolicy(ctx context.Context, tenantID, id string) (*domain.FeePolicy, error)
+	ListFeePolicies(ctx context.Context, tenantID, legalEntityID string) ([]domain.FeePolicy, error)
+	TransferFeePolicyValid(ctx context.Context, tenantID, policyID string, now time.Time) (bool, error)
 	// TR-05e (T10): a COMPLETED transfer's linked returns.
 	ListTransferReturns(ctx context.Context, tenantID, transferID string) (*domain.TransferReturns, error)
 	RecordReturnEvidence(ctx context.Context, p domain.RecordReturnEvidenceParams) (*domain.TransferReturn, error)
@@ -278,6 +285,12 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/transfer-types/enablements/{enablementID}/approve", h.ApproveTypeEnablement)
 		r.Post("/transfer-types/enablements/{enablementID}/reject", h.RejectTypeEnablement)
 		r.Post("/transfer-types/enablements/{enablementID}/revoke", h.RevokeTypeEnablement)
+		// ZS-FIN-CTO-003 Q5-Q7: the fee policy register.
+		r.Get("/fee-policies", h.ListFeePolicies)
+		r.Post("/fee-policies", h.ProposeFeePolicy)
+		r.Post("/fee-policies/{policyID}/approve", h.ApproveFeePolicy)
+		r.Post("/fee-policies/{policyID}/reject", h.RejectFeePolicy)
+		r.Post("/fee-policies/{policyID}/revoke", h.RevokeFeePolicy)
 		// TR-05e (T10): a COMPLETED transfer's linked returns.
 		r.Get("/transfers/{transferID}/returns", h.ListTransferReturns)
 		r.Post("/transfers/{transferID}/returns/{returnID}/evidence", h.RecordTransferReturnEvidence)

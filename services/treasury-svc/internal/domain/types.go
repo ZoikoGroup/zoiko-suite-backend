@@ -417,6 +417,8 @@ type InitiateTransferRequest struct {
 	Purpose   string `json:"purpose"`
 	// TransferType (ZS-FIN-CTO-003 Q1): SWEEP or INTERCOMPANY_FUNDING. Optional while drafting; required to approve.
 	TransferType string `json:"transfer_type,omitempty"`
+	// ChargeBearer (ZS-FIN-CTO-003 Q7): OUR, SHA or BEN. Optional while drafting; required to approve.
+	ChargeBearer string `json:"charge_bearer,omitempty"`
 }
 
 type errorString string
