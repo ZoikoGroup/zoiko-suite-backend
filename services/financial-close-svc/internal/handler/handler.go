@@ -1876,6 +1876,8 @@ func (h *Handler) writeControlGovernanceErr(w http.ResponseWriter, err error) bo
 		writeError(w, http.StatusForbidden, "control_self_certification", err.Error())
 	case errors.Is(err, domain.ErrControlAlreadyCertified):
 		writeError(w, http.StatusConflict, "control_already_certified", err.Error())
+	case errors.Is(err, domain.ErrControlExceptionNotCertifiable):
+		writeError(w, http.StatusConflict, "exception_requires_reperformance", err.Error())
 	case errors.Is(err, domain.ErrControlRequiresReperformance):
 		writeError(w, http.StatusConflict, "control_requires_reperformance", err.Error())
 	case errors.Is(err, domain.ErrControlAlreadyReperformed):

@@ -2125,3 +2125,24 @@ currency, and the platform has nothing to backfill it from.
   four survivors (sides in different currencies, a recorded population missing live, the domain's reperform refusal,
   the engine evidence in the signed reliance), each closed by a test above. The one equivalent: the handler's reperform
   refusal, which the domain rule repeats with the same answer (kept so the refusal follows authorization).
+- **B45. From an approved cut-over an ACC-06 EXCEPTION run is reperformed, not certified on its explanation (tracker
+  PC-04a; CTO directive ZS-FIN-CTO-003 Q15).** Q15: "Require frozen-evidence reperformance before certifying any
+  EXCEPTION run from approved cutover. Explanation alone is not reperformance ... CertifyControlRun rejects EXCEPTION
+  ... Preserve older certificates, inventory deviations and risk-assess affected closes."
+  1. **Rule.** With `FINCLOSE_EXCEPTION_REPERFORM_FROM` (YYYY-MM-DD) set, certifying (not rejecting) an EXCEPTION run
+     recorded on or after it is refused, 409 `exception_requires_reperformance`, after the maker-checker refusals and
+     before the exception-resolution checks. Rejecting (FAILED) stays possible. A reperformance (PC-04) is a new run
+     and is certified on its own result. Runs recorded before the cut-over, and certifications already made, are not
+     touched. Unset (the default) is off: the cut-over is the owners' to approve, and an unreadable date stops the service.
+  2. **Reach.** Since PC-05 D3/PC-05a an ACC-06 run can be certified here only if its population is asserted, which only
+     an engine projection is, and that is certified in the engine (409 `engine_owns_control_lifecycle`). So today the
+     rule is defence in depth for the day ACC-06 runs are certified here, and it already decides what a certifier is
+     told for an explained EXCEPTION run: reperform it.
+  **Not built:** carrying timing items forward with evidence, expected clearing date and owner (Q15), which needs the
+  reperformance's evidence model (the engine's exception workflow owns it for AP/AR); the inventory of deviations and
+  risk assessment of affected closes (an operational step for Accounting).
+  **Deploy:** set `FINCLOSE_EXCEPTION_REPERFORM_FROM` at the approved cut-over. **Frontend:** certify on an EXCEPTION run
+  can answer 409 `exception_requires_reperformance`; offer reperform instead.
+  Tests: `internal/store/pc04a_exception_reperform_integration_test.go` (refused after the cut-over, not before, rejection
+  allowed, a matched run untouched, off when unset), `internal/config/config_reperform_test.go`. Mutation checks: 4 of
+  4 caught.

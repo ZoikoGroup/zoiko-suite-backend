@@ -118,7 +118,7 @@ func main() {
 	}
 
 	// ── 4. Store, Kafka producer, clients ─────────────────────────────────────
-	pgStore := store.New(pool, log, store.WithEventRegion(cfg.EventResidencyRegion))
+	pgStore := store.New(pool, log, store.WithEventRegion(cfg.EventResidencyRegion), store.WithExceptionReperformFrom(cfg.ExceptionReperformFrom))
 
 	// ── 4b. Transactional outbox relay (ZS-EVENT-001 §6) ─────────────────────
 	// Period lifecycle events are written to eventing_outbox in the same

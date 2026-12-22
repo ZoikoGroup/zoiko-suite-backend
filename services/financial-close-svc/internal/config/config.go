@@ -98,6 +98,11 @@ type Config struct {
 	// grant routes. Default false until the owners authorize D3.
 	ReperformGrants bool
 
+	// ExceptionReperformFrom is FINCLOSE_EXCEPTION_REPERFORM_FROM (YYYY-MM-DD; CTO directive ZS-FIN-CTO-003 Q15): from this
+	// date an ACC-06 EXCEPTION run is not certified, it is reperformed. Zero (unset) keeps today's rule until the
+	// approved cut-over is set; an unreadable value stops the service.
+	ExceptionReperformFrom time.Time
+
 	// AssetEventsTopic/InventoryEventsTopic/ProjectEventsTopic are the
 	// three Kafka topics this service's own ACC-18 lineage consumer
 	// subscribes to — asset-management-svc's, inventory-management-svc's
@@ -252,6 +257,15 @@ func Load() (*Config, error) {
 		cutoffDays = n
 	}
 
+	var reperformFrom time.Time
+	if raw := strings.TrimSpace(os.Getenv("FINCLOSE_EXCEPTION_REPERFORM_FROM")); raw != "" {
+		d, err := time.Parse(time.DateOnly, raw)
+		if err != nil {
+			return nil, fmt.Errorf("FINCLOSE_EXCEPTION_REPERFORM_FROM must be a date (YYYY-MM-DD), got %q", raw)
+		}
+		reperformFrom = d
+	}
+
 	return &Config{
 		Env:  env("ENV", "local"),
 		Port: envInt("PORT", 8104),
@@ -318,6 +332,7 @@ func Load() (*Config, error) {
 		BankReconGateModeInvalid:     bankReconModeInvalid,
 		BankReconCutoffDays:          cutoffDays,
 		ReperformGrants:              env("FINCLOSE_REPERFORM_GRANTS", "false") == "true",
+		ExceptionReperformFrom:       reperformFrom,
 		EventResidencyRegion:         env("EVENT_RESIDENCY_REGION", ""),
 		OTELExporterEndpoint:         env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318"),
 	}, nil

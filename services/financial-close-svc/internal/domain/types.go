@@ -1316,6 +1316,10 @@ var (
 	// ErrControlPopulationNotAsserted (tracker PC-05 D3): a totals-only run is a diagnostic; it cannot be certified.
 	ErrControlPopulationNotAsserted = errorString("this control run compared live totals with no asserted population (POPULATION_NOT_ASSERTED); it is a diagnostic and cannot be certified")
 
+	// ErrControlExceptionNotCertifiable (ZS-FIN-CTO-003 Q15, tracker PC-04a): from the approved cut-over an EXCEPTION
+	// run is reperformed from its frozen evidence, never certified on its explanation.
+	ErrControlExceptionNotCertifiable = errorString("an EXCEPTION control run is not certified: reperform it from its frozen evidence and certify the reperformance")
+
 	// ErrControlEngineOwnsLifecycle (tracker PC-05a, ZS-FIN-CTO-002 D2): an AP/AR run mirrors the ZS-CONTROL engine, which
 	// alone handles its exceptions, reperformance and certification.
 	ErrControlEngineOwnsLifecycle = errorString("this control run mirrors a financial-control-svc engine run; certify, reject or reperform it in the engine")
