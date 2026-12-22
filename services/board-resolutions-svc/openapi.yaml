@@ -53,7 +53,7 @@ info:
     resolution.vote_cast, resolution.consent_recorded, resolution.quorum_satisfied, resolution.conflict_declared,
     resolution.text_amended, resolution.passed, resolution.failed, resolution.minutes_approved, resolution.executed,
     resolution.superseded, resolution.archived, resolution.roster_synced, and (Q10) resolution.entitlement_snapshot_created,
-    resolution.proxy_recorded, resolution.proxy_verified, resolution.entitlement_conflict_declared, resolution.ballot_cast,
+    resolution.proxy_recorded, resolution.proxy_verified, resolution.proxy_revoked, resolution.entitlement_conflict_declared, resolution.ballot_cast,
     resolution.certified, resolution.voting_restarted, resolution.external_adoption_recorded,
     resolution.external_adoption_verified, voting_policy.created, voting_policy.approved, voting_policy.retired,
     identity_binding.recorded, identity_binding.verified, identity_binding.revoked. `resolution.executed` is authorization evidence only; the target action
@@ -1100,6 +1100,40 @@ paths:
         '409': {$ref: '#/components/responses/Conflict'}
         '422': {$ref: '#/components/responses/Unprocessable'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/resolutions/{id}/proxy-delegations/{delegationId}/revoke:
+    post:
+      tags: [voting-policy]
+      operationId: revokeProxyDelegation
+      summary: Revoke a proxy delegation from now on; ballots already cast under it are kept
+      description: >-
+        Prospective only. The revocation is effective from the server's time when it is recorded and is appended, never
+        an edit; a ballot cast before it is kept and counted as cast, and a vote cast at or after it with this
+        delegation is refused (proxy_not_authorized, "revoked"). A reason is required. A delegation is revoked once.
+      x-required-action: RESOLUTION_PROXY_REVOKE
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {name: delegationId, in: path, required: true, schema: {type: string}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RevokeProxyDelegationRequest'}
+      responses:
+        '200':
+          description: The delegation, now revoked
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProxyDelegation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /v1/resolutions/{id}/entitlement-conflicts:
     post:
       tags: [voting-policy]
@@ -1907,10 +1941,20 @@ components:
         instrument_evidence_ref: {type: string}
         valid_from: {type: string, format: date-time}
         valid_to: {type: [string, 'null'], format: date-time}
+    RevokeProxyDelegationRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: {type: string}
+        evidence_ref: {type: string}
     ProxyDelegation:
       type: object
       additionalProperties: true
       properties:
+        revoked_at: {type: [string, 'null'], format: date-time}
+        revoked_by: {type: [string, 'null']}
+        revocation_reason: {type: [string, 'null']}
         delegation_id: {type: string}
         resolution_id: {type: string}
         entitlement_id: {type: string}

@@ -24,6 +24,7 @@ type PolicyVotingStore interface {
 
 	RecordProxyDelegation(ctx context.Context, resolutionID, actorID string, req domain.RecordProxyDelegationRequest) (*domain.ProxyDelegation, error)
 	VerifyProxyDelegation(ctx context.Context, resolutionID, delegationID, actorID string) (*domain.ProxyDelegation, error)
+	RevokeProxyDelegation(ctx context.Context, resolutionID, delegationID, actorID string, req domain.RevokeProxyDelegationRequest) (*domain.ProxyDelegation, error)
 	ListProxyDelegations(ctx context.Context, resolutionID string) ([]domain.ProxyDelegation, error)
 	DeclareEntitlementConflict(ctx context.Context, resolutionID, actorID string, req domain.DeclareEntitlementConflictRequest) (*domain.EntitlementConflict, error)
 	ListEntitlementConflicts(ctx context.Context, resolutionID string) ([]domain.EntitlementConflict, error)
@@ -171,14 +172,19 @@ func loadProxiesTx(ctx context.Context, tx pgx.Tx, tenantID, resolutionID string
 	return out, rows.Err()
 }
 
+// The revocation is read with scalar subqueries, not a join, so the same select can be used with FOR UPDATE / FOR SHARE.
 const proxySelect = `SELECT delegation_id::text, resolution_id, entitlement_id::text, proxy_party_id, instruction,
-	instrument_evidence_ref, valid_from, valid_to, recorded_by, recorded_at, verified_by, verified_at
+	instrument_evidence_ref, valid_from, valid_to, recorded_by, recorded_at, verified_by, verified_at,
+	(SELECT x.revoked_at FROM board_resolution_proxy_revocations x WHERE x.delegation_id = board_resolution_proxy_delegations.delegation_id AND x.tenant_id = board_resolution_proxy_delegations.tenant_id),
+	(SELECT x.revoked_by FROM board_resolution_proxy_revocations x WHERE x.delegation_id = board_resolution_proxy_delegations.delegation_id AND x.tenant_id = board_resolution_proxy_delegations.tenant_id),
+	(SELECT x.reason FROM board_resolution_proxy_revocations x WHERE x.delegation_id = board_resolution_proxy_delegations.delegation_id AND x.tenant_id = board_resolution_proxy_delegations.tenant_id)
 	FROM board_resolution_proxy_delegations`
 
 func scanProxy(row pgx.Row) (*domain.ProxyDelegation, error) {
 	var p domain.ProxyDelegation
 	if err := row.Scan(&p.DelegationID, &p.ResolutionID, &p.EntitlementID, &p.ProxyPartyID, &p.Instruction,
-		&p.InstrumentEvidenceRef, &p.ValidFrom, &p.ValidTo, &p.RecordedBy, &p.RecordedAt, &p.VerifiedBy, &p.VerifiedAt); err != nil {
+		&p.InstrumentEvidenceRef, &p.ValidFrom, &p.ValidTo, &p.RecordedBy, &p.RecordedAt, &p.VerifiedBy, &p.VerifiedAt,
+		&p.RevokedAt, &p.RevokedBy, &p.RevocationReason); err != nil {
 		return nil, err
 	}
 	return &p, nil
@@ -697,6 +703,59 @@ func (s *PgStore) VerifyProxyDelegation(ctx context.Context, resolutionID, deleg
 	return p, nil
 }
 
+// RevokeProxyDelegation revokes a delegation from now on. The row is locked, so a vote and a revocation are serialized;
+// the revocation is appended (never an update), and a ballot already cast under the delegation is untouched.
+func (s *PgStore) RevokeProxyDelegation(ctx context.Context, resolutionID, delegationID, actorID string, req domain.RevokeProxyDelegationRequest) (*domain.ProxyDelegation, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	if _, err := uuid.Parse(delegationID); err != nil {
+		return nil, domain.ErrNotFound.WithDetail("proxy delegation")
+	}
+	tx, tenantID, err := s.tenantTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	r, err := scanResolution(ctx, tx, resolutionID, tenantID, false)
+	if err != nil {
+		return nil, err
+	}
+	if r.Status != domain.ResolutionStatusDraft && r.Status != domain.ResolutionStatusProposed && r.Status != domain.ResolutionStatusOpen {
+		return nil, domain.ErrInvalidState
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM board_resolution_proxy_delegations WHERE delegation_id=$1::uuid AND resolution_id=$2 AND tenant_id=$3 FOR UPDATE`,
+		delegationID, resolutionID, tenantID); err != nil {
+		return nil, mapPgError(err)
+	}
+	p, err := scanProxy(tx.QueryRow(ctx, proxySelect+` WHERE delegation_id=$1::uuid AND resolution_id=$2 AND tenant_id=$3`, delegationID, resolutionID, tenantID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrNotFound.WithDetail("proxy delegation")
+	}
+	if err != nil {
+		return nil, mapPgError(err)
+	}
+	if p.RevokedAt != nil {
+		return nil, domain.ErrInvalidState.WithDetail("the delegation is already revoked")
+	}
+	var ev *string
+	if e := strings.TrimSpace(req.EvidenceRef); e != "" {
+		ev = &e
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO board_resolution_proxy_revocations (revocation_id, tenant_id, delegation_id, resolution_id, revoked_by, reason, evidence_ref)
+		VALUES ($1::uuid,$2,$3::uuid,$4,$5,$6,$7)`, uuid.NewString(), tenantID, delegationID, resolutionID, actorID, strings.TrimSpace(req.Reason), ev); err != nil {
+		return nil, mapPgError(err)
+	}
+	p, err = scanProxy(tx.QueryRow(ctx, proxySelect+` WHERE delegation_id=$1::uuid AND resolution_id=$2 AND tenant_id=$3`, delegationID, resolutionID, tenantID))
+	if err != nil {
+		return nil, mapPgError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
 func (s *PgStore) ListProxyDelegations(ctx context.Context, resolutionID string) ([]domain.ProxyDelegation, error) {
 	tx, tenantID, err := s.tenantTx(ctx)
 	if err != nil {
@@ -1020,6 +1079,13 @@ func (s *PgStore) castBallotTx(ctx context.Context, id, actorID string, req doma
 		if _, perr := uuid.Parse(req.ProxyDelegationID); perr != nil {
 			return nil, domain.ErrProxyNotAuthorized.WithDetail("unknown proxy delegation")
 		}
+		// Take a share lock first, then read in a new statement: a revocation that is committing at this moment is
+		// either seen here or waits for this vote, so a ballot is never counted under a delegation revoked before it.
+		if _, lerr := tx.Exec(ctx, `SELECT 1 FROM board_resolution_proxy_delegations
+			WHERE delegation_id=$1::uuid AND resolution_id=$2 AND entitlement_id=$3::uuid AND tenant_id=$4 FOR SHARE`,
+			req.ProxyDelegationID, id, req.EntitlementID, tenantID); lerr != nil {
+			return nil, mapPgError(lerr)
+		}
 		d, err := scanProxy(tx.QueryRow(ctx, proxySelect+` WHERE delegation_id=$1::uuid AND resolution_id=$2 AND entitlement_id=$3::uuid AND tenant_id=$4`,
 			req.ProxyDelegationID, id, req.EntitlementID, tenantID))
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1321,6 +1387,43 @@ func (s *PgStore) CertifyVoting(ctx context.Context, id, certifierID string, req
 		}
 		if len(bad) > 0 {
 			return nil, nil, domain.ErrIdentityBindingUnverified.WithDetail("ballots rest on invalid bindings (controlled restart required): " + strings.Join(bad, ", "))
+		}
+	}
+
+	// Proxy ballots: the delegation must exist, be verified, and have been usable when the ballot was cast. A revocation
+	// recorded after the ballot does not touch it (prospective); a ballot whose delegation cannot be found or was not
+	// usable at its cast time blocks certification (Round 2 Q6(b): unknown or conflicting status blocks it).
+	var proxyBallots []domain.Ballot
+	for _, b := range f.ballots {
+		if b.ProxyDelegationID != nil {
+			proxyBallots = append(proxyBallots, b)
+		}
+	}
+	if len(proxyBallots) > 0 {
+		dels, err := loadProxiesTx(ctx, tx, tenantID, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		byDel := map[string]domain.ProxyDelegation{}
+		for _, d := range dels {
+			byDel[d.DelegationID] = d
+		}
+		var badProxy []string
+		for _, b := range proxyBallots {
+			d, ok := byDel[*b.ProxyDelegationID]
+			switch {
+			case !ok:
+				badProxy = append(badProxy, b.EntitlementID+":proxy_missing")
+			case d.EntitlementID != b.EntitlementID:
+				badProxy = append(badProxy, b.EntitlementID+":proxy_for_another_entitlement")
+			default:
+				if okv, why := d.ValidAt(b.CastAt); !okv {
+					badProxy = append(badProxy, b.EntitlementID+":proxy_"+why)
+				}
+			}
+		}
+		if len(badProxy) > 0 {
+			return nil, nil, domain.ErrProxyNotAuthorized.WithDetail("ballots rest on proxy delegations that were not usable when cast (certification blocked): " + strings.Join(badProxy, ", "))
 		}
 	}
 

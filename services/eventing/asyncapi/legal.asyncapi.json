@@ -321,6 +321,9 @@
         "proxy-recorded": {
           "$ref": "#/components/messages/corporate-resolution.proxy-recorded"
         },
+        "proxy-revoked": {
+          "$ref": "#/components/messages/corporate-resolution.proxy-revoked"
+        },
         "proxy-verified": {
           "$ref": "#/components/messages/corporate-resolution.proxy-verified"
         },
@@ -2112,6 +2115,18 @@
         "summary": "Corporate Resolution: proxy-recorded.",
         "title": "corporate-resolution proxy-recorded",
         "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.proxy-recorded",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-resolution.proxy-revoked": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-resolution.proxy-revoked",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Resolution: proxy-revoked.",
+        "title": "corporate-resolution proxy-revoked",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.proxy-revoked",
         "x-zoiko-origin": "extension"
       },
       "corporate-resolution.proxy-verified": {
@@ -4888,6 +4903,9 @@
         },
         {
           "$ref": "#/channels/corporate-resolution/messages/proxy-recorded"
+        },
+        {
+          "$ref": "#/channels/corporate-resolution/messages/proxy-revoked"
         },
         {
           "$ref": "#/channels/corporate-resolution/messages/proxy-verified"

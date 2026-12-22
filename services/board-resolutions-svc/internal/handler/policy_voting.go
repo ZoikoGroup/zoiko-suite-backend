@@ -15,6 +15,7 @@ import (
 const (
 	actionResolutionProxyRecord   = "RESOLUTION_PROXY_RECORD"
 	actionResolutionProxyVerify   = "RESOLUTION_PROXY_VERIFY"
+	actionResolutionProxyRevoke   = "RESOLUTION_PROXY_REVOKE"
 	actionResolutionRestartVoting = "RESOLUTION_RESTART_VOTING"
 	actionExternalAdoptionRecord  = "RESOLUTION_EXTERNAL_ADOPTION_RECORD"
 	actionExternalAdoptionVerify  = "RESOLUTION_EXTERNAL_ADOPTION_VERIFY"
@@ -28,6 +29,7 @@ func registerPolicyVotingRoutes(r chi.Router, h *Handler) {
 	r.Post("/{id}/proxy-delegations", h.RecordProxyDelegation)
 	r.Get("/{id}/proxy-delegations", h.ListProxyDelegations)
 	r.Post("/{id}/proxy-delegations/{delegationId}/verify", h.VerifyProxyDelegation)
+	r.Post("/{id}/proxy-delegations/{delegationId}/revoke", h.RevokeProxyDelegation)
 	r.Post("/{id}/entitlement-conflicts", h.DeclareEntitlementConflict)
 	r.Get("/{id}/entitlement-conflicts", h.ListEntitlementConflicts)
 	r.Get("/{id}/ballots", h.ListBallots)
@@ -140,6 +142,35 @@ func (h *Handler) VerifyProxyDelegation(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	h.publish(r.Context(), "resolution.proxy_verified", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), p)
+	writeJSON(w, http.StatusOK, p)
+}
+
+// RevokeProxyDelegation revokes a proxy delegation from now on (RESOLUTION_PROXY_REVOKE). A reason is required. A ballot
+// already cast under the delegation is kept; the delegation cannot be used for any later vote.
+//
+//	200 -> the delegation, now carrying revoked_at / revoked_by / revocation_reason
+//	422 -> reason missing
+//	404 -> no such delegation
+//	409 -> already revoked, or the resolution is no longer open to proxy changes
+func (h *Handler) RevokeProxyDelegation(w http.ResponseWriter, r *http.Request) {
+	id, principalID, tenantID, existing, ok := h.loadAndAuthorize(w, r, actionResolutionProxyRevoke)
+	if !ok {
+		return
+	}
+	var req domain.RevokeProxyDelegationRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if err := req.Validate(); err != nil {
+		h.writeStoreErr(w, "failed to revoke proxy delegation", err)
+		return
+	}
+	p, err := h.store.RevokeProxyDelegation(r.Context(), id, chi.URLParam(r, "delegationId"), principalID, req)
+	if err != nil {
+		h.writeStoreErr(w, "failed to revoke proxy delegation", err)
+		return
+	}
+	h.publish(r.Context(), "resolution.proxy_revoked", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), p)
 	writeJSON(w, http.StatusOK, p)
 }
 

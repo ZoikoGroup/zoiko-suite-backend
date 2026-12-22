@@ -686,18 +686,39 @@ type ProxyDelegation struct {
 	RecordedAt            time.Time  `json:"recorded_at"`
 	VerifiedBy            *string    `json:"verified_by,omitempty"`
 	VerifiedAt            *time.Time `json:"verified_at,omitempty"`
+	// RevokedAt is when the delegation stopped being usable (Round 2 Q6(b)). Revocation is prospective: a ballot cast
+	// before it is kept; one cast at or after it is refused.
+	RevokedAt        *time.Time `json:"revoked_at,omitempty"`
+	RevokedBy        *string    `json:"revoked_by,omitempty"`
+	RevocationReason *string    `json:"revocation_reason,omitempty"`
 }
 
 func (p *ProxyDelegation) ValidAt(t time.Time) (bool, string) {
 	switch {
 	case p.VerifiedBy == nil:
 		return false, "unverified"
+	case p.RevokedAt != nil && !t.Before(*p.RevokedAt):
+		return false, "revoked"
 	case t.Before(p.ValidFrom):
 		return false, "not_yet_valid"
 	case p.ValidTo != nil && !t.Before(*p.ValidTo):
 		return false, "expired"
 	}
 	return true, ""
+}
+
+// RevokeProxyDelegationRequest revokes a proxy delegation from now on. A reason is required; the evidence reference
+// (notice of revocation, instrument) is recorded as given and not checked here.
+type RevokeProxyDelegationRequest struct {
+	Reason      string `json:"reason"`
+	EvidenceRef string `json:"evidence_ref,omitempty"`
+}
+
+func (r *RevokeProxyDelegationRequest) Validate() error {
+	if strings.TrimSpace(r.Reason) == "" {
+		return ErrReasonRequired
+	}
+	return nil
 }
 
 type RecordProxyDelegationRequest struct {

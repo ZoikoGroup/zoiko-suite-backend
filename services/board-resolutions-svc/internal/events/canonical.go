@@ -40,6 +40,7 @@ var canonicalType = map[string]string{
 	"resolution.entitlement_snapshot_created":  "com.zoikosuite.legal.corporate-resolution.entitlement-snapshot-created",
 	"resolution.proxy_recorded":                "com.zoikosuite.legal.corporate-resolution.proxy-recorded",
 	"resolution.proxy_verified":                "com.zoikosuite.legal.corporate-resolution.proxy-verified",
+	"resolution.proxy_revoked":                 "com.zoikosuite.legal.corporate-resolution.proxy-revoked",
 	"resolution.entitlement_conflict_declared": "com.zoikosuite.legal.corporate-resolution.entitlement-conflict-declared",
 	"resolution.ballot_cast":                   "com.zoikosuite.legal.corporate-resolution.ballot-recorded",
 	"resolution.certified":                     "com.zoikosuite.legal.corporate-resolution.certified",
