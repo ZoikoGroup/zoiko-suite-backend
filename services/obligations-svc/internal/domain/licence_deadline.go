@@ -513,6 +513,7 @@ func EvaluateLicenceDeadline(in DeadlineInputs) *DeadlineOutcome {
 	}
 	for _, f := range []struct{ v, name, what string }{
 		{r.RuleID, "rule_id", "the rule id"}, {r.RuleVersion, "rule_version", "the rule version"}, {r.RuleHash, "rule_hash", "the rule content hash"},
+		{r.PackRef, "pack_ref", "the released rule pack"}, {r.PackVersion, "pack_version", "the released rule pack version"},
 		{r.Regime, "regime", "the regime"}, {r.Inclusion, "inclusion", "the inclusion convention"}, {r.MonthEnd, "month_end_behaviour", "the month-end behaviour"},
 		{r.CalendarDigest, "calendar_digest", "the pinned calendar's content digest"},
 		{r.Jurisdiction, "jurisdiction_code", "the jurisdiction"}, {r.AnchorKind, "anchor_kind", "which fact the clock counts from"},

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -215,27 +217,66 @@ func TestLicenceEvaluation_LegacyRowsReadAsUnverified(t *testing.T) {
 	}
 }
 
-// Migration 000022: a certified row no longer needs a released pack (a schema-v2 rule is not in any pack yet), but still needs
-// every other member of the certified resolution.
-func TestLicenceDeadline_CertifiedWithoutAPackIsRecorded(t *testing.T) {
+// CTO round 2, Q2: a certified row carries the released pack and its version. The database refuses one without, whatever else it
+// holds, and migration 000023 restores that rule on a database that applied the withdrawn 000022 text, without inventing a pack.
+const certifiedNoPackInsert = `INSERT INTO licence_deadline_evaluations (evaluation_id, tenant_id, legal_entity_id, permit_id, sequence, result, due_instant,
+	permit_version, permit_expiry_date, jurisdiction_code, applicability_decision_id, rule_id, rule_version, rule_hash, regime, anchor_date, anchor_source,
+	anchor_precision, direction, magnitude, unit, calendar_code, calendar_version, timezone, cutoff_time, effective_date, source_citation, approver,
+	base_date, calculation_receipt, receipt_hash, resolution_hash, content_hash, as_of, request, idempotency_key, request_hash, created_by)
+	VALUES (gen_random_uuid(), $1, $2, gen_random_uuid(), 1, 'CERTIFIED', now(), 1, '2027-03-31', 'GB', gen_random_uuid(), 'r', '1', 'h', 'GB-TRADE',
+	'2027-03-31', 'PERMIT_EXPIRY', 'DATE', 'BEFORE', 30, 'DAYS', 'gb-eng', 3, 'Europe/London', '17:00', '2025-01-01', 's.14', 'counsel',
+	'2027-03-01', '{}', 'h', 'h', 'h', now(), '{}', $3, 'h', 'x')`
+
+func TestLicenceDeadline_ACertifiedRowWithoutAPackIsRefusedAndMigration23RestoresTheRule(t *testing.T) {
 	pool := getTestPool(t)
 	defer pool.Close()
 	setupTestDB(t, pool)
-	s := store.New(pool, zap.NewNop())
-	in := dlInputs("2027-03-31", "2")
-	in.Resolution.PackRef, in.Resolution.PackVersion = "", ""
-	rec, created, err := s.RecordDeadlineEvaluation(context.Background(), testTenantID, dlParams(in, "k-nopack", 0))
-	if err != nil || !created || !rec.Certified || rec.DueInstant == nil {
-		t.Fatalf("%v %v %+v", err, created, rec)
+	ctx := context.Background()
+
+	// 1. A fresh database refuses it.
+	if _, err := pool.Exec(ctx, certifiedNoPackInsert, testTenantID, feedEntityID, "k-fresh"); err == nil {
+		t.Fatal("a certified row without a pack was accepted on a fresh database")
 	}
-	var packRef *string
-	if err := pool.QueryRow(context.Background(), `SELECT pack_ref FROM licence_deadline_evaluations WHERE evaluation_id=$1`, rec.EvaluationID).Scan(&packRef); err != nil || packRef != nil {
-		t.Fatalf("pack_ref must be NULL, never defaulted: %v %v", err, packRef)
+
+	// 2. Rehearse a database that applied the withdrawn text: the pack requirement is gone and such a row is accepted.
+	relax := `DO $$ DECLARE c TEXT; BEGIN
+		FOR c IN SELECT conname FROM pg_constraint WHERE conrelid = 'licence_deadline_evaluations'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%pack_ref IS NOT NULL%'
+		LOOP EXECUTE format('ALTER TABLE licence_deadline_evaluations DROP CONSTRAINT %I', c); END LOOP; END $$;
+		ALTER TABLE licence_deadline_evaluations ADD CONSTRAINT ck_licence_deadline_certified_complete CHECK (result <> 'CERTIFIED' OR (rule_id IS NOT NULL AND resolution_hash IS NOT NULL))`
+	if _, err := pool.Exec(ctx, relax); err != nil {
+		t.Fatalf("rehearsal setup: %v", err)
 	}
-	// the relaxed constraint still refuses a certified row missing anything else
-	if _, err := pool.Exec(context.Background(), `INSERT INTO licence_deadline_evaluations (evaluation_id, tenant_id, legal_entity_id, permit_id, sequence, result, due_instant, content_hash, as_of, request, idempotency_key, request_hash, created_by)
-		VALUES (gen_random_uuid(), $1, $2, 'bbbbbbbb-0000-0000-0000-0000000000b2', 1, 'CERTIFIED', now(), 'h', now(), '{}', 'raw', 'h', 'x')`, testTenantID, feedEntityID); err == nil ||
-		!strings.Contains(err.Error(), "ck_licence_deadline_certified_complete") {
-		t.Fatalf("an incomplete certified row must be refused by the certified-complete constraint: %v", err)
+	if _, err := pool.Exec(ctx, certifiedNoPackInsert, testTenantID, feedEntityID, "k-relaxed"); err != nil {
+		t.Fatalf("the rehearsal database should have accepted it: %v", err)
+	}
+
+	up, err := os.ReadFile(filepath.Join("..", "..", "deployments", "migrations", "000023_licence_deadline_pack_required.up.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 3. With such a row present the migration stops and says why: it never invents a pack or rewrites the row.
+	if _, err := pool.Exec(ctx, string(up)); err == nil || !strings.Contains(err.Error(), "000023 refused") {
+		t.Fatalf("the migration must refuse while a certified row without a pack exists: %v", err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM licence_deadline_evaluations WHERE result = 'CERTIFIED' AND pack_ref IS NULL`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("the offending row must be left exactly as it was: %d %v", n, err)
+	}
+
+	// 4. Once the offending row has been dealt with by a reviewed procedure (here: removed with the append-only trigger off, as a
+	// superuser would), the migration restores the rule, and running it again changes nothing.
+	for _, q := range []string{`ALTER TABLE licence_deadline_evaluations DISABLE TRIGGER licence_deadline_evaluations_append_only`,
+		`DELETE FROM licence_deadline_evaluations`, `ALTER TABLE licence_deadline_evaluations ENABLE TRIGGER licence_deadline_evaluations_append_only`} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := pool.Exec(ctx, string(up)); err != nil {
+			t.Fatalf("migration run %d: %v", i+1, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, certifiedNoPackInsert, testTenantID, feedEntityID, "k-restored"); err == nil || !strings.Contains(err.Error(), "ck_licence_deadline_certified_complete") {
+		t.Fatalf("after 000023 a certified row without a pack must be refused by the certified-complete constraint: %v", err)
 	}
 }

@@ -227,13 +227,38 @@ func TestJurisdictionCodeSyntax(t *testing.T) {
 	}
 }
 
-// A rule that is not in any released pack still certifies: jurisdiction-rules-svc cannot yet compile a schema-v2 rule into a
-// pack, so the pack is optional provenance (recorded when stated), never a defaulted or required value.
-func TestDeadline_PackIsOptionalProvenance(t *testing.T) {
-	in := dlFixture()
-	in.Resolution.PackRef, in.Resolution.PackVersion = "", ""
-	out := EvaluateLicenceDeadline(in)
-	if out.Result != DeadlineCertified || out.Receipt == nil || out.Receipt.PackRef != "" {
+// A rule the rule service states no released pack for is never certified (CTO round 2, Q2): the pack and its immutable version
+// are required, and nothing is defaulted or invented to fill them. The refusal names exactly what is missing and carries no clock.
+func TestDeadline_AMissingPackOrVersionIsNeverCertified(t *testing.T) {
+	for name, c := range map[string]struct {
+		pack, version string
+		missing       []string
+	}{
+		"no pack":         {"", "", []string{"pack_ref", "pack_version"}},
+		"no version":      {"gb-trade", "", []string{"pack_version"}},
+		"no pack ref":     {"", "1.4.0", []string{"pack_ref"}},
+	} {
+		in := dlFixture()
+		in.Resolution.PackRef, in.Resolution.PackVersion = c.pack, c.version
+		out := EvaluateLicenceDeadline(in)
+		if out.Result != DeadlineNotConfigured || out.Receipt != nil || out.DueInstant != nil {
+			t.Fatalf("%s: %s %+v", name, out.Result, out.Reasons)
+		}
+		got := map[string]bool{}
+		for _, g := range out.Reasons {
+			if g.Code == GapRuleFieldMissing {
+				got[g.Field] = true
+			}
+		}
+		for _, f := range c.missing {
+			if !got[f] {
+				t.Errorf("%s: the refusal does not name %s: %+v", name, f, out.Reasons)
+			}
+		}
+	}
+	// With the pack and its version stated, the same facts certify and the receipt names the pack.
+	out := EvaluateLicenceDeadline(dlFixture())
+	if out.Result != DeadlineCertified || out.Receipt == nil || out.Receipt.PackRef == "" || out.Receipt.PackVersion == "" {
 		t.Fatalf("%s %+v", out.Result, out.Reasons)
 	}
 }

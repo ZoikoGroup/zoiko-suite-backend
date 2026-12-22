@@ -1174,8 +1174,9 @@ paths:
         rule_resolution members one for one; a member the rule service did not state (it names them in missing_fields) is never defaulted:
         the result is NOT_CONFIGURED with a RULE_FIELD_MISSING reason per member. A legacy (schema v1) rule in force is NOT_CHECKED
         (RULE_SCHEMA_UNSUPPORTED). A rule counted in BUSINESS_DAY units, INCLUSIVE counting or ROLL_TO_FIRST_OF_NEXT_MONTH is
-        NOT_CONFIGURED (RULE_CONVENTION_UNSUPPORTED): this engine does not approximate it. The released pack is optional provenance (a
-        schema-v2 rule is not in a pack yet; migration 000022). The pinned calendar's content digest must equal the digest of the calendar
+        NOT_CONFIGURED (RULE_CONVENTION_UNSUPPORTED): this engine does not approximate it. A CERTIFIED result requires the released pack
+        and its immutable version: a rule the rule service does not state a pack for is NOT_CONFIGURED (RULE_FIELD_MISSING pack_ref,
+        pack_version), never certified (CTO round 2, Q2). A date an authority stated is not a certification. The pinned calendar's content digest must equal the digest of the calendar
         version read, else BLOCKED (CALENDAR_MISMATCH).
 
         Results: CERTIFIED (the only one with base_date, adjustments, due_instant, calculation_receipt, rule_hash); NOT_CONFIGURED (a
@@ -1995,7 +1996,7 @@ components:
             reason_codes: {type: array, items: {type: string}}
         rule_resolution:
           type: object
-          description: The certified rule resolution as received from POST /v1/obligation-rules:resolve (rule id/version/hash, pack if any, regime, anchor kind/precision, direction, magnitude, unit, business-day convention, calendar code/version, time zone, cutoff, effective date, citation, approver)
+          description: The certified rule resolution as received from POST /v1/obligation-rules:resolve (rule id/version/hash, pack and pack version, regime, anchor kind/precision, direction, magnitude, unit, business-day convention, calendar code/version, time zone, cutoff, effective date, citation, approver)
           additionalProperties: true
         resolution_hash: {type: string}
         rule_hash: {type: string}
