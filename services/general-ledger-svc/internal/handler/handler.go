@@ -130,6 +130,10 @@ type Store interface {
 	QueryPostSealEntries(ctx context.Context, tenantID string, q domain.PostSealEntriesQuery) (*domain.ControlPopulationPage, error)
 	QueryFXRateObservations(ctx context.Context, tenantID string, q domain.FXRateObservationsQuery) (*domain.ControlPopulationPage, error)
 	QueryMigrationBatchTieout(ctx context.Context, tenantID string, q domain.MigrationBatchTieoutQuery) (*domain.ControlPopulationPage, error)
+
+	// Linked corrections (tracker TR-05d1, ZS-FIN-CTO-003 Q8).
+	PostCorrectionJournal(ctx context.Context, tenantID string, header *domain.JournalHeader, link *domain.JournalCorrection, plan domain.CorrectionPlanner) (correctionJournalID string, created bool, err error)
+	JournalCorrections(ctx context.Context, tenantID, journalID string) (corrections []domain.JournalCorrection, residuals []domain.LineResidual, found bool, err error)
 }
 
 // Publisher is the event-publishing contract the handler depends on.
@@ -466,6 +470,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{journal_id}/correct", h.RequestCorrection)
 		r.Get("/{journal_id}/available-actions", h.GetAvailableActions)
 		r.Get("/{journal_id}/history", h.GetJournalHistory)
+		r.Get("/{journal_id}/corrections", h.GetJournalCorrections)
 	})
 	r.Route("/v1/recurring-journal-templates", func(r chi.Router) {
 		r.Post("/", h.CreateRecurringTemplate)
@@ -2681,6 +2686,10 @@ func (h *Handler) ReverseJournal(w http.ResponseWriter, r *http.Request) {
 				domain.ErrOnlyFinalizedReversible.Error())
 			return
 		}
+		if errors.Is(err, domain.ErrJournalHasCorrections) {
+			writeError(w, http.StatusConflict, "journal_has_corrections", err.Error())
+			return
+		}
 		if errors.Is(err, domain.ErrPeriodLocked) {
 			writeError(w, http.StatusPreconditionFailed, "period_locked", err.Error())
 			return
@@ -3412,6 +3421,21 @@ func (h *Handler) PostAccountingEvent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "no_lines", domain.ErrNoLines.Error())
 		return
 	}
+	if req.Correction != nil {
+		c := req.Correction
+		c.CorrectsJournalID, c.CorrectionReason, c.EvidenceRef = strings.TrimSpace(c.CorrectsJournalID), strings.TrimSpace(c.CorrectionReason), strings.TrimSpace(c.EvidenceRef)
+		if !domain.ValidCorrectionRequest(c) {
+			writeError(w, http.StatusBadRequest, "invalid_correction", domain.ErrCorrectionInvalid.Error())
+			return
+		}
+	} else {
+		for _, l := range req.Lines {
+			if l.CorrectsLineID != nil {
+				writeError(w, http.StatusBadRequest, "invalid_line", "corrects_line_id is accepted only with a correction")
+				return
+			}
+		}
+	}
 
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
@@ -3427,13 +3451,22 @@ func (h *Handler) PostAccountingEvent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Duplicate source event: return the PRIOR execution, never a second
-	// posting consequence for the same source fact.
+	// posting consequence for the same source fact. A correction (TR-05d1)
+	// is replayed only for the same request; a different one is a conflict.
 	if existing, err := h.store.GetPostingExecutionBySource(r.Context(), tenantID, req.SourceEventID); err == nil {
+		if sourceEventConflict(existing, req) {
+			writeError(w, http.StatusConflict, "source_event_conflict", domain.ErrSourceEventConflict.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, existing)
 		return
 	} else if !errors.Is(err, domain.ErrPostingExecutionNotFound) {
 		h.log.Error("PostAccountingEvent: failed to check for an existing execution", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
+		return
+	}
+	if req.Correction != nil {
+		h.postCorrection(w, r, tenantID, principalID, req)
 		return
 	}
 
@@ -3646,6 +3679,9 @@ func (h *Handler) replayFailedEvent(w http.ResponseWriter, r *http.Request, tena
 // id, or false after writing the response.
 func (h *Handler) postReplayedEvent(w http.ResponseWriter, r *http.Request, tenantID, principalID string, exec *domain.PostingExecution, req domain.PostAccountingEventRequest) (string, bool) {
 	ctx := r.Context()
+	if req.Correction != nil {
+		return h.replayCorrection(w, r, tenantID, principalID, exec, req)
+	}
 	resolvedLines, trace, err := h.resolvePostingLines(ctx, tenantID, req.Lines)
 	if err != nil {
 		h.failExecution(ctx, tenantID, exec.ExecutionID, err)
@@ -4077,6 +4113,10 @@ func (h *Handler) CreateReversalPosting(w http.ResponseWriter, r *http.Request) 
 		h.failExecution(r.Context(), tenantID, exec.ExecutionID, err)
 		if errors.Is(err, domain.ErrInvalidTransition) {
 			writeError(w, http.StatusUnprocessableEntity, "only_finalized_reversible", domain.ErrOnlyFinalizedReversible.Error())
+			return
+		}
+		if errors.Is(err, domain.ErrJournalHasCorrections) {
+			writeError(w, http.StatusConflict, "journal_has_corrections", err.Error())
 			return
 		}
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")

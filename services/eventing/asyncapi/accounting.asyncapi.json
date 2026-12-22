@@ -87,6 +87,14 @@
         }
       }
     },
+    "close-gate-mode": {
+      "address": "zoikosuite.accounting.close-gate-mode.v1",
+      "messages": {
+        "approved": {
+          "$ref": "#/components/messages/close-gate-mode.approved"
+        }
+      }
+    },
     "consolidation-adjustment": {
       "address": "zoikosuite.accounting.consolidation-adjustment.v1",
       "messages": {
@@ -752,6 +760,18 @@
         "title": "balance-snapshot signed",
         "x-zoiko-event-type": "com.zoikosuite.accounting.balance-snapshot.signed",
         "x-zoiko-origin": "spec"
+      },
+      "close-gate-mode.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.close-gate-mode.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Close gate mode: approved.",
+        "title": "close-gate-mode approved",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.close-gate-mode.approved",
+        "x-zoiko-origin": "extension"
       },
       "consolidation-adjustment.approved": {
         "contentType": "application/json",
@@ -2470,6 +2490,19 @@
         }
       ],
       "summary": "Publish balance-snapshot facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.close-gate-mode": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/close-gate-mode"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/close-gate-mode/messages/approved"
+        }
+      ],
+      "summary": "Publish close-gate-mode facts after the authoritative commit (transactional outbox)."
     },
     "publish.consolidation-adjustment": {
       "action": "send",

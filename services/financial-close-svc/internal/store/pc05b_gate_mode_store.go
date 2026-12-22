@@ -141,7 +141,7 @@ func lockPendingGateMode(ctx context.Context, tx pgx.Tx, modeID string) (*domain
 }
 
 // ApproveCloseGateMode applies a pending request: in one transaction, under the caller's Idempotency-Key, it becomes the
-// scope's approved version (principalID must not be its requester) and close-gate-mode.changed is published. Refused if
+// scope's approved version (principalID must not be its requester) and close-gate-mode.approved is published. Refused if
 // another version was approved since the request. On return *m holds the decided row.
 func (s *PgStore) ApproveCloseGateMode(ctx context.Context, modeID, principalID, note string, now time.Time,
 	m *domain.GateModeSetting, idempotencyKey, requestHash string) (replay bool, err error) {
@@ -190,7 +190,7 @@ func (s *PgStore) ApproveCloseGateMode(ctx context.Context, modeID, principalID,
 			if m.ChangeControlRef != nil {
 				data["change_control_ref"] = *m.ChangeControlRef
 			}
-			return s.enqueueFact(ctx, tx, "close-gate-mode", "changed", tenantOf(ctx), m.LegalEntityID, m.ModeID,
+			return s.enqueueFact(ctx, tx, "close-gate-mode", "approved", tenantOf(ctx), m.LegalEntityID, m.ModeID,
 				svcmiddleware.CorrelationIDFromContext(ctx), principalID, data)
 		}, load)
 }

@@ -51,6 +51,7 @@ channels:
           - $ref: '#/components/messages/JournalWithdrawn'
           - $ref: '#/components/messages/JournalPosted'
           - $ref: '#/components/messages/JournalReversed'
+          - $ref: '#/components/messages/JournalAdjusted'
           - $ref: '#/components/messages/AccountingEventAccepted'
           - $ref: '#/components/messages/AccountingEventRejected'
           - $ref: '#/components/messages/PostingExceptionRaised'
@@ -241,6 +242,37 @@ components:
                 properties:
                   journal_id: {type: string}
                   reversing_journal_id: {type: string}
+    JournalAdjusted:
+      name: JournalAdjusted
+      title: com.zoikosuite.accounting.journal.adjusted
+      summary: 'A linked correction of a posted journal was posted (tracker TR-05d1, SPEC_DEVIATIONS B34). The aggregate is the
+        ORIGINAL journal, which stays posted; the correcting journal raises its own journal.posted in the same transaction.
+        allocations say how much of each original line each correcting line reverses.'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              type: {const: com.zoikosuite.accounting.journal.adjusted}
+              data:
+                type: object
+                required: [journal_id, correction_journal_id, correction_type, correction_reason, evidence_ref, source_event_id, currency_code, allocations]
+                properties:
+                  journal_id: {type: string}
+                  correction_journal_id: {type: string}
+                  correction_type: {type: string, enum: [EXACT_REVERSAL, ADJUSTMENT]}
+                  correction_reason: {type: string}
+                  evidence_ref: {type: string}
+                  source_event_id: {type: string}
+                  currency_code: {type: string}
+                  allocations:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        original_line_id: {type: string}
+                        correction_line_id: {type: string}
+                        amount: {type: string}
     AccountingEventAccepted:
       name: AccountingEventAccepted
       title: com.zoikosuite.accounting.kernel.event.registered

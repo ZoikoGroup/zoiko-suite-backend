@@ -969,6 +969,10 @@ type PostingEventLineInput struct {
 	DebitAmount  Amount  `json:"debit_amount,omitempty"`
 	CreditAmount Amount  `json:"credit_amount,omitempty"`
 	Description  string  `json:"description,omitempty"`
+
+	// CorrectsLineID names the line of the journal being corrected that this line reverses (tracker TR-05d1; only with
+	// PostAccountingEventRequest.Correction). Without a MappingKey the line takes that line's account.
+	CorrectsLineID *string `json:"corrects_line_id,omitempty"`
 }
 
 // PostAccountingEventRequest is ACC-04's PostAccountingEvent command input
@@ -997,6 +1001,9 @@ type PostAccountingEventRequest struct {
 	// CreateJournalRequest — see those field docs for semantics.
 	OverrideSoftClose       bool   `json:"override_soft_close,omitempty"`
 	SoftCloseOverrideReason string `json:"soft_close_override_reason,omitempty"`
+
+	// Correction makes the event a linked correction of a posted journal (tracker TR-05d1, ZS-FIN-CTO-003 Q8).
+	Correction *PostingCorrection `json:"correction,omitempty"`
 }
 
 type PostApprovedJournalRequest struct {

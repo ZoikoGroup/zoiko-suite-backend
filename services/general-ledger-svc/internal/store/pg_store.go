@@ -152,6 +152,10 @@ func mapPgError(err error) error {
 	if pgErr.Code == "23505" && pgErr.ConstraintName == "idx_account_change_approvals_pending" {
 		return domain.ErrAccountChangeAlreadyPending
 	}
+	// Migration 000044: a journal with linked corrections is not reversed whole (tracker TR-05d1), whichever path tries.
+	if pgErr.Code == "P0001" && strings.Contains(pgErr.Message, "has linked corrections") {
+		return domain.ErrJournalHasCorrections
+	}
 	return err
 }
 
@@ -346,10 +350,10 @@ func insertJournal(ctx context.Context, tx pgx.Tx, tenantID string, h *domain.Jo
 			journal_number, accounting_book_id, source_accounting_event_id, posting_execution_id, journal_hash,
 			journal_purpose, correction_kind, reversal_reason, copy_of_journal_id, recurring_template_id,
 			withdrawn_at, withdrawn_by_principal_id, withdrawn_reason, reconciliation_case_id, evidence_bundle_id,
-			request_hash
+			request_hash, correction_of_journal_id
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
 		          $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
-		          $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44)
+		          $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45)
 		ON CONFLICT (tenant_id, correlation_id) WHERE correlation_id != '' DO NOTHING
 	`, h.JournalID, tenantID, h.LegalEntityID, h.FiscalPeriod, string(h.Status),
 		h.ReversalOfJournalID, h.Description, h.CreatedByPrincipalID,
@@ -362,7 +366,7 @@ func insertJournal(ctx context.Context, tx pgx.Tx, tenantID string, h *domain.Jo
 		h.JournalNumber, h.AccountingBookID, h.SourceAccountingEventID, h.PostingExecutionID, h.JournalHash,
 		h.JournalPurpose, h.CorrectionKind, h.ReversalReason, h.CopyOfJournalID, h.RecurringTemplateID,
 		h.WithdrawnAt, h.WithdrawnByPrincipalID, h.WithdrawnReason, h.ReconciliationCaseID, h.EvidenceBundleID,
-		h.RequestHash)
+		h.RequestHash, h.CorrectionOfJournalID)
 	if err != nil {
 		return nil, false, mapPgError(err)
 	}

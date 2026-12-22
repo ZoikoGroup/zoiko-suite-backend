@@ -25,7 +25,7 @@ import (
 	"zoiko.io/financial-close-svc/internal/store"
 )
 
-const pc05bChanged = "com.zoikosuite.accounting.close-gate-mode.changed"
+const pc05bApprovedEvent = "com.zoikosuite.accounting.close-gate-mode.approved"
 
 func pc05bMode(entity, book, gate, mode, ccr string, until *time.Time) *domain.GateModeSetting {
 	m := &domain.GateModeSetting{ModeID: uuid.NewString(), LegalEntityID: entity, BookID: book, Gate: gate, Mode: mode,
@@ -63,7 +63,7 @@ func pc05bSet(t *testing.T, ctx context.Context, s *store.PgStore, m *domain.Gat
 func pc05bEvents(t *testing.T, pool *pgxpool.Pool, tenantID, modeID string) []map[string]any {
 	t.Helper()
 	rows, err := pool.Query(context.Background(), `SELECT convert_from(payload, 'UTF8') FROM eventing_outbox
-		WHERE tenant_id = $1 AND aggregate_id = $2 AND event_type = $3`, tenantID, modeID, pc05bChanged)
+		WHERE tenant_id = $1 AND aggregate_id = $2 AND event_type = $3`, tenantID, modeID, pc05bApprovedEvent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,13 +125,13 @@ func TestPC05b_RequestApproveVersionsAndPublishes(t *testing.T) {
 	}
 	evs := pc05bEvents(t, pool, tenantID, m.ModeID)
 	if len(evs) != 1 {
-		t.Fatalf("%d changed events", len(evs))
+		t.Fatalf("%d approved events", len(evs))
 	}
 	data := evs[0]["data"].(map[string]any)
 	if data["mode"] != domain.GateModeObserve || data["previous_mode"] != "ENFORCE (no mode recorded)" || data["version"] != float64(1) ||
 		data["change_control_ref"] != "CHG-1" || data["approved_by_principal_id"] != "finance-controls-1" || data["book_id"] != "" ||
 		data["provisional_until"] == nil || evs[0]["legal_entity_id"] != entity || evs[0]["schema_version"] != "1.0.0" {
-		t.Fatalf("changed event: %v", evs[0])
+		t.Fatalf("approved event: %v", evs[0])
 	}
 
 	// v2 back to ENFORCE is a strengthening: no change control.

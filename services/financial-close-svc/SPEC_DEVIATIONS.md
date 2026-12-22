@@ -2230,7 +2230,7 @@ currency, and the platform has nothing to backfill it from.
      `close_gate_mode_pending`). Another principal approves (`/{mode_id}/approve`; 403 `self_approval_forbidden`) or
      anyone with approve permission rejects with a reason (`/{mode_id}/reject`). A weakening, including the first OFF or
      OBSERVE (no mode counts as ENFORCE), needs a `change_control_ref` (422 `change_control_required`). The approval
-     publishes `accounting.close-gate-mode.changed` 1.0.0. Rows are append-only. The database enforces the version
+     publishes `accounting.close-gate-mode.approved` 1.0.0. Rows are append-only. The database enforces the version
      sequence, the change-control rule, requester ≠ approver, the decision shape and the provisional rules for any writer.
      Actions `CLOSE_GATE_MODE_MANAGE` (STANDARD), `CLOSE_GATE_MODE_APPROVE` (HIGH), `CLOSE_GATE_MODE_VIEW` (STANDARD);
      no role template grants them (IAM's decision).

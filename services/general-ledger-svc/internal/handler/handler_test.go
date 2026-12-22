@@ -104,6 +104,11 @@ type stubStore struct {
 	// maker-checker gate (SPEC_DEVIATIONS A4/B16): a reparent or amendment
 	// touching a control account lands here instead of being applied.
 	accountChanges map[string]*domain.AccountChangeApproval
+
+	// corrections mirrors journal_corrections and their allocations (tracker TR-05d1); correctionErr fails the posting
+	// transaction, as a race or an outage would.
+	corrections   []domain.JournalCorrection
+	correctionErr error
 }
 
 // commandIdempotencyEntry is one claimed Idempotency-Key: the command that

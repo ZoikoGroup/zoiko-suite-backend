@@ -1590,3 +1590,70 @@ decisions a reviewer may want to reverse are B1–B19.
   Tests: `internal/handler/pc13_unregistered_accounts_test.go` (off, before, at and after the cut-over; one
   unregistered line among registered ones; registered codes unaffected; the eligibility answer), `internal/config/
   config_unregistered_test.go`. Mutation checks: 4 of 4 caught.
+
+- **B34. Linked corrections on the posting-event command (tracker TR-05d1; CTO directive ZS-FIN-CTO-003 Q8, with the
+  Q9 line semantics and the Q11 closed-period refusal; migration 000044).** Q8: "GL owner extends POST
+  /v1/postings/events with versioned corrects_journal_id, original line allocations, correction_type, correction_reason,
+  evidence_ref and immutable event identity. EXACT_REVERSAL only if every original line/dimension/currency is exactly
+  reversed and no previous correction; otherwise ADJUSTMENT ... locks residual by original line and currency, validates
+  cumulative principal under concurrency. Same event + same hash returns prior result; differing hash conflicts." The
+  command is the legacy one (A21 deprecates it); the directive extends it on purpose, so it is extended, not replaced.
+  1. **Request.** An optional `correction` object (`corrects_journal_id`, `correction_type` EXACT_REVERSAL or
+     ADJUSTMENT, `correction_reason`, `evidence_ref`, all required when present: 400 `invalid_correction`) and, per line,
+     `corrects_line_id`, the original line the line reverses (400 `invalid_line` without a correction). A line that
+     reverses an original line takes that line's account (Q9: never re-resolved from today's mappings) unless it names a
+     `mapping_key`, which books that part elsewhere (the directive's withheld fee: `TREASURY_TRANSFER_RETURN_FEE`); it is
+     allocated to the original line either way. A line with neither is refused; a line with only a mapping key reverses
+     nothing and is allowed in an ADJUSTMENT only.
+  2. **Checks, all before anything is recorded** (so a refused correction leaves no failed execution to block the
+     close), then again inside the posting transaction with the original locked `FOR UPDATE`: the original exists for
+     the tenant (404), is FINALIZED (409 `correction_original_not_posted`: pending, and REVERSED, journals are not
+     corrected), same legal entity and currency (422 `correction_scope_mismatch`), not dated before it (422
+     `correction_date_before_original`), each line one positive amount on the side opposite its original line, the
+     journal balances, at least one line is allocated (422 `invalid_correction_line`), and the cumulative allocation of
+     each original line stays within the line (409 `correction_exceeds_residual`). The type is derived and must match
+     what was sent: exact = first correction, every line reversed in full, to its own account, no other lines (422
+     `correction_not_exact_reversal` / `correction_is_exact_reversal`). Account restrictions and the close gate (soft
+     close override, hard close refused) apply exactly as to an ordinary event; a period sealed in the ledger is refused
+     by the seal fence inside the transaction (Q11: "Closed period refuses automated posting"; routing to the
+     Controller is the caller's, TR-05d3).
+  3. **Posting.** One transaction: the correcting journal is written FINALIZED (type REVERSAL for an exact reversal,
+     ADJUSTMENT otherwise; `correction_of_journal_id` the original; book and reporting basis inherited from the
+     original; dimensions and counterparty copied from each reversed line, and tax and provenance fields too when it
+     stays on the same account), with its `journal_corrections` link and one `journal_correction_allocations` row per
+     allocated line, the period fence, the ledger entries and the seal; `journal.posted` for the correcting journal and
+     `journal.adjusted` (ZS-EVENT-001 §19's own name) for the original, carrying the allocations. The original is
+     never changed and stays FINALIZED. `correction_kind` is left empty: it says why a journal was corrected
+     (ERROR_CORRECTION, ...), which the event does not say.
+  4. **Idempotency.** The `source_event_id` is the identity. Repeated with the same request (compared in full, as
+     recorded) it answers the prior execution; with anything different, 409 `source_event_conflict`. Ordinary events
+     keep their behaviour (the prior result, whatever the repeat says). A transaction that fails after the execution
+     is recorded is replayed by `POST /v1/postings/{execution_id}/reprocess`, which checks again against the journal
+     as it then is.
+  5. **The database enforces it** (as the application role, FORCE RLS on both tables): an allocation must join a line
+     of the correcting journal to a line of the original, on the opposite side, for that line's whole amount, in the
+     original's currency, within what remains of the original line (the original header is locked while it is
+     checked, so concurrent corrections serialise); an EXACT_REVERSAL link must be the first (and only) one; links and
+     allocations are append-only; and a journal with links cannot be set REVERSED (the whole-journal reversal answers
+     409 `journal_has_corrections`). The down migration refuses once a correction is recorded.
+  6. `GET /v1/journals/{journal_id}/corrections` (GL_POSTING_VIEW) lists the links with their allocations and, per
+     original line, its amount, what is corrected and what remains, all read from one snapshot.
+  **Found and fixed here:** `insertJournal` never wrote `correction_of_journal_id`, so the DRAFT journal from
+  `RequestCorrection` lost its link to the journal it corrects once stored; it is now written for both paths.
+  **Not here (tracker TR-05d2/TR-05d3/TR-05d4):** the paired intercompany correction (Q10); treasury turning a verified
+  return (TR-05e) into this event, with `treasury-return:<return_id>` as the source identity, gross/fee/net from the
+  evidence (Q9: never inferred), CORRECTION_PENDING when a mapping is missing, and Controller routing for a closed
+  period (Q11); and the treasury workload identity (Q12: treasury still forwards the human principal). "Versioned":
+  the fields are optional additions to the existing request and response, so no new contract version is cut; a breaking
+  change would need one. Interim and reversible: the exact-reversal rule, the 409/422 split, inheriting the
+  original's book.
+  **Deploy:** migration 000044. **Frontend:** a posted journal can show its corrections and residuals from the new GET;
+  the reverse action can answer 409 `journal_has_corrections`.
+  Tests: `internal/domain/tr05d_correction_test.go`, `internal/handler/tr05d_correction_test.go`,
+  `internal/store/tr05d_correction_integration_test.go` (the directive's 390 + 10 / 400 example end to end, residuals,
+  replay and conflict, over-correction, exact reversal, every refusal writing nothing, closed and sealed periods, ten
+  concurrent corrections consuming exactly the residual, every database guard and row security as the application role,
+  the event payloads against their schemas, the down migration, and the store called directly: replay by source, the
+  planner given earlier corrections, the database backstop reported as the refusal). Mutation checks: 39 of 40 caught
+  (1 equivalent: a correction after an earlier one can never be a full reversal, so ignoring "no prior correction"
+  changes nothing); the snapshot-read mutant is caught by the ten-way race test over repeated runs.
