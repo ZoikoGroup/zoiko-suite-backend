@@ -67,6 +67,7 @@ func RegisterExecutionPolicyRoutes(r chi.Router, h *Handler) {
 	r.Get("/v1/execution-policies/{policy_id}", h.GetExecutionPolicy)
 	r.Post("/v1/execution-policies/{policy_id}/approve", withMandatoryExpectedVersion(h.ApproveExecutionPolicy))
 	r.Post("/v1/execution-policies/{policy_id}/retire", withMandatoryExpectedVersion(h.RetireExecutionPolicy))
+	registerAuthorityProfileRoutes(r, h)
 }
 
 // writeExecutionErr answers a *domain.ExecutionError, a policy/evidence lookup miss, and reports whether it did.
@@ -361,6 +362,14 @@ func (h *Handler) SubmitExecutionEvidence(w http.ResponseWriter, r *http.Request
 	if h.authorityRefusal(w, r, c, res.Policy, v.SignatoryPrincipalID) {
 		return
 	}
+	// Q7: authority sufficiency against the signing authority profile (amount, currency, capacity, joint signatures,
+	// authority expiry, board resolution). Stored with the submission and re-evaluated at review.
+	ao := h.evaluateExecutionAuthority(r.Context(), c, v.Signatories, v.BoardResolutionRef, v.ExecutedOn)
+	if ao.refused() {
+		writeAuthorityRefusal(w, ao)
+		return
+	}
+	v.AuthorityEvaluation = ao.Eval
 	// Each artefact reference is checked against document-vault-svc where it is configured; a mismatch is refused, an
 	// unanswered check leaves it NOT_CHECKED (never VERIFIED).
 	var checks []*domain.ReferenceCheck
@@ -451,6 +460,17 @@ func (h *Handler) ReviewExecutionEvidence(w http.ResponseWriter, r *http.Request
 			if h.authorityRefusal(w, r, c, pol, sub.SignatoryPrincipalID) {
 				return
 			}
+		}
+		// Q7: authority is re-evaluated at acceptance (profile, expiry and value as they stand now). A profile that
+		// applied at submission and no longer does is not silently skipped.
+		ao := h.evaluateExecutionAuthority(r.Context(), c, sub.Signatories, sub.BoardResolutionRef, sub.ExecutionDateStated)
+		if !ao.refused() && sub.AuthorityEvaluation != nil && sub.AuthorityEvaluation.ProfileID != "" && ao.Eval != nil && ao.Eval.Status == domain.AuthorityNoProfile {
+			ao = authorityOutcome{Eval: ao.Eval, Status: http.StatusConflict, Code: codeAuthorityChanged,
+				Message: "the signing authority profile this evidence was evaluated under no longer applies; resubmit the evidence"}
+		}
+		if ao.refused() {
+			writeAuthorityRefusal(w, ao)
+			return
 		}
 	}
 	out, updated, err := h.exec.ReviewExecutionEvidence(r.Context(), id, subID, req.Decision, req.Note, auditOf(r, principalID))

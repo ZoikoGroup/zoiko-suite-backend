@@ -50,6 +50,7 @@ type fakeExec struct {
 	reviewErr     error
 	lastVersion   int64
 	lastVersionOK bool
+	lastSubmitted *domain.ValidatedSubmission
 }
 
 func newFakeExec(ps ...domain.ExecutionPolicy) *fakeExec { return &fakeExec{policies: ps} }
@@ -87,6 +88,7 @@ func (f *fakeExec) GetExecutionPolicy(_ context.Context, id string) (*domain.Exe
 }
 func (f *fakeExec) SubmitExecutionEvidence(ctx context.Context, id string, v *domain.ValidatedSubmission, a store.Audit) (*domain.ExecutionSubmission, *domain.Contract, error) {
 	f.submitCalls++
+	f.lastSubmitted = v
 	f.lastVersion, f.lastVersionOK = store.ExpectedVersion(ctx)
 	if f.submitErr != nil {
 		return nil, nil, f.submitErr
@@ -493,6 +495,29 @@ func TestExecutionRoutesMatchOpenAPI(t *testing.T) {
 		"POST /v1/execution-policies/{policy_id}/approve",
 		"POST /v1/execution-policies/{policy_id}/retire",
 	} {
+		if !routes[op] {
+			t.Errorf("%s is not registered", op)
+		}
+		if !ops[op] {
+			t.Errorf("%s is not in openapi.yaml", op)
+		}
+	}
+	// Q7 routes exist only when the authority store is wired; they are checked against the same document.
+	for _, op := range []string{
+		"GET /v1/signing-authority-profiles",
+		"POST /v1/signing-authority-profiles",
+		"GET /v1/signing-authority-profiles/{profile_id}",
+		"POST /v1/signing-authority-profiles/{profile_id}/approve",
+		"POST /v1/signing-authority-profiles/{profile_id}/retire",
+	} {
+		if !ops[op] {
+			t.Errorf("%s is not in openapi.yaml", op)
+		}
+		if !authorityRoutes(t)[op] {
+			t.Errorf("%s is not registered", op)
+		}
+	}
+	for _, op := range []string{} {
 		if !routes[op] {
 			t.Errorf("%s is not registered", op)
 		}

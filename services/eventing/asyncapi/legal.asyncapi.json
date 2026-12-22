@@ -204,6 +204,20 @@
         }
       }
     },
+    "contract-signing-authority-profile": {
+      "address": "zoikosuite.legal.contract-signing-authority-profile.v1",
+      "messages": {
+        "approved": {
+          "$ref": "#/components/messages/contract-signing-authority-profile.approved"
+        },
+        "drafted": {
+          "$ref": "#/components/messages/contract-signing-authority-profile.drafted"
+        },
+        "retired": {
+          "$ref": "#/components/messages/contract-signing-authority-profile.retired"
+        }
+      }
+    },
     "contract-variation": {
       "address": "zoikosuite.legal.contract-variation.v1",
       "messages": {
@@ -1479,6 +1493,42 @@
         "summary": "Contract Execution Policy: retired.",
         "title": "contract-execution-policy retired",
         "x-zoiko-event-type": "com.zoikosuite.legal.contract-execution-policy.retired",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-signing-authority-profile.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-signing-authority-profile.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Signing Authority Profile: approved.",
+        "title": "contract-signing-authority-profile approved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-signing-authority-profile.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-signing-authority-profile.drafted": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-signing-authority-profile.drafted",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Signing Authority Profile: drafted.",
+        "title": "contract-signing-authority-profile drafted",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-signing-authority-profile.drafted",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-signing-authority-profile.retired": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-signing-authority-profile.retired",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Signing Authority Profile: retired.",
+        "title": "contract-signing-authority-profile retired",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-signing-authority-profile.retired",
         "x-zoiko-origin": "extension"
       },
       "contract-variation.applied": {
@@ -4767,6 +4817,25 @@
         }
       ],
       "summary": "Publish contract-execution-policy facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.contract-signing-authority-profile": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/contract-signing-authority-profile"
+      },
+      "description": "Producer(s): Contract Lifecycle Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/contract-signing-authority-profile/messages/approved"
+        },
+        {
+          "$ref": "#/channels/contract-signing-authority-profile/messages/drafted"
+        },
+        {
+          "$ref": "#/channels/contract-signing-authority-profile/messages/retired"
+        }
+      ],
+      "summary": "Publish contract-signing-authority-profile facts after the authoritative commit (transactional outbox)."
     },
     "publish.contract-variation": {
       "action": "send",

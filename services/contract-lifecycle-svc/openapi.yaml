@@ -2747,6 +2747,100 @@ paths:
         '422': {$ref: '#/components/responses/Unprocessable'}
         '428': {$ref: '#/components/responses/ExpectedVersionRequired'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/signing-authority-profiles:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    get:
+      tags: [contract-execution]
+      operationId: listSigningAuthorityProfiles
+      summary: Signing authority profiles (all versions)
+      x-required-action: none
+      parameters:
+        - {name: status, in: query, schema: {type: string, enum: [DRAFT, APPROVED, RETIRED]}}
+        - {name: contract_type, in: query, schema: {$ref: '#/components/schemas/ContractType'}}
+        - {name: profile_legal_entity_id, in: query, schema: {type: string}}
+        - {name: profile_key, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: The profiles
+          content: {application/json: {schema: {type: object, properties: {profiles: {type: array, items: {$ref: '#/components/schemas/SigningAuthorityProfile'}}, total: {type: integer}}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+    post:
+      tags: [contract-execution]
+      operationId: createSigningAuthorityProfile
+      summary: Draft a signing authority profile (or the next profile_version of a profile_key). Content is supplied by Legal; this service ships none
+      description: |
+        Round 2 directive Q7. A profile is exact: legal entity x contract type x currency. Every limit is an integer in the
+        currency's minor unit and must be stated (`single_signer_limit_minor`, `minor_unit_exponent`): there is no
+        implicit unlimited authority. An optional joint rule (`joint_signer_limit_minor` with `joint_min_signatories`)
+        and `board_resolution_required_above_minor` may be added. Content is immutable once drafted.
+      x-required-action: SIGNING_AUTHORITY_PROFILE_AUTHOR
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/PolicyLegalEntityQuery'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CreateSigningAuthorityProfileRequest'}}}
+      responses:
+        '201': {description: Drafted, content: {application/json: {schema: {$ref: '#/components/schemas/SigningAuthorityProfile'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/signing-authority-profiles/{profile_id}:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {name: profile_id, in: path, required: true, schema: {type: string}}]
+    get:
+      tags: [contract-execution]
+      operationId: getSigningAuthorityProfile
+      summary: One signing authority profile version
+      x-required-action: none
+      responses:
+        '200': {description: The profile, content: {application/json: {schema: {$ref: '#/components/schemas/SigningAuthorityProfile'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/signing-authority-profiles/{profile_id}/approve:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {name: profile_id, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [contract-execution]
+      operationId: approveSigningAuthorityProfile
+      summary: Approve a DRAFT signing authority profile (maker-checker); supersedes the APPROVED profile for the same entity x type x currency
+      description: The approver must be a different subject than the author (403 `authority_profile_self_approval`). `expected_version` is ALWAYS required.
+      x-required-action: SIGNING_AUTHORITY_PROFILE_APPROVE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/PolicyLegalEntityQuery'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, properties: {note: {type: string}, approved_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
+      responses:
+        '200': {description: Approved, content: {application/json: {schema: {$ref: '#/components/schemas/SigningAuthorityProfile'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '428': {$ref: '#/components/responses/ExpectedVersionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/signing-authority-profiles/{profile_id}/retire:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {name: profile_id, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [contract-execution]
+      operationId: retireSigningAuthorityProfile
+      summary: Retire a signing authority profile; evidence already evaluated under it is refused at acceptance (409 `authority_profile_changed`)
+      description: '`reason` is required. `expected_version` is ALWAYS required.'
+      x-required-action: SIGNING_AUTHORITY_PROFILE_RETIRE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/PolicyLegalEntityQuery'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [reason], properties: {reason: {type: string}, retired_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
+      responses:
+        '200': {description: Retired, content: {application/json: {schema: {$ref: '#/components/schemas/SigningAuthorityProfile'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '428': {$ref: '#/components/responses/ExpectedVersionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /v1/ip-review-policies:
     parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
     post:
@@ -4167,6 +4261,44 @@ components:
         access_until: {type: string, format: date}
         reason: {type: string}
     MatterAccess: {type: object, additionalProperties: true, properties: {access_id: {type: string}, matter_id: {type: string}, principal_id: {type: string}, role: {type: string, enum: [VIEW, EDIT]}, access_from: {type: string}, access_until: {type: string}, revoked_at: {type: [string, 'null']}}}
+    SigningAuthorityProfile:
+      type: object
+      description: Round 2 Q7. Amounts are integers in the currency's minor unit. Content comes from Legal; this service ships none.
+      additionalProperties: true
+      properties:
+        profile_id: {type: string}
+        profile_key: {type: string}
+        profile_version: {type: integer}
+        contract_type: {$ref: '#/components/schemas/ContractType'}
+        legal_entity_id: {type: string}
+        currency: {type: string}
+        minor_unit_exponent: {type: integer}
+        allowed_capacities: {type: array, items: {type: string}}
+        single_signer_limit_minor: {type: integer, format: int64}
+        joint_signer_limit_minor: {type: integer, format: int64}
+        joint_min_signatories: {type: integer}
+        board_resolution_required_above_minor: {type: integer, format: int64}
+        status: {type: string, enum: [DRAFT, APPROVED, RETIRED]}
+        row_version: {type: integer, format: int64}
+    CreateSigningAuthorityProfileRequest:
+      type: object
+      required: [profile_key, contract_type, legal_entity_id, currency, minor_unit_exponent, allowed_capacities, single_signer_limit_minor, legal_source_ref, effective_from]
+      properties:
+        profile_key: {type: string}
+        contract_type: {$ref: '#/components/schemas/ContractType'}
+        legal_entity_id: {type: string}
+        currency: {type: string}
+        minor_unit_exponent: {type: integer, minimum: 0, maximum: 4}
+        allowed_capacities: {type: array, items: {type: string}}
+        single_signer_limit_minor: {type: integer, format: int64, minimum: 0}
+        joint_signer_limit_minor: {type: integer, format: int64}
+        joint_min_signatories: {type: integer, minimum: 2, maximum: 10}
+        board_resolution_required_above_minor: {type: integer, format: int64, minimum: 0}
+        legal_source_ref: {type: string}
+        effective_from: {type: string, format: date}
+        effective_to: {type: string, format: date}
+        authored_by: {type: string}
+
     ExecutionPolicy:
       type: object
       description: One version of an execution policy. Supplied by Legal/counsel; this service ships none.

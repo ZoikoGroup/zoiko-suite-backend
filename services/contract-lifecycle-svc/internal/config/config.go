@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
 )
@@ -69,6 +70,9 @@ type Config struct {
 	// protected mutations of existing aggregates: a missing one is refused with 428 expected_version_required. OFF by
 	// default so existing clients keep working until they send it; a stale version is 409 version_conflict either way.
 	RequireExpectedVersion bool
+	// RequireAuthorityProfile (REQUIRE_AUTHORITY_PROFILE) refuses execution of a contract that no APPROVED signing
+	// authority profile covers. Off by default: such contracts are then evaluated as NO_PROFILE, never as sufficient.
+	RequireAuthorityProfile bool
 	RequireCompletedSignature bool
 
 	// EvidenceManifestURL is evidence-manifest-svc (EVIDENCE_MANIFEST_URL). Unset means the evidence_manifest gate
@@ -121,6 +125,10 @@ func Load() (*Config, error) {
 	); err != nil {
 		return nil, err
 	}
+	requireAuthority, err := parseRequireAuthorityProfile(os.Getenv("REQUIRE_AUTHORITY_PROFILE"))
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
 		Tier:                 tier,
 		EventResidencyRegion: region,
@@ -151,12 +159,24 @@ func Load() (*Config, error) {
 		RequireApprovedVariation:  getEnvOrDefault("CONTRACT_REQUIRE_APPROVED_VARIATION", "false") == "true",
 		RequireCompletedSignature: getEnvOrDefault("CONTRACT_REQUIRE_COMPLETED_SIGNATURE", "false") == "true",
 		RequireExpectedVersion:    getEnvOrDefault("REQUIRE_EXPECTED_VERSION", "false") == "true",
+		RequireAuthorityProfile:   requireAuthority,
 
 		EvidenceManifestURL:             os.Getenv("EVIDENCE_MANIFEST_URL"),
 		RequireContractEvidenceManifest: getEnvOrDefault("CONTRACT_REQUIRE_EVIDENCE_MANIFEST", "false") == "true",
 		RequireMatterEvidenceManifest:   getEnvOrDefault("MATTER_REQUIRE_EVIDENCE_MANIFEST", "false") == "true",
 		DocumentVaultURL:                os.Getenv("DOCUMENT_VAULT_URL"),
 	}, nil
+}
+
+// parseRequireAuthorityProfile reads REQUIRE_AUTHORITY_PROFILE: unset or blank is false; only "true" or "false" are accepted.
+func parseRequireAuthorityProfile(raw string) (bool, error) {
+	switch strings.TrimSpace(raw) {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, fmt.Errorf("REQUIRE_AUTHORITY_PROFILE must be \"true\" or \"false\", got %q", raw)
 }
 
 func (c *Config) DSN() string {

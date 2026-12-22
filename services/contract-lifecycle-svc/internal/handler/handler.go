@@ -86,6 +86,9 @@ type Handler struct {
 	jprofiles store.JurisdictionProfileStore
 	// exec serves execution policies and external execution evidence (Q11); nil leaves the gate NOT_CONFIGURED (blocking).
 	exec store.ExecutionStore
+	// Q7: signing authority profiles and whether a contract with no covering profile may be executed.
+	authority               store.AuthorityStore
+	requireAuthorityProfile bool
 }
 
 // New creates a new Handler. Events are not published from here: each store

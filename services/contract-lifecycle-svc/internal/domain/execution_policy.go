@@ -320,6 +320,11 @@ type Signatory struct {
 	Party string `json:"party"`
 	// PrincipalID is the platform principal, when the signatory is one.
 	PrincipalID string `json:"principal_id,omitempty"`
+	// AuthorityValidTo (YYYY-MM-DD) is the last day the authority of this signatory is stated to run; it is compared
+	// with the execution date. Stated by the submitter, not verified (no delegation source is connected).
+	AuthorityValidTo string `json:"authority_valid_to,omitempty"`
+	// AuthorityRef points at the evidence of that authority (power of attorney, resolution, signing mandate).
+	AuthorityRef string `json:"authority_ref,omitempty"`
 }
 
 // SubmitExecutionEvidenceRequest carries external execution evidence. Nothing in it is verified by this service
@@ -334,6 +339,8 @@ type SubmitExecutionEvidenceRequest struct {
 	// SignatoryPrincipalID is the platform principal who signed for the entity (required when the policy's authority
 	// requirement is PLATFORM_SIGNER_AUTHORITY).
 	SignatoryPrincipalID string `json:"signatory_principal_id,omitempty"`
+	// BoardResolutionRef is the board resolution the submitter states authorised the signing; STATED_NOT_VERIFIED.
+	BoardResolutionRef string `json:"board_resolution_ref,omitempty"`
 	// ExecutionDate is the date the evidence states the instrument was executed (YYYY-MM-DD). It is evidence, not the
 	// time this service recorded anything and not the effective date.
 	ExecutionDate                string   `json:"execution_date"`
@@ -356,10 +363,13 @@ type ValidatedSubmission struct {
 	DocumentHash         string
 	Signatories          []Signatory
 	SignatoryPrincipalID string
-	ExecutedOn           string
-	Formalities          []Formality
-	AlternativeEvidence  []string
-	Note                 string
+	BoardResolutionRef   string
+	// AuthorityEvaluation is set by the handler before the store writes the submission.
+	AuthorityEvaluation *AuthorityEvaluation
+	ExecutedOn          string
+	Formalities         []Formality
+	AlternativeEvidence []string
+	Note                string
 }
 
 // Validate checks the shape of the submission. today is YYYY-MM-DD; a stated execution date later than it is refused.
@@ -394,6 +404,10 @@ func (r *SubmitExecutionEvidenceRequest) Validate(today string) (*ValidatedSubmi
 	sigs := make([]Signatory, 0, len(r.Signatories))
 	for _, s := range r.Signatories {
 		s.Name, s.Capacity, s.Party, s.PrincipalID = strings.TrimSpace(s.Name), strings.TrimSpace(s.Capacity), strings.ToUpper(strings.TrimSpace(s.Party)), strings.TrimSpace(s.PrincipalID)
+		s.AuthorityValidTo, s.AuthorityRef = strings.TrimSpace(s.AuthorityValidTo), strings.TrimSpace(s.AuthorityRef)
+		if s.AuthorityValidTo != "" && !isDate(s.AuthorityValidTo) {
+			return nil, bad("authority_valid_to must be YYYY-MM-DD")
+		}
 		if s.Name == "" || s.Capacity == "" {
 			return nil, bad("every signatory needs a name and the capacity the evidence states")
 		}
@@ -421,7 +435,7 @@ func (r *SubmitExecutionEvidenceRequest) Validate(today string) (*ValidatedSubmi
 		return nil, bad("note must be at most 2000 characters")
 	}
 	return &ValidatedSubmission{Form: r.ExecutionForm, Artefacts: arts, DocumentHash: hash, Signatories: sigs,
-		SignatoryPrincipalID: strings.TrimSpace(r.SignatoryPrincipalID), ExecutedOn: r.ExecutionDate,
+		SignatoryPrincipalID: strings.TrimSpace(r.SignatoryPrincipalID), BoardResolutionRef: strings.TrimSpace(r.BoardResolutionRef), ExecutedOn: r.ExecutionDate,
 		Formalities: forms, AlternativeEvidence: alt, Note: note}, nil
 }
 
@@ -499,13 +513,16 @@ type ExecutionSubmission struct {
 	DocumentHash         string             `json:"document_hash,omitempty"`
 	Signatories          []Signatory        `json:"signatories"`
 	SignatoryPrincipalID string             `json:"signatory_principal_id,omitempty"`
-	ExecutionDateStated  string             `json:"execution_date_stated"`
-	FormalitiesSatisfied []Formality        `json:"formalities_satisfied"`
-	AlternativeEvidence  []string           `json:"alternative_evidence_satisfied"`
-	Note                 string             `json:"note,omitempty"`
-	SubmittedBy          string             `json:"submitted_by"`
-	SubmittedAt          time.Time          `json:"submitted_at"`
-	Review               *ExecutionReview   `json:"review,omitempty"`
+	BoardResolutionRef   string             `json:"board_resolution_ref,omitempty"`
+	// AuthorityEvaluation is the authority-sufficiency result at submission (re-evaluated at review).
+	AuthorityEvaluation  *AuthorityEvaluation `json:"authority_evaluation,omitempty"`
+	ExecutionDateStated  string               `json:"execution_date_stated"`
+	FormalitiesSatisfied []Formality          `json:"formalities_satisfied"`
+	AlternativeEvidence  []string             `json:"alternative_evidence_satisfied"`
+	Note                 string               `json:"note,omitempty"`
+	SubmittedBy          string               `json:"submitted_by"`
+	SubmittedAt          time.Time            `json:"submitted_at"`
+	Review               *ExecutionReview     `json:"review,omitempty"`
 }
 
 // ExecutionReview is the independent review of a submission.

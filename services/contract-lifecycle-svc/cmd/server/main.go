@@ -117,6 +117,7 @@ func main() {
 		WithLifecycleExt(pgStore).
 		WithJurisdictionProfiles(pgStore).
 		WithExecution(pgStore).
+		WithAuthorityProfiles(pgStore, cfg.RequireAuthorityProfile).
 		WithClauses(clauses.NewClient(cfg.ClauseTemplateURL)).
 		WithReferenceChecks(clauses.NewClient(cfg.ClauseTemplateURL), vault.NewClient(cfg.DocumentVaultURL)).
 		WithEvidenceManifest(evidencemanifest.NewClient(cfg.EvidenceManifestURL), cfg.RequireContractEvidenceManifest, cfg.RequireMatterEvidenceManifest).

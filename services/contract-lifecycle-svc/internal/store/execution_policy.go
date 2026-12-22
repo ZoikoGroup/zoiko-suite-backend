@@ -382,7 +382,7 @@ func (s *PgStore) GetExecutionRecord(ctx context.Context, contractID string) (*d
 const submissionColumns = `s.submission_id, s.contract_id, s.contract_version, s.policy_id, s.policy_key, s.policy_version, s.execution_form,
 	s.status, s.evidence_artefacts, COALESCE(s.document_hash,''), s.signatories, COALESCE(s.signatory_principal_id,''),
 	TO_CHAR(s.executed_on,'YYYY-MM-DD'), s.formalities_satisfied, s.alternative_evidence_satisfied, COALESCE(s.note,''),
-	s.submitted_by, s.submitted_at, r.review_id, r.decision, r.reviewed_by, r.reviewed_at, COALESCE(r.note,'')`
+	s.submitted_by, s.submitted_at, COALESCE(s.board_resolution_ref,''), s.authority_evaluation, r.review_id, r.decision, r.reviewed_by, r.reviewed_at, COALESCE(r.note,'')`
 
 const submissionFrom = ` FROM contract_execution_submissions s
 	LEFT JOIN contract_execution_reviews r ON r.submission_id=s.submission_id AND r.tenant_id=s.tenant_id`
@@ -390,14 +390,14 @@ const submissionFrom = ` FROM contract_execution_submissions s
 func scanSubmission(row pgx.Row) (*domain.ExecutionSubmission, error) {
 	var sub domain.ExecutionSubmission
 	var form, status string
-	var arts, sigs []byte
+	var arts, sigs, evalJSON []byte
 	var forms []string
 	var rid, rdec, rby *string
 	var rat *time.Time
 	var rnote string
 	if err := row.Scan(&sub.SubmissionID, &sub.ContractID, &sub.ContractVersion, &sub.PolicyID, &sub.PolicyKey, &sub.PolicyVersion, &form,
 		&status, &arts, &sub.DocumentHash, &sigs, &sub.SignatoryPrincipalID, &sub.ExecutionDateStated, &forms, &sub.AlternativeEvidence,
-		&sub.Note, &sub.SubmittedBy, &sub.SubmittedAt, &rid, &rdec, &rby, &rat, &rnote); err != nil {
+		&sub.Note, &sub.SubmittedBy, &sub.SubmittedAt, &sub.BoardResolutionRef, &evalJSON, &rid, &rdec, &rby, &rat, &rnote); err != nil {
 		return nil, err
 	}
 	sub.ExecutionForm, sub.Status = domain.ExecutionForm(form), domain.SubmissionStatus(status)
@@ -406,6 +406,13 @@ func scanSubmission(row pgx.Row) (*domain.ExecutionSubmission, error) {
 	}
 	if err := json.Unmarshal(sigs, &sub.Signatories); err != nil {
 		return nil, err
+	}
+	if len(evalJSON) > 0 {
+		var ev domain.AuthorityEvaluation
+		if err := json.Unmarshal(evalJSON, &ev); err != nil {
+			return nil, err
+		}
+		sub.AuthorityEvaluation = &ev
 	}
 	sub.FormalitiesSatisfied = make([]domain.Formality, len(forms))
 	for i, f := range forms {
@@ -532,6 +539,7 @@ func (s *PgStore) SubmitExecutionEvidence(ctx context.Context, contractID string
 		Signatories: v.Signatories, SignatoryPrincipalID: v.SignatoryPrincipalID, ExecutionDateStated: v.ExecutedOn,
 		FormalitiesSatisfied: v.Formalities, AlternativeEvidence: v.AlternativeEvidence, Note: v.Note,
 		SubmittedBy: a.ActorID, SubmittedAt: time.Now().UTC(),
+		BoardResolutionRef: v.BoardResolutionRef, AuthorityEvaluation: v.AuthorityEvaluation,
 	}
 	if sub.AlternativeEvidence == nil {
 		sub.AlternativeEvidence = []string{}
@@ -547,14 +555,19 @@ func (s *PgStore) SubmitExecutionEvidence(ctx context.Context, contractID string
 	}
 	arts, _ := json.Marshal(sub.EvidenceArtefacts)
 	sigs, _ := json.Marshal(sub.Signatories)
+	var evalJSON []byte
+	if sub.AuthorityEvaluation != nil {
+		evalJSON, _ = json.Marshal(sub.AuthorityEvaluation)
+	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO contract_execution_submissions (submission_id, tenant_id, contract_id, legal_entity_id, contract_version, policy_id,
 			policy_key, policy_version, execution_form, evidence_artefacts, document_hash, signatories, signatory_principal_id, executed_on,
-			formalities_satisfied, alternative_evidence_satisfied, evidence_check, note, submitted_by, submitted_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,''),$12,NULLIF($13,''),$14,$15,$16,$17,NULLIF($18,''),$19,$20)`,
+			formalities_satisfied, alternative_evidence_satisfied, evidence_check, note, submitted_by, submitted_at,
+			board_resolution_ref, authority_evaluation)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,''),$12,NULLIF($13,''),$14,$15,$16,$17,NULLIF($18,''),$19,$20,NULLIF($21,''),$22)`,
 		sub.SubmissionID, c.TenantID, c.ContractID, c.LegalEntityID, sub.ContractVersion, sub.PolicyID, sub.PolicyKey, sub.PolicyVersion,
 		string(sub.ExecutionForm), arts, sub.DocumentHash, sigs, sub.SignatoryPrincipalID, sub.ExecutionDateStated,
-		formalityStrings(sub.FormalitiesSatisfied), sub.AlternativeEvidence, check, sub.Note, sub.SubmittedBy, sub.SubmittedAt); err != nil {
+		formalityStrings(sub.FormalitiesSatisfied), sub.AlternativeEvidence, check, sub.Note, sub.SubmittedBy, sub.SubmittedAt, sub.BoardResolutionRef, evalJSON); err != nil {
 		if isUniqueViolation(err) {
 			return nil, nil, &domain.ExecutionError{Code: domain.CodeSubmissionPending, Status: 409, Message: "execution evidence is already awaiting independent review for this contract"}
 		}

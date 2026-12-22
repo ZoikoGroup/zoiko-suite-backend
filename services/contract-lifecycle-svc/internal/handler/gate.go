@@ -130,6 +130,10 @@ func (h *Handler) evaluateGate(ctx context.Context, c *domain.Contract, in gateI
 	// PROVIDER_ESIGN blocks, and a formality the provider path cannot evidence is never waived.
 	out.Checks = append(out.Checks, h.executionPolicyCheck(ctx, c))
 
+	// 8. Authority sufficiency (Q7): a covering APPROVED signing authority profile cannot be satisfied on the provider
+	// path, which carries no signer capacity; with none, the check is advisory unless REQUIRE_AUTHORITY_PROFILE is on.
+	out.Checks = append(out.Checks, h.authorityProfileCheck(ctx, c))
+
 	if h.ext != nil {
 		if links, err := h.ext.ListClauseLinks(ctx, c.ContractID, false); err == nil {
 			n := domain.HighRiskClauseCount(links)
