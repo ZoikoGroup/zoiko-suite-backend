@@ -151,6 +151,13 @@ func (h *Handler) CreateApplicabilityDecision(w http.ResponseWriter, r *http.Req
 			"detail": "effective_to must be after effective_from"})
 		return
 	}
+	// A probability (Doc 01 §14). The column is NUMERIC(5,4): 1.7 used to be
+	// stored as given and 12 overflowed into a 503 (live test 21 Dec 2026).
+	if req.Confidence != nil && (*req.Confidence < 0 || *req.Confidence > 1) {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid_field", "field": "confidence",
+			"detail": "confidence must be between 0 and 1"})
+		return
+	}
 
 	// Both attribution fields must name the caller. created_by is who recorded
 	// the row; decided_by is who reached the conclusion — and when a human is
@@ -238,6 +245,7 @@ func (h *Handler) CreateApplicabilityDecision(w http.ResponseWriter, r *http.Req
 		case errors.Is(err, domain.ErrIdempotencyKeyConflict), errors.Is(err, domain.ErrConflict),
 			errors.Is(err, domain.ErrInvalidField), errors.Is(err, domain.ErrInvalidIdentifier):
 			h.writeStoreErr(w, r, "CreateApplicabilityDecision", err)
+		case writeCallerDataErr(w, r, err):
 		default:
 			h.log.Error("CreateApplicabilityDecision: store unavailable",
 				zap.String("obligation_id", obligationID),

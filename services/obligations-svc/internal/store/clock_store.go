@@ -78,7 +78,7 @@ func scanClockRow(row pgx.Row) (*domain.Clock, error) {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrClockNotFound
 		}
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, mapPgError(err))
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, mapPgError(err))
 	}
 	c.ClockClass, c.StoredState = domain.ClockClass(class), domain.ClockState(state)
 	if dueSoonSeconds > 0 {
@@ -110,17 +110,17 @@ func (s *PgStore) withTenantIDTx(ctx context.Context, tenantID string, fn func(t
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantID); err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, mapPgError(err))
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, mapPgError(err))
 	}
 	if err := fn(tx); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	return nil
 }
@@ -129,11 +129,11 @@ func (s *PgStore) withTenantIDTx(ctx context.Context, tenantID string, fn func(t
 func (s *PgStore) withSweepTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.clock_sweep', 'true', true)"); err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	if err := fn(tx); err != nil {
 		return err
@@ -152,7 +152,7 @@ func storeErr(err error) error {
 	if errors.Is(err, domain.ErrStoreUnavailable) {
 		return err
 	}
-	return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, mapPgError(err))
+	return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, mapPgError(err))
 }
 
 // insertClockEventTx writes a clock event with the R-001 s10.3 envelope
@@ -466,7 +466,7 @@ func (s *PgStore) startClockTx(ctx context.Context, tx pgx.Tx, tenantID string, 
 			return nil, storeErr(err)
 		}
 		if err := json.Unmarshal(raw, &policyMilestones); err != nil {
-			return nil, fmt.Errorf("%w: escalation policy milestones: %v", domain.ErrStoreUnavailable, err)
+			return nil, fmt.Errorf("%w: escalation policy milestones: %w", domain.ErrStoreUnavailable, err)
 		}
 	}
 	insertMilestone := func(m domain.MilestoneSpec, fromPolicy bool) error {
@@ -729,7 +729,7 @@ func (s *PgStore) SupersedeClock(ctx context.Context, oldClockID string, expecte
 		if successor.Calc.DueAt == nil || successor.Calc.Outcome != domain.CalculationOutcomeCalculated {
 			return domain.ErrCalculationRefused
 		}
-		if successor.Calc.DueAt.Equal(c.DueAt) && sameCalendar(c, successor.Calc) {
+		if sameInstant(*successor.Calc.DueAt, c.DueAt) && sameCalendar(c, successor.Calc) {
 			old = c
 			return nil
 		}
@@ -788,6 +788,14 @@ func (s *PgStore) SupersedeClock(ctx context.Context, oldClockID string, expecte
 		err = s.withTenantTx(ctx, run)
 	}
 	return old, next, superseded, err
+}
+
+// sameInstant compares two due instants at the precision the clock table keeps
+// (timestamptz: microseconds). jurisdiction-rules-svc answers an end-of-day
+// due instant as 23:59:59.999999999Z and the stored copy is 23:59:59.999999Z,
+// so a plain Equal made every unchanged recalculation a supersession.
+func sameInstant(a, b time.Time) bool {
+	return a.Truncate(time.Microsecond).Equal(b.Truncate(time.Microsecond))
 }
 
 func sameCalendar(c *domain.Clock, calc domain.Calculation) bool {
@@ -1332,12 +1340,12 @@ func (s *PgStore) Summary(ctx context.Context, now time.Time) (*domain.Obligatio
 			out.ObligationsByStatus[st] += n
 			out.ObligationsBySource[src] += n
 			out.ObligationsByEntity[entity] += n
-			if st != "CLOSED" {
+			if domain.IsOpenDuty(st) {
 				out.ApplicableObligations += n
 			}
 		}
 		rows.Close()
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM obligations WHERE obligation_status <> 'CLOSED' AND due_date >= $1::date AND due_date < ($1 + INTERVAL '30 days')::date`, now).
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM obligations WHERE obligation_status NOT IN ('CLOSED', 'FULFILLED', 'WAIVED', 'NOT_APPLICABLE', 'SUPERSEDED', 'CANDIDATE') AND due_date >= $1::date AND due_date < ($1 + INTERVAL '30 days')::date`, now).
 			Scan(&out.DueWithin30Days); err != nil {
 			return storeErr(err)
 		}

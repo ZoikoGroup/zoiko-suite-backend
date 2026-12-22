@@ -37,7 +37,7 @@ func lockObligationTx(ctx context.Context, tx pgx.Tx, tenantID, obligationID str
 		if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 			return nil, domain.ErrObligationNotFound
 		}
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	return o, nil
 }
@@ -69,7 +69,7 @@ func (s *PgStore) LinkControl(ctx context.Context, p domain.LinkControlParams) (
 		if err != nil {
 			return err
 		}
-		if o.ObligationStatus == "CLOSED" {
+		if domain.IsFinalObligationStatus(o.ObligationStatus) {
 			return domain.ErrObligationClosed
 		}
 		title := strings.TrimSpace(p.ControlTitle)
@@ -90,7 +90,7 @@ func (s *PgStore) LinkControl(ctx context.Context, p domain.LinkControlParams) (
 			if isUniqueViolation(err, "obligation_control_links_live_uq") {
 				return domain.ErrControlLinkExists
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		return controlLinkEvent(ctx, tx, tenantID, "linked", p.ActorPrincipalID, p.CorrelationID, o, out)
 	})
@@ -111,7 +111,7 @@ func (s *PgStore) ListControlLinks(ctx context.Context, obligationID string, liv
 			if errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrObligationNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if !exists {
 			return domain.ErrObligationNotFound
@@ -122,18 +122,18 @@ func (s *PgStore) ListControlLinks(ctx context.Context, obligationID string, liv
 		}
 		rows, err := tx.Query(ctx, q+` ORDER BY linked_at, link_id`, tenantID, obligationID)
 		if err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		defer rows.Close()
 		for rows.Next() {
 			l, err := scanControlLink(rows)
 			if err != nil {
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 			}
 			out = append(out, l)
 		}
 		if err := rows.Err(); err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		return nil
 	})
@@ -160,7 +160,7 @@ func (s *PgStore) EndControlLink(ctx context.Context, p domain.EndControlLinkPar
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrControlLinkNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if cur.EndedAt != nil {
 			return domain.ErrControlLinkEnded
@@ -171,7 +171,7 @@ func (s *PgStore) EndControlLink(ctx context.Context, p domain.EndControlLinkPar
 			RETURNING `+controlLinkColumns+`;`,
 			p.ActorPrincipalID, strings.TrimSpace(p.Reason), tenantID, p.LinkID))
 		if err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		return controlLinkEvent(ctx, tx, tenantID, "ended", p.ActorPrincipalID, p.CorrelationID, o, out)
 	})

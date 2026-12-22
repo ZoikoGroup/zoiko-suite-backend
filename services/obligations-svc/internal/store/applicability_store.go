@@ -127,7 +127,7 @@ func (s *PgStore) CreateApplicabilityDecision(ctx context.Context, params domain
 			case errors.Is(rErr, domain.ErrIdempotencyKeyConflict):
 				return rErr
 			case !errors.Is(rErr, pgx.ErrNoRows):
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, rErr)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, rErr)
 			}
 		}
 		var scanErr error
@@ -151,7 +151,7 @@ func (s *PgStore) CreateApplicabilityDecision(ctx context.Context, params domain
 				return domain.ErrInvalidIdentifier
 			}
 			s.log.Error("pg CreateApplicabilityDecision failed", zap.Error(scanErr))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 		}
 		return nil
 	})
@@ -163,7 +163,7 @@ func (s *PgStore) CreateApplicabilityDecision(ctx context.Context, params domain
 				if errors.Is(rErr, domain.ErrIdempotencyKeyConflict) {
 					return rErr
 				}
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, rErr)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, rErr)
 			}
 			d, replayed = existing, true
 			return nil
@@ -208,7 +208,7 @@ func (s *PgStore) ListApplicabilityDecisions(ctx context.Context, obligationID, 
 		rows, qErr := tx.Query(ctx, query, obligationID, jurisdictionCode, entityRef, tenantID, limit)
 		if qErr != nil {
 			s.log.Error("pg ListApplicabilityDecisions failed", zap.Error(qErr))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, qErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, qErr)
 		}
 		defer rows.Close()
 
@@ -216,13 +216,13 @@ func (s *PgStore) ListApplicabilityDecisions(ctx context.Context, obligationID, 
 			d, scanErr := scanApplicabilityDecision(rows)
 			if scanErr != nil {
 				s.log.Error("pg ListApplicabilityDecisions scan failed", zap.Error(scanErr))
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 			}
 			out = append(out, d)
 		}
 		if rowsErr := rows.Err(); rowsErr != nil {
 			s.log.Error("pg ListApplicabilityDecisions rows error", zap.Error(rowsErr))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, rowsErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, rowsErr)
 		}
 		return nil
 	})
@@ -265,7 +265,7 @@ func (s *PgStore) FindCurrentApplicability(ctx context.Context, obligationID, ju
 		}
 		if scanErr != nil {
 			s.log.Error("pg FindCurrentApplicability failed", zap.Error(scanErr))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 		}
 		out = &domain.CurrentApplicability{
 			ObligationID:     obligationID,

@@ -25,7 +25,7 @@ func TestCreateApplicabilityDecision_Created(t *testing.T) {
 
 	body := `{
 		"jurisdiction_code": "IN-KA",
-		"entity_ref": "le-1",
+		"entity_ref": "2e000000-0000-4000-8000-000000000001",
 		"decision": "APPLICABLE",
 		"source_rule_ref": "IN-GST-FILING-RULE-07",
 		"source_rule_version": "v3",
@@ -50,7 +50,7 @@ func TestCreateApplicabilityDecision_RequiresActorOrSystem(t *testing.T) {
 
 	body := `{
 		"jurisdiction_code": "IN-KA",
-		"entity_ref": "le-1",
+		"entity_ref": "2e000000-0000-4000-8000-000000000001",
 		"decision": "APPLICABLE",
 		"source_rule_ref": "IN-GST-FILING-RULE-07",
 		"source_rule_version": "v3",
@@ -76,7 +76,7 @@ func TestCreateApplicabilityDecision_ObligationNotFound(t *testing.T) {
 
 	body := `{
 		"jurisdiction_code": "IN-KA",
-		"entity_ref": "le-1",
+		"entity_ref": "2e000000-0000-4000-8000-000000000001",
 		"decision": "APPLICABLE",
 		"source_rule_ref": "rule-1",
 		"source_rule_version": "v1",
@@ -101,13 +101,13 @@ func TestGetCurrentApplicability_UnassessedWhenNoDecisionExists(t *testing.T) {
 		currentApplicability: &domain.CurrentApplicability{
 			ObligationID:     "o-1",
 			JurisdictionCode: "IN-KA",
-			EntityRef:        "le-1",
+			EntityRef:        "2e000000-0000-4000-8000-000000000001",
 			Status:           "UNASSESSED",
 		},
 	}
 	r := newApplicabilityTestRouter(store)
 
-	req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations/o-1/applicability?jurisdiction_code=IN-KA&entity_ref=le-1", nil))
+	req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations/o-1/applicability?jurisdiction_code=IN-KA&entity_ref=2e000000-0000-4000-8000-000000000001", nil))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -148,7 +148,7 @@ func TestGetCurrentApplicability_MissingQueryParams(t *testing.T) {
 func applicabilityBody(createdBy, decidedBy, decidedBySystem string) string {
 	return `{
 		"jurisdiction_code": "IN-KA",
-		"entity_ref": "le-1",
+		"entity_ref": "2e000000-0000-4000-8000-000000000001",
 		"decision": "APPLICABLE",
 		"source_rule_ref": "IN-GST-FILING-RULE-07",
 		"source_rule_version": "v3",
@@ -339,8 +339,8 @@ func TestCreateApplicabilityDecision_IdempotencyMismatch(t *testing.T) {
 // unscoped read shows up as the 200 it would be.
 func TestApplicabilityReads_MissingTenantIsUnauthorizedNotUnavailable(t *testing.T) {
 	for _, path := range []string{
-		"/v1/obligations/o-1/applicability-decisions?jurisdiction_code=IN-KA&entity_ref=le-1",
-		"/v1/obligations/o-1/applicability?jurisdiction_code=IN-KA&entity_ref=le-1",
+		"/v1/obligations/o-1/applicability-decisions?jurisdiction_code=IN-KA&entity_ref=2e000000-0000-4000-8000-000000000001",
+		"/v1/obligations/o-1/applicability?jurisdiction_code=IN-KA&entity_ref=2e000000-0000-4000-8000-000000000001",
 	} {
 		t.Run(path, func(t *testing.T) {
 			r := newApplicabilityTestRouter(&stubStore{
@@ -359,7 +359,7 @@ func TestApplicabilityReads_MissingTenantIsUnauthorizedNotUnavailable(t *testing
 
 // OB-S3 (doc7 §E2): exactly one decider, and UNASSESSED is never stored.
 func TestOB2_BothDecidersAreRefused(t *testing.T) {
-	store := &stubStore{findObligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "le-1"}}
+	store := &stubStore{findObligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001"}}
 	w := postApplicability(t, newApplicabilityTestRouter(store), applicabilityBody(testPrincipal, testPrincipal, "rule-engine"), true)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("both deciders: %d %s", w.Code, w.Body.String())
@@ -370,12 +370,35 @@ func TestOB2_BothDecidersAreRefused(t *testing.T) {
 }
 
 func TestOB2_UnassessedIsNeverStored(t *testing.T) {
-	store := &stubStore{findObligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "le-1"}}
+	store := &stubStore{findObligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001"}}
 	body := strings.Replace(applicabilityBody(testPrincipal, testPrincipal, ""), `"APPLICABLE"`, `"UNASSESSED"`, 1)
 	if w := postApplicability(t, newApplicabilityTestRouter(store), body, true); w.Code != http.StatusBadRequest {
 		t.Fatalf("UNASSESSED: %d %s", w.Code, w.Body.String())
 	}
 	if store.applicabilityParams.ObligationID != "" {
 		t.Fatal("UNASSESSED reached the store")
+	}
+}
+
+// confidence is a probability (Doc 01 §14: intelligence records its
+// confidence). The column is NUMERIC(5,4), so 1.7 was stored as given and 12
+// overflowed into a 503 (live test 21 Dec 2026).
+func TestCreateApplicabilityDecision_ConfidenceIsBetweenZeroAndOne(t *testing.T) {
+	for _, c := range []string{"1.7", "-0.1", "12"} {
+		store := &stubStore{findObligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001"}}
+		body := strings.Replace(applicabilityBody(testPrincipal, testPrincipal, ""), `"decision"`, `"confidence": `+c+`, "decision"`, 1)
+		w := postApplicability(t, newApplicabilityTestRouter(store), body, true)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "confidence") {
+			t.Fatalf("confidence %s: expected 400 naming confidence, got %d %s", c, w.Code, w.Body.String())
+		}
+		if store.applicabilityParams.ObligationID != "" {
+			t.Fatalf("confidence %s reached the store", c)
+		}
+	}
+	store := &stubStore{findObligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001"},
+		applicabilityDecision: &domain.ApplicabilityDecision{ApplicabilityDecisionID: "d-1"}}
+	body := strings.Replace(applicabilityBody(testPrincipal, testPrincipal, ""), `"decision"`, `"confidence": 1, "decision"`, 1)
+	if w := postApplicability(t, newApplicabilityTestRouter(store), body, true); w.Code != http.StatusCreated && w.Code != http.StatusOK {
+		t.Fatalf("confidence 1: %d %s", w.Code, w.Body.String())
 	}
 }

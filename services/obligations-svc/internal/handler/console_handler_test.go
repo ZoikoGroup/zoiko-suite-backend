@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/obligations-svc/internal/domain"
+	"zoiko.io/obligations-svc/internal/envelope"
 	"zoiko.io/obligations-svc/internal/handler"
 	svcmiddleware "zoiko.io/obligations-svc/internal/middleware"
 	"zoiko.io/obligations-svc/internal/policyctl"
@@ -197,6 +198,45 @@ func TestConsole_LinkControl_ReplayReturnsTheFirstLink(t *testing.T) {
 	}
 }
 
+// An Idempotency-Key replay of POST /v1/obligations answered the stored
+// obligation before any authorization, so anyone in the tenant who held the
+// key and the body read the record — hr.director@, with no obligation grant,
+// got admin@'s obligation as a 200 (live test 21 Dec 2026). A replay is
+// answered only to the person who made the request, and only while they may
+// still create at that entity.
+func TestCreateObligation_KeyReplayIsOnlyForTheCreator(t *testing.T) {
+	replay := func(rig *consoleRig) *httptest.ResponseRecorder {
+		req := withIdentity(httptest.NewRequest(http.MethodPost, "/v1/obligations", bytes.NewBufferString(validCreateBody())))
+		req = req.WithContext(envelope.WithEnvelope(req.Context(), envelope.Envelope{IdempotencyKey: "k-1"}))
+		w := httptest.NewRecorder()
+		rig.router.ServeHTTP(w, req)
+		return w
+	}
+	setup := func(creator string) *consoleRig {
+		rig := newConsoleRig(t)
+		rig.store.idempotencyResult.alreadyProcessed = true
+		rig.store.idempotencyResult.existingResourceID = tOblID
+		rig.store.idempotencyResult.existingResourceType = "obligation"
+		rig.store.findObligation.CreatedByPrincipalID = creator
+		return rig
+	}
+
+	w := replay(setup("someone-else"))
+	if w.Code != http.StatusConflict || strings.Contains(w.Body.String(), tOblID) {
+		t.Fatalf("another person's key: expected 409 without the record, got %d %s", w.Code, w.Body)
+	}
+
+	rig := setup(testPrincipal)
+	rig.authz.deny["OBLIGATION_CREATE"] = true
+	if w := replay(rig); w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), tOblID) {
+		t.Fatalf("creator without the grant: expected 403 without the record, got %d %s", w.Code, w.Body)
+	}
+
+	if w := replay(setup(testPrincipal)); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), tOblID) {
+		t.Fatalf("the creator's own replay: expected 200 with the record, got %d %s", w.Code, w.Body)
+	}
+}
+
 // A duplicate live link is 409, an ended link cannot be ended again (409),
 // and ending needs a reason.
 func TestConsole_ControlLink_DuplicateAndEnd(t *testing.T) {
@@ -239,7 +279,7 @@ func TestConsole_ControlLinks_UnwiredIs503(t *testing.T) {
 // Title, description and owner travel from the create body to the store,
 // and an over-long title is refused before any write.
 func TestConsole_CreateObligation_CarriesTitleDescriptionOwner(t *testing.T) {
-	st := &stubStore{obligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "le-1"}, obligationCreated: true}
+	st := &stubStore{obligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001"}, obligationCreated: true}
 	r := newTestRouter(st)
 	body := strings.Replace(validCreateBody(), `"created_by_principal_id": "admin-1"`,
 		`"created_by_principal_id": "admin-1", "title": "Vendor security assessment", "description": "Annual review", "owner_principal_id": "77777777-7777-7777-7777-777777777777"`, 1)
