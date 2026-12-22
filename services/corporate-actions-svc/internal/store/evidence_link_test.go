@@ -208,3 +208,55 @@ func TestEvidenceLink_RestrictedLinkLeavesEveryNormalRead(t *testing.T) {
 		t.Fatalf("restriction must not delete: %d", n)
 	}
 }
+
+func TestListEvidenceSupersessions_FindsProposalsByStatusAndHidesRestrictedLinks(t *testing.T) {
+	f := newShareFixture(t, 1000)
+	issue := f.run(t, domain.ShareTxnIssue, 600, "", "alice", "2026-01-10")
+	other := f.run(t, domain.ShareTxnIssue, 100, "", "bob", "2026-01-11")
+	sub := domain.EvidenceSubjectShareTxn
+	wrong := evidence(sub, issue.TxnID, "vault://doc/wrong")
+	mis := evidence(sub, issue.TxnID, "vault://doc/passport")
+	for _, e := range []*domain.RegisterEvidence{wrong, mis} {
+		if err := f.s.AttachEvidence(f.ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prop, err := f.s.ProposeEvidenceSupersession(store.WithExpectedVersion(f.ctx, 1), wrong.EvidenceID, "proposer", "c1", supersede("vault://doc/right"), domain.CheckVerified, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.ProposeEvidenceSupersession(store.WithExpectedVersion(f.ctx, 1), mis.EvidenceID, "proposer", "c2", supersede("vault://doc/else"), domain.CheckVerified, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	pending, err := f.s.ListEvidenceSupersessions(f.ctx, sub, issue.TxnID, "PROPOSED")
+	if err != nil || len(pending) != 2 || pending[0].SupersessionID != prop.SupersessionID || pending[0].Status != domain.SupersessionProposed || pending[0].ProposedBy != "proposer" {
+		t.Fatalf("pending: %+v %v", pending, err)
+	}
+	if _, err := f.s.ApproveEvidenceSupersession(f.ctx, wrong.EvidenceID, prop.SupersessionID, "approver", "", "c3"); err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ = f.s.ListEvidenceSupersessions(f.ctx, sub, issue.TxnID, "PROPOSED"); len(pending) != 1 || pending[0].EvidenceID != mis.EvidenceID {
+		t.Fatalf("pending after one approval: %+v", pending)
+	}
+	if done, _ := f.s.ListEvidenceSupersessions(f.ctx, sub, issue.TxnID, "APPROVED"); len(done) != 1 || done[0].Status != domain.SupersessionApproved || done[0].ApprovedBy != "approver" {
+		t.Fatalf("approved: %+v", done)
+	}
+	if all, _ := f.s.ListEvidenceSupersessions(f.ctx, sub, issue.TxnID, ""); len(all) != 2 {
+		t.Fatalf("all: %+v", all)
+	}
+	// Another change has none, another tenant cannot read this one, and a restricted link drops out of the list.
+	if got, err := f.s.ListEvidenceSupersessions(f.ctx, sub, other.TxnID, ""); err != nil || len(got) != 0 {
+		t.Errorf("another change: %+v %v", got, err)
+	}
+	if _, err := f.s.ListEvidenceSupersessions(tenantCtx("tenant-b"), sub, issue.TxnID, ""); err == nil {
+		t.Error("another tenant listed the proposals")
+	}
+	if _, err := f.s.RestrictEvidenceLink(f.ctx, mis.EvidenceID, "privacy", "c4", domain.RestrictEvidenceLinkRequest{
+		RestrictionClass: "PERSONAL_DATA", Reason: "identity document attached by mistake"}); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := f.s.ListEvidenceSupersessions(f.ctx, sub, issue.TxnID, "PROPOSED"); len(left) != 0 {
+		t.Errorf("a proposal against a restricted link is still listed: %+v", left)
+	}
+}

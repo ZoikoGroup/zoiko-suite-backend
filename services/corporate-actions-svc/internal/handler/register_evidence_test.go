@@ -30,6 +30,7 @@ type fakeRegEvidence struct {
 	drafts   []store.EventDraft
 	capAsOf  string
 	reviewFilter string
+	supStatus    string
 }
 
 func (f *fakeRegEvidence) ResolveSubject(_ context.Context, s domain.EvidenceSubject, id string) (*store.EvidenceSubjectRef, error) {
@@ -82,6 +83,10 @@ func (f *fakeRegEvidence) ListFilingTransportEvents(_ context.Context, _ domain.
 func (f *fakeRegEvidence) ListShareFilingReviews(_ context.Context, _ domain.ShareFilingSubject, _, filingID string) ([]domain.ShareFilingReview, error) {
 	f.reviewFilter = filingID
 	return []domain.ShareFilingReview{{ReviewID: "srv-1", SubmissionID: "sfl-1"}}, nil
+}
+func (f *fakeRegEvidence) ListEvidenceSupersessions(_ context.Context, _ domain.EvidenceSubject, _, status string) ([]domain.EvidenceSupersession, error) {
+	f.supStatus = status
+	return []domain.EvidenceSupersession{{SupersessionID: "lev-1", Status: domain.SupersessionProposed}}, nil
 }
 func (f *fakeRegEvidence) ListOfficerFilings(_ context.Context, _ string) ([]domain.OfficerFiling, error) {
 	return []domain.OfficerFiling{{FilingID: "ofl-1"}}, nil
@@ -354,5 +359,35 @@ func TestListShareFilingReviews_ReadsWithTheReadActionAndNarrowsToOneSubmission(
 	// An unknown register change is a 404, not an empty list.
 	if rr := do(evidenceRouter(&fakeRegEvidence{refErr: domain.ErrShareTxnNotFound}, &recordingAuthz{}, &fakeDocChecker{}), "GET", "/v1/share-transactions/nope/acknowledgement-reviews", nil); rr.Code != http.StatusNotFound {
 		t.Errorf("unknown change: %d", rr.Code)
+	}
+}
+
+func TestListSupersessions_ReadsWithTheReadActionAndValidatesStatus(t *testing.T) {
+	ref := &store.EvidenceSubjectRef{LegalEntityID: "le-9"}
+	for _, c := range []struct{ path, read string }{
+		{"/v1/share-transactions/t1", "SHARE_REGISTER_READ"}, {"/v1/share-classes/c1", "SHARE_REGISTER_READ"},
+		{"/v1/officers/o1", actionOfficerRegisterRd}, {"/v1/beneficial-owners/b1", actionBeneficialOwnerRead},
+	} {
+		fr := &fakeRegEvidence{ref: ref}
+		az := &recordingAuthz{}
+		h := evidenceRouter(fr, az, &fakeDocChecker{})
+		if rr := do(h, "GET", c.path+"/evidence-supersessions?status=PROPOSED", nil); rr.Code != http.StatusOK || fr.supStatus != "PROPOSED" || !strings.Contains(rr.Body.String(), "lev-1") {
+			t.Fatalf("%s: %d %s status %q", c.path, rr.Code, rr.Body, fr.supStatus)
+		}
+		if rr := do(h, "GET", c.path+"/evidence-supersessions", nil); rr.Code != http.StatusOK || fr.supStatus != "" {
+			t.Fatalf("%s no status: %d %q", c.path, rr.Code, fr.supStatus)
+		}
+		if rr := do(h, "GET", c.path+"/evidence-supersessions?status=DONE", nil); rr.Code != http.StatusBadRequest {
+			t.Errorf("%s bad status: %d", c.path, rr.Code)
+		}
+		for _, a := range az.asked {
+			if a == actionRegisterEvidenceRecord {
+				t.Errorf("%s asked for %s on a read", c.path, a)
+			}
+		}
+		deny := &recordingAuthz{deny: map[string]bool{c.read: true}}
+		if rr := do(evidenceRouter(&fakeRegEvidence{ref: ref}, deny, &fakeDocChecker{}), "GET", c.path+"/evidence-supersessions", nil); rr.Code != http.StatusForbidden {
+			t.Errorf("%s denied read: %d", c.path, rr.Code)
+		}
 	}
 }

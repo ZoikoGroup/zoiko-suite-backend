@@ -83,6 +83,12 @@ func RegisterRegisterEvidenceRoutes(r chi.Router, h *RegisterEvidenceHandler) {
 	r.With(expectVersion).Post("/v1/officers/{id}/evidence-attachments", h.attachEvidence(off))
 	r.Get("/v1/officers/{id}/filings", h.ListOfficerFilings)
 
+	// Correction proposals against the evidence of a record, so the approver can find the proposal id.
+	r.Get("/v1/share-classes/{id}/evidence-supersessions", h.listSupersessions(cls, actionShareRegisterRead))
+	r.Get("/v1/share-transactions/{id}/evidence-supersessions", h.listSupersessions(txn, actionShareRegisterRead))
+	r.Get("/v1/officers/{id}/evidence-supersessions", h.listSupersessions(off, actionOfficerRegisterRd))
+	r.Get("/v1/beneficial-owners/{id}/evidence-supersessions", h.listSupersessions(bo, actionBeneficialOwnerRead))
+
 	r.Get("/v1/beneficial-owners/{id}/evidence-attachments", h.listEvidence(bo, actionBeneficialOwnerRead))
 	r.With(expectVersion).Post("/v1/beneficial-owners/{id}/evidence-attachments", h.attachEvidence(bo))
 

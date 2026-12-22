@@ -1962,6 +1962,98 @@ paths:
         '413': {description: Body too large, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-classes/{id}/evidence-supersessions:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listShareClassEvidenceSupersessions
+      summary: Correction proposals against the evidence of a share class
+      description: Lists the proposals to replace or dispute an attached document, so the second person who must approve one can find its supersession_id. status=PROPOSED shows only those still waiting. A proposal against a restricted link is not listed. Reading a proposal is not acting on it, so it needs the register read action and not the one that records evidence.
+      x-required-action: SHARE_REGISTER_READ
+      parameters:
+        - {name: status, in: query, required: false, schema: {type: string, enum: [PROPOSED, APPROVED]}}
+      responses:
+        '200':
+          description: The proposals, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EvidenceSupersessionList'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions/{id}/evidence-supersessions:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listShareTransactionEvidenceSupersessions
+      summary: Correction proposals against the evidence of a share transaction
+      description: Lists the proposals to replace or dispute an attached document, so the second person who must approve one can find its supersession_id. status=PROPOSED shows only those still waiting. A proposal against a restricted link is not listed. Reading a proposal is not acting on it, so it needs the register read action and not the one that records evidence.
+      x-required-action: SHARE_REGISTER_READ
+      parameters:
+        - {name: status, in: query, required: false, schema: {type: string, enum: [PROPOSED, APPROVED]}}
+      responses:
+        '200':
+          description: The proposals, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EvidenceSupersessionList'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/officers/{id}/evidence-supersessions:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listOfficerEvidenceSupersessions
+      summary: Correction proposals against the evidence of an officer appointment
+      description: Lists the proposals to replace or dispute an attached document, so the second person who must approve one can find its supersession_id. status=PROPOSED shows only those still waiting. A proposal against a restricted link is not listed. Reading a proposal is not acting on it, so it needs the register read action and not the one that records evidence.
+      x-required-action: OFFICER_REGISTER_READ
+      parameters:
+        - {name: status, in: query, required: false, schema: {type: string, enum: [PROPOSED, APPROVED]}}
+      responses:
+        '200':
+          description: The proposals, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EvidenceSupersessionList'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/beneficial-owners/{id}/evidence-supersessions:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listBeneficialOwnerEvidenceSupersessions
+      summary: Correction proposals against the evidence of a beneficial owner declaration
+      description: Lists the proposals to replace or dispute an attached document, so the second person who must approve one can find its supersession_id. status=PROPOSED shows only those still waiting. A proposal against a restricted link is not listed. Reading a proposal is not acting on it, so it needs the register read action and not the one that records evidence.
+      x-required-action: BENEFICIAL_OWNER_READ
+      parameters:
+        - {name: status, in: query, required: false, schema: {type: string, enum: [PROPOSED, APPROVED]}}
+      responses:
+        '200':
+          description: The proposals, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EvidenceSupersessionList'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /v1/evidence-links/{id}/supersessions:
     parameters: [{$ref: '#/components/parameters/ID'}]
     post:
@@ -3126,6 +3218,15 @@ components:
             document_ref: {type: string}
             digest_sha256: {type: string, pattern: '^[0-9a-fA-F]{64}$'}
         expected_version: {type: integer, minimum: 1, description: The link's link_version}
+    EvidenceSupersessionList:
+      type: object
+      properties:
+        subject_type: {type: string}
+        subject_id: {type: string}
+        supersessions:
+          type: array
+          items: {$ref: '#/components/schemas/EvidenceSupersession'}
+        count: {type: integer}
     EvidenceSupersession:
       type: object
       properties:

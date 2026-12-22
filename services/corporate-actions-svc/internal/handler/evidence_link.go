@@ -154,3 +154,26 @@ func (h *RegisterEvidenceHandler) restrictEvidenceLink(w http.ResponseWriter, r 
 	}
 	writeJSON(w, http.StatusCreated, out)
 }
+
+// listSupersessions lists the correction proposals against the evidence of one register record, so the second person
+// who must approve one can find it. ?status=PROPOSED shows only those still waiting. It needs the record's read action
+// and never the action that records evidence: reading a proposal is not acting on it.
+func (h *RegisterEvidenceHandler) listSupersessions(subject domain.EvidenceSubject, readAction string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		status := r.URL.Query().Get("status")
+		if status != "" && status != domain.SupersessionProposed && status != domain.SupersessionApproved {
+			writeError(w, http.StatusBadRequest, "status must be PROPOSED or APPROVED")
+			return
+		}
+		ref, _, ok := h.subject(w, r, subject, readAction)
+		if !ok {
+			return
+		}
+		list, err := h.reg.ListEvidenceSupersessions(r.Context(), subject, ref.ID, status)
+		if err != nil {
+			h.regErr(w, err, "failed to list the corrections")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"subject_type": subject, "subject_id": ref.ID, "supersessions": list, "count": len(list)})
+	}
+}

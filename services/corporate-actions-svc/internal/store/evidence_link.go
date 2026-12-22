@@ -262,3 +262,37 @@ func (s *PgStore) RestrictEvidenceLink(ctx context.Context, evidenceID, principa
 	}
 	return out, nil
 }
+
+// ListEvidenceSupersessions lists the correction proposals made against the evidence links of one register record,
+// oldest first, each PROPOSED (waiting for a second person) or APPROVED. status narrows it ("" lists both). Proposals
+// against a restricted link are left out, as the link itself is. It reads recorded facts; an approval is a separate
+// event made by someone other than the proposer.
+func (s *PgStore) ListEvidenceSupersessions(ctx context.Context, subject domain.EvidenceSubject, id, status string) ([]domain.EvidenceSupersession, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := loadSubject(ctx, tx, subject, id, false); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `SELECT `+supersessionColumns+supersessionFrom+`
+		WHERE p.tenant_id = $1 AND p.event_type = 'SUPERSESSION_PROPOSED'
+		  AND p.evidence_id IN (SELECT evidence_id FROM register_evidence_links
+		        WHERE tenant_id = $1 AND subject_type = $2 AND subject_id = $3 AND link_status <> 'RESTRICTED')
+		  AND ($4 = '' OR ($4 = 'PROPOSED' AND a.link_event_id IS NULL) OR ($4 = 'APPROVED' AND a.link_event_id IS NOT NULL))
+		ORDER BY p.recorded_at, p.link_event_id`, middleware.GetTenantID(ctx), string(subject), id, status)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []domain.EvidenceSupersession{}
+	for rows.Next() {
+		v, err := scanSupersession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}

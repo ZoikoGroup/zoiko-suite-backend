@@ -40,6 +40,7 @@ type RegisterEvidenceStore interface {
 
 	// Q6: evidence link supersession and restriction. Append-only; nothing here edits or deletes a link.
 	GetEvidenceLink(ctx context.Context, evidenceID string) (*domain.RegisterEvidence, error)
+	ListEvidenceSupersessions(ctx context.Context, subject domain.EvidenceSubject, id, status string) ([]domain.EvidenceSupersession, error)
 	ProposeEvidenceSupersession(ctx context.Context, evidenceID, principalID, correlationID string, req domain.SupersedeEvidenceLinkRequest, successorCheck, successorCheckReason string) (*domain.EvidenceSupersession, error)
 	ApproveEvidenceSupersession(ctx context.Context, evidenceID, proposalID, principalID, actingFor, correlationID string) (*domain.EvidenceSupersession, error)
 	RestrictEvidenceLink(ctx context.Context, evidenceID, principalID, correlationID string, req domain.RestrictEvidenceLinkRequest) (*domain.EvidenceRestriction, error)
