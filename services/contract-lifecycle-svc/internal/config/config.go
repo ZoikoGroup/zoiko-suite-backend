@@ -18,6 +18,8 @@ type Config struct {
 	AuthzServiceURL      string
 	JurisdictionRulesURL string
 	GovernanceLogURL     string
+	// Tier is the explicit, allow-listed kind of environment the service runs in (see ResolveTier).
+	Tier Tier
 
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
@@ -103,12 +105,24 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := CheckInternalLinks(Environment(), PlaintextAllowed(os.Getenv),
+	tier, err := ResolveTier(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	// The decision log is read over the mTLS URL when one is set, else over GOVERNANCE_LOG_URL. Outside a developer
+	// environment the link that is actually used must be set explicitly (no default) and must be https.
+	govEnv, govURL := "GOVERNANCE_LOG_MTLS_URL", os.Getenv("GOVERNANCE_LOG_MTLS_URL")
+	if govURL == "" {
+		govEnv, govURL = "GOVERNANCE_LOG_URL", os.Getenv("GOVERNANCE_LOG_URL")
+	}
+	if err := CheckInternalLinks(tier, os.Getenv(RetiredPlaintextOverride) != "",
 		Link{Env: "ESIGNATURE_SERVICE_URL", URL: getEnvOrDefault("ESIGNATURE_SERVICE_URL", "http://esignature-integration-svc:8148")},
+		Link{Env: govEnv, URL: govURL, Required: true},
 	); err != nil {
 		return nil, err
 	}
 	return &Config{
+		Tier:                 tier,
 		EventResidencyRegion: region,
 		MatterCloseBlockers: closeBlockers,
 		Port:                 port,

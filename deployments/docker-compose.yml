@@ -4573,6 +4573,9 @@ services:
       - "8119:8119"
     environment:
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
+      # The kind of environment must be named explicitly; the service refuses to start without it. This stack is
+      # for local development only, which is the only place plain HTTP between services is allowed.
+      ENVIRONMENT: "dev"
       PORT: "8119"
       DATABASE_URL: "postgres://${DB_USER_CONTRACT_LIFECYCLE:-app_contract_lifecycle}:${DB_PASSWORD:-postgres}@postgres:5432/contract_lifecycle?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
@@ -6708,6 +6711,9 @@ services:
       - "8200:8148"
     environment:
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
+      # The kind of environment must be named explicitly; the service refuses to start without it. This stack is
+      # for local development only, which is the only place plain HTTP between services is allowed.
+      ENVIRONMENT: "dev"
       PORT: "8148"
       DATABASE_URL: "postgres://${DB_USER_ESIGNATURE_INTEGRATION:-app_esignature_integration}:${APP_DB_PASSWORD:-postgres}@postgres:5432/esignature_integration?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"

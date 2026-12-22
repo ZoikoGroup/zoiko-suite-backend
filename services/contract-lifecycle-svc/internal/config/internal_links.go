@@ -3,74 +3,98 @@ package config
 import (
 	"fmt"
 	"net/url"
-	"os"
 	"strings"
 )
+
+// Tier is the kind of environment a service runs in. It is decided only by an explicit, allow-listed value of ENVIRONMENT
+// (or ENV / APP_ENV): a missing, blank, misspelt or unknown value is not a tier, and the service does not start. Nothing is
+// inferred, so a deployment that forgot to set it cannot quietly run as a developer environment (CTO round 2, Q11).
+type Tier string
+
+const (
+	// TierDeveloper is local, dev, development or test: isolated development with no real data or credentials.
+	TierDeveloper Tier = "developer"
+	// TierProtected is staging or production: every privileged link must be https and every critical link must be set.
+	TierProtected Tier = "protected"
+)
+
+var tierOf = map[string]Tier{
+	"local": TierDeveloper, "dev": TierDeveloper, "development": TierDeveloper, "test": TierDeveloper,
+	"staging": TierProtected, "stage": TierProtected, "production": TierProtected, "prod": TierProtected,
+}
+
+// envVars are read in this order. Every one that is set must be allow-listed and they must agree on the tier.
+var envVars = []string{"ENVIRONMENT", "ENV", "APP_ENV"}
+
+// ResolveTier reads the environment name through get and returns its tier, or an error naming what is wrong. It never
+// guesses: nothing set is an error, and so is any value that is not on the list.
+func ResolveTier(get func(string) string) (Tier, error) {
+	var tier Tier
+	var setBy string
+	for _, k := range envVars {
+		raw := strings.TrimSpace(get(k))
+		if raw == "" {
+			continue
+		}
+		t, ok := tierOf[strings.ToLower(raw)]
+		if !ok {
+			return "", fmt.Errorf("%s=%q is not a recognised environment (local, dev, development, test, staging, stage, production, prod)", k, raw)
+		}
+		if tier != "" && tier != t {
+			return "", fmt.Errorf("%s and %s name different kinds of environment", setBy, k)
+		}
+		tier, setBy = t, k
+	}
+	if tier == "" {
+		return "", fmt.Errorf("the environment is not set: set ENVIRONMENT to one of local, dev, development, test, staging, stage, production, prod. The service does not assume a developer environment")
+	}
+	return tier, nil
+}
+
+// RetiredPlaintextOverride is the variable that used to allow plain HTTP outside a developer environment. It is no longer
+// honoured: a service started with it set in a protected environment refuses to start, so the exception cannot linger unseen.
+const RetiredPlaintextOverride = "ALLOW_INTERNAL_PLAINTEXT"
 
 // Link is one outbound call to another service that carries a principal and a tenant as headers.
 type Link struct {
 	Env string // the environment variable that sets it, named in the refusal
 	URL string
+	// Required means the service cannot run in a protected environment without it (an audit link, for example).
+	Required bool
 }
 
-// AllowPlaintextEnv is the one explicit override. It is read as "true" and nothing else, and a service that honours
-// it says so at startup.
-const AllowPlaintextEnv = "ALLOW_INTERNAL_PLAINTEXT"
-
-// PlaintextLinks returns the links that would send a request over plain HTTP. An empty URL is not a link (the service
-// treats it as NOT_CONFIGURED), so it is not reported.
-func PlaintextLinks(links ...Link) []Link {
-	var out []Link
-	for _, l := range links {
-		u, err := url.Parse(strings.TrimSpace(l.URL))
-		if l.URL == "" || err != nil {
-			continue
-		}
-		if strings.EqualFold(u.Scheme, "http") {
-			out = append(out, l)
-		}
-	}
-	return out
-}
-
-// CheckInternalLinks refuses startup when, outside a developer environment, a link that carries the caller's identity
-// as plain headers is configured over plain HTTP.
+// CheckInternalLinks decides whether a configuration may start. In a developer environment it allows anything. In a
+// protected one it refuses a plain HTTP link, an unparseable link, a missing required link, and the retired override.
 //
-// Why: contract-lifecycle-svc trusts X-Tenant-Id / X-Principal-Id on the contract-to-signature link, so anyone who can
-// reach the port can speak as any principal (CTO directive 2026-12-18, P0). The mechanism that replaces it is mutual TLS
-// with workload identity (docs/MTLS_INTERNAL_LINKS_DESIGN.md). Until that is built the link is allowed only locally,
-// or by the explicit override, which is loud and temporary.
-func CheckInternalLinks(local bool, allowPlaintext bool, links ...Link) error {
-	plain := PlaintextLinks(links...)
-	if len(plain) == 0 || local {
+// Why: these links carry X-Principal-Id and X-Tenant-Id as plain headers, so anyone who can reach the port can speak as any
+// principal (CTO directive 2026-12-18, P0). A https URL alone is not mutual authentication; the workload identity itself is
+// a Security decision (round 2, Q11). This check only stops the plain and the missing.
+func CheckInternalLinks(tier Tier, overrideSet bool, links ...Link) error {
+	if tier != TierProtected {
 		return nil
 	}
-	if allowPlaintext {
-		return nil
+	var problems []string
+	if overrideSet {
+		problems = append(problems, RetiredPlaintextOverride+" is set; it is no longer honoured outside a developer environment, remove it")
 	}
-	names := make([]string, 0, len(plain))
-	for _, l := range plain {
-		names = append(names, l.Env)
-	}
-	return fmt.Errorf("%s is plain HTTP outside a developer environment: the link carries X-Principal-Id and X-Tenant-Id unauthenticated. Use an https:// workload-authenticated URL, or set %s=true as a recorded, temporary exception", strings.Join(names, ", "), AllowPlaintextEnv)
-}
-
-// PlaintextAllowed reports the override, so main can log it.
-func PlaintextAllowed(get func(string) string) bool { return get(AllowPlaintextEnv) == "true" }
-
-// Environment reports whether ENVIRONMENT (or ENV / APP_ENV) names a developer tier. It mirrors
-// identity-envelope's LocalEnvironment on purpose, so one ENV value governs both; the root package is not imported
-// because it pulls in a JWT dependency this service does not otherwise carry.
-func Environment() bool {
-	for _, k := range []string{"ENVIRONMENT", "ENV", "APP_ENV"} {
-		switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
-		case "local", "dev", "development", "test":
-			return true
-		case "":
+	for _, l := range links {
+		raw := strings.TrimSpace(l.URL)
+		if raw == "" {
+			if l.Required {
+				problems = append(problems, l.Env+" is not set; this link is required outside a developer environment")
+			}
 			continue
-		default:
-			return false
+		}
+		u, err := url.Parse(raw)
+		switch {
+		case err != nil || u.Host == "":
+			problems = append(problems, l.Env+" is not a valid URL")
+		case !strings.EqualFold(u.Scheme, "https"):
+			problems = append(problems, l.Env+" is not https: the link carries X-Principal-Id and X-Tenant-Id unauthenticated")
 		}
 	}
-	return true
+	if len(problems) == 0 {
+		return nil
+	}
+	return fmt.Errorf("refusing to start in a protected environment: %s", strings.Join(problems, "; "))
 }

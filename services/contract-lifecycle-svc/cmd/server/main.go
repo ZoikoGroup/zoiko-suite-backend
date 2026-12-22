@@ -53,9 +53,7 @@ func main() {
 		logger.Fatal("failed to load config", zap.Error(err))
 	}
 	events.SetResidencyRegion(cfg.EventResidencyRegion)
-	if config.PlaintextAllowed(os.Getenv) && !config.Environment() {
-		logger.Warn(config.AllowPlaintextEnv+"=true: the contract-to-signature link runs over plain HTTP outside a developer environment. This is a recorded, temporary exception to the CTO directive P0 and must be removed once mTLS is in place")
-	}
+	logger.Info("environment resolved", zap.String("tier", string(cfg.Tier)))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -44,9 +44,6 @@ func main() {
 	if err := cfg.Validate(); err != nil {
 		logger.Fatal("configuration refused", zap.Error(err))
 	}
-	if config.PlaintextAllowed(os.Getenv) && !config.Environment() {
-		logger.Warn(config.AllowPlaintextEnv+"=true: the signature-to-contract link runs over plain HTTP outside a developer environment. This is a recorded, temporary exception to the CTO directive P0 and must be removed once mTLS is in place")
-	}
 	events.SetResidencyRegion(cfg.EventResidencyRegion)
 	logger.Info("starting esignature-integration-svc", zap.String("port", cfg.Port))
 
