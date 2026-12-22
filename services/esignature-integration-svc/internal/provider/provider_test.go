@@ -30,10 +30,17 @@ func TestBuild_DefaultIsFailClosed(t *testing.T) {
 }
 
 func TestBuild_UnimplementedProviderIsAConfigError(t *testing.T) {
-	for _, n := range []string{"DOCUSIGN", "ADOBE_SIGN"} {
-		if _, err := Build(n); err == nil {
-			t.Fatalf("%s has no adapter in this build; Build must refuse it rather than pretend", n)
-		}
+	if _, err := Build("ADOBE_SIGN"); err == nil {
+		t.Fatal("ADOBE_SIGN has no adapter in this build; Build must refuse it rather than pretend")
+	}
+}
+
+func TestBuild_DocuSignWithoutCredentialsIsAConfigError(t *testing.T) {
+	for _, k := range []string{"DOCUSIGN_INTEGRATION_KEY", "DOCUSIGN_USER_ID", "DOCUSIGN_ACCOUNT_ID", "DOCUSIGN_PRIVATE_KEY", "DOCUSIGN_PRIVATE_KEY_FILE"} {
+		t.Setenv(k, "")
+	}
+	if _, err := Build("DOCUSIGN"); err == nil {
+		t.Fatal("DOCUSIGN without credentials must fail startup, not degrade to a fake send")
 	}
 }
 
