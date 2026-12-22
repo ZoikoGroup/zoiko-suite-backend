@@ -357,3 +357,33 @@ func (s *PgStore) ListFilingTransportEvents(ctx context.Context, subject domain.
 	}
 	return out, rows.Err()
 }
+
+// ListShareFilingReviews lists the second-person reviews recorded against the submissions of one register change,
+// oldest first. filingID narrows it to one submission ("" lists them all). A review is a recorded fact about a source
+// artifact: it is not an acknowledgement, and an acknowledgement that cites it is a separate filing.
+func (s *PgStore) ListShareFilingReviews(ctx context.Context, subject domain.ShareFilingSubject, id, filingID string) ([]domain.ShareFilingReview, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := loadSubject(ctx, tx, evidenceSubjectOf(subject), id, false); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `SELECT `+reviewColumns+` FROM share_filing_reviews
+		WHERE tenant_id = $1 AND subject_type = $2 AND subject_id = $3 AND ($4 = '' OR submission_id = $4)
+		ORDER BY recorded_at, review_id`, middleware.GetTenantID(ctx), string(subject), id, filingID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []domain.ShareFilingReview{}
+	for rows.Next() {
+		v, err := scanReview(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}

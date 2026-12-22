@@ -158,3 +158,35 @@ func TestShareFilingAttestation_IndependenceCorrelationAndTransportEvidence(t *t
 		t.Errorf("form / due date were invented: %+v", first)
 	}
 }
+
+func TestListShareFilingReviews_ScopedToTheChangeAndOptionallyToOneSubmission(t *testing.T) {
+	f := newShareFixture(t, 1000)
+	issue := f.run(t, domain.ShareTxnIssue, 600, "", "alice", "2026-01-10")
+	other := f.run(t, domain.ShareTxnIssue, 100, "", "bob", "2026-01-11")
+	sub := domain.SubmitShareFilingRequest{Outcome: domain.FilingSubmitted, SubmittedOn: "2026-01-20", RegistryRef: "REG-1"}
+	first, err := f.s.SubmitShareFiling(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, "filer", sub)
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	rv := f.review(t, issue.TxnID, first.FilingID, "reviewer")
+
+	all, err := f.s.ListShareFilingReviews(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, "")
+	if err != nil || len(all) != 1 || all[0].ReviewID != rv.ReviewID || all[0].ReviewedBy != "reviewer" || all[0].DocumentCheck != "VERIFIED" {
+		t.Fatalf("list: %+v %v", all, err)
+	}
+	one, err := f.s.ListShareFilingReviews(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, first.FilingID)
+	if err != nil || len(one) != 1 {
+		t.Fatalf("one submission: %+v %v", one, err)
+	}
+	none, err := f.s.ListShareFilingReviews(f.ctx, domain.ShareFilingSubjectTxn, issue.TxnID, "sfl-nope")
+	if err != nil || len(none) != 0 {
+		t.Fatalf("another submission: %+v %v", none, err)
+	}
+	// Another change of the same tenant has none of these reviews, and another tenant cannot read the change at all.
+	if got, err := f.s.ListShareFilingReviews(f.ctx, domain.ShareFilingSubjectTxn, other.TxnID, ""); err != nil || len(got) != 0 {
+		t.Errorf("another change: %+v %v", got, err)
+	}
+	if _, err := f.s.ListShareFilingReviews(tenantCtx("tenant-b"), domain.ShareFilingSubjectTxn, issue.TxnID, ""); err == nil {
+		t.Error("another tenant listed the reviews")
+	}
+}

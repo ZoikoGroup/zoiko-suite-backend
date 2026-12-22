@@ -91,6 +91,11 @@ func RegisterRegisterEvidenceRoutes(r chi.Router, h *RegisterEvidenceHandler) {
 	r.Post("/v1/share-classes/{id}/filings/{filing_id}/resolve", h.resolveShareFiling(domain.ShareFilingSubjectClass))
 	r.With(expectVersion).Post("/v1/share-transactions/{id}/filings/{filing_id}/acknowledgement-reviews", h.reviewShareFiling(domain.ShareFilingSubjectTxn))
 	r.With(expectVersion).Post("/v1/share-transactions/{id}/filings/{filing_id}/resolve", h.resolveShareFiling(domain.ShareFilingSubjectTxn))
+	// Reads of the reviews, so an acknowledgement can cite one by id. The per-submission path mirrors the POST.
+	r.Get("/v1/share-classes/{id}/acknowledgement-reviews", h.listShareFilingReviews(domain.ShareFilingSubjectClass))
+	r.Get("/v1/share-classes/{id}/filings/{filing_id}/acknowledgement-reviews", h.listShareFilingReviews(domain.ShareFilingSubjectClass))
+	r.Get("/v1/share-transactions/{id}/acknowledgement-reviews", h.listShareFilingReviews(domain.ShareFilingSubjectTxn))
+	r.Get("/v1/share-transactions/{id}/filings/{filing_id}/acknowledgement-reviews", h.listShareFilingReviews(domain.ShareFilingSubjectTxn))
 	r.Post("/v1/registry-callbacks/share-filings", h.RegistryCallback)
 
 	// Q6: supersede or restrict an evidence link. The version here is the link's link_version.
@@ -439,6 +444,25 @@ func (h *RegisterEvidenceHandler) listShareFilings(subject domain.ShareFilingSub
 		writeJSON(w, http.StatusOK, map[string]interface{}{"subject_type": subject, "subject_id": ref.ID, "filings": list,
 			"count": len(list), "transport_events": transport, "register_change_status": ref.Status,
 			"legal_effectiveness": "UNVERIFIED", "registry_adapter": registryAdapterNotConnected, "registry_ref_verified": false})
+	}
+}
+
+// listShareFilingReviews lists the second-person reviews of a register change's filing submissions, optionally for one
+// submission (the {filing_id} path form). It is a read of recorded facts: a review is not an acknowledgement, and the
+// legal effectiveness of the change is not inferred from it.
+func (h *RegisterEvidenceHandler) listShareFilingReviews(subject domain.ShareFilingSubject) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ref, _, ok := h.subject(w, r, evidenceSubjectFor(subject), actionShareRegisterRead)
+		if !ok {
+			return
+		}
+		filingID := chi.URLParam(r, "filing_id")
+		list, err := h.reg.ListShareFilingReviews(r.Context(), subject, ref.ID, filingID)
+		if err != nil {
+			h.regErr(w, err, "failed to list the reviews")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"subject_type": subject, "subject_id": ref.ID, "reviews": list, "count": len(list)})
 	}
 }
 

@@ -1756,6 +1756,23 @@ paths:
         '422': {$ref: '#/components/responses/Unprocessable'}
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listShareClassFilingReviews
+      summary: Second-person reviews recorded for one submission
+      description: Reads recorded reviews so an acknowledgement can cite one by review_id. A review is a recorded fact about a source artifact, not an acknowledgement and not legal effectiveness. Needs the register read action.
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: The reviews of this submission, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFilingReviewList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /v1/share-transactions/{id}/filings/{filing_id}/acknowledgement-reviews:
     parameters:
       - {$ref: '#/components/parameters/ID'}
@@ -1784,6 +1801,43 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listShareTransactionFilingReviews
+      summary: Second-person reviews recorded for one submission
+      description: Reads recorded reviews so an acknowledgement can cite one by review_id. A review is a recorded fact about a source artifact, not an acknowledgement and not legal effectiveness. Needs the register read action.
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: The reviews of this submission, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFilingReviewList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-classes/{id}/acknowledgement-reviews:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listShareClassAcknowledgementReviews
+      summary: Second-person reviews recorded of a register change
+      description: Reads recorded reviews of every submission of this change so an acknowledgement can cite one by review_id. A review is a recorded fact about a source artifact, not an acknowledgement and not legal effectiveness. Needs the register read action.
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: The reviews of this change, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFilingReviewList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/Unavailable'}
   /v1/share-classes/{id}/filings/{filing_id}/resolve:
@@ -1818,6 +1872,26 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '422': {$ref: '#/components/responses/Unprocessable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/share-transactions/{id}/acknowledgement-reviews:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      tags: [LEG-03 share-register]
+      operationId: listShareTransactionAcknowledgementReviews
+      summary: Second-person reviews recorded of a register change
+      description: Reads recorded reviews of every submission of this change so an acknowledgement can cite one by review_id. A review is a recorded fact about a source artifact, not an acknowledgement and not legal effectiveness. Needs the register read action.
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: The reviews of this change, oldest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareFilingReviewList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/Unavailable'}
   /v1/share-transactions/{id}/filings/{filing_id}/resolve:
@@ -2984,6 +3058,15 @@ components:
         reviewed_by: {type: string}
         on_behalf_of: {type: string}
         recorded_at: {type: string, format: date-time}
+    ShareFilingReviewList:
+      type: object
+      properties:
+        subject_type: {type: string}
+        subject_id: {type: string}
+        reviews:
+          type: array
+          items: {$ref: '#/components/schemas/ShareFilingReview'}
+        count: {type: integer}
     ResolveShareFiling:
       type: object
       required: [outcome, reason, resolved_on]

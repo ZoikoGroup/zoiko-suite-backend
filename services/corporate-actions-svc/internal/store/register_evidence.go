@@ -36,6 +36,7 @@ type RegisterEvidenceStore interface {
 	ResolveShareFiling(ctx context.Context, subject domain.ShareFilingSubject, id, filingID, principalID string, req domain.ResolveShareFilingRequest) (*domain.ShareFiling, error)
 	RecordRegistryCallback(ctx context.Context, cb domain.RegistryCallback, workloadID, payloadDigest, correlationID string) (ev *domain.TransportEvent, duplicate bool, err error)
 	ListFilingTransportEvents(ctx context.Context, subject domain.ShareFilingSubject, id string) ([]domain.TransportEvent, error)
+	ListShareFilingReviews(ctx context.Context, subject domain.ShareFilingSubject, id, filingID string) ([]domain.ShareFilingReview, error)
 
 	// Q6: evidence link supersession and restriction. Append-only; nothing here edits or deletes a link.
 	GetEvidenceLink(ctx context.Context, evidenceID string) (*domain.RegisterEvidence, error)

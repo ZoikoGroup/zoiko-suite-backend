@@ -29,6 +29,7 @@ type fakeRegEvidence struct {
 	ackOut   string
 	drafts   []store.EventDraft
 	capAsOf  string
+	reviewFilter string
 }
 
 func (f *fakeRegEvidence) ResolveSubject(_ context.Context, s domain.EvidenceSubject, id string) (*store.EvidenceSubjectRef, error) {
@@ -77,6 +78,10 @@ func (f *fakeRegEvidence) FilingAttestationContext(_ context.Context, _ domain.S
 }
 func (f *fakeRegEvidence) ListFilingTransportEvents(_ context.Context, _ domain.ShareFilingSubject, _ string) ([]domain.TransportEvent, error) {
 	return []domain.TransportEvent{}, nil
+}
+func (f *fakeRegEvidence) ListShareFilingReviews(_ context.Context, _ domain.ShareFilingSubject, _, filingID string) ([]domain.ShareFilingReview, error) {
+	f.reviewFilter = filingID
+	return []domain.ShareFilingReview{{ReviewID: "srv-1", SubmissionID: "sfl-1"}}, nil
 }
 func (f *fakeRegEvidence) ListOfficerFilings(_ context.Context, _ string) ([]domain.OfficerFiling, error) {
 	return []domain.OfficerFiling{{FilingID: "ofl-1"}}, nil
@@ -319,4 +324,35 @@ func ackBody(filingID, outcome string) map[string]interface{} {
 	return map[string]interface{}{"outcome": outcome, "registry_ref": "ACK-1", "decided_on": "2026-02-03", "reason": "incomplete",
 		"review_id": "srv-1", "submission_id": filingID, "scope": "SHARE_ISSUE", "authority_reference": "AUTH-1",
 		"received_at": "2026-02-02T10:00:00Z", "document_hash": testDigest, "source_artifact_ref": "vault://documents/versions/v9"}
+}
+
+func TestListShareFilingReviews_ReadsWithTheReadActionAndNarrowsToOneSubmission(t *testing.T) {
+	ref := &store.EvidenceSubjectRef{LegalEntityID: "le-9"}
+	for _, base := range []string{"/v1/share-transactions/t1", "/v1/share-classes/c1"} {
+		fr := &fakeRegEvidence{ref: ref}
+		az := &recordingAuthz{}
+		h := evidenceRouter(fr, az, &fakeDocChecker{})
+		rr := do(h, "GET", base+"/acknowledgement-reviews", nil)
+		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "srv-1") || !strings.Contains(rr.Body.String(), `"count":1`) || fr.reviewFilter != "" {
+			t.Fatalf("%s list: %d %s filter %q", base, rr.Code, rr.Body, fr.reviewFilter)
+		}
+		if rr := do(h, "GET", base+"/filings/sfl-1/acknowledgement-reviews", nil); rr.Code != http.StatusOK || fr.reviewFilter != "sfl-1" {
+			t.Fatalf("%s per submission: %d filter %q", base, rr.Code, fr.reviewFilter)
+		}
+		// A read, so it asks for the read action and never the acknowledge action.
+		for _, a := range az.asked {
+			if a == actionShareFilingAcknowledge {
+				t.Errorf("%s asked for %s on a read", base, a)
+			}
+		}
+		// Whoever may not read the register may not read the reviews.
+		deny := &recordingAuthz{deny: map[string]bool{actionShareRegisterRead: true}}
+		if rr := do(evidenceRouter(&fakeRegEvidence{ref: ref}, deny, &fakeDocChecker{}), "GET", base+"/acknowledgement-reviews", nil); rr.Code != http.StatusForbidden {
+			t.Errorf("%s denied read: %d", base, rr.Code)
+		}
+	}
+	// An unknown register change is a 404, not an empty list.
+	if rr := do(evidenceRouter(&fakeRegEvidence{refErr: domain.ErrShareTxnNotFound}, &recordingAuthz{}, &fakeDocChecker{}), "GET", "/v1/share-transactions/nope/acknowledgement-reviews", nil); rr.Code != http.StatusNotFound {
+		t.Errorf("unknown change: %d", rr.Code)
+	}
 }
