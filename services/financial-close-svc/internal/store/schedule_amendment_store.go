@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -18,8 +19,9 @@ import (
 // A request records the new terms as PENDING_APPROVAL and leaves the schedule as it is. A principal other than the requester
 // approves it: the schedule takes the new terms and its schedule_version steps by one, in the transaction that marks the
 // amendment APPROVED; or anyone with approve permission rejects it, with a reason. While an amendment is pending the
-// schedule is not recognized, and a schedule with recognized periods is not amended at all: how its remaining periods would
-// be re-spread is an Accounting decision (tracker PC-06a).
+// schedule is not recognized. A schedule with recognized periods is amended only for a change in estimate: the recognized
+// periods are preserved and the rest is re-spread over the remaining eligible periods (tracker PC-06a, migration 000038,
+// domain.ComputeRespread); anything else goes to the Controller.
 //
 // Lock order, everywhere: the schedule row, then the amendment row. Recognition takes the schedule row FOR SHARE before it
 // records an instance (CreateRecognitionInstance, CreatePrepaymentRecognition), so an approval and a recognition of the same
@@ -57,13 +59,15 @@ func scheduleSQL(kind string) (scheduleKindSQL, error) {
 const scheduleAmendmentColumns = `
 	amendment_id::text, tenant_id, legal_entity_id, schedule_kind, COALESCE(accrual_schedule_id, prepayment_schedule_id)::text,
 	status, reason, from_schedule_version, previous_total_amount, previous_period_count, total_amount, period_count,
-	proposed_by_principal_id, proposed_at, decided_by_principal_id, decided_at, decision_reason, resulting_schedule_version`
+	proposed_by_principal_id, proposed_at, decided_by_principal_id, decided_at, decision_reason, resulting_schedule_version,
+	change_class, recognized_amount, recognized_periods, eligible_periods`
 
 func scanScheduleAmendment(row pgx.Row) (*domain.ScheduleAmendment, error) {
 	var a domain.ScheduleAmendment
 	if err := row.Scan(&a.AmendmentID, &a.TenantID, &a.LegalEntityID, &a.ScheduleKind, &a.ScheduleID,
 		&a.Status, &a.Reason, &a.FromScheduleVersion, &a.PreviousTotalAmount, &a.PreviousPeriodCount, &a.TotalAmount, &a.PeriodCount,
 		&a.ProposedByPrincipalID, &a.ProposedAt, &a.DecidedByPrincipalID, &a.DecidedAt, &a.DecisionReason, &a.ResultingScheduleVersion,
+		&a.ChangeClass, &a.RecognizedAmount, &a.RecognizedPeriods, &a.EligiblePeriods,
 	); err != nil {
 		return nil, err
 	}
@@ -90,6 +94,14 @@ type scheduleTerms struct {
 	rowVersion                      int64
 }
 
+// scheduleStart is the first fiscal period of a schedule (read under the lock lockScheduleTerms took).
+func scheduleStart(ctx context.Context, tx pgx.Tx, k scheduleKindSQL, scheduleID string) (string, error) {
+	var start string
+	err := tx.QueryRow(ctx, `SELECT start_fiscal_period FROM `+k.schedules+` WHERE tenant_id = $1 AND schedule_id = $2`,
+		tenantOf(ctx), scheduleID).Scan(&start)
+	return start, err
+}
+
 // lockScheduleTerms locks the schedule row FOR UPDATE and reads its terms.
 func lockScheduleTerms(ctx context.Context, tx pgx.Tx, k scheduleKindSQL, scheduleID string) (scheduleTerms, error) {
 	var t scheduleTerms
@@ -106,11 +118,123 @@ func (k scheduleKindSQL) isAmendable(status string) bool {
 	return status == k.amendable[0] || status == k.amendable[1]
 }
 
-func recognizedPeriodCount(ctx context.Context, tx pgx.Tx, k scheduleKindSQL, scheduleID string) (int, error) {
-	var n int
-	err := tx.QueryRow(ctx, `SELECT count(*) FROM `+k.instances+` WHERE tenant_id = $1 AND schedule_id = $2`,
-		tenantOf(ctx), scheduleID).Scan(&n)
-	return n, err
+// recognizedPeriods reads every recognition instance of a schedule as (period, cents), oldest period first. The schedule
+// row is locked by the caller, so no recognition can be recorded meanwhile.
+func recognizedPeriods(ctx context.Context, tx pgx.Tx, k scheduleKindSQL, scheduleID string) ([]domain.RecognizedPeriod, error) {
+	rows, err := tx.Query(ctx, `SELECT fiscal_period, (recognized_amount * 100)::bigint FROM `+k.instances+`
+		WHERE tenant_id = $1 AND schedule_id = $2 ORDER BY fiscal_period`, tenantOf(ctx), scheduleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.RecognizedPeriod
+	for rows.Next() {
+		var rp domain.RecognizedPeriod
+		if err := rows.Scan(&rp.Period, &rp.Cents); err != nil {
+			return nil, err
+		}
+		out = append(out, rp)
+	}
+	return out, rows.Err()
+}
+
+// closedPeriodsOf returns a predicate that reports a period of the legal entity this service has recorded as no longer
+// taking close journals at now (domain.FiscalPeriod.CloseJournalsAllowed). A period nobody registered is open, the same
+// doctrine as the recognition handler.
+func closedPeriodsOf(ctx context.Context, tx pgx.Tx, legalEntityID string, periods []string, now time.Time) (func(string) bool, error) {
+	rows, err := tx.Query(ctx, `SELECT `+fiscalPeriodColumns+` FROM fiscal_periods
+		WHERE tenant_id = $1 AND legal_entity_id = $2 AND period_name = ANY($3::text[])`, tenantOf(ctx), legalEntityID, periods)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	closed := map[string]bool{}
+	for rows.Next() {
+		var fp domain.FiscalPeriod
+		if err := rows.Scan(&fp.FiscalPeriodID, &fp.TenantID, &fp.LegalEntityID, &fp.PeriodName, &fp.PeriodStart, &fp.PeriodEnd,
+			&fp.CloseStatus, &fp.CloseLockedAt, &fp.EvidenceDocumentID, &fp.ReopenedAt, &fp.ReopenExpiresAt); err != nil {
+			return nil, err
+		}
+		if !fp.CloseJournalsAllowed(now) {
+			closed[fp.PeriodName] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return func(p string) bool { return closed[p] }, nil
+}
+
+// respreadFor decides, under the schedule's lock, whether new terms (totalCents over periodCount periods) may replace the
+// schedule's, and how: with nothing recognized, the even spread applies (zero Respread); with recognized periods, only a
+// change in estimate is accepted and domain.ComputeRespread preserves them and spreads the rest.
+func respreadFor(ctx context.Context, tx pgx.Tx, k scheduleKindSQL, t scheduleTerms, scheduleID, changeClass string,
+	totalCents int64, periodCount int, now time.Time) (domain.Respread, error) {
+	recognized, err := recognizedPeriods(ctx, tx, k, scheduleID)
+	if err != nil || len(recognized) == 0 {
+		return domain.Respread{RecognizedPeriods: []string{}, EligiblePeriods: []string{}}, err
+	}
+	if changeClass != domain.ChangeClassEstimate {
+		return domain.Respread{}, domain.ErrScheduleChangeRoutedToController
+	}
+	start, err := scheduleStart(ctx, tx, k, scheduleID)
+	if err != nil {
+		return domain.Respread{}, err
+	}
+	horizon, err := domain.SchedulePeriods(start, periodCount)
+	if err != nil {
+		return domain.Respread{}, err
+	}
+	closed, err := closedPeriodsOf(ctx, tx, t.legalEntityID, horizon, now)
+	if err != nil {
+		return domain.Respread{}, err
+	}
+	return domain.ComputeRespread(totalCents, horizon, recognized, closed)
+}
+
+// amountCents is a NUMERIC(18,2) amount carried as float64, in cents.
+func amountCents(v float64) int64 { return int64(math.Round(v * 100)) }
+
+// nonNil makes an empty TEXT[] of a nil slice (pgx encodes nil as NULL; the columns are NOT NULL).
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+// ScheduleSpreadBasis returns the re-spread a schedule at scheduleVersion recognizes by: the decision of the APPROVED
+// amendment that produced that version, when it preserved recognized periods. nil means the even spread of total_amount
+// over period_count applies (no amendment, or one approved before anything was recognized).
+func (s *PgStore) ScheduleSpreadBasis(ctx context.Context, kind, scheduleID string, scheduleVersion int) (*domain.SpreadBasis, error) {
+	k, err := scheduleSQL(kind)
+	if err != nil {
+		return nil, err
+	}
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return nil, domain.ErrIdentityMissing
+	}
+	var b *domain.SpreadBasis
+	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		var got domain.SpreadBasis
+		err := tx.QueryRow(ctx, `SELECT resulting_schedule_version, recognized_periods, eligible_periods,
+				((total_amount - recognized_amount) * 100)::bigint
+			FROM schedule_amendments
+			WHERE tenant_id = $1 AND `+k.amendmentFK+` = $2 AND status = $3 AND resulting_schedule_version = $4
+			  AND cardinality(eligible_periods) > 0`,
+			tenantID, scheduleID, domain.AmendmentStatusApproved, scheduleVersion).
+			Scan(&got.ScheduleVersion, &got.RecognizedPeriods, &got.EligiblePeriods, &got.RemainingCents)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		b = &got
+		return nil
+	})
+	return b, err
 }
 
 func pendingAmendmentExists(ctx context.Context, tx pgx.Tx, k scheduleKindSQL, scheduleID string) (bool, error) {
@@ -142,10 +266,13 @@ func (s *PgStore) RequestScheduleAmendment(ctx context.Context, a *domain.Schedu
 			if !k.isAmendable(t.status) {
 				return k.invalidTransition
 			}
-			if n, err := recognizedPeriodCount(ctx, tx, k, a.ScheduleID); err != nil {
+			if a.ChangeClass == "" {
+				a.ChangeClass = domain.ChangeClassUnspecified
+			}
+			// Checked now so a request that cannot be applied is refused at once; checked again at approval, because
+			// periods can be recognized or closed in between.
+			if _, err := respreadFor(ctx, tx, k, t, a.ScheduleID, a.ChangeClass, amountCents(a.TotalAmount), a.PeriodCount, a.ProposedAt); err != nil {
 				return err
-			} else if n > 0 {
-				return domain.ErrScheduleHasRecognizedPeriods
 			}
 			if pending, err := pendingAmendmentExists(ctx, tx, k, a.ScheduleID); err != nil {
 				return err
@@ -156,11 +283,12 @@ func (s *PgStore) RequestScheduleAmendment(ctx context.Context, a *domain.Schedu
 				INSERT INTO schedule_amendments (
 					amendment_id, tenant_id, legal_entity_id, schedule_kind, `+k.amendmentFK+`, status, reason,
 					from_schedule_version, previous_total_amount, previous_period_count, total_amount, period_count,
-					proposed_by_principal_id, proposed_at)
-				SELECT $1, $2, $3, $4, $5, $6, $7, $8, s.total_amount, s.period_count, $9, $10, $11, $12
+					proposed_by_principal_id, proposed_at, change_class)
+				SELECT $1, $2, $3, $4, $5, $6, $7, $8, s.total_amount, s.period_count, $9, $10, $11, $12, $14
 				  FROM `+k.schedules+` s WHERE s.tenant_id = $13 AND s.schedule_id = $5`,
 				a.AmendmentID, tenantOf(ctx), t.legalEntityID, a.ScheduleKind, a.ScheduleID, domain.AmendmentStatusPendingApproval,
-				a.Reason, t.scheduleVersion, a.TotalAmount, a.PeriodCount, a.ProposedByPrincipalID, a.ProposedAt, tenantOf(ctx)); err != nil {
+				a.Reason, t.scheduleVersion, a.TotalAmount, a.PeriodCount, a.ProposedByPrincipalID, a.ProposedAt, tenantOf(ctx),
+				a.ChangeClass); err != nil {
 				if isUniqueViolation(err, "") {
 					return domain.ErrScheduleAmendmentPending
 				}
@@ -218,17 +346,19 @@ func (s *PgStore) ApproveScheduleAmendment(ctx context.Context, kind, scheduleID
 			if t.scheduleVersion != cur.FromScheduleVersion {
 				return domain.ErrScheduleAmendmentStale
 			}
-			if n, err := recognizedPeriodCount(ctx, tx, k, scheduleID); err != nil {
+			// Recomputed from what is recognized and closed now, not at request: that is what the new version preserves.
+			rs, err := respreadFor(ctx, tx, k, t, scheduleID, cur.ChangeClass, amountCents(cur.TotalAmount), cur.PeriodCount, now)
+			if err != nil {
 				return err
-			} else if n > 0 {
-				return domain.ErrScheduleHasRecognizedPeriods
 			}
 			tenantID := tenantOf(ctx)
 			if _, err := tx.Exec(ctx, `UPDATE schedule_amendments
 				SET status = $3, decided_by_principal_id = $4, decided_at = $5, decision_reason = NULLIF(btrim($6), ''),
-				    resulting_schedule_version = from_schedule_version + 1
+				    resulting_schedule_version = from_schedule_version + 1,
+				    recognized_amount = ($7::bigint)::numeric / 100, recognized_periods = $8::text[], eligible_periods = $9::text[]
 				WHERE tenant_id = $1 AND amendment_id = $2`,
-				tenantID, amendmentID, domain.AmendmentStatusApproved, principalID, now, note); err != nil {
+				tenantID, amendmentID, domain.AmendmentStatusApproved, principalID, now, note,
+				rs.RecognizedCents, nonNil(rs.RecognizedPeriods), nonNil(rs.EligiblePeriods)); err != nil {
 				return mapPgError(err)
 			}
 			// The terms are copied from the amendment row, so the database's own guard (trg_*_schedules_terms) compares
@@ -276,6 +406,14 @@ func (s *PgStore) enqueueScheduleAmended(ctx context.Context, tx pgx.Tx, k sched
 		"approved_by_principal_id":  *a.DecidedByPrincipalID,
 		"amended_at":                at,
 	}
+	// PC-06a: why the terms changed and, for a re-spread, what was preserved and which periods carry the rest.
+	var recognizedAmount string
+	if err := tx.QueryRow(ctx, `SELECT recognized_amount::text FROM schedule_amendments WHERE tenant_id = $1 AND amendment_id = $2`,
+		tenantID, a.AmendmentID).Scan(&recognizedAmount); err != nil {
+		return err
+	}
+	data["change_class"], data["recognized_amount"] = a.ChangeClass, recognizedAmount
+	data["recognized_periods"], data["eligible_periods"] = nonNil(a.RecognizedPeriods), nonNil(a.EligiblePeriods)
 	if kind == domain.ScheduleKindPrepayment {
 		f, err := prepaymentScheduleFacts(ctx, tx, tenantID, scheduleID)
 		if err != nil {
@@ -377,11 +515,17 @@ func (s *PgStore) ScheduleRecognitionBlocker(ctx context.Context, kind, schedule
 		} else if pending {
 			return domain.ErrScheduleAmendmentPending
 		}
+		// An instance of an earlier version is expected when the current version's approved amendment preserved it
+		// (PC-06a); one it did not preserve was recognized from replaced terms while the amendment was being approved.
 		var superseded bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+k.instances+` i JOIN `+k.schedules+` s
 				ON s.tenant_id = i.tenant_id AND s.schedule_id = i.schedule_id
-			WHERE i.tenant_id = $1 AND i.schedule_id = $2 AND i.schedule_version <> s.schedule_version)`,
-			tenantID, scheduleID).Scan(&superseded); err != nil {
+			WHERE i.tenant_id = $1 AND i.schedule_id = $2 AND i.schedule_version <> s.schedule_version
+			  AND NOT EXISTS (SELECT 1 FROM schedule_amendments a
+			                   WHERE a.tenant_id = s.tenant_id AND a.`+k.amendmentFK+` = s.schedule_id AND a.status = $3
+			                     AND a.resulting_schedule_version = s.schedule_version
+			                     AND i.fiscal_period = ANY (a.recognized_periods)))`,
+			tenantID, scheduleID, domain.AmendmentStatusApproved).Scan(&superseded); err != nil {
 			return err
 		}
 		if superseded {

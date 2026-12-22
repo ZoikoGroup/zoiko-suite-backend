@@ -331,6 +331,14 @@ Controls/Controller/Audit. Until a threshold is set, every amendment needs an
 independent approver (S2). Still open: amounts are `float64` (R2R §30
 anti-pattern 6), as everywhere else in this service.
 
+**Update (2026-12-22, tracker PC-06a): the re-spread after recognition is
+built (B46).** CTO directive ZS-FIN-CTO-003 Q13 chose a prospective
+remaining-balance spread for a change in estimate under straight-line policy:
+the recognized periods are preserved and the revised total less what was
+recognized is spread over the remaining eligible periods, the last absorbing
+the residual. Any other change after recognition goes to the Controller. Q14
+kept an independent approver for every amendment.
+
 ### A4. Designated close journals cannot actually post in SOFT_CLOSE or CLOSE_REVIEW — Closed (2026-10-26)
 
 The kernel posting table quoted in `domain/period_state.go` gives CLOSE_REVIEW
@@ -2146,3 +2154,50 @@ currency, and the platform has nothing to backfill it from.
   Tests: `internal/store/pc04a_exception_reperform_integration_test.go` (refused after the cut-over, not before, rejection
   allowed, a matched run untouched, off when unset), `internal/config/config_reperform_test.go`. Mutation checks: 4 of
   4 caught.
+
+- **B46. A schedule with recognized periods is re-spread for a change in estimate; anything else goes to the Controller
+  (tracker PC-06a; CTO directive ZS-FIN-CTO-003 Q13 "qualified option A" and Q14; migration `000038`).** Replaces B41's
+  refusal (409 `schedule_has_recognized_periods`, now removed) for the one case the directive allows. Now:
+  1. **Request.** Amend/modify take an optional `change_class`: `ESTIMATE_CHANGE`, `ERROR_CORRECTION`, `POLICY_CHANGE` or
+     `UNSPECIFIED` (the default; anything else is 400 `invalid_change_class`). It is part of the request fingerprint and
+     cannot be changed after the request (trigger). On a schedule with nothing recognized every class is accepted, as
+     before. Once a period is recognized only `ESTIMATE_CHANGE` is accepted; the others are 422 `routed_to_controller`
+     (an error or policy change is the Controller's, not a blind redistribution).
+  2. **The re-spread** (`domain.ComputeRespread`, integer cents). The recognized periods are preserved exactly as posted.
+     The revised total less the amount recognized is spread evenly over the *eligible* periods: the periods of the revised
+     horizon (`start_fiscal_period` + `period_count`) that are neither recognized nor closed to close journals
+     (`FiscalPeriod.CloseJournalsAllowed`; a period nobody registered is open, as for recognition). Each period gets
+     remaining / n rounded half up to the cent; the last eligible period takes what is left, so recognized + re-spread
+     equals the revised total exactly. Directive example: 2,400 less 300 over 9 periods gives eight of 233.33 and 233.36.
+     Refused with 422, and the amendment stays pending: `respread_balance_not_spreadable` (the balance is zero, negative,
+     or too small to give every period a positive amount), `respread_no_eligible_periods`,
+     `respread_recognized_outside_horizon` (the new period count would drop a recognized period).
+  3. **Approval** recomputes the re-spread under the schedule's row lock, from what is recognized and closed *then* (a
+     recognition in flight is waited for and preserved; a period closed since the request is skipped), and records it
+     on the amendment in the same transaction: `recognized_amount`, `recognized_periods`, `eligible_periods`. That row is
+     the version's evidence: what the version preserved, its effective periods, and who approved it (Q13 "version
+     schedule, effective period and prior recognition"). A CHECK refuses preserved periods on anything but an approved
+     change in estimate with a positive balance and disjoint, non-empty eligible periods. Independent approval is B41's,
+     unchanged (Q14: every amendment, no threshold, no self-approval; the terms are immutable after the request).
+  4. **Recognition** of a re-spread schedule takes the amount of an eligible period from the approved amendment of the
+     schedule's current version, never from total / period_count; a preserved period is a replay posted with the amount
+     it was recorded at; any other period is 422 `period_out_of_range`. The schedule completes when every recognized and
+     eligible period is recognized. A period recognized from replaced terms while the approval ran (its journal was being
+     posted) is not in the preserved set and still blocks the schedule (409 `schedule_spread_undecided`) for the
+     Controller.
+  5. **Event.** `future-periods-amended` carries `change_class`, `recognized_amount`, `recognized_periods` and
+     `eligible_periods`: accrual schema 1.1.0, prepayment 1.2.0.
+  **Not built:** a non-straight-line spread method (none exists in this service; adding one must route its schedules to
+  the Controller here); amounts are still `float64` at the API edge (A3), the re-spread itself is computed in cents.
+  **Frontend:** send `change_class` when amending a schedule that has recognized periods; show the approved
+  re-spread (`eligible_periods`) and route 422 `routed_to_controller` to the Controller. **Deploy:** migration `000038`
+  (additive; down refused once a re-spread is recorded).
+  Tests: `internal/domain/pc06a_respread_test.go` (the directive example, rounding, 5,000 random cases summing exactly,
+  every Controller route, closed periods and gaps across a year end), `internal/handler/pc06a_respread_test.go` (both
+  kinds end to end: preserved replay, 233.33 x 8 + 233.36, completion, out-of-range, key bound to the class),
+  `internal/store/pc06a_respread_integration_test.go` (two successive re-spreads on both kinds with the instances
+  untouched, every refusal, closed periods at approval, another tenant's closed period ignored, an in-flight recognition
+  preserved, raw-SQL guards, down/up). Mutation checks: 28 of 31 caught. The 3 survivors are equivalent: a zero balance
+  is also refused by the positive-last-period check; the spread-basis read without its tenant filter still finds only
+  this schedule (ids are UUID primary keys, and RLS applies); the respread CHECK's COALESCE cannot see NULL (every
+  column it reads is NOT NULL).

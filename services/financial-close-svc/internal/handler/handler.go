@@ -143,6 +143,8 @@ type Store interface {
 	RejectScheduleAmendment(ctx context.Context, kind, scheduleID, amendmentID, principalID, reason string, now time.Time, a *domain.ScheduleAmendment, idempotencyKey, requestHash string) (replay bool, err error)
 	ListScheduleAmendments(ctx context.Context, kind, scheduleID string) ([]domain.ScheduleAmendment, error)
 	ScheduleRecognitionBlocker(ctx context.Context, kind, scheduleID, fiscalPeriod string) error
+	// ScheduleSpreadBasis is the approved re-spread a schedule at scheduleVersion recognizes by; nil for the even spread (PC-06a).
+	ScheduleSpreadBasis(ctx context.Context, kind, scheduleID string, scheduleVersion int) (*domain.SpreadBasis, error)
 
 	// ACC-09 (Allocation Engine) — see domain.AllocationRule/AllocationRun's
 	// doc comments for the authority boundary these implement.
@@ -2756,7 +2758,12 @@ func (h *Handler) RunAccrualRecognition(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	amount := recognitionAmountFor(sch, index)
+	amount, completeAt, err := h.recognitionAmount(r.Context(), domain.ScheduleKindAccrual, id, sch.ScheduleVersion, sch.PeriodCount,
+		req.FiscalPeriod, func() float64 { return recognitionAmountFor(sch, index) }, h.recordedAccrualAmount(r.Context(), id, req.FiscalPeriod))
+	if err != nil {
+		h.writeRecognitionAmountErr(w, err, string(domain.ErrRecognitionPeriodOutOfRange))
+		return
+	}
 	correlationID := sch.ScheduleID + ":" + req.FiscalPeriod
 	description := sch.Description + " — recognition " + req.FiscalPeriod
 
@@ -2792,7 +2799,7 @@ func (h *Handler) RunAccrualRecognition(w http.ResponseWriter, r *http.Request) 
 	if err := h.store.ActivateAccrualSchedule(r.Context(), id); err != nil {
 		h.log.Error("failed to activate accrual schedule after first recognition", zap.String("schedule_id", id), zap.Error(err))
 	}
-	if all, err := h.store.ListRecognitionInstances(r.Context(), id); err == nil && len(all) >= sch.PeriodCount {
+	if all, err := h.store.ListRecognitionInstances(r.Context(), id); err == nil && len(all) >= completeAt {
 		if err := h.store.CompleteAccrualSchedule(r.Context(), id); err != nil {
 			h.log.Error("failed to mark accrual schedule COMPLETED", zap.String("schedule_id", id), zap.Error(err))
 		}
@@ -3214,7 +3221,12 @@ func (h *Handler) RunPrepaymentRecognition(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	amount := prepaymentRecognitionAmountFor(sch, index)
+	amount, completeAt, err := h.recognitionAmount(r.Context(), domain.ScheduleKindPrepayment, id, sch.ScheduleVersion, sch.PeriodCount,
+		req.FiscalPeriod, func() float64 { return prepaymentRecognitionAmountFor(sch, index) }, h.recordedPrepaymentAmount(r.Context(), id, req.FiscalPeriod))
+	if err != nil {
+		h.writeRecognitionAmountErr(w, err, string(domain.ErrPrepaymentPeriodOutOfRange))
+		return
+	}
 	correlationID := sch.ScheduleID + ":" + req.FiscalPeriod
 	description := sch.Description + " — recognition " + req.FiscalPeriod
 
@@ -3251,7 +3263,7 @@ func (h *Handler) RunPrepaymentRecognition(w http.ResponseWriter, r *http.Reques
 	if err := h.store.ActivatePrepaymentSchedule(r.Context(), id); err != nil {
 		h.log.Error("failed to activate prepayment schedule after first recognition", zap.String("schedule_id", id), zap.Error(err))
 	}
-	if all, err := h.store.ListPrepaymentRecognitions(r.Context(), id); err == nil && len(all) >= sch.PeriodCount {
+	if all, err := h.store.ListPrepaymentRecognitions(r.Context(), id); err == nil && len(all) >= completeAt {
 		if err := h.store.CompletePrepaymentSchedule(recognizeCtx, id, principalID); err != nil {
 			h.log.Error("failed to mark prepayment schedule COMPLETED", zap.String("schedule_id", id), zap.Error(err))
 		}

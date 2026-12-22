@@ -186,11 +186,14 @@ func (s *PgStore) enqueueScheduleEvent(ctx context.Context, tx pgx.Tx, aggregate
 
 // factSchemaVersion is the payload schema version of com.zoikosuite.accounting.<aggregate>.<fact> (contracts/events):
 // 1.1.0 for prepayment-schedule.future-periods-amended since PC-06 (amendment approval) and control-run.started since
-// PC-05 D3 (population_assertion), 1.0.0 otherwise.
+// PC-05 D3 (population_assertion), 1.0.0 otherwise. PC-06a's re-spread fields bring the two future-periods-amended facts to
+// 1.1.0 (accrual) and 1.2.0 (prepayment).
 func factSchemaVersion(aggregate, fact string) string {
 	switch aggregate + "." + fact {
-	case "prepayment-schedule.future-periods-amended":
+	case "accrual-schedule.future-periods-amended":
 		return "1.1.0"
+	case "prepayment-schedule.future-periods-amended":
+		return "1.2.0"
 	case "control-run.started": // 1.2.0: PC-05a's engine projection fields
 		return "1.2.0"
 	}

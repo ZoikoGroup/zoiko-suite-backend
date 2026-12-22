@@ -3221,8 +3221,8 @@ func TestRunAccrualRecognition_NotApprovedYet_Returns422(t *testing.T) {
 	}
 }
 
-// Tracker PC-06: once a period is recognized the schedule is not amended at all (the re-spread is PC-06a's decision), so
-// the old "cannot drop below the recognized count" case is now a refusal of any amendment.
+// Tracker PC-06a: once a period is recognized only a change in estimate is re-spread, and never one that would drop a
+// recognized period; anything else goes to the Controller.
 func TestAmendFutureSchedule_RefusedOnceAPeriodIsRecognized(t *testing.T) {
 	s := newStubStore()
 	r := newRouter(s, &stubAuthZ{}, &stubClients{})
@@ -3235,13 +3235,18 @@ func TestAmendFutureSchedule_RefusedOnceAPeriodIsRecognized(t *testing.T) {
 	}
 
 	ifMatch := fmt.Sprintf(`"%d"`, stubVersionOf(s.schedules[id].Version))
-	for _, amendReq := range []domain.AmendFutureScheduleRequest{
-		{TotalAmount: 600.00, PeriodCount: 1, Reason: "shrink below recognized"},
-		{TotalAmount: 3000.00, PeriodCount: 10, Reason: "grow"},
+	for _, c := range []struct {
+		req  domain.AmendFutureScheduleRequest
+		code string
+	}{
+		{domain.AmendFutureScheduleRequest{TotalAmount: 600.00, PeriodCount: 1, Reason: "shrink below recognized", ChangeClass: "ESTIMATE_CHANGE"}, "respread_recognized_outside_horizon"},
+		{domain.AmendFutureScheduleRequest{TotalAmount: 3000.00, PeriodCount: 10, Reason: "grow"}, "routed_to_controller"},
+		{domain.AmendFutureScheduleRequest{TotalAmount: 3000.00, PeriodCount: 10, Reason: "grow", ChangeClass: "ERROR_CORRECTION"}, "routed_to_controller"},
+		{domain.AmendFutureScheduleRequest{TotalAmount: 600.00, PeriodCount: 5, Reason: "less than recognized", ChangeClass: "ESTIMATE_CHANGE"}, "respread_balance_not_spreadable"},
 	} {
-		rr := doReqIfMatch(r, http.MethodPost, "/v1/accruals/"+id+"/amend", amendReq, "preparer-1", testTenantID, uuid.NewString(), ifMatch)
-		if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "schedule_has_recognized_periods") {
-			t.Fatalf("expected 409 schedule_has_recognized_periods got %d: %s", rr.Code, rr.Body.String())
+		rr := doReqIfMatch(r, http.MethodPost, "/v1/accruals/"+id+"/amend", c.req, "preparer-1", testTenantID, uuid.NewString(), ifMatch)
+		if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), c.code) {
+			t.Fatalf("%s: expected 422 %s got %d: %s", c.req.Reason, c.code, rr.Code, rr.Body.String())
 		}
 	}
 }
@@ -3468,11 +3473,12 @@ func TestModifyPrepayment_RefusedOnceAPeriodIsRecognized(t *testing.T) {
 
 	// 2 periods already recognized — ACC-08's own negative path, "Backdate schedule change over recognized periods," is
 	// blocked; since PC-06 any change after recognition is (the re-spread is PC-06a's decision).
-	modReq := domain.ModifyFutureScheduleRequest{TotalAmount: 1200.00, PeriodCount: 1, Reason: "backdate"}
+	// Since PC-06a a change in estimate re-spreads the rest, but never by dropping a recognized period.
+	modReq := domain.ModifyFutureScheduleRequest{TotalAmount: 1200.00, PeriodCount: 1, Reason: "backdate", ChangeClass: "ESTIMATE_CHANGE"}
 	ifMatch := fmt.Sprintf(`"%d"`, stubVersionOf(s.prepaymentSchedules[id].Version))
 	rr := doReqIfMatch(r, http.MethodPost, "/v1/prepayments/"+id+"/modify", modReq, "preparer-1", testTenantID, uuid.NewString(), ifMatch)
-	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "schedule_has_recognized_periods") {
-		t.Fatalf("expected 409 got %d: %s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), "respread_recognized_outside_horizon") {
+		t.Fatalf("expected 422 got %d: %s", rr.Code, rr.Body.String())
 	}
 }
 

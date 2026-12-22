@@ -342,6 +342,8 @@ type AmendFutureScheduleRequest struct {
 	TotalAmount float64 `json:"total_amount"`
 	PeriodCount int     `json:"period_count"`
 	Reason      string  `json:"reason"`
+	// ChangeClass is required (ESTIMATE_CHANGE) to amend a schedule that has recognized periods (PC-06a).
+	ChangeClass string `json:"change_class,omitempty"`
 }
 
 // RecognitionInstance is ACC-07's permanent evidence that one period of an
@@ -455,6 +457,7 @@ type ModifyFutureScheduleRequest struct {
 	TotalAmount float64 `json:"total_amount"`
 	PeriodCount int     `json:"period_count"`
 	Reason      string  `json:"reason"`
+	ChangeClass string  `json:"change_class,omitempty"`
 }
 
 // Schedule kinds and amendment states (migration 000035, tracker PC-06).
@@ -490,6 +493,14 @@ type ScheduleAmendment struct {
 	DecidedAt                *time.Time `json:"decided_at,omitempty"`
 	DecisionReason           *string    `json:"decision_reason,omitempty"`
 	ResultingScheduleVersion *int       `json:"resulting_schedule_version,omitempty"`
+
+	// ChangeClass says why the terms change (ChangeClass*); after recognition began only ESTIMATE_CHANGE is re-spread (PC-06a).
+	ChangeClass string `json:"change_class"`
+	// RecognizedAmount, RecognizedPeriods and EligiblePeriods are written once, when the amendment is approved: what was
+	// already recognized (preserved as posted) and the periods that carry the rest. Empty when nothing was recognized.
+	RecognizedAmount  float64  `json:"recognized_amount"`
+	RecognizedPeriods []string `json:"recognized_periods"`
+	EligiblePeriods   []string `json:"eligible_periods"`
 }
 
 // DecideScheduleAmendmentRequest carries the approver's note (optional on approve) or the rejection reason (required).
@@ -1365,11 +1376,6 @@ var (
 	// sealed close.
 	ErrRecognitionPeriodLocked = errorString("cannot post an accrual recognition into a LOCKED fiscal period")
 
-	// ErrScheduleHasRecognizedPeriods refuses to amend (or approve an amendment of) a schedule that has recognized periods.
-	// How the remaining periods are re-spread after recognition is an Accounting decision not taken yet (tracker PC-06a);
-	// ACC-07 negative path 2, "Accrual changed after some periods recognized", allows "Block/deny". Cancel or terminate it.
-	ErrScheduleHasRecognizedPeriods = errorString("the schedule has recognized periods: re-spreading them after a change needs an accounting policy that is not decided (tracker PC-06a); cancel or terminate the schedule instead")
-
 	// ErrScheduleAmendmentPending: a schedule has at most one amendment awaiting a decision, and is not recognized while it
 	// waits (the amount would be computed from terms that are about to change).
 	ErrScheduleAmendmentPending = errorString("the schedule has an amendment awaiting approval; approve or reject it first")
@@ -1383,8 +1389,9 @@ var (
 	ErrScheduleAmendmentStale = errorString("the schedule's terms changed after this amendment was requested; reject it and request again")
 
 	// ErrScheduleSpreadUndecided refuses to recognize a schedule that already has a period recognized under earlier terms.
-	// It arises only when a recognition was in flight while an amendment was approved; the re-spread is PC-06a's decision.
-	ErrScheduleSpreadUndecided = errorString("a period of this schedule was recognized under terms an approved amendment has since replaced; how the rest is spread needs an accounting decision (tracker PC-06a)")
+	// It arises only when a recognition was in flight while an amendment was approved: the amount was computed from the
+	// replaced terms, posted, and is not one of the periods the amendment preserved.
+	ErrScheduleSpreadUndecided = errorString("a period of this schedule was recognized under terms an approved amendment has since replaced, so it is not covered by the re-spread; the Controller decides how to settle it")
 
 	ErrJournalPostingFailed = errorString("general-ledger-svc rejected the accrual recognition journal")
 

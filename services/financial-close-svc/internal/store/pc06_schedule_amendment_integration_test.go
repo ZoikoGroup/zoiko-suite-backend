@@ -3,8 +3,9 @@
 // Tracker PC-06 (SPEC_DEVIATIONS A3, B41; R2R §10 ACC-07 AmendFutureSchedule, §11 ACC-08 ModifyFutureSchedule "Material
 // manual schedule changes require independent approval", "Schedule version change cannot rewrite recognized history"): a
 // schedule's terms change only through an amendment a second person approves, every approved amendment is a schedule
-// version, recognition waits while an amendment is pending, and a schedule with recognized periods is not amended (the
-// re-spread is Accounting's decision, PC-06a). The database itself refuses a change of terms no approved amendment names.
+// version, recognition waits while an amendment is pending, and a schedule with recognized periods is amended only for a
+// change in estimate (re-spread, PC-06a: pc06a_respread_integration_test.go). The database itself refuses a change of
+// terms no approved amendment names.
 package store_test
 
 import (
@@ -184,8 +185,8 @@ func TestPC06_AmendmentIsAppliedOnlyByAnIndependentApproval(t *testing.T) {
 			if err := pool.QueryRow(ctx, `SELECT schedule_version FROM `+table+` WHERE tenant_id = $1 AND schedule_id = $2`, tenantID, id).Scan(&recordedVersion); err != nil || recordedVersion != 2 {
 				t.Fatalf("recognition's schedule version: %d %v", recordedVersion, err)
 			}
-			// Once a period is recognized the schedule is not amended (PC-06a).
-			if _, err := s.RequestScheduleAmendment(domain.WithExpectedVersion(ctx, after.version), pc06NewAmendment(kind, id, 3000, 24, "preparer-2"), uuid.NewString(), testRequestHash); !errors.Is(err, domain.ErrScheduleHasRecognizedPeriods) {
+			// Once a period is recognized only a change in estimate is re-spread; an unclassified one goes to the Controller.
+			if _, err := s.RequestScheduleAmendment(domain.WithExpectedVersion(ctx, after.version), pc06NewAmendment(kind, id, 3000, 24, "preparer-2"), uuid.NewString(), testRequestHash); !errors.Is(err, domain.ErrScheduleChangeRoutedToController) {
 				t.Fatalf("amend after recognition: %v", err)
 			}
 			list, err := s.ListScheduleAmendments(ctx, kind, id)
@@ -289,7 +290,8 @@ func TestPC06_RefusedWhenNotAmendableAndAcrossTenants(t *testing.T) {
 }
 
 // An approval and a recognition of the same schedule never interleave. A recognition recorded while the approval waits
-// for the schedule's lock is seen by the approval, which is refused; the amendment stays pending.
+// for the schedule's lock is seen by the approval: an unclassified change is then refused (it goes to the Controller) and
+// the amendment stays pending. (A change in estimate preserves it instead: pc06a_respread_integration_test.go.)
 func TestPC06_ApprovalSeesARecognitionThatWasInFlight(t *testing.T) {
 	for _, kind := range pc06Kinds() {
 		t.Run(kind, func(t *testing.T) {
@@ -319,7 +321,7 @@ func TestPC06_ApprovalSeesARecognitionThatWasInFlight(t *testing.T) {
 			time.Sleep(150 * time.Millisecond) // the recognition holds the schedule FOR SHARE and sleeps in its insert
 			started := time.Now()
 			_, err := pc06Approve(ctx, s, kind, id, a.AmendmentID, "approver-2")
-			if !errors.Is(err, domain.ErrScheduleHasRecognizedPeriods) {
+			if !errors.Is(err, domain.ErrScheduleChangeRoutedToController) {
 				t.Fatalf("approval racing a recognition: %v", err)
 			}
 			if waited := time.Since(started); waited < 100*time.Millisecond {
