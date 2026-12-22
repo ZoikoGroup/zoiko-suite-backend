@@ -316,6 +316,7 @@ paths:
         voting_policy_id: 422 voting_policy_required. Legacy fields (voter_principal_ids, roster_snapshot_id, as_of,
         quorum_threshold) combined with a policy are 400. Opening is refused with a stable 422 code while any blocker remains:
         voting_policy_not_approved, voting_policy_not_applicable, entitlement_snapshot_required, stale_register,
+        register_discrepancy (the snapshot names a register read but its entitlements and that read do not agree row for row; vote weights are not compared),
         register_not_verified, identity_binding_unverified (an eligible entitlement has no verified, currently valid binding),
         conflicted_voter_blocked. Freezes the proposal text digest, policy hash and entitlement hash.
       x-required-action: RESOLUTION_OPEN_VOTING
@@ -1908,6 +1909,7 @@ components:
         policy_id: {type: [string, 'null']}
         policy_status: {type: string}
         register_basis: {type: string}
+        entries_cross_checked: {type: string, enum: [MATCHED, DISCREPANT, NOT_CHECKED], description: 'Entitlements reconciled with the register read the snapshot names. Vote weights are never compared.'}
         eligible_entitlements: {type: integer}
         quorum_population: {type: string}
         entitlements:

@@ -257,6 +257,15 @@ func (s *PgStore) evaluateOpenReadiness(ctx context.Context, tx pgx.Tx, tenantID
 			blockers = append(blockers, domain.Blocker{Code: domain.CodeStaleRegister, Detail: "the referenced register snapshot is not a successful read of this entity"})
 		case now.Sub(rs.FetchedAt) > domain.MaxRosterSnapshotAge:
 			blockers = append(blockers, domain.Blocker{Code: domain.CodeStaleRegister, Detail: "the referenced register snapshot is older than " + domain.MaxRosterSnapshotAge.String()})
+		default:
+			// A readable, fresh register read: every entitlement must be backed by it and it by them (Round 2 Q6(a)).
+			if disc := domain.ReconcileWithRegister(sn.Entitlements, rs); len(disc) > 0 {
+				sn.EntriesCrossChecked = domain.ReconciliationDiscrepant
+				blockers = append(blockers, domain.Blocker{Code: domain.CodeRegisterDiscrepancy,
+					Detail: "unexplained difference from the register read: " + domain.SummarizeDiscrepancies(disc) + " (resolve with an independent person and prepare a fresh snapshot)"})
+			} else {
+				sn.EntriesCrossChecked = domain.ReconciliationMatched
+			}
 		}
 	}
 	if rules != nil && *rules.RequireRegisterSourced && sn.RegisterBasis != domain.RegisterBasisReferenced {
@@ -555,6 +564,7 @@ func (s *PgStore) PreviewEntitlementSnapshot(ctx context.Context, resolutionID, 
 		return nil, err
 	}
 	pv := &domain.SnapshotPreview{
+		EntriesCrossChecked: sn.EntriesCrossChecked,
 		Preview: true, ResolutionID: resolutionID, SnapshotID: snapshotID, PolicyStatus: domain.MarkerNotConfigured,
 		RegisterBasis: sn.RegisterBasis, Entitlements: ents, Blockers: blockers, OpenReady: len(blockers) == 0,
 	}
@@ -1387,6 +1397,19 @@ func (s *PgStore) CertifyVoting(ctx context.Context, id, certifierID string, req
 		}
 		if len(bad) > 0 {
 			return nil, nil, domain.ErrIdentityBindingUnverified.WithDetail("ballots rest on invalid bindings (controlled restart required): " + strings.Join(bad, ", "))
+		}
+	}
+
+	// The frozen population must still agree with the register read it names. It is the same deterministic check as at
+	// opening, so a difference now means the snapshot or the read was altered since (or the population was never
+	// reconcilable and was opened before this check existed): certification stops until it is resolved.
+	if f.snap.RegisterBasis == domain.RegisterBasisReferenced && f.snap.RosterSnapshotID != nil {
+		rs, rerr := getRosterSnapshotTx(ctx, tx, id, tenantID, *f.snap.RosterSnapshotID)
+		if rerr != nil || rs.Status != domain.RosterStatusRegister {
+			return nil, nil, domain.ErrStaleRegister.WithDetail("the register read the entitlement snapshot names cannot be read (certification blocked)")
+		}
+		if disc := domain.ReconcileWithRegister(f.snap.Entitlements, rs); len(disc) > 0 {
+			return nil, nil, domain.ErrRegisterDiscrepancy.WithDetail("certification blocked: " + domain.SummarizeDiscrepancies(disc))
 		}
 	}
 

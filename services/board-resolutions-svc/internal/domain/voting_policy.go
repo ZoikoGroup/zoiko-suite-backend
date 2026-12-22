@@ -577,8 +577,8 @@ type EntitlementSnapshot struct {
 	CreatedBy             string        `json:"created_by"`
 	CreatedAt             time.Time     `json:"created_at"`
 	Entitlements          []Entitlement `json:"entitlements"`
-	// EntriesCrossChecked is NOT_CHECKED: the entries are not matched row-by-row against the referenced register
-	// snapshot; the reference proves what register read the secretary named, not that each entry equals it.
+	// EntriesCrossChecked is NOT_CHECKED when the snapshot is read on its own; open-readiness and certification
+	// reconcile a register-referenced snapshot with the register read it names and report MATCHED or DISCREPANT.
 	EntriesCrossChecked string `json:"entries_cross_checked"`
 }
 

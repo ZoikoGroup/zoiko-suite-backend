@@ -46,6 +46,9 @@ type SnapshotPreview struct {
 	PolicyID             string               `json:"policy_id,omitempty"`
 	PolicyStatus         string               `json:"policy_status"` // APPROVED / DRAFT / RETIRED, or NOT_CONFIGURED
 	RegisterBasis        string               `json:"register_basis"`
+	// EntriesCrossChecked is MATCHED or DISCREPANT for a register-referenced snapshot (entries reconciled with the
+	// register read), NOT_CHECKED otherwise. Vote weights are never compared (see ReconcileWithRegister).
+	EntriesCrossChecked string `json:"entries_cross_checked"`
 	EligibleEntitlements int                  `json:"eligible_entitlements"`
 	QuorumPopulation     string               `json:"quorum_population,omitempty"`
 	Entitlements         []PreviewEntitlement `json:"entitlements"`

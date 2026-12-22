@@ -401,14 +401,14 @@ func TestPolicyVoting_StaleRegister_AndRegisterSourcedPolicy(t *testing.T) {
 	ctx := ctxAs("tenant-a")
 	r := proposedResolution(t, s, ctx, entity)
 	today := time.Now().UTC().Format("2006-01-02")
-	rs := registerSnap(today, "person-1")
+	rs := registerSnap(today, "party-1")
 	if err := s.RecordRosterSnapshot(ctx, r.ResolutionID, rs); err != nil {
 		t.Fatal(err)
 	}
 	mk := func(rec, version string, roster string) (*domain.EntitlementSnapshot, error) {
 		return s.CreateEntitlementSnapshot(ctx, r.ResolutionID, "secretary-1", domain.CreateEntitlementSnapshotRequest{
 			RecordDate: rec, SourceRegisterVersion: version, RosterSnapshotID: roster,
-			Entitlements: []domain.EntitlementInput{ent("party-1", domain.CapacitySeat, "seat-1", "", domain.RightsVoting, "1")}})
+			Entitlements: []domain.EntitlementInput{ent("party-1", domain.CapacitySeat, "appt-party-1", "", domain.RightsVoting, "1")}})
 	}
 	// Record date or version that differs from the register read named is a stale/mismatched register.
 	if _, err := mk("2020-01-01", `DIRECTORS="v1"`, rs.SnapshotID); !errors.Is(err, domain.ErrStaleRegister) {
