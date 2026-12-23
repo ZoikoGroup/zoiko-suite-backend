@@ -2936,14 +2936,14 @@ paths:
       tags: [ip-review-cadence]
       operationId: retireIPReviewPolicy
       summary: Retire a review policy
-      description: '`reason` is required. `expected_version` (the policy''s row_version) is ALWAYS required. Existing schedules keep their dates until a backfill under the policy then in force (or the internal default).'
+      description: 'CTO Q5(c). A DRAFT policy is discarded with just a `reason`. An APPROVED policy governs assets, so it is retired only with ONE of `successor_policy_id` (an APPROVED policy already in force whose scope covers it) or `exception_ref` (a governed exception), the `impact_digest` of the preview from GET .../retirement-impact, and by someone other than the policy''s author and approver. Missing successor and exception: 422 `ip_review_retirement_blocked` and an `ip.review_policy.retirement_blocked` event. A stale digest: 409 `ip_review_retirement_impact_changed`. The schedules the policy governed are then recomputed idempotently: overdue reviews stay overdue, completed reviews and the change log are kept, nothing is reset or cancelled because of the retirement. `expected_version` (the policy''s row_version) is ALWAYS required.'
       x-required-action: IP_REVIEW_POLICY_RETIRE
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
       requestBody:
         required: true
-        content: {application/json: {schema: {type: object, required: [reason], properties: {reason: {type: string}, retired_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
+        content: {application/json: {schema: {type: object, required: [reason], properties: {reason: {type: string}, successor_policy_id: {type: string}, exception_ref: {type: string}, impact_digest: {type: string}, retired_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
       responses:
-        '200': {description: Retired, content: {application/json: {schema: {$ref: '#/components/schemas/IPReviewPolicy'}}}}
+        '200': {description: Retired and recomputed, content: {application/json: {schema: {$ref: '#/components/schemas/RetireIPReviewPolicyResult'}}}}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -2966,6 +2966,131 @@ paths:
         content: {application/json: {schema: {$ref: '#/components/schemas/BackfillIPReviewRequest'}}}
       responses:
         '200': {description: Summary, content: {application/json: {schema: {$ref: '#/components/schemas/BackfillIPReviewResult'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-review-policies/{policy_id}/retirement-impact:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/PolicyID'}]
+    get:
+      tags: [ip-review-cadence]
+      operationId: previewIPReviewPolicyRetirement
+      summary: Preview what retiring a review policy would change (writes nothing)
+      description: 'Counts the schedules the policy governs and how many are overdue, and says whether the named `successor_policy_id` is an APPROVED policy in force whose scope covers the retiring policy (or an `exception_ref` was named). `blocked` is true when the retirement could not proceed. The `digest` binds the preview to the policy version, the successor and the counts; the retirement must carry it.'
+      x-required-action: IP_REVIEW_POLICY_RETIRE
+      parameters: [{$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}, {name: successor_policy_id, in: query, schema: {type: string}}, {name: exception_ref, in: query, schema: {type: string}}]
+      responses:
+        '200': {description: The impact, content: {application/json: {schema: {$ref: '#/components/schemas/RetirementImpact'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-review-pack-constraints:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+    post:
+      tags: [ip-review-cadence]
+      operationId: createIPReviewPackConstraint
+      summary: Draft a pack constraint on IP review (the floor under a cadence)
+      description: 'CTO Q5(a). What a certified mandatory pack says about reviewing an asset in a jurisdiction: a maximum interval and/or a required anchor date, or NONE_REQUIRED. `pack_id` and `pack_version` are required and never defaulted: the content owner supplies them from the certified pack. With an existing `constraint_key` this is that key''s next version. A tenant policy may review more often than the pack, never less often; a jurisdiction with no certified record is UNKNOWN (not "none") and blocks approval of a policy for it. Nothing is seeded.'
+      x-required-action: IP_REVIEW_PACK_CONSTRAINT_AUTHOR
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CreateIPReviewPackConstraintRequest'}}}
+      responses:
+        '201': {description: Drafted, content: {application/json: {schema: {$ref: '#/components/schemas/IPReviewPackConstraint'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [ip-review-cadence]
+      operationId: listIPReviewPackConstraints
+      summary: List pack constraints
+      x-required-action: IP_ASSET_READ
+      parameters: [{$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}, {name: status, in: query, schema: {type: string, enum: [DRAFT, CERTIFIED, RETIRED]}}, {name: jurisdiction, in: query, schema: {type: string}}]
+      responses:
+        '200':
+          description: Constraints
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  constraints: {type: array, items: {$ref: '#/components/schemas/IPReviewPackConstraint'}}
+                  total: {type: integer}
+                  notice: {type: string}
+                  note: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-review-pack-constraints/{constraint_id}:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {name: constraint_id, in: path, required: true, schema: {type: string}}]
+    get:
+      tags: [ip-review-cadence]
+      operationId: getIPReviewPackConstraint
+      summary: Read a pack constraint
+      x-required-action: IP_ASSET_READ
+      parameters: [{$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}]
+      responses:
+        '200': {description: The constraint, content: {application/json: {schema: {$ref: '#/components/schemas/IPReviewPackConstraint'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-review-pack-constraints/{constraint_id}/certify:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {name: constraint_id, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [ip-review-cadence]
+      operationId: certifyIPReviewPackConstraint
+      summary: Certify a DRAFT pack constraint (the certifier must differ from the author)
+      description: '`expected_version` is ALWAYS required. 409 `ip_review_pack_constraint_conflict` when a certified constraint for the same scope and effective date exists.'
+      x-required-action: IP_REVIEW_PACK_CONSTRAINT_CERTIFY
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
+      requestBody:
+        required: false
+        content: {application/json: {schema: {type: object, properties: {note: {type: string}, certified_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
+      responses:
+        '200': {description: Certified, content: {application/json: {schema: {$ref: '#/components/schemas/IPReviewPackConstraint'}}}}
+        '428': {$ref: '#/components/responses/ExpectedVersionRequired'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/ip-review-pack-constraints/{constraint_id}/retire:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {name: constraint_id, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [ip-review-cadence]
+      operationId: retireIPReviewPackConstraint
+      summary: Retire a pack constraint
+      description: '`reason` and `expected_version` are required. The requirement for its scope reverts to whatever other certified record covers it, or UNKNOWN.'
+      x-required-action: IP_REVIEW_PACK_CONSTRAINT_RETIRE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [reason], properties: {reason: {type: string}, retired_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
+      responses:
+        '200': {description: Retired, content: {application/json: {schema: {$ref: '#/components/schemas/IPReviewPackConstraint'}}}}
+        '428': {$ref: '#/components/responses/ExpectedVersionRequired'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -4467,6 +4592,8 @@ components:
         legal_entity_id: {type: string, description: Optional scope}
         ip_type: {type: string, description: Optional scope}
         risk_tier: {type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL], description: Optional scope}
+        jurisdiction: {type: string, description: 'Optional scope. A policy for a jurisdiction can be approved only when a certified pack record states the requirement there (or NONE_REQUIRED).'}
+        legal_anchor: {type: string, enum: [NONE, FILED_ON, REGISTERED_ON], default: NONE, description: 'The legal date the cadence counts from when the asset has it. Otherwise the register creation date; an asset that pre-dates the policy and has no legal date gets review_required, not an invented date.'}
         cadence_unit: {type: string, enum: [MONTHS, DAYS]}
         cadence_value: {type: integer, minimum: 1, description: 1-120 for MONTHS, 1-3660 for DAYS}
         effective_from: {type: string, format: date}
@@ -4482,6 +4609,8 @@ components:
         legal_entity_id: {type: string}
         ip_type: {type: string}
         risk_tier: {type: string}
+        jurisdiction: {type: string}
+        legal_anchor: {type: string, enum: [NONE, FILED_ON, REGISTERED_ON]}
         cadence_unit: {type: string, enum: [MONTHS, DAYS]}
         cadence_value: {type: integer}
         effective_from: {type: string, format: date}
@@ -4492,6 +4621,77 @@ components:
         approved_by: {type: string}
         approved_at: {type: string, format: date-time}
         approval_note: {type: string}
+        retired_by: {type: string}
+        retired_at: {type: string, format: date-time}
+        retirement_reason: {type: string}
+        successor_policy_id: {type: string}
+        retirement_exception_ref: {type: string}
+        row_version: {type: integer, format: int64}
+        notice: {type: string}
+    RetireIPReviewPolicyResult:
+      type: object
+      properties:
+        policy: {$ref: '#/components/schemas/IPReviewPolicy'}
+        recomputed: {type: integer, description: Schedules recomputed after the retirement}
+        still_pending: {type: integer, description: 'Schedules still under the retired policy (left for the review schedule sweep); -1 when the count could not be taken'}
+        recompute_notice: {type: string}
+    RetirementImpact:
+      type: object
+      properties:
+        policy_id: {type: string}
+        policy_key: {type: string}
+        policy_version: {type: integer}
+        policy_row_version: {type: integer, format: int64}
+        status: {type: string}
+        governed_schedules: {type: integer}
+        overdue_schedules: {type: integer, description: Schedules that are overdue or review_required}
+        successor_policy_id: {type: string}
+        successor_in_force: {type: boolean}
+        successor_covers_scope: {type: boolean}
+        exception_ref: {type: string}
+        blocked: {type: boolean}
+        blocked_reason: {type: string}
+        preserves: {type: string}
+        digest: {type: string, description: Send this as impact_digest when retiring}
+    CreateIPReviewPackConstraintRequest:
+      type: object
+      required: [constraint_key, jurisdiction, requirement, pack_id, pack_version, legal_source_ref, effective_from]
+      properties:
+        constraint_key: {type: string}
+        jurisdiction: {type: string, description: Use * when the requirement is the same everywhere}
+        ip_type: {type: string}
+        requirement: {type: string, enum: [MAX_INTERVAL, NONE_REQUIRED]}
+        max_unit: {type: string, enum: [MONTHS, DAYS]}
+        max_value: {type: integer}
+        required_anchor: {type: string, enum: [FILED_ON, REGISTERED_ON], description: A fixed anchor the pack requires; it replaces the policy's anchor and the creation-date fallback}
+        pack_id: {type: string}
+        pack_version: {type: string}
+        legal_source_ref: {type: string}
+        effective_from: {type: string, format: date}
+        authored_by: {type: string}
+    IPReviewPackConstraint:
+      type: object
+      properties:
+        constraint_id: {type: string}
+        tenant_id: {type: string}
+        constraint_key: {type: string}
+        constraint_version: {type: integer}
+        jurisdiction: {type: string}
+        ip_type: {type: string}
+        requirement: {type: string, enum: [MAX_INTERVAL, NONE_REQUIRED]}
+        max_unit: {type: string}
+        max_value: {type: integer}
+        required_anchor: {type: string}
+        pack_id: {type: string}
+        pack_version: {type: string}
+        legal_source_ref: {type: string}
+        effective_from: {type: string, format: date}
+        status: {type: string, enum: [DRAFT, CERTIFIED, RETIRED]}
+        authored_by: {type: string}
+        authored_at: {type: string, format: date-time}
+        certified_by: {type: string}
+        certified_at: {type: string, format: date-time}
+        certification_note: {type: string}
         retired_by: {type: string}
         retired_at: {type: string, format: date-time}
         retirement_reason: {type: string}
@@ -4544,7 +4744,14 @@ components:
         asset_id: {type: string}
         next_review_on: {type: string, format: date}
         anchor_on: {type: string, format: date}
-        anchor_kind: {type: string, enum: [LAST_REVIEW, POLICY_EFFECTIVE, ASSET_CREATED]}
+        anchor_kind: {type: string, enum: [LAST_REVIEW, POLICY_EFFECTIVE, ASSET_CREATED, LEGAL_FILED_ON, LEGAL_REGISTERED_ON, UNKNOWN]}
+        review_required: {type: boolean, description: 'True when no verified anchor exists: next_review_on and anchor_on are then absent, a review is due now, and the sweep raises an ip.review_required work item. No date is invented.'}
+        review_required_reason: {type: string, enum: [PRE_EXISTING_ASSET_NO_VERIFIED_ORIGINAL_DATE, PACK_REQUIRED_ANCHOR_NOT_ON_RECORD]}
+        pack_requirement: {type: string, enum: [CERTIFIED_CONSTRAINT, NONE_DECLARED, UNKNOWN], description: UNKNOWN means no certified pack record was found; it is not assumed to be none}
+        floor_binding: {type: boolean, description: True when the certified pack's maximum interval, not the policy or default, set next_review_on}
+        floor_constraint_id: {type: string}
+        floor_pack_id: {type: string}
+        floor_pack_version: {type: string}
         review_cycle: {type: integer}
         last_reviewed_on: {type: string, format: date}
         last_reviewed_by: {type: string}
@@ -4566,8 +4773,12 @@ components:
       properties:
         change_id: {type: string}
         asset_id: {type: string}
-        change_kind: {type: string, enum: [INITIAL, BACKFILL, REVIEW_COMPLETED]}
-        outcome: {type: string, enum: [SET, MOVED_EARLIER, MOVED_LATER, UNCHANGED, PRESERVED_OVERDUE, REVIEW_COMPLETED]}
+        change_kind: {type: string, enum: [INITIAL, BACKFILL, REVIEW_COMPLETED, AUTO_CREATE, AUTO_RECOMPUTE, RETIREMENT_RECOMPUTE]}
+        outcome: {type: string, enum: [SET, MOVED_EARLIER, MOVED_LATER, UNCHANGED, PRESERVED_OVERDUE, REVIEW_COMPLETED, REVIEW_REQUIRED]}
+        anchor_kind: {type: string}
+        anchor_on: {type: string, format: date}
+        floor_binding: {type: boolean}
+        floor_constraint_id: {type: string}
         previous_next_review: {type: string, format: date}
         computed_next_review: {type: string, format: date}
         applied_next_review: {type: string, format: date}

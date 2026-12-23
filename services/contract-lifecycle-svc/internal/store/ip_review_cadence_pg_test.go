@@ -37,8 +37,40 @@ func q15Policy(t *testing.T, s *store.PgStore, ctx context.Context, key, ent, ty
 	return p
 }
 
+// q15EnsurePackNone makes the legal requirement KNOWN for every jurisdiction in a test tenant: a certified NONE_REQUIRED record
+// for '*'. SYNTHETIC: the pack id and version are test values, not a real pack. Without a certified record a policy cannot be approved.
+func q15EnsurePackNone(t *testing.T, s *store.PgStore, ctx context.Context) {
+	t.Helper()
+	if cs, err := s.ListIPReviewPackConstraints(ctx, "CERTIFIED", ""); err != nil {
+		t.Fatal(err)
+	} else if len(cs) > 0 {
+		return
+	}
+	q15Constraint(t, s, ctx, "NONE-ALL", "*", "", domain.PackRequireNone, "", 0, "", "2000-01-01")
+}
+
+// q15Constraint drafts and certifies a pack constraint (SYNTHETIC test values).
+func q15Constraint(t *testing.T, s *store.PgStore, ctx context.Context, key, jur, typ, requirement, unit string, value int, anchor, from string) *domain.IPReviewPackConstraint {
+	t.Helper()
+	req := domain.CreateIPReviewPackConstraintRequest{ConstraintKey: key, Jurisdiction: jur, IPType: typ, Requirement: requirement, MaxUnit: unit, MaxValue: value,
+		RequiredAnchor: anchor, PackID: "TEST-PACK", PackVersion: "0.0.1-test", LegalSourceRef: "synthetic test reference", EffectiveFrom: from}
+	c, err := req.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateIPReviewPackConstraint(ctx, c, q15Author); err != nil {
+		t.Fatalf("create constraint %s: %v", key, err)
+	}
+	out, err := s.CertifyIPReviewPackConstraint(store.WithExpectedVersion(ctx, c.RowVersion), c.ConstraintID, "ok", q15Approver)
+	if err != nil {
+		t.Fatalf("certify constraint %s: %v", key, err)
+	}
+	return out
+}
+
 func q15Approved(t *testing.T, s *store.PgStore, ctx context.Context, key, ent, typ, tier, unit string, value int, from string) *domain.IPReviewPolicy {
 	t.Helper()
+	q15EnsurePackNone(t, s, ctx)
 	p := q15Policy(t, s, ctx, key, ent, typ, tier, unit, value, from)
 	out, err := s.ApproveIPReviewPolicy(store.WithExpectedVersion(ctx, p.RowVersion), p.PolicyID, "ok", q15Approver)
 	if err != nil {
@@ -88,6 +120,7 @@ func TestIPReviewPolicy_MakerCheckerVersionsHistoryAndImmutability(t *testing.T)
 	raw, app := reviewPools(t)
 	s := store.NewPgStore(app)
 	ctx := tenantCtx(q15Tenant())
+	q15EnsurePackNone(t, s, ctx)
 
 	p := q15Policy(t, s, ctx, "TM-6M", "le-1", "TRADEMARK", "", "MONTHS", 6, "2026-01-01")
 	if p.PolicyVersion != 1 || p.Status != "DRAFT" || p.RowVersion != 1 {
@@ -116,12 +149,18 @@ func TestIPReviewPolicy_MakerCheckerVersionsHistoryAndImmutability(t *testing.T)
 	if _, err := s.ApproveIPReviewPolicy(store.WithExpectedVersion(ctx, 2), p.PolicyID, "", q15Approver); err == nil {
 		t.Fatal("approved twice")
 	}
-	// retire: reason required, stale version refused
-	if _, err := s.RetireIPReviewPolicy(store.WithExpectedVersion(ctx, 2), p.PolicyID, "  ", q15Approver); err == nil {
-		t.Fatal("retired without a reason")
-	}
-	if _, err := s.RetireIPReviewPolicy(store.WithExpectedVersion(ctx, 1), p.PolicyID, "superseded", q15Approver); !errors.As(err, &vc) || vc.Current != 2 {
+	// retire: a stale version is refused; the approver is not independent; with no successor the retirement is blocked
+	retirer := store.Audit{ActorID: "counsel-retirer"}
+	today := time.Now().UTC().Format("2006-01-02")
+	rq := domain.RetireIPReviewPolicyRequest{Reason: "superseded by version 2"}
+	if _, err := s.RetireIPReviewPolicy(store.WithExpectedVersion(ctx, 1), p.PolicyID, rq, today, retirer); !errors.As(err, &vc) || vc.Current != 2 {
 		t.Fatalf("retire stale: %v", err)
+	}
+	if _, err := s.RetireIPReviewPolicy(store.WithExpectedVersion(ctx, 2), p.PolicyID, rq, today, q15Approver); !errors.As(err, &re) || re.Code != domain.CodeRetirementNotIndep {
+		t.Fatalf("approver retired the policy: %v", err)
+	}
+	if _, err := s.RetireIPReviewPolicy(store.WithExpectedVersion(ctx, 2), p.PolicyID, rq, today, retirer); !errors.As(err, &re) || re.Code != domain.CodeRetirementBlocked {
+		t.Fatalf("retired with no successor: %v", err)
 	}
 
 	// a next version of the key keeps its scope; a different scope under the same key is refused
@@ -139,8 +178,21 @@ func TestIPReviewPolicy_MakerCheckerVersionsHistoryAndImmutability(t *testing.T)
 	if _, err := s.ApproveIPReviewPolicy(store.WithExpectedVersion(ctx, 1), dup.PolicyID, "", q15Approver); !errors.As(err, &re) || re.Code != domain.CodeIPReviewPolicyConflict {
 		t.Fatalf("duplicate effective date: %v", err)
 	}
-	if _, err := s.RetireIPReviewPolicy(store.WithExpectedVersion(ctx, 2), p.PolicyID, "superseded by version 2", q15Approver); err != nil {
+	// version 2 is approved and in force, then takes over: the retirement carries the digest of the preview that was read
+	if _, err := s.ApproveIPReviewPolicy(store.WithExpectedVersion(ctx, 1), next.PolicyID, "v2", q15Approver); err != nil {
 		t.Fatal(err)
+	}
+	imp, err := s.PreviewIPReviewPolicyRetirement(ctx, p.PolicyID, next.PolicyID, "", today)
+	if err != nil || imp.Blocked || !imp.SuccessorInForce || !imp.SuccessorCoversScope || imp.Digest == "" {
+		t.Fatalf("preview: %v %+v", err, imp)
+	}
+	rq.SuccessorPolicyID, rq.ImpactDigest = next.PolicyID, "not-the-digest"
+	if _, err := s.RetireIPReviewPolicy(store.WithExpectedVersion(ctx, 2), p.PolicyID, rq, today, retirer); !errors.As(err, &re) || re.Code != domain.CodeRetirementImpactStale {
+		t.Fatalf("retired on a digest that was never shown: %v", err)
+	}
+	rq.ImpactDigest = imp.Digest
+	if rr, err := s.RetireIPReviewPolicy(store.WithExpectedVersion(ctx, 2), p.PolicyID, rq, today, retirer); err != nil || rr.Policy.SuccessorPolicyID == nil || *rr.Policy.SuccessorPolicyID != next.PolicyID {
+		t.Fatalf("retire with successor: %v %+v", err, rr)
 	}
 
 	// history is the who/when/why of every action, and is append-only

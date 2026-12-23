@@ -180,6 +180,9 @@ func (s *PgStore) CreateIPAsset(ctx context.Context, a *domain.IPAsset, au Audit
 	if err := ipEmit(ctx, tx, got, "ip.asset_added", au, map[string]interface{}{"ip_type": got.IPType, "status": got.Status}); err != nil {
 		return err
 	}
+	if err := s.scheduleOnCreationTx(ctx, tx, got, au); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -779,4 +782,24 @@ func (s *PgStore) ListIPEvents(ctx context.Context, id string) ([]domain.IPEvent
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// scheduleOnCreationTx gives a new asset its review schedule in the same transaction when a review policy or a certified pack
+// record already covers it (CTO Q5(d)). An asset nothing covers yet is left to the sweep, which gives it the labelled
+// internal default; a failure here fails the creation, so no asset exists without the schedule or work item it is owed.
+func (s *PgStore) scheduleOnCreationTx(ctx context.Context, tx pgx.Tx, a *domain.IPAsset, au Audit) error {
+	if a.Status.Final() {
+		return nil
+	}
+	in, err := loadScheduleInputsTx(ctx, tx, a.AssetID)
+	if err != nil {
+		return err
+	}
+	today := todayUTC()
+	pol, pack := in.resolve(a, today)
+	if pol == nil && pack.Status == domain.PackRequirementUnknown {
+		return nil
+	}
+	_, err = s.recomputeTx(ctx, tx, a, today, au, recomputeOpts{kind: domain.ChangeAutoRecompute, reason: "automatic review schedule at asset creation"})
+	return err
 }

@@ -493,6 +493,9 @@
         "review-reminder-issued": {
           "$ref": "#/components/messages/ip-registration.review-reminder-issued"
         },
+        "review-required": {
+          "$ref": "#/components/messages/ip-registration.review-required"
+        },
         "review-risk-tier-set": {
           "$ref": "#/components/messages/ip-registration.review-risk-tier-set"
         },
@@ -510,6 +513,20 @@
         }
       }
     },
+    "ip-review-pack-constraint": {
+      "address": "zoikosuite.legal.ip-review-pack-constraint.v1",
+      "messages": {
+        "certified": {
+          "$ref": "#/components/messages/ip-review-pack-constraint.certified"
+        },
+        "drafted": {
+          "$ref": "#/components/messages/ip-review-pack-constraint.drafted"
+        },
+        "retired": {
+          "$ref": "#/components/messages/ip-review-pack-constraint.retired"
+        }
+      }
+    },
     "ip-review-policy": {
       "address": "zoikosuite.legal.ip-review-policy.v1",
       "messages": {
@@ -521,6 +538,9 @@
         },
         "retired": {
           "$ref": "#/components/messages/ip-review-policy.retired"
+        },
+        "retirement-blocked": {
+          "$ref": "#/components/messages/ip-review-policy.retirement-blocked"
         }
       }
     },
@@ -2719,6 +2739,18 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.ip-registration.review-reminder-issued",
         "x-zoiko-origin": "extension"
       },
+      "ip-registration.review-required": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.ip-registration.review-required",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Ip Registration: review-required.",
+        "title": "ip-registration review-required",
+        "x-zoiko-event-type": "com.zoikosuite.legal.ip-registration.review-required",
+        "x-zoiko-origin": "extension"
+      },
       "ip-registration.review-risk-tier-set": {
         "contentType": "application/json",
         "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2779,6 +2811,42 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.ip-registration.territory-status-recorded",
         "x-zoiko-origin": "extension"
       },
+      "ip-review-pack-constraint.certified": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.ip-review-pack-constraint.certified",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Ip Review Pack Constraint: certified.",
+        "title": "ip-review-pack-constraint certified",
+        "x-zoiko-event-type": "com.zoikosuite.legal.ip-review-pack-constraint.certified",
+        "x-zoiko-origin": "extension"
+      },
+      "ip-review-pack-constraint.drafted": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.ip-review-pack-constraint.drafted",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Ip Review Pack Constraint: drafted.",
+        "title": "ip-review-pack-constraint drafted",
+        "x-zoiko-event-type": "com.zoikosuite.legal.ip-review-pack-constraint.drafted",
+        "x-zoiko-origin": "extension"
+      },
+      "ip-review-pack-constraint.retired": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.ip-review-pack-constraint.retired",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Ip Review Pack Constraint: retired.",
+        "title": "ip-review-pack-constraint retired",
+        "x-zoiko-event-type": "com.zoikosuite.legal.ip-review-pack-constraint.retired",
+        "x-zoiko-origin": "extension"
+      },
       "ip-review-policy.approved": {
         "contentType": "application/json",
         "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2813,6 +2881,18 @@
         "summary": "Ip Review Policy: retired.",
         "title": "ip-review-policy retired",
         "x-zoiko-event-type": "com.zoikosuite.legal.ip-review-policy.retired",
+        "x-zoiko-origin": "extension"
+      },
+      "ip-review-policy.retirement-blocked": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.ip-review-policy.retirement-blocked",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Ip Review Policy: retirement-blocked.",
+        "title": "ip-review-policy retirement-blocked",
+        "x-zoiko-event-type": "com.zoikosuite.legal.ip-review-policy.retirement-blocked",
         "x-zoiko-origin": "extension"
       },
       "licence-deadline-action.required": {
@@ -5152,6 +5232,9 @@
           "$ref": "#/channels/ip-registration/messages/review-reminder-issued"
         },
         {
+          "$ref": "#/channels/ip-registration/messages/review-required"
+        },
+        {
           "$ref": "#/channels/ip-registration/messages/review-risk-tier-set"
         },
         {
@@ -5169,6 +5252,25 @@
       ],
       "summary": "Publish ip-registration facts after the authoritative commit (transactional outbox)."
     },
+    "publish.ip-review-pack-constraint": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/ip-review-pack-constraint"
+      },
+      "description": "Producer(s): Contract Lifecycle Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/ip-review-pack-constraint/messages/certified"
+        },
+        {
+          "$ref": "#/channels/ip-review-pack-constraint/messages/drafted"
+        },
+        {
+          "$ref": "#/channels/ip-review-pack-constraint/messages/retired"
+        }
+      ],
+      "summary": "Publish ip-review-pack-constraint facts after the authoritative commit (transactional outbox)."
+    },
     "publish.ip-review-policy": {
       "action": "send",
       "channel": {
@@ -5184,6 +5286,9 @@
         },
         {
           "$ref": "#/channels/ip-review-policy/messages/retired"
+        },
+        {
+          "$ref": "#/channels/ip-review-policy/messages/retirement-blocked"
         }
       ],
       "summary": "Publish ip-review-policy facts after the authoritative commit (transactional outbox)."

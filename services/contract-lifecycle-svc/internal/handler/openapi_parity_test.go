@@ -53,7 +53,7 @@ func TestIPRoutesMatchOpenAPI(t *testing.T) {
 	RegisterIPFeeRoutes(r, NewIPFeeHandler(p, nil))
 	RegisterIPModelRoutes(r, NewIPModelHandler(p, nil))
 	RegisterIPBackfillRoutes(r, NewIPBackfillHandler(p, nil))
-	RegisterIPReviewRoutes(r, NewIPReviewHandler(p, nil))
+	RegisterIPReviewRoutes(r, NewIPReviewHandler(p, nil, nil))
 
 	routes := map[string]bool{}
 	if err := chi.Walk(r, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {

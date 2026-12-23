@@ -175,7 +175,7 @@ func main() {
 	handler.RegisterIPFeeRoutes(r, handler.NewIPFeeHandler(ipH, pgStore))
 	handler.RegisterIPModelRoutes(r, handler.NewIPModelHandler(ipH, pgStore))
 	handler.RegisterIPBackfillRoutes(r, handler.NewIPBackfillHandler(ipH, pgStore))
-	handler.RegisterIPReviewRoutes(r, handler.NewIPReviewHandler(ipH, pgStore))
+	handler.RegisterIPReviewRoutes(r, handler.NewIPReviewHandler(ipH, pgStore, pgStore))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

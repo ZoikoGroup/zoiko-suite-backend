@@ -44,6 +44,18 @@ const (
 	AnchorLastReview      = "LAST_REVIEW"
 	AnchorPolicyEffective = "POLICY_EFFECTIVE"
 	AnchorAssetCreated    = "ASSET_CREATED"
+	// The legal date of the right itself, as the register states it (Q5(b)).
+	AnchorLegalFiledOn      = "LEGAL_FILED_ON"
+	AnchorLegalRegisteredOn = "LEGAL_REGISTERED_ON"
+	// AnchorUnknown: no verified date to count from. The schedule carries review_required and no date.
+	AnchorUnknown = "UNKNOWN"
+)
+
+// Legal anchor a policy asks for.
+const (
+	LegalAnchorNone         = "NONE"
+	LegalAnchorFiledOn      = "FILED_ON"
+	LegalAnchorRegisteredOn = "REGISTERED_ON"
 )
 
 // Schedule change outcomes.
@@ -54,6 +66,8 @@ const (
 	OutcomeUnchanged        = "UNCHANGED"
 	OutcomePreservedOverdue = "PRESERVED_OVERDUE"
 	OutcomeReviewCompleted  = "REVIEW_COMPLETED"
+	// OutcomeReviewRequired: there is no verified anchor to count from, so there is no date. A review is required now.
+	OutcomeReviewRequired = "REVIEW_REQUIRED"
 )
 
 // Schedule change kinds.
@@ -61,6 +75,10 @@ const (
 	ChangeInitial         = "INITIAL"
 	ChangeBackfill        = "BACKFILL"
 	ChangeReviewCompleted = "REVIEW_COMPLETED"
+	// Written by the sweep and at asset creation (Q5(d)), and by the recompute after a policy is retired (Q5(c)).
+	ChangeAutoCreate           = "AUTO_CREATE"
+	ChangeAutoRecompute        = "AUTO_RECOMPUTE"
+	ChangeRetirementRecompute  = "RETIREMENT_RECOMPUTE"
 )
 
 // Stable error codes.
@@ -107,6 +125,11 @@ type IPReviewPolicy struct {
 	LegalEntityID    string     `json:"legal_entity_id,omitempty"`
 	IPType           string     `json:"ip_type,omitempty"`
 	RiskTier         string     `json:"risk_tier,omitempty"`
+	Jurisdiction     string     `json:"jurisdiction,omitempty"`
+	// LegalAnchor is the legal date the cadence counts from when the asset has it: NONE, FILED_ON or REGISTERED_ON.
+	// Without that date the register creation date is used, and for an asset that pre-dates the policy a review is
+	// required instead (Q5(b)).
+	LegalAnchor      string     `json:"legal_anchor"`
 	CadenceUnit      string     `json:"cadence_unit"`
 	CadenceValue     int        `json:"cadence_value"`
 	EffectiveFrom    string     `json:"effective_from"`
@@ -120,6 +143,9 @@ type IPReviewPolicy struct {
 	RetiredBy        *string    `json:"retired_by,omitempty"`
 	RetiredAt        *time.Time `json:"retired_at,omitempty"`
 	RetirementReason *string    `json:"retirement_reason,omitempty"`
+	// SuccessorPolicyID or RetirementExceptionRef is set when an approved policy was retired (Q5(c)).
+	SuccessorPolicyID      *string `json:"successor_policy_id,omitempty"`
+	RetirementExceptionRef *string `json:"retirement_exception_ref,omitempty"`
 	RowVersion       int64      `json:"row_version"`
 	// Notice is always present: a review cadence is internal and never a statutory or mandatory-pack period.
 	Notice string `json:"notice"`
@@ -140,14 +166,23 @@ func (p *IPReviewPolicy) Specificity() int {
 	if p.RiskTier != "" {
 		s += 4
 	}
+	if p.Jurisdiction != "" {
+		s += 8
+	}
 	return s
 }
 
 // Matches reports whether the policy's scope covers the asset.
 func (p *IPReviewPolicy) Matches(legalEntityID, ipType, riskTier string) bool {
+	return p.MatchesAsset(legalEntityID, ipType, riskTier, "") && p.Jurisdiction == ""
+}
+
+// MatchesAsset is Matches with the asset's jurisdiction: a policy scoped to a jurisdiction covers only assets that state it.
+func (p *IPReviewPolicy) MatchesAsset(legalEntityID, ipType, riskTier, jurisdiction string) bool {
 	return (p.LegalEntityID == "" || p.LegalEntityID == legalEntityID) &&
 		(p.IPType == "" || p.IPType == ipType) &&
-		(p.RiskTier == "" || (riskTier != "" && p.RiskTier == riskTier))
+		(p.RiskTier == "" || (riskTier != "" && p.RiskTier == riskTier)) &&
+		(p.Jurisdiction == "" || (jurisdiction != "" && strings.EqualFold(p.Jurisdiction, jurisdiction)))
 }
 
 // CreateIPReviewPolicyRequest drafts a policy, or with an existing policy_key its next version.
@@ -156,6 +191,8 @@ type CreateIPReviewPolicyRequest struct {
 	LegalEntityID string `json:"legal_entity_id,omitempty"`
 	IPType        string `json:"ip_type,omitempty"`
 	RiskTier      string `json:"risk_tier,omitempty"`
+	Jurisdiction  string `json:"jurisdiction,omitempty"`
+	LegalAnchor   string `json:"legal_anchor,omitempty"`
 	CadenceUnit   string `json:"cadence_unit"`
 	CadenceValue  int    `json:"cadence_value"`
 	EffectiveFrom string `json:"effective_from"`
@@ -167,6 +204,11 @@ type CreateIPReviewPolicyRequest struct {
 func (r *CreateIPReviewPolicyRequest) Build() (*IPReviewPolicy, error) {
 	r.PolicyKey, r.Reason = strings.TrimSpace(r.PolicyKey), strings.TrimSpace(r.Reason)
 	r.LegalEntityID = strings.TrimSpace(r.LegalEntityID)
+	r.Jurisdiction = strings.ToUpper(strings.TrimSpace(r.Jurisdiction))
+	r.LegalAnchor = strings.ToUpper(strings.TrimSpace(r.LegalAnchor))
+	if r.LegalAnchor == "" {
+		r.LegalAnchor = LegalAnchorNone
+	}
 	r.IPType, r.RiskTier, r.CadenceUnit = strings.ToUpper(strings.TrimSpace(r.IPType)), strings.ToUpper(strings.TrimSpace(r.RiskTier)), strings.ToUpper(strings.TrimSpace(r.CadenceUnit))
 	bad := func(m string) (*IPReviewPolicy, error) { return nil, ipReviewErr(422, CodeIPReviewPolicyInvalid, m) }
 	switch {
@@ -178,6 +220,8 @@ func (r *CreateIPReviewPolicyRequest) Build() (*IPReviewPolicy, error) {
 		return bad("ip_type is not a known IP type")
 	case r.RiskTier != "" && !ValidRiskTier(r.RiskTier):
 		return bad("risk_tier must be LOW, MEDIUM, HIGH or CRITICAL")
+	case r.LegalAnchor != LegalAnchorNone && r.LegalAnchor != LegalAnchorFiledOn && r.LegalAnchor != LegalAnchorRegisteredOn:
+		return bad("legal_anchor must be NONE, FILED_ON or REGISTERED_ON")
 	case r.CadenceUnit != CadenceMonths && r.CadenceUnit != CadenceDays:
 		return bad("cadence_unit must be MONTHS or DAYS")
 	case r.CadenceUnit == CadenceMonths && (r.CadenceValue < 1 || r.CadenceValue > 120):
@@ -189,6 +233,7 @@ func (r *CreateIPReviewPolicyRequest) Build() (*IPReviewPolicy, error) {
 		return bad("effective_from is required (YYYY-MM-DD)")
 	}
 	return &IPReviewPolicy{PolicyKey: r.PolicyKey, LegalEntityID: r.LegalEntityID, IPType: r.IPType, RiskTier: r.RiskTier,
+		Jurisdiction: r.Jurisdiction, LegalAnchor: r.LegalAnchor,
 		CadenceUnit: r.CadenceUnit, CadenceValue: r.CadenceValue, EffectiveFrom: r.EffectiveFrom, Reason: r.Reason,
 		AuthoredBy: r.AuthoredBy, Notice: PolicyNotice}, nil
 }
@@ -197,10 +242,15 @@ func (r *CreateIPReviewPolicyRequest) Build() (*IPReviewPolicy, error) {
 // covers the asset and whose effective_from has begun, the most specific first, then the latest effective_from, then the
 // highest version. It returns nil when none applies (the internal default then applies).
 func ResolveIPReviewPolicy(approved []IPReviewPolicy, legalEntityID, ipType, riskTier, date string) *IPReviewPolicy {
+	return ResolveIPReviewPolicyFor(approved, legalEntityID, ipType, riskTier, "", date)
+}
+
+// ResolveIPReviewPolicyFor is ResolveIPReviewPolicy for an asset that may state a jurisdiction.
+func ResolveIPReviewPolicyFor(approved []IPReviewPolicy, legalEntityID, ipType, riskTier, jurisdiction, date string) *IPReviewPolicy {
 	var in []*IPReviewPolicy
 	for i := range approved {
 		p := &approved[i]
-		if p.Status == "APPROVED" && p.EffectiveFrom <= date && p.Matches(legalEntityID, ipType, riskTier) {
+		if p.Status == "APPROVED" && p.EffectiveFrom <= date && p.MatchesAsset(legalEntityID, ipType, riskTier, jurisdiction) {
 			in = append(in, p)
 		}
 	}
@@ -280,14 +330,25 @@ func DecideNextReview(old, computed, today string) (applied, outcome string) {
 type IPReviewSchedule struct {
 	TenantID       string `json:"tenant_id"`
 	AssetID        string `json:"asset_id"`
-	NextReviewOn   string `json:"next_review_on"`
-	AnchorOn       string `json:"anchor_on"`
+	// NextReviewOn and AnchorOn are empty when ReviewRequired is true: there is no verified anchor, so no date is invented.
+	NextReviewOn   string `json:"next_review_on,omitempty"`
+	AnchorOn       string `json:"anchor_on,omitempty"`
 	AnchorKind     string `json:"anchor_kind"`
 	ReviewCycle    int    `json:"review_cycle"`
 	LastReviewedOn string `json:"last_reviewed_on,omitempty"`
 	LastReviewedBy string `json:"last_reviewed_by,omitempty"`
 	ReviewCadence
-	RiskTier   string `json:"risk_tier,omitempty"`
+	RiskTier string `json:"risk_tier,omitempty"`
+	// ReviewRequired: a review is due now and the schedule has no date because no verified anchor exists (Q5(b)).
+	ReviewRequired       bool   `json:"review_required"`
+	ReviewRequiredReason string `json:"review_required_reason,omitempty"`
+	// Floor: what a certified pack says about this asset, and whether it set the date. PackRequirement is
+	// CERTIFIED_CONSTRAINT, NONE_DECLARED or UNKNOWN (no certified pack record was found: it is not assumed to be none).
+	PackRequirement  string `json:"pack_requirement"`
+	FloorBinding     bool   `json:"floor_binding"`
+	FloorConstraint  string `json:"floor_constraint_id,omitempty"`
+	FloorPackID      string `json:"floor_pack_id,omitempty"`
+	FloorPackVersion string `json:"floor_pack_version,omitempty"`
 	Overdue    bool   `json:"overdue"`
 	RowVersion int64  `json:"row_version"`
 	// Stored is false when this is a preview computed from the policy in force, not yet written.
@@ -304,8 +365,12 @@ type IPReviewScheduleChange struct {
 	ChangeKind            string    `json:"change_kind"`
 	Outcome               string    `json:"outcome"`
 	PreviousNextReview    string    `json:"previous_next_review,omitempty"`
-	ComputedNextReview    string    `json:"computed_next_review"`
-	AppliedNextReview     string    `json:"applied_next_review"`
+	ComputedNextReview    string    `json:"computed_next_review,omitempty"`
+	AppliedNextReview     string    `json:"applied_next_review,omitempty"`
+	AnchorKind            string    `json:"anchor_kind,omitempty"`
+	AnchorOn              string    `json:"anchor_on,omitempty"`
+	FloorBinding          bool      `json:"floor_binding"`
+	FloorConstraintID     string    `json:"floor_constraint_id,omitempty"`
 	WasOverdue            bool      `json:"was_overdue"`
 	PreviousPolicyID      string    `json:"previous_policy_id,omitempty"`
 	PreviousPolicyVersion int       `json:"previous_policy_version,omitempty"`
@@ -368,6 +433,7 @@ type BackfillIPReviewResult struct {
 	Created            int `json:"created"`
 	MovedEarlier       int `json:"moved_earlier"`
 	MovedLater         int `json:"moved_later"`
+	ReviewRequired     int `json:"review_required"`
 	PreservedOverdue   int `json:"preserved_overdue"`
 	Unchanged          int `json:"unchanged"`
 	SkippedOtherPolicy int `json:"skipped_other_policy"`

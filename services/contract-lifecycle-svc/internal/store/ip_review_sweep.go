@@ -118,6 +118,15 @@ SELECT tenant_id, asset_id, event_type, reason, review_key, subject_kind, subjec
                             'cadence_unit', s.cadence_unit, 'cadence_value', s.cadence_value), a.created_at
     FROM ip_assets a JOIN ip_review_schedules s ON s.tenant_id = a.tenant_id AND s.asset_id = a.asset_id
    WHERE s.next_review_on <= $1::date AND ($3 = '' OR a.asset_id = $3) AND a.status IN ('UNREGISTERED','PENDING','REGISTERED')
+  UNION ALL
+  -- Q5(b): there is no verified anchor to count from, so the schedule has no date and a review is required now. This is the
+  -- work item; no due date is made up for it. One per review cycle and reason.
+  SELECT a.tenant_id, a.asset_id, 'ip.review_required', s.review_required_reason, 'REVIEW_REQUIRED:' || s.review_cycle || ':' || s.review_required_reason, 'ASSET', a.asset_id,
+         jsonb_build_object('kind', 'INTERNAL_REVIEW_REMINDER', 'internal_only', true, 'statutory', false, 'review_required', true,
+                            'review_cycle', s.review_cycle, 'anchor_kind', s.anchor_kind, 'cadence_basis', s.cadence_basis,
+                            'policy_id', s.policy_id, 'policy_version', s.policy_version, 'pack_requirement', s.pack_requirement), a.created_at
+    FROM ip_assets a JOIN ip_review_schedules s ON s.tenant_id = a.tenant_id AND s.asset_id = a.asset_id
+   WHERE s.review_required AND ($3 = '' OR a.asset_id = $3) AND a.status IN ('UNREGISTERED','PENDING','REGISTERED')
 ) c
 WHERE NOT EXISTS (SELECT 1 FROM ip_events ev WHERE ev.tenant_id = c.tenant_id AND ev.asset_id = c.asset_id
                     AND ev.event_type = c.event_type AND ev.detail->>'review_key' = c.review_key)
@@ -230,4 +239,75 @@ func queryIPReviewFlags(ctx context.Context, q pgx.Tx, today, assetID string, li
 		out = append(out, f)
 	}
 	return out, rows.Err()
+}
+
+// ipScheduleWorkQuery finds assets whose review schedule needs creating or re-evaluating: no schedule yet, a schedule under a
+// policy that has since been retired, or a policy or pack constraint approved, certified, retired or taking effect after the
+// schedule was last evaluated. Stamping evaluated_at (even when nothing changes) is what takes an asset off this list.
+const ipScheduleWorkQuery = `
+SELECT a.tenant_id, a.asset_id FROM ip_assets a
+ WHERE a.status IN ('UNREGISTERED','PENDING','REGISTERED')
+   AND (NOT EXISTS (SELECT 1 FROM ip_review_schedules s WHERE s.tenant_id = a.tenant_id AND s.asset_id = a.asset_id)
+        OR EXISTS (SELECT 1 FROM ip_review_schedules s WHERE s.tenant_id = a.tenant_id AND s.asset_id = a.asset_id AND (
+             EXISTS (SELECT 1 FROM ip_review_policies p WHERE p.tenant_id = s.tenant_id AND (
+                    (p.status = 'RETIRED' AND p.policy_id = s.policy_id)
+                 OR (p.status = 'APPROVED' AND (p.approved_at > s.evaluated_at OR (p.effective_from <= $1::date AND p.effective_from > s.evaluated_at::date)))))
+          OR EXISTS (SELECT 1 FROM ip_review_pack_constraints c WHERE c.tenant_id = s.tenant_id AND (
+                    (c.status = 'CERTIFIED' AND (c.certified_at > s.evaluated_at OR (c.effective_from <= $1::date AND c.effective_from > s.evaluated_at::date)))
+                 OR (c.status = 'RETIRED' AND c.retired_at > s.evaluated_at))))))
+ AND ($3 = '' OR a.tenant_id = $3)
+ ORDER BY a.created_at, a.asset_id LIMIT $2`
+
+// SweepIPReviewSchedules creates and re-evaluates review schedules automatically (CTO Q5(d)): for assets with no schedule,
+// and after a policy or pack constraint is activated, retired or comes into effect. It is idempotent and race-safe: each asset
+// is evaluated under its row lock, an unchanged schedule is only stamped, and concurrent sweeps cannot create two schedules
+// (one row per asset, and the loser of a race finds the winner's row). It returns how many assets it evaluated.
+func (s *PgStore) SweepIPReviewSchedules(ctx context.Context, now time.Time, limit int) (int, error) {
+	return s.SweepIPReviewSchedulesFor(ctx, now, limit, "")
+}
+
+// SweepIPReviewSchedulesFor is SweepIPReviewSchedules limited to one tenant ("" = every tenant, as the sweeper runs it).
+func (s *PgStore) SweepIPReviewSchedulesFor(ctx context.Context, now time.Time, limit int, tenantID string) (int, error) {
+	today := now.UTC().Format("2006-01-02")
+	type target struct{ tenant, asset string }
+	var work []target
+	if err := func() error {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return fmt.Errorf("begin ip review schedule scan: %w", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, "SELECT set_config('app.ip_sweep', 'true', true)"); err != nil {
+			return fmt.Errorf("set ip sweep context: %w", err)
+		}
+		rows, err := tx.Query(ctx, ipScheduleWorkQuery, today, limit, tenantID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var t target
+			if err := rows.Scan(&t.tenant, &t.asset); err != nil {
+				return err
+			}
+			work = append(work, t)
+		}
+		return rows.Err()
+	}(); err != nil {
+		return 0, fmt.Errorf("scan ip assets for review schedules: %w", err)
+	}
+	done := 0
+	var firstErr error
+	for _, w := range work {
+		err := s.recomputeOneAsset(middleware.WithTenant(ctx, w.tenant), w.asset, today, Audit{ActorID: IPReviewSweepActor},
+			recomputeOpts{kind: domain.ChangeAutoRecompute, reason: "automatic review schedule maintenance"})
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("review schedule of ip asset %s: %w", w.asset, err)
+			}
+			continue
+		}
+		done++
+	}
+	return done, firstErr
 }
