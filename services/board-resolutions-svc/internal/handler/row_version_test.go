@@ -49,7 +49,7 @@ func (s vStore) TransitionMeeting(ctx context.Context, id string, a domain.Meeti
 }
 
 func versionRouter(s *stubStore) chi.Router {
-	h := New(vStore{s}, &stubPublisher{}, &stubAuthz{}, &stubEvidenceReq{}, zap.NewNop())
+	h := New(vStore{s}, &stubPublisher{}, &stubAuthz{}, &stubEvidenceReq{}, zap.NewNop()).WithContainmentGuard(allowGuard{})
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContextMiddleware)
 	RegisterRoutes(r, h)

@@ -268,7 +268,7 @@ var _ EvidenceReqClient = (*stubEvidenceReq)(nil)
 // bug, which is precisely the class of bug this service had.
 func newTestRouter(s *stubStore, pub *stubPublisher, az *stubAuthz, er *stubEvidenceReq) chi.Router {
 	logger := zap.NewNop()
-	h := New(s, pub, az, er, logger)
+	h := New(s, pub, az, er, logger).WithContainmentGuard(allowGuard{})
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContextMiddleware)
 	RegisterRoutes(r, h)

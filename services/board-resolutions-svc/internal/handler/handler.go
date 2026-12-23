@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/board-resolutions-svc/internal/authz"
+	"zoiko.io/board-resolutions-svc/internal/containment"
 	"zoiko.io/board-resolutions-svc/internal/domain"
 	"zoiko.io/board-resolutions-svc/internal/events"
 	"zoiko.io/board-resolutions-svc/internal/evidencereq"
@@ -49,6 +50,9 @@ type Handler struct {
 	// register reads the voter population from the registers; nil when CORPORATE_ACTIONS_URL is unset.
 	register RegisterClient
 	logger   *zap.Logger
+	// contain and guard are Round 2 Q13 emergency containment; nil guard refuses contained commands (default deny).
+	contain *containment.API
+	guard   containment.Guard
 }
 
 func New(st store.Store, pub events.Publisher, az AuthZClient, er EvidenceReqClient, logger *zap.Logger) *Handler {
@@ -236,6 +240,7 @@ func (h *Handler) writeEvidenceErr(w http.ResponseWriter, err error) {
 
 func RegisterRoutes(r chi.Router, h *Handler) {
 	registerVotingPolicyRoutes(r, h)
+	containment.Routes(r, h.contain)
 	r.Route("/v1/meetings", func(r chi.Router) {
 		r.Post("/", h.CreateMeeting)
 		r.Get("/", h.ListMeetings)
@@ -528,6 +533,9 @@ func (h *Handler) OpenVoting(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassVotingInitiation) {
+		return
+	}
 
 	// Q10: voting opens only under an APPROVED voting policy and a frozen entitlement snapshot. The legacy asserted
 	// roster (voter_principal_ids / roster_snapshot_id: one vote per principal) is no longer a way to open voting; it
@@ -608,6 +616,9 @@ func (h *Handler) castVote(w http.ResponseWriter, r *http.Request, viaConsent bo
 
 	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionResolutionVote); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassVoteCast) {
 		return
 	}
 

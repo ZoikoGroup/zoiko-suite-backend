@@ -147,14 +147,11 @@ func TestSubmitEvidence_CurrencyAmbiguityAndMissingValueStop(t *testing.T) {
 }
 
 func TestSubmitEvidence_NoProfile(t *testing.T) {
-	// Off: previous behaviour, recorded as NO_PROFILE (never sufficient).
+	// Q13: the switch off (REQUIRE_AUTHORITY_PROFILE=false) no longer lets a contract with no covering profile proceed.
 	fe := newFakeExec(syntheticWetInkPolicy())
 	r := authRouter(t, fe, &fakeAuthority{}, false)
-	if w := do(r, http.MethodPost, evURL, evidenceBody(), ""); w.Code != http.StatusCreated {
-		t.Fatalf("want 201, got %d %s", w.Code, w.Body.String())
-	}
-	if ev := fe.lastSubmitted.AuthorityEvaluation; ev == nil || ev.Status != domain.AuthorityNoProfile {
-		t.Fatalf("must be recorded NO_PROFILE: %+v", ev)
+	if w := do(r, http.MethodPost, evURL, evidenceBody(), ""); w.Code != http.StatusUnprocessableEntity || execJSON(t, w.Body.String())["code"] != domain.CodeAuthorityProfileRequired || fe.submitCalls != 0 {
+		t.Fatalf("flag off must still refuse: %d %s", w.Code, w.Body.String())
 	}
 	// On: refused.
 	fe2 := newFakeExec(syntheticWetInkPolicy())
@@ -208,8 +205,8 @@ func TestReviewEvidence_AuthorityIsReEvaluatedAtAcceptance(t *testing.T) {
 	reviewable(fe3, good, "sap-1")
 	r3 := authRouter(t, fe3, &fakeAuthority{}, false)
 	w := do(r3, http.MethodPost, url, body, "")
-	if w.Code != http.StatusConflict || execJSON(t, w.Body.String())["code"] != codeAuthorityChanged || fe3.reviewCalls != 0 {
-		t.Fatalf("want 409 %s, got %d %s", codeAuthorityChanged, w.Code, w.Body.String())
+	if w.Code != http.StatusUnprocessableEntity || execJSON(t, w.Body.String())["code"] != domain.CodeAuthorityProfileRequired || fe3.reviewCalls != 0 {
+		t.Fatalf("want 422 %s (Q13: no covering profile is always a refusal), got %d %s", domain.CodeAuthorityProfileRequired, w.Code, w.Body.String())
 	}
 
 	// authority expired between the stated execution date and... (stated validity ends before the execution date)
@@ -239,8 +236,8 @@ func TestExecutionGate_AuthorityProfileLine(t *testing.T) {
 	if ck := find(authRouter(t, fe, &fakeAuthority{profiles: []domain.SigningAuthorityProfile{authProfile(200000)}}, false)); ck == nil || ck.Status != domain.CheckNotEvaluated || ck.Advisory {
 		t.Fatalf("a covering profile cannot be satisfied on the provider path: %+v", ck)
 	}
-	if ck := find(authRouter(t, fe, &fakeAuthority{}, false)); ck == nil || ck.Status != domain.CheckNotConfigured || !ck.Advisory {
-		t.Fatalf("no profile, switch off: advisory NOT_CONFIGURED, never PASS: %+v", ck)
+	if ck := find(authRouter(t, fe, &fakeAuthority{}, false)); ck == nil || ck.Status != domain.CheckBlocked || ck.Advisory {
+		t.Fatalf("no profile, switch off: still blocks (Q13), never PASS: %+v", ck)
 	}
 	if ck := find(authRouter(t, fe, &fakeAuthority{}, true)); ck == nil || ck.Status != domain.CheckBlocked || ck.Advisory {
 		t.Fatalf("no profile, switch on: blocks: %+v", ck)

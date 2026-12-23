@@ -5,6 +5,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"zoiko.io/board-resolutions-svc/internal/containment"
 	"zoiko.io/board-resolutions-svc/internal/domain"
 	"zoiko.io/board-resolutions-svc/internal/evidencereq"
 )
@@ -264,6 +265,9 @@ func (h *Handler) GetCertification(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) RestartVoting(w http.ResponseWriter, r *http.Request) {
 	id, principalID, tenantID, existing, ok := h.loadAndAuthorize(w, r, actionResolutionRestartVoting)
 	if !ok {
+		return
+	}
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassVotingInitiation) {
 		return
 	}
 	var req domain.RestartVotingRequest

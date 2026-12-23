@@ -16,6 +16,7 @@ import (
 
 	"zoiko.io/board-resolutions-svc/internal/authz"
 	"zoiko.io/board-resolutions-svc/internal/config"
+	"zoiko.io/board-resolutions-svc/internal/containment"
 	"zoiko.io/board-resolutions-svc/internal/domain"
 	svcenvelope "zoiko.io/board-resolutions-svc/internal/envelope"
 	"zoiko.io/board-resolutions-svc/internal/events"
@@ -94,7 +95,8 @@ func main() {
 	}
 	evidenceReqClient := evidencereq.NewClient(cfg.EvidenceReqURL).WithLogger(logger)
 
-	h := handler.New(pgStore, publisher, authzClient, evidenceReqClient, logger)
+	h := handler.New(pgStore, publisher, authzClient, evidenceReqClient, logger).
+		WithContainment(containment.NewStore(pool))
 
 	// Optional: the director/shareholder registers. Unset leaves roster-sync answering NOT_CONFIGURED.
 	if cfg.CorporateActionsURL != "" {

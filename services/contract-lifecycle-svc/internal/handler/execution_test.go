@@ -124,7 +124,7 @@ func execRouter(t *testing.T, fe *fakeExec, ct domain.ContractType, jurisdiction
 		ContractID: "ctr-001", TenantID: "tenant-test-01", LegalEntityID: "le-001", ContractType: ct, Jurisdiction: jurisdiction,
 		Status: domain.ContractStatusApproved, SignatureStatus: domain.SignatureStatusSent, TotalValue: 1000, Currency: "EUR", RowVersion: 7,
 	}
-	h := New(st, &stubAuthzClient{}, &stubGovernanceLogClient{}, zap.NewNop()).WithSignerAuthority(&stubSigner{}, true).WithExecution(fe)
+	h := New(st, &stubAuthzClient{}, &stubGovernanceLogClient{}, zap.NewNop()).WithSignerAuthority(&stubSigner{}, true).WithExecution(fe).WithContainmentGuard(allowGuard{})
 	r := chi.NewRouter()
 	RegisterRoutes(r, h)
 	RegisterExecutionPolicyRoutes(r, h)
@@ -183,7 +183,7 @@ func TestRecordExecution_ExecutionPoliciesNotConfigured_FailsClosed503(t *testin
 	st.contracts["ctr-001"] = &domain.Contract{ContractID: "ctr-001", TenantID: "tenant-test-01", LegalEntityID: "le-001",
 		ContractType: syntheticContractType, Jurisdiction: syntheticJurisdiction,
 		Status: domain.ContractStatusApproved, SignatureStatus: domain.SignatureStatusSent}
-	h := New(st, &stubAuthzClient{}, &stubGovernanceLogClient{}, zap.NewNop()).WithSignerAuthority(&stubSigner{}, true)
+	h := New(st, &stubAuthzClient{}, &stubGovernanceLogClient{}, zap.NewNop()).WithSignerAuthority(&stubSigner{}, true).WithContainmentGuard(allowGuard{})
 	r := chi.NewRouter()
 	RegisterRoutes(r, h) // h.exec deliberately nil
 	w := do(r, http.MethodPost, "/v1/contracts/ctr-001/record-execution", execBody(), "")

@@ -88,7 +88,7 @@ func rosterFixture(t *testing.T, reg *stubRegister, az *stubAuthz, status domain
 	s := newStubStore()
 	pub := &stubPublisher{}
 	s.resolutions["r1"] = &domain.BoardResolution{ResolutionID: "r1", LegalEntityID: "le-1", Status: status}
-	h := New(s, pub, az, &stubEvidenceReq{}, zap.NewNop())
+	h := New(s, pub, az, &stubEvidenceReq{}, zap.NewNop()).WithContainmentGuard(allowGuard{})
 	if reg != nil {
 		h.WithRegister(reg)
 	}

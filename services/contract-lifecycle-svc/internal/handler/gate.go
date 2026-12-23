@@ -35,14 +35,12 @@ type gateInput struct {
 	Correlation string
 }
 
-// WithSignatureEvidence wires the completed-signature check. When required is
-// true a contract with no completed envelope cannot be executed; when false the
-// check is reported as advisory and never blocks. It is advisory by default
-// because no e-signature provider adapter exists yet, so no envelope can reach
-// SIGNED and a blocking check would refuse every execution.
-func (h *Handler) WithSignatureEvidence(c SignatureEvidenceClient, required bool) *Handler {
+// WithSignatureEvidence wires the completed-signature check. Round 2 Q13: this check always blocks. A contract with no
+// completed envelope cannot be executed, and no setting turns the check advisory; the required parameter is kept for
+// callers but is ignored (it was the CONTRACT_REQUIRE_COMPLETED_SIGNATURE=false bypass).
+func (h *Handler) WithSignatureEvidence(c SignatureEvidenceClient, _ bool) *Handler {
 	h.esign = c
-	h.esignRequired = required
+	h.esignRequired = true
 	return h
 }
 
@@ -60,12 +58,12 @@ const (
 )
 
 // WithSignerAuthority wires the signatory-authority check into the execution
-// gate. requireLimit makes a signatory with no applicable authority limit a
-// refusal rather than a pass. Without a client the gate cannot clear a
-// contract: the check reports UNAVAILABLE and execution is refused.
-func (h *Handler) WithSignerAuthority(c SignerAuthorityClient, requireLimit bool) *Handler {
+// gate. Round 2 Q13: a signatory with no applicable authority limit is always a refusal rather than a pass (the
+// requireLimit parameter is kept for callers but ignored; it was the CONTRACT_SIGNER_REQUIRE_AUTHORITY_LIMIT=false
+// bypass). Without a client the gate cannot clear a contract: the check reports UNAVAILABLE and execution is refused.
+func (h *Handler) WithSignerAuthority(c SignerAuthorityClient, _ bool) *Handler {
 	h.signer = c
-	h.signerRequireLimit = requireLimit
+	h.signerRequireLimit = true
 	return h
 }
 

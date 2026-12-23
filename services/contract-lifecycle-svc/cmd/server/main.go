@@ -19,6 +19,7 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/authz"
 	"zoiko.io/contract-lifecycle-svc/internal/clauses"
 	"zoiko.io/contract-lifecycle-svc/internal/config"
+	"zoiko.io/contract-lifecycle-svc/internal/containment"
 	svcenvelope "zoiko.io/contract-lifecycle-svc/internal/envelope"
 	"zoiko.io/contract-lifecycle-svc/internal/events"
 	"zoiko.io/contract-lifecycle-svc/internal/evidencemanifest"
@@ -122,7 +123,8 @@ func main() {
 		WithReferenceChecks(clauses.NewClient(cfg.ClauseTemplateURL), vault.NewClient(cfg.DocumentVaultURL)).
 		WithEvidenceManifest(evidencemanifest.NewClient(cfg.EvidenceManifestURL), cfg.RequireContractEvidenceManifest, cfg.RequireMatterEvidenceManifest).
 		WithPurchaseOrders(purchaseorders.NewClient(cfg.PurchaseOrderServiceURL)).
-		WithRequireApprovedVariation(cfg.RequireApprovedVariation)
+		WithRequireApprovedVariation(cfg.RequireApprovedVariation).
+		WithContainment(containment.NewStore(pool))
 
 	// Transactional outbox relay: delivers the events each store write
 	// committed into outbox_events, retrying until Kafka accepts them.
@@ -164,6 +166,7 @@ func main() {
 	handler.RegisterRoutes(r, h)
 	handler.RegisterLifecycleExtRoutes(r, h)
 	handler.RegisterExecutionPolicyRoutes(r, h)
+	handler.RegisterContainmentRoutes(r, h)
 	matterH := handler.NewMatterHandler(h, pgStore, retention.NewClient(cfg.RetentionRegistryURL)).
 		WithCloseBlockers(cfg.MatterCloseBlockers)
 	handler.RegisterMatterRoutes(r, matterH)

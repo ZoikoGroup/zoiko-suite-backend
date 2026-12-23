@@ -11,6 +11,7 @@ import (
 
 	"zoiko.io/contract-lifecycle-svc/internal/authz"
 	"zoiko.io/contract-lifecycle-svc/internal/clauses"
+	"zoiko.io/contract-lifecycle-svc/internal/containment"
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
 	"zoiko.io/contract-lifecycle-svc/internal/evidencemanifest"
 	"zoiko.io/contract-lifecycle-svc/internal/governancelog"
@@ -52,6 +53,10 @@ type Handler struct {
 	authz         AuthZClient
 	governanceLog GovernanceLogClient
 	logger        *zap.Logger
+
+	// contain and guard are Round 2 Q13 emergency containment; a nil guard refuses contained commands (default deny).
+	contain *containment.API
+	guard   containment.Guard
 
 	// signer is the execution gate's signatory-authority check; see
 	// WithSignerAuthority. Nil means the gate cannot pass.
@@ -461,6 +466,9 @@ func (h *Handler) SendForSignature(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassSignatureDispatch) {
+		return
+	}
 	if h.rulesDependencyDown(w, r, existing, principalID) {
 		return
 	}
@@ -514,6 +522,9 @@ func (h *Handler) RecordExecution(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionContractRecordExec); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassExecutionCertification) {
 		return
 	}
 	if h.rulesDependencyDown(w, r, existing, principalID) {

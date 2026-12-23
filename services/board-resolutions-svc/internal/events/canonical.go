@@ -53,6 +53,11 @@ var canonicalType = map[string]string{
 	"identity_binding.recorded":                "com.zoikosuite.legal.identity-binding.recorded",
 	"identity_binding.verified":                "com.zoikosuite.legal.identity-binding.verified",
 	"identity_binding.revoked":                 "com.zoikosuite.legal.identity-binding.revoked",
+	"containment.switch.requested":             "com.zoikosuite.legal.resolution-containment-switch.requested",
+	"containment.switch.engaged":               "com.zoikosuite.legal.resolution-containment-switch.engaged",
+	"containment.switch.cancelled":             "com.zoikosuite.legal.resolution-containment-switch.cancelled",
+	"containment.switch.reviewed":              "com.zoikosuite.legal.resolution-containment-switch.reviewed",
+	"containment.switch.restored":              "com.zoikosuite.legal.resolution-containment-switch.restored",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.

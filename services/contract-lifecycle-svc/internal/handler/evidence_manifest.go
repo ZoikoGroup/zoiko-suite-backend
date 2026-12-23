@@ -11,17 +11,18 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/middleware"
 )
 
-// WithEvidenceManifest wires the legal evidence manifest gates (LEG-CTRL-034 / 039; T49, T50). requireContract
-// makes the evidence_manifest check block contract execution, requireMatter makes it block archiving a matter. When a
-// flag is false the check is advisory: it is reported in the readiness output and never blocks. With a nil checker
-// the check reports NOT_CONFIGURED, which blocks only where it is required (fail closed).
-func (h *Handler) WithEvidenceManifest(c evidencemanifest.Checker, requireContract, requireMatter bool) *Handler {
+// WithEvidenceManifest wires the legal evidence manifest gates (LEG-CTRL-034 / 039; T49, T50). Round 2 Q13: the
+// evidence_manifest check always blocks contract execution (requireContract is kept for callers but ignored; it was the
+// CONTRACT_REQUIRE_EVIDENCE_MANIFEST=false bypass). requireMatter makes it block archiving a matter; when false that check is
+// advisory (archiving is not one of the gated commands). With a nil checker the check reports NOT_CONFIGURED, which
+// blocks where it is required (fail closed).
+func (h *Handler) WithEvidenceManifest(c evidencemanifest.Checker, _ bool, requireMatter bool) *Handler {
 	// A typed-nil *Client must read as "not configured", not as a client that errors.
 	if cl, ok := c.(*evidencemanifest.Client); ok && cl == nil {
 		c = nil
 	}
 	h.manifest = c
-	h.manifestRequiredContract = requireContract
+	h.manifestRequiredContract = true
 	h.manifestRequiredMatter = requireMatter
 	return h
 }

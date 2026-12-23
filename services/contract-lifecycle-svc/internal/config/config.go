@@ -42,9 +42,8 @@ type Config struct {
 
 	// SignerRequireAuthorityLimit makes the execution gate refuse a signatory who
 	// has no applicable authority limit, instead of passing them on the strength
-	// of CONTRACT_SIGN alone. On by default: a signatory is not authorized by the
-	// absence of a limit. Set CONTRACT_SIGNER_REQUIRE_AUTHORITY_LIMIT=false only
-	// where authority limits are not yet configured.
+	// of CONTRACT_SIGN alone. Always true (Round 2 Q13): a signatory is not authorized by the
+	// absence of a limit, and CONTRACT_SIGNER_REQUIRE_AUTHORITY_LIMIT=false refuses startup.
 	SignerRequireAuthorityLimit bool
 
 	// ESignatureServiceURL is esignature-integration-svc, read for the
@@ -61,17 +60,16 @@ type Config struct {
 	// ClauseTemplateURL is clause-template-svc, asked about a clause when a contract is linked to it. Unset means
 	// clause links are stored NOT_CHECKED.
 	ClauseTemplateURL string
-	// RequireCompletedSignature makes that check block execution. OFF by default:
-	// no e-signature provider adapter exists yet, so no envelope can reach SIGNED
-	// and turning it on would refuse every execution. Set
-	// CONTRACT_REQUIRE_COMPLETED_SIGNATURE=true once a provider is live.
+	// RequireCompletedSignature makes that check block execution. Always true (Round 2 Q13): with no provider adapter
+	// no envelope can reach SIGNED, so verified execution stays blocked rather than being waved through.
+	// CONTRACT_REQUIRE_COMPLETED_SIGNATURE=false refuses startup.
 	RequireApprovedVariation  bool
 	// RequireExpectedVersion (REQUIRE_EXPECTED_VERSION) makes expected_version / X-Expected-Version MANDATORY on the
 	// protected mutations of existing aggregates: a missing one is refused with 428 expected_version_required. OFF by
 	// default so existing clients keep working until they send it; a stale version is 409 version_conflict either way.
 	RequireExpectedVersion bool
 	// RequireAuthorityProfile (REQUIRE_AUTHORITY_PROFILE) refuses execution of a contract that no APPROVED signing
-	// authority profile covers. Off by default: such contracts are then evaluated as NO_PROFILE, never as sufficient.
+	// authority profile covers. Always true (Round 2 Q13); REQUIRE_AUTHORITY_PROFILE=false refuses startup.
 	RequireAuthorityProfile bool
 	RequireCompletedSignature bool
 
@@ -125,8 +123,11 @@ func Load() (*Config, error) {
 	); err != nil {
 		return nil, err
 	}
-	requireAuthority, err := parseRequireAuthorityProfile(os.Getenv("REQUIRE_AUTHORITY_PROFILE"))
-	if err != nil {
+	if _, err := parseRequireAuthorityProfile(os.Getenv("REQUIRE_AUTHORITY_PROFILE")); err != nil {
+		return nil, err
+	}
+	// Round 2 Q13: these four gates are always on; a disabling value refuses startup.
+	if err := checkEnforcedGates(os.Getenv); err != nil {
 		return nil, err
 	}
 	return &Config{
@@ -149,7 +150,7 @@ func Load() (*Config, error) {
 		GovernanceLogPrincipalID: getEnvOrDefault("GOVERNANCE_LOG_PRINCIPAL_ID", "svc-contract-lifecycle"),
 		MTLSBootstrapTokenPath:   os.Getenv("MTLS_BOOTSTRAP_TOKEN_PATH"),
 
-		SignerRequireAuthorityLimit: getEnvOrDefault("CONTRACT_SIGNER_REQUIRE_AUTHORITY_LIMIT", "true") != "false",
+		SignerRequireAuthorityLimit: true,
 
 		ESignatureServiceURL:      getEnvOrDefault("ESIGNATURE_SERVICE_URL", "http://esignature-integration-svc:8148"),
 		ObligationServiceURL:      getEnvOrDefault("OBLIGATION_SERVICE_URL", "http://obligation-tracking-svc:8121"),
@@ -157,12 +158,12 @@ func Load() (*Config, error) {
 		RetentionRegistryURL:      getEnvOrDefault("RETENTION_REGISTRY_URL", "http://retention-registry-svc:8148"),
 		ClauseTemplateURL:         os.Getenv("CLAUSE_TEMPLATE_URL"),
 		RequireApprovedVariation:  getEnvOrDefault("CONTRACT_REQUIRE_APPROVED_VARIATION", "false") == "true",
-		RequireCompletedSignature: getEnvOrDefault("CONTRACT_REQUIRE_COMPLETED_SIGNATURE", "false") == "true",
+		RequireCompletedSignature: true,
 		RequireExpectedVersion:    getEnvOrDefault("REQUIRE_EXPECTED_VERSION", "false") == "true",
-		RequireAuthorityProfile:   requireAuthority,
+		RequireAuthorityProfile:   true,
 
 		EvidenceManifestURL:             os.Getenv("EVIDENCE_MANIFEST_URL"),
-		RequireContractEvidenceManifest: getEnvOrDefault("CONTRACT_REQUIRE_EVIDENCE_MANIFEST", "false") == "true",
+		RequireContractEvidenceManifest: true,
 		RequireMatterEvidenceManifest:   getEnvOrDefault("MATTER_REQUIRE_EVIDENCE_MANIFEST", "false") == "true",
 		DocumentVaultURL:                os.Getenv("DOCUMENT_VAULT_URL"),
 	}, nil

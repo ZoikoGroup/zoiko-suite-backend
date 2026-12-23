@@ -24,11 +24,11 @@ const (
 	codeAuthorityChanged  = "authority_profile_changed"
 )
 
-// WithAuthorityProfiles wires signing authority profiles. requireProfile (REQUIRE_AUTHORITY_PROFILE) makes a contract
-// with no covering APPROVED profile unexecutable; off, such a contract keeps the previous behaviour and its evaluation
-// is recorded as NO_PROFILE (never as sufficient).
-func (h *Handler) WithAuthorityProfiles(s store.AuthorityStore, requireProfile bool) *Handler {
-	h.authority, h.requireAuthorityProfile = s, requireProfile
+// WithAuthorityProfiles wires signing authority profiles. Round 2 Q13: a contract with no covering APPROVED profile is
+// always unexecutable (the requireProfile parameter is kept for callers but ignored; it was the
+// REQUIRE_AUTHORITY_PROFILE=false bypass, under which execution proceeded with authority recorded as NO_PROFILE).
+func (h *Handler) WithAuthorityProfiles(s store.AuthorityStore, _ bool) *Handler {
+	h.authority, h.requireAuthorityProfile = s, true
 	return h
 }
 

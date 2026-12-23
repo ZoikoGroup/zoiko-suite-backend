@@ -38,7 +38,8 @@ func manifestFixture(t *testing.T, m evidencemanifest.Checker, required bool, do
 	h := New(st, &stubAuthzClient{}, &stubGovernanceLogClient{}, zap.NewNop()).
 		WithSignerAuthority(&stubSigner{}, true).
 		WithSignatureEvidence(&stubEsign{st: completed}, false).
-		WithEvidenceManifest(m, required, false)
+		WithEvidenceManifest(m, required, false).
+		WithContainmentGuard(allowGuard{})
 	return newChiRouter(h)
 }
 
@@ -51,11 +52,11 @@ func manifestCheckOf(rd *domain.ExecutionReadiness) *domain.ExecutionCheck {
 	return nil
 }
 
-func TestManifestGate_NotConfigured_AdvisoryByDefaultAndBlocksWhenRequired(t *testing.T) {
+func TestManifestGate_NotConfigured_BlocksWhateverTheFlagSays(t *testing.T) {
 	rd := readiness(t, manifestFixture(t, nil, false, nil), "")
 	ck := manifestCheckOf(rd)
-	if ck == nil || ck.Status != domain.CheckNotConfigured || !ck.Advisory || !rd.Ready {
-		t.Fatalf("unset EVIDENCE_MANIFEST_URL must report NOT_CONFIGURED, advisory, and not block: %+v", rd.Checks)
+	if ck == nil || ck.Status != domain.CheckNotConfigured || ck.Advisory || rd.Ready {
+		t.Fatalf("unset EVIDENCE_MANIFEST_URL must report NOT_CONFIGURED and block even with the flag off (Q13): %+v", rd.Checks)
 	}
 	// Required and not configured fails closed: 503, the gate could not be evaluated.
 	r := manifestFixture(t, nil, true, nil)
@@ -72,19 +73,19 @@ func TestManifestGate_NotConfigured_AdvisoryByDefaultAndBlocksWhenRequired(t *te
 	}
 }
 
-func TestManifestGate_AdvisoryReportsButNeverBlocks(t *testing.T) {
+func TestManifestGate_FlagOffNeverBypasses(t *testing.T) {
 	m := &stubManifest{res: &evidencemanifest.Readiness{Ready: false, Reasons: []string{"NO_SEALED_MANIFEST"}}}
 	r := manifestFixture(t, m, false, nil)
 	rd := readiness(t, r, "")
 	ck := manifestCheckOf(rd)
-	if ck.Status != domain.CheckBlocked || !ck.Advisory || !rd.Ready {
-		t.Fatalf("advisory BLOCKED must not make the contract not ready: %+v", ck)
+	if ck.Status != domain.CheckBlocked || ck.Advisory || rd.Ready {
+		t.Fatalf("with the flag off a BLOCKED manifest must still make the contract not ready: %+v", ck)
 	}
 	if len(ck.Reasons) != 1 || ck.Reasons[0] != "NO_SEALED_MANIFEST" {
 		t.Fatalf("reason codes must be surfaced: %+v", ck)
 	}
-	if w := do(r, http.MethodPost, "/v1/contracts/ctr-001/record-execution", execBody(), ""); w.Code != http.StatusOK {
-		t.Fatalf("existing flow must keep working: %d %s", w.Code, w.Body)
+	if w := do(r, http.MethodPost, "/v1/contracts/ctr-001/record-execution", execBody(), ""); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("flag-off execution without a sealed manifest must be refused: %d %s", w.Code, w.Body)
 	}
 }
 
@@ -119,10 +120,10 @@ func TestManifestGate_Required_FailsClosedOnErrorTimeoutAndUnreachable(t *testin
 			t.Errorf("%s: %+v", name, ck)
 		}
 	}
-	// Not required: the same outage is only reported.
+	// Flag off: the same outage still refuses execution (Q13).
 	w := do(manifestFixture(t, &stubManifest{err: evidencemanifest.ErrUnavailable}, false, nil), http.MethodPost, "/v1/contracts/ctr-001/record-execution", execBody(), "")
-	if w.Code != http.StatusOK {
-		t.Fatalf("advisory outage must not block: %d %s", w.Code, w.Body)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("flag-off outage must still refuse execution: %d %s", w.Code, w.Body)
 	}
 }
 
@@ -142,7 +143,8 @@ func TestManifestGate_Required_PassesAndAsksTheRightQuestion(t *testing.T) {
 	// A hash the caller presents wins over the stored one.
 	other := strings.Repeat("cd", 32)
 	rd := readiness(t, manifestFixture(t, m, true, &digest), "&document_hash="+other)
-	if !rd.Ready || m.last.SignedArtifactDigest != other {
+	// (the sealed e-signature hash differs from the presented one, so the contract as a whole is not ready; the manifest check is what is asked here)
+	if ck := manifestCheckOf(rd); ck == nil || ck.Status != domain.CheckPass || m.last.SignedArtifactDigest != other {
 		t.Fatalf("presented digest: %+v / %q", rd.Checks, m.last.SignedArtifactDigest)
 	}
 }
