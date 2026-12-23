@@ -51,6 +51,11 @@ var canonicalType = map[string]string{
 	"permit.filing_unlinked":             "com.zoikosuite.legal.license.filing-unlinked",
 	"permit.rejected":                    "com.zoikosuite.legal.license.rejected",
 	"permit.varied":                      "com.zoikosuite.legal.license.varied",
+
+	// Round 2 Q16 governed redrive of quarantined outbox events.
+	"outbox.redrive_requested": "com.zoikosuite.legal.filing-outbox-redrive.requested",
+	"outbox.redrive_executed":  "com.zoikosuite.legal.filing-outbox-redrive.executed",
+	"outbox.redrive_rejected":  "com.zoikosuite.legal.filing-outbox-redrive.rejected",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.
@@ -67,6 +72,7 @@ const SchemaVersion = "1.0.0"
 var aggregateIDPaths = map[string][]string{
 	"filing":  {"filing_id"},
 	"license": {"permit_id"},
+	"filing-outbox-redrive": {"redrive_id"},
 }
 
 var residencyRegion string

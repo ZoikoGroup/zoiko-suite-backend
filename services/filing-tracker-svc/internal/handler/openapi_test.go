@@ -50,6 +50,7 @@ func TestOpenAPIMatchesRouter(t *testing.T) {
 	RegisterRoutes(r, h)
 	RegisterPermitRoutes(r, NewPermitHandler(h, &fakePermitStore{}))
 	RegisterLeadRoutes(r, NewLeadHandler(h, nil))
+	RegisterOutboxRedriveRoutes(r, NewOutboxRedriveHandler(nil, nil, nil, DefaultRedriveConfig()))
 	routes := map[string]bool{}
 	if err := chi.Walk(r, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 		route = strings.TrimSuffix(route, "/")
