@@ -115,6 +115,7 @@ func scanDispute(row pgx.Row) (*domain.Dispute, error) {
 		_ = json.Unmarshal(remedy, &d.RemedyCommandRefs)
 	}
 	d.DeadlineOverride = overrideFrom(ovOrig, ovRevised, ovAuthority, ovEvidence, ovBy, ovAt)
+	d.DeriveRemedyState()
 	return &d, nil
 }
 

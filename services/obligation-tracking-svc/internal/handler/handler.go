@@ -142,6 +142,10 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 		writeCoded(w, http.StatusUnprocessableEntity, "contract_not_executed", err.Error())
 	case errors.Is(err, domain.ErrEvidenceRequired):
 		writeCoded(w, http.StatusUnprocessableEntity, "evidence_required", err.Error())
+	case errors.As(err, new(domain.CodedFact)):
+		var cf domain.CodedFact
+		errors.As(err, &cf)
+		writeCoded(w, http.StatusBadRequest, cf.Code, cf.Msg)
 	case errors.As(err, new(domain.InvalidFact)):
 		writeCoded(w, http.StatusBadRequest, "invalid_request", err.Error())
 	case errors.Is(err, domain.ErrWaiverAuthorityRequired):

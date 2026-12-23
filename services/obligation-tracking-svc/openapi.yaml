@@ -401,7 +401,7 @@ paths:
       tags: [obligations]
       operationId: completeObligation
       summary: ACTIVE, DUE or IN_PROGRESS -> SATISFIED
-      description: When OBLIGATION_REQUIRE_EVIDENCE=true, refused 422 `evidence_required` until COMPLETION evidence is recorded.
+      description: OBLIGATION_REQUIRE_EVIDENCE is always enforced (false refuses startup); refused 422 `evidence_required` until COMPLETION evidence is recorded.
       x-required-action: OBLIGATION_COMPLETE
       x-supports-expected-version: true
       parameters: *commandHeaders
@@ -826,7 +826,7 @@ paths:
         command) and every reconciliation proposal made for it. Paged with limit/offset like the obligation list (oldest
         quarantine first; default limit 50, maximum 200, a larger limit is clamped; negative or non-numeric is 400
         `invalid_limit` / `invalid_offset`). `total` is the number of cases matching the filter, not the page size.
-      x-required-action: none
+      x-required-action: OBLIGATION_DISPUTE_QUARANTINE_READ
       parameters:
         - {name: reconciliation_status, in: query, required: false, schema: {type: string, enum: [QUARANTINED, RECONCILED]}}
         - {name: limit, in: query, required: false, schema: {type: integer, minimum: 0, default: 50, maximum: 200}}
@@ -1744,7 +1744,7 @@ components:
         policy_version: {type: string}
         decision_date: {type: string, format: date}
         effective_date: {type: string, format: date}
-        remedy_command_refs: {type: array, items: {type: string}, description: Required unless the outcome is REJECTED}
+        remedy_command_refs: {type: array, items: {type: string}, description: Required for UPHELD, PARTIALLY_UPHELD and SETTLED (400 remedy_reference_required); REJECTED needs none but requires resolution (400 rejection_reason_required) and evidence_refs (422 evidence_required)}
         expected_version: {type: integer, minimum: 1, description: Optional check of the dispute's row_version}
     DeadlineOverride:
       type: object
@@ -1793,6 +1793,9 @@ components:
         withdrawn_by: {type: string}
         withdrawn_at: {type: string, format: date-time}
         withdrawal_reason: {type: string}
+        withdrawal_legal_hold_check: {type: string, enum: [NOT_CONNECTED], description: "Present on a withdrawn case. NOT_CONNECTED: this service is not wired to a legal-hold source, so no hold was consulted at withdrawal. Never reports CLEAR."}
+        remedy_state: {type: string, enum: [NONE, NOT_REQUIRED, ORDERED], description: "Derived. NONE = undecided; NOT_REQUIRED = REJECTED or WITHDRAWN; ORDERED = the decision references a remedy command or settlement instrument. ORDERED is not FULFILLED."}
+        remedy_fulfilment: {type: string, enum: [NOT_RECORDED], description: "This service has no command that records remedy fulfilment yet, so fulfilment is never reported as done."}
         updated_at: {type: string, format: date-time}
         row_version: {type: integer, description: The dispute's optimistic-concurrency token}
         case_state: {type: string, enum: [OPEN, IN_REVIEW, ESCALATED, RESOLVED, WITHDRAWN], description: status under the directive's names}

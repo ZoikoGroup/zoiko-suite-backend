@@ -18,8 +18,11 @@ type Config struct {
 	JurisdictionRulesURL string
 	// ContractLifecycleURL has no default: unset means the source contract is NOT_CHECKED when an obligation is activated.
 	ContractLifecycleURL string
-	// RequireEvidence makes completing an obligation require COMPLETION evidence. Off unless set to "true".
+	// RequireEvidence is always true (directive S7): completing an obligation requires COMPLETION evidence.
+	// OBLIGATION_REQUIRE_EVIDENCE=false refuses startup.
 	RequireEvidence bool
+	// Tier is the explicit, allow-listed kind of environment (see ResolveTier).
+	Tier Tier
 	// DueSweepInterval is how often ACTIVE obligations that reached their due date are announced as DUE (0 disables).
 	DueSweepInterval time.Duration
 
@@ -45,7 +48,15 @@ func Load() (*Config, error) {
 	if dbURL == "" {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
+	tier, err := ResolveTier(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnforcedGates(os.Getenv); err != nil {
+		return nil, err
+	}
 	return &Config{
+		Tier: tier,
 		EventResidencyRegion: region,
 		Port:                 port,
 		DatabaseURL:          dbURL,
@@ -55,7 +66,7 @@ func Load() (*Config, error) {
 		JurisdictionRulesURL: getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
 
 		ContractLifecycleURL: os.Getenv("CONTRACT_LIFECYCLE_URL"),
-		RequireEvidence:      os.Getenv("OBLIGATION_REQUIRE_EVIDENCE") == "true",
+		RequireEvidence:      true,
 		DueSweepInterval:     sweepInterval(),
 
 		AuthzMTLSEnabled:         getEnvOrDefault("AUTHZ_MTLS_ENABLED", "false") == "true",

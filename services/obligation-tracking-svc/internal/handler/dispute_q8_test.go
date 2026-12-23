@@ -106,3 +106,30 @@ func TestQ8_ResolveRoute_RefusesWithdrawnAndFreeTextOutcomesAndIncompleteDecisio
 		t.Errorf("complete PARTIALLY_UPHELD: %d — %s", w.Code, w.Body.String())
 	}
 }
+
+// L12: stable reason codes on the resolve route.
+func TestL12_ResolveRoute_StableReasonCodes(t *testing.T) {
+	h := newTestHandler().WithDisputes(&fakeDisputes{})
+	path := "/v1/obligation-disputes/dsp-1/resolve"
+	base := func(outcome string) map[string]any {
+		return map[string]any{"resolution": "r", "outcome_code": outcome, "policy_version": "p1", "evidence_refs": []string{"v"},
+			"decision_date": "2026-12-01", "effective_date": "2026-12-15", "remedy_command_refs": []string{"c"}}
+	}
+	for _, o := range []string{"UPHELD", "SETTLED"} {
+		b := base(o)
+		delete(b, "remedy_command_refs")
+		if w := do(h, http.MethodPost, path, b); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "remedy_reference_required") {
+			t.Errorf("%s without remedy: %d — %s", o, w.Code, w.Body.String())
+		}
+	}
+	b := base("REJECTED")
+	b["resolution"] = " "
+	if w := do(h, http.MethodPost, path, b); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "rejection_reason_required") {
+		t.Errorf("REJECTED without reason: %d — %s", w.Code, w.Body.String())
+	}
+	b = base("REJECTED")
+	delete(b, "evidence_refs")
+	if w := do(h, http.MethodPost, path, b); w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "evidence_required") {
+		t.Errorf("REJECTED without evidence: %d — %s", w.Code, w.Body.String())
+	}
+}

@@ -1,0 +1,46 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+func load(t *testing.T, extra map[string]string) (*Config, error) {
+	t.Helper()
+	for _, k := range []string{"ENVIRONMENT", "ENV", "APP_ENV", "OBLIGATION_REQUIRE_EVIDENCE"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("EVENT_RESIDENCY_REGION", "eu")
+	t.Setenv("DATABASE_URL", "postgres://x/test")
+	for k, v := range extra {
+		t.Setenv(k, v)
+	}
+	return Load()
+}
+
+func TestLoadRefusesUnsetOrUnknownEnvironment(t *testing.T) {
+	if _, err := load(t, nil); err == nil || !strings.Contains(err.Error(), "environment is not set") {
+		t.Fatalf("unset: %v", err)
+	}
+	if _, err := load(t, map[string]string{"ENVIRONMENT": "prodution"}); err == nil {
+		t.Fatal("a typo must stop startup")
+	}
+	if _, err := load(t, map[string]string{"ENVIRONMENT": "dev", "APP_ENV": "prod"}); err == nil {
+		t.Fatal("conflicting names must stop startup")
+	}
+}
+
+func TestLoadForcesEvidenceOn(t *testing.T) {
+	cfg, err := load(t, map[string]string{"ENVIRONMENT": "dev"})
+	if err != nil || !cfg.RequireEvidence || cfg.Tier != TierDeveloper {
+		t.Fatalf("%+v %v", cfg, err)
+	}
+	if cfg, err = load(t, map[string]string{"ENVIRONMENT": "production", "OBLIGATION_REQUIRE_EVIDENCE": "true"}); err != nil || !cfg.RequireEvidence || cfg.Tier != TierProtected {
+		t.Fatalf("%+v %v", cfg, err)
+	}
+	for _, v := range []string{"false", "0", "no"} {
+		if _, err := load(t, map[string]string{"ENVIRONMENT": "dev", "OBLIGATION_REQUIRE_EVIDENCE": v}); err == nil || !strings.Contains(err.Error(), "always enforced") {
+			t.Fatalf("%q must refuse startup: %v", v, err)
+		}
+	}
+}

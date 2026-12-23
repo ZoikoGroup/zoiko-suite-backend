@@ -16,6 +16,8 @@ import (
 const (
 	actionQuarantineReconcilePropose = "OBLIGATION_DISPUTE_QUARANTINE_RECONCILE_PROPOSE"
 	actionQuarantineReconcileApprove = "OBLIGATION_DISPUTE_QUARANTINE_RECONCILE_APPROVE"
+	// actionQuarantineRead guards the quarantine list (deny by default; registered by the access-control migration).
+	actionQuarantineRead = "OBLIGATION_DISPUTE_QUARANTINE_READ"
 )
 
 // quarantine returns the reconciliation store behind the dispute store, or nil when it does not provide one.
@@ -36,7 +38,12 @@ func registerQuarantine(r chi.Router, h *Handler) {
 
 // ListQuarantinedDisputes serves GET /v1/obligation-dispute-quarantine (read only).
 func (h *Handler) ListQuarantinedDisputes(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.requirePrincipal(w, r); !ok {
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, r.URL.Query().Get("legal_entity_id"), actionQuarantineRead); err != nil {
+		h.writeAuthzErr(w, err)
 		return
 	}
 	limit, ok := intParam(w, r, "limit")

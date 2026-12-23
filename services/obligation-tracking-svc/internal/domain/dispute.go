@@ -152,6 +152,27 @@ func (o OutcomeCode) MeritsOutcome() bool {
 // for SETTLED, the settlement instrument) to be referenced. REJECTED leaves the original obligation facts as they are.
 func (o OutcomeCode) RequiresRemedy() bool { return o.MeritsOutcome() && o != OutcomeRejected }
 
+// CodedFact is an invalid request with a stable reason code (L12). It is handled like InvalidFact (400) but the
+// response carries Code instead of the generic invalid_request.
+type CodedFact struct{ Code, Msg string }
+
+func (e CodedFact) Error() string { return e.Msg }
+
+// Stable reason codes of the decision rules.
+const (
+	ReasonRemedyReferenceRequired = "remedy_reference_required"
+	ReasonRejectionReasonRequired = "rejection_reason_required"
+)
+
+// Remedy states (L12). ORDERED means the decision named a remedy command (or settlement instrument); the dispute case
+// never applies a remedy. FULFILMENT_NOT_RECORDED is stated explicitly: this service has no command that records
+// fulfilment yet, so it never reports a remedy as FULFILLED.
+const (
+	RemedyNotRequired = "NOT_REQUIRED"
+	RemedyOrdered     = "ORDERED"
+	RemedyNone        = "NONE" // not decided yet
+)
+
 type DisputeStatus string
 
 const (
@@ -254,6 +275,14 @@ type Dispute struct {
 	// DecisionModel is 1 for a case decided before migration 000010 (its decision facts are whatever was recorded then)
 	// and 2 for one decided under the Q8 rules.
 	DecisionModel int `json:"decision_model"`
+
+	// RemedyState is derived: NONE (undecided), NOT_REQUIRED (REJECTED, WITHDRAWN) or ORDERED (the decision references a
+	// remedy). Ordered is not fulfilled: RemedyFulfilment is NOT_RECORDED until a fulfilment command exists.
+	RemedyState      string `json:"remedy_state"`
+	RemedyFulfilment string `json:"remedy_fulfilment"`
+	// WithdrawalLegalHoldCheck is NOT_CONNECTED on a withdrawn case: this service is not wired to any legal-hold source, so
+	// no hold was consulted when the case was withdrawn. It never reads CLEAR.
+	WithdrawalLegalHoldCheck string `json:"withdrawal_legal_hold_check,omitempty"`
 
 	LegacyOrigin         bool       `json:"legacy_origin"`
 	ReconciliationStatus string     `json:"reconciliation_status"`
@@ -443,12 +472,31 @@ func (r *RaiseDisputeRequest) Validate() error {
 	return nil
 }
 
+// DeriveRemedyState sets RemedyState and RemedyFulfilment from the recorded decision.
+func (d *Dispute) DeriveRemedyState() {
+	d.RemedyFulfilment = "NOT_RECORDED"
+	if d.Status == DisputeWithdrawn {
+		d.WithdrawalLegalHoldCheck = "NOT_CONNECTED"
+	}
+	switch {
+	case d.OutcomeCode == nil:
+		d.RemedyState = RemedyNone
+	case d.OutcomeCode.RequiresRemedy() && len(d.RemedyCommandRefs) > 0:
+		d.RemedyState = RemedyOrdered
+	default:
+		d.RemedyState = RemedyNotRequired
+	}
+}
+
 func (r *ResolveDisputeRequest) Validate() error {
 	r.Resolution, r.PolicyVersion = strings.TrimSpace(r.Resolution), strings.TrimSpace(r.PolicyVersion)
 	r.DecisionDate, r.EffectiveDate = strings.TrimSpace(r.DecisionDate), strings.TrimSpace(r.EffectiveDate)
 	r.EvidenceRefs, r.RemedyCommandRefs, r.ScopeItems = cleanRefs(r.EvidenceRefs), cleanRefs(r.RemedyCommandRefs), cleanItems(r.ScopeItems)
 	r.ResolutionScope = DisputeScope(strings.ToUpper(strings.TrimSpace(string(r.ResolutionScope))))
 	if r.Resolution == "" {
+		if r.OutcomeCode == OutcomeRejected {
+			return CodedFact{ReasonRejectionReasonRequired, "resolution (the reason for rejecting the dispute) is required"}
+		}
 		return InvalidFact("resolution (the reason) is required")
 	}
 	if err := validateDecision(r.OutcomeCode, r.PolicyVersion, r.DecisionDate, r.EffectiveDate, r.ResolutionScope, r.ScopeItems, r.RemedyCommandRefs); err != nil {
@@ -499,7 +547,7 @@ func validateDecision(outcome OutcomeCode, policyVersion, decisionDate, effectiv
 		}
 	}
 	if outcome.RequiresRemedy() && len(remedy) == 0 {
-		return InvalidFact("remedy_command_refs are required for " + string(outcome) + " (a separate remedy command, or the settlement instrument); REJECTED needs none")
+		return CodedFact{ReasonRemedyReferenceRequired, "remedy_command_refs are required for " + string(outcome) + " (a separate remedy command, or the settlement instrument); REJECTED needs none"}
 	}
 	return nil
 }

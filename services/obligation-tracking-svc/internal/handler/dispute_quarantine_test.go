@@ -80,8 +80,8 @@ func TestQuarantine_RoutesUseTheirOwnActions_ProposeIsNotApprove(t *testing.T) {
 	if w := do(h, http.MethodGet, "/v1/obligation-dispute-quarantine", nil); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"quarantined_disputes"`) {
 		t.Fatalf("list: %d — %s", w.Code, w.Body.String())
 	}
-	if len(rec.actions) != 3 {
-		t.Fatalf("the read asked for authorization %v; it is a principal-only read like the other dispute reads", rec.actions)
+	if len(rec.actions) != 4 || rec.actions[3] != "OBLIGATION_DISPUTE_QUARANTINE_READ" {
+		t.Fatalf("the read must authorize OBLIGATION_DISPUTE_QUARANTINE_READ, got %v", rec.actions)
 	}
 }
 
@@ -249,5 +249,18 @@ func TestQuarantine_ListIsPaged_DefaultMaxAndInvalid(t *testing.T) {
 			t.Errorf("%q: %d (store reached: %v)", q, w.Code, f.lastLimit != -99)
 		}
 		f.lastLimit = before
+	}
+}
+
+func TestQuarantineList_RequiresReadAction(t *testing.T) {
+	f := &fakeQuarantine{fakeDisputes: &fakeDisputes{}}
+	h := newTestHandler().WithDisputes(f)
+	h.authz = &stubAuthzClient{deny: true}
+	if w := do(h, http.MethodGet, "/v1/obligation-dispute-quarantine", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("without the permission: %d, want 403", w.Code)
+	}
+	h.authz = &stubAuthzClient{}
+	if w := do(h, http.MethodGet, "/v1/obligation-dispute-quarantine", nil); w.Code != http.StatusOK {
+		t.Fatalf("with the permission: %d, want 200", w.Code)
 	}
 }
