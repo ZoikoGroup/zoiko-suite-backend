@@ -44,9 +44,9 @@ var canonicalType = map[string]string{
 	"obligation.clock.waived":                     "com.zoikosuite.legal.obligation-clock.waived",
 	"obligation.clock.not_applicable":             "com.zoikosuite.legal.obligation-clock.not-applicable",
 	"obligation.clock.superseded":                 "com.zoikosuite.legal.obligation-clock.superseded",
-	"outbox.redrive_requested":                    "com.zoikosuite.legal.obligation-outbox-redrive.requested",
-	"outbox.redrive_executed":                     "com.zoikosuite.legal.obligation-outbox-redrive.executed",
-	"outbox.redrive_rejected":                     "com.zoikosuite.legal.obligation-outbox-redrive.rejected",
+	"outbox.redrive_requested":                    "com.zoikosuite.legal.obligations-outbox-redrive.requested",
+	"outbox.redrive_executed":                     "com.zoikosuite.legal.obligations-outbox-redrive.executed",
+	"outbox.redrive_rejected":                     "com.zoikosuite.legal.obligations-outbox-redrive.rejected",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.
@@ -68,7 +68,7 @@ var aggregateIDPaths = map[string][]string{
 	"licence-evaluation":          {"payload.evaluation_id"},
 	"licence-deadline-evaluation": {"payload.evaluation_id"},
 	"licence-deadline-action":     {"payload.evaluation_id"},
-	"obligation-outbox-redrive":   {"payload.redrive_id"},
+	"obligations-outbox-redrive":   {"payload.redrive_id"},
 }
 
 var residencyRegion string

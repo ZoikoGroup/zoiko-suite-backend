@@ -144,7 +144,7 @@ func TestRedrive_SingleRowRequeue_PreservesOriginalAndAudits(t *testing.T) {
 	if err := e.pool.QueryRow(context.Background(), `SELECT event_payload->>'type' FROM event_outbox WHERE tenant_id = $1 AND event_type = 'outbox.redrive_executed'`, e.tenant).Scan(&typ); err != nil {
 		t.Fatal(err)
 	}
-	if typ != "com.zoikosuite.legal.obligation-outbox-redrive.executed" {
+	if typ != "com.zoikosuite.legal.obligations-outbox-redrive.executed" {
 		t.Fatalf("canonical type %q", typ)
 	}
 }
