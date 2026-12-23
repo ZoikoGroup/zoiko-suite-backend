@@ -395,6 +395,26 @@
         }
       }
     },
+    "dispute-containment-switch": {
+      "address": "zoikosuite.legal.dispute-containment-switch.v1",
+      "messages": {
+        "cancelled": {
+          "$ref": "#/components/messages/dispute-containment-switch.cancelled"
+        },
+        "engaged": {
+          "$ref": "#/components/messages/dispute-containment-switch.engaged"
+        },
+        "requested": {
+          "$ref": "#/components/messages/dispute-containment-switch.requested"
+        },
+        "restored": {
+          "$ref": "#/components/messages/dispute-containment-switch.restored"
+        },
+        "reviewed": {
+          "$ref": "#/components/messages/dispute-containment-switch.reviewed"
+        }
+      }
+    },
     "filing": {
       "address": "zoikosuite.legal.filing.v1",
       "messages": {
@@ -1022,6 +1042,26 @@
         },
         "transport-received": {
           "$ref": "#/components/messages/share-filing.transport-received"
+        }
+      }
+    },
+    "share-filing-containment-switch": {
+      "address": "zoikosuite.legal.share-filing-containment-switch.v1",
+      "messages": {
+        "cancelled": {
+          "$ref": "#/components/messages/share-filing-containment-switch.cancelled"
+        },
+        "engaged": {
+          "$ref": "#/components/messages/share-filing-containment-switch.engaged"
+        },
+        "requested": {
+          "$ref": "#/components/messages/share-filing-containment-switch.requested"
+        },
+        "restored": {
+          "$ref": "#/components/messages/share-filing-containment-switch.restored"
+        },
+        "reviewed": {
+          "$ref": "#/components/messages/share-filing-containment-switch.reviewed"
         }
       }
     },
@@ -2453,6 +2493,66 @@
         "summary": "Deviation Rule: decided.",
         "title": "deviation-rule decided",
         "x-zoiko-event-type": "com.zoikosuite.legal.deviation-rule.decided",
+        "x-zoiko-origin": "extension"
+      },
+      "dispute-containment-switch.cancelled": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.dispute-containment-switch.cancelled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Dispute Containment Switch: cancelled.",
+        "title": "dispute-containment-switch cancelled",
+        "x-zoiko-event-type": "com.zoikosuite.legal.dispute-containment-switch.cancelled",
+        "x-zoiko-origin": "extension"
+      },
+      "dispute-containment-switch.engaged": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.dispute-containment-switch.engaged",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Dispute Containment Switch: engaged.",
+        "title": "dispute-containment-switch engaged",
+        "x-zoiko-event-type": "com.zoikosuite.legal.dispute-containment-switch.engaged",
+        "x-zoiko-origin": "extension"
+      },
+      "dispute-containment-switch.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.dispute-containment-switch.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Dispute Containment Switch: requested.",
+        "title": "dispute-containment-switch requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.dispute-containment-switch.requested",
+        "x-zoiko-origin": "extension"
+      },
+      "dispute-containment-switch.restored": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.dispute-containment-switch.restored",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Dispute Containment Switch: restored.",
+        "title": "dispute-containment-switch restored",
+        "x-zoiko-event-type": "com.zoikosuite.legal.dispute-containment-switch.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "dispute-containment-switch.reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.dispute-containment-switch.reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Dispute Containment Switch: reviewed.",
+        "title": "dispute-containment-switch reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.dispute-containment-switch.reviewed",
         "x-zoiko-origin": "extension"
       },
       "filing.confirmed": {
@@ -4423,6 +4523,66 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.share-class.created",
         "x-zoiko-origin": "extension"
       },
+      "share-filing-containment-switch.cancelled": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.share-filing-containment-switch.cancelled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Share Filing Containment Switch: cancelled.",
+        "title": "share-filing-containment-switch cancelled",
+        "x-zoiko-event-type": "com.zoikosuite.legal.share-filing-containment-switch.cancelled",
+        "x-zoiko-origin": "extension"
+      },
+      "share-filing-containment-switch.engaged": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.share-filing-containment-switch.engaged",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Share Filing Containment Switch: engaged.",
+        "title": "share-filing-containment-switch engaged",
+        "x-zoiko-event-type": "com.zoikosuite.legal.share-filing-containment-switch.engaged",
+        "x-zoiko-origin": "extension"
+      },
+      "share-filing-containment-switch.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.share-filing-containment-switch.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Share Filing Containment Switch: requested.",
+        "title": "share-filing-containment-switch requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.share-filing-containment-switch.requested",
+        "x-zoiko-origin": "extension"
+      },
+      "share-filing-containment-switch.restored": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.share-filing-containment-switch.restored",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Share Filing Containment Switch: restored.",
+        "title": "share-filing-containment-switch restored",
+        "x-zoiko-event-type": "com.zoikosuite.legal.share-filing-containment-switch.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "share-filing-containment-switch.reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.share-filing-containment-switch.reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Share Filing Containment Switch: reviewed.",
+        "title": "share-filing-containment-switch reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.share-filing-containment-switch.reviewed",
+        "x-zoiko-origin": "extension"
+      },
       "share-filing.accepted": {
         "contentType": "application/json",
         "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -5464,6 +5624,31 @@
       ],
       "summary": "Publish deviation-rule facts after the authoritative commit (transactional outbox)."
     },
+    "publish.dispute-containment-switch": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/dispute-containment-switch"
+      },
+      "description": "Producer(s): Obligation Tracking Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/dispute-containment-switch/messages/cancelled"
+        },
+        {
+          "$ref": "#/channels/dispute-containment-switch/messages/engaged"
+        },
+        {
+          "$ref": "#/channels/dispute-containment-switch/messages/requested"
+        },
+        {
+          "$ref": "#/channels/dispute-containment-switch/messages/restored"
+        },
+        {
+          "$ref": "#/channels/dispute-containment-switch/messages/reviewed"
+        }
+      ],
+      "summary": "Publish dispute-containment-switch facts after the authoritative commit (transactional outbox)."
+    },
     "publish.filing": {
       "action": "send",
       "channel": {
@@ -6213,6 +6398,31 @@
         }
       ],
       "summary": "Publish share-filing facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.share-filing-containment-switch": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/share-filing-containment-switch"
+      },
+      "description": "Producer(s): Corporate Actions Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/share-filing-containment-switch/messages/cancelled"
+        },
+        {
+          "$ref": "#/channels/share-filing-containment-switch/messages/engaged"
+        },
+        {
+          "$ref": "#/channels/share-filing-containment-switch/messages/requested"
+        },
+        {
+          "$ref": "#/channels/share-filing-containment-switch/messages/restored"
+        },
+        {
+          "$ref": "#/channels/share-filing-containment-switch/messages/reviewed"
+        }
+      ],
+      "summary": "Publish share-filing-containment-switch facts after the authoritative commit (transactional outbox)."
     },
     "publish.share-transaction": {
       "action": "send",
