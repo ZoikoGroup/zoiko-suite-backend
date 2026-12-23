@@ -127,7 +127,8 @@ func (s *PgStore) noticeOne(ctx context.Context, d dueNotice, today string) (boo
 	if seen {
 		return false, nil
 	}
-	detail := map[string]interface{}{"expires_on": p.ExpiresOn}
+	// A permit in AUTHORITY_CONFLICT keeps its deadlines and alerts; the notice says the facts are contested.
+	detail := map[string]interface{}{"expires_on": p.ExpiresOn, "authority_conflict": p.ConflictStatus == domain.ConflictAuthority}
 	if event == eventRenewalDue {
 		detail["days_to_expiry"] = *p.DaysToExpiry
 		detail["lead_days"] = lead

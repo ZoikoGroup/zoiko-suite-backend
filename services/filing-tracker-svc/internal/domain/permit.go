@@ -53,7 +53,7 @@ const (
 
 // Final reports whether no further change to the permit is allowed.
 func (s PermitStatus) Final() bool {
-	return s == PermitRevoked || s == PermitSurrendered || s == PermitWithdrawn || s == PermitExpired
+	return s == PermitRevoked || s == PermitSurrendered || s == PermitWithdrawn || s == PermitExpired || s == PermitRejected
 }
 
 type Permit struct {
@@ -95,6 +95,14 @@ type Permit struct {
 	// authority's evidence, DATE_ONLY when it is only the stored expiry date having passed. A calculation is not the
 	// authority's decision (spec 12.1), so the two are never presented alike.
 	ExpiryBasis string `json:"expiry_basis,omitempty"`
+	// ConflictStatus is a separate axis from Status: NONE or AUTHORITY_CONFLICT (two source facts disagree).
+	ConflictStatus string `json:"conflict_status"`
+	// Precision of the issue, effective and expiry dates as the authority stated them (DAY, MONTH, YEAR or UNSTATED).
+	IssuedPrecision    string `json:"issued_precision"`
+	ValidFromPrecision string `json:"valid_from_precision"`
+	ExpiryPrecision    string `json:"expiry_precision"`
+	// CertificationBlocked is true while the permit is in AUTHORITY_CONFLICT.
+	CertificationBlocked bool `json:"certification_blocked"`
 	// AuthorityVerified is always false: the permit is carried as given and not checked with the authority.
 	AuthorityVerified bool `json:"authority_verified"`
 }
@@ -105,6 +113,7 @@ func (p *Permit) Derive(today string) {
 	p.AuthorityVerified = false
 	p.DaysToExpiry = nil
 	p.ExpiryBasis = ""
+	p.CertificationBlocked = p.ConflictStatus == ConflictAuthority
 	if p.Status == PermitExpired {
 		p.ExpiryBasis = "AUTHORITY_EVIDENCE"
 		return
@@ -283,6 +292,11 @@ type PermitEvidence struct {
 	AddedAt     time.Time `json:"added_at"`
 	// LinkVerified is always false: the reference is not checked against document-vault-svc.
 	LinkVerified bool `json:"link_verified"`
+	// EvidenceDigest is the SHA-256 of the document as supplied; empty when none was given. EvidenceRole is GRANT,
+	// AUTHORITY_ACTION or SUPPORTING. VerificationStatus is NOT_CHECKED until an independent reviewer decides.
+	EvidenceDigest     string `json:"evidence_digest,omitempty"`
+	EvidenceRole       string `json:"evidence_role"`
+	VerificationStatus string `json:"verification_status"`
 }
 
 type PermitEvent struct {
@@ -306,6 +320,8 @@ type PermitDetail struct {
 	OpenConditions    int `json:"open_conditions"`
 	OverdueConditions int `json:"overdue_conditions"`
 	EvidenceLinks     int `json:"evidence_links"`
+	// Assurance says how far the register's record can be relied on: unverified evidence does not establish validity.
+	Assurance *PermitAssurance `json:"assurance,omitempty"`
 }
 
 type CreatePermitRequest struct {
@@ -324,6 +340,11 @@ type RecordIssueRequest struct {
 	ValidFrom   string `json:"valid_from,omitempty"`
 	ExpiresOn   string `json:"expires_on,omitempty"`
 	EvidenceRef string `json:"evidence_ref"`
+	// EvidenceDigest (SHA-256, lower-case hex) and the precisions are optional; absent they stay unstated, not assumed.
+	EvidenceDigest     string `json:"evidence_digest,omitempty"`
+	IssuedPrecision    string `json:"issued_precision,omitempty"`
+	ValidFromPrecision string `json:"valid_from_precision,omitempty"`
+	ExpiryPrecision    string `json:"expiry_precision,omitempty"`
 }
 
 // SubmitApplicationRequest moves an application from preparation to the authority: PENDING, with the authority's own
@@ -392,6 +413,8 @@ type StatusChangeRequest struct {
 	Reason      string `json:"reason"`
 	EffectiveOn string `json:"effective_on,omitempty"`
 	EvidenceRef string `json:"evidence_ref,omitempty"`
+	// EvidenceDigest is the optional SHA-256 of the evidence document.
+	EvidenceDigest string `json:"evidence_digest,omitempty"`
 }
 
 type AddConditionRequest struct {
@@ -405,8 +428,9 @@ type MeetConditionRequest struct {
 }
 
 type AddPermitEvidenceRequest struct {
-	DocumentRef string `json:"document_ref"`
-	Description string `json:"description,omitempty"`
+	DocumentRef    string `json:"document_ref"`
+	Description    string `json:"description,omitempty"`
+	EvidenceDigest string `json:"evidence_digest,omitempty"`
 }
 
 func isDate(s string) bool { _, err := time.Parse("2006-01-02", s); return err == nil }
@@ -429,7 +453,7 @@ func (r *CreatePermitRequest) Validate() error {
 }
 
 func (r *RecordIssueRequest) Validate() error {
-	r.PermitNo, r.EvidenceRef = strings.TrimSpace(r.PermitNo), strings.TrimSpace(r.EvidenceRef)
+	r.PermitNo, r.EvidenceRef, r.EvidenceDigest = strings.TrimSpace(r.PermitNo), strings.TrimSpace(r.EvidenceRef), strings.TrimSpace(r.EvidenceDigest)
 	switch {
 	case r.PermitNo == "":
 		return errors.New("permit_no is required")
@@ -441,6 +465,10 @@ func (r *RecordIssueRequest) Validate() error {
 		return errors.New("valid_from must be a date (YYYY-MM-DD)")
 	case r.ExpiresOn != "" && !isDate(r.ExpiresOn):
 		return errors.New("expires_on must be a date (YYYY-MM-DD)")
+	case r.EvidenceDigest != "" && !ValidDigest(r.EvidenceDigest):
+		return errors.New("evidence_digest must be a lower-case hex SHA-256")
+	case !ValidPrecision(r.IssuedPrecision) || !ValidPrecision(r.ValidFromPrecision) || !ValidPrecision(r.ExpiryPrecision):
+		return errors.New("precision must be DAY, MONTH or YEAR")
 	}
 	if r.ValidFrom == "" {
 		r.ValidFrom = r.IssuedOn
@@ -480,7 +508,10 @@ func (r *RenewRequest) Validate(today string) error {
 }
 
 func (r *StatusChangeRequest) Validate(today string) error {
-	r.Reason = strings.TrimSpace(r.Reason)
+	r.Reason, r.EvidenceDigest = strings.TrimSpace(r.Reason), strings.TrimSpace(r.EvidenceDigest)
+	if r.EvidenceDigest != "" && !ValidDigest(r.EvidenceDigest) {
+		return errors.New("evidence_digest must be a lower-case hex SHA-256")
+	}
 	if r.Reason == "" {
 		return errors.New("reason is required")
 	}
@@ -519,9 +550,12 @@ func (r *MeetConditionRequest) Validate(today string) error {
 }
 
 func (r *AddPermitEvidenceRequest) Validate() error {
-	r.DocumentRef = strings.TrimSpace(r.DocumentRef)
+	r.DocumentRef, r.EvidenceDigest = strings.TrimSpace(r.DocumentRef), strings.TrimSpace(r.EvidenceDigest)
 	if r.DocumentRef == "" {
 		return errors.New("document_ref is required")
+	}
+	if r.EvidenceDigest != "" && !ValidDigest(r.EvidenceDigest) {
+		return errors.New("evidence_digest must be a lower-case hex SHA-256")
 	}
 	return nil
 }

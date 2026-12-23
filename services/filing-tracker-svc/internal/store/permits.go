@@ -68,14 +68,16 @@ const permitColumns = `permit_id, tenant_id, legal_entity_id, permit_type, title
 	COALESCE(TO_CHAR(valid_from,'YYYY-MM-DD'),''), COALESCE(TO_CHAR(expires_on,'YYYY-MM-DD'),''),
 	COALESCE(TO_CHAR(renewal_applied_on,'YYYY-MM-DD'),''), COALESCE(renewal_application_ref,''), COALESCE(status_reason,''),
 	COALESCE(TO_CHAR(status_changed_on,'YYYY-MM-DD'),''), COALESCE(status_changed_by,''),
-	COALESCE(TO_CHAR(submitted_on,'YYYY-MM-DD'),''), COALESCE(submission_ref,''), created_by, created_at, updated_at, jurisdiction_check, row_version`
+	COALESCE(TO_CHAR(submitted_on,'YYYY-MM-DD'),''), COALESCE(submission_ref,''), created_by, created_at, updated_at, jurisdiction_check, row_version,
+	conflict_status, issued_precision, valid_from_precision, expiry_precision`
 
 func scanPermit(r pgx.Row, today string) (*domain.Permit, error) {
 	var p domain.Permit
 	var typ, st string
 	if err := r.Scan(&p.PermitID, &p.TenantID, &p.LegalEntityID, &typ, &p.Title, &p.Authority, &p.JurisdictionID, &p.Scope, &st,
 		&p.PermitNo, &p.AppliedOn, &p.IssuedOn, &p.ValidFrom, &p.ExpiresOn, &p.RenewalAppliedOn, &p.RenewalApplicationRef,
-		&p.StatusReason, &p.StatusChangedOn, &p.StatusChangedBy, &p.SubmittedOn, &p.SubmissionRef, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt, &p.JurisdictionCheck, &p.RowVersion); err != nil {
+		&p.StatusReason, &p.StatusChangedOn, &p.StatusChangedBy, &p.SubmittedOn, &p.SubmissionRef, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt, &p.JurisdictionCheck, &p.RowVersion,
+		&p.ConflictStatus, &p.IssuedPrecision, &p.ValidFromPrecision, &p.ExpiryPrecision); err != nil {
 		return nil, err
 	}
 	p.PermitType, p.Status = domain.PermitType(typ), domain.PermitStatus(st)
@@ -193,7 +195,15 @@ func (s *PgStore) GetPermitDetail(ctx context.Context, id, today string) (*domai
 		(SELECT count(*) FROM permit_conditions WHERE permit_id = $1 AND tenant_id = $2 AND status = 'OPEN' AND due_date < $3::date),
 		(SELECT count(*) FROM permit_evidence WHERE permit_id = $1 AND tenant_id = $2)`, id, middleware.GetTenantID(ctx), today).
 		Scan(&d.OpenConditions, &d.OverdueConditions, &d.EvidenceLinks)
-	return d, err
+	if err != nil {
+		return nil, err
+	}
+	a, err := loadAssurance(ctx, tx, &d.Permit, today)
+	if err != nil {
+		return nil, err
+	}
+	d.Assurance = a
+	return d, nil
 }
 
 func (s *PgStore) ListPermits(ctx context.Context, f PermitFilter) ([]domain.Permit, error) {
@@ -297,17 +307,22 @@ func (s *PgStore) RecordPermitIssue(ctx context.Context, id string, r domain.Rec
 		if p.Status != domain.PermitApplied && p.Status != domain.PermitPending {
 			return "", nil, domain.ErrPermitWrongStatus
 		}
+		if p.ConflictStatus == domain.ConflictAuthority {
+			return "", nil, domain.ErrPermitAuthorityConflict
+		}
 		if _, err := tx.Exec(ctx, `UPDATE permits SET status = 'ACTIVE', permit_no = $3, issued_on = $4::date, valid_from = $5::date,
-			expires_on = NULLIF($6,'')::date, updated_at = now() WHERE permit_id = $1 AND tenant_id = $2`,
-			p.PermitID, p.TenantID, r.PermitNo, r.IssuedOn, r.ValidFrom, r.ExpiresOn); err != nil {
+			expires_on = NULLIF($6,'')::date, issued_precision = $7, valid_from_precision = $8, expiry_precision = $9, updated_at = now()
+			WHERE permit_id = $1 AND tenant_id = $2`,
+			p.PermitID, p.TenantID, r.PermitNo, r.IssuedOn, r.ValidFrom, r.ExpiresOn,
+			domain.PrecisionOrUnstated(r.IssuedPrecision), domain.PrecisionOrUnstated(r.ValidFromPrecision), domain.PrecisionOrUnstated(r.ExpiryPrecision)); err != nil {
 			return "", nil, err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO permit_evidence (evidence_id, tenant_id, permit_id, document_ref, description, added_by)
-			VALUES ($1,$2,$3,$4,'Permit document recorded with the grant',$5)`, "pre-"+uuid.NewString(), p.TenantID, p.PermitID, r.EvidenceRef, meta.ActorID); err != nil {
+		if err := insertEvidence(ctx, tx, p, r.EvidenceRef, r.EvidenceDigest, "GRANT", "Permit document recorded with the grant", meta.ActorID); err != nil {
 			return "", nil, err
 		}
 		return "permit.issued", map[string]interface{}{"permit_no": r.PermitNo, "issued_on": r.IssuedOn, "valid_from": r.ValidFrom,
-			"expires_on": r.ExpiresOn, "evidence_ref": r.EvidenceRef}, nil
+			"expires_on": r.ExpiresOn, "evidence_ref": r.EvidenceRef, "evidence_digest": r.EvidenceDigest,
+			"evidence_verification": "NOT_CHECKED"}, nil
 	})
 }
 
@@ -316,12 +331,29 @@ func (s *PgStore) RecordRenewalApplication(ctx context.Context, id string, r dom
 		if p.Status != domain.PermitActive {
 			return "", nil, domain.ErrPermitWrongStatus
 		}
+		// A renewal request never extends the expiry and is never lodged twice: one application is open at a time and an
+		// application reference is used once.
+		if p.RenewalAppliedOn != "" {
+			return "", nil, domain.ErrPermitRenewalPending
+		}
+		var used bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM permit_renewals WHERE tenant_id = $1 AND permit_id = $2 AND event = 'APPLIED' AND application_ref = $3)`,
+			p.TenantID, p.PermitID, r.ApplicationRef).Scan(&used); err != nil {
+			return "", nil, err
+		}
+		if used {
+			return "", nil, domain.ErrPermitRenewalPending
+		}
 		if _, err := tx.Exec(ctx, `UPDATE permits SET renewal_applied_on = $3::date, renewal_application_ref = $4, updated_at = now()
 			WHERE permit_id = $1 AND tenant_id = $2`, p.PermitID, p.TenantID, r.AppliedOn, r.ApplicationRef); err != nil {
 			return "", nil, err
 		}
+		if _, err := tx.Exec(ctx, `INSERT INTO permit_renewals (renewal_id, tenant_id, permit_id, event, application_ref, occurred_on, previous_expires_on, recorded_by)
+			VALUES ($1,$2,$3,'APPLIED',$4,$5::date,NULLIF($6,'')::date,$7)`, "prn-"+uuid.NewString(), p.TenantID, p.PermitID, r.ApplicationRef, r.AppliedOn, p.ExpiresOn, meta.ActorID); err != nil {
+			return "", nil, err
+		}
 		return "permit.renewal_applied", map[string]interface{}{"application_ref": r.ApplicationRef, "applied_on": r.AppliedOn,
-			"previous_application_ref": p.RenewalApplicationRef}, nil
+			"expires_on_unchanged": p.ExpiresOn}, nil
 	})
 }
 
@@ -335,8 +367,22 @@ func (s *PgStore) RenewPermit(ctx context.Context, id string, r domain.RenewRequ
 		if r.NewExpiresOn <= p.ExpiresOn {
 			return "", nil, domain.ErrPermitRenewalNotExtend
 		}
+		if p.ConflictStatus == domain.ConflictAuthority {
+			return "", nil, domain.ErrPermitAuthorityConflict
+		}
 		if _, err := tx.Exec(ctx, `UPDATE permits SET expires_on = $3::date, renewal_applied_on = NULL, renewal_application_ref = NULL, updated_at = now()
 			WHERE permit_id = $1 AND tenant_id = $2`, p.PermitID, p.TenantID, r.NewExpiresOn); err != nil {
+			return "", nil, err
+		}
+		ref := p.RenewalApplicationRef
+		if ref == "" {
+			ref = "(none recorded)"
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO permit_renewals (renewal_id, tenant_id, permit_id, event, application_ref, occurred_on, previous_expires_on, new_expires_on, evidence_ref, recorded_by)
+			VALUES ($1,$2,$3,'GRANTED',$4,$5::date,$6::date,$7::date,$8,$9)`, "prn-"+uuid.NewString(), p.TenantID, p.PermitID, ref, r.RenewedOn, p.ExpiresOn, r.NewExpiresOn, r.EvidenceRef, meta.ActorID); err != nil {
+			return "", nil, err
+		}
+		if err := insertEvidence(ctx, tx, p, r.EvidenceRef, "", "AUTHORITY_ACTION", "Authority evidence recorded with the renewal", meta.ActorID); err != nil {
 			return "", nil, err
 		}
 		return "permit.renewed", map[string]interface{}{"previous_expires_on": p.ExpiresOn, "new_expires_on": r.NewExpiresOn,
@@ -347,26 +393,39 @@ func (s *PgStore) RenewPermit(ctx context.Context, id string, r domain.RenewRequ
 func (s *PgStore) statusChange(ctx context.Context, id string, r domain.StatusChangeRequest, today string, meta EventMeta,
 	to domain.PermitStatus, allowedFrom []domain.PermitStatus, event string) (*domain.Permit, error) {
 	return s.change(ctx, id, today, meta, func(ctx context.Context, tx pgx.Tx, p *domain.Permit) (string, map[string]interface{}, error) {
-		ok := false
-		for _, f := range allowedFrom {
-			ok = ok || p.Status == f
-		}
-		if !ok {
-			return "", nil, domain.ErrPermitWrongStatus
-		}
-		if _, err := tx.Exec(ctx, `UPDATE permits SET status = $3, status_reason = $4, status_changed_on = $5::date, status_changed_by = $6, updated_at = now()
-			WHERE permit_id = $1 AND tenant_id = $2`, p.PermitID, p.TenantID, string(to), r.Reason, r.EffectiveOn, meta.ActorID); err != nil {
+		return applyStatusChange(ctx, tx, p, r, to, allowedFrom, event, meta)
+	})
+}
+
+// applyStatusChange is the transition itself, shared by the direct commands (surrender, withdraw, reject) and by the
+// approval of a maker-checker change request (suspend, revoke, reinstate).
+func applyStatusChange(ctx context.Context, tx pgx.Tx, p *domain.Permit, r domain.StatusChangeRequest, to domain.PermitStatus,
+	allowedFrom []domain.PermitStatus, event string, meta EventMeta) (string, map[string]interface{}, error) {
+	ok := false
+	for _, f := range allowedFrom {
+		ok = ok || p.Status == f
+	}
+	if !ok {
+		return "", nil, domain.ErrPermitWrongStatus
+	}
+	if _, err := tx.Exec(ctx, `UPDATE permits SET status = $3, status_reason = $4, status_changed_on = $5::date, status_changed_by = $6, updated_at = now()
+		WHERE permit_id = $1 AND tenant_id = $2`, p.PermitID, p.TenantID, string(to), r.Reason, r.EffectiveOn, meta.ActorID); err != nil {
+		return "", nil, err
+	}
+	// Evidence given with a status change is linked to the permit, so it reads back as authority evidence.
+	if r.EvidenceRef != "" {
+		if err := insertEvidence(ctx, tx, p, r.EvidenceRef, r.EvidenceDigest, "AUTHORITY_ACTION", "Evidence recorded with "+event, meta.ActorID); err != nil {
 			return "", nil, err
 		}
-		// Evidence given with a status change is linked to the permit, so it reads back as authority evidence.
-		if r.EvidenceRef != "" {
-			if _, err := tx.Exec(ctx, `INSERT INTO permit_evidence (evidence_id, tenant_id, permit_id, document_ref, description, added_by)
-				VALUES ($1,$2,$3,$4,$5,$6)`, "pre-"+uuid.NewString(), p.TenantID, p.PermitID, r.EvidenceRef, "Evidence recorded with "+event, meta.ActorID); err != nil {
-				return "", nil, err
-			}
-		}
-		return event, map[string]interface{}{"reason": r.Reason, "effective_on": r.EffectiveOn, "evidence_ref": r.EvidenceRef}, nil
-	})
+	}
+	return event, map[string]interface{}{"reason": r.Reason, "effective_on": r.EffectiveOn, "evidence_ref": r.EvidenceRef, "evidence_digest": r.EvidenceDigest}, nil
+}
+
+// insertEvidence links an evidence reference to the permit. The digest is optional; verification starts NOT_CHECKED.
+func insertEvidence(ctx context.Context, tx pgx.Tx, p *domain.Permit, ref, digest, role, description, actor string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO permit_evidence (evidence_id, tenant_id, permit_id, document_ref, description, added_by, evidence_digest, evidence_role)
+		VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,''),$8)`, "pre-"+uuid.NewString(), p.TenantID, p.PermitID, ref, description, actor, digest, role)
+	return err
 }
 
 func (s *PgStore) SuspendPermit(ctx context.Context, id string, r domain.StatusChangeRequest, today string, meta EventMeta) (*domain.Permit, error) {
@@ -413,6 +472,13 @@ func (s *PgStore) RecordPermitExpiry(ctx context.Context, id string, r domain.Re
 		return "permit.expired", map[string]interface{}{"expired_on": r.ExpiredOn, "reason": r.Reason, "evidence_ref": r.EvidenceRef,
 			"stored_expires_on": p.ExpiresOn}, nil
 	})
+}
+
+// RejectPermitApplication records that the authority refused an application. The authority's decision is the evidence;
+// nothing here performs or simulates that decision. Final.
+func (s *PgStore) RejectPermitApplication(ctx context.Context, id string, r domain.RejectApplicationRequest, today string, meta EventMeta) (*domain.Permit, error) {
+	sc := domain.StatusChangeRequest{Reason: r.Reason, EffectiveOn: r.DecidedOn, EvidenceRef: r.EvidenceRef, EvidenceDigest: r.EvidenceDigest}
+	return s.statusChange(ctx, id, sc, today, meta, domain.PermitRejected, []domain.PermitStatus{domain.PermitApplied, domain.PermitPending}, "permit.rejected")
 }
 
 func (s *PgStore) WithdrawPermit(ctx context.Context, id string, r domain.StatusChangeRequest, today string, meta EventMeta) (*domain.Permit, error) {
@@ -664,12 +730,14 @@ func (s *PgStore) AddPermitEvidence(ctx context.Context, id string, r domain.Add
 	if err != nil {
 		return nil, err
 	}
-	e := &domain.PermitEvidence{EvidenceID: "pre-" + uuid.NewString(), PermitID: id, DocumentRef: r.DocumentRef, Description: r.Description, AddedBy: meta.ActorID}
-	if err := tx.QueryRow(ctx, `INSERT INTO permit_evidence (evidence_id, tenant_id, permit_id, document_ref, description, added_by)
-		VALUES ($1,$2,$3,$4,$5,$6) RETURNING added_at`, e.EvidenceID, p.TenantID, id, e.DocumentRef, e.Description, meta.ActorID).Scan(&e.AddedAt); err != nil {
+	e := &domain.PermitEvidence{EvidenceID: "pre-" + uuid.NewString(), PermitID: id, DocumentRef: r.DocumentRef, Description: r.Description, AddedBy: meta.ActorID,
+		EvidenceDigest: r.EvidenceDigest, EvidenceRole: "SUPPORTING", VerificationStatus: "NOT_CHECKED"}
+	if err := tx.QueryRow(ctx, `INSERT INTO permit_evidence (evidence_id, tenant_id, permit_id, document_ref, description, added_by, evidence_digest)
+		VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,'')) RETURNING added_at`, e.EvidenceID, p.TenantID, id, e.DocumentRef, e.Description, meta.ActorID, e.EvidenceDigest).Scan(&e.AddedAt); err != nil {
 		return nil, err
 	}
-	if err := permitEmit(ctx, tx, p, "permit.evidence_linked", meta, map[string]interface{}{"evidence_id": e.EvidenceID, "document_ref": e.DocumentRef}); err != nil {
+	if err := permitEmit(ctx, tx, p, "permit.evidence_linked", meta, map[string]interface{}{"evidence_id": e.EvidenceID, "document_ref": e.DocumentRef,
+		"evidence_digest": e.EvidenceDigest, "verification_status": "NOT_CHECKED"}); err != nil {
 		return nil, err
 	}
 	return e, tx.Commit(ctx)
@@ -681,8 +749,11 @@ func (s *PgStore) ListPermitEvidence(ctx context.Context, id string) ([]domain.P
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	rows, err := tx.Query(ctx, `SELECT evidence_id, permit_id, document_ref, description, added_by, added_at FROM permit_evidence
-		WHERE permit_id = $1 AND tenant_id = $2 ORDER BY added_at, evidence_id`, id, middleware.GetTenantID(ctx))
+	rows, err := tx.Query(ctx, `SELECT e.evidence_id, e.permit_id, e.document_ref, e.description, e.added_by, e.added_at,
+		COALESCE(e.evidence_digest,''), e.evidence_role,
+		COALESCE((SELECT v.status FROM permit_evidence_verifications v WHERE v.tenant_id = e.tenant_id AND v.evidence_id = e.evidence_id
+		          ORDER BY v.verified_at DESC, v.verification_id DESC LIMIT 1), 'NOT_CHECKED')
+		FROM permit_evidence e WHERE e.permit_id = $1 AND e.tenant_id = $2 ORDER BY e.added_at, e.evidence_id`, id, middleware.GetTenantID(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -690,7 +761,7 @@ func (s *PgStore) ListPermitEvidence(ctx context.Context, id string) ([]domain.P
 	out := []domain.PermitEvidence{}
 	for rows.Next() {
 		var e domain.PermitEvidence
-		if err := rows.Scan(&e.EvidenceID, &e.PermitID, &e.DocumentRef, &e.Description, &e.AddedBy, &e.AddedAt); err != nil {
+		if err := rows.Scan(&e.EvidenceID, &e.PermitID, &e.DocumentRef, &e.Description, &e.AddedBy, &e.AddedAt, &e.EvidenceDigest, &e.EvidenceRole, &e.VerificationStatus); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

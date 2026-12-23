@@ -686,6 +686,303 @@ paths:
         '409': {description: 'The condition is already met or waived, or the permit is final', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '501': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
+  /v1/permits/{id}/reject:
+    parameters: [{$ref: '#/components/parameters/PermitID'}]
+    post:
+      tags: [permits]
+      operationId: rejectPermitApplication
+      summary: Record that the authority rejected the application, against its evidence
+      description: Final (REJECTED). Only from APPLIED or PENDING. The authority decision is recorded as evidence; nothing here performs it. Emits permit.rejected.
+      x-required-action: PERMIT_STATUS_CHANGE
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RejectApplication'}
+      responses:
+        '200': {description: 'Rejected', content: {application/json: {schema: {$ref: '#/components/schemas/Permit'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {description: 'Wrong status or version_conflict', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+  /v1/permits/{id}/change-requests:
+    parameters: [{$ref: '#/components/parameters/PermitID'}]
+    post:
+      tags: [permits]
+      operationId: requestPermitChange
+      summary: 'Raise a maker-checker request: SUSPEND, REVOKE, REINSTATE, VARIATION or CORRECTION'
+      description: 'The action required depends on kind: REVOKE needs PERMIT_TERMINATE, SUSPEND and REINSTATE PERMIT_STATUS_CHANGE, VARIATION and CORRECTION PERMIT_UPDATE. An AUTHORITY_ORDERED act, a variation and a correction need evidence_ref. Bound to the permit row_version seen (expected_version). Emits permit.change_requested.'
+      x-required-action: 'PERMIT_UPDATE | PERMIT_STATUS_CHANGE | PERMIT_TERMINATE (by kind)'
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChangeRequestInput'}
+      responses:
+        '201': {description: 'Raised', content: {application/json: {schema: {$ref: '#/components/schemas/PermitChangeRequest'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {description: 'Wrong status, duplicate pending request of this kind, or version_conflict', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+    get:
+      tags: [permits]
+      operationId: listPermitChangeRequests
+      summary: Change requests and their decisions
+      description: Oldest first.
+      x-required-action: PERMIT_READ
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+      responses:
+        '200': {description: 'Requests', content: {application/json: {schema: {type: object, properties: {change_requests: {type: array, items: {$ref: '#/components/schemas/PermitChangeRequest'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+  /v1/permits/{id}/change-requests/{request_id}/approve:
+    parameters: [{$ref: '#/components/parameters/PermitID'}, {name: request_id, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [permits]
+      operationId: approvePermitChange
+      summary: 'Approve a change request (maker-checker): the approver must differ from the requester'
+      description: Applies the change in the same transaction. 403 independent_actor_required if the approver is the requester; 409 version_conflict if the permit moved since the request; 409 authority_conflict for reinstatement or variation while an AUTHORITY_CONFLICT is open. Approval records the change against the request evidence; it never stands in for an authority act. Emits the transition event (permit.suspended, permit.revoked, permit.reinstated, permit.varied or permit.corrected).
+      x-required-action: PERMIT_CHANGE_APPROVE
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChangeDecision'}
+      responses:
+        '200': {description: 'Approved and applied', content: {application/json: {schema: {type: object, properties: {change_request: {$ref: '#/components/schemas/PermitChangeRequest'}, permit: {$ref: '#/components/schemas/Permit'}}}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {description: 'Not pending, wrong status, authority_conflict or version_conflict', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+  /v1/permits/{id}/change-requests/{request_id}/decline:
+    parameters: [{$ref: '#/components/parameters/PermitID'}, {name: request_id, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [permits]
+      operationId: declinePermitChange
+      summary: Decline a change request; the permit is not touched
+      description: Same independence rule as approval. Emits permit.change_declined.
+      x-required-action: PERMIT_CHANGE_APPROVE
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChangeDecision'}
+      responses:
+        '200': {description: 'Declined', content: {application/json: {schema: {$ref: '#/components/schemas/PermitChangeRequest'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {description: 'Not pending', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+  /v1/permits/{id}/authority-facts:
+    parameters: [{$ref: '#/components/parameters/PermitID'}]
+    post:
+      tags: [permits]
+      operationId: recordPermitAuthorityFact
+      summary: Record what a regulator source states about a permit field
+      description: A fact that disagrees with the standing fact for the same field opens an AUTHORITY_CONFLICT routed to Legal. Both facts are kept as recorded; the permit values are unchanged; deadlines and alerts continue. Emits permit.authority_fact_recorded and, on a conflict, permit.authority_conflict_raised.
+      x-required-action: PERMIT_UPDATE
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AuthorityFactRequest'}
+      responses:
+        '201': {description: 'Recorded', content: {application/json: {schema: {type: object, properties: {fact: {$ref: '#/components/schemas/AuthorityFact'}, conflict: {$ref: '#/components/schemas/PermitConflict'}, conflict_opened: {type: boolean}}}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {description: 'Final permit or version_conflict', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+    get:
+      tags: [permits]
+      operationId: listPermitAuthorityFacts
+      summary: Authority facts, oldest first
+      description: 
+      x-required-action: PERMIT_READ
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+      responses:
+        '200': {description: 'Facts', content: {application/json: {schema: {type: object, properties: {facts: {type: array, items: {$ref: '#/components/schemas/AuthorityFact'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+  /v1/permits/{id}/conflicts:
+    parameters: [{$ref: '#/components/parameters/PermitID'}]
+    get:
+      tags: [permits]
+      operationId: listPermitConflicts
+      summary: AUTHORITY_CONFLICT records with both original facts
+      description: 
+      x-required-action: PERMIT_READ
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+      responses:
+        '200': {description: 'Conflicts', content: {application/json: {schema: {type: object, properties: {conflicts: {type: array, items: {$ref: '#/components/schemas/PermitConflict'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+  /v1/permits/{id}/conflicts/{conflict_id}/resolve:
+    parameters: [{$ref: '#/components/parameters/PermitID'}, {name: conflict_id, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [permits]
+      operationId: resolvePermitConflict
+      summary: Legal resolves an authority conflict
+      description: The resolver must be independent of whoever raised the conflict and of both fact recorders (403 independent_actor_required). Neither fact is edited; the permit values change only by an authoritative correction. Emits permit.authority_conflict_resolved.
+      x-required-action: PERMIT_CONFLICT_RESOLVE
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveConflictRequest'}
+      responses:
+        '200': {description: 'Resolved', content: {application/json: {schema: {$ref: '#/components/schemas/PermitConflict'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {description: 'Already resolved or version_conflict', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '422': {description: 'accepted_fact_id is not one of the two facts', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+  /v1/permits/{id}/evidence/{evidence_id}/verify:
+    parameters: [{$ref: '#/components/parameters/PermitID'}, {name: evidence_id, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [permits]
+      operationId: verifyPermitEvidence
+      summary: Independent verification of one evidence item
+      description: The verifier must differ from the person who linked the evidence; VERIFIED needs a digest. This is a reviewer check against the digest, not the authority confirmation. Unverified evidence never establishes validity. Emits permit.evidence_reviewed.
+      x-required-action: PERMIT_EVIDENCE_VERIFY
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VerifyEvidenceRequest'}
+      responses:
+        '201': {description: 'Recorded', content: {application/json: {schema: {$ref: '#/components/schemas/EvidenceVerification'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '422': {description: 'Evidence has no digest', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+  /v1/permits/{id}/renewals:
+    parameters: [{$ref: '#/components/parameters/PermitID'}]
+    get:
+      tags: [permits]
+      operationId: listPermitRenewals
+      summary: Append-only renewal history
+      description: APPLIED and GRANTED rows. A renewal application never moves the expiry; only a GRANTED row does.
+      x-required-action: PERMIT_READ
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+      responses:
+        '200': {description: 'Renewals', content: {application/json: {schema: {type: object, properties: {renewals: {type: array, items: {$ref: '#/components/schemas/RenewalRecord'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+  /v1/permits/{id}/filing-links:
+    parameters: [{$ref: '#/components/parameters/PermitID'}]
+    post:
+      tags: [permits]
+      operationId: linkPermitFiling
+      summary: Link the permit to a filing of the same legal entity
+      description: '422 link_scope_mismatch if the filing belongs to another entity; 404 if it does not exist in the tenant. Versioned: an unlinked filing can be linked again and earlier versions stay as lineage. Emits permit.filing_linked.'
+      x-required-action: PERMIT_UPDATE
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FilingLinkRequest'}
+      responses:
+        '201': {description: 'Linked', content: {application/json: {schema: {$ref: '#/components/schemas/PermitFilingLink'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {description: 'Already linked or version_conflict', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '422': {description: 'link_scope_mismatch', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+    get:
+      tags: [permits]
+      operationId: listPermitFilingLinks
+      summary: Current links, or the version lineage with history=true
+      description: 
+      x-required-action: PERMIT_READ
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+      responses:
+        '200': {description: 'Links', content: {application/json: {schema: {type: object, properties: {links: {type: array, items: {$ref: '#/components/schemas/PermitFilingLink'}}, count: {type: integer}}}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
+  /v1/permits/{id}/filing-links/{filing_id}/unlink:
+    parameters: [{$ref: '#/components/parameters/PermitID'}, {name: filing_id, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [permits]
+      operationId: unlinkPermitFiling
+      summary: End a permit-to-filing link (a new lineage version)
+      description: Emits permit.filing_unlinked.
+      x-required-action: PERMIT_UPDATE
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UnlinkRequest'}
+      responses:
+        '200': {description: 'Unlinked', content: {application/json: {schema: {$ref: '#/components/schemas/PermitFilingLink'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {description: 'Not currently linked or version_conflict', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+
   /v1/permit-renewal-schedule:
     get:
       tags: [permits]
@@ -974,7 +1271,7 @@ components:
         notes: {type: string}
         expected_version: {$ref: '#/components/schemas/ExpectedVersion'}
     PermitType: {type: string, enum: [BUSINESS_LICENCE, OPERATING_PERMIT, ENVIRONMENTAL, HEALTH_SAFETY, TAX_REGISTRATION, PROFESSIONAL, DATA_PROTECTION, OTHER]}
-    PermitStatus: {type: string, enum: [APPLIED, PENDING, ACTIVE, SUSPENDED, REVOKED, SURRENDERED, WITHDRAWN, EXPIRED]}
+    PermitStatus: {type: string, enum: [APPLIED, PENDING, ACTIVE, SUSPENDED, REVOKED, SURRENDERED, WITHDRAWN, EXPIRED, REJECTED]}
     JurisdictionCheck:
       type: string
       description: What jurisdiction-rules-svc said about the jurisdiction code when it was recorded. NOT_CHECKED means not asked or no usable answer; it is never a verdict. NOT_APPLICABLE is the "*" wildcard of a lead profile.
@@ -982,6 +1279,11 @@ components:
     Permit:
       type: object
       properties:
+        conflict_status: {type: string, enum: [NONE, AUTHORITY_CONFLICT], description: A separate axis from status}
+        issued_precision: {type: string, enum: [DAY, MONTH, YEAR, UNSTATED]}
+        valid_from_precision: {type: string, enum: [DAY, MONTH, YEAR, UNSTATED]}
+        expiry_precision: {type: string, enum: [DAY, MONTH, YEAR, UNSTATED]}
+        certification_blocked: {type: boolean, description: True while an authority conflict is open}
         permit_id: {type: string}
         tenant_id: {type: string}
         legal_entity_id: {type: string}
@@ -1131,6 +1433,168 @@ components:
         reason: {type: string}
         waived_on: {type: string, format: date, description: Defaults to today; not in the future}
         evidence_ref: {type: string, description: The authority's evidence for the waiver}
+    RejectApplication:
+      type: object
+      required: [reason, evidence_ref]
+      properties:
+        reason: {type: string}
+        decided_on: {type: string, format: date}
+        evidence_ref: {type: string, description: The authority's decision}
+        evidence_digest: {type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 of the evidence document}
+    ChangePayload:
+      type: object
+      description: Variation (new_expires_on, expiry_precision, add_conditions, add_scope) or correction (permit_no, issued_on, valid_from, expires_on and precisions)
+      properties:
+        new_expires_on: {type: string, format: date}
+        expiry_precision: {type: string, enum: [DAY, MONTH, YEAR]}
+        add_conditions: {type: array, items: {type: object, properties: {description: {type: string}, due_date: {type: string, format: date}}}}
+        add_scope: {type: array, items: {type: object, properties: {kind: {type: string}, value: {type: string}, detail: {type: string}}}}
+        permit_no: {type: string}
+        issued_on: {type: string, format: date}
+        valid_from: {type: string, format: date}
+        expires_on: {type: string, format: date}
+        issued_precision: {type: string, enum: [DAY, MONTH, YEAR]}
+        valid_from_precision: {type: string, enum: [DAY, MONTH, YEAR]}
+    ChangeRequestInput:
+      type: object
+      required: [kind, reason, authority_action]
+      properties:
+        kind: {type: string, enum: [SUSPEND, REVOKE, REINSTATE, VARIATION, CORRECTION]}
+        reason: {type: string}
+        effective_on: {type: string, format: date}
+        authority_action: {type: string, enum: [AUTHORITY_ORDERED, ENTITY_INITIATED]}
+        evidence_ref: {type: string}
+        evidence_digest: {type: string, pattern: '^[0-9a-f]{64}$'}
+        payload: {$ref: '#/components/schemas/ChangePayload'}
+        expected_version: {type: integer, minimum: 1}
+    ChangeDecision:
+      type: object
+      properties:
+        note: {type: string}
+        expected_version: {type: integer, minimum: 1}
+    PermitChangeRequest:
+      type: object
+      properties:
+        request_id: {type: string}
+        permit_id: {type: string}
+        kind: {type: string}
+        status: {type: string, enum: [PENDING, APPROVED, DECLINED]}
+        reason: {type: string}
+        effective_on: {type: string, format: date}
+        authority_action: {type: string}
+        evidence_ref: {type: string}
+        evidence_digest: {type: string}
+        payload: {$ref: '#/components/schemas/ChangePayload'}
+        base_version: {type: integer}
+        requested_by: {type: string}
+        requested_at: {type: string, format: date-time}
+        decided_by: {type: string}
+        decided_at: {type: string, format: date-time}
+        decision_note: {type: string}
+    AuthorityFactRequest:
+      type: object
+      required: [field, value, source, evidence_ref]
+      properties:
+        field: {type: string, enum: [PERMIT_NO, ISSUED_ON, VALID_FROM, EXPIRES_ON, STATUS]}
+        value: {type: string}
+        source: {type: string, description: Which regulator source states this}
+        evidence_ref: {type: string}
+        evidence_digest: {type: string, pattern: '^[0-9a-f]{64}$'}
+        observed_on: {type: string, format: date}
+        expected_version: {type: integer, minimum: 1}
+    AuthorityFact:
+      type: object
+      properties:
+        fact_id: {type: string}
+        permit_id: {type: string}
+        field: {type: string}
+        value: {type: string}
+        source: {type: string}
+        evidence_ref: {type: string}
+        evidence_digest: {type: string}
+        observed_on: {type: string, format: date}
+        recorded_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+    PermitConflict:
+      type: object
+      properties:
+        conflict_id: {type: string}
+        permit_id: {type: string}
+        field: {type: string}
+        fact_a: {$ref: '#/components/schemas/AuthorityFact'}
+        fact_b: {$ref: '#/components/schemas/AuthorityFact'}
+        status: {type: string, enum: [OPEN, RESOLVED]}
+        routed_to: {type: string, const: LEGAL}
+        raised_by: {type: string}
+        raised_at: {type: string, format: date-time}
+        resolved_by: {type: string}
+        resolved_at: {type: string, format: date-time}
+        resolution: {type: string}
+        resolution_evidence_ref: {type: string}
+        accepted_fact_id: {type: string}
+    ResolveConflictRequest:
+      type: object
+      required: [resolution, evidence_ref]
+      properties:
+        resolution: {type: string}
+        evidence_ref: {type: string, description: The authority's clarification}
+        accepted_fact_id: {type: string}
+        expected_version: {type: integer, minimum: 1}
+    VerifyEvidenceRequest:
+      type: object
+      required: [status]
+      properties:
+        status: {type: string, enum: [VERIFIED, REJECTED]}
+        note: {type: string, description: Required when REJECTED}
+    EvidenceVerification:
+      type: object
+      properties:
+        verification_id: {type: string}
+        permit_id: {type: string}
+        evidence_id: {type: string}
+        status: {type: string}
+        verified_by: {type: string}
+        note: {type: string}
+        verified_at: {type: string, format: date-time}
+    RenewalRecord:
+      type: object
+      properties:
+        renewal_id: {type: string}
+        permit_id: {type: string}
+        event: {type: string, enum: [APPLIED, GRANTED]}
+        application_ref: {type: string}
+        occurred_on: {type: string, format: date}
+        previous_expires_on: {type: string, format: date}
+        new_expires_on: {type: string, format: date}
+        evidence_ref: {type: string}
+        recorded_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+    FilingLinkRequest:
+      type: object
+      required: [filing_id, relation]
+      properties:
+        filing_id: {type: string}
+        relation: {type: string, enum: [RENEWAL, REPORTING, CONDITION, OTHER]}
+        reason: {type: string}
+        expected_version: {type: integer, minimum: 1}
+    UnlinkRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+        expected_version: {type: integer, minimum: 1}
+    PermitFilingLink:
+      type: object
+      properties:
+        link_id: {type: string}
+        permit_id: {type: string}
+        filing_id: {type: string}
+        link_version: {type: integer}
+        state: {type: string, enum: [LINKED, UNLINKED]}
+        relation: {type: string}
+        reason: {type: string}
+        recorded_by: {type: string}
+        recorded_at: {type: string, format: date-time}
     RenewalScheduleItem:
       type: object
       properties:
@@ -1182,6 +1646,9 @@ components:
         added_by: {type: string}
         added_at: {type: string, format: date-time}
         link_verified: {type: boolean, const: false, description: Always false; the reference is not checked against document-vault-svc}
+        evidence_digest: {type: string, description: SHA-256 as supplied; absent when none was given}
+        evidence_role: {type: string, enum: [GRANT, AUTHORITY_ACTION, SUPPORTING]}
+        verification_status: {type: string, enum: [NOT_CHECKED, VERIFIED, REJECTED], description: NOT_CHECKED until an independent reviewer decides}
     PermitEvent:
       type: object
       properties:

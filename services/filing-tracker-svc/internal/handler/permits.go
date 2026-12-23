@@ -22,6 +22,11 @@ const (
 	ActionPermitStatusChange = "PERMIT_STATUS_CHANGE"
 	ActionPermitTerminate    = "PERMIT_TERMINATE"
 	ActionPermitRead         = "PERMIT_READ"
+
+	// Round-2 (Q1) actions, registered deny-by-default in access-control-svc migration 000089.
+	ActionPermitChangeApprove   = "PERMIT_CHANGE_APPROVE"
+	ActionPermitEvidenceVerify  = "PERMIT_EVIDENCE_VERIFY"
+	ActionPermitConflictResolve = "PERMIT_CONFLICT_RESOLVE"
 )
 
 // PermitHandler serves the permits register routes. It embeds *Handler for authorization helpers and holds its
@@ -31,12 +36,16 @@ type PermitHandler struct {
 	permits store.PermitStore
 	// waiver is the optional condition-waiver and renewal-schedule store (nil when ps does not provide it).
 	waiver store.PermitConditionWaiverStore
-	now    func() time.Time
+	// lifecycle is the optional round-2 store (change requests, facts, conflicts, verification, links). When it is
+	// wired, suspend / revoke / reinstate are maker-checker and the direct routes refuse.
+	lifecycle store.PermitLifecycleStore
+	now       func() time.Time
 }
 
 func NewPermitHandler(h *Handler, ps store.PermitStore) *PermitHandler {
 	w, _ := ps.(store.PermitConditionWaiverStore)
-	return &PermitHandler{Handler: h, permits: ps, waiver: w, now: time.Now}
+	lc, _ := ps.(store.PermitLifecycleStore)
+	return &PermitHandler{Handler: h, permits: ps, waiver: w, lifecycle: lc, now: time.Now}
 }
 
 func (p *PermitHandler) todayStr() string { return p.now().UTC().Format("2006-01-02") }
@@ -53,13 +62,14 @@ func RegisterPermitRoutes(r chi.Router, p *PermitHandler) {
 		r.Post("/{id}/issue", withExpectedVersion(p.Issue))
 		r.Post("/{id}/renewal-application", withExpectedVersion(p.RenewalApplication))
 		r.Post("/{id}/renew", withExpectedVersion(p.Renew))
-		r.Post("/{id}/suspend", withExpectedVersion(p.statusRoute(ActionPermitStatusChange, store.PermitStore.SuspendPermit)))
-		r.Post("/{id}/reinstate", withExpectedVersion(p.statusRoute(ActionPermitStatusChange, store.PermitStore.ReinstatePermit)))
-		r.Post("/{id}/revoke", withExpectedVersion(p.statusRoute(ActionPermitTerminate, store.PermitStore.RevokePermit)))
-		r.Post("/{id}/surrender", withExpectedVersion(p.statusRoute(ActionPermitTerminate, store.PermitStore.SurrenderPermit)))
+		r.Post("/{id}/suspend", withExpectedVersion(p.statusRoute(ActionPermitStatusChange, true, store.PermitStore.SuspendPermit)))
+		r.Post("/{id}/reinstate", withExpectedVersion(p.statusRoute(ActionPermitStatusChange, true, store.PermitStore.ReinstatePermit)))
+		r.Post("/{id}/revoke", withExpectedVersion(p.statusRoute(ActionPermitTerminate, true, store.PermitStore.RevokePermit)))
+		r.Post("/{id}/surrender", withExpectedVersion(p.statusRoute(ActionPermitTerminate, false, store.PermitStore.SurrenderPermit)))
 		r.Post("/{id}/submit", withExpectedVersion(p.Submit))
 		r.Post("/{id}/expiry", withExpectedVersion(p.RecordExpiry))
-		r.Post("/{id}/withdraw", withExpectedVersion(p.statusRoute(ActionPermitStatusChange, store.PermitStore.WithdrawPermit)))
+		r.Post("/{id}/withdraw", withExpectedVersion(p.statusRoute(ActionPermitStatusChange, false, store.PermitStore.WithdrawPermit)))
+		registerLifecycleRoutes(r, p)
 		r.Post("/{id}/scope", p.AddScope)
 		r.Get("/{id}/scope", p.ListScope)
 		r.Post("/{id}/scope/{scope_id}/end", p.EndScope)
@@ -82,6 +92,21 @@ func (p *PermitHandler) writePermitErr(w http.ResponseWriter, what string, err e
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, domain.ErrPermitWrongStatus), errors.Is(err, domain.ErrPermitConditionMet), errors.Is(err, domain.ErrPermitConditionWaived), errors.Is(err, domain.ErrPermitScopeEnded):
 		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrPermitAuthorityConflict):
+		writeCoded(w, http.StatusConflict, "authority_conflict", err.Error())
+	case errors.Is(err, domain.ErrPermitRenewalPending):
+		writeCoded(w, http.StatusConflict, "duplicate_renewal", err.Error())
+	case errors.Is(err, domain.ErrPermitIndependence):
+		writeCoded(w, http.StatusForbidden, "independent_actor_required", err.Error())
+	case errors.Is(err, domain.ErrPermitChangeNotFound), errors.Is(err, domain.ErrPermitConflictNotFound), errors.Is(err, domain.ErrPermitEvidenceNotFound), errors.Is(err, domain.ErrPermitFilingNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, domain.ErrPermitChangeNotPending), errors.Is(err, domain.ErrPermitChangeDuplicate), errors.Is(err, domain.ErrPermitConflictResolved),
+		errors.Is(err, domain.ErrPermitLinkExists), errors.Is(err, domain.ErrPermitNotLinked):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrPermitLinkScope):
+		writeCoded(w, http.StatusUnprocessableEntity, "link_scope_mismatch", err.Error())
+	case errors.Is(err, domain.ErrPermitCorrectionInvalid), errors.Is(err, domain.ErrPermitBadAcceptedFact), errors.Is(err, domain.ErrPermitEvidenceNoDigest):
+		writeCoded(w, http.StatusUnprocessableEntity, "invalid_request", err.Error())
 	case errors.Is(err, domain.ErrPermitRenewalNotExtend), errors.Is(err, domain.ErrPermitNotRenewable):
 		writeCoded(w, http.StatusUnprocessableEntity, "invalid_renewal", err.Error())
 	case errors.Is(err, domain.ErrTenantMissing):
@@ -274,8 +299,12 @@ func (p *PermitHandler) Renew(w http.ResponseWriter, r *http.Request) {
 }
 
 // statusRoute builds the handler for a status command (suspend, reinstate, revoke, surrender).
-func (p *PermitHandler) statusRoute(action string, op func(store.PermitStore, context.Context, string, domain.StatusChangeRequest, string, store.EventMeta) (*domain.Permit, error)) http.HandlerFunc {
+func (p *PermitHandler) statusRoute(action string, protected bool, op func(store.PermitStore, context.Context, string, domain.StatusChangeRequest, string, store.EventMeta) (*domain.Permit, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if protected && p.lifecycle != nil {
+			writeCoded(w, http.StatusConflict, "maker_checker_required", domain.ErrPermitMakerCheckerNeeded.Error())
+			return
+		}
 		var req domain.StatusChangeRequest
 		if !decodePermit(w, r, &req) {
 			return

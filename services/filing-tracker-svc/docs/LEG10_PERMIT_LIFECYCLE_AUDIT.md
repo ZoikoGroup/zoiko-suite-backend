@@ -102,3 +102,25 @@ a renewal application lodged); SUSPENDED, REVOKED, SURRENDERED, EXPIRED, WITHDRA
 4. Evidence supplied with suspend, reinstate, revoke, surrender and withdraw is now linked into `permit_evidence`.
 5. A met-condition request on a WAIVED condition returns 409 instead of reaching the trigger.
 6. Tests: `internal/handler/permit_waiver_test.go`, `internal/store/permit_waiver_pg_test.go`.
+
+## 6. Round-2 directive Q1 reconciliation (migration 000015)
+
+Service stays `filing-tracker-svc`; permit records stay separate from filing records. Added only what was missing; the
+Q-numbers in section 4 that this closes: Q2 (renewal history is now append-only rows), Q6/Q7 (maker-checker), Q9 (conflict state), Q5 (links).
+Authority-specific legal effect is not coded: the register records the authority act as evidence; an internal approval never simulates it.
+
+| Directive requirement | Schema | API | Action (IAM) | Event | Tests |
+|---|---|---|---|---|---|
+| Rejection | `permits.status` REJECTED (final) | `POST /{id}/reject` | PERMIT_STATUS_CHANGE | permit.rejected | `TestQ1_RejectionIsFinalAndRecordedAgainstEvidence` |
+| Suspend / revoke / reinstate maker-checker; variation; authoritative correction | `permit_change_requests` (DB: decider != requester, one pending per kind, decided rows final) | `POST/GET /{id}/change-requests`, `/approve`, `/decline`; direct suspend/revoke/reinstate answer 409 `maker_checker_required` | PERMIT_STATUS_CHANGE / PERMIT_TERMINATE / PERMIT_UPDATE to request by kind; PERMIT_CHANGE_APPROVE to decide (access-control 000089) | permit.change_requested, .change_declined, .suspended, .revoked, .reinstated, .varied, .corrected | `TestQ1_MakerChecker_*`, `TestQ1_AuthoritativeCorrectionAndVariation` |
+| Stale revision | request bound to `row_version`; approval refused if the permit moved | 409 `version_conflict` | n/a | n/a | `TestQ1_StaleRevisionIsRefused` |
+| AUTHORITY_CONFLICT (separate axis), blocks certification, routes to Legal, originals preserved | `permits.conflict_status`, `permit_authority_facts`, `permit_conflicts` (facts append-only; conflict facts immutable) | `POST/GET /{id}/authority-facts`, `GET /{id}/conflicts`, `POST /{id}/conflicts/{id}/resolve` | PERMIT_UPDATE to record; PERMIT_CONFLICT_RESOLVE to resolve (independent of raiser and both recorders) | permit.authority_fact_recorded, .authority_conflict_raised, .authority_conflict_resolved | `TestQ1_ConflictingRegulatorEvidence` |
+| Unverified evidence does not establish validity | `permit_evidence.evidence_digest/evidence_role`, `permit_evidence_verifications` (DB: verifier != linker, VERIFIED needs digest) | `POST /{id}/evidence/{id}/verify`; `GET /{id}` returns `assurance` | PERMIT_EVIDENCE_VERIFY | permit.evidence_reviewed | `TestQ1_UnverifiedEvidenceDoesNotEstablishValidity`, `TestComputeAssurance_*` |
+| Renewal never auto-extends; duplicate renewal | `permit_renewals` (append-only APPLIED / GRANTED) | `POST /{id}/renewal-application` now 409 `duplicate_renewal`; `GET /{id}/renewals` | PERMIT_UPDATE / PERMIT_READ | permit.renewal_applied, permit.renewed | `TestQ1_RenewalRequestNeverExtendsAndCannotBeDuplicated` |
+| Date precision | `permits.*_precision` (UNSTATED unless stated) | grant and correction bodies | n/a | n/a | `TestQ1_UnverifiedEvidence...`, domain tests |
+| Linked filings, same scope, versioned lineage | `permit_filing_links` | `POST /{id}/filing-links`, `/{filing_id}/unlink`, `GET` (`?history=true`) | PERMIT_UPDATE / PERMIT_READ | permit.filing_linked, permit.filing_unlinked | `TestQ1_FilingLinksStayInTheSameEntityAndAreVersioned` |
+| Expiry sweep | unchanged (`permit_sweep.go`); notice now carries `authority_conflict` | n/a | system actor | permit.renewal_due, permit.expired (DATE_ONLY) | `TestQ1_ExpirySweepPreservesDeadlinesAndNeverChangesStatus` |
+
+Not built: any UI; any authority adapter or INT integration (so nothing is verified with a real regulator); a per-permit-type policy for which
+transitions are protected (protection is on for suspend/revoke/reinstate whenever the lifecycle store is wired); document-vault ownership check of evidence refs;
+renewal history before migration 000015 stays only in `permit_events`; the grant-evidence role backfill matches the fixed description text only.
