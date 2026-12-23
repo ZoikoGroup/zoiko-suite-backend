@@ -37,6 +37,14 @@ var (
 
 	// ErrQuarantineProposerNotIndependent means the proposer is the principal who raised the case.
 	ErrQuarantineProposerNotIndependent = errors.New("the principal who raised the dispute may not propose its reconciliation")
+
+	// ErrQuarantineOriginalDecider means the approver (or rejecter) is the principal who originally decided the closed case
+	// (resolved_by / resolved_subject / withdrawn_by) or who recorded a successor decision on it.
+	ErrQuarantineOriginalDecider = errors.New("the reconciliation must be decided by a principal independent of the original decider of the closed case")
+
+	// ErrQuarantineSuccessorConflict means the case has a recorded successor decision and the proposed mapping would ignore
+	// or contradict it. Only a RESOLVED mapping with the outcome of the latest successor is consistent with it.
+	ErrQuarantineSuccessorConflict = errors.New("the proposed reconciliation conflicts with the successor decision recorded on the case")
 )
 
 // ReconciliationStatus is the state of one reconciliation record.

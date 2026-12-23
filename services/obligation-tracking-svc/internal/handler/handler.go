@@ -114,8 +114,10 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 		writeCoded(w, http.StatusUnprocessableEntity, "resolution_scope_outside_dispute", err.Error())
 	case errors.Is(err, domain.ErrExpectedVersionRequired):
 		writeCoded(w, http.StatusPreconditionRequired, "expected_version_required", err.Error())
-	case errors.Is(err, domain.ErrQuarantineMakerChecker), errors.Is(err, domain.ErrQuarantineProposerNotIndependent):
+	case errors.Is(err, domain.ErrQuarantineMakerChecker), errors.Is(err, domain.ErrQuarantineProposerNotIndependent), errors.Is(err, domain.ErrQuarantineOriginalDecider):
 		writeCoded(w, http.StatusForbidden, "segregation_of_duties", err.Error())
+	case errors.Is(err, domain.ErrQuarantineSuccessorConflict):
+		writeCoded(w, http.StatusConflict, "quarantine_successor_conflict", err.Error())
 	case errors.Is(err, domain.ErrDisputeNotQuarantined):
 		writeCoded(w, http.StatusConflict, "dispute_not_quarantined", err.Error())
 	case errors.Is(err, domain.ErrQuarantineReconciliationPending):

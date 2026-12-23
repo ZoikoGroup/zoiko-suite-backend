@@ -823,10 +823,14 @@ paths:
       description: |
         Read only. Lists the cases whose reconciliation_status is QUARANTINED (default) or RECONCILED (query
         `reconciliation_status`), each with its quarantine reason, its row_version (the expected_version of the next
-        command) and every reconciliation proposal made for it.
+        command) and every reconciliation proposal made for it. Paged with limit/offset like the obligation list (oldest
+        quarantine first; default limit 50, maximum 200, a larger limit is clamped; negative or non-numeric is 400
+        `invalid_limit` / `invalid_offset`). `total` is the number of cases matching the filter, not the page size.
       x-required-action: none
       parameters:
         - {name: reconciliation_status, in: query, required: false, schema: {type: string, enum: [QUARANTINED, RECONCILED]}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 0, default: 50, maximum: 200}}
+        - {name: offset, in: query, required: false, schema: {type: integer, minimum: 0, default: 0}}
       responses:
         '200':
           description: The quarantined cases
@@ -836,8 +840,11 @@ paths:
                 type: object
                 properties:
                   quarantined_disputes: {type: array, items: {$ref: '#/components/schemas/QuarantinedDispute'}}
-                  count: {type: integer}
-        '400': {$ref: '#/components/responses/BadRequestExpectedVersion'}
+                  count: {type: integer, description: Rows on this page}
+                  total: {type: integer, description: Cases matching the filter}
+                  limit: {type: integer}
+                  offset: {type: integer}
+        '400': {description: invalid_limit, invalid_offset or an unknown reconciliation_status}
         '401': {$ref: '#/components/responses/Unauthenticated'}
   /v1/obligation-disputes/{dispute_id}/quarantine-reconciliations:
     post:
@@ -892,7 +899,12 @@ paths:
       summary: Approve a proposed reconciliation; the case becomes RECONCILED (checker)
       description: |
         Supervised reconciliation, step 2. The approver must be independent of the proposer and of the principal who raised
-        the case, on actor and subject identity (403 `segregation_of_duties`; also enforced by the database). expected_version
+        the case, on actor and subject identity (403 `segregation_of_duties`; also enforced by the database). It must also be
+        independent of the ORIGINAL decider of the closed case (resolved_by, resolved_subject, withdrawn_by) and of any principal
+        who recorded a successor decision on it (403 `segregation_of_duties`; database trigger, migration 000014); this applies
+        to rejecting as well. If the case has a recorded successor decision (migration 000010), the approval must agree with it:
+        only a RESOLVED mapping with the outcome of the latest successor is approved; any other mapping is 409
+        `quarantine_successor_conflict` and the proposal stays PROPOSED (it can still be rejected). expected_version
         is MANDATORY and is the case's row_version (428 / 409 `version_conflict`); concurrent approvals serialise so exactly
         one wins, the other is 409. The only change to the case row is reconciliation_status QUARANTINED -> RECONCILED with
         the reconciliation id; its status, outcome and decision facts, the quarantine copy and the obligation are untouched

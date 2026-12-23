@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -17,10 +18,12 @@ type fakeQuarantine struct {
 	proposed, approved, rejected int
 	lastVersion                  int64
 	lastPropose                  domain.ProposeQuarantineReconciliationRequest
+	lastLimit, lastOffset        int
 }
 
-func (f *fakeQuarantine) ListQuarantinedDisputes(_ context.Context, status string) ([]domain.QuarantinedDispute, error) {
-	return []domain.QuarantinedDispute{{DisputeID: "dsp-1", ReconciliationStatus: "QUARANTINED", Reconciliations: []domain.QuarantineReconciliation{}}}, f.err
+func (f *fakeQuarantine) ListQuarantinedDisputes(_ context.Context, status string, limit, offset int) ([]domain.QuarantinedDispute, int, error) {
+	f.lastLimit, f.lastOffset = limit, offset
+	return []domain.QuarantinedDispute{{DisputeID: "dsp-1", ReconciliationStatus: "QUARANTINED", Reconciliations: []domain.QuarantineReconciliation{}}}, 7, f.err
 }
 func (f *fakeQuarantine) ProposeQuarantineReconciliation(_ context.Context, _ string, r domain.ProposeQuarantineReconciliationRequest) (*domain.QuarantineReconciliation, error) {
 	if f.err != nil {
@@ -184,6 +187,8 @@ func TestQuarantine_ErrorMapping(t *testing.T) {
 		domain.VersionConflict{Current: 4}:         http.StatusConflict,
 		domain.ErrQuarantineMakerChecker:           http.StatusForbidden,
 		domain.ErrQuarantineProposerNotIndependent: http.StatusForbidden,
+		domain.ErrQuarantineOriginalDecider:        http.StatusForbidden,
+		domain.ErrQuarantineSuccessorConflict:      http.StatusConflict,
 		domain.ErrDisputeNotQuarantined:            http.StatusConflict,
 		domain.ErrQuarantineReconciliationPending:  http.StatusConflict,
 		domain.ErrQuarantineReconciliationDecided:  http.StatusConflict,
@@ -195,6 +200,12 @@ func TestQuarantine_ErrorMapping(t *testing.T) {
 		if w.Code != want {
 			t.Errorf("%v: %d, want %d", err, w.Code, want)
 		}
+		if err == domain.ErrQuarantineSuccessorConflict && !strings.Contains(w.Body.String(), "quarantine_successor_conflict") {
+			t.Errorf("successor conflict must answer quarantine_successor_conflict: %s", w.Body.String())
+		}
+		if err == domain.ErrQuarantineOriginalDecider && !strings.Contains(w.Body.String(), "segregation_of_duties") {
+			t.Errorf("original decider must answer segregation_of_duties: %s", w.Body.String())
+		}
 		if _, isVC := err.(domain.VersionConflict); isVC && !strings.Contains(w.Body.String(), "version_conflict") {
 			t.Errorf("stale version must answer version_conflict: %s", w.Body.String())
 		}
@@ -205,5 +216,38 @@ func TestQuarantine_RoutesAbsentWithoutTheStore(t *testing.T) {
 	h := newTestHandler().WithDisputes(&fakeDisputes{})
 	if w := do(h, http.MethodGet, "/v1/obligation-dispute-quarantine", nil); w.Code != http.StatusNotFound && w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("route registered without a reconciliation store: %d", w.Code)
+	}
+}
+
+func TestQuarantine_ListIsPaged_DefaultMaxAndInvalid(t *testing.T) {
+	f := &fakeQuarantine{fakeDisputes: &fakeDisputes{}}
+	h := newTestHandler().WithDisputes(f)
+	for _, c := range []struct {
+		query         string
+		limit, offset int
+	}{
+		{"", domain.DefaultListLimit, 0},
+		{"?limit=10&offset=20", 10, 20},
+		{"?limit=0", domain.DefaultListLimit, 0},
+		{"?limit=100000", domain.MaxListLimit, 0},
+	} {
+		w := do(h, http.MethodGet, "/v1/obligation-dispute-quarantine"+c.query, nil)
+		if w.Code != http.StatusOK || f.lastLimit != c.limit || f.lastOffset != c.offset {
+			t.Fatalf("%q: %d limit=%d offset=%d, want limit=%d offset=%d", c.query, w.Code, f.lastLimit, f.lastOffset, c.limit, c.offset)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || int(body["total"].(float64)) != 7 || int(body["limit"].(float64)) != c.limit ||
+			int(body["offset"].(float64)) != c.offset || int(body["count"].(float64)) != 1 {
+			t.Fatalf("%q: body %s (err %v)", c.query, w.Body.String(), err)
+		}
+	}
+	for _, q := range []string{"?limit=-1", "?limit=abc", "?offset=-5", "?offset=x"} {
+		before := f.lastLimit
+		f.lastLimit = -99
+		w := do(h, http.MethodGet, "/v1/obligation-dispute-quarantine"+q, nil)
+		if w.Code != http.StatusBadRequest || f.lastLimit != -99 {
+			t.Errorf("%q: %d (store reached: %v)", q, w.Code, f.lastLimit != -99)
+		}
+		f.lastLimit = before
 	}
 }

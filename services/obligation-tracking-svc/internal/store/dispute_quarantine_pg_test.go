@@ -25,7 +25,7 @@ func qenv(t *testing.T) (*migrationHarness, *store.PgStore) {
 	m := newMigrationHarness(t)
 	m.applyThrough("000009")
 	historicalDisputeData(m)
-	for _, p := range []string{"000010", "000011", "000012"} {
+	for _, p := range []string{"000010", "000011", "000012", "000014"} {
 		if err := m.up(p); err != nil {
 			t.Fatalf("%s up: %v", p, err)
 		}
@@ -86,7 +86,7 @@ func mustPropose(t *testing.T, s *store.PgStore, m *migrationHarness, id string,
 
 func TestQuarantine_ListShowsOnlyQuarantinedCases(t *testing.T) {
 	m, s := qenv(t)
-	got, err := s.ListQuarantinedDisputes(asV("carol", "carol", 0), "")
+	got, _, err := s.ListQuarantinedDisputes(asV("carol", "carol", 0), "", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestQuarantine_ListShowsOnlyQuarantinedCases(t *testing.T) {
 	if len(got) != 2 || !(strings.Contains(strings.Join(ids, ","), "d-resolved-wd") && strings.Contains(strings.Join(ids, ","), "d-withdrawn-merits")) {
 		t.Fatalf("listed %v, want exactly the two quarantined cases", ids)
 	}
-	if _, err := s.ListQuarantinedDisputes(asV("carol", "carol", 0), "free text"); err == nil {
+	if _, _, err := s.ListQuarantinedDisputes(asV("carol", "carol", 0), "free text", 0, 0); err == nil {
 		t.Fatal("an unknown reconciliation_status filter was accepted")
 	}
 }
@@ -164,7 +164,7 @@ func TestQuarantine_ProposeThenApprove_FlipsOnlyTheFlag_EverythingElsePreserved(
 	if err != nil || len(d.QuarantineReconciliations) != 1 || d.QuarantineReconciliations[0].Status != domain.ReconciliationApproved || d.ReconciliationStatus != "RECONCILED" {
 		t.Fatalf("detail %+v, err %v", d.QuarantineReconciliations, err)
 	}
-	left, _ := s.ListQuarantinedDisputes(asV("carol", "carol", 0), "")
+	left, _, _ := s.ListQuarantinedDisputes(asV("carol", "carol", 0), "", 0, 0)
 	if len(left) != 1 || left[0].DisputeID != "d-withdrawn-merits" {
 		t.Fatalf("still quarantined: %+v", left)
 	}
@@ -494,5 +494,145 @@ func TestQuarantine_Migration000012_DownRefusedWhileReconciliationsExist_ElseRou
 	}
 	if err := m.downMigration("000012"); err == nil {
 		t.Fatal("down accepted after an approved reconciliation")
+	}
+}
+
+// --- Q8 gap closure: pagination, original-decider independence, successor decisions ---
+
+func TestQuarantine_ListIsPaged_TotalIsTheFilterNotThePage(t *testing.T) {
+	_, s := qenv(t)
+	ctx := asV("carol", "carol", 0)
+	all, total, err := s.ListQuarantinedDisputes(ctx, "", 0, 0) // default limit
+	if err != nil || total != 2 || len(all) != 2 {
+		t.Fatalf("default page = %d rows, total %d, %v", len(all), total, err)
+	}
+	p1, total, err := s.ListQuarantinedDisputes(ctx, "", 1, 0)
+	if err != nil || total != 2 || len(p1) != 1 || p1[0].DisputeID != all[0].DisputeID {
+		t.Fatalf("page 1 = %+v total %d, %v", p1, total, err)
+	}
+	p2, total, err := s.ListQuarantinedDisputes(ctx, "", 1, 1)
+	if err != nil || total != 2 || len(p2) != 1 || p2[0].DisputeID != all[1].DisputeID {
+		t.Fatalf("page 2 = %+v total %d, %v", p2, total, err)
+	}
+	p3, total, err := s.ListQuarantinedDisputes(ctx, "", 1, 2)
+	if err != nil || total != 2 || len(p3) != 0 {
+		t.Fatalf("past the end = %+v total %d, %v", p3, total, err)
+	}
+	if big, _, err := s.ListQuarantinedDisputes(ctx, "", 100000, 0); err != nil || len(big) != 2 {
+		t.Fatalf("an over-max limit must clamp, not fail: %d rows, %v", len(big), err)
+	}
+	if rec, total, err := s.ListQuarantinedDisputes(ctx, "RECONCILED", 10, 0); err != nil || total != 0 || len(rec) != 0 {
+		t.Fatalf("RECONCILED filter = %d rows total %d, %v", len(rec), total, err)
+	}
+}
+
+func TestQuarantine_ApproverIndependentOfTheOriginalDecider_ServiceAndDatabase(t *testing.T) {
+	m, s := qenv(t)
+	const id = "d-resolved-wd" // decided by bob (resolved_by and resolved_subject), raised by alice
+	rec := mustPropose(t, s, m, id, proposal(domain.DisputeResolved, domain.OutcomeSettled))
+	v := rowVersion(t, m, id)
+	for name, c := range map[string]context.Context{
+		"original decider":             asV("bob", "bob", v),
+		"original decider (case)":      asV("BOB", "bob", v),
+		"delegate of the decider":      asV("proxy", "bob", v),
+		"someone acting as the decider": asV("bob", "other", v),
+	} {
+		_, aerr := s.ApproveQuarantineReconciliation(c, id, rec.ReconciliationID, domain.DecideQuarantineReconciliationRequest{})
+		_, rerr := s.RejectQuarantineReconciliation(c, id, rec.ReconciliationID, domain.DecideQuarantineReconciliationRequest{Note: "n"})
+		if !errors.Is(aerr, domain.ErrQuarantineOriginalDecider) || !errors.Is(rerr, domain.ErrQuarantineOriginalDecider) {
+			t.Errorf("%s: approve = %v, reject = %v, want ErrQuarantineOriginalDecider", name, aerr, rerr)
+		}
+	}
+	if got := scalar(t, m, `SELECT reconciliation_status FROM obligation_disputes WHERE dispute_id=$1`, id); got != "QUARANTINED" {
+		t.Fatalf("a refused approval left the case %s", got)
+	}
+	// the database refuses it too when the service is bypassed
+	for _, who := range [][2]string{{"bob", "bob"}, {"x", "Bob"}, {"BOB", "x"}} {
+		if _, err := m.pool.Exec(context.Background(), `UPDATE obligation_dispute_quarantine_reconciliations SET status='APPROVED', decided_by=$1, decided_subject=$2, decided_at=now() WHERE reconciliation_id=$3`,
+			who[0], who[1], rec.ReconciliationID); err == nil {
+			t.Errorf("the database let the original decider %v approve", who)
+		}
+	}
+	// an independent principal still can
+	if _, err := s.ApproveQuarantineReconciliation(asV("dave", "dave", v), id, rec.ReconciliationID, domain.DecideQuarantineReconciliationRequest{}); err != nil {
+		t.Fatalf("independent approval: %v", err)
+	}
+}
+
+func TestQuarantine_Approval_AccountsForASuccessorDecision_ServiceAndDatabase(t *testing.T) {
+	m, s := qenv(t)
+	const id = "d-resolved-wd"
+	bg := context.Background()
+	// erin records a successor decision (UPHELD) on the quarantined case
+	zero := 0
+	if _, err := s.RecordSuccessorDecision(asV("erin", "erin", 0), id, successorReq(&zero, domain.OutcomeUpheld)); err != nil {
+		t.Fatalf("successor: %v", err)
+	}
+	// a proposal that ignores it (SETTLED), and one that withdraws, are refused at approval and stay PROPOSED
+	for _, c := range []struct {
+		state   domain.DisputeStatus
+		outcome domain.OutcomeCode
+	}{{domain.DisputeResolved, domain.OutcomeSettled}, {domain.DisputeWithdrawn, domain.OutcomeWithdrawn}} {
+		rec := mustPropose(t, s, m, id, proposal(c.state, c.outcome))
+		v := rowVersion(t, m, id)
+		if _, err := s.ApproveQuarantineReconciliation(asV("dave", "dave", v), id, rec.ReconciliationID, domain.DecideQuarantineReconciliationRequest{}); !errors.Is(err, domain.ErrQuarantineSuccessorConflict) {
+			t.Fatalf("%s/%s approval = %v, want ErrQuarantineSuccessorConflict", c.state, c.outcome, err)
+		}
+		if got := scalar(t, m, `SELECT status FROM obligation_dispute_quarantine_reconciliations WHERE reconciliation_id=$1`, rec.ReconciliationID); got != "PROPOSED" {
+			t.Fatalf("a refused approval left the proposal %s", got)
+		}
+		if got := scalar(t, m, `SELECT reconciliation_status FROM obligation_disputes WHERE dispute_id=$1`, id); got != "QUARANTINED" {
+			t.Fatalf("a refused approval left the case %s", got)
+		}
+		// the database backstop refuses it as well
+		if _, err := m.pool.Exec(bg, `UPDATE obligation_dispute_quarantine_reconciliations SET status='APPROVED', decided_by='dave', decided_subject='dave', decided_at=now() WHERE reconciliation_id=$1`, rec.ReconciliationID); err == nil {
+			t.Fatal("the database approved a reconciliation that contradicts the successor decision")
+		}
+		// the checker may still reject it, which frees the case for another proposal
+		if _, err := s.RejectQuarantineReconciliation(asV("dave", "dave", v), id, rec.ReconciliationID, domain.DecideQuarantineReconciliationRequest{Note: "ignores the successor"}); err != nil {
+			t.Fatalf("reject: %v", err)
+		}
+	}
+	// the successor's adjudicator is not independent of the case either
+	rec := mustPropose(t, s, m, id, proposal(domain.DisputeResolved, domain.OutcomeUpheld))
+	v := rowVersion(t, m, id)
+	if _, err := s.ApproveQuarantineReconciliation(asV("erin", "erin", v), id, rec.ReconciliationID, domain.DecideQuarantineReconciliationRequest{}); !errors.Is(err, domain.ErrQuarantineOriginalDecider) {
+		t.Fatalf("successor adjudicator approving = %v", err)
+	}
+	// a mapping that agrees with the latest successor (RESOLVED/UPHELD) is approved, and the successor row is untouched
+	succBefore := scalar(t, m, `SELECT to_jsonb(s)::text FROM obligation_dispute_successors s WHERE dispute_id=$1`, id)
+	if _, err := s.ApproveQuarantineReconciliation(asV("dave", "dave", v), id, rec.ReconciliationID, domain.DecideQuarantineReconciliationRequest{}); err != nil {
+		t.Fatalf("agreeing approval: %v", err)
+	}
+	if got := scalar(t, m, `SELECT reconciliation_status FROM obligation_disputes WHERE dispute_id=$1`, id); got != "RECONCILED" {
+		t.Fatalf("case is %s", got)
+	}
+	if got := scalar(t, m, `SELECT to_jsonb(s)::text FROM obligation_dispute_successors s WHERE dispute_id=$1`, id); got != succBefore {
+		t.Fatal("the successor decision changed")
+	}
+}
+
+func TestQuarantine_Approval_NoSuccessor_IsUnaffected(t *testing.T) {
+	m, s := qenv(t)
+	const id = "d-resolved-wd"
+	rec := mustPropose(t, s, m, id, proposal(domain.DisputeWithdrawn, domain.OutcomeWithdrawn))
+	if _, err := s.ApproveQuarantineReconciliation(asV("dave", "dave", rowVersion(t, m, id)), id, rec.ReconciliationID, domain.DecideQuarantineReconciliationRequest{}); err != nil {
+		t.Fatalf("approval without a successor: %v", err)
+	}
+}
+
+func TestQuarantine_Migration000014_DownRestoresTheGuard(t *testing.T) {
+	m, s := qenv(t)
+	if err := m.downMigration("000014"); err != nil {
+		t.Fatalf("000014 down: %v", err)
+	}
+	// with 000012's guard only, the original decider is not refused by the database
+	const id = "d-resolved-wd"
+	rec := mustPropose(t, s, m, id, proposal(domain.DisputeResolved, domain.OutcomeSettled))
+	if _, err := m.pool.Exec(context.Background(), `UPDATE obligation_dispute_quarantine_reconciliations SET status='APPROVED', decided_by='bob', decided_subject='bob', decided_at=now() WHERE reconciliation_id=$1`, rec.ReconciliationID); err != nil {
+		t.Fatalf("after down the 000012 guard should allow it: %v", err)
+	}
+	if err := m.up("000014"); err != nil {
+		t.Fatalf("000014 up again: %v", err)
 	}
 }

@@ -39,12 +39,29 @@ func (h *Handler) ListQuarantinedDisputes(w http.ResponseWriter, r *http.Request
 	if _, ok := h.requirePrincipal(w, r); !ok {
 		return
 	}
-	out, err := h.quarantine().ListQuarantinedDisputes(r.Context(), r.URL.Query().Get("reconciliation_status"))
+	limit, ok := intParam(w, r, "limit")
+	if !ok {
+		return
+	}
+	offset, ok := intParam(w, r, "offset")
+	if !ok {
+		return
+	}
+	if limit <= 0 {
+		limit = domain.DefaultListLimit
+	}
+	if limit > domain.MaxListLimit {
+		limit = domain.MaxListLimit
+	}
+	out, total, err := h.quarantine().ListQuarantinedDisputes(r.Context(), r.URL.Query().Get("reconciliation_status"), limit, offset)
 	if err != nil {
 		h.writeLifecycleErr(w, "failed to list quarantined disputes", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"quarantined_disputes": out, "count": len(out)})
+	if out == nil {
+		out = []domain.QuarantinedDispute{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"quarantined_disputes": out, "count": len(out), "total": total, "limit": limit, "offset": offset})
 }
 
 // quarantineCommand is the shared shape of the three commands: bind (case row_version as expected_version), validate,

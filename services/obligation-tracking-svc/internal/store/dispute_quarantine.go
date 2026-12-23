@@ -20,7 +20,8 @@ import (
 type QuarantineStore interface {
 	// ListQuarantinedDisputes is the supervisor's read: cases whose reconciliation_status is QUARANTINED (or RECONCILED),
 	// with their quarantine reason and every reconciliation proposal.
-	ListQuarantinedDisputes(ctx context.Context, reconciliationStatus string) ([]domain.QuarantinedDispute, error)
+	// It is paged (limit/offset, oldest quarantine first) and also returns the total matching the filter.
+	ListQuarantinedDisputes(ctx context.Context, reconciliationStatus string, limit, offset int) ([]domain.QuarantinedDispute, int, error)
 	ProposeQuarantineReconciliation(ctx context.Context, disputeID string, req domain.ProposeQuarantineReconciliationRequest) (*domain.QuarantineReconciliation, error)
 	ApproveQuarantineReconciliation(ctx context.Context, disputeID, reconciliationID string, req domain.DecideQuarantineReconciliationRequest) (*domain.QuarantineReconciliation, error)
 	RejectQuarantineReconciliation(ctx context.Context, disputeID, reconciliationID string, req domain.DecideQuarantineReconciliationRequest) (*domain.QuarantineReconciliation, error)
@@ -85,29 +86,44 @@ func listQuarantineReconciliations(ctx context.Context, tx pgx.Tx, tenantID, dis
 	return out, rows.Err()
 }
 
-func (s *PgStore) ListQuarantinedDisputes(ctx context.Context, reconciliationStatus string) ([]domain.QuarantinedDispute, error) {
+func (s *PgStore) ListQuarantinedDisputes(ctx context.Context, reconciliationStatus string, limit, offset int) ([]domain.QuarantinedDispute, int, error) {
+	if limit <= 0 {
+		limit = domain.DefaultListLimit
+	}
+	if limit > domain.MaxListLimit {
+		limit = domain.MaxListLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	if reconciliationStatus == "" {
 		reconciliationStatus = "QUARANTINED"
 	}
 	if reconciliationStatus != "QUARANTINED" && reconciliationStatus != "RECONCILED" {
-		return nil, domain.InvalidFact("reconciliation_status must be QUARANTINED or RECONCILED")
+		return nil, 0, domain.InvalidFact("reconciliation_status must be QUARANTINED or RECONCILED")
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	tenantID, err := s.setRLS(ctx, tx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	var total int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM obligation_dispute_quarantine q
+		JOIN obligation_disputes d ON d.tenant_id = q.tenant_id AND d.dispute_id = q.dispute_id
+		WHERE q.tenant_id=$1 AND d.reconciliation_status=$2`, tenantID, reconciliationStatus).Scan(&total); err != nil {
+		return nil, 0, err
 	}
 	rows, err := tx.Query(ctx, `SELECT d.dispute_id, d.obligation_id, d.legal_entity_id, d.status, d.outcome_code, d.raised_by, d.row_version,
 		d.reconciliation_status, q.reason, q.quarantined_at
 		FROM obligation_dispute_quarantine q
 		JOIN obligation_disputes d ON d.tenant_id = q.tenant_id AND d.dispute_id = q.dispute_id
-		WHERE q.tenant_id=$1 AND d.reconciliation_status=$2 ORDER BY q.quarantined_at, d.dispute_id`, tenantID, reconciliationStatus)
+		WHERE q.tenant_id=$1 AND d.reconciliation_status=$2 ORDER BY q.quarantined_at, d.dispute_id LIMIT $3 OFFSET $4`, tenantID, reconciliationStatus, limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := []domain.QuarantinedDispute{}
 	for rows.Next() {
@@ -117,7 +133,7 @@ func (s *PgStore) ListQuarantinedDisputes(ctx context.Context, reconciliationSta
 		if err := rows.Scan(&q.DisputeID, &q.ObligationID, &q.LegalEntityID, &status, &outcome, &q.RaisedBy, &q.RowVersion,
 			&q.ReconciliationStatus, &q.QuarantineReason, &q.QuarantinedAt); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, 0, err
 		}
 		q.Status = domain.DisputeStatus(status)
 		if outcome != nil {
@@ -128,14 +144,14 @@ func (s *PgStore) ListQuarantinedDisputes(ctx context.Context, reconciliationSta
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for i := range out {
 		if out[i].Reconciliations, err = listQuarantineReconciliations(ctx, tx, tenantID, out[i].DisputeID); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	return out, nil
+	return out, total, nil
 }
 
 // reconcileScope is what the three commands share: attribution, the obligation lock (taken, never written, so the
@@ -288,6 +304,14 @@ func (s *PgStore) decideQuarantineReconciliation(ctx context.Context, disputeID,
 	if sharesIdentity(a, proposer) || sameParty(d, a) {
 		return nil, domain.ErrQuarantineMakerChecker
 	}
+	if err := checkOriginalDecider(ctx, tx, sc.tenantID, d, a); err != nil {
+		return nil, err
+	}
+	if approve {
+		if err := checkSuccessorAccounted(ctx, tx, sc.tenantID, rec); err != nil {
+			return nil, err
+		}
+	}
 	now := time.Now().UTC()
 	status := domain.ReconciliationRejected
 	if approve {
@@ -332,4 +356,52 @@ func (s *PgStore) decideQuarantineReconciliation(ctx context.Context, disputeID,
 		return nil, err
 	}
 	return rec, tx.Commit(ctx)
+}
+
+// checkOriginalDecider refuses a decision by the principal who originally decided the closed case (resolved_by,
+// resolved_subject, withdrawn_by) or who recorded a successor decision on it. This is in addition to independence from
+// the proposer and the raiser; migration 000014 repeats the rule in the database.
+func checkOriginalDecider(ctx context.Context, tx pgx.Tx, tenantID string, d *domain.Dispute, a Audit) error {
+	deciders := []string{}
+	for _, p := range []*string{d.ResolvedBy, d.ResolvedSubject, d.WithdrawnBy} {
+		if p != nil {
+			deciders = append(deciders, *p)
+		}
+	}
+	succ, err := listSuccessors(ctx, tx, tenantID, d.DisputeID)
+	if err != nil {
+		return err
+	}
+	for _, sd := range succ {
+		deciders = append(deciders, sd.AdjudicatorID, sd.AdjudicatorSubject)
+	}
+	for _, o := range deciders {
+		for _, x := range []string{a.ActorID, a.Subject()} {
+			if strings.TrimSpace(o) != "" && strings.EqualFold(strings.TrimSpace(o), strings.TrimSpace(x)) {
+				return domain.ErrQuarantineOriginalDecider
+			}
+		}
+	}
+	return nil
+}
+
+// checkSuccessorAccounted is the conservative reading of Q8 ("correct through authorized, versioned successor remedy or
+// supervised reconciliation"): a successor decision is the current authorised decision of the case and a reconciliation
+// may not silently replace it. With a successor recorded, an approval is allowed only when the proposal maps the case to
+// RESOLVED with exactly the outcome of the latest successor (the reconciliation then agrees with it); anything else is
+// refused 409 quarantine_successor_conflict. The check runs under the case lock, so a successor recorded after the
+// proposal is seen. Rejecting a proposal is never blocked by a successor.
+func checkSuccessorAccounted(ctx context.Context, tx pgx.Tx, tenantID string, rec *domain.QuarantineReconciliation) error {
+	succ, err := listSuccessors(ctx, tx, tenantID, rec.DisputeID)
+	if err != nil {
+		return err
+	}
+	if len(succ) == 0 {
+		return nil
+	}
+	latest := succ[len(succ)-1]
+	if rec.TargetState == domain.DisputeResolved && rec.OutcomeCode == latest.OutcomeCode {
+		return nil
+	}
+	return domain.ErrQuarantineSuccessorConflict
 }
