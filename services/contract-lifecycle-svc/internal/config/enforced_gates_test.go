@@ -26,7 +26,7 @@ func TestLoad_ExecutionGatesAreOnWhateverTheEnvironmentSays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.RequireCompletedSignature || !cfg.RequireContractEvidenceManifest || !cfg.SignerRequireAuthorityLimit || !cfg.RequireAuthorityProfile {
+	if !cfg.RequireCompletedSignature || !cfg.RequireContractEvidenceManifest || !cfg.SignerRequireAuthorityLimit || !cfg.RequireAuthorityProfile || !cfg.RequireApprovedVariation || !cfg.RequireMatterEvidenceManifest {
 		t.Fatalf("an execution gate defaulted off: %+v", cfg)
 	}
 }

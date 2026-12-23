@@ -69,6 +69,7 @@ type JurisdictionProfile struct {
 	JurisdictionGate          string     `json:"jurisdiction_gate,omitempty"`
 	Provenance                string     `json:"provenance,omitempty"`
 	ImportSourceReference     string     `json:"import_source_reference,omitempty"`
+	ImportSourceSHA256        string     `json:"import_source_sha256,omitempty"`
 	// ScanStatus is the malware-scan state of an IMPORTED_UNVERIFIED instrument (NOT_SCANNED, NOT_CONFIGURED, CLEAN,
 	// INFECTED, ERROR); empty for a native contract. It never makes an import verified.
 	ScanStatus                string     `json:"scan_status,omitempty"`

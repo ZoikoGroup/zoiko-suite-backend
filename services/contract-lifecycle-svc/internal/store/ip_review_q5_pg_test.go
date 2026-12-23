@@ -59,8 +59,13 @@ func q5Retire(t *testing.T, s *store.PgStore, ctx context.Context, p *domain.IPR
 		t.Fatalf("preview: %v %+v", err, imp)
 	}
 	cur, _ := s.GetIPReviewPolicy(ctx, p.PolicyID)
-	res, err := s.RetireIPReviewPolicy(store.WithExpectedVersion(ctx, cur.RowVersion), p.PolicyID,
-		domain.RetireIPReviewPolicyRequest{Reason: "replaced", SuccessorPolicyID: successor, ExceptionRef: exception, ImpactDigest: imp.Digest}, today, q5Retirer)
+	req := domain.RetireIPReviewPolicyRequest{Reason: "replaced", SuccessorPolicyID: successor, ExceptionRef: exception, ImpactDigest: imp.Digest}
+	if exception != "" { // directive L10: the governed exception carries signed risk acceptance, expiry and compensating controls
+		d, _ := time.Parse("2006-01-02", today)
+		req.RiskAcceptanceRef, req.RiskAcceptedBy, req.ExceptionExpiresOn = "RA-TEST-1", "risk-owner-1", d.AddDate(0, 0, 30).Format("2006-01-02")
+		req.CompensatingControls = []string{"synthetic manual review"}
+	}
+	res, err := s.RetireIPReviewPolicy(store.WithExpectedVersion(ctx, cur.RowVersion), p.PolicyID, req, today, q5Retirer)
 	if err != nil {
 		t.Fatalf("retire: %v", err)
 	}
@@ -112,14 +117,14 @@ func TestQ5_PolicyApprovalNeedsAKnownRequirementAndRespectsTheFloor(t *testing.T
 	if err := s.CreateIPReviewPackConstraint(ctx, c, q15Author); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CertifyIPReviewPackConstraint(store.WithExpectedVersion(ctx, 1), c.ConstraintID, "", q15Author); !errors.As(err, &re) || re.Code != domain.CodePackSelfCertify || re.Status != 403 {
+	if _, err := s.CertifyIPReviewPackConstraint(store.WithPackLookup(store.WithExpectedVersion(ctx, 1), q55Verified), c.ConstraintID, "", q15Author); !errors.As(err, &re) || re.Code != domain.CodePackSelfCertify || re.Status != 403 {
 		t.Fatalf("author certified: %v", err)
 	}
 	var vc *domain.VersionConflict
-	if _, err := s.CertifyIPReviewPackConstraint(store.WithExpectedVersion(ctx, 9), c.ConstraintID, "", q15Approver); !errors.As(err, &vc) {
+	if _, err := s.CertifyIPReviewPackConstraint(store.WithPackLookup(store.WithExpectedVersion(ctx, 9), q55Verified), c.ConstraintID, "", q15Approver); !errors.As(err, &vc) {
 		t.Fatalf("stale certify: %v", err)
 	}
-	cert, err := s.CertifyIPReviewPackConstraint(store.WithExpectedVersion(ctx, 1), c.ConstraintID, "pack owner", q15Approver)
+	cert, err := s.CertifyIPReviewPackConstraint(store.WithPackLookup(store.WithExpectedVersion(ctx, 1), q55Verified), c.ConstraintID, "pack owner", q15Approver)
 	if err != nil || cert.Status != domain.PackStatusCertified || cert.PackID != "TEST-PACK" || cert.PackVersion != "0.0.1-test" {
 		t.Fatalf("certify: %v %+v", err, cert)
 	}
@@ -138,7 +143,7 @@ func TestQ5_PolicyApprovalNeedsAKnownRequirementAndRespectsTheFloor(t *testing.T
 	if err := s.CreateIPReviewPackConstraint(ctx, dup, q15Author); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CertifyIPReviewPackConstraint(store.WithExpectedVersion(ctx, 1), dup.ConstraintID, "", q15Approver); !errors.As(err, &re) || re.Code != domain.CodePackConflict {
+	if _, err := s.CertifyIPReviewPackConstraint(store.WithPackLookup(store.WithExpectedVersion(ctx, 1), q55Verified), dup.ConstraintID, "", q15Approver); !errors.As(err, &re) || re.Code != domain.CodePackConflict {
 		t.Fatalf("duplicate scope and date: %v", err)
 	}
 
@@ -319,7 +324,7 @@ func TestQ5_RetirementNeedsSuccessorImpactAndIndependenceThenRecomputesWithoutRe
 			t.Fatalf("%s: preview should be blocked: %v %+v", name, err, imp)
 		}
 		cur, _ := s.GetIPReviewPolicy(ctx, a.PolicyID)
-		if _, err := s.RetireIPReviewPolicy(store.WithExpectedVersion(ctx, cur.RowVersion), a.PolicyID, domain.RetireIPReviewPolicyRequest{Reason: "r", SuccessorPolicyID: id, ImpactDigest: imp.Digest}, today, q5Retirer); !errors.As(err, &re) || re.Code != domain.CodeRetirementBlocked {
+		if _, err := s.RetireIPReviewPolicy(store.WithExpectedVersion(ctx, cur.RowVersion), a.PolicyID, domain.RetireIPReviewPolicyRequest{Reason: "r", SuccessorPolicyID: id, ImpactDigest: imp.Digest}, today, q5Retirer); !errors.As(err, &re) || !domain.IsRetirementBlock(re.Code) {
 			t.Fatalf("%s: retired anyway: %v", name, err)
 		}
 	}

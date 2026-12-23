@@ -61,7 +61,7 @@ func q15Constraint(t *testing.T, s *store.PgStore, ctx context.Context, key, jur
 	if err := s.CreateIPReviewPackConstraint(ctx, c, q15Author); err != nil {
 		t.Fatalf("create constraint %s: %v", key, err)
 	}
-	out, err := s.CertifyIPReviewPackConstraint(store.WithExpectedVersion(ctx, c.RowVersion), c.ConstraintID, "ok", q15Approver)
+	out, err := s.CertifyIPReviewPackConstraint(store.WithPackLookup(store.WithExpectedVersion(ctx, c.RowVersion), q55Verified), c.ConstraintID, "ok", q15Approver)
 	if err != nil {
 		t.Fatalf("certify constraint %s: %v", key, err)
 	}

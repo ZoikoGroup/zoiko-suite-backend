@@ -8,6 +8,8 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/middleware"
+	"zoiko.io/contract-lifecycle-svc/internal/packregistry"
 	"zoiko.io/contract-lifecycle-svc/internal/store"
 )
 
@@ -34,6 +36,14 @@ type IPReviewHandler struct {
 	*IPHandler
 	rev   store.IPReviewCadenceStore
 	floor store.IPReviewFloorStore
+	// packs verifies the pack a constraint cites (directive S10). Nil means NOT_CONFIGURED, which refuses certification.
+	packs packregistry.Verifier
+}
+
+// WithPackVerifier wires the jurisdiction-rules-svc pack lookup used before a pack constraint is certified.
+func (h *IPReviewHandler) WithPackVerifier(v packregistry.Verifier) *IPReviewHandler {
+	h.packs = v
+	return h
 }
 
 func NewIPReviewHandler(base *IPHandler, rev store.IPReviewCadenceStore, floor store.IPReviewFloorStore) *IPReviewHandler {
@@ -252,9 +262,16 @@ func (h *IPReviewHandler) RetirePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Reason = strings.TrimSpace(req.Reason)
 	if p.Status == "APPROVED" {
+		// L9: retiring an approved policy is a human act of an authorized Legal role (the IP_REVIEW_POLICY_RETIRE grant
+		// checked above); a workload or service account, or anyone acting through one, cannot retire it.
+		if !canonicalHuman(r, principalID) {
+			writeCoded(w, http.StatusForbidden, domain.CodeRetirementNotHuman,
+				"retiring an approved review policy needs a canonical human principal; a workload, service or delegated account cannot retire it")
+			return
+		}
 		if err := req.Validate(); err != nil {
 			var re *domain.IPReviewError
-			if errors.As(err, &re) && re.Code == domain.CodeRetirementBlocked {
+			if errors.As(err, &re) && domain.IsRetirementBlock(re.Code) {
 				_ = h.floor.RecordIPReviewRetirementBlocked(r.Context(), p.PolicyID, re.Message, auditOf(r, principalID))
 			}
 			h.reviewErr(w, "", err)
@@ -267,7 +284,7 @@ func (h *IPReviewHandler) RetirePolicy(w http.ResponseWriter, r *http.Request) {
 	out, err := h.floor.RetireIPReviewPolicy(r.Context(), p.PolicyID, req, h.today(), auditOf(r, principalID))
 	if err != nil {
 		var re *domain.IPReviewError
-		if errors.As(err, &re) && re.Code == domain.CodeRetirementBlocked {
+		if errors.As(err, &re) && domain.IsRetirementBlock(re.Code) {
 			_ = h.floor.RecordIPReviewRetirementBlocked(r.Context(), p.PolicyID, re.Message, auditOf(r, principalID))
 		}
 		h.reviewErr(w, "failed to retire the review policy", err)
@@ -387,7 +404,23 @@ func (h *IPReviewHandler) CertifyPackConstraint(w http.ResponseWriter, r *http.R
 	if !requireActor(w, principalID, req.CertifiedBy) {
 		return
 	}
-	out, err := h.floor.CertifyIPReviewPackConstraint(r.Context(), c.ConstraintID, req.Note, auditOf(r, principalID))
+	// S10: the typed pack id and version are never trusted. The pack must exist, be approved, apply to the constraint's
+	// jurisdiction, be in its effective period and carry that version; no lookup (or no answer) is a refusal.
+	var v packregistry.Verifier = packregistry.NotConfiguredVerifier{}
+	if h.packs != nil {
+		v = h.packs
+	}
+	lk := v.Verify(r.Context(), packregistry.Request{TenantID: middleware.GetTenantID(r.Context()), PrincipalID: principalID,
+		CorrelationID: r.Header.Get("X-Correlation-ID"), PackID: c.PackID, PackVersion: c.PackVersion, Jurisdiction: c.Jurisdiction, EffectiveFrom: c.EffectiveFrom})
+	if !lk.OK() {
+		status := http.StatusUnprocessableEntity
+		if lk.Status == packregistry.NotConfigured || lk.Status == packregistry.Unavailable {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSON(w, status, map[string]interface{}{"error": "the pack constraint cannot be certified: " + lk.Reason, "code": lk.Code(), "pack_lookup": lk})
+		return
+	}
+	out, err := h.floor.CertifyIPReviewPackConstraint(store.WithPackLookup(r.Context(), lk), c.ConstraintID, req.Note, auditOf(r, principalID))
 	if err != nil {
 		h.reviewErr(w, "failed to certify the pack constraint", err)
 		return
@@ -509,4 +542,14 @@ func (h *IPReviewHandler) SetRiskTier(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, sch)
+}
+
+// canonicalHuman reports whether the request is made by a human subject acting as themself: a workload identity header,
+// or a service-style principal id, is not one (directive L9: no delegated-account bypass).
+func canonicalHuman(r *http.Request, principalID string) bool {
+	if strings.TrimSpace(r.Header.Get("X-Workload-Id")) != "" {
+		return false
+	}
+	p := strings.ToLower(strings.TrimSpace(principalID))
+	return p != "" && !strings.HasPrefix(p, "svc-") && !strings.HasPrefix(p, "workload:") && !strings.HasPrefix(p, "service:")
 }

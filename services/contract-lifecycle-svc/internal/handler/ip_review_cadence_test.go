@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/packregistry"
 	"zoiko.io/contract-lifecycle-svc/internal/store"
 )
 
@@ -22,6 +23,7 @@ type fakeReviewStore struct {
 	backfills int
 	blocked   int
 	packCreated, packCertified int
+	certCtx   context.Context
 	req       domain.BackfillIPReviewRequest
 }
 
@@ -42,10 +44,11 @@ func (f *fakeReviewStore) CreateIPReviewPackConstraint(_ context.Context, c *dom
 	return nil
 }
 func (f *fakeReviewStore) GetIPReviewPackConstraint(context.Context, string) (*domain.IPReviewPackConstraint, error) {
-	return &domain.IPReviewPackConstraint{ConstraintID: "irpc-1", Status: "DRAFT"}, nil
+	return &domain.IPReviewPackConstraint{ConstraintID: "irpc-1", Status: "DRAFT", Jurisdiction: "GB", PackID: "P", PackVersion: "1", EffectiveFrom: "2026-01-01"}, nil
 }
-func (f *fakeReviewStore) CertifyIPReviewPackConstraint(context.Context, string, string, store.Audit) (*domain.IPReviewPackConstraint, error) {
+func (f *fakeReviewStore) CertifyIPReviewPackConstraint(ctx context.Context, _ string, _ string, _ store.Audit) (*domain.IPReviewPackConstraint, error) {
 	f.packCertified++
+	f.certCtx = ctx
 	return &domain.IPReviewPackConstraint{ConstraintID: "irpc-1", Status: "CERTIFIED"}, nil
 }
 func (f *fakeReviewStore) RecordIPReviewRetirementBlocked(context.Context, string, string, store.Audit) error {
@@ -58,7 +61,24 @@ func (f *fakeReviewStore) BackfillIPReviewPolicy(_ context.Context, _ string, r 
 	return &domain.BackfillIPReviewResult{Changes: []domain.IPReviewScheduleChange{}}, nil
 }
 
+// stubPacks is a pack verifier with a fixed answer.
+type stubPacks struct {
+	res   packregistry.Result
+	calls int
+	last  packregistry.Request
+}
+
+func (s *stubPacks) Verify(_ context.Context, r packregistry.Request) packregistry.Result {
+	s.calls++
+	s.last = r
+	return s.res
+}
+
 func reviewRig(fs *fakeReviewStore, az AuthZClient) http.Handler {
+	return reviewRigWithPacks(fs, az, &stubPacks{res: packregistry.Result{Status: packregistry.Verified}})
+}
+
+func reviewRigWithPacks(fs *fakeReviewStore, az AuthZClient, v packregistry.Verifier) http.Handler {
 	if az == nil {
 		az = &stubAuthzClient{}
 	}
@@ -66,7 +86,7 @@ func reviewRig(fs *fakeReviewStore, az AuthZClient) http.Handler {
 	ip := NewIPHandler(New(newStubStore(), az, &stubGovernanceLogClient{}, zap.NewNop()),
 		&fakeIPStore{asset: &domain.IPAsset{AssetID: "ipa-1", LegalEntityID: "le-1", IPType: "TRADEMARK", Status: domain.IPRegistered}})
 	ip.now = func() time.Time { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) }
-	RegisterIPReviewRoutes(r, NewIPReviewHandler(ip, fs, fs))
+	RegisterIPReviewRoutes(r, NewIPReviewHandler(ip, fs, fs).WithPackVerifier(v))
 	return r
 }
 
@@ -139,10 +159,8 @@ func TestIPReviewPolicy_RetiringAnApprovedPolicyNeedsASuccessorOrExceptionAndADi
 	if w := call(h, "p", http.MethodPost, path, map[string]interface{}{"expected_version": 1, "reason": "r", "impact_digest": "d"}); w.Code != http.StatusUnprocessableEntity || fs.retired != 0 || fs.blocked != 1 {
 		t.Fatalf("no successor: %d %s retired=%d blocked=%d", w.Code, w.Body, fs.retired, fs.blocked)
 	}
-	// both named, or no digest: refused before any change
-	if w := call(h, "p", http.MethodPost, path, map[string]interface{}{"expected_version": 1, "reason": "r", "successor_policy_id": "s", "exception_ref": "e", "impact_digest": "d"}); w.Code != http.StatusUnprocessableEntity || fs.retired != 0 {
-		t.Fatalf("both: %d", w.Code)
-	}
+	// no digest: refused before any change (a successor and an exception together are decided by the store: a future-dated
+	// successor under the governed exception route, which the pg tests cover)
 	if w := call(h, "p", http.MethodPost, path, map[string]interface{}{"expected_version": 1, "reason": "r", "successor_policy_id": "s"}); w.Code != http.StatusUnprocessableEntity || fs.retired != 0 {
 		t.Fatalf("no digest: %d", w.Code)
 	}

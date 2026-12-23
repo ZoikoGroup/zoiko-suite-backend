@@ -85,6 +85,12 @@ type Config struct {
 	// the reference is recorded NOT_CHECKED.
 	DocumentVaultURL string
 
+	// Relay tunes the transactional outbox relay (OUTBOX_RELAY_*; ZS-LEG-DEC-055 P6).
+	Relay RelaySettings
+	// PackLookupURL (PACK_LOOKUP_URL) is the jurisdiction-rules-svc base URL used to verify the pack an IP review pack
+	// constraint cites (S10). Unset means NOT_CONFIGURED, which REFUSES certification; there is deliberately no default.
+	PackLookupURL string
+
 	// MatterCloseBlockers is what refuses closing a legal matter: LEGAL_MATTER_CLOSE_BLOCKERS, a list of
 	// deadlines, holds, workstreams, or none. Unset keeps deadlines; holds always block.
 	MatterCloseBlockers domain.CloseBlockers
@@ -126,12 +132,18 @@ func Load() (*Config, error) {
 	if _, err := parseRequireAuthorityProfile(os.Getenv("REQUIRE_AUTHORITY_PROFILE")); err != nil {
 		return nil, err
 	}
+	relay, err := RelaySettingsFromEnv(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
 	// Round 2 Q13: these four gates are always on; a disabling value refuses startup.
 	if err := checkEnforcedGates(os.Getenv); err != nil {
 		return nil, err
 	}
 	return &Config{
 		Tier:                 tier,
+		Relay:                relay,
+		PackLookupURL:        strings.TrimSpace(os.Getenv("PACK_LOOKUP_URL")),
 		EventResidencyRegion: region,
 		MatterCloseBlockers: closeBlockers,
 		Port:                 port,
@@ -157,14 +169,14 @@ func Load() (*Config, error) {
 		PurchaseOrderServiceURL:   getEnvOrDefault("PURCHASE_ORDER_SERVICE_URL", "http://purchase-order-svc:8129"),
 		RetentionRegistryURL:      getEnvOrDefault("RETENTION_REGISTRY_URL", "http://retention-registry-svc:8148"),
 		ClauseTemplateURL:         os.Getenv("CLAUSE_TEMPLATE_URL"),
-		RequireApprovedVariation:  getEnvOrDefault("CONTRACT_REQUIRE_APPROVED_VARIATION", "false") == "true",
+		RequireApprovedVariation:  true,
 		RequireCompletedSignature: true,
 		RequireExpectedVersion:    getEnvOrDefault("REQUIRE_EXPECTED_VERSION", "false") == "true",
 		RequireAuthorityProfile:   true,
 
 		EvidenceManifestURL:             os.Getenv("EVIDENCE_MANIFEST_URL"),
 		RequireContractEvidenceManifest: true,
-		RequireMatterEvidenceManifest:   getEnvOrDefault("MATTER_REQUIRE_EVIDENCE_MANIFEST", "false") == "true",
+		RequireMatterEvidenceManifest:   true,
 		DocumentVaultURL:                os.Getenv("DOCUMENT_VAULT_URL"),
 	}, nil
 }

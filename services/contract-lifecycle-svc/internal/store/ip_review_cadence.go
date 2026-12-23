@@ -48,15 +48,23 @@ type IPReviewPolicyFilter struct {
 
 const irpColumns = `policy_id, tenant_id, policy_key, policy_version, COALESCE(legal_entity_id,''), COALESCE(ip_type,''), COALESCE(risk_tier,''),
 	COALESCE(jurisdiction,''), legal_anchor, cadence_unit, cadence_value, TO_CHAR(effective_from,'YYYY-MM-DD'), reason, status, authored_by, authored_at,
-	approved_by, approved_at, approval_note, retired_by, retired_at, retirement_reason, successor_policy_id, retirement_exception_ref, row_version`
+	approved_by, approved_at, approval_note, retired_by, retired_at, retirement_reason, successor_policy_id, retirement_exception_ref, row_version, retirement_risk_acceptance`
 
 func scanIRP(row pgx.Row) (*domain.IPReviewPolicy, error) {
 	var p domain.IPReviewPolicy
+	var risk []byte
 	if err := row.Scan(&p.PolicyID, &p.TenantID, &p.PolicyKey, &p.PolicyVersion, &p.LegalEntityID, &p.IPType, &p.RiskTier,
 		&p.Jurisdiction, &p.LegalAnchor, &p.CadenceUnit, &p.CadenceValue, &p.EffectiveFrom, &p.Reason, &p.Status, &p.AuthoredBy, &p.AuthoredAt,
-		&p.ApprovedBy, &p.ApprovedAt, &p.ApprovalNote, &p.RetiredBy, &p.RetiredAt, &p.RetirementReason, &p.SuccessorPolicyID, &p.RetirementExceptionRef, &p.RowVersion); err != nil {
+		&p.ApprovedBy, &p.ApprovedAt, &p.ApprovalNote, &p.RetiredBy, &p.RetiredAt, &p.RetirementReason, &p.SuccessorPolicyID, &p.RetirementExceptionRef, &p.RowVersion, &risk); err != nil {
 		return nil, err
 	}
+	if len(risk) > 0 {
+		var ra domain.RiskAcceptance
+		if json.Unmarshal(risk, &ra) == nil {
+			p.RetirementRiskAcceptance = &ra
+		}
+	}
+	p.CertificationScope, p.RegulatorVerificationStatus = domain.CertificationScopeInternal, domain.RegulatorVerificationNotDone
 	p.Notice = domain.PolicyNotice
 	return &p, nil
 }

@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -202,6 +203,10 @@ type CreateContractRequest struct {
 	// evidence; ImportSourceReference (required with it) says where it came from.
 	ImportedExecutedInstrument bool   `json:"imported_executed_instrument,omitempty"`
 	ImportSourceReference      string `json:"import_source_reference,omitempty"`
+	// ImportSourceSHA256 is the content hash of the vault version named by ImportSourceReference (required with it; ZS-LEG-DEC-055 L23).
+	ImportSourceSHA256 string `json:"import_source_sha256,omitempty"`
+	// ImportFile is a placeholder that is only ever REFUSED (422 import_file_upload_unsupported): file upload is deferred.
+	ImportFile json.RawMessage `json:"import_file,omitempty"`
 }
 
 type UpdateContractRequest struct {

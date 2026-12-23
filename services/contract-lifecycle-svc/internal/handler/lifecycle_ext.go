@@ -30,6 +30,9 @@ const (
 	actionContractArchive      = "CONTRACT_ARCHIVE"
 	actionContractReviewDecide = "CONTRACT_REVIEW_DECIDE"
 	actionContractReviewPolicy = "CONTRACT_REVIEW_POLICY_MANAGE"
+	// actionContractJurisdictionCertify (S1) is what approving a JURISDICTION review needs instead of the broader
+	// CONTRACT_REVIEW_DECIDE: approving that review is what certifies the contract's jurisdiction.
+	actionContractJurisdictionCertify = "CONTRACT_JURISDICTION_CERTIFY"
 )
 
 // WithLifecycleExt wires the LEG-05 completion routes and the sealed-digest approval.
@@ -379,8 +382,23 @@ func (h *Handler) DecideReview(w http.ResponseWriter, r *http.Request) {
 		writeExtErr(w, err)
 		return
 	}
-	principalID, c, ok := h.contractFor(w, r, actionContractReviewDecide)
+	principalID, c, ok := h.contractFor(w, r, "")
 	if !ok {
+		return
+	}
+	// S1: the review's kind picks the permission. Approving a JURISDICTION review certifies the contract's
+	// jurisdiction and needs CONTRACT_JURISDICTION_CERTIFY; every other decision needs CONTRACT_REVIEW_DECIDE.
+	action := actionContractReviewDecide
+	cur, err := h.ext.GetContractReview(r.Context(), c.ContractID, chi.URLParam(r, "review_id"))
+	if err != nil {
+		h.extErr(w, "failed to read the review", err)
+		return
+	}
+	if cur.ReviewKind == "JURISDICTION" && req.Decision == "APPROVED" {
+		action = actionContractJurisdictionCertify
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, c.LegalEntityID, action); err != nil {
+		h.writeAuthzErr(w, err)
 		return
 	}
 	if !requireActor(w, principalID, req.DecidedBy) {

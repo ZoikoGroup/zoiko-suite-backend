@@ -118,7 +118,18 @@ paths:
         422 `reference_mismatch` with the failing `reference_checks`. A service that cannot answer leaves the
         reference NOT_CHECKED with a reason; it is never reported VERIFIED. The result is on the contract as
         `reference_checks` and at `GET /v1/contracts/{id}/reference-checks`.
-      x-required-action: CONTRACT_CREATE
+
+        **Import (ZS-LEG-DEC-055 L23, S1).** With `imported_executed_instrument=true` this is the import operation and it
+        needs `CONTRACT_IMPORT` (the broad `CONTRACT_CREATE` grant no longer permits it) instead of `CONTRACT_CREATE`.
+        The source is a document-vault version only: `import_source_reference` = `vault://<...>/<version id>` or the bare
+        version id, plus `import_source_sha256` (the content hash). The service never fetches a URL: any other scheme
+        (http, https, file, ...) or free text is 422 `import_source_not_vault_reference`; a missing/malformed hash is 422
+        `import_source_hash_required`. Vault access is authorized as the caller and the immutable version's hash is compared:
+        403 `import_source_access_denied`, 422 `import_source_not_found`, 422 `import_source_hash_mismatch`, 503
+        `import_source_unavailable`, 503 `import_vault_not_configured` (fail closed). File upload is not supported: a
+        body `import_file` is 422, a multipart request 415, both `import_file_upload_unsupported`. `scan_status` is
+        unchanged and an import never becomes verified execution. **Breaking:** free-text import_source_reference is no longer accepted.
+      x-required-action: CONTRACT_CREATE   # CONTRACT_IMPORT when imported_executed_instrument=true
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
       requestBody:
         required: true
@@ -894,7 +905,8 @@ paths:
       tags: [contract-completion]
       operationId: decideReview
       summary: Decide a requested review (not by its requester)
-      x-required-action: CONTRACT_REVIEW_DECIDE
+      description: 'Approving a JURISDICTION review certifies the contract''s jurisdiction and needs CONTRACT_JURISDICTION_CERTIFY (ZS-LEG-DEC-055 S1) instead of CONTRACT_REVIEW_DECIDE; every other decision needs CONTRACT_REVIEW_DECIDE. The review is read first, so an unknown review is 404.'
+      x-required-action: CONTRACT_REVIEW_DECIDE   # CONTRACT_JURISDICTION_CERTIFY when approving a JURISDICTION review
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
       requestBody:
         required: true
@@ -2579,6 +2591,56 @@ paths:
           content: {application/json: {schema: {$ref: '#/components/schemas/ExecutionGate'}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+  /v1/contracts/{id}/historical-evidence:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
+    get:
+      tags: [contract-execution]
+      operationId: listContractHistoricalEvidence
+      summary: The quarantine list of historical execution evidence (restricted read)
+      x-required-action: CONTRACT_HISTORICAL_EVIDENCE_READ
+      responses:
+        '200': {description: The records, content: {application/json: {schema: {type: object, properties: {evidence: {type: array, items: {$ref: '#/components/schemas/HistoricalEvidence'}}, total: {type: integer}, notice: {type: string}}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [contract-execution]
+      operationId: intakeContractHistoricalEvidence
+      summary: Record historical execution evidence as UNVERIFIED and quarantined (never claims valid execution)
+      description: 'ZS-LEG-DEC-055 L17. Separate from the execution commands, which stay refused for a contract with no approved signing authority profile (422 authority_profile_required). The record is UNVERIFIED, provenance HISTORICAL_UNVERIFIED, QUARANTINED until an independent review; it does not move the contract, set an execution date or satisfy any gate. claims_valid_execution true is 422 historical_evidence_invalid. An optional document_ref/document_sha256 is checked against the vault where configured (mismatch 422 reference_mismatch).'
+      x-required-action: CONTRACT_HISTORICAL_EVIDENCE_INTAKE
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/IntakeHistoricalEvidenceRequest'}}}
+      responses:
+        '201': {description: Recorded UNVERIFIED and QUARANTINED, content: {application/json: {schema: {$ref: '#/components/schemas/HistoricalEvidence'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/contracts/{id}/historical-evidence/{evidence_id}/review:
+    parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}, {name: evidence_id, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [contract-execution]
+      operationId: reviewContractHistoricalEvidence
+      summary: Release historical evidence from quarantine as an UNVERIFIED reference, or reject it (reviewer independent of the intaker)
+      description: 'RELEASE_UNVERIFIED or REJECT. A released record stays UNVERIFIED and never claims valid execution. The reviewer must be a canonical human (403 historical_evidence_reviewer_not_canonical_human) and not the intaker (403 historical_evidence_self_review); a reviewed record is final (409 historical_evidence_already_reviewed). expected_version (the record''s row_version) is ALWAYS required: 428 / 409 version_conflict.'
+      x-required-action: CONTRACT_HISTORICAL_EVIDENCE_REVIEW
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [decision, note], properties: {decision: {type: string, enum: [RELEASE_UNVERIFIED, REJECT]}, note: {type: string}, reviewed_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
+      responses:
+        '200': {description: Reviewed, content: {application/json: {schema: {$ref: '#/components/schemas/HistoricalEvidence'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '428': {description: expected_version_required}
   /v1/contracts/{id}/execution-evidence:
     parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/ContractID'}]
     get:
@@ -2941,12 +3003,12 @@ paths:
       tags: [ip-review-cadence]
       operationId: retireIPReviewPolicy
       summary: Retire a review policy
-      description: 'CTO Q5(c). A DRAFT policy is discarded with just a `reason`. An APPROVED policy governs assets, so it is retired only with ONE of `successor_policy_id` (an APPROVED policy already in force whose scope covers it) or `exception_ref` (a governed exception), the `impact_digest` of the preview from GET .../retirement-impact, and by someone other than the policy''s author and approver. Missing successor and exception: 422 `ip_review_retirement_blocked` and an `ip.review_policy.retirement_blocked` event. A stale digest: 409 `ip_review_retirement_impact_changed`. The schedules the policy governed are then recomputed idempotently: overdue reviews stay overdue, completed reviews and the change log are kept, nothing is reset or cancelled because of the retirement. `expected_version` (the policy''s row_version) is ALWAYS required.'
+      description: 'CTO Q5(c). A DRAFT policy is discarded with just a `reason`. An APPROVED policy governs assets, so it is retired only with ONE of `successor_policy_id` (an APPROVED policy already in force whose scope covers it) or `exception_ref` (a governed exception), the `impact_digest` of the preview from GET .../retirement-impact, and by someone other than the policy''s author and approver. **ZS-LEG-DEC-055 L9/L10:** the retirer must be a canonical human (no X-Workload-Id, no service/workload principal; 403 `ip_review_retirement_actor_not_canonical_human`), hold IP_REVIEW_POLICY_RETIRE (the Legal-role grant) and be neither author nor approver (403 `ip_review_retirement_not_independent`). The successor must ALREADY be in force with no coverage gap (422 `ip_review_successor_not_in_force`); a future-dated APPROVED successor is accepted only together with the governed exception route: `exception_ref`, `risk_acceptance_ref` (signed risk acceptance), `risk_accepted_by` (not the retirer), `exception_expires_on` (future), `compensating_controls`; anything missing is 422 `ip_review_retirement_exception_invalid`. The acceptance is stored as stated (`signature_verification` NOT_CHECKED) and an exception never waives law (`waives_law` true is refused; the pack floor still binds every schedule). Missing successor and exception: 422 `ip_review_retirement_blocked` and an `ip.review_policy.retirement_blocked` event. A stale digest: 409 `ip_review_retirement_impact_changed`. The schedules the policy governed are then recomputed idempotently: overdue reviews stay overdue, completed reviews and the change log are kept, nothing is reset or cancelled because of the retirement. `expected_version` (the policy''s row_version) is ALWAYS required.'
       x-required-action: IP_REVIEW_POLICY_RETIRE
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
       requestBody:
         required: true
-        content: {application/json: {schema: {type: object, required: [reason], properties: {reason: {type: string}, successor_policy_id: {type: string}, exception_ref: {type: string}, impact_digest: {type: string}, retired_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
+        content: {application/json: {schema: {type: object, required: [reason], properties: {reason: {type: string}, successor_policy_id: {type: string}, exception_ref: {type: string}, risk_acceptance_ref: {type: string}, risk_accepted_by: {type: string}, exception_expires_on: {type: string, format: date}, compensating_controls: {type: array, items: {type: string}}, waives_law: {type: boolean, description: 'must be absent or false'}, impact_digest: {type: string}, retired_by: {type: string}, expected_version: {$ref: '#/components/schemas/ExpectedVersion'}}}}}
       responses:
         '200': {description: Retired and recomputed, content: {application/json: {schema: {$ref: '#/components/schemas/RetireIPReviewPolicyResult'}}}}
         '400': {$ref: '#/components/responses/BadRequest'}
@@ -3065,7 +3127,7 @@ paths:
       tags: [ip-review-cadence]
       operationId: certifyIPReviewPackConstraint
       summary: Certify a DRAFT pack constraint (the certifier must differ from the author)
-      description: '`expected_version` is ALWAYS required. 409 `ip_review_pack_constraint_conflict` when a certified constraint for the same scope and effective date exists.'
+      description: '`expected_version` is ALWAYS required. ZS-LEG-DEC-055 S10: the cited pack is looked up in jurisdiction-rules-svc (GET /v1/packs/{pack_ref}/versions/{version} and .../certification; base URL PACK_LOOKUP_URL) and must exist, be CERTIFIED or RELEASED with a verifying certification, name the constraint''s jurisdiction in its manifest, cover `effective_from` and carry the typed version. Unset PACK_LOOKUP_URL = NOT_CONFIGURED = 503 `pack_lookup_not_configured`; registry unreachable 503 `pack_lookup_unavailable`; any unmet condition 422 `pack_not_verified` with `pack_lookup`. The lookup is stored (`pack_lookup_status`); a policy is not approved against a constraint that is not VERIFIED (409 `ip_review_pack_not_validated`); policy approval is an INTERNAL certification only (`certification_scope`, `regulator_verification_status` NOT_VERIFIED). 409 `ip_review_pack_constraint_conflict` when a certified constraint for the same scope and effective date exists.'
       x-required-action: IP_REVIEW_PACK_CONSTRAINT_CERTIFY
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/LegalEntityHeader'}, {$ref: '#/components/parameters/IPReviewEntityQuery'}, {$ref: '#/components/parameters/MandatoryExpectedVersionHeader'}]
       requestBody:
@@ -3902,10 +3964,45 @@ components:
           type: array
           items: {type: object, additionalProperties: true, properties: {code: {type: string, enum: [RENEWAL_PAST_END, RENEWAL_NOTICE_PASSED, DELIVERY_EXCEPTION, DELIVERY_AT_RISK, VARIATION_AWAITING_DECISION, VARIATION_APPROVED_NOT_APPLIED]}}}
         next_action: {type: [object, 'null'], additionalProperties: true}
+    HistoricalEvidence:
+      type: object
+      properties:
+        evidence_id: {type: string}
+        contract_id: {type: string}
+        source_reference: {type: string}
+        document_ref: {type: string}
+        document_sha256: {type: string}
+        document_check: {type: string, enum: [NOT_CHECKED, VERIFIED]}
+        executed_on_stated: {type: string}
+        description: {type: string}
+        provenance: {type: string, enum: [HISTORICAL_UNVERIFIED]}
+        verification_status: {type: string, enum: [UNVERIFIED]}
+        claims_valid_execution: {type: boolean, enum: [false]}
+        quarantine_status: {type: string, enum: [QUARANTINED, RELEASED_UNVERIFIED, REJECTED]}
+        intaken_by: {type: string}
+        intaken_at: {type: string, format: date-time}
+        reviewed_by: {type: string}
+        reviewed_at: {type: string, format: date-time}
+        review_note: {type: string}
+        row_version: {type: integer}
+        notice: {type: string}
+    IntakeHistoricalEvidenceRequest:
+      type: object
+      required: [source_reference, description]
+      properties:
+        source_reference: {type: string}
+        document_ref: {type: string}
+        document_sha256: {type: string}
+        executed_on_stated: {type: string, format: date}
+        description: {type: string}
+        submitted_by: {type: string}
+        claims_valid_execution: {type: boolean, description: 'must be absent or false (422)'}
     CreateContractRequest:
       type: object
       required: [legal_entity_id, title, counterparty_id, effective_from]
       properties:
+        import_source_sha256: {type: string, description: 'Required with imported_executed_instrument: sha256 (64 hex) of the vault version named by import_source_reference'}
+        import_file: {description: 'Never accepted: file upload is unsupported (422 import_file_upload_unsupported)'}
         legal_entity_id: {type: string}
         contract_type: {$ref: '#/components/schemas/ContractType'}
         title: {type: string}

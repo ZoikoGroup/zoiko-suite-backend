@@ -13,6 +13,8 @@ var enforcedGates = []string{
 	"CONTRACT_REQUIRE_EVIDENCE_MANIFEST",
 	"CONTRACT_SIGNER_REQUIRE_AUTHORITY_LIMIT",
 	"REQUIRE_AUTHORITY_PROFILE",
+	"CONTRACT_REQUIRE_APPROVED_VARIATION", // directive S7 (ZS-LEG-DEC-055)
+	"MATTER_REQUIRE_EVIDENCE_MANIFEST",    // directive S7
 }
 
 // checkEnforcedGates refuses a startup in which an enforced gate is set to anything but "true" (unset is "true").

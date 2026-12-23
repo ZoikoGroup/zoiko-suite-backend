@@ -66,9 +66,13 @@ func profileFromCreate(req *domain.CreateContractRequest) (domain.JurisdictionPr
 		return p, &domain.JurisdictionFieldError{Code: "jurisdiction_conflict",
 			Message: "jurisdiction_unresolved_ref is only for a jurisdiction that is not resolved to a code; do not send it with jurisdiction"}
 	}
+	if err := importSourceFromCreate(req); err != nil {
+		return p, err
+	}
 	if req.ImportedExecutedInstrument {
 		p.Provenance = domain.ProvenanceImportedUnverified
 		p.ImportSourceReference = strings.TrimSpace(req.ImportSourceReference)
+		p.ImportSourceSHA256 = req.ImportSourceSHA256
 		if p.ImportSourceReference == "" {
 			return p, &domain.JurisdictionFieldError{Code: "import_source_reference_required",
 				Message: "import_source_reference is required to record an externally executed instrument as UNVERIFIED historical evidence"}

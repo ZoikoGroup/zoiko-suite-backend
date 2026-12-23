@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/vault"
 	"zoiko.io/contract-lifecycle-svc/internal/store"
 )
 
@@ -43,6 +44,7 @@ func profileHandler(up bool) (*Handler, *stubStore, *profileStub) {
 	h.store = st
 	ps := &profileStub{byContract: map[string]domain.JurisdictionProfile{}}
 	h.WithJurisdictionProfiles(ps).WithJurisdictions(rulesStub{up: up})
+	h.WithReferenceChecks(nil, &fakeVault{configured: true, ver: &vault.Version{VersionID: importVID, ContentHash: importHash, CommitStatus: "COMMITTED"}})
 	return h, st, ps
 }
 
@@ -161,9 +163,7 @@ func TestJurisdiction_SeparateFieldsAndImport(t *testing.T) {
 		t.Fatalf("a new contract must start ENFORCED and NOT_CHECKED: %+v", p)
 	}
 
-	w = createWith(h, func(r *domain.CreateContractRequest) {
-		r.ImportedExecutedInstrument, r.ImportSourceReference = true, "paper original, filing cabinet 3"
-	})
+	w = createWith(h, importReq)
 	b := decodeJSON(t, w)
 	if w.Code != http.StatusCreated || b["provenance"] != "IMPORTED_UNVERIFIED" || !strings.Contains(b["jurisdiction_warning"].(string), "UNVERIFIED") {
 		t.Fatalf("import: %d %s", w.Code, w.Body)

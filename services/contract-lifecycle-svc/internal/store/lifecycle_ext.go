@@ -40,6 +40,8 @@ type LifecycleExtStore interface {
 	RetireReviewPolicy(ctx context.Context, policyID string, a Audit) (*domain.ReviewPolicy, error)
 	RequestReview(ctx context.Context, contractID string, r domain.RequestReviewRequest, a Audit) (*domain.ContractReview, error)
 	DecideReview(ctx context.Context, contractID, reviewID string, r domain.DecideReviewRequest, a Audit) (*domain.ContractReview, error)
+	// GetContractReview reads one review (its kind decides which permission a decision needs).
+	GetContractReview(ctx context.Context, contractID, reviewID string) (*domain.ContractReview, error)
 	ReviewRequirements(ctx context.Context, contractID string) (*domain.ReviewRequirements, error)
 
 	LinkClause(ctx context.Context, contractID string, r domain.LinkClauseRequest, snap domain.ClauseSnapshot, a Audit) (*domain.ContractClause, error)

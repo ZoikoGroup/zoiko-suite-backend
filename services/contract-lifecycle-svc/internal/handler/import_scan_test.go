@@ -16,8 +16,13 @@ func (s *fakeScanner) Scan(_ context.Context, _ string) (domain.ScanResult, erro
 	return domain.ScanResultClean, nil
 }
 
+// importVID/importHash are the vault version and content hash profileHandler's fake vault holds.
+const importVID = "11111111-2222-4333-8444-555555555555"
+
+var importHash = strings.Repeat("ab", 32)
+
 func importReq(r *domain.CreateContractRequest) {
-	r.ImportedExecutedInstrument, r.ImportSourceReference = true, "paper original, filing cabinet 3"
+	r.ImportedExecutedInstrument, r.ImportSourceReference, r.ImportSourceSHA256 = true, "vault://documents/"+importVID, importHash
 }
 
 // An import is created DRAFT, IMPORTED_UNVERIFIED, scan_status NOT_CONFIGURED when no scanner is configured, and

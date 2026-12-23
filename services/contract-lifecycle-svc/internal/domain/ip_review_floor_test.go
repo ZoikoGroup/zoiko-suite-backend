@@ -169,7 +169,6 @@ func TestRetireRequest_BlockedWithoutSuccessorOrException(t *testing.T) {
 	}{
 		{"no reason", RetireIPReviewPolicyRequest{SuccessorPolicyID: "s", ImpactDigest: "d"}, CodeIPReviewPolicyInvalid},
 		{"no successor or exception", RetireIPReviewPolicyRequest{Reason: "r", ImpactDigest: "d"}, CodeRetirementBlocked},
-		{"both", RetireIPReviewPolicyRequest{Reason: "r", SuccessorPolicyID: "s", ExceptionRef: "e", ImpactDigest: "d"}, CodeRetirementBlocked},
 		{"no digest", RetireIPReviewPolicyRequest{Reason: "r", SuccessorPolicyID: "s"}, CodeRetirementBlocked},
 	}
 	for _, c := range cases {

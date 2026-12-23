@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
@@ -97,6 +98,7 @@ type Handler struct {
 	// Q7: signing authority profiles and whether a contract with no covering profile may be executed.
 	authority               store.AuthorityStore
 	requireAuthorityProfile bool
+	hist                    store.HistoricalEvidenceStore
 }
 
 // New creates a new Handler. Events are not published from here: each store
@@ -147,6 +149,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		if h.exec != nil {
 			registerExecution(r, h)
 		}
+		if h.hist != nil {
+			registerHistoricalEvidence(r, h)
+		}
 	})
 }
 
@@ -155,6 +160,11 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 	tenantID := middleware.GetTenantID(r.Context())
 
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/") {
+		writeCoded(w, http.StatusUnsupportedMediaType, CodeImportFileUnsupported,
+			"file upload is not supported; upload the instrument to the document vault and import it by reference")
+		return
+	}
 	var req domain.CreateContractRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -190,8 +200,17 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 	if !requireActor(w, principalID, req.CreatedBy) {
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionContractCreate); err != nil {
+	// S1: importing an externally executed instrument is its own permission, CONTRACT_IMPORT, not CONTRACT_CREATE.
+	createAction := actionContractCreate
+	if req.ImportedExecutedInstrument {
+		createAction = actionContractImport
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, createAction); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	// L23: an import by source reference is authorized against, and verified in, the document vault (never fetched).
+	if req.ImportedExecutedInstrument && !h.verifyImportSource(w, r, principalID, &req) {
 		return
 	}
 

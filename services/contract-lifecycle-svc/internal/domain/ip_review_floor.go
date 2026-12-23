@@ -3,6 +3,7 @@ package domain
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -43,7 +44,34 @@ const (
 	CodeRetirementBlocked     = "ip_review_retirement_blocked"
 	CodeRetirementImpactStale = "ip_review_retirement_impact_changed"
 	CodeRetirementNotIndep    = "ip_review_retirement_not_independent"
+	// Directive L9/L10 (ZS-LEG-DEC-055).
+	CodeRetirementNotHuman        = "ip_review_retirement_actor_not_canonical_human"
+	CodeRetirementSuccessorLate   = "ip_review_successor_not_in_force"
+	CodeRetirementExceptionBad    = "ip_review_retirement_exception_invalid"
+	// Directive L8/S10: approval needs a pack whose lookup in jurisdiction-rules-svc was VERIFIED.
+	CodePackNotValidated = "ip_review_pack_not_validated"
 )
+
+// IsRetirementBlock reports whether code is one of the "retirement blocked" refusals that raise the blocked-action event.
+func IsRetirementBlock(code string) bool {
+	return code == CodeRetirementBlocked || code == CodeRetirementSuccessorLate || code == CodeRetirementExceptionBad
+}
+
+// RiskAcceptance is the signed risk acceptance behind a governed retirement exception (directive L10). It is stored as
+// stated evidence: the platform does not verify the signature, so SignatureVerification is always NOT_CHECKED. An
+// exception can never waive a legal requirement: the pack floor still applies to every schedule that is recomputed.
+type RiskAcceptance struct {
+	ExceptionRef         string   `json:"exception_ref"`
+	RiskAcceptanceRef    string   `json:"risk_acceptance_ref"`
+	AcceptedBy           string   `json:"accepted_by"`
+	ExpiresOn            string   `json:"expires_on"`
+	CompensatingControls []string `json:"compensating_controls"`
+	SignatureVerification string  `json:"signature_verification"`
+	WaivesLaw            bool     `json:"waives_law"`
+}
+
+// ExceptionNotice travels with every exception route response.
+const ExceptionNotice = "a governed exception defers a successor; it does not waive any statutory, pack or other mandatory requirement, which still bind every schedule"
 
 var ErrIPReviewPackConstraintNotFound = fmt.Errorf("IP review pack constraint not found")
 
@@ -74,6 +102,11 @@ type IPReviewPackConstraint struct {
 	RetirementReason  *string    `json:"retirement_reason,omitempty"`
 	RowVersion        int64      `json:"row_version"`
 	Notice            string     `json:"notice"`
+	// PackLookupStatus is VERIFIED only when jurisdiction-rules-svc confirmed the pack at certification (directive S10);
+	// NOT_CHECKED otherwise, including every constraint certified before the lookup existed.
+	PackLookupStatus string          `json:"pack_lookup_status"`
+	PackLookupDetail json.RawMessage `json:"pack_lookup_detail,omitempty"`
+	PackLookupAt     *time.Time      `json:"pack_lookup_at,omitempty"`
 }
 
 // CreateIPReviewPackConstraintRequest drafts a constraint, or with an existing constraint_key its next version.
@@ -300,6 +333,15 @@ type RetireIPReviewPolicyRequest struct {
 	// ImpactDigest is the digest of the impact preview the retirer reviewed. A different preview is refused.
 	ImpactDigest string `json:"impact_digest"`
 	RetiredBy    string `json:"retired_by,omitempty"`
+	// The governed exception route (L10) needs all four: the signed risk acceptance reference, who accepted the risk
+	// (not the retirer), an expiry in the future, and the compensating controls. A future-dated successor may only be
+	// named together with an exception.
+	RiskAcceptanceRef    string   `json:"risk_acceptance_ref,omitempty"`
+	RiskAcceptedBy       string   `json:"risk_accepted_by,omitempty"`
+	ExceptionExpiresOn   string   `json:"exception_expires_on,omitempty"`
+	CompensatingControls []string `json:"compensating_controls,omitempty"`
+	// WaivesLaw must be absent or false: an exception cannot waive a legal requirement (L10).
+	WaivesLaw bool `json:"waives_law,omitempty"`
 }
 
 func (r *RetireIPReviewPolicyRequest) Validate() error {
@@ -310,12 +352,52 @@ func (r *RetireIPReviewPolicyRequest) Validate() error {
 		return ipReviewErr(422, CodeIPReviewPolicyInvalid, "reason is required to retire a review policy")
 	case r.SuccessorPolicyID == "" && r.ExceptionRef == "":
 		return ipReviewErr(422, CodeRetirementBlocked, "a policy is retired with a successor policy in force or a recorded governed exception; neither was given, so the retirement is blocked")
-	case r.SuccessorPolicyID != "" && r.ExceptionRef != "":
-		return ipReviewErr(422, CodeRetirementBlocked, "give either successor_policy_id or exception_ref, not both")
 	case r.ImpactDigest == "":
 		return ipReviewErr(422, CodeRetirementBlocked, "impact_digest is required: read the retirement impact preview first and send its digest")
 	}
 	return nil
+}
+
+// ValidateException checks the governed-exception evidence when an exception_ref is given, and refuses exception fields
+// without one. retirer is the acting principal; the risk acceptor must be somebody else. today is YYYY-MM-DD.
+func (r *RetireIPReviewPolicyRequest) ValidateException(today, retirer string) (*RiskAcceptance, error) {
+	r.RiskAcceptanceRef, r.RiskAcceptedBy, r.ExceptionExpiresOn = strings.TrimSpace(r.RiskAcceptanceRef), strings.TrimSpace(r.RiskAcceptedBy), strings.TrimSpace(r.ExceptionExpiresOn)
+	var controls []string
+	for _, c := range r.CompensatingControls {
+		if c = strings.TrimSpace(c); c != "" {
+			controls = append(controls, c)
+		}
+	}
+	r.CompensatingControls = controls
+	bad := func(m string) (*RiskAcceptance, error) { return nil, ipReviewErr(422, CodeRetirementExceptionBad, m) }
+	if r.WaivesLaw {
+		return bad("an exception cannot waive a legal requirement")
+	}
+	if r.ExceptionRef == "" {
+		if r.RiskAcceptanceRef != "" || r.RiskAcceptedBy != "" || r.ExceptionExpiresOn != "" || len(controls) > 0 {
+			return bad("risk acceptance fields are only valid with exception_ref")
+		}
+		return nil, nil
+	}
+	switch {
+	case r.RiskAcceptanceRef == "":
+		return bad("risk_acceptance_ref is required: the signed risk acceptance behind the exception")
+	case r.RiskAcceptedBy == "":
+		return bad("risk_accepted_by is required: who signed the risk acceptance")
+	case SameSubject(r.RiskAcceptedBy, retirer):
+		return bad("the risk must be accepted by someone other than the person retiring the policy")
+	case len(controls) == 0:
+		return bad("compensating_controls is required: say what covers the gap while the exception lasts")
+	}
+	exp, err := time.Parse("2006-01-02", r.ExceptionExpiresOn)
+	if err != nil {
+		return bad("exception_expires_on is required (YYYY-MM-DD): an exception always expires")
+	}
+	if t, terr := time.Parse("2006-01-02", today); terr == nil && !exp.After(t) {
+		return bad("exception_expires_on must be in the future")
+	}
+	return &RiskAcceptance{ExceptionRef: r.ExceptionRef, RiskAcceptanceRef: r.RiskAcceptanceRef, AcceptedBy: r.RiskAcceptedBy,
+		ExpiresOn: r.ExceptionExpiresOn, CompensatingControls: controls, SignatureVerification: "NOT_CHECKED"}, nil
 }
 
 // RetirementImpact is the preview of what retiring a policy changes. It writes nothing.
@@ -332,6 +414,9 @@ type RetirementImpact struct {
 	SuccessorInForce       bool   `json:"successor_in_force"`
 	SuccessorCoversScope   bool   `json:"successor_covers_scope"`
 	ExceptionRef           string `json:"exception_ref,omitempty"`
+	// ExceptionRoute is true when a future-dated successor is accepted only because a governed exception was named.
+	ExceptionRoute         bool   `json:"exception_route"`
+	BlockedCode            string `json:"blocked_code,omitempty"`
 	Blocked                bool   `json:"blocked"`
 	BlockedReason          string `json:"blocked_reason,omitempty"`
 	Preserves              string `json:"preserves"`

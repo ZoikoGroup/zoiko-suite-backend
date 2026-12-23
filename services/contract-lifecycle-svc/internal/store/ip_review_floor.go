@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -48,14 +49,18 @@ type RetireResult struct {
 const pcColumns = `constraint_id, tenant_id, constraint_key, constraint_version, jurisdiction, COALESCE(ip_type,''), requirement,
 	COALESCE(max_unit,''), COALESCE(max_value,0), COALESCE(required_anchor,''), pack_id, pack_version, legal_source_ref,
 	TO_CHAR(effective_from,'YYYY-MM-DD'), status, authored_by, authored_at, certified_by, certified_at, certification_note,
-	retired_by, retired_at, retirement_reason, row_version`
+	retired_by, retired_at, retirement_reason, row_version, pack_lookup_status, pack_lookup_detail, pack_lookup_at`
 
 func scanPC(row pgx.Row) (*domain.IPReviewPackConstraint, error) {
 	var c domain.IPReviewPackConstraint
+	var lookupDetail []byte
 	if err := row.Scan(&c.ConstraintID, &c.TenantID, &c.ConstraintKey, &c.ConstraintVersion, &c.Jurisdiction, &c.IPType, &c.Requirement,
 		&c.MaxUnit, &c.MaxValue, &c.RequiredAnchor, &c.PackID, &c.PackVersion, &c.LegalSourceRef, &c.EffectiveFrom, &c.Status,
-		&c.AuthoredBy, &c.AuthoredAt, &c.CertifiedBy, &c.CertifiedAt, &c.CertificationNote, &c.RetiredBy, &c.RetiredAt, &c.RetirementReason, &c.RowVersion); err != nil {
+		&c.AuthoredBy, &c.AuthoredAt, &c.CertifiedBy, &c.CertifiedAt, &c.CertificationNote, &c.RetiredBy, &c.RetiredAt, &c.RetirementReason, &c.RowVersion, &c.PackLookupStatus, &lookupDetail, &c.PackLookupAt); err != nil {
 		return nil, err
+	}
+	if len(lookupDetail) > 0 {
+		c.PackLookupDetail = json.RawMessage(lookupDetail)
 	}
 	c.Notice = domain.PackNotice
 	return &c, nil
@@ -210,8 +215,20 @@ func (s *PgStore) CertifyIPReviewPackConstraint(ctx context.Context, id, note st
 		return nil, err
 	}
 	note = strings.TrimSpace(note)
-	if _, err := tx.Exec(ctx, `UPDATE ip_review_pack_constraints SET status='CERTIFIED', certified_by=$1, certified_at=now(), certification_note=NULLIF($2,''), updated_at=now()
-		WHERE constraint_id=$3 AND tenant_id=$4`, a.ActorID, note, id, c.TenantID); err != nil {
+	// Directive S10: what the jurisdiction-rules-svc lookup said is recorded with the certification. A certification made
+	// without a lookup in its context is NOT_CHECKED (the handler never lets that happen); a lookup that did not verify
+	// the pack is refused here as well.
+	lookupStatus, lookupDetail := "NOT_CHECKED", []byte(nil)
+	if lk, ok := packLookupFrom(ctx); ok {
+		if !lk.OK() {
+			return nil, reviewErr(422, lk.Code(), "the pack could not be verified in jurisdiction-rules-svc ("+string(lk.Status)+"): "+lk.Reason)
+		}
+		lookupStatus = "VERIFIED"
+		lookupDetail, _ = json.Marshal(lk)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE ip_review_pack_constraints SET status='CERTIFIED', certified_by=$1, certified_at=now(), certification_note=NULLIF($2,''), updated_at=now(),
+			pack_lookup_status=$5, pack_lookup_detail=$6, pack_lookup_at=CASE WHEN $5='VERIFIED' THEN now() END
+		WHERE constraint_id=$3 AND tenant_id=$4`, a.ActorID, note, id, c.TenantID, lookupStatus, lookupDetail); err != nil {
 		return nil, err
 	}
 	out, err := scanPC(tx.QueryRow(ctx, `SELECT `+pcColumns+` FROM ip_review_pack_constraints WHERE constraint_id=$1 AND tenant_id=$2`, id, c.TenantID))
@@ -267,6 +284,10 @@ func checkPolicyAgainstPackFloorTx(ctx context.Context, tx pgx.Tx, p *domain.IPR
 		jur = domain.PackConstraintAnyJuris
 	}
 	req := domain.ResolvePackRequirement(packs, jur, p.IPType, p.EffectiveFrom)
+	if req.Constraint != nil && req.Constraint.PackLookupStatus != "VERIFIED" {
+		return reviewErr(409, domain.CodePackNotValidated, "the certified pack constraint ("+req.Constraint.ConstraintKey+" v"+fmt.Sprint(req.Constraint.ConstraintVersion)+
+			") was never validated against jurisdiction-rules-svc (pack_lookup_status "+req.Constraint.PackLookupStatus+"), so the policy cannot be approved against it; certify a new version after the pack lookup")
+	}
 	switch {
 	case req.Status == domain.PackRequirementUnknown:
 		return reviewErr(409, domain.CodePackRequirementNone, "no certified pack record states whether a review is required for jurisdiction "+jur+
@@ -304,11 +325,21 @@ func (s *PgStore) previewRetirementTx(ctx context.Context, tx pgx.Tx, p *domain.
 		default:
 			imp.SuccessorInForce = succ.Status == "APPROVED" && succ.EffectiveFrom <= today
 			imp.SuccessorCoversScope = domain.SuccessorCovers(succ, p)
+			futureApproved := succ.Status == "APPROVED" && succ.EffectiveFrom > today
+			block := func(code, why string) { imp.Blocked, imp.BlockedCode, imp.BlockedReason = true, code, why }
 			switch {
+			case futureApproved && exceptionRef != "":
+				// L10: a future-dated successor is accepted only through the governed exception route.
+				imp.ExceptionRoute = true
+				if !imp.SuccessorCoversScope {
+					block(domain.CodeRetirementBlocked, "the successor's scope does not cover everything the retiring policy governs")
+				}
 			case !imp.SuccessorInForce:
-				imp.Blocked, imp.BlockedReason = true, "the successor must be an APPROVED policy whose effective_from has begun, so no gap opens"
+				block(domain.CodeRetirementSuccessorLate, "the successor must already be in force (an APPROVED policy whose effective_from has begun), so no coverage gap opens; a future-dated successor needs the governed exception route (exception_ref, signed risk acceptance, expiry, compensating controls)")
+			case exceptionRef != "":
+				block(domain.CodeRetirementBlocked, "the successor is already in force, so no exception is needed; send successor_policy_id alone")
 			case !imp.SuccessorCoversScope:
-				imp.Blocked, imp.BlockedReason = true, "the successor's scope does not cover everything the retiring policy governs"
+				block(domain.CodeRetirementBlocked, "the successor's scope does not cover everything the retiring policy governs")
 			}
 		}
 	}
@@ -375,17 +406,25 @@ func (s *PgStore) RetireIPReviewPolicy(ctx context.Context, id string, req domai
 	}
 	wasApproved := p.Status == "APPROVED"
 	succID, excRef, digest := "", "", ""
+	var risk *domain.RiskAcceptance
 	if wasApproved {
 		if domain.SameSubject(a.ActorID, p.AuthoredBy) || (p.ApprovedBy != nil && domain.SameSubject(a.ActorID, *p.ApprovedBy)) {
 			return nil, reviewErr(403, domain.CodeRetirementNotIndep, "retiring an approved policy needs someone other than its author and its approver")
 		}
 		succID, excRef = req.SuccessorPolicyID, req.ExceptionRef
+		if risk, err = req.ValidateException(today, a.ActorID); err != nil {
+			return nil, err
+		}
 		imp, err := s.previewRetirementTx(ctx, tx, p, succID, excRef, today)
 		if err != nil {
 			return nil, err
 		}
 		if imp.Blocked {
-			return nil, reviewErr(422, domain.CodeRetirementBlocked, imp.BlockedReason)
+			code := imp.BlockedCode
+			if code == "" {
+				code = domain.CodeRetirementBlocked
+			}
+			return nil, reviewErr(422, code, imp.BlockedReason)
 		}
 		if req.ImpactDigest != imp.Digest {
 			return nil, reviewErr(409, domain.CodeRetirementImpactStale, "the impact changed since the preview was read (or the digest is wrong); read the preview again and confirm")
@@ -393,8 +432,9 @@ func (s *PgStore) RetireIPReviewPolicy(ctx context.Context, id string, req domai
 		digest = imp.Digest
 	}
 	if _, err := tx.Exec(ctx, `UPDATE ip_review_policies SET status='RETIRED', retired_by=$1, retired_at=now(), retirement_reason=$2,
-			successor_policy_id=NULLIF($3,''), retirement_exception_ref=NULLIF($4,''), retirement_impact_digest=NULLIF($5,''), updated_at=now()
-		WHERE policy_id=$6 AND tenant_id=$7`, a.ActorID, req.Reason, succID, excRef, digest, id, p.TenantID); err != nil {
+			successor_policy_id=NULLIF($3,''), retirement_exception_ref=NULLIF($4,''), retirement_impact_digest=NULLIF($5,''),
+			retirement_risk_acceptance=$8, updated_at=now()
+		WHERE policy_id=$6 AND tenant_id=$7`, a.ActorID, req.Reason, succID, excRef, digest, id, p.TenantID, riskJSON(risk)); err != nil {
 		return nil, err
 	}
 	out, err := scanIRP(tx.QueryRow(ctx, `SELECT `+irpColumns+` FROM ip_review_policies WHERE policy_id=$1 AND tenant_id=$2`, id, p.TenantID))
@@ -473,4 +513,12 @@ func (s *PgStore) recomputeOneAsset(ctx context.Context, assetID, today string, 
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func riskJSON(r *domain.RiskAcceptance) []byte {
+	if r == nil {
+		return nil
+	}
+	b, _ := json.Marshal(r)
+	return b
 }

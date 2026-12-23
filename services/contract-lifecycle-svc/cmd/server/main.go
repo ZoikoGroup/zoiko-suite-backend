@@ -36,6 +36,7 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/middleware"
 	"zoiko.io/contract-lifecycle-svc/internal/mtls"
 	"zoiko.io/contract-lifecycle-svc/internal/outbox"
+	"zoiko.io/contract-lifecycle-svc/internal/packregistry"
 	"zoiko.io/contract-lifecycle-svc/internal/store"
 	"zoiko.io/contract-lifecycle-svc/internal/vault"
 	"zoiko.io/contract-lifecycle-svc/internal/telemetry"
@@ -118,6 +119,7 @@ func main() {
 		WithLifecycleExt(pgStore).
 		WithJurisdictionProfiles(pgStore).
 		WithExecution(pgStore).
+		WithHistoricalEvidence(pgStore).
 		WithAuthorityProfiles(pgStore, cfg.RequireAuthorityProfile).
 		WithClauses(clauses.NewClient(cfg.ClauseTemplateURL)).
 		WithReferenceChecks(clauses.NewClient(cfg.ClauseTemplateURL), vault.NewClient(cfg.DocumentVaultURL)).
@@ -131,7 +133,10 @@ func main() {
 	relayCtx, stopRelay := context.WithCancel(context.Background())
 	defer stopRelay()
 	if pool != nil {
-		go outbox.NewRelay(pool, publisher, 1500*time.Millisecond, 50, logger).Start(relayCtx)
+		rs := cfg.Relay
+		go outbox.NewRelay(pool, publisher, rs.Interval, rs.BatchSize, logger).
+			WithBackoff(rs.BaseBackoff, rs.MaxBackoff).WithLease(rs.Lease).
+			WithPublishTimeout(rs.PublishTimeout).WithTripAfter(rs.TripAfter).Start(relayCtx)
 		// Moves EFFECTIVE, non-renewing contracts past their end date to EXPIRED (not while a live legal matter names them).
 		go expiry.New(pgStore, logger).Run(relayCtx)
 		// Announces contracts whose renewal notice date has come (once per end date). Events only.
@@ -185,7 +190,7 @@ func main() {
 	handler.RegisterIPFeeRoutes(r, handler.NewIPFeeHandler(ipH, pgStore))
 	handler.RegisterIPModelRoutes(r, handler.NewIPModelHandler(ipH, pgStore))
 	handler.RegisterIPBackfillRoutes(r, handler.NewIPBackfillHandler(ipH, pgStore))
-	handler.RegisterIPReviewRoutes(r, handler.NewIPReviewHandler(ipH, pgStore, pgStore))
+	handler.RegisterIPReviewRoutes(r, handler.NewIPReviewHandler(ipH, pgStore, pgStore).WithPackVerifier(packregistry.New(cfg.PackLookupURL)))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

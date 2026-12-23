@@ -146,10 +146,22 @@ type IPReviewPolicy struct {
 	// SuccessorPolicyID or RetirementExceptionRef is set when an approved policy was retired (Q5(c)).
 	SuccessorPolicyID      *string `json:"successor_policy_id,omitempty"`
 	RetirementExceptionRef *string `json:"retirement_exception_ref,omitempty"`
+	// RetirementRiskAcceptance is the stated (not verified) evidence behind a retirement by governed exception.
+	RetirementRiskAcceptance *RiskAcceptance `json:"retirement_risk_acceptance,omitempty"`
+	// CertificationScope says what approval means: an INTERNAL policy certification. It is never an external or regulator
+	// certification; RegulatorVerificationStatus is the separate field for that and is NOT_VERIFIED here (directive L8).
+	CertificationScope          string `json:"certification_scope"`
+	RegulatorVerificationStatus string `json:"regulator_verification_status"`
 	RowVersion       int64      `json:"row_version"`
 	// Notice is always present: a review cadence is internal and never a statutory or mandatory-pack period.
 	Notice string `json:"notice"`
 }
+
+// Directive L8 values.
+const (
+	CertificationScopeInternal    = "INTERNAL_POLICY_CERTIFICATION_ONLY"
+	RegulatorVerificationNotDone  = "NOT_VERIFIED"
+)
 
 const PolicyNotice = "internal review cadence only: it does not change, replace or weaken any renewal, licensing, office or other mandatory pack deadline"
 

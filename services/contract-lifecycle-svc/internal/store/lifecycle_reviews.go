@@ -77,6 +77,21 @@ func (s *PgStore) RequestReview(ctx context.Context, contractID string, r domain
 	return rv, tx.Commit(ctx)
 }
 
+// GetContractReview reads one review of a contract.
+func (s *PgStore) GetContractReview(ctx context.Context, contractID, reviewID string) (*domain.ContractReview, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rv, err := scanReview(tx.QueryRow(ctx, `SELECT `+reviewColumns+` FROM contract_reviews WHERE review_id=$1 AND contract_id=$2 AND tenant_id=$3`,
+		reviewID, contractID, middleware.GetTenantID(ctx)))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrReviewNotFound
+	}
+	return rv, err
+}
+
 // DecideReview records a reviewer's decision. The reviewer is never the principal who requested the review.
 func (s *PgStore) DecideReview(ctx context.Context, contractID, reviewID string, r domain.DecideReviewRequest, a Audit) (*domain.ContractReview, error) {
 	tx, err := s.beginTenant(ctx)
