@@ -94,6 +94,20 @@
         }
       }
     },
+    "clause-outbox-redrive": {
+      "address": "zoikosuite.legal.clause-outbox-redrive.v1",
+      "messages": {
+        "executed": {
+          "$ref": "#/components/messages/clause-outbox-redrive.executed"
+        },
+        "rejected": {
+          "$ref": "#/components/messages/clause-outbox-redrive.rejected"
+        },
+        "requested": {
+          "$ref": "#/components/messages/clause-outbox-redrive.requested"
+        }
+      }
+    },
     "contract": {
       "address": "zoikosuite.legal.contract.v1",
       "messages": {
@@ -221,6 +235,20 @@
         },
         "retired": {
           "$ref": "#/components/messages/contract-execution-policy.retired"
+        }
+      }
+    },
+    "contract-outbox-redrive": {
+      "address": "zoikosuite.legal.contract-outbox-redrive.v1",
+      "messages": {
+        "executed": {
+          "$ref": "#/components/messages/contract-outbox-redrive.executed"
+        },
+        "rejected": {
+          "$ref": "#/components/messages/contract-outbox-redrive.rejected"
+        },
+        "requested": {
+          "$ref": "#/components/messages/contract-outbox-redrive.requested"
         }
       }
     },
@@ -435,6 +463,20 @@
         },
         "submitted": {
           "$ref": "#/components/messages/filing.submitted"
+        }
+      }
+    },
+    "filing-outbox-redrive": {
+      "address": "zoikosuite.legal.filing-outbox-redrive.v1",
+      "messages": {
+        "executed": {
+          "$ref": "#/components/messages/filing-outbox-redrive.executed"
+        },
+        "rejected": {
+          "$ref": "#/components/messages/filing-outbox-redrive.rejected"
+        },
+        "requested": {
+          "$ref": "#/components/messages/filing-outbox-redrive.requested"
         }
       }
     },
@@ -899,6 +941,15 @@
         "escalated": {
           "$ref": "#/components/messages/obligation-dispute.escalated"
         },
+        "quarantine-reconciliation-approved": {
+          "$ref": "#/components/messages/obligation-dispute.quarantine-reconciliation-approved"
+        },
+        "quarantine-reconciliation-proposed": {
+          "$ref": "#/components/messages/obligation-dispute.quarantine-reconciliation-proposed"
+        },
+        "quarantine-reconciliation-rejected": {
+          "$ref": "#/components/messages/obligation-dispute.quarantine-reconciliation-rejected"
+        },
         "raised": {
           "$ref": "#/components/messages/obligation-dispute.raised"
         },
@@ -924,6 +975,20 @@
       "messages": {
         "revised": {
           "$ref": "#/components/messages/obligation-entity-mapping.revised"
+        }
+      }
+    },
+    "obligation-outbox-redrive": {
+      "address": "zoikosuite.legal.obligation-outbox-redrive.v1",
+      "messages": {
+        "executed": {
+          "$ref": "#/components/messages/obligation-outbox-redrive.executed"
+        },
+        "rejected": {
+          "$ref": "#/components/messages/obligation-outbox-redrive.rejected"
+        },
+        "requested": {
+          "$ref": "#/components/messages/obligation-outbox-redrive.requested"
         }
       }
     },
@@ -1403,6 +1468,42 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.calendar-obligation.waived",
         "x-zoiko-origin": "extension"
       },
+      "clause-outbox-redrive.executed": {
+        "contentType": "application/json",
+        "description": "Producer: Clause Template Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.clause-outbox-redrive.executed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Clause Outbox Redrive: executed.",
+        "title": "clause-outbox-redrive executed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.clause-outbox-redrive.executed",
+        "x-zoiko-origin": "extension"
+      },
+      "clause-outbox-redrive.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Clause Template Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.clause-outbox-redrive.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Clause Outbox Redrive: rejected.",
+        "title": "clause-outbox-redrive rejected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.clause-outbox-redrive.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "clause-outbox-redrive.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Clause Template Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.clause-outbox-redrive.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Clause Outbox Redrive: requested.",
+        "title": "clause-outbox-redrive requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.clause-outbox-redrive.requested",
+        "x-zoiko-origin": "extension"
+      },
       "clause.activated": {
         "contentType": "application/json",
         "description": "Producer: Clause Template Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -1689,6 +1790,42 @@
         "summary": "Contract Execution Policy: retired.",
         "title": "contract-execution-policy retired",
         "x-zoiko-event-type": "com.zoikosuite.legal.contract-execution-policy.retired",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-outbox-redrive.executed": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-outbox-redrive.executed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Outbox Redrive: executed.",
+        "title": "contract-outbox-redrive executed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-outbox-redrive.executed",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-outbox-redrive.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-outbox-redrive.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Outbox Redrive: rejected.",
+        "title": "contract-outbox-redrive rejected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-outbox-redrive.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-outbox-redrive.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-outbox-redrive.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Outbox Redrive: requested.",
+        "title": "contract-outbox-redrive requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-outbox-redrive.requested",
         "x-zoiko-origin": "extension"
       },
       "contract-signing-authority-profile.approved": {
@@ -2553,6 +2690,42 @@
         "summary": "Dispute Containment Switch: reviewed.",
         "title": "dispute-containment-switch reviewed",
         "x-zoiko-event-type": "com.zoikosuite.legal.dispute-containment-switch.reviewed",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-outbox-redrive.executed": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-outbox-redrive.executed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Outbox Redrive: executed.",
+        "title": "filing-outbox-redrive executed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-outbox-redrive.executed",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-outbox-redrive.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-outbox-redrive.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Outbox Redrive: rejected.",
+        "title": "filing-outbox-redrive rejected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-outbox-redrive.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-outbox-redrive.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-outbox-redrive.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Outbox Redrive: requested.",
+        "title": "filing-outbox-redrive requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-outbox-redrive.requested",
         "x-zoiko-origin": "extension"
       },
       "filing.confirmed": {
@@ -4055,6 +4228,42 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.escalated",
         "x-zoiko-origin": "extension"
       },
+      "obligation-dispute.quarantine-reconciliation-approved": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-dispute.quarantine-reconciliation-approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Dispute: quarantine-reconciliation-approved.",
+        "title": "obligation-dispute quarantine-reconciliation-approved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.quarantine-reconciliation-approved",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-dispute.quarantine-reconciliation-proposed": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-dispute.quarantine-reconciliation-proposed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Dispute: quarantine-reconciliation-proposed.",
+        "title": "obligation-dispute quarantine-reconciliation-proposed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.quarantine-reconciliation-proposed",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-dispute.quarantine-reconciliation-rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-dispute.quarantine-reconciliation-rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Dispute: quarantine-reconciliation-rejected.",
+        "title": "obligation-dispute quarantine-reconciliation-rejected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.quarantine-reconciliation-rejected",
+        "x-zoiko-origin": "extension"
+      },
       "obligation-dispute.raised": {
         "contentType": "application/json",
         "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -4137,6 +4346,42 @@
         "summary": "Obligation Entity Mapping: revised.",
         "title": "obligation-entity-mapping revised",
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation-entity-mapping.revised",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-outbox-redrive.executed": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-outbox-redrive.executed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Outbox Redrive: executed.",
+        "title": "obligation-outbox-redrive executed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-outbox-redrive.executed",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-outbox-redrive.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-outbox-redrive.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Outbox Redrive: rejected.",
+        "title": "obligation-outbox-redrive rejected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-outbox-redrive.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-outbox-redrive.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-outbox-redrive.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Outbox Redrive: requested.",
+        "title": "obligation-outbox-redrive requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-outbox-redrive.requested",
         "x-zoiko-origin": "extension"
       },
       "obligation.activated": {
@@ -5268,6 +5513,25 @@
       ],
       "summary": "Publish clause facts after the authoritative commit (transactional outbox)."
     },
+    "publish.clause-outbox-redrive": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/clause-outbox-redrive"
+      },
+      "description": "Producer(s): Clause Template Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/clause-outbox-redrive/messages/executed"
+        },
+        {
+          "$ref": "#/channels/clause-outbox-redrive/messages/rejected"
+        },
+        {
+          "$ref": "#/channels/clause-outbox-redrive/messages/requested"
+        }
+      ],
+      "summary": "Publish clause-outbox-redrive facts after the authoritative commit (transactional outbox)."
+    },
     "publish.contract": {
       "action": "send",
       "channel": {
@@ -5422,6 +5686,25 @@
         }
       ],
       "summary": "Publish contract-execution-policy facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.contract-outbox-redrive": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/contract-outbox-redrive"
+      },
+      "description": "Producer(s): Contract Lifecycle Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/contract-outbox-redrive/messages/executed"
+        },
+        {
+          "$ref": "#/channels/contract-outbox-redrive/messages/rejected"
+        },
+        {
+          "$ref": "#/channels/contract-outbox-redrive/messages/requested"
+        }
+      ],
+      "summary": "Publish contract-outbox-redrive facts after the authoritative commit (transactional outbox)."
     },
     "publish.contract-signing-authority-profile": {
       "action": "send",
@@ -5676,6 +5959,25 @@
         }
       ],
       "summary": "Publish filing facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.filing-outbox-redrive": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/filing-outbox-redrive"
+      },
+      "description": "Producer(s): Filing Tracker Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/filing-outbox-redrive/messages/executed"
+        },
+        {
+          "$ref": "#/channels/filing-outbox-redrive/messages/rejected"
+        },
+        {
+          "$ref": "#/channels/filing-outbox-redrive/messages/requested"
+        }
+      ],
+      "summary": "Publish filing-outbox-redrive facts after the authoritative commit (transactional outbox)."
     },
     "publish.identity-binding": {
       "action": "send",
@@ -6208,6 +6510,15 @@
           "$ref": "#/channels/obligation-dispute/messages/escalated"
         },
         {
+          "$ref": "#/channels/obligation-dispute/messages/quarantine-reconciliation-approved"
+        },
+        {
+          "$ref": "#/channels/obligation-dispute/messages/quarantine-reconciliation-proposed"
+        },
+        {
+          "$ref": "#/channels/obligation-dispute/messages/quarantine-reconciliation-rejected"
+        },
+        {
           "$ref": "#/channels/obligation-dispute/messages/raised"
         },
         {
@@ -6240,6 +6551,25 @@
         }
       ],
       "summary": "Publish obligation-entity-mapping facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.obligation-outbox-redrive": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/obligation-outbox-redrive"
+      },
+      "description": "Producer(s): Obligation Tracking Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/obligation-outbox-redrive/messages/executed"
+        },
+        {
+          "$ref": "#/channels/obligation-outbox-redrive/messages/rejected"
+        },
+        {
+          "$ref": "#/channels/obligation-outbox-redrive/messages/requested"
+        }
+      ],
+      "summary": "Publish obligation-outbox-redrive facts after the authoritative commit (transactional outbox)."
     },
     "publish.office-appointment": {
       "action": "send",
