@@ -74,6 +74,9 @@ type Handler struct {
 	purchaseOrders PurchaseOrderReader
 	// requireVariation refuses direct amendment; see WithRequireApprovedVariation.
 	requireVariation bool
+	// importScanner is the (unimplemented, unwired) malware scanner for imported instruments. Nil means no scanner is
+	// configured: an import reads NOT_CONFIGURED. Either way an import is quarantined and never verified.
+	importScanner domain.Scanner
 	// jurisdictions answers jurisdiction code checks; nil leaves codes NOT_CHECKED.
 	jurisdictions jurisdictions.Checker
 	// ext serves the LEG-05 completion routes; nil leaves them unregistered.
@@ -171,6 +174,9 @@ func (h *Handler) CreateContract(w http.ResponseWriter, r *http.Request) {
 	profile, perr := profileFromCreate(&req)
 	if writeJurisdictionFieldErr(w, perr) {
 		return
+	}
+	if profile.Provenance == domain.ProvenanceImportedUnverified {
+		profile.ScanStatus = h.importScanStatus()
 	}
 	if err := domain.ValidateRenewalNotice(req.RenewalNoticeDays); err != nil {
 		writeCoded(w, http.StatusBadRequest, "invalid_renewal_notice_days", err.Error())

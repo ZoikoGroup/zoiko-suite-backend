@@ -69,6 +69,9 @@ type JurisdictionProfile struct {
 	JurisdictionGate          string     `json:"jurisdiction_gate,omitempty"`
 	Provenance                string     `json:"provenance,omitempty"`
 	ImportSourceReference     string     `json:"import_source_reference,omitempty"`
+	// ScanStatus is the malware-scan state of an IMPORTED_UNVERIFIED instrument (NOT_SCANNED, NOT_CONFIGURED, CLEAN,
+	// INFECTED, ERROR); empty for a native contract. It never makes an import verified.
+	ScanStatus                string     `json:"scan_status,omitempty"`
 	ForumJurisdiction         string     `json:"forum_jurisdiction,omitempty"`
 	IncorporationJurisdiction string     `json:"incorporation_jurisdiction,omitempty"`
 	PerformanceLocation       string     `json:"performance_location,omitempty"`
@@ -187,7 +190,7 @@ func (e *JurisdictionBlock) Error() string { return e.Reason }
 func EvaluateJurisdictionGate(p JurisdictionProfile, action string, policyRequires bool) *JurisdictionBlock {
 	if p.Provenance == ProvenanceImportedUnverified {
 		return &JurisdictionBlock{Code: CodeUnverifiedImport, Action: action,
-			Reason: "this contract is an UNVERIFIED historical import and cannot be activated as verified"}
+			Reason: importBlockReason(p)}
 	}
 	certified := p.JurisdictionReview == JurisdictionCertified
 	if action == ActionApprove {
@@ -205,4 +208,18 @@ func EvaluateJurisdictionGate(p JurisdictionProfile, action string, policyRequir
 			Reason: "the jurisdiction review is NOT_CHECKED: " + action + " is blocked until the law/form/applicability review is certified (approve a JURISDICTION review)"}
 	}
 	return nil
+}
+
+// importBlockReason explains why an imported instrument is refused, naming its scan state. The refusal does not depend
+// on the scan: even CLEAN leaves the provenance block in place.
+func importBlockReason(p JurisdictionProfile) string {
+	r := "this contract is an UNVERIFIED historical import and cannot be activated as verified"
+	if ImportScanBlocks(p.ScanStatus) {
+		st := p.ScanStatus
+		if st == "" {
+			st = ScanNotScanned
+		}
+		r += "; its malware scan status is " + st + " (quarantined until a CLEAN result is recorded)"
+	}
+	return r
 }

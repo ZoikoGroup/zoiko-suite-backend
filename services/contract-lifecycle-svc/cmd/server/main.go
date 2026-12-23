@@ -167,6 +167,13 @@ func main() {
 	handler.RegisterLifecycleExtRoutes(r, h)
 	handler.RegisterExecutionPolicyRoutes(r, h)
 	handler.RegisterContainmentRoutes(r, h)
+
+	// Governed redrive of quarantined outbox events (Q16): list, single requeue, scoped redrive, maker-checker for bulk.
+	redriveCfg, err := handler.RedriveConfigFromEnv()
+	if err != nil {
+		logger.Fatal("invalid outbox redrive configuration", zap.Error(err))
+	}
+	handler.RegisterOutboxRedriveRoutes(r, handler.NewOutboxRedriveHandler(authzClient, pgStore, logger, redriveCfg))
 	matterH := handler.NewMatterHandler(h, pgStore, retention.NewClient(cfg.RetentionRegistryURL)).
 		WithCloseBlockers(cfg.MatterCloseBlockers)
 	handler.RegisterMatterRoutes(r, matterH)

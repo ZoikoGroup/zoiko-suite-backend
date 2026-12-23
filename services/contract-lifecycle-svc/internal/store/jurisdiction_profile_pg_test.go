@@ -316,3 +316,66 @@ func execTenant(pool *pgxpool.Pool, tenant, sql string, args ...interface{}) (in
 	n := tag.RowsAffected()
 	return n, tx.Commit(ctx)
 }
+
+// CONTRACT_IMPORT quarantine: scan_status is persisted, defaults to NOT_SCANNED for an import that names none, is
+// absent for a native contract, and the schema refuses a combination that would read an import as not applicable.
+func TestJurisdictionProfile_ImportScanStatusPersistsAndIsConstrained(t *testing.T) {
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+	au := store.Audit{ActorID: "drafter-1"}
+
+	imp := enforcedContract("drafter-1")
+	imp.JurisdictionProfile.Provenance = domain.ProvenanceImportedUnverified
+	imp.JurisdictionProfile.ImportSourceReference = "scanned original, 2019"
+	imp.JurisdictionProfile.ScanStatus = domain.ScanNotConfigured
+	if err := s.CreateContract(ctx, imp, au); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := s.LoadJurisdictionProfile(ctx, imp.ContractID); err != nil || p.ScanStatus != domain.ScanNotConfigured || p.Provenance != domain.ProvenanceImportedUnverified {
+		t.Fatalf("import profile: %+v %v", p, err)
+	}
+	unset := enforcedContract("drafter-1")
+	unset.JurisdictionProfile.Provenance = domain.ProvenanceImportedUnverified
+	unset.JurisdictionProfile.ImportSourceReference = "scanned original, 2020"
+	if err := s.CreateContract(ctx, unset, au); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s.LoadJurisdictionProfile(ctx, unset.ContractID); p.ScanStatus != domain.ScanNotScanned {
+		t.Fatalf("an import naming no scan status must read NOT_SCANNED, got %q", p.ScanStatus)
+	}
+	native := enforcedContract("drafter-1")
+	if err := s.CreateContract(ctx, native, au); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s.LoadJurisdictionProfile(ctx, native.ContractID); p.ScanStatus != "" {
+		t.Fatalf("a native contract carries no scan status, got %q", p.ScanStatus)
+	}
+	// The schema refuses a native row with a scan status and an import marked NOT_APPLICABLE or unknown.
+	for name, q := range map[string]string{
+		"native with scan status":   `UPDATE contract_jurisdiction_profiles SET scan_status='CLEAN' WHERE contract_id=$1`,
+		"import not applicable":     `UPDATE contract_jurisdiction_profiles SET scan_status='NOT_APPLICABLE' WHERE contract_id=$1`,
+		"import with unknown value": `UPDATE contract_jurisdiction_profiles SET scan_status='VERIFIED' WHERE contract_id=$1`,
+	} {
+		id := imp.ContractID
+		if name == "native with scan status" {
+			id = native.ContractID
+		}
+		if _, err := execTenant(pool, "tenant-a", q, id); err == nil {
+			t.Fatalf("%s was accepted", name)
+		}
+	}
+	// A recorded CLEAN does not verify anything: the import is still refused for every protected action.
+	if _, err := execTenant(pool, "tenant-a", `UPDATE contract_jurisdiction_profiles SET scan_status='CLEAN' WHERE contract_id=$1`, imp.ContractID); err != nil {
+		t.Fatal(err)
+	}
+	lead := store.Audit{ActorID: "lead-1"}
+	rv, _ := s.RequestReview(ctx, imp.ContractID, domain.RequestReviewRequest{ReviewKind: "JURISDICTION"}, au)
+	if _, err := s.DecideReview(ctx, imp.ContractID, rv.ReviewID, domain.DecideReviewRequest{Decision: "APPROVED", Note: "ok"}, lead); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.SubmitReview(ctx, imp.ContractID, au)
+	if _, err := s.ApproveContract(ctx, imp.ContractID, "dec-2", lead); blockCode(t, err) != domain.CodeUnverifiedImport {
+		t.Fatalf("approve of a CLEAN-scanned import: %v", err)
+	}
+}

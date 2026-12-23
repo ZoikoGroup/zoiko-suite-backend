@@ -124,6 +124,11 @@ var canonicalType = map[string]string{
 	"matter.workstream_note_added":     "com.zoikosuite.legal.matter.workstream-note-added",
 	"matter.spend_linked":              "com.zoikosuite.legal.matter.spend-linked",
 	"matter.spend_link_ended":          "com.zoikosuite.legal.matter.spend-link-ended",
+
+	// Round 2 Q16 governed redrive of quarantined outbox events.
+	"outbox.redrive_requested": "com.zoikosuite.legal.contract-outbox-redrive.requested",
+	"outbox.redrive_executed":  "com.zoikosuite.legal.contract-outbox-redrive.executed",
+	"outbox.redrive_rejected":  "com.zoikosuite.legal.contract-outbox-redrive.rejected",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.
@@ -148,6 +153,7 @@ var aggregateIDPaths = map[string][]string{
 	"ip-review-pack-constraint":   {"payload.constraint_id"},
 	"matter":             {"matter_id"},
 	"ip-registration":    {"asset_id"},
+	"contract-outbox-redrive": {"redrive_id"},
 }
 
 var residencyRegion string

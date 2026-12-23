@@ -235,3 +235,19 @@ func (h *Handler) JurisdictionGate(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, out)
 }
+
+// WithImportScanner declares that a malware scanner is configured for imported instruments. No implementation exists
+// or is wired in this service; with a scanner an import is created NOT_SCANNED, without one NOT_CONFIGURED. Nothing
+// here records a scan result: that needs a Legal/Security design decision, so an import stays quarantined.
+func (h *Handler) WithImportScanner(s domain.Scanner) *Handler {
+	h.importScanner = s
+	return h
+}
+
+// importScanStatus is the scan status a newly imported instrument starts with.
+func (h *Handler) importScanStatus() string {
+	if h.importScanner == nil {
+		return domain.ScanNotConfigured
+	}
+	return domain.ScanNotScanned
+}

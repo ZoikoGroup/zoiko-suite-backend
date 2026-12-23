@@ -23,14 +23,17 @@ type JurisdictionProfileStore interface {
 
 const profileColumns = `gate_mode, provenance, COALESCE(import_source_reference,''), COALESCE(forum_jurisdiction,''),
 	COALESCE(incorporation_jurisdiction,''), COALESCE(performance_location,''), regulatory_regimes,
-	COALESCE(unresolved_jurisdiction_ref,''), jurisdiction_review, certified_by, certified_at`
+	COALESCE(unresolved_jurisdiction_ref,''), jurisdiction_review, certified_by, certified_at, scan_status`
 
 func scanProfile(row pgx.Row) (*domain.JurisdictionProfile, error) {
 	var p domain.JurisdictionProfile
 	if err := row.Scan(&p.JurisdictionGate, &p.Provenance, &p.ImportSourceReference, &p.ForumJurisdiction,
 		&p.IncorporationJurisdiction, &p.PerformanceLocation, &p.RegulatoryRegimes, &p.UnresolvedJurisdictionRef,
-		&p.JurisdictionReview, &p.JurisdictionCertifiedBy, &p.JurisdictionCertifiedAt); err != nil {
+		&p.JurisdictionReview, &p.JurisdictionCertifiedBy, &p.JurisdictionCertifiedAt, &p.ScanStatus); err != nil {
 		return nil, err
+	}
+	if p.ScanStatus == domain.ScanNotApplicable {
+		p.ScanStatus = ""
 	}
 	if len(p.RegulatoryRegimes) == 0 {
 		p.RegulatoryRegimes = nil
@@ -97,6 +100,14 @@ func insertProfileTx(ctx context.Context, tx pgx.Tx, c *domain.Contract) error {
 	if p.Provenance == "" {
 		p.Provenance = domain.ProvenanceNative
 	}
+	scan := domain.ScanNotApplicable
+	if p.Provenance == domain.ProvenanceImportedUnverified {
+		// Never default an import to anything that reads as scanned.
+		scan = p.ScanStatus
+		if scan == "" {
+			scan = domain.ScanNotScanned
+		}
+	}
 	regimes := p.RegulatoryRegimes
 	if regimes == nil {
 		regimes = []string{}
@@ -104,10 +115,10 @@ func insertProfileTx(ctx context.Context, tx pgx.Tx, c *domain.Contract) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO contract_jurisdiction_profiles
 			(contract_id, tenant_id, gate_mode, provenance, import_source_reference, forum_jurisdiction,
-			 incorporation_jurisdiction, performance_location, regulatory_regimes, unresolved_jurisdiction_ref)
-		VALUES ($1,$2,$3,$4,NULLIF($5,''),NULLIF($6,''),NULLIF($7,''),NULLIF($8,''),$9,NULLIF($10,''))`,
+			 incorporation_jurisdiction, performance_location, regulatory_regimes, unresolved_jurisdiction_ref, scan_status)
+		VALUES ($1,$2,$3,$4,NULLIF($5,''),NULLIF($6,''),NULLIF($7,''),NULLIF($8,''),$9,NULLIF($10,''),$11)`,
 		c.ContractID, c.TenantID, p.JurisdictionGate, p.Provenance, p.ImportSourceReference, p.ForumJurisdiction,
-		p.IncorporationJurisdiction, p.PerformanceLocation, regimes, p.UnresolvedJurisdictionRef)
+		p.IncorporationJurisdiction, p.PerformanceLocation, regimes, p.UnresolvedJurisdictionRef, scan)
 	return err
 }
 
