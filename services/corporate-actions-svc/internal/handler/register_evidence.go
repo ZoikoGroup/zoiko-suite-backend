@@ -42,6 +42,9 @@ type RegisterEvidenceHandler struct {
 	// callbackSecret signs registry callbacks (HMAC-SHA256 over the body). Empty means callbacks are not configured
 	// and the callback endpoint refuses everything: it fails closed.
 	callbackSecret []byte
+	// callbackWorkloads is the allow-list of workload ids that may make a callback. Empty means none is authorised
+	// and the callback endpoint refuses everything (503), even with a secret configured.
+	callbackWorkloads map[string]bool
 }
 
 // NewRegisterEvidenceHandler starts with no vault connected, so every attachment reads NOT_CHECKED (NOT_CONFIGURED)
@@ -59,6 +62,17 @@ func (h *RegisterEvidenceHandler) WithChecks(c DocumentChecker) *RegisterEvidenc
 // WithCallbackSecret configures the shared secret that authenticates registry callbacks.
 func (h *RegisterEvidenceHandler) WithCallbackSecret(secret string) *RegisterEvidenceHandler {
 	h.callbackSecret = []byte(secret)
+	return h
+}
+
+// WithCallbackWorkloads configures the allow-list of workload ids permitted to make registry callbacks.
+func (h *RegisterEvidenceHandler) WithCallbackWorkloads(ids []string) *RegisterEvidenceHandler {
+	h.callbackWorkloads = map[string]bool{}
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			h.callbackWorkloads[id] = true
+		}
+	}
 	return h
 }
 

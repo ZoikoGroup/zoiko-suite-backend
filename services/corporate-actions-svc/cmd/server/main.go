@@ -134,7 +134,7 @@ func main() {
 	handler.RegisterCorporateRecordRoutes(r, recordH)
 	// Evidence attached to register records, share register filings, officer filings list and share class capital detail.
 	// Registered after the register routers it extends. The document check asks document-vault-svc; unset reads NOT_CONFIGURED.
-	handler.RegisterRegisterEvidenceRoutes(r, handler.NewRegisterEvidenceHandler(shareH, pgStore).WithChecks(recordchecks.New(vault.NewClient(cfg.DocumentVaultURL), retention.NewClient(cfg.RetentionRegistryURL))).WithCallbackSecret(cfg.RegistryCallbackSecret))
+	handler.RegisterRegisterEvidenceRoutes(r, handler.NewRegisterEvidenceHandler(shareH, pgStore).WithChecks(recordchecks.New(vault.NewClient(cfg.DocumentVaultURL), retention.NewClient(cfg.RetentionRegistryURL))).WithCallbackSecret(cfg.RegistryCallbackSecret).WithCallbackWorkloads(cfg.RegistryCallbackWorkloads))
 	handler.RegisterContainmentRoutes(r, h)
 	// Parked outbox events: list them and requeue one once the cause is fixed (audited append-only).
 	handler.RegisterOutboxAdminRoutes(r, handler.NewOutboxAdminHandler(h, pgStore))
@@ -148,6 +148,7 @@ func main() {
 	}
 
 	go func() {
+		logger.Info("registry callback configuration", zap.Bool("secret_configured", cfg.RegistryCallbackSecret != ""), zap.Int("allowed_workloads", len(cfg.RegistryCallbackWorkloads)))
 		logger.Info("starting corporate-actions-svc", zap.String("port", cfg.Port))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Fatal("server ListenAndServe error", zap.Error(err))

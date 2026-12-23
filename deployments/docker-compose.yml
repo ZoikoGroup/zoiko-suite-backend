@@ -4753,6 +4753,9 @@ services:
       # lookups); unset leaves those checks unconfigured.
       DOCUMENT_VAULT_URL: "http://document-vault-svc:8094"
       RETENTION_REGISTRY_URL: "http://retention-registry-svc:8148"
+      # Registry callbacks (POST /v1/registry-callbacks/share-filings) are refused (503) until BOTH are set:
+      #   REGISTRY_CALLBACK_SECRET:    HMAC-SHA256 shared secret (supply from the secret store; not set here)
+      #   REGISTRY_CALLBACK_WORKLOADS: comma-separated allow-list of registry workload ids (no empty tokens)
     depends_on:
       postgres:
         condition: service_healthy

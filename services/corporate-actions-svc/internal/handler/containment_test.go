@@ -59,7 +59,7 @@ func containedRouter(fa *fakeAttest, g containment.Guard, secret string) http.Ha
 	shareH := NewShareRegister(base, &fakeShares{})
 	RegisterShareRegisterRoutes(r, shareH)
 	verified := &fakeDocChecker{res: recordchecks.Result{Result: domain.CheckVerified}}
-	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, fa).WithChecks(verified).WithCallbackSecret(secret))
+	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, fa).WithChecks(verified).WithCallbackSecret(secret).WithCallbackWorkloads([]string{"wl-registry"}))
 	return r
 }
 

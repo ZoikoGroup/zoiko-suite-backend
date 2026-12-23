@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 )
 
 type Config struct {
@@ -26,6 +27,10 @@ type Config struct {
 	// RegistryCallbackSecret (REGISTRY_CALLBACK_SECRET) authenticates registry callbacks (HMAC-SHA256 over the body).
 	// It has NO default: unset, the callback endpoint refuses every callback (503).
 	RegistryCallbackSecret string
+	// RegistryCallbackWorkloads (REGISTRY_CALLBACK_WORKLOADS) is the allow-list of workload ids that may make a registry
+	// callback (comma-separated; trimmed, de-duplicated). No default: empty or unset, every callback is refused (503)
+	// even when the secret is set.
+	RegistryCallbackWorkloads []string
 
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
@@ -49,6 +54,10 @@ func Load() (*Config, error) {
 	if dbURL == "" {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
+	workloads, err := ParseWorkloadAllowList(os.Getenv("REGISTRY_CALLBACK_WORKLOADS"))
+	if err != nil {
+		return nil, fmt.Errorf("REGISTRY_CALLBACK_WORKLOADS: %w", err)
+	}
 	return &Config{
 		EventResidencyRegion:   region,
 		Port:                   port,
@@ -62,6 +71,8 @@ func Load() (*Config, error) {
 		DocumentVaultURL:       os.Getenv("DOCUMENT_VAULT_URL"),
 		RetentionRegistryURL:   os.Getenv("RETENTION_REGISTRY_URL"),
 		RegistryCallbackSecret: os.Getenv("REGISTRY_CALLBACK_SECRET"),
+
+		RegistryCallbackWorkloads: workloads,
 
 		AuthzMTLSEnabled:         getEnvOrDefault("AUTHZ_MTLS_ENABLED", "false") == "true",
 		AuthzMTLSURL:             getEnvOrDefault("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
@@ -78,4 +89,26 @@ func getEnvOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// ParseWorkloadAllowList parses a comma-separated list of workload ids: tokens are trimmed and de-duplicated (first
+// occurrence wins). An empty or unset value is an empty list (callbacks stay refused); an empty token inside a
+// non-empty value ("a,,b", "a,") is a configuration error, so a typo cannot silently shrink or widen the list.
+func ParseWorkloadAllowList(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, tok := range strings.Split(raw, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return nil, fmt.Errorf("empty workload id in the list")
+		}
+		if !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+		}
+	}
+	return out, nil
 }

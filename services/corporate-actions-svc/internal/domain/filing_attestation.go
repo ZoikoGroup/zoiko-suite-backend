@@ -26,16 +26,18 @@ import (
 // excluded, never narrow it.
 
 var (
-	ErrAttestationNotIndependent = errors.New("the person who prepared or submitted this filing, or acted for them, cannot attest its answer: a different person is required")
-	ErrAttestationNotHuman       = errors.New("an answer to a filing must be attested by an authenticated human subject, not by a workload or registry callback identity")
-	ErrFilingCorrelation         = errors.New("the answer does not correspond to this filing submission")
-	ErrAckReviewRequired         = errors.New("a second-person review of the source artifact is required before the acknowledgement can be recorded")
-	ErrAckReviewMismatch         = errors.New("the acknowledgement does not match the second-person review it cites")
-	ErrShareFilingNotPending     = errors.New("only a submission whose outcome is unknown (PENDING) can be resolved as not received")
-	ErrFilingSourceUnverified    = errors.New("the source artifact could not be verified against the document vault")
-	ErrCallbackNotConfigured     = errors.New("registry callbacks are not configured")
-	ErrCallbackUnsigned          = errors.New("the registry callback is not signed, or its signature does not verify")
-	ErrCallbackCorrelation       = errors.New("the registry callback does not correspond to this filing submission")
+	ErrAttestationNotIndependent      = errors.New("the person who prepared or submitted this filing, or acted for them, cannot attest its answer: a different person is required")
+	ErrAttestationNotHuman            = errors.New("an answer to a filing must be attested by an authenticated human subject, not by a workload or registry callback identity")
+	ErrFilingCorrelation              = errors.New("the answer does not correspond to this filing submission")
+	ErrAckReviewRequired              = errors.New("a second-person review of the source artifact is required before the acknowledgement can be recorded")
+	ErrAckReviewMismatch              = errors.New("the acknowledgement does not match the second-person review it cites")
+	ErrShareFilingNotPending          = errors.New("only a submission whose outcome is unknown (PENDING) can be resolved as not received")
+	ErrFilingSourceUnverified         = errors.New("the source artifact could not be verified against the document vault")
+	ErrCallbackNotConfigured          = errors.New("registry callbacks are not configured")
+	ErrCallbackWorkloadsNotConfigured = errors.New("no registry callback workload is authorised (REGISTRY_CALLBACK_WORKLOADS is empty)")
+	ErrCallbackWorkloadNotAllowed     = errors.New("this workload identity is not authorised to make registry callbacks")
+	ErrCallbackUnsigned               = errors.New("the registry callback is not signed, or its signature does not verify")
+	ErrCallbackCorrelation            = errors.New("the registry callback does not correspond to this filing submission")
 )
 
 const (

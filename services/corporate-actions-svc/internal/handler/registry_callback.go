@@ -29,6 +29,14 @@ func pickTransportEvent(e *domain.TransportEvent) (string, string, interface{}) 
 //
 //   - it needs a valid signature over the body (unsigned or wrongly signed callbacks are refused, and with no secret
 //     configured every callback is refused);
+//   - it must come from a workload identity that is on the REGISTRY_CALLBACK_WORKLOADS allow-list (403
+//     CALLBACK_WORKLOAD_NOT_ALLOWED otherwise; an empty or unset list is 503 CALLBACK_WORKLOADS_NOT_CONFIGURED).
+//     This is an authentication refusal, not containment: a listed workload's in-flight callback is still recorded
+//     while the share-filing certification switch is engaged;
+//   - it must come from a workload identity on the REGISTRY_CALLBACK_WORKLOADS allow-list (403
+//     CALLBACK_WORKLOAD_NOT_ALLOWED otherwise; an empty or unset list is 503 CALLBACK_WORKLOADS_NOT_CONFIGURED).
+//     That is an authentication refusal, not containment: a listed workload's in-flight callback is still recorded
+//     while the share-filing certification switch is engaged;
 //   - it must come from a workload identity: a request that carries a human principal is refused, so a person cannot
 //     use the callback path to produce evidence that looks like it came from the registry;
 //   - it never creates an acknowledgement, acceptance or rejection, and it does not satisfy the second-person review.
@@ -38,7 +46,11 @@ func pickTransportEvent(e *domain.TransportEvent) (string, string, interface{}) 
 //   - the same callback_id again records nothing (200, duplicate).
 func (h *RegisterEvidenceHandler) RegistryCallback(w http.ResponseWriter, r *http.Request) {
 	if len(h.callbackSecret) == 0 {
-		writeError(w, http.StatusServiceUnavailable, domain.ErrCallbackNotConfigured.Error())
+		writeErrorCode(w, http.StatusServiceUnavailable, codeCallbackNotConfigured, domain.ErrCallbackNotConfigured.Error())
+		return
+	}
+	if len(h.callbackWorkloads) == 0 {
+		writeErrorCode(w, http.StatusServiceUnavailable, codeCallbackWorkloadsNotConfigured, domain.ErrCallbackWorkloadsNotConfigured.Error())
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxCallbackBody+1))
@@ -57,6 +69,11 @@ func (h *RegisterEvidenceHandler) RegistryCallback(w http.ResponseWriter, r *htt
 		return
 	case workload == "":
 		writeError(w, http.StatusUnauthorized, "X-Workload-Id is required: the callback must be made by the registry's workload identity")
+		return
+	}
+	if !h.callbackWorkloads[workload] {
+		// An authentication refusal, not containment: decided before and independently of the certification switch.
+		writeErrorCode(w, http.StatusForbidden, codeCallbackWorkloadNotAllowed, domain.ErrCallbackWorkloadNotAllowed.Error())
 		return
 	}
 	var cb domain.RegistryCallback
@@ -97,4 +114,15 @@ func validSignature(secret, body []byte, header string) bool {
 	mac := hmac.New(sha256.New, secret)
 	mac.Write(body)
 	return hmac.Equal(got, mac.Sum(nil))
+}
+
+// Stable machine-readable codes carried in the "code" field of a refused callback.
+const (
+	codeCallbackNotConfigured          = "CALLBACK_NOT_CONFIGURED"
+	codeCallbackWorkloadsNotConfigured = "CALLBACK_WORKLOADS_NOT_CONFIGURED"
+	codeCallbackWorkloadNotAllowed     = "CALLBACK_WORKLOAD_NOT_ALLOWED"
+)
+
+func writeErrorCode(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg, "code": code})
 }

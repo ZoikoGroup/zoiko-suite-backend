@@ -130,7 +130,7 @@ func attestRouter(fa *fakeAttest, az *recordingAuthz, dc DocumentChecker, secret
 	r := chi.NewRouter()
 	shareH := NewShareRegister(base, &fakeShares{})
 	RegisterShareRegisterRoutes(r, shareH)
-	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, fa).WithChecks(dc).WithCallbackSecret(secret))
+	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, fa).WithChecks(dc).WithCallbackSecret(secret).WithCallbackWorkloads([]string{"wl-registry"}))
 	return r
 }
 
