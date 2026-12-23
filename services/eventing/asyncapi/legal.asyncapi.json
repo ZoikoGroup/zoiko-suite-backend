@@ -159,6 +159,26 @@
         }
       }
     },
+    "contract-containment-switch": {
+      "address": "zoikosuite.legal.contract-containment-switch.v1",
+      "messages": {
+        "cancelled": {
+          "$ref": "#/components/messages/contract-containment-switch.cancelled"
+        },
+        "engaged": {
+          "$ref": "#/components/messages/contract-containment-switch.engaged"
+        },
+        "requested": {
+          "$ref": "#/components/messages/contract-containment-switch.requested"
+        },
+        "restored": {
+          "$ref": "#/components/messages/contract-containment-switch.restored"
+        },
+        "reviewed": {
+          "$ref": "#/components/messages/contract-containment-switch.reviewed"
+        }
+      }
+    },
     "contract-deviation": {
       "address": "zoikosuite.legal.contract-deviation.v1",
       "messages": {
@@ -574,6 +594,21 @@
         "applied": {
           "$ref": "#/components/messages/license.applied"
         },
+        "authority-conflict-raised": {
+          "$ref": "#/components/messages/license.authority-conflict-raised"
+        },
+        "authority-conflict-resolved": {
+          "$ref": "#/components/messages/license.authority-conflict-resolved"
+        },
+        "authority-fact-recorded": {
+          "$ref": "#/components/messages/license.authority-fact-recorded"
+        },
+        "change-declined": {
+          "$ref": "#/components/messages/license.change-declined"
+        },
+        "change-requested": {
+          "$ref": "#/components/messages/license.change-requested"
+        },
         "condition-added": {
           "$ref": "#/components/messages/license.condition-added"
         },
@@ -583,8 +618,14 @@
         "condition-waived": {
           "$ref": "#/components/messages/license.condition-waived"
         },
+        "corrected": {
+          "$ref": "#/components/messages/license.corrected"
+        },
         "evidence-linked": {
           "$ref": "#/components/messages/license.evidence-linked"
+        },
+        "evidence-reviewed": {
+          "$ref": "#/components/messages/license.evidence-reviewed"
         },
         "expired": {
           "$ref": "#/components/messages/license.expired"
@@ -592,11 +633,20 @@
         "expiring": {
           "$ref": "#/components/messages/license.expiring"
         },
+        "filing-linked": {
+          "$ref": "#/components/messages/license.filing-linked"
+        },
+        "filing-unlinked": {
+          "$ref": "#/components/messages/license.filing-unlinked"
+        },
         "issued": {
           "$ref": "#/components/messages/license.issued"
         },
         "reinstated": {
           "$ref": "#/components/messages/license.reinstated"
+        },
+        "rejected": {
+          "$ref": "#/components/messages/license.rejected"
         },
         "renewal-applied": {
           "$ref": "#/components/messages/license.renewal-applied"
@@ -621,6 +671,9 @@
         },
         "suspended": {
           "$ref": "#/components/messages/license.suspended"
+        },
+        "varied": {
+          "$ref": "#/components/messages/license.varied"
         },
         "withdrawn": {
           "$ref": "#/components/messages/license.withdrawn"
@@ -838,6 +891,9 @@
         "review-started": {
           "$ref": "#/components/messages/obligation-dispute.review-started"
         },
+        "successor-recorded": {
+          "$ref": "#/components/messages/obligation-dispute.successor-recorded"
+        },
         "withdrawn": {
           "$ref": "#/components/messages/obligation-dispute.withdrawn"
         }
@@ -915,6 +971,26 @@
         },
         "supersession-proposed": {
           "$ref": "#/components/messages/register-evidence.supersession-proposed"
+        }
+      }
+    },
+    "resolution-containment-switch": {
+      "address": "zoikosuite.legal.resolution-containment-switch.v1",
+      "messages": {
+        "cancelled": {
+          "$ref": "#/components/messages/resolution-containment-switch.cancelled"
+        },
+        "engaged": {
+          "$ref": "#/components/messages/resolution-containment-switch.engaged"
+        },
+        "requested": {
+          "$ref": "#/components/messages/resolution-containment-switch.requested"
+        },
+        "restored": {
+          "$ref": "#/components/messages/resolution-containment-switch.restored"
+        },
+        "reviewed": {
+          "$ref": "#/components/messages/resolution-containment-switch.reviewed"
         }
       }
     },
@@ -1393,6 +1469,66 @@
         "summary": "Clause: version-created.",
         "title": "clause version-created",
         "x-zoiko-event-type": "com.zoikosuite.legal.clause.version-created",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-containment-switch.cancelled": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-containment-switch.cancelled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Containment Switch: cancelled.",
+        "title": "contract-containment-switch cancelled",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-containment-switch.cancelled",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-containment-switch.engaged": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-containment-switch.engaged",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Containment Switch: engaged.",
+        "title": "contract-containment-switch engaged",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-containment-switch.engaged",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-containment-switch.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-containment-switch.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Containment Switch: requested.",
+        "title": "contract-containment-switch requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-containment-switch.requested",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-containment-switch.restored": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-containment-switch.restored",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Containment Switch: restored.",
+        "title": "contract-containment-switch restored",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-containment-switch.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-containment-switch.reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-containment-switch.reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Containment Switch: reviewed.",
+        "title": "contract-containment-switch reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-containment-switch.reviewed",
         "x-zoiko-origin": "extension"
       },
       "contract-deviation.cleared": {
@@ -2943,6 +3079,66 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.license.applied",
         "x-zoiko-origin": "extension"
       },
+      "license.authority-conflict-raised": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.license.authority-conflict-raised",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "License: authority-conflict-raised.",
+        "title": "license authority-conflict-raised",
+        "x-zoiko-event-type": "com.zoikosuite.legal.license.authority-conflict-raised",
+        "x-zoiko-origin": "extension"
+      },
+      "license.authority-conflict-resolved": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.license.authority-conflict-resolved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "License: authority-conflict-resolved.",
+        "title": "license authority-conflict-resolved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.license.authority-conflict-resolved",
+        "x-zoiko-origin": "extension"
+      },
+      "license.authority-fact-recorded": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.license.authority-fact-recorded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "License: authority-fact-recorded.",
+        "title": "license authority-fact-recorded",
+        "x-zoiko-event-type": "com.zoikosuite.legal.license.authority-fact-recorded",
+        "x-zoiko-origin": "extension"
+      },
+      "license.change-declined": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.license.change-declined",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "License: change-declined.",
+        "title": "license change-declined",
+        "x-zoiko-event-type": "com.zoikosuite.legal.license.change-declined",
+        "x-zoiko-origin": "extension"
+      },
+      "license.change-requested": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.license.change-requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "License: change-requested.",
+        "title": "license change-requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.license.change-requested",
+        "x-zoiko-origin": "extension"
+      },
       "license.condition-added": {
         "contentType": "application/json",
         "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2979,6 +3175,18 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.license.condition-waived",
         "x-zoiko-origin": "extension"
       },
+      "license.corrected": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.license.corrected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "License: corrected.",
+        "title": "license corrected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.license.corrected",
+        "x-zoiko-origin": "extension"
+      },
       "license.evidence-linked": {
         "contentType": "application/json",
         "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2989,6 +3197,18 @@
         "summary": "License: evidence-linked.",
         "title": "license evidence-linked",
         "x-zoiko-event-type": "com.zoikosuite.legal.license.evidence-linked",
+        "x-zoiko-origin": "extension"
+      },
+      "license.evidence-reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.license.evidence-reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "License: evidence-reviewed.",
+        "title": "license evidence-reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.license.evidence-reviewed",
         "x-zoiko-origin": "extension"
       },
       "license.expired": {
@@ -3015,6 +3235,30 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.license.expiring",
         "x-zoiko-origin": "spec"
       },
+      "license.filing-linked": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.license.filing-linked",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "License: filing-linked.",
+        "title": "license filing-linked",
+        "x-zoiko-event-type": "com.zoikosuite.legal.license.filing-linked",
+        "x-zoiko-origin": "extension"
+      },
+      "license.filing-unlinked": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.license.filing-unlinked",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "License: filing-unlinked.",
+        "title": "license filing-unlinked",
+        "x-zoiko-event-type": "com.zoikosuite.legal.license.filing-unlinked",
+        "x-zoiko-origin": "extension"
+      },
       "license.issued": {
         "contentType": "application/json",
         "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -3037,6 +3281,18 @@
         "summary": "License: reinstated.",
         "title": "license reinstated",
         "x-zoiko-event-type": "com.zoikosuite.legal.license.reinstated",
+        "x-zoiko-origin": "extension"
+      },
+      "license.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.license.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "License: rejected.",
+        "title": "license rejected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.license.rejected",
         "x-zoiko-origin": "extension"
       },
       "license.renewal-applied": {
@@ -3133,6 +3389,18 @@
         "summary": "License: suspended.",
         "title": "license suspended",
         "x-zoiko-event-type": "com.zoikosuite.legal.license.suspended",
+        "x-zoiko-origin": "extension"
+      },
+      "license.varied": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.license.varied",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "License: varied.",
+        "title": "license varied",
+        "x-zoiko-event-type": "com.zoikosuite.legal.license.varied",
         "x-zoiko-origin": "extension"
       },
       "license.withdrawn": {
@@ -3735,6 +4003,18 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.review-started",
         "x-zoiko-origin": "extension"
       },
+      "obligation-dispute.successor-recorded": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-dispute.successor-recorded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Dispute: successor-recorded.",
+        "title": "obligation-dispute successor-recorded",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.successor-recorded",
+        "x-zoiko-origin": "extension"
+      },
       "obligation-dispute.withdrawn": {
         "contentType": "application/json",
         "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -4069,6 +4349,66 @@
         "summary": "Register Evidence: supersession-proposed.",
         "title": "register-evidence supersession-proposed",
         "x-zoiko-event-type": "com.zoikosuite.legal.register-evidence.supersession-proposed",
+        "x-zoiko-origin": "extension"
+      },
+      "resolution-containment-switch.cancelled": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.resolution-containment-switch.cancelled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Resolution Containment Switch: cancelled.",
+        "title": "resolution-containment-switch cancelled",
+        "x-zoiko-event-type": "com.zoikosuite.legal.resolution-containment-switch.cancelled",
+        "x-zoiko-origin": "extension"
+      },
+      "resolution-containment-switch.engaged": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.resolution-containment-switch.engaged",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Resolution Containment Switch: engaged.",
+        "title": "resolution-containment-switch engaged",
+        "x-zoiko-event-type": "com.zoikosuite.legal.resolution-containment-switch.engaged",
+        "x-zoiko-origin": "extension"
+      },
+      "resolution-containment-switch.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.resolution-containment-switch.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Resolution Containment Switch: requested.",
+        "title": "resolution-containment-switch requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.resolution-containment-switch.requested",
+        "x-zoiko-origin": "extension"
+      },
+      "resolution-containment-switch.restored": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.resolution-containment-switch.restored",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Resolution Containment Switch: restored.",
+        "title": "resolution-containment-switch restored",
+        "x-zoiko-event-type": "com.zoikosuite.legal.resolution-containment-switch.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "resolution-containment-switch.reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.resolution-containment-switch.reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Resolution Containment Switch: reviewed.",
+        "title": "resolution-containment-switch reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.resolution-containment-switch.reviewed",
         "x-zoiko-origin": "extension"
       },
       "share-class.created": {
@@ -4838,6 +5178,31 @@
       ],
       "summary": "Publish contract facts after the authoritative commit (transactional outbox)."
     },
+    "publish.contract-containment-switch": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/contract-containment-switch"
+      },
+      "description": "Producer(s): Contract Lifecycle Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/contract-containment-switch/messages/cancelled"
+        },
+        {
+          "$ref": "#/channels/contract-containment-switch/messages/engaged"
+        },
+        {
+          "$ref": "#/channels/contract-containment-switch/messages/requested"
+        },
+        {
+          "$ref": "#/channels/contract-containment-switch/messages/restored"
+        },
+        {
+          "$ref": "#/channels/contract-containment-switch/messages/reviewed"
+        }
+      ],
+      "summary": "Publish contract-containment-switch facts after the authoritative commit (transactional outbox)."
+    },
     "publish.contract-deviation": {
       "action": "send",
       "channel": {
@@ -5343,6 +5708,21 @@
           "$ref": "#/channels/license/messages/applied"
         },
         {
+          "$ref": "#/channels/license/messages/authority-conflict-raised"
+        },
+        {
+          "$ref": "#/channels/license/messages/authority-conflict-resolved"
+        },
+        {
+          "$ref": "#/channels/license/messages/authority-fact-recorded"
+        },
+        {
+          "$ref": "#/channels/license/messages/change-declined"
+        },
+        {
+          "$ref": "#/channels/license/messages/change-requested"
+        },
+        {
           "$ref": "#/channels/license/messages/condition-added"
         },
         {
@@ -5352,7 +5732,13 @@
           "$ref": "#/channels/license/messages/condition-waived"
         },
         {
+          "$ref": "#/channels/license/messages/corrected"
+        },
+        {
           "$ref": "#/channels/license/messages/evidence-linked"
+        },
+        {
+          "$ref": "#/channels/license/messages/evidence-reviewed"
         },
         {
           "$ref": "#/channels/license/messages/expired"
@@ -5361,10 +5747,19 @@
           "$ref": "#/channels/license/messages/expiring"
         },
         {
+          "$ref": "#/channels/license/messages/filing-linked"
+        },
+        {
+          "$ref": "#/channels/license/messages/filing-unlinked"
+        },
+        {
           "$ref": "#/channels/license/messages/issued"
         },
         {
           "$ref": "#/channels/license/messages/reinstated"
+        },
+        {
+          "$ref": "#/channels/license/messages/rejected"
         },
         {
           "$ref": "#/channels/license/messages/renewal-applied"
@@ -5389,6 +5784,9 @@
         },
         {
           "$ref": "#/channels/license/messages/suspended"
+        },
+        {
+          "$ref": "#/channels/license/messages/varied"
         },
         {
           "$ref": "#/channels/license/messages/withdrawn"
@@ -5637,6 +6035,9 @@
           "$ref": "#/channels/obligation-dispute/messages/review-started"
         },
         {
+          "$ref": "#/channels/obligation-dispute/messages/successor-recorded"
+        },
+        {
           "$ref": "#/channels/obligation-dispute/messages/withdrawn"
         }
       ],
@@ -5746,6 +6147,31 @@
         }
       ],
       "summary": "Publish register-evidence facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.resolution-containment-switch": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/resolution-containment-switch"
+      },
+      "description": "Producer(s): Board Resolutions Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/resolution-containment-switch/messages/cancelled"
+        },
+        {
+          "$ref": "#/channels/resolution-containment-switch/messages/engaged"
+        },
+        {
+          "$ref": "#/channels/resolution-containment-switch/messages/requested"
+        },
+        {
+          "$ref": "#/channels/resolution-containment-switch/messages/restored"
+        },
+        {
+          "$ref": "#/channels/resolution-containment-switch/messages/reviewed"
+        }
+      ],
+      "summary": "Publish resolution-containment-switch facts after the authoritative commit (transactional outbox)."
     },
     "publish.share-class": {
       "action": "send",
