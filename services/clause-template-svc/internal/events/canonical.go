@@ -31,6 +31,11 @@ var canonicalType = map[string]string{
 	"template.archived":                 "com.zoikosuite.legal.template.archived",
 	"deviation_rule.created":            "com.zoikosuite.legal.deviation-rule.created",
 	"deviation_rule.changed":            "com.zoikosuite.legal.deviation-rule.decided",
+
+	// Round 2 Q16 governed redrive of quarantined outbox events.
+	"outbox.redrive_requested": "com.zoikosuite.legal.clause-outbox-redrive.requested",
+	"outbox.redrive_executed":  "com.zoikosuite.legal.clause-outbox-redrive.executed",
+	"outbox.redrive_rejected":  "com.zoikosuite.legal.clause-outbox-redrive.rejected",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.

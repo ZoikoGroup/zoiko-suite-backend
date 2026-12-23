@@ -42,6 +42,7 @@ func TestOpenAPI_MatchesTheRouter(t *testing.T) {
 	r.Get("/readyz", func(http.ResponseWriter, *http.Request) {})
 	RegisterRoutes(r, h)
 	RegisterLibraryExtRoutes(r, h)
+	RegisterOutboxRedriveRoutes(r, NewOutboxRedriveHandler(nil, nil, nil, DefaultRedriveConfig()))
 	routes := map[string]bool{}
 	if err := chi.Walk(r, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 		routes[method+" "+strings.TrimSuffix(route, "/")] = true
