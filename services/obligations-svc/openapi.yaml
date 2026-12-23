@@ -33,6 +33,7 @@ tags:
   - name: clocks
   - name: register-feed
   - name: licences
+  - name: outbox-admin
   - name: probes
 paths:
   /v1/obligations:
@@ -1318,6 +1319,184 @@ paths:
         '404': {$ref: '#/components/responses/Problem'}
         '412': {$ref: '#/components/responses/Problem'}
         '428': {$ref: '#/components/responses/Problem'}
+  # ---------------------------------------------------------------- outbox admin
+  /v1/admin/outbox/parked:
+    get:
+      tags: [outbox-admin]
+      operationId: listParkedOutboxEvents
+      summary: Parked outbox events of a legal entity, oldest first
+      description: 'The relay parks an event (status FAILED, failed_at set) only after OutboxMaxAttempts consecutive failed publishes. The legal entity of an event is the legal_entity_id of its envelope.'
+      x-required-action: OUTBOX_PARKED_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: event_type, in: query, required: false, schema: {type: string}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 500}}
+        - {name: offset, in: query, required: false, schema: {type: integer, minimum: 0}}
+      responses:
+        '200':
+          description: Parked events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  parked: {type: array, items: {$ref: '#/components/schemas/ParkedOutboxEvent'}}
+                  count: {type: integer}
+        '400': {description: legal_entity_id missing}
+        '401': {description: No X-Principal-Id}
+        '403': {description: Not authorized for the legal entity}
+        '503': {description: authorization-svc unavailable (fails closed)}
+  /v1/admin/outbox/{outbox_event_id}/requeue:
+    parameters:
+      - {name: outbox_event_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      tags: [outbox-admin]
+      operationId: requeueOutboxEvent
+      summary: Redrive ONE parked (FAILED) event (one authorized actor)
+      description: Authorized against the event's own legal entity. Only a parked (FAILED), unpublished event can be requeued; the event id, aggregate and payload are untouched and no business command is re-run. Recorded append-only with its reason.
+      x-required-action: OUTBOX_EVENT_REQUEUE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RequeueOutboxEvent'}
+      responses:
+        '200':
+          description: The recorded requeue
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRequeue'}
+        '400': {description: reason missing}
+        '401': {description: No X-Principal-Id}
+        '403': {description: Not authorized for the event's legal entity}
+        '404': {description: No such event (or another tenant's)}
+        '409': {description: 'The event is not parked (FAILED): it is already published or the relay is still retrying it'}
+        '422': {description: 'The event names no legal entity, so it cannot be authorized'}
+        '503': {description: authorization-svc unavailable (fails closed)}
+  /v1/admin/outbox/redrives:
+    post:
+      tags: [outbox-admin]
+      operationId: requestOutboxRedrive
+      summary: Request a scoped redrive of parked (FAILED) events
+      description: Scope is a legal entity plus an optional event type, event id list and minimum age. The request freezes the eligible event ids. At most the direct limit (default 25 rows) executes at once for this one actor (200). More rows is a BULK redrive, recorded and waiting for a DIFFERENT actor to approve it before expires_at (202). Original event ids and payloads are preserved and no business command is re-run.
+      x-required-action: OUTBOX_REDRIVE_REQUEST
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/OutboxRedriveRequest'}
+      responses:
+        '200':
+          description: Executed (within the direct limit)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRedrive'}
+        '202':
+          description: Bulk, waiting for a second actor's approval
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRedrive'}
+        '400': {description: 'legal_entity_id or reason missing, or a malformed scope'}
+        '401': {description: No X-Principal-Id}
+        '403': {description: Not authorized for the legal entity}
+        '409': {description: Nothing in the scope is parked (FAILED) and unpublished}
+        '422': {description: The scope names more events than one redrive may hold}
+        '503': {description: authorization-svc unavailable (fails closed)}
+    get:
+      tags: [outbox-admin]
+      operationId: listOutboxRedrives
+      summary: Redrive requests of a legal entity, newest first
+      x-required-action: OUTBOX_REDRIVE_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: status, in: query, required: false, schema: {type: string, enum: [PENDING_APPROVAL, EXECUTED, REJECTED, EXPIRED]}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 200}}
+        - {name: offset, in: query, required: false, schema: {type: integer, minimum: 0}}
+      responses:
+        '200':
+          description: Redrives
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  redrives: {type: array, items: {$ref: '#/components/schemas/OutboxRedrive'}}
+                  count: {type: integer}
+        '400': {description: legal_entity_id missing}
+        '401': {description: No X-Principal-Id}
+        '403': {description: Not authorized for the legal entity}
+        '503': {description: authorization-svc unavailable (fails closed)}
+  /v1/admin/outbox/redrives/{redrive_id}:
+    parameters:
+      - {name: redrive_id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      tags: [outbox-admin]
+      operationId: getOutboxRedrive
+      summary: One redrive request and its outcome
+      x-required-action: OUTBOX_REDRIVE_READ
+      responses:
+        '200':
+          description: The redrive
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRedrive'}
+        '401': {description: No X-Principal-Id}
+        '403': {description: Not authorized for the redrive's legal entity}
+        '404': {description: No such redrive (or another tenant's)}
+        '503': {description: authorization-svc unavailable (fails closed)}
+  /v1/admin/outbox/redrives/{redrive_id}/approve:
+    parameters:
+      - {name: redrive_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      tags: [outbox-admin]
+      operationId: approveOutboxRedrive
+      summary: Approve, and so execute, a bulk redrive (maker-checker)
+      description: The approver must differ from the requester (403, also enforced by a database trigger) and the request must not have expired (410). Eligibility is re-checked under row locks at execution; rows the relay has since published are skipped and counted.
+      x-required-action: OUTBOX_REDRIVE_APPROVE
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/OutboxRedriveDecision'}
+      responses:
+        '200':
+          description: The executed redrive
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRedrive'}
+        '401': {description: No X-Principal-Id}
+        '403': {description: 'Not authorized, or the approver is the requester'}
+        '404': {description: No such redrive (or another tenant's)}
+        '409': {description: 'Already decided, or not a bulk redrive'}
+        '410': {description: The request expired}
+        '503': {description: authorization-svc unavailable (fails closed)}
+  /v1/admin/outbox/redrives/{redrive_id}/reject:
+    parameters:
+      - {name: redrive_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      tags: [outbox-admin]
+      operationId: rejectOutboxRedrive
+      summary: Reject a bulk redrive request
+      x-required-action: OUTBOX_REDRIVE_APPROVE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/OutboxRedriveDecision'}
+      responses:
+        '200':
+          description: The rejected redrive
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OutboxRedrive'}
+        '400': {description: note missing}
+        '401': {description: No X-Principal-Id}
+        '403': {description: 'Not authorized, or the decider is the requester'}
+        '404': {description: No such redrive (or another tenant's)}
+        '409': {description: 'Already decided, or not a bulk redrive'}
+        '410': {description: The request expired}
+        '503': {description: authorization-svc unavailable (fails closed)}
+
   /healthz:
     get:
       tags: [probes]
@@ -2021,3 +2200,76 @@ components:
         correlation_id: {type: string}
         created_by: {type: string}
         created_at: {type: string, format: date-time}
+
+    RequeueOutboxEvent:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+        evidence_ref: {type: string}
+    ParkedOutboxEvent:
+      type: object
+      properties:
+        outbox_event_id: {type: string, format: uuid}
+        destination: {type: string, enum: [KAFKA, WORKFLOW_CASE]}
+        event_type: {type: string}
+        legal_entity_id: {type: string}
+        attempts: {type: integer}
+        last_error: {type: [string, 'null']}
+        created_at: {type: string, format: date-time}
+        failed_at: {type: [string, 'null'], format: date-time, description: When the relay parked the event; never an invented time}
+        age_seconds: {type: integer, format: int64}
+        requeues: {type: integer}
+    OutboxRequeue:
+      type: object
+      properties:
+        requeue_id: {type: string, format: uuid}
+        redrive_id: {type: [string, 'null'], format: uuid}
+        outbox_event_id: {type: string, format: uuid, description: 'The ORIGINAL outbox id, unchanged'}
+        legal_entity_id: {type: string}
+        event_type: {type: string}
+        attempts_before: {type: integer}
+        last_error: {type: [string, 'null']}
+        failed_at: {type: [string, 'null'], format: date-time}
+        destination: {type: string}
+        reason: {type: string}
+        evidence_ref: {type: [string, 'null']}
+        requested_by: {type: string}
+        approved_by: {type: [string, 'null']}
+        requested_at: {type: string, format: date-time}
+    OutboxRedriveRequest:
+      type: object
+      required: [legal_entity_id, reason]
+      properties:
+        legal_entity_id: {type: string}
+        event_type: {type: string}
+        event_ids: {type: array, items: {type: string, format: uuid}}
+        older_than_seconds: {type: integer, format: int64, minimum: 0}
+        reason: {type: string}
+        evidence_ref: {type: string}
+    OutboxRedriveDecision:
+      type: object
+      properties:
+        note: {type: string, description: Required to reject}
+    OutboxRedrive:
+      type: object
+      properties:
+        redrive_id: {type: string, format: uuid}
+        legal_entity_id: {type: string}
+        mode: {type: string, enum: [DIRECT, BULK]}
+        status: {type: string, enum: [PENDING_APPROVAL, EXECUTED, REJECTED, EXPIRED]}
+        scope: {type: object}
+        event_ids: {type: array, items: {type: string, format: uuid}, description: 'The frozen list of original event ids the request names'}
+        requested_count: {type: integer}
+        direct_limit: {type: integer}
+        reason: {type: string}
+        evidence_ref: {type: [string, 'null']}
+        requested_by: {type: string}
+        requested_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+        decided_by: {type: [string, 'null']}
+        decided_at: {type: [string, 'null'], format: date-time}
+        decision_note: {type: [string, 'null']}
+        requeued_count: {type: [integer, 'null']}
+        skipped_count: {type: [integer, 'null']}
+        ineligible_event_ids: {type: array, items: {type: string, format: uuid}}

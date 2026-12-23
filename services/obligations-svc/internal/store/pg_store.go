@@ -1491,20 +1491,9 @@ func (s *PgStore) GetOutboxStats(ctx context.Context) (OutboxStats, error) {
 	return st, err
 }
 
-// RequeueFailedOutbox puts parked events back on the relay, after the
-// incident that parked them is resolved. Returns how many were requeued.
-func (s *PgStore) RequeueFailedOutbox(ctx context.Context) (int64, error) {
-	var n int64
-	err := s.withOutboxRelayTx(ctx, func(tx pgx.Tx) error {
-		tag, uErr := tx.Exec(ctx, `UPDATE event_outbox SET status = 'PENDING', attempts = 0, failed_at = NULL, next_attempt_at = NOW() WHERE status = 'FAILED';`)
-		if uErr != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, uErr)
-		}
-		n = tag.RowsAffected()
-		return nil
-	})
-	return n, err
-}
+// Parked (FAILED) rows are put back only by the governed redrive (outbox_redrive.go, migration 000024): authorized per
+// legal entity, scoped, maker-checker for bulk, audited. The former unconditional requeue of every FAILED row of every
+// tenant was removed: nothing called it and it bypassed all of that.
 
 // MarkOutboxEventPublished marks an outbox event as successfully published.
 func (s *PgStore) MarkOutboxEventPublished(ctx context.Context, outboxID string) error {

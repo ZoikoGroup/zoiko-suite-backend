@@ -301,6 +301,14 @@ func main() {
 	handler.RegisterRoutes(r, h)
 	handler.RegisterApplicabilityRoutes(r, h)
 
+	// Governed redrive of parked (FAILED) event_outbox rows (Q16): list, single requeue, scoped redrive, maker-checker for
+	// bulk. The service's ungoverned "requeue every FAILED row" was removed; this is the only way back to the relay.
+	redriveCfg, err := handler.RedriveConfigFromEnv()
+	if err != nil {
+		log.Fatal("invalid outbox redrive configuration", zap.Error(err))
+	}
+	handler.RegisterOutboxRedriveRoutes(r, handler.NewOutboxRedriveHandler(authzClient, pgStore, log, redriveCfg))
+
 	// LEG-12 register feed: permit, IP and officer events reach the calendar only through a configured rule and a
 	// jurisdiction rule jurisdiction-rules-svc certifies; otherwise they leave a visible gap (migration 000019).
 	feedIntake := feed.New(pgStore, h.NewFeedEvaluator(cfg.ServicePrincipal), cfg.ServicePrincipal, log)
