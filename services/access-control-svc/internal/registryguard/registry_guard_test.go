@@ -1,0 +1,325 @@
+// Package registryguard holds repo-level guard tests over the authorization registry (Round-2 directive Q3/Q4).
+//
+// They need no database and no cross-module import: they parse the access-control migrations for the registered action
+// names and role-template grants, and the Legal services' handler sources and OpenAPI files for the action names those
+// services enforce. They fail when a Legal handler enforces a name the registry does not know (so no bundle can grant
+// it and the route refuses everyone), when one of the 11 unverified candidate names from the notes appears as an
+// identifier anywhere, when a template grants a wildcard, and when an audit permission (Q4) is granted anywhere but its
+// own deny-by-default template.
+//
+// Limits, stated plainly: the scanner sees string-literal action names bound to identifiers containing "action" and
+// literals passed straight to CheckAllowed/authorize calls, plus x-required-action in OpenAPI. A name built at runtime
+// would not be seen. Migrations are parsed as text, not executed.
+package registryguard
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// legalServices are the services whose handlers enforce Legal-domain actions (plus evidence-manifest-svc for Q4 and
+// jurisdiction-rules-svc, which owns the rule packs Legal certifies against).
+var legalServices = []string{
+	"obligation-tracking-svc", "obligations-svc", "corporate-actions-svc", "contract-lifecycle-svc",
+	"board-resolutions-svc", "filing-tracker-svc", "jurisdiction-rules-svc", "evidence-manifest-svc",
+}
+
+// candidateNames are the 11 strings from the notes that the directive says are NOT established code identifiers.
+var candidateNames = []string{
+	"OBLIGATION_DISPUTE_DEADLINE_OVERRIDE", "OBLIGATION_DISPUTE_RECONCILE", "REGISTER_EVIDENCE_SUPERSEDE_APPROVE",
+	"REGISTER_EVIDENCE_RESTRICT", "SHARE_FILING_REVIEW", "SHARE_FILING_RESOLVE", "SHARE_FILING_CALLBACK_RECORD",
+	"LICENCE_DEADLINE_EVALUATE", "LICENCE_DEADLINE_PREVIEW", "CONTRACT_JURISDICTION_CERTIFY", "CONTRACT_IMPORT",
+}
+
+// notAuthorizationActions are uppercase tokens the scanner matches that are not authorization checks.
+var notAuthorizationActions = map[string]string{
+	"JURISDICTION_PAYMENT_TERM_SUPERSEDE": "decision-ledger action label written by jurisdiction-rules-svc (decision_ledger.go), not passed to the authorization service",
+}
+
+var (
+	rowRe      = regexp.MustCompile(`(?m)^\s*\('([A-Za-z0-9_.]+)'\s*,\s*'([A-Z]+)'`)
+	tplRe      = regexp.MustCompile(`(?s)\(\s*'([A-Z0-9_]+)'\s*,\s*(\d+)\s*,\s*ARRAY\[([^\]]*)\]`)
+	arrayRe    = regexp.MustCompile(`(?s)ARRAY\[([^\]]*)\]`)
+	quotedRe   = regexp.MustCompile(`'([^']*)'`)
+	actionName = `[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+`
+	constRe    = regexp.MustCompile(`(?m)^\s*(?:const\s+|var\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:[A-Za-z.\[\]]+\s*)?=\s*"(` + actionName + `)"`)
+	callRe     = regexp.MustCompile(`(?:CheckAllowed|[aA]uthorize\w*)\([^)\n]*"(` + actionName + `)"`)
+	openapiRe  = regexp.MustCompile(`(?m)x-required-action:\s*(` + actionName + `)\b`)
+)
+
+func servicesDir(t *testing.T) string {
+	t.Helper()
+	d, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(d, "access-control-svc", "deployments", "migrations")); err != nil {
+		t.Fatalf("services directory not found at %s: %v", d, err)
+	}
+	return d
+}
+
+type migration struct{ name, text string }
+
+func upMigrations(t *testing.T) []migration {
+	t.Helper()
+	dir := filepath.Join(servicesDir(t), "access-control-svc", "deployments", "migrations")
+	files, err := filepath.Glob(filepath.Join(dir, "*.up.sql"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no migrations in %s: %v", dir, err)
+	}
+	sort.Strings(files)
+	var out []migration
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, migration{filepath.Base(f), string(b)})
+	}
+	return out
+}
+
+func registered(ms []migration) map[string]string {
+	reg := map[string]string{}
+	for _, m := range ms {
+		for _, r := range rowRe.FindAllStringSubmatch(m.text, -1) {
+			if _, ok := reg[r[1]]; !ok {
+				reg[r[1]] = m.name
+			}
+		}
+	}
+	return reg
+}
+
+type grant struct{ template, migration string }
+
+// grants maps an action to every role-template version that lists it.
+func grants(ms []migration) map[string][]grant {
+	out := map[string][]grant{}
+	for _, m := range ms {
+		for _, r := range tplRe.FindAllStringSubmatch(m.text, -1) {
+			if _, err := strconv.Atoi(r[2]); err != nil {
+				continue
+			}
+			for _, q := range quotedRe.FindAllStringSubmatch(r[3], -1) {
+				out[q[1]] = append(out[q[1]], grant{r[1], m.name})
+			}
+		}
+	}
+	return out
+}
+
+// enforced returns action name -> where it was found.
+func enforced(t *testing.T) map[string]string {
+	t.Helper()
+	root := servicesDir(t)
+	out := map[string]string{}
+	add := func(name, where string) {
+		if _, skip := notAuthorizationActions[name]; skip {
+			return
+		}
+		if _, ok := out[name]; !ok {
+			out[name] = where
+		}
+	}
+	for _, svc := range legalServices {
+		for _, sub := range []string{"handler", "authz"} {
+			dir := filepath.Join(root, svc, "internal", sub)
+			_ = filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+				if err != nil || info.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+					return nil
+				}
+				b, rerr := os.ReadFile(p)
+				if rerr != nil {
+					t.Fatal(rerr)
+				}
+				rel := svc + "/internal/" + sub + "/" + filepath.Base(p)
+				for _, m := range constRe.FindAllStringSubmatch(string(b), -1) {
+					id := strings.ToLower(m[1])
+					if (strings.Contains(id, "action") && !strings.Contains(id, "actiontype") && !strings.Contains(id, "actionstatus")) || svc == "evidence-manifest-svc" {
+						add(m[2], rel)
+					}
+				}
+				for _, m := range callRe.FindAllStringSubmatch(string(b), -1) {
+					add(m[1], rel)
+				}
+				return nil
+			})
+		}
+		if b, err := os.ReadFile(filepath.Join(root, svc, "openapi.yaml")); err == nil {
+			for _, m := range openapiRe.FindAllStringSubmatch(string(b), -1) {
+				add(m[1], svc+"/openapi.yaml")
+			}
+		}
+	}
+	return out
+}
+
+func TestEveryActionEnforcedByALegalServiceIsRegistered(t *testing.T) {
+	ms := upMigrations(t)
+	reg := registered(ms)
+	enf := enforced(t)
+	if len(reg) < 1000 {
+		t.Fatalf("scanner sanity: only %d registered actions parsed from migrations", len(reg))
+	}
+	if len(enf) < 100 {
+		t.Fatalf("scanner sanity: only %d enforced actions found in the Legal services", len(enf))
+	}
+	for _, must := range []string{"OBLIGATION_DISPUTE_RESOLVE", "REGISTER_EVIDENCE_RECORD", "SHARE_FILING_ACKNOWLEDGE", "CONTRACT_REVIEW_DECIDE", "OBLIGATION_CLOCK_CREATE", "SAMPLE_EXECUTE"} {
+		if _, ok := enf[must]; !ok {
+			t.Errorf("scanner sanity: %s is enforced in code but was not found by the scanner", must)
+		}
+	}
+	var missing []string
+	for name, where := range enf {
+		if _, ok := reg[name]; !ok {
+			missing = append(missing, name+" (enforced at "+where+")")
+		}
+	}
+	sort.Strings(missing)
+	if len(missing) > 0 {
+		t.Fatalf("%d action(s) enforced by Legal services are not registered in access-control permission_definitions, "+
+			"so no bundle can grant them and the route refuses everyone:\n  %s", len(missing), strings.Join(missing, "\n  "))
+	}
+}
+
+// The 11 candidate names are proposals, not identifiers. They must not be registered, aliased, granted or enforced until
+// an approved compatibility migration says otherwise; that migration must update this test in the same change.
+func TestUnverifiedCandidateNamesAreNotRegisteredGrantedOrEnforced(t *testing.T) {
+	ms := upMigrations(t)
+	reg := registered(ms)
+	gr := grants(ms)
+	enf := enforced(t)
+	for _, n := range candidateNames {
+		if where, ok := reg[n]; ok {
+			t.Errorf("%s is registered (first in %s): candidate names must not be registered as inert aliases", n, where)
+		}
+		if g := gr[n]; len(g) > 0 {
+			t.Errorf("%s is granted by template %v", n, g)
+		}
+		if where, ok := enf[n]; ok {
+			t.Errorf("%s is enforced at %s without being registered or verified", n, where)
+		}
+		for _, m := range ms {
+			if strings.Contains(m.text, "'"+n+"'") {
+				t.Errorf("%s appears in migration %s", n, m.name)
+			}
+		}
+	}
+}
+
+func TestNoTemplateGrantsAWildcard(t *testing.T) {
+	ms := upMigrations(t)
+	for _, m := range ms {
+		for _, a := range arrayRe.FindAllStringSubmatch(m.text, -1) {
+			for _, q := range quotedRe.FindAllStringSubmatch(a[1], -1) {
+				v := q[1]
+				if strings.ContainsAny(v, "*%") || strings.HasSuffix(v, "_ALL") || strings.HasSuffix(v, ".*") || v == "ALL" {
+					t.Errorf("migration %s: array holds wildcard-like grant %q", m.name, v)
+				}
+			}
+		}
+		for _, r := range rowRe.FindAllStringSubmatch(m.text, -1) {
+			if strings.ContainsAny(r[1], "*%") {
+				t.Errorf("migration %s registers wildcard-like action %q", m.name, r[1])
+			}
+		}
+	}
+}
+
+// The 21 voting, binding, execution and IP policy actions of migration 000085: each is granted only by the templates that
+// migration created, and no template holds both sides of a maker-checker pair.
+func TestMigration000085TwentyOneActionsAreGrantedOnlyToTheirOwnTemplates(t *testing.T) {
+	ms := upMigrations(t)
+	var m85 *migration
+	for i := range ms {
+		if strings.HasPrefix(ms[i].name, "000085_") {
+			m85 = &ms[i]
+		}
+	}
+	if m85 == nil {
+		t.Fatal("migration 000085 not found")
+	}
+	// Only the permission_definitions INSERT, not the template rows below it.
+	head := m85.text[:strings.Index(m85.text, "INSERT INTO role_templates")]
+	var actions []string
+	for _, r := range rowRe.FindAllStringSubmatch(head, -1) {
+		actions = append(actions, r[1])
+	}
+	if len(actions) != 21 {
+		t.Fatalf("migration 000085 registers %d actions, the directive reviews 21: %v", len(actions), actions)
+	}
+	ownTemplates := map[string]bool{}
+	for _, r := range tplRe.FindAllStringSubmatch(m85.text, -1) {
+		ownTemplates[r[1]] = true
+	}
+	gr := grants(ms)
+	for _, a := range actions {
+		if len(gr[a]) == 0 {
+			t.Errorf("%s is registered but no template grants it", a)
+		}
+		for _, g := range gr[a] {
+			if !ownTemplates[g.template] {
+				t.Errorf("%s is granted by template %s (migration %s), which is not one of migration 000085's own templates", a, g.template, g.migration)
+			}
+		}
+	}
+	// Maker-checker pairs: the two sides never sit in one template version.
+	pairs := [][2]string{
+		{"VOTING_POLICY_CREATE", "VOTING_POLICY_APPROVE"}, {"IDENTITY_BINDING_RECORD", "IDENTITY_BINDING_VERIFY"},
+		{"RESOLUTION_PROXY_RECORD", "RESOLUTION_PROXY_VERIFY"}, {"RESOLUTION_EXTERNAL_ADOPTION_RECORD", "RESOLUTION_EXTERNAL_ADOPTION_VERIFY"},
+		{"CONTRACT_EXECUTION_POLICY_AUTHOR", "CONTRACT_EXECUTION_POLICY_APPROVE"}, {"CONTRACT_EXECUTION_EVIDENCE_SUBMIT", "CONTRACT_EXECUTION_EVIDENCE_REVIEW"},
+		{"IP_REVIEW_POLICY_AUTHOR", "IP_REVIEW_POLICY_APPROVE"},
+	}
+	for _, p := range pairs {
+		together := map[string]bool{}
+		for _, g := range gr[p[0]] {
+			together[g.template] = true
+		}
+		for _, g := range gr[p[1]] {
+			if together[g.template] {
+				t.Errorf("template %s holds both %s and %s", g.template, p[0], p[1])
+			}
+		}
+	}
+}
+
+// Q4: AUDIT_POPULATION_WRITE/READ, SAMPLE_DESIGN_WRITE/READ and SAMPLE_EXECUTE stay deny-by-default: registered, granted
+// only by the three audit templates of migration 000084, never to an existing role, and execution is kept apart from design.
+func TestQ4AuditPermissionsRemainDenyByDefault(t *testing.T) {
+	ms := upMigrations(t)
+	reg := registered(ms)
+	gr := grants(ms)
+	audit := []string{"AUDIT_POPULATION_WRITE", "AUDIT_POPULATION_READ", "SAMPLE_DESIGN_WRITE", "SAMPLE_DESIGN_READ", "SAMPLE_EXECUTE"}
+	allowedTemplates := map[string]bool{"AUDIT_POPULATION_DESIGNER": true, "AUDIT_SAMPLE_DESIGNER": true, "AUDIT_SAMPLE_EXECUTOR": true}
+	for _, a := range audit {
+		if from := reg[a]; !strings.HasPrefix(from, "000084_") {
+			t.Errorf("%s registered by %q, want migration 000084", a, from)
+		}
+		for _, g := range gr[a] {
+			if !allowedTemplates[g.template] || !strings.HasPrefix(g.migration, "000084_") {
+				t.Errorf("%s is granted by template %s in %s: audit permissions are deny-by-default", a, g.template, g.migration)
+			}
+		}
+		for _, m := range ms {
+			if !strings.HasPrefix(m.name, "000084_") && strings.Contains(m.text, "'"+a+"'") {
+				t.Errorf("%s is mentioned by migration %s", a, m.name)
+			}
+		}
+	}
+	for _, g := range gr["SAMPLE_EXECUTE"] {
+		for _, d := range []string{"SAMPLE_DESIGN_WRITE", "AUDIT_POPULATION_WRITE"} {
+			for _, h := range gr[d] {
+				if h.template == g.template {
+					t.Errorf("template %s holds both SAMPLE_EXECUTE and %s", g.template, d)
+				}
+			}
+		}
+	}
+}
