@@ -87,10 +87,19 @@ type Store interface {
 
 type PgStore struct {
 	pool *pgxpool.Pool
+	// verifier fetches the vault object behind evidence and recomputes its digest. Nil means NOT_CONNECTED: evidence
+	// can then never be marked VERIFIED (ZS-LEG-DEC-055 S8).
+	verifier domain.ObjectVerifier
 }
 
 func NewPgStore(pool *pgxpool.Pool) *PgStore {
 	return &PgStore{pool: pool}
+}
+
+// WithObjectVerifier wires the vault object verifier. Only a real vault client belongs here.
+func (s *PgStore) WithObjectVerifier(v domain.ObjectVerifier) *PgStore {
+	s.verifier = v
+	return s
 }
 
 func (s *PgStore) setRLS(ctx context.Context, tx pgx.Tx) error {

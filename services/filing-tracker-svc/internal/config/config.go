@@ -23,9 +23,21 @@ type Config struct {
 	// separated). Empty accepts any type: which returns an authority expects
 	// is country configuration, not code.
 	FilingTypes []string
+	// Tier is the explicit, allow-listed kind of environment (ENVIRONMENT / ENV / APP_ENV); see ResolveTier.
+	Tier Tier
+	// Relay tunes the outbox relay (OUTBOX_RELAY_*).
+	Relay RelaySettings
 }
 
 func Load() (*Config, error) {
+	tier, err := ResolveTier(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	relay, err := RelaySettingsFromEnv(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
 	region := os.Getenv("EVENT_RESIDENCY_REGION")
 	if region == "" {
 		return nil, fmt.Errorf("EVENT_RESIDENCY_REGION is required")
@@ -50,6 +62,8 @@ func Load() (*Config, error) {
 		MTLSManagementServiceURL: getEnvOrDefault("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
 		JurisdictionRulesURL:     getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
 		FilingTypes:              splitList(os.Getenv("FILING_TYPES")),
+		Tier:                     tier,
+		Relay:                    relay,
 	}, nil
 }
 

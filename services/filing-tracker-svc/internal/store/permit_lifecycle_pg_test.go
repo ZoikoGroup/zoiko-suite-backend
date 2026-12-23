@@ -394,8 +394,21 @@ func TestQ1_UnverifiedEvidenceDoesNotEstablishValidity(t *testing.T) {
 	if _, err := s.VerifyPermitEvidence(ctx, p.PermitID, nd.EvidenceID, v, checker); !errors.Is(err, domain.ErrPermitEvidenceNoDigest) {
 		t.Fatalf("verifying digest-less evidence: %v", err)
 	}
-	if _, err := s.VerifyPermitEvidence(ctx, p.PermitID, ev[0].EvidenceID, v, checker); err != nil {
+	// no vault is connected: VERIFIED is impossible and nothing is recorded (S8)
+	var ce *domain.EvidenceCheckError
+	if _, err := s.VerifyPermitEvidence(ctx, p.PermitID, ev[0].EvidenceID, v, checker); !errors.As(err, &ce) || ce.Code != domain.CheckNotConnected {
+		t.Fatalf("verifying with no vault connected: %v", err)
+	}
+	if d, _ := s.GetPermitDetail(ctx, p.PermitID, "2026-06-01"); d.Assurance.EvidenceVerification != "NOT_CHECKED" {
+		t.Fatalf("a refused verification was recorded: %+v", d.Assurance)
+	}
+	s.WithObjectVerifier(fakeVault{"grant-doc": {Found: true, ObjectVersion: "v3", RecomputedDigest: q1Digest}})
+	got, err := s.VerifyPermitEvidence(ctx, p.PermitID, ev[0].EvidenceID, v, checker)
+	if err != nil {
 		t.Fatalf("independent verification: %v", err)
+	}
+	if got.VerifiedBy != "checker-1" || got.VaultObjectVersion != "v3" || got.VaultDigest != q1Digest || got.CheckResult != "VERIFIED" {
+		t.Fatalf("the verification must record the independent verifier, vault version and digest: %+v", got)
 	}
 	det, _ = s.GetPermitDetail(ctx, p.PermitID, "2026-06-01")
 	if a := det.Assurance; a.EvidenceVerification != "VERIFIED" || !a.ValidityEstablished || len(a.ValidityGaps) != 0 {

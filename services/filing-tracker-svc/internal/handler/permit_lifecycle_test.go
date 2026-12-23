@@ -172,9 +172,11 @@ func TestPermitLifecycle_NotAvailableWithoutTheStore(t *testing.T) {
 	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/change-requests", "p1", `{"kind":"SUSPEND","reason":"r","authority_action":"ENTITY_INITIATED"}`); w.Code != http.StatusNotImplemented {
 		t.Errorf("no lifecycle store: %d, want 501", w.Code)
 	}
-	// without it the legacy direct routes keep their behaviour
-	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/revoke", "p1", `{"reason":"r"}`); w.Code != http.StatusOK {
-		t.Errorf("legacy revoke: %d", w.Code)
+	// there is no legacy direct path: without the store the protected routes still refuse (L13)
+	for _, p := range []string{"suspend", "revoke", "reinstate"} {
+		if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/"+p, "p1", `{"reason":"r"}`); w.Code != http.StatusConflict || code(t, w) != "maker_checker_required" {
+			t.Errorf("%s without the lifecycle store: %d %s", p, w.Code, w.Body.String())
+		}
 	}
 }
 

@@ -409,8 +409,8 @@ paths:
     post:
       tags: [permit-lifecycle]
       operationId: suspendPermit
-      summary: Suspend a permit
-      description: Accepts expected_version / X-Expected-Version.
+      summary: 'Suspend a permit (refused - use a change request)'
+      description: 'Never executes directly: always 409 maker_checker_required, for every permit type and with or without the lifecycle store. Raise POST /v1/permits/{id}/change-requests and have someone else approve it. An ENTITY_INITIATED suspension is emergency containment by the entity; an AUTHORITY_ORDERED one records the authority act against its evidence. The register records both and never acts at the authority.'
       x-required-action: PERMIT_STATUS_CHANGE
       parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody: {$ref: '#/components/requestBodies/StatusChange'}
@@ -427,8 +427,8 @@ paths:
     post:
       tags: [permit-lifecycle]
       operationId: reinstatePermit
-      summary: Reinstate a suspended permit
-      description: Accepts expected_version / X-Expected-Version.
+      summary: 'Reinstate a suspended permit (refused - use a change request)'
+      description: 'Never executes directly: always 409 maker_checker_required, for every permit type and with or without the lifecycle store. Raise POST /v1/permits/{id}/change-requests and have someone else approve it. '
       x-required-action: PERMIT_STATUS_CHANGE
       parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody: {$ref: '#/components/requestBodies/StatusChange'}
@@ -445,8 +445,8 @@ paths:
     post:
       tags: [permit-lifecycle]
       operationId: revokePermit
-      summary: Record that the authority revoked the permit (final)
-      description: Accepts expected_version / X-Expected-Version.
+      summary: 'Record that the authority revoked the permit (refused - use a change request)'
+      description: 'Never executes directly: always 409 maker_checker_required, for every permit type and with or without the lifecycle store. Raise POST /v1/permits/{id}/change-requests and have someone else approve it. The software never revokes an authority-issued permit: a revocation is recorded only as the authority act, against its evidence (authority_action AUTHORITY_ORDERED), and is UNVERIFIED.'
       x-required-action: PERMIT_TERMINATE
       parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody: {$ref: '#/components/requestBodies/StatusChange'}
@@ -886,7 +886,7 @@ paths:
       tags: [permits]
       operationId: verifyPermitEvidence
       summary: Independent verification of one evidence item
-      description: The verifier must differ from the person who linked the evidence; VERIFIED needs a digest. This is a reviewer check against the digest, not the authority confirmation. Unverified evidence never establishes validity. Emits permit.evidence_reviewed.
+      description: 'The verifier must differ from the person who linked the evidence; VERIFIED needs a digest. VERIFIED is impossible without the vault check (ZS-LEG-DEC-055 S8): the immutable object behind document_ref is fetched, its digest recomputed and compared in constant time, and its version recorded with the independent verifier. Until a document vault client is connected the check is NOT_CONNECTED and VERIFIED is refused 503 vault_not_connected (nothing recorded). A missing object (object_missing), a digest mismatch (digest_mismatch) or no object version (object_version_missing) is refused 422 and recorded as REJECTED, which blocks certification. Not the authority confirmation; unverified evidence never establishes validity. Emits permit.evidence_reviewed.'
       x-required-action: PERMIT_EVIDENCE_VERIFY
       parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -900,7 +900,45 @@ paths:
         '401': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
-        '422': {description: 'Evidence has no digest', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '422': {description: 'Evidence has no digest, or the vault check failed (codes object_missing, digest_mismatch, object_version_missing, recomputed_digest_invalid)', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {description: 'Vault verification not connected or failing (codes vault_not_connected, vault_error)', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+
+  /v1/permits/{id}/authority-references:
+    parameters: [{$ref: '#/components/parameters/PermitID'}]
+    post:
+      tags: [permits]
+      operationId: recordPermitAuthorityReference
+      summary: Record a reference an authority issued (permit number, submission reference or other)
+      description: 'Captures issuing authority, reference type (PERMIT_NUMBER, SUBMISSION_REFERENCE, or OTHER with a free-text reference_label), jurisdiction, date and evidence. Append-only and always UNVERIFIED (no authority adapter is connected; no regulator is called). It never changes the permit, and a submission reference is never proof of grant - 422 submission_ref_not_grant if it is offered as the permit number on issue or correction. Emits permit.authority_fact_recorded with kind AUTHORITY_REFERENCE (no dedicated canonical type is catalogued yet).'
+      x-required-action: PERMIT_UPDATE
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AuthorityReferenceRequest'}
+      responses:
+        '201': {description: 'Recorded', content: {application/json: {schema: {$ref: '#/components/schemas/AuthorityReference'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '422': {description: 'Jurisdiction differs from the permit (code reference_jurisdiction_mismatch)', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '501': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+    get:
+      tags: [permits]
+      operationId: listPermitAuthorityReferences
+      summary: Authority references, oldest first
+      description: Every reference is UNVERIFIED and proves_grant false.
+      x-required-action: PERMIT_READ
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+      responses:
+        '200': {description: 'References', content: {application/json: {schema: {type: object, properties: {authority_references: {type: array, items: {$ref: '#/components/schemas/AuthorityReference'}}, count: {type: integer}, verification_status: {type: string, enum: [UNVERIFIED]}, authority_adapter: {type: string, enum: [NOT_CONNECTED]}}}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
         '501': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
 
@@ -1494,6 +1532,8 @@ components:
         days_to_expiry: {type: integer}
         expiry_basis: {type: string, enum: [AUTHORITY_EVIDENCE, DATE_ONLY], description: 'What an EXPIRED reading rests on: the authority evidence, or only the expiry date having passed'}
         authority_verified: {type: boolean, const: false, description: 'Always false; the permit is carried as given and not checked with the authority'}
+        verification_status: {type: string, enum: [UNVERIFIED], description: 'Always UNVERIFIED: no authority adapter is connected, so nothing here has been confirmed with a regulator'}
+        authority_adapter: {type: string, enum: [NOT_CONNECTED]}
     PermitDetail:
       allOf:
         - {$ref: '#/components/schemas/Permit'}
@@ -1655,6 +1695,8 @@ components:
     PermitChangeRequest:
       type: object
       properties:
+        verification_status: {type: string, enum: [UNVERIFIED], description: 'Always UNVERIFIED: no authority adapter is connected, so nothing here has been confirmed with a regulator'}
+        authority_adapter: {type: string, enum: [NOT_CONNECTED]}
         request_id: {type: string}
         permit_id: {type: string}
         kind: {type: string}
@@ -1682,6 +1724,36 @@ components:
         evidence_digest: {type: string, pattern: '^[0-9a-f]{64}$'}
         observed_on: {type: string, format: date}
         expected_version: {type: integer, minimum: 1}
+    AuthorityReferenceRequest:
+      type: object
+      required: [issuing_authority, reference_type, reference_value, jurisdiction_id, reference_date, evidence_ref]
+      properties:
+        issuing_authority: {type: string}
+        reference_type: {type: string, enum: [PERMIT_NUMBER, SUBMISSION_REFERENCE, OTHER]}
+        reference_label: {type: string, maxLength: 200, description: 'Required for OTHER (what the authority calls the reference); refused otherwise'}
+        reference_value: {type: string, maxLength: 200}
+        jurisdiction_id: {type: string, description: 'Must equal the permit jurisdiction (422 reference_jurisdiction_mismatch)'}
+        reference_date: {type: string, format: date, description: 'Not in the future'}
+        evidence_ref: {type: string}
+        evidence_digest: {type: string, description: 'Lower-case hex SHA-256, optional'}
+    AuthorityReference:
+      type: object
+      properties:
+        reference_id: {type: string}
+        permit_id: {type: string}
+        issuing_authority: {type: string}
+        reference_type: {type: string, enum: [PERMIT_NUMBER, SUBMISSION_REFERENCE, OTHER]}
+        reference_label: {type: string}
+        reference_value: {type: string}
+        jurisdiction_id: {type: string}
+        reference_date: {type: string, format: date}
+        evidence_ref: {type: string}
+        evidence_digest: {type: string}
+        recorded_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+        proves_grant: {type: boolean, const: false, description: 'Always false: no reference, including a submission reference, is proof of grant'}
+        verification_status: {type: string, enum: [UNVERIFIED], description: 'Always UNVERIFIED: no authority adapter is connected, so nothing here has been confirmed with a regulator'}
+        authority_adapter: {type: string, enum: [NOT_CONNECTED]}
     AuthorityFact:
       type: object
       properties:
@@ -1695,6 +1767,8 @@ components:
         observed_on: {type: string, format: date}
         recorded_by: {type: string}
         recorded_at: {type: string, format: date-time}
+        verification_status: {type: string, enum: [UNVERIFIED], description: 'Always UNVERIFIED: no authority adapter is connected, so nothing here has been confirmed with a regulator'}
+        authority_adapter: {type: string, enum: [NOT_CONNECTED]}
     PermitConflict:
       type: object
       properties:
@@ -1736,9 +1810,14 @@ components:
         verified_by: {type: string}
         note: {type: string}
         verified_at: {type: string, format: date-time}
+        vault_object_version: {type: string, description: 'Immutable vault object version; present on VERIFIED'}
+        vault_digest: {type: string, description: 'SHA-256 recomputed from the fetched vault object; present on VERIFIED'}
+        check_result: {type: string, enum: [VERIFIED, REVIEWER_DECISION, OBJECT_MISSING, DIGEST_MISMATCH, OBJECT_VERSION_MISSING, RECOMPUTED_DIGEST_INVALID], description: 'VERIFIED only after the vault object was fetched, its digest recomputed and matched in constant time'}
     RenewalRecord:
       type: object
       properties:
+        verification_status: {type: string, enum: [UNVERIFIED], description: 'Always UNVERIFIED: no authority adapter is connected, so nothing here has been confirmed with a regulator'}
+        authority_adapter: {type: string, enum: [NOT_CONNECTED]}
         renewal_id: {type: string}
         permit_id: {type: string}
         event: {type: string, enum: [APPLIED, GRANTED]}

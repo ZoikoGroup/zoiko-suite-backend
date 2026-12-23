@@ -48,6 +48,10 @@ func (f *fakePermitStore) RevokePermit(_ context.Context, _ string, _ domain.Sta
 	f.called = append(f.called, "revoke")
 	return f.permit, nil
 }
+func (f *fakePermitStore) SurrenderPermit(_ context.Context, _ string, _ domain.StatusChangeRequest, _ string, _ store.EventMeta) (*domain.Permit, error) {
+	f.called = append(f.called, "surrender")
+	return nil, domain.ErrPermitWrongStatus
+}
 func (f *fakePermitStore) SuspendPermit(_ context.Context, _ string, _ domain.StatusChangeRequest, _ string, _ store.EventMeta) (*domain.Permit, error) {
 	f.called = append(f.called, "suspend")
 	return nil, domain.ErrPermitWrongStatus
@@ -90,8 +94,9 @@ func TestPermit_ActionsPrincipalAndFailClosed(t *testing.T) {
 	f := &fakePermitStore{permit: livePermit()}
 	az := &recordingAuthz{}
 	h := permitRig(f, az)
-	do(t, h, http.MethodPost, "/v1/permits/prm-1/revoke", "p1", `{"reason":"authority notice"}`)
-	do(t, h, http.MethodPost, "/v1/permits/prm-1/suspend", "p1", `{"reason":"inspection"}`)
+	// revoke and suspend have no direct path (maker-checker, L13): surrender (TERMINATE) and withdraw (STATUS_CHANGE) do
+	do(t, h, http.MethodPost, "/v1/permits/prm-1/surrender", "p1", `{"reason":"authority notice"}`)
+	do(t, h, http.MethodPost, "/v1/permits/prm-1/withdraw", "p1", `{"reason":"inspection"}`)
 	do(t, h, http.MethodGet, "/v1/permits/prm-1", "p1", "")
 	want := []string{ActionPermitTerminate, ActionPermitStatusChange, ActionPermitRead}
 	for i, a := range want {
@@ -104,7 +109,7 @@ func TestPermit_ActionsPrincipalAndFailClosed(t *testing.T) {
 	}
 	f.called = nil
 	deny := permitRig(f, &recordingAuthz{err: authz.ErrAuthorizationDenied})
-	if w := do(t, deny, http.MethodPost, "/v1/permits/prm-1/revoke", "p1", `{"reason":"x"}`); w.Code != http.StatusForbidden || len(f.called) != 0 {
+	if w := do(t, deny, http.MethodPost, "/v1/permits/prm-1/surrender", "p1", `{"reason":"x"}`); w.Code != http.StatusForbidden || len(f.called) != 0 {
 		t.Errorf("denied revoke: %d called=%v", w.Code, f.called)
 	}
 	down := permitRig(f, &recordingAuthz{err: errors.New("down")})
@@ -114,7 +119,7 @@ func TestPermit_ActionsPrincipalAndFailClosed(t *testing.T) {
 	if w := do(t, permitRig(&fakePermitStore{}, &recordingAuthz{}), http.MethodGet, "/v1/permits/nope", "p1", ""); w.Code != http.StatusNotFound {
 		t.Errorf("missing permit: %d", w.Code)
 	}
-	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/revoke", "p1", `{}`); w.Code != http.StatusBadRequest {
+	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/surrender", "p1", `{}`); w.Code != http.StatusBadRequest {
 		t.Errorf("revocation without a reason: %d", w.Code)
 	}
 }
@@ -122,7 +127,7 @@ func TestPermit_ActionsPrincipalAndFailClosed(t *testing.T) {
 func TestPermit_ErrorMapping(t *testing.T) {
 	f := &fakePermitStore{permit: livePermit()}
 	h := permitRig(f, &recordingAuthz{})
-	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/suspend", "p1", `{"reason":"r"}`); w.Code != http.StatusConflict {
+	if w := do(t, h, http.MethodPost, "/v1/permits/prm-1/surrender", "p1", `{"reason":"r"}`); w.Code != http.StatusConflict {
 		t.Errorf("wrong-status step: %d, want 409", w.Code)
 	}
 	w := do(t, h, http.MethodPost, "/v1/permits/prm-1/renew", "p1", `{"new_expires_on":"2020-01-01","evidence_ref":"e"}`)

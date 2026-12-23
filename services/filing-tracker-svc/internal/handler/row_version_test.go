@@ -22,7 +22,7 @@ type versionPermitStore struct {
 	conflict bool
 }
 
-func (v *versionPermitStore) RevokePermit(ctx context.Context, _ string, _ domain.StatusChangeRequest, _ string, _ store.EventMeta) (*domain.Permit, error) {
+func (v *versionPermitStore) SurrenderPermit(ctx context.Context, _ string, _ domain.StatusChangeRequest, _ string, _ store.EventMeta) (*domain.Permit, error) {
 	if n, ok := store.ExpectedVersionFrom(ctx); ok {
 		v.seen = append(v.seen, n)
 	} else {
@@ -38,7 +38,7 @@ func (v *versionPermitStore) RevokePermit(ctx context.Context, _ string, _ domai
 
 func postVersion(t *testing.T, h http.Handler, header, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "/v1/permits/prm-1/revoke", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/permits/prm-1/surrender", strings.NewReader(body))
 	req.Header.Set("X-Tenant-Id", "t1")
 	req.Header.Set("X-Principal-Id", "p1")
 	if header != "" {

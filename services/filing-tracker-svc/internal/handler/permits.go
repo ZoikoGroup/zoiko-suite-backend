@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -87,7 +88,20 @@ func (p *PermitHandler) writePermitErr(w http.ResponseWriter, what string, err e
 	if writeVersionConflict(w, err) {
 		return
 	}
+	var checkErr *domain.EvidenceCheckError
+	if errors.As(err, &checkErr) {
+		status := http.StatusUnprocessableEntity
+		if checkErr.Code == domain.CheckNotConnected || checkErr.Code == domain.CheckVaultError {
+			status = http.StatusServiceUnavailable
+		}
+		writeCoded(w, status, strings.ToLower(checkErr.Code), checkErr.Error())
+		return
+	}
 	switch {
+	case errors.Is(err, domain.ErrPermitSubmissionRefNotGrant):
+		writeCoded(w, http.StatusUnprocessableEntity, "submission_ref_not_grant", err.Error())
+	case errors.Is(err, domain.ErrReferenceJurisdiction):
+		writeCoded(w, http.StatusUnprocessableEntity, "reference_jurisdiction_mismatch", err.Error())
 	case errors.Is(err, domain.ErrPermitNotFound), errors.Is(err, domain.ErrPermitConditionNotFound), errors.Is(err, domain.ErrPermitScopeNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, domain.ErrPermitWrongStatus), errors.Is(err, domain.ErrPermitConditionMet), errors.Is(err, domain.ErrPermitConditionWaived), errors.Is(err, domain.ErrPermitScopeEnded):
@@ -301,7 +315,9 @@ func (p *PermitHandler) Renew(w http.ResponseWriter, r *http.Request) {
 // statusRoute builds the handler for a status command (suspend, reinstate, revoke, surrender).
 func (p *PermitHandler) statusRoute(action string, protected bool, op func(store.PermitStore, context.Context, string, domain.StatusChangeRequest, string, store.EventMeta) (*domain.Permit, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if protected && p.lifecycle != nil {
+		// Suspend, revoke and reinstate are maker-checker for every permit type, with no direct path: this refuses even
+		// when no lifecycle store is wired (ZS-LEG-DEC-055 L13).
+		if protected {
 			writeCoded(w, http.StatusConflict, "maker_checker_required", domain.ErrPermitMakerCheckerNeeded.Error())
 			return
 		}

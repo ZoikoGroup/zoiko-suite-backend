@@ -65,7 +65,10 @@ func main() {
 		logger.Info("connected to postgres database")
 	}
 
+	// No document-vault verifier is wired: evidence can never be marked VERIFIED until a real vault client is
+	// connected (ZS-LEG-DEC-055 S8). The store treats a nil verifier as NOT_CONNECTED.
 	pgStore := store.NewPgStore(pool)
+	logger.Warn("document vault verification is NOT_CONNECTED: permit evidence cannot be marked VERIFIED", zap.String("environment_tier", string(cfg.Tier)))
 	brokers := strings.Split(cfg.KafkaBrokers, ",")
 	publisher := events.NewKafkaPublisher(brokers, cfg.KafkaEventsTopic, logger)
 
@@ -93,7 +96,10 @@ func main() {
 	relayCtx, stopRelay := context.WithCancel(context.Background())
 	defer stopRelay()
 	if pool != nil {
-		go outbox.NewRelay(pool, publisher, 0, 0, logger).Start(relayCtx)
+		rs := cfg.Relay
+		go outbox.NewRelay(pool, publisher, rs.Interval, rs.BatchSize, logger).
+			WithBackoff(rs.BaseBackoff, rs.MaxBackoff).WithLease(rs.Lease).
+			WithPublishTimeout(rs.PublishTimeout).WithTripAfter(rs.TripAfter).Start(relayCtx)
 		// Announces permit renewal-due and date-expired notices. Events only: it never changes a status.
 		go sweep.New(pgStore, logger).Run(relayCtx)
 	}

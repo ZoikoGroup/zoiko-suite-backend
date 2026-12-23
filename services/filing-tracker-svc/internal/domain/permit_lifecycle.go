@@ -338,6 +338,11 @@ type EvidenceVerification struct {
 	VerifiedBy     string    `json:"verified_by"`
 	Note           string    `json:"note,omitempty"`
 	VerifiedAt     time.Time `json:"verified_at"`
+	// VerifiedBy is the independent verifier. For VERIFIED, VaultObjectVersion and VaultDigest are the immutable vault
+	// object version and the digest recomputed from its bytes; CheckResult is VERIFIED only after a constant-time match.
+	VaultObjectVersion string `json:"vault_object_version,omitempty"`
+	VaultDigest        string `json:"vault_digest,omitempty"`
+	CheckResult        string `json:"check_result,omitempty"`
 }
 
 // RenewalRecord is one row of the append-only renewal history.

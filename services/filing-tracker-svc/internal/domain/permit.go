@@ -105,12 +105,17 @@ type Permit struct {
 	CertificationBlocked bool `json:"certification_blocked"`
 	// AuthorityVerified is always false: the permit is carried as given and not checked with the authority.
 	AuthorityVerified bool `json:"authority_verified"`
+	// VerificationStatus is always UNVERIFIED and AuthorityAdapter always NOT_CONNECTED (ZS-LEG-DEC-055 L15): every
+	// authority act on a permit is a record of what was entered, never confirmed with a regulator.
+	VerificationStatus string `json:"verification_status"`
+	AuthorityAdapter   string `json:"authority_adapter"`
 }
 
 // Derive sets the fields that depend on today's date.
 func (p *Permit) Derive(today string) {
 	p.EffectiveStatus = string(p.Status)
 	p.AuthorityVerified = false
+	p.VerificationStatus, p.AuthorityAdapter = VerificationUnverified, AuthorityAdapterNotConnected
 	p.DaysToExpiry = nil
 	p.ExpiryBasis = ""
 	p.CertificationBlocked = p.ConflictStatus == ConflictAuthority

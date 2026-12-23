@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -309,6 +310,10 @@ func (s *PgStore) RecordPermitIssue(ctx context.Context, id string, r domain.Rec
 		}
 		if p.ConflictStatus == domain.ConflictAuthority {
 			return "", nil, domain.ErrPermitAuthorityConflict
+		}
+		// A submission reference is the authority acknowledging receipt, never the grant (ZS-LEG-DEC-055 L14).
+		if p.SubmissionRef != "" && strings.EqualFold(strings.TrimSpace(r.PermitNo), p.SubmissionRef) {
+			return "", nil, domain.ErrPermitSubmissionRefNotGrant
 		}
 		if _, err := tx.Exec(ctx, `UPDATE permits SET status = 'ACTIVE', permit_no = $3, issued_on = $4::date, valid_from = $5::date,
 			expires_on = NULLIF($6,'')::date, issued_precision = $7, valid_from_precision = $8, expiry_precision = $9, updated_at = now()

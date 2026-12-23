@@ -32,6 +32,8 @@ type PermitLifecycleStore interface {
 	LinkPermitFiling(ctx context.Context, id string, r domain.FilingLinkRequest, meta EventMeta) (*domain.PermitFilingLink, error)
 	UnlinkPermitFiling(ctx context.Context, id, filingID string, r domain.UnlinkRequest, meta EventMeta) (*domain.PermitFilingLink, error)
 	ListPermitFilingLinks(ctx context.Context, id string, history bool) ([]domain.PermitFilingLink, error)
+	AddAuthorityReference(ctx context.Context, id string, r domain.AuthorityReferenceRequest, today string, meta EventMeta) (*domain.AuthorityReference, error)
+	ListAuthorityReferences(ctx context.Context, id string) ([]domain.AuthorityReference, error)
 }
 
 var _ PermitLifecycleStore = (*PgStore)(nil)
@@ -344,6 +346,9 @@ func applyCorrection(ctx context.Context, tx pgx.Tx, p *domain.Permit, r *domain
 	no := p.PermitNo
 	if pl.PermitNo != "" {
 		no = pl.PermitNo
+	}
+	if p.SubmissionRef != "" && strings.EqualFold(strings.TrimSpace(no), p.SubmissionRef) {
+		return "", nil, domain.ErrPermitSubmissionRefNotGrant
 	}
 	ip, vp, ep := p.IssuedPrecision, p.ValidFromPrecision, p.ExpiryPrecision
 	if pl.IssuedPrecision != "" {
@@ -687,8 +692,13 @@ func (s *PgStore) ResolvePermitConflict(ctx context.Context, id, conflictID stri
 // ---- evidence verification ----
 
 // VerifyPermitEvidence records an independent reviewer's decision on one evidence item. The verifier must differ from
-// whoever linked it, and only evidence with a digest can be verified. It records that a reviewer checked the document
-// against its digest; it is not the authority's confirmation.
+// whoever linked it, and only evidence with a digest can be verified.
+//
+// VERIFIED is impossible without the vault check (ZS-LEG-DEC-055 S8): the object behind document_ref is fetched through
+// the ObjectVerifier, its digest recomputed and compared in constant time with the recorded one, and its immutable
+// version recorded with the independent verifier. A missing object, a mismatch, an absent version or a vault that is
+// not connected all refuse (EvidenceCheckError); a definitive failure is also recorded as REJECTED so it blocks
+// certification. It is never the authority's confirmation.
 func (s *PgStore) VerifyPermitEvidence(ctx context.Context, id, evidenceID string, r domain.VerifyEvidenceRequest, meta EventMeta) (*domain.EvidenceVerification, error) {
 	if meta.ActorID == "" {
 		return nil, domain.ErrActorRequired
@@ -702,9 +712,9 @@ func (s *PgStore) VerifyPermitEvidence(ctx context.Context, id, evidenceID strin
 	if err != nil {
 		return nil, err
 	}
-	var addedBy string
+	var addedBy, docRef string
 	var digest *string
-	err = tx.QueryRow(ctx, `SELECT added_by, evidence_digest FROM permit_evidence WHERE evidence_id = $1 AND permit_id = $2 AND tenant_id = $3`, evidenceID, id, p.TenantID).Scan(&addedBy, &digest)
+	err = tx.QueryRow(ctx, `SELECT added_by, document_ref, evidence_digest FROM permit_evidence WHERE evidence_id = $1 AND permit_id = $2 AND tenant_id = $3`, evidenceID, id, p.TenantID).Scan(&addedBy, &docRef, &digest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrPermitEvidenceNotFound
 	}
@@ -717,16 +727,103 @@ func (s *PgStore) VerifyPermitEvidence(ctx context.Context, id, evidenceID strin
 	if r.Status == "VERIFIED" && digest == nil {
 		return nil, domain.ErrPermitEvidenceNoDigest
 	}
-	v := &domain.EvidenceVerification{VerificationID: "pev-" + uuid.NewString(), PermitID: id, EvidenceID: evidenceID, Status: r.Status, VerifiedBy: meta.ActorID, Note: r.Note}
-	if err := tx.QueryRow(ctx, `INSERT INTO permit_evidence_verifications (verification_id, tenant_id, permit_id, evidence_id, status, verified_by, note)
-		VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING verified_at`, v.VerificationID, p.TenantID, id, evidenceID, r.Status, meta.ActorID, r.Note).Scan(&v.VerifiedAt); err != nil {
+	status, note, checkResult, objVersion, objDigest := r.Status, r.Note, "REVIEWER_DECISION", "", ""
+	var checkErr *domain.EvidenceCheckError
+	if r.Status == "VERIFIED" {
+		vf := s.verifier
+		if vf == nil {
+			vf = domain.NotConnectedVerifier{}
+		}
+		obj, ferr := vf.FetchAndDigest(ctx, p.TenantID, docRef)
+		checkResult = domain.EvaluateObjectCheck(*digest, obj, ferr)
+		if checkResult != domain.CheckVerified {
+			checkErr = &domain.EvidenceCheckError{Code: checkResult}
+			if checkResult == domain.CheckNotConnected || checkResult == domain.CheckVaultError {
+				return nil, checkErr // inconclusive: nothing was checked, so nothing is recorded
+			}
+			status, note = "REJECTED", "vault check failed: "+checkResult
+		} else {
+			objVersion, objDigest = obj.ObjectVersion, obj.RecomputedDigest
+		}
+	}
+	v := &domain.EvidenceVerification{VerificationID: "pev-" + uuid.NewString(), PermitID: id, EvidenceID: evidenceID, Status: status, VerifiedBy: meta.ActorID, Note: note,
+		VaultObjectVersion: objVersion, VaultDigest: objDigest, CheckResult: checkResult}
+	if err := tx.QueryRow(ctx, `INSERT INTO permit_evidence_verifications (verification_id, tenant_id, permit_id, evidence_id, status, verified_by, note, vault_object_version, vault_digest, check_result)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),NULLIF($9,''),$10) RETURNING verified_at`, v.VerificationID, p.TenantID, id, evidenceID, status, meta.ActorID, note, objVersion, objDigest, checkResult).Scan(&v.VerifiedAt); err != nil {
 		return nil, err
 	}
-	if err := permitEmit(ctx, tx, p, "permit.evidence_reviewed", meta, map[string]interface{}{"evidence_id": evidenceID, "status": r.Status, "note": r.Note,
-		"authority_confirmation": false}); err != nil {
+	if err := permitEmit(ctx, tx, p, "permit.evidence_reviewed", meta, map[string]interface{}{"evidence_id": evidenceID, "status": status, "note": note,
+		"check_result": checkResult, "vault_object_version": objVersion, "verified_by": meta.ActorID, "authority_confirmation": false,
+		"verification_status": domain.VerificationUnverified}); err != nil {
 		return nil, err
 	}
-	return v, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	if checkErr != nil {
+		return v, checkErr // recorded as REJECTED; the caller is told why VERIFIED was refused
+	}
+	return v, nil
+}
+
+// AddAuthorityReference records a reference an authority issued, against its evidence. It never changes the permit: a
+// reference of any type is not proof of grant, and the record is always UNVERIFIED (no authority adapter).
+func (s *PgStore) AddAuthorityReference(ctx context.Context, id string, r domain.AuthorityReferenceRequest, today string, meta EventMeta) (*domain.AuthorityReference, error) {
+	if meta.ActorID == "" {
+		return nil, domain.ErrActorRequired
+	}
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	p, err := lockPermit(ctx, tx, id, today)
+	if err != nil {
+		return nil, err
+	}
+	if r.JurisdictionID != p.JurisdictionID {
+		return nil, domain.ErrReferenceJurisdiction
+	}
+	ref := &domain.AuthorityReference{ReferenceID: "par-" + uuid.NewString(), PermitID: id, IssuingAuthority: r.IssuingAuthority, ReferenceType: r.ReferenceType,
+		ReferenceLabel: r.ReferenceLabel, ReferenceValue: r.ReferenceValue, JurisdictionID: r.JurisdictionID, ReferenceDate: r.ReferenceDate,
+		EvidenceRef: r.EvidenceRef, EvidenceDigest: r.EvidenceDigest, RecordedBy: meta.ActorID}
+	if err := tx.QueryRow(ctx, `INSERT INTO permit_authority_references (reference_id, tenant_id, permit_id, issuing_authority, reference_type, reference_label, reference_value,
+		jurisdiction_id, reference_date, evidence_ref, evidence_digest, recorded_by) VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),$7,$8,$9::date,$10,NULLIF($11,''),$12) RETURNING recorded_at`,
+		ref.ReferenceID, p.TenantID, id, r.IssuingAuthority, r.ReferenceType, r.ReferenceLabel, r.ReferenceValue, r.JurisdictionID, r.ReferenceDate, r.EvidenceRef, r.EvidenceDigest, meta.ActorID).Scan(&ref.RecordedAt); err != nil {
+		return nil, err
+	}
+	// so it travels as an authority fact with kind AUTHORITY_REFERENCE.
+	if err := permitEmit(ctx, tx, p, "permit.authority_fact_recorded", meta, map[string]interface{}{"kind": "AUTHORITY_REFERENCE", "reference_id": ref.ReferenceID, "reference_type": r.ReferenceType,
+		"reference_label": r.ReferenceLabel, "issuing_authority": r.IssuingAuthority, "jurisdiction_id": r.JurisdictionID, "reference_date": r.ReferenceDate,
+		"evidence_ref": r.EvidenceRef, "proves_grant": false, "verification_status": domain.VerificationUnverified, "stored_permit_unchanged": true}); err != nil {
+		return nil, err
+	}
+	return ref, tx.Commit(ctx)
+}
+
+func (s *PgStore) ListAuthorityReferences(ctx context.Context, id string) ([]domain.AuthorityReference, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `SELECT reference_id, permit_id, issuing_authority, reference_type, COALESCE(reference_label,''), reference_value, jurisdiction_id,
+		TO_CHAR(reference_date,'YYYY-MM-DD'), evidence_ref, COALESCE(evidence_digest,''), recorded_by, recorded_at
+		FROM permit_authority_references WHERE permit_id = $1 AND tenant_id = $2 ORDER BY recorded_at, reference_id`, id, middleware.GetTenantID(ctx))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []domain.AuthorityReference{}
+	for rows.Next() {
+		var x domain.AuthorityReference
+		if err := rows.Scan(&x.ReferenceID, &x.PermitID, &x.IssuingAuthority, &x.ReferenceType, &x.ReferenceLabel, &x.ReferenceValue, &x.JurisdictionID,
+			&x.ReferenceDate, &x.EvidenceRef, &x.EvidenceDigest, &x.RecordedBy, &x.RecordedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
 }
 
 // ---- renewal history ----

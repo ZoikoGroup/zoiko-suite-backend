@@ -21,6 +21,8 @@ func registerLifecycleRoutes(r chi.Router, p *PermitHandler) {
 	r.Post("/{id}/conflicts/{conflict_id}/resolve", withExpectedVersion(p.ResolveConflict))
 	r.Post("/{id}/evidence/{evidence_id}/verify", p.VerifyEvidence)
 	r.Get("/{id}/renewals", p.ListRenewals)
+	r.Post("/{id}/authority-references", p.AddAuthorityReference)
+	r.Get("/{id}/authority-references", p.ListAuthorityReferences)
 	r.Post("/{id}/filing-links", withExpectedVersion(p.LinkFiling))
 	r.Post("/{id}/filing-links/{filing_id}/unlink", withExpectedVersion(p.UnlinkFiling))
 	r.Get("/{id}/filing-links", p.ListFilingLinks)
@@ -275,6 +277,48 @@ func (p *PermitHandler) ListRenewals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"renewals": list, "count": len(list)})
+}
+
+// AddAuthorityReference records a reference an authority issued (L14): PERMIT_UPDATE. It never changes the permit, is not
+// proof of grant and is always UNVERIFIED.
+func (p *PermitHandler) AddAuthorityReference(w http.ResponseWriter, r *http.Request) {
+	if !p.lifecycleReady(w) {
+		return
+	}
+	var req domain.AuthorityReferenceRequest
+	if !decodePermit(w, r, &req) {
+		return
+	}
+	if err := req.Validate(p.todayStr()); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pm, who, ok := p.guard(w, r, ActionPermitUpdate)
+	if !ok {
+		return
+	}
+	got, err := p.lifecycle.AddAuthorityReference(r.Context(), pm.PermitID, req, p.todayStr(), eventMeta(r, who))
+	if err != nil {
+		p.writePermitErr(w, "failed to record the authority reference", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, got)
+}
+
+func (p *PermitHandler) ListAuthorityReferences(w http.ResponseWriter, r *http.Request) {
+	if !p.lifecycleReady(w) {
+		return
+	}
+	pm, _, ok := p.guard(w, r, ActionPermitRead)
+	if !ok {
+		return
+	}
+	list, err := p.lifecycle.ListAuthorityReferences(r.Context(), pm.PermitID)
+	if err != nil {
+		p.writePermitErr(w, "failed to list authority references", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"authority_references": list, "count": len(list), "verification_status": domain.VerificationUnverified, "authority_adapter": domain.AuthorityAdapterNotConnected})
 }
 
 // LinkFiling links the permit to a filing of the same legal entity.
