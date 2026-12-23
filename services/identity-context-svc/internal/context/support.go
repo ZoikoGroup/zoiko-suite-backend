@@ -32,6 +32,9 @@ type SupportContextStore interface {
 	FindUnreviewedExpiredSupportContextsAllTenants(ctx context.Context, before time.Time, limit int) ([]domain.SupportContext, error)
 	MarkSupportContextReviewedWithEvent(ctx context.Context, supportContextID, tenantID, reviewer string, at time.Time, rec outbox.Record) (bool, error)
 	ApproveSupportContextWithEvent(ctx context.Context, supportContextID, tenantID, approverPrincipalID string, grantedAt, expiresAt time.Time, rec outbox.Record) (bool, error)
+	// ListMySupportContexts backs a person's own requests and an agent's
+	// queue: rows where the principal is the subject or the helper.
+	ListMySupportContexts(ctx context.Context, tenantID, principalID string, limit int) ([]domain.SupportContext, error)
 }
 
 // SupportPolicy bounds what a support elevation may be.
@@ -291,9 +294,13 @@ func (s *SupportService) Approve(
 	if callerPrincipalID == sc.RequestedByPrincipalID || callerPrincipalID == sc.SupportPrincipalID {
 		return nil, fmt.Errorf("%w: %w", sod.ErrConflict, domain.ErrSupportSelfApproval)
 	}
-	if callerPrincipalID != sc.ApproverPrincipalID {
+	// A request that names an approver needs that approver. A self-service
+	// request names none (000028): any caller the handler authorised for
+	// IDENTITY_SUPPORT_CONTEXT_APPROVE may approve, and is recorded.
+	if sc.ApproverPrincipalID != "" && callerPrincipalID != sc.ApproverPrincipalID {
 		return nil, domain.ErrSupportNotApprover
 	}
+	sc.ApproverPrincipalID = callerPrincipalID
 	now := time.Now().UTC()
 	window := s.policy.ApprovalWindow
 	if window <= 0 {
@@ -629,6 +636,7 @@ func (s *SupportService) MarkReviewed(ctx context.Context, supportContextID, ten
 func supportAttachedPayload(sc domain.SupportContext) map[string]any {
 	payload := map[string]any{
 		"support_context_id":    sc.SupportContextID,
+		"requested_by_principal_id": sc.RequestedByPrincipalID,
 		"tenant_id":             sc.TenantID,
 		"support_principal_id":  sc.SupportPrincipalID,
 		"approver_principal_id": sc.ApproverPrincipalID,

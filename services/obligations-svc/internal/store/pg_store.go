@@ -70,18 +70,18 @@ func (s *PgStore) withTenantTx(ctx context.Context, fn func(tx pgx.Tx, tenantID 
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantID); err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, mapPgError(err))
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, mapPgError(err))
 	}
 	if err := fn(tx, tenantID); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	return nil
 }
@@ -89,11 +89,11 @@ func (s *PgStore) withTenantTx(ctx context.Context, fn func(tx pgx.Tx, tenantID 
 func (s *PgStore) withOutboxRelayTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.outbox_relay', 'true', true)"); err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	if err := fn(tx); err != nil {
 		return err
@@ -127,7 +127,7 @@ func insertOutboxEventTx(ctx context.Context, tx pgx.Tx, tenantID, eventType, co
 		INSERT INTO event_outbox (tenant_id, event_type, event_payload, correlation_id)
 		VALUES ($1, $2, $3, $4);`
 	if _, err := tx.Exec(ctx, query, tenantID, eventType, raw, correlationID); err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	return nil
 }
@@ -150,7 +150,7 @@ func (s *PgStore) CheckIdempotencyKey(ctx context.Context, idempotencyKey, reque
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, "", "", nil
 		}
-		return false, "", "", fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return false, "", "", fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 
 	// Verify the request hash matches to detect IDEMPOTENCY_MISMATCH (API standard L381).
@@ -170,7 +170,7 @@ func (s *PgStore) StoreIdempotencyKey(ctx context.Context, idempotencyKey, reque
 
 	return s.withTenantTx(ctx, func(tx pgx.Tx, tenantID string) error {
 		if _, err := tx.Exec(ctx, query, tenantID, idempotencyKey, requestHash, resourceID, resourceType); err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		return nil
 	})
@@ -413,7 +413,7 @@ func (s *PgStore) FindObligationByID(ctx context.Context, obligationID string) (
 			return nil, domain.ErrObligationNotFound
 		}
 		s.log.Error("pg FindObligationByID failed", zap.String("obligation_id", obligationID), zap.Error(err))
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	return o, nil
 }
@@ -546,13 +546,13 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 				return domain.ErrObligationIDConflict
 			}
 			s.log.Error("pg CreateObligation failed", zap.Error(scanErr))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 		}
 
 		o, scanErr = scanObligation(tx.QueryRow(ctx, lookupQuery, params.ObligationCode, tenantID))
 		if scanErr != nil {
 			s.log.Error("pg CreateObligation lookup existing failed", zap.Error(scanErr))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 		}
 		return nil
 	})
@@ -566,6 +566,18 @@ func (s *PgStore) CreateObligation(ctx context.Context, params domain.CreateObli
 	if o.LegalEntityID != params.LegalEntityID ||
 		o.JurisdictionID != params.JurisdictionID ||
 		o.ObligationType != params.ObligationType ||
+		// The source and the lifecycle are part of what the obligation is:
+		// a repeat naming others used to answer 200 with the stored row,
+		// silently dropping them (live test 21 Dec 2026). The optional ones
+		// match when left out, like title and owner below.
+		o.ObligationSourceType != params.ObligationSourceType ||
+		o.ObligationSourceID != params.ObligationSourceID ||
+		(strings.TrimSpace(params.LifecycleModel) != "" && o.LifecycleModel != params.LifecycleModel) ||
+		(strings.TrimSpace(params.ClockClass) != "" && o.ClockClass != params.ClockClass) ||
+		(params.ExtractedByAI && !o.ExtractedByAI) ||
+		differsWhenSet(o.SourceClauseID, params.SourceClauseID) ||
+		differsWhenSet(o.TriggerDescription, params.TriggerDescription) ||
+		differsWhenSet(o.CalculationMethod, params.CalculationMethod) ||
 		!o.DueDate.Equal(params.DueDate) ||
 		o.SeverityLevel != params.SeverityLevel ||
 		o.SourceReference != params.SourceReference ||
@@ -679,7 +691,7 @@ func (s *PgStore) ListObligations(ctx context.Context, filter domain.ListObligat
 				return domain.ErrInvalidIdentifier
 			}
 			s.log.Error("pg ListObligations failed", zap.Error(qErr))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, qErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, qErr)
 		}
 		defer rows.Close()
 
@@ -687,13 +699,13 @@ func (s *PgStore) ListObligations(ctx context.Context, filter domain.ListObligat
 			o, scanErr := scanObligation(rows)
 			if scanErr != nil {
 				s.log.Error("pg ListObligations scan failed", zap.Error(scanErr))
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 			}
 			results = append(results, o)
 		}
 		if rowsErr := rows.Err(); rowsErr != nil {
 			s.log.Error("pg ListObligations rows error", zap.Error(rowsErr))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, rowsErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, rowsErr)
 		}
 		return nil
 	})
@@ -740,7 +752,7 @@ func (s *PgStore) UpdateObligationStatus(ctx context.Context, obligationID, newS
 			if mapped := mapPgError(err); errors.Is(mapped, domain.ErrInvalidIdentifier) {
 				return domain.ErrObligationNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 
 		// Optimistic locking: if expectedVersion > 0, verify it matches.
@@ -782,7 +794,7 @@ func (s *PgStore) UpdateObligationStatus(ctx context.Context, obligationID, newS
 				zap.String("new_status", newStatus),
 				zap.Error(err),
 			)
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		transitioned = true
 		updatedEvent := map[string]any{
@@ -833,33 +845,7 @@ func (s *PgStore) UpdateObligationStatus(ctx context.Context, obligationID, newS
 // DISPUTED (carried over from obligation-tracking-svc, not named in spec
 // §7.2) are not terminal: a breach can still be disputed, and a dispute
 // resolved back into the live clock.
-var extendedTransitions = map[string][]string{
-	domain.ExtendedStatusCandidate: {domain.ExtendedStatusPlanned, domain.ExtendedStatusSuperseded},
-	domain.ExtendedStatusPlanned:   {domain.ExtendedStatusActive, domain.ExtendedStatusSuperseded, domain.ExtendedStatusNotApplicable},
-	domain.ExtendedStatusActive: {
-		domain.ExtendedStatusDueSoon, domain.ExtendedStatusDue, domain.ExtendedStatusOverdue,
-		domain.ExtendedStatusInProgress, domain.ExtendedStatusFulfilled, domain.ExtendedStatusWaived,
-		domain.ExtendedStatusNotApplicable, domain.ExtendedStatusSuperseded,
-	},
-	domain.ExtendedStatusDueSoon: {
-		domain.ExtendedStatusDue, domain.ExtendedStatusOverdue, domain.ExtendedStatusInProgress,
-		domain.ExtendedStatusFulfilled, domain.ExtendedStatusWaived, domain.ExtendedStatusNotApplicable,
-	},
-	domain.ExtendedStatusDue: {
-		domain.ExtendedStatusOverdue, domain.ExtendedStatusInProgress, domain.ExtendedStatusFulfilled,
-		domain.ExtendedStatusWaived, domain.ExtendedStatusNotApplicable,
-	},
-	domain.ExtendedStatusOverdue: {
-		domain.ExtendedStatusInProgress, domain.ExtendedStatusFulfilled, domain.ExtendedStatusWaived,
-		domain.ExtendedStatusBreached,
-	},
-	domain.ExtendedStatusInProgress: {
-		domain.ExtendedStatusFulfilled, domain.ExtendedStatusWaived, domain.ExtendedStatusBreached,
-		domain.ExtendedStatusDisputed,
-	},
-	domain.ExtendedStatusBreached: {domain.ExtendedStatusDisputed, domain.ExtendedStatusFulfilled, domain.ExtendedStatusWaived},
-	domain.ExtendedStatusDisputed: {domain.ExtendedStatusInProgress, domain.ExtendedStatusFulfilled, domain.ExtendedStatusWaived},
-}
+var extendedTransitions = domain.ExtendedTransitions
 
 // ValidateExtractedObligation moves a CANDIDATE obligation (one created with
 // ExtractedByAI=true) to PLANNED, recording who validated it. LEG-07 §9.1:
@@ -874,7 +860,7 @@ func (s *PgStore) ValidateExtractedObligation(ctx context.Context, obligationID,
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrObligationNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if current.LifecycleModel != domain.LifecycleModelExtended {
 			return domain.ErrWrongLifecycleModel
@@ -895,7 +881,7 @@ func (s *PgStore) ValidateExtractedObligation(ctx context.Context, obligationID,
 		updated, err = scanObligation(tx.QueryRow(ctx, updateQuery, validatedBy, obligationID, tenantID))
 		if err != nil {
 			s.log.Error("pg ValidateExtractedObligation failed", zap.String("obligation_id", obligationID), zap.Error(err))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		return insertOutboxEventTx(ctx, tx, tenantID, "obligation.validated", correlationID,
 			updated.LegalEntityID, updated.JurisdictionID, validatedBy, map[string]any{
@@ -944,7 +930,7 @@ func (s *PgStore) TransitionExtended(ctx context.Context, obligationID, newStatu
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrObligationNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		if current.LifecycleModel != domain.LifecycleModelExtended {
 			return domain.ErrWrongLifecycleModel
@@ -974,6 +960,11 @@ func (s *PgStore) TransitionExtended(ctx context.Context, obligationID, newStatu
 			if evidence.TriggerDescription == "" || evidence.CalculationMethod == "" {
 				return domain.ErrAmbiguousDueDateBasis
 			}
+		case domain.ExtendedStatusFulfilled:
+			// R-INV-14: no fulfilment without evidence.
+			if strings.TrimSpace(evidence.FulfillmentEvidenceRef) == "" {
+				return domain.ErrFulfilmentEvidenceRequired
+			}
 		case domain.ExtendedStatusWaived:
 			if evidence.WaiverAuthorityReference == "" || evidence.WaiverReasonCode == "" {
 				return domain.ErrWaiverEvidenceRequired
@@ -981,6 +972,37 @@ func (s *PgStore) TransitionExtended(ctx context.Context, obligationID, newStatu
 		case domain.ExtendedStatusNotApplicable:
 			if evidence.NotApplicableReason == "" {
 				return domain.ErrNotApplicableEvidenceRequired
+			}
+		// The three below were accepted bare until 21 Dec 2026 (live test):
+		// a supersession with no successor link (spec §7.1), a breach with no
+		// note and a dispute with no reason.
+		case domain.ExtendedStatusSuperseded:
+			successor := strings.TrimSpace(evidence.SupersededByObligationID)
+			if successor == "" {
+				return domain.ErrSuccessorRequired
+			}
+			if _, err := uuid.Parse(successor); err != nil {
+				return fmt.Errorf("%w: superseded_by_obligation_id is not a UUID", domain.ErrInvalidField)
+			}
+			if successor == obligationID {
+				return fmt.Errorf("%w: an obligation cannot supersede itself", domain.ErrInvalidField)
+			}
+			var exists bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM obligations WHERE obligation_id = $1 AND tenant_id = $2)`,
+				successor, tenantID).Scan(&exists); err != nil {
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
+			}
+			if !exists {
+				return domain.ErrSuccessorNotFound
+			}
+			evidence.SupersededByObligationID = successor
+		case domain.ExtendedStatusBreached:
+			if strings.TrimSpace(evidence.BreachNote) == "" {
+				return domain.ErrBreachNoteRequired
+			}
+		case domain.ExtendedStatusDisputed:
+			if strings.TrimSpace(evidence.DisputeReason) == "" {
+				return domain.ErrDisputeReasonRequired
 			}
 		}
 
@@ -1032,7 +1054,7 @@ func (s *PgStore) TransitionExtended(ctx context.Context, obligationID, newStatu
 		if err != nil {
 			s.log.Error("pg TransitionExtended failed",
 				zap.String("obligation_id", obligationID), zap.String("new_status", newStatus), zap.Error(err))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		transitioned = true
 
@@ -1091,7 +1113,7 @@ func (s *PgStore) UpdateObligationWorkflow(ctx context.Context, obligationID, wo
 			if mapped := mapPgError(err); errors.Is(mapped, domain.ErrInvalidIdentifier) {
 				return domain.ErrObligationNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		return insertOutboxEventTx(ctx, tx, tenantID, "obligation.updated", correlationID,
 			updated.LegalEntityID, updated.JurisdictionID, actorID, map[string]any{
@@ -1207,14 +1229,14 @@ func (s *PgStore) CreateFilingRequirement(ctx context.Context, params domain.Cre
 				return domain.ErrInvalidIdentifier
 			}
 			s.log.Error("pg CreateFilingRequirement failed", zap.Error(scanErr))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 		}
 
 		f, scanErr = scanFilingRequirement(tx.QueryRow(ctx, lookupQuery,
 			params.ObligationID, tenantID, params.FilingType, params.FilingAuthority, params.SubmissionChannel))
 		if scanErr != nil {
 			s.log.Error("pg CreateFilingRequirement lookup existing failed", zap.Error(scanErr))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 		}
 		return nil
 	})
@@ -1263,7 +1285,7 @@ func (s *PgStore) ListFilingRequirements(ctx context.Context, filter domain.List
 		rows, qErr := tx.Query(ctx, queryBuilder.String(), args...)
 		if qErr != nil {
 			s.log.Error("pg ListFilingRequirements failed", zap.String("obligation_id", obligationID), zap.Error(qErr))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, qErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, qErr)
 		}
 		defer rows.Close()
 
@@ -1271,13 +1293,13 @@ func (s *PgStore) ListFilingRequirements(ctx context.Context, filter domain.List
 			f, scanErr := scanFilingRequirement(rows)
 			if scanErr != nil {
 				s.log.Error("pg ListFilingRequirements scan failed", zap.Error(scanErr))
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 			}
 			results = append(results, f)
 		}
 		if rowsErr := rows.Err(); rowsErr != nil {
 			s.log.Error("pg ListFilingRequirements rows error", zap.Error(rowsErr))
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, rowsErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, rowsErr)
 		}
 		return nil
 	})
@@ -1332,13 +1354,13 @@ func (s *PgStore) GetPendingOutboxEvents(ctx context.Context, limit int) ([]Outb
 	err := s.withTenantTx(ctx, func(tx pgx.Tx, tenantID string) error {
 		rows, qErr := tx.Query(ctx, query, tenantID, limit)
 		if qErr != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, qErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, qErr)
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var e OutboxEvent
 			if scanErr := rows.Scan(&e.OutboxID, &e.TenantID, &e.EventType, &e.EventPayload, &e.CorrelationID, &e.Status, &e.Attempts, &e.CreatedAt); scanErr != nil {
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 			}
 			events = append(events, e)
 		}
@@ -1359,11 +1381,11 @@ func (s *PgStore) GetPendingOutboxEventsAllTenants(ctx context.Context, limit in
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.outbox_relay', 'true', true)"); err != nil {
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	const query = `
 		SELECT outbox_id, tenant_id, event_type, event_payload, correlation_id, status, attempts, created_at
@@ -1373,19 +1395,19 @@ func (s *PgStore) GetPendingOutboxEventsAllTenants(ctx context.Context, limit in
 		LIMIT $1;`
 	rows, err := tx.Query(ctx, query, limit)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	defer rows.Close()
 	var events []OutboxEvent
 	for rows.Next() {
 		var e OutboxEvent
 		if scanErr := rows.Scan(&e.OutboxID, &e.TenantID, &e.EventType, &e.EventPayload, &e.CorrelationID, &e.Status, &e.Attempts, &e.CreatedAt); scanErr != nil {
-			return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+			return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 		}
 		events = append(events, e)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	return events, tx.Commit(ctx)
 }
@@ -1422,20 +1444,20 @@ func (s *PgStore) relay(ctx context.Context, destination string, limit int, publ
 			FOR UPDATE SKIP LOCKED;`
 		rows, qErr := tx.Query(ctx, claim, limit, destination)
 		if qErr != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, qErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, qErr)
 		}
 		var batch []OutboxEvent
 		for rows.Next() {
 			var e OutboxEvent
 			if scanErr := rows.Scan(&e.OutboxID, &e.TenantID, &e.EventType, &e.EventPayload, &e.CorrelationID, &e.Status, &e.Attempts, &e.CreatedAt); scanErr != nil {
 				rows.Close()
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 			}
 			batch = append(batch, e)
 		}
 		rows.Close()
 		if rErr := rows.Err(); rErr != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, rErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, rErr)
 		}
 
 		const markPublished = `UPDATE event_outbox SET status = 'PUBLISHED', published_at = NOW(), last_error = NULL WHERE outbox_id = $1;`
@@ -1451,13 +1473,13 @@ func (s *PgStore) relay(ctx context.Context, destination string, limit int, publ
 			if pubErr := publish(ctx, e); pubErr != nil {
 				failed++
 				if _, uErr := tx.Exec(ctx, markFailed, e.OutboxID, pubErr.Error(), OutboxMaxAttempts); uErr != nil {
-					return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, uErr)
+					return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, uErr)
 				}
 				continue
 			}
 			published++
 			if _, uErr := tx.Exec(ctx, markPublished, e.OutboxID); uErr != nil {
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, uErr)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, uErr)
 			}
 		}
 		return nil
@@ -1483,7 +1505,7 @@ func (s *PgStore) GetOutboxStats(ctx context.Context) (OutboxStats, error) {
 			       COALESCE(EXTRACT(EPOCH FROM NOW() - MIN(created_at) FILTER (WHERE status = 'PENDING')), 0)
 			FROM event_outbox;`
 		if qErr := tx.QueryRow(ctx, q).Scan(&st.Pending, &st.Failed, &st.OldestPendingSecond); qErr != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, qErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, qErr)
 		}
 		return nil
 	})
@@ -1497,7 +1519,7 @@ func (s *PgStore) RequeueFailedOutbox(ctx context.Context) (int64, error) {
 	err := s.withOutboxRelayTx(ctx, func(tx pgx.Tx) error {
 		tag, uErr := tx.Exec(ctx, `UPDATE event_outbox SET status = 'PENDING', attempts = 0, failed_at = NULL, next_attempt_at = NOW() WHERE status = 'FAILED';`)
 		if uErr != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, uErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, uErr)
 		}
 		n = tag.RowsAffected()
 		return nil
@@ -1513,7 +1535,7 @@ func (s *PgStore) MarkOutboxEventPublished(ctx context.Context, outboxID string)
 		WHERE outbox_id = $1;`
 	return s.withOutboxRelayTx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, query, outboxID); err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		return nil
 	})
@@ -1532,7 +1554,7 @@ func (s *PgStore) MarkOutboxEventFailed(ctx context.Context, outboxID string, er
 		WHERE outbox_id = $1;`
 	return s.withOutboxRelayTx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, query, outboxID, errMsg, OutboxMaxAttempts); err != nil {
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		return nil
 	})
@@ -1558,7 +1580,7 @@ func (s *PgStore) FindOverdueObligations(ctx context.Context, tenantID string) (
 			rows, qErr := tx.Query(ctx, q, tenantID, now)
 			if qErr != nil {
 				s.log.Error("pg FindOverdueObligations failed", zap.Error(qErr))
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, qErr)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, qErr)
 			}
 			defer rows.Close()
 
@@ -1566,7 +1588,7 @@ func (s *PgStore) FindOverdueObligations(ctx context.Context, tenantID string) (
 				o, scanErr := scanObligation(rows)
 				if scanErr != nil {
 					s.log.Error("pg FindOverdueObligations scan failed", zap.Error(scanErr))
-					return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+					return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 				}
 				results = append(results, o)
 			}
@@ -1591,15 +1613,15 @@ func (s *PgStore) FindOverdueObligations(ctx context.Context, tenantID string) (
 	var results []*domain.Obligation
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.overdue_sweep', 'true', true)"); err != nil {
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	rows, err := tx.Query(ctx, crossTenantQuery, now)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	defer rows.Close()
 
@@ -1607,7 +1629,7 @@ func (s *PgStore) FindOverdueObligations(ctx context.Context, tenantID string) (
 		o, scanErr := scanObligation(rows)
 		if scanErr != nil {
 			s.log.Error("pg FindOverdueObligations cross-tenant scan failed", zap.Error(scanErr))
-			return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+			return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 		}
 		results = append(results, o)
 	}
@@ -1631,15 +1653,15 @@ func (s *PgStore) GetTenantIDsWithObligations(ctx context.Context) ([]string, er
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.overdue_sweep', 'true', true)"); err != nil {
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	rows, err := tx.Query(ctx, query)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 	}
 	defer rows.Close()
 
@@ -1647,7 +1669,7 @@ func (s *PgStore) GetTenantIDsWithObligations(ctx context.Context) ([]string, er
 	for rows.Next() {
 		var tid string
 		if err := rows.Scan(&tid); err != nil {
-			return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return nil, fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		tenantIDs = append(tenantIDs, tid)
 	}

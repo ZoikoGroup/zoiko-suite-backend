@@ -648,6 +648,14 @@ services:
       # every context resolution 404 upstream and return 503 — fail-closed and
       # correct, but for a wiring reason rather than a real outage.
       ACCESS_CONTROL_URL: "http://access-control-svc:8137"
+      # access-control-svc's identity gate is strict (require, RG-4): a caller
+      # with no envelope is admitted only as a registered mTLS peer, and a
+      # context resolve reads permission bundles before it has minted one.
+      # This sends every access-control call (bundle reads, federation
+      # provisioning) to its mTLS listener with this service's own
+      # certificate; access-control-svc lists identity-context-svc in
+      # MTLS_ALLOWED_CLIENTS. Empty = plain HTTP to ACCESS_CONTROL_URL.
+      ACCESS_CONTROL_MTLS_URL: "${IDENTITY_ACCESS_CONTROL_MTLS_URL:-https://access-control-svc:8449}"
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
       # siem-integration-svc lives in docker-compose.phase6.yml — reachable
       # only when that file is up alongside this one. Streaming degrades to
@@ -744,6 +752,19 @@ services:
       MFA_SECRET_KEY: "bG9jYWwtZGV2LW1mYS1rZXktMzItYnl0ZXMtbG9uZyE=" # gitleaks:allow -- local-only key; identity-context-svc refuses it in staging/production
       MFA_SECRET_KEY_ID: "local-1"
       MFA_RECENT_AUTH_SECONDS: "900"
+      # Every hosted sign-in needs a second factor (10 Dec 2026). A person with
+      # none (new, or after an administrator's "Reset second factor") sets one
+      # up inside the sign-in before any session exists. Locally, make codes
+      # from the secret the setup screen shows:
+      #   node D:/zoikocomp/.cache/tools/totp-now.cjs <secret>
+      # Set LOGIN_MFA=enrolled to let accounts without a factor sign in with
+      # the password alone.
+      LOGIN_MFA: "${LOGIN_MFA:-required}"
+      # A password locked after AUTH_MAX_FAILED_ATTEMPTS wrong tries holds until
+      # an administrator unlocks it (Identity console, "Unlock account"); the
+      # sign-in page warns at 2 and 1 tries left (11 Dec 2026). Set
+      # AUTH_LOCK_UNTIL_UNLOCKED=false for the timed AUTH_LOCK_DURATION_SECONDS lock.
+      AUTH_LOCK_UNTIL_UNLOCKED: "${AUTH_LOCK_UNTIL_UNLOCKED:-true}"
       # ── OIDC provider and login throttling (wired 19 Oct 2026, F-5) ─────────
       # The provider is mounted at /.well-known/openid-configuration and
       # /oauth2/*. The local registry holds a public loopback client for
@@ -765,6 +786,16 @@ services:
       AUTH_RATE_IP_PER_MINUTE: "30"
       AUTH_FAIL_IP_LIMIT: "10"
       AUTH_FAIL_TENANT_LIMIT: "100"
+      # ── Activation and reset links (AU-09) ──────────────────────────────────
+      # A link opens the console's /activate or /reset-password page, which
+      # redeems it at /v1/account/activate or /v1/account/password/reset. The
+      # default is the issuer (:8080), which serves no such page.
+      PUBLIC_APP_URL: "${IDENTITY_PUBLIC_APP_URL:-http://localhost:3000}"
+      # The local stack emails nothing: links go to the in-memory development
+      # store (DEPLOY_ENVIRONMENT local). This makes that store readable at
+      # GET /v1/dev/credential-links/{principalID}?purpose=activation|reset so
+      # the console e2e can follow a link. Refused outside local/development.
+      DEV_CREDENTIAL_LINKS_READABLE: "${DEV_CREDENTIAL_LINKS_READABLE:-true}"
 
       # ── INT-10 identity federation (OFF unless enabled) ───────────────────────
       #
@@ -838,15 +869,21 @@ services:
       IDENTITY_JWKS_URL: "http://identity-svc:8080/.well-known/jwks.json"
       EXPECTED_ISSUER: "identity-context-svc"
       EXPECTED_AUDIENCE: "zoiko-internal"
-      # carta-svc and siem-integration-svc live in docker-compose.phase6.yml
-      # (a Phase 6 Trust & Intelligence addition) — reachable here only when
-      # that file is brought up alongside this one, e.g.
-      # `docker compose -f docker-compose.yml -f docker-compose.phase6.yml up`.
-      # Both clients degrade to a documented no-op when unreachable (see
-      # internal/carta and internal/siem doc comments), so gateway-auth-svc
-      # still starts and verifies tokens correctly when phase6 isn't running.
+      # carta-svc is a service in this file (container carta-svc, DB carta);
+      # siem-integration-svc lives in docker-compose.phase6.yml. SIEM
+      # streaming is best-effort and degrades to a no-op. carta-svc does NOT:
+      # configured but not answering, every material WRITE through the gateway
+      # is refused 503 carta_unavailable (AU-23, fails closed) and reads pass
+      # unscored. After GATEWAY_DEPENDENCY_BREAKER_FAILURES consecutive
+      # failures (default 3) the gateway skips carta-svc and
+      # commercial-account-svc for the cooldown (default 30 s) instead of
+      # waiting 2 s per request (03 §17.7; gateway walkthrough 15 Dec 2026).
       CARTA_SERVICE_URL: "http://carta-svc:8142"
       SIEM_SERVICE_URL: "http://siem-integration-svc:8141"
+      # Failed-authentication throttle per client address (invalid or
+      # incomplete envelopes): 1/s refill, burst 20. The code default is off.
+      GATEWAY_AUTH_FAILURE_RATE_PER_SECOND: "1"
+      GATEWAY_AUTH_FAILURE_BURST: "20"
       # GOV-01 tenant context resolution (ZS-SVC-A-001 §4). The gateway reads
       # the tenant/legal-entity master here to establish that the tenant may
       # transact and that the entity in the token is its own, then forwards the
@@ -1170,7 +1207,7 @@ services:
       # initiating subject. X-Support-Context-Id, X-Assurance-Level and
       # X-Source-Channel(-Basis) are set from the signed envelope (13 Oct, S1-B1).
       # Must match gatewayAuthResponseHeaders in gtrm/compiler/emit.go.
-      - "traefik.http.middlewares.gateway-auth.forwardauth.authResponseHeaders=X-Principal-Id,X-Tenant-Id,X-Legal-Entity-Id,X-Correlation-Id,X-Jurisdiction-Context,X-Timezone,X-Residency-Policy-Id,X-Tenant-Context-Stale,X-Workload-Id,X-Support-Context-Id,X-Source-Channel,X-Source-Channel-Basis,X-Assurance-Level,X-Authn-Age-Seconds,X-Audience,X-Token-Audience,X-Initiating-Subject-Id,X-On-Behalf-Of,X-Identity-Envelope"
+      - "traefik.http.middlewares.gateway-auth.forwardauth.authResponseHeaders=X-Principal-Id,X-Tenant-Id,X-Legal-Entity-Id,X-Correlation-Id,X-Jurisdiction-Context,X-Timezone,X-Residency-Policy-Id,X-Tenant-Context-Stale,X-Workload-Id,X-Support-Context-Id,X-Source-Channel,X-Source-Channel-Basis,X-Assurance-Level,X-Authn-Age-Seconds,X-Audience,X-Token-Audience,X-Initiating-Subject-Id,X-On-Behalf-Of,X-Identity-Envelope,X-Commercial-Plan,X-Org-Unit-Id"
       - "traefik.http.routers.jurisdiction.middlewares=gateway-auth,jurisdiction-strip"
 
   # ── 4. governance-decision-log-svc (Port: 8083) ──────────────────────────────
@@ -1830,6 +1867,9 @@ services:
       # Unset URL: records wait in the outbox (evidence fails safe).
       GOVERNANCE_DECISION_LOG_MTLS_URL: "${AUTHZ_DECISION_LOG_MTLS_URL:-https://governance-decision-log-svc:8450}"
       LEDGER_PRINCIPAL_ID: "${AUTHZ_LEDGER_PRINCIPAL_ID:-svc-authorization}"
+      # 000051 (16 Dec 2026): identical DENYs in one window are one ledger record
+      # with an attempt count; 0 = one record per refusal.
+      AUTHZ_LEDGER_DENY_COLLAPSE_WINDOW: "${AUTHZ_LEDGER_DENY_COLLAPSE_WINDOW:-5m}"
       # Deliveries per second; a burst waits in the outbox instead of competing with decisions.
       LEDGER_RELAY_MAX_PER_SECOND: "${AUTHZ_LEDGER_RELAY_MAX_PER_SECOND:-20}"
     volumes:
@@ -3171,8 +3211,12 @@ services:
     environment:
       # Identity gate (X-R3): a presented signed envelope is verified and its
       # session checked; its claims replace X-Principal-Id / X-Tenant-Id.
-      # warn here: HR and other out-of-domain event sources call without the envelope. The code default outside local is require.
-      IDENTITY_VERIFY: "${ACCESS_CONTROL_IDENTITY_VERIFY:-warn}"
+      # require (RG-4, 9 Dec 2026): every caller sends the envelope or calls
+      # the mTLS listener below as a registered peer. identity-context-svc,
+      # which reads permission bundles while minting an envelope, moved to
+      # mTLS (ACCESS_CONTROL_MTLS_URL). HR lifecycle events arrive over Kafka,
+      # not HTTP, so they never meet this gate.
+      IDENTITY_VERIFY: "${ACCESS_CONTROL_IDENTITY_VERIFY:-require}"
       IDENTITY_JWKS_URL: "http://identity-context-svc:8080/.well-known/jwks.json"
       IDENTITY_INTROSPECT_URL: "http://identity-context-svc:8080/v1/context/session/introspect"
       IDENTITY_ISSUER: "identity-context-svc"
@@ -3201,6 +3245,11 @@ services:
       AUTHZ_MTLS_URL: "https://authorization-svc:8449"
       MTLS_MANAGEMENT_SERVICE_URL: "http://mtls-management-svc:8140"
       MTLS_BOOTSTRAP_TOKEN_PATH: "/bootstrap/token"
+      # Mutual-TLS listener (RG-4): same router, server certificate from
+      # mtls-management-svc. The identity gate takes this list as its peers.
+      MTLS_ENABLED: "true"
+      MTLS_PORT: "8449"
+      MTLS_ALLOWED_CLIENTS: "identity-context-svc"
     volumes:
       # Only this service's own bootstrap token (register M-01): the
       # sub-directory access-control-svc/ of the keygen volume, so /bootstrap/token

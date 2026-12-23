@@ -51,9 +51,21 @@ type Config struct {
 
 	// CartaResourceSensitivity is the default resource sensitivity passed to
 	// carta-svc when no resource-classification registry exists.
-	// Valid values: LOW, MEDIUM, HIGH, CRITICAL. Default MEDIUM.
+	// Valid values are carta-svc's own: LOW, MEDIUM, HIGH, RESTRICTED (default
+	// MEDIUM); anything else is refused at start. This used to say CRITICAL,
+	// which carta-svc does not know and scored as no sensitivity at all
+	// (gateway walkthrough, 15 Dec 2026).
 	// See docs/architecture/full-architecture-gap-analysis.md #16.
 	CartaResourceSensitivity string
+
+	// DependencyBreakerFailures / DependencyBreakerCooldown: after this many
+	// consecutive failures of carta-svc or commercial-account-svc the gateway
+	// stops calling it for the cooldown (internal/breaker; 03 §17.7), instead
+	// of waiting out a 2 s timeout on every request. Env
+	// GATEWAY_DEPENDENCY_BREAKER_FAILURES (default 3) and
+	// GATEWAY_DEPENDENCY_BREAKER_COOLDOWN_SECONDS (default 30).
+	DependencyBreakerFailures int
+	DependencyBreakerCooldown time.Duration
 
 	// SIEMServiceURL is siem-integration-svc. Empty disables streaming:
 	// security-event export is best-effort and tenant-opt-in (a tenant with
@@ -240,6 +252,24 @@ func Load() (*Config, error) {
 		TenantContextTTL:          time.Duration(ctxTTL) * time.Second,
 		TenantContextStaleGrace:   time.Duration(ctxGrace) * time.Second,
 	}
+
+	cfg.CartaResourceSensitivity = strings.ToUpper(strings.TrimSpace(cfg.CartaResourceSensitivity))
+	switch cfg.CartaResourceSensitivity {
+	case "LOW", "MEDIUM", "HIGH", "RESTRICTED":
+	default:
+		return nil, fmt.Errorf("CARTA_RESOURCE_SENSITIVITY must be LOW, MEDIUM, HIGH or RESTRICTED (carta-svc's values), got %q", cfg.CartaResourceSensitivity)
+	}
+	if cfg.DependencyBreakerFailures, err = intEnv("GATEWAY_DEPENDENCY_BREAKER_FAILURES", 3); err != nil {
+		return nil, err
+	}
+	cooldown, err := intEnv("GATEWAY_DEPENDENCY_BREAKER_COOLDOWN_SECONDS", 30)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.DependencyBreakerFailures < 1 || cooldown < 1 {
+		return nil, fmt.Errorf("GATEWAY_DEPENDENCY_BREAKER_FAILURES and _COOLDOWN_SECONDS must be at least 1")
+	}
+	cfg.DependencyBreakerCooldown = time.Duration(cooldown) * time.Second
 
 	revTTL, err := intEnv("IDENTITY_REVOCATION_TTL_SECONDS", 5)
 	if err != nil {

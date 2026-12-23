@@ -72,7 +72,7 @@ func (g *Gov) LinkSubject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gov) ListSubjectLinks(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.reader(w, r); !ok {
+	if _, ok := g.reader(w, r, actionAssignmentRead); !ok {
 		return
 	}
 	list, err := g.links.ListSubjectLinks(r.Context())

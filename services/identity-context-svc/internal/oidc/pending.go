@@ -42,6 +42,10 @@ type Pending struct {
 	FailedSecond  int      `json:"failed_second,omitempty"`
 	PasswordOK    bool     `json:"password_ok,omitempty"`
 	SecondFactors []string `json:"second_factors,omitempty"`
+	// EnrolFactorID is the authenticator being set up inside this sign-in
+	// (LOGIN_MFA=required, no factor yet). Only its id is kept here, never
+	// the secret.
+	EnrolFactorID string `json:"enrol_factor_id,omitempty"`
 }
 
 // PendingStore keeps in-flight requests for a few minutes.

@@ -841,6 +841,15 @@ $BUNDLES = @(
             "ENTITY_HIERARCHY_CREATE", "ENTITY_HIERARCHY_END_DATE", "ENTITY_JURISDICTION_ASSIGN", "ENTITY_JURISDICTION_END_DATE",
             "ENTITY_OWNERSHIP_VIEW", "ENTITY_OWNERSHIP_PROPOSE", "ENTITY_OWNERSHIP_APPROVE",
             "ENTITY_OWNERSHIP_SUPERSEDE", "ENTITY_OWNERSHIP_END",
+            # The tenant-administration reads (tenant record, defaults, host
+            # bindings, lifecycle, workspaces, residency region, registry
+            # summary), checked since 9 Dec 2026 (access-control 000073).
+            "TENANT_READ",
+            # Read gate phase 2 (RG-2, access-control 000075): the entity
+            # directory and records, and the reference / master data (FX,
+            # units, reference sets, dimensions, books, parties, addresses,
+            # registrations, imports, residency).
+            "ENTITY_READ", "MASTER_DATA_READ",
             "TENANT_PROVISION", "TENANT_PROVISION_APPROVE", "TENANT_ACTIVATE", "TENANT_ACTIVATE_APPROVE",
             "TENANT_SUSPEND", "TENANT_RESUME", "TENANT_LIFECYCLE_TRANSITION", "TENANT_DEFAULTS_CHANGE",
             "TENANT_HOME_REGION_CHANGE", "TENANT_HOME_REGION_CHANGE_APPROVE", "TENANT_HOST_BINDING_CREATE",
@@ -1024,6 +1033,11 @@ $BUNDLES = @(
             # discovery"): roles and bundles, delegations.
             "iam.role.read",
             "iam.delegation.read",
+            # access-control-svc checks these on its reads since 9 Dec 2026
+            # (its migration 000072): iam.role.read above covers the catalogue,
+            # iam.assignment.read the assignment requests, and this one the
+            # access review campaigns.
+            "iam.access_review.read",
             "iam.abac_rule.manage",
             "iam.delegation.grant",
             "iam.delegation.revoke",
@@ -1076,6 +1090,10 @@ $BUNDLES = @(
                     "IDENTITY_PRINCIPAL_CREATE", "IDENTITY_PASSWORD_RESET_REQUEST",
                     "IDENTITY_PASSWORD_RESET_APPROVE", "IDENTITY_AUTH_EVENTS_READ",
                     "IDENTITY_SUBJECT_MERGE", "IDENTITY_MFA_RESET",
+                    # 11 Dec 2026 (access-control 000076): a password locked
+                    # after too many wrong tries holds until an administrator
+                    # unlocks it (POST /v1/principals/{id}/password/unlock).
+                    "IDENTITY_PASSWORD_UNLOCK",
                     "IDENTITY_SUPPORT_CONTEXT_ATTACH", "IDENTITY_SUPPORT_CONTEXT_REVIEW",
                     "IDENTITY_SUPPORT_CONTEXT_APPROVE", "IDENTITY_SUPPORT_CONTEXT_REVOKE",
                     "IDENTITY_CONTEXT_EXPLAIN", "IDENTITY_CONTEXT_CACHE_REFRESH",
@@ -1099,7 +1117,10 @@ $BUNDLES = @(
         # in every tenant; this bundle is the demo tenant verification.
         Code    = "IDENTITY_PROVISIONING_OPERATOR"
         Service = "identity-context-svc"
-        Actions = @("ROLE_MANAGE")
+        # 14 Dec 2026 (authorization 000050): access-control-svc forwards
+        # svc-identity-context to authorization-svc's role-assignment admin
+        # API, which needs iam.assignment.grant (and revoke on deprovision).
+        Actions = @("ROLE_MANAGE", "iam.assignment.grant", "iam.assignment.revoke")
     },
     @{
         # siem-integration-svc (access-control 000024): configuring where the
@@ -1108,6 +1129,16 @@ $BUNDLES = @(
         Code    = "SIEM_FULL"
         Service = "siem-integration-svc"
         Actions = @("SIEM_EXPORTER_CREATE", "SIEM_EXPORTER_READ", "SIEM_EVENT_READ")
+    },
+    @{
+        # 15 Dec 2026 (access-control 000078): the console's Gateway
+        # Authentication page and its verify tool explain how the edge decides
+        # (trusted headers, edge strip, when checks fail open), so they are for
+        # platform and security operators only. The console asks for this
+        # action before rendering either; gateway-auth-svc's probes stay public.
+        Code    = "GATEWAY_DIAGNOSTICS"
+        Service = "console (gateway-auth-svc diagnostics)"
+        Actions = @("GATEWAY_DIAGNOSTICS_READ")
     },
     @{
         # retention-registry-svc. LEGAL_HOLD_RELEASE is deliberately in the same
@@ -2558,6 +2589,214 @@ foreach ($p in @($PRINCIPAL_ID, $APPROVER_ID)) {
             Write-Host "     $p does not hold TOKEN_DETOKENIZE on $scope ($outcome)" -ForegroundColor Green
         }
     }
+}
+
+# Tenants & Entities console e2e (tests/e2e/console/tenants.spec.ts, tests 4-5).
+# tenant-entity-registry-svc authorizes an entity change AT the entity it changes,
+# and the approval of a legal-name change there too (profile.amend.approve), so
+# the demo grants on the demo entity do not reach the spec's E2E entity. Console
+# Demo Operator cannot be granted there: it carries iam.* actions, so the grant
+# waits for an approver holding iam.assignment.approve_privileged AT that entity,
+# and nobody does. These two roles carry no iam.* action (no approver needed) and
+# only what the two steps use, split maker / checker. The user approved them on
+# 7 Dec 2026. Scoped to that one entity.
+$TENANTS_E2E_ENTITY = "01a1d3c1-c448-7cea-a5fd-c0d38da43dc2"   # E2E Jurisdiction Holdings f671dc70 (tenant 1111...)
+$TENANTS_E2E_ROLES = @(
+    @{
+        RoleId     = "5eed0000-0000-4000-8000-00000000a021"
+        Code       = "TENANTS_E2E_ENTITY_MAKER"
+        Name       = "Tenants e2e entity maker (one E2E entity)"
+        Principal  = $PRINCIPAL_ID
+        BundleCode = "TENANTS_E2E_ENTITY_MAKER"
+        Actions    = @("ENTITY_UPDATE", "ENTITY_PROFILE_AMEND", "APPROVAL_REQUEST_READ")
+    },
+    @{
+        RoleId     = "5eed0000-0000-4000-8000-00000000a022"
+        Code       = "TENANTS_E2E_ENTITY_CHECKER"
+        Name       = "Tenants e2e entity checker (one E2E entity)"
+        Principal  = $APPROVER_ID
+        BundleCode = "TENANTS_E2E_ENTITY_CHECKER"
+        Actions    = @("ENTITY_PROFILE_AMEND_APPROVE", "APPROVAL_REQUEST_READ")
+    }
+)
+
+foreach ($r in $TENANTS_E2E_ROLES) {
+    $roleMissing = @()
+    foreach ($action in $r.Actions) {
+        $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+            principal_id = $r.Principal; legal_entity_id = $TENANTS_E2E_ENTITY; action_type = $action
+        }
+        if ($probe.body.decision_outcome -ne "GRANTED") { $roleMissing += $action }
+    }
+    if ($roleMissing.Count -eq 0) {
+        Write-Host "$($r.Code): already granted to $($r.Principal)" -ForegroundColor Green
+        continue
+    }
+    Write-Host "$($r.Code): $($roleMissing.Count) grants missing" -ForegroundColor Yellow
+    Write-Host "role $($r.Code)" -NoNewline
+    try {
+        $role = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles" -Body @{
+            role_id                 = $r.RoleId
+            tenant_id               = $TENANT_ID
+            role_code               = $r.Code
+            role_name               = $r.Name
+            role_scope_type         = "LEGAL_ENTITY"
+            created_by_principal_id = $SEED_ADMIN_ID
+        }
+        Write-Host "  -> $($role.status)"
+    } catch {
+        Write-Host "  -> already exists, or could not be created; continuing to the bundle" -ForegroundColor DarkGray
+    }
+    $bundle = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$($r.RoleId)/permission-bundles" -Body @{
+        bundle_code       = $r.BundleCode
+        permitted_actions = $r.Actions
+    }
+    Write-Host "bundle $($r.BundleCode)  -> $($bundle.status) [$($bundle.body.permitted_actions -join ', ')]"
+    Add-Ref05Assignment -PrincipalId $r.Principal -RoleId $r.RoleId -Scope $TENANTS_E2E_ENTITY -Label "tenants e2e entity"
+}
+
+Write-Host "Verifying tenants e2e entity grants:" -ForegroundColor Cyan
+foreach ($r in $TENANTS_E2E_ROLES) {
+    foreach ($action in $r.Actions) {
+        $probe = Invoke-Authz -Path "/v1/authorize" -Body @{
+            principal_id = $r.Principal; legal_entity_id = $TENANTS_E2E_ENTITY; action_type = $action
+        }
+        if ($probe.body.decision_outcome -ne "GRANTED") {
+            $failed += "$action ($($r.Code) for $($r.Principal) on $TENANTS_E2E_ENTITY)"
+            Write-Host ("     {0,-38} {1,-30} -> {2}" -f $r.Principal, $action, $probe.body.decision_outcome) -ForegroundColor Red
+        } else {
+            Write-Host ("     {0,-38} {1,-30} -> GRANTED" -f $r.Principal, $action) -ForegroundColor Green
+        }
+    }
+}
+# Maker-checker stays split: the maker may not approve, the checker may not propose.
+foreach ($pair in @(@($PRINCIPAL_ID, "ENTITY_PROFILE_AMEND_APPROVE"), @($APPROVER_ID, "ENTITY_PROFILE_AMEND"))) {
+    $outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{
+        principal_id = $pair[0]; legal_entity_id = $TENANTS_E2E_ENTITY; action_type = $pair[1]
+    }).body.decision_outcome
+    if ($outcome -eq "GRANTED") {
+        $failed += "$($pair[0]) unexpectedly holds $($pair[1]) on $TENANTS_E2E_ENTITY"
+        Write-Host "     $($pair[0]) holds $($pair[1]) on the e2e entity -- too broad" -ForegroundColor Red
+    } else {
+        Write-Host "     $($pair[0]) does not hold $($pair[1]) on the e2e entity ($outcome)" -ForegroundColor Green
+    }
+}
+
+# Read gate phase 2 (RG-2, 9 Dec 2026): tenant-entity-registry-svc checks
+# ENTITY_READ on the entity list and entity reads. The list is the entity picker
+# of twelve console pages, and services that forward the caller's envelope
+# (workflow, evidence-requirements, obligations, ...) read an entity as that
+# caller, so every demo person needs it, not only those holding Console Demo
+# Operator: hr.director@, procurement@ and security.audit@ hold no role at all,
+# tax.officer@ and cfo@ hold it on the platform scope only. One narrow role,
+# ENTITY_READ alone (no iam.* action, so no approver is needed), assigned to all
+# seven on the scopes the console reads at. It mirrors the ENTITY_DIRECTORY_READER
+# template (access-control 000075). Requested by the user on 9 Dec 2026.
+$ENTITY_READER_ROLE_ID = "5eed0000-0000-4000-8000-00000000a030"
+$ENTITY_READER_PRINCIPALS = @(
+    "33333333-3333-3333-3333-333333333333",  # admin@
+    "44444444-4444-4444-4444-444444444444",  # tax.officer@
+    "55555555-5555-5555-5555-555555555555",  # cfo@
+    "66666666-6666-6666-6666-666666666666",  # legal.counsel@
+    "77777777-7777-7777-7777-777777777777",  # hr.director@
+    "88888888-8888-8888-8888-888888888888",  # procurement@
+    "99999999-9999-9999-9999-999999999999"   # security.audit@
+)
+# The demo entity, the platform scope (a registry read naming no entity is
+# checked there) and the tenants e2e entity. Not the tenant id: authorization-svc
+# answers a decision there 403 tenant_scope_mismatch, it is not a legal entity.
+$ENTITY_READER_SCOPES = @($LEGAL_ENTITY, $PLATFORM_SCOPE, $TENANTS_E2E_ENTITY)
+$readerMissing = @()
+foreach ($p in $ENTITY_READER_PRINCIPALS) {
+    foreach ($scope in $ENTITY_READER_SCOPES) {
+        $probe = Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $p; legal_entity_id = $scope; action_type = "ENTITY_READ" }
+        if ($probe.body.decision_outcome -ne "GRANTED") { $readerMissing += "$p@$scope" }
+    }
+}
+if ($readerMissing.Count -eq 0) {
+    Write-Host "ENTITY_DIRECTORY_READER: already granted to all seven demo people" -ForegroundColor Green
+} else {
+    Write-Host "ENTITY_DIRECTORY_READER: $($readerMissing.Count) grants missing" -ForegroundColor Yellow
+    Write-Host "role ENTITY_DIRECTORY_READER" -NoNewline
+    try {
+        $role = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles" -Body @{
+            role_id                 = $ENTITY_READER_ROLE_ID
+            tenant_id               = $TENANT_ID
+            role_code               = "ENTITY_DIRECTORY_READER"
+            role_name               = "Entity directory reader (entity picker)"
+            role_scope_type         = "LEGAL_ENTITY"
+            created_by_principal_id = $SEED_ADMIN_ID
+        }
+        Write-Host "  -> $($role.status)"
+    } catch {
+        Write-Host "  -> already exists, or could not be created; continuing to the bundle" -ForegroundColor DarkGray
+    }
+    try {
+        $bundle = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$ENTITY_READER_ROLE_ID/permission-bundles" -Body @{
+            bundle_code       = "ENTITY_DIRECTORY_READER"
+            permitted_actions = @("ENTITY_READ")
+        }
+        Write-Host "bundle ENTITY_DIRECTORY_READER  -> $($bundle.status) [$($bundle.body.permitted_actions -join ', ')]"
+    } catch {
+        Write-Host "bundle ENTITY_DIRECTORY_READER  -> already exists" -ForegroundColor DarkGray
+    }
+    foreach ($p in $ENTITY_READER_PRINCIPALS) {
+        foreach ($scope in $ENTITY_READER_SCOPES) {
+            if ($readerMissing -contains "$p@$scope") {
+                Add-Ref05Assignment -PrincipalId $p -RoleId $ENTITY_READER_ROLE_ID -Scope $scope -Label "entity directory scope $scope"
+            }
+        }
+    }
+}
+Write-Host "Verifying entity directory reads (RG-2):" -ForegroundColor Cyan
+foreach ($p in $ENTITY_READER_PRINCIPALS) {
+    foreach ($scope in $ENTITY_READER_SCOPES) {
+        $probe = Invoke-Authz -Path "/v1/authorize" -Body @{ principal_id = $p; legal_entity_id = $scope; action_type = "ENTITY_READ" }
+        if ($probe.body.decision_outcome -ne "GRANTED") {
+            $failed += "ENTITY_READ ($p on $scope)"
+            Write-Host ("     {0,-38} {1,-38} -> {2}" -f $p, $scope, $probe.body.decision_outcome) -ForegroundColor Red
+        }
+    }
+}
+# The narrow role reads the directory only: no master data, no writes.
+$outcome = (Invoke-Authz -Path "/v1/authorize" -Body @{
+    principal_id = "77777777-7777-7777-7777-777777777777"; legal_entity_id = $LEGAL_ENTITY; action_type = "MASTER_DATA_READ"
+}).body.decision_outcome
+if ($outcome -eq "GRANTED") {
+    $failed += "hr.director@ unexpectedly holds MASTER_DATA_READ"
+    Write-Host "     hr.director@ holds MASTER_DATA_READ -- too broad" -ForegroundColor Red
+} else {
+    Write-Host "     hr.director@ reads the directory only (MASTER_DATA_READ: $outcome)" -ForegroundColor Green
+}
+
+# Support agent (11 Dec 2026, access-control 000077): a holder of
+# IDENTITY_SUPPORT_SESSION_WORK can be chosen as the helper on a person's
+# self-service support request (identity-context-svc /v1/me/support-requests).
+# The role is created here but assigned to nobody: an administrator assigns it
+# in the Authorization console, which is part of what the walkthrough tests.
+$SUPPORT_AGENT_ROLE_ID = "5eed0000-0000-4000-8000-00000000a040"
+Write-Host "role SUPPORT_AGENT" -NoNewline
+try {
+    $role = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles" -Body @{
+        role_id                 = $SUPPORT_AGENT_ROLE_ID
+        tenant_id               = $TENANT_ID
+        role_code               = "SUPPORT_AGENT"
+        role_name               = "Support agent (can be asked for help)"
+        role_scope_type         = "LEGAL_ENTITY"
+        created_by_principal_id = $SEED_ADMIN_ID
+    }
+    Write-Host "  -> $($role.status)"
+} catch {
+    Write-Host "  -> already exists" -ForegroundColor DarkGray
+}
+try {
+    $bundle = Invoke-Authz -Actor $SEED_ADMIN_ID -Path "/v1/admin/roles/$SUPPORT_AGENT_ROLE_ID/permission-bundles" -Body @{
+        bundle_code       = "SUPPORT_AGENT"
+        permitted_actions = @("IDENTITY_SUPPORT_SESSION_WORK")
+    }
+    Write-Host "bundle SUPPORT_AGENT  -> $($bundle.status) [$($bundle.body.permitted_actions -join ', ')]"
+} catch {
+    Write-Host "bundle SUPPORT_AGENT  -> already exists" -ForegroundColor DarkGray
 }
 
 # Separate powers: the people who ask for a handoff must not be able to answer it.

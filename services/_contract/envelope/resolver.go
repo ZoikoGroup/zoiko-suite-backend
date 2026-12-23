@@ -89,6 +89,9 @@ var ErrEntityNotResolvable = errors.New("legal entity context not resolvable")
 type Resolver struct {
 	registryBaseURL string
 	http            *http.Client
+	// workload is the service these reads are made for, sent as X-Workload-Id
+	// (tracker RG-3). Empty sends none.
+	workload string
 }
 
 // NewResolver builds a Resolver against tenant-entity-registry-svc.
@@ -105,11 +108,28 @@ func NewResolver(registryBaseURL string) *Resolver {
 
 // NewResolverWithHTTPClient builds a Resolver with a custom *http.Client
 // (e.g. one provisioned for mTLS). The caller owns the client's lifetime.
+//
+// Use it with the registry's mTLS listener and this service's workload
+// certificate. tenant-entity-registry-svc runs its identity gate in require
+// mode and checks its tenant and entity reads (TENANT_READ, ENTITY_READ): over
+// plain HTTP a read with no envelope is refused 401, and one carrying the
+// user's X-Principal-Id would be checked as that user's own read. Over mTLS the
+// gate sees a verified peer (mtls_peer) and admits the read as this service's
+// (tracker RG-3).
 func NewResolverWithHTTPClient(registryBaseURL string, httpClient *http.Client) *Resolver {
 	return &Resolver{
 		registryBaseURL: registryBaseURL,
 		http:            httpClient,
 	}
+}
+
+// WithWorkload names the service the registry reads are made for: every read
+// carries X-Workload-Id: name, so the registry and its logs see the service
+// reading on its own account, not the person whose request is being resolved
+// (tracker RG-3). The actor is still sent as X-Principal-Id for attribution.
+func (rs *Resolver) WithWorkload(name string) *Resolver {
+	rs.workload = name
+	return rs
 }
 
 // tenantView is the subset of tenant-entity-registry-svc's Tenant this package
@@ -279,6 +299,9 @@ func (rs *Resolver) get(ctx context.Context, e Envelope, path string, into any) 
 		req.Header.Set(HeaderRequestID, e.RequestID)
 	}
 	req.Header.Set(HeaderSourceChannel, string(ChannelSystem))
+	if rs.workload != "" {
+		req.Header.Set(HeaderWorkloadID, rs.workload)
+	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := rs.http.Do(req)

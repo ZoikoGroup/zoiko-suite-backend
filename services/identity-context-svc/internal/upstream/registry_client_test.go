@@ -164,6 +164,55 @@ func TestWithMTLSSendsEveryRegistryCallToTheMTLSURL(t *testing.T) {
 	assert.Zero(t, plainHits, "no registry call may go to the plain URL once mTLS is configured")
 }
 
+// RG-4: access-control-svc runs its identity gate in require mode, so the
+// permission-bundle reads of a context resolve (which has no envelope yet) must
+// leave on its mTLS URL with this service's certificate, and none may fall back
+// to the plain URL, which answers 401.
+func TestWithAccessControlMTLSSendsBundleReadsToTheMTLSURL(t *testing.T) {
+	plainHits := 0
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plainHits++
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer plain.Close()
+
+	var paths []string
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		assert.NotNil(t, r.TLS, "the access-control call must arrive over TLS")
+		assert.Equal(t, "identity-context-svc", r.Header.Get("X-Workload-Id"))
+		assert.Empty(t, r.Header.Get("X-Principal-Id"), "the read is this service's, not the signing-in person's")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"bundle_id":"b-1","active_flag":true},{"bundle_id":"b-2","active_flag":false}]`))
+	}))
+	defer secure.Close()
+
+	c := upstream.NewRegistryClient(&config.Config{TenantRegistryURL: plain.URL, AccessControlURL: plain.URL}, zap.NewNop()).
+		WithAccessControlMTLS(secure.URL+"/", secure.Client())
+
+	got, err := c.ResolvePermissionBundles(context.Background(), "11111111-1111-1111-1111-111111111111", []string{"r-1"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"b-1"}, got, "an inactive bundle is not granted")
+	assert.Equal(t, []string{"/v1/role-definitions/r-1/permission-bundles"}, paths)
+	assert.Zero(t, plainHits, "no access-control call may go to the plain URL once mTLS is configured")
+}
+
+func TestWithoutAccessControlMTLSBundlesAreReadOnThePlainURL(t *testing.T) {
+	hits := 0
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer plain.Close()
+
+	c := upstream.NewRegistryClient(&config.Config{TenantRegistryURL: plain.URL, AccessControlURL: plain.URL}, zap.NewNop())
+	got, err := c.ResolvePermissionBundles(context.Background(), "t", []string{"r-1"})
+	require.NoError(t, err)
+	assert.Empty(t, got)
+	assert.Equal(t, 1, hits)
+}
+
 func TestWithoutMTLSTheRegistryIsCalledOnThePlainURL(t *testing.T) {
 	hits := 0
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

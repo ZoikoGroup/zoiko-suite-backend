@@ -27,7 +27,7 @@ import (
 const (
 	tOblID   = "11111111-0000-0000-0000-000000000001"
 	tClockID = "cccccccc-0000-0000-0000-000000000001"
-	tLE      = "le-1"
+	tLE      = "2e000000-0000-4000-8000-000000000001"
 )
 
 // actionAuthz denies the named actions and grants the rest.
@@ -86,6 +86,9 @@ type stubClocks struct {
 	decision   *domain.ApplicabilityDecision
 	superseded bool
 	successor  *domain.Clock
+
+	policiesCreated int
+	policy          *domain.EscalationPolicy
 }
 
 func (s *stubClocks) StartClock(_ context.Context, p domain.StartClockParams) (*domain.Clock, bool, error) {
@@ -144,9 +147,13 @@ func (s *stubClocks) GetApplicabilityDecision(context.Context, string) (*domain.
 	return s.decision, nil
 }
 func (s *stubClocks) CreateEscalationPolicy(_ context.Context, code string, m []domain.MilestoneSpec, _, _ string) (*domain.EscalationPolicy, error) {
-	return &domain.EscalationPolicy{EscalationPolicyID: "p-1", PolicyCode: code, Version: 1, Milestones: m, RowVersion: 1}, nil
+	s.policiesCreated++
+	return &domain.EscalationPolicy{EscalationPolicyID: "p-1", PolicyCode: code, Version: s.policiesCreated, Milestones: m, RowVersion: 1}, nil
 }
-func (s *stubClocks) GetEscalationPolicy(context.Context, string) (*domain.EscalationPolicy, error) {
+func (s *stubClocks) GetEscalationPolicy(_ context.Context, id string) (*domain.EscalationPolicy, error) {
+	if s.policy != nil && s.policy.EscalationPolicyID == id {
+		return s.policy, nil
+	}
 	return nil, domain.ErrEscalationPolicyNotFound
 }
 func (s *stubClocks) ListEscalationPolicies(context.Context, string, int, string, int) ([]*domain.EscalationPolicy, error) {
@@ -160,6 +167,7 @@ func (s *stubClocks) Summary(_ context.Context, now time.Time) (*domain.Obligati
 }
 
 type clockRig struct {
+	store  *stubStore
 	clocks *stubClocks
 	calc   *stubCalc
 	wf     *stubWorkflow
@@ -195,6 +203,7 @@ func newClockRig(t *testing.T) *clockRig {
 		WithClocks(rig.clocks, rig.calc, rig.wf).WithClock(func() time.Time { return rig.now })
 	handler.RegisterRoutes(r, h)
 	rig.router = r
+	rig.store = st
 	return rig
 }
 
@@ -541,8 +550,8 @@ func TestWF3_Evaluate_RefusesADueDateAndNeedsADefinition(t *testing.T) {
 	rig := newClockRig(t)
 	clock := strings.TrimSpace(startBody)
 	for name, body := range map[string]string{
-		"due_date sent":    `{"obligation":{"obligation_definition_id":"d-1","legal_entity_id":"le-1","obligation_code":"OBL-1","due_date":"2030-01-01T00:00:00Z"},"clock":` + clock + `}`,
-		"no definition":    `{"obligation":{"legal_entity_id":"le-1","obligation_code":"OBL-1"},"clock":` + clock + `}`,
+		"due_date sent":    `{"obligation":{"obligation_definition_id":"d-1","legal_entity_id":"2e000000-0000-4000-8000-000000000001","obligation_code":"OBL-1","due_date":"2030-01-01T00:00:00Z"},"clock":` + clock + `}`,
+		"no definition":    `{"obligation":{"legal_entity_id":"2e000000-0000-4000-8000-000000000001","obligation_code":"OBL-1"},"clock":` + clock + `}`,
 		"no trigger event": `{"obligation":{"obligation_definition_id":"d-1"},"clock":` + strings.Replace(clock, `"event_id":"evt-1",`, ``, 1) + `}`,
 	} {
 		if w := rig.do(t, http.MethodPost, "/v1/obligations/evaluate", body, key); w.Code != http.StatusBadRequest {
@@ -575,4 +584,78 @@ func TestWF3_ClockRoutesAnswer503WithoutClocks(t *testing.T) {
 		t.Fatalf("summary without clocks: %d", w.Code)
 	}
 	_ = errors.New
+}
+
+// POST /v1/escalation-policies required an Idempotency-Key and then ignored it:
+// a retry of the same request made version 2 (live test 21 Dec 2026). A retry
+// now answers 200 with the version the first call made; the same key on
+// another body is 409.
+func TestEscalationPolicy_CreateHonoursIdempotencyKey(t *testing.T) {
+	body := `{"policy_code":"VAT_ESC","milestones":[{"kind":"WARNING","offset_seconds":-86400,"action":"MARK_DUE_SOON"}]}`
+	k := map[string]string{"Idempotency-Key": "k-esc"}
+
+	rig := newClockRig(t)
+	if w := rig.do(t, http.MethodPost, "/v1/escalation-policies", body, k); w.Code != http.StatusCreated || !rig.store.idempotencyStored {
+		t.Fatalf("first call: expected 201 and the key recorded, got %d stored=%v", w.Code, rig.store.idempotencyStored)
+	}
+
+	rig = newClockRig(t)
+	rig.clocks.policy = &domain.EscalationPolicy{EscalationPolicyID: "p-1", PolicyCode: "VAT_ESC", Version: 1, RowVersion: 1}
+	rig.store.idempotencyResult.alreadyProcessed, rig.store.idempotencyResult.existingResourceID, rig.store.idempotencyResult.existingResourceType = true, "p-1", "escalation_policy"
+	w := rig.do(t, http.MethodPost, "/v1/escalation-policies", body, k)
+	if w.Code != http.StatusOK || rig.clocks.policiesCreated != 0 || !strings.Contains(w.Body.String(), `"p-1"`) {
+		t.Fatalf("retry: expected 200 with the first version and no new version, got %d created=%d %s", w.Code, rig.clocks.policiesCreated, w.Body)
+	}
+
+	rig = newClockRig(t)
+	rig.store.idempotencyResult.err = domain.ErrIdempotencyKeyConflict
+	if w := rig.do(t, http.MethodPost, "/v1/escalation-policies", body, k); w.Code != http.StatusConflict || rig.clocks.policiesCreated != 0 {
+		t.Fatalf("same key, other body: expected 409 and nothing created, got %d created=%d", w.Code, rig.clocks.policiesCreated)
+	}
+}
+
+// ST-2: available-actions follow the obligation's own machine. For an
+// EXTENDED obligation it offered no …/transition move and no validate, offered
+// LEGACY status:* moves where the names coincide (OVERDUE, IN_PROGRESS) that
+// …/status then refuses, and kept offering edits, clocks and satisfy on a
+// FULFILLED or SUPERSEDED obligation (live test 21 Dec 2026).
+func TestObligationAvailableActions_FollowTheExtendedMachine(t *testing.T) {
+	cmds := func(status string) map[string]bool {
+		rig := newClockRig(t)
+		rig.store.findObligation.LifecycleModel = domain.LifecycleModelExtended
+		rig.store.findObligation.ObligationStatus = status
+		w := rig.do(t, http.MethodGet, "/v1/obligations/"+tOblID+"/available-actions", "", nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", status, w.Code, w.Body)
+		}
+		var body struct {
+			Actions []struct {
+				Command string `json:"command"`
+				Path    string `json:"path"`
+			} `json:"actions"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		out := map[string]bool{}
+		for _, a := range body.Actions {
+			out[a.Command] = true
+			if strings.HasPrefix(a.Command, "status:") {
+				t.Errorf("%s: a LEGACY move %q offered on an EXTENDED obligation", status, a.Command)
+			}
+		}
+		return out
+	}
+	got := cmds(domain.ExtendedStatusOverdue)
+	for _, want := range []string{"transition:IN_PROGRESS", "transition:FULFILLED", "transition:WAIVED", "transition:BREACHED", "update", "start-clock"} {
+		if !got[want] {
+			t.Errorf("OVERDUE: %s not offered (got %v)", want, got)
+		}
+	}
+	if got := cmds(domain.ExtendedStatusCandidate); !got["validate"] || !got["transition:SUPERSEDED"] || got["transition:PLANNED"] {
+		t.Errorf("CANDIDATE: validate and supersede are its moves, PLANNED only through validate (got %v)", got)
+	}
+	for _, final := range []string{domain.ExtendedStatusFulfilled, domain.ExtendedStatusSuperseded} {
+		if got := cmds(final); len(got) != 0 {
+			t.Errorf("%s is final: expected no actions, got %v", final, got)
+		}
+	}
 }

@@ -5,8 +5,8 @@
 #
 #   map_version:      47
 #   compiler_version: 0.1.0
-#   commit:           f0b8f380
-#   generated_at:     2026-10-13T05:42:32Z
+#   commit:           f2e6dac2
+#   generated_at:     2026-12-15T12:28:11Z
 # ─────────────────────────────────────────────────────────────────────────────
 http:
     routers:
@@ -87,6 +87,9 @@ http:
                     - X-Token-Audience
                     - X-Initiating-Subject-Id
                     - X-On-Behalf-Of
+                    - X-Identity-Envelope
+                    - X-Commercial-Plan
+                    - X-Org-Unit-Id
         gtrm-ctx-acme:
             headers:
                 customRequestHeaders:
@@ -117,8 +120,10 @@ http:
                     X-Assurance-Level: ""
                     X-Audience: ""
                     X-Authn-Age-Seconds: ""
+                    X-Commercial-Plan: ""
                     X-Initiating-Subject-Id: ""
                     X-On-Behalf-Of: ""
+                    X-Org-Unit-Id: ""
                     X-Source-Channel-Basis: ""
                     X-Support-Context-Id: ""
                     X-Token-Audience: ""

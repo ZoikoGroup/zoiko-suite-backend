@@ -351,6 +351,106 @@ func TestFederation_KeySets(t *testing.T) {
 	}
 }
 
+// 14 Dec 2026: revoking a connection retires the trust its links rested on. Its ACTIVE links become
+// SUSPENDED in the same transaction, so a later connection for the same issuer does not inherit them
+// unreviewed; an administrator re-points one deliberately with CreateLink on the new connection.
+func TestFederation_RevokeSuspendsLinksAndRelinkRepoints(t *testing.T) {
+	ctx := context.Background()
+	r := newFedRig(t)
+	const iss = "https://idp.example.com"
+	r.active(t, "t-1", "c-1", iss)
+	link := func(conn, subject, principal string) (*federation.Link, error) {
+		return r.s.CreateLink(ctx, federation.Link{TenantID: "t-1", ConnectionID: conn, Subject: subject, PrincipalID: principal,
+			Source: federation.SourceAdmin, LinkedBy: "admin"}, "admin", "corr")
+	}
+	orig, err := link("c-1", "user-1", "p-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.SetStatus(ctx, "t-1", "c-1", federation.ConnRevoked, "op", "IdP retired", "corr"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := r.s.FindLink(ctx, "t-1", iss, "user-1")
+	if got == nil || got.Status != federation.LinkSuspended {
+		t.Fatalf("a revoked connection's link is SUSPENDED: %+v", got)
+	}
+
+	// the replacement connection for the same issuer
+	r.active(t, "t-1", "c-2", iss)
+	re, err := link("c-2", "user-1", "p-1")
+	if err != nil {
+		t.Fatalf("re-pointing a link from a revoked connection: %v", err)
+	}
+	if re.LinkID != orig.LinkID || re.ConnectionID != "c-2" || re.Status != federation.LinkActive {
+		t.Fatalf("the same link, now on c-2 and ACTIVE: %+v", re)
+	}
+	// re-pointing is only for a revoked connection's link: a different person for that subject is refused
+	if _, err := link("c-2", "user-1", "p-2"); !errors.Is(err, federation.ErrLinkConflict) {
+		t.Fatalf("an external identity cannot move to another principal: %v", err)
+	}
+	if r.count(t, `SELECT count(*) FROM eventing_outbox WHERE event_type = 'com.zoikosuite.identity.link.created'`) != 2 {
+		t.Fatal("the re-point is announced like a link")
+	}
+}
+
+// 14 Dec 2026: the console's "Federated SSO" share counts people who can sign in through a connection in
+// service, not links left behind on a revoked one.
+func TestFederation_SummaryCountsOnlyLinksOnLiveConnections(t *testing.T) {
+	ctx := context.Background()
+	r := newFedRig(t)
+	r.active(t, "t-1", "c-1", "https://idp.example.com")
+	if _, err := r.s.CreateLink(ctx, federation.Link{TenantID: "t-1", ConnectionID: "c-1", Subject: "user-1", PrincipalID: "p-1",
+		Source: federation.SourceAdmin, LinkedBy: "admin"}, "admin", "corr"); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := r.s.GetIdentitySummary(ctx, "t-1")
+	if err != nil || sum.FactorHolders["FEDERATED"] != 1 {
+		t.Fatalf("a live link counts: %v %v", sum, err)
+	}
+	if _, err := r.s.SetStatus(ctx, "t-1", "c-1", federation.ConnRevoked, "op", "gone", "corr"); err != nil {
+		t.Fatal(err)
+	}
+	// a link left ACTIVE by a revoke made before 14 Dec (the backfill migration repairs those)
+	if _, err := r.admin.Exec(ctx, `UPDATE federation_links SET status = 'ACTIVE' WHERE connection_id = 'c-1'`); err != nil {
+		t.Fatal(err)
+	}
+	sum, err = r.s.GetIdentitySummary(ctx, "t-1")
+	if err != nil || sum.FactorHolders["FEDERATED"] != 0 {
+		t.Fatalf("a link on a revoked connection is not federated sign-in: %v %v", sum.FactorHolders, err)
+	}
+}
+
+// 14 Dec 2026: a connection whose only version was rejected kept the status PENDING_APPROVAL, and an active
+// connection with a change awaiting approval looked unchanged. The list now says what its latest version is.
+func TestFederation_ListReportsTheLatestVersionStatus(t *testing.T) {
+	ctx := context.Background()
+	r := newFedRig(t)
+	r.propose(t, "t-1", "c-rej", "https://rejected.example.com", "maker")
+	if _, err := r.s.DecideVersion(ctx, "t-1", "c-rej", 1, false, "checker", "", "not ours", "corr"); err != nil {
+		t.Fatal(err)
+	}
+	r.active(t, "t-1", "c-live", "https://idp.example.com")
+	cfg := fedCfg("https://idp.example.com")
+	cfg.JWKSURI = "https://idp.example.com/jwks-2"
+	if _, err := r.s.AddVersion(ctx, "t-1", "c-live", federation.Version{Config: cfg, Fingerprint: cfg.Fingerprint(), CreatedBy: "m"}, "m", "corr"); err != nil {
+		t.Fatal(err)
+	}
+	list, err := r.s.ListConnections(ctx, "t-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, c := range list {
+		got[c.ConnectionID] = c.Status + "/" + c.LatestVersionStatus
+	}
+	if got["c-rej"] != federation.ConnPendingApproval+"/"+federation.VerRejected {
+		t.Errorf("rejected-only connection: %q", got["c-rej"])
+	}
+	if got["c-live"] != federation.ConnActive+"/"+federation.VerPending {
+		t.Errorf("active connection with a pending change: %q", got["c-live"])
+	}
+}
+
 func TestFederation_Links(t *testing.T) {
 	ctx := context.Background()
 	r := newFedRig(t)

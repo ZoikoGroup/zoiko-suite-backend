@@ -1,9 +1,13 @@
 package commercial
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -190,4 +194,43 @@ func TestS3D1_OrgUnitFromEnvelopeOnly(t *testing.T) {
 	require.NoError(t, err, "GetCommercialPlan failed: %v", err)
 	assert.Equal(t, "plan-basic", plan)
 	assert.Equal(t, "tenant-from-envelope", orgUnit)
+}
+// commercial-account-svc down used to add its 2 s timeout to every allowed
+// request (walkthrough, 15 Dec 2026). After the threshold the lookup is
+// skipped and the headers omitted at once, exactly as on a failed lookup.
+func TestBreakerSkipsAFailingCommercialService(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	c := New(srv.URL).WithBreaker(3, time.Minute)
+
+	for i := 0; i < 6; i++ {
+		if _, _, err := c.GetCommercialPlan(context.Background(), "tenant-1"); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("call %d: err %v, want ErrUnavailable", i+1, err)
+		}
+	}
+	if got := hits.Load(); got != 3 {
+		t.Fatalf("commercial-account-svc was called %d times; after 3 failures the breaker must skip it", got)
+	}
+	if c.Breaker().State() != "open" {
+		t.Fatalf("breaker state %s, want open", c.Breaker().State())
+	}
+}
+
+// A 404 is the service answering "no account": it must not count against it.
+func TestNotFoundDoesNotOpenTheBreaker(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	c := New(srv.URL).WithBreaker(2, time.Minute)
+	for i := 0; i < 5; i++ {
+		_, _, _ = c.GetCommercialPlan(context.Background(), "tenant-1")
+	}
+	if c.Breaker().State() != "closed" {
+		t.Fatalf("404 answers opened the breaker (state %s)", c.Breaker().State())
+	}
 }

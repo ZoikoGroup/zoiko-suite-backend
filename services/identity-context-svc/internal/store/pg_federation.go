@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -210,18 +211,21 @@ func loadDetail(ctx context.Context, tx pgx.Tx, tenantID, connectionID string) (
 func (s *PgStore) ListConnections(ctx context.Context, tenantID string) ([]federation.Connection, error) {
 	var out []federation.Connection
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT `+connectionColumns+` FROM federation_connections
-			WHERE tenant_id = $1 ORDER BY created_at DESC`, tenantID)
+		rows, err := tx.Query(ctx, `SELECT `+qualified("c.", connectionColumns)+`, COALESCE(lv.status, '')
+			FROM federation_connections c
+			LEFT JOIN federation_connection_versions lv ON lv.connection_id = c.connection_id AND lv.version = c.latest_version
+			WHERE c.tenant_id = $1 ORDER BY c.created_at DESC`, tenantID)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			c, err := scanConnection(rows)
-			if err != nil {
+			var c federation.Connection
+			if err := rows.Scan(&c.ConnectionID, &c.TenantID, &c.Name, &c.Protocol, &c.Status, &c.StatusReason,
+				&c.ActiveVersion, &c.LatestVersion, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt, &c.LatestVersionStatus); err != nil {
 				return err
 			}
-			out = append(out, *c)
+			out = append(out, c)
 		}
 		return rows.Err()
 	})
@@ -363,8 +367,20 @@ func (s *PgStore) SetStatus(ctx context.Context, tenantID, connectionID, to, act
 		if err := fedTrail(ctx, tx, tenantID, connectionID, trail, nil, actor, correlationID, reason); err != nil {
 			return err
 		}
+		suspendedLinks := int64(0)
+		if to == federation.ConnRevoked {
+			// The trust the links rested on is gone: they stop admitting logins now, and a later connection
+			// for the same issuer does not inherit them unreviewed (an administrator re-points one with
+			// CreateLink). DEPROVISIONED links keep their state (14 Dec 2026).
+			tag, err := tx.Exec(ctx, `UPDATE federation_links SET status = 'SUSPENDED'
+				WHERE tenant_id = $1 AND connection_id = $2 AND status = 'ACTIVE'`, tenantID, connectionID)
+			if err != nil {
+				return err
+			}
+			suspendedLinks = tag.RowsAffected()
+		}
 		if err := s.fedEvent(ctx, tx, evt, tenantID, actor, correlationID, connectionID,
-			map[string]any{"connection_id": connectionID, "from": status, "to": to}); err != nil {
+			map[string]any{"connection_id": connectionID, "from": status, "to": to, "links_suspended": suspendedLinks}); err != nil {
 			return err
 		}
 		c, err := scanConnection(tx.QueryRow(ctx, `SELECT `+connectionColumns+` FROM federation_connections
@@ -566,8 +582,25 @@ func (s *PgStore) CreateLink(ctx context.Context, l federation.Link, actor, corr
 			return federation.ErrUnknownPrincipal
 		}
 		l.Issuer, l.LinkID, l.Status = iss, ulid.Make().String(), federation.LinkActive
-		created, err := insertLink(ctx, tx, l)
-		if err != nil {
+		// A link left SUSPENDED by a revoked connection for this issuer is re-pointed, not duplicated: the
+		// same external identity and the same person, now under the replacement connection. Anything else
+		// (another person, or a link on a connection still in service) stays a conflict (14 Dec 2026).
+		var created *federation.Link
+		repointed, err := scanLink(tx.QueryRow(ctx, `
+			UPDATE federation_links fl SET connection_id = $1, status = 'ACTIVE', link_source = $2, linked_by = $3
+			FROM federation_connections oc
+			WHERE fl.tenant_id = $4 AND fl.issuer = $5 AND fl.subject = $6 AND fl.principal_id = $7
+			  AND fl.status = 'SUSPENDED' AND oc.connection_id = fl.connection_id AND oc.status = 'REVOKED'
+			RETURNING `+qualified("fl.", linkColumns),
+			l.ConnectionID, l.Source, l.LinkedBy, l.TenantID, iss, l.Subject, l.PrincipalID))
+		switch {
+		case err == nil:
+			created = repointed
+		case errors.Is(err, pgx.ErrNoRows):
+			if created, err = insertLink(ctx, tx, l); err != nil {
+				return err
+			}
+		default:
 			return err
 		}
 		if err := s.fedEvent(ctx, tx, events.EventIdentityLinkCreated, l.TenantID, actor, correlationID, l.PrincipalID,
@@ -582,6 +615,15 @@ func (s *PgStore) CreateLink(ctx context.Context, l federation.Link, actor, corr
 		return nil, federation.ErrLinkConflict
 	}
 	return out, err
+}
+
+// qualified prefixes every column of a comma-separated list, for a RETURNING clause over a join.
+func qualified(prefix, columns string) string {
+	parts := strings.Split(columns, ",")
+	for i, p := range parts {
+		parts[i] = prefix + strings.TrimSpace(p)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func insertLink(ctx context.Context, tx pgx.Tx, l federation.Link) (*federation.Link, error) {

@@ -265,8 +265,12 @@ func (s *PgStore) ListNotifications(ctx context.Context, f domain.ListFilter) ([
 			// unread without also constraining the channel would report every
 			// email ever sent as "unread", since read_at is NULL for all of
 			// them and always will be.
+			//
+			// FAILED is excluded (17 Dec 2026): an in-app notice refused before it
+			// reached the inbox (a recipient's mute) was never delivered, so it
+			// cannot be unread. See CountUnread.
 			args = append(args, domain.ChannelInApp)
-			query += fmt.Sprintf(" AND read_at IS NULL AND channel = $%d", len(args))
+			query += fmt.Sprintf(" AND read_at IS NULL AND channel = $%d AND status <> 'FAILED'", len(args))
 		}
 
 		// created_at alone is not a total order — two notifications recorded in
@@ -852,6 +856,10 @@ func (s *PgStore) MarkRead(ctx context.Context, id, recipientPrincipalID string,
 // Scoped to IN_APP for the same reason MarkRead is: this service cannot know
 // whether an email was read. Counting emails here would produce a badge that
 // only ever grows, and clearing it would require asserting something untrue.
+//
+// A FAILED in-app row is not counted either (17 Dec 2026): it is a notice the
+// guard refused because the recipient muted in-app for routine messages, so it
+// never reached the inbox and lighting the bell for it would undo the mute.
 func (s *PgStore) CountUnread(ctx context.Context, recipientPrincipalID string) (int, error) {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
@@ -866,6 +874,7 @@ func (s *PgStore) CountUnread(ctx context.Context, recipientPrincipalID string) 
 			  AND recipient_principal_id = $2
 			  AND channel = $3
 			  AND read_at IS NULL
+			  AND status <> 'FAILED'
 		`, tenantID, recipientPrincipalID, domain.ChannelInApp).Scan(&count)
 	})
 	if err != nil {

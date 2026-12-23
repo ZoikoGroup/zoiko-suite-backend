@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
@@ -114,6 +115,24 @@ type Handler struct {
 
 	// metrics holds the IC-8 instruments; nil disables IAM-8 revocation lag recording.
 	metrics *metrics.IC8
+
+	// devLinks reads the development link store (local/development only,
+	// DEV_CREDENTIAL_LINKS_READABLE). Nil: the route is not mounted at all.
+	devLinks DevLinkReader
+}
+
+// DevLinkReader returns the last activation or reset link the development
+// link store holds for a principal (lifecycle.DevNotifier). purpose is
+// domain.CredentialTokenActivation or domain.CredentialTokenReset.
+type DevLinkReader func(tenantID, principalID, purpose string) (link string, expiresAt time.Time, ok bool)
+
+// WithDevCredentialLinks mounts GET /v1/dev/credential-links/{principalID}.
+// cmd/server passes it only when the development store is in use and
+// DEV_CREDENTIAL_LINKS_READABLE is set, which config refuses outside
+// local/development.
+func (h *Handler) WithDevCredentialLinks(read DevLinkReader) *Handler {
+	h.devLinks = read
+	return h
 }
 
 // StatusChanger changes a principal's status as one governed command: the
@@ -170,8 +189,9 @@ func (h *Handler) WithAuthenticateEndpoint(mode string, peerName func(*http.Requ
 	return h
 }
 
-// WithLoginSessionEnder lets a LOGOUT invalidation end the login session
-// too, so a refresh token cannot mint a replacement envelope (AU-01).
+// WithLoginSessionEnder lets an invalidation (LOGOUT, ADMIN_REVOKE,
+// RISK_ESCALATION) end the login session too, so a refresh token cannot mint a
+// replacement envelope (AU-01).
 func (h *Handler) WithLoginSessionEnder(f func(ctx context.Context, tenantID, sid, reason, actor, correlationID string) error) *Handler {
 	h.endLogin = f
 	return h
@@ -344,7 +364,106 @@ func (h *Handler) authorizeUnlessSelf(w http.ResponseWriter, r *http.Request, ca
 	if callerPrincipalID == subjectPrincipalID {
 		return true
 	}
-	return h.authorize(w, r, callerPrincipalID, tenantID, action)
+	return h.authorizeFor(w, r, callerPrincipalID, tenantID, action, subjectPrincipalID)
+}
+
+// SupportAwareAuthz is an authorization client that can name a support grant
+// and the person whose data an action reads (authorization-svc /v1/authorize
+// support_context_id and data_subject_id, 11 Dec 2026).
+type SupportAwareAuthz interface {
+	CheckAllowedUnderSupport(ctx context.Context, principalID, legalEntityID, actionType, tenantID, supportContextID, dataSubjectID string) error
+}
+
+// authorizeFor is authorize for an action on subjectPrincipalID's records.
+// When the caller's verified envelope carries a support grant that covers the
+// subject, the question names the grant and the subject, so authorization-svc
+// can answer it under the grant's read-only support session. Otherwise it is
+// the caller's standing access, exactly as authorize.
+func (h *Handler) authorizeFor(w http.ResponseWriter, r *http.Request, callerPrincipalID, tenantID, action, subjectPrincipalID string) bool {
+	return h.authorizeUnderGrant(w, r, callerPrincipalID, tenantID, action, func(*domain.SupportContext) string { return subjectPrincipalID })
+}
+
+// authorizeForGrantSubject is authorizeFor for a command with no subject of
+// its own (a cache refresh): under a grant, the grant's subject.
+func (h *Handler) authorizeForGrantSubject(w http.ResponseWriter, r *http.Request, callerPrincipalID, tenantID, action string) bool {
+	return h.authorizeUnderGrant(w, r, callerPrincipalID, tenantID, action, func(sc *domain.SupportContext) string {
+		if sc.SubjectPrincipalID == nil {
+			return ""
+		}
+		return *sc.SubjectPrincipalID
+	})
+}
+
+func (h *Handler) authorizeUnderGrant(w http.ResponseWriter, r *http.Request, callerPrincipalID, tenantID, action string,
+	subjectOf func(*domain.SupportContext) string) bool {
+	sc, ok := h.supportGrantOf(w, r, callerPrincipalID, tenantID)
+	if !ok {
+		return false
+	}
+	if sc == nil {
+		return h.authorize(w, r, callerPrincipalID, tenantID, action)
+	}
+	subject := subjectOf(sc)
+	if !sc.Covers(subject) || (sc.SubjectPrincipalID != nil && subject == "") {
+		// Not the grant's subject: the caller's own standing access.
+		return h.authorize(w, r, callerPrincipalID, tenantID, action)
+	}
+	sa, ok := h.authz.(SupportAwareAuthz)
+	if !ok {
+		// A grant this client cannot name is refused, never read as no grant.
+		writeError(w, r, http.StatusServiceUnavailable, "authorization service unavailable")
+		return false
+	}
+	err := sa.CheckAllowedUnderSupport(r.Context(), callerPrincipalID, legalEntityOf(r), action, tenantID, sc.SupportContextID, subject)
+	if err != nil {
+		if errors.Is(err, domain.ErrAuthorizationDenied) {
+			writeError(w, r, http.StatusForbidden, "not authorized to perform this action")
+			return false
+		}
+		h.log.Error("authorization check under a support grant failed", zap.Error(err))
+		writeError(w, r, http.StatusServiceUnavailable, "authorization service unavailable")
+		return false
+	}
+	return true
+}
+
+// supportGrantOf returns the live support grant the request's verified
+// envelope carries, nil when it carries none. ok is false when a response was
+// written. The grant is re-checked here on every request, so a revoked or
+// expired grant is refused at once rather than when authorization-svc
+// consumes the revocation.
+func (h *Handler) supportGrantOf(w http.ResponseWriter, r *http.Request, callerPrincipalID, tenantID string) (*domain.SupportContext, bool) {
+	if h.mfa == nil || h.support == nil {
+		return nil, true
+	}
+	bearer, has := bearerToken(r.Header.Get("Authorization"))
+	if !has {
+		return nil, true
+	}
+	env, err := h.mfa.envelopes.Verify(bearer)
+	if err != nil || env.SupportContextID == nil || *env.SupportContextID == "" {
+		return nil, true
+	}
+	c, ok := h.mfaCaller(w, r)
+	if !ok {
+		return nil, false
+	}
+	if c.Principal.PrincipalID != callerPrincipalID || c.Principal.TenantID != tenantID {
+		writeCoded(w, r, http.StatusForbidden, errCodeIdentityMismatch, "the session does not match the caller")
+		return nil, false
+	}
+	sc, err := h.support.Verify(r.Context(), *env.SupportContextID, tenantID, callerPrincipalID, "")
+	switch {
+	case errors.Is(err, domain.ErrSupportContextExpired), errors.Is(err, domain.ErrSupportContextNotFound):
+		writeCoded(w, r, http.StatusForbidden, "support_context_ended",
+			"your support access has ended; return to your own view")
+		return nil, false
+	case err != nil:
+		h.log.Error("support grant check failed", zap.Error(err))
+		writeCoded(w, r, http.StatusServiceUnavailable, domain.ErrCodeUpstreamUnavailable, "could not check the support grant")
+		return nil, false
+	}
+	return sc, true
 }
 
 // authorize asks authorization-svc whether this principal may perform
@@ -399,6 +518,7 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/mfa/totp/revoke", h.RevokeTOTP)
 		r.Get("/mfa/factors", h.ListMFAFactors)
 		r.Post("/principals/{principalID}/mfa/reset", h.ResetPrincipalMFA)
+		r.Post("/principals/{principalID}/password/unlock", h.UnlockPrincipalPassword)
 
 		// ── Passkeys (WebAuthn, AU-11) ───────────────────────────────────────
 		// Same caller rule as TOTP. See handler_passkeys.go.
@@ -427,6 +547,12 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 
 		// AttachSupportContext (privileged)
 		r.Post("/context/support", h.AttachSupportContext)
+		// Self-service support (11 Dec 2026): the caller is the envelope's
+		// principal. See handler_support_self.go.
+		r.Post("/me/support-requests", h.RequestSupportForMe)
+		r.Get("/me/support-requests", h.ListMySupport)
+		r.Post("/me/support-requests/{supportContextID}/end", h.EndMySupport)
+		r.Get("/me/support-agents", h.ListSupportAgents)
 		r.Get("/context/support/{supportContextID}", h.GetSupportContext)
 		r.Delete("/context/support/{supportContextID}", h.RevokeSupportContext)
 		// The review half of §1's "followed by reconciliation/review". The
@@ -469,6 +595,10 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Get("/password-resets/{resetID}", h.GetReset)
 		// The Password resets register (console read model).
 		r.Get("/password-resets", h.ListPasswordResets)
+		// Local/development only: the link a local stack would have emailed.
+		if h.devLinks != nil {
+			r.Get("/dev/credential-links/{principalID}", h.GetDevCredentialLink)
+		}
 
 		// ── ORG-01 identity surface (handler_identity.go) ────────────────────
 		// The same spec operations as /subjects above, over the
@@ -726,16 +856,34 @@ func (h *Handler) InvalidateSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusInternalServerError, "failed to invalidate session")
 		return
 	}
-	// A logout ends the login session the envelope came from, so a refresh
-	// token cannot mint a replacement (AU-01). An administrative revoke of one
-	// session leaves the person's other sessions alone.
-	if req.Reason == domain.InvalidationReasonLogout && sc.AuthSessionID != "" && h.endLogin != nil {
-		if err := h.endLogin(r.Context(), tenantID, sc.AuthSessionID, domain.SessionEndLogout, callerPrincipalID, correlationID); err != nil {
-			h.log.Error("login session not ended with its session", zap.Error(err))
+	// Ending a session ends the login session the envelope came from, so a
+	// refresh token cannot mint a replacement (AU-01). Until 10 Dec 2026 only a
+	// LOGOUT did this: an administrator's "End session" was undone by the next
+	// refresh. The person's other login sessions are left alone.
+	if end := loginSessionEndFor(req.Reason); end != "" && sc.AuthSessionID != "" && h.endLogin != nil {
+		if err := h.endLogin(r.Context(), tenantID, sc.AuthSessionID, end, callerPrincipalID, correlationID); err != nil {
+			h.log.Error("login session not ended with its session", zap.String("reason", end), zap.Error(err))
 		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// loginSessionEndFor names the login-session end an invalidation reason
+// carries, or "" when the login stays. DELEGATION_REVOKED keeps it: the login
+// is still legitimate, only the delegated authority is gone, and the next
+// resolve leaves that out.
+func loginSessionEndFor(reason domain.InvalidationReason) string {
+	switch reason {
+	case domain.InvalidationReasonLogout:
+		return domain.SessionEndLogout
+	case domain.InvalidationReasonAdminRevoke:
+		return domain.SessionEndAdminRevoke
+	case domain.InvalidationReasonRiskEscalation:
+		return domain.SessionEndRiskEscalation
+	default:
+		return ""
+	}
 }
 
 // ── GET /v1/principals/:principalID ─────────────────────────────────────────

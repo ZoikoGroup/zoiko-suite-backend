@@ -82,6 +82,17 @@ func NewACClient(baseURL, servicePrincipal string, timeout time.Duration) *ACCli
 	return &ACClient{baseURL: strings.TrimRight(baseURL, "/"), principal: servicePrincipal, client: &http.Client{Timeout: timeout}}
 }
 
+// WithMTLS sends every call to access-control-svc's mTLS listener at baseURL
+// through client, which presents this service's workload certificate (tracker
+// RG-4). There the identity gate admits this service as a verified peer that
+// vouches for its own service principal; on the plain URL a principal with no
+// envelope is refused in require mode.
+func (c *ACClient) WithMTLS(baseURL string, client *http.Client) *ACClient {
+	c.baseURL = strings.TrimRight(baseURL, "/")
+	c.client = client
+	return c
+}
+
 func (c *ACClient) do(ctx context.Context, method, path, tenantID, entityID, correlationID, idem string, body any) (int, []byte, error) {
 	var rd io.Reader
 	if body != nil {
@@ -123,11 +134,18 @@ func (c *ACClient) do(ctx context.Context, method, path, tenantID, entityID, cor
 	return resp.StatusCode, raw, nil
 }
 
+// errCode reads the refusal code from access-control-svc's RFC 7807 problem document ("code",
+// apicontract.WriteProblem) or from the older {"error_code"} body. Reading only the old field lost every
+// code once access-control moved to problem documents (14 Dec 2026).
 func errCode(raw []byte) string {
 	var m struct {
+		Code      string `json:"code"`
 		ErrorCode string `json:"error_code"`
 	}
 	_ = json.Unmarshal(raw, &m)
+	if m.Code != "" {
+		return m.Code
+	}
 	return m.ErrorCode
 }
 
@@ -152,7 +170,7 @@ func (c *ACClient) RoleEligibility(ctx context.Context, tenantID, roleID string)
 	case status == http.StatusNotFound:
 		return Eligibility{Eligible: false, Reason: "the role does not exist"}, nil
 	case status >= 500 || status == http.StatusTooManyRequests || operatorFault(status, errCode(raw)):
-		return Eligibility{}, fmt.Errorf("%w: eligibility answered %d", ErrAccessControlUnavailable, status)
+		return Eligibility{}, fmt.Errorf("%w: eligibility answered %d %s", ErrAccessControlUnavailable, status, errCode(raw))
 	default:
 		return Eligibility{}, &RequestRefused{Status: status, Code: errCode(raw)}
 	}
@@ -184,7 +202,7 @@ func (c *ACClient) RequestAssignment(ctx context.Context, r AssignmentRequest) (
 	case status >= 500 || status == http.StatusTooManyRequests || status == http.StatusRequestTimeout:
 		return AssignmentOutcome{}, fmt.Errorf("%w: answered %d %s", ErrAccessControlUnavailable, status, errCode(raw))
 	case operatorFault(status, errCode(raw)):
-		return AssignmentOutcome{}, fmt.Errorf("%w: answered %d", ErrAccessControlUnavailable, status)
+		return AssignmentOutcome{}, fmt.Errorf("%w: answered %d %s", ErrAccessControlUnavailable, status, errCode(raw))
 	default:
 		return AssignmentOutcome{}, &RequestRefused{Status: status, Code: errCode(raw)}
 	}
@@ -219,7 +237,7 @@ func (c *ACClient) RevokeAssignment(ctx context.Context, tenantID, entityID, req
 		}
 		return &RequestRefused{Status: status, Code: errCode(raw)}
 	case status >= 500 || status == http.StatusTooManyRequests || operatorFault(status, errCode(raw)):
-		return fmt.Errorf("%w: revoke answered %d", ErrAccessControlUnavailable, status)
+		return fmt.Errorf("%w: revoke answered %d %s", ErrAccessControlUnavailable, status, errCode(raw))
 	default:
 		return &RequestRefused{Status: status, Code: errCode(raw)}
 	}

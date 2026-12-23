@@ -2,13 +2,13 @@
 // e-signature providers it orchestrates (DocuSign, Adobe Sign — see
 // domain.ProviderDocuSign / domain.ProviderAdobeSign).
 //
-// STATUS: no real provider adapter is implemented in this codebase. There is
-// no DocuSign eSignature REST client and no Adobe Sign REST client here, no
-// OAuth/JWT-grant credential handling, and no signed webhook receiver. The
-// registry is therefore empty in every deployment, and every operation that
-// would assert a provider fact (an envelope was SENT, a signer VIEWED/SIGNED/
-// DECLINED) is refused with ErrNotConfigured, which handlers map to 503
-// "esignature_provider_not_configured".
+// STATUS: a DocuSign adapter (docusign.go: JWT grant + eSignature REST v2.1)
+// is compiled in and enabled with ESIGN_PROVIDERS=DOCUSIGN plus its DOCUSIGN_*
+// credentials. There is no Adobe Sign client and no signed webhook receiver
+// yet. With no provider listed (the default) the registry is empty, and every
+// operation that would assert a provider fact (an envelope was SENT, a signer
+// VIEWED/SIGNED/DECLINED) is refused with ErrNotConfigured, which handlers map
+// to 503 "esignature_provider_not_configured".
 //
 // Previously CreateEnvelope stored every envelope as SENT and published
 // esignature.envelope.sent without contacting anyone — the "signature
@@ -70,8 +70,8 @@ func NewRegistry(adapters ...Adapter) *Registry {
 	return r
 }
 
-// builtin lists the adapters compiled into this binary. Empty: see the
-// package comment.
+// builtin lists the adapters compiled into this binary; each adapter file
+// registers itself in init (see docusign.go).
 var builtin = map[string]func() (Adapter, error){}
 
 // Build returns the registry for the comma-separated ESIGN_PROVIDERS value.
@@ -114,4 +114,12 @@ func (r *Registry) Resolve(name string) (Adapter, error) {
 		return nil, ErrNotConfigured
 	}
 	return a, nil
+}
+
+// StatusChecker is implemented by adapters that can report an envelope's
+// current state at the provider. It returns one of the envelope statuses
+// (SENT, DELIVERED, SIGNED, VOIDED, or DECLINED), so a caller-supplied
+// provider fact can be checked against the provider before it is recorded.
+type StatusChecker interface {
+	Status(ctx context.Context, externalRef string) (string, error)
 }

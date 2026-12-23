@@ -665,6 +665,8 @@ Errors carry the GCP §16 stable class in `code`. A conflict between two equally
 **Critical Constraint**
  No material action executes without an authorization decision artifact.
 
+*Ledger relay (16 Dec 2026): identical refusals inside one `AUTHZ_LEDGER_DENY_COLLAPSE_WINDOW` bucket (default `5m`) are relayed to the governance ledger as one record with an attempt count; every check stays in `access_decision_log`. See §8.7 "Refusal noise".*
+
 ## **8.4 Workflow ****&**** Approvals Service**
 
 **Purpose**
@@ -833,7 +835,7 @@ Errors carry the GCP §16 stable class in `code`. A conflict between two equally
 **Inbound APIs** *(recorded 12 Oct 2026 from the implemented, audited surface; full contract in `services/governance-decision-log-svc/openapi.yaml`)*
 
 - `POST /v1/decisions` — append a decision (idempotent on `Idempotency-Key` and on `decision_id` within the tenant)
-- `GET /v1/decisions` — query by actor, entity, action, rule basis and time range
+- `GET /v1/decisions` — query by actor, entity, action, rule basis and time range *(15 Dec 2026: `rule_basis` matches any part of the basis, case-insensitive, with `%` and `_` literal; `actor`, `entity` and `action` stay exact. The console turns a person's name into their principal ID and a worded action into its code before it asks)*
 - `GET /v1/decisions/{decision_id}` — read one decision (contract activation verifies its grant decision through this)
 - `POST /v1/decisions/{decision_id}/replay` — re-evaluate a decision against the exact policy version it used and record a replay manifest (GCP §2 invariant #11)
 - `GET /v1/decisions/{decision_id}/replay-manifests` — replay history of one decision
@@ -847,6 +849,10 @@ Errors carry the GCP §16 stable class in `code`. A conflict between two equally
  Every governance decision must be queryable by audit, actor, entity, action, rule basis, and time range.
 
 *Writers (recorded 25 Nov 2026, DL-0): policy-svc, workflow-svc, authorization-svc (`DENY` / `REQUIRE_APPROVAL` only), jurisdiction-rules-svc, obligations-svc and evidence-requirements-svc append through the :8450 mTLS listener as their service principals (`svc-<name>`, `GOVERNANCE_DECISION_RECORD` by authorization-svc migrations 000043 and 000046), each from a transactional outbox; the person who caused the decision is in `evaluation_context.on_behalf_of`. Only service identities hold `GOVERNANCE_DECISION_RECORD` (D-DL-2); people read, verify and export. Outcome words and domain keywords of the new writers: migration 000020. Catalogue: `services/governance-decision-log-svc/CONTEXT.md` "Writers".*
+
+*Probe checks (15 Dec 2026, walkthrough F1): a ledger read is authorized on the decision's entity first, then on the platform scope. The entity check is now sent to `POST /v1/authorize` with `"probe": true`; authorization-svc records it in `access_decision_log` like any decision but does not relay its `DENY` to this ledger, because on its own it refuses nothing. The platform check, the last alternative, is sent plainly, so a refused read still reaches the ledger once. Before this, every read by a tenant-wide reader wrote a false `DENY`, and every console reload wrote more. authorization-svc honours the flag only from a client certificate the mTLS listener verified and that is listed in `AUTHZ_PROBE_WORKLOADS` (default `governance-decision-log-svc`); from anyone else the flag is ignored and the denial is relayed. Physical surface: `authorizeRequest.Probe` and `RecordAccessDecisionParams.SkipLedgerRelay` (authorization-svc), `authz.Client.ProbeAllowed` and `authorizeReadOf` (governance-decision-log-svc).*
+
+*Refusal noise (16 Dec 2026, walkthrough step 11): one person without access left ~59 ledger records in 15 minutes, one per refused internal call. Three changes keep denials as evidence (05 §6.4) without the noise. (1) authorization-svc relays identical `DENY`s — same tenant, principal, action and legal entity — inside one `AUTHZ_LEDGER_DENY_COLLAPSE_WINDOW` bucket (default `5m`, `0` = off) as ONE ledger record: the first refusal's record, held in `decision_log_outbox` until the bucket ends (+30 s), with `evaluation_context.attempts`, `last_attempt_at`, `last_access_decision_id`, `collapse_window` and the title `Access denied: X (N attempts)`; every individual check stays in `access_decision_log`. `REQUIRE_APPROVAL` and probes are untouched; a refusal reaches the ledger up to one window late. Physical surface: migration 000051 (`decision_log_outbox.collapse_key` + `uq_decision_log_outbox_collapse_key`), `store.PgStore.SetDenyCollapseWindow`, `enqueueCollapsed`. (2) `GET /v1/access?legal_entity_id=` answers what the caller may do here (`read`, `replay`, `seal`), every check a probe, so asking records no refusal; each answer follows its route's rule (read: entity then platform; replay: the decision's own entity only; seal: platform). (3) The console reads the summary first for a reader it has not seen allowed in 5 minutes and, refused, shows one "no access" card with no further reads. The menu keeps the Governance Log link for everyone (user decision, 16 Dec 2026: a person without access sees the page and is told so); `/v1/access` is available for showing or hiding individual actions.*
 
 # **09 · IDENTITY, SCOPE ****&**** FOUNDATION SERVICES**
 
@@ -884,6 +890,8 @@ Errors carry the GCP §16 stable class in `code`. A conflict between two equally
 **Critical Constraint**
  Every material domain record must resolve back to an authoritative entity reference from this service.
 
+*Read authorization (added 9 Dec 2026, phase 1): the tenant-administration reads — `GET /v1/tenants/{id}`, `/defaults`, `/host-bindings`, `/lifecycle-history`, `/workspaces`, `/residency-region`, `/v1/workspaces/{id}` and `/v1/registry/summary` — need `TENANT_READ` (resource `tenant`, action `read`; catalogued by access-control-svc 000073). `Service.AuthorizeTenantRead` is called by the read handlers, not inside `GetTenant`, because write paths read the tenant too. Who is reading is decided by `idenv.ClassifyReader` from the gate's `X-Identity-Basis`: `verified_envelope` = a person (checked), `mtls_peer` = a service (admitted; the peer allow-list governs which services connect), `asserted`/none = by header (principal checked, bare workload admitted). Phase 2 (same day, RG-2): `ENTITY_READ` (resource `entity`) guards the entity list, `GET /v1/entities/{id}` and its `/status`, `/versions`, `/as-of`, `/merge-records`, `/hierarchies`, `/jurisdictions`, `/establishments`, `/addresses`, `/tax-identity-bundles`, `/v1/tax-identity-bundles/{id}`, `/v1/establishments/{id}` and `/v1/entities/by-registry-number`; `MASTER_DATA_READ` (resource `master-data`) guards the FX, unit, quantity-dimension, reference-set, dimension, book, party, identifier, resolution-case, address, registration, master-import, operation and residency policy/region reads. Both are route middleware (`Handler.entityReadGate`, `masterDataReadGate`) calling `Service.AuthorizeEntityRead` / `AuthorizeMasterDataRead`; ownership reads keep `ENTITY_OWNERSHIP_VIEW`, contact points `PARTY_CONTACT_READ`, `/v1/resolve-tenant` stays open. Catalogued by access-control-svc 000075 with the companion templates `ENTITY_DIRECTORY_READER` and `MASTER_DATA_READER` (granted beside a working role: the entity list is most console pages' entity picker, and services that forward the caller's envelope read entities as that caller) and `VIEWER_AUDITOR_READ_ONLY` v6. Services read as `mtls_peer`; the vendored envelope resolver sends `X-Workload-Id` when built `WithWorkload` (gateway-auth-svc does, RG-3).*
+
 ## **9.3 Delegated Authority Service**
 
 **Purpose**
@@ -912,6 +920,8 @@ Errors carry the GCP §16 stable class in `code`. A conflict between two equally
 - role.updated
 
 - permission.bundle.updated
+
+*Read authorization (added 9 Dec 2026): every read route is gated by `Handler.readGate`, with the same person/service rule as the registry (`idenv.ClassifyReader`). `iam.role.read`: role definitions, permission bundles, the permission catalogue, role templates, groups, federation role eligibility. `iam.assignment.read`: assignment requests, group assignments, subject links. `iam.access_review.read`: review campaigns (catalogued by 000072, which also publishes `IAM_ACCESS_ADMINISTRATOR` v3 and `SECURITY_ACCESS_APPROVER` v2 carrying them). `GET /v1/iam/access-reviews` stays the caller's own items. Since RG-4 (same day) the service runs a second, mTLS listener on :8449 (`MTLS_ENABLED`, `MTLS_ALLOWED_CLIENTS=identity-context-svc`; the gate's peers are that list) and compose runs `IDENTITY_VERIFY=require`: identity-context-svc reads permission bundles during session resolution, and calls federation provisioning, over `ACCESS_CONTROL_MTLS_URL` as a verified peer; a bare header call is 401. `VIEWER_AUDITOR_READ_ONLY` v5 (000074, RG-5) carries the three IAM reads.*
 
 ## **9.5 Secret Vault Integration Service**
 

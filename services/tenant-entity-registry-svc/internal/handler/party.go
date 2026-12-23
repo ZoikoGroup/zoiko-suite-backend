@@ -46,14 +46,14 @@ func registerPartyRoutes(r chi.Router, h *Handler) {
 		return
 	}
 	r.Post("/parties", h.CreateParty)
-	r.Get("/parties", h.SearchParties)
-	r.Get("/parties/{partyID}", h.GetParty)
+	r.With(h.masterDataReadGate).Get("/parties", h.SearchParties)
+	r.With(h.masterDataReadGate).Get("/parties/{partyID}", h.GetParty)
 	r.Post("/parties/{partyID}/facts:propose", h.ProposePartyFact)
 	r.Post("/parties/{partyID}/roles", h.AddPartyRole)
 	r.Post("/parties/{partyID}/roles/{roleID}/removal", h.RemovePartyRole)
 	r.Post("/parties/{partyID}/identifiers", h.LinkPartyIdentifier)
-	r.Get("/identifiers:find", h.FindByExternalIdentifier)
-	r.Get("/resolution-cases/{caseID}", h.GetResolutionCase)
+	r.With(h.masterDataReadGate).Get("/identifiers:find", h.FindByExternalIdentifier)
+	r.With(h.masterDataReadGate).Get("/resolution-cases/{caseID}", h.GetResolutionCase)
 	registerPartyResolutionRoutes(r, h)
 	registerAddressRoutes(r, h)
 	registerEstablishmentRoutes(r, h)

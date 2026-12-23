@@ -40,6 +40,10 @@ type evalContext struct {
 	PrivilegedSessionID string
 	BreakGlassSessionID string
 	SupportSessionID    string
+	// SupportContextID: the support session named by the identity grant it
+	// was made from; DataSubjectID: whose records the action touches.
+	SupportContextID    string
+	DataSubjectID       string
 	CorrelationID       string
 	InitiatingSubjectID string
 	ResourceVersion     string
@@ -47,6 +51,10 @@ type evalContext struct {
 	// SkipAvailable: evaluate the one requested action only. /v1/authorize and
 	// the per-action evaluations computeAvailableActions makes set it.
 	SkipAvailable bool
+
+	// LedgerProbe: a probe check from a verified probe workload; its DENY is
+	// recorded but not relayed to the governance ledger (authorizeRequest.Probe).
+	LedgerProbe bool
 }
 
 // boundWorkloadFinder is the store capability that says whether a principal
@@ -295,7 +303,15 @@ func (h *Handler) evaluateDecisionLayers(ctx context.Context, in evalContext, ev
 	// ── Layer 3.1: Break-Glass Emergency Session ──────────────────────────────
 	if bg := sess.breakGlass; bg != nil {
 		allHeldActions = append(allHeldActions, bg.RequestedActions...)
-		if !granted && contains(bg.RequestedActions, in.ActionType) {
+		if contains(bg.RequestedActions, in.ActionType) {
+			// The caller named a live session that covers this action, so the
+			// decision is made under it (§14: commands in a break-glass session
+			// are tagged BREAK_GLASS with the session and incident), even when a
+			// standing grant would also allow it. Emergency acts (policy-svc's
+			// emergency suspension) accept only a decision whose basis is the
+			// named session; reporting the standing grant instead meant anyone
+			// who also held the permission could never act in an emergency.
+			// The standing grant stays in MatchedGrants.
 			granted = true
 			basis = fmt.Sprintf("break_glass:session=%s:incident=%s", bg.SessionID, bg.IncidentID)
 			res.MatchedGrants = append(res.MatchedGrants, basis)
@@ -303,6 +319,12 @@ func (h *Handler) evaluateDecisionLayers(ctx context.Context, in evalContext, ev
 	}
 
 	// ── Layer 3.2: Support Session ────────────────────────────────────────────
+	// A session limited to one person (made from an identity support grant)
+	// says nothing about anyone else's records: it neither grants nor denies
+	// them, and the caller's standing access decides.
+	if ss := sess.support; ss != nil && ss.SubjectPrincipalID != "" && in.DataSubjectID != ss.SubjectPrincipalID {
+		sess.support = nil
+	}
 	if ss := sess.support; ss != nil {
 		// §15: consent stated, export off by default, read-only by
 		// default, and writes only when named. "Write" is anything that
