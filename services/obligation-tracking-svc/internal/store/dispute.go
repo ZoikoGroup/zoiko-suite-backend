@@ -705,8 +705,17 @@ func (s *PgStore) GetDispute(ctx context.Context, id string) (*domain.DisputeDet
 		return nil, err
 	}
 	rows.Close()
-	out.Successors, err = listSuccessors(ctx, tx, tenantID, id)
-	return out, err
+	if out.Successors, err = listSuccessors(ctx, tx, tenantID, id); err != nil {
+		return nil, err
+	}
+	rec, err := listQuarantineReconciliations(ctx, tx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	if len(rec) > 0 {
+		out.QuarantineReconciliations = rec
+	}
+	return out, nil
 }
 
 func (s *PgStore) ListDisputes(ctx context.Context, obligationID string) ([]domain.Dispute, error) {

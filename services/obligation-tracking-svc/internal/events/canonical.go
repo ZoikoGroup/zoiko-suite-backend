@@ -39,12 +39,22 @@ var canonicalType = map[string]string{
 	"obligation.dispute_reconciled":          "com.zoikosuite.legal.obligation-dispute.reconciled",
 	"obligation.dispute_successor_recorded":  "com.zoikosuite.legal.obligation-dispute.successor-recorded",
 
+	// Supervised reconciliation of quarantined cases (migration 000012).
+	"obligation.dispute_quarantine_reconciliation_proposed": "com.zoikosuite.legal.obligation-dispute.quarantine-reconciliation-proposed",
+	"obligation.dispute_quarantine_reconciliation_approved": "com.zoikosuite.legal.obligation-dispute.quarantine-reconciliation-approved",
+	"obligation.dispute_quarantine_reconciliation_rejected": "com.zoikosuite.legal.obligation-dispute.quarantine-reconciliation-rejected",
+
 	// Round 2 Q13 emergency containment of dispute finalization.
 	"containment.switch.requested": "com.zoikosuite.legal.dispute-containment-switch.requested",
 	"containment.switch.engaged":   "com.zoikosuite.legal.dispute-containment-switch.engaged",
 	"containment.switch.cancelled": "com.zoikosuite.legal.dispute-containment-switch.cancelled",
 	"containment.switch.reviewed":  "com.zoikosuite.legal.dispute-containment-switch.reviewed",
 	"containment.switch.restored":  "com.zoikosuite.legal.dispute-containment-switch.restored",
+
+	// Round 2 Q16 governed redrive of quarantined outbox events.
+	"outbox.redrive_requested": "com.zoikosuite.legal.obligation-outbox-redrive.requested",
+	"outbox.redrive_executed":  "com.zoikosuite.legal.obligation-outbox-redrive.executed",
+	"outbox.redrive_rejected":  "com.zoikosuite.legal.obligation-outbox-redrive.rejected",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.
@@ -60,6 +70,7 @@ const SchemaVersion = "1.0.0"
 // not obligation_id.
 var aggregateIDPaths = map[string][]string{
 	"dispute-containment-switch": {"payload.switch_id"},
+	"obligation-outbox-redrive": {"redrive_id"},
 }
 
 var residencyRegion string

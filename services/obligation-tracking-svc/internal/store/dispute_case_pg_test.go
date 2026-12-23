@@ -516,7 +516,7 @@ func TestCase_LegacyDataMigration_KeepsHistory_FlagsAmbiguousCasesForReconciliat
 		t.Fatalf("connect: %v", err)
 	}
 	t.Cleanup(pool.Close)
-	_, _ = pool.Exec(bg, `DROP TABLE IF EXISTS obligation_dispute_successors, obligation_dispute_quarantine, obligation_dispute_events, obligation_disputes, obligation_evidence, obligations, outbox_events, idempotency_keys CASCADE;`)
+	_, _ = pool.Exec(bg, `DROP TABLE IF EXISTS obligation_dispute_successors, obligation_dispute_quarantine_reconciliations, obligation_dispute_quarantine, obligation_dispute_events, obligation_disputes, obligation_evidence, obligations, outbox_events, idempotency_keys CASCADE;`)
 	_, filename, _, _ := runtime.Caller(0)
 	ups, _ := filepath.Glob(filepath.Join(filepath.Dir(filename), "../../deployments/migrations", "*.up.sql"))
 	sort.Strings(ups)

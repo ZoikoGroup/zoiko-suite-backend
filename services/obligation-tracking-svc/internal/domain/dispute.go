@@ -331,6 +331,9 @@ type DisputeDetail struct {
 	Dispute
 	History    []DisputeEvent      `json:"history"`
 	Successors []SuccessorDecision `json:"successor_decisions"`
+	// QuarantineReconciliations are the supervised reconciliation proposals of a quarantined case, oldest first (migration
+	// 000012). Absent for a case that was never quarantined.
+	QuarantineReconciliations []QuarantineReconciliation `json:"quarantine_reconciliations,omitempty"`
 }
 
 type RaiseDisputeRequest struct {

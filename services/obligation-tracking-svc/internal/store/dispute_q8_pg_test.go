@@ -630,7 +630,7 @@ func newMigrationHarness(t *testing.T) *migrationHarness {
 		t.Fatalf("connect: %v", err)
 	}
 	t.Cleanup(pool.Close)
-	_, _ = pool.Exec(context.Background(), `DROP TABLE IF EXISTS obligation_dispute_successors, obligation_dispute_quarantine, obligation_dispute_events, obligation_disputes, obligation_evidence, obligations, outbox_events, idempotency_keys CASCADE;`)
+	_, _ = pool.Exec(context.Background(), `DROP TABLE IF EXISTS obligation_dispute_successors, obligation_dispute_quarantine_reconciliations, obligation_dispute_quarantine, obligation_dispute_events, obligation_disputes, obligation_evidence, obligations, outbox_events, idempotency_keys CASCADE;`)
 	_, filename, _, _ := runtime.Caller(0)
 	dir := filepath.Join(filepath.Dir(filename), "../../deployments/migrations")
 	ups, _ := filepath.Glob(filepath.Join(dir, "*.up.sql"))
@@ -779,6 +779,10 @@ func TestQ8_HistoricalRowsMigrate_MappedQuarantinedAndNeverLost(t *testing.T) {
 	_ = m.pool.QueryRow(bg, `SELECT to_status FROM obligation_dispute_events WHERE dispute_id='d-review' AND seq=2`).Scan(&hist)
 	if hist != "UNDER_REVIEW" {
 		t.Fatalf("append-only history was rewritten: %q", hist)
+	}
+	// the service reads the reconciliation records of a case, so it needs 000012 as well
+	if err := m.up("000012"); err != nil {
+		t.Fatalf("000012 up: %v", err)
 	}
 	s := store.NewPgStore(m.pool)
 	detail, err := s.GetDispute(tenantCtx("tenant-a"), "d-review")

@@ -40,6 +40,7 @@ func TestOpenAPI_MatchesRouter(t *testing.T) {
 	h := New(newStubStore(), &stubAuthzClient{}, nil).WithExt((*store.PgStore)(nil)).WithDisputes((*store.PgStore)(nil)).WithContainment(nil)
 	r := chi.NewRouter()
 	RegisterRoutes(r, h)
+	RegisterOutboxRedriveRoutes(r, NewOutboxRedriveHandler(nil, nil, nil, DefaultRedriveConfig()))
 	r.Get("/healthz", func(http.ResponseWriter, *http.Request) {}) // registered by cmd/server
 	r.Get("/readyz", func(http.ResponseWriter, *http.Request) {})
 	inRouter := map[string]bool{}

@@ -42,6 +42,7 @@ func registerDisputes(r chi.Router, h *Handler) {
 	r.Post("/v1/obligation-disputes/{dispute_id}/deadline-override", h.RecordDeadlineOverride)
 	r.Post("/v1/obligation-disputes/{dispute_id}/reconcile", h.ReconcileDispute)
 	r.Post("/v1/obligation-disputes/{dispute_id}/successor-decisions", h.RecordSuccessorDecision)
+	registerQuarantine(r, h)
 }
 
 // bindDisputeWrite decodes the body into req and attaches the optional expected_version / X-Expected-Version to the
