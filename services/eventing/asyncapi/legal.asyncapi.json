@@ -238,6 +238,17 @@
         }
       }
     },
+    "contract-historical-evidence": {
+      "address": "zoikosuite.legal.contract-historical-evidence.v1",
+      "messages": {
+        "intaken": {
+          "$ref": "#/components/messages/contract-historical-evidence.intaken"
+        },
+        "reviewed": {
+          "$ref": "#/components/messages/contract-historical-evidence.reviewed"
+        }
+      }
+    },
     "contract-outbox-redrive": {
       "address": "zoikosuite.legal.contract-outbox-redrive.v1",
       "messages": {
@@ -297,6 +308,20 @@
         },
         "revised": {
           "$ref": "#/components/messages/corporate-action.revised"
+        }
+      }
+    },
+    "corporate-outbox-redrive": {
+      "address": "zoikosuite.legal.corporate-outbox-redrive.v1",
+      "messages": {
+        "executed": {
+          "$ref": "#/components/messages/corporate-outbox-redrive.executed"
+        },
+        "rejected": {
+          "$ref": "#/components/messages/corporate-outbox-redrive.rejected"
+        },
+        "requested": {
+          "$ref": "#/components/messages/corporate-outbox-redrive.requested"
         }
       }
     },
@@ -989,6 +1014,20 @@
         },
         "requested": {
           "$ref": "#/components/messages/obligation-outbox-redrive.requested"
+        }
+      }
+    },
+    "obligations-outbox-redrive": {
+      "address": "zoikosuite.legal.obligations-outbox-redrive.v1",
+      "messages": {
+        "executed": {
+          "$ref": "#/components/messages/obligations-outbox-redrive.executed"
+        },
+        "rejected": {
+          "$ref": "#/components/messages/obligations-outbox-redrive.rejected"
+        },
+        "requested": {
+          "$ref": "#/components/messages/obligations-outbox-redrive.requested"
         }
       }
     },
@@ -1792,6 +1831,30 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.contract-execution-policy.retired",
         "x-zoiko-origin": "extension"
       },
+      "contract-historical-evidence.intaken": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-historical-evidence.intaken",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Historical Evidence: intaken.",
+        "title": "contract-historical-evidence intaken",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-historical-evidence.intaken",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-historical-evidence.reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-historical-evidence.reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Historical Evidence: reviewed.",
+        "title": "contract-historical-evidence reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-historical-evidence.reviewed",
+        "x-zoiko-origin": "extension"
+      },
       "contract-outbox-redrive.executed": {
         "contentType": "application/json",
         "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2198,6 +2261,42 @@
         "summary": "Corporate Action: revised.",
         "title": "corporate-action revised",
         "x-zoiko-event-type": "com.zoikosuite.legal.corporate-action.revised",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-outbox-redrive.executed": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-outbox-redrive.executed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Outbox Redrive: executed.",
+        "title": "corporate-outbox-redrive executed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-outbox-redrive.executed",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-outbox-redrive.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-outbox-redrive.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Outbox Redrive: rejected.",
+        "title": "corporate-outbox-redrive rejected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-outbox-redrive.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-outbox-redrive.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-outbox-redrive.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Outbox Redrive: requested.",
+        "title": "corporate-outbox-redrive requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-outbox-redrive.requested",
         "x-zoiko-origin": "extension"
       },
       "corporate-record.approved": {
@@ -4528,6 +4627,42 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation.work-started",
         "x-zoiko-origin": "extension"
       },
+      "obligations-outbox-redrive.executed": {
+        "contentType": "application/json",
+        "description": "Producer: Obligations Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligations-outbox-redrive.executed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligations Outbox Redrive: executed.",
+        "title": "obligations-outbox-redrive executed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligations-outbox-redrive.executed",
+        "x-zoiko-origin": "extension"
+      },
+      "obligations-outbox-redrive.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Obligations Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligations-outbox-redrive.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligations Outbox Redrive: rejected.",
+        "title": "obligations-outbox-redrive rejected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligations-outbox-redrive.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "obligations-outbox-redrive.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Obligations Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligations-outbox-redrive.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligations Outbox Redrive: requested.",
+        "title": "obligations-outbox-redrive requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligations-outbox-redrive.requested",
+        "x-zoiko-origin": "extension"
+      },
       "office-appointment.approved": {
         "contentType": "application/json",
         "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -5687,6 +5822,22 @@
       ],
       "summary": "Publish contract-execution-policy facts after the authoritative commit (transactional outbox)."
     },
+    "publish.contract-historical-evidence": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/contract-historical-evidence"
+      },
+      "description": "Producer(s): Contract Lifecycle Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/contract-historical-evidence/messages/intaken"
+        },
+        {
+          "$ref": "#/channels/contract-historical-evidence/messages/reviewed"
+        }
+      ],
+      "summary": "Publish contract-historical-evidence facts after the authoritative commit (transactional outbox)."
+    },
     "publish.contract-outbox-redrive": {
       "action": "send",
       "channel": {
@@ -5768,6 +5919,25 @@
         }
       ],
       "summary": "Publish corporate-action facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.corporate-outbox-redrive": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/corporate-outbox-redrive"
+      },
+      "description": "Producer(s): Corporate Actions Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/corporate-outbox-redrive/messages/executed"
+        },
+        {
+          "$ref": "#/channels/corporate-outbox-redrive/messages/rejected"
+        },
+        {
+          "$ref": "#/channels/corporate-outbox-redrive/messages/requested"
+        }
+      ],
+      "summary": "Publish corporate-outbox-redrive facts after the authoritative commit (transactional outbox)."
     },
     "publish.corporate-record": {
       "action": "send",
@@ -6570,6 +6740,25 @@
         }
       ],
       "summary": "Publish obligation-outbox-redrive facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.obligations-outbox-redrive": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/obligations-outbox-redrive"
+      },
+      "description": "Producer(s): Obligations Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/obligations-outbox-redrive/messages/executed"
+        },
+        {
+          "$ref": "#/channels/obligations-outbox-redrive/messages/rejected"
+        },
+        {
+          "$ref": "#/channels/obligations-outbox-redrive/messages/requested"
+        }
+      ],
+      "summary": "Publish obligations-outbox-redrive facts after the authoritative commit (transactional outbox)."
     },
     "publish.office-appointment": {
       "action": "send",
