@@ -386,16 +386,16 @@ func (p *Provider) grantClientCredentials(r *http.Request, c *Client) (*tokenRes
 	if aud == "" || !p.audienceRegistered(aud) || !c.AudienceAllowed(aud) {
 		return nil, errInvalidTarget("a registered audience this client may reach is required")
 	}
-	tenant := c.TenantID
-	if tenant == "" {
-		tenant = "platform"
+	tenant, principalID, oe := p.workloadSubject(r, c)
+	if oe != nil {
+		return nil, oe
 	}
 	now := p.o.Now()
 	ttl := p.o.Cfg.EnvelopeJWTTTLSeconds
 	jti := ulid.Make().String()
 	env := domain.IdentityContextEnvelope{
 		JTI: jti, ISS: p.o.Cfg.JWTIssuer, AUD: aud, IAT: now.Unix(), EXP: now.Add(time.Duration(ttl) * time.Second).Unix(),
-		Principal: domain.PrincipalClaims{PrincipalID: "workload:" + c.ClientID, TenantID: tenant,
+		Principal: domain.PrincipalClaims{PrincipalID: principalID, TenantID: tenant,
 			PrincipalType: domain.PrincipalTypeServiceAccount, DisplayName: c.ClientID},
 		TenantID: tenant,
 		SessionTrustPosture: domain.SessionTrustClaims{Posture: domain.TrustPostureStandard,

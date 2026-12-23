@@ -277,13 +277,7 @@ func (p *Provider) sessionStatus(ctx context.Context, env *domain.IdentityContex
 	st := idenv.SessionStatus{SessionContextID: scID, SID: env.SID}
 	now := p.o.Now()
 	if strings.HasPrefix(scID, workloadSessionPrefix) {
-		clientID := strings.SplitN(strings.TrimPrefix(scID, workloadSessionPrefix), ":", 2)[0]
-		if c, ok := p.o.Clients.Get(clientID); ok && c.ClientType == ClientWorkload {
-			st.Active = true
-		} else {
-			st.Reason = "WORKLOAD_DISABLED"
-		}
-		return st
+		return p.workloadSessionStatus(ctx, env, st)
 	}
 	sc, err := p.o.Store.FindSessionContext(ctx, scID, env.TenantID)
 	if err != nil {

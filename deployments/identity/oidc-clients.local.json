@@ -16,5 +16,13 @@
     "grant_types": ["authorization_code", "refresh_token"],
     "scopes": ["openid", "profile", "email", "offline_access"],
     "source_channel": "web"
+  },
+  {
+    "client_id": "treasury-svc",
+    "client_type": "workload",
+    "tls_client_auth_subject": "treasury-svc",
+    "tenant_scoped": true,
+    "grant_types": ["client_credentials"],
+    "allowed_audiences": ["general-ledger-svc", "intercompany-accounting-svc"]
   }
 ]

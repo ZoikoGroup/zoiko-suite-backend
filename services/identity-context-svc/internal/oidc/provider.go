@@ -40,6 +40,9 @@ type Store interface {
 	FindByID(ctx context.Context, principalID, tenantID string) (*domain.Principal, error)
 	FindByIDPSubject(ctx context.Context, subject, tenantID string) (*domain.Principal, error)
 	FindSessionContext(ctx context.Context, sessionContextID, tenantID string) (*domain.SessionContext, error)
+	// FindWorkloadEnrollment is the tenant's subject with this external_id, whatever its status; nil when there is
+	// none (TR-05d4a).
+	FindWorkloadEnrollment(ctx context.Context, externalID, tenantID string) (*domain.Principal, error)
 }
 
 // PasswordVerifier checks a password (context.Authenticator).
