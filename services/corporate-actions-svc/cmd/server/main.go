@@ -18,6 +18,7 @@ import (
 	"zoiko.io/corporate-actions-svc/internal/authz"
 	"zoiko.io/corporate-actions-svc/internal/boardresolutions"
 	"zoiko.io/corporate-actions-svc/internal/config"
+	"zoiko.io/corporate-actions-svc/internal/containment"
 	svcenvelope "zoiko.io/corporate-actions-svc/internal/envelope"
 	"zoiko.io/corporate-actions-svc/internal/events"
 	"zoiko.io/corporate-actions-svc/internal/evidencereq"
@@ -85,7 +86,8 @@ func main() {
 	evidenceReqClient := evidencereq.NewClient(cfg.EvidenceReqURL).WithLogger(logger)
 
 	resolutionClient := boardresolutions.NewClient(cfg.BoardResolutionsURL)
-	h := handler.New(pgStore, authzClient, evidenceReqClient, resolutionClient, logger)
+	h := handler.New(pgStore, authzClient, evidenceReqClient, resolutionClient, logger).
+		WithContainment(containment.NewStore(pool))
 
 	r := chi.NewRouter()
 	r.Use(chimiddleware.RequestID)
@@ -133,6 +135,7 @@ func main() {
 	// Evidence attached to register records, share register filings, officer filings list and share class capital detail.
 	// Registered after the register routers it extends. The document check asks document-vault-svc; unset reads NOT_CONFIGURED.
 	handler.RegisterRegisterEvidenceRoutes(r, handler.NewRegisterEvidenceHandler(shareH, pgStore).WithChecks(recordchecks.New(vault.NewClient(cfg.DocumentVaultURL), retention.NewClient(cfg.RetentionRegistryURL))).WithCallbackSecret(cfg.RegistryCallbackSecret))
+	handler.RegisterContainmentRoutes(r, h)
 	// Parked outbox events: list them and requeue one once the cause is fixed (audited append-only).
 	handler.RegisterOutboxAdminRoutes(r, handler.NewOutboxAdminHandler(h, pgStore))
 

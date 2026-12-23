@@ -54,6 +54,7 @@ func TestOpenAPIMatchesTheRouter(t *testing.T) {
 	RegisterCorporateRecordRoutes(r, NewCorporateRecordHandler(base, nil))
 	RegisterOutboxAdminRoutes(r, NewOutboxAdminHandler(base, nil))
 	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, nil))
+	RegisterContainmentRoutes(r, base)
 
 	routed := map[string]bool{}
 	_ = chi.Walk(r, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {

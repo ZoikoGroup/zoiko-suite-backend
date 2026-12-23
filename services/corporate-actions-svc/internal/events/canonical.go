@@ -57,6 +57,11 @@ var canonicalType = map[string]string{
 	"share_filing.reviewed":                   "com.zoikosuite.legal.share-filing.reviewed",
 	"share_filing.resolved":                   "com.zoikosuite.legal.share-filing.resolved",
 	"share_filing.transport_received":         "com.zoikosuite.legal.share-filing.transport-received",
+	"containment.switch.requested":            "com.zoikosuite.legal.share-filing-containment-switch.requested",
+	"containment.switch.engaged":              "com.zoikosuite.legal.share-filing-containment-switch.engaged",
+	"containment.switch.cancelled":            "com.zoikosuite.legal.share-filing-containment-switch.cancelled",
+	"containment.switch.reviewed":             "com.zoikosuite.legal.share-filing-containment-switch.reviewed",
+	"containment.switch.restored":             "com.zoikosuite.legal.share-filing-containment-switch.restored",
 	"register_evidence.supersession_proposed": "com.zoikosuite.legal.register-evidence.supersession-proposed",
 	"register_evidence.superseded":            "com.zoikosuite.legal.register-evidence.superseded",
 	"register_evidence.restricted":            "com.zoikosuite.legal.register-evidence.restricted",
@@ -75,6 +80,7 @@ const SchemaVersion = "1.0.0"
 // a canonical type names, when that is not its usual id member.
 var aggregateIDPaths = map[string][]string{
 	"corporate-record": {"payload.record_id", "action_id"},
+	"share-filing-containment-switch": {"payload.switch_id"},
 }
 
 var residencyRegion string

@@ -50,6 +50,8 @@ tags:
     description: LEG-07 append-only obligation evidence
   - name: schedule
     description: LEG-07 due schedule, overdue-critical and contract obligation map
+  - name: containment
+    description: Q13 scoped emergency containment switches (block a command class; never bypass a gate)
   - name: probes
 paths:
   /healthz:
@@ -696,7 +698,9 @@ paths:
         content:
           application/json:
             schema: {$ref: '#/components/schemas/ResolveDisputeRequest'}
-      responses: *disputeResponses
+      responses:
+        <<: *disputeResponses
+        '423': {$ref: '#/components/responses/Contained'}
   /v1/obligation-disputes/{dispute_id}/withdraw:
     post:
       tags: [disputes]
@@ -792,6 +796,7 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/SuccessorDecisionRequest'}
       responses:
+        '423': {$ref: '#/components/responses/Contained'}
         '201':
           description: The new decision version
           content:
@@ -808,6 +813,144 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
         '503': {$ref: '#/components/responses/AuthzUnavailable'}
+  /v1/containment-switches:
+    post:
+      tags: [containment]
+      operationId: proposeContainmentSwitch
+      summary: Propose an emergency containment switch for one legal entity and command class
+      description: >-
+        Round 2 Q13. A switch only blocks the command class (DISPUTE_FINALIZATION: resolve and successor decision) while ENGAGED; it never relaxes a gate. This
+        records the request and blocks nothing until a different actor approves it. expires_at is a review deadline at
+        most 30 days ahead. One open (proposed or engaged) switch per entity and class (409 containment_already_open).
+      x-required-action: CONTAINMENT_SWITCH_REQUEST
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProposeContainmentSwitchRequest'}
+      responses:
+        '201': {description: The proposed switch, content: {application/json: {schema: {$ref: '#/components/schemas/ContainmentSwitch'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [containment]
+      operationId: listContainmentSwitches
+      summary: List the containment switches of one legal entity
+      x-required-action: CONTAINMENT_SWITCH_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+      responses:
+        '200': {description: 'Switches, newest first', content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/ContainmentSwitch'}}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/containment-switches/{id}:
+    get:
+      tags: [containment]
+      operationId: getContainmentSwitch
+      summary: Read one containment switch
+      x-required-action: CONTAINMENT_SWITCH_READ
+      parameters:
+        - {$ref: '#/components/parameters/SwitchID'}
+      responses:
+        '200': {description: The switch, content: {application/json: {schema: {$ref: '#/components/schemas/ContainmentSwitch'}}}}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/containment-switches/{id}/history:
+    get:
+      tags: [containment]
+      operationId: getContainmentSwitchHistory
+      summary: The append-only audit trail of one containment switch
+      x-required-action: CONTAINMENT_SWITCH_READ
+      parameters:
+        - {$ref: '#/components/parameters/SwitchID'}
+      responses:
+        '200': {description: 'Audit entries, oldest first', content: {application/json: {schema: {type: array, items: {type: object, additionalProperties: true}}}}}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/containment-switches/{id}/approve:
+    post:
+      tags: [containment]
+      operationId: approveContainmentSwitch
+      summary: Approve and engage a proposed switch (the approver must differ from the requester)
+      description: expected_version is mandatory (428 expected_version_required; stale is 409 version_conflict). A proposal past its expiry cannot be approved.
+      x-required-action: CONTAINMENT_SWITCH_APPROVE
+      parameters: &containmentWrite
+        - {$ref: '#/components/parameters/SwitchID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ContainmentVersionRequest'}
+      responses: &containmentResponses
+        '200': {description: The switch, content: {application/json: {schema: {$ref: '#/components/schemas/ContainmentSwitch'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '428': {$ref: '#/components/responses/ExpectedVersionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/containment-switches/{id}/cancel:
+    post:
+      tags: [containment]
+      operationId: cancelContainmentSwitch
+      summary: Withdraw a proposed switch. An engaged switch is lifted only by restore
+      x-required-action: CONTAINMENT_SWITCH_REQUEST
+      parameters: *containmentWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ContainmentVersionRequest'}
+      responses: *containmentResponses
+  /v1/containment-switches/{id}/review:
+    post:
+      tags: [containment]
+      operationId: reviewContainmentSwitch
+      summary: Record the evidence and the independent review that precede a restore
+      description: The reviewer must differ from the requester and approver. A later review replaces an earlier one; both stay in the history.
+      x-required-action: CONTAINMENT_SWITCH_REVIEW
+      parameters: *containmentWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReviewContainmentSwitchRequest'}
+      responses: *containmentResponses
+  /v1/containment-switches/{id}/restore:
+    post:
+      tags: [containment]
+      operationId: restoreContainmentSwitch
+      summary: Lift an engaged switch after evidence, independent review and backlog reconciliation
+      description: >-
+        Needs the evidence and review on record and a reconciliation reference, and a restorer who is none of the
+        requester, approver and reviewer (403 containment_actor_not_independent; 422 containment_restore_requirements_unmet).
+        Prospective only: nothing refused while engaged is replayed and every command meets its normal gates.
+      x-required-action: CONTAINMENT_SWITCH_RESTORE
+      parameters: *containmentWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RestoreContainmentSwitchRequest'}
+      responses: *containmentResponses
 components:
   securitySchemes:
     identityEnvelope:
@@ -820,6 +963,7 @@ components:
   parameters:
     ObligationID: {name: id, in: path, required: true, schema: {type: string, example: obg-0b1c6a52-3f6e-4c0e-9d3a-6f2a5f0a1c11}}
     DisputeID: {name: dispute_id, in: path, required: true, schema: {type: string, example: dsp-0b1c6a52-3f6e-4c0e-9d3a-6f2a5f0a1c11}}
+    SwitchID: {name: id, in: path, required: true, schema: {type: string}}
     IdempotencyKey: {name: Idempotency-Key, in: header, required: true, description: Required on material writes (INV-08); a retry with the same key replays the first answer, schema: {type: string}}
     LegalEntityHeader: {name: X-Legal-Entity-Id, in: header, required: true, description: Required on writes by the canonical input contract, schema: {type: string}}
     CorrelationID: {name: X-Correlation-ID, in: header, required: true, description: End-to-end business trace; stamped on the outbox event, schema: {type: string}}
@@ -883,6 +1027,26 @@ components:
             oneOf:
               - {$ref: '#/components/schemas/VersionConflict'}
               - {$ref: '#/components/schemas/Error'}
+    Unavailable:
+      description: containment_unavailable, the containment configuration could not be read (default deny); or the authorization service could not be asked
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unprocessable:
+      description: containment_restore_requirements_unmet, or another validation refusal
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    ExpectedVersionRequired:
+      description: expected_version_required, the containment commands need the row_version last read
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Contained:
+      description: containment_active, an ENGAGED Q13 switch blocks this command class for the legal entity until it is restored. Nothing changed. (If the switch state cannot be read the answer is 503 containment_unavailable.)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
   schemas:
     Error:
       type: object
@@ -1348,3 +1512,48 @@ components:
         note: {type: string}
         evidence_refs: {type: array, minItems: 1, items: {type: string}}
         expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
+
+    ProposeContainmentSwitchRequest:
+      type: object
+      additionalProperties: false
+      required: [legal_entity_id, command_class, purpose, expires_at]
+      properties:
+        legal_entity_id: {type: string}
+        command_class: {type: string, enum: [DISPUTE_FINALIZATION]}
+        purpose: {type: string, minLength: 10}
+        expires_at: {type: string, format: date-time, description: 'Review deadline: at most 30 days ahead. An engaged switch keeps blocking past it until restored'}
+    ContainmentVersionRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: {type: integer, minimum: 1}
+    ReviewContainmentSwitchRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version, evidence_ref, review_ref]
+      properties:
+        expected_version: {type: integer, minimum: 1}
+        evidence_ref: {type: string}
+        review_ref: {type: string}
+    RestoreContainmentSwitchRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version, reconciliation_ref]
+      properties:
+        expected_version: {type: integer, minimum: 1}
+        reconciliation_ref: {type: string}
+    ContainmentSwitch:
+      type: object
+      additionalProperties: true
+      properties:
+        switch_id: {type: string}
+        legal_entity_id: {type: string}
+        command_class: {type: string}
+        status: {type: string, enum: [PROPOSED, ENGAGED, RESTORED, CANCELLED]}
+        purpose: {type: string}
+        requested_by: {type: string}
+        approved_by: {type: [string, 'null']}
+        expires_at: {type: string, format: date-time}
+        overdue_review: {type: boolean}
+        row_version: {type: integer}

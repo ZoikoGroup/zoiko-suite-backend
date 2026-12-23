@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"zoiko.io/corporate-actions-svc/internal/containment"
 	"zoiko.io/corporate-actions-svc/internal/domain"
 	"zoiko.io/corporate-actions-svc/internal/middleware"
 	"zoiko.io/corporate-actions-svc/internal/recordchecks"
@@ -294,6 +295,9 @@ func (h *RegisterEvidenceHandler) acknowledgeShareFiling(subject domain.ShareFil
 		if !ok {
 			return
 		}
+		if h.contained(w, r, ref.LegalEntityID, containment.ClassShareFilingCertification) {
+			return
+		}
 		req.ActingFor = actingFor(r)
 		filingID := chi.URLParam(r, "filing_id")
 		if req.SubmissionID != filingID {
@@ -345,6 +349,9 @@ func (h *RegisterEvidenceHandler) reviewShareFiling(subject domain.ShareFilingSu
 		if !ok {
 			return
 		}
+		if h.contained(w, r, ref.LegalEntityID, containment.ClassShareFilingCertification) {
+			return
+		}
 		req.ActingFor = actingFor(r)
 		filingID := chi.URLParam(r, "filing_id")
 		if req.SubmissionID != filingID {
@@ -388,6 +395,9 @@ func (h *RegisterEvidenceHandler) resolveShareFiling(subject domain.ShareFilingS
 		}
 		ref, principalID, ok := h.humanAttestor(w, r, subject, actionShareFilingAcknowledge)
 		if !ok {
+			return
+		}
+		if h.contained(w, r, ref.LegalEntityID, containment.ClassShareFilingCertification) {
 			return
 		}
 		req.ActingFor = actingFor(r)

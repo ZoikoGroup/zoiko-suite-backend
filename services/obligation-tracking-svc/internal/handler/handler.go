@@ -12,6 +12,7 @@ import (
 
 	"zoiko.io/obligation-tracking-svc/internal/authz"
 	"zoiko.io/obligation-tracking-svc/internal/contracts"
+	"zoiko.io/obligation-tracking-svc/internal/containment"
 	"zoiko.io/obligation-tracking-svc/internal/domain"
 	"zoiko.io/obligation-tracking-svc/internal/middleware"
 	"zoiko.io/obligation-tracking-svc/internal/store"
@@ -49,6 +50,10 @@ type Handler struct {
 	contracts       contracts.Checker
 	requireEvidence bool
 	disputes        store.DisputeStore
+
+	// contain and guard are Round 2 Q13 emergency containment; a nil guard refuses contained commands (default deny).
+	contain *containment.API
+	guard   containment.Guard
 }
 
 // Events are not published from here: every store write emits its event into
@@ -156,6 +161,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	}
 	if h.disputes != nil {
 		registerDisputes(r, h)
+	}
+	if h.contain != nil {
+		RegisterContainmentRoutes(r, h)
 	}
 }
 

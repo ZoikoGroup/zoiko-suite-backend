@@ -12,6 +12,7 @@ import (
 
 	"zoiko.io/corporate-actions-svc/internal/authz"
 	"zoiko.io/corporate-actions-svc/internal/boardresolutions"
+	"zoiko.io/corporate-actions-svc/internal/containment"
 	"zoiko.io/corporate-actions-svc/internal/domain"
 	"zoiko.io/corporate-actions-svc/internal/evidencereq"
 	"zoiko.io/corporate-actions-svc/internal/middleware"
@@ -43,6 +44,10 @@ type Handler struct {
 	evidenceReq EvidenceReqClient
 	resolutions ResolutionVerifier
 	logger      *zap.Logger
+
+	// contain and guard are Round 2 Q13 emergency containment; a nil guard refuses contained commands (default deny).
+	contain *containment.API
+	guard   containment.Guard
 }
 
 // ResolutionVerifier checks a resolution_id against board-resolutions-svc.

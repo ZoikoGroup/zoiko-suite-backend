@@ -126,7 +126,7 @@ func (f *fakeAttest) ListEvidence(_ context.Context, _ domain.EvidenceSubject, _
 const callbackSecret = "test-callback-secret"
 
 func attestRouter(fa *fakeAttest, az *recordingAuthz, dc DocumentChecker, secret string) http.Handler {
-	base := New(newStubStore(), az, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop())
+	base := New(newStubStore(), az, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop()).WithContainmentGuard(allowGuard{}) // Q13: production wires the PostgreSQL store; a nil guard refuses (default deny)
 	r := chi.NewRouter()
 	shareH := NewShareRegister(base, &fakeShares{})
 	RegisterShareRegisterRoutes(r, shareH)

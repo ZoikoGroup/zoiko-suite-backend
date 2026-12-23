@@ -17,6 +17,7 @@ import (
 
 	"zoiko.io/obligation-tracking-svc/internal/authz"
 	"zoiko.io/obligation-tracking-svc/internal/config"
+	"zoiko.io/obligation-tracking-svc/internal/containment"
 	"zoiko.io/obligation-tracking-svc/internal/contracts"
 	svcenvelope "zoiko.io/obligation-tracking-svc/internal/envelope"
 	"zoiko.io/obligation-tracking-svc/internal/events"
@@ -85,7 +86,8 @@ func main() {
 	h := handler.New(pgStore, authzClient, logger).
 		WithExt(pgStore).
 		WithDisputes(pgStore).
-		WithRequireEvidence(cfg.RequireEvidence)
+		WithRequireEvidence(cfg.RequireEvidence).
+		WithContainment(containment.NewStore(pool))
 	if cc := contracts.NewClient(cfg.ContractLifecycleURL); cc != nil {
 		h.WithContracts(cc)
 	}

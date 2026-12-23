@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"zoiko.io/obligation-tracking-svc/internal/containment"
 	"zoiko.io/obligation-tracking-svc/internal/domain"
 	"zoiko.io/obligation-tracking-svc/internal/store"
 )
@@ -126,8 +127,8 @@ func (h *Handler) GetDispute(w http.ResponseWriter, r *http.Request) {
 }
 
 // disputeCommand is the shared shape of the four dispute transitions: bind, validate, look the dispute up for its
-// legal entity, authorize, then run the store command.
-func (h *Handler) disputeCommand(w http.ResponseWriter, r *http.Request, req any, bodyActor func() string, validate func() error, action string,
+// legal entity, authorize, (when class is set) consult the Q13 containment switch, then run the store command.
+func (h *Handler) disputeCommand(w http.ResponseWriter, r *http.Request, req any, bodyActor func() string, validate func() error, action string, class containment.CommandClass,
 	run func(ctx *http.Request, principalID, id string) (*domain.Dispute, error)) {
 	id := chi.URLParam(r, "dispute_id")
 	var ok bool
@@ -153,6 +154,9 @@ func (h *Handler) disputeCommand(w http.ResponseWriter, r *http.Request, req any
 		h.writeAuthzErr(w, err)
 		return
 	}
+	if class != "" && h.contained(w, r, existing.LegalEntityID, class) {
+		return
+	}
 	d, err := run(r, principalID, id)
 	if err != nil {
 		h.writeLifecycleErr(w, "failed to update dispute", err)
@@ -163,7 +167,7 @@ func (h *Handler) disputeCommand(w http.ResponseWriter, r *http.Request, req any
 
 func (h *Handler) StartDisputeReview(w http.ResponseWriter, r *http.Request) {
 	var req domain.StartDisputeReviewRequest
-	h.disputeCommand(w, r, &req, func() string { return req.ReviewedBy }, nil, actionDisputeReview,
+	h.disputeCommand(w, r, &req, func() string { return req.ReviewedBy }, nil, actionDisputeReview, "",
 		func(r *http.Request, p, id string) (*domain.Dispute, error) {
 			return h.disputes.StartDisputeReview(auditCtx(r, p), id, req)
 		})
@@ -171,7 +175,7 @@ func (h *Handler) StartDisputeReview(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) EscalateDispute(w http.ResponseWriter, r *http.Request) {
 	var req domain.EscalateDisputeRequest
-	h.disputeCommand(w, r, &req, func() string { return req.EscalatedBy }, func() error { return req.Validate() }, actionDisputeEscalate,
+	h.disputeCommand(w, r, &req, func() string { return req.EscalatedBy }, func() error { return req.Validate() }, actionDisputeEscalate, "",
 		func(r *http.Request, p, id string) (*domain.Dispute, error) {
 			return h.disputes.EscalateDispute(auditCtx(r, p), id, req)
 		})
@@ -179,7 +183,7 @@ func (h *Handler) EscalateDispute(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) ResolveDispute(w http.ResponseWriter, r *http.Request) {
 	var req domain.ResolveDisputeRequest
-	h.disputeCommand(w, r, &req, func() string { return req.ResolvedBy }, func() error { return req.Validate() }, actionDisputeResolve,
+	h.disputeCommand(w, r, &req, func() string { return req.ResolvedBy }, func() error { return req.Validate() }, actionDisputeResolve, containment.ClassDisputeFinalization,
 		func(r *http.Request, p, id string) (*domain.Dispute, error) {
 			return h.disputes.ResolveDispute(auditCtx(r, p), id, req)
 		})
@@ -187,7 +191,7 @@ func (h *Handler) ResolveDispute(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) WithdrawDispute(w http.ResponseWriter, r *http.Request) {
 	var req domain.WithdrawDisputeRequest
-	h.disputeCommand(w, r, &req, func() string { return req.WithdrawnBy }, func() error { return req.Validate() }, actionDisputeWithdraw,
+	h.disputeCommand(w, r, &req, func() string { return req.WithdrawnBy }, func() error { return req.Validate() }, actionDisputeWithdraw, "",
 		func(r *http.Request, p, id string) (*domain.Dispute, error) {
 			return h.disputes.WithdrawDispute(auditCtx(r, p), id, req)
 		})
@@ -196,7 +200,7 @@ func (h *Handler) WithdrawDispute(w http.ResponseWriter, r *http.Request) {
 // RecordDeadlineOverride serves POST /v1/obligation-disputes/{dispute_id}/deadline-override.
 func (h *Handler) RecordDeadlineOverride(w http.ResponseWriter, r *http.Request) {
 	var req domain.DeadlineOverrideRequest
-	h.disputeCommand(w, r, &req, func() string { return req.OverriddenBy }, func() error { return req.Validate() }, actionDisputeDeadlineOverride,
+	h.disputeCommand(w, r, &req, func() string { return req.OverriddenBy }, func() error { return req.Validate() }, actionDisputeDeadlineOverride, "",
 		func(r *http.Request, p, id string) (*domain.Dispute, error) {
 			return h.disputes.RecordDeadlineOverride(auditCtx(r, p), id, req)
 		})
@@ -228,6 +232,9 @@ func (h *Handler) RecordSuccessorDecision(w http.ResponseWriter, r *http.Request
 		h.writeAuthzErr(w, err)
 		return
 	}
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassDisputeFinalization) {
+		return
+	}
 	sd, err := h.disputes.RecordSuccessorDecision(auditCtx(r, principalID), id, req)
 	if err != nil {
 		h.writeLifecycleErr(w, "failed to record successor decision", err)
@@ -239,7 +246,7 @@ func (h *Handler) RecordSuccessorDecision(w http.ResponseWriter, r *http.Request
 // ReconcileDispute serves POST /v1/obligation-disputes/{dispute_id}/reconcile.
 func (h *Handler) ReconcileDispute(w http.ResponseWriter, r *http.Request) {
 	var req domain.ReconcileDisputeRequest
-	h.disputeCommand(w, r, &req, func() string { return req.ReconciledBy }, func() error { return req.Validate() }, actionDisputeReconcile,
+	h.disputeCommand(w, r, &req, func() string { return req.ReconciledBy }, func() error { return req.Validate() }, actionDisputeReconcile, "",
 		func(r *http.Request, p, id string) (*domain.Dispute, error) {
 			return h.disputes.ReconcileDispute(auditCtx(r, p), id, req)
 		})

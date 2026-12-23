@@ -169,6 +169,7 @@ func isTransientOutcome(status int) bool {
 	return status >= 500 ||
 		status == http.StatusConflict ||
 		status == http.StatusPreconditionRequired ||
+		status == http.StatusLocked || // Q13 containment_active: lifting the switch makes the same command lawful again
 		status == http.StatusTooManyRequests
 }
 

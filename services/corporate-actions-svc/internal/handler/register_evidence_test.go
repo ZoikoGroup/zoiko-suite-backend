@@ -109,7 +109,7 @@ func (f *fakeDocChecker) Document(_ context.Context, _ recordchecks.Caller, _, _
 // evidenceRouter mounts the register routers and the evidence routes together, as main does, so a route that
 // would be shadowed by a sub-router fails here.
 func evidenceRouter(fr *fakeRegEvidence, az *recordingAuthz, dc DocumentChecker) http.Handler {
-	base := New(newStubStore(), az, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop())
+	base := New(newStubStore(), az, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop()).WithContainmentGuard(allowGuard{}) // Q13: production wires the PostgreSQL store; a nil guard refuses (default deny)
 	r := chi.NewRouter()
 	shareH := NewShareRegister(base, &fakeShares{})
 	RegisterShareRegisterRoutes(r, shareH)
@@ -302,7 +302,7 @@ func TestShareClassCapital_AsOfDefaultsAndIsValidated(t *testing.T) {
 func TestSubRoutersStillAnswerBesideTheEvidenceRoutes(t *testing.T) {
 	az := &recordingAuthz{}
 	fs := &fakeShares{txn: &domain.ShareTransaction{TxnID: "t1", LegalEntityID: "le-9"}}
-	base := New(newStubStore(), az, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop())
+	base := New(newStubStore(), az, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop()).WithContainmentGuard(allowGuard{}) // Q13: production wires the PostgreSQL store; a nil guard refuses (default deny)
 	r := chi.NewRouter()
 	shareH := NewShareRegister(base, fs)
 	RegisterShareRegisterRoutes(r, shareH)

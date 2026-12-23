@@ -38,6 +38,13 @@ var canonicalType = map[string]string{
 	"obligation.dispute_deadline_overridden": "com.zoikosuite.legal.obligation-dispute.deadline-overridden",
 	"obligation.dispute_reconciled":          "com.zoikosuite.legal.obligation-dispute.reconciled",
 	"obligation.dispute_successor_recorded":  "com.zoikosuite.legal.obligation-dispute.successor-recorded",
+
+	// Round 2 Q13 emergency containment of dispute finalization.
+	"containment.switch.requested": "com.zoikosuite.legal.dispute-containment-switch.requested",
+	"containment.switch.engaged":   "com.zoikosuite.legal.dispute-containment-switch.engaged",
+	"containment.switch.cancelled": "com.zoikosuite.legal.dispute-containment-switch.cancelled",
+	"containment.switch.reviewed":  "com.zoikosuite.legal.dispute-containment-switch.reviewed",
+	"containment.switch.restored":  "com.zoikosuite.legal.dispute-containment-switch.restored",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.
@@ -48,6 +55,12 @@ func CanonicalType(legacy string) (string, bool) {
 
 // SchemaVersion is the payload contract version of every event this service emits.
 const SchemaVersion = "1.0.0"
+
+// aggregateIDPaths says where the legacy envelope holds the id of the aggregate a canonical type names, when that is
+// not obligation_id.
+var aggregateIDPaths = map[string][]string{
+	"dispute-containment-switch": {"payload.switch_id"},
+}
 
 var residencyRegion string
 
@@ -71,6 +84,9 @@ func BuildEnvelope(legacy any) (json.RawMessage, error) {
 	// com.zoikosuite.<domain>.<aggregate>.<fact>
 	aggregate := strings.Split(canonical, ".")[3]
 	paths := []string{"obligation_id"}
+	if p, ok := aggregateIDPaths[aggregate]; ok {
+		paths = p
+	}
 
 	out, err := eventingenvelope.Beside(raw, eventingenvelope.Spec{
 		Type:            canonical,

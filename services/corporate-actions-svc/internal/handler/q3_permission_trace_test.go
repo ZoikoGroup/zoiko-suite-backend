@@ -42,7 +42,7 @@ func (g *q3Authz) CheckAllowed(_ context.Context, principal, entity, action stri
 }
 
 func q3Router(fa *fakeAttest, az *q3Authz) http.Handler {
-	base := New(newStubStore(), az, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop())
+	base := New(newStubStore(), az, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop()).WithContainmentGuard(allowGuard{}) // Q13: production wires the PostgreSQL store; a nil guard refuses (default deny)
 	r := chi.NewRouter()
 	shareH := NewShareRegister(base, &fakeShares{})
 	RegisterShareRegisterRoutes(r, shareH)
@@ -160,7 +160,7 @@ func TestQ3_RegistryCallback_AuthenticationIsTheOnlyGate_FailClosedWhenUnconfigu
 		t.Fatalf("the callback asked the authorization service %v; it is documented as not ACL-mapped", g.asked)
 	}
 	// Unconfigured: fail closed.
-	base := New(newStubStore(), g, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop())
+	base := New(newStubStore(), g, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop()).WithContainmentGuard(allowGuard{}) // Q13: production wires the PostgreSQL store; a nil guard refuses (default deny)
 	r := chi.NewRouter()
 	shareH := NewShareRegister(base, &fakeShares{})
 	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, newAttest()))
