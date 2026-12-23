@@ -29,11 +29,19 @@ var legalServices = []string{
 	"board-resolutions-svc", "filing-tracker-svc", "jurisdiction-rules-svc", "evidence-manifest-svc",
 }
 
-// candidateNames are the 11 strings from the notes that the directive says are NOT established code identifiers.
+// candidateNames are the strings from the notes that are STILL not established code identifiers. The other five of the 11
+// (the S1/L17 approved set below) were approved by directive ZS-LEG-DEC-055 and registered by migration 000094.
 var candidateNames = []string{
 	"OBLIGATION_DISPUTE_DEADLINE_OVERRIDE", "OBLIGATION_DISPUTE_RECONCILE", "REGISTER_EVIDENCE_SUPERSEDE_APPROVE",
-	"REGISTER_EVIDENCE_RESTRICT", "SHARE_FILING_REVIEW", "SHARE_FILING_RESOLVE", "SHARE_FILING_CALLBACK_RECORD",
-	"LICENCE_DEADLINE_EVALUATE", "LICENCE_DEADLINE_PREVIEW", "CONTRACT_JURISDICTION_CERTIFY", "CONTRACT_IMPORT",
+	"SHARE_FILING_REVIEW", "SHARE_FILING_RESOLVE", "SHARE_FILING_CALLBACK_RECORD",
+	"LICENCE_DEADLINE_EVALUATE", "LICENCE_DEADLINE_PREVIEW",
+}
+
+// approvedS1Names are the five candidates approved by directive S1/L17 (split material privileges) plus the approved quarantine list read; migration 000094. Six in all.
+var approvedS1Names = []string{
+	"REGISTER_EVIDENCE_RESTRICT", "CONTRACT_JURISDICTION_CERTIFY", "CONTRACT_IMPORT",
+	"CONTRACT_HISTORICAL_EVIDENCE_INTAKE", "CONTRACT_HISTORICAL_EVIDENCE_REVIEW",
+	"OBLIGATION_DISPUTE_QUARANTINE_READ", // user-approved addition to migration 000094 (not one of the 11 candidates)
 }
 
 // notAuthorizationActions are uppercase tokens the scanner matches that are not authorization checks.
@@ -319,6 +327,42 @@ func TestQ4AuditPermissionsRemainDenyByDefault(t *testing.T) {
 				if h.template == g.template {
 					t.Errorf("template %s holds both SAMPLE_EXECUTE and %s", g.template, d)
 				}
+			}
+		}
+	}
+}
+
+// The five S1/L17 actions are registered, and no template grants them together with a broad action: the broad actions
+// REGISTER_EVIDENCE_RECORD, CONTRACT_CREATE and CONTRACT_REVIEW_DECIDE must not implicitly confer them.
+func TestApprovedS1ActionsAreRegisteredAndNotConferredByBroadActions(t *testing.T) {
+	ms := upMigrations(t)
+	reg := registered(ms)
+	gr := grants(ms)
+	broad := map[string]bool{"REGISTER_EVIDENCE_RECORD": true, "CONTRACT_CREATE": true, "CONTRACT_REVIEW_DECIDE": true}
+	for _, n := range approvedS1Names {
+		if _, ok := reg[n]; !ok {
+			t.Errorf("%s is approved by directive S1 but not registered", n)
+		}
+		if len(gr[n]) == 0 {
+			t.Errorf("%s has no template of its own", n)
+		}
+	}
+	for _, m := range ms {
+		for _, tpl := range tplRe.FindAllStringSubmatch(m.text, -1) {
+			acts := quotedRe.FindAllStringSubmatch(tpl[3], -1)
+			hasBroad, hasNew := false, false
+			for _, a := range acts {
+				if broad[a[1]] {
+					hasBroad = true
+				}
+				for _, n := range approvedS1Names {
+					if a[1] == n {
+						hasNew = true
+					}
+				}
+			}
+			if hasBroad && hasNew {
+				t.Errorf("template %s (migration %s) grants a broad action together with an S1 action", tpl[1], m.name)
 			}
 		}
 	}

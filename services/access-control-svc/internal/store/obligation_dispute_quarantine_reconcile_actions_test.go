@@ -24,8 +24,8 @@ func TestMigration000093_QuarantineReconcileActionsDenyByDefaultAndSeparated(t *
 		require.Equal(t, 1, n, a)
 		require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM permission_bundle_defs WHERE permitted_actions && ARRAY[$1]::text[]`, a).Scan(&n))
 		require.Equal(t, 0, n, "no bundle grants %s by default", a)
-		require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE permitted_actions && ARRAY[$1]::text[]`, a).Scan(&n))
-		require.Equal(t, 1, n, "exactly one template holds %s", a)
+		require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(DISTINCT template_code) FROM role_template_versions WHERE permitted_actions && ARRAY[$1]::text[]`, a).Scan(&n))
+		require.Equal(t, 1, n, "exactly one template holds %s (migration 000094 adds a version 2 of the same template with the list read)", a)
 	}
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM role_template_versions
 		WHERE permitted_actions && ARRAY['OBLIGATION_DISPUTE_QUARANTINE_RECONCILE_PROPOSE']::text[]
@@ -47,9 +47,13 @@ func TestMigration000093_DownRemovesOnlyItsOwn(t *testing.T) {
 	ctx := context.Background()
 	down, err := os.ReadFile("../../deployments/migrations/000093_register_obligation_dispute_quarantine_reconcile_actions.down.sql")
 	require.NoError(t, err)
+	down94, err := os.ReadFile("../../deployments/migrations/000094_register_material_legal_privilege_actions.down.sql")
+	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, string(down94)) // migrations are reverted newest first; 000094 adds version 2 of these templates
+	require.NoError(t, err)
 	_, err = tx.Exec(ctx, string(down))
 	require.NoError(t, err)
 	var n int
