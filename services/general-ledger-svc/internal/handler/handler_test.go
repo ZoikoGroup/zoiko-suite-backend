@@ -109,6 +109,11 @@ type stubStore struct {
 	// transaction, as a race or an outage would.
 	corrections   []domain.JournalCorrection
 	correctionErr error
+
+	// bySourceErr fails GetPostingExecutionBySource, as an outage would (tracker TR-05d4b); for bySourceErrFor
+	// only, when set.
+	bySourceErr    error
+	bySourceErrFor string
 }
 
 // commandIdempotencyEntry is one claimed Idempotency-Key: the command that
@@ -918,6 +923,9 @@ func (s *stubStore) GetPostingExecution(_ context.Context, tenantID, executionID
 }
 
 func (s *stubStore) GetPostingExecutionBySource(_ context.Context, tenantID, sourceEventID string) (*domain.PostingExecution, error) {
+	if s.bySourceErr != nil && (s.bySourceErrFor == "" || s.bySourceErrFor == sourceEventID) {
+		return nil, s.bySourceErr
+	}
 	executionID, ok := s.bySourceEvent[tenantID+"|"+sourceEventID]
 	if !ok {
 		return nil, domain.ErrPostingExecutionNotFound

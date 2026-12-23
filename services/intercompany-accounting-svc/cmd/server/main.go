@@ -35,8 +35,10 @@ import (
 	"zoiko.io/intercompany-accounting-svc/internal/ledger"
 	svcmiddleware "zoiko.io/intercompany-accounting-svc/internal/middleware"
 	"zoiko.io/intercompany-accounting-svc/internal/mtls"
+	"zoiko.io/intercompany-accounting-svc/internal/mtlslistener"
 	"zoiko.io/intercompany-accounting-svc/internal/store"
 	"zoiko.io/intercompany-accounting-svc/internal/telemetry"
+	"zoiko.io/intercompany-accounting-svc/internal/workload"
 )
 
 // decisionCacheTTL bounds how long a GRANTED/DENIED decision from
@@ -350,6 +352,27 @@ func main() {
 		}
 	}()
 
+	// The workload port (tracker TR-05d4b): the same router, over mutual TLS, to the services in WORKLOAD_CLIENTS
+	// presenting their own certificate-bound identity envelope, each limited to its handler.WorkloadRoutes. The gate
+	// fails closed: an envelope that cannot be verified, or whose session cannot be checked, is refused. The plaintext
+	// listener above is unaffected; the workload port only ever narrows what a caller can reach.
+	workloadCtx, cancelWorkload := context.WithCancel(context.Background())
+	defer cancelWorkload()
+	var workloadListener *mtlslistener.Listener
+	if cfg.WorkloadMTLSEnabled {
+		gate, err := workload.NewGate("intercompany-accounting-svc", workload.SettingsFromEnv(), nil, log)
+		if err != nil {
+			log.Fatal("workload port: identity gate", zap.Error(err))
+		}
+		workloadListener = mtlslistener.Start(workloadCtx, mtlslistener.Options{
+			ServiceName:        "intercompany-accounting-svc",
+			Port:               cfg.WorkloadMTLSPort,
+			ManagementURL:      cfg.MTLSManagementServiceURL,
+			BootstrapTokenPath: cfg.MTLSBootstrapTokenPath,
+			AllowedClients:     cfg.WorkloadClients,
+		}, workload.Handler(gate, handler.WorkloadRoutes(), r, log), log)
+	}
+
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	select {
@@ -364,6 +387,12 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("graceful shutdown failed", zap.Error(err))
 	}
+	if workloadListener != nil {
+		if err := workloadListener.Shutdown(shutdownCtx); err != nil {
+			log.Error("workload port: graceful shutdown failed", zap.Error(err))
+		}
+	}
+	cancelWorkload()
 	// Stop the relay after the server: requests finishing during Shutdown
 	// may still commit events. Anything not delivered stays in the outbox
 	// for the next process — stopping loses nothing.

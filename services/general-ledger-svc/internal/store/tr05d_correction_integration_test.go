@@ -402,8 +402,8 @@ func TestTR05dDatabaseGuards(t *testing.T) {
 		return e.scalar(t, `SELECT journal_line_id::text FROM journal_lines WHERE journal_id = $1 AND line_number = $2`, h.JournalID, n)
 	}
 	dr5, cr5, dr50 := line(1), line(2), line(3)
-	link := `INSERT INTO journal_corrections (correction_journal_id, tenant_id, legal_entity_id, corrects_journal_id, correction_type, correction_reason, evidence_ref, source_event_id, created_by_principal_id, created_at)
-		VALUES ($1, $2, $3, $4, $5, 'r', 'ev', $6, 'p', now())`
+	link := `INSERT INTO journal_corrections (correction_journal_id, tenant_id, legal_entity_id, corrects_journal_id, correction_type, correction_reason, evidence_ref, source_event_id, created_by_principal_id, created_at, accountable_actor_id)
+		VALUES ($1, $2, $3, $4, $5, 'r', 'ev', $6, 'p', now(), 'p')`
 	if err := e.asApp(e.tenant, link, h.JournalID, e.tenant, e.entity, e.journal, "ADJUSTMENT", "db-hand"); err != nil {
 		t.Fatalf("link: %v", err)
 	}
@@ -531,7 +531,7 @@ func TestTR05dStoreReplanAndReplay(t *testing.T) {
 			ApprovalStatus: domain.ApprovalStatusPosted}
 		return e.pg.PostCorrectionJournal(e.ctx(), e.tenant, h, &domain.JournalCorrection{CorrectsJournalID: e.journal,
 			CorrectionType: domain.CorrectionTypeAdjustment, CorrectionReason: reason, EvidenceRef: "ev-" + src, SourceEventID: src,
-			CreatedByPrincipalID: "treasury-svc"}, plan)
+			CreatedByPrincipalID: "treasury-svc", AccountableActorID: "treasury-svc"}, plan)
 	}
 	var seen map[string]domain.Amount
 	planner := func(amount string) domain.CorrectionPlanner {

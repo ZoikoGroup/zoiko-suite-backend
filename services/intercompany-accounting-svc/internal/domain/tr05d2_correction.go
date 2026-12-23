@@ -51,6 +51,12 @@ type OpenCorrectionRequest struct {
 	CounterpartyPrincipal *Decimal `json:"counterparty_principal,omitempty"`
 	Reason                string   `json:"reason"`
 	EvidenceRef           string   `json:"evidence_ref"`
+
+	// AccountableActorID names the person accountable for the correction
+	// (tracker TR-05d4b, ZS-FIN-CTO-003 Q12): required from a workload, which
+	// names the person who asked for it; a person names only themself, or
+	// nobody.
+	AccountableActorID string `json:"accountable_actor_id,omitempty"`
 }
 
 // RecordCorrectionLegRequest is the body of
@@ -59,6 +65,9 @@ type RecordCorrectionLegRequest struct {
 	Leg                 string `json:"leg"`
 	CorrectionJournalID string `json:"correction_journal_id"`
 	EvidenceRef         string `json:"evidence_ref"`
+
+	// AccountableActorID: as on OpenCorrectionRequest.
+	AccountableActorID string `json:"accountable_actor_id,omitempty"`
 }
 
 // CorrectionLeg is one entity's booked correction journal.
@@ -72,6 +81,13 @@ type CorrectionLeg struct {
 	EvidenceRef           string    `json:"evidence_ref"`
 	RecordedByPrincipalID string    `json:"recorded_by_principal_id"`
 	RecordedAt            time.Time `json:"recorded_at"`
+
+	// AccountableActorID is the person accountable for the leg, recorded
+	// apart from the principal that recorded it; RecordedByWorkload is the
+	// workload that recorded it under its own identity, "" for a person
+	// (TR-05d4b, migration 000013).
+	AccountableActorID string `json:"accountable_actor_id"`
+	RecordedByWorkload string `json:"recorded_by_workload,omitempty"`
 }
 
 // IntercompanyCorrection is one correction of a pair with the legs booked so
@@ -94,6 +110,10 @@ type IntercompanyCorrection struct {
 	Status                   string          `json:"status"`
 	Legs                     []CorrectionLeg `json:"legs"`
 	MissingLegs              []string        `json:"missing_legs"`
+
+	// AccountableActorID and CreatedByWorkload: as on CorrectionLeg.
+	AccountableActorID string `json:"accountable_actor_id"`
+	CreatedByWorkload  string `json:"created_by_workload,omitempty"`
 }
 
 // Leg returns the recorded leg named leg, or nil.

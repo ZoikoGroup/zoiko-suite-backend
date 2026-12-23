@@ -942,6 +942,9 @@ func (h *Handler) GetJournal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "journal_not_found", "")
 		return
 	}
+	if !h.workloadMayRead(w, r, header) {
+		return
+	}
 	if !h.resolveIntercompanyLines(w, r, header.TenantID, lines) {
 		return
 	}
@@ -3445,8 +3448,7 @@ func (h *Handler) PostAccountingEvent(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionPostingExecute); err != nil {
-		h.writeAuthzErr(w, err)
+	if !h.authorizeEventPosting(w, r, tenantID, principalID, req) {
 		return
 	}
 
@@ -4317,8 +4319,11 @@ func (h *Handler) GetPostingBySource(w http.ResponseWriter, r *http.Request) {
 		h.writePostingExecutionErr(w, err)
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, exec.LegalEntityID, actionPostingView); err != nil {
+	if err := h.authz.CheckAllowed(r.Context(), principalID, exec.LegalEntityID, postingViewAction(r.Context())); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+	if !workloadMayReadExecution(w, r, exec) {
 		return
 	}
 	writeJSON(w, http.StatusOK, exec)

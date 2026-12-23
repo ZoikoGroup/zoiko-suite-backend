@@ -50,11 +50,13 @@ import (
 	"zoiko.io/general-ledger-svc/internal/kernel"
 	svcmiddleware "zoiko.io/general-ledger-svc/internal/middleware"
 	"zoiko.io/general-ledger-svc/internal/mtls"
+	"zoiko.io/general-ledger-svc/internal/mtlslistener"
 	"zoiko.io/general-ledger-svc/internal/periodgate"
 	"zoiko.io/general-ledger-svc/internal/ref03"
 	"zoiko.io/general-ledger-svc/internal/signing"
 	"zoiko.io/general-ledger-svc/internal/store"
 	"zoiko.io/general-ledger-svc/internal/telemetry"
+	"zoiko.io/general-ledger-svc/internal/workload"
 )
 
 // platformScopeID is the legal_entity_id presented to mtls-management-svc
@@ -375,6 +377,27 @@ func main() {
 		}
 	}()
 
+	// The workload port (tracker TR-05d4b): the same router, over mutual TLS, to the services in WORKLOAD_CLIENTS
+	// presenting their own certificate-bound identity envelope, each limited to its handler.WorkloadRoutes. The gate
+	// fails closed: an envelope that cannot be verified, or whose session cannot be checked, is refused. The plaintext
+	// listener above is unaffected; the workload port only ever narrows what a caller can reach.
+	workloadCtx, cancelWorkload := context.WithCancel(context.Background())
+	defer cancelWorkload()
+	var workloadListener *mtlslistener.Listener
+	if cfg.WorkloadMTLSEnabled {
+		gate, err := workload.NewGate("general-ledger-svc", workload.SettingsFromEnv(), nil, log)
+		if err != nil {
+			log.Fatal("workload port: identity gate", zap.Error(err))
+		}
+		workloadListener = mtlslistener.Start(workloadCtx, mtlslistener.Options{
+			ServiceName:        "general-ledger-svc",
+			Port:               cfg.WorkloadMTLSPort,
+			ManagementURL:      cfg.MTLSManagementServiceURL,
+			BootstrapTokenPath: cfg.MTLSBootstrapTokenPath,
+			AllowedClients:     cfg.WorkloadClients,
+		}, workload.Handler(gate, handler.WorkloadRoutes(), r, log), log)
+	}
+
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	select {
@@ -389,6 +412,12 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("graceful shutdown failed", zap.Error(err))
 	}
+	if workloadListener != nil {
+		if err := workloadListener.Shutdown(shutdownCtx); err != nil {
+			log.Error("workload port: graceful shutdown failed", zap.Error(err))
+		}
+	}
+	cancelWorkload()
 	// Stop the relay after the server: requests finishing during Shutdown
 	// may still commit events. Anything not delivered stays in the outbox
 	// for the next process — stopping loses nothing.

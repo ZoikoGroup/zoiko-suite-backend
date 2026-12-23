@@ -117,7 +117,7 @@ func (h *Handler) precheckCorrection(w http.ResponseWriter, r *http.Request, ten
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
 		return nil, nil, false
 	}
-	if orig == nil {
+	if orig == nil || orig.TenantID != tenantID { // the store reads in the request's tenant; this is the second wall
 		writeCorrectionErr(w, domain.ErrCorrectionOriginalNotFound)
 		return nil, nil, false
 	}
@@ -173,6 +173,7 @@ func (h *Handler) commitCorrection(ctx context.Context, tenantID, principalID st
 	journalID, _, err := h.store.PostCorrectionJournal(ctx, tenantID, correctionHeader(tenantID, principalID, req), &domain.JournalCorrection{
 		CorrectsJournalID: c.CorrectsJournalID, CorrectionType: c.CorrectionType, CorrectionReason: c.CorrectionReason,
 		EvidenceRef: c.EvidenceRef, SourceEventID: req.SourceEventID, CreatedByPrincipalID: principalID,
+		AccountableActorID: accountableActor(principalID, c), CreatedByWorkload: callerWorkload(ctx),
 	}, h.planner(req, lines))
 	return journalID, err
 }

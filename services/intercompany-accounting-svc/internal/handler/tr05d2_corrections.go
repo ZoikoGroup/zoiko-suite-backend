@@ -31,10 +31,10 @@ type CorrectionStore interface {
 }
 
 // actionCorrectEntry opens a correction (checked on the pair's source
-// entity) and records a leg (checked on that leg's entity). Interim action,
-// registered by access-control-svc migration 000079; who holds it is a role
-// design decision, and treasury's own workload identity (TR-05d4) is not
-// built yet.
+// entity) and records a leg (checked on that leg's entity) for a person.
+// Registered by access-control-svc migration 000079; who holds it is a role
+// design decision. treasury-svc's own workload identity is checked under
+// actionTreasuryReturnCorrect instead (TR-05d4b, tr05d4_workload.go).
 const actionCorrectEntry = "INTERCOMPANY_ENTRY_CORRECT"
 
 // WithCorrections sets the corrections store. Left nil, the corrections
@@ -79,8 +79,7 @@ func (h *Handler) OpenCorrection(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, entry.SourceLegalEntityID, actionCorrectEntry); err != nil {
-		h.writeAuthzErr(w, err)
+	if !h.authorizeCorrection(w, r, principalID, entry.SourceLegalEntityID, req.CorrectionRef, req.AccountableActorID) {
 		return
 	}
 	c, err := domain.ValidateOpenCorrection(entry, req)
@@ -88,6 +87,7 @@ func (h *Handler) OpenCorrection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_correction", err.Error())
 		return
 	}
+	c.AccountableActorID, c.CreatedByWorkload = accountableActor(principalID, req.AccountableActorID), callerWorkload(r.Context())
 	out, created, err := h.corrections.OpenCorrection(r.Context(), c, principalID, getCorrelationID(r))
 	if err != nil {
 		h.writeCorrectionErr(w, "failed to open intercompany correction", err)
@@ -145,8 +145,7 @@ func (h *Handler) RecordCorrectionLeg(w http.ResponseWriter, r *http.Request) {
 	if req.Leg == domain.LegTarget {
 		legEntity = entry.TargetLegalEntityID
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, legEntity, actionCorrectEntry); err != nil {
-		h.writeAuthzErr(w, err)
+	if !h.authorizeCorrection(w, r, principalID, legEntity, c.CorrectionRef, req.AccountableActorID) {
 		return
 	}
 
@@ -177,6 +176,7 @@ func (h *Handler) RecordCorrectionLeg(w http.ResponseWriter, r *http.Request) {
 
 	expected.CorrectionJournalID = journalID
 	expected.EvidenceRef = req.EvidenceRef
+	expected.AccountableActorID, expected.RecordedByWorkload = accountableActor(principalID, req.AccountableActorID), callerWorkload(r.Context())
 	out, created, err := h.corrections.RecordCorrectionLeg(r.Context(), c.CorrectionID, expected, principalID, getCorrelationID(r))
 	if err != nil {
 		h.writeCorrectionErr(w, "failed to record intercompany correction leg", err)

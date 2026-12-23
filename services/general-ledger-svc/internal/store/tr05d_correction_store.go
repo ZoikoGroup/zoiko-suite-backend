@@ -76,10 +76,12 @@ func (s *PgStore) PostCorrectionJournal(ctx context.Context, tenantID string, he
 			return domain.ErrSourceEventConflict
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO journal_corrections (correction_journal_id, tenant_id, legal_entity_id, corrects_journal_id,
-				correction_type, correction_reason, evidence_ref, source_event_id, created_at, created_by_principal_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+				correction_type, correction_reason, evidence_ref, source_event_id, created_at, created_by_principal_id,
+				accountable_actor_id, created_by_workload)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULLIF($11, ''), NULLIF($12, ''))`,
 			header.JournalID, tenantID, header.LegalEntityID, orig.JournalID, link.CorrectionType, link.CorrectionReason,
-			link.EvidenceRef, link.SourceEventID, time.Now().UTC(), link.CreatedByPrincipalID); err != nil {
+			link.EvidenceRef, link.SourceEventID, time.Now().UTC(), link.CreatedByPrincipalID, link.AccountableActorID,
+			link.CreatedByWorkload); err != nil {
 			return mapCorrectionError(err)
 		}
 		allocData := make([]map[string]any, 0, len(allocs))
@@ -113,12 +115,17 @@ func (s *PgStore) PostCorrectionJournal(ctx context.Context, tenantID string, he
 			}); err != nil {
 			return err
 		}
+		adjusted := map[string]any{
+			"journal_id": orig.JournalID, "correction_journal_id": header.JournalID, "correction_type": link.CorrectionType,
+			"correction_reason": link.CorrectionReason, "evidence_ref": link.EvidenceRef, "source_event_id": link.SourceEventID,
+			"currency_code": header.CurrencyCode, "allocations": allocData,
+			"accountable_actor_id": link.AccountableActorID, // TR-05d4b: the person accountable, apart from the creator
+		}
+		if link.CreatedByWorkload != "" {
+			adjusted["created_by_workload"] = link.CreatedByWorkload
+		}
 		if err := s.enqueueJournalEvent(ctx, tx, "adjusted", tenantID, orig.LegalEntityID, orig.JournalID,
-			link.CreatedByPrincipalID, header.CorrelationID, map[string]any{
-				"journal_id": orig.JournalID, "correction_journal_id": header.JournalID, "correction_type": link.CorrectionType,
-				"correction_reason": link.CorrectionReason, "evidence_ref": link.EvidenceRef, "source_event_id": link.SourceEventID,
-				"currency_code": header.CurrencyCode, "allocations": allocData,
-			}); err != nil {
+			link.CreatedByPrincipalID, header.CorrelationID, adjusted); err != nil {
 			return err
 		}
 		correctionJournalID, created = header.JournalID, true
@@ -195,7 +202,8 @@ func (s *PgStore) JournalCorrections(ctx context.Context, tenantID, journalID st
 		}
 		found = true
 		rows, err := tx.Query(ctx, `SELECT correction_journal_id::text, tenant_id::text, legal_entity_id::text, corrects_journal_id::text,
-				correction_type, correction_reason, evidence_ref, source_event_id, created_by_principal_id
+				correction_type, correction_reason, evidence_ref, source_event_id, created_by_principal_id,
+				COALESCE(accountable_actor_id, created_by_principal_id), COALESCE(created_by_workload, '')
 			FROM journal_corrections WHERE tenant_id = $1 AND corrects_journal_id = $2 ORDER BY created_at, correction_journal_id`,
 			tenantID, journalID)
 		if err != nil {
@@ -205,7 +213,8 @@ func (s *PgStore) JournalCorrections(ctx context.Context, tenantID, journalID st
 		for rows.Next() {
 			var c domain.JournalCorrection
 			if err := rows.Scan(&c.CorrectionJournalID, &c.TenantID, &c.LegalEntityID, &c.CorrectsJournalID, &c.CorrectionType,
-				&c.CorrectionReason, &c.EvidenceRef, &c.SourceEventID, &c.CreatedByPrincipalID); err != nil {
+				&c.CorrectionReason, &c.EvidenceRef, &c.SourceEventID, &c.CreatedByPrincipalID, &c.AccountableActorID,
+				&c.CreatedByWorkload); err != nil {
 				rows.Close()
 				return err
 			}

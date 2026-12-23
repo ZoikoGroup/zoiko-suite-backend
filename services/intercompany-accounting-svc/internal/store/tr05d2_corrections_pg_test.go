@@ -523,6 +523,14 @@ func TestTR05d2MigrationRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
+	// Migrations roll back newest first: 000013 (TR-05d4b) before 000012.
+	down13, err := os.ReadFile(filepath.Join(filepath.Dir(file), "../../deployments/migrations/000013_correction_accountable_actor.down.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(ctx, string(down13)); err != nil {
+		t.Fatalf("000013 down with no corrections: %v", err)
+	}
 	if _, err := e.pool.Exec(ctx, string(down)); err != nil {
 		t.Fatalf("down with no corrections: %v", err)
 	}
@@ -530,7 +538,7 @@ func TestTR05d2MigrationRollback(t *testing.T) {
 	if err := e.pool.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgname = 'trigger_intercompany_entry_corrected_guard'`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("guard trigger left behind: %d %v", n, err)
 	}
-	applyMigrations(t, e.pool, "000012_intercompany_corrections.up.sql")
+	applyMigrations(t, e.pool, "000012_intercompany_corrections.up.sql", "000013_correction_accountable_actor.up.sql")
 	entry := e.pair(t, true)
 	if _, _, err := e.open(t, entry, "rb", "1"); err != nil {
 		t.Fatal(err)

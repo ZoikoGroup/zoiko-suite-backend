@@ -135,6 +135,14 @@ type Config struct {
 	TenantRegistryMTLSURL string
 	// FXRateShadowTimeout (FX_RATE_SHADOW_TIMEOUT, default 300ms) bounds one shadow comparison.
 	FXRateShadowTimeout time.Duration
+
+	// The workload port (tracker TR-05d4b, internal/workload): WORKLOAD_MTLS_ENABLED=true serves the router a second
+	// time over mutual TLS on WORKLOAD_MTLS_PORT (default 8449), to the service names in WORKLOAD_CLIENTS (CSV, default
+	// treasury-svc), each with its own certificate-bound envelope. Its certificate is provisioned from
+	// MTLS_MANAGEMENT_SERVICE_URL with MTLS_BOOTSTRAP_TOKEN_PATH.
+	WorkloadMTLSEnabled bool
+	WorkloadMTLSPort    int
+	WorkloadClients     []string
 }
 
 // DBConfig holds PostgreSQL connection parameters.
@@ -283,6 +291,9 @@ func Load() (*Config, error) {
 		CertWithdrawalConsumer:         withdrawalOn,
 		CertWithdrawalGroupID:          env("CERT_WITHDRAWAL_GROUP_ID", "general-ledger-svc.certification-withdrawals"),
 		CertWithdrawalTopics:           withdrawalTopics,
+		WorkloadMTLSEnabled:            os.Getenv("WORKLOAD_MTLS_ENABLED") == "true",
+		WorkloadMTLSPort:               envInt("WORKLOAD_MTLS_PORT", 8449),
+		WorkloadClients:                workloadClients(env("WORKLOAD_CLIENTS", "treasury-svc")),
 	}, nil
 }
 
@@ -394,4 +405,15 @@ func ParseTopics(raw string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// workloadClients splits WORKLOAD_CLIENTS (CSV) into the service names the workload port admits.
+func workloadClients(raw string) []string {
+	var out []string
+	for _, c := range strings.Split(raw, ",") {
+		if c = strings.TrimSpace(c); c != "" {
+			out = append(out, c)
+		}
+	}
+	return out
 }

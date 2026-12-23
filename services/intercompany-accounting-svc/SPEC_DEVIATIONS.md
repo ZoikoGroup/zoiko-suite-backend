@@ -763,3 +763,66 @@ reconciliation-engine-svc holds for DATA-07.
     pair's period. Treasury does not call these endpoints yet (TR-05d3).
     Known gap, not changed: an entry's own target-leg population record
     carries the source amount and currency.
+
+- **B18. treasury-svc corrects intercompany pairs under its own identity, on a
+  workload port (TR-05d4b; CTO directive ZS-FIN-CTO-003 Q12; migration
+  000013; access-control-svc 000082).** Q12: "Use short-lived treasury
+  workload credentials, audience/scope limited to treasury posting commands
+  ... GL/IC must verify independently ... persist verifier/accountable actor
+  separately from service principal."
+  - *The workload port.* `WORKLOAD_MTLS_ENABLED=true` serves the same router
+    a second time over mutual TLS on `WORKLOAD_MTLS_PORT` (default 8449;
+    certificate from mtls-management-svc with `MTLS_BOOTSTRAP_TOKEN_PATH`,
+    renewed in place) to the certificate names in `WORKLOAD_CLIENTS`
+    (default `treasury-svc`; any other: 403 `workload_not_registered`).
+    Every request carries the workload's own identity envelope
+    (identity-context, TR-05d4a), verified for audience
+    `intercompany-accounting-svc` only, bound to the presented certificate,
+    its session checked at identity-context and refused when that cannot be
+    done (503 `identity_status_unavailable`), a service account's, issued
+    to the certificate's workload, for one tenant, and on one of the
+    workload's routes: treasury-svc gets `POST
+    /v1/intercompany/entries/{id}/corrections` and `POST
+    /v1/intercompany/corrections/{id}/legs`, nothing else (`workload_scope`).
+    `internal/workload` is the same file as general-ledger-svc's (B35 there).
+    The plaintext listener is unchanged.
+  - *What treasury may do there.* Open a correction only under its own refs
+    (`treasury-return:<return_id>`, else 403 `workload_source`) and record
+    legs only of such a correction, authorized as
+    `INTERCOMPANY_TREASURY_RETURN_CORRECT` on the same entities as a person
+    (source entity to open, the leg's entity to record a leg); a person
+    keeps `INTERCOMPANY_ENTRY_CORRECT`. Reason, evidence and the
+    general-ledger verification of each leg's journal are unchanged (B17);
+    general-ledger-svc lets treasury correct only journals an accounting
+    event posted, so a leg can only record such a correction. Not checked
+    here: where the pair itself came from (this service records no source
+    for a pair); a correction opened on another pair stays INCOMPLETE and
+    blocks the close until its legs are booked or a person resolves it.
+  - *The accountable actor.* A workload names `accountable_actor_id` on the
+    open and on each leg (required, trimmed, at most 255, not the workload
+    principal: 400 `invalid_accountable_actor`); it is recorded apart from
+    `created_by_principal_id` / `recorded_by_principal_id`, with
+    `created_by_workload` / `recorded_by_workload`. A person is their own
+    accountable actor (naming someone else: 400). Replays are not
+    conflicts when someone else retries the same correction or leg. The
+    reads and the three correction events carry both (optional properties,
+    schemas 1.0.0 unchanged). The database enforces it: an accountable actor
+    on every new row (a row with neither actor nor workload is a person's
+    and names its writer, so code deployed before the migration keeps
+    working during the rollout; NOT VALID, so earlier rows are read as their
+    writer), never blank or padded, a workload's row naming someone else;
+    append-only as before. The down migration refuses while a row records an
+    accountable person apart from its writer, also as the tables' owner
+    (row security lifted around the check).
+  - *Interim and reversible.* The route list and ref namespace are code
+    (one workload). Operator steps are general-ledger-svc B35's (one
+    authorization-svc workload binding per tenant for both services, with
+    audience `*`).
+  - *Tests.* `internal/workload` (real mutual TLS), `internal/handler/
+    tr05d4_workload_test.go` (open and leg as itself, 13 refusals reaching
+    neither the store nor general-ledger-svc, a person's actor, the
+    routes), `internal/store/tr05d4_workload_pg_test.go` (real Postgres:
+    columns, events against their schemas, every guard, the down
+    migration's refusal as owner and a down/up over a row recorded in
+    between). Mutation checks with general-ledger-svc B35: 57 of 58 caught
+    (the one equivalent is GL's).

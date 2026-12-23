@@ -273,6 +273,14 @@ components:
                         original_line_id: {type: string}
                         correction_line_id: {type: string}
                         amount: {type: string}
+                  accountable_actor_id:
+                    type: string
+                    description: 'The person accountable for the correction (TR-05d4b, ZS-FIN-CTO-003 Q12): the poster, or the
+                      person a workload named. Absent on events emitted before TR-05d4b.'
+                  created_by_workload:
+                    type: string
+                    description: 'The workload that posted the correction under its own identity (e.g. treasury-svc); absent
+                      when a person posted it.'
     AccountingEventAccepted:
       name: AccountingEventAccepted
       title: com.zoikosuite.accounting.kernel.event.registered

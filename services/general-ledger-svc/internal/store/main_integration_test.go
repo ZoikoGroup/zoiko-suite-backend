@@ -28,6 +28,10 @@ func TestMain(m *testing.M) {
 
 	port := uint32(17601 + uint32(os.Getpid()%499))
 	dbName := "general_ledger_integration_test"
+	// The runtime directory (~145 MB: binaries, data) is removed after the run, and before it in case an earlier run
+	// was killed; left behind, one per run fills the disk.
+	runtimePath := filepath.Join(os.TempDir(), fmt.Sprintf("epg-general-ledger-%d", port))
+	_ = os.RemoveAll(runtimePath)
 
 	pg := embeddedpostgres.NewDatabase(
 		embeddedpostgres.DefaultConfig().
@@ -36,10 +40,11 @@ func TestMain(m *testing.M) {
 			Database(dbName).
 			Username("postgres").
 			Password("postgres").
-			RuntimePath(filepath.Join(os.TempDir(), fmt.Sprintf("epg-general-ledger-%d", port))),
+			RuntimePath(runtimePath),
 	)
 	if err := pg.Start(); err != nil {
 		fmt.Printf("embedded postgres failed to start: %v\n", err)
+		_ = os.RemoveAll(runtimePath)
 		os.Exit(1)
 	}
 
@@ -48,5 +53,6 @@ func TestMain(m *testing.M) {
 
 	code := m.Run()
 	_ = pg.Stop()
+	_ = os.RemoveAll(runtimePath)
 	os.Exit(code)
 }

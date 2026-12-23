@@ -1657,3 +1657,53 @@ decisions a reviewer may want to reverse are B1–B19.
   planner given earlier corrections, the database backstop reported as the refusal). Mutation checks: 39 of 40 caught
   (1 equivalent: a correction after an earlier one can never be a full reversal, so ignoring "no prior correction"
   changes nothing); the snapshot-read mutant is caught by the ten-way race test over repeated runs.
+- **B35. treasury-svc posts its return corrections under its own identity, on a workload port (tracker TR-05d4b; CTO
+  directive ZS-FIN-CTO-003 Q12; migration 000045; access-control 000081).** Q12: "Use short-lived treasury workload
+  credentials, audience/scope limited to treasury posting commands ... GL/IC must verify independently ... persist
+  verifier/accountable actor separately from service principal; reject arbitrary event or manual journal access."
+  1. **The workload port.** `WORKLOAD_MTLS_ENABLED=true` serves the same router a second time over mutual TLS on
+     `WORKLOAD_MTLS_PORT` (default 8449; certificate from mtls-management-svc, renewed in place), to the certificate
+     names in `WORKLOAD_CLIENTS` (default `treasury-svc`; any other: 403 `workload_not_registered`). Every request must
+     carry the workload's own identity envelope (identity-context, TR-05d4a): verified against identity-context's keys
+     for audience `general-ledger-svc` only, bound to the presented certificate (`cnf x5t#S256`), its session checked
+     with identity-context and refused when that cannot be done (fail closed: 503 `identity_status_unavailable`), a
+     service account's (`workload_identity_required`), issued to the same workload as the certificate
+     (`workload_identity_mismatch`), for one tenant (`workload_tenant_required`), and to one of the workload's routes
+     (`workload_scope`): treasury-svc gets `GET /v1/journals/{id}`, `GET /v1/postings/by-source` and
+     `POST /v1/postings/events`, nothing else. The plaintext listener is unchanged; the port only narrows.
+  2. **What treasury may do there**, checked in the handler whatever the route allows: a linked correction only
+     (`workload_scope` for an ordinary event or a soft-close override: a closed period is the Controller's, Q11), under
+     its own source events (`treasury-return:<return_id>`, else `workload_source`), of a journal an accounting event
+     posted (its source event's execution is an EVENT execution that wrote it; a manual journal, even one carrying a
+     source id, or an approved manual journal's: `workload_scope`), authorized as `GL_TREASURY_RETURN_CORRECT` on the
+     entity. The same action and journal rule apply to its two reads; a person's reads and posting are unchanged
+     (`GL_POSTING_EXECUTE`). Evidence and reason stay required as for anyone (B34).
+  3. **The accountable actor.** A workload's correction names `correction.accountable_actor_id`, the person who pressed
+     "correct" (required; trimmed; at most 255; not the workload principal: 400 `invalid_accountable_actor`).
+     `journal_corrections` records it apart from `created_by_principal_id` (the workload's service-account principal),
+     with `created_by_workload`; a person's correction records the person as both (a person naming someone else: 400).
+     The reprocess of a workload's failed correction keeps the person it named; the person reprocessing is the creator.
+     The read and `journal.adjusted` carry both (optional properties, schema 1.0.0 unchanged). The database enforces it:
+     an accountable actor on every new correction (one inserted with neither actor nor workload is a person's and names
+     its creator, so code deployed before the migration keeps posting during the rollout; NOT VALID: earlier rows, which
+     a person posted, are read as their creator), never blank or padded, and a workload's correction names someone other than the workload; append-only
+     as before. The down migration refuses while a correction records an accountable person apart from its creator
+     (row security lifted around the check, as in 000044, so the table owner sees every row).
+  **Interim and reversible:** the route list and source namespace are code (one workload); the journal rule ("an
+  accounting event posted it") is GL's reading of "reject manual journal access". **Operator steps** (identity-context
+  RUNBOOK §13): enrol `workload:treasury-svc` in the tenant; create the tenant's authorization-svc workload binding for
+  that principal with audience `*` (the binding holds one audience and treasury calls two services, each of which pins
+  its own) and actions `GL_TREASURY_RETURN_CORRECT` and `INTERCOMPANY_TREASURY_RETURN_CORRECT`; grant the action on the
+  paying entities. **Not here:** treasury using the port (TR-05d4c); `GET /v1/journals/{id}` still has no authorization
+  check for a person (unchanged, noted for the owner).
+  **Deploy:** migration 000045 (before the code, which writes the new columns; the old code keeps working on it);
+  access-control 000081; the
+  identity-envelope module is now a build dependency (Dockerfile copies it). **Frontend:** a correction shows its
+  accountable person and, when present, the workload.
+  Tests: `internal/workload/workload_test.go` (real mutual TLS: the workload reaches its routes as itself; 15 refusals;
+  a certificate from another authority; an ended or uncheckable session), `internal/handler/tr05d4_workload_test.go`
+  (the correction as itself, 17 refusals each recording nothing, reads, a person's actor, the reprocess, the routes),
+  `internal/store/tr05d4_workload_integration_test.go` (real Postgres as the application role: columns, event against
+  its schema, every guard, the down migration's refusal and a down/up over a correction recorded in between).
+  Mutation checks (with intercompany B18): 57 of 58 caught; equivalent: removing the original journal's tenant check
+  in `authorizeEventPosting`, which the correction's own check (`precheckCorrection`) repeats.

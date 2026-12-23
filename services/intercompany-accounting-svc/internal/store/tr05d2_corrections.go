@@ -29,7 +29,8 @@ const correctionColumns = `
 	c.correction_id::text, c.tenant_id, c.intercompany_entry_id::text,
 	e.source_legal_entity_id, e.target_legal_entity_id, c.correction_ref,
 	c.principal::text, c.currency_code, c.counterparty_principal::text, c.counterparty_currency_code,
-	c.reason, c.evidence_ref, c.created_by_principal_id, c.created_at`
+	c.reason, c.evidence_ref, c.created_by_principal_id, c.created_at,
+	COALESCE(c.accountable_actor_id, c.created_by_principal_id), COALESCE(c.created_by_workload, '')`
 
 const correctionFrom = `
 	FROM intercompany_corrections c
@@ -52,7 +53,8 @@ func loadCorrections(ctx context.Context, tx pgx.Tx, tenantID, where string, arg
 		if err := rows.Scan(&c.CorrectionID, &c.TenantID, &c.IntercompanyEntryID,
 			&c.SourceLegalEntityID, &c.TargetLegalEntityID, &c.CorrectionRef,
 			&c.Principal, &c.CurrencyCode, &c.CounterpartyPrincipal, &c.CounterpartyCurrencyCode,
-			&c.Reason, &c.EvidenceRef, &c.CreatedByPrincipalID, &c.CreatedAt); err != nil {
+			&c.Reason, &c.EvidenceRef, &c.CreatedByPrincipalID, &c.CreatedAt,
+			&c.AccountableActorID, &c.CreatedByWorkload); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -69,7 +71,8 @@ func loadCorrections(ctx context.Context, tx pgx.Tx, tenantID, where string, arg
 	if len(ids) > 0 {
 		lrows, err := tx.Query(ctx, `
 			SELECT correction_id::text, leg, legal_entity_id, original_journal_id::text, correction_journal_id::text,
-			       amount::text, currency_code, evidence_ref, recorded_by_principal_id, recorded_at
+			       amount::text, currency_code, evidence_ref, recorded_by_principal_id, recorded_at,
+			       COALESCE(accountable_actor_id, recorded_by_principal_id), COALESCE(recorded_by_workload, '')
 			FROM intercompany_correction_legs
 			WHERE tenant_id = $1 AND correction_id = ANY($2::uuid[])
 			ORDER BY correction_id, leg`, tenantID, ids)
@@ -80,7 +83,8 @@ func loadCorrections(ctx context.Context, tx pgx.Tx, tenantID, where string, arg
 			var id string
 			var l domain.CorrectionLeg
 			if err := lrows.Scan(&id, &l.Leg, &l.LegalEntityID, &l.OriginalJournalID, &l.CorrectionJournalID,
-				&l.Amount, &l.CurrencyCode, &l.EvidenceRef, &l.RecordedByPrincipalID, &l.RecordedAt); err != nil {
+				&l.Amount, &l.CurrencyCode, &l.EvidenceRef, &l.RecordedByPrincipalID, &l.RecordedAt,
+				&l.AccountableActorID, &l.RecordedByWorkload); err != nil {
 				lrows.Close()
 				return nil, err
 			}
@@ -196,11 +200,12 @@ func (s *PgStore) OpenCorrection(ctx context.Context, c *domain.IntercompanyCorr
 			INSERT INTO intercompany_corrections (
 				correction_id, tenant_id, intercompany_entry_id, correction_ref,
 				principal, currency_code, counterparty_principal, counterparty_currency_code,
-				reason, evidence_ref, created_by_principal_id, correlation_id, created_at)
-			VALUES ($1, $2, $3, $4, $5::numeric, $6, $7::numeric, $8, $9, $10, $11, $12, $13)`,
+				reason, evidence_ref, created_by_principal_id, correlation_id, created_at,
+				accountable_actor_id, created_by_workload)
+			VALUES ($1, $2, $3, $4, $5::numeric, $6, $7::numeric, $8, $9, $10, $11, $12, $13, NULLIF($14, ''), NULLIF($15, ''))`,
 			c.CorrectionID, tenantID, entry.IntercompanyEntryID, c.CorrectionRef,
 			string(c.Principal), c.CurrencyCode, string(c.CounterpartyPrincipal), c.CounterpartyCurrencyCode,
-			c.Reason, c.EvidenceRef, actorID, corr, time.Now().UTC()); err != nil {
+			c.Reason, c.EvidenceRef, actorID, corr, time.Now().UTC(), c.AccountableActorID, c.CreatedByWorkload); err != nil {
 			return mapCorrectionErr(err)
 		}
 		recorded, err := loadCorrection(ctx, tx, tenantID, c.CorrectionID)
@@ -318,11 +323,12 @@ func (s *PgStore) RecordCorrectionLeg(ctx context.Context, correctionID string, 
 			INSERT INTO intercompany_correction_legs (
 				correction_id, leg, tenant_id, intercompany_entry_id, legal_entity_id,
 				original_journal_id, correction_journal_id, amount, currency_code,
-				evidence_ref, recorded_by_principal_id, correlation_id, recorded_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8::numeric, $9, $10, $11, $12, $13)`,
+				evidence_ref, recorded_by_principal_id, correlation_id, recorded_at,
+				accountable_actor_id, recorded_by_workload)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8::numeric, $9, $10, $11, $12, $13, NULLIF($14, ''), NULLIF($15, ''))`,
 			c.CorrectionID, leg.Leg, tenantID, c.IntercompanyEntryID, leg.LegalEntityID,
 			leg.OriginalJournalID, leg.CorrectionJournalID, string(leg.Amount), leg.CurrencyCode,
-			leg.EvidenceRef, actorID, corr, time.Now().UTC()); err != nil {
+			leg.EvidenceRef, actorID, corr, time.Now().UTC(), leg.AccountableActorID, leg.RecordedByWorkload); err != nil {
 			return mapCorrectionErr(err)
 		}
 		recorded, err := loadCorrection(ctx, tx, tenantID, correctionID)
@@ -468,6 +474,11 @@ func (s *PgStore) enqueueCorrectionEvent(ctx context.Context, tx pgx.Tx, fact, a
 		"status":                     c.Status,
 		"missing_legs":               c.MissingLegs,
 		"timestamp":                  time.Now().UTC(),
+		// TR-05d4b: the person accountable for the correction, apart from the actor that created it.
+		"accountable_actor_id": c.AccountableActorID,
+	}
+	if c.CreatedByWorkload != "" {
+		data["created_by_workload"] = c.CreatedByWorkload
 	}
 	if entry.TargetJournalID != nil {
 		data["target_journal_id"] = *entry.TargetJournalID
@@ -509,7 +520,7 @@ func (s *PgStore) enqueueCorrectionEvent(ctx context.Context, tx pgx.Tx, fact, a
 }
 
 func legPayload(l *domain.CorrectionLeg) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"leg":                   l.Leg,
 		"legal_entity_id":       l.LegalEntityID,
 		"original_journal_id":   l.OriginalJournalID,
@@ -517,5 +528,10 @@ func legPayload(l *domain.CorrectionLeg) map[string]any {
 		"amount":                l.Amount,
 		"currency_code":         l.CurrencyCode,
 		"evidence_ref":          l.EvidenceRef,
+		"accountable_actor_id":  l.AccountableActorID,
 	}
+	if l.RecordedByWorkload != "" {
+		out["recorded_by_workload"] = l.RecordedByWorkload
+	}
+	return out
 }

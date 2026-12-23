@@ -28,6 +28,11 @@ type PostingCorrection struct {
 	CorrectionType    string `json:"correction_type"`
 	CorrectionReason  string `json:"correction_reason"`
 	EvidenceRef       string `json:"evidence_ref"`
+
+	// AccountableActorID is the person accountable for a correction a workload posts (TR-05d4b; ZS-FIN-CTO-003 Q12:
+	// "persist verifier/accountable actor separately from service principal"). Required from a workload; a person
+	// posting a correction is its accountable actor and may leave it empty or name themselves.
+	AccountableActorID string `json:"accountable_actor_id,omitempty"`
 }
 
 // JournalCorrection is a recorded correction: the correcting journal, what it corrects, and why.
@@ -42,6 +47,11 @@ type JournalCorrection struct {
 	SourceEventID        string                 `json:"source_event_id"`
 	CreatedByPrincipalID string                 `json:"created_by_principal_id"`
 	Allocations          []CorrectionAllocation `json:"allocations"`
+
+	// AccountableActorID is the person accountable for the correction (TR-05d4b); CreatedByWorkload names the workload
+	// that posted it as CreatedByPrincipalID, empty when a person did.
+	AccountableActorID string `json:"accountable_actor_id"`
+	CreatedByWorkload  string `json:"created_by_workload,omitempty"`
 }
 
 // CorrectionAllocation is how much of an original line one correcting line reverses. CorrectionLineIndex is the line's

@@ -1,5 +1,5 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.accounting.intercompany-correction.opened (intercompany-accounting-svc, schema 1.0.0, TR-05d2 / SPEC_DEVIATIONS B17): an immutable correction of an intercompany pair was opened: the principal it corrects on each side, the reason and the evidence. Nothing is booked yet; status is INCOMPLETE until both entities' correction journals are recorded as legs. Amounts are exact decimals written as JSON numbers. Authored with the producer, not inferred.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.accounting.intercompany-correction.opened (intercompany-accounting-svc, schema 1.0.0 (accountable_actor_id and created_by_workload/recorded_by_workload added by TR-05d4b as optional properties), TR-05d2 / SPEC_DEVIATIONS B17): an immutable correction of an intercompany pair was opened: the principal it corrects on each side, the reason and the evidence. Nothing is booked yet; status is INCOMPLETE until both entities' correction journals are recorded as legs. Amounts are exact decimals written as JSON numbers. Authored with the producer, not inferred.",
   "type": "object",
   "properties": {
     "correction_id": {
@@ -69,6 +69,17 @@
     "timestamp": {
       "type": "string",
       "format": "date-time"
+    },
+    "accountable_actor_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The person accountable (TR-05d4b, ZS-FIN-CTO-003 Q12): the person who wrote it, or the person a workload named. Absent on events emitted before TR-05d4b."
+    },
+    "created_by_workload": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The workload (service name, e.g. treasury-svc) that opened the correction under its own identity; absent when a person did."
     }
   },
   "required": [
