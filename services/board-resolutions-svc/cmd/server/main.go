@@ -26,6 +26,7 @@ import (
 	"zoiko.io/board-resolutions-svc/internal/idempotency"
 	"zoiko.io/board-resolutions-svc/internal/middleware"
 	"zoiko.io/board-resolutions-svc/internal/mtls"
+	"zoiko.io/board-resolutions-svc/internal/outbox"
 	"zoiko.io/board-resolutions-svc/internal/registerclient"
 	"zoiko.io/board-resolutions-svc/internal/store"
 	"zoiko.io/board-resolutions-svc/internal/telemetry"
@@ -49,6 +50,7 @@ func main() {
 	}
 	events.SetResidencyRegion(cfg.EventResidencyRegion)
 	domain.SetRequireExpectedVersion(cfg.RequireExpectedVersion)
+	domain.SetRequireRegisterReferencedEntitlement(cfg.RequireRegisterReferencedEntitlement)
 	logger.Info("optimistic concurrency", zap.Bool("require_expected_version", cfg.RequireExpectedVersion))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -81,6 +83,17 @@ func main() {
 	pgStore := store.NewPgStore(pool)
 	publisher := events.NewKafkaPublisher(cfg.KafkaBrokers, cfg.KafkaEventsTopic, logger)
 	defer func() { _ = publisher.Close() }()
+
+	// Transactional outbox relay (P6): delivers the events each store write committed into outbox_events, retrying
+	// until Kafka accepts them (at-least-once; consumers de-duplicate on event_id / X-Event-ID). With no broker
+	// configured it is not started, so events wait in the table rather than being marked published and lost.
+	relayCtx, stopRelay := context.WithCancel(context.Background())
+	defer stopRelay()
+	if len(cfg.KafkaBrokers) > 0 {
+		go outbox.NewRelay(pool, publisher, 1500*time.Millisecond, 50, logger).Start(relayCtx)
+	} else {
+		logger.Warn("KAFKA_BROKERS is empty: the outbox relay is NOT running; events accumulate in outbox_events until a broker is configured")
+	}
 
 	var authzClient *authz.Client
 	if cfg.AuthzMTLSEnabled {
@@ -163,6 +176,7 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("server shutdown forced", zap.Error(err))
 	}
+	stopRelay()
 	pool.Close()
 	logger.Info("server stopped cleanly")
 }

@@ -302,3 +302,36 @@ type CloseVotingRequest struct {
 	ExpectedVersion *int64  `json:"expected_version,omitempty"`
 	DocumentVaultID *string `json:"document_vault_id,omitempty"`
 }
+
+
+// AggregateID is the id of the aggregate a store write returned, for an event staged before that id existed (the id of
+// a new meeting, resolution, policy or binding is minted inside the write). It is "" for any other value.
+func AggregateID(v any) string {
+	switch x := v.(type) {
+	case *BoardMeeting:
+		return x.MeetingID
+	case *BoardResolution:
+		return x.ResolutionID
+	case *VotingPolicy:
+		return x.PolicyID
+	case *IdentityBinding:
+		return x.BindingID
+	}
+	return ""
+}
+
+// AggregateLegalEntityID is the legal entity of the aggregate a store write returned ("" for any other value); it fills
+// the legal_entity_id of an event staged without one.
+func AggregateLegalEntityID(v any) string {
+	switch x := v.(type) {
+	case *BoardMeeting:
+		return x.LegalEntityID
+	case *BoardResolution:
+		return x.LegalEntityID
+	case *VotingPolicy:
+		return x.LegalEntityID
+	case *IdentityBinding:
+		return x.LegalEntityID
+	}
+	return ""
+}

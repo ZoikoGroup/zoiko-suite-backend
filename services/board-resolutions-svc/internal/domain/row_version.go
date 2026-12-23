@@ -21,6 +21,14 @@ import (
 // bypassed: a malformed version is still 400 and a stale one is still 409 version_conflict either way.
 var requireExpectedVersion atomic.Bool
 
+var requireRegisterReferenced atomic.Bool
+
+// SetRequireRegisterReferencedEntitlement turns on the L19 rule that opening voting needs a register-referenced snapshot.
+func SetRequireRegisterReferencedEntitlement(on bool) { requireRegisterReferenced.Store(on) }
+
+// RequireRegisterReferencedEntitlement reports whether an asserted entitlement snapshot is refused at open.
+func RequireRegisterReferencedEntitlement() bool { return requireRegisterReferenced.Load() }
+
 // SetRequireExpectedVersion turns the mandatory-precondition behaviour on or off.
 func SetRequireExpectedVersion(on bool) { requireExpectedVersion.Store(on) }
 

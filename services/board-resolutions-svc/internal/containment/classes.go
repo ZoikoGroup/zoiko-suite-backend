@@ -11,9 +11,13 @@ const (
 	ClassVotingInitiation CommandClass = "VOTING_INITIATION"
 	// ClassVoteCast is casting a ballot or recording a written consent (the act that counts toward a decision).
 	ClassVoteCast CommandClass = "VOTE_CAST"
+	// ClassResolutionCertification is certifying a resolution: closing voting (the tally that makes it PASSED or FAILED)
+	// and verifying an external adoption (ADOPTED_EXTERNAL). Reads of the tally, certification, ledger and roster are not
+	// commands and stay available while it is engaged. Directive ZS-LEG-DEC-055 L20.
+	ClassResolutionCertification CommandClass = "RESOLUTION_CERTIFICATION"
 )
 
-var classes = []CommandClass{ClassVotingInitiation, ClassVoteCast}
+var classes = []CommandClass{ClassVotingInitiation, ClassVoteCast, ClassResolutionCertification}
 
 func ValidClass(c CommandClass) bool {
 	for _, k := range classes {

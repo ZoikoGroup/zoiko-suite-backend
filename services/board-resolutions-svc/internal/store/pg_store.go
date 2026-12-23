@@ -203,7 +203,7 @@ func (s *PgStore) CreateMeeting(ctx context.Context, m *domain.BoardMeeting) err
 		return fmt.Errorf("insert meeting: %w", mapPgError(err))
 	}
 
-	return tx.Commit(ctx)
+	return s.commit(ctx, tx, m)
 }
 
 func (s *PgStore) GetMeeting(ctx context.Context, id string) (*domain.BoardMeeting, error) {
@@ -358,7 +358,7 @@ func (s *PgStore) CreateResolution(ctx context.Context, r *domain.BoardResolutio
 	}
 	r.Lifecycle.EffectiveState = domain.DeriveEffectiveState(r.Status, r.EffectiveFrom, r.EffectiveTo, now)
 
-	return tx.Commit(ctx)
+	return s.commit(ctx, tx, r)
 }
 
 func (s *PgStore) GetResolution(ctx context.Context, id string) (*domain.BoardResolution, error) {
@@ -595,7 +595,7 @@ func (s *PgStore) openVoting(ctx context.Context, id string, voterPrincipalIDs [
 	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, r); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -680,13 +680,14 @@ func (s *PgStore) CastVote(ctx context.Context, id, voterPrincipalID string, vot
 		return nil, mapPgError(err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	return &domain.CastVoteRecord{
+	rec := &domain.CastVoteRecord{
 		ResolutionID: id, VoterPrincipalID: voterPrincipalID, Vote: vote, CastAt: now, CastBy: castBy,
 		ConflictDeclared: conflicted, QuorumReachedByThisVote: reached,
-	}, nil
+	}
+	if err := s.commit(ctx, tx, rec); err != nil {
+		return nil, err
+	}
+	return rec, nil
 }
 
 // CloseVoting tallies the vote ledger against the frozen roster/threshold and
@@ -785,7 +786,7 @@ func (s *PgStore) CloseVoting(ctx context.Context, id, closedBy string, req *dom
 	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, r); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -848,7 +849,7 @@ func (s *PgStore) SupersedeResolution(ctx context.Context, id string, req *domai
 	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, r); err != nil {
 		return nil, err
 	}
 	return r, nil

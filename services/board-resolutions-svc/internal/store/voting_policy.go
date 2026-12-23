@@ -139,7 +139,7 @@ func (s *PgStore) CreateVotingPolicy(ctx context.Context, actorID string, req do
 		}
 		return nil, mapPgError(err)
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, p); err != nil {
 		return nil, err
 	}
 	p.TenantID = ""
@@ -229,7 +229,7 @@ func (s *PgStore) ApproveVotingPolicy(ctx context.Context, id, actorID string, r
 	if err := tx.QueryRow(ctx, `SELECT row_version FROM board_voting_policies WHERE policy_id=$1::uuid AND tenant_id=$2`, id, tenantID).Scan(&p.RowVersion); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, p); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -261,7 +261,7 @@ func (s *PgStore) RetireVotingPolicy(ctx context.Context, id, actorID string, re
 	if err := tx.QueryRow(ctx, `SELECT row_version FROM board_voting_policies WHERE policy_id=$1::uuid AND tenant_id=$2`, id, tenantID).Scan(&p.RowVersion); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, p); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -330,7 +330,7 @@ func (s *PgStore) RecordIdentityBinding(ctx context.Context, actorID string, req
 	if err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, b); err != nil {
 		return nil, err
 	}
 	b.TenantID = ""
@@ -418,7 +418,7 @@ func (s *PgStore) VerifyIdentityBinding(ctx context.Context, id, actorID string,
 	if b, err = getBindingTx(ctx, tx, tenantID, id, false); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, b); err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -455,7 +455,7 @@ func (s *PgStore) RevokeIdentityBinding(ctx context.Context, id, actorID string,
 	if b, err = getBindingTx(ctx, tx, tenantID, id, false); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, b); err != nil {
 		return nil, err
 	}
 	return b, nil

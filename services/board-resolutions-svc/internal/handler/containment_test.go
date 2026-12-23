@@ -151,7 +151,7 @@ func TestContainment_EngagedBlocksOnlyItsClassAndEntity_ReadsAndMitigationContin
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, buildRequest(http.MethodPost, "/v1/resolutions/r-open/close-voting", map[string]any{}))
 	if w.Code == http.StatusLocked || codeOf(t, w) == "containment_unavailable" {
-		t.Fatalf("close-voting (mitigation) must not be contained: %d %s", w.Code, w.Body.String())
+		t.Fatalf("close-voting is RESOLUTION_CERTIFICATION, not VOTING_INITIATION, and must not be refused by a VOTING_INITIATION switch: %d %s", w.Code, w.Body.String())
 	}
 }
 

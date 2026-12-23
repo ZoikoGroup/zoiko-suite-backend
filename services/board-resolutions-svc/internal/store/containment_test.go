@@ -33,6 +33,15 @@ func containmentStore(t *testing.T) (*containment.Store, *pgxpool.Pool) {
 	if _, err := pool.Exec(ctx, string(sql)); err != nil {
 		t.Fatalf("apply 000011: %v", err)
 	}
+	// 000012: the transactional outbox every switch event is written to, and the RESOLUTION_CERTIFICATION class.
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS outbox_events CASCADE`)
+	sql12, err := os.ReadFile(filepath.Join(filepath.Dir(file), "../../deployments/migrations/000012_outbox_and_certification_containment.up.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, string(sql12)); err != nil {
+		t.Fatalf("apply 000012: %v", err)
+	}
 	return containment.NewStore(pool), pool
 }
 

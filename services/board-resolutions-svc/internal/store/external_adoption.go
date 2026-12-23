@@ -83,7 +83,7 @@ func (s *PgStore) RecordExternalAdoption(ctx context.Context, id, actorID string
 	if err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, a); err != nil {
 		return nil, err
 	}
 	return a, nil
@@ -132,7 +132,7 @@ func (s *PgStore) VerifyExternalAdoption(ctx context.Context, id, actorID string
 	if r, err = scanResolution(ctx, tx, id, tenantID, false); err != nil {
 		return nil, nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, []any{r, a}); err != nil {
 		return nil, nil, err
 	}
 	return r, a, nil

@@ -66,12 +66,13 @@ func (h *Handler) transitionMeeting(w http.ResponseWriter, r *http.Request, acti
 		h.writeAuthzErr(w, err)
 		return
 	}
+	h.stage(ctx, event, id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	m, err := h.store.TransitionMeeting(ctx, id, action, principalID, req)
 	if err != nil {
 		h.writeMeetingTransitionErr(w, err)
 		return
 	}
-	h.publish(r.Context(), event, id, tenantID, m.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), m)
+	h.settle(ctx, m)
 	writeJSON(w, http.StatusOK, m)
 }
 

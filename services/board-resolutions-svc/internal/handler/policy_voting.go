@@ -59,17 +59,21 @@ func (h *Handler) CreateEntitlementSnapshot(w http.ResponseWriter, r *http.Reque
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	h.stage(r.Context(), "resolution.entitlement_snapshot_created", id, tenantID, existing.LegalEntityID, principalID,
+		r.Header.Get("X-Correlation-ID"), func(v any) (any, bool) {
+			sn := v.(*domain.EntitlementSnapshot)
+			return map[string]interface{}{
+				"resolution_id": id, "snapshot_id": sn.SnapshotID, "record_date": sn.RecordDate, "register_basis": sn.RegisterBasis,
+				"source_register_version": sn.SourceRegisterVersion, "entitlement_hash": sn.EntitlementHash,
+				"entitlement_count": len(sn.Entitlements),
+			}, true
+		})
 	sn, err := h.store.CreateEntitlementSnapshot(r.Context(), id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to create entitlement snapshot", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.entitlement_snapshot_created", id, tenantID, existing.LegalEntityID, principalID,
-		r.Header.Get("X-Correlation-ID"), map[string]interface{}{
-			"resolution_id": id, "snapshot_id": sn.SnapshotID, "record_date": sn.RecordDate, "register_basis": sn.RegisterBasis,
-			"source_register_version": sn.SourceRegisterVersion, "entitlement_hash": sn.EntitlementHash,
-			"entitlement_count": len(sn.Entitlements),
-		})
+	h.settle(r.Context(), sn)
 	writeJSON(w, http.StatusCreated, sn)
 }
 
@@ -123,12 +127,13 @@ func (h *Handler) RecordProxyDelegation(w http.ResponseWriter, r *http.Request) 
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	h.stage(r.Context(), "resolution.proxy_recorded", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	p, err := h.store.RecordProxyDelegation(r.Context(), id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to record proxy delegation", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.proxy_recorded", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), p)
+	h.settle(r.Context(), p)
 	writeJSON(w, http.StatusCreated, p)
 }
 
@@ -137,12 +142,13 @@ func (h *Handler) VerifyProxyDelegation(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	h.stage(r.Context(), "resolution.proxy_verified", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	p, err := h.store.VerifyProxyDelegation(r.Context(), id, chi.URLParam(r, "delegationId"), principalID)
 	if err != nil {
 		h.writeStoreErr(w, "failed to verify proxy delegation", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.proxy_verified", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), p)
+	h.settle(r.Context(), p)
 	writeJSON(w, http.StatusOK, p)
 }
 
@@ -166,12 +172,13 @@ func (h *Handler) RevokeProxyDelegation(w http.ResponseWriter, r *http.Request) 
 		h.writeStoreErr(w, "failed to revoke proxy delegation", err)
 		return
 	}
+	h.stage(r.Context(), "resolution.proxy_revoked", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	p, err := h.store.RevokeProxyDelegation(r.Context(), id, chi.URLParam(r, "delegationId"), principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to revoke proxy delegation", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.proxy_revoked", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), p)
+	h.settle(r.Context(), p)
 	writeJSON(w, http.StatusOK, p)
 }
 
@@ -199,12 +206,13 @@ func (h *Handler) DeclareEntitlementConflict(w http.ResponseWriter, r *http.Requ
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	h.stage(r.Context(), "resolution.entitlement_conflict_declared", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	c, err := h.store.DeclareEntitlementConflict(r.Context(), id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to record entitlement conflict", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.entitlement_conflict_declared", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), c)
+	h.settle(r.Context(), c)
 	writeJSON(w, http.StatusCreated, c)
 }
 
@@ -278,12 +286,13 @@ func (h *Handler) RestartVoting(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	h.stage(ctx, "resolution.voting_restarted", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), func(v any) (any, bool) { return v.([]any)[1], true })
 	res, rs, err := h.store.RestartVoting(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to restart voting", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.voting_restarted", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), rs)
+	h.settle(ctx, []any{res, rs})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"resolution": res, "restart": rs})
 }
 
@@ -300,12 +309,13 @@ func (h *Handler) RecordExternalAdoption(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	h.stage(ctx, "resolution.external_adoption_recorded", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	a, err := h.store.RecordExternalAdoption(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to record external adoption", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.external_adoption_recorded", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), a)
+	h.settle(ctx, a)
 	writeJSON(w, http.StatusCreated, a)
 }
 
@@ -328,6 +338,11 @@ func (h *Handler) VerifyExternalAdoption(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	// Verifying an external adoption establishes the decision (ADOPTED_EXTERNAL), the same kind of act as certifying a
+	// vote, so a RESOLUTION_CERTIFICATION containment switch stops it too (L20).
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassResolutionCertification) {
+		return
+	}
 	if existing.CreatedBy == principalID {
 		writeSelfApprovalRefused(w)
 		return
@@ -336,12 +351,13 @@ func (h *Handler) VerifyExternalAdoption(w http.ResponseWriter, r *http.Request)
 	if !h.gateEvidence(w, r, tenantID, existing.LegalEntityID, string(existing.Category), actionExternalAdoptionVerify, principalID, arts) {
 		return
 	}
+	h.stage(ctx, "resolution.external_adoption_verified", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), func(v any) (any, bool) { return v.([]any)[1], true })
 	res, a, err := h.store.VerifyExternalAdoption(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to verify external adoption", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.external_adoption_verified", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), a)
+	h.settle(ctx, []any{res, a})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"resolution": res, "external_adoption": a, "authority_evidence_only": true})
 }
 

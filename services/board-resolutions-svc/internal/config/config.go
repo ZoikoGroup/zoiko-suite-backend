@@ -14,7 +14,14 @@ type Config struct {
 	// EventResidencyRegion (EVENT_RESIDENCY_REGION) is the authoritative regional data-bearing context stamped on
 	// every event (ZS-EVENT-001 section 4). Required.
 	EventResidencyRegion string
-	Env                  string
+	// Tier is the kind of environment the allow-listed ENVIRONMENT names (see tier.go).
+	Tier                 Tier
+	// RequireRegisterReferencedEntitlement (REQUIRE_REGISTER_REFERENCED_ENTITLEMENT, L19) makes opening voting refuse an
+	// entitlement snapshot that is only ASSERTED by a caller: the snapshot must reference a successful register read of
+	// the same legal entity (code register_snapshot_required). Unset or blank is false; any value other than "true" or
+	// "false" refuses startup. Set it where the entities that vote have a register; the weights and voting rules
+	// themselves are only ever the Company Secretary's approved policy, never defaults of this service.
+	RequireRegisterReferencedEntitlement bool
 	Port                 string
 	DatabaseURL          string
 	KafkaBrokers         []string
@@ -55,11 +62,21 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	reqReg, err := parseBoolFlag("REQUIRE_REGISTER_REFERENCED_ENTITLEMENT", os.Getenv("REQUIRE_REGISTER_REFERENCED_ENTITLEMENT"))
+	if err != nil {
+		return nil, err
+	}
+	// S6: the environment is explicit and allow-listed. Unset or unknown refuses startup; it is never read as local.
+	tier, err := ResolveTier(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		RequireExpectedVersion: reqEV,
 		EventResidencyRegion: region,
-		Env:                  getEnvOrDefault("ENV", "local"),
+		Tier:                 tier,
+		RequireRegisterReferencedEntitlement: reqReg,
 		Port:                 port,
 		DatabaseURL:          dbURL,
 		KafkaBrokers:         brokers(),
@@ -84,7 +101,7 @@ func Load() (*Config, error) {
 	// Every field above has a default, so without this an ENV=production
 	// deployment that forgot to set them would start anyway and authorize
 	// against whatever the defaults named.
-	if cfg.Env == "production" {
+	if cfg.Tier == TierProtected {
 		var problems []string
 		if strings.Contains(cfg.DatabaseURL, "sslmode=disable") {
 			problems = append(problems, "DATABASE_URL must not use sslmode=disable in production")
@@ -142,4 +159,16 @@ func parseRequireExpectedVersion(raw string) (bool, error) {
 		return true, nil
 	}
 	return false, fmt.Errorf("REQUIRE_EXPECTED_VERSION must be \"true\" or \"false\", got %q", raw)
+}
+
+// parseBoolFlag reads a guard flag: unset or blank is false; only "true" and "false" are accepted, so a typo refuses
+// startup instead of silently leaving the guard off.
+func parseBoolFlag(name, raw string) (bool, error) {
+	switch strings.TrimSpace(raw) {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s must be \"true\" or \"false\", got %q", name, raw)
 }

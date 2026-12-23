@@ -238,7 +238,22 @@ func (h *Handler) writeEvidenceErr(w http.ResponseWriter, err error) {
 	}
 }
 
-func RegisterRoutes(r chi.Router, h *Handler) {
+func RegisterRoutes(root chi.Router, h *Handler) {
+	// Every route carries an event Unit, so an event staged by a handler reaches the outbox in the transaction of the
+	// store write it announces (see events/stage.go).
+	root.Group(func(r chi.Router) {
+		r.Use(withEventUnit)
+		registerRoutes(r, h)
+	})
+}
+
+func withEventUnit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(events.WithUnit(r.Context(), &events.Unit{})))
+	})
+}
+
+func registerRoutes(r chi.Router, h *Handler) {
 	registerVotingPolicyRoutes(r, h)
 	containment.Routes(r, h.contain)
 	r.Route("/v1/meetings", func(r chi.Router) {
@@ -315,12 +330,13 @@ func (h *Handler) CreateMeeting(w http.ResponseWriter, r *http.Request) {
 		CreatedBy:     principalID,
 	}
 
+	// m.MeetingID is minted by the store inside the write, so the staged id is read back from the result.
+	h.stage(r.Context(), "meeting.created", "", tenantID, m.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	if err := h.store.CreateMeeting(r.Context(), m); err != nil {
 		h.writeStoreErr(w, "failed to create meeting", err)
 		return
 	}
-
-	h.publish(r.Context(), "meeting.created", m.MeetingID, tenantID, m.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), m)
+	h.settle(r.Context(), m)
 	writeJSON(w, http.StatusCreated, m)
 }
 
@@ -439,15 +455,14 @@ func (h *Handler) CreateResolution(w http.ResponseWriter, r *http.Request) {
 		res.Status = domain.ResolutionStatusDraft
 	}
 
+	h.stage(r.Context(), "resolution.created", "", tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
+	h.stage(r.Context(), "resolution.proposed", "", tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"),
+		func(v any) (any, bool) { return v, v.(*domain.BoardResolution).Status == domain.ResolutionStatusProposed })
 	if err := h.store.CreateResolution(r.Context(), res); err != nil {
 		h.writeStoreErr(w, "failed to create resolution", err)
 		return
 	}
-
-	h.publish(r.Context(), "resolution.created", res.ResolutionID, tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), res)
-	if res.Status == domain.ResolutionStatusProposed {
-		h.publish(r.Context(), "resolution.proposed", res.ResolutionID, tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), res)
-	}
+	h.settle(r.Context(), res)
 	writeJSON(w, http.StatusCreated, res)
 }
 
@@ -552,13 +567,13 @@ func (h *Handler) OpenVoting(w http.ResponseWriter, r *http.Request) {
 		writeCoded(w, domain.ErrEntitlementSnapshotRequired)
 		return
 	}
+	h.stage(ctx, "resolution.voting_opened", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	res, err := h.store.OpenPolicyVoting(ctx, id, principalID, req.VotingPolicyID, req.EntitlementSnapshotID)
 	if err != nil {
 		h.writeStoreErr(w, "failed to open voting", err)
 		return
 	}
-
-	h.publish(r.Context(), "resolution.voting_opened", id, tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), res)
+	h.settle(ctx, res)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -625,6 +640,7 @@ func (h *Handler) castVote(w http.ResponseWriter, r *http.Request, viaConsent bo
 	// Q10: a resolution opened under a voting policy is decided by entitlement, not by user. One human may hold
 	// several legally distinct entitlements; each gets its own ballot, and the same entitlement is never counted twice.
 	if existing.Lifecycle.VotingPolicyID != nil {
+		h.stage(r.Context(), "resolution.ballot_cast", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 		b, err := h.store.CastBallot(r.Context(), id, principalID, domain.CastBallotRequest{
 			EntitlementID: req.EntitlementID, Vote: req.Vote, ProxyDelegationID: req.ProxyDelegationID,
 		}, viaConsent)
@@ -632,7 +648,7 @@ func (h *Handler) castVote(w http.ResponseWriter, r *http.Request, viaConsent bo
 			h.writeStoreErr(w, "failed to cast ballot", err)
 			return
 		}
-		h.publish(r.Context(), "resolution.ballot_cast", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), b)
+		h.settle(r.Context(), b)
 		writeJSON(w, http.StatusOK, b)
 		return
 	}
@@ -647,20 +663,19 @@ func (h *Handler) castVote(w http.ResponseWriter, r *http.Request, viaConsent bo
 	// cannot fabricate vote/consent" — administering means operating this
 	// endpoint on the roster member's own instruction, not submitting a
 	// vote attributed to a principal who never called it.
+	eventType := "resolution.vote_cast"
+	if viaConsent {
+		eventType = "resolution.consent_recorded"
+	}
+	h.stage(r.Context(), eventType, id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
+	h.stage(r.Context(), "resolution.quorum_satisfied", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"),
+		func(v any) (any, bool) { return v, v.(*domain.CastVoteRecord).QuorumReachedByThisVote })
 	rec, err := h.store.CastVote(r.Context(), id, principalID, req.Vote, principalID, viaConsent)
 	if err != nil {
 		h.writeStoreErr(w, "failed to cast vote", err)
 		return
 	}
-
-	eventType := "resolution.vote_cast"
-	if viaConsent {
-		eventType = "resolution.consent_recorded"
-	}
-	h.publish(r.Context(), eventType, id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), rec)
-	if rec.QuorumReachedByThisVote {
-		h.publish(r.Context(), "resolution.quorum_satisfied", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), rec)
-	}
+	h.settle(r.Context(), rec)
 	writeJSON(w, http.StatusOK, rec)
 }
 
@@ -695,6 +710,12 @@ func (h *Handler) CloseVoting(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionResolutionClose); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+
+	// L20: closing voting is certification, which a RESOLUTION_CERTIFICATION containment switch stops. Read-only
+	// snapshots (tally, certification, quorum, ledger, roster) are not commands and stay available.
+	if h.contained(w, r, existing.LegalEntityID, containment.ClassResolutionCertification) {
 		return
 	}
 
@@ -755,32 +776,39 @@ func (h *Handler) CloseVoting(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if existing.Lifecycle.VotingPolicyID != nil {
+		h.stage(ctx, "resolution.certified", id, tenantID, existing.LegalEntityID, principalID, correlationID,
+			func(v any) (any, bool) { return v.([]any)[1], true })
+		// One staged event per possible outcome; exactly one of them is emitted, as before.
+		h.stage(ctx, "resolution.passed", id, tenantID, existing.LegalEntityID, principalID, correlationID,
+			func(v any) (any, bool) {
+				res := v.([]any)[0].(*domain.BoardResolution)
+				return res, res.Status == domain.ResolutionStatusPassed
+			})
+		h.stage(ctx, "resolution.failed", id, tenantID, existing.LegalEntityID, principalID, correlationID,
+			func(v any) (any, bool) {
+				res := v.([]any)[0].(*domain.BoardResolution)
+				return res, res.Status != domain.ResolutionStatusPassed
+			})
 		res, cert, err := h.store.CertifyVoting(ctx, id, principalID, &req)
 		if err != nil {
 			h.writeStoreErr(w, "failed to certify voting", err)
 			return
 		}
-		h.publish(r.Context(), "resolution.certified", id, tenantID, res.LegalEntityID, principalID, correlationID, cert)
-		outcome := "resolution.failed"
-		if res.Status == domain.ResolutionStatusPassed {
-			outcome = "resolution.passed"
-		}
-		h.publish(r.Context(), outcome, id, tenantID, res.LegalEntityID, principalID, correlationID, res)
+		h.settle(ctx, []any{res, cert})
 		writeJSON(w, http.StatusOK, certifiedResponse{BoardResolution: res, Certification: cert, AuthorityEvidenceOnly: true})
 		return
 	}
 
+	h.stage(ctx, "resolution.passed", id, tenantID, existing.LegalEntityID, principalID, correlationID,
+		func(v any) (any, bool) { return v, v.(*domain.BoardResolution).Status == domain.ResolutionStatusPassed })
+	h.stage(ctx, "resolution.failed", id, tenantID, existing.LegalEntityID, principalID, correlationID,
+		func(v any) (any, bool) { return v, v.(*domain.BoardResolution).Status != domain.ResolutionStatusPassed })
 	res, err := h.store.CloseVoting(ctx, id, principalID, &req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to close voting", err)
 		return
 	}
-
-	eventType := "resolution.failed"
-	if res.Status == domain.ResolutionStatusPassed {
-		eventType = "resolution.passed"
-	}
-	h.publish(r.Context(), eventType, id, tenantID, res.LegalEntityID, principalID, correlationID, res)
+	h.settle(ctx, res)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -824,13 +852,13 @@ func (h *Handler) SupersedeResolution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.stage(ctx, "resolution.superseded", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	res, err := h.store.SupersedeResolution(ctx, id, &req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to supersede resolution", err)
 		return
 	}
-
-	h.publish(r.Context(), "resolution.superseded", id, tenantID, res.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), res)
+	h.settle(ctx, res)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -907,6 +935,50 @@ func (h *Handler) publish(ctx context.Context, eventType, entityID, tenantID, le
 			zap.String("event_type", eventType),
 			zap.String("entity_id", entityID),
 			zap.Error(err))
+	}
+}
+
+// stage registers an event to be written to the transactional outbox, in the SAME transaction as the store write the
+// handler is about to make, so the state change and its notice commit or roll back together. payload receives what the
+// store returns (nil payload: the store result itself) and may decline the event. Call it before the store write and
+// call settle after the write succeeds.
+func (h *Handler) stage(ctx context.Context, eventType, entityID, tenantID, legalEntityID, actorID, correlationID string, payload events.PayloadFunc) {
+	if u := events.UnitFrom(ctx); u != nil {
+		u.Stage(&events.Staged{Params: events.PublishParams{
+			EventType: eventType, EntityID: entityID, TenantID: tenantID,
+			LegalEntityID: legalEntityID, ActorID: actorID, CorrelationID: correlationID,
+		}, Payload: payload})
+		return
+	}
+	// Unreachable through RegisterRoutes, which attaches a Unit to every route. Said loudly rather than ignored.
+	h.logger.Error("no event unit on the request context: the event cannot be staged and is NOT recorded",
+		zap.String("event_type", eventType), zap.String("entity_id", entityID))
+}
+
+// settle runs after a store write succeeded. Whatever the store did not write to the outbox (a store that has no
+// transaction to write it in, i.e. a test double) is published directly, after the commit, as this service always did:
+// logged at WARN, because in production that path means an event escaped the outbox.
+func (h *Handler) settle(ctx context.Context, result any) {
+	u := events.UnitFrom(ctx)
+	if u == nil || h.publisher == nil {
+		return
+	}
+	for _, st := range u.Pending() {
+		u.MarkDone(st)
+		payload, emit := st.Resolve(result)
+		if !emit {
+			continue
+		}
+		h.logger.Warn("event was not written to the outbox in the store transaction; publishing it directly",
+			zap.String("event_type", st.Params.EventType), zap.String("entity_id", st.Params.EntityID))
+		p := st.Params
+		if p.EntityID == "" {
+			p.EntityID = domain.AggregateID(result)
+		}
+		if p.LegalEntityID == "" {
+			p.LegalEntityID = domain.AggregateLegalEntityID(result)
+		}
+		h.publish(ctx, p.EventType, p.EntityID, p.TenantID, p.LegalEntityID, p.ActorID, p.CorrelationID, payload)
 	}
 }
 

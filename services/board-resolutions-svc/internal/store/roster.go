@@ -103,7 +103,7 @@ func (s *PgStore) RecordRosterSnapshot(ctx context.Context, resolutionID string,
 	); err != nil {
 		return mapPgError(err)
 	}
-	return tx.Commit(ctx)
+	return s.commit(ctx, tx, snap)
 }
 
 func (s *PgStore) ListRosterSnapshots(ctx context.Context, resolutionID string) ([]domain.RosterSnapshot, error) {

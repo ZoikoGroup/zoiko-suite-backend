@@ -268,6 +268,12 @@ func (s *PgStore) evaluateOpenReadiness(ctx context.Context, tx pgx.Tx, tenantID
 			}
 		}
 	}
+	// L19: a deployment that says its entities have registers refuses a snapshot a caller merely asserted. The register
+	// read the snapshot names is validated just above (successful read, same legal entity, fresh, entries reconciled);
+	// what this service cannot verify is the register's own content, which stays the register's to attest.
+	if domain.RequireRegisterReferencedEntitlement() && sn.RegisterBasis != domain.RegisterBasisReferenced {
+		blockers = append(blockers, domain.Blocker{Code: domain.CodeRegisterSnapshotRequired, Detail: domain.ErrRegisterSnapshotRequired.Msg})
+	}
 	if rules != nil && *rules.RequireRegisterSourced && sn.RegisterBasis != domain.RegisterBasisReferenced {
 		blockers = append(blockers, domain.Blocker{Code: domain.CodeRegisterNotVerified, Detail: domain.ErrRegisterNotVerified.Msg})
 	}
@@ -468,7 +474,7 @@ func (s *PgStore) CreateEntitlementSnapshot(ctx context.Context, resolutionID, a
 		}
 		e.Weight = domain.Weight{Numerator: num, Denominator: den}
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, sn); err != nil {
 		return nil, err
 	}
 	return sn, nil
@@ -664,7 +670,7 @@ func (s *PgStore) RecordProxyDelegation(ctx context.Context, resolutionID, actor
 	if err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, p); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -707,7 +713,7 @@ func (s *PgStore) VerifyProxyDelegation(ctx context.Context, resolutionID, deleg
 		return nil, mapPgError(err)
 	}
 	p.VerifiedBy, p.VerifiedAt = &actorID, &now
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, p); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -760,7 +766,7 @@ func (s *PgStore) RevokeProxyDelegation(ctx context.Context, resolutionID, deleg
 	if err != nil {
 		return nil, mapPgError(err)
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, p); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -823,7 +829,7 @@ func (s *PgStore) DeclareEntitlementConflict(ctx context.Context, resolutionID, 
 		c.ConflictID, tenantID, resolutionID, c.EntitlementID, c.Nature, nullableText(c.EvidenceRef), self, actorID, c.DeclaredAt); err != nil {
 		return nil, mapPgError(err)
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, c); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -921,7 +927,7 @@ func (s *PgStore) OpenPolicyVoting(ctx context.Context, id, actorID, policyID, s
 	if r, err = scanResolution(ctx, tx, id, tenantID, false); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, r); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -1148,7 +1154,7 @@ func (s *PgStore) castBallotTx(ctx context.Context, id, actorID string, req doma
 		}
 		return nil, mapPgError(err)
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, b); err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -1487,7 +1493,7 @@ func (s *PgStore) CertifyVoting(ctx context.Context, id, certifierID string, req
 	if r, err = scanResolution(ctx, tx, id, tenantID, false); err != nil {
 		return nil, nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, []any{r, cert}); err != nil {
 		return nil, nil, err
 	}
 	return r, cert, nil
@@ -1594,7 +1600,7 @@ func (s *PgStore) RestartVoting(ctx context.Context, id, actorID string, req dom
 	if r, err = scanResolution(ctx, tx, id, tenantID, false); err != nil {
 		return nil, nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, []any{r, rs}); err != nil {
 		return nil, nil, err
 	}
 	return r, rs, nil

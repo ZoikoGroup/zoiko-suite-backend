@@ -57,7 +57,7 @@ func codedStatus(code string) int {
 	// voting_policy_required, voting_policy_not_approved, voting_policy_not_applicable, voting_policy_changed,
 	// identity_binding_unverified, entitlement_snapshot_required, stale_register, register_not_verified,
 	// entitlement_not_found, entitlement_not_eligible, proxies_not_permitted, proposal_text_changed,
-	// entitlement_snapshot_changed: the request is well formed but the state refuses it.
+	// entitlement_snapshot_changed, register_snapshot_required: the request is well formed but the state refuses it.
 	return http.StatusUnprocessableEntity
 }
 
@@ -109,12 +109,13 @@ func (h *Handler) CreateVotingPolicy(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthzErr(w, err)
 		return
 	}
+	h.stage(r.Context(), "voting_policy.created", "", tenantID, "", principalID, r.Header.Get("X-Correlation-ID"), nil)
 	p, err := h.store.CreateVotingPolicy(r.Context(), principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to create voting policy", err)
 		return
 	}
-	h.publish(r.Context(), "voting_policy.created", p.PolicyID, tenantID, p.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), p)
+	h.settle(r.Context(), p)
 	writeJSON(w, http.StatusCreated, p)
 }
 
@@ -193,12 +194,13 @@ func (h *Handler) ApproveVotingPolicy(w http.ResponseWriter, r *http.Request) {
 		[]evidencereq.Artifact{{EvidenceType: "SUPPORTING_DOCUMENT", ReferenceID: req.ApprovalEvidenceRef}}) {
 		return
 	}
+	h.stage(ctx, "voting_policy.approved", id, tenantID, "", principalID, r.Header.Get("X-Correlation-ID"), nil)
 	p, err := h.store.ApproveVotingPolicy(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to approve voting policy", err)
 		return
 	}
-	h.publish(r.Context(), "voting_policy.approved", id, tenantID, p.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), p)
+	h.settle(ctx, p)
 	writeJSON(w, http.StatusOK, p)
 }
 
@@ -215,12 +217,13 @@ func (h *Handler) RetireVotingPolicy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	h.stage(ctx, "voting_policy.retired", id, tenantID, "", principalID, r.Header.Get("X-Correlation-ID"), nil)
 	p, err := h.store.RetireVotingPolicy(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to retire voting policy", err)
 		return
 	}
-	h.publish(r.Context(), "voting_policy.retired", id, tenantID, p.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), p)
+	h.settle(ctx, p)
 	writeJSON(w, http.StatusOK, p)
 }
 
@@ -243,12 +246,13 @@ func (h *Handler) RecordIdentityBinding(w http.ResponseWriter, r *http.Request) 
 		h.writeAuthzErr(w, err)
 		return
 	}
+	h.stage(r.Context(), "identity_binding.recorded", "", tenantID, "", principalID, r.Header.Get("X-Correlation-ID"), nil)
 	b, err := h.store.RecordIdentityBinding(r.Context(), principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to record identity binding", err)
 		return
 	}
-	h.publish(r.Context(), "identity_binding.recorded", b.BindingID, tenantID, b.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), b)
+	h.settle(r.Context(), b)
 	writeJSON(w, http.StatusCreated, b)
 }
 
@@ -334,12 +338,13 @@ func (h *Handler) VerifyIdentityBinding(w http.ResponseWriter, r *http.Request) 
 		[]evidencereq.Artifact{{EvidenceType: "SUPPORTING_DOCUMENT", ReferenceID: req.VerificationEvidenceRef}}) {
 		return
 	}
+	h.stage(ctx, "identity_binding.verified", id, tenantID, "", principalID, r.Header.Get("X-Correlation-ID"), nil)
 	b, err := h.store.VerifyIdentityBinding(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to verify identity binding", err)
 		return
 	}
-	h.publish(r.Context(), "identity_binding.verified", id, tenantID, b.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), b)
+	h.settle(ctx, b)
 	writeJSON(w, http.StatusOK, b)
 }
 
@@ -356,12 +361,13 @@ func (h *Handler) RevokeIdentityBinding(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	h.stage(ctx, "identity_binding.revoked", id, tenantID, "", principalID, r.Header.Get("X-Correlation-ID"), nil)
 	b, err := h.store.RevokeIdentityBinding(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to revoke identity binding", err)
 		return
 	}
-	h.publish(r.Context(), "identity_binding.revoked", id, tenantID, b.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), b)
+	h.settle(ctx, b)
 	writeJSON(w, http.StatusOK, b)
 }
 

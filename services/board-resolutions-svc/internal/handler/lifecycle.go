@@ -71,12 +71,13 @@ func (h *Handler) ProposeResolution(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	h.stage(ctx, "resolution.proposed", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	res, err := h.store.ProposeResolution(ctx, id, principalID)
 	if err != nil {
 		h.writeStoreErr(w, "failed to propose resolution", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.proposed", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), res)
+	h.settle(ctx, res)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -93,13 +94,17 @@ func (h *Handler) AmendResolutionText(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	h.stage(ctx, "resolution.text_amended", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"),
+		func(v any) (any, bool) {
+			p := v.([]any)
+			return map[string]interface{}{"resolution": p[0], "votes_invalidated": p[1], "reason": req.Reason}, true
+		})
 	res, invalidated, err := h.store.AmendResolutionText(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to amend resolution text", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.text_amended", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"),
-		map[string]interface{}{"resolution": res, "votes_invalidated": invalidated, "reason": req.Reason})
+	h.settle(ctx, []any{res, invalidated})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"resolution": res, "votes_invalidated": invalidated})
 }
 
@@ -113,12 +118,13 @@ func (h *Handler) DeclareConflict(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	h.stage(r.Context(), "resolution.conflict_declared", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	c, err := h.store.DeclareConflict(r.Context(), id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to declare conflict", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.conflict_declared", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), c)
+	h.settle(r.Context(), c)
 	writeJSON(w, http.StatusCreated, c)
 }
 
@@ -139,12 +145,13 @@ func (h *Handler) ApproveMinutes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "minutes_document_vault_id is required")
 		return
 	}
+	h.stage(ctx, "resolution.minutes_approved", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	res, err := h.store.ApproveMinutes(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to approve minutes", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.minutes_approved", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), res)
+	h.settle(ctx, res)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -188,13 +195,16 @@ func (h *Handler) ExecuteResolution(w http.ResponseWriter, r *http.Request) {
 		h.writeEvidenceErr(w, err)
 		return
 	}
+	h.stage(ctx, "resolution.executed", id, tenantID, existing.LegalEntityID, principalID, correlationID,
+		func(v any) (any, bool) {
+			return map[string]interface{}{"resolution": v, "authorization_evidence_only": true, "target_action_performed": false}, true
+		})
 	res, err := h.store.ExecuteResolution(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to execute resolution", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.executed", id, tenantID, existing.LegalEntityID, principalID, correlationID,
-		map[string]interface{}{"resolution": res, "authorization_evidence_only": true, "target_action_performed": false})
+	h.settle(ctx, res)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"resolution": res, "authorization_evidence_only": true, "target_action_performed": false,
 	})
@@ -213,12 +223,13 @@ func (h *Handler) ArchiveResolution(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	h.stage(ctx, "resolution.archived", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), nil)
 	res, err := h.store.ArchiveResolution(ctx, id, principalID, req)
 	if err != nil {
 		h.writeStoreErr(w, "failed to archive resolution", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.archived", id, tenantID, existing.LegalEntityID, principalID, r.Header.Get("X-Correlation-ID"), res)
+	h.settle(ctx, res)
 	writeJSON(w, http.StatusOK, res)
 }
 

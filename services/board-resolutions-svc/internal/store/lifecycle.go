@@ -64,7 +64,7 @@ func (s *PgStore) ProposeResolution(ctx context.Context, id, actorID string) (*d
 	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, r); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -137,7 +137,7 @@ func (s *PgStore) AmendResolutionText(ctx context.Context, id, actorID string, r
 	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
 		return nil, 0, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, []any{r, invalidated}); err != nil {
 		return nil, 0, err
 	}
 	return r, invalidated, nil
@@ -174,7 +174,7 @@ func (s *PgStore) DeclareConflict(ctx context.Context, id, declarantID string, r
 		c.ConflictID, id, tenantID, declarantID, c.Nature, c.DeclaredAt, declarantID); err != nil {
 		return nil, mapPgError(err)
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, c); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -221,7 +221,7 @@ func (s *PgStore) ApproveMinutes(ctx context.Context, id, actorID string, req do
 	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, r); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -267,7 +267,7 @@ func (s *PgStore) ExecuteResolution(ctx context.Context, id, actorID string, req
 	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, r); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -303,7 +303,7 @@ func (s *PgStore) ArchiveResolution(ctx context.Context, id, actorID string, req
 	if err := refreshRowVersion(ctx, tx, id, tenantID, r); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, r); err != nil {
 		return nil, err
 	}
 	return r, nil

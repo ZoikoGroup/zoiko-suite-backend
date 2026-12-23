@@ -49,6 +49,9 @@ const (
 	CodeEntitlementSnapshotRequired = "entitlement_snapshot_required"
 	CodeStaleRegister               = "stale_register"
 	CodeRegisterNotVerified         = "register_not_verified"
+	// CodeRegisterSnapshotRequired: REQUIRE_REGISTER_REFERENCED_ENTITLEMENT is on and the entitlement snapshot is only
+	// asserted by a caller, not tied to a successful read of the legal entity's register (directive L19).
+	CodeRegisterSnapshotRequired = "register_snapshot_required"
 	CodeEntitlementNotFound         = "entitlement_not_found"
 	CodeEntitlementNotEligible      = "entitlement_not_eligible"
 	CodeEntitlementRequired         = "entitlement_required"
@@ -78,6 +81,7 @@ var (
 	ErrEntitlementSnapshotRequired = codedErr(CodeEntitlementSnapshotRequired, "an entitlement snapshot of this resolution is required to open voting")
 	ErrStaleRegister               = codedErr(CodeStaleRegister, "the source register snapshot is stale")
 	ErrRegisterNotVerified         = codedErr(CodeRegisterNotVerified, "the policy requires a register-sourced entitlement snapshot")
+	ErrRegisterSnapshotRequired    = codedErr(CodeRegisterSnapshotRequired, "this deployment requires an entitlement snapshot that references a successful read of the legal entity's register; an asserted snapshot cannot open voting")
 	ErrEntitlementNotFound         = codedErr(CodeEntitlementNotFound, "entitlement is not in the frozen entitlement snapshot of this resolution")
 	ErrEntitlementNotEligible      = codedErr(CodeEntitlementNotEligible, "entitlement is not eligible to vote")
 	ErrEntitlementRequired         = codedErr(CodeEntitlementRequired, "entitlement_id is required: this resolution is decided by entitlement, not by user")

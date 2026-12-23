@@ -8,6 +8,12 @@ info:
     "Effective" is derived on read, never stored), the frozen voter roster, the append-only vote ledger, conflict
     declarations, the resolution text-version history and the evidence package.
 
+    Events (P6): every domain event is written to a transactional outbox (`outbox_events`) in the SAME database transaction as the
+    state change it announces, and a relay delivers it to Kafka afterwards. Delivery is at-least-once, not exactly-once: an event can
+    arrive more than once. Its `event_id` (`evt-` + the outbox row id) and the `X-Event-ID` header are stable across every
+    redelivery, so consumers de-duplicate on them. A broker outage delays events; it never loses or fails a command. There is
+    no governed redrive route in this service yet: a permanently failing event is quarantined and stays in the table.
+
     Identity and scope: every route except the probes needs `X-Principal-Id` (401 when absent) and `X-Tenant-Id`
     (401 `tenant scope missing` when absent). Every record is tenant-scoped (row-level security, forced). Attribution
     (`created_by`, voter, declarant, actor) is always the authenticated principal; a body `created_by` that names
@@ -319,8 +325,16 @@ paths:
         quorum_threshold) combined with a policy are 400. Opening is refused with a stable 422 code while any blocker remains:
         voting_policy_not_approved, voting_policy_not_applicable, entitlement_snapshot_required, stale_register,
         register_discrepancy (the snapshot names a register read but its entitlements and that read do not agree row for row; vote weights are not compared),
-        register_not_verified, identity_binding_unverified (an eligible entitlement has no verified, currently valid binding),
+        register_not_verified, register_snapshot_required (L19: only when the service runs with REQUIRE_REGISTER_REFERENCED_ENTITLEMENT=true and
+        the snapshot is merely asserted, not tied to a successful, fresh register read of this legal entity), identity_binding_unverified (an eligible entitlement has no verified, currently valid binding),
         conflicted_voter_blocked. Freezes the proposal text digest, policy hash and entitlement hash.
+        L19: a missing, malformed or unknown entitlement_snapshot_id is 422 entitlement_snapshot_required. The snapshot id, its digest
+        (opened_entitlement_hash), its as-of date (roster_as_of) and, when register-referenced, the register read it names (roster_snapshot_id)
+        are recorded on the resolution and cannot be changed afterwards (database trigger) except by a controlled restart. This service
+        never invents vote weights or weight rules: weights come from the entitlement snapshot and the rules only from the voting policy
+        the Company Secretary authored and counsel approved. The register reference is validated against the stored register read
+        (successful, same legal entity, fresh, entries reconciled); the register's own content, and the free-text source_register_ref, are
+        not independently verified here.
       x-required-action: RESOLUTION_OPEN_VOTING
       parameters: &resolutionWrite
         - {$ref: '#/components/parameters/Id'}
@@ -434,6 +448,9 @@ paths:
         voting_policy_not_approved, and the resolution needs a controlled restart; a changed policy hash is voting_policy_changed), entitlement hash and each ballot's binding validity at cast time are rechecked
         (422 proposal_text_changed, voting_policy_not_approved, voting_policy_changed, entitlement_snapshot_changed, identity_binding_unverified). Exact integer/rational tally;
         the response is the resolution plus `certification` and authority_evidence_only: true. A passed resolution is authority evidence only.
+        L20: certification is a stoppable containment class. While a RESOLUTION_CERTIFICATION switch is ENGAGED for the resolution's legal
+        entity this is refused 423 containment_active (503 containment_unavailable when the switch table cannot be read: fail closed)
+        before any state change; the tally, certification, ledger, roster and quorum reads stay available.
       x-required-action: RESOLUTION_CLOSE_VOTING
       parameters: *resolutionWrite
       requestBody:
@@ -1299,7 +1316,10 @@ paths:
       tags: [voting-policy]
       operationId: verifyExternalAdoption
       summary: Independently verify the external adoption (verifier must not be the recorder); the resolution becomes ADOPTED_EXTERNAL
-      description: Required evidence is evaluated by evidence-requirements-svc first. ADOPTED_EXTERNAL is distinct from PASSED and is authority evidence only.
+      description: >-
+        Required evidence is evaluated by evidence-requirements-svc first. ADOPTED_EXTERNAL is distinct from PASSED and is authority evidence only.
+        Verifying establishes the decision, so it is stopped by an engaged RESOLUTION_CERTIFICATION containment switch (423 containment_active;
+        503 containment_unavailable when the switch table cannot be read).
       x-required-action: RESOLUTION_EXTERNAL_ADOPTION_VERIFY
       parameters: *resolutionWrite
       requestBody:
@@ -1329,7 +1349,7 @@ paths:
       operationId: proposeContainmentSwitch
       summary: Propose an emergency containment switch for one legal entity and command class
       description: >-
-        Round 2 Q13. A switch only blocks the command class (VOTING_INITIATION, VOTE_CAST) while ENGAGED; it never relaxes a gate. This
+        Round 2 Q13. A switch only blocks the command class (VOTING_INITIATION, VOTE_CAST, RESOLUTION_CERTIFICATION) while ENGAGED; it never relaxes a gate. This
         records the request and blocks nothing until a different actor approves it. expires_at is a review deadline at
         most 30 days ahead. One open (proposed or engaged) switch per entity and class (409 containment_already_open).
       x-required-action: CONTAINMENT_SWITCH_REQUEST
@@ -1523,7 +1543,7 @@ components:
       required: [legal_entity_id, command_class, purpose, expires_at]
       properties:
         legal_entity_id: {type: string}
-        command_class: {type: string, enum: [VOTING_INITIATION, VOTE_CAST]}
+        command_class: {type: string, enum: [VOTING_INITIATION, VOTE_CAST, RESOLUTION_CERTIFICATION]}
         purpose: {type: string, minLength: 10}
         expires_at: {type: string, format: date-time, description: Review deadline, at most 30 days ahead. An engaged switch keeps blocking past it until restored}
     ContainmentVersionRequest:

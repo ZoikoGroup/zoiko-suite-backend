@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	kafka "github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
+	eventingenvelope "zoiko.io/eventing/envelope"
 )
 
 // Event is this platform's event contract (Doc 03 §19): every published
@@ -107,24 +108,9 @@ func (p *KafkaPublisher) Close() error {
 // discarded the result anyway. Now a failed publish is a returned error, and
 // the handler logs it as a dropped event.
 func (p *KafkaPublisher) Publish(ctx context.Context, params PublishParams) error {
-	evt := Event{
-		// The id used to be "evt-<type>-<entityID>", which is the same value
-		// every time that entity emits that event — two vote tallies on one
-		// resolution produced two events claiming to be the same event, so a
-		// consumer deduplicating on event_id would drop the second.
-		EventID:       "evt-" + uuid.New().String(),
-		EventType:     params.EventType,
-		EventVersion:  "1.0",
-		SchemaVersion: "1.0",
-		SourceService: "board-resolutions-svc",
-		EntityID:      params.EntityID,
-		TenantID:      params.TenantID,
-		LegalEntityID: params.LegalEntityID,
-		ActorID:       params.ActorID,
-		CorrelationID: params.CorrelationID,
-		OccurredAt:    time.Now().UTC(),
-		Payload:       params.Payload,
-	}
+	// Direct (non-outbox) publish: kept only as the fallback for a write path that did not stage its event in
+	// the transaction. Its id is fresh per call, as before.
+	evt := NewEvent("evt-"+uuid.New().String(), params)
 	data, err := json.Marshal(Canonical(evt))
 	if err != nil {
 		return err
@@ -139,6 +125,47 @@ func (p *KafkaPublisher) Publish(ctx context.Context, params PublishParams) erro
 		Value: data,
 	}); err != nil {
 		return fmt.Errorf("kafka write %s: %w", params.EventType, err)
+	}
+	return nil
+}
+
+// NewEvent builds the legacy envelope for one event. The id is supplied by the caller: the outbox uses
+// "evt-" + the outbox row id, so every redelivery of the same row carries the same event_id and a consumer that
+// de-duplicates on event_id drops the repeat. (Delivery is at-least-once; nothing here claims exactly-once.)
+func NewEvent(eventID string, params PublishParams) Event {
+	return Event{
+		EventID:       eventID,
+		EventType:     params.EventType,
+		EventVersion:  "1.0",
+		SchemaVersion: "1.0",
+		SourceService: "board-resolutions-svc",
+		EntityID:      params.EntityID,
+		TenantID:      params.TenantID,
+		LegalEntityID: params.LegalEntityID,
+		ActorID:       params.ActorID,
+		CorrelationID: params.CorrelationID,
+		OccurredAt:    time.Now().UTC(),
+		Payload:       params.Payload,
+	}
+}
+
+// PublishOutbox delivers one outbox row: the envelope was built and sealed when the row was written, so it is sent as
+// stored, keyed by the aggregate id. The stable outbox event id travels as the X-Event-ID header on every retry. A
+// failure is RETURNED so the relay keeps the row and retries it. With no broker configured it fails rather than
+// pretending: a row is never marked published when nothing was sent.
+func (p *KafkaPublisher) PublishOutbox(ctx context.Context, outboxEventID, aggregateID string, payload []byte) error {
+	if p.writer == nil {
+		return fmt.Errorf("no kafka broker configured: outbox event %s not delivered", outboxEventID)
+	}
+	// The outbox holds JSONB, which re-orders keys: re-hash what is delivered.
+	payload = eventingenvelope.Reseal(payload)
+	if err := p.writer.WriteMessages(ctx, kafka.Message{
+		Key:     []byte(aggregateID),
+		Value:   payload,
+		Headers: []kafka.Header{{Key: "X-Event-ID", Value: []byte(outboxEventID)}},
+	}); err != nil {
+		p.logger.Warn("outbox kafka write failed", zap.String("outbox_event_id", outboxEventID), zap.String("topic", p.topic), zap.Error(err))
+		return fmt.Errorf("kafka write: %w", err)
 	}
 	return nil
 }

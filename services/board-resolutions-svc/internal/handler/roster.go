@@ -112,16 +112,20 @@ func (h *Handler) SyncRoster(w http.ResponseWriter, r *http.Request) {
 	snap.SourceHash = res.SourceHash
 	snap.SourceVersion = res.SourceVersion
 	snap.RosterHash = domain.HashEntries(entries)
+	// The payload reads the snapshot the store has just written (its id is minted in the write).
+	h.stage(r.Context(), "resolution.roster_synced", id, tenantID, existing.LegalEntityID, principalID, corr,
+		func(any) (any, bool) {
+			return map[string]interface{}{
+				"resolution_id": id, "snapshot_id": snap.SnapshotID, "as_of": snap.AsOf, "include": snap.Include,
+				"voter_count": len(snap.VoterIDs()), "roster_hash": snap.RosterHash, "source_hash": snap.SourceHash,
+				"fetched_at": snap.FetchedAt, "identity_mapping": snap.IdentityMapping,
+			}, true
+		})
 	if err := h.store.RecordRosterSnapshot(r.Context(), id, snap); err != nil {
 		h.writeStoreErr(w, "failed to record roster snapshot", err)
 		return
 	}
-	h.publish(r.Context(), "resolution.roster_synced", id, tenantID, existing.LegalEntityID, principalID, corr,
-		map[string]interface{}{
-			"resolution_id": id, "snapshot_id": snap.SnapshotID, "as_of": snap.AsOf, "include": snap.Include,
-			"voter_count": len(snap.VoterIDs()), "roster_hash": snap.RosterHash, "source_hash": snap.SourceHash,
-			"fetched_at": snap.FetchedAt, "identity_mapping": snap.IdentityMapping,
-		})
+	h.settle(r.Context(), snap)
 	writeJSON(w, http.StatusCreated, map[string]interface{}{"status": domain.RosterStatusRegister, "snapshot": snap})
 }
 

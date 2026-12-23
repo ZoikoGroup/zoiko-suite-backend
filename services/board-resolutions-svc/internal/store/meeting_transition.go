@@ -91,7 +91,7 @@ func (s *PgStore) TransitionMeeting(ctx context.Context, id string, action domai
 		return nil, mapPgError(err)
 	}
 	m.Status = domain.MeetingStatus(status)
-	if err := tx.Commit(ctx); err != nil {
+	if err := s.commit(ctx, tx, &m); err != nil {
 		return nil, err
 	}
 	return &m, nil

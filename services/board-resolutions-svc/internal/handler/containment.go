@@ -22,9 +22,8 @@ func (h *Handler) WithContainment(s *containment.Store) *Handler {
 			}
 			return err
 		},
-		Publish: func(ctx context.Context, eventType string, sw *containment.Switch, a containment.Audit) {
-			h.publish(ctx, eventType, sw.SwitchID, sw.TenantID, sw.LegalEntityID, a.ActorID, a.CorrelationID, sw)
-		},
+		// No Publish: the containment store writes each switch event to the transactional outbox in the transaction of
+		// the change itself (containment/emit.go), so it is not published a second time here.
 	}
 	h.guard = s
 	return h
