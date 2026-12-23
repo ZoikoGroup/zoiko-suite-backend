@@ -31,9 +31,14 @@ func TestMain(m *testing.M) {
 	ctx := context.Background()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	var pg *embeddedpostgres.EmbeddedPostgres
+	var runtimePath string
 
 	if dsn == "" {
 		dbPort := uint32(15701 + uint32(os.Getpid()%499))
+		// The runtime (binaries and data, ~145 MB) is removed when the suite ends and before it starts: a run killed
+		// before its teardown (a timeout, a mutation run) otherwise leaves it behind, one per port, until the disk fills.
+		runtimePath = filepath.Join(os.TempDir(), fmt.Sprintf("epg-treasury-%d", dbPort))
+		_ = os.RemoveAll(runtimePath)
 		pg = embeddedpostgres.NewDatabase(
 			embeddedpostgres.DefaultConfig().
 				// Version pinned explicitly — see the doc comment on
@@ -47,7 +52,7 @@ func TestMain(m *testing.M) {
 				Database("treasury_isolation_test").
 				Username("postgres").
 				Password("postgres").
-				RuntimePath(filepath.Join(os.TempDir(), fmt.Sprintf("epg-treasury-%d", dbPort))),
+				RuntimePath(runtimePath),
 		)
 		if err := pg.Start(); err != nil {
 			fmt.Printf("failed to start embedded postgres: %v\n", err)
@@ -64,7 +69,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		fmt.Printf("failed to connect to postgres: %v\n", err)
 		if pg != nil {
-			_ = pg.Stop()
+			stopEmbedded(pg, runtimePath)
 		}
 		os.Exit(1)
 	}
@@ -79,7 +84,7 @@ func TestMain(m *testing.M) {
 		fmt.Printf("postgres did not become ready: %v\n", err)
 		testPool.Close()
 		if pg != nil {
-			_ = pg.Stop()
+			stopEmbedded(pg, runtimePath)
 		}
 		os.Exit(1)
 	}
@@ -136,7 +141,7 @@ func TestMain(m *testing.M) {
 			fmt.Printf("failed to read migration %s: %v\n", migration, err)
 			testPool.Close()
 			if pg != nil {
-				_ = pg.Stop()
+				stopEmbedded(pg, runtimePath)
 			}
 			os.Exit(1)
 		}
@@ -144,7 +149,7 @@ func TestMain(m *testing.M) {
 			fmt.Printf("failed to apply migration %s: %v\n", migration, err)
 			testPool.Close()
 			if pg != nil {
-				_ = pg.Stop()
+				stopEmbedded(pg, runtimePath)
 			}
 			os.Exit(1)
 		}
@@ -156,7 +161,7 @@ func TestMain(m *testing.M) {
 
 	testPool.Close()
 	if pg != nil {
-		_ = pg.Stop()
+		stopEmbedded(pg, runtimePath)
 	}
 	os.Exit(code)
 }
@@ -377,5 +382,13 @@ func TestPgStore_CreateTreasuryTransfer_Isolation(t *testing.T) {
 	}
 	if own.Status != domain.TransferPendingApproval {
 		t.Fatalf("expected a freshly created transfer to be PENDING_APPROVAL, got %q", own.Status)
+	}
+}
+
+// stopEmbedded stops the embedded server and removes its runtime directory.
+func stopEmbedded(pg *embeddedpostgres.EmbeddedPostgres, runtimePath string) {
+	_ = pg.Stop()
+	if runtimePath != "" {
+		_ = os.RemoveAll(runtimePath)
 	}
 }
