@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"zoiko.io/obligation-tracking-svc/internal/domain"
 )
@@ -24,6 +25,8 @@ type DisputeStore interface {
 	WithdrawDispute(ctx context.Context, disputeID string, req domain.WithdrawDisputeRequest) (*domain.Dispute, error)
 	RecordDeadlineOverride(ctx context.Context, disputeID string, req domain.DeadlineOverrideRequest) (*domain.Dispute, error)
 	ReconcileDispute(ctx context.Context, disputeID string, req domain.ReconcileDisputeRequest) (*domain.Dispute, error)
+	// RecordSuccessorDecision corrects a finalised decision with a new versioned row; see dispute_successor.go.
+	RecordSuccessorDecision(ctx context.Context, disputeID string, req domain.SuccessorDecisionRequest) (*domain.SuccessorDecision, error)
 	GetDispute(ctx context.Context, disputeID string) (*domain.DisputeDetail, error)
 	ListDisputes(ctx context.Context, obligationID string) ([]domain.Dispute, error)
 }
@@ -52,7 +55,8 @@ const disputeColumns = `dispute_id, tenant_id, obligation_id, legal_entity_id, s
 	resolved_subject, outcome_code, resolution_scope, policy_version, remedy_command_refs,
 	TO_CHAR(override_original_due_date,'YYYY-MM-DD'), TO_CHAR(override_revised_due_date,'YYYY-MM-DD'), override_authority,
 	override_evidence_refs, override_by, override_at,
-	legacy_origin, reconciliation_status, reconciliation_note, reconciled_by, reconciled_at`
+	legacy_origin, reconciliation_status, reconciliation_note, reconciled_by, reconciled_at,
+	scope_items, resolution_evidence_refs, TO_CHAR(decision_date,'YYYY-MM-DD'), TO_CHAR(effective_date,'YYYY-MM-DD'), decision_model`
 
 func overrideFrom(orig, revised, authority *string, evidence []byte, by *string, at *time.Time) *domain.DeadlineOverride {
 	if at == nil || orig == nil || revised == nil || authority == nil || by == nil {
@@ -69,7 +73,7 @@ func scanDispute(row pgx.Row) (*domain.Dispute, error) {
 	var d domain.Dispute
 	var status, scope string
 	var outcome, resScope *string
-	var refs, remedy, ovEvidence []byte
+	var refs, remedy, ovEvidence, items, resEvidence []byte
 	var ovOrig, ovRevised, ovAuthority, ovBy *string
 	var ovAt *time.Time
 	err := row.Scan(&d.DisputeID, &d.TenantID, &d.ObligationID, &d.LegalEntityID, &status, &d.Reason, &d.CounterpartyPosition, &refs,
@@ -78,7 +82,8 @@ func scanDispute(row pgx.Row) (*domain.Dispute, error) {
 		&d.ObligationRevision, &d.ObligationStatusAtRaise, &d.BreachSnapshot, &scope, &d.OriginatorSubject, &d.ReviewerID, &d.ReviewerSubject,
 		&d.ResolvedSubject, &outcome, &resScope, &d.PolicyVersion, &remedy,
 		&ovOrig, &ovRevised, &ovAuthority, &ovEvidence, &ovBy, &ovAt,
-		&d.LegacyOrigin, &d.ReconciliationStatus, &d.ReconciliationNote, &d.ReconciledBy, &d.ReconciledAt)
+		&d.LegacyOrigin, &d.ReconciliationStatus, &d.ReconciliationNote, &d.ReconciledBy, &d.ReconciledAt,
+		&items, &resEvidence, &d.DecisionDate, &d.EffectiveDate, &d.DecisionModel)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrDisputeNotFound
@@ -96,7 +101,13 @@ func scanDispute(row pgx.Row) (*domain.Dispute, error) {
 		rs := domain.DisputeScope(*resScope)
 		d.ResolutionScope = &rs
 	}
-	d.EvidenceRefs, d.RemedyCommandRefs = []string{}, []string{}
+	d.EvidenceRefs, d.RemedyCommandRefs, d.ScopeItems, d.ResolutionEvidenceRefs = []string{}, []string{}, []domain.ScopeItem{}, []string{}
+	if len(items) > 0 {
+		_ = json.Unmarshal(items, &d.ScopeItems)
+	}
+	if len(resEvidence) > 0 {
+		_ = json.Unmarshal(resEvidence, &d.ResolutionEvidenceRefs)
+	}
 	if len(refs) > 0 {
 		_ = json.Unmarshal(refs, &d.EvidenceRefs)
 	}
@@ -111,7 +122,7 @@ func scanDispute(row pgx.Row) (*domain.Dispute, error) {
 func hasOpenDispute(ctx context.Context, tx pgx.Tx, tenantID, obligationID string) (bool, error) {
 	var held bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM obligation_disputes WHERE tenant_id=$1 AND obligation_id=$2
-		AND status IN ('RAISED','UNDER_REVIEW','ESCALATED'))`, tenantID, obligationID).Scan(&held)
+		AND status IN ('OPEN','IN_REVIEW','ESCALATED'))`, tenantID, obligationID).Scan(&held)
 	return held, err
 }
 
@@ -132,7 +143,7 @@ func attachOverlays(ctx context.Context, tx pgx.Tx, tenantID string, objs ...*do
 		(breach_snapshot IS NOT NULL), reconciliation_status,
 		TO_CHAR(override_original_due_date,'YYYY-MM-DD'), TO_CHAR(override_revised_due_date,'YYYY-MM-DD'), override_authority,
 		override_evidence_refs, override_by, override_at
-		FROM obligation_disputes WHERE tenant_id=$1 AND obligation_id = ANY($2) AND status IN ('RAISED','UNDER_REVIEW','ESCALATED')`, tenantID, ids)
+		FROM obligation_disputes WHERE tenant_id=$1 AND obligation_id = ANY($2) AND status IN ('OPEN','IN_REVIEW','ESCALATED')`, tenantID, ids)
 	if err != nil {
 		return err
 	}
@@ -173,6 +184,14 @@ func (s *PgStore) lockDispute(ctx context.Context, tx pgx.Tx, id, tenantID strin
 		return nil, domain.VersionConflict{Current: d.RowVersion}
 	}
 	return d, nil
+}
+
+func itemsJSON(items []domain.ScopeItem) []byte {
+	if items == nil {
+		items = []domain.ScopeItem{}
+	}
+	b, _ := json.Marshal(items)
+	return b
 }
 
 func refsJSON(refs []string) []byte {
@@ -271,22 +290,28 @@ func (s *PgStore) raiseDispute(ctx context.Context, obligationID string, req dom
 	now := time.Now().UTC()
 	subject := a.Subject()
 	d := &domain.Dispute{DisputeID: "dsp-" + uuid.NewString(), TenantID: tenantID, ObligationID: obligationID, LegalEntityID: o.LegalEntityID,
-		Status: domain.DisputeRaised, CaseState: domain.DisputeRaised.CaseState(), Reason: req.Reason, CounterpartyPosition: req.CounterpartyPosition,
+		Status: domain.DisputeOpen, CaseState: domain.DisputeOpen.CaseState(), DecisionModel: 2, ScopeItems: []domain.ScopeItem{}, ResolutionEvidenceRefs: []string{}, Reason: req.Reason, CounterpartyPosition: req.CounterpartyPosition,
 		EvidenceRefs: req.EvidenceRefs, RaisedBy: a.ActorID, RaisedAt: now, UpdatedAt: now, RowVersion: 1,
 		ObligationRevision: &revision, ObligationStatusAtRaise: &statusAtRaise, BreachSnapshot: snapshot, DisputedScope: scope,
 		OriginatorSubject: &subject, RemedyCommandRefs: []string{}, ReconciliationStatus: "NONE"}
 	if _, err := tx.Exec(ctx, `INSERT INTO obligation_disputes
 		(dispute_id, tenant_id, obligation_id, legal_entity_id, status, reason, counterparty_position, evidence_refs, raised_by, raised_at, updated_at,
 		 obligation_revision, obligation_status_at_raise, breach_snapshot, disputed_scope, originator_subject)
-		VALUES ($1,$2,$3,$4,'RAISED',$5,$6,$7,$8,$9,$9,$10,$11,$12,$13,$14)`,
+		VALUES ($1,$2,$3,$4,'OPEN',$5,$6,$7,$8,$9,$9,$10,$11,$12,$13,$14)`,
 		d.DisputeID, tenantID, obligationID, d.LegalEntityID, d.Reason, d.CounterpartyPosition, refsJSON(d.EvidenceRefs), a.ActorID, now,
 		revision, statusAtRaise, snapshot, string(scope), subject); err != nil {
+		// The partial unique index is the race-safe backstop of the one-open-case rule: if a writer ever got past the
+		// obligation lock, the second insert still fails, and it fails as the same clear 409.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "uq_obl_dispute_one_open" {
+			return nil, nil, domain.ErrDisputeOpen
+		}
 		return nil, nil, fmt.Errorf("insert dispute: %w", err)
 	}
 	if err := insertDisputeEvidence(ctx, tx, d, d.EvidenceRefs, "dispute "+d.DisputeID+" raised", a.ActorID); err != nil {
 		return nil, nil, err
 	}
-	if err := appendDisputeEvent(ctx, tx, d, "", domain.DisputeRaised, a.ActorID, d.Reason, d.EvidenceRefs); err != nil {
+	if err := appendDisputeEvent(ctx, tx, d, "", domain.DisputeOpen, a.ActorID, d.Reason, d.EvidenceRefs); err != nil {
 		return nil, nil, err
 	}
 	// The obligation's own state is not changed; the update only moves its row_version so a stale reader is refused
@@ -398,7 +423,7 @@ func (s *PgStore) transition(ctx context.Context, disputeID string, c disputeCmd
 	for _, f := range c.from {
 		allowed = allowed || d.Status == f
 	}
-	if !allowed {
+	if !allowed || (c.to != "" && !domain.CanTransition(d.Status, c.to)) {
 		return nil, domain.ErrDisputeWrongStatus
 	}
 	if c.check != nil {
@@ -432,13 +457,15 @@ func (s *PgStore) transition(ctx context.Context, disputeID string, c disputeCmd
 		escalation_reason=$6, resolved_by=$7, resolved_at=$8, resolution=$9, withdrawn_by=$10, withdrawn_at=$11, withdrawal_reason=$12, updated_at=$13,
 		reviewer_id=$14, reviewer_subject=$15, resolved_subject=$16, outcome_code=$17, resolution_scope=$18, policy_version=$19, remedy_command_refs=$20,
 		override_original_due_date=$21::date, override_revised_due_date=$22::date, override_authority=$23, override_evidence_refs=$24, override_by=$25, override_at=$26,
-		reconciliation_status=$27, reconciliation_note=$28, reconciled_by=$29, reconciled_at=$30
+		reconciliation_status=$27, reconciliation_note=$28, reconciled_by=$29, reconciled_at=$30,
+		scope_items=$33, resolution_evidence_refs=$34, decision_date=$35::date, effective_date=$36::date
 		WHERE dispute_id=$31 AND tenant_id=$32 RETURNING row_version`,
 		string(d.Status), d.ReviewStartedBy, d.ReviewStartedAt, d.EscalatedBy, d.EscalatedAt, d.EscalationReason,
 		d.ResolvedBy, d.ResolvedAt, d.Resolution, d.WithdrawnBy, d.WithdrawnAt, d.WithdrawalReason, d.UpdatedAt,
 		d.ReviewerID, d.ReviewerSubject, d.ResolvedSubject, outcome, resScope, d.PolicyVersion, refsJSON(d.RemedyCommandRefs),
 		ovOrig, ovRevised, ovAuthority, ovEvidence, ovBy, ovAt,
-		d.ReconciliationStatus, d.ReconciliationNote, d.ReconciledBy, d.ReconciledAt, disputeID, tenantID).Scan(&d.RowVersion); err != nil {
+		d.ReconciliationStatus, d.ReconciliationNote, d.ReconciledBy, d.ReconciledAt, disputeID, tenantID,
+		itemsJSON(d.ScopeItems), refsJSON(d.ResolutionEvidenceRefs), d.DecisionDate, d.EffectiveDate).Scan(&d.RowVersion); err != nil {
 		return nil, fmt.Errorf("update dispute: %w", err)
 	}
 	if c.touch {
@@ -460,6 +487,15 @@ func (s *PgStore) transition(ctx context.Context, disputeID string, c disputeCmd
 	return d, tx.Commit(ctx)
 }
 
+// checkResolutionScope: a decision may narrow the disputed scope but not move outside it. A whole-obligation case may be
+// decided on any scope.
+func checkResolutionScope(d *domain.Dispute, scope domain.DisputeScope) error {
+	if d.DisputedScope != domain.ScopeObligation && scope != "" && scope != d.DisputedScope {
+		return domain.ErrDisputeResolutionScope
+	}
+	return nil
+}
+
 // independent is the maker-checker rule on actor and subject identity.
 func independent(d *domain.Dispute, _ *domain.Obligation, a Audit) error {
 	if sameParty(d, a) {
@@ -475,10 +511,10 @@ func notReconcilable(d *domain.Dispute) error {
 	return nil
 }
 
-var openCaseStatuses = []domain.DisputeStatus{domain.DisputeRaised, domain.DisputeUnderReview, domain.DisputeEscalated}
+var openCaseStatuses = []domain.DisputeStatus{domain.DisputeOpen, domain.DisputeInReview, domain.DisputeEscalated}
 
 func (s *PgStore) StartDisputeReview(ctx context.Context, id string, req domain.StartDisputeReviewRequest) (*domain.Dispute, error) {
-	return s.transition(ctx, id, disputeCmd{from: []domain.DisputeStatus{domain.DisputeRaised}, to: domain.DisputeUnderReview,
+	return s.transition(ctx, id, disputeCmd{from: []domain.DisputeStatus{domain.DisputeOpen}, to: domain.DisputeInReview,
 		eventType: "obligation.dispute_review_started", note: req.Note, check: independent,
 		apply: func(_ pgx.Tx, d *domain.Dispute, _ *domain.Obligation, a Audit, now time.Time) error {
 			sub := a.Subject()
@@ -491,7 +527,7 @@ func (s *PgStore) EscalateDispute(ctx context.Context, id string, req domain.Esc
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
-	return s.transition(ctx, id, disputeCmd{from: []domain.DisputeStatus{domain.DisputeRaised, domain.DisputeUnderReview}, to: domain.DisputeEscalated,
+	return s.transition(ctx, id, disputeCmd{from: []domain.DisputeStatus{domain.DisputeInReview}, to: domain.DisputeEscalated,
 		eventType: "obligation.dispute_escalated", note: req.EscalationReason,
 		apply: func(_ pgx.Tx, d *domain.Dispute, _ *domain.Obligation, a Audit, now time.Time) error {
 			d.EscalatedBy, d.EscalatedAt, d.EscalationReason = &a.ActorID, &now, &req.EscalationReason
@@ -503,7 +539,7 @@ func (s *PgStore) ResolveDispute(ctx context.Context, id string, req domain.Reso
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
-	return s.transition(ctx, id, disputeCmd{from: []domain.DisputeStatus{domain.DisputeUnderReview, domain.DisputeEscalated}, to: domain.DisputeResolved,
+	return s.transition(ctx, id, disputeCmd{from: []domain.DisputeStatus{domain.DisputeInReview, domain.DisputeEscalated}, to: domain.DisputeResolved,
 		eventType: "obligation.dispute_resolved", note: req.Resolution, refs: req.EvidenceRefs, touch: true,
 		check: func(d *domain.Dispute, o *domain.Obligation, a Audit) error {
 			if err := independent(d, o, a); err != nil {
@@ -512,8 +548,8 @@ func (s *PgStore) ResolveDispute(ctx context.Context, id string, req domain.Reso
 			if err := notReconcilable(d); err != nil {
 				return err
 			}
-			if d.DisputedScope != domain.ScopeObligation && req.ResolutionScope != "" && req.ResolutionScope != d.DisputedScope {
-				return domain.ErrDisputeResolutionScope
+			if err := checkResolutionScope(d, req.ResolutionScope); err != nil {
+				return err
 			}
 			return nil
 		},
@@ -529,6 +565,9 @@ func (s *PgStore) ResolveDispute(ctx context.Context, id string, req domain.Reso
 			d.ResolvedBy, d.ResolvedAt, d.Resolution, d.ResolvedSubject = &a.ActorID, &now, &req.Resolution, &sub
 			d.OutcomeCode, d.ResolutionScope, d.PolicyVersion = &oc, &scope, &req.PolicyVersion
 			d.RemedyCommandRefs = req.RemedyCommandRefs
+			d.ScopeItems, d.ResolutionEvidenceRefs = req.ScopeItems, req.EvidenceRefs
+			decided, effective := req.DecisionDate, req.EffectiveDate
+			d.DecisionDate, d.EffectiveDate = &decided, &effective
 			if d.ReviewerID == nil {
 				d.ReviewerID, d.ReviewerSubject = &a.ActorID, &sub
 			}
@@ -659,9 +698,15 @@ func (s *PgStore) GetDispute(ctx context.Context, id string) (*domain.DisputeDet
 		}
 		e.EvidenceRefs = []string{}
 		_ = json.Unmarshal(refs, &e.EvidenceRefs)
+		e.FromStatus, e.ToStatus = domain.LegacyStatusName(e.FromStatus), domain.LegacyStatusName(e.ToStatus)
 		out.History = append(out.History, e)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	out.Successors, err = listSuccessors(ctx, tx, tenantID, id)
+	return out, err
 }
 
 func (s *PgStore) ListDisputes(ctx context.Context, obligationID string) ([]domain.Dispute, error) {

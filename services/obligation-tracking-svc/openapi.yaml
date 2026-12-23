@@ -540,7 +540,7 @@ paths:
     post:
       tags: [disputes]
       operationId: raiseDispute
-      summary: Raise a dispute on an obligation (RAISED)
+      summary: Raise a dispute on an obligation (OPEN)
       description: |
         Evidence-gated: reason and at least one evidence reference are required (422 `evidence_required` without one);
         each reference is also recorded as DISPUTE evidence on the obligation. The case is linked to the obligation and
@@ -615,7 +615,7 @@ paths:
     post:
       tags: [disputes]
       operationId: startDisputeReview
-      summary: RAISED to UNDER_REVIEW
+      summary: OPEN to IN_REVIEW
       description: Independent decision-maker, checked on actor and subject identity (X-Principal-Id and optional X-On-Behalf-Of) against the originator (403 `segregation_of_duties`). expected_version is the dispute's row_version; X-Expected-Obligation-Version optionally checks the obligation.
       x-required-action: OBLIGATION_DISPUTE_REVIEW
       x-supports-expected-version: true
@@ -650,8 +650,8 @@ paths:
     post:
       tags: [disputes]
       operationId: escalateDispute
-      summary: RAISED or UNDER_REVIEW to ESCALATED
-      description: The escalation reason is required. The dispute stays open and keeps holding the obligation. expected_version is the dispute's row_version.
+      summary: IN_REVIEW to ESCALATED (optional step)
+      description: The escalation reason is required. OPEN cannot be escalated directly, no state is skipped (409 `dispute_wrong_status`). The dispute stays open and keeps holding the obligation. expected_version is the dispute's row_version.
       x-required-action: OBLIGATION_DISPUTE_ESCALATE
       x-supports-expected-version: true
       parameters:
@@ -669,11 +669,16 @@ paths:
     post:
       tags: [disputes]
       operationId: resolveDispute
-      summary: UNDER_REVIEW or ESCALATED to RESOLVED
+      summary: IN_REVIEW or ESCALATED to RESOLVED (merits outcomes only)
       description: |
         Independent decision-maker: the principal and the subject (X-On-Behalf-Of) must both differ from the originator
-        (403 `segregation_of_duties`). Requires outcome_code, resolution (the reason), policy_version and at least one
-        evidence reference (400 `invalid_request` / 422 `evidence_required`); resolution_scope must lie within the
+        (403 `segregation_of_duties`; also enforced by the database). outcome_code is matched exactly against UPHELD,
+        REJECTED, PARTIALLY_UPHELD, SETTLED: free text and WITHDRAWN are refused 400 `invalid_request` (WITHDRAWN is the
+        terminal outcome of a withdrawn case, never a merits resolution). Mandatory: resolution (the reason), policy_version
+        (rule version), decision_date and effective_date (YYYY-MM-DD; the decision date may not be in the future), at
+        least one evidence reference (422 `evidence_required`), itemised scope_items for PARTIALLY_UPHELD (refused for any
+        other outcome), and remedy_command_refs for every outcome except REJECTED (UPHELD: a separate remedy is
+        required; SETTLED: the settlement instrument). resolution_scope must lie within the
         disputed scope (422 `resolution_scope_outside_dispute`). A legacy case flagged NEEDS_RECONCILIATION is refused
         409 `dispute_needs_reconciliation` until reconciled. Resolving only closes the case: it never completes, waives,
         corrects a breach or changes the due date; any remedy is a separate authorised command whose reference may be
@@ -696,7 +701,7 @@ paths:
     post:
       tags: [disputes]
       operationId: withdrawDispute
-      summary: Any open status to WITHDRAWN
+      summary: OPEN, IN_REVIEW or ESCALATED to WITHDRAWN (outcome WITHDRAWN, no merits decision)
       description: Only the principal who raised the dispute may withdraw it (403 `withdraw_requires_raiser`). Releases the hold. expected_version is the dispute's row_version.
       x-required-action: OBLIGATION_DISPUTE_WITHDRAW
       x-supports-expected-version: true
@@ -758,6 +763,51 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/ReconcileDisputeRequest'}
       responses: *disputeResponses
+  /v1/obligation-disputes/{dispute_id}/successor-decisions:
+    post:
+      tags: [disputes]
+      operationId: recordDisputeSuccessorDecision
+      summary: Correct a finalised decision with a new versioned successor (append-only)
+      description: |
+        A finalised decision is never edited. A correction is a new row: version 1 supersedes the decision on the case
+        (supersedes_version 0), version n supersedes n-1. supersedes_version is mandatory and is the concurrency token: a
+        stale value is 409 `version_conflict` carrying the current version, and concurrent corrections serialise so
+        exactly one wins. Only a RESOLVED case carries a decision to correct (409 `dispute_not_decided` otherwise,
+        including WITHDRAWN: a withdrawal is not a merits decision). The body is a complete decision (same mandatory
+        facts and the same controlled outcomes as resolve; WITHDRAWN and free text are refused 400). The adjudicator must
+        be independent of the principal who raised the case, on actor and subject identity (403 `segregation_of_duties`;
+        also enforced by the database). The case row, the earlier decision and the obligation (status, due date, breach
+        facts, row_version) are not changed; nothing is tolled, waived or reversed, and any remedy is a separate command.
+        Event `com.zoikosuite.legal.obligation-dispute.successor-recorded`.
+      x-required-action: OBLIGATION_DISPUTE_SUCCESSOR_RECORD
+      x-supports-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/DisputeID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SuccessorDecisionRequest'}
+      responses:
+        '201':
+          description: The new decision version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SuccessorDecision'}
+        '400': {$ref: '#/components/responses/BadRequestExpectedVersion'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictOrVersion'}
+        '422':
+          description: evidence_required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503': {$ref: '#/components/responses/AuthzUnavailable'}
 components:
   securitySchemes:
     identityEnvelope:
@@ -1081,8 +1131,13 @@ components:
                   evidence_count: {type: integer}
     DisputeStatus:
       type: string
-      enum: [RAISED, UNDER_REVIEW, ESCALATED, RESOLVED, WITHDRAWN]
-      description: RAISED (case state OPEN), UNDER_REVIEW (IN_REVIEW) and ESCALATED are open; RESOLVED and WITHDRAWN are closed. case_state carries the directive names.
+      enum: [OPEN, IN_REVIEW, ESCALATED, RESOLVED, WITHDRAWN]
+      description: |
+        OPEN, IN_REVIEW and ESCALATED are open; RESOLVED and WITHDRAWN are closed. Lifecycle: OPEN -> IN_REVIEW -> ESCALATED
+        (optional) -> RESOLVED | WITHDRAWN; OPEN and IN_REVIEW may also be WITHDRAWN. Nothing skips a state, moves
+        backwards or leaves a closed state (database guard trigger as well as the service). Before migration 000010 the
+        stored names were RAISED and UNDER_REVIEW; they were mapped to OPEN and IN_REVIEW, and append-only history rows keep
+        the old names in the database but are served under the new ones.
     DisputeScope:
       type: string
       enum: [OBLIGATION, BREACH, FULFILMENT, DUE_DATE]
@@ -1090,6 +1145,54 @@ components:
     OutcomeCode:
       type: string
       enum: [UPHELD, REJECTED, PARTIALLY_UPHELD, SETTLED, WITHDRAWN]
+      description: |
+        UPHELD: claim accepted in full (a separate remedy is required). REJECTED: claim denied in full; the original
+        obligation facts stand. PARTIALLY_UPHELD: only the itemised issues are accepted. SETTLED: a documented, authorised
+        settlement (no implied waiver or performance). WITHDRAWN: withdrawn by an authorised party; no merits decision;
+        it is the outcome of a WITHDRAWN case only and is never accepted on resolve.
+    MeritsOutcomeCode:
+      type: string
+      enum: [UPHELD, REJECTED, PARTIALLY_UPHELD, SETTLED]
+    ScopeItem:
+      type: object
+      required: [issue, reason]
+      properties:
+        issue: {type: string}
+        reason: {type: string}
+    SuccessorDecision:
+      type: object
+      properties:
+        successor_version: {type: integer, minimum: 1}
+        supersedes_version: {type: integer, minimum: 0}
+        outcome_code: {$ref: '#/components/schemas/MeritsOutcomeCode'}
+        reason: {type: string}
+        resolution_scope: {$ref: '#/components/schemas/DisputeScope'}
+        scope_items: {type: array, items: {$ref: '#/components/schemas/ScopeItem'}}
+        evidence_refs: {type: array, items: {type: string}}
+        adjudicator_id: {type: string}
+        adjudicator_subject: {type: string}
+        policy_version: {type: string}
+        decision_date: {type: string, format: date}
+        effective_date: {type: string, format: date}
+        remedy_command_refs: {type: array, items: {type: string}}
+        correlation_id: {type: string}
+        recorded_at: {type: string, format: date-time}
+    SuccessorDecisionRequest:
+      type: object
+      required: [supersedes_version, outcome_code, reason, evidence_refs, policy_version, decision_date, effective_date]
+      properties:
+        decided_by: {type: string, description: Optional; when present it must equal the authenticated principal}
+        supersedes_version: {type: integer, minimum: 0, description: 0 for the decision on the case, otherwise the latest successor_version. The concurrency token}
+        outcome_code: {$ref: '#/components/schemas/MeritsOutcomeCode'}
+        reason: {type: string}
+        resolution_scope: {$ref: '#/components/schemas/DisputeScope'}
+        scope_items: {type: array, items: {$ref: '#/components/schemas/ScopeItem'}, description: Required for PARTIALLY_UPHELD, refused otherwise}
+        evidence_refs: {type: array, minItems: 1, items: {type: string}}
+        policy_version: {type: string}
+        decision_date: {type: string, format: date}
+        effective_date: {type: string, format: date}
+        remedy_command_refs: {type: array, items: {type: string}, description: Required unless the outcome is REJECTED}
+        expected_version: {type: integer, minimum: 1, description: Optional check of the dispute's row_version}
     DeadlineOverride:
       type: object
       properties:
@@ -1154,7 +1257,12 @@ components:
         remedy_command_refs: {type: array, items: {type: string}, description: References to separately authorised remedy commands; recorded only, never applied}
         deadline_override: {$ref: '#/components/schemas/DeadlineOverride'}
         legacy_origin: {type: boolean, description: Pre-dates migration 000008}
-        reconciliation_status: {type: string, enum: [NONE, NEEDS_RECONCILIATION, RECONCILED]}
+        reconciliation_status: {type: string, enum: [NONE, NEEDS_RECONCILIATION, RECONCILED, QUARANTINED], description: QUARANTINED marks a historical row whose state and outcome could not be mapped to the Q8 taxonomy (migration 000010); a copy is in obligation_dispute_quarantine and it needs supervised reconciliation}
+        scope_items: {type: array, items: {$ref: '#/components/schemas/ScopeItem'}, description: The itemised accepted issues of a PARTIALLY_UPHELD decision}
+        resolution_evidence_refs: {type: array, items: {type: string}}
+        decision_date: {type: string, format: date}
+        effective_date: {type: string, format: date}
+        decision_model: {type: integer, enum: [1, 2], description: 1 = decided before migration 000010 (facts as recorded then, never back-filled); 2 = decided under the Q8 rules}
         reconciliation_note: {type: string}
         reconciled_by: {type: string}
         reconciled_at: {type: string, format: date-time}
@@ -1175,6 +1283,7 @@ components:
         - type: object
           properties:
             history: {type: array, items: {$ref: '#/components/schemas/DisputeEvent'}}
+            successor_decisions: {type: array, items: {$ref: '#/components/schemas/SuccessorDecision'}, description: Versioned corrections of the finalised decision, oldest first}
     RaiseDisputeRequest:
       type: object
       required: [reason, evidence_refs]
@@ -1200,14 +1309,17 @@ components:
         expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
     ResolveDisputeRequest:
       type: object
-      required: [resolution, outcome_code, policy_version, evidence_refs]
+      required: [resolution, outcome_code, policy_version, evidence_refs, decision_date, effective_date]
       properties:
         resolved_by: {type: string}
         resolution: {type: string, description: The reason for the decision}
-        outcome_code: {$ref: '#/components/schemas/OutcomeCode'}
-        policy_version: {type: string, description: Version of the dispute policy the decision was taken under}
+        outcome_code: {$ref: '#/components/schemas/MeritsOutcomeCode'}
+        policy_version: {type: string, description: Version of the rule/dispute policy the decision was taken under}
+        decision_date: {type: string, format: date, description: When the adjudicator decided; not in the future}
+        effective_date: {type: string, format: date, description: When the decision takes effect}
+        scope_items: {type: array, items: {$ref: '#/components/schemas/ScopeItem'}, description: Required for PARTIALLY_UPHELD (itemise each accepted issue and its reason), refused for any other outcome}
         resolution_scope: {$ref: '#/components/schemas/DisputeScope', description: Defaults to the disputed scope; must lie within it}
-        remedy_command_refs: {type: array, items: {type: string}, description: Optional references to separately issued remedy commands; recorded, never applied}
+        remedy_command_refs: {type: array, items: {type: string}, description: References to separately issued remedy commands (SETTLED - the settlement instrument); recorded, never applied. Required unless the outcome is REJECTED}
         evidence_refs: {type: array, minItems: 1, items: {type: string}}
         expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
     WithdrawDisputeRequest:

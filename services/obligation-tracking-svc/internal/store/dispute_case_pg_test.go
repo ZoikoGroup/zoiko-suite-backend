@@ -27,8 +27,17 @@ func asSubject(tenantID, actor, subject string) context.Context {
 	return store.WithAudit(middleware.WithTenant(context.Background(), tenantID), store.Audit{ActorID: actor, SubjectID: subject, CorrelationID: "corr-1"})
 }
 
+// resolveWith is a complete decision under the Q8 rules for the given merits outcome.
 func resolveWith(outcome domain.OutcomeCode) domain.ResolveDisputeRequest {
-	return domain.ResolveDisputeRequest{Resolution: "decided on the evidence", OutcomeCode: outcome, PolicyVersion: "dp-2026.1", EvidenceRefs: []string{"v://decision-1"}}
+	r := domain.ResolveDisputeRequest{Resolution: "decided on the evidence", OutcomeCode: outcome, PolicyVersion: "dp-2026.1", EvidenceRefs: []string{"v://decision-1"},
+		DecisionDate: "2026-12-01", EffectiveDate: "2026-12-15"}
+	if outcome == domain.OutcomePartiallyUpheld {
+		r.ScopeItems = []domain.ScopeItem{{Issue: "late-delivery penalty", Reason: "acceptance note proves delivery on time"}}
+	}
+	if outcome != domain.OutcomeRejected {
+		r.RemedyCommandRefs = []string{"cmd://remedy/1"}
+	}
+	return r
 }
 
 func openCase(t *testing.T, s *store.PgStore, alice context.Context, obligationID string) *domain.Dispute {
@@ -93,7 +102,7 @@ func TestCase_DuplicateRaiseRejected_AlsoThroughLegacyCommand_AndByTheDatabase(t
 		t.Fatalf("legacy duplicate = %v, want ErrDisputeOpen", err)
 	}
 	if _, err := pool.Exec(context.Background(), `INSERT INTO obligation_disputes (dispute_id, tenant_id, obligation_id, legal_entity_id, status, reason, raised_by)
-		VALUES ('dsp-raw','tenant-a',$1,'le-us','RAISED','x','carol')`, o.ObligationID); err == nil {
+		VALUES ('dsp-raw','tenant-a',$1,'le-us','OPEN','x','carol')`, o.ObligationID); err == nil {
 		t.Fatal("the database accepted a second open case")
 	}
 	if list, _ := s.ListDisputes(ctx, o.ObligationID); len(list) != 1 || list[0].DisputeID != d.DisputeID {
@@ -139,11 +148,11 @@ func TestCase_ResolutionNeedsOutcomePolicyEvidence_AndRecordsDecisionFacts(t *te
 		t.Fatalf("review: %v", err)
 	}
 	for name, r := range map[string]domain.ResolveDisputeRequest{
-		"no outcome":  {Resolution: "r", PolicyVersion: "p", EvidenceRefs: []string{"v"}},
-		"bad outcome": {Resolution: "r", OutcomeCode: "MAYBE", PolicyVersion: "p", EvidenceRefs: []string{"v"}},
-		"no policy":   {Resolution: "r", OutcomeCode: domain.OutcomeUpheld, EvidenceRefs: []string{"v"}},
-		"no reason":   {OutcomeCode: domain.OutcomeUpheld, PolicyVersion: "p", EvidenceRefs: []string{"v"}},
-		"no evidence": {Resolution: "r", OutcomeCode: domain.OutcomeUpheld, PolicyVersion: "p"},
+		"no outcome":  {Resolution: "r", PolicyVersion: "p", EvidenceRefs: []string{"v"}, DecisionDate: "2026-12-01", EffectiveDate: "2026-12-15"},
+		"bad outcome": {Resolution: "r", OutcomeCode: "MAYBE", PolicyVersion: "p", EvidenceRefs: []string{"v"}, DecisionDate: "2026-12-01", EffectiveDate: "2026-12-15"},
+		"no policy":   {Resolution: "r", OutcomeCode: domain.OutcomeRejected, EvidenceRefs: []string{"v"}, DecisionDate: "2026-12-01", EffectiveDate: "2026-12-15"},
+		"no reason":   {OutcomeCode: domain.OutcomeRejected, PolicyVersion: "p", EvidenceRefs: []string{"v"}, DecisionDate: "2026-12-01", EffectiveDate: "2026-12-15"},
+		"no evidence": {Resolution: "r", OutcomeCode: domain.OutcomeRejected, PolicyVersion: "p", DecisionDate: "2026-12-01", EffectiveDate: "2026-12-15"},
 	} {
 		if name == "scope clash" || name == "settled fine" {
 			continue
@@ -276,6 +285,9 @@ func TestCase_OrdinaryClosureDeniedWhileOpen_ButEvidenceAndWorkContinue(t *testi
 	}
 	if _, err := s.MarkInProgress(alice, o.ObligationID, "alice"); err != nil {
 		t.Fatalf("mark in progress while open: %v", err)
+	}
+	if _, err := s.StartDisputeReview(bob, d.DisputeID, domain.StartDisputeReviewRequest{}); err != nil {
+		t.Fatalf("start review: %v", err)
 	}
 	if _, err := s.EscalateDispute(bob, d.DisputeID, domain.EscalateDisputeRequest{EscalationReason: "urgent"}); err != nil {
 		t.Fatalf("escalate: %v", err)
@@ -466,7 +478,7 @@ func TestCase_DeadlineOverride_RecordedWithAuthorityAndEvidence_NeverApplied(t *
 	}
 	ov := got.DeadlineOverride
 	if ov == nil || ov.OriginalDueDate != "2026-12-01" || ov.RevisedDueDate != "2027-01-31" || ov.Authority != "board-res-2026-114" ||
-		len(ov.EvidenceRefs) != 1 || ov.By != "bob" || got.Status != domain.DisputeRaised {
+		len(ov.EvidenceRefs) != 1 || ov.By != "bob" || got.Status != domain.DisputeOpen {
 		t.Fatalf("override = %+v (case %+v)", ov, got)
 	}
 	if _, err := s.RecordDeadlineOverride(bob, d.DisputeID, good); !errors.Is(err, domain.ErrDisputeOverrideExists) {
@@ -504,7 +516,7 @@ func TestCase_LegacyDataMigration_KeepsHistory_FlagsAmbiguousCasesForReconciliat
 		t.Fatalf("connect: %v", err)
 	}
 	t.Cleanup(pool.Close)
-	_, _ = pool.Exec(bg, `DROP TABLE IF EXISTS obligation_dispute_events, obligation_disputes, obligation_evidence, obligations, outbox_events, idempotency_keys CASCADE;`)
+	_, _ = pool.Exec(bg, `DROP TABLE IF EXISTS obligation_dispute_successors, obligation_dispute_quarantine, obligation_dispute_events, obligation_disputes, obligation_evidence, obligations, outbox_events, idempotency_keys CASCADE;`)
 	_, filename, _, _ := runtime.Caller(0)
 	ups, _ := filepath.Glob(filepath.Join(filepath.Dir(filename), "../../deployments/migrations", "*.up.sql"))
 	sort.Strings(ups)
@@ -604,6 +616,23 @@ func TestCase_LegacyDataMigration_KeepsHistory_FlagsAmbiguousCasesForReconciliat
 	_ = pool.QueryRow(bg, `SELECT status FROM obligations WHERE obligation_id='o-legacy-disputed'`).Scan(&st)
 	if hist != 1 || st != "DISPUTED" {
 		t.Fatalf("history rows=%d, legacy obligation status=%s; the legacy status must be retained until reconciled", hist, st)
+	}
+
+	// Migration 000010 (Q8) maps the stored names on top of that data; nothing is lost and the flags survive.
+	apply("000010", false)
+	var casesAfter10 int
+	_ = pool.QueryRow(bg, `SELECT count(*) FROM obligation_disputes`).Scan(&casesAfter10)
+	if casesAfter10 != casesBefore+1 {
+		t.Fatalf("cases after 000010 = %d, want %d (no row lost)", casesAfter10, casesBefore+1)
+	}
+	if r := read("dsp-legacy-o-legacy-disputed"); r.status != "OPEN" || r.reconcile != "NEEDS_RECONCILIATION" || !r.legacy {
+		t.Fatalf("mapped synthesised case = %+v", r)
+	}
+	if r := read("dsp-open"); r.status != "OPEN" || r.reconcile != "NONE" {
+		t.Fatalf("mapped open case = %+v", r)
+	}
+	if r := read("dsp-closed"); r.status != "RESOLVED" || !r.legacy {
+		t.Fatalf("closed legacy case after 000010 = %+v", r)
 	}
 
 	// Through the service: a flagged case cannot be decided until a reviewer reconciles it.

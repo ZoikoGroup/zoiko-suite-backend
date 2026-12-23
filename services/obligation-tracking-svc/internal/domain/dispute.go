@@ -49,6 +49,10 @@ var (
 	// ErrDisputeOverrideMismatch means the original_due_date the caller sent is not the obligation's current due date.
 	ErrDisputeOverrideMismatch = errors.New("original_due_date is not the obligation's current due date")
 
+	// ErrDisputeNotDecided means a successor decision was attempted on a case that carries no merits decision (it is not
+	// RESOLVED: still open, or withdrawn, which decides nothing on the merits).
+	ErrDisputeNotDecided = errors.New("only a RESOLVED case carries a decision that a successor decision can correct")
+
 	// ErrDisputeResolutionScope means the resolution scope lies outside the disputed scope.
 	ErrDisputeResolutionScope = errors.New("resolution_scope lies outside the disputed scope")
 )
@@ -129,39 +133,69 @@ const (
 	OutcomeWithdrawn       OutcomeCode = "WITHDRAWN"
 )
 
+// Valid reports whether o is one of the five controlled codes. Anything else (free text, another case, padding) is not.
 func (o OutcomeCode) Valid() bool {
+	return o.MeritsOutcome() || o == OutcomeWithdrawn
+}
+
+// MeritsOutcome reports whether o decides the merits. Only these may close a case as RESOLVED. WITHDRAWN is the
+// outcome of a withdrawn case: no merits decision, terminal withdrawal only.
+func (o OutcomeCode) MeritsOutcome() bool {
 	switch o {
-	case OutcomeUpheld, OutcomeRejected, OutcomePartiallyUpheld, OutcomeSettled, OutcomeWithdrawn:
+	case OutcomeUpheld, OutcomeRejected, OutcomePartiallyUpheld, OutcomeSettled:
 		return true
 	}
 	return false
 }
 
+// RequiresRemedy reports whether the outcome grants something that needs a separately authorised remedy command (or,
+// for SETTLED, the settlement instrument) to be referenced. REJECTED leaves the original obligation facts as they are.
+func (o OutcomeCode) RequiresRemedy() bool { return o.MeritsOutcome() && o != OutcomeRejected }
+
 type DisputeStatus string
 
 const (
-	DisputeRaised      DisputeStatus = "RAISED"
-	DisputeUnderReview DisputeStatus = "UNDER_REVIEW"
-	DisputeEscalated   DisputeStatus = "ESCALATED"
-	DisputeResolved    DisputeStatus = "RESOLVED"
-	DisputeWithdrawn   DisputeStatus = "WITHDRAWN"
+	DisputeOpen      DisputeStatus = "OPEN"
+	DisputeInReview  DisputeStatus = "IN_REVIEW"
+	DisputeEscalated DisputeStatus = "ESCALATED"
+	DisputeResolved  DisputeStatus = "RESOLVED"
+	DisputeWithdrawn DisputeStatus = "WITHDRAWN"
 )
 
 // IsOpen reports whether the dispute still holds its obligation.
 func (s DisputeStatus) IsOpen() bool {
-	return s == DisputeRaised || s == DisputeUnderReview || s == DisputeEscalated
+	return s == DisputeOpen || s == DisputeInReview || s == DisputeEscalated
 }
 
-// CaseState is the directive's lifecycle name for a stored status: OPEN, IN_REVIEW, ESCALATED, RESOLVED, WITHDRAWN.
-// The stored names (RAISED, UNDER_REVIEW) are kept for existing clients.
-func (s DisputeStatus) CaseState() string {
-	switch s {
-	case DisputeRaised:
-		return "OPEN"
-	case DisputeUnderReview:
-		return "IN_REVIEW"
+// CaseState is the directive's lifecycle name for a stored status. Since migration 000010 the stored names are the
+// directive's names; it is kept so the case_state field of existing clients keeps working.
+func (s DisputeStatus) CaseState() string { return string(s) }
+
+// CanTransition is the lifecycle: OPEN -> IN_REVIEW -> ESCALATED (optional) -> RESOLVED | WITHDRAWN, and OPEN or
+// IN_REVIEW may also be withdrawn. Nothing leaves RESOLVED or WITHDRAWN, nothing moves backwards and nothing skips a
+// state. The database guard trigger enforces the same matrix.
+func CanTransition(from, to DisputeStatus) bool {
+	switch from {
+	case DisputeOpen:
+		return to == DisputeInReview || to == DisputeWithdrawn
+	case DisputeInReview:
+		return to == DisputeEscalated || to == DisputeResolved || to == DisputeWithdrawn
+	case DisputeEscalated:
+		return to == DisputeResolved || to == DisputeWithdrawn
 	}
-	return string(s)
+	return false
+}
+
+// LegacyStatusName maps a name written before migration 000010 (history rows are append-only and keep it) to the
+// directive's name. Other values are returned unchanged.
+func LegacyStatusName(s string) string {
+	switch s {
+	case "RAISED":
+		return string(DisputeOpen)
+	case "UNDER_REVIEW":
+		return string(DisputeInReview)
+	}
+	return s
 }
 
 type Dispute struct {
@@ -211,6 +245,16 @@ type Dispute struct {
 	RemedyCommandRefs []string          `json:"remedy_command_refs"`
 	DeadlineOverride  *DeadlineOverride `json:"deadline_override,omitempty"`
 
+	// ScopeItems itemise what a PARTIALLY_UPHELD decision accepts. DecisionDate is when the adjudicator decided,
+	// EffectiveDate when the decision takes effect; both are dates the adjudicator states, never derived.
+	ScopeItems             []ScopeItem `json:"scope_items"`
+	ResolutionEvidenceRefs []string    `json:"resolution_evidence_refs"`
+	DecisionDate           *string     `json:"decision_date,omitempty"`
+	EffectiveDate          *string     `json:"effective_date,omitempty"`
+	// DecisionModel is 1 for a case decided before migration 000010 (its decision facts are whatever was recorded then)
+	// and 2 for one decided under the Q8 rules.
+	DecisionModel int `json:"decision_model"`
+
 	LegacyOrigin         bool       `json:"legacy_origin"`
 	ReconciliationStatus string     `json:"reconciliation_status"`
 	ReconciliationNote   *string    `json:"reconciliation_note,omitempty"`
@@ -256,10 +300,37 @@ type DisputeEvent struct {
 	OccurredAt    time.Time `json:"occurred_at"`
 }
 
-// DisputeDetail is a dispute with its history.
+// ScopeItem is one disputed issue a PARTIALLY_UPHELD decision accepts, with its reason.
+type ScopeItem struct {
+	Issue  string `json:"issue"`
+	Reason string `json:"reason"`
+}
+
+// SuccessorDecision is a versioned correction of a finalised decision. Version 1 supersedes the decision recorded on the
+// case (version 0); version n supersedes n-1. Rows are append-only: nothing earlier is edited or removed.
+type SuccessorDecision struct {
+	SuccessorVersion   int          `json:"successor_version"`
+	SupersedesVersion  int          `json:"supersedes_version"`
+	OutcomeCode        OutcomeCode  `json:"outcome_code"`
+	Reason             string       `json:"reason"`
+	ResolutionScope    DisputeScope `json:"resolution_scope"`
+	ScopeItems         []ScopeItem  `json:"scope_items"`
+	EvidenceRefs       []string     `json:"evidence_refs"`
+	AdjudicatorID      string       `json:"adjudicator_id"`
+	AdjudicatorSubject string       `json:"adjudicator_subject"`
+	PolicyVersion      string       `json:"policy_version"`
+	DecisionDate       string       `json:"decision_date"`
+	EffectiveDate      string       `json:"effective_date"`
+	RemedyCommandRefs  []string     `json:"remedy_command_refs"`
+	CorrelationID      string       `json:"correlation_id,omitempty"`
+	RecordedAt         time.Time    `json:"recorded_at"`
+}
+
+// DisputeDetail is a dispute with its history and any successor decisions, oldest first.
 type DisputeDetail struct {
 	Dispute
-	History []DisputeEvent `json:"history"`
+	History    []DisputeEvent      `json:"history"`
+	Successors []SuccessorDecision `json:"successor_decisions"`
 }
 
 type RaiseDisputeRequest struct {
@@ -286,8 +357,31 @@ type ResolveDisputeRequest struct {
 	PolicyVersion string `json:"policy_version"`
 	// ResolutionScope defaults to the case's disputed scope; it must lie within it.
 	ResolutionScope DisputeScope `json:"resolution_scope,omitempty"`
-	// RemedyCommandRefs optionally names remedy commands issued separately; they are recorded, never applied.
+	// RemedyCommandRefs name the remedy commands (or, for SETTLED, the settlement instrument) issued separately; they are
+	// recorded, never applied. Mandatory unless the outcome is REJECTED.
 	RemedyCommandRefs []string `json:"remedy_command_refs,omitempty"`
+	// ScopeItems itemise a PARTIALLY_UPHELD decision (mandatory there, refused for any other outcome).
+	ScopeItems []ScopeItem `json:"scope_items,omitempty"`
+	// DecisionDate and EffectiveDate are YYYY-MM-DD, both mandatory. The decision date may not be in the future.
+	DecisionDate  string `json:"decision_date"`
+	EffectiveDate string `json:"effective_date"`
+}
+
+// SuccessorDecisionRequest records a correction of a finalised decision as a new version. It carries the full decision
+// again (a successor stands on its own) plus the version it supersedes: 0 for the decision on the case, otherwise the
+// latest successor_version. A stale value is 409 version_conflict.
+type SuccessorDecisionRequest struct {
+	DecidedBy         string       `json:"decided_by,omitempty"`
+	SupersedesVersion *int         `json:"supersedes_version"`
+	OutcomeCode       OutcomeCode  `json:"outcome_code"`
+	Reason            string       `json:"reason"`
+	ResolutionScope   DisputeScope `json:"resolution_scope,omitempty"`
+	ScopeItems        []ScopeItem  `json:"scope_items,omitempty"`
+	EvidenceRefs      []string     `json:"evidence_refs"`
+	PolicyVersion     string       `json:"policy_version"`
+	DecisionDate      string       `json:"decision_date"`
+	EffectiveDate     string       `json:"effective_date"`
+	RemedyCommandRefs []string     `json:"remedy_command_refs,omitempty"`
 }
 
 // DeadlineOverrideRequest records an authorised deadline exception on an open case.
@@ -348,20 +442,86 @@ func (r *RaiseDisputeRequest) Validate() error {
 
 func (r *ResolveDisputeRequest) Validate() error {
 	r.Resolution, r.PolicyVersion = strings.TrimSpace(r.Resolution), strings.TrimSpace(r.PolicyVersion)
-	r.EvidenceRefs, r.RemedyCommandRefs = cleanRefs(r.EvidenceRefs), cleanRefs(r.RemedyCommandRefs)
-	r.OutcomeCode = OutcomeCode(strings.ToUpper(strings.TrimSpace(string(r.OutcomeCode))))
+	r.DecisionDate, r.EffectiveDate = strings.TrimSpace(r.DecisionDate), strings.TrimSpace(r.EffectiveDate)
+	r.EvidenceRefs, r.RemedyCommandRefs, r.ScopeItems = cleanRefs(r.EvidenceRefs), cleanRefs(r.RemedyCommandRefs), cleanItems(r.ScopeItems)
 	r.ResolutionScope = DisputeScope(strings.ToUpper(strings.TrimSpace(string(r.ResolutionScope))))
 	if r.Resolution == "" {
 		return InvalidFact("resolution (the reason) is required")
 	}
-	if !r.OutcomeCode.Valid() {
-		return InvalidFact("outcome_code must be one of UPHELD, REJECTED, PARTIALLY_UPHELD, SETTLED, WITHDRAWN")
+	if err := validateDecision(r.OutcomeCode, r.PolicyVersion, r.DecisionDate, r.EffectiveDate, r.ResolutionScope, r.ScopeItems, r.RemedyCommandRefs); err != nil {
+		return err
 	}
-	if r.PolicyVersion == "" {
-		return InvalidFact("policy_version is required")
+	if len(r.EvidenceRefs) == 0 {
+		return ErrEvidenceRequired
 	}
-	if r.ResolutionScope != "" && !r.ResolutionScope.Valid() {
+	return nil
+}
+
+// validateDecision is the part of a decision that a resolution and a successor decision share. The outcome is matched
+// exactly against the controlled taxonomy: there is no case folding, trimming or free text. WITHDRAWN is not a merits
+// outcome and is refused here; a case is withdrawn by the withdraw command.
+func validateDecision(outcome OutcomeCode, policyVersion, decisionDate, effectiveDate string, scope DisputeScope, items []ScopeItem, remedy []string) error {
+	if outcome == OutcomeWithdrawn {
+		return InvalidFact("outcome_code WITHDRAWN is not a merits outcome and cannot resolve a case; withdraw the case instead")
+	}
+	if !outcome.MeritsOutcome() {
+		return InvalidFact("outcome_code must be exactly one of UPHELD, REJECTED, PARTIALLY_UPHELD, SETTLED")
+	}
+	if policyVersion == "" {
+		return InvalidFact("policy_version (the rule version the decision was taken under) is required")
+	}
+	if scope != "" && !scope.Valid() {
 		return InvalidFact("resolution_scope must be one of OBLIGATION, BREACH, FULFILMENT, DUE_DATE")
+	}
+	dd, err := time.Parse(DateLayout, decisionDate)
+	if err != nil {
+		return InvalidFact("decision_date is required as YYYY-MM-DD")
+	}
+	if _, err := time.Parse(DateLayout, effectiveDate); err != nil {
+		return InvalidFact("effective_date is required as YYYY-MM-DD")
+	}
+	if dd.After(time.Now().UTC().Truncate(24 * time.Hour)) {
+		return InvalidFact("decision_date may not be in the future")
+	}
+	if outcome == OutcomePartiallyUpheld {
+		if len(items) == 0 {
+			return InvalidFact("scope_items are required for PARTIALLY_UPHELD: itemise each accepted issue and the reason")
+		}
+	} else if len(items) > 0 {
+		return InvalidFact("scope_items apply only to PARTIALLY_UPHELD")
+	}
+	for _, it := range items {
+		if strings.TrimSpace(it.Issue) == "" || strings.TrimSpace(it.Reason) == "" {
+			return InvalidFact("every scope item needs an issue and a reason")
+		}
+	}
+	if outcome.RequiresRemedy() && len(remedy) == 0 {
+		return InvalidFact("remedy_command_refs are required for " + string(outcome) + " (a separate remedy command, or the settlement instrument); REJECTED needs none")
+	}
+	return nil
+}
+
+func cleanItems(in []ScopeItem) []ScopeItem {
+	out := []ScopeItem{}
+	for _, it := range in {
+		out = append(out, ScopeItem{Issue: strings.TrimSpace(it.Issue), Reason: strings.TrimSpace(it.Reason)})
+	}
+	return out
+}
+
+func (r *SuccessorDecisionRequest) Validate() error {
+	r.Reason, r.PolicyVersion = strings.TrimSpace(r.Reason), strings.TrimSpace(r.PolicyVersion)
+	r.DecisionDate, r.EffectiveDate = strings.TrimSpace(r.DecisionDate), strings.TrimSpace(r.EffectiveDate)
+	r.EvidenceRefs, r.RemedyCommandRefs, r.ScopeItems = cleanRefs(r.EvidenceRefs), cleanRefs(r.RemedyCommandRefs), cleanItems(r.ScopeItems)
+	r.ResolutionScope = DisputeScope(strings.ToUpper(strings.TrimSpace(string(r.ResolutionScope))))
+	if r.SupersedesVersion == nil || *r.SupersedesVersion < 0 {
+		return InvalidFact("supersedes_version is required: 0 for the decision on the case, otherwise the latest successor_version")
+	}
+	if r.Reason == "" {
+		return InvalidFact("reason is required")
+	}
+	if err := validateDecision(r.OutcomeCode, r.PolicyVersion, r.DecisionDate, r.EffectiveDate, r.ResolutionScope, r.ScopeItems, r.RemedyCommandRefs); err != nil {
+		return err
 	}
 	if len(r.EvidenceRefs) == 0 {
 		return ErrEvidenceRequired

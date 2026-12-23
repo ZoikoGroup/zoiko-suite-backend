@@ -180,7 +180,7 @@ const openStatuses = `status IN ('ACTIVE','DUE','IN_PROGRESS')`
 
 // heldByDispute is true for an obligation with an open dispute case. It only labels (the dispute badge, the
 // held_by_dispute count): an open case never removes an obligation from the overdue lists or the due sweep.
-const heldByDispute = `EXISTS (SELECT 1 FROM obligation_disputes d WHERE d.tenant_id=obligations.tenant_id AND d.obligation_id=obligations.obligation_id AND d.status IN ('RAISED','UNDER_REVIEW','ESCALATED'))`
+const heldByDispute = `EXISTS (SELECT 1 FROM obligation_disputes d WHERE d.tenant_id=obligations.tenant_id AND d.obligation_id=obligations.obligation_id AND d.status IN ('OPEN','IN_REVIEW','ESCALATED'))`
 
 func (s *PgStore) GetDueSchedule(ctx context.Context, legalEntityID string, windowDays int, now time.Time) (*domain.DueSchedule, error) {
 	if windowDays <= 0 {

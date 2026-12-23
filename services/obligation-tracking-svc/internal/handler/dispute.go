@@ -18,6 +18,9 @@ const (
 	actionDisputeEscalate = "OBLIGATION_DISPUTE_ESCALATE"
 	actionDisputeResolve  = "OBLIGATION_DISPUTE_RESOLVE"
 	actionDisputeWithdraw = "OBLIGATION_DISPUTE_WITHDRAW"
+	// A correction of a finalised decision is its own protected command: a successor decision. It is deliberately not
+	// the resolve action, so the right to decide a case is not the right to rewrite a decision (migration 000090).
+	actionDisputeSuccessor = "OBLIGATION_DISPUTE_SUCCESSOR_RECORD"
 	// The deadline override is a resolution-level decision and the reconciliation a review-level one; both reuse the
 	// existing actions rather than adding new ones.
 	actionDisputeDeadlineOverride = actionDisputeResolve
@@ -37,6 +40,7 @@ func registerDisputes(r chi.Router, h *Handler) {
 	r.Post("/v1/obligation-disputes/{dispute_id}/withdraw", h.WithdrawDispute)
 	r.Post("/v1/obligation-disputes/{dispute_id}/deadline-override", h.RecordDeadlineOverride)
 	r.Post("/v1/obligation-disputes/{dispute_id}/reconcile", h.ReconcileDispute)
+	r.Post("/v1/obligation-disputes/{dispute_id}/successor-decisions", h.RecordSuccessorDecision)
 }
 
 // bindDisputeWrite decodes the body into req and attaches the optional expected_version / X-Expected-Version to the
@@ -196,6 +200,40 @@ func (h *Handler) RecordDeadlineOverride(w http.ResponseWriter, r *http.Request)
 		func(r *http.Request, p, id string) (*domain.Dispute, error) {
 			return h.disputes.RecordDeadlineOverride(auditCtx(r, p), id, req)
 		})
+}
+
+// RecordSuccessorDecision serves POST /v1/obligation-disputes/{dispute_id}/successor-decisions: a versioned correction of
+// a finalised decision. It returns 201 with the new decision version; the case and the obligation are not changed.
+func (h *Handler) RecordSuccessorDecision(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "dispute_id")
+	var req domain.SuccessorDecisionRequest
+	var ok bool
+	if r, ok = bindDisputeWrite(w, r, &req); !ok {
+		return
+	}
+	if err := req.Validate(); err != nil {
+		h.writeLifecycleErr(w, "invalid dispute command", err)
+		return
+	}
+	existing, err := h.disputes.GetDispute(r.Context(), id)
+	if err != nil {
+		h.writeLifecycleErr(w, "failed to fetch dispute", err)
+		return
+	}
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok || !requireActor(w, principalID, req.DecidedBy) {
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionDisputeSuccessor); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	sd, err := h.disputes.RecordSuccessorDecision(auditCtx(r, principalID), id, req)
+	if err != nil {
+		h.writeLifecycleErr(w, "failed to record successor decision", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, sd)
 }
 
 // ReconcileDispute serves POST /v1/obligation-disputes/{dispute_id}/reconcile.

@@ -55,7 +55,7 @@ func TestOverlay_DisputedIsDerived_NeverContradictsTheCase(t *testing.T) {
 }
 
 func TestCaseState_DirectiveNames(t *testing.T) {
-	for s, want := range map[DisputeStatus]string{DisputeRaised: "OPEN", DisputeUnderReview: "IN_REVIEW", DisputeEscalated: "ESCALATED", DisputeResolved: "RESOLVED", DisputeWithdrawn: "WITHDRAWN"} {
+	for s, want := range map[DisputeStatus]string{DisputeOpen: "OPEN", DisputeInReview: "IN_REVIEW", DisputeEscalated: "ESCALATED", DisputeResolved: "RESOLVED", DisputeWithdrawn: "WITHDRAWN"} {
 		if s.CaseState() != want {
 			t.Fatalf("%s -> %s, want %s", s, s.CaseState(), want)
 		}
@@ -63,7 +63,8 @@ func TestCaseState_DirectiveNames(t *testing.T) {
 }
 
 func TestResolveAndOverrideValidation(t *testing.T) {
-	ok := ResolveDisputeRequest{Resolution: "r", OutcomeCode: "upheld", PolicyVersion: "p1", EvidenceRefs: []string{"v"}}
+	ok := ResolveDisputeRequest{Resolution: "r", OutcomeCode: OutcomeUpheld, PolicyVersion: "p1", EvidenceRefs: []string{"v"},
+		DecisionDate: "2026-12-01", EffectiveDate: "2026-12-15", RemedyCommandRefs: []string{"cmd://remedy/1"}}
 	if err := ok.Validate(); err != nil || ok.OutcomeCode != OutcomeUpheld {
 		t.Fatalf("valid resolve: %v %s", err, ok.OutcomeCode)
 	}

@@ -36,7 +36,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	_, filename, _, _ := runtime.Caller(0)
 	base := filepath.Dir(filename)
 
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS obligation_dispute_events, obligation_disputes, obligation_evidence, obligations, outbox_events, idempotency_keys CASCADE;`)
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS obligation_dispute_successors, obligation_dispute_quarantine, obligation_dispute_events, obligation_disputes, obligation_evidence, obligations, outbox_events, idempotency_keys CASCADE;`)
 
 	// Every forward migration, in order — the same set init-db.sh applies.
 	ups, err := filepath.Glob(filepath.Join(base, "../../deployments/migrations", "*.up.sql"))

@@ -107,6 +107,8 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 		writeCoded(w, http.StatusConflict, "original_due_date_mismatch", err.Error())
 	case errors.Is(err, domain.ErrDisputeResolutionScope):
 		writeCoded(w, http.StatusUnprocessableEntity, "resolution_scope_outside_dispute", err.Error())
+	case errors.Is(err, domain.ErrDisputeNotDecided):
+		writeCoded(w, http.StatusConflict, "dispute_not_decided", err.Error())
 	case errors.Is(err, domain.ErrDisputeWrongStatus):
 		writeCoded(w, http.StatusConflict, "dispute_wrong_status", err.Error())
 	case errors.Is(err, domain.ErrTenantMissing):

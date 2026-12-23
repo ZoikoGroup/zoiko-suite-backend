@@ -16,7 +16,8 @@ func raiseReq() domain.RaiseDisputeRequest {
 }
 
 func resolveReq(reason string) domain.ResolveDisputeRequest {
-	return domain.ResolveDisputeRequest{Resolution: reason, OutcomeCode: domain.OutcomeRejected, PolicyVersion: "dp-1", EvidenceRefs: []string{"v://1"}}
+	return domain.ResolveDisputeRequest{Resolution: reason, OutcomeCode: domain.OutcomeRejected, PolicyVersion: "dp-1", EvidenceRefs: []string{"v://1"},
+		DecisionDate: "2026-12-01", EffectiveDate: "2026-12-15"}
 }
 
 func TestDispute_FullPath_MakerChecker_History_AndEvents(t *testing.T) {
@@ -33,7 +34,7 @@ func TestDispute_FullPath_MakerChecker_History_AndEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("raise: %v", err)
 	}
-	if d.Status != domain.DisputeRaised || d.RaisedBy != "alice" || d.RowVersion != 1 || len(d.EvidenceRefs) != 2 {
+	if d.Status != domain.DisputeOpen || d.RaisedBy != "alice" || d.RowVersion != 1 || len(d.EvidenceRefs) != 2 {
 		t.Fatalf("raised = %+v", d)
 	}
 	if n, _ := s.CountEvidence(ctx, o.ObligationID, domain.EvidenceDispute); n != 2 {
@@ -51,18 +52,19 @@ func TestDispute_FullPath_MakerChecker_History_AndEvents(t *testing.T) {
 		t.Fatalf("raiser starting review = %v, want segregation of duties", err)
 	}
 	if _, err := s.ResolveDispute(bob, d.DisputeID, resolveReq("x")); !errors.Is(err, domain.ErrDisputeWrongStatus) {
-		t.Fatalf("resolve from RAISED = %v, want wrong status", err)
+		t.Fatalf("resolve from OPEN = %v, want wrong status", err)
 	}
-	if d, err = s.StartDisputeReview(bob, d.DisputeID, domain.StartDisputeReviewRequest{Note: "taking it"}); err != nil || d.Status != domain.DisputeUnderReview || d.RowVersion != 2 {
+	if d, err = s.StartDisputeReview(bob, d.DisputeID, domain.StartDisputeReviewRequest{Note: "taking it"}); err != nil || d.Status != domain.DisputeInReview || d.RowVersion != 2 {
 		t.Fatalf("start review = %+v, %v", d, err)
 	}
 	if _, err := s.ResolveDispute(alice, d.DisputeID, resolveReq("mine")); !errors.Is(err, domain.ErrDisputeSegregationOfDuties) {
 		t.Fatalf("raiser resolving = %v, want segregation of duties", err)
 	}
-	if _, err := s.ResolveDispute(bob, d.DisputeID, domain.ResolveDisputeRequest{Resolution: "upheld", OutcomeCode: domain.OutcomeUpheld, PolicyVersion: "dp-1"}); !errors.Is(err, domain.ErrEvidenceRequired) {
+	if _, err := s.ResolveDispute(bob, d.DisputeID, domain.ResolveDisputeRequest{Resolution: "upheld", OutcomeCode: domain.OutcomeRejected, PolicyVersion: "dp-1", DecisionDate: "2026-12-01", EffectiveDate: "2026-12-15"}); !errors.Is(err, domain.ErrEvidenceRequired) {
 		t.Fatalf("resolve without evidence = %v, want ErrEvidenceRequired", err)
 	}
-	if d, err = s.ResolveDispute(bob, d.DisputeID, domain.ResolveDisputeRequest{Resolution: "acceptance note confirms on-time delivery", OutcomeCode: domain.OutcomeUpheld, PolicyVersion: "dp-1", EvidenceRefs: []string{"v://decision-9"}}); err != nil {
+	if d, err = s.ResolveDispute(bob, d.DisputeID, domain.ResolveDisputeRequest{Resolution: "acceptance note confirms on-time delivery", OutcomeCode: domain.OutcomeUpheld, PolicyVersion: "dp-1", EvidenceRefs: []string{"v://decision-9"},
+		DecisionDate: "2026-12-01", EffectiveDate: "2026-12-15", RemedyCommandRefs: []string{"cmd://remedy/9"}}); err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
 	if d.Status != domain.DisputeResolved || d.ResolvedBy == nil || *d.ResolvedBy != "bob" {
@@ -76,7 +78,7 @@ func TestDispute_FullPath_MakerChecker_History_AndEvents(t *testing.T) {
 	if err != nil || len(detail.History) != 3 {
 		t.Fatalf("history = %+v, %v; want 3 rows", detail, err)
 	}
-	if h := detail.History; h[0].ToStatus != "RAISED" || h[1].ToStatus != "UNDER_REVIEW" || h[2].ToStatus != "RESOLVED" || h[2].ActorID != "bob" || h[2].CorrelationID != "corr-1" {
+	if h := detail.History; h[0].ToStatus != "OPEN" || h[1].ToStatus != "IN_REVIEW" || h[2].ToStatus != "RESOLVED" || h[2].ActorID != "bob" || h[2].CorrelationID != "corr-1" {
 		t.Fatalf("history = %+v", h)
 	}
 	if got := outboxTypes(t, pool, o.ObligationID); !contains(got, "obligation.dispute_raised", "obligation.dispute_review_started", "obligation.dispute_resolved") {
@@ -166,6 +168,9 @@ func TestDispute_OpenCaseDoesNotHideOverdueOrStopTheSweep_ButDeniesBreachUntilCl
 	_ = free
 
 	// escalation keeps the case open; withdrawal is the raiser's alone
+	if _, err = s.StartDisputeReview(bob, d.DisputeID, domain.StartDisputeReviewRequest{}); err != nil {
+		t.Fatalf("start review: %v", err)
+	}
 	if d, err = s.EscalateDispute(bob, d.DisputeID, domain.EscalateDisputeRequest{EscalationReason: "needs the general counsel"}); err != nil || d.Status != domain.DisputeEscalated {
 		t.Fatalf("escalate = %+v, %v", d, err)
 	}
@@ -197,7 +202,7 @@ func TestDispute_ExpectedVersion(t *testing.T) {
 	if _, err := s.StartDisputeReview(store.WithExpectedDisputeVersion(bob, 7), d.DisputeID, domain.StartDisputeReviewRequest{}); !errors.As(err, &vc) || vc.Current != 1 {
 		t.Fatalf("stale version = %v, want conflict with current 1", err)
 	}
-	if got, _ := s.GetDispute(bob, d.DisputeID); got.Status != domain.DisputeRaised {
+	if got, _ := s.GetDispute(bob, d.DisputeID); got.Status != domain.DisputeOpen {
 		t.Fatalf("a refused stale write changed the dispute: %s", got.Status)
 	}
 	if d, err = s.StartDisputeReview(store.WithExpectedDisputeVersion(bob, 1), d.DisputeID, domain.StartDisputeReviewRequest{}); err != nil || d.RowVersion != 2 {

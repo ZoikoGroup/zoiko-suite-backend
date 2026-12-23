@@ -20,10 +20,10 @@ type fakeDisputes struct {
 func (f *fakeDisputes) RaiseDispute(_ context.Context, id string, r domain.RaiseDisputeRequest) (*domain.Dispute, error) {
 	f.raised++
 	f.lastRefs = r.EvidenceRefs
-	return &domain.Dispute{DisputeID: "dsp-1", ObligationID: id, Status: domain.DisputeRaised}, nil
+	return &domain.Dispute{DisputeID: "dsp-1", ObligationID: id, Status: domain.DisputeOpen}, nil
 }
 func (f *fakeDisputes) StartDisputeReview(context.Context, string, domain.StartDisputeReviewRequest) (*domain.Dispute, error) {
-	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeUnderReview}, nil
+	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeInReview}, nil
 }
 func (f *fakeDisputes) EscalateDispute(context.Context, string, domain.EscalateDisputeRequest) (*domain.Dispute, error) {
 	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeEscalated}, nil
@@ -38,10 +38,16 @@ func (f *fakeDisputes) WithdrawDispute(context.Context, string, domain.WithdrawD
 	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeWithdrawn}, nil
 }
 func (f *fakeDisputes) RecordDeadlineOverride(context.Context, string, domain.DeadlineOverrideRequest) (*domain.Dispute, error) {
-	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeRaised}, nil
+	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeOpen}, nil
 }
 func (f *fakeDisputes) ReconcileDispute(context.Context, string, domain.ReconcileDisputeRequest) (*domain.Dispute, error) {
-	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeRaised}, nil
+	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeOpen}, nil
+}
+func (f *fakeDisputes) RecordSuccessorDecision(_ context.Context, _ string, r domain.SuccessorDecisionRequest) (*domain.SuccessorDecision, error) {
+	if f.resolveErr != nil {
+		return nil, f.resolveErr
+	}
+	return &domain.SuccessorDecision{SuccessorVersion: *r.SupersedesVersion + 1, SupersedesVersion: *r.SupersedesVersion, OutcomeCode: r.OutcomeCode}, nil
 }
 func (f *fakeDisputes) GetDispute(context.Context, string) (*domain.DisputeDetail, error) {
 	return &domain.DisputeDetail{Dispute: domain.Dispute{DisputeID: "dsp-1", LegalEntityID: "le-1"}}, nil
@@ -51,7 +57,8 @@ func (f *fakeDisputes) ListDisputes(context.Context, string) ([]domain.Dispute, 
 }
 
 func resolveBody() domain.ResolveDisputeRequest {
-	return domain.ResolveDisputeRequest{Resolution: "r", OutcomeCode: domain.OutcomeUpheld, PolicyVersion: "p1", EvidenceRefs: []string{"v"}}
+	return domain.ResolveDisputeRequest{Resolution: "r", OutcomeCode: domain.OutcomeUpheld, PolicyVersion: "p1", EvidenceRefs: []string{"v"},
+		DecisionDate: "2026-12-01", EffectiveDate: "2026-12-15", RemedyCommandRefs: []string{"cmd://remedy/1"}}
 }
 
 func do(h *Handler, method, path string, body any) *httptest.ResponseRecorder {
@@ -107,7 +114,7 @@ func TestDisputeCommands_MapErrorsAndRoutes(t *testing.T) {
 			t.Fatalf("%s: %d — %s", c.path, w.Code, w.Body.String())
 		}
 	}
-	if w := do(h, http.MethodPost, base+"/resolve", domain.ResolveDisputeRequest{Resolution: "r", OutcomeCode: "UPHELD", PolicyVersion: "p1"}); w.Code != http.StatusUnprocessableEntity {
+	if w := do(h, http.MethodPost, base+"/resolve", domain.ResolveDisputeRequest{Resolution: "r", OutcomeCode: "UPHELD", PolicyVersion: "p1", DecisionDate: "2026-12-01", EffectiveDate: "2026-12-15", RemedyCommandRefs: []string{"cmd://remedy/1"}}); w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("resolve without evidence: %d, want 422", w.Code)
 	}
 	if w := do(h, http.MethodPost, base+"/escalate", domain.EscalateDisputeRequest{}); w.Code != http.StatusBadRequest {
@@ -123,7 +130,7 @@ func TestDisputeCommands_MapErrorsAndRoutes(t *testing.T) {
 			t.Fatalf("%v: %d, want %d", err, w.Code, want)
 		}
 	}
-	if w := do(h, http.MethodPost, base+"/resolve", map[string]any{"resolution": "r", "outcome_code": "UPHELD", "policy_version": "p1", "evidence_refs": []string{"v"}, "expected_version": 0}); w.Code != http.StatusBadRequest {
+	if w := do(h, http.MethodPost, base+"/resolve", map[string]any{"resolution": "r", "outcome_code": "UPHELD", "policy_version": "p1", "evidence_refs": []string{"v"}, "expected_version": 0, "decision_date": "2026-12-01", "effective_date": "2026-12-15", "remedy_command_refs": []string{"c"}}); w.Code != http.StatusBadRequest {
 		t.Fatalf("bad expected_version: %d, want 400", w.Code)
 	}
 	if w := do(h, http.MethodGet, base, nil); w.Code != http.StatusOK {
