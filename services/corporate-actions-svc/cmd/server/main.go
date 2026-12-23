@@ -136,8 +136,12 @@ func main() {
 	// Registered after the register routers it extends. The document check asks document-vault-svc; unset reads NOT_CONFIGURED.
 	handler.RegisterRegisterEvidenceRoutes(r, handler.NewRegisterEvidenceHandler(shareH, pgStore).WithChecks(recordchecks.New(vault.NewClient(cfg.DocumentVaultURL), retention.NewClient(cfg.RetentionRegistryURL))).WithCallbackSecret(cfg.RegistryCallbackSecret).WithCallbackWorkloads(cfg.RegistryCallbackWorkloads))
 	handler.RegisterContainmentRoutes(r, h)
-	// Parked outbox events: list them and requeue one once the cause is fixed (audited append-only).
-	handler.RegisterOutboxAdminRoutes(r, handler.NewOutboxAdminHandler(h, pgStore))
+	// Governed redrive of quarantined outbox events (Q16): list, single requeue, scoped redrive, maker-checker for bulk.
+	redriveCfg, err := handler.RedriveConfigFromEnv()
+	if err != nil {
+		logger.Fatal("invalid outbox redrive configuration", zap.Error(err))
+	}
+	handler.RegisterOutboxRedriveRoutes(r, handler.NewOutboxRedriveHandler(authzClient, pgStore, logger, redriveCfg))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

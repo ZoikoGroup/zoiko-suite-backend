@@ -52,7 +52,7 @@ func TestOpenAPIMatchesTheRouter(t *testing.T) {
 	RegisterOfficerRegisterRoutes(r, officerH)
 	RegisterOfficerLeadRoutes(r, NewOfficerLeadHandler(officerH, nil))
 	RegisterCorporateRecordRoutes(r, NewCorporateRecordHandler(base, nil))
-	RegisterOutboxAdminRoutes(r, NewOutboxAdminHandler(base, nil))
+	RegisterOutboxRedriveRoutes(r, NewOutboxRedriveHandler(&recordingAuthz{}, nil, nil, DefaultRedriveConfig()))
 	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, nil))
 	RegisterContainmentRoutes(r, base)
 

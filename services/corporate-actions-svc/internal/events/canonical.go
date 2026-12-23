@@ -65,6 +65,10 @@ var canonicalType = map[string]string{
 	"register_evidence.supersession_proposed": "com.zoikosuite.legal.register-evidence.supersession-proposed",
 	"register_evidence.superseded":            "com.zoikosuite.legal.register-evidence.superseded",
 	"register_evidence.restricted":            "com.zoikosuite.legal.register-evidence.restricted",
+	// Round 2 Q16 governed redrive of quarantined outbox events.
+	"outbox.redrive_requested": "com.zoikosuite.legal.corporate-outbox-redrive.requested",
+	"outbox.redrive_executed": "com.zoikosuite.legal.corporate-outbox-redrive.executed",
+	"outbox.redrive_rejected": "com.zoikosuite.legal.corporate-outbox-redrive.rejected",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.
@@ -81,6 +85,7 @@ const SchemaVersion = "1.0.0"
 var aggregateIDPaths = map[string][]string{
 	"corporate-record": {"payload.record_id", "action_id"},
 	"share-filing-containment-switch": {"payload.switch_id"},
+	"corporate-outbox-redrive": {"redrive_id"},
 }
 
 var residencyRegion string

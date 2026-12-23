@@ -23,6 +23,7 @@ import (
 // answer recorded against it are what the caller reported, and every filing read says so.
 const (
 	actionRegisterEvidenceRecord = "REGISTER_EVIDENCE_RECORD"
+	actionRegisterEvidenceRestrict = "REGISTER_EVIDENCE_RESTRICT"
 	actionShareFilingRecord      = "SHARE_FILING_RECORD"
 	actionShareFilingAcknowledge = "SHARE_FILING_ACKNOWLEDGE"
 

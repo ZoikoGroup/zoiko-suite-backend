@@ -10,7 +10,7 @@ import (
 	"zoiko.io/corporate-actions-svc/internal/recordchecks"
 )
 
-// CTO directive Q6: supersede or restrict an evidence link. Both reuse REGISTER_EVIDENCE_RECORD (no new authorisation
+// CTO directive Q6: supersede or restrict an evidence link. Supersede reuses REGISTER_EVIDENCE_RECORD; restrict requires REGISTER_EVIDENCE_RESTRICT (directive S1) (no other new authorisation
 // action is added; see the report for the actions this should eventually have). Neither deletes anything. The
 // events they emit carry manifest_rebuild_required for evidence-manifest-svc, which is not called from here.
 
@@ -137,7 +137,7 @@ func (h *RegisterEvidenceHandler) restrictEvidenceLink(w http.ResponseWriter, r 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	l, principalID, ok := h.link(w, r, actionRegisterEvidenceRecord)
+	l, principalID, ok := h.link(w, r, actionRegisterEvidenceRestrict)
 	if !ok {
 		return
 	}

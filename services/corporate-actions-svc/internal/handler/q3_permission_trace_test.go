@@ -72,7 +72,7 @@ func q3Commands() []q3Command {
 		{"evidence supersession approve", linkPath + "/supersessions/lke-1/approve", nil, "REGISTER_EVIDENCE_RECORD",
 			func(f *fakeAttest) int { return f.approveCalls }},
 		{"evidence restrict", linkPath + "/restrict", map[string]interface{}{"restriction_class": "PERSONAL_DATA", "reason": "r"},
-			"REGISTER_EVIDENCE_RECORD", func(f *fakeAttest) int { return f.restrictCalls }},
+			"REGISTER_EVIDENCE_RESTRICT", func(f *fakeAttest) int { return f.restrictCalls }},
 	}
 }
 
@@ -95,7 +95,7 @@ func TestQ3_ShareFilingAndEvidenceCommands_EnforceTheRegisteredActionForTheRecor
 
 func TestQ3_ShareFilingAndEvidenceCommands_DenyPaths(t *testing.T) {
 	candidates := map[string]bool{}
-	for _, n := range []string{"SHARE_FILING_REVIEW", "SHARE_FILING_RESOLVE", "REGISTER_EVIDENCE_SUPERSEDE_APPROVE", "REGISTER_EVIDENCE_RESTRICT"} {
+	for _, n := range []string{"SHARE_FILING_REVIEW", "SHARE_FILING_RESOLVE", "REGISTER_EVIDENCE_SUPERSEDE_APPROVE"} {
 		candidates["clerk-2|le-9|"+n] = true
 	}
 	for _, c := range q3Commands() {
