@@ -117,14 +117,14 @@ func (s *PgStore) BackfillObligation(ctx context.Context, p domain.BackfillOblig
 		case errors.Is(scanErr, pgx.ErrNoRows):
 			existing, lookupErr := scanObligation(tx.QueryRow(ctx, lookup, p.ObligationID, tenantID))
 			if lookupErr != nil {
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, lookupErr)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, lookupErr)
 			}
 			out = existing
 		default:
 			if errors.Is(mapPgError(scanErr), domain.ErrInvalidIdentifier) {
 				return domain.ErrInvalidIdentifier
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 		}
 		if !created {
 			return nil
@@ -180,7 +180,7 @@ func (s *PgStore) BackfillFilingRequirement(ctx context.Context, p domain.Backfi
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrObligationNotFound
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 		}
 		row := tx.QueryRow(ctx, insert,
 			p.FilingRequirementID, tenantID, p.ObligationID, p.FilingType, p.FilingAuthority,
@@ -197,14 +197,14 @@ func (s *PgStore) BackfillFilingRequirement(ctx context.Context, p domain.Backfi
 		case errors.Is(scanErr, pgx.ErrNoRows):
 			existing, lookupErr := scanFilingRequirement(tx.QueryRow(ctx, lookup, p.FilingRequirementID, tenantID))
 			if lookupErr != nil {
-				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, lookupErr)
+				return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, lookupErr)
 			}
 			out = existing
 		default:
 			if errors.Is(mapPgError(scanErr), domain.ErrInvalidIdentifier) {
 				return domain.ErrInvalidIdentifier
 			}
-			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, scanErr)
+			return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, scanErr)
 		}
 		if !created {
 			return nil

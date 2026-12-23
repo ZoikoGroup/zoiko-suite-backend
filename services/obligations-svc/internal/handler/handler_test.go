@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
 
 	"zoiko.io/obligations-svc/internal/domain"
@@ -116,7 +119,7 @@ func (s *stubStore) FindObligationByID(_ context.Context, _ string) (*domain.Obl
 	if s.obligation != nil {
 		return s.obligation, nil
 	}
-	return &domain.Obligation{ObligationID: "o-stub", LegalEntityID: "le-1"}, nil
+	return &domain.Obligation{ObligationID: "o-stub", LegalEntityID: "2e000000-0000-4000-8000-000000000001"}, nil
 }
 
 func (s *stubStore) ListObligations(_ context.Context, f domain.ListObligationsFilter) ([]*domain.Obligation, error) {
@@ -369,7 +372,7 @@ func newApplicabilityTestRouterAuthz(s *stubStore, a *stubAuthz) chi.Router {
 
 func validCreateBody() string {
 	return `{
-		"legal_entity_id": "le-1",
+		"legal_entity_id": "2e000000-0000-4000-8000-000000000001",
 		"jurisdiction_id": "jur-1",
 		"obligation_source_type": "JURISDICTION_RULE",
 		"obligation_source_id": "rule-1",
@@ -390,7 +393,7 @@ func TestCreateObligation_Created(t *testing.T) {
 		obligation: &domain.Obligation{
 			ObligationID:   "o-1",
 			ObligationCode: "OBL-2026-001",
-			LegalEntityID:  "le-1",
+			LegalEntityID:  "2e000000-0000-4000-8000-000000000001",
 			JurisdictionID: "jur-1",
 		},
 		obligationCreated: true,
@@ -437,7 +440,7 @@ func TestCreateObligation_MissingSourceReference(t *testing.T) {
 	r := newTestRouter(&stubStore{})
 
 	body := `{
-		"legal_entity_id": "le-1",
+		"legal_entity_id": "2e000000-0000-4000-8000-000000000001",
 		"jurisdiction_id": "jur-1",
 		"obligation_source_type": "JURISDICTION_RULE",
 		"obligation_source_id": "rule-1",
@@ -512,6 +515,154 @@ func TestCreateObligation_StoreUnavailable(t *testing.T) {
 	}
 }
 
+// The store wraps every Postgres failure as "store unavailable". A value the
+// column cannot hold (22001, value too long) or an identifier that is not a
+// UUID (22P02) is the caller's mistake and must answer 400, not a retryable
+// 503 outage (live test 21 Dec 2026: an obligation_code of 129 characters,
+// a filing_type of 65, a ?jurisdiction_id=x filter all answered 503).
+func TestStoreCallerMistakesAre400NotOutages(t *testing.T) {
+	wrap := func(code, msg string) error {
+		return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, &pgconn.PgError{Code: code, Message: msg})
+	}
+	cases := []struct {
+		name, method, path, body string
+		store                    *stubStore
+		wantCode                 string
+	}{
+		{"create value too long", http.MethodPost, "/v1/obligations", validCreateBody(),
+			&stubStore{createErr: wrap("22001", "value too long for type character varying(128)")}, "invalid_field"},
+		{"list bad uuid filter", http.MethodGet, "/v1/obligations?legal_entity_id=2e000000-0000-4000-8000-000000000001&jurisdiction_id=x", "",
+			&stubStore{listErr: wrap("22P02", "invalid input syntax for type uuid")}, "invalid_identifier"},
+		{"get bad uuid, already mapped", http.MethodGet, "/v1/obligations/x", "",
+			&stubStore{findErr: fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, domain.ErrInvalidIdentifier)}, "invalid_identifier"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			newTestRouter(tc.store).ServeHTTP(w, withIdentity(httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))))
+			if w.Code != http.StatusBadRequest || !strings.Contains(strings.ToLower(w.Body.String()), tc.wantCode) {
+				t.Fatalf("expected 400 %s, got %d: %s", tc.wantCode, w.Code, w.Body.String())
+			}
+		})
+	}
+	// A real outage stays a 503.
+	w := httptest.NewRecorder()
+	newTestRouter(&stubStore{createErr: wrap("08006", "connection failure")}).ServeHTTP(w,
+		withIdentity(httptest.NewRequest(http.MethodPost, "/v1/obligations", strings.NewReader(validCreateBody()))))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a connection failure must stay 503, got %d", w.Code)
+	}
+}
+
+// An obligation's effective period must end after it starts (Doc 04 §19
+// effective dating; mappings and applicability decisions already refuse it).
+// It used to be stored as given (live test 21 Dec 2026).
+func TestCreateObligation_EffectivePeriodMustEndAfterItStarts(t *testing.T) {
+	for _, period := range []string{
+		`"effective_from": "2027-01-10T00:00:00Z", "effective_to": "2027-01-01T00:00:00Z"`,
+		`"effective_from": "2027-01-10T00:00:00Z", "effective_to": "2027-01-10T00:00:00Z"`,
+	} {
+		s := &stubStore{obligation: &domain.Obligation{ObligationID: "o-1"}, obligationCreated: true}
+		body := strings.Replace(validCreateBody(), `"due_date"`, period+`, "due_date"`, 1)
+		w := httptest.NewRecorder()
+		newTestRouter(s).ServeHTTP(w, withIdentity(httptest.NewRequest(http.MethodPost, "/v1/obligations", strings.NewReader(body))))
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "effective_to") {
+			t.Fatalf("%s: expected 400 naming effective_to, got %d: %s", period, w.Code, w.Body.String())
+		}
+	}
+}
+
+// POST …/filing-requirements ignored Idempotency-Key: the same key with a
+// different body made a second requirement (201) instead of 409, and a retry
+// was answered 201 again (live test 21 Dec 2026). The key is now honoured as
+// on every other write: a retry answers 200 with the first requirement, the
+// same key on another body or resource is 409, and a first call records it.
+func TestCreateFilingRequirement_HonoursIdempotencyKey(t *testing.T) {
+	body := `{"filing_type":"VAT_RETURN","filing_authority":"HMRC","submission_channel":"MTD_API","period_key":"26Q4"}`
+	post := func(s *stubStore) *httptest.ResponseRecorder {
+		req := withIdentity(httptest.NewRequest(http.MethodPost, "/v1/obligations/o-1/filing-requirements", strings.NewReader(body)))
+		req.Header.Set("Idempotency-Key", "k-1")
+		w := httptest.NewRecorder()
+		newTestRouter(s).ServeHTTP(w, req)
+		return w
+	}
+	fr := &domain.FilingRequirement{FilingRequirementID: "fr-1", ObligationID: "o-1"}
+
+	s := &stubStore{filingReq: fr}
+	if w := post(s); w.Code != http.StatusCreated || !s.idempotencyStored {
+		t.Fatalf("first call: expected 201 and the key recorded, got %d stored=%v", w.Code, s.idempotencyStored)
+	}
+
+	s = &stubStore{filingReq: fr}
+	s.idempotencyResult.alreadyProcessed, s.idempotencyResult.existingResourceID, s.idempotencyResult.existingResourceType = true, "fr-1", "filing_requirement"
+	if w := post(s); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "fr-1") || s.idempotencyStored {
+		t.Fatalf("retry: expected 200 with the first requirement and nothing written, got %d %s", w.Code, w.Body)
+	}
+
+	s = &stubStore{filingReq: fr}
+	s.idempotencyResult.err = domain.ErrIdempotencyKeyConflict
+	if w := post(s); w.Code != http.StatusConflict {
+		t.Fatalf("same key, other body: expected 409, got %d %s", w.Code, w.Body)
+	}
+
+	s = &stubStore{filingReq: fr}
+	s.idempotencyResult.alreadyProcessed, s.idempotencyResult.existingResourceID, s.idempotencyResult.existingResourceType = true, "o-9", "obligation"
+	if w := post(s); w.Code != http.StatusConflict {
+		t.Fatalf("key used for another resource: expected 409, got %d %s", w.Code, w.Body)
+	}
+}
+
+// LEG-07 §9.1: an AI-extracted obligation cannot become active until a person
+// validates it. validated_by was taken from the body, so the caller could
+// record that a colleague validated it (admin@ recorded legal.counsel@; live
+// test 21 Dec 2026) — the same self-declared attribution created_by and
+// decided_by were closed against. It must name the caller; the store records
+// the authenticated principal.
+func TestValidateExtractedObligation_ValidatorIsTheCaller(t *testing.T) {
+	s := &stubStore{findObligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001"},
+		updated: &domain.Obligation{ObligationID: "o-1", ObligationStatus: "PLANNED"}}
+	w := httptest.NewRecorder()
+	newTestRouter(s).ServeHTTP(w, withIdentity(httptest.NewRequest(http.MethodPost, "/v1/obligations/o-1/validate",
+		strings.NewReader(`{"validated_by":"someone-else"}`))))
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "validated_by") || s.statusActorID != "" {
+		t.Fatalf("another person as validator: expected 400 and nothing stored, got %d %s (stored %q)", w.Code, w.Body, s.statusActorID)
+	}
+	w = httptest.NewRecorder()
+	newTestRouter(s).ServeHTTP(w, withIdentity(httptest.NewRequest(http.MethodPost, "/v1/obligations/o-1/validate",
+		strings.NewReader(`{"validated_by":"`+testPrincipal+`"}`))))
+	if w.Code != http.StatusOK || s.statusActorID != testPrincipal {
+		t.Fatalf("self as validator: expected 200 recording the caller, got %d %s (stored %q)", w.Code, w.Body, s.statusActorID)
+	}
+}
+
+// POST …/transition answers each refusal with its own code, and a stale
+// If-Match is 412 as on every other route and as openapi documents (it was
+// 409 version_mismatch; live test 21 Dec 2026).
+func TestTransitionExtended_RefusalsAndStaleVersion(t *testing.T) {
+	cases := []struct {
+		err      error
+		status   int
+		wantCode string
+	}{
+		{domain.ErrVersionMismatch, http.StatusPreconditionFailed, "version_mismatch"},
+		{domain.ErrSuccessorRequired, http.StatusConflict, "successor_required"},
+		{domain.ErrSuccessorNotFound, http.StatusUnprocessableEntity, "successor_not_found"},
+		{fmt.Errorf("%w: an obligation cannot supersede itself", domain.ErrInvalidField), http.StatusBadRequest, "invalid_field"},
+		{domain.ErrBreachNoteRequired, http.StatusConflict, "breach_note_required"},
+		{domain.ErrDisputeReasonRequired, http.StatusConflict, "dispute_reason_required"},
+	}
+	for _, c := range cases {
+		s := &stubStore{findObligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001"}, updateErr: c.err}
+		req := withIdentity(httptest.NewRequest(http.MethodPost, "/v1/obligations/o-1/transition", strings.NewReader(`{"obligation_status":"SUPERSEDED"}`)))
+		req.Header.Set("If-Match", `"3"`)
+		w := httptest.NewRecorder()
+		newTestRouter(s).ServeHTTP(w, req)
+		if w.Code != c.status || !strings.Contains(strings.ToLower(w.Body.String()), c.wantCode) {
+			t.Errorf("%v: expected %d %s, got %d %s", c.err, c.status, c.wantCode, w.Code, w.Body.String())
+		}
+	}
+}
+
 // ── GetObligation ────────────────────────────────────────────────────────────
 
 func TestGetObligation_Found(t *testing.T) {
@@ -545,7 +696,7 @@ func TestGetObligation_NotFound(t *testing.T) {
 func TestListObligations_EmptyReturnsArray(t *testing.T) {
 	r := newTestRouter(&stubStore{list: nil})
 
-	req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=le-1", nil))
+	req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=2e000000-0000-4000-8000-000000000001", nil))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -560,12 +711,38 @@ func TestListObligations_EmptyReturnsArray(t *testing.T) {
 func TestListObligations_InvalidDueBefore(t *testing.T) {
 	r := newTestRouter(&stubStore{})
 
-	req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=le-1&due_before=not-a-date", nil))
+	req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=2e000000-0000-4000-8000-000000000001&due_before=not-a-date", nil))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", w.Code)
+	}
+}
+
+// A legal_entity_id that is not a UUID can name no entity. It is the caller's
+// mistake: 400 naming the field, and authorization-svc is never asked (it
+// answers 400 too, which this service used to read as an outage — 503, and
+// five of them opened the breaker for every caller; live test 21 Dec 2026).
+func TestMalformedLegalEntityIsRefusedBeforeAuthorization(t *testing.T) {
+	cases := []struct{ name, method, path, body string }{
+		{"list", http.MethodGet, "/v1/obligations?legal_entity_id=not-a-uuid", ""},
+		{"create", http.MethodPost, "/v1/obligations", strings.Replace(validCreateBody(), `"legal_entity_id": "2e000000-0000-4000-8000-000000000001"`, `"legal_entity_id": "not-a-uuid"`, 1)},
+		{"map", http.MethodPost, "/v1/obligation-definitions/def-1/entity-mappings", `{"legal_entity_id": "not-a-uuid"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &stubAuthz{}
+			r := newTestRouterAuthz(&stubStore{}, &stubValidator{}, a)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, withIdentity(httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))))
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "legal_entity_id") {
+				t.Fatalf("expected 400 naming legal_entity_id, got %d: %s", w.Code, w.Body.String())
+			}
+			if len(a.calls) != 0 {
+				t.Fatalf("authorization-svc must not be asked about a malformed entity, got %v", a.calls)
+			}
+		})
 	}
 }
 
@@ -752,7 +929,7 @@ func TestListObligations_OwnerSeesOwnRowsWithoutReadGrant(t *testing.T) {
 	store := &stubStore{list: []*domain.Obligation{}}
 	r := newTestRouterAuthz(store, &stubValidator{}, &stubAuthz{err: domain.ErrAuthorizationDenied})
 
-	req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=le-1&owner_principal_id="+testPrincipal, nil))
+	req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=2e000000-0000-4000-8000-000000000001&owner_principal_id="+testPrincipal, nil))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -763,7 +940,7 @@ func TestListObligations_OwnerSeesOwnRowsWithoutReadGrant(t *testing.T) {
 	}
 
 	for _, q := range []string{"", "&owner_principal_id=someone-else"} {
-		req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=le-1"+q, nil))
+		req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=2e000000-0000-4000-8000-000000000001"+q, nil))
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 		if w.Code != http.StatusForbidden {
@@ -774,7 +951,7 @@ func TestListObligations_OwnerSeesOwnRowsWithoutReadGrant(t *testing.T) {
 
 func TestListObligations_OwnerReadStillFailsClosed(t *testing.T) {
 	r := newTestRouterAuthz(&stubStore{}, &stubValidator{}, &stubAuthz{err: domain.ErrAuthorizationUnavailable})
-	req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=le-1&owner_principal_id="+testPrincipal, nil))
+	req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=2e000000-0000-4000-8000-000000000001&owner_principal_id="+testPrincipal, nil))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusServiceUnavailable {
@@ -788,7 +965,7 @@ func TestGetObligation_OwnerWithoutReadGrant(t *testing.T) {
 		owner *string
 		want  int
 	}{{&me, http.StatusOK}, {&other, http.StatusForbidden}, {nil, http.StatusForbidden}} {
-		store := &stubStore{findObligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "le-1", OwnerPrincipalID: tc.owner}}
+		store := &stubStore{findObligation: &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001", OwnerPrincipalID: tc.owner}}
 		r := newTestRouterAuthz(store, &stubValidator{}, &stubAuthz{err: domain.ErrAuthorizationDenied})
 		req := withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations/o-1", nil))
 		w := httptest.NewRecorder()

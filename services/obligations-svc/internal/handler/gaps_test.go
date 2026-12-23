@@ -32,9 +32,9 @@ func TestWrites_AreAuthorized(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &stubStore{
-				obligation:        &domain.Obligation{ObligationID: "o-1", LegalEntityID: "le-1"},
+				obligation:        &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001"},
 				obligationCreated: true,
-				updated:           &domain.Obligation{ObligationID: "o-1", LegalEntityID: "le-1"},
+				updated:           &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001"},
 				transitioned:      true,
 				filingReq:         &domain.FilingRequirement{FilingRequirementID: "f-1"},
 			}
@@ -152,7 +152,7 @@ func TestListObligations_IsPagedAndValidated(t *testing.T) {
 	store := &stubStore{list: []*domain.Obligation{{ObligationID: "o-1"}}}
 	r := newTestRouter(store)
 
-	for _, q := range []string{"?legal_entity_id=le-1&limit=abc", "?legal_entity_id=le-1&limit=0", "?legal_entity_id=le-1&limit=99999", "?legal_entity_id=le-1&offset=-1"} {
+	for _, q := range []string{"?legal_entity_id=2e000000-0000-4000-8000-000000000001&limit=abc", "?legal_entity_id=2e000000-0000-4000-8000-000000000001&limit=0", "?legal_entity_id=2e000000-0000-4000-8000-000000000001&limit=99999", "?legal_entity_id=2e000000-0000-4000-8000-000000000001&offset=-1"} {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations"+q, nil)))
 		if w.Code != http.StatusBadRequest {
@@ -161,7 +161,7 @@ func TestListObligations_IsPagedAndValidated(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=le-1", nil)))
+	r.ServeHTTP(w, withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=2e000000-0000-4000-8000-000000000001", nil)))
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
 	}
@@ -187,7 +187,7 @@ func TestStoreTenantMissing_Surfaces401(t *testing.T) {
 	r := newTestRouter(store)
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=le-1", nil)))
+	r.ServeHTTP(w, withIdentity(httptest.NewRequest(http.MethodGet, "/v1/obligations?legal_entity_id=2e000000-0000-4000-8000-000000000001", nil)))
 
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d: %s", w.Code, w.Body.String())
@@ -200,11 +200,11 @@ func routerWithData() (interface {
 	ServeHTTP(http.ResponseWriter, *http.Request)
 }, *stubStore) {
 	store := &stubStore{
-		obligation:        &domain.Obligation{ObligationID: "o-1", LegalEntityID: "le-1"},
+		obligation:        &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001"},
 		obligationCreated: true,
-		findObligation:    &domain.Obligation{ObligationID: "o-1", LegalEntityID: "le-1"},
+		findObligation:    &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001"},
 		list:              []*domain.Obligation{{ObligationID: "o-1"}},
-		updated:           &domain.Obligation{ObligationID: "o-1", LegalEntityID: "le-1"},
+		updated:           &domain.Obligation{ObligationID: "o-1", LegalEntityID: "2e000000-0000-4000-8000-000000000001"},
 		transitioned:      true,
 		filingReq:         &domain.FilingRequirement{FilingRequirementID: "f-1"},
 		filingList:        []*domain.FilingRequirement{{FilingRequirementID: "f-1"}},

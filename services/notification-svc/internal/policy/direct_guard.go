@@ -103,6 +103,35 @@ func (g *DirectSendGuard) applyPreferences(ctx context.Context, n domain.Notific
 	return domain.DeliveryOutcome{}, false
 }
 
+// applyInAppMute returns (outcome, true) when the recipient muted IN_APP for routine
+// (A1) messages. 17 Dec 2026: the guard used to pass every in-app notice straight
+// through, so the mute a person saved had no effect on a direct send while the NCD
+// final gate (ncd/delivery.go) honoured the same mute for a governed one.
+//
+// Only the mute applies. Quiet hours exist so a message does not interrupt someone,
+// and an in-app notice is not pushed: it waits in the inbox either way, so holding it
+// would only make it late. An unreadable profile withholds the notice and retries, the
+// same as an email (fail safe: a convenience setting that cannot be read is not
+// ignored).
+func (g *DirectSendGuard) applyInAppMute(ctx context.Context, n domain.Notification) (domain.DeliveryOutcome, bool) {
+	if g.prefs == nil || !preference.Subject(n.CommunicationClass) {
+		return domain.DeliveryOutcome{}, false
+	}
+	p, err := g.prefs.GetPreferences(svcmiddleware.WithTenant(ctx, n.TenantID), n.RecipientPrincipalID)
+	if errors.Is(err, domain.ErrPreferencesNotFound) {
+		return domain.DeliveryOutcome{}, false
+	}
+	if err != nil {
+		g.log.Error("in-app notice held: recipient preferences unreadable",
+			zap.String("notification_id", n.NotificationID), zap.Error(err))
+		return domain.DeliveryOutcome{Reason: "recipient preferences unavailable; routine delivery withheld: " + err.Error(), Retryable: true}, true
+	}
+	if d := preference.Evaluate(p, n.CommunicationClass, n.Channel, g.now()); d.Effect == preference.Mute {
+		return domain.DeliveryOutcome{Reason: d.Reason, BlockCode: ncdcode.ChannelSuppressed}, true
+	}
+	return domain.DeliveryOutcome{}, false
+}
+
 // PrivacyGate asks the privacy authority whether an intent-bound message may use the
 // recipient's data (ZS-SVC-Y-001 NCD-02 5.3). *privacy.Gate satisfies it.
 type PrivacyGate interface {
@@ -148,9 +177,16 @@ func NewDirectSendGuard(inner Deliverer, policy PolicyResolver, killSwitch KillS
 }
 
 // Deliver applies the controls and, only if they pass, hands the notification to
-// the wrapped Deliverer. Only EMAIL is guarded: an IN_APP notice is delivered by
-// being recorded and has no address to suppress.
+// the wrapped Deliverer. EMAIL gets every control. An IN_APP notice is delivered by
+// being recorded and has no address to suppress, so it gets one: the recipient's
+// own mute (see applyInAppMute).
 func (g *DirectSendGuard) Deliver(ctx context.Context, n domain.Notification) domain.DeliveryOutcome {
+	if n.Channel == domain.ChannelInApp {
+		if out, muted := g.applyInAppMute(ctx, n); muted {
+			return out
+		}
+		return g.inner.Deliver(ctx, n)
+	}
 	if n.Channel != domain.ChannelEmail {
 		return g.inner.Deliver(ctx, n)
 	}

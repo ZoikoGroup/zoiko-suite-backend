@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -41,6 +42,36 @@ func newAC(t *testing.T, h func(w http.ResponseWriter, r *http.Request)) (*ACCli
 	srv := httptest.NewServer(stub)
 	t.Cleanup(srv.Close)
 	return NewACClient(srv.URL, "svc-identity", 2*time.Second), stub
+}
+
+// RG-4: with WithMTLS every provisioning call leaves on access-control-svc's
+// mTLS listener with this service's certificate client; the plain URL is never
+// used, since in require mode it refuses a principal with no envelope.
+func TestACClientWithMTLSUsesTheMTLSURL(t *testing.T) {
+	plainHits := 0
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plainHits++
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(plain.Close)
+	var tlsSeen bool
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tlsSeen = r.TLS != nil
+		if r.Header.Get("X-Workload-Id") != "identity-context-svc" || r.Header.Get("X-Principal-Id") != "svc-identity" {
+			t.Errorf("headers %v", r.Header)
+		}
+		reply(w, 201, `{"request_id":"req-9","status":"PROVISIONED"}`)
+	}))
+	t.Cleanup(secure.Close)
+
+	c := NewACClient(plain.URL, "svc-identity", 2*time.Second).WithMTLS(secure.URL+"/", secure.Client())
+	out, err := c.RequestAssignment(context.Background(), asg)
+	if err != nil || out.RequestID != "req-9" {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if !tlsSeen || plainHits != 0 {
+		t.Fatalf("tls=%v plainHits=%d", tlsSeen, plainHits)
+	}
 }
 
 var asg = AssignmentRequest{TenantID: "t-1", LegalEntityID: "le-1", TargetPrincipalID: "p-1", RoleDefinitionID: "r-1", Justification: "j", CorrelationID: "fed-abc"}
@@ -108,6 +139,34 @@ func TestACClientRequestAnswers(t *testing.T) {
 		out, err := c.RequestAssignment(context.Background(), asg)
 		if !tc.check(out, err) {
 			t.Errorf("%s: %+v %v", tc.name, out, err)
+		}
+	}
+}
+
+// 14 Dec 2026: access-control-svc answers with RFC 7807 problem documents ("code", apicontract.WriteProblem),
+// not {"error_code"}. Read that way, every refusal code was lost: a privileged or SoD refusal looked like a
+// missing grant, and a missing grant was logged as "unavailable: answered 403" with no hint of the cause.
+func TestACClientReadsProblemDocuments(t *testing.T) {
+	problem := func(status int, code string) string {
+		return `{"type":"https://api.zoikosuite.com/problems/x","title":"t","status":` + strconv.Itoa(status) + `,"code":"` + code + `","detail":"d"}`
+	}
+	cases := []struct {
+		name   string
+		status int
+		code   string
+		check  func(error) bool
+	}{
+		{"privileged", 409, "federation_privileged_refused", func(e error) bool { return errors.Is(e, ErrPrivilegedRefused) }},
+		{"sod conflict is final", 403, "sod_conflict", func(e error) bool { return isRefused(e, "sod_conflict") }},
+		{"a refused grant names its cause", 403, "provisioning_forbidden", func(e error) bool {
+			return isRetry(e) && strings.Contains(e.Error(), "provisioning_forbidden")
+		}},
+	}
+	for _, tc := range cases {
+		body := problem(tc.status, tc.code)
+		c, _ := newAC(t, func(w http.ResponseWriter, r *http.Request) { reply(w, tc.status, body) })
+		if _, err := c.RequestAssignment(context.Background(), asg); !tc.check(err) {
+			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
 	// no answer at all

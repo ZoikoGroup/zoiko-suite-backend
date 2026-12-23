@@ -277,3 +277,45 @@ func (h *Handler) ResetPrincipalMFA(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"principal_id": subject, "factors_retired": n})
 }
+
+// ActionUnlockPassword is the authorization-svc action for lifting another
+// principal's password lock.
+const ActionUnlockPassword = "IDENTITY_PASSWORD_UNLOCK"
+
+// ── POST /v1/principals/{principalID}/password/unlock ────────────────────────
+//
+// An administrator lifts the lock that too many wrong passwords put on another
+// principal's password (11 Dec 2026). Guarded like a factor reset: the
+// administrator's own envelope and recent step-up, IDENTITY_PASSWORD_UNLOCK,
+// a mandatory reason_code, never themselves. 200 {principal_id, unlocked};
+// unlocked is false when the password was not locked.
+func (h *Handler) UnlockPrincipalPassword(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.mfaCaller(w, r)
+	if !ok {
+		return
+	}
+	subject := chi.URLParam(r, "principalID")
+	if subject == c.Principal.PrincipalID {
+		writeCoded(w, r, http.StatusForbidden, "self_unlock_refused",
+			"an administrator cannot unlock their own password; another administrator must")
+		return
+	}
+	var req resetMFARequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if strings.TrimSpace(req.ReasonCode) == "" {
+		writeError(w, r, http.StatusBadRequest, "reason_code is required")
+		return
+	}
+	if !h.authorize(w, r, c.Principal.PrincipalID, c.Principal.TenantID, ActionUnlockPassword) {
+		return
+	}
+	unlocked, err := h.mfa.UnlockPassword(r.Context(), c, subject, req.ReasonCode, req.Purpose, r.Header.Get("X-Correlation-ID"))
+	if err != nil {
+		h.writeMFAError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"principal_id": subject, "unlocked": unlocked})
+}

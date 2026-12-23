@@ -70,6 +70,9 @@ const (
 	ActionMFAStepUp   = "MFA_STEP_UP"
 	ActionMFARevoke   = "MFA_REVOKE"
 	ActionMFAReset    = "MFA_RESET"
+	// ActionPasswordUnlock is the access_decision_log action of an
+	// administrator lifting a password lock.
+	ActionPasswordUnlock = "PASSWORD_UNLOCK"
 	// ActionMFALogin is the second factor presented at the hosted login.
 	ActionMFALogin = "MFA_LOGIN"
 )
@@ -87,6 +90,9 @@ type MFAStore interface {
 	RecordMFADecision(ctx context.Context, principalID, tenantID, action, outcome, basis, correlationID string) error
 	RetireTOTPFactors(ctx context.Context, principalID, tenantID, factorID, reason, actorPrincipalID, action, correlationID string, rec outbox.Record) (int, error)
 	ListMFAFactors(ctx context.Context, principalID, tenantID string) ([]domain.MFAFactor, error)
+	// UnlockPasswordCredential clears a live password lock and its failure
+	// count, appending the decision; false when nothing was locked.
+	UnlockPasswordCredential(ctx context.Context, principalID, tenantID, basis, correlationID string) (bool, error)
 }
 
 // EnvelopeVerifier verifies a session envelope this service signed.
@@ -134,8 +140,18 @@ type MFAService struct {
 	// passkeys is the WebAuthn factor; nil when no relying party is
 	// configured (see mfa_passkey.go).
 	passkeys PasskeyFactor
+	// endSessions ends every login session of a principal (the lifecycle's
+	// session ender); nil leaves sessions alone.
+	endSessions func(ctx context.Context, tenantID, principalID, reason, actor, correlationID string) (int, error)
 
 	wg sync.WaitGroup
+}
+
+// WithSessionEnder lets an administrator's factor reset end the person's
+// sessions, as a password reset does.
+func (s *MFAService) WithSessionEnder(end func(ctx context.Context, tenantID, principalID, reason, actor, correlationID string) (int, error)) *MFAService {
+	s.endSessions = end
+	return s
 }
 
 // NewMFAService wires the second factor. keys may be nil (MFA unconfigured):
@@ -276,6 +292,35 @@ func (s *MFAService) Enrol(ctx context.Context, c *MFACaller, correlationID stri
 		Period:     mfa.PeriodSeconds,
 		Status:     domain.CredentialStatusPending,
 	}, nil
+}
+
+// loginCaller is the person whose password the hosted sign-in has just
+// verified: fresh, not yet second-factor verified, and with no session yet.
+// Enrol and Activate read only Principal and AuthTime, never the envelope.
+func (s *MFAService) loginCaller(pr *domain.Principal) *MFACaller {
+	return &MFACaller{Principal: pr, AuthTime: s.now(), MFAVerified: false}
+}
+
+// EnrolAtLogin starts setting up an authenticator inside the sign-in, for a
+// person who holds no factor (LOGIN_MFA=required: new, or reset after a lost
+// phone). No session exists until ActivateAtLogin succeeds. Someone who
+// already holds a factor is refused (ErrMFAStepUpRequired) exactly as on the
+// account page: a password alone never adds a second authenticator.
+func (s *MFAService) EnrolAtLogin(ctx context.Context, pr *domain.Principal, correlationID string) (*domain.TOTPEnrollment, error) {
+	if pr == nil {
+		return nil, ErrMFASessionInvalid
+	}
+	return s.Enrol(ctx, s.loginCaller(pr), correlationID)
+}
+
+// ActivateAtLogin proves the factor EnrolAtLogin started with its first code;
+// the sign-in then completes with both factors.
+func (s *MFAService) ActivateAtLogin(ctx context.Context, pr *domain.Principal, factorID, code, correlationID string) error {
+	if pr == nil {
+		return ErrMFASessionInvalid
+	}
+	_, err := s.Activate(ctx, s.loginCaller(pr), factorID, code, correlationID)
+	return err
 }
 
 // Activate proves a PENDING factor with a code from it, making it ACTIVE and
@@ -564,8 +609,55 @@ func (s *MFAService) ResetFactors(ctx context.Context, admin *MFACaller, subject
 		s.siem.Stream(ctx, tenantID, "identity.mfa_factor.reset", siem.SeverityHigh,
 			fmt.Sprintf("Administrator %s reset %d TOTP factor(s) and %d passkey(s) of principal %s (%s)",
 				admin.Principal.PrincipalID, n, keys, subjectPrincipalID, reasonCode))
+		// Sessions proven with the retired factor end with it: whoever holds
+		// the lost device must not keep an MFA session (found live 10 Dec 2026).
+		if s.endSessions != nil {
+			if _, err := s.endSessions(ctx, tenantID, subjectPrincipalID, domain.SessionEndMFAReset,
+				admin.Principal.PrincipalID, correlationID); err != nil {
+				s.log.Error("sessions not ended after a second-factor reset",
+					zap.String("principal_id", subjectPrincipalID), zap.Error(err))
+			}
+		}
 	}
 	return n + keys, nil
+}
+
+// UnlockPassword lifts the lock on subjectPrincipalID's password, which holds
+// until an administrator does this when AUTH_LOCK_UNTIL_UNLOCKED is on. The
+// handler has already refused a self-unlock and checked
+// IDENTITY_PASSWORD_UNLOCK; this requires the administrator's own recent
+// second factor, like a factor reset. It reports whether anything was locked.
+//
+// No outbox event is written: a new event type needs the estate catalogue's
+// producer ACL and a published schema (services/eventing). The decision row
+// (projected to the ledger) and the SIEM line carry the record.
+func (s *MFAService) UnlockPassword(ctx context.Context, admin *MFACaller, subjectPrincipalID, reasonCode, purpose, correlationID string) (bool, error) {
+	if err := s.requireRecentMFA(admin); err != nil {
+		s.evidence(ctx, admin, ActionPasswordUnlock, "DENIED", "unlock_requires_step_up", correlationID)
+		return false, err
+	}
+	tenantID := admin.Principal.TenantID
+	subject, err := s.store.FindByID(ctx, subjectPrincipalID, tenantID)
+	if err != nil {
+		return false, fmt.Errorf("%w: principal lookup: %v", ErrAuthUnavailable, err)
+	}
+	if subject == nil {
+		return false, domain.ErrPrincipalNotFound
+	}
+	basis := "admin_unlock:" + truncate(reasonCode, 60) + ":by:" + admin.Principal.PrincipalID
+	unlocked, err := s.store.UnlockPasswordCredential(ctx, subjectPrincipalID, tenantID, basis, correlationID)
+	if err != nil {
+		return false, fmt.Errorf("%w: unlock: %v", ErrAuthUnavailable, err)
+	}
+	if unlocked {
+		detail := fmt.Sprintf("Administrator %s unlocked the password of principal %s (%s)",
+			admin.Principal.PrincipalID, subjectPrincipalID, reasonCode)
+		if p := strings.TrimSpace(purpose); p != "" {
+			detail += ": " + truncate(p, 200)
+		}
+		s.siem.Stream(ctx, tenantID, "identity.credential.unlocked", siem.SeverityMedium, detail)
+	}
+	return unlocked, nil
 }
 
 // verifyCode checks code against factor f and records the outcome.

@@ -61,6 +61,11 @@ type Config struct {
 	// Lockout policy for online password guessing.
 	AuthMaxFailedAttempts   int
 	AuthLockDurationSeconds int
+	// AuthLockUntilUnlocked (AUTH_LOCK_UNTIL_UNLOCKED, default true since
+	// 11 Dec 2026): a locked password stays locked until an administrator
+	// unlocks it, and the sign-in page says to contact them. false restores
+	// the timed lock of AuthLockDurationSeconds.
+	AuthLockUntilUnlocked bool
 
 	DB    DBConfig
 	Redis RedisConfig
@@ -82,6 +87,15 @@ type Config struct {
 	// context resolve has no envelope yet: it is what mints one. Empty means
 	// plain HTTP to TenantRegistryURL.
 	TenantRegistryMTLSURL string
+
+	// AccessControlMTLSURL, when set, sends the access-control-svc calls (the
+	// permission-bundle reads of a context resolve and federation
+	// provisioning) to its mTLS listener with this service's own workload
+	// certificate, from the same bootstrap token (tracker RG-4). Like the
+	// registry, access-control-svc in require mode admits a caller with no
+	// envelope only as a registered mTLS peer. Empty means plain HTTP to
+	// AccessControlURL.
+	AccessControlMTLSURL string
 
 	// CommercialAccountURL is COM-03 Entitlement (commercial-account-svc), the
 	// "commercial entitlement read model" §4 names for the entitlement context
@@ -390,6 +404,7 @@ func Load() (*Config, error) {
 
 		AuthMaxFailedAttempts:   envInt("AUTH_MAX_FAILED_ATTEMPTS", 5),
 		AuthLockDurationSeconds: envInt("AUTH_LOCK_DURATION_SECONDS", 900),
+		AuthLockUntilUnlocked:   envBool("AUTH_LOCK_UNTIL_UNLOCKED", true),
 		DB: DBConfig{
 			Host:     env("DB_HOST", "localhost"),
 			Port:     envInt("DB_PORT", 5432),
@@ -610,6 +625,10 @@ func Load() (*Config, error) {
 	cfg.TenantRegistryMTLSURL = strings.TrimSpace(env("TENANT_REGISTRY_MTLS_URL", ""))
 	if cfg.TenantRegistryMTLSURL != "" && (cfg.MTLSManagementURL == "" || cfg.MTLSBootstrapTokenPath == "") {
 		return nil, fmt.Errorf("TENANT_REGISTRY_MTLS_URL needs MTLS_MANAGEMENT_SERVICE_URL and MTLS_BOOTSTRAP_TOKEN_PATH: the client certificate comes from mtls-management-svc")
+	}
+	cfg.AccessControlMTLSURL = strings.TrimSpace(env("ACCESS_CONTROL_MTLS_URL", ""))
+	if cfg.AccessControlMTLSURL != "" && (cfg.MTLSManagementURL == "" || cfg.MTLSBootstrapTokenPath == "") {
+		return nil, fmt.Errorf("ACCESS_CONTROL_MTLS_URL needs MTLS_MANAGEMENT_SERVICE_URL and MTLS_BOOTSTRAP_TOKEN_PATH: the client certificate comes from mtls-management-svc")
 	}
 
 	if err := loadAuthPlane(cfg); err != nil {

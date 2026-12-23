@@ -224,7 +224,95 @@ func LifecycleConsumedEventTypes() map[string]bool {
 		out[k] = true
 	}
 	out[EventSubjectMerged] = true
+	out[EventSupportGrantAttached] = true
+	out[EventSupportGrantRevoked] = true
 	return out
+}
+
+// identity-context-svc's support grant events (11 Dec 2026). An approved grant
+// becomes a support session here, read-only and limited to the grant's
+// subject; a revoked one revokes it. Expiry needs no event: the session
+// carries the grant's expires_at.
+const (
+	EventSupportGrantAttached = "identity.support_context.attached"
+	EventSupportGrantRevoked  = "identity.support_context.revoked"
+)
+
+// supportGrantWrites is the actions a support session made from a grant may
+// perform beyond reads: refreshing the context cache, nothing else.
+var supportGrantWrites = []string{"IDENTITY_CONTEXT_CACHE_REFRESH"}
+
+// SupportGrantProjector is the optional store capability behind the grant
+// events, optional so the existing LifecycleProjector doubles need not grow it.
+type SupportGrantProjector interface {
+	CreateSupportSessionFromGrant(ctx context.Context, p domain.GrantSupportSessionParams) (*domain.SupportSession, bool, error)
+	RevokeSupportSessionByContext(ctx context.Context, tenantID, supportContextID, revokedBy string) (bool, error)
+}
+
+type supportGrantPayload struct {
+	SupportContextID   string    `json:"support_context_id"`
+	TenantID           string    `json:"tenant_id"`
+	SupportPrincipalID string    `json:"support_principal_id"`
+	SubjectPrincipalID string    `json:"subject_principal_id"`
+	RequestedBy        string    `json:"requested_by_principal_id"`
+	ReasonCode         string    `json:"reason_code"`
+	TicketRef          string    `json:"ticket_ref"`
+	ExpiresAt          time.Time `json:"expires_at"`
+	Reason             string    `json:"reason"`
+	Actor              string    `json:"actor"`
+}
+
+// handleSupportGrant projects a grant event. A malformed or already-expired
+// grant is logged and committed; a failed write is returned so Run retries.
+func (c *LifecycleConsumer) handleSupportGrant(ctx context.Context, env inbound) error {
+	g, ok := c.store.(SupportGrantProjector)
+	if !ok {
+		c.log.Error("support grant event: this store cannot project support grants — skipped",
+			zap.String("event_id", env.EventID), zap.String("event_type", env.EventType))
+		return nil
+	}
+	var p supportGrantPayload
+	if err := json.Unmarshal(env.Payload, &p); err != nil {
+		c.log.Error("support grant event: undecodable payload — skipped", zap.String("event_id", env.EventID), zap.Error(err))
+		return nil
+	}
+	tenantID := p.TenantID
+	if tenantID == "" {
+		tenantID = env.TenantID
+	}
+	if tenantID == "" || p.SupportContextID == "" {
+		c.log.Error("support grant event: tenant and support_context_id are required — skipped", zap.String("event_id", env.EventID))
+		return nil
+	}
+	if env.EventType == EventSupportGrantRevoked {
+		changed, err := g.RevokeSupportSessionByContext(ctx, tenantID, p.SupportContextID, p.Actor)
+		if err != nil {
+			return err
+		}
+		c.log.Info("support grant revoked — support session ended", zap.String("support_context_id", p.SupportContextID),
+			zap.Bool("changed", changed), zap.String("reason", p.Reason))
+		return nil
+	}
+	if p.SupportPrincipalID == "" || p.TicketRef == "" || !p.ExpiresAt.After(time.Now()) {
+		c.log.Error("support grant event: operator, ticket and a future expires_at are required — skipped",
+			zap.String("event_id", env.EventID), zap.String("support_context_id", p.SupportContextID))
+		return nil
+	}
+	purpose := p.ReasonCode
+	if purpose == "" {
+		purpose = "SUPPORT_GRANT"
+	}
+	ss, created, err := g.CreateSupportSessionFromGrant(ctx, domain.GrantSupportSessionParams{
+		TenantID: tenantID, SupportContextID: p.SupportContextID, SupportOperatorID: p.SupportPrincipalID,
+		SubjectPrincipalID: p.SubjectPrincipalID, TicketRef: p.TicketRef, Purpose: purpose,
+		AllowedActions: supportGrantWrites, RequestedBy: p.RequestedBy, ExpiresAt: p.ExpiresAt,
+	})
+	if err != nil {
+		return err
+	}
+	c.log.Info("support grant attached — support session live", zap.String("support_context_id", p.SupportContextID),
+		zap.String("session_id", ss.SessionID), zap.Bool("created", created), zap.String("subject", p.SubjectPrincipalID))
+	return nil
 }
 
 // subjectMergedPayload is identity-context-svc's identity.subject.merged.
@@ -406,7 +494,8 @@ func (c *LifecycleConsumer) Handle(ctx context.Context, raw []byte) error {
 	isStatus := principalStatusEvents[env.EventType]
 	isGrantGraph := grantGraphEvents[env.EventType]
 	isMerge := env.EventType == EventSubjectMerged
-	if !isStatus && !isGrantGraph && !isMerge {
+	isSupportGrant := env.EventType == EventSupportGrantAttached || env.EventType == EventSupportGrantRevoked
+	if !isStatus && !isGrantGraph && !isMerge && !isSupportGrant {
 		// Three topics are subscribed and each carries events this service has
 		// no interest in. Silently skipped, not logged: at this volume a line
 		// per uninteresting event is how the log stops being readable.
@@ -420,6 +509,13 @@ func (c *LifecycleConsumer) Handle(ctx context.Context, raw []byte) error {
 		return nil // Already processed, commit and move on
 	}
 
+	if isSupportGrant {
+		if err := c.handleSupportGrant(ctx, env); err != nil {
+			c.release(env.EventID)
+			return err
+		}
+		return nil
+	}
 	if isMerge {
 		if err := c.handleSubjectMerged(ctx, env); err != nil {
 			c.release(env.EventID)

@@ -39,9 +39,9 @@ func registerPartyResolutionRoutes(r chi.Router, h *Handler) {
 	r.Post("/resolution:match", h.MatchParties)
 	r.Post("/resolution/{caseID}:merge", h.MergeParties)
 	r.Post("/resolution/{caseID}:split", h.SplitParties)
-	r.Get("/resolution-cases", h.ListResolutionCases)
+	r.With(h.masterDataReadGate).Get("/resolution-cases", h.ListResolutionCases)
 	r.Post("/resolution-cases/{caseID}/decision", h.DecideResolutionCase)
-	r.Get("/parties/{partyID}/merge-history", h.ExplainMergeHistory)
+	r.With(h.masterDataReadGate).Get("/parties/{partyID}/merge-history", h.ExplainMergeHistory)
 }
 
 func (h *Handler) resolution() PartyResolutionService {

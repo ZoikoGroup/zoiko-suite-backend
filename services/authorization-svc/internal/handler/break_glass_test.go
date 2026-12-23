@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -314,5 +315,59 @@ func TestAuthorize_BreakGlass_PrincipalMismatch(t *testing.T) {
 	outcome, _ := decodeDecision(t, w)
 	if outcome != "DENIED" {
 		t.Fatalf("expected DENIED on principal mismatch, got %v", outcome)
+	}
+}
+
+// A named live session that covers the action is the decision's basis even when
+// a standing grant would also allow it: an emergency act (policy-svc's
+// emergency suspension) is honoured only under the session, so a principal who
+// also held the permission used to be refused with basis rbac:… and could
+// never act in an emergency.
+func TestAuthorize_BreakGlass_NamedSessionIsBasisOverStandingGrant(t *testing.T) {
+	session := &domain.BreakGlassSession{
+		SessionID:        "bg-session-77",
+		TenantID:         testBGTenantID,
+		PrincipalID:      testBGElevatedUser,
+		IncidentID:       "INC-EMERGENCY-7",
+		RequestedActions: []string{"ACCOUNTING_POLICY_EMERGENCY_SUSPEND"},
+		Status:           domain.BreakGlassSessionStatusActive,
+		ExpiresAt:        time.Now().UTC().Add(30 * time.Minute),
+	}
+	ask := func(action string, named bool) (string, string) {
+		t.Helper()
+		store := &stubStore{
+			rbacActions:       []string{"ACCOUNTING_POLICY_EMERGENCY_SUSPEND", "ACCOUNTING_POLICY_READ"},
+			delegatedActions:  []string{},
+			breakGlassSession: session,
+		}
+		r := newTestRouterFull(store, &stubPublisher{}, &stubValidator{})
+		sessionField := ""
+		if named {
+			sessionField = `, "break_glass_session_id": "bg-session-77"`
+		}
+		body := `{"principal_id": "` + testBGElevatedUser + `", "legal_entity_id": "` + testBGLegalEntityID + `", "action_type": "` + action + `"` + sessionField + `}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/authorize", bytes.NewBufferString(body))
+		req.Header.Set("X-Tenant-Id", testBGTenantID)
+		req.Header.Set("X-Principal-Id", testBGElevatedUser)
+		req.Header.Set("X-Correlation-ID", "corr-bg-basis-"+action)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d: %s", action, w.Code, w.Body.String())
+		}
+		return decodeDecision(t, w)
+	}
+
+	outcome, basis := ask("ACCOUNTING_POLICY_EMERGENCY_SUSPEND", true)
+	if outcome != "GRANTED" || basis != "break_glass:session=bg-session-77:incident=INC-EMERGENCY-7" {
+		t.Errorf("named covering session: got %s / %q, want GRANTED under the session", outcome, basis)
+	}
+	// A session that does not cover the action does not become the basis.
+	if outcome, basis := ask("ACCOUNTING_POLICY_READ", true); outcome != "GRANTED" || strings.HasPrefix(basis, "break_glass:") {
+		t.Errorf("named session not covering the action: got %s / %q, want GRANTED by the standing grant", outcome, basis)
+	}
+	// Without naming the session, the standing grant decides.
+	if outcome, basis := ask("ACCOUNTING_POLICY_EMERGENCY_SUSPEND", false); outcome != "GRANTED" || strings.HasPrefix(basis, "break_glass:") {
+		t.Errorf("session not named: got %s / %q, want GRANTED by the standing grant", outcome, basis)
 	}
 }

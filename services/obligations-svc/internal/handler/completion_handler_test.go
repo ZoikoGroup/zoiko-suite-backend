@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,7 +66,7 @@ func problem(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 }
 
 func existing() *domain.Obligation {
-	return &domain.Obligation{ObligationID: "11111111-0000-0000-0000-000000000001", LegalEntityID: "le-1",
+	return &domain.Obligation{ObligationID: "11111111-0000-0000-0000-000000000001", LegalEntityID: "2e000000-0000-4000-8000-000000000001",
 		ObligationStatus: "OPEN", Version: 3, CreatedAt: time.Now().UTC()}
 }
 
@@ -90,7 +91,7 @@ func TestCreateObligation_LegalEntityMustExistInTenant(t *testing.T) {
 			if got := problem(t, w)["code"]; got != tc.wantErr {
 				t.Fatalf("error %v, want %s", got, tc.wantErr)
 			}
-			if len(reg.calls) != 1 || reg.calls[0] != testTenant+"/le-1" {
+			if len(reg.calls) != 1 || reg.calls[0] != testTenant+"/2e000000-0000-4000-8000-000000000001" {
 				t.Fatalf("registry asked %v; want the caller's tenant and the body's entity", reg.calls)
 			}
 			if s.createParams.LegalEntityID != "" {
@@ -178,12 +179,31 @@ func TestFilingStatus_ValidationAndRoute(t *testing.T) {
 	if w := do(t, r, http.MethodPost, path, `{"filing_status":"REJECTED"}`, nil); w.Code != http.StatusBadRequest {
 		t.Fatalf("rejection without a reason: %d", w.Code)
 	}
-	w := do(t, r, http.MethodPost, path, `{"filing_status":"SUBMITTED"}`, map[string]string{"If-Match": `"1"`})
+	w := do(t, r, http.MethodPost, path, `{"filing_status":"ACCEPTED"}`, map[string]string{"If-Match": `"1"`})
 	if w.Code != http.StatusOK || w.Header().Get("ETag") != `"2"` {
-		t.Fatalf("submit: %d etag %q %s", w.Code, w.Header().Get("ETag"), w.Body.String())
+		t.Fatalf("accept: %d etag %q %s", w.Code, w.Header().Get("ETag"), w.Body.String())
 	}
-	if s.filingStatusParams.ExpectedVersion != 1 || s.filingStatusParams.NewStatus != "SUBMITTED" {
+	if s.filingStatusParams.ExpectedVersion != 1 || s.filingStatusParams.NewStatus != "ACCEPTED" {
 		t.Fatalf("store got %+v", s.filingStatusParams)
+	}
+}
+
+// SUBMITTED and CONFIRMED have named commands that record what makes them
+// true (…/submit needs the submission reference, …/confirm the authority's
+// confirmation reference). The generic …/status route moved a filing to
+// either with neither (live test 21 Dec 2026); it now points at the command.
+func TestFilingStatus_SubmittedAndConfirmedNeedTheirCommands(t *testing.T) {
+	for target, cmd := range map[string]string{"SUBMITTED": "/submit", "CONFIRMED": "/confirm"} {
+		s := &stubStore{findObligation: existing(), filingReq: &domain.FilingRequirement{FilingRequirementID: "f-1", FilingStatus: "SUBMITTED", RowVersion: 2}}
+		r := completionRouter(s, &stubRegistry{}, &stubAuthz{})
+		path := "/v1/obligations/" + existing().ObligationID + "/filing-requirements/f-1/status"
+		w := do(t, r, http.MethodPost, path, `{"filing_status":"`+target+`"}`, map[string]string{"If-Match": `"2"`})
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "use_named_command") || !strings.Contains(w.Body.String(), cmd) {
+			t.Fatalf("%s through /status: expected 409 use_named_command naming %s, got %d %s", target, cmd, w.Code, w.Body.String())
+		}
+		if s.filingStatusParams.NewStatus != "" {
+			t.Fatalf("%s through /status reached the store", target)
+		}
 	}
 }
 
@@ -194,18 +214,18 @@ func TestListObligations_FullPageCarriesTheCursor(t *testing.T) {
 	}
 	s := &stubStore{list: page}
 	r := completionRouter(s, &stubRegistry{}, &stubAuthz{})
-	w := do(t, r, http.MethodGet, "/v1/obligations?legal_entity_id=le-1&limit=2", "", nil)
+	w := do(t, r, http.MethodGet, "/v1/obligations?legal_entity_id=2e000000-0000-4000-8000-000000000001&limit=2", "", nil)
 	if w.Code != http.StatusOK || w.Header().Get("X-Next-Cursor") == "" || w.Header().Get("Link") == "" {
 		t.Fatalf("status %d, next %q, link %q", w.Code, w.Header().Get("X-Next-Cursor"), w.Header().Get("Link"))
 	}
 	next := w.Header().Get("X-Next-Cursor")
-	if w := do(t, r, http.MethodGet, "/v1/obligations?legal_entity_id=le-1&cursor="+next, "", nil); w.Code != http.StatusOK {
+	if w := do(t, r, http.MethodGet, "/v1/obligations?legal_entity_id=2e000000-0000-4000-8000-000000000001&cursor="+next, "", nil); w.Code != http.StatusOK {
 		t.Fatalf("following the cursor: %d %s", w.Code, w.Body.String())
 	}
-	if w := do(t, r, http.MethodGet, "/v1/obligations?legal_entity_id=le-1&cursor=not-a-cursor", "", nil); w.Code != http.StatusBadRequest {
+	if w := do(t, r, http.MethodGet, "/v1/obligations?legal_entity_id=2e000000-0000-4000-8000-000000000001&cursor=not-a-cursor", "", nil); w.Code != http.StatusBadRequest {
 		t.Fatalf("a forged cursor: %d", w.Code)
 	}
-	if w := do(t, r, http.MethodGet, "/v1/obligations?legal_entity_id=le-1&limit=201", "", nil); w.Code != http.StatusBadRequest {
+	if w := do(t, r, http.MethodGet, "/v1/obligations?legal_entity_id=2e000000-0000-4000-8000-000000000001&limit=201", "", nil); w.Code != http.StatusBadRequest {
 		t.Fatalf("limit above 200: %d", w.Code)
 	}
 }
@@ -261,7 +281,7 @@ func TestDefinitions_CreateAndRaiseFromDefinition(t *testing.T) {
 		t.Fatalf("authz %v", a.calls)
 	}
 
-	raise := `{"obligation_definition_id":"def-1","legal_entity_id":"le-1","obligation_code":"GST-2026-10",
+	raise := `{"obligation_definition_id":"def-1","legal_entity_id":"2e000000-0000-4000-8000-000000000001","obligation_code":"GST-2026-10",
 		"due_date":"2026-11-20T00:00:00Z","created_by_principal_id":"` + testPrincipal + `"}`
 	w = do(t, r, http.MethodPost, "/v1/obligations", raise, nil)
 	if w.Code != http.StatusCreated {
@@ -271,7 +291,7 @@ func TestDefinitions_CreateAndRaiseFromDefinition(t *testing.T) {
 	if p.ObligationDefinitionID != "def-1" || p.DefinitionVersion != 2 || p.SourceReference != v.SourceReference || p.SeverityLevel != "HIGH" {
 		t.Fatalf("fields not taken from the definition: %+v", p)
 	}
-	clash := `{"obligation_definition_id":"def-1","legal_entity_id":"le-1","obligation_code":"GST-2026-11","severity_level":"LOW",
+	clash := `{"obligation_definition_id":"def-1","legal_entity_id":"2e000000-0000-4000-8000-000000000001","obligation_code":"GST-2026-11","severity_level":"LOW",
 		"due_date":"2026-11-20T00:00:00Z","created_by_principal_id":"` + testPrincipal + `"}`
 	if w := do(t, r, http.MethodPost, "/v1/obligations", clash, nil); w.Code != http.StatusBadRequest || problem(t, w)["code"] != "definition_mismatch" {
 		t.Fatalf("a field that contradicts the definition: %d %s", w.Code, w.Body.String())

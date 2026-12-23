@@ -50,6 +50,15 @@ var providerAsserted = map[string]bool{
 	domain.EnvelopeSigned:    true,
 }
 
+// statusRank orders the provider-asserted statuses: a provider that reports
+// SIGNED also vouches for DELIVERED and SENT. DECLINED/VOIDED rank 0, so they
+// vouch for none of them.
+var statusRank = map[string]int{
+	domain.EnvelopeSent:      1,
+	domain.EnvelopeDelivered: 2,
+	domain.EnvelopeSigned:    3,
+}
+
 var settableStatus = map[string]bool{
 	domain.EnvelopeSent:      true,
 	domain.EnvelopeDelivered: true,
@@ -252,9 +261,30 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 	// for this envelope's provider there is nothing that could have produced
 	// them, so recording one would be fabricated.
 	if providerAsserted[req.Status] {
-		if _, err := h.providers.Resolve(existing.Provider); err != nil {
+		adapter, err := h.providers.Resolve(existing.Provider)
+		if err != nil {
 			writeProviderNotConfigured(w)
 			return
+		}
+		// An adapter being configured does not make a caller's claim true:
+		// where the provider can be asked, the claim must match what it
+		// reports, and the provider reference is never replaced by the caller.
+		if checker, ok := adapter.(provider.StatusChecker); ok {
+			actual, err := checker.Status(r.Context(), existing.ExternalRef)
+			if err != nil {
+				h.logger.Warn("provider status check failed", zap.String("envelope_id", id), zap.Error(err))
+				writeJSON(w, http.StatusBadGateway, map[string]interface{}{
+					"error": "provider_status_unavailable", "envelope_id": id,
+				})
+				return
+			}
+			if statusRank[actual] < statusRank[req.Status] {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"error": "provider_status_mismatch", "requested": req.Status, "provider_status": actual,
+				})
+				return
+			}
+			req.ExternalRef = existing.ExternalRef
 		}
 	}
 

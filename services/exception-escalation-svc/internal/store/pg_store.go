@@ -417,7 +417,19 @@ func (s *PgStore) ListEscalationRecords(ctx context.Context, filter domain.ListE
 	query += fmt.Sprintf(" OFFSET $%d", argIdx)
 	args = append(args, filter.Offset)
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	// In the caller's tenant, under RLS, like FindEscalationRecordByID. A bare
+	// pool.Query ran without app.tenant_id, so the FORCE'd tenant policy hid
+	// every row and the list was always empty.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.setRLS(ctx, tx); err != nil {
+		return nil, err
+	}
+
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

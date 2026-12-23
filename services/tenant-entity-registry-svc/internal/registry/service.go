@@ -20,13 +20,14 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	idenv "zoiko.io/identity-envelope"
 	"zoiko.io/tenant-entity-registry-svc/internal/authz"
 	"zoiko.io/tenant-entity-registry-svc/internal/classification"
 	"zoiko.io/tenant-entity-registry-svc/internal/currency"
-	"zoiko.io/tenant-entity-registry-svc/internal/fiscalcal"
 	"zoiko.io/tenant-entity-registry-svc/internal/domain"
 	"zoiko.io/tenant-entity-registry-svc/internal/entitlement"
 	"zoiko.io/tenant-entity-registry-svc/internal/events"
+	"zoiko.io/tenant-entity-registry-svc/internal/fiscalcal"
 	"zoiko.io/tenant-entity-registry-svc/internal/jurisdiction"
 	"zoiko.io/tenant-entity-registry-svc/internal/outbox"
 )
@@ -1357,6 +1358,57 @@ func (s *Service) authorize(ctx context.Context, resource, action string) error 
 		scopeID = s.platformScopeID
 	}
 	return s.authorizeAs(ctx, principalID, scopeID, resource, action)
+}
+
+// AuthorizeTenantRead admits a read of the tenant's administration records:
+// the tenant record and its defaults, host bindings, lifecycle history,
+// workspaces, residency region and the registry summary (doc 05 §3.1).
+//
+// Until 9 Dec 2026 tenant membership alone was enough, so a person holding no
+// role at all read all of them. Checked at the read boundary (the handlers),
+// not inside GetTenant: write paths read the tenant too, and a writer must not
+// need TENANT_READ to make a change it is already authorized for.
+func (s *Service) AuthorizeTenantRead(ctx context.Context) error {
+	return s.authorizeRead(ctx, "tenant", "read")
+}
+
+// AuthorizeEntityRead admits a read of the entity directory and the entity
+// records: the entity list, an entity and its status, versions, as-of view,
+// merge records, hierarchies, jurisdictions, establishments, addresses and tax
+// identity bundles, and the registry-number lookup (ENTITY_READ; tracker RG-2,
+// 9 Dec 2026). Until then tenant membership alone was enough. Ownership reads
+// keep their own ENTITY_OWNERSHIP_VIEW check.
+func (s *Service) AuthorizeEntityRead(ctx context.Context) error {
+	return s.authorizeRead(ctx, "entity", "read")
+}
+
+// AuthorizeMasterDataRead admits a read of the reference and master data this
+// registry owns: FX sources, rate sets and rates, units and quantity
+// dimensions, reference sets, dimensions, accounting books, parties and their
+// identifiers and resolution cases, addresses, registrations, master imports
+// and their operations, residency policies and regions (MASTER_DATA_READ;
+// tracker RG-2, 9 Dec 2026). Party contact points keep PARTY_CONTACT_READ and
+// a registration number's reveal keeps REGISTRATION_NUMBER_REVEAL.
+func (s *Service) AuthorizeMasterDataRead(ctx context.Context) error {
+	return s.authorizeRead(ctx, "master-data", "read")
+}
+
+// authorizeRead decides a guarded read by who is reading
+// (idenv.ClassifyReader). A service reading on its own account — a verified
+// mTLS peer, or a bare workload where the gate only warns — is admitted: the
+// peer allow-list already decides which services connect, and the envelope
+// resolver other services run forwards the USER's principal on its tenant
+// read, which must not turn every governed request into a check of that user.
+// A person is authorized like any other request; nobody identified is refused.
+func (s *Service) authorizeRead(ctx context.Context, resource, action string) error {
+	rd := domain.ReaderFromContext(ctx)
+	switch idenv.ClassifyReader(rd.Basis, domain.PrincipalFromContext(ctx), rd.Workload) {
+	case idenv.ReaderService:
+		return nil
+	case idenv.ReaderPerson:
+		return s.authorize(ctx, resource, action)
+	}
+	return ErrUnauthenticated
 }
 
 // authorizeIn is authorize evaluated in an explicit scope. Used where the

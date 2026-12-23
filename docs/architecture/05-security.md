@@ -272,6 +272,14 @@ ZoikoSuite should support:
 
 - **device and session trust evaluation** for elevated-risk scenarios
 
+> **14 Dec 2026, identity-context-svc (federation and envelope binding, as built):**
+> - `LOGIN_MFA=required` binds federated logins too: an IdP assertion without an approved second factor (`mfa_amr_values`) is refused and recorded in `federation_login_log` as DENIED `mfa_required`.
+> - A federated login's token and envelope carry `amr: ["fed"]`, or `["fed","mfa"]`, never `pwd`/`otp`.
+> - Revoking a federation connection suspends its ACTIVE links in the same transaction (`identity.federation.revoked` carries `links_suspended`). An administrator re-points a link to a replacement connection with `POST /v1/federation/links`.
+> - A request whose `X-Principal-Id` or `X-Tenant-Id` contradicts the identity envelope it presents is refused with 403 `identity_mismatch` / `tenant_scope_mismatch`, as authorization-svc's gate does. Headers-only callers remain the X5 work.
+> - SCIM provisioning acts as `svc-identity-context`, which holds `ROLE_MANAGE` plus `iam.assignment.grant`/`revoke` (authorization 000050). access-control-svc still limits a mapping to STANDARD-risk baseline roles.
+> - SAML and a browser sign-in through a tenant IdP are not built: only `POST /v1/authenticate/federated` exists.
+
 ## **5.3 Session Security**
 
 Sessions must support:
@@ -389,6 +397,15 @@ Privileged actions must support:
 - command-level or session-level logging where feasible
 
 - session recording for high-risk admin operations
+
+*Self-service support access (recorded 11 Dec 2026; design `docs/superpowers/specs/2026-12-11-support-access-design.md`):*
+- **Request.** A person asks for help for themselves: identity-context-svc `POST /v1/me/support-requests`, where the requester and the subject are the session envelope's principal. They choose a helper who holds `IDENTITY_SUPPORT_SESSION_WORK` (role `SUPPORT_AGENT`, access-control 000077, HIGH).
+- **Approval.** Any holder of `IDENTITY_SUPPORT_CONTEXT_APPROVE` other than the requester and the helper approves, and is recorded (`support_contexts.approver_principal_id` is NULL until then, identity 000028).
+- **Projection.** `identity.support_context.attached` becomes an authorization-svc support session (000049: `support_context_id`, `subject_principal_id`). The session reads only the subject's records; its one named write is `IDENTITY_CONTEXT_CACHE_REFRESH`; consent is recorded and export is off.
+- **Use.** The helper resolves their own session with `X-Support-Context-Id`; the envelope names the grant. Identity re-checks the grant on every read and asks `/v1/authorize` with `support_context_id` and `data_subject_id`.
+- **Scope.** A session limited to one person neither grants nor denies anyone else's records. Decisions under it are tagged `SUPPORT_SESSION` in `access_decision_log`.
+- **End.** The subject or the helper ends it with `POST /v1/me/support-requests/{id}/end`; `identity.support_context.revoked` revokes the authorization session. The helper never signs in as the subject.
+- **Not yet.** Business services do not send `data_subject_id` yet, so support reads cover identity records only.
 
 ## **6.4 Denial Is a First-Class Outcome**
 
@@ -742,6 +759,8 @@ Every ingress path must enforce:
 - tenant/entity context propagation
 
 - correlation ID injection
+
+*Implementation note (added 15 Dec 2026, gateway-auth-svc walkthrough): the edge is Traefik ForwardAuth to `gateway-auth-svc /verify`. Which headers a backend may trust is two lists in the GTRM compiler (`deployments/gtrm/compiler/emit.go`): `untrustedInboundHeaders` (blanked by `gtrm-edge-strip` before anything else) and `gatewayAuthResponseHeaders` (Traefik deletes the client's copy and copies the gateway's). Any header a service trusts as edge-set must be on both — `X-Commercial-Plan` and `X-Org-Unit-Id` were on neither until 15 Dec, so a forged plan reached configuration-feature-flag-svc. `compiled-traefik.yml` must be recompiled after any list change; `TestCompiledArtefactMatchesTheMap` fails on drift. `/verify` order: admission (size, version in the first or, behind a service prefix, second path segment, rate) → envelope → tenant quota → session (AU-01) → hostname/tenant binding → GOV-01 tenant context → CARTA (forwarded method, tenant-timezone hour) → residency (writes) → commercial lookup. Optional dependencies (carta-svc, commercial-account-svc) sit behind a circuit breaker (`internal/breaker`, §17.7 of 03): open after 3 consecutive failures for 30 s, metric `gateway_auth_dependency_breaker_state`; while carta-svc is open every material write is refused `503 carta_unavailable` with `Retry-After`. Every retryable refusal carries `Retry-After`; refusals name themselves in `X-Auth-Denial-Reason` (openapi DenialReason enum).*
 
 ## **10.2 Input Security**
 

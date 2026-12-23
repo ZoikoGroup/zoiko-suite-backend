@@ -120,7 +120,13 @@ func (v *Verifier) Verify(ctx context.Context, conn Connection, cfg Config, toke
 		jwt.WithLeeway(time.Duration(cfg.ClockSkewSeconds)*time.Second),
 		jwt.WithTimeFunc(func() time.Time { return now }),
 	).ParseWithClaims(token, claims, func(*jwt.Token) (any, error) { return key.Key, nil })
-	if err != nil || !parsed.Valid {
+	// golang-jwt v5 verifies the signature before the registered claims, so a wrong audience with no signature
+	// error is an authentic assertion issued for another application and presented here: that refusal is
+	// evidence (14 Dec 2026). Expired tokens stay non-durable on purpose (a captured old token must not buy
+	// unbounded writes), and an unproven signature still writes nothing.
+	authentic := err == nil || (errors.Is(err, jwt.ErrTokenInvalidAudience) &&
+		!errors.Is(err, jwt.ErrTokenSignatureInvalid) && !errors.Is(err, jwt.ErrTokenExpired))
+	if !authentic {
 		return nil, reject(classify(err))
 	}
 
@@ -130,6 +136,9 @@ func (v *Verifier) Verify(ctx context.Context, conn Connection, cfg Config, toke
 	partial := &Verified{Issuer: cfg.Issuer, KeyID: key.KeyID, Degraded: key.Degraded, TokenHash: hex.EncodeToString(sum[:])}
 	if raw, _ := claims[cfg.SubjectClaim].(string); raw != "" {
 		partial.Subject = evidenceSubject(raw)
+	}
+	if err != nil || !parsed.Valid {
+		return partial, reject(classify(err))
 	}
 
 	iat, err := claims.GetIssuedAt()

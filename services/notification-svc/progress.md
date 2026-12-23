@@ -1,5 +1,27 @@
 # notification-svc — Progress
 
+## 17 Dec 2026 — console walk: the in-app mute now works
+
+Found while walking `/admin/notifications` by hand:
+
+- **Muting in-app did nothing on a direct send.** `DirectSendGuard.Deliver`
+  passed every IN_APP notice straight to the inner deliverer, so a person who
+  muted in-app for routine (A1) notices still got them, while the NCD final gate
+  (`internal/ncd/delivery.go`) honours the same mute. The guard now applies the
+  recipient's mute to an A1 in-app notice (`applyInAppMute`): it is recorded
+  FAILED with `NCD-010 CHANNEL_SUPPRESSED: the recipient muted IN_APP for routine
+  messages`. Quiet hours never hold an in-app notice (it is not pushed), S0/T0
+  ignore preferences as before, and an unreadable profile withholds and retries
+  like an email. Tests: four new cases in `TestDirectGuard_RecipientPreferences`.
+- **The unread count counted notices that were never delivered.** `CountUnread`
+  and `unread_only` now leave out FAILED in-app rows, so a muted notice does not
+  light the bell. Test: `TestPgStore_RefusedInAppIsNotUnread`.
+- Verified: unit suite green, store suite green on `notification_test` (548 s),
+  live on the local stack (image `deployments-notification-svc:head-2dec`
+  rebuilt from host binaries; rollback tag `:pre-17dec`): A1 in-app to a muted
+  recipient → FAILED NCD-010, T0 → delivered, A1 email in quiet hours → held
+  until the window ends, unread count unchanged by the refused row.
+
 ## Status: 6 Oct 2026 — in-service audit gaps closed, full spec matrix scored
 
 The five gaps the 5 Oct audit left inside this service are closed. Detail, the

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"html/template"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -160,7 +161,7 @@ func (p *Provider) LoginPassword(w http.ResponseWriter, r *http.Request) {
 		}
 		p.o.Limiter.Failure(ctx, ip, tenant)
 		p.o.Metrics.Login("password", "failed")
-		view.Error = "Sign-in failed. Check your details and try again."
+		explainRefusal(&view, err)
 		p.renderLogin(w, r, view)
 		return
 	}
@@ -194,9 +195,10 @@ func (p *Provider) continueAfterFirstFactor(w http.ResponseWriter, r *http.Reque
 	upstreamMFA := containsString(pend.AMR, domain.AMRMFA)
 	if len(factors) == 0 || upstreamMFA {
 		if p.ap.LoginMFA == "required" && !upstreamMFA {
-			p.o.Metrics.Login("second_factor", "not_enrolled")
-			p.renderLogin(w, r, loginView{Pending: pend, CSRF: csrf, Tenant: pend.TenantID,
-				Error: "Your organisation requires a second factor and none is enrolled for this account. Contact your administrator."})
+			// No factor (new, or reset after a lost phone): set one up here,
+			// before any session exists. Refusing used to leave the person
+			// with no way back in.
+			p.startEnrolment(w, r, pend, csrf, pr)
 			return
 		}
 		p.complete(w, r, pend, pr)
@@ -208,6 +210,82 @@ func (p *Provider) continueAfterFirstFactor(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	p.renderLogin(w, r, loginView{Pending: pend, CSRF: csrf, Step: "second", Factors: factors, Tenant: pend.TenantID})
+}
+
+// startEnrolment begins setting up an authenticator inside the sign-in: the
+// person has passed the password, holds no factor, and the tenant requires
+// one. Only the factor id goes into the pending login; the secret is shown
+// once on the page.
+func (p *Provider) startEnrolment(w http.ResponseWriter, r *http.Request, pend *Pending, csrf string, pr *domain.Principal) {
+	ctx := r.Context()
+	if p.o.MFA == nil {
+		p.o.Metrics.Login("second_factor", "not_enrolled")
+		p.renderLogin(w, r, loginView{Pending: pend, CSRF: csrf, Tenant: pend.TenantID,
+			Error: "Your organisation requires a second factor and none is enrolled for this account. Contact your administrator."})
+		return
+	}
+	e, err := p.o.MFA.EnrolAtLogin(ctx, pr, p.correlation(r))
+	if err != nil {
+		p.o.Log.Error("authenticator setup at sign-in failed", zap.String("principal_id", pr.PrincipalID), zap.Error(err))
+		p.renderProblem(w, http.StatusServiceUnavailable, "Your organisation requires an authenticator app, and it cannot be set up right now. Try again shortly.")
+		return
+	}
+	pend.EnrolFactorID = e.FactorID
+	if err := p.o.Pending.Put(ctx, pend, pendingTTL); err != nil {
+		p.renderProblem(w, http.StatusServiceUnavailable, "Sign-in is temporarily unavailable. Try again shortly.")
+		return
+	}
+	p.o.Metrics.Login("totp_enrol", "started")
+	p.renderLogin(w, r, loginView{Pending: pend, CSRF: csrf, Step: "enrol", Tenant: pend.TenantID,
+		Enrol: &enrolView{Secret: e.Secret, OTPAuthURI: template.URL(e.OTPAuthURI)}}) //nolint:gosec // built by mfa.OTPAuthURI, not from input
+}
+
+// LoginEnrol proves the authenticator set up at sign-in with its first code.
+// The code activates the factor and counts as the second factor, so the
+// sign-in completes with both. Same throttle and wrong-code limit as LoginTOTP.
+func (p *Provider) LoginEnrol(w http.ResponseWriter, r *http.Request) {
+	pend, csrf, ok := p.loadPending(w, r)
+	if !ok {
+		return
+	}
+	if !pend.PasswordOK || pend.EnrolFactorID == "" || p.o.MFA == nil {
+		p.renderProblem(w, http.StatusBadRequest, "This sign-in step is out of order. Start again from the application.")
+		return
+	}
+	ctx := r.Context()
+	view := loginView{Pending: pend, CSRF: csrf, Step: "enrol", Tenant: pend.TenantID}
+	ip := p.clientIP(r)
+	if d := p.o.Limiter.Attempt(ctx, "login-mfa", ip, pend.TenantID); !d.Allowed {
+		p.throttled(w, r, d, pend.TenantID, view)
+		return
+	}
+	pr, err := p.o.Store.FindByID(ctx, pend.PrincipalID, pend.TenantID)
+	if err != nil || pr == nil || pr.Status != domain.PrincipalStatusActive {
+		p.renderProblem(w, http.StatusUnauthorized, "This account can no longer sign in.")
+		return
+	}
+	if err := p.o.MFA.ActivateAtLogin(ctx, pr, pend.EnrolFactorID, r.PostFormValue("code"), p.correlation(r)); err != nil {
+		if isUnavailable(err) {
+			p.renderProblem(w, http.StatusServiceUnavailable, "Sign-in is temporarily unavailable. Try again shortly.")
+			return
+		}
+		p.o.Limiter.Failure(ctx, ip, pend.TenantID)
+		p.o.Metrics.Login("totp_enrol", "failed")
+		pend.FailedSecond++
+		if pend.FailedSecond >= maxSecondFails {
+			_ = p.o.Pending.Delete(ctx, pend.ID)
+			p.renderProblem(w, http.StatusUnauthorized, "Too many incorrect codes. Start again from the application.")
+			return
+		}
+		_ = p.o.Pending.Put(ctx, pend, pendingTTL)
+		view.Error = "That code was not accepted. Enter the current code from your authenticator app."
+		p.renderLogin(w, r, view)
+		return
+	}
+	p.o.Metrics.Login("totp_enrol", "ok")
+	pend.EnrolFactorID = ""
+	pend.AMR = append(pend.AMR, domain.AMROTP)
+	p.complete(w, r, pend, pr)
 }
 
 // LoginTOTP is the second step with a TOTP code.
@@ -600,6 +678,36 @@ func firstOf(vals ...string) string {
 
 // isUnavailable reports an infrastructure failure (as opposed to a wrong
 // credential) by the error text the context package wraps with.
+// Messages for a refused password (decided 11 Dec 2026): a plain "try again",
+// a warning when 2 and then 1 tries are left, and the lock, which only an
+// administrator lifts.
+const (
+	msgWrongPassword  = "Wrong email or password. Try again."
+	msgTwoTriesLeft   = "Wrong email or password. Try again. You have 2 tries left before your account is locked."
+	msgOneTryLeft     = "Wrong email or password. You have 1 try left before your account is locked."
+	msgAccountLocked  = "Your account is locked after too many wrong passwords. Contact your administrator."
+	warnFromTriesLeft = 2
+)
+
+// explainRefusal words a refused password on the login view. An unknown
+// email and the early wrong tries get the same plain message; the count is
+// shown, and put on the page for the console, only with a warning or a lock.
+func explainRefusal(view *loginView, err error) {
+	view.Error = msgWrongPassword
+	var r *domain.PasswordRefusal
+	if !errors.As(err, &r) {
+		return
+	}
+	switch {
+	case r.Locked:
+		view.Error, view.Locked = msgAccountLocked, true
+	case r.AttemptsLeft == 1:
+		view.Error, view.AttemptsLeft = msgOneTryLeft, 1
+	case r.AttemptsLeft > 0 && r.AttemptsLeft <= warnFromTriesLeft:
+		view.Error, view.AttemptsLeft = msgTwoTriesLeft, r.AttemptsLeft
+	}
+}
+
 func isUnavailable(err error) bool {
 	for e := err; e != nil; e = errors.Unwrap(e) {
 		if strings.Contains(e.Error(), "authentication unavailable") {

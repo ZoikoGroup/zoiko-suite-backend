@@ -111,6 +111,11 @@ func (c *HTTPCalculator) Calculate(ctx context.Context, in CalculationRequest, i
 		return nil, err
 	}
 	var out *domain.Calculation
+	// refused carries the caller's own refusals (facts rejected, calculation
+	// not permitted, idempotency conflict) out of the breaker: they are healthy
+	// answers, and counted as failures five of them failed every caller's
+	// clock starts closed for 30 s (live test 17 Dec 2026).
+	var refused error
 	err = c.breaker.Execute(ctx, func() error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/obligation-calculations:calculate", bytes.NewReader(body))
 		if err != nil {
@@ -138,9 +143,11 @@ func (c *HTTPCalculator) Calculate(ctx context.Context, in CalculationRequest, i
 		switch resp.StatusCode {
 		case http.StatusOK, http.StatusUnprocessableEntity, http.StatusConflict:
 		case http.StatusForbidden, http.StatusUnauthorized:
-			return domain.ErrAuthorizationDenied
+			refused = domain.ErrAuthorizationDenied
+			return nil
 		case http.StatusBadRequest:
-			return fmt.Errorf("%w: jurisdiction-rules-svc refused the facts: %s", domain.ErrInvalidField, truncate(raw))
+			refused = fmt.Errorf("%w: jurisdiction-rules-svc refused the facts: %s", domain.ErrInvalidField, truncate(raw))
+			return nil
 		default:
 			c.log.Error("unexpected answer from jurisdiction-rules-svc calculation; failing closed", zap.Int("status", resp.StatusCode))
 			return domain.ErrJurisdictionServiceUnavailable
@@ -152,12 +159,16 @@ func (c *HTTPCalculator) Calculate(ctx context.Context, in CalculationRequest, i
 		out = toCalculation(cr)
 		if resp.StatusCode == http.StatusConflict && out.Outcome == "" {
 			// a 409 with no calculation body is an idempotency conflict
-			return fmt.Errorf("%w: jurisdiction-rules-svc: %s", domain.ErrConflict, truncate(raw))
+			out = nil
+			refused = fmt.Errorf("%w: jurisdiction-rules-svc: %s", domain.ErrConflict, truncate(raw))
 		}
 		return nil
 	})
 	if errors.Is(err, circuitbreaker.ErrCircuitOpen) {
 		return nil, domain.ErrJurisdictionServiceUnavailable
+	}
+	if err == nil && refused != nil {
+		return nil, refused
 	}
 	return out, err
 }

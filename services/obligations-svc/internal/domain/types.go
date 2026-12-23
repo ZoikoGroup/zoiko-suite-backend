@@ -552,9 +552,29 @@ var ErrAmbiguousDueDateBasis = errorString("trigger_description and calculation_
 // be a hidden admin toggle."
 var ErrWaiverEvidenceRequired = errorString("waiver_authority_reference and waiver_reason_code are required")
 
+// ErrFulfilmentEvidenceRequired is returned when FULFILLED is requested
+// without an evidence reference. R-001 R-INV-14: FULFILLED requires evidence.
+var ErrFulfilmentEvidenceRequired = errorString("fulfillment_evidence_ref is required")
+
 // ErrNotApplicableEvidenceRequired is returned when NOT_APPLICABLE is
 // requested without a reason. Spec §7.1: "decision evidence mandatory."
 var ErrNotApplicableEvidenceRequired = errorString("not_applicable_reason is required")
+
+// ErrSuccessorRequired is returned when SUPERSEDED names no successor. Spec
+// §7.1: "Supersession: recalculation/new governing rule creates successor
+// link; old due date remains reconstructable."
+var ErrSuccessorRequired = errorString("superseded_by_obligation_id is required")
+
+// ErrSuccessorNotFound: the named successor is not an obligation of this tenant.
+var ErrSuccessorNotFound = errorString("the successor obligation does not exist in this tenant")
+
+// ErrBreachNoteRequired is returned when BREACHED is requested without a
+// note saying what was breached: a breach is a recorded fact (000013).
+var ErrBreachNoteRequired = errorString("breach_note is required")
+
+// ErrDisputeReasonRequired is returned when DISPUTED is requested without
+// the reason for the dispute.
+var ErrDisputeReasonRequired = errorString("dispute_reason is required")
 
 // ErrControlNotFound: policy-svc holds no control with that control_ref.
 var ErrControlNotFound = errorString("control not found in policy-svc")

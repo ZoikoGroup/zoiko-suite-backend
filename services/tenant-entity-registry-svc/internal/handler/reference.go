@@ -36,11 +36,11 @@ func registerReferenceRoutes(r chi.Router, h *Handler) {
 		return
 	}
 	r.Post("/reference-sets", h.CreateReferenceSet)
-	r.Get("/reference-sets", h.ListReferenceSets)
-	r.Get("/reference-sets/{setCode}/releases", h.ListReferenceReleases)
+	r.With(h.masterDataReadGate).Get("/reference-sets", h.ListReferenceSets)
+	r.With(h.masterDataReadGate).Get("/reference-sets/{setCode}/releases", h.ListReferenceReleases)
 	r.Post("/reference-sets/{setCode}/releases", h.StageReferenceRelease)
 	r.Post("/reference-sets/{setCode}/releases/{version}:publish", h.PublishReferenceRelease)
-	r.Get("/reference/{setCode}/{code}", h.ResolveReference)
+	r.With(h.masterDataReadGate).Get("/reference/{setCode}/{code}", h.ResolveReference)
 }
 
 func (h *Handler) references() ReferenceService {

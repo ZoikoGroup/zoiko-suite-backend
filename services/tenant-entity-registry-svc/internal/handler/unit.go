@@ -47,14 +47,14 @@ func registerUnitRoutes(r chi.Router, h *Handler) {
 		return
 	}
 	r.Post("/quantity-dimensions", h.CreateQuantityDimension)
-	r.Get("/quantity-dimensions", h.ListQuantityDimensions)
-	r.Get("/quantity-dimensions/{dimensionCode}/units", h.ListUnitsByDimension)
+	r.With(h.masterDataReadGate).Get("/quantity-dimensions", h.ListQuantityDimensions)
+	r.With(h.masterDataReadGate).Get("/quantity-dimensions/{dimensionCode}/units", h.ListUnitsByDimension)
 	r.Post("/units", h.CreateUnit)
-	r.Get("/units:convert", h.ConvertQuantity)
-	r.Get("/units/{unitCode}", h.GetUnit)
+	r.With(h.masterDataReadGate).Get("/units:convert", h.ConvertQuantity)
+	r.With(h.masterDataReadGate).Get("/units/{unitCode}", h.GetUnit)
 	r.Post("/units/{unitCode}/conversions", h.proposeConversion(false))
 	r.Post("/units/{unitCode}/conversions:supersede", h.proposeConversion(true))
-	r.Get("/units/{unitCode}/conversions/{versionNo}", h.GetConversionVersion)
+	r.With(h.masterDataReadGate).Get("/units/{unitCode}/conversions/{versionNo}", h.GetConversionVersion)
 	r.Post("/units/{unitCode}/conversions/{versionNo}:approve", h.ApproveConversion)
 	r.Post("/units/{unitCode}:retire", h.RetireUnit)
 }

@@ -45,6 +45,13 @@ var (
 type Client interface {
 	// CheckAllowed returns nil only on a GRANTED decision.
 	CheckAllowed(ctx context.Context, principalID, legalEntityID, actionType string) error
+	// ProbeAllowed is CheckAllowed for one of several alternatives the caller
+	// tries in turn (a decision's entity before the platform scope): it tells
+	// authorization-svc so ("probe": true), and authorization-svc then keeps
+	// a DENY in access_decision_log without relaying it to this ledger. The
+	// last alternative must be asked with CheckAllowed, so a refusal still
+	// reaches the ledger (walkthrough F1, 15 Dec 2026).
+	ProbeAllowed(ctx context.Context, principalID, legalEntityID, actionType string) error
 }
 
 // decisionCacheTTL bounds how long a GRANTED/DENIED decision from
@@ -125,6 +132,7 @@ type authorizeRequest struct {
 	PrincipalID   string `json:"principal_id"`
 	LegalEntityID string `json:"legal_entity_id"`
 	ActionType    string `json:"action_type"`
+	Probe         bool   `json:"probe,omitempty"`
 }
 
 // authorizeResponse matches authorization-svc. Both GRANTED and DENIED come
@@ -137,18 +145,33 @@ type authorizeResponse struct {
 }
 
 func (c *HTTPClient) CheckAllowed(ctx context.Context, principalID, legalEntityID, actionType string) error {
+	return c.check(ctx, principalID, legalEntityID, actionType, false)
+}
+
+// ProbeAllowed — see Client.
+func (c *HTTPClient) ProbeAllowed(ctx context.Context, principalID, legalEntityID, actionType string) error {
+	return c.check(ctx, principalID, legalEntityID, actionType, true)
+}
+
+func (c *HTTPClient) check(ctx context.Context, principalID, legalEntityID, actionType string, probe bool) error {
 	// The tenant is part of the question: checkAllowedLive forwards the
 	// envelope's X-Tenant-Id and authorization-svc matches a role's tenant to
 	// it. Keyed without it, a decision for one tenant answered another for
 	// the cache TTL — a DENY for a relay's record in tenant B refused tenant
 	// A's records (3 Dec 2026), and a GRANT could admit the reverse.
 	key := tenantOf(ctx) + "|" + principalID + "|" + legalEntityID + "|" + actionType
+	// A probe is cached apart from a plain check: a cached probe answering a
+	// plain check would mean authorization-svc was never asked the plain
+	// question, and its DENY would never reach the ledger.
+	if probe {
+		key += "|probe"
+	}
 
 	if decision, hit := c.lookupCache(key); hit {
 		return decision
 	}
 
-	err := c.checkAllowedLive(ctx, principalID, legalEntityID, actionType)
+	err := c.checkAllowedLive(ctx, principalID, legalEntityID, actionType, probe)
 
 	// Cache the decision itself (GRANTED or DENIED), never an unavailable
 	// outcome — see the doc comment on decisionCacheTTL.
@@ -207,11 +230,12 @@ func (c *HTTPClient) storeCache(key string, decision error) {
 }
 
 // checkAllowedLive is the real, uncached call to authorization-svc.
-func (c *HTTPClient) checkAllowedLive(ctx context.Context, principalID, legalEntityID, actionType string) error {
+func (c *HTTPClient) checkAllowedLive(ctx context.Context, principalID, legalEntityID, actionType string, probe bool) error {
 	body, err := json.Marshal(authorizeRequest{
 		PrincipalID:   principalID,
 		LegalEntityID: legalEntityID,
 		ActionType:    actionType,
+		Probe:         probe,
 	})
 	if err != nil {
 		return fmt.Errorf("marshal authorize request: %w", err)
@@ -320,6 +344,11 @@ func (c *HTTPClient) checkAllowedLive(ctx context.Context, principalID, legalEnt
 type PermitAllClient struct{ log *zap.Logger }
 
 func NewPermitAllClient(log *zap.Logger) *PermitAllClient { return &PermitAllClient{log: log} }
+
+// ProbeAllowed permits too (local development only).
+func (c *PermitAllClient) ProbeAllowed(ctx context.Context, principalID, legalEntityID, actionType string) error {
+	return c.CheckAllowed(ctx, principalID, legalEntityID, actionType)
+}
 
 func (c *PermitAllClient) CheckAllowed(_ context.Context, principalID, _, actionType string) error {
 	c.log.Debug("authz stub — permitted (local development only)",
