@@ -1,0 +1,133 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.accounting.intercompany-correction.leg-recorded (intercompany-accounting-svc, schema 1.0.0, TR-05d2 / SPEC_DEVIATIONS B17): one entity's general-ledger correction journal was verified and recorded as its leg of the correction. status is COMPLETE once both legs are recorded. Amounts are exact decimals written as JSON numbers. Authored with the producer, not inferred.",
+  "type": "object",
+  "properties": {
+    "correction_id": {
+      "type": "string"
+    },
+    "correction_ref": {
+      "type": "string"
+    },
+    "counterparty_currency_code": {
+      "type": "string"
+    },
+    "counterparty_principal": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "currency_code": {
+      "type": "string"
+    },
+    "evidence_ref": {
+      "type": "string"
+    },
+    "fiscal_period": {
+      "type": "string"
+    },
+    "intercompany_entry_id": {
+      "type": "string"
+    },
+    "leg": {
+      "type": "object",
+      "properties": {
+        "leg": {
+          "type": "string",
+          "enum": [
+            "source",
+            "target"
+          ]
+        },
+        "legal_entity_id": {
+          "type": "string"
+        },
+        "original_journal_id": {
+          "type": "string"
+        },
+        "correction_journal_id": {
+          "type": "string"
+        },
+        "amount": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "currency_code": {
+          "type": "string"
+        },
+        "evidence_ref": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "leg",
+        "legal_entity_id",
+        "original_journal_id",
+        "correction_journal_id",
+        "amount",
+        "currency_code",
+        "evidence_ref"
+      ]
+    },
+    "missing_legs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "source",
+          "target"
+        ]
+      }
+    },
+    "principal": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "reason": {
+      "type": "string"
+    },
+    "source_journal_id": {
+      "type": "string"
+    },
+    "source_legal_entity_id": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "INCOMPLETE",
+        "COMPLETE"
+      ]
+    },
+    "target_journal_id": {
+      "type": "string"
+    },
+    "target_legal_entity_id": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "required": [
+    "correction_id",
+    "correction_ref",
+    "counterparty_currency_code",
+    "counterparty_principal",
+    "currency_code",
+    "evidence_ref",
+    "intercompany_entry_id",
+    "leg",
+    "missing_legs",
+    "principal",
+    "reason",
+    "source_journal_id",
+    "source_legal_entity_id",
+    "status",
+    "target_legal_entity_id",
+    "tenant_id",
+    "timestamp"
+  ]
+}

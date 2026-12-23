@@ -680,3 +680,86 @@ reconciliation-engine-svc holds for DATA-07.
     is unchanged after a later version is published; that republishing the
     same version number is refused (`ErrTolerancePolicyVersionExists`); and
     tenant isolation on the new table.
+
+- **B17. Paired intercompany correction (TR-05d2, CTO directive
+  ZS-FIN-CTO-003 Q10).** ACC-11 had no way to correct a posted pair (e.g. a
+  treasury transfer the bank returned in whole or in part). Q10: "Create
+  immutable correction linked by corrects_entry_id, original pair ID,
+  original/correction source journal IDs, entity/book/leg, principal and
+  currency ... Correction <= uncorrected principal ... serialize by original
+  pair; allow formerly matched/closed entries to be superseded via governed
+  correction without changing history. Partial success stays incomplete,
+  queues recovery, blocks affected close and never blindly compensates."
+  Migration 000012, `internal/{domain,store,handler}/tr05d2_*`.
+  - *Shape.* `intercompany_corrections` (one per correction: pair,
+    `correction_ref`, principal in each side's currency, reason,
+    evidence_ref, who, when) and `intercompany_correction_legs` (one per
+    side: entity, original journal, the general-ledger correction journal,
+    amount, currency, that side's own evidence_ref). Both append-only
+    (`reject_immutable_row`), ENABLE + FORCE RLS, tenant_id on every row. The
+    pair itself is never updated: its history and match status stay as they
+    were.
+  - *Status is derived, never stored.* COMPLETE when both legs are recorded,
+    otherwise INCOMPLETE (`missing_legs` says which). Nothing can mark a
+    half-booked correction complete.
+  - *Principal.* The sum of a pair's corrections never exceeds its `amount`,
+    nor the counterparty principal its `counterparty_amount`, whatever the
+    match status (MATCHED and CLOSED pairs can be corrected). Checked in the
+    store under the pair's row lock and again by a BEFORE INSERT trigger that
+    locks the pair first, so concurrent corrections queue (tested with 10 at
+    once, and as a non-superuser role under FORCE RLS). A same-currency pair
+    corrects the same principal on both sides; a cross-currency pair must
+    state both (no FX rate is assumed).
+  - *Legs are verified in general-ledger-svc, not trusted.* Recording a leg
+    fetches the journal and requires: it exists, belongs to the leg's entity,
+    is FINALIZED, is in the leg's currency, is a TR-05d1 linked correction of
+    the leg's original journal (`correction_of_journal_id`), and its net
+    movement on intercompany-designated lines reverses the original's by
+    exactly the leg's principal (the directive's example: Dr cash 390, Dr fee
+    10, Cr intercompany receivable 400 is a 400 source leg). Anything else is
+    422 and records nothing. The database repeats the entity, original
+    journal, amount and currency checks; one GL journal can be one leg only.
+  - *The receiver books its own.* The target leg is that entity's own
+    correction journal with its own evidence; payer evidence never stands in
+    for it. A pair with no target journal yet has nothing booked on the
+    receiver's side: its target leg is refused (409 `target_not_booked`) and
+    the correction stays INCOMPLETE until the receiver books, the pair is
+    matched, and the receiver corrects. Once a target leg is recorded the
+    pair's target journal is fixed (trigger), so a re-match cannot move the
+    pair away from the journal the leg corrects; once any correction exists
+    the pair's amounts, currencies, entities and source journal are fixed.
+  - *Idempotency.* Opening is idempotent by `correction_ref` (unique per
+    tenant, e.g. `treasury-return:<return_id>`): same content returns the
+    recorded correction (200), different content or another pair is 409.
+    Recording a leg is idempotent by (correction, leg): the same journal and
+    evidence return 200 without calling general-ledger-svc (so a retry
+    survives a GL outage), anything else is 409. No Idempotency-Key header:
+    the natural keys are the identity, as for create.
+  - *Close blocking and recovery.* Each recorded leg is a record of the
+    `entry-legs` control population (negative principal, referencing the
+    correction journal). When one side is booked and the other is not, the
+    missing side gets a PENDING record referencing `correction:<id>`, which no
+    GL journal carries: a break that fails FIN-CTRL-014 (source, close
+    gating) until booked. FIN-CTRL-015 (target) is not close-gating today;
+    whether it should be is the Intercompany owner's / Controller's decision.
+    `GET /v1/intercompany/corrections?legal_entity_id=&status=INCOMPLETE` is
+    the recovery queue. Nothing is ever compensated automatically.
+  - *Reciprocal balances.* Each correction's principal is subtracted from
+    its pair's group; the principal of an INCOMPLETE correction is also shown
+    in a `CORRECTION_INCOMPLETE` group, so a MATCHED total never includes
+    principal a correction has taken out and a half-booked correction stays
+    visible.
+  - *Authorization (interim, reversible).* New action
+    `INTERCOMPANY_ENTRY_CORRECT` (access-control-svc migration 000079, HIGH),
+    checked on the source entity to open and on the leg's entity to record a
+    leg. Reads need `INTERCOMPANY_ENTRY_VIEW` on either side. Not enforced:
+    the same principal may record both legs (treasury automation, TR-05d3,
+    will do both); treasury's own workload identity is TR-05d4.
+  - *Events.* `intercompany-correction.opened`, `.leg-recorded`,
+    `.completed`, in the same transaction (schemas in `contracts/events`).
+  - *Not covered.* "book": this service has no book dimension, only legal
+    entity. Which period a correction belongs to is general-ledger-svc's
+    (TR-05d1 refuses closed periods); here a correction is attributed to its
+    pair's period. Treasury does not call these endpoints yet (TR-05d3).
+    Known gap, not changed: an entry's own target-leg population record
+    carries the source amount and currency.

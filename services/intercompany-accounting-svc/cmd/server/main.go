@@ -323,7 +323,7 @@ func main() {
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
 	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
 
-	h := handler.New(pgStore, authzClient, ledgerClient, log).WithEntityRegistry(entityRegistryClient)
+	h := handler.New(pgStore, authzClient, ledgerClient, log).WithEntityRegistry(entityRegistryClient).WithCorrections(pgStore)
 	handler.RegisterRoutes(r, h)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────

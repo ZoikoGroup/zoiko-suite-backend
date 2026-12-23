@@ -118,6 +118,9 @@ type Handler struct {
 	ledger         LedgerClient
 	entityRegistry EntityRegistryClient
 	log            *zap.Logger
+
+	// corrections is TR-05d2's store (tr05d2_corrections.go).
+	corrections CorrectionStore
 }
 
 func New(store Store, authz AuthZClient, ledger LedgerClient, log *zap.Logger) *Handler {
@@ -155,6 +158,13 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{id}/close", h.ClosePair)
 		r.Get("/{id}/transitions", h.ListTransitions)
 		r.Get("/{id}/explanation", h.ExplainMismatch)
+		r.Post("/{id}/corrections", h.OpenCorrection)
+		r.Get("/{id}/corrections", h.ListEntryCorrections)
+	})
+	r.Route("/v1/intercompany/corrections", func(r chi.Router) {
+		r.Get("/", h.ListCorrections)
+		r.Get("/{correction_id}", h.GetCorrection)
+		r.Post("/{correction_id}/legs", h.RecordCorrectionLeg)
 	})
 }
 

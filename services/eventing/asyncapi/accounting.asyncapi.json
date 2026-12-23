@@ -182,6 +182,20 @@
         }
       }
     },
+    "intercompany-correction": {
+      "address": "zoikosuite.accounting.intercompany-correction.v1",
+      "messages": {
+        "completed": {
+          "$ref": "#/components/messages/intercompany-correction.completed"
+        },
+        "leg-recorded": {
+          "$ref": "#/components/messages/intercompany-correction.leg-recorded"
+        },
+        "opened": {
+          "$ref": "#/components/messages/intercompany-correction.opened"
+        }
+      }
+    },
     "intercompany-entry": {
       "address": "zoikosuite.accounting.intercompany-entry.v1",
       "messages": {
@@ -1000,6 +1014,42 @@
         "title": "fx-revaluation completed",
         "x-zoiko-event-type": "com.zoikosuite.accounting.fx-revaluation.completed",
         "x-zoiko-origin": "spec"
+      },
+      "intercompany-correction.completed": {
+        "contentType": "application/json",
+        "description": "Producer: Intercompany Accounting Service. Primary consumers / intent: Not yet declared (TR-05d2; treasury-svc TR-05d3 and close gating expected; register consumers per section 23). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.intercompany-correction.completed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Intercompany Correction: completed.",
+        "title": "intercompany-correction completed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.intercompany-correction.completed",
+        "x-zoiko-origin": "extension"
+      },
+      "intercompany-correction.leg-recorded": {
+        "contentType": "application/json",
+        "description": "Producer: Intercompany Accounting Service. Primary consumers / intent: Not yet declared (TR-05d2; treasury-svc TR-05d3 and close gating expected; register consumers per section 23). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.intercompany-correction.leg-recorded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Intercompany Correction: leg-recorded.",
+        "title": "intercompany-correction leg-recorded",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.intercompany-correction.leg-recorded",
+        "x-zoiko-origin": "extension"
+      },
+      "intercompany-correction.opened": {
+        "contentType": "application/json",
+        "description": "Producer: Intercompany Accounting Service. Primary consumers / intent: Not yet declared (TR-05d2; treasury-svc TR-05d3 and close gating expected; register consumers per section 23). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.intercompany-correction.opened",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Intercompany Correction: opened.",
+        "title": "intercompany-correction opened",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.intercompany-correction.opened",
+        "x-zoiko-origin": "extension"
       },
       "intercompany-entry.created": {
         "contentType": "application/json",
@@ -2620,6 +2670,25 @@
         }
       ],
       "summary": "Publish fx-revaluation-run facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.intercompany-correction": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/intercompany-correction"
+      },
+      "description": "Producer(s): Intercompany Accounting Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/intercompany-correction/messages/completed"
+        },
+        {
+          "$ref": "#/channels/intercompany-correction/messages/leg-recorded"
+        },
+        {
+          "$ref": "#/channels/intercompany-correction/messages/opened"
+        }
+      ],
+      "summary": "Publish intercompany-correction facts after the authoritative commit (transactional outbox)."
     },
     "publish.intercompany-entry": {
       "action": "send",

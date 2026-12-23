@@ -32,12 +32,15 @@ var migrations = []string{
 	"000009_command_idempotency.up.sql",
 	"000010_intercompany_line_match_rule.up.sql",
 	"000011_tolerance_policy_versions.up.sql",
+	"000012_intercompany_corrections.up.sql",
 }
 
 // resetTables is every table the migrations create, children first.
 // DROP ... CASCADE on a parent drops only the child's foreign key, not the
 // child table, so each is dropped by name.
 var resetTables = []string{
+	"intercompany_correction_legs",
+	"intercompany_corrections",
 	"command_idempotency",
 	"intercompany_tolerance_policy_versions",
 	"intercompany_match_attempts",
