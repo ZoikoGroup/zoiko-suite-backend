@@ -4662,6 +4662,7 @@ services:
     ports:
       - "8121:8121"
     environment:
+      ENVIRONMENT: "dev"
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8121"
       DATABASE_URL: "postgres://${DB_USER_OBLIGATION_TRACKING:-app_obligation_tracking}:${DB_PASSWORD:-postgres}@postgres:5432/obligation_tracking?sslmode=disable"
@@ -4673,7 +4674,7 @@ services:
       CONTRACT_LIFECYCLE_URL: "http://contract-lifecycle-svc:8119"
       # OBLIGATION_REQUIRE_EVIDENCE=true makes completion demand evidence;
       # OBLIGATION_DUE_SWEEP_INTERVAL is a Go duration ("0" disables the sweep).
-      OBLIGATION_REQUIRE_EVIDENCE: "${OBLIGATION_REQUIRE_EVIDENCE:-false}"
+      OBLIGATION_REQUIRE_EVIDENCE: "true" # always enforced (S7); false refuses startup
       OBLIGATION_DUE_SWEEP_INTERVAL: "${OBLIGATION_DUE_SWEEP_INTERVAL:-1h}"
     depends_on:
       postgres:
