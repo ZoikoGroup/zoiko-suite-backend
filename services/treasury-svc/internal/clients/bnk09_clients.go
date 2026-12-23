@@ -10,7 +10,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -20,20 +22,24 @@ import (
 )
 
 type TransferClients struct {
-	paymentAdapterURL string
-	ledgerURL         string
-	intercompanyURL   string
-	http              *http.Client
-	log               *zap.Logger
+	paymentAdapterURL   string
+	ledgerURL           string
+	intercompanyURL     string
+	accountingPeriodURL string
+	http                *http.Client
+	log                 *zap.Logger
 }
 
-func NewTransferClients(paymentAdapterURL, ledgerURL, intercompanyURL string, log *zap.Logger) *TransferClients {
+// NewTransferClients: accountingPeriodURL is accounting-period-svc (REF-05, TR-16b); empty refuses every
+// cross-entity journal (the period cannot be resolved), never posts one to a guessed period.
+func NewTransferClients(paymentAdapterURL, ledgerURL, intercompanyURL, accountingPeriodURL string, log *zap.Logger) *TransferClients {
 	return &TransferClients{
-		paymentAdapterURL: paymentAdapterURL,
-		ledgerURL:         ledgerURL,
-		intercompanyURL:   intercompanyURL,
-		http:              &http.Client{Timeout: 5 * time.Second},
-		log:               log,
+		paymentAdapterURL:   paymentAdapterURL,
+		ledgerURL:           ledgerURL,
+		intercompanyURL:     intercompanyURL,
+		accountingPeriodURL: accountingPeriodURL,
+		http:                &http.Client{Timeout: 5 * time.Second},
+		log:                 log,
 	}
 }
 
@@ -84,13 +90,24 @@ type paymentInitiationAttempt struct {
 // AttemptID once the attempt is durably SUBMITTED, or a sentinel error —
 // PENDING_UNKNOWN and REJECTED_BEFORE_SUBMISSION are both surfaced as
 // errors, since neither is a safe state for the caller to treat as done.
-func (c *TransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, transferID, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string) (string, error) {
+//
+// paymentKey is domain.TransferPaymentKey(transferID, generation) (TR-06):
+// the transfer id for its first payment, "<transfer_id>:<n>" for the
+// payment of its n-th submission. It is the idempotency key, the
+// authorization id (BNK-06 checks the fingerprint at
+// /transfers/{paymentKey}/fingerprint) and, prefixed, the source reference
+// BNK-07 reports back, so a resubmission is a new payment while a retry of
+// the same submission gets the same attempt back.
+//
+// TR-15: executionDate is the transfer's approved value date (or today for
+// a transfer created before TR-15); BNK-06 binds the attempt to it.
+func (c *TransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, paymentKey, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string, executionDate time.Time) (string, error) {
 	body, err := json.Marshal(prepareAttemptRequest{
-		LegalEntityID: legalEntityID, SourceReference: "treasury-transfer:" + transferID,
-		AuthorizationFingerprint: fingerprint, AuthorizationID: transferID, AuthorizationSource: authorizationSourceTreasury,
+		LegalEntityID: legalEntityID, SourceReference: "treasury-transfer:" + paymentKey,
+		AuthorizationFingerprint: fingerprint, AuthorizationID: paymentKey, AuthorizationSource: authorizationSourceTreasury,
 		PayerAccountRef: payerAccountRef, PayeeRef: payeeRef, Amount: amount, Currency: currency,
-		ExecutionDate: time.Now().UTC(), PaymentReference: "Treasury transfer " + transferID,
-		PayerAccountVerified: true, IdempotencyKey: transferID,
+		ExecutionDate: executionDate, PaymentReference: "Treasury transfer " + paymentKey,
+		PayerAccountVerified: true, IdempotencyKey: paymentKey,
 	})
 	if err != nil {
 		return "", err
@@ -98,6 +115,12 @@ func (c *TransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, p
 	var attempt paymentInitiationAttempt
 	if err := c.doJSON(ctx, http.MethodPost, c.paymentAdapterURL+"/bnk06/attempts/", tenantID, principalID, correlationID, body, &attempt); err != nil {
 		c.log.Error("payment-initiation-adapter-svc PrepareAttempt failed", zap.Error(err))
+		// Only the prepare call: no attempt exists yet, so a 4xx is BNK-06's
+		// answer about this payment. A 4xx from the submit call below can be
+		// a concurrent retry's race; a retry of Execute gets that attempt back.
+		if se, refused := refusedByAdapter(err); refused {
+			return "", fmt.Errorf("%w: %d %s %s", domain.ErrPaymentRefused, se.status, se.code, se.message)
+		}
 		return "", domain.ErrPaymentAdapterUnavailable
 	}
 
@@ -139,13 +162,19 @@ type postingEventLine struct {
 	CreditAmount domain.Decimal `json:"credit_amount,omitempty"`
 }
 
+// postAccountingEventRequest is general-ledger-svc's PostAccountingEventRequest. TransactionCurrency, DocumentDate
+// and PostingDate are required there (400 missing_field without them); until TR-16b they were not sent, so every
+// cross-entity journal was refused and reported as general-ledger-svc unavailable.
 type postAccountingEventRequest struct {
-	LegalEntityID string             `json:"legal_entity_id"`
-	FiscalPeriod  string             `json:"fiscal_period"`
-	Description   string             `json:"description"`
-	SourceEventID string             `json:"source_event_id"`
-	CorrelationID string             `json:"correlation_id"`
-	Lines         []postingEventLine `json:"lines"`
+	LegalEntityID       string             `json:"legal_entity_id"`
+	FiscalPeriod        string             `json:"fiscal_period"`
+	Description         string             `json:"description"`
+	SourceEventID       string             `json:"source_event_id"`
+	CorrelationID       string             `json:"correlation_id"`
+	Lines               []postingEventLine `json:"lines"`
+	TransactionCurrency string             `json:"transaction_currency"`
+	DocumentDate        string             `json:"document_date"`
+	PostingDate         string             `json:"posting_date"`
 }
 
 type postingExecutionResponse struct {
@@ -157,22 +186,28 @@ type postingExecutionResponse struct {
 // general-ledger-svc, using the transfer_id as SourceEventID —
 // general-ledger-svc's own (tenant_id, source_event_id) uniqueness makes
 // a resumed ExecuteTreasuryTransfer's re-post return the prior execution
-// rather than posting twice.
-func (c *TransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, fiscalPeriod, transferID string, amount domain.Decimal) (string, error) {
+// rather than posting twice. period is REF-05's (TR-16b); the document and
+// posting date are its date. general-ledger-svc's refusal of that period is
+// ErrAccountingPeriodNotOpen, not "unavailable": retrying will not help.
+func (c *TransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string) (string, error) {
 	body, err := json.Marshal(postAccountingEventRequest{
-		LegalEntityID: legalEntityID, FiscalPeriod: fiscalPeriod,
+		LegalEntityID: legalEntityID, FiscalPeriod: period.Key,
 		Description:   "Treasury transfer " + transferID,
 		SourceEventID: transferID, CorrelationID: correlationID,
 		Lines: []postingEventLine{
 			{MappingKey: "TREASURY_TRANSFER_SOURCE", CreditAmount: amount},
 			{MappingKey: "TREASURY_TRANSFER_TARGET", DebitAmount: amount},
 		},
+		TransactionCurrency: currency, DocumentDate: period.Date, PostingDate: period.Date,
 	})
 	if err != nil {
 		return "", err
 	}
 	var resp postingExecutionResponse
 	if err := c.doJSON(ctx, http.MethodPost, c.ledgerURL+"/v1/postings/events", tenantID, principalID, correlationID, body, &resp); err != nil {
+		if refused := glPeriodRefusal(err); refused != nil {
+			return "", refused
+		}
 		c.log.Error("general-ledger-svc PostAccountingEvent failed", zap.Error(err))
 		return "", domain.ErrGLServiceUnavailable
 	}
@@ -244,7 +279,35 @@ func (c *TransferClients) doJSON(ctx context.Context, method, url, tenantID, pri
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+		var e struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&e)
+		return &statusError{status: resp.StatusCode, code: e.Error, message: e.Message}
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// statusError is a non-2xx answer from a downstream service.
+type statusError struct {
+	status        int
+	code, message string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("unexpected status %d %s %s", e.status, e.code, e.message)
+}
+
+// refusedByAdapter reports whether err is BNK-06's definitive refusal of
+// the request (a 4xx other than a timeout or rate limit), as opposed to a
+// failure a retry can get past. TR-07: a refusal was reported as the
+// adapter being unavailable, so the caller retried an amount or attempt
+// BNK-06 would never take.
+func refusedByAdapter(err error) (*statusError, bool) {
+	var se *statusError
+	if !errors.As(err, &se) || se.status < 400 || se.status >= 500 || se.status == http.StatusRequestTimeout || se.status == http.StatusTooManyRequests {
+		return nil, false
+	}
+	return se, true
 }

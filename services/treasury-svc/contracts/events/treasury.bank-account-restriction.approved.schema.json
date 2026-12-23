@@ -1,0 +1,62 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.bank-account-restriction.approved (treasury-svc, schema 1.0.0). Declared contract (TR-09, ZS-FIN-CTO-002 T12): a change to a bank account's restriction register was approved by a principal other than its proposer. RESTRICT records a restriction (with target_request_id, supersedes that one from effective_from); RELEASE ends the RESTRICT or ATTEST named by target_request_id from effective_from; ATTEST certifies that the account's restrictions are completely recorded as of effective_from. Never carries the evidence reference or the reason: those are restricted-cash detail, readable only with TREASURY_RESTRICTED_CASH_READ.",
+  "properties": {
+    "action": {
+      "enum": [
+        "RESTRICT",
+        "RELEASE",
+        "ATTEST"
+      ],
+      "type": "string"
+    },
+    "amount": {
+      "description": "RESTRICT only: the restricted amount in the account's currency, as an exact decimal string. Empty for RELEASE and ATTEST.",
+      "type": "string"
+    },
+    "approved_by_principal_id": {
+      "type": "string"
+    },
+    "bank_account_id": {
+      "type": "string"
+    },
+    "currency_code": {
+      "description": "RESTRICT only; empty otherwise.",
+      "type": "string"
+    },
+    "effective_from": {
+      "description": "YYYY-MM-DD (UTC date).",
+      "type": "string"
+    },
+    "effective_to": {
+      "description": "YYYY-MM-DD, or empty when open-ended or not a RESTRICT.",
+      "type": "string"
+    },
+    "proposed_by_principal_id": {
+      "type": "string"
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "target_request_id": {
+      "description": "The request a RELEASE or superseding RESTRICT ends; empty otherwise.",
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "action",
+    "amount",
+    "approved_by_principal_id",
+    "bank_account_id",
+    "currency_code",
+    "effective_from",
+    "effective_to",
+    "proposed_by_principal_id",
+    "request_id",
+    "target_request_id",
+    "tenant_id"
+  ],
+  "type": "object"
+}

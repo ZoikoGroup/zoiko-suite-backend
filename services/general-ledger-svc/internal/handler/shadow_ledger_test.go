@@ -21,6 +21,9 @@ func (s *stubStore) CreateShadowEquivalenceReport(_ context.Context, tenantID st
 	lh := shadowledger.LinesHash(req.Lines)
 	for _, r := range s.shadowReports {
 		if r.TrialBalanceSnapshotID == tb.TrialBalanceSnapshotID && r.SourceExtractHash == req.SourceExtractHash && r.LinesHash == lh && r.Tolerance == tolerance {
+			if r.SourceSystem != req.SourceSystem || r.SourceExtractRef != req.SourceExtractRef {
+				return nil, false, domain.ErrShadowReportConflict
+			}
 			return r, false, nil
 		}
 	}
@@ -34,7 +37,7 @@ func (s *stubStore) CreateShadowEquivalenceReport(_ context.Context, tenantID st
 	tol, _ := shadowledger.ParseAmount(tolerance)
 	res := shadowledger.Compare(req.Lines, zoiko, tol)
 	r := &shadowledger.Report{ReportID: "rep-" + req.SourceExtractHash[:8], LegalEntityID: tb.LegalEntityID, FiscalPeriod: tb.FiscalPeriod,
-		TrialBalanceSnapshotID: tb.TrialBalanceSnapshotID, SourceExtractHash: req.SourceExtractHash, LinesHash: lh, Tolerance: tolerance,
+		TrialBalanceSnapshotID: tb.TrialBalanceSnapshotID, SourceSystem: req.SourceSystem, SourceExtractRef: req.SourceExtractRef, SourceExtractHash: req.SourceExtractHash, LinesHash: lh, Tolerance: tolerance,
 		CreatedBy: principalID, Result: res}
 	if s.shadowReports == nil {
 		s.shadowReports = map[string]*shadowledger.Report{}
@@ -50,14 +53,16 @@ func (s *stubStore) GetShadowEquivalenceReport(_ context.Context, _, id string) 
 	return nil, domain.ErrShadowReportNotFound
 }
 
-func (s *stubStore) ListShadowEquivalenceReports(_ context.Context, _, entity, _ string, _ int) ([]shadowledger.Report, error) {
+// The stub returns a summary that no page could produce, so the test sees the handler passes the store's summary
+// through instead of summarising the page it got.
+func (s *stubStore) ListShadowEquivalenceReports(_ context.Context, _, entity, _ string, _ int) ([]shadowledger.Report, shadowledger.Summary, error) {
 	out := []shadowledger.Report{}
 	for _, r := range s.shadowReports {
 		if r.LegalEntityID == entity {
 			out = append(out, *r)
 		}
 	}
-	return out, nil
+	return out, shadowledger.NewSummary(7, 3), nil
 }
 
 func TestShadowLedgerRoutes(t *testing.T) {
@@ -65,7 +70,7 @@ func TestShadowLedgerRoutes(t *testing.T) {
 	a := &stubAuthZ{}
 	r := newRouter(s, &stubPublisher{}, a)
 	createFinalizedJournal(t, r, validCreateReq())
-	rec := doRequest(r, http.MethodPost, "/v1/trial-balance/compile", domain.CompileTrialBalanceRequest{LegalEntityID: "e1", FiscalPeriod: "2026-07"}, "principal-1")
+	rec := doIdempotentRequest(r, http.MethodPost, "/v1/trial-balance/compile", domain.CompileTrialBalanceRequest{LegalEntityID: "e1", FiscalPeriod: "2026-07"}, "principal-1", "tb-key-1")
 	var tb domain.TrialBalanceSnapshot
 	_ = json.Unmarshal(rec.Body.Bytes(), &tb)
 
@@ -109,12 +114,31 @@ func TestShadowLedgerRoutes(t *testing.T) {
 	if again := post(extract("a", "100.00")); again.code != http.StatusOK {
 		t.Fatalf("a retry returns the report already made: %+v", again)
 	}
+	// the same figures named as another extract are not that report (SL-01)
+	relabelled := extract("a", "100.00")
+	relabelled.SourceExtractRef = "other.csv"
+	if res := post(relabelled); res.code != http.StatusConflict || !strings.Contains(res.body, "shadow_report_conflict") {
+		t.Fatalf("relabelled replay: %+v", res)
+	}
+	// an identifier that would make the hashes ambiguous, or that a report row cannot hold, is refused up front
+	for name, mutate := range map[string]func(*shadowledger.Request){
+		"pipe":     func(q *shadowledger.Request) { q.Lines[0].LegacyAccount = "CA|SH" },
+		"comma":    func(q *shadowledger.Request) { q.Lines[1].AccountCode = "40,00" },
+		"newline":  func(q *shadowledger.Request) { q.Lines[0].LegacyAccount = "CA\nSH" },
+		"too long": func(q *shadowledger.Request) { q.Lines[0].AccountCode = strings.Repeat("9", 65) },
+	} {
+		q := extract("e", "100.00")
+		mutate(&q)
+		if res := post(q); res.code != http.StatusUnprocessableEntity || !strings.Contains(res.body, "invalid_legacy_extract") {
+			t.Fatalf("%s: %+v", name, res)
+		}
+	}
 	if ne := post(extract("b", "90.00")); ne.code != http.StatusCreated || !strings.Contains(ne.body, `"verdict":"NOT_EQUIVALENT"`) {
 		t.Fatalf("not equivalent: %+v", ne)
 	}
 
 	list := doRequest(r, http.MethodGet, "/v1/shadow-ledger/equivalence-reports/?legal_entity_id=e1", nil, "auditor-1")
-	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), `"summary"`) || a.actions[len(a.actions)-1] != "GL_SHADOW_LEDGER_READ" {
+	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), `"summary":{"scopes":7,"equivalent_count":3,"success_rate":"0.4286"}`) || a.actions[len(a.actions)-1] != "GL_SHADOW_LEDGER_READ" {
 		t.Fatalf("list: %d %s", list.Code, list.Body.String())
 	}
 	if rec := doRequest(r, http.MethodGet, "/v1/shadow-ledger/equivalence-reports/", nil, "auditor-1"); rec.Code != http.StatusBadRequest {

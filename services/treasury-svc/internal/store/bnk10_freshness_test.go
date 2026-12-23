@@ -75,7 +75,7 @@ func TestPgStore_FXExposure_RefreshAndSupersedeAreScoped(t *testing.T) {
 	priorA := createFXExposure(t, ctx, tenantID, entityA, "", time.Now().UTC())
 
 	_, err := testStore.RefreshFXExposureSnapshot(ctx, domain.RefreshFXExposureParams{
-		CalculateFXExposureParams: domain.CalculateFXExposureParams{TenantID: tenantID, LegalEntityID: entityB, ExposureCurrency: "EUR", FunctionalCurrency: "USD", ActorPrincipalID: "analyst-1"},
+		CalculateFXExposureParams: domain.CalculateFXExposureParams{TenantID: tenantID, LegalEntityID: entityB, ExposureCurrency: "EUR", FunctionalCurrency: "USD", NettingScope: "SINGLE_ENTITY:" + entityB, ActorPrincipalID: "analyst-1"},
 		PriorSnapshotID:           priorA.SnapshotID,
 	}, domain.FXExposureCalculation{AsOfTimestamp: time.Now().UTC()})
 	if err != domain.ErrFXExposureScopeMismatch {
@@ -91,7 +91,7 @@ func TestPgStore_FXExposure_RefreshAndSupersedeAreScoped(t *testing.T) {
 	}
 
 	refreshed, err := testStore.RefreshFXExposureSnapshot(ctx, domain.RefreshFXExposureParams{
-		CalculateFXExposureParams: domain.CalculateFXExposureParams{TenantID: tenantID, LegalEntityID: entityA, ExposureCurrency: "EUR", FunctionalCurrency: "USD", ActorPrincipalID: "analyst-1"},
+		CalculateFXExposureParams: domain.CalculateFXExposureParams{TenantID: tenantID, LegalEntityID: entityA, ExposureCurrency: "EUR", FunctionalCurrency: "USD", NettingScope: "SINGLE_ENTITY:" + entityA, ActorPrincipalID: "analyst-1"},
 		PriorSnapshotID:           priorA.SnapshotID,
 	}, domain.FXExposureCalculation{AsOfTimestamp: time.Now().UTC()})
 	if err != nil {

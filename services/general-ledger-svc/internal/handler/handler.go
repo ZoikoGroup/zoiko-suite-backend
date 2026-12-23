@@ -50,7 +50,7 @@ type Store interface {
 
 	// CompileTrialBalance is ACC-15's real, durable trial-balance capability
 	// — see migration 000006's doc comment.
-	CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, bookID, principalID string) (*domain.TrialBalanceSnapshot, error)
+	CompileTrialBalance(ctx context.Context, tenantID, legalEntityID, fiscalPeriod, bookID, principalID, idempotencyKey string) (*domain.TrialBalanceSnapshot, bool, error)
 	GetTrialBalance(ctx context.Context, tenantID, snapshotID string) (*domain.TrialBalanceSnapshot, error)
 	// ValidateTrialBalance reconciles a dataset to the ledger at its watermark (ACC-15); on a mismatch it returns the
 	// dataset with its recorded validation and domain.ErrTrialBalanceMismatch.
@@ -539,12 +539,13 @@ func (h *Handler) CreateJournal(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	h.createJournal(w, r, req, nil)
+	h.createJournal(w, r, req, nil, createIntent(req))
 }
 
 // createJournal is CreateJournal after the body is decoded, shared with CopyJournal: a copy is a new journal and passes
-// every check a new journal passes. copyOf is the journal being copied, or nil.
-func (h *Handler) createJournal(w http.ResponseWriter, r *http.Request, req domain.CreateJournalRequest, copyOf *string) {
+// every check a new journal passes. copyOf is the journal being copied, or nil. intent is what the caller sent (the create
+// body, or the copy body), which the request hash is taken over.
+func (h *Handler) createJournal(w http.ResponseWriter, r *http.Request, req domain.CreateJournalRequest, copyOf *string, intent any) {
 	if missing := requiredJournalFieldMissing(req); missing != "" {
 		writeError(w, http.StatusBadRequest, "missing_field", missing)
 		return
@@ -586,6 +587,24 @@ func (h *Handler) createJournal(w http.ResponseWriter, r *http.Request, req doma
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionCreateJournal); err != nil {
 		h.writeAuthzErr(w, err)
+		return
+	}
+
+	// correlation_id is this command's idempotency key (tracker ID-15). A repeat is answered here, before the period, account and
+	// control checks, so a retry gets its journal even after the period has since closed or an account changed; and only when it
+	// is the same request: the same correlation_id with another request is 409, never the first journal reported as this one.
+	requestHash := journalRequestHash(r, copyOf, intent)
+	if existing, existingLines, err := h.store.GetJournalByCorrelationID(r.Context(), tenantID, req.CorrelationID); err != nil {
+		h.log.Error("CreateJournal: correlation look-up failed", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
+		return
+	} else if existing != nil {
+		if !existing.AnswersCreate(requestHash) {
+			writeJournalKeyConflict(w)
+			return
+		}
+		w.Header().Set("Idempotent-Replay", "true")
+		writeJSON(w, http.StatusOK, domain.JournalWithLines{JournalHeader: *existing, Lines: existingLines})
 		return
 	}
 
@@ -691,6 +710,7 @@ func (h *Handler) createJournal(w http.ResponseWriter, r *http.Request, req doma
 		JournalPurpose:          optionalString(req.JournalPurpose),
 		CopyOfJournalID:         copyOf,
 		ReconciliationCaseID:    optionalString(req.ReconciliationCaseID),
+		RequestHash:             &requestHash,
 
 		// ACC-03: every ordinary journal a human creates starts as a
 		// proposal nobody has acted on yet — explicit here rather than
@@ -722,15 +742,22 @@ func (h *Handler) createJournal(w http.ResponseWriter, r *http.Request, req doma
 				"tenant_id and legal_entity_id must both be UUIDs")
 			return
 		}
+		// a concurrent request with the same correlation_id won the insert, and it was another request
+		if errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+			writeJournalKeyConflict(w)
+			return
+		}
 		h.log.Error("CreateJournal: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
 		return
 	}
 
-	// created=false means this correlation_id was already used — a client
-	// retry after a network timeout, not a genuinely new journal. Return
-	// the original journal with 200, not a duplicate with 201.
+	// created=false means a concurrent request with this correlation_id and
+	// the same request hash created the journal first — a client retry, not
+	// a genuinely new journal. Return the original journal with 200, not a
+	// duplicate with 201.
 	if !created {
+		w.Header().Set("Idempotent-Replay", "true")
 		writeJSON(w, http.StatusOK, domain.JournalWithLines{JournalHeader: *header, Lines: resultLines})
 		return
 	}
@@ -1013,13 +1040,23 @@ func (h *Handler) CompileTrialBalance(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// ACC-15 GenerateTrialBalance is a command with an Idempotency-Key (tracker ID-13): each compile writes a dataset and
+	// raises trial-balance.generated, so a retry must be told apart from a new request.
+	key, ok := requireCommandKey(w, r)
+	if !ok {
+		return
+	}
 
 	if err := h.authz.CheckAllowed(r.Context(), principalID, req.LegalEntityID, actionCompileTrialBalance); err != nil {
 		h.writeAuthzErr(w, err)
 		return
 	}
 
-	snap, err := h.store.CompileTrialBalance(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, strings.TrimSpace(req.BookID), principalID)
+	snap, replayed, err := h.store.CompileTrialBalance(r.Context(), tenantID, req.LegalEntityID, req.FiscalPeriod, strings.TrimSpace(req.BookID), principalID, key)
+	if errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+		writeError(w, http.StatusConflict, "idempotency_key_conflict", err.Error())
+		return
+	}
 	if err != nil {
 		h.log.Error("CompileTrialBalance: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
@@ -1028,7 +1065,7 @@ func (h *Handler) CompileTrialBalance(w http.ResponseWriter, r *http.Request) {
 	if snap.Lines == nil {
 		snap.Lines = []domain.TrialBalanceLine{}
 	}
-	writeJSON(w, http.StatusCreated, snap)
+	writeCreatedOrReplay(w, snap, replayed)
 }
 
 // ── POST /v1/trial-balance/{snapshot_id}/validate ───────────────────────────
@@ -4084,9 +4121,15 @@ func (h *Handler) ReprocessFailedPosting(w http.ResponseWriter, r *http.Request)
 	}
 	if header.Status == domain.JournalStatusPending {
 		if err := h.commitJournal(r.Context(), header, principalID); err != nil {
-			h.failExecution(r.Context(), tenantID, executionID, err)
-			h.writePeriodErr(w, err)
-			return
+			if errors.Is(err, domain.ErrInvalidTransition) {
+				if !h.finishedByAnotherReprocess(w, r, header.JournalID) {
+					return
+				}
+			} else {
+				h.failExecution(r.Context(), tenantID, executionID, err)
+				h.writePeriodErr(w, err)
+				return
+			}
 		}
 	} else if header.Status == domain.JournalStatusValidated {
 		if err := h.closeClient.CheckPeriodOpenAt(r.Context(), header.TenantID, periodRefOf(header)); err != nil {
@@ -4104,16 +4147,31 @@ func (h *Handler) ReprocessFailedPosting(w http.ResponseWriter, r *http.Request)
 		}
 		if err := h.store.TransitionJournal(r.Context(), header.TenantID, header.JournalID,
 			domain.JournalStatusValidated, domain.JournalStatusFinalized, principalID); err != nil {
-			h.failExecution(r.Context(), tenantID, executionID, err)
-			writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
-			return
-		}
-		if err := h.store.MarkJournalPosted(r.Context(), header.TenantID, header.JournalID); err != nil {
+			if !errors.Is(err, domain.ErrInvalidTransition) {
+				h.failExecution(r.Context(), tenantID, executionID, err)
+				writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
+				return
+			}
+			if !h.finishedByAnotherReprocess(w, r, header.JournalID) {
+				return
+			}
+		} else if err := h.store.MarkJournalPosted(r.Context(), header.TenantID, header.JournalID); err != nil {
 			h.log.Error("journal finalized on reprocess but ApprovalStatus could not be advanced to POSTED",
 				zap.String("journal_id", header.JournalID), zap.Error(err))
 		}
 	}
 
+	// A concurrent reprocess may already have recorded the commit (ID-12): answer
+	// with that record rather than restamping it, so the winner's committed_at stands.
+	current, err := h.store.GetPostingExecution(r.Context(), tenantID, executionID)
+	if err != nil {
+		h.writePostingExecutionErr(w, err)
+		return
+	}
+	if current.Status == domain.PostingExecutionStatusCommitted {
+		writeJSON(w, http.StatusOK, current)
+		return
+	}
 	now := time.Now().UTC()
 	if err := h.store.MarkPostingExecutionCommitted(r.Context(), tenantID, executionID, *exec.JournalID, now); err != nil {
 		h.log.Error("journal committed on reprocess but the posting execution could not be marked COMMITTED", zap.Error(err))
@@ -4122,6 +4180,26 @@ func (h *Handler) ReprocessFailedPosting(w http.ResponseWriter, r *http.Request)
 	}
 	exec.Status, exec.CommittedAt = domain.PostingExecutionStatusCommitted, &now
 	writeJSON(w, http.StatusOK, exec)
+}
+
+// finishedByAnotherReprocess is called when this reprocess's journal transition
+// was refused with ErrInvalidTransition: another request moved the journal
+// between this one's read and its write (ID-12). True when that request
+// finalized it, so this one answers with the committed result. Otherwise it has
+// answered 409 and leaves the execution as it was: the other request decides
+// the outcome, and failing the execution here would write over it.
+func (h *Handler) finishedByAnotherReprocess(w http.ResponseWriter, r *http.Request, journalID string) bool {
+	header, _, err := h.store.GetJournal(r.Context(), journalID)
+	if err != nil || header == nil {
+		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
+		return false
+	}
+	if header.Status == domain.JournalStatusFinalized {
+		return true
+	}
+	writeError(w, http.StatusConflict, "reprocess_in_progress",
+		"another reprocess of this execution moved its journal to "+string(header.Status)+"; read the execution and retry")
+	return false
 }
 
 func (h *Handler) GetPostingExecution(w http.ResponseWriter, r *http.Request) {

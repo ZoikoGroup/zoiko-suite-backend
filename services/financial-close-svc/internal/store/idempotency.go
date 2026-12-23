@@ -25,14 +25,21 @@ const (
 	// name is what disambiguates a key reused for the wrong lifecycle step.
 	CommandSubmitAccrual  = "SubmitAccrual"
 	CommandApproveAccrual = "ApproveAccrual"
-	CommandAmendAccrual   = "AmendFutureSchedule"
 	CommandCancelAccrual  = "CancelAccrual"
 
 	// ACC-08 prepayment lifecycle commands (SPEC_DEVIATIONS A11), the mirror
 	// of the ACC-07 set above; each claims targetPrepaymentSchedule.
 	CommandApprovePrepayment   = "ApprovePrepayment"
-	CommandModifyPrepayment    = "ModifyPrepayment"
 	CommandTerminatePrepayment = "TerminatePrepayment"
+
+	// ACC-07 AmendFutureSchedule and ACC-08 ModifyFutureSchedule request an amendment, which a second person approves or
+	// rejects (tracker PC-06, migration 000035). Each claims targetScheduleAmendment. The names differ from the retired
+	// "AmendFutureSchedule"/"ModifyPrepayment" (which changed the schedule at once and claimed it), so a key first used
+	// before PC-06 is answered with a conflict, never replayed as an amendment it did not create.
+	CommandRequestAccrualAmendment       = "RequestAccrualAmendment"
+	CommandRequestPrepaymentModification = "RequestPrepaymentModification"
+	CommandApproveScheduleAmendment      = "ApproveScheduleAmendment"
+	CommandRejectScheduleAmendment       = "RejectScheduleAmendment"
 
 	// ACC-09 allocation rule lifecycle commands (SPEC_DEVIATIONS A11).
 	// ApproveAllocationRule is a transition (claims the existing version's
@@ -64,6 +71,12 @@ const (
 	// ACC-16 snapshot creates (tracker ID-01, migration 000031): a retry returns the first DRAFT, not a second one.
 	CommandCreateFinancialSnapshot       = "CreateFinancialSnapshot"
 	CommandCreateFinancialSnapshotFromTB = "CreateFinancialSnapshotFromTrialBalance"
+	// ACC-16 SupersedeSnapshot (tracker PC-03h): a retry returns the first replacement, not a second DRAFT. The claim
+	// names the replacement it created, like the creates; no migration, the column exists since 000031.
+	CommandSupersedeFinancialSnapshot = "SupersedeFinancialSnapshot"
+	// ACC-06 ReperformControl (tracker PC-04): a retry returns the first reperformance, not a second run. The claim names the
+	// reperformance run it created; no new claim column, subledger_control_run_id exists since 000028.
+	CommandReperformControl = "ReperformControl"
 )
 
 // claimTarget is the command_idempotency column naming what a command
@@ -81,6 +94,7 @@ const (
 	targetTraceVerification  claimTarget = "trace_verification_id"
 	targetReopenRequest      claimTarget = "reopen_request_id"
 	targetFinancialSnapshot  claimTarget = "financial_snapshot_id"
+	targetScheduleAmendment  claimTarget = "schedule_amendment_id"
 )
 
 // commandClaim is one command_idempotency row.
@@ -97,7 +111,7 @@ func lookupCommandClaim(ctx context.Context, tx pgx.Tx, tenantID, idempotencyKey
 		       COALESCE(accrual_schedule_id, prepayment_schedule_id,
 		                allocation_rule_version_id, fx_revaluation_run_id,
 		                migration_batch_id, fiscal_period_id, subledger_control_run_id,
-		                trace_verification_id, reopen_request_id, financial_snapshot_id)::text
+		                trace_verification_id, reopen_request_id, financial_snapshot_id, schedule_amendment_id)::text
 		FROM command_idempotency
 		WHERE tenant_id = $1 AND idempotency_key = $2
 	`, tenantID, idempotencyKey).Scan(&c.Command, &c.RequestHash, &c.TargetID)
@@ -247,10 +261,110 @@ func (s *PgStore) CreateControlRunClaimed(ctx context.Context, run *domain.Suble
 		})
 }
 
+// ReperformControlRunClaimed records run as the reperformance of priorID (ACC-06 ReperformControl, tracker PC-04) under the caller's
+// Idempotency-Key. In ONE transaction it takes the control's lock, locks the prior run, checks domain.ControlReperformBlock (the prior
+// is the control's latest run, uncertified, not already reperformed, and its exception, if any, is RESOLVED), inserts run pointing at
+// the prior (publishing control-run.started, and subledger-control-exception if the reperformance still breaks), publishes
+// control-run.reperformed and claims the key for run. run must measure the prior's control: same entity, period, subledger, book and
+// control account. A retry under the same key returns the first reperformance; requestHash must fold in priorID (the handler does).
+//
+// The same request sent twice at once: both find no claim and the second waits on the control's lock; when it gets it, the prior is
+// reperformed, by this very key, whose claim is now committed. That is a retry, so the attempt is rolled back and run again, and the
+// second run replays instead of answering 409 (the PC-03h pattern).
+func (s *PgStore) ReperformControlRunClaimed(ctx context.Context, priorID string, run *domain.SubledgerControlRun, correlationID, actorID, idempotencyKey, requestHash string) (bool, error) {
+	replay, err := s.reperformControlRunOnce(ctx, priorID, run, correlationID, actorID, idempotencyKey, requestHash)
+	if errors.Is(err, errReperformRacedItsRetry) {
+		replay, err = s.reperformControlRunOnce(ctx, priorID, run, correlationID, actorID, idempotencyKey, requestHash)
+	}
+	return replay, err
+}
+
+// errReperformRacedItsRetry: the prior was reperformed, while this attempt waited for it, by a request under the same key.
+var errReperformRacedItsRetry = errors.New("control run reperformed concurrently under the same idempotency key")
+
+// errReperformMeasuresAnotherControl: a reperformance must measure exactly the prior run's control. Only a caller bug reaches it.
+var errReperformMeasuresAnotherControl = errors.New("reperformance does not measure the prior run's control")
+
+func (s *PgStore) reperformControlRunOnce(ctx context.Context, priorID string, run *domain.SubledgerControlRun, correlationID, actorID, idempotencyKey, requestHash string) (bool, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	load := func(tx pgx.Tx, id string) error {
+		got, err := scanSubledgerControlRun(tx.QueryRow(ctx, `SELECT `+subledgerControlRunColumns+`
+			FROM subledger_control_runs WHERE tenant_id = $1 AND control_run_id = $2`, tenantID, id))
+		if err != nil {
+			return err
+		}
+		*run = *got
+		return nil
+	}
+	return s.createWithClaim(ctx, idempotencyKey, CommandReperformControl, requestHash, targetControlRun, run.ControlRunID,
+		func(tx pgx.Tx) error {
+			byID := `SELECT ` + subledgerControlRunColumns + ` FROM subledger_control_runs WHERE tenant_id = $1 AND control_run_id = $2`
+			prior, err := scanSubledgerControlRun(tx.QueryRow(ctx, byID, tenantID, priorID))
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrNoControlRunForScope
+			}
+			if err != nil {
+				return err
+			}
+			if err := controlKeyLock(ctx, tx, tenantID, prior.LegalEntityID, prior.FiscalPeriod, prior.Subledger, prior.BookID); err != nil {
+				return err
+			}
+			if prior, err = scanSubledgerControlRun(tx.QueryRow(ctx, byID+` FOR UPDATE`, tenantID, priorID)); err != nil {
+				return err
+			}
+			if _, reperformed, err := controlRunFollowUps(ctx, tx, tenantID, priorID); err != nil {
+				return err
+			} else if reperformed {
+				if claim, err := lookupCommandClaim(ctx, tx, tenantID, idempotencyKey); err != nil {
+					return err
+				} else if claim != nil {
+					return errReperformRacedItsRetry
+				}
+			}
+			if err := controlReperformCheck(ctx, tx, tenantID, prior); err != nil {
+				return err
+			}
+			if run.LegalEntityID != prior.LegalEntityID || run.FiscalPeriod != prior.FiscalPeriod || run.Subledger != prior.Subledger ||
+				run.BookID != prior.BookID || run.ControlAccountCode != prior.ControlAccountCode {
+				return errReperformMeasuresAnotherControl
+			}
+			run.ReperformanceOfRunID = priorID
+			if err := s.insertControlRun(ctx, tx, run, correlationID, actorID); err != nil {
+				return err
+			}
+			return s.enqueueFact(ctx, tx, "control-run", "reperformed", tenantID, run.LegalEntityID, run.ControlRunID, correlationID, actorID, map[string]any{
+				"control_run_id":              run.ControlRunID,
+				"reperformance_of_run_id":     priorID,
+				"legal_entity_id":             run.LegalEntityID,
+				"fiscal_period":               run.FiscalPeriod,
+				"subledger":                   run.Subledger,
+				"book_id":                     run.BookID,
+				"control_account_code":        run.ControlAccountCode,
+				"prior_status":                prior.Status,
+				"status":                      run.Status,
+				"subledger_total_amount":      run.SubledgerTotalAmount,
+				"gl_control_balance_amount":   run.GLControlBalanceAmount,
+				"difference_amount":           run.DifferenceAmount,
+				"reperformed_by_principal_id": run.RunByPrincipalID,
+				"reperformed_at":              run.RunAt,
+			})
+		}, load)
+}
+
 // ReplayControlRun answers a RunSubledgerControl retry BEFORE the handler recomputes anything: the stored run when the key was already
 // used for the same request (so a retry does not depend on the ledger and subledger services being reachable again), nil when the key
 // is unused, and ErrIdempotencyKeyConflict when it was used for something else.
 func (s *PgStore) ReplayControlRun(ctx context.Context, idempotencyKey, requestHash string) (*domain.SubledgerControlRun, error) {
+	return s.replayControlRunCommand(ctx, CommandRunSubledgerControl, idempotencyKey, requestHash)
+}
+
+// ReplayControlReperformance is ReplayControlRun for ReperformControl (tracker PC-04): the stored reperformance when the key was
+// already used for the same request, nil when unused, ErrIdempotencyKeyConflict otherwise.
+func (s *PgStore) ReplayControlReperformance(ctx context.Context, idempotencyKey, requestHash string) (*domain.SubledgerControlRun, error) {
+	return s.replayControlRunCommand(ctx, CommandReperformControl, idempotencyKey, requestHash)
+}
+
+func (s *PgStore) replayControlRunCommand(ctx context.Context, command, idempotencyKey, requestHash string) (*domain.SubledgerControlRun, error) {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return nil, domain.ErrIdentityMissing
@@ -261,7 +375,7 @@ func (s *PgStore) ReplayControlRun(ctx context.Context, idempotencyKey, requestH
 		if err != nil || claim == nil {
 			return err
 		}
-		if claim.Command != CommandRunSubledgerControl || claim.RequestHash != requestHash {
+		if claim.Command != command || claim.RequestHash != requestHash {
 			return fmt.Errorf("%w: key %q was used for %s", domain.ErrIdempotencyKeyConflict, idempotencyKey, claim.Command)
 		}
 		out, err = scanSubledgerControlRun(tx.QueryRow(ctx, `SELECT `+subledgerControlRunColumns+`

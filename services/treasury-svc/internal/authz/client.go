@@ -180,3 +180,64 @@ func (c *HTTPClient) checkAllowedLive(ctx context.Context, principalID, legalEnt
 	}
 	return nil
 }
+
+// DecideSensitiveRead asks authorization-svc whether the principal may see
+// an account's real number now (TR-14; BNK-01 "sensitive identifier access
+// requires purpose + step-up/JIT policy"). Never cached: each read is its
+// own recorded decision. It always asks for step-up (step_up_required), so
+// authorization-svc compares the forwarded authentication age with its
+// step-up policy; the purpose and the account go with it, and an approved
+// just-in-time session when the caller has one.
+//
+// An unreachable authorization-svc, a non-200 or an answer without an
+// outcome is ErrAuthzServiceUnavailable: the caller fails closed.
+func (c *HTTPClient) DecideSensitiveRead(ctx context.Context, chk domain.SensitiveReadCheck) (*domain.SensitiveReadDecision, error) {
+	body := map[string]any{
+		"principal_id":    chk.PrincipalID,
+		"legal_entity_id": chk.LegalEntityID,
+		"action_type":     chk.ActionType,
+		"attributes":      map[string]string{"step_up_required": "true", "purpose": chk.Purpose},
+		"resource_type":   "bank_account",
+		"resource_id":     chk.BankAccountID,
+	}
+	if chk.PrivilegedSessionID != "" {
+		body["privileged_session_id"] = chk.PrivilegedSessionID
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("marshal authorize request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/authorize", bytes.NewReader(raw))
+	if err != nil {
+		return nil, domain.ErrAuthzServiceUnavailable
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for h, v := range map[string]string{
+		"X-Tenant-Id": chk.TenantID, "X-Principal-Id": chk.PrincipalID, "X-Legal-Entity-Id": chk.LegalEntityID,
+		"X-Authn-Age-Seconds": chk.AuthnAgeSeconds, "X-Assurance-Level": chk.AssuranceLevel,
+		"X-Purpose-Context": chk.Purpose, "X-Correlation-ID": chk.CorrelationID,
+	} {
+		if v != "" {
+			req.Header.Set(h, v)
+		}
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		c.log.Error("authorization-svc unreachable for a sensitive read — failing closed", zap.Error(err))
+		return nil, domain.ErrAuthzServiceUnavailable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		c.log.Error("unexpected response from authorization-svc for a sensitive read — failing closed", zap.Int("status", resp.StatusCode))
+		return nil, domain.ErrAuthzServiceUnavailable
+	}
+	var out struct {
+		DecisionOutcome  string   `json:"decision_outcome"`
+		AccessDecisionID string   `json:"access_decision_id"`
+		ReasonCodes      []string `json:"reason_codes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.DecisionOutcome == "" {
+		return nil, domain.ErrAuthzServiceUnavailable
+	}
+	return &domain.SensitiveReadDecision{Outcome: out.DecisionOutcome, AccessDecisionID: out.AccessDecisionID, ReasonCodes: out.ReasonCodes}, nil
+}

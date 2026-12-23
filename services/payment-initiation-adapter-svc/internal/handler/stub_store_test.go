@@ -28,6 +28,8 @@ type stubStore struct {
 	popErr    error
 	popCalls  int
 
+	resolveErr error // tracker PY-03: forces the resolution review to fail, as a database outage does
+	proposals  map[string][]*domain.ResolutionProposal
 }
 
 func newStubStore() *stubStore {
@@ -36,6 +38,7 @@ func newStubStore() *stubStore {
 		byIdempotency:     map[string]string{},
 		idempotencyTenant: map[string]string{},
 		events:            map[string][]domain.AttemptEvent{},
+		proposals:         map[string][]*domain.ResolutionProposal{},
 	}
 }
 
@@ -209,18 +212,132 @@ func (s *stubStore) QuarantineAttempt(_ context.Context, attemptID string, req d
 	return a, nil
 }
 
-func (s *stubStore) ResolveAmbiguous(_ context.Context, attemptID string, req domain.ResolveAmbiguousRequest, principalID string) (*domain.PaymentInitiationAttempt, error) {
+func (s *stubStore) ProposeResolution(_ context.Context, attemptID string, req domain.ResolveAmbiguousRequest, principalID string) (*domain.ResolutionProposal, bool, error) {
+	if s.resolveErr != nil {
+		return nil, false, s.resolveErr
+	}
 	a, ok := s.attempts[attemptID]
-	if !ok || a.Status != domain.StatusPendingUnknown {
+	if !ok {
+		return nil, false, domain.ErrAttemptNotFound
+	}
+	digest := domain.ResolutionDigest(attemptID, req)
+	for i := len(s.proposals[attemptID]) - 1; i >= 0; i-- {
+		p := s.proposals[attemptID][i]
+		if p.Status == domain.ProposalDeclined {
+			continue
+		}
+		if p.PayloadDigest == digest && p.ProposedByPrincipalID == principalID {
+			return p, true, nil
+		}
+		if p.Status == domain.ProposalPendingReview {
+			return nil, false, domain.ErrResolutionPendingReview
+		}
+		break
+	}
+	if a.Status != domain.StatusPendingUnknown {
+		return nil, false, domain.ErrInvalidTransition
+	}
+	if principalID == a.CreatedByPrincipalID { // migration 000012's guard
+		return nil, false, domain.ErrResolverIsCreator
+	}
+	p := &domain.ResolutionProposal{
+		ProposalID: uuid.NewString(), TenantID: a.TenantID, AttemptID: attemptID, ProposedStatus: req.ResolvedStatus,
+		Note: req.Note, EvidenceRef: req.EvidenceRef, ProviderRef: req.ProviderRef, PayloadDigest: digest,
+		ProposedByPrincipalID: principalID, ProposedAt: time.Now().UTC(), Status: domain.ProposalPendingReview,
+	}
+	s.proposals[attemptID] = append(s.proposals[attemptID], p)
+	s.recordEvent(a, domain.EventResolutionProposed, req.Note, principalID)
+	return p, false, nil
+}
+
+func (s *stubStore) findProposal(attemptID, proposalID string) *domain.ResolutionProposal {
+	for _, p := range s.proposals[attemptID] {
+		if p.ProposalID == proposalID {
+			return p
+		}
+	}
+	return nil
+}
+
+func (s *stubStore) ConfirmResolution(_ context.Context, attemptID, proposalID, reviewerID, _ string) (*domain.PaymentInitiationAttempt, error) {
+	if s.resolveErr != nil {
+		return nil, s.resolveErr
+	}
+	a, ok := s.attempts[attemptID]
+	if !ok {
+		return nil, domain.ErrAttemptNotFound
+	}
+	p := s.findProposal(attemptID, proposalID)
+	switch {
+	case p == nil:
+		return nil, domain.ErrResolutionProposalNotFound
+	case p.Status == domain.ProposalConfirmed && p.ReviewedByPrincipalID == reviewerID:
+		return a, nil
+	case p.Status != domain.ProposalPendingReview:
+		return nil, domain.ErrResolutionProposalDecided
+	case reviewerID == p.ProposedByPrincipalID:
+		return nil, domain.ErrReviewerIsProposer
+	case reviewerID == a.CreatedByPrincipalID:
+		return nil, domain.ErrReviewerIsCreator
+	case a.Status != domain.StatusPendingUnknown:
 		return nil, domain.ErrInvalidTransition
 	}
 	now := time.Now().UTC()
-	a.Status = req.ResolvedStatus
-	a.AmbiguousResolutionNote = req.Note
+	p.Status, p.ReviewedByPrincipalID, p.ReviewedAt = domain.ProposalConfirmed, reviewerID, &now
+	a.Status = p.ProposedStatus
+	a.AmbiguousResolutionNote = p.Note
+	a.ResolutionEvidenceRef = p.EvidenceRef
+	a.ResolvedByPrincipalID = p.ProposedByPrincipalID
+	a.ResolutionProposalID = proposalID
+	a.ResolutionConfirmedByPrincipalID = reviewerID
+	if p.ProposedStatus == domain.StatusSubmitted {
+		a.ProviderRequestID = p.ProviderRef
+		a.SubmittedAt = &now
+	} else {
+		a.RejectionReason = p.Note
+	}
 	a.ResolvedAt = &now
 	a.UpdatedAt = now
-	s.recordEvent(a, domain.EventAmbiguousResolved, req.Note, principalID)
+	s.recordEvent(a, domain.EventAmbiguousResolved, p.Note, reviewerID)
 	return a, nil
+}
+
+func (s *stubStore) DeclineResolution(_ context.Context, attemptID, proposalID, reviewerID, reason string) (*domain.ResolutionProposal, error) {
+	if s.resolveErr != nil {
+		return nil, s.resolveErr
+	}
+	a, ok := s.attempts[attemptID]
+	if !ok {
+		return nil, domain.ErrAttemptNotFound
+	}
+	p := s.findProposal(attemptID, proposalID)
+	switch {
+	case p == nil:
+		return nil, domain.ErrResolutionProposalNotFound
+	case p.Status == domain.ProposalDeclined && p.ReviewedByPrincipalID == reviewerID && p.ReviewNote == reason:
+		return p, nil
+	case p.Status != domain.ProposalPendingReview:
+		return nil, domain.ErrResolutionProposalDecided
+	case reviewerID == p.ProposedByPrincipalID:
+		return nil, domain.ErrReviewerIsProposer
+	case reviewerID == a.CreatedByPrincipalID:
+		return nil, domain.ErrReviewerIsCreator
+	}
+	now := time.Now().UTC()
+	p.Status, p.ReviewedByPrincipalID, p.ReviewedAt, p.ReviewNote = domain.ProposalDeclined, reviewerID, &now, reason
+	s.recordEvent(a, domain.EventResolutionDeclined, reason, reviewerID)
+	return p, nil
+}
+
+func (s *stubStore) ListResolutionProposals(_ context.Context, attemptID string) ([]domain.ResolutionProposal, error) {
+	if s.resolveErr != nil {
+		return nil, s.resolveErr
+	}
+	out := []domain.ResolutionProposal{}
+	for _, p := range s.proposals[attemptID] {
+		out = append(out, *p)
+	}
+	return out, nil
 }
 
 func (s *stubStore) ListEvents(_ context.Context, attemptID string) ([]domain.AttemptEvent, error) {

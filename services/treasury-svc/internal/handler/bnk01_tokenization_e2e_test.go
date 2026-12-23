@@ -108,6 +108,16 @@ func e2eDatabase(t *testing.T) (*pgxpool.Pool, func()) {
 		"000013_bnk01_history_reason_columns.up.sql",
 		"000014_eventing_inbox.up.sql",
 		"000015_add_bnk01_identifier_tokens.up.sql",
+		"000016_transfer_liquidity_indexes.up.sql",
+		"000017_transfer_settlement_evidence.up.sql",
+		"000018_transfer_payment_generation.up.sql",
+		"000019_bank_account_activation_requires_ownership.up.sql",
+		"000020_bank_account_verifier_independence.up.sql",
+		"000021_bank_account_masked_number_format.up.sql",
+		"000022_transfer_value_date_and_purpose.up.sql",
+		"000023_fx_exposure_source_population.up.sql",
+		"000024_fx_exposure_single_entity_scope.up.sql",
+		"000025_bank_account_row_version.up.sql",
 	} {
 		sqlBytes, err := os.ReadFile(filepath.Join(filepath.Dir(here), "../../deployments/migrations", migration))
 		if err != nil {
@@ -181,6 +191,10 @@ type allowAllAuthz struct{}
 
 func (allowAllAuthz) CheckAllowed(context.Context, string, string, string) error { return nil }
 
+func (allowAllAuthz) DecideSensitiveRead(context.Context, domain.SensitiveReadCheck) (*domain.SensitiveReadDecision, error) {
+	return &domain.SensitiveReadDecision{Outcome: domain.SensitiveReadGranted, AccessDecisionID: "e2e-decision"}, nil
+}
+
 func doReq(r http.Handler, method, path string, body any, tenant, principal string) *httptest.ResponseRecorder {
 	var buf strings.Reader
 	if body != nil {
@@ -192,13 +206,14 @@ func doReq(r http.Handler, method, path string, body any, tenant, principal stri
 	req.Header.Set("X-Tenant-Id", tenant)
 	req.Header.Set("X-Principal-Id", principal)
 	req.Header.Set("X-Correlation-ID", "corr-"+uuid.NewString())
+	req.Header.Set("X-Purpose-Context", "e2e: payment file check") // TR-14: an account-number read states its purpose
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	return w
 }
 
 func newRouter(st *store.PgStore, tokenizer tokenization.Tokenizer, enforced bool) http.Handler {
-	h := handler.New(st, allowAllAuthz{}, nil, nil, nil, zap.NewNop(), nil).WithTokenization(tokenizer, enforced)
+	h := newTestHandler(st, allowAllAuthz{}, nil, nil, nil, zap.NewNop(), nil).WithTokenization(tokenizer, enforced)
 	r := chi.NewRouter()
 	r.Use(svcmiddleware.TenantContext())
 	handler.RegisterRoutes(r, h)
@@ -277,6 +292,14 @@ func TestE2E_TokenizationEnforced_RealAccountNumberNeverStored(t *testing.T) {
 	if revealed.AccountNumber != rawAccountNumber {
 		t.Fatalf("expected the real account number back, got %q", revealed.AccountNumber)
 	}
+	// TR-14: the read is recorded, with its purpose, and never the number.
+	var reads int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM eventing_outbox WHERE event_type = 'com.zoikosuite.treasury.bank-account.sensitive-read'
+		AND convert_from(payload, 'UTF8') LIKE '%payment file check%' AND convert_from(payload, 'UTF8') NOT LIKE '%'||$1||'%'`,
+		rawAccountNumber).Scan(&reads); err != nil || reads != 1 {
+		t.Fatalf("sensitive-read evidence: %v, %d events", err, reads)
+	}
 
 	// 5. Privileged route, UNAUTHORIZED principal (not in vaultServer's
 	// detokenizers set): denied, never the number or the token.
@@ -293,7 +316,7 @@ func TestE2E_TokenizationEnforced_RealAccountNumberNeverStored(t *testing.T) {
 	// returns the NEW number.
 	const newRaw = "DE89370400440532013000"
 	w = doReq(r, http.MethodPost, "/v1/treasury/accounts/"+created.BankAccountID+"/rotate-token",
-		map[string]string{"new_account_number": newRaw, "new_bank_identifier": "DEUTDEFF"}, tenant, "registrar")
+		map[string]any{"new_account_number": newRaw, "new_bank_identifier": "DEUTDEFF", "expected_version": created.RowVersion}, tenant, "registrar")
 	if w.Code != http.StatusOK {
 		t.Fatalf("rotate: %d %s", w.Code, w.Body.String())
 	}
@@ -324,8 +347,17 @@ func TestE2E_TokenizationNotEnforced_PreservesExactOldBehavior(t *testing.T) {
 	r := newRouter(st, deadTokenizer, false)
 
 	tenant, entity := uuid.NewString(), "le-e2e-legacy"
+	// TR-13: the caller's value is kept only in the masked form; more than
+	// 4 visible characters could be a real number and is refused.
 	w := doReq(r, http.MethodPost, "/v1/treasury/accounts", domain.RegisterBankAccountRequest{
 		LegalEntityID: entity, AccountName: "Legacy Checking", MaskedAccountNumber: "****LEGACY",
+		BankIdentifier: "SWIFT-TEST", CurrencyCode: "USD",
+	}, tenant, "registrar")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("an unmasked value: %d %s", w.Code, w.Body.String())
+	}
+	w = doReq(r, http.MethodPost, "/v1/treasury/accounts", domain.RegisterBankAccountRequest{
+		LegalEntityID: entity, AccountName: "Legacy Checking", MaskedAccountNumber: "****LGCY",
 		BankIdentifier: "SWIFT-TEST", CurrencyCode: "USD",
 	}, tenant, "registrar")
 	if w.Code != http.StatusCreated {
@@ -333,7 +365,7 @@ func TestE2E_TokenizationNotEnforced_PreservesExactOldBehavior(t *testing.T) {
 	}
 	var created domain.BankAccount
 	_ = json.Unmarshal(w.Body.Bytes(), &created)
-	if created.MaskedAccountNumber != "****LEGACY" {
+	if created.MaskedAccountNumber != "****LGCY" {
 		t.Fatalf("expected the exact caller-supplied masked value, got %q", created.MaskedAccountNumber)
 	}
 

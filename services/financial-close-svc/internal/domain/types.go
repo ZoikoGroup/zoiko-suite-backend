@@ -68,6 +68,71 @@ type SubledgerControlRun struct {
 	CertifiedAt            *time.Time `json:"certified_at,omitempty"`
 	CertifiedByPrincipalID *string    `json:"certified_by_principal_id,omitempty"`
 	CertificationNote      string     `json:"certification_note,omitempty"`
+
+	// ReperformanceOfRunID names the run this one re-performed (ReperformControl, tracker PC-04, migration 000034); empty for
+	// a run started on its own. A run that another run names is REPERFORMED: it can no longer be certified or reperformed.
+	ReperformanceOfRunID string `json:"reperformance_of_run_id,omitempty"`
+
+	// PopulationAssertion (tracker PC-05 D3, migration 000036) says whether the run compared asserted, cut-off populations.
+	// Every run ACC-06 measures today compares live totals or live counts, so it is PopulationNotAsserted: a diagnostic that
+	// can be read, rejected or reperformed, never certified, and never satisfies a required control at close.
+	PopulationAssertion string `json:"population_assertion"`
+
+	// Engine (tracker PC-05a, migration 000037) is set when the run mirrors a ZS-CONTROL engine run (AP: FIN-CTRL-002, AR:
+	// FIN-CTRL-001): the engine run, its states when it was recorded and references to its frozen populations. Such a run
+	// is never certified, rejected or reperformed in ACC-06; the close relies on the engine's certification, read again
+	// live at hard close.
+	Engine *EngineProjection `json:"engine,omitempty"`
+	// EngineReasons are why an engine projection is EXCEPTION or not asserted (not stored; derived when it is recorded).
+	EngineReasons []string `json:"engine_reasons,omitempty"`
+}
+
+// PopulationNotAsserted labels a control run measured without an asserted population (ZS-FIN-CTO-002 D3: "Keep existing
+// total comparison only as diagnostic marked POPULATION_NOT_ASSERTED, never certify or satisfy required control").
+const PopulationNotAsserted = "POPULATION_NOT_ASSERTED"
+
+// PopulationAsserted is the only label that lets a run be certified or satisfy a required control. Nothing records it yet:
+// it is for a run projected from the ZS-CONTROL engine's frozen population (tracker PC-05 D1/D2), and migration 000036's
+// CHECK admits only PopulationNotAsserted until that projection exists. Anything else, including an empty label, is
+// treated as not asserted.
+const PopulationAsserted = "POPULATION_ASSERTED"
+
+// ControlStartBlock is the rule a new run of a control for a period must pass (ACC-06, tracker PC-04): it is refused while
+// the control's latest run for that period is an EXCEPTION that was not reperformed. Unresolved, its exception must be
+// resolved first, even after the run was rejected (FAILED): a rejection records that the control failed, it does not
+// explain the break, so it cannot be followed by a fresh run that quietly passes. Resolved and not yet certified or
+// rejected, that run is reperformed rather than superseded by a fresh one. So a break is never cleared by running the
+// control again until it matches. latest is nil when the control has no run for the period.
+func ControlStartBlock(latest *SubledgerControlRun, exc *ControlException, reperformed bool) error {
+	if latest == nil || latest.Status != "EXCEPTION" || reperformed {
+		return nil
+	}
+	if exc != nil && exc.Status != ControlExceptionStatusResolved {
+		return ErrControlHasUnresolvedException
+	}
+	if latest.CertificationStatus != nil {
+		return nil // certified with its break resolved, or rejected and since resolved: a new run is a new attempt
+	}
+	return ErrControlRequiresReperformance
+}
+
+// ControlReperformBlock is ReperformControl's rule (tracker PC-04): only the control's latest run for the period
+// (latestID), not yet certified, failed or reperformed, and, when it found an exception, only once that is resolved.
+func ControlReperformBlock(run *SubledgerControlRun, latestID string, exc *ControlException, reperformed bool) error {
+	switch {
+	case run.Engine != nil:
+		// Tracker PC-05a: the engine reperforms its own runs (ZS-FIN-CTO-002 D2); ACC-06 records the successor's projection.
+		return ErrControlEngineOwnsLifecycle
+	case run.CertificationStatus != nil:
+		return ErrControlAlreadyCertified
+	case reperformed:
+		return ErrControlAlreadyReperformed
+	case run.ControlRunID != latestID:
+		return ErrControlRunNotLatest
+	case run.Status == "EXCEPTION" && exc != nil && exc.Status != ControlExceptionStatusResolved:
+		return ErrControlHasUnresolvedException
+	}
+	return nil
 }
 
 // Control exception lifecycle states (ACC-06's state model for an
@@ -139,6 +204,11 @@ const (
 	CloseBlockingReasonNoRun               = "NO_CONTROL_RUN"
 	CloseBlockingReasonUnresolvedException = "UNRESOLVED_EXCEPTION"
 	CloseBlockingReasonNotReperformed      = "NOT_REPERFORMED"
+	// CloseBlockingReasonPopulationNotAsserted (tracker PC-05 D3): the latest run matched, but on totals alone.
+	CloseBlockingReasonPopulationNotAsserted = "POPULATION_NOT_ASSERTED"
+	// CloseBlockingReasonEngineNotReliable (tracker PC-05a): the latest run mirrors an engine run the close cannot rely on
+	// now (not certified, changed, superseded, or the engine could not be asked).
+	CloseBlockingReasonEngineNotReliable = "ENGINE_NOT_RELIABLE"
 )
 
 // CloseBlockingControl is one required SUBLEDGER_CONTROL that is currently
@@ -188,7 +258,19 @@ type RunSubledgerControlRequest struct {
 	// BookID is required only when Subledger is ASSETS — see
 	// ErrBookIDRequiredForAssets.
 	BookID string `json:"book_id,omitempty"`
+	// Source (tracker PC-05a) is ENGINE (the default for AP and AR: the run mirrors the ZS-CONTROL engine's run) or
+	// TOTALS_DIAGNOSTIC (ACC-06 measures live totals itself, POPULATION_NOT_ASSERTED). Other subledgers are always
+	// measured by ACC-06.
+	Source string `json:"source,omitempty"`
+	// EngineRunID names the engine run to mirror; empty takes the engine's current run for the entity and period.
+	EngineRunID string `json:"engine_run_id,omitempty"`
 }
+
+// Control run sources (tracker PC-05a).
+const (
+	ControlSourceEngine           = "ENGINE"
+	ControlSourceTotalsDiagnostic = "TOTALS_DIAGNOSTIC"
+)
 
 // Accrual schedule lifecycle states (ACC-07's state model, verbatim from
 // spec: "Draft -> PendingApproval -> Approved -> Active ->
@@ -237,6 +319,9 @@ type AccrualSchedule struct {
 	CancelledByPrincipalID *string    `json:"cancelled_by_principal_id,omitempty"`
 	// Version is advanced by the database on every change (migration 000032); send it as If-Match to amend, modify, cancel or terminate.
 	Version int64 `json:"version"`
+	// ScheduleVersion is the version of the schedule's terms (total_amount, period_count): 1 at creation, +1 for each approved
+	// amendment (migration 000035, tracker PC-06). Unlike Version it does not move on a status change.
+	ScheduleVersion int `json:"schedule_version"`
 }
 
 type CreateAccrualRequest struct {
@@ -251,9 +336,12 @@ type CreateAccrualRequest struct {
 	CurrencyCode      string  `json:"currency_code"`
 }
 
+// AmendFutureScheduleRequest requests new terms for an accrual schedule. It changes nothing until a second person approves
+// it (tracker PC-06); Reason is required, it is the evidence of why the estimate changed.
 type AmendFutureScheduleRequest struct {
 	TotalAmount float64 `json:"total_amount"`
 	PeriodCount int     `json:"period_count"`
+	Reason      string  `json:"reason"`
 }
 
 // RecognitionInstance is ACC-07's permanent evidence that one period of an
@@ -268,6 +356,8 @@ type RecognitionInstance struct {
 	JournalID               string    `json:"journal_id"`
 	RecognizedAt            time.Time `json:"recognized_at"`
 	RecognizedByPrincipalID string    `json:"recognized_by_principal_id"`
+	// ScheduleVersion is the schedule version whose terms the amount was computed from (migration 000035).
+	ScheduleVersion int `json:"schedule_version"`
 }
 
 type RunAccrualRecognitionRequest struct {
@@ -345,6 +435,8 @@ type PrepaymentSchedule struct {
 	TerminationFinalTreatment *string    `json:"termination_final_treatment,omitempty"`
 	// Version is advanced by the database on every change (migration 000032); send it as If-Match to amend, modify, cancel or terminate.
 	Version int64 `json:"version"`
+	// ScheduleVersion: see AccrualSchedule.ScheduleVersion.
+	ScheduleVersion int `json:"schedule_version"`
 }
 
 type CreatePrepaymentRequest struct {
@@ -358,9 +450,51 @@ type CreatePrepaymentRequest struct {
 	CurrencyCode      string  `json:"currency_code"`
 }
 
+// ModifyFutureScheduleRequest requests new terms for a prepayment schedule; see AmendFutureScheduleRequest.
 type ModifyFutureScheduleRequest struct {
 	TotalAmount float64 `json:"total_amount"`
 	PeriodCount int     `json:"period_count"`
+	Reason      string  `json:"reason"`
+}
+
+// Schedule kinds and amendment states (migration 000035, tracker PC-06).
+const (
+	ScheduleKindAccrual    = "ACCRUAL"
+	ScheduleKindPrepayment = "PREPAYMENT"
+
+	AmendmentStatusPendingApproval = "PENDING_APPROVAL"
+	AmendmentStatusApproved        = "APPROVED"
+	AmendmentStatusRejected        = "REJECTED"
+)
+
+// ScheduleAmendment is one requested change of an accrual (ACC-07 AmendFutureSchedule) or prepayment (ACC-08
+// ModifyFutureSchedule) schedule's terms. ACC-08 §11: "Material manual schedule changes require independent approval"; the
+// schedule keeps its terms until a principal other than the requester approves. The approved amendments of a schedule are
+// its version history (ExplainScheduleVersion): version N+1 is the amendment whose ResultingScheduleVersion is N+1.
+type ScheduleAmendment struct {
+	AmendmentID              string     `json:"amendment_id"`
+	TenantID                 string     `json:"tenant_id"`
+	LegalEntityID            string     `json:"legal_entity_id"`
+	ScheduleKind             string     `json:"schedule_kind"`
+	ScheduleID               string     `json:"schedule_id"`
+	Status                   string     `json:"status"`
+	Reason                   string     `json:"reason"`
+	FromScheduleVersion      int        `json:"from_schedule_version"`
+	PreviousTotalAmount      float64    `json:"previous_total_amount"`
+	PreviousPeriodCount      int        `json:"previous_period_count"`
+	TotalAmount              float64    `json:"total_amount"`
+	PeriodCount              int        `json:"period_count"`
+	ProposedByPrincipalID    string     `json:"proposed_by_principal_id"`
+	ProposedAt               time.Time  `json:"proposed_at"`
+	DecidedByPrincipalID     *string    `json:"decided_by_principal_id,omitempty"`
+	DecidedAt                *time.Time `json:"decided_at,omitempty"`
+	DecisionReason           *string    `json:"decision_reason,omitempty"`
+	ResultingScheduleVersion *int       `json:"resulting_schedule_version,omitempty"`
+}
+
+// DecideScheduleAmendmentRequest carries the approver's note (optional on approve) or the rejection reason (required).
+type DecideScheduleAmendmentRequest struct {
+	Reason string `json:"reason"`
 }
 
 type RunPrepaymentRecognitionRequest struct {
@@ -395,6 +529,8 @@ type PrepaymentRecognitionInstance struct {
 	JournalID               string    `json:"journal_id"`
 	RecognizedAt            time.Time `json:"recognized_at"`
 	RecognizedByPrincipalID string    `json:"recognized_by_principal_id"`
+	// ScheduleVersion is the schedule version whose terms the amount was computed from (migration 000035).
+	ScheduleVersion int `json:"schedule_version"`
 }
 
 // terminationPseudoPeriod is the fixed fiscal_period value a termination's
@@ -866,6 +1002,19 @@ type LineageCompletenessReport struct {
 	Complete         bool               `json:"complete"`
 }
 
+// LineageRebuildResult is what one RebuildLineageProjection found and left (tracker PC-03g): the gaps its first scan
+// found, the gaps still open after it recorded the missing edges, and the status it leaves the projection in.
+type LineageRebuildResult struct {
+	LegalEntityID    string
+	Status           string
+	DegradedReason   *string
+	CheckedCount     int
+	QuarantinedCount int
+	Found            []PostedJournalRef
+	Remaining        []PostedJournalRef
+	RebuiltAt        time.Time
+}
+
 // TracePathVerification is ACC-18's own permanent evidence that a
 // specific trace path was checked and what the result was — the spec's
 // own "verification results" ownership, made real (migration 000014).
@@ -965,6 +1114,9 @@ type CloseReliance struct {
 	SubledgerControls       []RelianceControlRun    `json:"subledger_controls"`
 	BankReconciliations     []RelianceBankRecon     `json:"bank_reconciliations"`
 	ExcludedBankAccounts    []RelianceBankExclusion `json:"excluded_bank_accounts"`
+	// RemovedSubledgerControls are the checklist controls whose removal this close relies on: removed, and not required
+	// again since (tracker PC-02b). Absent from manifests signed before it.
+	RemovedSubledgerControls []RelianceRemovedControl `json:"removed_subledger_controls,omitempty"`
 }
 
 // RelianceControlRun is the run that satisfied one required control.
@@ -973,6 +1125,9 @@ type RelianceControlRun struct {
 	BookID       string    `json:"book_id,omitempty"`
 	ControlRunID string    `json:"control_run_id"`
 	RunAt        time.Time `json:"run_at"`
+	// Engine (tracker PC-05a) is what the close relied on when the run mirrors an engine run: the engine run, its version,
+	// rule and frozen populations as the engine answered at that moment.
+	Engine *EngineProjection `json:"engine,omitempty"`
 }
 
 // RelianceBankRecon is the certified reconciliation that proved one account.
@@ -982,11 +1137,25 @@ type RelianceBankRecon struct {
 	StatementDate string `json:"statement_date"`
 }
 
-// RelianceBankExclusion is an in-scope account the checklist waived.
+// RelianceBankExclusion is an in-scope account the checklist waived. ApprovedByPrincipalID is who added the exclusion
+// (it needs PERIOD_CLOSE_EXCLUSION_APPROVE); the certifier must not be them (tracker PC-02b). Absent from manifests
+// signed before it.
 type RelianceBankExclusion struct {
-	BankAccountID string `json:"bank_account_id"`
-	RequirementID string `json:"requirement_id"`
-	Reason        string `json:"reason"`
+	BankAccountID         string `json:"bank_account_id"`
+	RequirementID         string `json:"requirement_id"`
+	Reason                string `json:"reason"`
+	ApprovedByPrincipalID string `json:"approved_by_principal_id,omitempty"`
+}
+
+// RelianceRemovedControl is a subledger control the checklist once required and no longer does: the close is not
+// held to it because RemovedByPrincipalID removed it. The certifier must not be them (tracker PC-02b).
+type RelianceRemovedControl struct {
+	RequirementID        string    `json:"requirement_id"`
+	Subledger            string    `json:"subledger"`
+	BookID               string    `json:"book_id,omitempty"`
+	RemovedAt            time.Time `json:"removed_at"`
+	RemovedByPrincipalID string    `json:"removed_by_principal_id"`
+	RemovalReason        string    `json:"removal_reason"`
 }
 
 type PeriodCreateRequest struct {
@@ -1139,6 +1308,17 @@ var (
 	// bypass maker-checker exists to prevent.
 	ErrControlSelfCertification = errorString("the principal who ran or resolved this control cannot also certify it")
 	ErrControlAlreadyCertified  = errorString("this control run is already certified or failed")
+	// Tracker PC-04 (A1): ReperformControl. After a run lands EXCEPTION, the control's next run for that period is that
+	// run's reperformance, not a fresh run that would quietly supersede the break.
+	ErrControlRequiresReperformance = errorString("the control's latest run is a resolved EXCEPTION awaiting reperformance; reperform that run instead of starting a new one")
+	ErrControlAlreadyReperformed    = errorString("this control run has already been reperformed; act on its reperformance")
+	ErrControlRunNotLatest          = errorString("only the control's latest run for the period can be reperformed")
+	// ErrControlPopulationNotAsserted (tracker PC-05 D3): a totals-only run is a diagnostic; it cannot be certified.
+	ErrControlPopulationNotAsserted = errorString("this control run compared live totals with no asserted population (POPULATION_NOT_ASSERTED); it is a diagnostic and cannot be certified")
+
+	// ErrControlEngineOwnsLifecycle (tracker PC-05a, ZS-FIN-CTO-002 D2): an AP/AR run mirrors the ZS-CONTROL engine, which
+	// alone handles its exceptions, reperformance and certification.
+	ErrControlEngineOwnsLifecycle = errorString("this control run mirrors a financial-control-svc engine run; certify, reject or reperform it in the engine")
 
 	// ErrControlAccountMappingNotFound is returned when
 	// control_account_mapping_key names no current mapping — ACC-06 must
@@ -1181,12 +1361,26 @@ var (
 	// sealed close.
 	ErrRecognitionPeriodLocked = errorString("cannot post an accrual recognition into a LOCKED fiscal period")
 
-	// ErrAmendWouldDropRecognizedPeriods is returned when an amendment
-	// would shrink period_count below the number of periods already
-	// recognized — ACC-07 amends the FUTURE of a schedule only; recognized
-	// history is permanent evidence and is never invalidated by a later
-	// amendment.
-	ErrAmendWouldDropRecognizedPeriods = errorString("period_count cannot be reduced below the number of periods already recognized")
+	// ErrScheduleHasRecognizedPeriods refuses to amend (or approve an amendment of) a schedule that has recognized periods.
+	// How the remaining periods are re-spread after recognition is an Accounting decision not taken yet (tracker PC-06a);
+	// ACC-07 negative path 2, "Accrual changed after some periods recognized", allows "Block/deny". Cancel or terminate it.
+	ErrScheduleHasRecognizedPeriods = errorString("the schedule has recognized periods: re-spreading them after a change needs an accounting policy that is not decided (tracker PC-06a); cancel or terminate the schedule instead")
+
+	// ErrScheduleAmendmentPending: a schedule has at most one amendment awaiting a decision, and is not recognized while it
+	// waits (the amount would be computed from terms that are about to change).
+	ErrScheduleAmendmentPending = errorString("the schedule has an amendment awaiting approval; approve or reject it first")
+
+	ErrScheduleAmendmentNotFound   = errorString("schedule amendment not found")
+	ErrScheduleAmendmentNotPending = errorString("the schedule amendment has already been decided")
+	ErrAmendmentReasonRequired     = errorString("reason is required")
+
+	// ErrScheduleAmendmentStale: the schedule's terms changed after the amendment was requested. Only a bug or a direct
+	// database change reaches it, since one amendment at a time can be pending.
+	ErrScheduleAmendmentStale = errorString("the schedule's terms changed after this amendment was requested; reject it and request again")
+
+	// ErrScheduleSpreadUndecided refuses to recognize a schedule that already has a period recognized under earlier terms.
+	// It arises only when a recognition was in flight while an amendment was approved; the re-spread is PC-06a's decision.
+	ErrScheduleSpreadUndecided = errorString("a period of this schedule was recognized under terms an approved amendment has since replaced; how the rest is spread needs an accounting decision (tracker PC-06a)")
 
 	ErrJournalPostingFailed = errorString("general-ledger-svc rejected the accrual recognition journal")
 
@@ -1199,13 +1393,6 @@ var (
 	ErrInvalidPrepaymentAmount     = errorString("total_amount must be positive and period_count must be at least 1")
 	ErrPrepaymentPeriodOutOfRange  = errorString("fiscal_period is not within this prepayment schedule's period range")
 	ErrPrepaymentPeriodLocked      = errorString("cannot post a prepayment recognition into a LOCKED fiscal period")
-
-	// ErrModifyWouldDropRecognizedPeriods mirrors ACC-07's
-	// ErrAmendWouldDropRecognizedPeriods — the spec's own negative path
-	// ("Backdate schedule change over recognized periods" must be
-	// blocked): a schedule modification never invalidates already-posted
-	// recognition history.
-	ErrModifyWouldDropRecognizedPeriods = errorString("period_count cannot be reduced below the number of periods already recognized")
 
 	// ErrFinalBalanceTreatmentRequired is returned when a terminate request
 	// names no valid final_balance_treatment — the spec's own negative path

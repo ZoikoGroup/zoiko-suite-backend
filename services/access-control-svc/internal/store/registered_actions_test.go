@@ -245,6 +245,30 @@ var registeredActionMigrations = []struct {
 	{"000071_register_privacy_propagation_record", "privacy-consent-svc", map[string]string{
 		"PRIVACY_PROPAGATION_RECORD": "STANDARD",
 	}},
+	{"000072_register_treasury_fx_scenario_run", "treasury-svc", map[string]string{
+		"TREASURY_FX_SCENARIO_RUN": "STANDARD",
+	}},
+	{"000073_register_bank_account_sensitive_read", "treasury-svc", map[string]string{
+		"BANK_ACCOUNT_SENSITIVE_READ": "HIGH",
+	}},
+	{"000074_register_treasury_restricted_cash", "treasury-svc", map[string]string{
+		"TREASURY_RESTRICTED_CASH_READ": "HIGH",
+		"TREASURY_RESTRICTION_MANAGE":   "STANDARD",
+		"TREASURY_RESTRICTION_APPROVE":  "HIGH",
+	}},
+	{"000077_register_treasury_fee_policies", "treasury-svc", map[string]string{
+		"TREASURY_FEE_POLICY_MANAGE":  "STANDARD",
+		"TREASURY_FEE_POLICY_APPROVE": "HIGH",
+	}},
+	{"000076_register_treasury_transfer_types", "treasury-svc", map[string]string{
+		"TREASURY_TRANSFER_TYPE_MANAGE":  "STANDARD",
+		"TREASURY_TRANSFER_TYPE_APPROVE": "HIGH",
+	}},
+	{"000075_register_payment_attempt_actions", "payment-initiation-adapter-svc", map[string]string{
+		"PAYMENT_ATTEMPT_READ":     "STANDARD",
+		"PAYMENT_ATTEMPT_RESOLVE":  "HIGH",
+		"PAYMENT_CANCEL_PRESUBMIT": "STANDARD",
+	}},
 	{"000070_register_legal_hold_approve", "retention-registry-svc", map[string]string{
 		"LEGAL_HOLD_APPROVE": "STANDARD",
 	}},

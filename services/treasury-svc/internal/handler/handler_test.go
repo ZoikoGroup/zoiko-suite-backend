@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +30,6 @@ type mockStore struct {
 	createErr            error
 	getErr               error
 	listErr              error
-	updateErr            error
 	balErr               error
 	threshErr            error
 	transferErr          error
@@ -42,6 +42,85 @@ type mockStore struct {
 	fxExposures   map[string]*domain.FXExposureSnapshot
 
 	pop popStub // control-population stub state (control_population_test.go)
+
+	ret returnStub // TR-05e: transfer-return stub state (tr05e_transfer_return_test.go)
+
+	types typeRegisterStub // ZS-FIN-CTO-003 Q1: transfer type register (r3q1_transfer_types_test.go)
+	fees  feeRegisterStub  // ZS-FIN-CTO-003 Q5-Q7: fee policy register (r3q5_fees_test.go)
+
+	// TR-02: what the store decides about a transfer's liquidity, and the
+	// transfers it was asked about.
+	liquidityErr    error
+	liquidityChecks []string
+
+	sensitiveReads   []domain.SensitiveReadEvidence // TR-14
+	sensitiveReadErr error
+
+	subjectErr error // TR-15: what VerifyTransferSubject reports
+
+	stepActors []string // TR-16: the actor each saga step was recorded with
+
+	accountVersionsAsked []int64 // TR-18: the version each account command was given
+
+	// TR-09: the governed restrictions every entity/currency reads (zero
+	// and known unless a test sets them), the requests proposed and
+	// decided, and what the register answers.
+	restricted          domain.EntityRestrictions
+	restrictedErr       error
+	proposedRestriction []domain.ProposeRestrictionParams
+	decidedRestriction  []domain.DecideRestrictionParams
+	restrictionErr      error
+	restrictionReplayed bool
+}
+
+func (m *mockStore) entityRestrictions() domain.EntityRestrictions {
+	r := m.restricted
+	if r.RestrictedAmount == "" {
+		r.RestrictedAmount = "0"
+	}
+	return r
+}
+
+func (m *mockStore) ProposeRestriction(ctx context.Context, p domain.ProposeRestrictionParams) (*domain.RestrictionRequest, bool, error) {
+	m.proposedRestriction = append(m.proposedRestriction, p)
+	if m.restrictionErr != nil {
+		return nil, false, m.restrictionErr
+	}
+	return &domain.RestrictionRequest{RequestID: "rr-1", TenantID: p.TenantID, BankAccountID: p.BankAccountID, Action: p.Action,
+		TargetRequestID: p.TargetRequestID, RestrictionType: p.RestrictionType, CurrencyCode: p.CurrencyCode, Amount: p.Amount,
+		ExcludedByBank: p.ExcludedByBank, EffectiveFrom: p.EffectiveFrom, EffectiveTo: p.EffectiveTo, EvidenceRef: p.EvidenceRef,
+		Reason: p.Reason, Status: domain.RestrictionRequestPending, ProposedBy: p.ProposedBy}, m.restrictionReplayed, nil
+}
+
+func (m *mockStore) DecideRestriction(ctx context.Context, p domain.DecideRestrictionParams) (*domain.RestrictionRequest, error) {
+	m.decidedRestriction = append(m.decidedRestriction, p)
+	if m.restrictionErr != nil {
+		return nil, m.restrictionErr
+	}
+	status := domain.RestrictionRequestRejected
+	if p.Approve {
+		status = domain.RestrictionRequestApproved
+	}
+	return &domain.RestrictionRequest{RequestID: p.RequestID, BankAccountID: p.BankAccountID, Status: status, DecidedBy: p.DeciderID, DecisionReason: p.Reason}, nil
+}
+
+func (m *mockStore) GetAccountRestrictions(ctx context.Context, tenantID, bankAccountID string, at time.Time) (*domain.AccountRestrictions, error) {
+	if m.restrictionErr != nil {
+		return nil, m.restrictionErr
+	}
+	r := m.entityRestrictions()
+	status := domain.RestrictionStatusKnown
+	if len(r.UnknownAccounts) > 0 {
+		status = domain.RestrictionStatusUnknown
+	}
+	return &domain.AccountRestrictions{BankAccountID: bankAccountID, Status: status, RestrictedAmount: r.RestrictedAmount, Requests: []domain.RestrictionRequest{}}, nil
+}
+
+func (m *mockStore) GetEntityRestrictions(ctx context.Context, tenantID, legalEntityID, currencyCode string, at time.Time) (domain.EntityRestrictions, error) {
+	if m.restrictedErr != nil {
+		return domain.EntityRestrictions{}, m.restrictedErr
+	}
+	return m.entityRestrictions(), nil
 }
 
 func newMockStore() *mockStore {
@@ -71,19 +150,34 @@ func (m *mockStore) CreateBankAccount(ctx context.Context, acct *domain.BankAcco
 			}
 		}
 	}
+	acct.RowVersion = 1
 	m.bankAccounts[acct.BankAccountID] = acct
 	return true, nil
 }
 
 // ── BNK-01 ───────────────────────────────────────────────────────────────────
 
+func (m *mockStore) RecordBankAccountSensitiveRead(ctx context.Context, e domain.SensitiveReadEvidence) error {
+	if m.sensitiveReadErr != nil {
+		return m.sensitiveReadErr
+	}
+	m.sensitiveReads = append(m.sensitiveReads, e)
+	return nil
+}
+
 func (m *mockStore) VerifyBankAccountOwnership(ctx context.Context, p domain.VerifyOwnershipParams) (*domain.OwnershipEvidence, error) {
 	if m.bnk01Err != nil {
 		return nil, m.bnk01Err
 	}
-	if _, ok := m.bankAccounts[p.BankAccountID]; !ok {
+	acct, ok := m.bankAccounts[p.BankAccountID]
+	if !ok {
 		return nil, domain.ErrBankAccountNotFound
 	}
+	m.accountVersionsAsked = append(m.accountVersionsAsked, p.ExpectedVersion)
+	if v := mockVersion(acct); p.ExpectedVersion > 0 && v != p.ExpectedVersion {
+		return nil, &domain.StaleAccountVersionError{Current: v}
+	}
+	acct.RowVersion++
 	for i := range m.evidence[p.BankAccountID] {
 		superseded := "superseded"
 		m.evidence[p.BankAccountID][i].SupersededBy = &superseded
@@ -91,7 +185,7 @@ func (m *mockStore) VerifyBankAccountOwnership(ctx context.Context, p domain.Ver
 	e := domain.OwnershipEvidence{
 		EvidenceID: "ev-" + p.BankAccountID, BankAccountID: p.BankAccountID, TenantID: p.TenantID,
 		VerificationMethod: p.VerificationMethod, EvidenceRef: p.EvidenceRef, VerifiedByPrincipalID: p.VerifiedByPrincipalID,
-		VerifiedAt: time.Now().UTC(),
+		VerifiedAt: time.Now().UTC(), AccountRowVersion: acct.RowVersion,
 	}
 	m.evidence[p.BankAccountID] = append(m.evidence[p.BankAccountID], e)
 	return &e, nil
@@ -119,7 +213,19 @@ func (m *mockStore) IsOwnershipVerified(ctx context.Context, tenantID, bankAccou
 	return false, nil
 }
 
-func (m *mockStore) transition(bankAccountID string, allowed func(string) bool, apply func(*domain.BankAccount)) (*domain.BankAccount, error) {
+// mockVersion is an account's version as the database would hold it: a
+// fixture seeded without one is at 1, the column default (TR-18).
+func mockVersion(acct *domain.BankAccount) int64 {
+	if acct.RowVersion == 0 {
+		acct.RowVersion = 1
+	}
+	return acct.RowVersion
+}
+
+// transition checks the version, then the status, as the store does, and
+// bumps the version as migration 000025's trigger does.
+func (m *mockStore) transition(bankAccountID string, expected int64, allowed func(string) bool, apply func(*domain.BankAccount)) (*domain.BankAccount, error) {
+	m.accountVersionsAsked = append(m.accountVersionsAsked, expected)
 	if m.bnk01Err != nil {
 		return nil, m.bnk01Err
 	}
@@ -127,15 +233,19 @@ func (m *mockStore) transition(bankAccountID string, allowed func(string) bool, 
 	if !ok {
 		return nil, domain.ErrBankAccountNotFound
 	}
+	if v := mockVersion(acct); expected > 0 && v != expected {
+		return nil, &domain.StaleAccountVersionError{Current: v}
+	}
 	if !allowed(acct.AccountStatus) {
 		return nil, domain.ErrInvalidTransition
 	}
 	apply(acct)
+	acct.RowVersion++
 	return acct, nil
 }
 
 func (m *mockStore) AmendBankAccountMetadata(ctx context.Context, p domain.AmendBankAccountMetadataParams) (*domain.BankAccount, error) {
-	return m.transition(p.BankAccountID, domain.CanAmendMetadata, func(a *domain.BankAccount) {
+	return m.transition(p.BankAccountID, p.ExpectedVersion, domain.CanAmendMetadata, func(a *domain.BankAccount) {
 		// Same rule as the real store: an empty field keeps its value.
 		for dst, v := range map[*string]string{&a.AccountName: p.AccountName, &a.BranchRef: p.BranchRef, &a.Country: p.Country, &a.AccountType: p.AccountType} {
 			if v != "" {
@@ -146,25 +256,25 @@ func (m *mockStore) AmendBankAccountMetadata(ctx context.Context, p domain.Amend
 }
 
 func (m *mockStore) ChangeOperationalUse(ctx context.Context, p domain.ChangeOperationalUseParams) (*domain.BankAccount, error) {
-	return m.transition(p.BankAccountID, domain.CanChangeOperationalUse, func(a *domain.BankAccount) {
+	return m.transition(p.BankAccountID, p.ExpectedVersion, domain.CanChangeOperationalUse, func(a *domain.BankAccount) {
 		a.RequestedOperationalUse = p.RequestedOperationalUse
 	})
 }
 
 func (m *mockStore) SuspendBankAccount(ctx context.Context, p domain.SuspendAccountParams) (*domain.BankAccount, error) {
-	return m.transition(p.BankAccountID, domain.CanSuspendAccount, func(a *domain.BankAccount) { a.AccountStatus = domain.BankAccountSuspended })
+	return m.transition(p.BankAccountID, p.ExpectedVersion, domain.CanSuspendAccount, func(a *domain.BankAccount) { a.AccountStatus = domain.BankAccountSuspended })
 }
 
 func (m *mockStore) ReactivateBankAccount(ctx context.Context, p domain.ReactivateAccountParams) (*domain.BankAccount, error) {
-	return m.transition(p.BankAccountID, domain.CanReactivateAccount, func(a *domain.BankAccount) { a.AccountStatus = domain.BankAccountActive })
+	return m.transition(p.BankAccountID, p.ExpectedVersion, domain.CanReactivateAccount, func(a *domain.BankAccount) { a.AccountStatus = domain.BankAccountActive })
 }
 
 func (m *mockStore) CloseBankAccount(ctx context.Context, p domain.CloseAccountParams) (*domain.BankAccount, error) {
-	return m.transition(p.BankAccountID, domain.CanCloseAccount, func(a *domain.BankAccount) { a.AccountStatus = domain.BankAccountClosed })
+	return m.transition(p.BankAccountID, p.ExpectedVersion, domain.CanCloseAccount, func(a *domain.BankAccount) { a.AccountStatus = domain.BankAccountClosed })
 }
 
 func (m *mockStore) RotateAccountIdentifierToken(ctx context.Context, p domain.RotateAccountTokenParams) (*domain.BankAccount, error) {
-	return m.transition(p.BankAccountID, domain.CanRotateAccountToken, func(a *domain.BankAccount) {
+	return m.transition(p.BankAccountID, p.ExpectedVersion, domain.CanRotateAccountToken, func(a *domain.BankAccount) {
 		a.MaskedAccountNumber = p.NewMaskedAccountNumber
 		if p.NewBankIdentifier != "" {
 			a.BankIdentifier = p.NewBankIdentifier
@@ -177,7 +287,11 @@ func (m *mockStore) GetBankAccount(ctx context.Context, bankAccountID string) (*
 	if m.getErr != nil {
 		return nil, m.getErr
 	}
-	return m.bankAccounts[bankAccountID], nil
+	acct := m.bankAccounts[bankAccountID]
+	if acct != nil {
+		mockVersion(acct)
+	}
+	return acct, nil
 }
 
 func (m *mockStore) GetBankAccountAsOf(ctx context.Context, tenantID, bankAccountID string, asOf time.Time) (*domain.AccountHistoryEntry, error) {
@@ -208,17 +322,6 @@ func (m *mockStore) ListBankAccounts(ctx context.Context, legalEntityID string) 
 		}
 	}
 	return out, nil
-}
-
-func (m *mockStore) UpdateBankAccountStatus(ctx context.Context, bankAccountID, status string) error {
-	if m.updateErr != nil {
-		return m.updateErr
-	}
-	if acct, ok := m.bankAccounts[bankAccountID]; ok {
-		acct.AccountStatus = status
-		return nil
-	}
-	return domain.ErrBankAccountNotFound
 }
 
 func (m *mockStore) CreateCashBalance(ctx context.Context, bal *domain.CashBalance) error {
@@ -289,6 +392,7 @@ func (m *mockStore) CreateTreasuryTransfer(ctx context.Context, p domain.CreateT
 		TransferID: id, TenantID: p.TenantID, SourceBankAccountID: p.SourceBankAccountID, TargetBankAccountID: p.TargetBankAccountID,
 		Amount: p.Amount, CurrencyCode: p.CurrencyCode, CorrelationID: p.CorrelationID, IsCrossEntity: p.IsCrossEntity,
 		Status: initialStatus, MakerPrincipalID: p.MakerPrincipalID,
+		ValueDate: p.ValueDate, Purpose: p.Purpose, TransferType: p.TransferType, ChargeBearer: p.ChargeBearer,
 	}
 	m.transfers[id] = t
 	if p.CorrelationID != "" {
@@ -316,6 +420,9 @@ func (m *mockStore) ApproveTreasuryTransfer(ctx context.Context, p domain.Approv
 	if !domain.CanApproveTransfer(t.Status) {
 		return nil, domain.ErrInvalidTransferTransition
 	}
+	if domain.ValueDatePassed(t.ValueDate, time.Now()) { // as the store does (TR-15)
+		return nil, domain.ErrValueDatePassed
+	}
 	t.Status = domain.TransferApproved
 	t.CheckerPrincipalID = p.CheckerPrincipalID
 	return t, nil
@@ -331,6 +438,9 @@ func (m *mockStore) AuthorizeTreasuryTransfer(ctx context.Context, p domain.Auth
 	}
 	if !domain.CanAuthorizeTransfer(t.Status, t.IsCrossEntity) {
 		return nil, domain.ErrInvalidTransferTransition
+	}
+	if t.CheckerPrincipalID == p.AuthorizerPrincipalID { // as the store does (T14)
+		return nil, domain.ErrTransferAuthorizerIsApprover
 	}
 	t.Status = domain.TransferAuthorized
 	t.AuthorizerPrincipalID = p.AuthorizerPrincipalID
@@ -372,42 +482,59 @@ func (m *mockStore) RejectTreasuryTransfer(ctx context.Context, p domain.RejectT
 	return t, nil
 }
 
-func (m *mockStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID string) (*domain.TreasuryTransfer, error) {
+func (m *mockStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
 	t, ok := m.transfers[transferID]
 	if !ok {
 		return nil, domain.ErrTransferNotFound
 	}
+	m.stepActors = append(m.stepActors, "submitted:"+actorPrincipalID)
 	t.Status = domain.TransferSubmitted
 	t.PaymentAttemptID = paymentAttemptID
 	return t, nil
 }
 
-func (m *mockStore) MarkTransferLedgerPosted(ctx context.Context, tenantID, transferID, sourceJournalID string) (*domain.TreasuryTransfer, error) {
+func (m *mockStore) MarkTransferLedgerPosted(ctx context.Context, tenantID, transferID, sourceJournalID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
 	t, ok := m.transfers[transferID]
 	if !ok {
 		return nil, domain.ErrTransferNotFound
 	}
+	if domain.AwaitingSettlement(t) { // T8 containment, as the store
+		return nil, domain.ErrTransferAwaitingSettlement
+	}
+	m.stepActors = append(m.stepActors, "ledger-posted:"+actorPrincipalID)
 	t.Status = domain.TransferLedgerPosted
+	if t.SourceJournalID != sourceJournalID {
+		t.AccountingBasis = domain.AccountingBasisSettlement
+	}
 	t.SourceJournalID = sourceJournalID
 	return t, nil
 }
 
-func (m *mockStore) MarkTransferIntercompanyPaired(ctx context.Context, tenantID, transferID, intercompanyEntryID string) (*domain.TreasuryTransfer, error) {
+func (m *mockStore) MarkTransferIntercompanyPaired(ctx context.Context, tenantID, transferID, intercompanyEntryID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
 	t, ok := m.transfers[transferID]
 	if !ok {
 		return nil, domain.ErrTransferNotFound
 	}
+	if domain.AwaitingSettlement(t) {
+		return nil, domain.ErrTransferAwaitingSettlement
+	}
+	m.stepActors = append(m.stepActors, "intercompany-paired:"+actorPrincipalID)
 	t.Status = domain.TransferIntercompanyPaired
 	t.IntercompanyEntryID = intercompanyEntryID
 	return t, nil
 }
 
-func (m *mockStore) MarkTransferCompleted(ctx context.Context, tenantID, transferID string) (*domain.TreasuryTransfer, error) {
+// CompleteSettledTransfer mirrors the store (TR-05): COMPLETED only when
+// settlement evidence is on file and the transfer's own steps are done.
+func (m *mockStore) CompleteSettledTransfer(ctx context.Context, tenantID, transferID string) (*domain.TreasuryTransfer, error) {
 	t, ok := m.transfers[transferID]
 	if !ok {
 		return nil, domain.ErrTransferNotFound
 	}
-	t.Status = domain.TransferCompleted
+	ready := (t.Status == domain.TransferSubmitted && !t.IsCrossEntity) || t.Status == domain.TransferIntercompanyPaired
+	if t.SettledAt != nil && ready {
+		t.Status = domain.TransferCompleted
+	}
 	return t, nil
 }
 
@@ -427,6 +554,7 @@ func (m *mockStore) AmendTreasuryTransfer(ctx context.Context, p domain.AmendTre
 	t.Amount = p.Amount
 	t.CurrencyCode = p.CurrencyCode
 	t.IsCrossEntity = p.IsCrossEntity
+	t.ValueDate, t.Purpose, t.TransferType, t.ChargeBearer = p.ValueDate, p.Purpose, p.TransferType, p.ChargeBearer
 	return t, nil
 }
 
@@ -474,6 +602,15 @@ func (m *mockStore) MarkTransferReturned(ctx context.Context, p domain.MarkTrans
 	return t, nil
 }
 
+func (m *mockStore) VerifyTransferSubject(t *domain.TreasuryTransfer) error {
+	return m.subjectErr
+}
+
+func (m *mockStore) CheckTransferLiquidity(ctx context.Context, tenantID, transferID string) error {
+	m.liquidityChecks = append(m.liquidityChecks, transferID)
+	return m.liquidityErr
+}
+
 func (m *mockStore) ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveTreasuryTransferParams) (*domain.TreasuryTransfer, error) {
 	t, ok := m.transfers[p.TransferID]
 	if !ok {
@@ -487,8 +624,7 @@ func (m *mockStore) ResolveTreasuryTransfer(ctx context.Context, p domain.Resolv
 		t.Status = domain.TransferPendingApproval
 		t.CheckerPrincipalID = ""
 		t.PaymentAttemptID = ""
-		t.SourceJournalID = ""
-		t.IntercompanyEntryID = ""
+		t.SettledAt = nil // the journal and intercompany entry are kept (T8)
 	case domain.ResolutionCancel:
 		t.Status = domain.TransferCancelled
 	default:
@@ -529,14 +665,30 @@ func (m *mockStore) CreateCashPositionSnapshot(ctx context.Context, p domain.Cal
 		m.cashPositions = map[string]*domain.CashPositionSnapshot{}
 	}
 	mockCashPositionSeq++
+	// As the store does (TR-09): the restricted amount is the governed one
+	// and available cash is recomputed from it.
+	restricted := m.entityRestrictions()
+	available, err := domain.NetDecimals(calc.BankBalance.OrZero(), restricted.RestrictedAmount, calc.PendingAPCommitments.OrZero(), calc.PayrollObligations.OrZero(), calc.TaxLiabilities.OrZero())
+	if err != nil {
+		return nil, err
+	}
 	snap := &domain.CashPositionSnapshot{
 		SnapshotID: fmt.Sprintf("snap-%s-%s-%d", p.LegalEntityID, p.ReportingCurrency, mockCashPositionSeq),
 		TenantID:   p.TenantID, LegalEntityID: p.LegalEntityID, ReportingCurrency: p.ReportingCurrency,
-		AsOfTimestamp: calc.AsOfTimestamp, BankBalance: calc.BankBalance, RestrictedAmount: p.RestrictedAmount,
+		AsOfTimestamp: calc.AsOfTimestamp, BankBalance: calc.BankBalance, RestrictedAmount: restricted.RestrictedAmount,
 		PendingAPCommitments: calc.PendingAPCommitments, PayrollObligations: calc.PayrollObligations, TaxLiabilities: calc.TaxLiabilities,
-		AvailableCash: calc.AvailableCash, FXRateVersion: calc.FXRateVersion, AccountBreakdown: calc.AccountBreakdown,
+		AvailableCash: available, FXRateVersion: calc.FXRateVersion, AccountBreakdown: calc.AccountBreakdown,
+		RestrictionsUnknown: len(restricted.UnknownAccounts) > 0, DeclaredRestrictedAmount: p.DeclaredRestrictedAmount,
 		Status: domain.CashPositionCalculated, EffectiveStatus: domain.CashPositionCalculated, HasStaleComponent: calc.HasStaleComponent,
 		CalculatedByPrincipalID: p.ActorPrincipalID, CorrelationID: p.CorrelationID, CreatedAt: time.Now().UTC(),
+		TranslationExclusions: []domain.TranslationExclusion{},
+	}
+	if t := calc.Translation; t != nil { // as the store records it (TR-08)
+		if len(t.Rates) > 0 || t.Partial() {
+			snap.TranslationPolicyVersion = t.PolicyVersion
+		}
+		snap.NativeBankTotals, snap.TranslationExclusions = t.NativeBankTotals, t.Exclusions
+		snap.TranslationPartial, snap.TranslationRoundingResidual = t.Partial(), t.RoundingResidual
 	}
 	m.cashPositions[snap.SnapshotID] = snap
 	return snap, nil
@@ -573,17 +725,45 @@ func (m *mockStore) GetCashPositionSnapshot(ctx context.Context, tenantID, snaps
 	return snap, nil
 }
 
+// RecalculateCashPosition mirrors the store's single transaction (TR-19):
+// carry the latest snapshot's restricted amount, supersede it, publish
+// unless stale.
+func (m *mockStore) RecalculateCashPosition(ctx context.Context, p domain.CalculateCashPositionParams, calc domain.CashPositionCalculation) (*domain.CashPositionSnapshot, error) {
+	prior, _ := m.GetLatestCashPosition(ctx, p.TenantID, p.LegalEntityID, p.ReportingCurrency)
+	snap, err := m.CreateCashPositionSnapshot(ctx, p, calc)
+	if err != nil {
+		return nil, err
+	}
+	if prior != nil && domain.CanSupersedeCashPosition(prior.Status) {
+		prior.Status = domain.CashPositionSuperseded
+		prior.SupersededBy = &snap.SnapshotID
+	}
+	if snap.HasStaleComponent || snap.RestrictionsUnknown {
+		return snap, nil
+	}
+	return m.PublishCashPositionSnapshot(ctx, domain.PublishCashPositionParams{TenantID: p.TenantID, SnapshotID: snap.SnapshotID, ActorPrincipalID: p.ActorPrincipalID})
+}
+
 func (m *mockStore) GetLatestCashPosition(ctx context.Context, tenantID, legalEntityID, reportingCurrency string) (*domain.CashPositionSnapshot, error) {
 	var latest *domain.CashPositionSnapshot
 	for _, snap := range m.cashPositions {
 		if snap.LegalEntityID != legalEntityID || snap.ReportingCurrency != reportingCurrency {
 			continue
 		}
-		if latest == nil || snap.CreatedAt.After(latest.CreatedAt) {
+		if latest == nil || mockNewerCurrent(snap.Status == domain.CashPositionSuperseded, snap.CreatedAt, latest.Status == domain.CashPositionSuperseded, latest.CreatedAt) {
 			latest = snap
 		}
 	}
 	return latest, nil
+}
+
+// mockNewerCurrent orders "latest" as the store does (TR-19): a snapshot
+// not superseded before a superseded one, then the newer.
+func mockNewerCurrent(aSuperseded bool, aCreated time.Time, bSuperseded bool, bCreated time.Time) bool {
+	if aSuperseded != bSuperseded {
+		return !aSuperseded
+	}
+	return aCreated.After(bCreated)
 }
 
 func (m *mockStore) GetCashPositionAsOf(ctx context.Context, tenantID, legalEntityID, reportingCurrency string, asOf time.Time) (*domain.CashPositionSnapshot, error) {
@@ -627,6 +807,12 @@ func (m *mockStore) PublishCashPositionSnapshot(ctx context.Context, p domain.Pu
 	if snap.HasStaleComponent {
 		return nil, domain.ErrCashPositionStaleCannotPublish
 	}
+	if snap.RestrictionsUnknown {
+		return nil, domain.ErrCashPositionRestrictionsUnknown
+	}
+	if snap.TranslationPartial {
+		return nil, domain.ErrCashPositionTranslationPartial
+	}
 	snap.Status = domain.CashPositionPublished
 	snap.PublishedByPrincipalID = p.ActorPrincipalID
 	now := time.Now().UTC()
@@ -664,6 +850,7 @@ func (m *mockStore) CreateFXExposureSnapshot(ctx context.Context, p domain.Calcu
 		NettingScope: p.NettingScope, Buckets: calc.Buckets, GrossExposureAmount: calc.GrossExposureAmount, NetExposureAmount: calc.NetExposureAmount,
 		Status: domain.FXExposureCalculated, EffectiveStatus: domain.FXExposureCalculated, HasStaleComponent: calc.HasStaleComponent,
 		CalculatedByPrincipalID: p.ActorPrincipalID, CorrelationID: p.CorrelationID, CreatedAt: time.Now().UTC(),
+		SourcePopulationHash: calc.SourcePopulationHash, SourcePopulationCount: calc.SourcePopulationCount, BankBalances: calc.BankBalances,
 	}
 	m.fxExposures[snap.SnapshotID] = snap
 	return snap, nil
@@ -706,7 +893,7 @@ func (m *mockStore) GetLatestFXExposure(ctx context.Context, tenantID, legalEnti
 		if snap.LegalEntityID != legalEntityID || snap.ExposureCurrency != exposureCurrency || snap.FunctionalCurrency != functionalCurrency {
 			continue
 		}
-		if latest == nil || snap.CreatedAt.After(latest.CreatedAt) {
+		if latest == nil || mockNewerCurrent(snap.Status == domain.FXExposureSuperseded, snap.CreatedAt, latest.Status == domain.FXExposureSuperseded, latest.CreatedAt) {
 			latest = snap
 		}
 	}
@@ -918,6 +1105,24 @@ type mockAuthz struct {
 	// entities records the legalEntityID of every CheckAllowed call, in
 	// order, so a test can assert which legal entities a route checked.
 	entities []string
+	// stepUp answers STEP_UP to a sensitive read; sensitive records the
+	// last sensitive-read check (TR-14).
+	stepUp    bool
+	sensitive *domain.SensitiveReadCheck
+}
+
+func (m *mockAuthz) DecideSensitiveRead(ctx context.Context, chk domain.SensitiveReadCheck) (*domain.SensitiveReadDecision, error) {
+	m.lastAction = chk.ActionType
+	m.sensitive = &chk
+	switch {
+	case m.err != nil:
+		return nil, m.err
+	case m.stepUp:
+		return &domain.SensitiveReadDecision{Outcome: domain.SensitiveReadStepUp, AccessDecisionID: "dec-step-up", ReasonCodes: []string{"STEP_UP_REQUIRED"}}, nil
+	case !m.allowed:
+		return &domain.SensitiveReadDecision{Outcome: "DENIED", AccessDecisionID: "dec-denied"}, nil
+	}
+	return &domain.SensitiveReadDecision{Outcome: domain.SensitiveReadGranted, AccessDecisionID: "dec-granted"}, nil
 }
 
 func (m *mockAuthz) CheckAllowed(ctx context.Context, principalID, legalEntityID, actionType string) error {
@@ -979,6 +1184,8 @@ type mockClients struct {
 	obErr         error
 	arErr         error
 	fcErr         error
+
+	forecastAsked []string // entity|currency of each GetLiquidityForecastData call
 }
 
 func (m *mockClients) GetPendingAPCommitments(ctx context.Context, tenantID, legalEntityID, currencyCode string) (domain.Decimal, error) {
@@ -1016,6 +1223,7 @@ func (m *mockClients) GetForecastedInflows(ctx context.Context, tenantID, legalE
 }
 
 func (m *mockClients) GetLiquidityForecastData(ctx context.Context, tenantID, legalEntityID, currencyCode string) ([]domain.ExpectedCashFlow, []domain.ExpectedCashFlow, error) {
+	m.forecastAsked = append(m.forecastAsked, legalEntityID+"|"+currencyCode)
 	if m.fcErr != nil {
 		return nil, nil, m.fcErr
 	}
@@ -1027,12 +1235,22 @@ func (m *mockClients) GetLiquidityForecastData(ctx context.Context, tenantID, le
 // HTTP-layer behavior (threshold checks, idempotency, validation).
 type mockTransferClients struct{}
 
-func (m *mockTransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, transferID, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string) (string, error) {
+func (m *mockTransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, transferID, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string, executionDate time.Time) (string, error) {
 	return "attempt-stub", nil
 }
 
-func (m *mockTransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, fiscalPeriod, transferID string, amount domain.Decimal) (string, error) {
+func (m *mockTransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string) (string, error) {
 	return "journal-stub", nil
+}
+
+// ResolvePostingPeriod stubs accounting-period-svc with a calendar-month
+// calendar whose periods are all open (TR-16b's own tests vary it).
+func (m *mockTransferClients) ResolvePostingPeriod(ctx context.Context, tenantID, legalEntityID string, date time.Time) (domain.PostingPeriod, error) {
+	return domain.PostingPeriod{Key: date.UTC().Format("2006-01"), Date: date.UTC().Format("2006-01-02"), State: "OPEN", PostingAllowed: true}, nil
+}
+
+func (m *mockTransferClients) FindTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, transferID string) (string, bool, error) {
+	return "", false, nil
 }
 
 func (m *mockTransferClients) PairTreasuryTransferIntercompany(ctx context.Context, tenantID, principalID, correlationID, sourceLegalEntityID, targetLegalEntityID, sourceJournalID string, amount domain.Decimal, currencyCode string) (string, error) {
@@ -1057,7 +1275,7 @@ func TestHandler_RegisterBankAccount(t *testing.T) {
 	c := &mockClients{}
 	log := zap.NewNop()
 
-	h := handler.New(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
+	h := newTestHandler(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -1088,6 +1306,11 @@ func TestHandler_RegisterBankAccount(t *testing.T) {
 	if acct.AccountName != "Operating Checking" {
 		t.Errorf("expected account name Operating Checking, got %s", acct.AccountName)
 	}
+	// TR-11: "Draft → PendingVerification → Active". A new account is not
+	// ACTIVE until another principal verifies its ownership.
+	if acct.AccountStatus != domain.BankAccountPendingVerification {
+		t.Errorf("expected a new account to be PENDING_VERIFICATION, got %s", acct.AccountStatus)
+	}
 	// Publisher assertion removed — event now enqueued in store layer.
 	// See store integration tests for verification.
 }
@@ -1099,7 +1322,7 @@ func TestHandler_BankAccountLifecycle_PublishesEveryEvent(t *testing.T) {
 	s := newMockStore()
 	az := &mockAuthz{allowed: true}
 	c := &mockClients{}
-	h := handler.New(s, az, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, az, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -1109,12 +1332,18 @@ func TestHandler_BankAccountLifecycle_PublishesEveryEvent(t *testing.T) {
 		AccountStatus: domain.BankAccountActive, CreatedByPrincipalID: "usr-creator",
 	}
 
+	// Each command names the version the previous one returned (TR-18).
+	etag := `"v1"`
 	do := func(method, path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, bytes.NewReader([]byte(body)))
 		req.Header.Set("X-Tenant-Id", "tenant-abc")
 		req.Header.Set("X-Principal-Id", "usr-verifier")
+		req.Header.Set("If-Match", etag)
 		rr := httptest.NewRecorder()
 		r.ServeHTTP(rr, req.WithContext(svcmiddleware.WithTenant(req.Context(), "tenant-abc")))
+		if next := rr.Header().Get("ETag"); next != "" {
+			etag = next
+		}
 		return rr
 	}
 
@@ -1153,7 +1382,7 @@ func TestHandler_VerifyBankAccountOwnership_CreatorCannotSelfVerify(t *testing.T
 		BankAccountID: acctID, LegalEntityID: "ent-123", CurrencyCode: "USD",
 		AccountStatus: domain.BankAccountPendingVerification, CreatedByPrincipalID: "usr-creator",
 	}
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -1161,6 +1390,7 @@ func TestHandler_VerifyBankAccountOwnership_CreatorCannotSelfVerify(t *testing.T
 	req := httptest.NewRequest(http.MethodPost, "/v1/treasury/accounts/"+acctID+"/verify-ownership", bytes.NewReader(body))
 	req.Header.Set("X-Tenant-Id", "tenant-abc")
 	req.Header.Set("X-Principal-Id", "usr-creator")
+	req.Header.Set("If-Match", `"v1"`)
 	rr := httptest.NewRecorder()
 	r.ServeHTTP(rr, req.WithContext(svcmiddleware.WithTenant(req.Context(), "tenant-abc")))
 
@@ -1178,7 +1408,7 @@ func TestHandler_VerifyBankAccountOwnership_DifferentPrincipal_Succeeds(t *testi
 		BankAccountID: acctID, LegalEntityID: "ent-123", CurrencyCode: "USD",
 		AccountStatus: domain.BankAccountPendingVerification, CreatedByPrincipalID: "usr-creator",
 	}
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -1186,6 +1416,7 @@ func TestHandler_VerifyBankAccountOwnership_DifferentPrincipal_Succeeds(t *testi
 	req := httptest.NewRequest(http.MethodPost, "/v1/treasury/accounts/"+acctID+"/verify-ownership", bytes.NewReader(body))
 	req.Header.Set("X-Tenant-Id", "tenant-abc")
 	req.Header.Set("X-Principal-Id", "usr-verifier")
+	req.Header.Set("If-Match", `"v1"`)
 	rr := httptest.NewRecorder()
 	r.ServeHTTP(rr, req.WithContext(svcmiddleware.WithTenant(req.Context(), "tenant-abc")))
 
@@ -1217,7 +1448,7 @@ func TestHandler_GetEffectiveCash(t *testing.T) {
 		AvailableBalance: "1000",
 	}
 
-	h := handler.New(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
+	h := newTestHandler(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -1263,7 +1494,7 @@ func TestHandler_GetEffectiveCash_FreshBankBalance_NotFlaggedStale(t *testing.T)
 	s.bankAccounts[acctID] = &domain.BankAccount{BankAccountID: acctID, LegalEntityID: "ent-123", CurrencyCode: "USD", AccountStatus: "ACTIVE"}
 	s.cashBalances[acctID] = &domain.CashBalance{BankAccountID: acctID, AvailableBalance: "1000", AsOfTimestamp: time.Now().UTC()}
 
-	h := handler.New(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
+	h := newTestHandler(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -1289,7 +1520,7 @@ func TestHandler_GetEffectiveCash_FreshBankBalance_NotFlaggedStale(t *testing.T)
 // ── Wave 14: BNK-08 CashPositionSnapshot ─────────────────────────────────────
 
 func newCashPositionRouter(s *mockStore, c *mockClients) chi.Router {
-	h := handler.New(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	return r
@@ -1299,10 +1530,12 @@ func TestHandler_CalculateCashPosition_PersistsSnapshot(t *testing.T) {
 	s := newMockStore()
 	s.bankAccounts["acct-1"] = &domain.BankAccount{BankAccountID: "acct-1", LegalEntityID: "ent-123", CurrencyCode: "USD", AccountStatus: "ACTIVE"}
 	s.cashBalances["acct-1"] = &domain.CashBalance{BankAccountID: "acct-1", AvailableBalance: "10000", AsOfTimestamp: time.Now().UTC()}
+	s.restricted = domain.EntityRestrictions{RestrictedAmount: "1000"} // the governed records (TR-09)
 	c := &mockClients{apCommitments: "2000", payroll: "500", tax: "300"}
 	r := newCashPositionRouter(s, c)
 
-	body := []byte(`{"legal_entity_id":"ent-123","reporting_currency":"USD","restricted_amount":1000,"correlation_id":"corr-1"}`)
+	// The caller's restricted_amount is recorded as declared, never deducted.
+	body := []byte(`{"legal_entity_id":"ent-123","reporting_currency":"USD","restricted_amount":0,"correlation_id":"corr-1"}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/treasury/cash-position/calculate", bytes.NewReader(body))
 	req.Header.Set("X-Tenant-Id", "tenant-abc")
 	req.Header.Set("X-Principal-Id", "usr-999")
@@ -1323,6 +1556,9 @@ func TestHandler_CalculateCashPosition_PersistsSnapshot(t *testing.T) {
 	if snap.AvailableCash != domain.Decimal("6200") {
 		t.Fatalf("expected available_cash=6200, got %v", snap.AvailableCash)
 	}
+	if snap.RestrictedAmount != "1000" || snap.DeclaredRestrictedAmount != "0" || snap.RestrictionsUnknown {
+		t.Fatalf("restricted %s declared %s unknown %v; want 1000, 0, false", snap.RestrictedAmount, snap.DeclaredRestrictedAmount, snap.RestrictionsUnknown)
+	}
 	if len(snap.AccountBreakdown) != 1 {
 		t.Fatalf("expected 1 account in the breakdown, got %d", len(snap.AccountBreakdown))
 	}
@@ -1336,7 +1572,7 @@ func TestHandler_CalculateCashPosition_PublishesCalculatedAndStaleEvents(t *test
 	s := newMockStore()
 	s.bankAccounts["acct-1"] = &domain.BankAccount{BankAccountID: "acct-1", LegalEntityID: "ent-123", CurrencyCode: "USD", AccountStatus: "ACTIVE"}
 	s.cashBalances["acct-1"] = &domain.CashBalance{BankAccountID: "acct-1", AvailableBalance: "500", AsOfTimestamp: time.Now().UTC()}
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -1404,7 +1640,7 @@ func TestHandler_PublishCashPositionSnapshot_Succeeds(t *testing.T) {
 	s := newMockStore()
 	s.bankAccounts["acct-1"] = &domain.BankAccount{BankAccountID: "acct-1", LegalEntityID: "ent-123", CurrencyCode: "USD", AccountStatus: "ACTIVE"}
 	s.cashBalances["acct-1"] = &domain.CashBalance{BankAccountID: "acct-1", AvailableBalance: "500", AsOfTimestamp: time.Now().UTC()}
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -1554,16 +1790,22 @@ func TestHandler_CreateTreasuryTransfer_SuccessAndThreshold(t *testing.T) {
 		MinimumRequiredBalance: "200",
 	}
 
-	h := handler.New(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
+	h := newTestHandler(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
-	// 1. Attempt transfer of 400 USD — leaves 100 which is below threshold of 200
+	// 1. Attempt transfer of 400 USD — leaves 100 which is below threshold of 200.
+	// TR-02: the store decides this, in the transaction that creates the
+	// transfer (proven against Postgres in store/tr02_liquidity_test.go);
+	// here the handler must turn its refusal into a 412 and create nothing.
+	s.transferErr = fmt.Errorf("%w: 100.00 would remain, the minimum is 200.00", domain.ErrMinimumBalanceBreach)
 	body1 := []byte(`{
 		"source_bank_account_id": "src-1",
 		"target_bank_account_id": "tgt-2",
 		"amount": 400.0,
 		"currency_code": "USD",
+		"value_date": "2099-12-31",
+		"purpose": "test transfer",
 		"correlation_id": "corr-transfer-1"
 	}`)
 	req1 := httptest.NewRequest(http.MethodPost, "/v1/treasury/transfers", bytes.NewReader(body1))
@@ -1573,9 +1815,13 @@ func TestHandler_CreateTreasuryTransfer_SuccessAndThreshold(t *testing.T) {
 	rr1 := httptest.NewRecorder()
 	r.ServeHTTP(rr1, req1.WithContext(svcmiddleware.WithTenant(req1.Context(), "tenant-abc")))
 
-	if rr1.Code != http.StatusPreconditionFailed {
-		t.Fatalf("expected status 412 Precondition Failed, got %d. Body: %s", rr1.Code, rr1.Body.String())
+	if rr1.Code != http.StatusPreconditionFailed || !strings.Contains(rr1.Body.String(), `"minimum_balance_breach"`) {
+		t.Fatalf("expected status 412 minimum_balance_breach, got %d. Body: %s", rr1.Code, rr1.Body.String())
 	}
+	if len(s.transfers) != 0 {
+		t.Fatalf("a refused transfer was created: %v", s.transfers)
+	}
+	s.transferErr = nil
 
 	// 2. Attempt transfer of 100 USD — leaves 400 which is safe
 	body2 := []byte(`{
@@ -1583,6 +1829,8 @@ func TestHandler_CreateTreasuryTransfer_SuccessAndThreshold(t *testing.T) {
 		"target_bank_account_id": "tgt-2",
 		"amount": 100.0,
 		"currency_code": "USD",
+		"value_date": "2099-12-31",
+		"purpose": "test transfer",
 		"correlation_id": "corr-transfer-2"
 	}`)
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/treasury/transfers", bytes.NewReader(body2))
@@ -1614,7 +1862,7 @@ func TestHandler_CreateTreasuryTransfer_MissingCorrelationID_Rejected(t *testing
 	s.bankAccounts["tgt-2"] = &domain.BankAccount{BankAccountID: "tgt-2", LegalEntityID: "ent-123", CurrencyCode: "USD", AccountStatus: "ACTIVE"}
 	s.cashBalances["src-1"] = &domain.CashBalance{BankAccountID: "src-1", AvailableBalance: "500"}
 
-	h := handler.New(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
+	h := newTestHandler(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -1622,7 +1870,9 @@ func TestHandler_CreateTreasuryTransfer_MissingCorrelationID_Rejected(t *testing
 		"source_bank_account_id": "src-1",
 		"target_bank_account_id": "tgt-2",
 		"amount": 100.0,
-		"currency_code": "USD"
+		"currency_code": "USD",
+		"value_date": "2099-12-31",
+		"purpose": "test transfer"
 	}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/treasury/transfers", bytes.NewReader(body))
 	req.Header.Set("X-Tenant-Id", "tenant-abc")
@@ -1647,7 +1897,7 @@ func TestHandler_CreateTreasuryTransfer_RetriedCorrelationID_DoesNotCreateASecon
 	s.cashBalances["src-1"] = &domain.CashBalance{BankAccountID: "src-1", AvailableBalance: "500"}
 	s.cashBalances["tgt-2"] = &domain.CashBalance{BankAccountID: "tgt-2", AvailableBalance: "100"}
 
-	h := handler.New(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
+	h := newTestHandler(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -1656,6 +1906,8 @@ func TestHandler_CreateTreasuryTransfer_RetriedCorrelationID_DoesNotCreateASecon
 		"target_bank_account_id": "tgt-2",
 		"amount": 100.0,
 		"currency_code": "USD",
+		"value_date": "2099-12-31",
+		"purpose": "test transfer",
 		"correlation_id": "corr-retry-1"
 	}`)
 
@@ -1733,7 +1985,7 @@ func withAccounts(s *mockStore, t *domain.TreasuryTransfer) *domain.TreasuryTran
 }
 
 func newWave12Router(s *mockStore) chi.Router {
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 	return r
@@ -1748,14 +2000,14 @@ func TestHandler_AmendTreasuryTransfer_DraftOnly_OnlyMaker(t *testing.T) {
 
 	// A non-maker cannot amend.
 	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/amend",
-		domain.InitiateTransferRequest{SourceBankAccountID: "src", TargetBankAccountID: "tgt", Amount: "50", CurrencyCode: "USD"}, "not-the-maker")
+		domain.InitiateTransferRequest{SourceBankAccountID: "src", TargetBankAccountID: "tgt", Amount: "50", CurrencyCode: "USD", ValueDate: "2099-12-31", Purpose: "test transfer"}, "not-the-maker")
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 amending as a non-maker, got %d: %s", rr.Code, rr.Body.String())
 	}
 
 	// The maker can amend while DRAFT.
 	rr = doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/amend",
-		domain.InitiateTransferRequest{SourceBankAccountID: "src", TargetBankAccountID: "tgt", Amount: "50", CurrencyCode: "USD"}, "maker-1")
+		domain.InitiateTransferRequest{SourceBankAccountID: "src", TargetBankAccountID: "tgt", Amount: "50", CurrencyCode: "USD", ValueDate: "2099-12-31", Purpose: "test transfer"}, "maker-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 amending as the maker, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -1957,11 +2209,13 @@ func TestHandler_GetTreasuryTransferFingerprint_IsStableAndReDerivable(t *testin
 // independently re-derive for the same APPROVED transfer state.
 type capturingTransferClients struct {
 	mockTransferClients
-	lastFingerprint string
+	lastFingerprint   string
+	lastExecutionDate time.Time // TR-15
 }
 
-func (c *capturingTransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, transferID, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string) (string, error) {
+func (c *capturingTransferClients) SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, transferID, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string, executionDate time.Time) (string, error) {
 	c.lastFingerprint = fingerprint
+	c.lastExecutionDate = executionDate
 	return "attempt-stub", nil
 }
 
@@ -1991,11 +2245,11 @@ func TestHandler_ExecuteTreasuryTransfer_SendsMatchingFingerprint(t *testing.T) 
 		MakerPrincipalID: "maker-1", CheckerPrincipalID: "checker-1",
 	})
 	tc := &capturingTransferClients{}
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -2021,7 +2275,7 @@ func TestHandler_ExecuteTreasuryTransfer_CrossEntityApproved_RequiresAuthorizati
 	})
 	r := newWave12Router(s)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("expected 409 executing a cross-entity APPROVED transfer without authorization, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -2043,7 +2297,7 @@ func TestHandler_AuthorizeTreasuryTransfer_ThenExecute_Succeeds(t *testing.T) {
 		MakerPrincipalID: "maker-1", CheckerPrincipalID: "checker-1",
 	})
 	tc := &capturingTransferClients{}
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2057,7 +2311,7 @@ func TestHandler_AuthorizeTreasuryTransfer_ThenExecute_Succeeds(t *testing.T) {
 	// Publisher assertion removed — event now enqueued in store layer.
 	// See store integration tests for verification.
 
-	execRR := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	execRR := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if execRR.Code != http.StatusOK {
 		t.Fatalf("expected 200 executing after authorization, got %d: %s", execRR.Code, execRR.Body.String())
 	}
@@ -2090,7 +2344,7 @@ func TestHandler_CreateTreasuryTransfer_PublishesCreatedEvent(t *testing.T) {
 	s.cashBalances["src-1"] = &domain.CashBalance{BankAccountID: "src-1", AvailableBalance: "1000"}
 	r := newWave12Router(s)
 
-	body := []byte(`{"source_bank_account_id":"src-1","target_bank_account_id":"tgt-2","amount":50,"currency_code":"USD","correlation_id":"corr-created-evt"}`)
+	body := []byte(`{"source_bank_account_id":"src-1","target_bank_account_id":"tgt-2","amount":50,"currency_code":"USD","value_date":"2099-12-31","purpose":"test transfer","correlation_id":"corr-created-evt"}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/treasury/transfers", bytes.NewReader(body))
 	req.Header.Set("X-Tenant-Id", "tenant-abc")
 	req.Header.Set("X-Principal-Id", "maker-1")
@@ -2127,9 +2381,10 @@ func TestHandler_ApproveRejectTreasuryTransfer_PublishEvents(t *testing.T) {
 	// See store integration tests for verification.
 }
 
-// TestHandler_ExecuteTreasuryTransfer_SameEntity_PublishesSettled proves
-// PublishTreasuryTransferSettled fires when the same-entity direct path
-// reaches COMPLETED.
+// TestHandler_ExecuteTreasuryTransfer_SameEntity_PublishesSettled: the
+// same-entity path stops at SUBMITTED (TR-05: submitted is not settled)
+// and reaches COMPLETED, emitting settled, only once BNK-07's settlement
+// is on file.
 func TestHandler_ExecuteTreasuryTransfer_SameEntity_PublishesSettled(t *testing.T) {
 	s := newMockStore()
 	s.bankAccounts["src-1"] = &domain.BankAccount{BankAccountID: "src-1", LegalEntityID: "ent-123", CurrencyCode: "USD", AccountStatus: "ACTIVE"}
@@ -2140,16 +2395,22 @@ func TestHandler_ExecuteTreasuryTransfer_SameEntity_PublishesSettled(t *testing.
 		MakerPrincipalID: "maker-1", CheckerPrincipalID: "checker-1",
 	})
 	tc := &capturingTransferClients{}
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, tc, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
-	if s.transfers["t1"].Status != domain.TransferCompleted {
-		t.Fatalf("expected COMPLETED, got %s", s.transfers["t1"].Status)
+	if s.transfers["t1"].Status != domain.TransferSubmitted {
+		t.Fatalf("expected SUBMITTED until settlement, got %s", s.transfers["t1"].Status)
+	}
+	settled := time.Now().UTC()
+	s.transfers["t1"].SettledAt = &settled
+	rr = doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
+	if rr.Code != http.StatusOK || s.transfers["t1"].Status != domain.TransferCompleted {
+		t.Fatalf("with settlement on file: %d %s, status %s", rr.Code, rr.Body.String(), s.transfers["t1"].Status)
 	}
 	// Publisher assertion removed — event now enqueued in store layer.
 	// See store integration tests for verification.
@@ -2169,12 +2430,12 @@ func TestHandler_InitiateTreasuryTransfer_IsAliasForExecute(t *testing.T) {
 	})
 	r := newWave12Router(s)
 
-	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/initiate", nil, "checker-1")
+	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/initiate", nil, "executor-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
-	if s.transfers["t1"].Status != domain.TransferCompleted {
-		t.Fatalf("expected COMPLETED via the /initiate alias, got %s", s.transfers["t1"].Status)
+	if s.transfers["t1"].Status != domain.TransferSubmitted {
+		t.Fatalf("expected SUBMITTED via the /initiate alias, got %s", s.transfers["t1"].Status)
 	}
 }
 
@@ -2283,7 +2544,7 @@ func TestHandler_GetForecasts_Endpoint(t *testing.T) {
 		AvailableBalance: "100",
 	}
 
-	h := handler.New(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
+	h := newTestHandler(s, az, c, &mockTransferClients{}, nil, log, defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2344,7 +2605,7 @@ func TestHandler_GetForecasts_Endpoint(t *testing.T) {
 
 func TestHandler_GetFXExposure_RequiresRecordedRate(t *testing.T) {
 	s := newMockStore()
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2366,7 +2627,7 @@ func TestHandler_GetFXExposure_ConvertsAtRecordedRate(t *testing.T) {
 		inflowsData:  []domain.ExpectedCashFlow{{Amount: "1000", DueDate: now.AddDate(0, 0, 10), Category: "RECEIVABLE"}},
 		outflowsData: []domain.ExpectedCashFlow{{Amount: "400", DueDate: now.AddDate(0, 0, 10), Category: "PAYABLE"}},
 	}
-	h := handler.New(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2418,7 +2679,7 @@ func TestHandler_RunFXScenario_UsesHypotheticalRate(t *testing.T) {
 	c := &mockClients{
 		inflowsData: []domain.ExpectedCashFlow{{Amount: "1000", DueDate: now.AddDate(0, 0, 10), Category: "RECEIVABLE"}},
 	}
-	h := handler.New(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2545,7 +2806,7 @@ func TestHandler_CalculateFXExposure_PublishesCalculatedAndStaleEvents(t *testin
 	s := newMockStore()
 	s.fxRates = map[string]*domain.FXRate{"EUR/USD": {CurrencyPair: "EUR/USD", Rate: "1.1", RateID: "rate-1", EffectiveAt: time.Now().UTC()}}
 	c := &mockClients{inflowsData: []domain.ExpectedCashFlow{{Amount: "1000", DueDate: time.Now().UTC().AddDate(0, 0, 10), Category: "RECEIVABLE"}}}
-	h := handler.New(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2581,7 +2842,7 @@ func TestHandler_PublishFXExposureSnapshot_PublishesEvent(t *testing.T) {
 	s := newMockStore()
 	s.fxRates = map[string]*domain.FXRate{"EUR/USD": {CurrencyPair: "EUR/USD", Rate: "1.1", RateID: "rate-1", EffectiveAt: time.Now().UTC()}}
 	c := &mockClients{inflowsData: []domain.ExpectedCashFlow{{Amount: "1000", DueDate: time.Now().UTC().AddDate(0, 0, 10), Category: "RECEIVABLE"}}}
-	h := handler.New(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, c, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2767,7 +3028,7 @@ func TestHandler_GetBankAccountByID_IncludesOwnershipVerified(t *testing.T) {
 	acctID := "acct-1"
 	s.bankAccounts[acctID] = &domain.BankAccount{BankAccountID: acctID, LegalEntityID: "ent-123", CurrencyCode: "USD", AccountStatus: "ACTIVE"}
 
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2796,7 +3057,7 @@ func TestHandler_GetBankAccountByID_UnverifiedAccount_ReturnsFalse(t *testing.T)
 	acctID := "acct-1"
 	s.bankAccounts[acctID] = &domain.BankAccount{BankAccountID: acctID, LegalEntityID: "ent-123", CurrencyCode: "USD", AccountStatus: "ACTIVE"}
 
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2826,7 +3087,7 @@ func TestHandler_GetBankAccountAsOf_ReturnsHistoricalEntry(t *testing.T) {
 	acctID := "acct-1"
 	s.bankAccounts[acctID] = &domain.BankAccount{BankAccountID: acctID, TenantID: "tenant-abc", LegalEntityID: "ent-123", AccountName: "Corporate Checking", CurrencyCode: "USD", AccountStatus: "ACTIVE"}
 
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2852,7 +3113,7 @@ func TestHandler_GetBankAccountAsOf_InvalidTimestamp_Returns400(t *testing.T) {
 	acctID := "acct-1"
 	s.bankAccounts[acctID] = &domain.BankAccount{BankAccountID: acctID, TenantID: "tenant-abc", LegalEntityID: "ent-123", AccountStatus: "ACTIVE"}
 
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2878,7 +3139,7 @@ func TestHandler_GetBankAccountMasked_UsesDistinctPermission(t *testing.T) {
 	}
 	az := &mockAuthz{allowed: true}
 
-	h := handler.New(s, az, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, az, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2910,7 +3171,7 @@ func TestHandler_GetAvailableActions_ActiveAccount_ExcludesReactivate(t *testing
 	acctID := "acct-1"
 	s.bankAccounts[acctID] = &domain.BankAccount{BankAccountID: acctID, LegalEntityID: "ent-123", AccountStatus: "ACTIVE"}
 
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2945,7 +3206,7 @@ func TestHandler_GetAvailableActions_ClosedAccount_ReportsNone(t *testing.T) {
 	acctID := "acct-1"
 	s.bankAccounts[acctID] = &domain.BankAccount{BankAccountID: acctID, LegalEntityID: "ent-123", AccountStatus: "CLOSED"}
 
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -2974,7 +3235,7 @@ func TestHandler_ListConnectionOptions_Success(t *testing.T) {
 	s.bankAccounts[acctID] = &domain.BankAccount{BankAccountID: acctID, TenantID: "tenant-abc", LegalEntityID: "ent-123", AccountStatus: "ACTIVE"}
 	banking := &mockBankingConnector{options: []domain.ConnectionOption{{ConnectionID: "conn-1", Status: "ACTIVE", ProviderRef: "plaid"}}}
 
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, banking, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, banking, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -3004,7 +3265,7 @@ func TestHandler_ListConnectionOptions_ConnectorUnavailable_FailsClosed(t *testi
 	s.bankAccounts[acctID] = &domain.BankAccount{BankAccountID: acctID, TenantID: "tenant-abc", LegalEntityID: "ent-123", AccountStatus: "ACTIVE"}
 	banking := &mockBankingConnector{err: errors.New("connector down")}
 
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, banking, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, banking, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 
@@ -3026,7 +3287,7 @@ func TestHandler_ListConnectionOptions_NotConfigured_Returns503(t *testing.T) {
 	acctID := "acct-1"
 	s.bankAccounts[acctID] = &domain.BankAccount{BankAccountID: acctID, TenantID: "tenant-abc", LegalEntityID: "ent-123", AccountStatus: "ACTIVE"}
 
-	h := handler.New(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
+	h := newTestHandler(s, &mockAuthz{allowed: true}, &mockClients{}, &mockTransferClients{}, nil, zap.NewNop(), defaultMockCurrency())
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r, h)
 

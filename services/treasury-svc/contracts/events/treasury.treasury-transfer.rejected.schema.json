@@ -1,0 +1,29 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.treasury-transfer.rejected (treasury-svc, schema 1.0.0). BNK-09 TreasuryTransferRejected: the checker rejected a transfer pending approval. Published with TR-16 (the event was emitted before without a schema).",
+  "properties": {
+    "checker_principal": {
+      "description": "The principal who rejected it.",
+      "type": "string"
+    },
+    "reject_reason": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "transfer_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "checker_principal",
+    "reject_reason",
+    "status",
+    "tenant_id",
+    "transfer_id"
+  ],
+  "type": "object"
+}

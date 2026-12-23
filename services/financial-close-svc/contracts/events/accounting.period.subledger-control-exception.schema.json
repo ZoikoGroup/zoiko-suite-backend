@@ -8,13 +8,13 @@
       "type": "string"
     },
     "difference_amount": {
-      "type": "integer"
+      "type": "number"
     },
     "fiscal_period": {
       "type": "string"
     },
     "gl_control_balance_amount": {
-      "type": "integer"
+      "type": "number"
     },
     "legal_entity_id": {
       "type": "string"
@@ -23,7 +23,7 @@
       "type": "string"
     },
     "subledger_total_amount": {
-      "type": "integer"
+      "type": "number"
     },
     "tenant_id": {
       "type": "string"

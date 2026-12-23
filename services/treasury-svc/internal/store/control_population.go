@@ -40,6 +40,8 @@ const fxRateObservationsScope = `
 // the legal entity, every status (nothing is pre-filtered). ownership_gap is computed in SQL, first match wins:
 //
 //	OWNERSHIP_UNVERIFIED  ACTIVE or SUSPENDED account with no current (non-superseded) ownership evidence
+//	CREATOR_UNKNOWN       verified, but the account has no recorded creator (created before migration 000003), so
+//	                      the verifier's independence cannot be shown (TR-12)
 //	SELF_VERIFIED         the current evidence was recorded by the principal who created the account
 //	''                    no gap (also: DRAFT / PENDING_VERIFICATION / CLOSED accounts are not yet or no longer in use)
 //
@@ -61,7 +63,8 @@ const bankAccountOwnershipScope = `
 	           'ownership_gap',      CASE
 	               WHEN a.account_status IN ('ACTIVE', 'SUSPENDED') AND ev.evidence_id IS NULL THEN 'OWNERSHIP_UNVERIFIED'
 	               WHEN a.account_status IN ('ACTIVE', 'SUSPENDED')
-	                    AND NULLIF(BTRIM(a.created_by_principal_id), '') IS NOT NULL
+	                    AND NULLIF(BTRIM(a.created_by_principal_id), '') IS NULL THEN 'CREATOR_UNKNOWN'
+	               WHEN a.account_status IN ('ACTIVE', 'SUSPENDED')
 	                    AND BTRIM(ev.verified_by_principal_id) = BTRIM(a.created_by_principal_id) THEN 'SELF_VERIFIED'
 	               ELSE '' END) AS attrs
 	FROM bank_accounts a

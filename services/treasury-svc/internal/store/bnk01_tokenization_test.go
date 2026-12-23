@@ -29,7 +29,7 @@ func TestPgStore_CreateBankAccount_Tokenized_StoresTokenRowNotRawNumber(t *testi
 	acct.MaskedAccountNumber = "****6789" // computed server-side by the handler, as it would be
 	acct.AccountNumberToken = "faketok_realvaultwouldneverlooklikethis"
 
-	created, err := s.CreateBankAccount(ctx, acct)
+	created, err := createBankAccount(t, s, ctx, acct)
 	if err != nil {
 		t.Fatalf("create account: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestPgStore_CreateBankAccount_NotTokenized_PreservesOldBehaviorExactly(t *t
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String()) // AccountNumberToken left empty, as every pre-existing caller does
 
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 	if acct.Tokenized() {
@@ -120,7 +120,7 @@ func TestPgStore_RotateAccountIdentifierToken_Tokenized_SupersedesThePriorToken(
 	acct := newTestAccount(tenantID, uuid.New().String())
 	acct.MaskedAccountNumber = "****0001"
 	acct.AccountNumberToken = "faketok_original"
-	if _, err := s.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, s, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 

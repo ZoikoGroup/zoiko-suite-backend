@@ -267,7 +267,12 @@ func (h *KernelHandler) fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "version_conflict", err.Error())
 	case errors.Is(err, kernel.ErrExists):
 		writeError(w, http.StatusConflict, "already_exists", err.Error())
-	case errors.Is(err, kernel.ErrState), errors.Is(err, kernel.ErrIdempotency):
+	case errors.Is(err, kernel.ErrIdempotency):
+		// A key used for another request is not a state of the record: a caller that reads state_conflict as "already
+		// done" (financial-close-svc on a period seal) must be able to tell the two apart (tracker XC-15). Same code as
+		// the journal and trial-balance routes.
+		writeError(w, http.StatusConflict, "idempotency_key_conflict", err.Error())
+	case errors.Is(err, kernel.ErrState):
 		writeError(w, http.StatusConflict, "state_conflict", err.Error())
 	default:
 		h.log.Error("kernel request failed", zap.Error(err))

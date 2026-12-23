@@ -76,7 +76,11 @@ func main() {
 	h := handler.New(pgStore, authzClient, provider, treasuryClient, authorizationClient, logger).
 		WithPayroll(clients.NewPayrollHTTPClient(cfg.PayrollRunServiceURL)).
 		WithReceivables(clients.NewReceivablesHTTPClient(cfg.AccountsReceivableServiceURL)).
-		WithCurrency(currency.New(cfg.CurrencyRegistryURL))
+		WithCurrency(currency.New(cfg.CurrencyRegistryURL)).
+		WithStubProviderAllowed(cfg.Providers.StubAllowed)
+	if cfg.Providers.StubAllowed {
+		logger.Warn("PAYMENT_STUB_PROVIDER_ALLOWED: the stub adapter records payments as submitted without any bank; development and tests only")
+	}
 
 	// Background work (the outbox relay, the in-flight sweeper) lives for the life of the process, not for
 	// the startup timeout above.

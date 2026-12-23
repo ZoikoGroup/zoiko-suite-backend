@@ -350,9 +350,10 @@ func TestPgStore_ListFXCurrencyBreakdown_ReturnsLatestPerPair(t *testing.T) {
 		t.Fatalf("create GBP/USD: %v", err)
 	}
 	// A different legal entity's snapshot must never appear.
+	otherEntity := uuid.New().String()
 	if _, err := s.CreateFXExposureSnapshot(ctx, domain.CalculateFXExposureParams{
-		TenantID: tenantID, LegalEntityID: uuid.New().String(), ExposureCurrency: "EUR", FunctionalCurrency: "USD",
-		NettingScope: "SINGLE_ENTITY:other", ActorPrincipalID: "analyst-1",
+		TenantID: tenantID, LegalEntityID: otherEntity, ExposureCurrency: "EUR", FunctionalCurrency: "USD",
+		NettingScope: "SINGLE_ENTITY:" + otherEntity, ActorPrincipalID: "analyst-1",
 	}, sampleFXExposureCalc(false)); err != nil {
 		t.Fatalf("create other-entity snapshot: %v", err)
 	}

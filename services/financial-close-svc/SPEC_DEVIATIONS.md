@@ -197,6 +197,24 @@ maker-checker and query gaps are closed; the asynchronous state model is not.
   control appends a new run rather than transitioning a planned one. A2
   (period/cutoff population assertion) is unchanged.
 
+**Update (2026-12-19, tracker PC-04, B40).** Finding 1 is closed and the two
+missing commands exist. A control whose latest run for the period broke can no
+longer be run again on its own: `RunSubledgerControl` answers 422
+`control_has_unresolved_exception` while the exception is open and 409
+`control_requires_reperformance` once it is resolved, before measuring
+anything. The break is cleared by `ReperformControl`
+(`POST /v1/subledger-control/runs/{id}/reperform`), which measures the same
+control account again and records the result as the reperformance of `{id}`;
+`{id}` can then no longer be certified or rejected, and whoever resolved a
+break anywhere in the chain cannot certify its reperformance. Every run
+publishes `control-run.started` and every reperformance
+`control-run.reperformed`. Still open: Planned and Running are not persisted
+states and nothing schedules a run (a run is measured and recorded in one
+request); a resolved EXCEPTION run can still be certified without being
+reperformed (tracker PC-04a, Accounting decision); re-performance re-reads
+live totals, so it is not deterministic until the population is frozen (A2);
+`SUBLEDGER_CONTROL_GATE_MODE=off` still exists (finding 3).
+
 ### A2. ACC-06 compares live subledger totals to a period balance, with no population assertion
 
 §9 requires:
@@ -226,6 +244,41 @@ cutoff". The tolerance is a fixed 0.01 constant. It cannot be widened
 mid-run, so negative path 2 holds trivially, but there is no materiality
 policy behind it. A fix needs cutoff-scoped population endpoints in AP, AR,
 assets and inventory first.
+
+**Update (2026-12-19, tracker PC-05): decision requested.** AP, AR and GL now
+serve cut-off populations with watermarks and declared totals
+(`docs/architecture/control-population-contract.md`), and financial-control-svc
+(the ZS-CONTROL engine, an ACC-06 dependency in §9) already runs FIN-CTRL-001/002,
+AR and AP subledger to GL, on them: frozen records, item matching and late-data
+re-checks. §9 gives ACC-06 "population snapshot references", not the snapshots.
+Building a second freeze-and-match here would duplicate that engine, and running
+ACC-06 through it puts two exception and certification lifecycles on one break.
+Which service freezes the population, and which lifecycle is the record, is put to
+the CTO in `docs/architecture/cto-decision-request-round-2.md` (D1 to
+D4). Assets, inventory value and project revenue still have no balance population
+(D3). Nothing changes until then.
+
+**Update (2026-12-19, tracker PC-05 D3, B42): totals-only runs are diagnostics.**
+The CTO answered (ZS-FIN-CTO-002 D3): "Keep existing total comparison only as
+diagnostic marked POPULATION_NOT_ASSERTED, never certify or satisfy required
+control." Every run is now stored and published with `population_assertion =
+POPULATION_NOT_ASSERTED`; such a run cannot be certified (409
+`population_not_asserted`), and a MATCHED one no longer satisfies a required
+control at hard close, reclose or in the readiness view. Soft close does not read
+the runs and is unaffected. The population itself (D1/D2: the engine freezes and
+matches it, ACC-06 projects the engine's run) and the per-entity/book gate mode
+(D4) are still to build; until D1/D2 land, **hard close is blocked for every
+entity** whose required controls are measured here. Assets, inventory and
+project revenue populations belong to their owning services (D3 option B).
+
+**Update (2026-12-21, tracker PC-05a, B44): AP and AR mirror the engine.** D1/D2 are
+built: an AP or AR control run is a projection of financial-control-svc's
+FIN-CTRL-002/001 run (its id, states, rule and frozen populations by reference),
+MATCHED and POPULATION_ASSERTED only for an engine pass on frozen populations, and
+the close relies on it only when the engine confirms it live. Hard close is no
+longer blocked for AP and AR where the engine's runs are certified. Still open: the
+per-entity/book gate mode (D4, PC-05b) and the asset, inventory and project
+populations (D3).
 
 ### A3. ACC-07/08 amendments mis-spread after recognition and bypass approval
 
@@ -257,6 +310,26 @@ but the future spread is wrong and the change was never independently
 approved. A fix needs schedule versions with a pending-amendment approval
 step, and a remaining-balance spread. Left open rather than patched, because
 the spread rule is an accounting-policy decision.
+
+**Update (2026-12-19, tracker PC-06): approval and versions done; the spread
+after recognition stays blocked.** Amend and modify now only *request* an
+amendment. A different person approves it, and only the approval applies the
+new terms and steps the schedule version. Recognition is blocked while an
+amendment is pending, and each recognized period records the schedule version
+its amount came from (B41). The failure scenario above can no longer happen:
+a schedule with any recognized period is refused (409
+`schedule_has_recognized_periods`), at request and again at approval, because
+re-spreading the remainder is the accounting-policy decision this entry
+describes. The choice between a remaining-balance (prospective) spread and a
+catch-up adjustment in the period of change is put to Accounting/the
+Controller as tracker PC-06a (`docs/architecture/cto-decision-request-round-2.md`,
+S1). "Material" changes need approval, but no materiality threshold exists:
+R2R §29 lists "Journal classes requiring maker-checker/dual approval" as a
+controlled open decision for Finance Control and Product ("risk/materiality
+matrix"), and the framework leaves materiality thresholds to Finance
+Controls/Controller/Audit. Until a threshold is set, every amendment needs an
+independent approver (S2). Still open: amounts are `float64` (R2R §30
+anti-pattern 6), as everywhere else in this service.
 
 ### A4. Designated close journals cannot actually post in SOFT_CLOSE or CLOSE_REVIEW — Closed (2026-10-26)
 
@@ -357,6 +430,11 @@ needs GL to check period state transactionally, for example a period-version
 token re-checked at commit, or a local period mirror read under a row lock.
 That is a general-ledger-svc change.
 
+*Closed (tracker PC-01, reconfirmed 2026-12-16).* The race is fenced by the kernel period seal
+(SPEC_DEVIATIONS_REF05.md, "Hard close fences in-flight postings"; general-ledger B29): a close seals the
+period in GL before it compiles the trial balance, every GL ledger writer reads the seal under the period's
+lock, and `KERNEL_PERIOD_SEAL_MODE` defaults to `enforce`. One hole in it is closed by B30.
+
 ### A6. ACC-14 does not separate the close certifier from the preparers — partially closed 2026-11-06
 
 §17:
@@ -386,6 +464,17 @@ Still open: Reopen scope is always the whole period — `RequestReopen` takes
 no book or module scope, and §17's evidence list includes "reopen scope".
 That needs a scoping model this service does not have yet (which books or
 modules a reopen covers), left for a separate pass.
+
+*Update 2026-12-18 (tracker PC-02, B32):* a reclose now also refuses the
+principal who requested the reopen, and the "no transition on record, check
+is a no-op" default above is gone: a close whose preparers are not on record
+is refused (409 `preparer_not_recorded`).
+
+*Update 2026-12-19 (tracker PC-02b, B43, CTO directive ZS-FIN-CTO-002 C1(a)):*
+whoever approved a bank-account exclusion, or removed a checklist control,
+that the close relies on cannot certify it (403 `certifier_approved_waiver`).
+Still open (C1(b)): the certifiers of the bank reconciliations and controls
+the close relies on are not known here.
 
 Evidence: `internal/handler/period_close_test.go`
 (`TestHardClose_SamePrincipalAsCloseReviewPreparer_Refused`,
@@ -615,9 +704,10 @@ instead of the original result, or a duplicate append-only row:
 | Reopen request | original result (B23, claimed; 409 `reopen_request_pending` only for another caller's pending request) |
 | RunSubledgerControl | original result (B21, claimed; answered before anything is recomputed) |
 | VerifyTracePath | original result (B22, claimed: the first verdict) |
+| Snapshot supersede | original result (B38, claimed: the first replacement; one transaction with the prior's supersession) |
 | Mirror replay | idempotent by reconciliation, no claim needed (B25) |
 
-`expected_version` is required on Amend/Cancel (ACC-07) and Modify/Terminate (ACC-08) since B26; the other commands rely on their status guard (B26 says why). ACC-16's two snapshot creates claim a key since B24.
+`expected_version` is required on Amend/Cancel (ACC-07) and Modify/Terminate (ACC-08) since B26; the other commands rely on their status guard (B26 says why). ACC-16's two snapshot creates claim a key since B24, and its supersede since B38.
 
 ### A12. Most ACC-06..18 domain events are not emitted — partially closed 2026-11-06
 
@@ -648,6 +738,35 @@ collapsed Planned/Calculated model — see each capability's own state-model
 note). Still open: ACC-06's ControlCertified (ACC-06's ControlExceptionRaised
 equivalent, `subledger-control-exception`, was already emitted before this
 pass), and every ACC-17/ACC-18 event listed above.
+
+*Update 2026-12-18 (tracker PC-03a, B33):* the "still open" list above is out
+of date. ACC-06's ControlCertified and ControlFailed are emitted
+(`accounting.period.control-certified` / `.control-failed`), and so are the
+reopen requested/rejected and reperform-grant events (two of them,
+`period.reopen-rejected` and `financial-snapshot.integrity-failed`, had no
+JSON schema, and the first no catalogue entry, until tracker PC-03c: no
+real-Postgres test emitted either, so the outbox contract check never saw
+them; `internal/store/pc03c_unschemaed_events_integration_test.go` now does). ACC-07 now emits
+AccrualCreated, AccrualApproved, AccrualRecognized and AccrualReversed (B33),
+and ACC-08 its four schedule events plus termination (B34), and ACC-09 the
+rest of its list (B35), ACC-10 the rest of its list (B36), ACC-16 the rest of
+its list plus superseded (B37), ACC-18 its whole list (B39). Not emitted here,
+by decision: ACC-06 AccountingControlRunStarted and ControlReperformed report
+StartControlRun and ReperformControl, which do not exist yet (A1); they ship
+with that lifecycle (tracker PC-04). ACC-17's events belong to the services
+that own migration since its retirement here (A9): general-ledger-svc's
+kernel emits `kernel.migration-batch.staged` (MigrationAccountingBatchCreated),
+`.posted` (OpeningPostingCommitted) and `.break-raised`
+(MigrationReconciliationFailed), and migration-integrity-svc
+`migration.certificate.issued` (MigrationAccountingCertified). Their contracts
+are incomplete (no schema or catalogue entry for `break-raised` or for any
+migration-integrity-svc type): tracker PC-03i and PC-03j.
+
+*Update 2026-12-19 (tracker PC-04, B40):* ACC-06's last two events are
+emitted with the lifecycle they report: `accounting.control-run.started`
+(AccountingControlRunStarted) for every run and
+`accounting.control-run.reperformed` (ControlReperformed) for every
+reperformance. Every ACC-06 event in the spec's §9 list is now published.
 
 Evidence: `internal/store/posted_events_integration_test.go` (real-Postgres:
 one `allocation-run.posted` / `fx-revaluation-run.posted` outbox row per
@@ -990,6 +1109,8 @@ currency, and the platform has nothing to backfill it from.
     fixing it needs the claim lookup to run before the recognized-period
     count is read, which only the store can do and `AmendAccrualSchedule`
     does not currently expose that count to its own guard.
+    *Resolved 2026-12-19 (B41):* the recognized-period check now runs in the
+    store, after the claim lookup, so a retry replays.
   - *Tests:* `internal/handler/handler_test.go`
     (`TestSubmitAccrual_RetryUnderSameKeyReplays`,
     `TestSubmitAccrual_NoIdempotencyKey_Returns400`,
@@ -1383,3 +1504,624 @@ currency, and the platform has nothing to backfill it from.
   A's accrual schedule, prepayment schedule, allocation rule and run, FX run, nor seal or certify A's snapshot, and A's
   record is unchanged afterwards). All five failed against the previous store and pass now; the full suite, plain and
   integration-tagged, passes.
+- **B28. A replayed trial-balance compile is a success (general-ledger tracker ID-13).** general-ledger-svc now claims the
+  Idempotency-Key of `POST /v1/trial-balance/compile` (its B26) and answers a retry with 200, `Idempotent-Replay: true` and the
+  dataset that key compiled. The client already sent `<request id>:compile-trial-balance:<period>`, so a retried close request
+  now gets the same dataset rather than a second one; but it accepted only 201 and would have read the replay as
+  `ErrGLServiceUnavailable`. It now accepts 200 and 201 alike. Test: `TestCompileTrialBalance_AReplayedCompileIsAccepted`
+  (failed before the change).
+- **B29. Kernel seal calls carry a key of their own and check the seal they get back (general-ledger tracker ID-14).**
+  general-ledger-svc now binds REOPEN and RESEAL of a period seal to the Idempotency-Key (its B27): a resend with the same key
+  changes nothing and is answered with the seal as it now stands. The client used to put a fresh UUID on every call, so no resend
+  could be recognised. `ApplyKernelPeriodSeal` now takes the caller's key:
+  - the reopen of an approved request is keyed `reopen-request:<request id>`, so a retried approval cannot reopen twice;
+  - the close's SEAL or RESEAL is keyed `period-close:<attempt>:<action>`, and the lifting of a failed close's seal is keyed
+    `close-aborted:<attempt>`. The attempt is a fresh UUID per close request, not the correlation ID. A caller that retries a failed
+    close under the same correlation must seal again: a key bound to the correlation would replay the first attempt's RESEAL, which
+    that attempt itself lifted, answer REOPENED, and the retry could never close.
+  A 200 or 201 is now checked against the state the action leads to: SEALED for SEAL and RESEAL (also after the fallback from
+  RESEAL to SEAL), REOPENED for REOPEN. Any other state, or none, is `ErrGLServiceUnavailable`, never "done". A replayed REOPEN
+  answered SEALED (the period was sealed again since) therefore stops the approval instead of reporting a reopen that is not there.
+  Not changed, and worth a row of its own: any 409 on SEAL or RESEAL (after the fallback) is still read as "nothing to do", and a
+  REOPEN 409 as "never sealed". With per-attempt keys the kernel's key conflict cannot arise from this service, but a 409 does not
+  say which case it is.
+  *Closed by B31 (tracker XC-15).* The 409 that mattered was not a key conflict. A retried close sends SEAL to a seal its
+  aborted attempt reopened, and GL refuses that with `state_conflict`.
+  Tests: `TestKernelSealCarriesTheCallersKeyAndChecksTheOutcome` (client against a stub kernel: the caller's key on every resend,
+  a wrong or missing state is an error for each action, the RESEAL→SEAL fallback is checked as a SEAL), `TestARetriedCloseSealsUnderANewKey`,
+  and key assertions in the existing close, reopen, re-close and abort tests. Mutation checks: 6 of 6 caught (the kernel's own key
+  sent instead of the caller's, the outcome not checked, REOPEN checked against SEALED, the close and the abort keyed by the
+  correlation, the reopen keyed at random).
+- **B30. A hard close the period authority accepted keeps its kernel seal (tracker PC-01).** In authoritative
+  mode (`PERIOD_SERVICE_MIRROR=authoritative`) the close seals the period in GL, then commands REF-05's HARD_CLOSE,
+  then records the close locally. If the local step failed after REF-05 accepted, the deferred block lifted the
+  seal. REF-05 then said HARD_CLOSED while GL took postings again, the race PC-01 is about, until someone retried.
+  The seal now stays once REF-05 has accepted (logged at error level). A retry completes the close, as the
+  existing comment intended. A close REF-05 refuses still lifts its seal: the period is closed nowhere.
+  Tests: `TestAuthority_HardClose_LocalFailureAfterREF05Accepted_KeepsTheKernelSeal` (failed before:
+  `SEAL,REOPEN`; checks the retry completes and nothing lifts the seal) and
+  `TestAuthority_HardClose_RefusedByREF05_LiftsTheKernelSeal`.
+  Not covered: `close_workflow_refs` are append-only and stay APPROVED. REF-05 was not seen to refuse a ref
+  it has already been shown, so a HARD_CLOSE ref from a close REF-05 refused might be replayed to REF-05
+  directly, closing the period there without a GL seal. Tracker XC-14, to confirm first.
+- **B31. A retried close seals a period its aborted attempt reopened (tracker XC-15).** A hard close that fails after it
+  sealed the period in GL lifts its seal, so GL's seal is REOPENED. The retry sends SEAL, and GL refuses SEAL of a
+  reopened seal with 409 `state_conflict`. `ApplyKernelPeriodSeal` read every 409 as "nothing to do", so the retry
+  completed: the period was HARD_CLOSED here while GL accepted postings into it. That is the race PC-01 closed (ACC-15
+  "posting races close transition"), back through an ordinary retry, and aborted closes are common (a trial-balance
+  mismatch, an evidence upload or GL being briefly unavailable).
+
+  A 409 is now read by its code and is never a success on its own:
+  - `state_conflict` on SEAL means the seal was reopened: the client seals it again with RESEAL, under the attempt's
+    key, and checks that the answer is SEALED;
+  - `state_conflict` on RESEAL means there is no reopened seal: SEAL, as before;
+  - `state_conflict` on REOPEN means the period is not sealed: nothing to reopen, as before.
+
+  One switch only: if the other action is refused too, the seal moved under the request and the close stops. Any
+  other 409 is an error and the close fails closed: `idempotency_key_conflict` (a key used for another request, now a
+  separate code in GL, general-ledger B31), an unknown code, or no code at all.
+
+  The RESEAL is this attempt's own seal. If the retry fails as well, it lifts the seal again, and a later attempt can
+  still close.
+
+  Tests:
+  - `internal/handler/kernel_seal_retry_test.go` drives close, abort and retry through the real client against a
+    ledger that keeps state, as GL's store does. It failed before the fix: HARD_CLOSED with GL's seal REOPENED.
+  - `internal/clients/kernel_test.go`: RESEAL after a refused SEAL; every other 409 is an error.
+
+  Mutation checks: 6 of 6 caught.
+
+  Deploy order does not matter. Against a GL that still sends `state_conflict` for a key conflict, a key conflict
+  on SEAL cannot happen (SEAL claims no key). On RESEAL it falls back to SEAL as before, and if that is refused too the
+  close now stops. On REOPEN it reads as "not sealed", as before.
+
+  The closing principal needs `GL_PERIOD_REOPEN` to RESEAL. The aborted-close lift already needs it; without it the
+  retry fails closed (503).
+
+  Tracker XC-15 first rated this low risk, on the grounds that close-svc keys are per attempt. That was wrong: the
+  conflict that matters is the seal's state, not the key.
+
+- **B32. The reclose certifier differs from the reopen requester, and an unrecorded preparer blocks the close (tracker PC-02,
+  2026-12-18; A6).** ACC-14 §17: "close certifier independent from preparers where required". A6 compared the certifier
+  with the principal who brought the period into the state being closed from, plus (for a hard close) the soft-closer. Two
+  gaps remained:
+
+  1. **The reopen requester could reclose.** A reclose was checked only against the reopen's approver. So accountant A asks
+     for the reopen, controller B approves it, A makes the corrections the reopen was for, and A recloses: A certifies A's own
+     corrections. Now the requester of the reopen behind the period's latest move into AUTHORIZED_REOPEN is a preparer too
+     (403 `certifier_not_independent`). Only the current reopen counts: whoever asked for an earlier, already reclosed reopen
+     prepared nothing in this one. The store reads it with `GetCurrentReopenRequester` (the latest AUTHORIZED_REOPEN
+     transition, joined to its reopen request; explicit tenant predicates on both).
+  2. **No record meant no check.** When no transition into the state was on record, the preparer was "" and the check
+     passed. Every period this service moves has its transitions (the only state writer records one in the same
+     transaction), so this only covered rows written around the service, but it failed open. Now a missing soft-closer,
+     close-review preparer, reopen approver or reopen requester (including an AUTHORIZED_REOPEN transition not linked to its
+     request) is refused with 409 `preparer_not_recorded`, before the kernel seal and before anything is compiled. Legacy
+     periods are unaffected: migration 000018 mapped LOCKED/CLOSED to HARD_CLOSED, and their reopen goes through
+     `ApproveReopen`, which records both.
+
+  Both checks run in `certifierIndependent` (handler), in this order: every preparer must be on record (409), then none may be
+  the certifier (403). REF-05 enforces no separation on reclose (its `NeedsSoD` covers HARD_CLOSE and AUTHORIZE_REOPEN), so
+  ACC-14 is stricter here; REF-05 never sees a reclose ACC-14 refused.
+
+  *Update 2026-12-19: (a) is built (B43); (b) waits for the reliance contracts (tracker PC-02c).*
+  **Not covered (decisions, see tracker PC-02b):** (a) whoever approved a bank-account exclusion or removed a checklist
+  control the close relies on is not treated as a preparer; (b) the certifiers of the controls and bank reconciliations the
+  close relies on are not known here (the reliance manifest records run ids, not principals). Both turn on "where required",
+  which the spec leaves to policy.
+
+  Tests: `internal/handler/pc02_certifier_test.go` (requester refused and an independent principal allowed; only the
+  current reopen's requester excluded across two reopen cycles; hard close with no transition, no soft close or no close
+  review on record; reclose with no transition, a reopen not linked to its request, or a linked request missing), and
+  `internal/store/pc02_reopen_requester_integration_test.go` (real Postgres: before any reopen, after a hard close, first
+  and second reopen, another tenant, an unlinked latest transition). The handler stub answers a period with no transitions
+  at all as prepared by `seed-preparer`, standing for the many fixtures seeded straight into a state; `strictTransitions`
+  turns that off (the PC-02 tests and the REF-05 mirror tests use it). Mutation checks: 7 of 8 caught; the survivor removes
+  the transition subquery's tenant predicate, which the join's own tenant predicate makes unobservable (another tenant's
+  transition can only yield "").
+  Added the same day: failure (a preparer lookup that errors gives 503 `store_unavailable`, the period does not move, and
+  the same command succeeds once the store is back) and recovery (a close refused for independence never calls the
+  accounting kernel, so it cannot leave the ledger sealed for a period still open here; moving the check after the seal
+  fails this test).
+
+- **B33. ACC-07 accrual schedules publish their lifecycle as events (tracker PC-03a).** The spec's ACC-07 row lists
+  "AccrualCreated; AccrualApproved; AccrualRecognitionDue; AccrualRecognized; AccrualReversed". The service now writes
+  four of them to the transactional outbox, in the same transaction as the state change, as
+  `com.zoikosuite.accounting.accrual-schedule.{created,approved,recognized,reversed}` (aggregate `accrual-schedule`, the
+  schedule id as aggregate id). Decisions:
+  1. **No AccrualRecognitionDue.** This v1 has no "due" state: a recognition is created and posted in one command, as for
+     allocation and FX runs (A12). Emitting "due" with nothing behind it would be a fact that never happened.
+  2. **One event per fact, never per call.** A replayed create, approve, recognition or reversal returns the stored row
+     and writes no event; concurrent recognitions of the same (schedule, period) publish once. If the event cannot be
+     written, the state change rolls back with it.
+  3. **Exact money.** Amounts are read back from Postgres as NUMERIC text (`900.10`), never formatted from a float, and
+     the schemas carry them as decimal strings.
+  4. **Who and why.** `actor_id` is the principal who made the change (creator, approver, recogniser, reverser);
+     `legal_entity_id` comes from the schedule row. The correlation id is the caller's `X-Correlation-ID` (trimmed); with
+     none, recognition falls back to `<schedule>:<period>` and reversal to its own business key, so a retry carries the
+     same id. It travels in the request context (`middleware.WithCorrelationID`).
+  5. **Amend and cancel publish nothing.** The spec's ACC-07 row names no event for them; left for a later pass if a
+     consumer needs them.
+  No consumer subscribes yet; the catalogue lists the four types with consumers "Not yet declared".
+
+  Tests: `internal/store/pc03a_accrual_events_integration_test.go` (real Postgres: each fact once across replays, envelope
+  correlation/actor/legal entity and exact amounts, no "submitted" or "due" event, nothing visible to another tenant;
+  eight concurrent recognitions publish once; a refused outbox insert leaves no recognition behind and the retry
+  succeeds), `internal/handler/pc03a_correlation_test.go` (caller id trimmed and passed on; business-key fallback). Every
+  outbox row is checked against its JSON schema by the store suite's contract verification. Mutation checks: 10 of 10
+  caught (no created/approved/reversed event, a replay that publishes, rounded amount, wrong legal entity, dropped
+  correlation, wrong actor, caller id ignored, no fallback).
+
+- **B34. ACC-08 prepayment schedules publish their lifecycle as events (tracker PC-03b).** The spec's ACC-08 row lists
+  "RecognitionScheduleCreated; RecognitionPeriodPosted; RecognitionScheduleModified; RecognitionScheduleCompleted". The
+  service writes them to the transactional outbox in the transaction that makes each true, as
+  `com.zoikosuite.accounting.prepayment-schedule.{created,period-posted,future-periods-amended,completed}`, plus
+  `terminated`. Decisions:
+  1. **`future-periods-amended`, not `modified`.** The event catalogue's §27 lint forbids a generic CRUD verb for a
+     material fact; the command is ModifyFutureSchedule and only periods not yet recognized change, so the name says
+     that. The event carries the total and period count before and after.
+  2. **`terminated` is added.** The spec's list has no event for TerminateSchedule, but termination is the other way a
+     schedule ends and the only one that can leave a balance unrecognized (WRITE_OFF). Without it a consumer waiting for
+     `completed` never learns the schedule stopped. It carries the reason, the final balance treatment and the
+     `remaining_balance` left (the written-off amount; zero once a RECOGNIZE_REMAINING settlement is recorded).
+  3. **The termination settlement is a posted period.** RECOGNIZE_REMAINING posts one journal, recorded under the
+     pseudo-period `TERMINATION`; its `period-posted` says `recognition_kind` TERMINATION_SETTLEMENT (otherwise
+     PERIODIC). The row does not store the ledger period it posted to; `journal_id` leads to it.
+  4. **Running balance on every event.** `recognized_total` and `remaining_balance` are computed in the same transaction
+     from the recognition rows (the spec's evidence list names "remaining balance"), as exact NUMERIC text.
+  5. **Approval and activation publish nothing**; the spec's ACC-08 row names no event for them.
+  6. **Who acted.** Modify and Complete now take the acting principal (the schedule row records neither); completion is
+     attributed to whoever ran the final recognition. Correlation id as B33 (caller's, else the recognition or settlement
+     business key; terminate shares the settlement's).
+  7. **Once per fact.** Replayed commands and recognitions write nothing; completion is guarded ACTIVE to COMPLETED, so
+     concurrent or repeated completes publish once. Completion runs in its own transaction after the final
+     recognition (as before); if it fails, retrying that recognition replays it and completes the schedule.
+  A modify that races a missing schedule now answers not found instead of invalid transition (it reads the previous
+  values first). No consumer subscribes yet; the catalogue lists the five types with consumers "Not yet declared".
+
+  Tests: `internal/store/pc03b_prepayment_events_integration_test.go` (real Postgres: each fact once across replays with
+  correlation, actor, legal entity, exact amounts and the running balance; write-off and recognize-remaining
+  terminations; eight concurrent recognitions and eight concurrent completions publish once; a refused outbox insert
+  leaves the modify and the completion undone and the retry succeeds) and `internal/handler/pc03b_prepayment_events_test.go`
+  (correlation and actor reach the store on create, recognition with completion, modify with If-Match kept, and
+  terminate). Every outbox row is checked against its schema; dropping a schema field fails the suite. Mutation checks:
+  17 of 17 caught. Load, measured once: 960 recognition calls (each period sent twice) from 20 workers in 0.47 s, p50
+  5.4 ms, p99 94 ms, no errors, exactly 480 events.
+
+- **B35. ACC-09 allocation rules and runs publish the rest of their lifecycle (tracker PC-03d).** The spec's ACC-09 row
+  lists "AllocationRuleActivated; AllocationRunCalculated; AllocationRunPosted; AllocationRunFailed"; Posted was already
+  emitted (A12). The other three are now written to the outbox in the transaction that makes each true:
+  `accounting.allocation-rule.activated`, `accounting.allocation-run.calculated`, `accounting.allocation-run.failed`.
+  Decisions and fixes:
+  1. **Only a real change publishes.** Calculation is now guarded PLANNED to CALCULATED (it was an unguarded update), and
+     a second calculation is refused. Activation publishes only from the call that moves the version APPROVED to ACTIVE.
+     Posting is now guarded too: two reprocesses of one FAILED run racing used to both mark it POSTED and publish
+     `posted` twice; the loser now finds it POSTED and returns quietly. A POSTED run can no longer be marked FAILED.
+  2. **Each failed attempt is a fact.** A reprocess that fails again publishes `failed` again, with `previous_status`
+     FAILED, so a consumer can tell a first failure from a repeated one.
+  3. **The calculated event shows reconciliation.** It carries the recorded result lines, their `allocated_total` and the
+     `source_amount`, as exact NUMERIC text, so a reviewer sees an allocation that does not reconcile to its source (the
+     spec's failure rule). `activated` carries the rule version's drivers and weights.
+  4. **A reprocess that posts now activates the rule.** Before, a rule whose first execution failed stayed APPROVED after
+     its reprocess succeeded, and would never have published `activated`.
+  5. **One correlation id per request.** Execute and reprocess take the caller's `X-Correlation-ID` once (else mint one)
+     and pass it to every store write; before, each call minted its own when the caller sent none. These functions take
+     correlation and actor as arguments, like `MarkAllocationRunPosted` already did.
+  Not changed: `allocation-run.posted` keeps `source_amount` as a JSON number (its published schema says number;
+  changing the type would break the contract).
+
+  Tests: `internal/store/pc03d_allocation_events_integration_test.go` (real Postgres: lifecycle with refusals, two failed
+  attempts then a post, a second post and a late failure refused quietly, activation once; another tenant can neither
+  move nor publish about the rule or run; eight racing posts and eight racing activations publish once; an unreconciled
+  run shows both totals; a refused outbox insert leaves the run PLANNED and the retry succeeds) and
+  `internal/handler/pc03d_allocation_events_test.go` (one correlation id and the executor on every write, caller's or
+  minted, on success and failure; reprocess posts and activates). Mutation checks: 13 of 14 caught; the survivor drops
+  the tenant predicate from the driver query, which the guarded update's tenant predicate makes unobservable. Load,
+  measured once: 200 runs calculated, posted and activated from 20 workers in 0.28 s, p99 145 ms for the four calls, no
+  errors, 200/200/1 events.
+
+- **B36. ACC-10 revaluation runs publish calculated, approved and reversed (tracker PC-03e).** The spec's ACC-10 row
+  lists "RevaluationCalculated; RevaluationApproved; RevaluationPosted; RevaluationReversed"; Posted was already emitted
+  (A12). The other three are now written to the outbox in the transaction that makes each true, as
+  `accounting.fx-revaluation-run.{calculated,approved,reversed}`. Decisions:
+  1. **Calculated at creation.** This v1 calculates a run from its items and closing rates when it is started and stores
+     it in REVIEW (the spec's Planned and Calculated collapse into that step), so `calculated` is published by the call
+     that inserts the run. A reversal run is a calculated run too, with `reversal_of_run_id` set; asking to reverse the
+     same run again returns the existing reversal and publishes nothing.
+  2. **Reversed when the reversal posts.** The prior revaluation is undone when its reversal run is posted to the ledger,
+     not when the reversal is calculated or approved, so `reversed` is published there, on the prior run's aggregate,
+     beside the reversal run's own `posted`. If it cannot be written, the reversal is not marked POSTED either.
+  3. **Exact amounts and the booked net.** Items carry every amount and the closing rate as exact NUMERIC text (rates
+     to six decimals); `net_gain` is what the posting journal books to the gain/loss account (assets' adjustments as
+     gains, liabilities' as losses, as `fxRevaluationJournalLines`).
+  4. **Correlation.** Start, reverse and approve pass the caller's `X-Correlation-ID` (trimmed) through the request
+     context; no store signature changed.
+
+  Tests: `internal/store/pc03e_fx_revaluation_events_integration_test.go` (real Postgres: lifecycle with start and
+  approve replays and a refused second approval, an ordinary post reverses nothing; a reversal is calculated once,
+  reversed only when posted and only once; eight racing reversal requests make one reversal and eight racing posts one
+  reversed event; a refused outbox insert leaves the reversal APPROVED and the retry posts it and publishes both) and
+  `internal/handler/pc03e_fx_revaluation_events_test.go`. Mutation checks: 13 of 13 caught. Load, measured once: 200
+  runs started, approved and posted from 20 workers in 0.39 s, p99 193 ms, no errors, 200 of each event.
+
+- **B37. ACC-16 financial snapshots publish created, sealed, certified and superseded (tracker PC-03f).** The spec's
+  ACC-16 row lists "FinancialSnapshotCreated; FinancialSnapshotSealed; FinancialSnapshotCertified;
+  SnapshotIntegrityFailed"; IntegrityFailed was already emitted (A12, PC-03c). The other three are now written to the
+  outbox in the transaction that makes each true, as `accounting.financial-snapshot.{created,sealed,certified}`, plus
+  `superseded`. Decisions:
+  1. **Superseded is published although the spec does not list it.** The state model is Draft, Sealed, Certified,
+     Superseded; reporting, audit, tax and evidence consume a certified snapshot (§23), and they must hear when it is
+     replaced. The event carries the status it left (SEALED or CERTIFIED) and the replacement's id.
+  2. **Only the call that moves the row publishes.** Seal, certify and supersede are guarded UPDATEs (`status = <from>`)
+     with `RETURNING`; a second, racing or other tenant's call finds no row, answers invalid transition and publishes
+     nothing. A claimed create publishes on the inserting call only; a replay loads the stored snapshot.
+  3. **No signature in any event, and no content.** Like `integrity-failed`, the events carry the sealed content hash
+     and the signing key id; the signature is checked through VerifySnapshotIntegrity, which holds the key. The content
+     is read with GetSnapshot. `certified` carries the hash read back from the row, tying the certification to the
+     content it covers.
+  4. **Who sealed and who superseded.** The table has no column for either; `SealFinancialSnapshot` and
+     `SupersedeFinancialSnapshot` (now `SupersedeFinancialSnapshotClaimed`, B38) take the principal, and the event (actor and `*_by_principal_id`) is where it is
+     recorded.
+  5. **Correlation.** Each command passes the caller's `X-Correlation-ID` (trimmed) through the request context. A
+     supersession is two writes (the replacement's `created` and the prior's `superseded`); both get the caller's id or,
+     without one, one id minted for the request. That the two writes were separate transactions was a pre-existing gap,
+     found here and fixed by B38 (tracker PC-03h).
+
+  Tests: `internal/store/pc03f_snapshot_events_integration_test.go` (real Postgres: lifecycle with a create replay and
+  refused second seal, certify and supersede, the signature in no payload; a key-less seal and a supersede from SEALED;
+  another tenant moves and publishes nothing; eight racing creates under one key, seals, certifies and supersedes each
+  win once and publish once; a refused outbox insert leaves no snapshot and an unused key, or the snapshot SEALED, and
+  the retry succeeds) and `internal/handler/pc03f_snapshot_events_test.go`. Mutation checks: 17 of 17 caught. Load, measured
+  once: 200 snapshots created, sealed and certified from 20 workers in 0.26 s, p50 14.6 ms, p99 145 ms, no
+  errors, 200 of each event.
+
+- **B38. ACC-16 SupersedeSnapshot is one claimed transaction (tracker PC-03h).** It created the replacement DRAFT and then,
+  in a second transaction, marked the prior SUPERSEDED, with no Idempotency-Key. A retry after a lost response, or a
+  second request racing the first, created another DRAFT (published as `created` since B37) that superseded nothing and
+  answered 500 `supersession_not_recorded`; a failure between the two writes did the same. Now:
+  1. **One transaction.** `SupersedeFinancialSnapshotClaimed` locks the prior (`FOR UPDATE`), checks it is SEALED or
+     CERTIFIED and of the replacement's legal entity, inserts the replacement, marks the prior SUPERSEDED pointing at it
+     and publishes both events, or does none of it. Whether the prior can be superseded is decided there, under the
+     lock; the handler's own status pre-check is gone, because it turned the retry of a successful supersession into 422.
+  2. **Idempotency-Key required** (like the two creates, B24), under its own command name, with the prior's id folded
+     into the request hash: a retry returns the first replacement (200), the key reused for another prior or for a create
+     is 409, a missing key is 400. No migration: the claim names the replacement in `financial_snapshot_id`.
+  3. **The same request twice at once** both find no claim; the second waits on the prior's lock and then finds it
+     SUPERSEDED by its own key, whose claim is now visible. That is a retry, so the attempt is rolled back and run again,
+     and the second run replays instead of answering 422. Different keys racing leave one replacement; the losers'
+     replacements roll back with their 422.
+  4. **API change.** `POST /v1/financial-snapshots/{id}/supersede` now requires `Idempotency-Key`; the 500
+     `supersession_not_recorded` answer no longer exists. No other service calls this route (checked); a client that
+     sent no key gets 400 `idempotency_key_required`.
+
+  Tests: `internal/store/pc03h_snapshot_supersede_integration_test.go` (real Postgres: retry replays the first
+  replacement; key conflicts across priors and with a create; missing key; refused supersedes of a missing snapshot, a
+  DRAFT, another legal entity's replacement and another tenant's snapshot leave no replacement and no event; eight keys
+  racing leave one replacement, one key racing answers one replacement eight times; a refused `superseded` outbox insert
+  rolls the replacement back and the retry under the same key succeeds) and
+  `internal/handler/pc03h_snapshot_supersede_test.go` (replay 200, 409, 422 without an orphan, 400 without a key, 404).
+  Red first: both handler tests failed on the old code (retry 422, no key 201). Mutation checks: 9 of 9 caught; the
+  same-key race mutation caught in 4 of 4 runs. Load, measured once: 100 supersessions each sent twice under its key
+  from 20 workers in 0.24 s, p99 142 ms, no errors, 100 replays, 100 superseded events, no extra snapshot.
+
+- **B39. ACC-18 publishes LineageVerificationFailed, LineageGapDetected and LineageProjectionRebuilt (tracker PC-03g;
+  migration `000033`).** The spec's ACC-18 row lists all three; none was emitted. Now, in the transaction that records
+  each fact:
+  1. **`accounting.lineage-verification.failed`** when VerifyTracePath finds no recorded edge for the path. Aggregate the
+     verification; a retry under the same Idempotency-Key replays and publishes nothing; a verified path publishes
+     nothing.
+  2. **`accounting.lineage-projection.gap-detected`** once per gap, for each posted journal a RebuildLineageProjection
+     finds without an edge (in its first scan, or still open after it), with `repaired` true only when the rebuild's
+     second scan found the gap closed and its edge is recorded (checked in the same transaction): a gap quarantined
+     while the rebuild ran also leaves the second scan, and it was accepted, not repaired. "Once" is held by `lineage_gap_detections` (tenant, from, journal), inserted with
+     `ON CONFLICT DO NOTHING ... RETURNING` in the same transaction: a later rebuild, or a concurrent one, that sees the
+     same gap publishes nothing more. The table is append-only evidence (000014's reject trigger), under FORCE RLS; its
+     down migration refuses while rows exist, since dropping them would make the next rebuild report every gap again.
+  3. **`accounting.lineage-projection.rebuilt`** once per rebuild, with the status it leaves (CURRENT or DEGRADED), what
+     it checked, found, recorded and left open, and the quarantined count. The status row, the detections and both
+     events are one transaction (`CompleteLineageRebuild`); before, the final status was a separate write.
+  Decisions a reviewer may reverse: gaps are detected only by the rebuild command, never by the VerifyLineageCompleteness
+  query (a query does not publish); a gap reported once is not reported again when a later rebuild repairs it (the
+  rebuilt event counts repairs). Concurrent rebuilds of one entity take turns on its status row, which the transaction
+  writes first; detections are also inserted in a fixed order.
+
+  Tests: `internal/store/pc03g_lineage_events_integration_test.go` (real Postgres: a failed verification once across a
+  replay, none for a verified path; a rebuild reports found, unrepaired and mid-rebuild gaps with the right `repaired`
+  and counts, and does not count as repaired a gap closed by a quarantine during the rebuild or one whose edge another
+  writer recorded after the second scan, a second rebuild reports only the new gap, an empty rebuild reports none; tenants detect their own gaps;
+  one tenant's edge does not repair another tenant's gap; eight concurrent rebuilds listing the gaps in different orders report each once and eight verifications under one key
+  fail once; a refused gap-detected insert records no status, detection or rebuilt event and the retry reports the gap;
+  detections refuse update and delete) and `internal/handler/pc03g_lineage_events_test.go` (correlation and actor on
+  verify and rebuild; the rebuild passes its first scan as found and what is left as remaining). Mutation checks: 11 of
+  12 caught; the survivor (dropping the sort) is equivalent while the status row is written first. The edge-backed
+  `repaired` rule, added after review, has its own six (red first: a quarantined gap was reported repaired), 6 of 6
+  caught. Load, measured once:
+  200 rebuilds over 10 entities of 20 gaps and 200 verifications from 20 workers in 0.26 s, p99 129 ms, no errors,
+  exactly 200 gap-detected events.
+- **B40. ACC-06 refuses to re-run a broken control, adds ReperformControl, and publishes AccountingControlRunStarted and
+  ControlReperformed (tracker PC-04; migration `000034`).** A1 finding 1 was that a break is "resolved" by running the
+  control again until it matches: the close gate reads a control's latest run, so a second run hid the first one's
+  unresolved break. Now:
+  1. **Start guard.** A run of a control (entity, period, subledger, book) whose latest run is an uncertified
+     `EXCEPTION`, not yet reperformed, is refused: 422 `control_has_unresolved_exception` while its exception is OPEN or
+     ASSIGNED, 409 `control_requires_reperformance` once it is RESOLVED. The handler checks before measuring, so a
+     refused run calls no subledger service and compiles no trial balance; the store checks again under the control's
+     transaction-scoped advisory lock, so two racing runs cannot both pass. A rejected (FAILED) break still refuses a
+     fresh run until its exception is resolved: a rejection records that the control failed, it does not explain the
+     break, so reject-then-rerun cannot clear it either; once resolved, a fresh run is a new attempt (a rejected run is
+     terminal and is not reperformed). A MATCHED or certified latest run does not block (on-demand re-runs of a passing
+     control stay possible); another book, period, subledger or entity is another control.
+  2. **ReperformControl**, `POST /v1/subledger-control/runs/{id}/reperform`: permission `SUBLEDGER_CONTROL_RUN` on the
+     run's entity, `Idempotency-Key` required (a retry returns the first reperformance, 200, without measuring again;
+     the key cannot be reused for another run or for `RunSubledgerControl`). `{id}` must be its control's latest run (409
+     `control_run_not_latest`), uncertified (409 `control_already_certified`), not already reperformed (409
+     `control_already_reperformed`) and, if it broke, its exception RESOLVED (422 `control_has_unresolved_exception`).
+     The new run measures the control account `{id}` measured (no mapping lookup, so a mapping changed since cannot
+     turn it into another control), names `{id}` in `reperformance_of_run_id`, and is placed after `{id}` in `run_at`
+     even if this instance's clock is behind, so it is the run the close gate reads. Lock, checks, the run, its own
+     exception if it still breaks, both events and the claim are one transaction. Two reperformances of one run under
+     different keys record one; the same request sent concurrently is answered with the one run (the PC-03h same-key
+     pattern).
+  3. **Certification.** A reperformed run can be neither certified nor rejected (409 `control_already_reperformed`):
+     its reperformance replaced it. Maker-checker follows the chain: whoever resolved the exception of any run the
+     certified run reperformed, directly or further back, cannot certify it (403 `control_self_certification`), as
+     well as the run's own author.
+  4. **Events.** `accounting.control-run.started` for every run, from either command, with
+     `reperformance_of_run_id` empty for a run started on its own; `accounting.control-run.reperformed` for every
+     reperformance, with the prior and new status and the new measurement. Both written to the outbox in the run's
+     transaction; schemas in `contracts/events`, catalogue entries (consumers not declared: §23 names ACC-06
+     consumers only for ControlExceptionRaised and ControlCertified). Also fixed: the
+     `period.subledger-control-exception` schema typed its three amounts `integer` (it was inferred from whole-number
+     samples); they are money with cents, now `number`. A reperformance that still broke by 4.50 would have failed the
+     contract.
+  5. **Migration 000034.** `reperformance_of_run_id` (foreign key to the run; a unique partial index allows one
+     reperformance per run, so a control's history is one chain), added to the append-only finding the 000025 trigger
+     protects. The down migration refuses while any reperformance exists, since dropping the column would erase which
+     run replaced which.
+  Decisions a reviewer may reverse:
+  - Planned and Running are not persisted states. A run is measured and recorded in one synchronous request, so
+    `started` is published with the outcome already known; nothing schedules runs ("scheduled and on-demand" is
+    on-demand only). Exception/Passed is the run's status, Reperformed is "named by a later run", Certified/Failed is
+    its certification.
+  - A RESOLVED `EXCEPTION` run may still be certified without being reperformed (the 2026-11-05 behaviour, e.g. for an
+    explained timing difference). The spec's state model routes Exception through Reperformed; refusing that is an
+    Accounting decision (tracker PC-04a).
+  - A passing, uncertified run may be reperformed (Passed → Reperformed), and run again on its own.
+  - `HasUnresolvedException`, which guards `RemoveCloseRequirement`, still reads the control's latest run across
+    periods, so a later period's run hides an earlier period's unresolved break from that one check (tracker PC-04b);
+    the close gate reads each period's latest run and is unaffected.
+  - "Deterministic re-performance" is not met: a reperformance re-reads live totals, so it cannot reproduce the prior
+    measurement until the population is frozen (A2, tracker PC-05).
+  Frontend impact: after an EXCEPTION, the UI resolves the exception and calls `/reperform`; `POST /runs` for that
+  control is refused until then.
+
+  Tests: `internal/store/pc04_control_lifecycle_integration_test.go` (real Postgres: started for every run; a break
+  refuses a re-run before and after resolution and is reperformed, the reperformance is the latest run even with a
+  clock behind, publishes started and reperformed with exact cents, and replaces the prior for certification; a chain
+  of reperformances keeps maker-checker back to the first resolver; a rejected break refuses a fresh run until it is
+  resolved; not-latest, unknown, other-period and
+  other-account reperformances record nothing; a break holds only its own book, period, subledger and entity; a retry
+  replays and the key cannot be reused across runs or commands; 8 racing breaking runs record one, 8 racing
+  reperformances record one, 8 same-key reperformances answer with one; another tenant's runs are invisible; a failed
+  reperformed event records nothing and the retry succeeds; the database refuses a rewritten pointer (P0001), a second
+  reperformance (23505) and a dangling one (23503); end to end over HTTP with the caller's correlation id, no trial
+  balance for a refused run and no mapping lookup for a reperformance) and
+  `internal/handler/pc04_control_reperform_test.go` (status codes and error codes of every refusal, authorization on
+  the prior run's entity, a retry answered while the ledger is down, the frozen control account). Four existing tests
+  encoded finding 1 (a later MATCHED run clearing an unresolved break in the same period) and now use a later period or
+  expect the refusal. Mutation checks: 21 of 22 caught (start guard, rejected break, handler pre-check, control lock, both events, every refusal, same-key retry, certify of a replaced run, chain maker-checker, other-control check, run_at placement, frozen account, HTTP codes, tenant filter, unique index, append-only pointer, command-scoped replay); the survivor (no tenant filter on the reperformed-by lookup) is equivalent while pointers are only written by the store within a tenant: run ids are globally unique and the unique index allows one pointer per run. The racing-starts test slows each insert with a test-only trigger, so it fails deterministically without the lock (the first version did not). Load, measured once: 1,000 calls (20 workers each running 10 break, refused re-run, reperform and fresh-run cycles, plus 4 workers contending on one control) in 0.66 s, p50 10 ms, p99 106 ms, no errors, exactly 200 reperformed events. Migration 000034 down then up applies cleanly with no reperformances and is refused, leaving the column, once one exists.
+
+- **B41. ACC-07/08 amendments need an independent approval and step a schedule version (tracker PC-06; migration
+  `000035`).** Closes the approval and versioning half of A3. Now:
+  1. **Request.** `POST /v1/accruals/{id}/amend` and `POST /v1/prepayments/{id}/modify` record a
+     `PENDING_APPROVAL` amendment and answer 202 with it; the schedule's terms do not change. Body: `total_amount`,
+     `period_count` and a required `reason` (400 `missing_fields` without one). Permission `ACCRUAL_AMEND` /
+     `PREPAYMENT_MODIFY`; `Idempotency-Key` and `If-Match` as before. Refused with 409
+     `schedule_has_recognized_periods` once any period is recognized (the re-spread is PC-06a), 409
+     `schedule_amendment_pending` while another amendment waits (one pending per schedule, also a unique partial
+     index), and when the schedule is not APPROVED/ACTIVE.
+  2. **Decide.** `POST /{id}/amendments/{amendment_id}/approve` (permission `ACCRUAL_APPROVE` / `PREPAYMENT_APPROVE`,
+     optional note) by anyone but the requester (403 `self_approval_forbidden`, also a `sod_` CHECK constraint), and
+     `POST .../reject` with a required reason. Approval re-checks under the schedule's row lock: still amendable, no
+     period recognized since the request, schedule version unchanged since the request (409
+     `schedule_amendment_stale`). Then, in one transaction, the amendment becomes APPROVED, the schedule takes its
+     terms and `schedule_version` + 1, and the event is written to the outbox. A decided amendment cannot be decided
+     again (409 `schedule_amendment_not_pending`); an unknown one, or one of another schedule, is 404
+     `schedule_amendment_not_found`. `GET /{id}/amendments` lists the history (view permission). Rejection has no
+     separation rule, so the requester withdraws a request by rejecting it; a pending amendment left on a cancelled or
+     terminated schedule can only be rejected.
+  3. **Recognition.** `RunAccrualRecognition` and prepayment recognition answer 409 `schedule_amendment_pending` while
+     an amendment waits. Each recognition instance stores the `schedule_version` its amount was computed from.
+     Recognition takes the schedule row `FOR SHARE` and approval takes it `FOR UPDATE`, so they serialize: an approval
+     either sees the recognized period and refuses, or the recognition waits and computes from the new terms. A
+     recognition computed from old terms that commits after an approval is recorded as it happened (logged), then
+     further recognition is refused with 409 `schedule_spread_undecided` until Accounting decides PC-06a; a replay of
+     an already recorded period is still answered.
+  4. **Database guards.** A trigger on both schedule tables refuses any change to `total_amount`, `period_count` or
+     `schedule_version` unless the version steps by exactly one and an APPROVED amendment names exactly those terms for
+     that version; raw SQL cannot amend a schedule without one. Amendments cannot be deleted, and only the decision
+     columns of a pending one can change. The decision-shape CHECK is NULL-safe (`IS NOT DISTINCT FROM`, wrapped in
+     `COALESCE(..., false)`): a CHECK passes when it evaluates to NULL, so the first version accepted an APPROVED row
+     with no resulting version. RLS FORCE and explicit `tenant_id` filters as elsewhere. The down migration refuses
+     while any amendment exists.
+  5. **Idempotency.** New commands `RequestAccrualAmendment`, `RequestPrepaymentModification`,
+     `ApproveScheduleAmendment` and `RejectScheduleAmendment`, claiming a new `schedule_amendment_id`
+     column of `command_idempotency`. Because the names are new, a key used before PC-06 for amend/modify is answered
+     as a key conflict, never replayed as if it had applied the terms. The B10 ordering note is resolved: the
+     recognized-period check runs in the store after the claim lookup.
+  6. **Events.** `accounting.prepayment-schedule.future-periods-amended` (schema 1.1.0) and the new
+     `accounting.accrual-schedule.future-periods-amended` are published on approval, not on request. The actor is the
+     approver; the data carries `amendment_id`, `reason`, previous and new totals, period counts and schedule versions,
+     `amended_by_principal_id` (the requester) and `approved_by_principal_id`. Catalogue entry added.
+  Decisions a reviewer may reverse:
+  - Every amendment needs an independent approver: §11 asks it for "material" changes, and no materiality threshold
+    exists (R2R §29, framework; tracker PC-06a, S2).
+  - A schedule with a recognized period cannot be amended at all, rather than re-spread by a rule nobody approved.
+  - Schedules amended before PC-06 recorded their recognitions as version 1; their true history is unknown.
+  - `ExplainScheduleVersion` is the amendment list, not a separate query.
+  Frontend impact: amend/modify return 202 with an amendment, need `reason`, and a second user calls `/approve`;
+  recognition returns 409 while an amendment is pending.
+
+  Tests: `internal/store/pc06_schedule_amendment_integration_test.go` (real Postgres, both schedule kinds: applied only
+  by an independent approval with the exact event; rejection changes nothing; refusals when not amendable and across
+  tenants; an approval racing a slow in-flight recognition; recognition from replaced terms blocks the rest but a
+  replay is answered; six concurrent approvers apply once; raw-SQL guards; down migration refusal and down/up) and
+  `internal/handler/pc06_schedule_amendment_test.go` (status and error codes, authorization per action, reason
+  validation, stale If-Match). Existing amend/modify tests were rewritten to the request-approve flow. Mutation checks:
+  22 of 25 caught (request and approval recognized-period checks, approval status check, recognition lock, approval
+  event, every blocker branch, handler blocker, recorded version, reason on request and reject, approve permission,
+  terms trigger, amendment append-only, decided twice, sod constraint, pending index, tenant filters on list and lock,
+  version step, stale check). The stale check first survived: the service cannot move a schedule's version while an
+  amendment is pending, so a test now makes the drift with triggers off (`TestPC06_ApprovalRefusesAnAmendmentFromAnotherVersion`).
+  The three survivors are each caught by a second layer with the same result: the store's self-approval check (the
+  `sod_` constraint returns the same 403), its pending check (the unique index returns the same 409), and the NULL-safe
+  comparison in the decision CHECK (the `COALESCE(..., false)` wrapper alone refuses the NULL). The layers behind them
+  are tested on their own.
+
+- **B42. ACC-06 totals-only runs are labelled POPULATION_NOT_ASSERTED and neither certify nor satisfy the close (tracker
+  PC-05 D3; ZS-FIN-CTO-002 D3; migration `000036`).** The directive: "Keep existing total comparison only as diagnostic
+  marked POPULATION_NOT_ASSERTED, never certify or satisfy required control ... No hard-close/compliance assertion for
+  missing required population" and "Preserve old runs and mark as legacy totals-only; never rewrite as
+  engine-certified." Every run ACC-06 measures (AP, AR, ASSETS, INVENTORY_VALUE, PROJECT_REVENUE and the completeness
+  checks) reads live totals or counts with no cut-off population, so all of them are diagnostics.
+  1. **Label.** `subledger_control_runs.population_assertion` (NOT NULL, default `POPULATION_NOT_ASSERTED`) labels every
+     run, past and future. A CHECK admits only `POPULATION_NOT_ASSERTED` until runs are projected from the engine's
+     frozen populations (D1/D2), so no write can claim an assertion that was never made. The label is part of the
+     append-only finding (`reject_control_run_mutation()` redefined). The run response and
+     `accounting.control-run.started` (schema 1.1.0) carry `population_assertion`.
+  2. **Certification.** `CertifyControlRun` refuses CERTIFIED on a not-asserted run with
+     `ErrControlPopulationNotAsserted` (409 `population_not_asserted`), after the existing refusals (unknown run,
+     already decided, reperformed, maker-checker, unresolved exception), so those still answer first. Rejection
+     (FAILED) stays possible. A NOT VALID CHECK (`subledger_control_runs_certified_population_asserted`) refuses a
+     certification of a not-asserted run written with the service bypassed; runs certified before 000036 keep their
+     history (legacy totals-only) and are not relied on.
+  3. **Close.** `controlFindings` has a new kind: a MATCHED run without an asserted population blocks with
+     `subledger_control_population_not_asserted: the latest <control> control run (<id>) matched on live totals with no
+     asserted population ...`, and `GET /v1/subledger-control/blocking` lists it with `blocking_reason =
+     POPULATION_NOT_ASSERTED`. An EXCEPTION run still reports its break. Soft close does not read the runs.
+  4. **Envelope versions.** A new `factSchemaVersion` stamps 1.1.0 on `control-run.started` and on
+     `prepayment-schedule.future-periods-amended`. The latter fixes a PC-06 defect: its contract said 1.1.0 while the
+     envelope said 1.0.0. A store test now compares every envelope it publishes with the version its contract declares.
+  Decisions a reviewer may reverse:
+  - Hard close is blocked for every entity until D1/D2 (engine projection) land; there is no totals-only waiver
+    ("No permanent totals-only exception"). An entity can only close with the subledger gate off, the existing
+    deployment switch that D4 will replace with a per-entity/book OFF/OBSERVE/ENFORCE mode.
+  - Soft close is unaffected but has no Controller-approved time-bounded scope or compensating-control record yet
+    (directive D3); it never asserted controls, so nothing is weakened.
+  - `POPULATION_ASSERTED` exists in the domain and the gate already accepts it; the database refuses it until D1/D2 add
+    the columns that prove it (engine run id, snapshot references, watermark, hashes).
+  Frontend impact: control runs show `population_assertion`; certify of such a run returns 409
+  `population_not_asserted`; hard close lists `subledger_control_population_not_asserted` until the engine projection
+  exists.
+
+  Tests: `internal/handler/pc05_population_assertion_test.go` (a recorded run is labelled; a totals-only MATCHED run
+  blocks hard close and is named, an asserted one does not; a break is still a break; soft close unaffected; the blocking
+  read names the reason; certify refused after maker-checker, reject allowed) and
+  `internal/store/pc05_population_assertion_integration_test.go` (real Postgres: stored and published label, schema
+  1.1.0, certify refused with nothing recorded or published, reject allowed; raw SQL refused for an assertion claim, an
+  unknown label and a certification, with valid controls; the trigger keeps the label immutable; down/up keeping a legacy
+  certification and binding new ones; every envelope matches its contract's version). Existing certify tests now expect
+  the refusal, or mark a stub run as asserted where they test the certification path itself. Mutation checks: 14 of 14 caught (store certify
+  refusal, insert label, event label, both envelope versions, gate, handler label, blocking reason, 409 mapping, both
+  CHECKs, trigger, NOT VALID, down's trigger).
+- **B43. The close certifier did not approve a waiver the close relies on (tracker PC-02b, CTO directive ZS-FIN-CTO-002
+  C1(a), 2026-12-19; extends B32).** The directive: "Independent close certifier must differ from ... anybody approving
+  relied-upon exclusion or checklist removal ... Implement (a) immediately ... Fail closed when identities or lineage are
+  unavailable ... no self-waiver." A close relies on two kinds of waiver, both recorded only here:
+  1. **A bank-account exclusion** the close uses: an in-scope account (ACTIVE or SUSPENDED, existing by period end) the
+     checklist excludes, so no reconciliation is asked for it. Its approver is the principal who added the exclusion (that
+     needs `PERIOD_CLOSE_EXCLUSION_APPROVE`; there is no second step). An exclusion of an account out of scope, or any
+     exclusion while the bank gate is off, waives nothing and bars nobody.
+  2. **A removed subledger control** the close no longer requires: for each subledger and book, the latest removal of a
+     `SUBLEDGER_CONTROL` requirement, unless the same control is required again (an active requirement for the same
+     subledger and book). Its approver is the remover. An earlier removal that was later undone and removed again by
+     someone else bars only the later remover. While the subledger gate is off no control is relied on, so no removal is.
+  Both are now part of the signed reliance manifest: `excluded_bank_accounts[].approved_by_principal_id` and a new
+  `removed_subledger_controls[]` (requirement, subledger, book, removed at, by, reason). Both are optional in the JSON, so
+  manifests signed before this still decode and verify (their signed bytes are kept as they were).
+  A hard close or reclose by the approver of any of these waivers is refused with **403 `certifier_approved_waiver`**,
+  naming the requirement ids; a waiver whose approver is not on record (blank) is **409 `preparer_not_recorded`**, whoever
+  certifies (fail closed). The check runs after the readiness read (which finds the waivers) and before the kernel seal,
+  the trial balance and REF-05, so a refused close changes nothing anywhere. A failure to read the removed controls is
+  503, like the checklist itself. The store reads removals with `ListRemovedSubledgerControls` (explicit tenant and entity
+  predicates under RLS, latest first).
+  **Interpretation a reviewer may reverse:** "relied-upon" is read as "in force at this close", not "approved during this
+  period": an exclusion added two years ago still waives this month's reconciliation, so its approver still cannot
+  certify. A small team needs a second certifier, or the waiver withdrawn and re-approved by someone else; the directive
+  says small teams need alternate authorized staff, not a weaker control. **Not covered here:** C1(b) (the certifiers of
+  the bank reconciliations and controls relied on; needs principals in the reliance contracts, tracker PC-02c), and telling
+  a human from a service principal (this service sees only principal ids; noted for the identity work).
+  **Frontend impact:** hard close and reclose can answer 403 `certifier_approved_waiver` (another person must certify) and
+  409 `preparer_not_recorded` for a waiver with no recorded approver; the evidence view's reliance shows the two new fields.
+  Tests: `internal/handler/pc02b_waiver_certifier_test.go` (exclusion approver refused and an independent certifier allowed
+  with the approver in the signed reliance; out-of-scope account and bank gate off bar nobody; remover refused and named
+  in the reliance; a removal required again is not a waiver, another book's is; only the removal in force counts;
+  subledger gate off; blank approver for either kind is 409; unreadable removals 503 then recovery; reclose; a refused
+  close never touches the kernel), `internal/store/pc02b_removed_controls_integration_test.go` (as the application role:
+  kind, entity, tenant, order, active rows excluded, no tenant refused). Existing close fixtures now carry the exclusion's
+  approver, as the database requires. Mutation checks: 19 of 20 caught; the survivor removes the handler's kind filter,
+  which the store's own `kind` predicate makes unobservable.
+- **B44. ACC-06's AP and AR controls mirror the ZS-CONTROL engine's runs; the close relies on them only when the engine
+  confirms them live (tracker PC-05a; CTO directive ZS-FIN-CTO-002 D1/D2; migration `000037`).** D1: "financial-control-svc
+  owns FIN-CTRL-001 AR and FIN-CTRL-002 AP, matching, frozen population and certified exception decisions ... ACC-06
+  records run ID, snapshot references, counts, totals, watermark, hashes and result; never stores a parallel population
+  or computes a competing result." D2: "Engine is the only lifecycle authority for AP/AR ... ACC-06 mirrors MATCH as
+  MATCHED only when population asserted; VARIANCE/PARTIAL/INDETERMINATE as EXCEPTION with reasons; certification is a
+  read-only reliance on the current certified engine run (no second certification) ... projection lag cannot grant
+  close. Hard close must validate live authoritative certificate/version and watermarks ... A timeout or incompatible
+  contract denies close."
+  1. **Projection.** `POST /v1/subledger-control/runs` for AP or AR (`source` ENGINE, the default) measures nothing: it
+     asks financial-control-svc for the control's definition (FIN-CTRL-002 AP, FIN-CTRL-001 AR) and its current run for
+     the entity and period (the latest not superseded; or `engine_run_id`, checked to be that control, entity and
+     period), reads the run and its frozen populations, and records a run carrying the engine run id, rule version and
+     digest, lifecycle, result and certification states, version, prior run, and per side the population id, row count,
+     control totals, hash and source watermark. No population records are copied.
+  2. **What it shows.** PASS or PASS_WITH_APPROVED_EXCEPTIONS with both sides frozen (hash and watermark) is MATCHED and
+     `POPULATION_ASSERTED`; FAIL is EXCEPTION (asserted); INDETERMINATE, NOT_EVALUATED or a side not frozen is EXCEPTION
+     and not asserted; a SUPERSEDED, FAILED or EXPIRED engine run is EXCEPTION; each with its reasons. The subledger and
+     GL figures are the two sides' totals when each is one and the same currency, else 0 (the totals per currency stay
+     in the populations). Asking again records a new projection; the latest is the one the close reads.
+  3. **Lifecycle in the engine.** A mirrored run opens no ACC-06 exception and is never certified, rejected or
+     reperformed here (409 `engine_owns_control_lifecycle`); that happens in financial-control-svc.
+  4. **Close.** Hard close, reclose and the readiness views rely on a mirrored MATCHED control only after asking the
+     engine again at that moment: the run must still be certified, passing, not superseded, at the version and rule
+     recorded, with the same populations (ids, counts, hashes, watermarks). Anything else is a blocker
+     (`subledger_control_engine_not_reliable`, blocking reason `ENGINE_NOT_RELIABLE`); no answer is
+     `subledger_control_engine_unavailable` (close denied). A mirrored EXCEPTION blocks as
+     `subledger_control_engine_exception`. What was relied on, as the engine answered, is in the close's signed reliance
+     (`subledger_controls[].engine`).
+  5. **Database** (migration `000037`): only a projection may be `POPULATION_ASSERTED`; a projection is whole (every
+     engine column, populations an array; NULLs refuse, not pass), AP is FIN-CTRL-002 and AR FIN-CTRL-001, never an
+     ACC-06 reperformance, never certified here; every engine column is part of the append-only finding. Down is
+     refused once a projection is recorded. `control-run.started` 1.2.0 carries `engine` for a projection.
+  **Interpretations a reviewer may reverse:** (a) ACC-06 does not create or execute engine runs; it takes the run the
+  engine's own workflow produced (D1's "requests existing engine run" read as asking the engine for its run). Scope
+  beyond tenant, entity, period and control (book, control-account set, currency, cut-off) is the engine run's own,
+  recorded through its rule version and digest. (b) The engine's period id is ACC-06's fiscal period name, as the close
+  gate already uses; the engine reads it as a calendar month (`YYYY-MM`), so a non-calendar fiscal period finds no
+  engine run and the close stays blocked (fail closed). (c) AP and AR default to the engine; `source
+  TOTALS_DIAGNOSTIC` keeps the old live-totals measurement as a POPULATION_NOT_ASSERTED diagnostic. (d) The live check
+  is a read immediately before the close commits, not a cross-service lock: an engine change in between is caught by
+  the next read (the engine's certified runs change only by supersession or revocation). Engine events are not
+  consumed; nothing depends on them, since the close always asks live.
+  **Not in this row:** D4's per-entity/book OFF/OBSERVE/ENFORCE mode (PC-05b); asset, inventory and project populations
+  (D3, owning services).
+  **Deploy:** migration `000037`; `FINCTRL_SERVICE_URL` must reach financial-control-svc; the closing principal needs
+  the engine's read permission for runs and definitions; FIN-CTRL-001/002 seeded and run (PERIOD_END) and certified per
+  entity in financial-control-svc, or hard close stays blocked.
+  **Frontend:** the AP/AR control panel runs "Record from engine" (no mapping key), shows the engine run, its states,
+  rule version and each side's count, totals, hash and watermark, and links to financial-control-svc for exceptions,
+  reperformance and certification; certify/reject/reperform buttons are hidden for mirrored runs (409
+  `engine_owns_control_lifecycle`); new blockers `ENGINE_NOT_RELIABLE`, `subledger_control_engine_unavailable` and
+  `subledger_control_engine_exception`; errors 409 `engine_run_not_found`, `engine_run_mismatch`, 503
+  `financial_control_unavailable`, 400 `invalid_source`.
+  Tests: `internal/domain/pc05a_engine_projection_test.go` (mapping, sorting, exact totals, multi-currency, mismatch,
+  every reliance check), `internal/clients/pc05a_engine_test.go` (definition, current-run choice, echoes, 404, no
+  answer), `internal/handler/pc05a_engine_projection_test.go` (projection and replay without asking the engine again,
+  each engine answer, no run or wrong run, source checks, lifecycle refusals, hard close confirmed or blocked for each
+  change and for no answer, engine exception wording, the blocking view), `internal/store/pc05a_engine_projection_integration_test.go`
+  (round trip, no ACC-06 exception, not blocked by an ACC-06 break, event 1.2.0, certify refused, every database rule
+  by raw SQL with valid controls, down refused then down/up). Mutation checks: 49 of 50 caught; the first pass left
+  four survivors (sides in different currencies, a recorded population missing live, the domain's reperform refusal,
+  the engine evidence in the signed reliance), each closed by a test above. The one equivalent: the handler's reperform
+  refusal, which the domain rule repeats with the same answer (kept so the refusal follows authorization).

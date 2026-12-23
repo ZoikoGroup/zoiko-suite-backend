@@ -94,6 +94,12 @@ func (h *KernelHandler) ApplyPeriodSeal(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusUnprocessableEntity, "authority_required", "reopening a sealed period needs the authority that permits it and a reason")
 		return
 	}
+	// Every seal action carries an Idempotency-Key header, the spec's rule for state-changing commands. REOPEN and RESEAL are bound to it (tracker ID-14); SEAL is idempotent by state and claims nothing.
+	key, ok := requireCommandKey(w, r)
+	if !ok {
+		return
+	}
+
 	tenant, a, ok := h.guardFor(w, r, action, b.LegalEntityID)
 	if !ok {
 		return
@@ -102,7 +108,7 @@ func (h *KernelHandler) ApplyPeriodSeal(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	seal, err := s.ApplySeal(r.Context(), tenant, b.LegalEntityID, strings.TrimSpace(b.FiscalPeriod), b.Action, a.PrincipalID, strings.TrimSpace(b.AuthorityRef), strings.TrimSpace(b.Reason), time.Now().UTC())
+	seal, err := s.ApplySeal(r.Context(), tenant, b.LegalEntityID, strings.TrimSpace(b.FiscalPeriod), b.Action, a.PrincipalID, strings.TrimSpace(b.AuthorityRef), strings.TrimSpace(b.Reason), key, time.Now().UTC())
 	if err != nil {
 		h.fail(w, err)
 		return
@@ -110,6 +116,9 @@ func (h *KernelHandler) ApplyPeriodSeal(w http.ResponseWriter, r *http.Request) 
 	status := http.StatusOK
 	if !seal.Existing && b.Action == kernel.SealActionSeal {
 		status = http.StatusCreated
+	}
+	if seal.Replayed {
+		w.Header().Set("Idempotent-Replay", "true")
 	}
 	writeJSON(w, status, seal)
 }

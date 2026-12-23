@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -146,6 +148,102 @@ func (s *PgStore) enqueuePeriodEvent(ctx context.Context, tx pgx.Tx, fact, legac
 		return fmt.Errorf("enqueue period.%s event: %w", fact, err)
 	}
 	return nil
+}
+
+// enqueueAccrualEvent writes one ACC-07 accrual fact (tracker PC-03a, §23 "ACC-07 | AccrualCreated;
+// AccrualApproved; AccrualRecognitionDue; AccrualRecognized; AccrualReversed") to the outbox inside tx, the
+// transaction that made it true: com.zoikosuite.accounting.accrual-schedule.<fact>, aggregate the schedule. The
+// caller's correlation id comes from the context (svcmiddleware.WithCorrelationID). No legacy type: these events are
+// new, so no consumer filters on an older name. AccrualRecognitionDue has no event: nothing in this service marks a
+// period due (recognition is run by the caller), the same reading A12 took for ACC-09's AllocationDue.
+func (s *PgStore) enqueueAccrualEvent(ctx context.Context, tx pgx.Tx, fact, tenantID, legalEntityID, scheduleID, actorID string, data map[string]any) error {
+	return s.enqueueScheduleEvent(ctx, tx, "accrual-schedule", fact, tenantID, legalEntityID, scheduleID, actorID, data)
+}
+
+// enqueuePrepaymentEvent writes one ACC-08 prepayment fact (tracker PC-03b, ACC-08 "Events produced:
+// RecognitionScheduleCreated; RecognitionPeriodPosted; RecognitionScheduleModified; RecognitionScheduleCompleted") to
+// the outbox inside tx, the transaction that made it true: com.zoikosuite.accounting.prepayment-schedule.<fact>, one of
+// created, period-posted, future-periods-amended (the spec's RecognitionScheduleModified; §27 forbids the generic verb),
+// completed and terminated. "terminated" is not in the spec's list; it is the other way a schedule ends, and the one that
+// can leave a balance written off (SPEC_DEVIATIONS B34).
+func (s *PgStore) enqueuePrepaymentEvent(ctx context.Context, tx pgx.Tx, fact, tenantID, legalEntityID, scheduleID, actorID string, data map[string]any) error {
+	return s.enqueueScheduleEvent(ctx, tx, "prepayment-schedule", fact, tenantID, legalEntityID, scheduleID, actorID, data)
+}
+
+// enqueueScheduleEvent is the shared body: com.zoikosuite.accounting.<aggregate>.<fact>, aggregate id the schedule,
+// correlation id from the context.
+func (s *PgStore) enqueueScheduleEvent(ctx context.Context, tx pgx.Tx, aggregate, fact, tenantID, legalEntityID, scheduleID, actorID string, data map[string]any) error {
+	return s.enqueueFact(ctx, tx, aggregate, fact, tenantID, legalEntityID, scheduleID, svcmiddleware.CorrelationIDFromContext(ctx), actorID, data)
+}
+
+// factSchemaVersion is the payload schema version of com.zoikosuite.accounting.<aggregate>.<fact> (contracts/events):
+// 1.1.0 for prepayment-schedule.future-periods-amended since PC-06 (amendment approval) and control-run.started since
+// PC-05 D3 (population_assertion), 1.0.0 otherwise.
+func factSchemaVersion(aggregate, fact string) string {
+	switch aggregate + "." + fact {
+	case "prepayment-schedule.future-periods-amended":
+		return "1.1.0"
+	case "control-run.started": // 1.2.0: PC-05a's engine projection fields
+		return "1.2.0"
+	}
+	return "1.0.0"
+}
+
+// enqueueFact writes com.zoikosuite.accounting.<aggregate>.<fact> for aggregateID to the outbox inside tx.
+func (s *PgStore) enqueueFact(ctx context.Context, tx pgx.Tx, aggregate, fact, tenantID, legalEntityID, aggregateID, correlationID, actorID string, data map[string]any) error {
+	env, err := envelope.New(envelope.Spec{
+		Type:            "com.zoikosuite.accounting." + aggregate + "." + fact,
+		Service:         "financial-close-svc",
+		SchemaVersion:   factSchemaVersion(aggregate, fact),
+		OccurredAt:      time.Now().UTC(),
+		TenantID:        tenantID,
+		LegalEntityID:   legalEntityID,
+		AggregateType:   aggregate,
+		AggregateID:     aggregateID,
+		CorrelationID:   correlationID,
+		ActorID:         actorID,
+		ResidencyRegion: s.eventRegion,
+		Classification:  envelope.Confidential,
+		Data:            data,
+	})
+	if err != nil {
+		return fmt.Errorf("build %s.%s event: %w", aggregate, fact, err)
+	}
+	if err := outbox.Enqueue(ctx, tx, env); err != nil {
+		return fmt.Errorf("enqueue %s.%s event: %w", aggregate, fact, err)
+	}
+	return nil
+}
+
+// prepaymentFacts is what every prepayment event reads back from the rows themselves: amounts as exact NUMERIC text,
+// never a formatted float. recognized is every recognition recorded so far (a termination settlement included);
+// remaining is total less recognized.
+type prepaymentFacts struct {
+	legalEntityID, total, currency, recognized, remaining string
+	periodCount                                           int
+	version                                               int64
+}
+
+func prepaymentScheduleFacts(ctx context.Context, tx pgx.Tx, tenantID, scheduleID string) (f prepaymentFacts, err error) {
+	err = tx.QueryRow(ctx, `
+		SELECT s.legal_entity_id, s.total_amount::text, COALESCE(s.currency_code, ''), s.period_count, s.version,
+		       COALESCE(r.total, 0)::numeric(18,2)::text, (s.total_amount - COALESCE(r.total, 0))::numeric(18,2)::text
+		  FROM prepayment_schedules s
+		  LEFT JOIN LATERAL (
+		       SELECT SUM(i.recognized_amount) AS total FROM prepayment_recognition_instances i
+		        WHERE i.tenant_id = s.tenant_id AND i.schedule_id = s.schedule_id) r ON true
+		 WHERE s.tenant_id = $1 AND s.schedule_id = $2`, tenantID, scheduleID).
+		Scan(&f.legalEntityID, &f.total, &f.currency, &f.periodCount, &f.version, &f.recognized, &f.remaining)
+	return f, err
+}
+
+// accrualScheduleFacts reads, inside tx, what every accrual event names about its schedule: the legal entity, the
+// exact total (NUMERIC text, never through a float) and the currency.
+func accrualScheduleFacts(ctx context.Context, tx pgx.Tx, tenantID, scheduleID string) (legalEntityID, totalAmount, currency string, err error) {
+	err = tx.QueryRow(ctx, `
+		SELECT legal_entity_id, total_amount::text, COALESCE(currency_code, '')
+		  FROM accrual_schedules WHERE tenant_id = $1 AND schedule_id = $2`, tenantID, scheduleID).Scan(&legalEntityID, &totalAmount, &currency)
+	return legalEntityID, totalAmount, currency, err
 }
 
 // CreateFiscalPeriod inserts a fiscal period header in OPEN status.
@@ -516,23 +614,83 @@ func (s *PgStore) CreateControlRun(ctx context.Context, run *domain.SubledgerCon
 
 // insertControlRun writes one control run (and, for an EXCEPTION, its event and open exception) in tx. Shared by CreateControlRun and
 // the claimed CreateControlRunClaimed.
+//
+// Tracker PC-04 (A1): every run of one control (entity, period, subledger, book) takes that control's lock first, and a run
+// started on its own must pass domain.ControlStartBlock against the latest run, so a break cannot be superseded by running
+// the control again. A reperformance (ReperformanceOfRunID set) is checked by ReperformControlRunClaimed instead. Every run
+// publishes com.zoikosuite.accounting.control-run.started (ACC-06 AccountingControlRunStarted).
 func (s *PgStore) insertControlRun(ctx context.Context, tx pgx.Tx, run *domain.SubledgerControlRun, correlationID, actorID string) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if err := controlKeyLock(ctx, tx, tenantID, run.LegalEntityID, run.FiscalPeriod, run.Subledger, run.BookID); err != nil {
+		return err
+	}
+	latest, exc, reperformed, err := latestControlRunState(ctx, tx, tenantID, run.LegalEntityID, run.FiscalPeriod, run.Subledger, run.BookID)
+	if err != nil {
+		return err
+	}
+	// An engine projection (tracker PC-05a) mirrors the engine, which owns the control's exceptions and reperformance
+	// (ZS-FIN-CTO-002 D2): a new projection is never blocked by an ACC-06 break, and opens no ACC-06 exception.
+	if run.ReperformanceOfRunID == "" && run.Engine == nil {
+		if err := domain.ControlStartBlock(latest, exc, reperformed); err != nil {
+			return err
+		}
+	}
+	assertion := domain.PopulationNotAsserted
+	var eng engineColumns
+	if run.Engine != nil {
+		assertion = run.PopulationAssertion
+		var err error
+		if eng, err = engineColumnValues(run.Engine); err != nil {
+			return err
+		}
+	}
+	// The close gate and the checks above take a control's latest run by run_at. A run recorded now must be that latest run,
+	// even when this instance's clock is behind the one that recorded the previous run, so it is placed one microsecond
+	// (run_at's precision) after it instead. run_at is stored to the microsecond, so it is compared at that precision.
+	run.RunAt = run.RunAt.Truncate(time.Microsecond)
+	if latest != nil && !run.RunAt.After(latest.RunAt) {
+		run.RunAt = latest.RunAt.Add(time.Microsecond)
+	}
 	{
 		_, err := tx.Exec(ctx, `
 			INSERT INTO subledger_control_runs (
 				control_run_id, tenant_id, legal_entity_id, fiscal_period, subledger,
 				control_account_code, subledger_total_amount, gl_control_balance_amount,
-				difference_amount, status, run_at, run_by_principal_id, book_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULLIF($13, ''))
+				difference_amount, status, run_at, run_by_principal_id, book_id, reperformance_of_run_id, population_assertion,
+				engine_run_id, engine_control_code, engine_rule_version, engine_rule_digest, engine_lifecycle_state,
+				engine_result_state, engine_certification_state, engine_run_version, engine_prior_run_id, engine_populations
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULLIF($13, ''), NULLIF($14, '')::uuid, $15,
+				$16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
 		`, run.ControlRunID, tenantID, run.LegalEntityID, run.FiscalPeriod, run.Subledger,
 			run.ControlAccountCode, run.SubledgerTotalAmount, run.GLControlBalanceAmount,
-			run.DifferenceAmount, run.Status, run.RunAt, run.RunByPrincipalID, run.BookID)
+			run.DifferenceAmount, run.Status, run.RunAt, run.RunByPrincipalID, run.BookID, run.ReperformanceOfRunID,
+			assertion, eng.runID, eng.code, eng.ruleVersion, eng.ruleDigest, eng.lifecycle, eng.result, eng.cert, eng.version,
+			eng.prior, eng.populations)
 		if err != nil {
 			return err
 		}
-		// Enqueue subledger control exception event if status is EXCEPTION.
-		if run.Status == "EXCEPTION" {
+		started := map[string]any{
+			"control_run_id":          run.ControlRunID,
+			"legal_entity_id":         run.LegalEntityID,
+			"fiscal_period":           run.FiscalPeriod,
+			"subledger":               run.Subledger,
+			"book_id":                 run.BookID,
+			"control_account_code":    run.ControlAccountCode,
+			"reperformance_of_run_id": run.ReperformanceOfRunID,
+			"run_by_principal_id":     run.RunByPrincipalID,
+			"started_at":              run.RunAt,
+			"population_assertion":    assertion,
+		}
+		// PC-05a (schema 1.2.0): the engine run an AP or AR run mirrors; absent for a run ACC-06 measured itself.
+		if run.Engine != nil {
+			started["engine"] = run.Engine
+		}
+		if err := s.enqueueFact(ctx, tx, "control-run", "started", tenantID, run.LegalEntityID, run.ControlRunID, correlationID, actorID, started); err != nil {
+			return err
+		}
+		// Enqueue subledger control exception event if status is EXCEPTION. An engine projection's exception is the
+		// engine's: it is handled there (ZS-FIN-CTO-002 D2), so ACC-06 opens none.
+		if run.Status == "EXCEPTION" && run.Engine == nil {
 			if err := s.enqueuePeriodEvent(ctx, tx, "subledger-control-exception", "subledger.control.exception", tenantID, run.LegalEntityID, run.ControlRunID, actorID, correlationID, map[string]any{
 				"control_run_id":            run.ControlRunID,
 				"tenant_id":                 run.TenantID,
@@ -568,19 +726,134 @@ const subledgerControlRunColumns = `
 	control_run_id, tenant_id, legal_entity_id, fiscal_period, subledger,
 	control_account_code, subledger_total_amount, gl_control_balance_amount,
 	difference_amount, status, run_at, run_by_principal_id, COALESCE(book_id, ''),
-	certification_status, certified_at, certified_by_principal_id, COALESCE(certification_note, '')`
+	certification_status, certified_at, certified_by_principal_id, COALESCE(certification_note, ''),
+	COALESCE(reperformance_of_run_id::text, ''), population_assertion,
+	engine_run_id, COALESCE(engine_control_code, ''), COALESCE(engine_rule_version, 0), COALESCE(engine_rule_digest, ''),
+	COALESCE(engine_lifecycle_state, ''), COALESCE(engine_result_state, ''), COALESCE(engine_certification_state, ''),
+	COALESCE(engine_run_version, 0), COALESCE(engine_prior_run_id, ''), engine_populations`
 
 func scanSubledgerControlRun(row pgx.Row) (*domain.SubledgerControlRun, error) {
 	var run domain.SubledgerControlRun
+	var engineRunID *string
+	var eng domain.EngineProjection
+	var pops []byte
 	if err := row.Scan(
 		&run.ControlRunID, &run.TenantID, &run.LegalEntityID, &run.FiscalPeriod, &run.Subledger,
 		&run.ControlAccountCode, &run.SubledgerTotalAmount, &run.GLControlBalanceAmount,
 		&run.DifferenceAmount, &run.Status, &run.RunAt, &run.RunByPrincipalID, &run.BookID,
 		&run.CertificationStatus, &run.CertifiedAt, &run.CertifiedByPrincipalID, &run.CertificationNote,
+		&run.ReperformanceOfRunID, &run.PopulationAssertion,
+		&engineRunID, &eng.ControlCode, &eng.RuleVersion, &eng.RuleDigest, &eng.LifecycleState, &eng.ResultState,
+		&eng.CertificationState, &eng.RunVersion, &eng.PriorRunID, &pops,
 	); err != nil {
 		return nil, err
 	}
+	if engineRunID != nil {
+		eng.EngineRunID = *engineRunID
+		if err := json.Unmarshal(pops, &eng.Populations); err != nil {
+			return nil, fmt.Errorf("decode engine populations of control run %s: %w", run.ControlRunID, err)
+		}
+		run.Engine = &eng
+	}
 	return &run, nil
+}
+
+// controlKeyLock serialises, in tx, every start and reperformance of one control: entity, period, subledger and book
+// (tracker PC-04). Without it two starts could both read a latest run that does not block and both be recorded, or a
+// start could slip in between a reperformance's check and its insert.
+func controlKeyLock(ctx context.Context, tx pgx.Tx, tenantID, legalEntityID, fiscalPeriod, subledger, bookID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('acc06-control|' || $1 || '|' || $2 || '|' || $3 || '|' || $4 || '|' || $5, 0))`,
+		tenantID, legalEntityID, fiscalPeriod, subledger, bookID)
+	return err
+}
+
+// latestControlRunState reads, in tx, the control's latest run for the period (the one the close gate counts: latest
+// run_at, then highest id), its exception and whether another run already reperformed it. latest is nil when the control
+// has no run for the period.
+func latestControlRunState(ctx context.Context, tx pgx.Tx, tenantID, legalEntityID, fiscalPeriod, subledger, bookID string) (*domain.SubledgerControlRun, *domain.ControlException, bool, error) {
+	latest, err := scanSubledgerControlRun(tx.QueryRow(ctx, `
+		SELECT `+subledgerControlRunColumns+` FROM subledger_control_runs
+		WHERE tenant_id = $1 AND legal_entity_id = $2 AND fiscal_period = $3 AND subledger = $4 AND COALESCE(book_id, '') = $5
+		ORDER BY run_at DESC, control_run_id DESC LIMIT 1
+	`, tenantID, legalEntityID, fiscalPeriod, subledger, bookID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, false, nil
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	exc, reperformed, err := controlRunFollowUps(ctx, tx, tenantID, latest.ControlRunID)
+	return latest, exc, reperformed, err
+}
+
+// controlRunFollowUps reads, in tx, a run's exception (nil if it has none) and whether another run reperformed it.
+func controlRunFollowUps(ctx context.Context, tx pgx.Tx, tenantID, controlRunID string) (*domain.ControlException, bool, error) {
+	exc, err := scanControlException(tx.QueryRow(ctx, `SELECT `+controlExceptionColumns+` FROM control_exceptions
+		WHERE tenant_id = $1 AND control_run_id = $2`, tenantID, controlRunID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		exc, err = nil, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var reperformed bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM subledger_control_runs WHERE tenant_id = $1 AND reperformance_of_run_id = $2)`,
+		tenantID, controlRunID).Scan(&reperformed)
+	return exc, reperformed, err
+}
+
+// ControlStartBlocker answers, before a run measures anything, whether a new run of this control would be refused
+// (domain.ControlStartBlock, tracker PC-04). insertControlRun checks again under the control's lock; this is so a refused
+// start neither calls the subledger and ledger services nor compiles a trial balance.
+func (s *PgStore) ControlStartBlocker(ctx context.Context, legalEntityID, fiscalPeriod, subledger, bookID string) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return domain.ErrIdentityMissing
+	}
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		latest, exc, reperformed, err := latestControlRunState(ctx, tx, tenantID, legalEntityID, fiscalPeriod, subledger, bookID)
+		if err != nil {
+			return err
+		}
+		return domain.ControlStartBlock(latest, exc, reperformed)
+	})
+}
+
+// ControlReperformBlocker answers, before a reperformance measures anything, whether ReperformControl would refuse
+// controlRunID (domain.ControlReperformBlock); ReperformControlRunClaimed checks again under the control's lock.
+func (s *PgStore) ControlReperformBlocker(ctx context.Context, controlRunID string) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return domain.ErrIdentityMissing
+	}
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		run, err := scanSubledgerControlRun(tx.QueryRow(ctx, `SELECT `+subledgerControlRunColumns+` FROM subledger_control_runs
+			WHERE tenant_id = $1 AND control_run_id = $2`, tenantID, controlRunID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrNoControlRunForScope
+		}
+		if err != nil {
+			return err
+		}
+		return controlReperformCheck(ctx, tx, tenantID, run)
+	})
+}
+
+// controlReperformCheck applies domain.ControlReperformBlock to run in tx.
+func controlReperformCheck(ctx context.Context, tx pgx.Tx, tenantID string, run *domain.SubledgerControlRun) error {
+	latest, _, _, err := latestControlRunState(ctx, tx, tenantID, run.LegalEntityID, run.FiscalPeriod, run.Subledger, run.BookID)
+	if err != nil {
+		return err
+	}
+	latestID := ""
+	if latest != nil {
+		latestID = latest.ControlRunID
+	}
+	exc, reperformed, err := controlRunFollowUps(ctx, tx, tenantID, run.ControlRunID)
+	if err != nil {
+		return err
+	}
+	return domain.ControlReperformBlock(run, latestID, exc, reperformed)
 }
 
 func (s *PgStore) ListControlRuns(ctx context.Context, legalEntityID, fiscalPeriod string) ([]domain.SubledgerControlRun, error) {
@@ -924,7 +1197,37 @@ func (s *PgStore) CertifyControlRun(ctx context.Context, controlRunID, certifica
 		if run.CertificationStatus != nil {
 			return domain.ErrControlAlreadyCertified
 		}
+		// Tracker PC-05a (ZS-FIN-CTO-002 D2): an engine projection is certified or rejected in the engine, never here.
+		if run.Engine != nil {
+			return domain.ErrControlEngineOwnsLifecycle
+		}
+		// Tracker PC-04: a reperformed run is superseded by its reperformance, which is what is certified. The reperformance
+		// locks this row too, so the two cannot interleave.
+		var reperformed, resolvedEarlier bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM subledger_control_runs WHERE tenant_id = $1 AND reperformance_of_run_id = $2)`,
+			tenantID, controlRunID).Scan(&reperformed); err != nil {
+			return err
+		}
+		if reperformed {
+			return domain.ErrControlAlreadyReperformed
+		}
 		if run.RunByPrincipalID == principalID {
+			return domain.ErrControlSelfCertification
+		}
+		// Maker-checker across the chain: whoever resolved an exception on a run this one re-performed (directly or further
+		// back) explained the break this run proves fixed, so cannot certify it either.
+		if err := tx.QueryRow(ctx, `
+			WITH RECURSIVE chain(id) AS (
+				SELECT reperformance_of_run_id FROM subledger_control_runs WHERE tenant_id = $1 AND control_run_id = $2
+				UNION ALL
+				SELECT r.reperformance_of_run_id FROM subledger_control_runs r JOIN chain c ON r.control_run_id = c.id WHERE r.tenant_id = $1
+			)
+			SELECT EXISTS (SELECT 1 FROM control_exceptions e JOIN chain c ON e.control_run_id = c.id
+			               WHERE e.tenant_id = $1::uuid AND e.resolved_by_principal_id = $3)
+		`, tenantID, controlRunID, principalID).Scan(&resolvedEarlier); err != nil {
+			return err
+		}
+		if resolvedEarlier {
 			return domain.ErrControlSelfCertification
 		}
 		if run.Status == "EXCEPTION" {
@@ -943,6 +1246,10 @@ func (s *PgStore) CertifyControlRun(ctx context.Context, controlRunID, certifica
 					return domain.ErrControlSelfCertification
 				}
 			}
+		}
+		// Tracker PC-05 D3: a run on live totals is a diagnostic. It may be rejected (FAILED), never certified.
+		if certificationStatus == domain.ControlCertificationCertified && run.PopulationAssertion != domain.PopulationAsserted {
+			return domain.ErrControlPopulationNotAsserted
 		}
 		now := time.Now().UTC()
 		if _, err := tx.Exec(ctx, `
@@ -986,7 +1293,7 @@ const accrualScheduleColumns = `
 	total_amount, start_fiscal_period, period_count, debit_account_code,
 	credit_account_code, status, created_at, created_by_principal_id,
 	submitted_at, submitted_by_principal_id, approved_at, approved_by_principal_id,
-	cancelled_at, cancelled_by_principal_id, COALESCE(currency_code, ''), version`
+	cancelled_at, cancelled_by_principal_id, COALESCE(currency_code, ''), version, schedule_version`
 
 func scanAccrualSchedule(row pgx.Row) (*domain.AccrualSchedule, error) {
 	var sch domain.AccrualSchedule
@@ -995,7 +1302,7 @@ func scanAccrualSchedule(row pgx.Row) (*domain.AccrualSchedule, error) {
 		&sch.TotalAmount, &sch.StartFiscalPeriod, &sch.PeriodCount, &sch.DebitAccountCode,
 		&sch.CreditAccountCode, &sch.Status, &sch.CreatedAt, &sch.CreatedByPrincipalID,
 		&sch.SubmittedAt, &sch.SubmittedByPrincipalID, &sch.ApprovedAt, &sch.ApprovedByPrincipalID,
-		&sch.CancelledAt, &sch.CancelledByPrincipalID, &sch.CurrencyCode, &sch.Version,
+		&sch.CancelledAt, &sch.CancelledByPrincipalID, &sch.CurrencyCode, &sch.Version, &sch.ScheduleVersion,
 	); err != nil {
 		return nil, err
 	}
@@ -1018,10 +1325,30 @@ func (s *PgStore) CreateAccrualSchedule(ctx context.Context, sch *domain.Accrual
 			`, sch.ScheduleID, svcmiddleware.TenantFromContext(ctx), sch.LegalEntityID, sch.Description, sch.PolicyVersion,
 				sch.TotalAmount, sch.StartFiscalPeriod, sch.PeriodCount, sch.DebitAccountCode,
 				sch.CreditAccountCode, sch.Status, sch.CreatedAt, sch.CreatedByPrincipalID, sch.CurrencyCode)
-			if err == nil {
-				sch.Version = 1 // the row was just inserted at version 1 (migration 000032)
+			if err != nil {
+				return err
 			}
-			return err
+			sch.Version = 1 // the row was just inserted at version 1 (migration 000032)
+			tenantID := svcmiddleware.TenantFromContext(ctx)
+			legalEntityID, total, currency, err := accrualScheduleFacts(ctx, tx, tenantID, sch.ScheduleID)
+			if err != nil {
+				return err
+			}
+			return s.enqueueAccrualEvent(ctx, tx, "created", tenantID, legalEntityID, sch.ScheduleID, sch.CreatedByPrincipalID, map[string]any{
+				"schedule_id":             sch.ScheduleID,
+				"legal_entity_id":         legalEntityID,
+				"description":             sch.Description,
+				"policy_version":          sch.PolicyVersion,
+				"total_amount":            total,
+				"currency_code":           currency,
+				"start_fiscal_period":     sch.StartFiscalPeriod,
+				"period_count":            sch.PeriodCount,
+				"debit_account_code":      sch.DebitAccountCode,
+				"credit_account_code":     sch.CreditAccountCode,
+				"status":                  sch.Status,
+				"created_by_principal_id": sch.CreatedByPrincipalID,
+				"created_at":              sch.CreatedAt,
+			})
 		},
 		func(tx pgx.Tx, id string) error {
 			existing, err := scanAccrualSchedule(tx.QueryRow(ctx, `SELECT `+accrualScheduleColumns+` FROM accrual_schedules WHERE tenant_id = $2 AND schedule_id = $1`, id, tenantOf(ctx)))
@@ -1170,8 +1497,23 @@ func (s *PgStore) SubmitAccrualSchedule(ctx context.Context, sch *domain.Accrual
 func (s *PgStore) ApproveAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, principalID, idempotencyKey, requestHash string, at time.Time) (replay bool, err error) {
 	return s.transitionWithClaim(ctx, idempotencyKey, CommandApproveAccrual, requestHash, targetAccrualSchedule, sch.ScheduleID,
 		func(tx pgx.Tx) error {
-			return s.transitionAccrualStatusTx(ctx, tx, sch.ScheduleID, domain.AccrualStatusPendingApproval, domain.AccrualStatusApproved,
-				`, approved_at = $4, approved_by_principal_id = $5`, at, principalID)
+			if err := s.transitionAccrualStatusTx(ctx, tx, sch.ScheduleID, domain.AccrualStatusPendingApproval, domain.AccrualStatusApproved,
+				`, approved_at = $4, approved_by_principal_id = $5`, at, principalID); err != nil {
+				return err
+			}
+			tenantID := svcmiddleware.TenantFromContext(ctx)
+			legalEntityID, total, currency, err := accrualScheduleFacts(ctx, tx, tenantID, sch.ScheduleID)
+			if err != nil {
+				return err
+			}
+			return s.enqueueAccrualEvent(ctx, tx, "approved", tenantID, legalEntityID, sch.ScheduleID, principalID, map[string]any{
+				"schedule_id":              sch.ScheduleID,
+				"legal_entity_id":          legalEntityID,
+				"total_amount":             total,
+				"currency_code":            currency,
+				"approved_by_principal_id": principalID,
+				"approved_at":              at,
+			})
 		},
 		func(tx pgx.Tx, id string) error { return loadAccrualSchedule(ctx, tx, sch, id) })
 }
@@ -1240,36 +1582,15 @@ func (s *PgStore) CancelAccrualSchedule(ctx context.Context, sch *domain.Accrual
 // the number of periods already recognized (ErrAmendWouldDropRecognizedPeriods)
 // — enforced by the handler, not here, since only the handler has counted
 // recognition instances.
-func (s *PgStore) AmendAccrualSchedule(ctx context.Context, sch *domain.AccrualSchedule, totalAmount float64, periodCount int, idempotencyKey, requestHash string) (replay bool, err error) {
-	return s.transitionWithClaim(ctx, idempotencyKey, CommandAmendAccrual, requestHash, targetAccrualSchedule, sch.ScheduleID,
-		func(tx pgx.Tx) error {
-			if err := checkExpectedVersion(ctx, tx, "accrual_schedules", sch.ScheduleID); err != nil {
-				return err
-			}
-			tag, err := tx.Exec(ctx, `
-				UPDATE accrual_schedules SET total_amount = $1, period_count = $2
-				WHERE tenant_id = $6 AND schedule_id = $3 AND status IN ($4, $5)
-			`, totalAmount, periodCount, sch.ScheduleID, domain.AccrualStatusApproved, domain.AccrualStatusActive, tenantOf(ctx))
-			if err != nil {
-				return mapPgError(err)
-			}
-			if tag.RowsAffected() == 0 {
-				return domain.ErrInvalidAccrualTransition
-			}
-			return nil
-		},
-		func(tx pgx.Tx, id string) error { return loadAccrualSchedule(ctx, tx, sch, id) })
-}
-
 const recognitionInstanceColumns = `
 	recognition_instance_id, tenant_id, schedule_id, fiscal_period,
-	recognized_amount, journal_id, recognized_at, recognized_by_principal_id`
+	recognized_amount, journal_id, recognized_at, recognized_by_principal_id, schedule_version`
 
 func scanRecognitionInstance(row pgx.Row) (*domain.RecognitionInstance, error) {
 	var inst domain.RecognitionInstance
 	if err := row.Scan(
 		&inst.RecognitionInstanceID, &inst.TenantID, &inst.ScheduleID, &inst.FiscalPeriod,
-		&inst.RecognizedAmount, &inst.JournalID, &inst.RecognizedAt, &inst.RecognizedByPrincipalID,
+		&inst.RecognizedAmount, &inst.JournalID, &inst.RecognizedAt, &inst.RecognizedByPrincipalID, &inst.ScheduleVersion,
 	); err != nil {
 		return nil, err
 	}
@@ -1288,14 +1609,19 @@ func (s *PgStore) CreateRecognitionInstance(ctx context.Context, inst *domain.Re
 		return false, domain.ErrIdentityMissing
 	}
 	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		current, err := lockScheduleForRecognition(ctx, tx, "accrual_schedules", tenantID, inst.ScheduleID)
+		if err != nil {
+			return err
+		}
+		s.warnSupersededRecognition("accrual", inst.ScheduleID, inst.FiscalPeriod, inst.ScheduleVersion, current)
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO accrual_recognition_instances (
 				recognition_instance_id, tenant_id, schedule_id, fiscal_period,
-				recognized_amount, journal_id, recognized_at, recognized_by_principal_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+				recognized_amount, journal_id, recognized_at, recognized_by_principal_id, schedule_version
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (schedule_id, fiscal_period) DO NOTHING
 		`, inst.RecognitionInstanceID, tenantID, inst.ScheduleID, inst.FiscalPeriod,
-			inst.RecognizedAmount, inst.JournalID, inst.RecognizedAt, inst.RecognizedByPrincipalID)
+			inst.RecognizedAmount, inst.JournalID, inst.RecognizedAt, inst.RecognizedByPrincipalID, recognitionScheduleVersion(inst.ScheduleVersion, current))
 		if err != nil {
 			return mapPgError(err)
 		}
@@ -1310,7 +1636,27 @@ func (s *PgStore) CreateRecognitionInstance(ctx context.Context, inst *domain.Re
 			return nil
 		}
 		created = true
-		return nil
+		// Only a recognition this call recorded is a new fact; a replayed period above publishes nothing.
+		legalEntityID, _, currency, err := accrualScheduleFacts(ctx, tx, tenantID, inst.ScheduleID)
+		if err != nil {
+			return err
+		}
+		var amount string
+		if err := tx.QueryRow(ctx, `SELECT recognized_amount::text FROM accrual_recognition_instances WHERE tenant_id = $1 AND recognition_instance_id = $2`,
+			tenantID, inst.RecognitionInstanceID).Scan(&amount); err != nil {
+			return err
+		}
+		return s.enqueueAccrualEvent(ctx, tx, "recognized", tenantID, legalEntityID, inst.ScheduleID, inst.RecognizedByPrincipalID, map[string]any{
+			"recognition_instance_id":    inst.RecognitionInstanceID,
+			"schedule_id":                inst.ScheduleID,
+			"legal_entity_id":            legalEntityID,
+			"fiscal_period":              inst.FiscalPeriod,
+			"recognized_amount":          amount,
+			"currency_code":              currency,
+			"journal_id":                 inst.JournalID,
+			"recognized_at":              inst.RecognizedAt,
+			"recognized_by_principal_id": inst.RecognizedByPrincipalID,
+		})
 	})
 	if err != nil {
 		return false, err
@@ -1415,7 +1761,30 @@ func (s *PgStore) CreateRecognitionReversal(ctx context.Context, rev *domain.Rec
 			return nil
 		}
 		created = true
-		return nil
+		// Only a reversal this call recorded is a new fact; a replayed one above publishes nothing.
+		legalEntityID, _, currency, err := accrualScheduleFacts(ctx, tx, tenantID, rev.ScheduleID)
+		if err != nil {
+			return err
+		}
+		var period, amount string
+		if err := tx.QueryRow(ctx, `
+			SELECT fiscal_period, recognized_amount::text FROM accrual_recognition_instances
+			 WHERE tenant_id = $1 AND recognition_instance_id = $2`, tenantID, rev.RecognitionInstanceID).Scan(&period, &amount); err != nil {
+			return err
+		}
+		return s.enqueueAccrualEvent(ctx, tx, "reversed", tenantID, legalEntityID, rev.ScheduleID, rev.ReversedByPrincipalID, map[string]any{
+			"recognition_reversal_id":  rev.RecognitionReversalID,
+			"recognition_instance_id":  rev.RecognitionInstanceID,
+			"schedule_id":              rev.ScheduleID,
+			"legal_entity_id":          legalEntityID,
+			"fiscal_period":            period,
+			"reversed_amount":          amount,
+			"currency_code":            currency,
+			"reversing_journal_id":     rev.ReversingJournalID,
+			"reason":                   rev.Reason,
+			"reversed_at":              rev.ReversedAt,
+			"reversed_by_principal_id": rev.ReversedByPrincipalID,
+		})
 	})
 	if err != nil {
 		return false, err
@@ -1456,7 +1825,7 @@ const prepaymentScheduleColumns = `
 	credit_account_code, status, created_at, created_by_principal_id,
 	approved_at, approved_by_principal_id,
 	terminated_at, terminated_by_principal_id, termination_reason, termination_final_treatment,
-	COALESCE(currency_code, ''), version`
+	COALESCE(currency_code, ''), version, schedule_version`
 
 func scanPrepaymentSchedule(row pgx.Row) (*domain.PrepaymentSchedule, error) {
 	var sch domain.PrepaymentSchedule
@@ -1466,7 +1835,7 @@ func scanPrepaymentSchedule(row pgx.Row) (*domain.PrepaymentSchedule, error) {
 		&sch.CreditAccountCode, &sch.Status, &sch.CreatedAt, &sch.CreatedByPrincipalID,
 		&sch.ApprovedAt, &sch.ApprovedByPrincipalID,
 		&sch.TerminatedAt, &sch.TerminatedByPrincipalID, &sch.TerminationReason, &sch.TerminationFinalTreatment,
-		&sch.CurrencyCode, &sch.Version,
+		&sch.CurrencyCode, &sch.Version, &sch.ScheduleVersion,
 	); err != nil {
 		return nil, err
 	}
@@ -1487,10 +1856,30 @@ func (s *PgStore) CreatePrepaymentSchedule(ctx context.Context, sch *domain.Prep
 			`, sch.ScheduleID, svcmiddleware.TenantFromContext(ctx), sch.LegalEntityID, sch.Description,
 				sch.TotalAmount, sch.StartFiscalPeriod, sch.PeriodCount, sch.DebitAccountCode,
 				sch.CreditAccountCode, sch.Status, sch.CreatedAt, sch.CreatedByPrincipalID, sch.CurrencyCode)
-			if err == nil {
-				sch.Version = 1 // the row was just inserted at version 1 (migration 000032)
+			if err != nil {
+				return err
 			}
-			return err
+			sch.Version = 1 // the row was just inserted at version 1 (migration 000032)
+			tenantID := svcmiddleware.TenantFromContext(ctx)
+			f, err := prepaymentScheduleFacts(ctx, tx, tenantID, sch.ScheduleID)
+			if err != nil {
+				return err
+			}
+			return s.enqueuePrepaymentEvent(ctx, tx, "created", tenantID, f.legalEntityID, sch.ScheduleID, sch.CreatedByPrincipalID, map[string]any{
+				"schedule_id":             sch.ScheduleID,
+				"legal_entity_id":         f.legalEntityID,
+				"description":             sch.Description,
+				"total_amount":            f.total,
+				"currency_code":           f.currency,
+				"start_fiscal_period":     sch.StartFiscalPeriod,
+				"period_count":            f.periodCount,
+				"debit_account_code":      sch.DebitAccountCode,
+				"credit_account_code":     sch.CreditAccountCode,
+				"status":                  sch.Status,
+				"version":                 f.version,
+				"created_by_principal_id": sch.CreatedByPrincipalID,
+				"created_at":              sch.CreatedAt,
+			})
 		},
 		func(tx pgx.Tx, id string) error {
 			existing, err := scanPrepaymentSchedule(tx.QueryRow(ctx, `SELECT `+prepaymentScheduleColumns+` FROM prepayment_schedules WHERE tenant_id = $2 AND schedule_id = $1`, id, tenantOf(ctx)))
@@ -1620,8 +2009,35 @@ func (s *PgStore) ActivatePrepaymentSchedule(ctx context.Context, scheduleID str
 	return err
 }
 
-func (s *PgStore) CompletePrepaymentSchedule(ctx context.Context, scheduleID string) error {
-	return s.transitionPrepaymentStatus(ctx, scheduleID, domain.PrepaymentStatusActive, domain.PrepaymentStatusCompleted, "")
+// CompletePrepaymentSchedule moves ACTIVE -> COMPLETED once every period is recognized, and publishes
+// prepayment-schedule.completed in the same transaction. principalID is whoever ran the final recognition. The guarded
+// UPDATE is what makes the event once-only: a second call finds the schedule COMPLETED and writes nothing.
+func (s *PgStore) CompletePrepaymentSchedule(ctx context.Context, scheduleID, principalID string) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return domain.ErrIdentityMissing
+	}
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		if err := s.transitionPrepaymentStatusTx(ctx, tx, scheduleID, domain.PrepaymentStatusActive, domain.PrepaymentStatusCompleted, ""); err != nil {
+			return err
+		}
+		f, err := prepaymentScheduleFacts(ctx, tx, tenantID, scheduleID)
+		if err != nil {
+			return err
+		}
+		return s.enqueuePrepaymentEvent(ctx, tx, "completed", tenantID, f.legalEntityID, scheduleID, principalID, map[string]any{
+			"schedule_id":               scheduleID,
+			"legal_entity_id":           f.legalEntityID,
+			"total_amount":              f.total,
+			"recognized_total":          f.recognized,
+			"remaining_balance":         f.remaining,
+			"currency_code":             f.currency,
+			"period_count":              f.periodCount,
+			"version":                   f.version,
+			"completed_by_principal_id": principalID,
+			"completed_at":              time.Now().UTC(),
+		})
+	})
 }
 
 // TerminatePrepaymentSchedule moves sch to TERMINATED from any status except
@@ -1660,47 +2076,39 @@ func (s *PgStore) TerminatePrepaymentSchedule(ctx context.Context, sch *domain.P
 				}
 				return domain.ErrInvalidPrepaymentTransition
 			}
-			return nil
-		},
-		func(tx pgx.Tx, id string) error { return loadPrepaymentSchedule(ctx, tx, sch, id) })
-}
-
-// ModifyFuturePrepaymentSchedule updates the FUTURE shape of an
-// APPROVED/ACTIVE schedule, claiming idempotencyKey in the same transaction
-// (SPEC_DEVIATIONS A11). The handler is responsible for verifying
-// periodCount does not drop below the number of periods already recognized
-// before calling this (ErrModifyWouldDropRecognizedPeriods) — only it has
-// counted recognition instances.
-func (s *PgStore) ModifyFuturePrepaymentSchedule(ctx context.Context, sch *domain.PrepaymentSchedule, totalAmount float64, periodCount int, idempotencyKey, requestHash string) (replay bool, err error) {
-	return s.transitionWithClaim(ctx, idempotencyKey, CommandModifyPrepayment, requestHash, targetPrepaymentSchedule, sch.ScheduleID,
-		func(tx pgx.Tx) error {
-			if err := checkExpectedVersion(ctx, tx, "prepayment_schedules", sch.ScheduleID); err != nil {
+			// remaining_balance is what the schedule leaves unrecognized: the amount written off under WRITE_OFF, and
+			// zero under RECOGNIZE_REMAINING once its settlement is recorded.
+			tenantID := tenantOf(ctx)
+			f, err := prepaymentScheduleFacts(ctx, tx, tenantID, sch.ScheduleID)
+			if err != nil {
 				return err
 			}
-			tag, err := tx.Exec(ctx, `
-				UPDATE prepayment_schedules SET total_amount = $1, period_count = $2
-				WHERE tenant_id = $6 AND schedule_id = $3 AND status IN ($4, $5)
-			`, totalAmount, periodCount, sch.ScheduleID, domain.PrepaymentStatusApproved, domain.PrepaymentStatusActive, tenantOf(ctx))
-			if err != nil {
-				return mapPgError(err)
-			}
-			if tag.RowsAffected() == 0 {
-				return domain.ErrInvalidPrepaymentTransition
-			}
-			return nil
+			return s.enqueuePrepaymentEvent(ctx, tx, "terminated", tenantID, f.legalEntityID, sch.ScheduleID, principalID, map[string]any{
+				"schedule_id":                sch.ScheduleID,
+				"legal_entity_id":            f.legalEntityID,
+				"reason":                     reason,
+				"final_balance_treatment":    treatment,
+				"total_amount":               f.total,
+				"recognized_total":           f.recognized,
+				"remaining_balance":          f.remaining,
+				"currency_code":              f.currency,
+				"version":                    f.version,
+				"terminated_by_principal_id": principalID,
+				"terminated_at":              at,
+			})
 		},
 		func(tx pgx.Tx, id string) error { return loadPrepaymentSchedule(ctx, tx, sch, id) })
 }
 
 const prepaymentRecognitionColumns = `
 	recognition_instance_id, tenant_id, schedule_id, fiscal_period,
-	recognized_amount, journal_id, recognized_at, recognized_by_principal_id`
+	recognized_amount, journal_id, recognized_at, recognized_by_principal_id, schedule_version`
 
 func scanPrepaymentRecognition(row pgx.Row) (*domain.PrepaymentRecognitionInstance, error) {
 	var inst domain.PrepaymentRecognitionInstance
 	if err := row.Scan(
 		&inst.RecognitionInstanceID, &inst.TenantID, &inst.ScheduleID, &inst.FiscalPeriod,
-		&inst.RecognizedAmount, &inst.JournalID, &inst.RecognizedAt, &inst.RecognizedByPrincipalID,
+		&inst.RecognizedAmount, &inst.JournalID, &inst.RecognizedAt, &inst.RecognizedByPrincipalID, &inst.ScheduleVersion,
 	); err != nil {
 		return nil, err
 	}
@@ -1718,14 +2126,19 @@ func (s *PgStore) CreatePrepaymentRecognition(ctx context.Context, inst *domain.
 		return false, domain.ErrIdentityMissing
 	}
 	err = s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		current, err := lockScheduleForRecognition(ctx, tx, "prepayment_schedules", tenantID, inst.ScheduleID)
+		if err != nil {
+			return err
+		}
+		s.warnSupersededRecognition("prepayment", inst.ScheduleID, inst.FiscalPeriod, inst.ScheduleVersion, current)
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO prepayment_recognition_instances (
 				recognition_instance_id, tenant_id, schedule_id, fiscal_period,
-				recognized_amount, journal_id, recognized_at, recognized_by_principal_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+				recognized_amount, journal_id, recognized_at, recognized_by_principal_id, schedule_version
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (schedule_id, fiscal_period) DO NOTHING
 		`, inst.RecognitionInstanceID, tenantID, inst.ScheduleID, inst.FiscalPeriod,
-			inst.RecognizedAmount, inst.JournalID, inst.RecognizedAt, inst.RecognizedByPrincipalID)
+			inst.RecognizedAmount, inst.JournalID, inst.RecognizedAt, inst.RecognizedByPrincipalID, recognitionScheduleVersion(inst.ScheduleVersion, current))
 		if err != nil {
 			return mapPgError(err)
 		}
@@ -1740,7 +2153,34 @@ func (s *PgStore) CreatePrepaymentRecognition(ctx context.Context, inst *domain.
 			return nil
 		}
 		created = true
-		return nil
+		// Only a recognition this call recorded is a new fact; a replayed period above publishes nothing.
+		f, err := prepaymentScheduleFacts(ctx, tx, tenantID, inst.ScheduleID)
+		if err != nil {
+			return err
+		}
+		var amount string
+		if err := tx.QueryRow(ctx, `SELECT recognized_amount::text FROM prepayment_recognition_instances WHERE tenant_id = $1 AND recognition_instance_id = $2`,
+			tenantID, inst.RecognitionInstanceID).Scan(&amount); err != nil {
+			return err
+		}
+		kind := "PERIODIC"
+		if inst.FiscalPeriod == domain.TerminationPseudoPeriod {
+			kind = "TERMINATION_SETTLEMENT"
+		}
+		return s.enqueuePrepaymentEvent(ctx, tx, "period-posted", tenantID, f.legalEntityID, inst.ScheduleID, inst.RecognizedByPrincipalID, map[string]any{
+			"recognition_instance_id":    inst.RecognitionInstanceID,
+			"schedule_id":                inst.ScheduleID,
+			"legal_entity_id":            f.legalEntityID,
+			"fiscal_period":              inst.FiscalPeriod,
+			"recognition_kind":           kind,
+			"recognized_amount":          amount,
+			"recognized_total":           f.recognized,
+			"remaining_balance":          f.remaining,
+			"currency_code":              f.currency,
+			"journal_id":                 inst.JournalID,
+			"recognized_at":              inst.RecognizedAt,
+			"recognized_by_principal_id": inst.RecognizedByPrincipalID,
+		})
 	})
 	if err != nil {
 		return false, err
@@ -1993,18 +2433,108 @@ func (s *PgStore) ApproveAllocationRule(ctx context.Context, rule *domain.Alloca
 // ActivateAllocationRule moves APPROVED -> ACTIVE on the first successful
 // execution — a no-op (not an error) if already ACTIVE, same posture as
 // ACC-07/08's schedule activation.
-func (s *PgStore) ActivateAllocationRule(ctx context.Context, ruleVersionID string) error {
+//
+// Only the call that moves the version publishes accounting.allocation-rule.activated (tracker PC-03d, ACC-09
+// AllocationRuleActivated), in the same transaction; actorID is whoever ran the first execution.
+func (s *PgStore) ActivateAllocationRule(ctx context.Context, ruleVersionID, correlationID, actorID string) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
+		var ruleID, legalEntityID, name, sourceAccount, currency, approvedBy string
+		var version int
+		err := tx.QueryRow(ctx, `
 			UPDATE allocation_rules SET status = $1
 			WHERE tenant_id = $4 AND rule_version_id = $2 AND status = $3
-		`, domain.AllocationRuleStatusActive, ruleVersionID, domain.AllocationRuleStatusApproved, tenantOf(ctx))
-		return mapPgError(err)
+			RETURNING rule_id::text, version, legal_entity_id, name, source_account_code, COALESCE(currency_code, ''), COALESCE(approved_by_principal_id, '')
+		`, domain.AllocationRuleStatusActive, ruleVersionID, domain.AllocationRuleStatusApproved, tenantOf(ctx)).
+			Scan(&ruleID, &version, &legalEntityID, &name, &sourceAccount, &currency, &approvedBy)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil // already ACTIVE (or not this tenant's): nothing moved, nothing to publish
+		}
+		if err != nil {
+			return mapPgError(err)
+		}
+		drivers := []map[string]any{}
+		rows, err := tx.Query(ctx, `
+			SELECT d.recipient_account_code, d.weight_percentage::text
+			  FROM allocation_rule_drivers d JOIN allocation_rules r ON r.rule_version_id = d.rule_version_id
+			 WHERE r.tenant_id = $1 AND d.rule_version_id = $2 ORDER BY d.recipient_account_code`, tenantID, ruleVersionID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var account, weight string
+			if err := rows.Scan(&account, &weight); err != nil {
+				rows.Close()
+				return err
+			}
+			drivers = append(drivers, map[string]any{"recipient_account_code": account, "weight_percentage": weight})
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return s.enqueueFact(ctx, tx, "allocation-rule", "activated", tenantID, legalEntityID, ruleID, correlationID, actorID, map[string]any{
+			"rule_id":                   ruleID,
+			"rule_version_id":           ruleVersionID,
+			"version":                   version,
+			"legal_entity_id":           legalEntityID,
+			"name":                      name,
+			"source_account_code":       sourceAccount,
+			"currency_code":             currency,
+			"drivers":                   drivers,
+			"approved_by_principal_id":  approvedBy,
+			"activated_by_principal_id": actorID,
+			"activated_at":              time.Now().UTC(),
+		})
 	})
+}
+
+// allocationRunFacts is what every allocation-run event reads back from the rows: amounts as exact NUMERIC text,
+// the rule version's currency, and the recorded result lines with their total.
+type allocationRunFacts struct {
+	legalEntityID, ruleID, ruleVersionID, fiscalPeriod, sourceAccount string
+	sourceAmount, allocatedTotal, currency, status                    string
+	lines                                                             []map[string]any
+}
+
+// loadAllocationRunFacts locks the run row (FOR UPDATE OF r) so the status it returns is the one the caller's guarded
+// UPDATE will see.
+func loadAllocationRunFacts(ctx context.Context, tx pgx.Tx, tenantID, runID string) (f allocationRunFacts, err error) {
+	err = tx.QueryRow(ctx, `
+		SELECT r.legal_entity_id, r.rule_id::text, r.rule_version_id::text, r.fiscal_period, r.source_account_code,
+		       r.source_amount::text, COALESCE(ru.currency_code, ''), r.status
+		  FROM allocation_runs r JOIN allocation_rules ru ON ru.tenant_id = r.tenant_id AND ru.rule_version_id = r.rule_version_id
+		 WHERE r.tenant_id = $1 AND r.run_id = $2
+		   FOR UPDATE OF r`, tenantID, runID).
+		Scan(&f.legalEntityID, &f.ruleID, &f.ruleVersionID, &f.fiscalPeriod, &f.sourceAccount, &f.sourceAmount, &f.currency, &f.status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return f, domain.ErrAllocationRunNotFound
+	}
+	if err != nil {
+		return f, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(allocated_amount), 0)::numeric(18,2)::text FROM allocation_run_result_lines WHERE tenant_id = $1 AND run_id = $2`,
+		tenantID, runID).Scan(&f.allocatedTotal); err != nil {
+		return f, err
+	}
+	rows, err := tx.Query(ctx, `SELECT recipient_account_code, allocated_amount::text FROM allocation_run_result_lines WHERE tenant_id = $1 AND run_id = $2 ORDER BY recipient_account_code`,
+		tenantID, runID)
+	if err != nil {
+		return f, err
+	}
+	defer rows.Close()
+	f.lines = []map[string]any{}
+	for rows.Next() {
+		var account, amount string
+		if err := rows.Scan(&account, &amount); err != nil {
+			return f, err
+		}
+		f.lines = append(f.lines, map[string]any{"recipient_account_code": account, "allocated_amount": amount})
+	}
+	return f, rows.Err()
 }
 
 // SupersedeAllocationRule is ACC-09's own SupersedeAllocationRule command
@@ -2156,15 +2686,44 @@ func (s *PgStore) GetAllocationRun(ctx context.Context, runID string) (*domain.A
 	return run, nil
 }
 
-func (s *PgStore) MarkAllocationRunCalculated(ctx context.Context, runID string, sourceAmount float64, at time.Time) error {
+// MarkAllocationRunCalculated moves a PLANNED run to CALCULATED and publishes accounting.allocation-run.calculated
+// (tracker PC-03d, ACC-09 AllocationRunCalculated) in the same transaction, with the result lines already recorded and
+// their total beside the source amount. Only PLANNED moves: a run past it is refused and publishes nothing.
+func (s *PgStore) MarkAllocationRunCalculated(ctx context.Context, runID string, sourceAmount float64, at time.Time, correlationID, actorID string) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, source_amount = $2, calculated_at = $3 WHERE tenant_id = $5 AND run_id = $4`,
-			domain.AllocationRunStatusCalculated, sourceAmount, at, runID, tenantOf(ctx))
-		return mapPgError(err)
+		tag, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, source_amount = $2, calculated_at = $3 WHERE tenant_id = $5 AND run_id = $4 AND status = $6`,
+			domain.AllocationRunStatusCalculated, sourceAmount, at, runID, tenantOf(ctx), domain.AllocationRunStatusPlanned)
+		if err != nil {
+			return mapPgError(err)
+		}
+		if tag.RowsAffected() == 0 {
+			if _, err := loadAllocationRunFacts(ctx, tx, tenantID, runID); err != nil {
+				return err
+			}
+			return domain.ErrInvalidAllocationRunTransition
+		}
+		f, err := loadAllocationRunFacts(ctx, tx, tenantID, runID)
+		if err != nil {
+			return err
+		}
+		return s.enqueueFact(ctx, tx, "allocation-run", "calculated", tenantID, f.legalEntityID, runID, correlationID, actorID, map[string]any{
+			"run_id":                     runID,
+			"rule_id":                    f.ruleID,
+			"rule_version_id":            f.ruleVersionID,
+			"legal_entity_id":            f.legalEntityID,
+			"fiscal_period":              f.fiscalPeriod,
+			"source_account_code":        f.sourceAccount,
+			"source_amount":              f.sourceAmount,
+			"allocated_total":            f.allocatedTotal,
+			"currency_code":              f.currency,
+			"result_lines":               f.lines,
+			"calculated_by_principal_id": actorID,
+			"calculated_at":              at,
+		})
 	})
 }
 
@@ -2179,9 +2738,22 @@ func (s *PgStore) MarkAllocationRunPosted(ctx context.Context, run *domain.Alloc
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, journal_id = $2, posted_at = $3 WHERE tenant_id = $5 AND run_id = $4`,
-			domain.AllocationRunStatusPosted, journalID, at, run.RunID, tenantOf(ctx)); err != nil {
+		// Only a run not yet POSTED moves (tracker PC-03d): two reprocesses of one FAILED run racing would otherwise
+		// both mark it posted and publish twice. The loser finds it POSTED and publishes nothing.
+		tag, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, journal_id = $2, posted_at = $3 WHERE tenant_id = $5 AND run_id = $4 AND status <> $1`,
+			domain.AllocationRunStatusPosted, journalID, at, run.RunID, tenantOf(ctx))
+		if err != nil {
 			return mapPgError(err)
+		}
+		if tag.RowsAffected() == 0 {
+			f, err := loadAllocationRunFacts(ctx, tx, tenantID, run.RunID)
+			if err != nil {
+				return err
+			}
+			if f.status == domain.AllocationRunStatusPosted {
+				return nil
+			}
+			return domain.ErrInvalidAllocationRunTransition
 		}
 		env, err := envelope.New(envelope.Spec{
 			Type:            "com.zoikosuite.accounting.allocation-run.posted",
@@ -2218,15 +2790,39 @@ func (s *PgStore) MarkAllocationRunPosted(ctx context.Context, run *domain.Alloc
 	})
 }
 
-func (s *PgStore) MarkAllocationRunFailed(ctx context.Context, runID, reason string) error {
+// MarkAllocationRunFailed records a failed posting attempt and publishes accounting.allocation-run.failed (tracker
+// PC-03d, ACC-09 AllocationRunFailed) in the same transaction. Each failed attempt is its own fact: a reprocess that
+// fails again publishes again, with previous_status FAILED. A POSTED run is never marked failed.
+func (s *PgStore) MarkAllocationRunFailed(ctx context.Context, runID, reason, correlationID, actorID string) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, failure_reason = $2 WHERE tenant_id = $4 AND run_id = $3`,
-			domain.AllocationRunStatusFailed, reason, runID, tenantOf(ctx))
-		return mapPgError(err)
+		f, err := loadAllocationRunFacts(ctx, tx, tenantID, runID)
+		if err != nil {
+			return err
+		}
+		if f.status == domain.AllocationRunStatusPosted {
+			return domain.ErrInvalidAllocationRunTransition
+		}
+		if _, err := tx.Exec(ctx, `UPDATE allocation_runs SET status = $1, failure_reason = $2 WHERE tenant_id = $4 AND run_id = $3`,
+			domain.AllocationRunStatusFailed, reason, runID, tenantOf(ctx)); err != nil {
+			return mapPgError(err)
+		}
+		return s.enqueueFact(ctx, tx, "allocation-run", "failed", tenantID, f.legalEntityID, runID, correlationID, actorID, map[string]any{
+			"run_id":                 runID,
+			"rule_id":                f.ruleID,
+			"rule_version_id":        f.ruleVersionID,
+			"legal_entity_id":        f.legalEntityID,
+			"fiscal_period":          f.fiscalPeriod,
+			"source_amount":          f.sourceAmount,
+			"currency_code":          f.currency,
+			"failure_reason":         reason,
+			"previous_status":        f.status,
+			"failed_by_principal_id": actorID,
+			"failed_at":              time.Now().UTC(),
+		})
 	})
 }
 
@@ -2305,7 +2901,10 @@ func scanFXRun(row pgx.Row) (*domain.FXRevaluationRun, error) {
 func (s *PgStore) CreateFXRevaluationRun(ctx context.Context, run *domain.FXRevaluationRun, idempotencyKey, requestHash string) (replay bool, err error) {
 	return s.createWithClaim(ctx, idempotencyKey, CommandStartRevaluation, requestHash, targetFXRevaluationRun, run.RunID,
 		func(tx pgx.Tx) error {
-			return insertFXRun(ctx, tx, svcmiddleware.TenantFromContext(ctx), run)
+			if err := insertFXRun(ctx, tx, svcmiddleware.TenantFromContext(ctx), run); err != nil {
+				return err
+			}
+			return s.enqueueFXCalculated(ctx, tx, run)
 		},
 		func(tx pgx.Tx, id string) error {
 			existing, err := loadFXRun(ctx, tx, id)
@@ -2348,7 +2947,10 @@ func (s *PgStore) CreateFXReversalRun(ctx context.Context, run *domain.FXRevalua
 			if !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
-			return insertFXRun(ctx, tx, tenantID, run)
+			if err := insertFXRun(ctx, tx, tenantID, run); err != nil {
+				return err
+			}
+			return s.enqueueFXCalculated(ctx, tx, run)
 		})
 		return replayed, err
 	}
@@ -2357,6 +2959,76 @@ func (s *PgStore) CreateFXReversalRun(ctx context.Context, run *domain.FXRevalua
 		replay, err = attempt()
 	}
 	return replay, mapPgError(err)
+}
+
+// fxRunFacts is what every FX revaluation event reads back from the rows (tracker PC-03e): the items with every
+// amount and rate as exact NUMERIC text, and the net gain the posting journal books to the gain/loss account (an
+// asset's adjustment is a gain, a liability's a loss; other account types post nothing, as fxRevaluationJournalLines).
+type fxRunFacts struct {
+	legalEntityID, fiscalPeriod, gainLossAccount, currency, reversalOf, netGain string
+	items                                                                       []map[string]any
+}
+
+func loadFXRunFacts(ctx context.Context, tx pgx.Tx, tenantID, runID string) (f fxRunFacts, err error) {
+	err = tx.QueryRow(ctx, `
+		SELECT r.legal_entity_id, r.fiscal_period, r.fx_gain_loss_account_code, COALESCE(r.currency_code, ''),
+		       COALESCE(r.reversal_of_run_id::text, ''),
+		       (SELECT COALESCE(SUM(CASE i.account_type WHEN $3 THEN i.adjustment_amount WHEN $4 THEN -i.adjustment_amount ELSE 0 END), 0)
+		          FROM fx_revaluation_items i WHERE i.tenant_id = r.tenant_id AND i.run_id = r.run_id)::numeric(18,2)::text
+		  FROM fx_revaluation_runs r WHERE r.tenant_id = $1 AND r.run_id = $2`,
+		tenantID, runID, domain.AccountTypeAsset, domain.AccountTypeLiability).
+		Scan(&f.legalEntityID, &f.fiscalPeriod, &f.gainLossAccount, &f.currency, &f.reversalOf, &f.netGain)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return f, domain.ErrFXRevaluationRunNotFound
+	}
+	if err != nil {
+		return f, err
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT account_code, account_type, currency_code, foreign_amount::text, book_amount::text, closing_rate::text,
+		       revalued_amount::text, adjustment_amount::text
+		  FROM fx_revaluation_items WHERE tenant_id = $1 AND run_id = $2 ORDER BY account_code, item_id`, tenantID, runID)
+	if err != nil {
+		return f, err
+	}
+	defer rows.Close()
+	f.items = []map[string]any{}
+	for rows.Next() {
+		var code, typ, currency, foreign, book, rate, revalued, adjustment string
+		if err := rows.Scan(&code, &typ, &currency, &foreign, &book, &rate, &revalued, &adjustment); err != nil {
+			return f, err
+		}
+		f.items = append(f.items, map[string]any{
+			"account_code": code, "account_type": typ, "currency_code": currency, "foreign_amount": foreign,
+			"book_amount": book, "closing_rate": rate, "revalued_amount": revalued, "adjustment_amount": adjustment,
+		})
+	}
+	return f, rows.Err()
+}
+
+// enqueueFXCalculated publishes accounting.fx-revaluation-run.calculated (ACC-10 RevaluationCalculated) for a run just
+// inserted in tx: a run is calculated, and enters REVIEW, when it is created. A reversal run is calculated too, with
+// reversal_of_run_id naming the run it undoes. Only the inserting call reaches here; a replay returns before it.
+func (s *PgStore) enqueueFXCalculated(ctx context.Context, tx pgx.Tx, run *domain.FXRevaluationRun) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	f, err := loadFXRunFacts(ctx, tx, tenantID, run.RunID)
+	if err != nil {
+		return err
+	}
+	return s.enqueueFact(ctx, tx, "fx-revaluation-run", "calculated", tenantID, f.legalEntityID, run.RunID,
+		svcmiddleware.CorrelationIDFromContext(ctx), run.CreatedByPrincipalID, map[string]any{
+			"run_id":                     run.RunID,
+			"legal_entity_id":            f.legalEntityID,
+			"fiscal_period":              f.fiscalPeriod,
+			"fx_gain_loss_account_code":  f.gainLossAccount,
+			"currency_code":              f.currency,
+			"reversal_of_run_id":         f.reversalOf,
+			"items":                      f.items,
+			"net_gain":                   f.netGain,
+			"status":                     run.Status,
+			"calculated_by_principal_id": run.CreatedByPrincipalID,
+			"calculated_at":              run.CreatedAt,
+		})
 }
 
 // insertFXRun writes a run header and all of its items, the items in one
@@ -2485,7 +3157,23 @@ func (s *PgStore) ApproveFXRevaluationRun(ctx context.Context, run *domain.FXRev
 			if tag.RowsAffected() == 0 {
 				return domain.ErrInvalidFXRevaluationTransition
 			}
-			return nil
+			// ACC-10 RevaluationApproved (tracker PC-03e), in the transaction that records the approval.
+			tenantID := tenantOf(ctx)
+			f, err := loadFXRunFacts(ctx, tx, tenantID, run.RunID)
+			if err != nil {
+				return err
+			}
+			return s.enqueueFact(ctx, tx, "fx-revaluation-run", "approved", tenantID, f.legalEntityID, run.RunID,
+				svcmiddleware.CorrelationIDFromContext(ctx), principalID, map[string]any{
+					"run_id":                   run.RunID,
+					"legal_entity_id":          f.legalEntityID,
+					"fiscal_period":            f.fiscalPeriod,
+					"reversal_of_run_id":       f.reversalOf,
+					"net_gain":                 f.netGain,
+					"currency_code":            f.currency,
+					"approved_by_principal_id": principalID,
+					"approved_at":              at,
+				})
 		},
 		func(tx pgx.Tx, id string) error {
 			existing, err := loadFXRun(ctx, tx, id)
@@ -2544,7 +3232,26 @@ func (s *PgStore) MarkFXRevaluationPosted(ctx context.Context, runID, legalEntit
 		if err := outbox.Enqueue(ctx, tx, env); err != nil {
 			return fmt.Errorf("enqueue fx-revaluation-run.posted event: %w", err)
 		}
-		return nil
+		// ACC-10 RevaluationReversed (tracker PC-03e): a prior revaluation is undone when its reversal run posts, not
+		// when the reversal is calculated or approved. Published on the prior run's aggregate, in this transaction.
+		f, err := loadFXRunFacts(ctx, tx, tenantID, runID)
+		if err != nil {
+			return err
+		}
+		if f.reversalOf == "" {
+			return nil
+		}
+		return s.enqueueFact(ctx, tx, "fx-revaluation-run", "reversed", tenantID, legalEntityID, f.reversalOf, correlationID, principalID, map[string]any{
+			"run_id":                   f.reversalOf,
+			"reversal_run_id":          runID,
+			"legal_entity_id":          legalEntityID,
+			"fiscal_period":            f.fiscalPeriod,
+			"reversing_journal_id":     journalID,
+			"reversal_net_gain":        f.netGain,
+			"currency_code":            f.currency,
+			"reversed_by_principal_id": principalID,
+			"reversed_at":              at,
+		})
 	})
 }
 
@@ -2582,7 +3289,7 @@ func (s *PgStore) CreateFinancialSnapshot(ctx context.Context, snap *domain.Fina
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
-	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return insertFinancialSnapshot(ctx, tx, tenantID, snap) })
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return s.insertFinancialSnapshot(ctx, tx, tenantID, snap) })
 }
 
 // snapshotCommand names the claim of one of the two creates (plain and from-trial-balance), so a key used for one is a conflict
@@ -2599,7 +3306,7 @@ func (s *PgStore) CreateFinancialSnapshotClaimed(ctx context.Context, snap *doma
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	command := snapshotCommand(fromTrialBalance)
 	return s.createWithClaim(ctx, idempotencyKey, command, requestHash, targetFinancialSnapshot, snap.SnapshotID,
-		func(tx pgx.Tx) error { return insertFinancialSnapshot(ctx, tx, tenantID, snap) },
+		func(tx pgx.Tx) error { return s.insertFinancialSnapshot(ctx, tx, tenantID, snap) },
 		func(tx pgx.Tx, id string) error { return loadFinancialSnapshot(ctx, tx, tenantID, id, snap) })
 }
 
@@ -2635,17 +3342,40 @@ func loadFinancialSnapshot(ctx context.Context, tx pgx.Tx, tenantID, id string, 
 	return nil
 }
 
-func insertFinancialSnapshot(ctx context.Context, tx pgx.Tx, tenantID string, snap *domain.FinancialSnapshot) error {
-	{
-		_, err := tx.Exec(ctx, `
-			INSERT INTO financial_snapshots (
-				snapshot_id, tenant_id, legal_entity_id, purpose, content, source_references,
-				has_unresolved_exceptions, status, created_at, created_by_principal_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		`, snap.SnapshotID, tenantID, snap.LegalEntityID, snap.Purpose, snap.Content, snap.SourceReferences,
-			snap.HasUnresolvedExceptions, snap.Status, snap.CreatedAt, snap.CreatedByPrincipalID)
+// insertFinancialSnapshot writes a DRAFT snapshot and, in the same transaction, ACC-16's FinancialSnapshotCreated
+// (tracker PC-03f). A claimed create runs this only on the call that inserts; a replay loads the stored snapshot and
+// publishes nothing.
+func (s *PgStore) insertFinancialSnapshot(ctx context.Context, tx pgx.Tx, tenantID string, snap *domain.FinancialSnapshot) error {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO financial_snapshots (
+			snapshot_id, tenant_id, legal_entity_id, purpose, content, source_references,
+			has_unresolved_exceptions, status, created_at, created_by_principal_id
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`, snap.SnapshotID, tenantID, snap.LegalEntityID, snap.Purpose, snap.Content, snap.SourceReferences,
+		snap.HasUnresolvedExceptions, snap.Status, snap.CreatedAt, snap.CreatedByPrincipalID); err != nil {
 		return mapPgError(err)
 	}
+	return s.enqueueSnapshotEvent(ctx, tx, "created", tenantID, snap.LegalEntityID, snap.SnapshotID, snap.CreatedByPrincipalID, map[string]any{
+		"snapshot_id":               snap.SnapshotID,
+		"legal_entity_id":           snap.LegalEntityID,
+		"purpose":                   snap.Purpose,
+		"status":                    snap.Status,
+		"source_references":         snap.SourceReferences,
+		"has_unresolved_exceptions": snap.HasUnresolvedExceptions,
+		"created_by_principal_id":   snap.CreatedByPrincipalID,
+		"created_at":                snap.CreatedAt,
+	})
+}
+
+// enqueueSnapshotEvent writes one ACC-16 snapshot fact (tracker PC-03f, ACC-16 "Events produced:
+// FinancialSnapshotCreated; FinancialSnapshotSealed; FinancialSnapshotCertified; SnapshotIntegrityFailed") to the
+// outbox inside tx, the transaction that made it true: com.zoikosuite.accounting.financial-snapshot.<fact>, one of
+// created, sealed, certified and superseded, aggregate the snapshot, correlation id from the context. "superseded" is
+// not in the spec's list; it is the state model's last transition, and the one a consumer relying on a certified
+// snapshot must hear about (SPEC_DEVIATIONS B37). No event carries the signature: verification goes through
+// VerifySnapshotIntegrity, which holds the key.
+func (s *PgStore) enqueueSnapshotEvent(ctx context.Context, tx pgx.Tx, fact, tenantID, legalEntityID, snapshotID, actorID string, data map[string]any) error {
+	return s.enqueueFact(ctx, tx, "financial-snapshot", fact, tenantID, legalEntityID, snapshotID, svcmiddleware.CorrelationIDFromContext(ctx), actorID, data)
 }
 
 func (s *PgStore) GetFinancialSnapshot(ctx context.Context, snapshotID string) (*domain.FinancialSnapshot, error) {
@@ -2669,68 +3399,144 @@ func (s *PgStore) GetFinancialSnapshot(ctx context.Context, snapshotID string) (
 	return snap, nil
 }
 
-func (s *PgStore) SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID string, at time.Time) error {
+// SealFinancialSnapshot moves a DRAFT snapshot to SEALED and publishes FinancialSnapshotSealed in the same transaction
+// (tracker PC-03f), only when the row moved: a second seal, a racing one or another tenant's finds no DRAFT row and
+// publishes nothing. principalID is the sealer; the row has no column for it, so the event is where it is recorded.
+func (s *PgStore) SealFinancialSnapshot(ctx context.Context, snapshotID, contentHash, signature, signingKeyID, principalID string, at time.Time) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+		var legalEntityID, purpose, storedHash, keyID string
+		err := tx.QueryRow(ctx, `
 			UPDATE financial_snapshots SET status = $1, content_hash = $2, signature = $3, sealed_at = $4, signing_key_id = NULLIF($7, '')
 			WHERE tenant_id = $8 AND snapshot_id = $5 AND status = $6
-		`, domain.SnapshotStatusSealed, contentHash, signature, at, snapshotID, domain.SnapshotStatusDraft, signingKeyID, tenantOf(ctx))
+			RETURNING legal_entity_id, purpose, content_hash, COALESCE(signing_key_id, '')
+		`, domain.SnapshotStatusSealed, contentHash, signature, at, snapshotID, domain.SnapshotStatusDraft, signingKeyID, tenantOf(ctx)).
+			Scan(&legalEntityID, &purpose, &storedHash, &keyID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrInvalidSnapshotTransition
+		}
 		if err != nil {
 			return mapPgError(err)
 		}
-		if tag.RowsAffected() == 0 {
-			return domain.ErrInvalidSnapshotTransition
-		}
-		return nil
+		return s.enqueueSnapshotEvent(ctx, tx, "sealed", tenantID, legalEntityID, snapshotID, principalID, map[string]any{
+			"snapshot_id":            snapshotID,
+			"legal_entity_id":        legalEntityID,
+			"purpose":                purpose,
+			"content_hash":           storedHash,
+			"signing_key_id":         keyID,
+			"sealed_by_principal_id": principalID,
+			"sealed_at":              at,
+		})
 	})
 }
 
+// CertifyFinancialSnapshot moves a SEALED snapshot to CERTIFIED and publishes FinancialSnapshotCertified in the same
+// transaction (tracker PC-03f), only when the row moved. The content hash is the sealed one, read back from the row, so
+// a consumer can tie the certification to the content it covers.
 func (s *PgStore) CertifyFinancialSnapshot(ctx context.Context, snapshotID, principalID, reason string, at time.Time) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+		var legalEntityID, purpose, contentHash string
+		err := tx.QueryRow(ctx, `
 			UPDATE financial_snapshots SET status = $1, certified_at = $2, certified_by_principal_id = $3, certification_reason = $4
 			WHERE tenant_id = $7 AND snapshot_id = $5 AND status = $6
-		`, domain.SnapshotStatusCertified, at, principalID, reason, snapshotID, domain.SnapshotStatusSealed, tenantOf(ctx))
+			RETURNING legal_entity_id, purpose, COALESCE(content_hash, '')
+		`, domain.SnapshotStatusCertified, at, principalID, reason, snapshotID, domain.SnapshotStatusSealed, tenantOf(ctx)).
+			Scan(&legalEntityID, &purpose, &contentHash)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrInvalidSnapshotTransition
+		}
 		if err != nil {
 			return mapPgError(err)
 		}
-		if tag.RowsAffected() == 0 {
-			return domain.ErrInvalidSnapshotTransition
-		}
-		return nil
+		return s.enqueueSnapshotEvent(ctx, tx, "certified", tenantID, legalEntityID, snapshotID, principalID, map[string]any{
+			"snapshot_id":               snapshotID,
+			"legal_entity_id":           legalEntityID,
+			"purpose":                   purpose,
+			"content_hash":              contentHash,
+			"certification_reason":      reason,
+			"certified_by_principal_id": principalID,
+			"certified_at":              at,
+		})
 	})
 }
 
-// SupersedeFinancialSnapshot marks a CERTIFIED (or SEALED) snapshot
-// SUPERSEDED, pointing at the new snapshot that replaces it — the
-// supersession chain is this table's own linked list, never a
-// destructive overwrite of the superseded snapshot's content.
-func (s *PgStore) SupersedeFinancialSnapshot(ctx context.Context, snapshotID, fromStatus, newSnapshotID string, at time.Time) error {
-	tenantID := svcmiddleware.TenantFromContext(ctx)
-	if tenantID == "" {
-		return domain.ErrIdentityMissing
+// SupersedeFinancialSnapshotClaimed replaces a SEALED or CERTIFIED snapshot with next, a new DRAFT, under the
+// caller's Idempotency-Key (tracker PC-03h). In ONE transaction it locks the prior, inserts next (publishing created),
+// marks the prior SUPERSEDED pointing at next (publishing superseded) and claims the key for next. So a refused or
+// failed supersession leaves no replacement behind, two racing supersessions of one snapshot leave one replacement
+// (the second waits on the lock, then finds the prior SUPERSEDED), and a retry under the same key returns the first
+// replacement. The supersession chain is this table's own linked list, never an overwrite of the prior's content.
+// next must belong to the prior's legal entity. requestHash must fold in priorID (the handler does).
+//
+// The same request sent twice at once: both find no claim, and the second waits on the prior's lock. When it gets the
+// lock the prior is SUPERSEDED, but by this very key, whose claim is now committed and visible (READ COMMITTED): that
+// is a retry, so the attempt is rolled back and run again, and the second run replays instead of answering 422.
+func (s *PgStore) SupersedeFinancialSnapshotClaimed(ctx context.Context, priorID string, next *domain.FinancialSnapshot, principalID, idempotencyKey, requestHash string, at time.Time) (bool, error) {
+	replay, err := s.supersedeFinancialSnapshotOnce(ctx, priorID, next, principalID, idempotencyKey, requestHash, at)
+	if errors.Is(err, errSupersedeRacedItsRetry) {
+		replay, err = s.supersedeFinancialSnapshotOnce(ctx, priorID, next, principalID, idempotencyKey, requestHash, at)
 	}
-	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
-			UPDATE financial_snapshots SET status = $1, superseded_by_snapshot_id = $2, superseded_at = $3
-			WHERE tenant_id = $6 AND snapshot_id = $4 AND status = $5
-		`, domain.SnapshotStatusSuperseded, newSnapshotID, at, snapshotID, fromStatus, tenantOf(ctx))
-		if err != nil {
-			return mapPgError(err)
-		}
-		if tag.RowsAffected() == 0 {
-			return domain.ErrInvalidSnapshotTransition
-		}
-		return nil
-	})
+	return replay, err
+}
+
+// errSupersedeRacedItsRetry: the prior was superseded, while this attempt waited for it, by a request under the same key.
+var errSupersedeRacedItsRetry = errors.New("snapshot superseded concurrently under the same idempotency key")
+
+func (s *PgStore) supersedeFinancialSnapshotOnce(ctx context.Context, priorID string, next *domain.FinancialSnapshot, principalID, idempotencyKey, requestHash string, at time.Time) (bool, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	return s.createWithClaim(ctx, idempotencyKey, CommandSupersedeFinancialSnapshot, requestHash, targetFinancialSnapshot, next.SnapshotID,
+		func(tx pgx.Tx) error {
+			var fromStatus, legalEntityID, purpose string
+			err := tx.QueryRow(ctx, `
+				SELECT status, legal_entity_id, purpose FROM financial_snapshots
+				WHERE tenant_id = $1 AND snapshot_id = $2 FOR UPDATE`, tenantID, priorID).Scan(&fromStatus, &legalEntityID, &purpose)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrFinancialSnapshotNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if fromStatus == domain.SnapshotStatusSuperseded {
+				if claim, err := lookupCommandClaim(ctx, tx, tenantID, idempotencyKey); err != nil {
+					return err
+				} else if claim != nil {
+					return errSupersedeRacedItsRetry
+				}
+			}
+			if (fromStatus != domain.SnapshotStatusSealed && fromStatus != domain.SnapshotStatusCertified) || next.LegalEntityID != legalEntityID {
+				return domain.ErrInvalidSnapshotTransition
+			}
+			if err := s.insertFinancialSnapshot(ctx, tx, tenantID, next); err != nil {
+				return err
+			}
+			tag, err := tx.Exec(ctx, `
+				UPDATE financial_snapshots SET status = $1, superseded_by_snapshot_id = $2, superseded_at = $3
+				WHERE tenant_id = $4 AND snapshot_id = $5 AND status = $6
+			`, domain.SnapshotStatusSuperseded, next.SnapshotID, at, tenantID, priorID, fromStatus)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 { // unreachable while the row is locked above; kept so the guard never depends on it
+				return domain.ErrInvalidSnapshotTransition
+			}
+			return s.enqueueSnapshotEvent(ctx, tx, "superseded", tenantID, legalEntityID, priorID, principalID, map[string]any{
+				"snapshot_id":                priorID,
+				"legal_entity_id":            legalEntityID,
+				"purpose":                    purpose,
+				"previous_status":            fromStatus,
+				"superseded_by_snapshot_id":  next.SnapshotID,
+				"superseded_by_principal_id": principalID,
+				"superseded_at":              at,
+			})
+		},
+		func(tx pgx.Tx, id string) error { return loadFinancialSnapshot(ctx, tx, tenantID, id, next) })
 }
 
 func (s *PgStore) ListSnapshotSupersession(ctx context.Context, legalEntityID, purpose string) ([]domain.FinancialSnapshot, error) {
@@ -2907,7 +3713,7 @@ func (s *PgStore) CreateTracePathVerification(ctx context.Context, v *domain.Tra
 	if tenantID == "" {
 		return domain.ErrIdentityMissing
 	}
-	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return insertTracePathVerification(ctx, tx, tenantID, v) })
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error { return s.insertTracePathVerification(ctx, tx, tenantID, v) })
 }
 
 // CreateTracePathVerificationClaimed records a verification under the caller's Idempotency-Key (tracker ID-01): a retry with the same
@@ -2915,7 +3721,7 @@ func (s *PgStore) CreateTracePathVerification(ctx context.Context, v *domain.Tra
 func (s *PgStore) CreateTracePathVerificationClaimed(ctx context.Context, v *domain.TracePathVerification, idempotencyKey, requestHash string) (bool, error) {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	return s.createWithClaim(ctx, idempotencyKey, CommandVerifyTracePath, requestHash, targetTraceVerification, v.VerificationID,
-		func(tx pgx.Tx) error { return insertTracePathVerification(ctx, tx, tenantID, v) },
+		func(tx pgx.Tx) error { return s.insertTracePathVerification(ctx, tx, tenantID, v) },
 		func(tx pgx.Tx, id string) error {
 			return tx.QueryRow(ctx, `SELECT verification_id::text, tenant_id, legal_entity_id, from_type, from_id, to_type, to_id, verified,
 					verified_at, verified_by_principal_id
@@ -2925,17 +3731,33 @@ func (s *PgStore) CreateTracePathVerificationClaimed(ctx context.Context, v *dom
 		})
 }
 
-func insertTracePathVerification(ctx context.Context, tx pgx.Tx, tenantID string, v *domain.TracePathVerification) error {
-	{
-		_, err := tx.Exec(ctx, `
-			INSERT INTO lineage_trace_verifications (
-				verification_id, tenant_id, legal_entity_id, from_type, from_id, to_type, to_id,
-				verified, verified_at, verified_by_principal_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		`, v.VerificationID, tenantID, v.LegalEntityID, v.FromType, v.FromID, v.ToType, v.ToID,
-			v.Verified, v.VerifiedAt, v.VerifiedByPrincipalID)
+// insertTracePathVerification records one verification and, when the path was not found, ACC-18's
+// LineageVerificationFailed (tracker PC-03g) in the same transaction: com.zoikosuite.accounting.lineage-verification.failed,
+// aggregate the verification. A claimed verification runs this only on its first use; a replay publishes nothing.
+func (s *PgStore) insertTracePathVerification(ctx context.Context, tx pgx.Tx, tenantID string, v *domain.TracePathVerification) error {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO lineage_trace_verifications (
+			verification_id, tenant_id, legal_entity_id, from_type, from_id, to_type, to_id,
+			verified, verified_at, verified_by_principal_id
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`, v.VerificationID, tenantID, v.LegalEntityID, v.FromType, v.FromID, v.ToType, v.ToID,
+		v.Verified, v.VerifiedAt, v.VerifiedByPrincipalID); err != nil {
 		return mapPgError(err)
 	}
+	if v.Verified {
+		return nil
+	}
+	return s.enqueueFact(ctx, tx, "lineage-verification", "failed", tenantID, v.LegalEntityID, v.VerificationID,
+		svcmiddleware.CorrelationIDFromContext(ctx), v.VerifiedByPrincipalID, map[string]any{
+			"verification_id":          v.VerificationID,
+			"legal_entity_id":          v.LegalEntityID,
+			"from_type":                v.FromType,
+			"from_id":                  v.FromID,
+			"to_type":                  v.ToType,
+			"to_id":                    v.ToID,
+			"verified_by_principal_id": v.VerifiedByPrincipalID,
+			"verified_at":              v.VerifiedAt,
+		})
 }
 
 // CreateQuarantinedLineageGap inserts a permanent record of one
@@ -3139,6 +3961,153 @@ func (s *PgStore) GetLineageProjectionStatus(ctx context.Context, legalEntityID 
 	return st, nil
 }
 
+// CompleteLineageRebuild records the end of one RebuildLineageProjection (tracker PC-03g, ACC-18 "Events produced:
+// LineageProjectionRebuilt; LineageGapDetected; LineageVerificationFailed") in one transaction: the projection's status
+// and rebuild time; com.zoikosuite.accounting.lineage-projection.gap-detected for each gap (found by the first scan or
+// still open after it) that lineage_gap_detections (migration 000033) has not recorded before, so a gap is reported
+// once across rebuilds, concurrent ones included; and lineage-projection.rebuilt with what the rebuild found and left.
+// Aggregate: the projection, keyed by legal entity. A found gap counts as repaired only when the second scan saw it closed
+// and its edge is recorded: a gap quarantined while the rebuild ran also leaves the second scan, and it was accepted, not
+// repaired.
+func (s *PgStore) CompleteLineageRebuild(ctx context.Context, res *domain.LineageRebuildResult, principalID string) error {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return domain.ErrIdentityMissing
+	}
+	remaining := make(map[domain.PostedJournalRef]bool, len(res.Remaining))
+	for _, g := range res.Remaining {
+		remaining[g] = true
+	}
+	var gaps []domain.PostedJournalRef
+	seen := make(map[domain.PostedJournalRef]bool, len(res.Found)+len(res.Remaining))
+	for _, g := range append(append([]domain.PostedJournalRef{}, res.Found...), res.Remaining...) {
+		if !seen[g] {
+			seen[g] = true
+			gaps = append(gaps, g)
+		}
+	}
+	// One order for every rebuild, so concurrent rebuilds take the detection rows' locks in the same order.
+	sort.Slice(gaps, func(i, j int) bool {
+		a, b := gaps[i], gaps[j]
+		if a.FromType != b.FromType {
+			return a.FromType < b.FromType
+		}
+		if a.FromID != b.FromID {
+			return a.FromID < b.FromID
+		}
+		return a.JournalID < b.JournalID
+	})
+	// gaps is Found and Remaining together, so a gap not still remaining was found and then closed.
+	var closed []domain.PostedJournalRef
+	for _, g := range gaps {
+		if !remaining[g] {
+			closed = append(closed, g)
+		}
+	}
+	correlationID := svcmiddleware.CorrelationIDFromContext(ctx)
+	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO lineage_projection_status (tenant_id, legal_entity_id, status, degraded_reason, last_rebuilt_at)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (tenant_id, legal_entity_id) DO UPDATE SET
+				status = EXCLUDED.status, degraded_reason = EXCLUDED.degraded_reason, last_rebuilt_at = EXCLUDED.last_rebuilt_at
+		`, tenantID, res.LegalEntityID, res.Status, res.DegradedReason, res.RebuiltAt); err != nil {
+			return mapPgError(err)
+		}
+		repaired := make(map[domain.PostedJournalRef]bool, len(closed))
+		if len(closed) > 0 {
+			// The same edge probe as ListPostedJournalLineage's has_edge.
+			fromTypes, fromIDs, journalIDs := refColumns(closed)
+			rows, err := tx.Query(ctx, `
+				SELECT g.from_type, g.from_id, g.journal_id
+				FROM unnest($2::text[], $3::text[], $4::text[]) AS g(from_type, from_id, journal_id)
+				WHERE EXISTS (SELECT 1 FROM lineage_edges e
+				              WHERE e.tenant_id = $1 AND e.to_type = 'journal' AND e.to_id = g.journal_id
+				                AND e.from_type = g.from_type AND e.from_id = g.from_id)
+			`, tenantID, fromTypes, fromIDs, journalIDs)
+			if err != nil {
+				return mapPgError(err)
+			}
+			edged, err := scanRefs(rows)
+			if err != nil {
+				return err
+			}
+			for _, g := range edged {
+				repaired[g] = true
+			}
+		}
+		if len(gaps) > 0 {
+			fromTypes, fromIDs, journalIDs := refColumns(gaps)
+			rows, err := tx.Query(ctx, `
+				INSERT INTO lineage_gap_detections (tenant_id, legal_entity_id, from_type, from_id, journal_id, detected_at, detected_by_principal_id)
+				SELECT $1, $2, g.from_type, g.from_id, g.journal_id, $6, $7
+				FROM unnest($3::text[], $4::text[], $5::text[]) AS g(from_type, from_id, journal_id)
+				ON CONFLICT (tenant_id, from_type, from_id, journal_id) DO NOTHING
+				RETURNING from_type, from_id, journal_id
+			`, tenantID, res.LegalEntityID, fromTypes, fromIDs, journalIDs, res.RebuiltAt, principalID)
+			if err != nil {
+				return mapPgError(err)
+			}
+			fresh, err := scanRefs(rows)
+			if err != nil {
+				return err
+			}
+			for _, g := range fresh {
+				if err := s.enqueueFact(ctx, tx, "lineage-projection", "gap-detected", tenantID, res.LegalEntityID, res.LegalEntityID, correlationID, principalID, map[string]any{
+					"legal_entity_id":          res.LegalEntityID,
+					"from_type":                g.FromType,
+					"from_id":                  g.FromID,
+					"journal_id":               g.JournalID,
+					"repaired":                 repaired[g],
+					"detected_by_principal_id": principalID,
+					"detected_at":              res.RebuiltAt,
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		degradedReason := ""
+		if res.DegradedReason != nil {
+			degradedReason = *res.DegradedReason
+		}
+		return s.enqueueFact(ctx, tx, "lineage-projection", "rebuilt", tenantID, res.LegalEntityID, res.LegalEntityID, correlationID, principalID, map[string]any{
+			"legal_entity_id":         res.LegalEntityID,
+			"status":                  res.Status,
+			"degraded_reason":         degradedReason,
+			"checked_count":           res.CheckedCount,
+			"gaps_found":              len(res.Found),
+			"edges_recorded":          len(repaired),
+			"remaining_gaps":          len(res.Remaining),
+			"quarantined_count":       res.QuarantinedCount,
+			"rebuilt_by_principal_id": principalID,
+			"rebuilt_at":              res.RebuiltAt,
+		})
+	})
+}
+
+// refColumns splits refs into the three parallel arrays an unnest(from_type, from_id, journal_id) takes.
+func refColumns(refs []domain.PostedJournalRef) (fromTypes, fromIDs, journalIDs []string) {
+	fromTypes, fromIDs, journalIDs = make([]string, len(refs)), make([]string, len(refs)), make([]string, len(refs))
+	for i, g := range refs {
+		fromTypes[i], fromIDs[i], journalIDs[i] = g.FromType, g.FromID, g.JournalID
+	}
+	return fromTypes, fromIDs, journalIDs
+}
+
+// scanRefs reads (from_type, from_id, journal_id) rows and closes them.
+func scanRefs(rows pgx.Rows) ([]domain.PostedJournalRef, error) {
+	defer rows.Close()
+	var out []domain.PostedJournalRef
+	for rows.Next() {
+		var g domain.PostedJournalRef
+		if err := rows.Scan(&g.FromType, &g.FromID, &g.JournalID); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
 func (s *PgStore) UpsertLineageProjectionStatus(ctx context.Context, legalEntityID, status string, degradedReason *string, at *time.Time) error {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
 	if tenantID == "" {
@@ -3247,6 +4216,35 @@ func (s *PgStore) ListCloseRequirements(ctx context.Context, legalEntityID strin
 			FROM close_requirements
 			WHERE tenant_id = $1 AND legal_entity_id = $2 AND removed_at IS NULL
 			ORDER BY created_at, requirement_id`, tenantID, legalEntityID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			cr, err := scanCloseRequirement(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, *cr)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// ListRemovedSubledgerControls returns an entity's removed SUBLEDGER_CONTROL requirements, latest removal first
+// (tracker PC-02b: a close relies on a removal that has not been undone, and its certifier must not be the remover).
+func (s *PgStore) ListRemovedSubledgerControls(ctx context.Context, legalEntityID string) ([]domain.CloseRequirement, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return nil, domain.ErrIdentityMissing
+	}
+	var out []domain.CloseRequirement
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT `+closeRequirementColumns+`
+			FROM close_requirements
+			WHERE tenant_id = $1 AND legal_entity_id = $2 AND kind = $3 AND removed_at IS NOT NULL
+			ORDER BY removed_at DESC, requirement_id`, tenantID, legalEntityID, domain.CloseRequirementSubledgerControl)
 		if err != nil {
 			return err
 		}
@@ -3591,6 +4589,35 @@ func (s *PgStore) GetLatestTransitionPrincipal(ctx context.Context, fiscalPeriod
 		return "", err
 	}
 	return principalID, nil
+}
+
+// GetCurrentReopenRequester answers who requested the reopen behind fp's
+// latest move into AUTHORIZED_REOPEN (tracker PC-02: that person cannot
+// certify the reclose). Returns "" (no error) when the transition, its link
+// to a request, or the request is not on record; the caller refuses then.
+func (s *PgStore) GetCurrentReopenRequester(ctx context.Context, fiscalPeriodID string) (string, error) {
+	tenantID := svcmiddleware.TenantFromContext(ctx)
+	if tenantID == "" {
+		return "", domain.ErrIdentityMissing
+	}
+	var requester string
+	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT COALESCE(r.requested_by_principal_id, '')
+			  FROM (SELECT reopen_request_id FROM period_state_transitions
+			         WHERE tenant_id = $1 AND fiscal_period_id::text = $2 AND to_state = 'AUTHORIZED_REOPEN'
+			         ORDER BY occurred_at DESC, transition_id DESC LIMIT 1) t
+			  LEFT JOIN period_reopen_requests r
+			    ON r.request_id = t.reopen_request_id AND r.tenant_id = $1 AND r.fiscal_period_id::text = $2`,
+			tenantID, fiscalPeriodID).Scan(&requester)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return requester, nil
 }
 
 func (s *PgStore) GetCloseHistory(ctx context.Context, fiscalPeriodID string) (*domain.CloseHistory, error) {

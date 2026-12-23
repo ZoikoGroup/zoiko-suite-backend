@@ -4,7 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // BNK-09 Treasury Transfer: a real maker-checker flow replacing the old
@@ -93,6 +96,36 @@ func CanResolveTransfer(status string) bool { return status == TransferReturned 
 // saga driver — every non-terminal, post-approval status is a legal entry
 // point, since the handler picks up from wherever the transfer currently
 // is rather than requiring one specific status.
+// Accounting bases of a transfer's journal (T8, ZS-FIN-CTO-002).
+const (
+	AccountingBasisSettlement = "SETTLEMENT"
+	AccountingBasisSubmission = "SUBMISSION"
+)
+
+// AwaitingSettlement reports whether the transfer has been sent to the bank
+// and BNK-07 has not yet reported it settled. Until then no accounting
+// consequence is recorded for a cross-entity transfer (T8 containment).
+func AwaitingSettlement(t *TreasuryTransfer) bool {
+	if t.SettledAt != nil {
+		return false
+	}
+	switch t.Status {
+	case TransferSubmitted, TransferLedgerPosted, TransferIntercompanyPaired:
+		return true
+	}
+	return false
+}
+
+// AuthorizationNotIndependent reports a cross-entity transfer that is
+// AUTHORIZED (not yet sent) by the same person who approved it. T14 makes
+// that impossible from now on; this finds the ones authorized before it.
+// After submission it no longer matters: the money has moved and the ledger
+// steps must still record it.
+func AuthorizationNotIndependent(t *TreasuryTransfer) bool {
+	return t.IsCrossEntity && t.Status == TransferAuthorized &&
+		t.AuthorizerPrincipalID != "" && t.AuthorizerPrincipalID == t.CheckerPrincipalID
+}
+
 func CanExecuteTransfer(status string) bool {
 	switch status {
 	case TransferApproved, TransferAuthorized, TransferSubmitted, TransferLedgerPosted, TransferIntercompanyPaired:
@@ -120,22 +153,151 @@ type TreasuryTransfer struct {
 	// cross-entity transfers ("cross-entity transfers may require
 	// dual-entity/controller approval"). Empty for same-entity transfers,
 	// which skip this step entirely.
-	AuthorizerPrincipalID string    `json:"authorizer_principal_id,omitempty"`
-	RejectReason          string    `json:"reject_reason,omitempty"`
-	PaymentAttemptID      string    `json:"payment_attempt_id,omitempty"`
-	SourceJournalID       string    `json:"source_journal_id,omitempty"`
-	IntercompanyEntryID   string    `json:"intercompany_entry_id,omitempty"`
-	CancelReason          string    `json:"cancel_reason,omitempty"`
-	ReturnReason          string    `json:"return_reason,omitempty"`
-	ResolutionNote        string    `json:"resolution_note,omitempty"`
-	CreatedAt             time.Time `json:"created_at"`
-	UpdatedAt             time.Time `json:"updated_at"`
+	AuthorizerPrincipalID string `json:"authorizer_principal_id,omitempty"`
+	RejectReason          string `json:"reject_reason,omitempty"`
+	PaymentAttemptID      string `json:"payment_attempt_id,omitempty"`
+	SourceJournalID       string `json:"source_journal_id,omitempty"`
+	IntercompanyEntryID   string `json:"intercompany_entry_id,omitempty"`
+	CancelReason          string `json:"cancel_reason,omitempty"`
+	ReturnReason          string `json:"return_reason,omitempty"`
+	ResolutionNote        string `json:"resolution_note,omitempty"`
+	// TR-05: the BNK-07 settlement evidence. A transfer is COMPLETED only
+	// once it is on file; nil SettledAt on a COMPLETED transfer means it
+	// was completed before TR-05, at submission, without evidence.
+	SettledAt                *time.Time `json:"settled_at,omitempty"`
+	SettlementPaymentID      string     `json:"settlement_payment_id,omitempty"`
+	SettlementFinalitySource string     `json:"settlement_finality_source,omitempty"`
+	// AccountingBasis says when the transfer's journal was posted (T8,
+	// ZS-FIN-CTO-002): SETTLEMENT, after BNK-07's settlement evidence was on
+	// file, or SUBMISSION, before that rule, when Execute posted on BNK-06's
+	// SUBMITTED. Empty while the transfer has no journal.
+	AccountingBasis string `json:"accounting_basis,omitempty"`
+	// TR-06: each resubmission sends a new payment, generation n
+	// (TransferPaymentKey). ReturnSource says who recorded the return:
+	// BNK-07 (the payment is resolved) or an operator (it may not be).
+	// PriorPaymentOpen holds the next payment until BNK-07 resolves the
+	// previous one (ZS-SVC-E-001 §2 invariant 16).
+	PaymentGeneration int       `json:"payment_generation"`
+	ReturnSource      string    `json:"return_source,omitempty"`
+	PriorPaymentOpen  bool      `json:"prior_payment_open,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+
+	// TR-15: the value date (YYYY-MM-DD) and purpose the approval binds
+	// (§2 invariant 21). Empty on a transfer created before TR-15, which
+	// executes on submission.
+	ValueDate string `json:"value_date,omitempty"`
+	Purpose   string `json:"purpose,omitempty"`
+
+	// TransferType (ZS-FIN-CTO-003 Q1) is the governed type; empty for a transfer raised before it (not approvable).
+	// The enablement ids are the register entries its approval relied on (Q1: revoking one blocks its release).
+	TransferType           string `json:"transfer_type,omitempty"`
+	SourceTypeEnablementID string `json:"source_type_enablement_id,omitempty"`
+	TargetTypeEnablementID string `json:"target_type_enablement_id,omitempty"`
+
+	// SubmittedByPrincipalID (Q3) is who released the transfer to the bank; empty before release or before 000033.
+	SubmittedByPrincipalID string `json:"submitted_by_principal_id,omitempty"`
+
+	// ChargeBearer is the maker's choice (OUR, SHA, BEN; ZS-FIN-CTO-003 Q7). The fee basis is fixed at approval: the
+	// policy it relied on, the cap, what the payer may be debited beyond the principal (reserved with it) and the
+	// maximum payer debit. Empty before approval.
+	ChargeBearer         string  `json:"charge_bearer,omitempty"`
+	FeePolicyID          string  `json:"fee_policy_id,omitempty"`
+	FeeMethod            string  `json:"fee_method,omitempty"`
+	MaxFee               Decimal `json:"max_fee,omitempty"`
+	AdditionalPayerDebit Decimal `json:"additional_payer_debit,omitempty"`
+	MaxPayerDebit        Decimal `json:"max_payer_debit,omitempty"`
 }
+
+// PaymentFinality is what payment-status-svc (BNK-07) reports about the
+// payment of a treasury transfer: its canonical execution status, whether
+// provider and bank evidence still disagree, and the evidence identity.
+// TR-05.
+type PaymentFinality struct {
+	TransferID      string
+	Generation      int // the payment generation the report is about (TR-06)
+	PaymentID       string
+	Status          string // BNK-07 ExecutionStatus: SETTLED, REJECTED, RETURNED, CANCELLED, ...
+	HasOpenConflict bool
+	FinalitySource  string
+	ObservedAt      time.Time // BNK-07's UpdatedAt for the state
+	// SourceEventID and SourcePayloadHash identify the BNK-07 event that carried the report (TR-05e: a return is
+	// linked to the event that reported it).
+	SourceEventID     string
+	SourcePayloadHash string
+}
+
+// Who recorded a transfer's return (TR-06).
+const (
+	ReturnSourceBank     = "BNK-07"
+	ReturnSourceOperator = "OPERATOR"
+)
+
+// transferSourcePrefix is the SourceReference prefix of a treasury
+// transfer's BNK-06 attempts, which BNK-07 carries on.
+const transferSourcePrefix = "treasury-transfer:"
+
+// TransferPaymentKey is the identity of a transfer's payment generation at
+// BNK-06: its idempotency key and authorization id, and, prefixed, its
+// source reference. Generation 1 is the transfer id itself, as before
+// TR-06, so existing attempts keep their keys; generation n > 1 is
+// "<transfer_id>:<n>".
+func TransferPaymentKey(transferID string, generation int) string {
+	if generation <= 1 {
+		return transferID
+	}
+	return transferID + ":" + strconv.Itoa(generation)
+}
+
+// TransferSourceReference is the BNK-06 source reference of a transfer's
+// payment generation.
+func TransferSourceReference(transferID string, generation int) string {
+	return transferSourcePrefix + TransferPaymentKey(transferID, generation)
+}
+
+// ParseTransferPaymentKey is TransferPaymentKey's inverse. ok is false for
+// an empty id or a generation that is not a whole number above 1.
+func ParseTransferPaymentKey(key string) (transferID string, generation int, ok bool) {
+	transferID, gen, hasGen := strings.Cut(key, ":")
+	if transferID == "" {
+		return "", 0, false
+	}
+	if !hasGen {
+		return transferID, 1, true
+	}
+	n, err := strconv.Atoi(gen)
+	if err != nil || n <= 1 || strconv.Itoa(n) != gen {
+		return "", 0, false
+	}
+	return transferID, n, true
+}
+
+// ParseTransferSourceReference reads a BNK-06/BNK-07 source reference. ok
+// is false when it is not a treasury transfer's.
+func ParseTransferSourceReference(ref string) (transferID string, generation int, ok bool) {
+	key, isTransfer := strings.CutPrefix(ref, transferSourcePrefix)
+	if !isTransfer {
+		return "", 0, false
+	}
+	return ParseTransferPaymentKey(key)
+}
+
+// BNK-07 execution statuses treasury acts on (payment-status-svc
+// internal/domain/types.go).
+const (
+	PaymentSettled   = "SETTLED"
+	PaymentRejected  = "REJECTED"
+	PaymentReturned  = "RETURNED"
+	PaymentCancelled = "CANCELLED"
+)
 
 type CreateTreasuryTransferParams struct {
 	TenantID, SourceBankAccountID, TargetBankAccountID string
 	Amount                                             Decimal
 	CurrencyCode                                       string
+	ValueDate, Purpose                                 string // TR-15, validated by ValidateTransferSubject
+	TransferType                                       string // ZS-FIN-CTO-003 Q1; optional until approval
+	ChargeBearer                                       string // ZS-FIN-CTO-003 Q7; optional until approval
 	IsCrossEntity                                      bool
 	CorrelationID                                      string
 	MakerPrincipalID                                   string
@@ -174,6 +336,9 @@ type AmendTreasuryTransferParams struct {
 	SourceBankAccountID, TargetBankAccountID string
 	Amount                                   Decimal
 	CurrencyCode                             string
+	ValueDate, Purpose                       string // TR-15, validated by ValidateTransferSubject
+	TransferType                             string // ZS-FIN-CTO-003 Q1
+	ChargeBearer                             string // ZS-FIN-CTO-003 Q7
 	IsCrossEntity                            bool
 	ActorPrincipalID                         string
 }
@@ -218,6 +383,14 @@ var (
 	// SoD check — the doc's literal words: "Maker cannot authorize own
 	// transfer where policy applies."
 	ErrTransferSelfAuthorization = errorString("the principal who created a treasury transfer cannot also authorize it")
+	// ErrTransferAuthorizerIsApprover: ZS-FIN-CTO-002 T14 (tracker TR-16c),
+	// the maker, the approver and the authorizer of a cross-entity transfer
+	// are three different people.
+	ErrTransferAuthorizerIsApprover = errorString("the principal who approved a cross-entity treasury transfer cannot also authorize it")
+	// ErrTransferAuthorizationNotIndependent: a cross-entity transfer
+	// authorized before T14 by the person who approved it is not sent. The
+	// maker cancels it and raises a new one; there is no re-authorization.
+	ErrTransferAuthorizationNotIndependent = errorString("this cross-entity treasury transfer was authorized by the person who approved it and cannot be sent; cancel it and raise a new one")
 	// ErrCrossEntityTransferRequiresAuthorization backs ExecuteTreasuryTransfer:
 	// a cross-entity transfer sitting APPROVED cannot be submitted directly
 	// — AuthorizeTreasuryTransfer must run first. Same-entity transfers
@@ -229,6 +402,11 @@ var (
 	ErrGLServiceUnavailable                     = errorString("general-ledger-svc unavailable")
 	ErrIntercompanyServiceUnavailable           = errorString("intercompany-accounting-svc unavailable")
 
+	// ErrPaymentRefused: TR-07. BNK-06 refused to prepare the attempt (a 4xx
+	// such as an amount it cannot carry, or another live attempt for the
+	// same approval). Definitive: retrying the same transfer will not help.
+	ErrPaymentRefused = errorString("payment-initiation-adapter-svc refused the payment")
+
 	// ErrOnlyMakerMayModifyTransfer backs AmendTreasuryTransfer,
 	// SubmitTransferForApproval and CancelBeforeSubmission — the doc names
 	// these as the maker's own commands over their own not-yet-approved
@@ -238,6 +416,62 @@ var (
 	ErrOnlyMakerMayModifyTransfer = errorString("only the principal who created this treasury transfer may amend, submit for approval, or cancel it")
 	ErrInvalidResolution          = errorString("resolution must be RESUBMIT or CANCEL")
 )
+
+// TR-15 (A26): the value date and purpose of a transfer. ZS-SVC-E-001 BNK-09
+// required inputs include "value date; purpose"; §2 invariant 21 binds them
+// into the authorization.
+var (
+	ErrValueDateInvalid = errorString("value_date must be a date, YYYY-MM-DD")
+	// ErrValueDatePassed: a value date before today (UTC) at create, amend
+	// or execution. An approved transfer whose value date has passed is not
+	// sent; it is amended (as a draft) or cancelled and created again.
+	ErrValueDatePassed = errorString("value_date has passed")
+	ErrPurposeRequired = errorString("purpose is required, at most 500 characters")
+	// ErrCrossCurrencyTransfer: the transfer's currency is not the currency
+	// of both accounts. Cross-currency transfers need a requested FX/rate
+	// basis and an FX quote (BNK-09), which this service does not have yet,
+	// so they are refused rather than sent as a same-currency payment.
+	ErrCrossCurrencyTransfer = errorString("the transfer currency must be the currency of both accounts; cross-currency transfers are not supported")
+)
+
+// MaxTransferPurposeLength is the purpose column's limit (migration 000022).
+const MaxTransferPurposeLength = 500
+
+// ValidateTransferSubject checks a new or amended transfer's value date and
+// purpose and returns them normalized: the date as YYYY-MM-DD, the purpose
+// trimmed. today is the current UTC date; a value date before it is refused.
+// There is no upper bound: the bank or provider refuses a date it cannot
+// execute, and cut-off calendars are launch configuration (BNK spec).
+func ValidateTransferSubject(valueDate, purpose string, today time.Time) (string, string, error) {
+	d, err := time.Parse(time.DateOnly, strings.TrimSpace(valueDate))
+	if err != nil {
+		return "", "", ErrValueDateInvalid
+	}
+	if d.Before(UTCDate(today)) {
+		return "", "", ErrValueDatePassed
+	}
+	purpose = strings.TrimSpace(purpose)
+	if purpose == "" || utf8.RuneCountInString(purpose) > MaxTransferPurposeLength {
+		return "", "", ErrPurposeRequired
+	}
+	return d.Format(time.DateOnly), purpose, nil
+}
+
+// UTCDate is t's calendar date in UTC, at midnight.
+func UTCDate(t time.Time) time.Time {
+	y, m, d := t.UTC().Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+// ValueDatePassed reports whether a transfer's value date is before today
+// (UTC). A transfer without one (created before TR-15) has none to pass.
+func ValueDatePassed(valueDate string, now time.Time) bool {
+	if valueDate == "" {
+		return false
+	}
+	d, err := time.Parse(time.DateOnly, valueDate)
+	return err != nil || d.Before(UTCDate(now))
+}
 
 // TransferFingerprint (Wave 11b) is treasury-svc's own analogue of
 // payment-proposal-svc's GetFingerprint (payment-proposal-svc/internal/
@@ -273,9 +507,17 @@ var (
 // before this deploy keeps executing without re-verification. A repeated
 // PrepareAttempt carrying an old fingerprint fails closed rather than
 // silently accepting a different value, which is the safe direction.
+//
+// TR-15: the value date and purpose are part of it (§2 invariant 21), the
+// purpose last because it is free text. A transfer created before TR-15 has
+// neither and keeps its earlier fingerprint, so a payment prepared just
+// before the deploy still verifies just after it.
 func TransferFingerprint(t *TreasuryTransfer) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s",
 		t.TransferID, t.Status, t.Amount.MoneyText(), t.CurrencyCode, t.SourceBankAccountID, t.TargetBankAccountID, t.CheckerPrincipalID)
+	if t.ValueDate != "" || t.Purpose != "" {
+		fmt.Fprintf(h, "|%s|%s", t.ValueDate, t.Purpose)
+	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }

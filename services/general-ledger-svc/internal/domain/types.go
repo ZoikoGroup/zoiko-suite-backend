@@ -284,6 +284,11 @@ type JournalHeader struct {
 	// ReconciliationCaseID names the reconciliation case a reconciliation adjustment settles (standard §17): a bank or
 	// subledger adjustment is never a free-standing correction.
 	ReconciliationCaseID *string `json:"reconciliation_case_id,omitempty"`
+
+	// RequestHash is the fingerprint of the CreateJournal or CopyJournal request that created the journal (tracker ID-15), so a
+	// repeat of its correlation_id can be told apart from another request reusing it. Nil for journals created before
+	// migration 000042 and by every other path. Never serialised.
+	RequestHash *string `json:"-"`
 }
 
 // JournalLine is one debit or credit line within a journal. Exactly one of
@@ -1388,6 +1393,10 @@ var (
 	ErrShadowTrialBalanceNotValidated = errorString("an equivalence report compares a legacy trial balance with a VALIDATED trial balance dataset only")
 	// ErrShadowReportNotFound: no equivalence report with that id for the tenant.
 	ErrShadowReportNotFound = errorString("shadow equivalence report not found")
+	// ErrShadowReportConflict: the dataset, extract hash, lines and tolerance were already compared, but the request
+	// names the extract differently (source_system or source_extract_ref). Replaying the earlier report would attribute
+	// it to the wrong source (tracker SL-01).
+	ErrShadowReportConflict = errorString("these figures were already compared as a different source extract")
 
 	ErrAccountNotFound       = errorString("account not found")
 	ErrAccountAlreadyExists  = errorString("an account with this code already exists")

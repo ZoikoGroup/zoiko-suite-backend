@@ -229,6 +229,11 @@ decisions a reviewer may want to reverse are B1–B19.
   permissive. Migration 000027's down migration refuses while any row still
   carries a designation, so the evidence cannot be erased while a journal
   depends on it.
+  *Race closed (tracker PC-01, 2026-12-16; see B29).* The posting-vs-close
+  race this entry is about is fenced by the kernel period seal (2026-11-28):
+  every ledger writer reads the seal under the period's advisory lock inside
+  its own transaction. What stays open is the narrower point in the title: a
+  raw SQL write that bypasses the store has no trigger to stop it.
 - **A15. `QueryLedger` had no cursor and returned float amounts — both closed
   (2026-10-30, 2026-11-01).** ACC-05's read contract is a bounded list.
   - *No cursor — closed 2026-10-30.* `GET /v1/ledger/entries` now takes
@@ -581,6 +586,13 @@ decisions a reviewer may want to reverse are B1–B19.
   - *Tests:* `internal/shadowledger/shadowledger_test.go`,
     `internal/handler/shadow_ledger_test.go`,
     `internal/store/shadow_ledger_pg_test.go` (real Postgres, `-tags integration`).
+  - *Verified 2026-12-16 (tracker SL-01; see B30).* Four defects fixed:
+    - the success rate covered only the listed page;
+    - the legacy extract was not kept, so the report could not be re-derived;
+    - a replay of the same figures under another source label returned the
+      other report;
+    - identifiers could make the hashes ambiguous, and an over-long account
+      code gave a 503.
 
 ## B. Interpretations and additions (decisions a reviewer may want to reverse)
 
@@ -1084,3 +1096,469 @@ decisions a reviewer may want to reverse are B1–B19.
   - The existing repeat test now expects 200.
 
   Mutation checks: 10 of 10 caught.
+
+- **B25. A reprocess that loses a race answers with the winner's result and
+  never fails a committed execution (tracker ID-12).** `ReprocessFailedPosting`
+  retries the commit of a FAILED execution whose journal exists. The journal
+  transitions are guarded (`WHERE status = from`), so two concurrent
+  reprocesses cannot post it twice. But the loser's refused transition went to
+  `failExecution`, and `MarkPostingExecutionFailed` had no status guard: it
+  wrote FAILED over the winner's COMMITTED and answered 503. The ledger held a
+  posted journal while its execution read as failed, holding up period close,
+  until someone reprocessed again.
+
+  Two changes:
+  - `MarkPostingExecutionFailed` never updates a COMMITTED execution; the
+    write is a no-op. ACC-04's state model has COMMITTED as terminal ("no
+    partial committed state"). This also covers the replay path, whose claim
+    can be taken over after `ReprocessClaimTimeout`: a stalled first claimant
+    that fails after the takeover committed no longer overwrites it.
+  - When the transition is refused with `ErrInvalidTransition`, the handler
+    re-reads the journal. FINALIZED means the other request won: the handler
+    answers 200 with the stored execution, keeping the winner's
+    `committed_at`, or records the commit itself when the winner had not yet
+    (crashed between the two writes). Any other state means the other
+    request is still running: 409 `reprocess_in_progress`, the code the
+    replay path already uses, and the execution is left as it was.
+
+  Every other failure still marks the execution FAILED or QUARANTINED, as
+  before.
+
+  Tests:
+  - `internal/handler/posting_engine_test.go`: the loser of a race, from a
+    VALIDATED and from a PENDING journal; a winner that finalized but did not
+    record its commit; a winner still running (409, execution untouched); a
+    plain store failure still fails the execution. The stub's
+    `MarkPostingExecutionFailed` mirrors the store guard, and a
+    `beforeTransition` hook stages the concurrent request by replacing the
+    stored rows, so the handler keeps the stale copy it read.
+  - `internal/store/posting_reprocess_store_test.go` (real Postgres):
+    COMMITTED is kept against FAILED and QUARANTINED, with its journal and
+    commit time; a claimed (VALIDATING) execution still fails; another tenant
+    naming the execution id changes nothing.
+
+  Mutation checks: 8 of 8 caught. Dropping the tenant filter from this
+  UPDATE was not caught by any test before ID-12; the tenant-scope test
+  closes that.
+
+- **B26. Compiling a trial balance claims the Idempotency-Key; a retry
+  returns the dataset the key compiled (tracker ID-13).** ACC-15
+  GenerateTrialBalance is a command with an Idempotency-Key, but
+  `POST /v1/trial-balance/compile` never read it. Every call stored a new
+  dataset under a fresh id and raised `trial-balance.generated`. A retry
+  after a lost response therefore left two datasets, possibly with
+  different figures if postings landed in between, and consumers saw two
+  events for one request.
+
+  The key is now required: 400 `missing_idempotency_key` when absent or
+  blank, 400 `invalid_idempotency_key` over 255 characters (the shared
+  `requireCommandKey`). It is claimed in `command_idempotency` as the first
+  statement of the dataset's REPEATABLE READ transaction, with command
+  `COMPILE_TRIAL_BALANCE`, the dataset id and a SHA-256 hash of legal
+  entity, fiscal period and book.
+  - The same key and scope: 200 with `Idempotent-Replay: true` and the
+    stored dataset, with no second dataset or event.
+  - The same key for another scope, or a key another command claimed: 409
+    `idempotency_key_conflict`, nothing written.
+  - A concurrent compile with the same key waits on the claim. If the first
+    commits it gets a unique violation (23505; a plain INSERT reports it so
+    under REPEATABLE READ too, which the held-claim test pins) and replays
+    the first dataset from a new transaction. If the first rolls back it
+    compiles itself.
+
+  Choices a reviewer may reverse:
+  - A replay returns the dataset as it now stands. Its lines, totals and
+    watermarks are those it was compiled with, even if the ledger has moved
+    on; its status may since be VALIDATED or SUPERSEDED. A retry repeats the
+    request, it does not recompile. A fresh trial balance needs a new key.
+    So a retried close whose dataset was superseded meanwhile gets that
+    dataset, and validating it is refused (409), which is the right answer
+    for stale evidence.
+  - The key is looked up before the transaction is opened, so the usual
+    retry never takes the REPEATABLE READ snapshot. That look-up is an
+    optimisation: without it the claim would still catch the retry
+    (mutation M1 below is equivalent).
+
+  financial-close-svc, the only caller, already sent
+  `<request id>:compile-trial-balance:<period>`, which repeats with the
+  inbound request it serves. Its client accepted only 201 and now accepts
+  the 200 replay too (its B28).
+
+  Tests:
+  - `internal/store/trial_balance_idempotency_integration_test.go` (real
+    Postgres):
+    - a retry after new postings returns the first dataset unchanged and a
+      new key compiles afresh;
+    - a replay after validation and after supersession;
+    - the same key for another period, book or entity, and another
+      command's key with the same hash, are refused with nothing written;
+    - an 8-way race compiles once;
+    - a deterministic wait on a held, uncommitted claim, committed then
+      rolled back;
+    - tenant isolation with the same key and the same request, through the
+      superuser test pool.
+  - `internal/handler/handler_test.go`: key required (missing, blank, too
+    long), the key passed down, 201 for a first compile, 200 with
+    `Idempotent-Replay` for a replay, 409 for a conflict. The existing
+    compile tests send a key.
+
+  Mutation checks: 10 of 11 caught; the survivor is the equivalent early
+  look-up. A first run caught 8 of 12: the command comparison was masked by
+  the hash comparison (the test's other-command claim now carries the same
+  hash), and a `40001` branch for the claim proved unreachable (Postgres
+  reports 23505) and was removed rather than kept untested.
+
+- **B27. REOPEN and RESEAL of a period seal are bound to their
+  Idempotency-Key (tracker ID-14).** `POST /v1/period-seals` was safe by
+  state alone: SEAL of a sealed period answers `existing`, REOPEN needs
+  SEALED and RESEAL needs REOPENED. The state check cannot tell a retry
+  from a new request, though. A REOPEN retried after the period was sealed
+  again found SEALED and reopened it a second time, and a RESEAL retried
+  after a new reopen sealed that reopen too. The kernel spec says an
+  infrastructure retry must never create an additional accounting
+  consequence, and R2R ACC-14 lists "closed period reopened implicitly" as
+  an anti-pattern.
+
+  Every action now requires the key: 400 `missing_idempotency_key` or
+  `invalid_idempotency_key` (the shared `requireCommandKey`). REOPEN and
+  RESEAL claim it in `command_idempotency` with command `REOPEN_PERIOD` or
+  `RESEAL_PERIOD`, the entity `<legal entity>:<period>` and a hash of
+  entity, period, action, authority and reason. The claim is written in the
+  same transaction as the state change, under the period's advisory lock.
+  - The look-up runs under that lock, before the state check. A claimed key
+    with the same request answers 200 with `Idempotent-Replay: true` and the
+    seal as it now stands, whatever the state. No seal event, no outbox
+    event. So a late REOPEN answers SEALED and a late RESEAL answers
+    REOPENED, and neither changes anything.
+  - The same key for another action, authority, reason or period, or a key
+    another command claimed: 409 `state_conflict`, nothing written.
+  - The lock serialises one period only. The same key used at the same
+    moment on another period is held by an uncommitted claim. The claim
+    insert waits for it: if the holder commits, the unique violation is a
+    409; if it rolls back, the request goes ahead.
+  - SEAL claims nothing. It is already idempotent by state, and a SEAL
+    after a reopen is refused by state (RESEAL is the action for that).
+
+  Choices a reviewer may reverse:
+  - A replay answers the seal as it now stands, not the seal the first
+    request produced. The kernel keeps the seal's history, not every
+    response, and the current state is what the caller must act on.
+    financial-close-svc checks it (its B29).
+  - The envelope middleware already required the key on material writes
+    (INV-08), so no well-formed caller sent none. The handler check makes it
+    explicit and gives the documented 400 codes.
+
+  Tests: `internal/store/kernel_seal_idempotency_integration_test.go` (real
+  Postgres, through the HTTP handler):
+  - a retried REOPEN and RESEAL replay with the header and raise nothing;
+  - a REOPEN delivered after the re-seal does not reopen, and a RESEAL
+    delivered after a new reopen does not seal;
+  - another authority, reason, action or period, or another command's key
+    with the same hash, is 409 with nothing written;
+  - every action without a key is 400 with nothing written;
+  - an 8-way concurrent REOPEN reopens once;
+  - a deterministic wait on a key held for another period, committed then
+    rolled back;
+  - tenant isolation through a superuser connection.
+  `openapi_parity_test.go` lists `ApplyPeriodSeal` among the operations
+  that require the key and document the 200 replay.
+
+  Mutation checks: 11 of 11 caught. Among them, each of the two `claim()`
+  calls removed, the look-up removed, the hash or the command not
+  compared, the reason left out of the hash, the replay not marked (no
+  header), the look-up's tenant filter dropped, a held key not taken as a
+  conflict, and the key not required. The command comparison first
+  survived: the action is part of the hash, so another action's key fails
+  the hash anyway. A key another command claimed with the same hash now
+  pins it.
+
+- **B28. A repeated correlation_id on CreateJournal or CopyJournal is
+  replayed only for the same request (tracker ID-15).** correlation_id is
+  the idempotency key of both commands: the partial unique index on
+  `(tenant_id, correlation_id)` makes a repeat return the first journal
+  rather than create a second. It returned the first journal whatever the
+  repeat said, though. A client that reused a correlation_id for a
+  different journal (other lines, amounts, period or entity) got 200 and
+  believed its journal was stored. Nothing was duplicated, but the
+  mistake was hidden. The kernel spec (§29) scopes the command idempotency
+  key to tenant and operation, and the ID-06 rule is that a key reused for
+  another request is refused.
+
+  Migration `000042` adds `journal_headers.request_hash` (nullable
+  `CHAR(64)`).
+  - The handler hashes what the caller sent: the command, the journal
+    copied, the body, and the envelope values that shape the journal
+    (`X-Book-Id`, reporting basis, evidence refs). A copy is hashed over
+    its own body, not the journal it copies, so a draft source amended
+    between a copy and its retry does not turn the retry into a conflict.
+  - The hash leaves out the three admission overrides
+    (`override_control_account_restriction`, `override_soft_close`,
+    `soft_close_override_reason`). They decide whether the journal is let
+    in now, not what it says, and a caller derives them from the period's
+    state at send time. financial-close-svc's `closeJournalMeta` sets the
+    soft-close override only while the period is in SOFT_CLOSE, so a retry
+    after the move to CLOSE_REVIEW would otherwise be refused for its own
+    journal. `close_journal_designation` stays in the hash: it is stored
+    and must agree with the journal type.
+  - The hash is stored with the journal.
+  - A repeat is looked up after authentication and authorization but
+    before the period, account and control checks. The same request
+    answers 200 with `Idempotent-Replay: true` and the journal as it now
+    stands. Another request is 409 `idempotency_key_conflict`, nothing
+    written.
+  - Because the look-up comes first, a retry is answered with its journal
+    even after the period closed or an account changed. Before, it got 412
+    `period_locked` for a journal that existed.
+  - A concurrent repeat that waited on the unique index is checked the
+    same way in `insertJournal`: `domain.ErrIdempotencyKeyConflict` → 409.
+
+  A journal without a hash predates the migration or was written by
+  another path. `domain.JournalHeader.AnswersCreate` decides:
+  - a plain create from before the migration is still replayed, as it
+    always was, because its request was never fingerprinted;
+  - a reversal, correction, recurring instance, or event or kernel posting
+    (any of `reversal_of_journal_id`, `correction_of_journal_id`,
+    `recurring_template_id`, `posting_execution_id`,
+    `source_accounting_event_id`, `source_event_id` set) is never a create
+    request's journal: 409.
+
+  The other paths record no hash and keep their own replay unchanged.
+
+  Callers checked: financial-close-svc is the only service that posts to
+  `POST /v1/journals`. Its correlation_id is the schedule and fiscal period
+  and its dates are the period's end, so its retries repeat the request.
+  A retry whose amount changed (an amended schedule) is now refused (409,
+  which its client reports as `ErrJournalPostingFailed`) instead of being
+  answered with a journal for the old amount. That is the point of the
+  change. accounts-receivable-svc posts through `/v1/postings/events`, and
+  the other ledger clients only read.
+
+  Choices a reviewer may reverse:
+  - A legacy create that carried a `source_event_id` is refused on a repeat
+    instead of replayed. It cannot be told apart from an event posting. It
+    matters only for a retry that straddles the deploy.
+  - The replay returns the journal as it now stands (a draft since amended
+    shows the amendment), the same rule as B26 and B27.
+
+  Tests:
+  - `internal/handler/journal_idempotency_test.go`:
+    - a retry replays with the header;
+    - another amount, account, description, period or entity is 409, and
+      so is another `X-Book-Id`;
+    - a retry after the period closed still replays, while a new journal
+      there is still refused;
+    - a lost race is 409;
+    - a copy retry replays even after the source's lines were amended,
+      while another copy body, a copy of another journal, or a create
+      reusing a copy's correlation_id is 409;
+    - a retry with other admission overrides replays, for a create and a
+      copy;
+    - every kind of journal without a hash.
+  - `internal/store/journal_request_hash_store_test.go` (real Postgres):
+    - the hash round-trips;
+    - same request replays, another is refused, and a path recording no
+      hash still replays;
+    - legacy plain create replays and event posting is refused;
+    - an 8-way race over two different requests creates one journal,
+      replays the same request and refuses the other;
+    - tenant isolation through the superuser test pool.
+
+  Mutation checks: 13 of 14 caught. The survivor, the command left out of
+  the hash, is equivalent: the copied journal's id is in the hash and is
+  set exactly for a copy. A first run let the copy-hashed-over-the-source
+  mutation survive, because the test amended a field the copy body
+  overrides. It now amends the source's lines.
+
+- **B29. The period seal fences every ledger writer against a concurrent
+  close (tracker PC-01, reconfirmed 2026-12-16; closes A14's race).** ACC-15
+  negative path "posting races close transition" and ACC-04 "closed period
+  race during commit". GL's period checks are remote reads made before the
+  posting transaction. The fence is the kernel seal: `assertPeriodOpen`
+  takes the period's advisory lock shared and reads `period_seals` under
+  it, and `POST /v1/period-seals` takes the same lock exclusively. So a
+  posting either commits before the seal's watermark is taken, or waits
+  and then sees the seal.
+
+  Reconfirmed against the code: `appendLedgerEntries` is the only writer of
+  `ledger_entries`, and each of its four callers checks the seal in the
+  same transaction, before writing:
+  - `TransitionJournal` to FINALIZED (create/post/approved-post);
+  - `ReverseJournal`;
+  - kernel posting;
+  - system journal.
+
+  financial-close-svc seals the period before compiling the trial balance
+  (`KERNEL_PERIOD_SEAL_MODE=enforce`, the default, also in docker-compose
+  and the Kubernetes manifest).
+
+  Before this, only the kernel posting path was tested against a seal
+  landing mid-flight (`TestNoPostingSlipsIntoAPeriodAfterItsWatermark`, a
+  timing-based burst). `TestPC01_AnInFlightJournalPostAndReversalWaitForTheSeal`
+  now pins the manual journal post and the reversal deterministically:
+  - a seal is held in progress (the lock taken exclusively and the SEALED
+    row written, not committed);
+  - the test waits until both requests are blocked on the lock;
+  - committed, both are refused 412 `period_locked`, with nothing in the
+    ledger and the journal left VALIDATED;
+  - rolled back, both post.
+
+  Mutation checks: 3 of 3 caught (the journal post skipping the seal, the
+  reversal skipping it, the seal check taking no lock).
+
+  Not covered: a raw SQL write that bypasses the store (A14), and a period
+  closed in accounting-period-svc without the seal (tracker XC-14).
+
+- **B30. Shadow Ledger verified against the Blueprint and DQC-03 (tracker
+  SL-01, 2026-12-16; A22).**
+
+  Blueprint Phase 3 asks for Equivalence Reports. ZS-SVC-Z-001 DQC-03 says
+  what a reconciliation result must carry:
+  - the population, currency, period, tolerance and sign convention stated;
+  - the canonical serialization pinned for every hash (INV-24);
+  - populations that can be reproduced (INV-25);
+  - a re-run never overwrites the earlier run (INV-23).
+
+  Confirmed sound, unchanged:
+  - the comparison is exact decimal, with an explicit tolerance and its
+    boundary inclusive;
+  - an account present on one side only is MATCHED only within tolerance
+    of zero;
+  - several legacy accounts may map to one ZoikoSuite account;
+  - a re-run is a new report, and both tables are append-only;
+  - only a VALIDATED dataset is compared;
+  - PDC-I-23 holds: nothing is written to the ledger;
+  - RLS is FORCE and every query filters on `tenant_id`;
+  - the event matches its schema.
+
+  Fixed:
+  1. **The success rate described one page.** The listing summarised the
+     reports it returned. `?limit=1` gave a rate over a single report, and
+     periods past the page dropped out of the metric. The store now
+     computes it in SQL over every report in scope (entity, and period when
+     given), counting the latest report of each period and book once.
+     `shadowledger.Summarize` remains the rule it states, and a test holds
+     the SQL equal to it.
+  2. **The report could not be re-derived.** Only the per-account rows
+     were kept. Where legacy accounts were summed, their own amounts were
+     lost, and `lines_hash` matched nothing stored. Migration 000043 adds
+     `shadow_equivalence_legacy_lines`:
+     - the extract as compared (trimmed identifiers, exact canonical
+       amounts), one row per legacy account;
+     - append-only, FORCE RLS;
+     - returned as `legacy_lines` on a single report and on a replay.
+
+     A test recomputes `lines_hash` and `report_hash` from the stored
+     report, and re-performs the comparison from the stored extract and
+     dataset.
+  3. **A relabelled replay returned another report.** The same dataset,
+     extract hash, lines and tolerance under another `source_system` or
+     `source_extract_ref` were answered 200 with the earlier report, so
+     the evidence named the wrong source. Now 409 `shadow_report_conflict`
+     (the ID-15 rule: one key, one request).
+  4. **Identifiers could make the hashes ambiguous.** The hashes join
+     fields with `|`, legacy accounts with `,` and lines with a newline.
+     Two different extracts (`X|1`→`1000` and `X`→`1|1000`) had the same
+     `lines_hash`. An identifier carrying `|`, `,` or a control character
+     is now refused (422 `invalid_legacy_extract`), so every accepted
+     extract hashes unambiguously and stored hashes stay valid. An
+     `account_code` over 64 characters (the column) is refused the same
+     way; it used to fail in the database as a 503.
+
+  The racing of two identical requests was already right (the dataset's
+  advisory lock, with the unique index behind it); it is now proven
+  deterministically.
+
+  Tests:
+  - `internal/store/shadow_ledger_sl01_integration_test.go`;
+  - `internal/shadowledger/shadowledger_test.go` (the collision example,
+    canonical lines, summary);
+  - `internal/handler/shadow_ledger_test.go` (409, refused identifiers,
+    the store's summary passed through).
+
+  Mutation checks: 13 of 13 caught.
+
+  Contract changes:
+  - the stricter identifier rule (`|`, `,` and control characters refused;
+    `account_code` at most 64 characters);
+  - the 409;
+  - `legacy_lines` in responses;
+  - the summary's scope.
+
+  These routes are not in `openapi.yaml`, which documents the kernel
+  routes only. The event is unchanged.
+
+  Not covered (recorded, not changed):
+  - **The basis is the dataset's.** A ZoikoSuite dataset is ONE fiscal
+    period's net movement in the book's functional currency, debit
+    positive. The legacy lines must be the same: a legacy closing-balance
+    trial balance compares as NOT_EQUIVALENT on every balance-sheet
+    account. A closing-balance comparison needs a cumulative dataset, which
+    is a later step.
+  - **All-books datasets.** A dataset compiled for every book
+    (`book_id` empty) sums them. Compared with one book's legacy figures
+    it is not like-for-like.
+  - **The extract hash is the caller's statement.** GL never sees the file
+    and cannot check `source_extract_hash`.
+  - **No algorithm version is stored.** The hashes are SHA-256 over the
+    serialization in `LinesHash` / `ReportHash`. Changing that
+    serialization needs a version column first.
+  - **Older reports cannot be re-derived.** A report made before 000043
+    has no `legacy_lines`.
+  - **TRUNCATE is not blocked.** The row triggers do not stop it, as with
+    the other evidence tables.
+
+- **B31. A key conflict on a kernel command is 409 `idempotency_key_conflict`,
+  not `state_conflict` (tracker XC-15).** The kernel answered both "this
+  Idempotency-Key was used for another request" and "the record is not in a
+  state that allows this" with 409 `state_conflict`. financial-close-svc
+  reads `state_conflict` on a period seal as a statement about the seal
+  (SEAL refused = the seal was reopened; REOPEN refused = not sealed). A key
+  conflict read that way would be taken for a seal state it is not.
+
+  The kernel now answers a key conflict with `idempotency_key_conflict`, the
+  code the journal and trial-balance routes already use. This applies to
+  every kernel command bound to a key (period seals, allocation rules,
+  reconciliation tolerances, consolidation). No service matched on the old
+  code. `openapi.yaml` states both codes for `POST /v1/period-seals` and
+  for the command Idempotency-Key.
+
+  `kernel_seal_idempotency_integration_test.go` now asserts the code on
+  every key conflict, and `state_conflict` on SEAL of a reopened period.
+
+- **B32. A migration reconciliation break is published under a contract
+  (tracker PC-03i).** ACC-17 lists MigrationReconciliationFailed. The kernel
+  already published it as `kernel.migration-batch.break-raised` when
+  Reconcile found differences, but the event had no JSON schema, no
+  catalogue entry and no `asyncapi.yaml` message. `reconciled` had no
+  `asyncapi.yaml` message either. Reconcile built both names at runtime, so
+  the asyncapi parity test could not see them raised, and no test reached a
+  break, so the per-test schema check never saw the event.
+
+  Now `contracts/events/accounting.kernel.migration-batch.break-raised.schema.json`
+  is written by hand (status BREAK, `differences` at least 1,
+  `evidence_hash` always empty: a break freezes no evidence). The catalogue
+  has the entry (418 extensions). `asyncapi.yaml` has
+  `MigrationBatchReconciled` and `MigrationBatchBreakRaised`. Reconcile
+  writes both fact names as literals, with no change in behaviour.
+
+  `TestAMigrationBreakIsPublishedUnderItsContract`
+  (`kernel_migration_integration_test.go`) drives a break by changing the
+  batch's AR control total after posting (a fixture, as the window fixture
+  above does). It then checks the following:
+  - one break-raised event, in the tenant, with the batch's data;
+  - no reconciled event while broken;
+  - the batch still POSTED;
+  - once the total agrees again, the batch reconciles and publishes
+    reconciled with a 64-character hash;
+  - every one of the seven migration-batch facts is emitted and matches its
+    schema.
+
+  Red first: the schema check failed on the missing file, and the parity
+  test failed once the two messages were documented. Mutation checks: 7
+  of 7 caught (wrong name, published as reconciled, differences as text, no
+  evidence_hash, break not published, a break freezing evidence, names
+  hidden from the parity check).
+
+  Found, not changed here (tracker PC-03k): Reconcile takes no
+  Idempotency-Key. A retried request that finds a break records a second
+  RECONCILIATION_BREAK history row and publishes a second break-raised.

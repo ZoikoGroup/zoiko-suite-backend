@@ -62,12 +62,30 @@ func (s *PgStore) enqueueBankAccountEvent(ctx context.Context, tx pgx.Tx, fact, 
 }
 
 // enqueueTreasuryTransferEvent builds and enqueues a treasury-transfer.* event.
-func (s *PgStore) enqueueTreasuryTransferEvent(ctx context.Context, tx pgx.Tx, fact, legacyType, tenantID, legalEntityID, aggregateID, actorID, correlationID string, data map[string]any) error {
+//
+// TR-16 (A28): every transfer event names the legal entity that pays it
+// (the source account's, which BNK-01 never changes in place) and carries
+// the transfer's own correlation id, so a consumer can follow one transfer
+// from creation to settlement. A transfer created without one (before
+// correlation ids were required) is traced by its id.
+func (s *PgStore) enqueueTreasuryTransferEvent(ctx context.Context, tx pgx.Tx, fact, legacyType string, t *domain.TreasuryTransfer, actorID string, data map[string]any) error {
+	var legalEntityID string
+	if err := tx.QueryRow(ctx, `SELECT legal_entity_id FROM bank_accounts WHERE tenant_id=$1 AND bank_account_id=$2`,
+		t.TenantID, t.SourceBankAccountID).Scan(&legalEntityID); err != nil || legalEntityID == "" {
+		// Not %w: a missing account must not read as the transfer's
+		// pgx.ErrNoRows ("not found or wrong state") to the caller.
+		return fmt.Errorf("resolve the legal entity of treasury transfer %s: source account %s: %v", t.TransferID, t.SourceBankAccountID, err)
+	}
+	correlationID := t.CorrelationID
+	if correlationID == "" {
+		correlationID = t.TransferID
+	}
+	tenantID, aggregateID := t.TenantID, t.TransferID
 	env, err := envelope.New(envelope.Spec{
 		Type:            "com.zoikosuite.treasury.treasury-transfer." + fact,
 		LegacyType:      legacyType,
 		Service:         "treasury-svc",
-		SchemaVersion:   "1.0.0",
+		SchemaVersion:   treasuryTransferSchemaVersion(fact),
 		OccurredAt:      time.Now().UTC(),
 		TenantID:        tenantID,
 		LegalEntityID:   legalEntityID,
@@ -85,13 +103,37 @@ func (s *PgStore) enqueueTreasuryTransferEvent(ctx context.Context, tx pgx.Tx, f
 	return outbox.Enqueue(ctx, tx, env)
 }
 
+// treasuryTransferSchemaVersion is the payload schema version of a
+// treasury-transfer.* event (contracts/events). ledger-posted is 1.1.0 since
+// T8 containment added its settlement and accounting basis (TR-05a).
+func treasuryTransferSchemaVersion(fact string) string {
+	if fact == "ledger-posted" {
+		return "1.1.0"
+	}
+	return "1.0.0"
+}
+
+// cashPositionSchemaVersion is the payload schema version of a
+// cash-position.* event (contracts/events). calculated is 1.1.0 since TR-09
+// added restrictions_unknown, 1.2.0 since TR-08 added translation; became-stale is 1.1.0 since TR-04 added its
+// trigger (CALCULATION or AGED) and, for AGED, the timer's fields.
+func cashPositionSchemaVersion(fact string) string {
+	switch fact {
+	case "calculated": // 1.2.0: TR-08's translation_partial and translation_policy_version
+		return "1.2.0"
+	case "became-stale": // 1.1.0: TR-04's trigger and timer fields
+		return "1.1.0"
+	}
+	return "1.0.0"
+}
+
 // enqueueCashPositionEvent builds and enqueues a cash-position.* event.
 func (s *PgStore) enqueueCashPositionEvent(ctx context.Context, tx pgx.Tx, fact, legacyType, tenantID, legalEntityID, aggregateID, actorID, correlationID string, data map[string]any) error {
 	env, err := envelope.New(envelope.Spec{
 		Type:            "com.zoikosuite.treasury.cash-position." + fact,
 		LegacyType:      legacyType,
 		Service:         "treasury-svc",
-		SchemaVersion:   "1.0.0",
+		SchemaVersion:   cashPositionSchemaVersion(fact),
 		OccurredAt:      time.Now().UTC(),
 		TenantID:        tenantID,
 		LegalEntityID:   legalEntityID,
@@ -191,16 +233,24 @@ const bankAccountColumns = `
 	bank_account_id, tenant_id, legal_entity_id, account_name,
 	masked_account_number, bank_identifier, currency_code, account_status,
 	branch_ref, country, account_type, requested_operational_use, token_version,
-	created_by_principal_id, suspend_reason, close_reason, created_at, updated_at,
+	created_by_principal_id, suspend_reason, close_reason, created_at, updated_at, row_version,
 	COALESCE((SELECT t.account_number_token FROM bank_account_identifier_tokens t
 		WHERE t.bank_account_id = bank_accounts.bank_account_id AND t.superseded_by IS NULL), '')`
 
+// scanBankAccount reads one bankAccountColumns row. TR-13: a masked
+// account number stored before masking was enforced, as the caller sent
+// it, is masked here, so no read (and nothing written from what was read)
+// carries a real number.
 func scanBankAccount(row pgx.Row, acct *domain.BankAccount) error {
-	return row.Scan(&acct.BankAccountID, &acct.TenantID, &acct.LegalEntityID, &acct.AccountName,
+	if err := row.Scan(&acct.BankAccountID, &acct.TenantID, &acct.LegalEntityID, &acct.AccountName,
 		&acct.MaskedAccountNumber, &acct.BankIdentifier, &acct.CurrencyCode, &acct.AccountStatus,
 		&acct.BranchRef, &acct.Country, &acct.AccountType, &acct.RequestedOperationalUse, &acct.TokenVersion,
-		&acct.CreatedByPrincipalID, &acct.SuspendReason, &acct.CloseReason, &acct.CreatedAt, &acct.UpdatedAt,
-		&acct.AccountNumberToken)
+		&acct.CreatedByPrincipalID, &acct.SuspendReason, &acct.CloseReason, &acct.CreatedAt, &acct.UpdatedAt, &acct.RowVersion,
+		&acct.AccountNumberToken); err != nil {
+		return err
+	}
+	acct.MaskedAccountNumber = domain.DisplayMaskedAccountNumber(acct.MaskedAccountNumber)
+	return nil
 }
 
 // insertIdentifierToken writes acct's CURRENT token row (migration 000015)
@@ -356,35 +406,6 @@ func (s *PgStore) ListBankAccounts(ctx context.Context, legalEntityID string) ([
 	return out, nil
 }
 
-// UpdateBankAccountStatus updates bank account status (ACTIVE, SUSPENDED, CLOSED).
-func (s *PgStore) UpdateBankAccountStatus(ctx context.Context, bankAccountID, status string) error {
-	tenantID := svcmiddleware.TenantFromContext(ctx)
-	if tenantID == "" {
-		return domain.ErrIdentityMissing
-	}
-
-	var affected int64
-	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
-			UPDATE bank_accounts
-			SET account_status = $1, updated_at = $2
-			WHERE bank_account_id = $3 AND tenant_id = $4
-		`, status, time.Now().UTC(), bankAccountID, tenantID)
-		if err != nil {
-			return err
-		}
-		affected = tag.RowsAffected()
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
-		return domain.ErrBankAccountNotFound
-	}
-	return nil
-}
-
 // CreateCashBalance inserts a balance trace record.
 func (s *PgStore) CreateCashBalance(ctx context.Context, bal *domain.CashBalance) error {
 	tenantID := tenantFromCtxOrFallback(ctx, bal.TenantID)
@@ -436,6 +457,21 @@ func (s *PgStore) CreateCashBalanceInTx(ctx context.Context, tx pgx.Tx, bal *dom
 	return err
 }
 
+// BankAccountInTx reads one bank account inside a transaction the caller owns (the BankStatementAccepted consumer's
+// inbox transaction), with the explicit tenant filter as well as RLS. nil when the tenant has no such account.
+func (s *PgStore) BankAccountInTx(ctx context.Context, tx pgx.Tx, tenantID, bankAccountID string) (*domain.BankAccount, error) {
+	var acct domain.BankAccount
+	err := scanBankAccount(tx.QueryRow(ctx, `SELECT `+bankAccountColumns+`
+		FROM bank_accounts WHERE bank_account_id::text = $1 AND tenant_id::text = $2`, bankAccountID, tenantID), &acct)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &acct, nil
+}
+
 // GetLatestCashBalance retrieves the latest cash balance snapshot for a bank account.
 func (s *PgStore) GetLatestCashBalance(ctx context.Context, bankAccountID string) (*domain.CashBalance, error) {
 	tenantID := svcmiddleware.TenantFromContext(ctx)
@@ -450,7 +486,7 @@ func (s *PgStore) GetLatestCashBalance(ctx context.Context, bankAccountID string
 			       available_balance::text, as_of_timestamp, correlation_id, created_at
 			FROM cash_balances
 			WHERE bank_account_id = $1 AND tenant_id = $2
-			ORDER BY as_of_timestamp DESC
+			ORDER BY as_of_timestamp DESC, created_at DESC, balance_id DESC
 			LIMIT 1
 		`, bankAccountID, tenantID)
 		return row.Scan(
@@ -487,7 +523,7 @@ func (s *PgStore) GetLatestCashBalances(ctx context.Context, bankAccountIDs []st
 			       available_balance::text, as_of_timestamp, correlation_id, created_at
 			FROM cash_balances
 			WHERE tenant_id = $1 AND bank_account_id = ANY($2::uuid[])
-			ORDER BY bank_account_id, as_of_timestamp DESC
+			ORDER BY bank_account_id, as_of_timestamp DESC, created_at DESC, balance_id DESC
 		`, tenantID, bankAccountIDs)
 		if err != nil {
 			return err

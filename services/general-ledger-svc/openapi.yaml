@@ -2149,8 +2149,18 @@ paths:
         Seals a period (hard close), reopens it under named authority, or seals it again after the reopen. Once sealed,
         no posting transaction writes into the period; the period close service calls this as part of its own state change.
 
+        Every action needs an Idempotency-Key. REOPEN and RESEAL are bound to it (tracker ID-14): a retry with the same key and
+        the same request changes nothing and answers the seal as it now stands, with Idempotent-Replay true, even when the period
+        has moved on since (a REOPEN delivered after the re-seal does not reopen it, a RESEAL delivered after a new reopen does not
+        seal it). The same key with another action, period, authority or reason is 409 idempotency_key_conflict (tracker XC-15).
+        An action the seal's state does not allow is 409 state_conflict: SEAL of a reopened period, REOPEN of a period that
+        is not sealed, RESEAL of a period that is not reopened. SEAL is idempotent by state
+        (sealing a sealed period answers 200 with existing true) and claims no key.
+
         Needs the authorization action(s): GL_PERIOD_SEAL, GL_PERIOD_REOPEN.
       x-authorization-actions: [GL_PERIOD_SEAL, GL_PERIOD_REOPEN]
+      parameters:
+        - $ref: '#/components/parameters/CommandIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -2159,7 +2169,16 @@ paths:
               $ref: '#/components/schemas/sealBody'
       responses:
         '200':
-          description: The result.
+          description: |
+            The period reopened or sealed again; a SEAL of an already sealed period (existing true); or a retried REOPEN or RESEAL
+            answered with the seal as it now stands and the header Idempotent-Replay true.
+          headers:
+            Idempotent-Replay: {schema: {type: string, enum: ['true']}}
+          content:
+            application/json:
+              schema: {type: object}
+        '201':
+          description: The period sealed for the first time.
           content:
             application/json:
               schema: {type: object}
@@ -2957,7 +2976,7 @@ components:
       description: |
         Names this command, so a retry after a lost response is answered with the record the first request created instead of
         creating another. Required (400 missing_idempotency_key), at most 255 characters (400 invalid_idempotency_key), scoped to
-        the tenant. The same key with another request body, path or command is 409 and runs nothing.
+        the tenant. The same key with another request body, path or command is 409 idempotency_key_conflict and runs nothing.
       schema: {type: string, maxLength: 255}
   responses:
     Replayed:

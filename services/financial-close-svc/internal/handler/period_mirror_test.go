@@ -240,6 +240,8 @@ type mirrorOpts struct {
 	perRequest    time.Duration
 	total         time.Duration
 	ref05State    string
+	// kernel, when set, turns the kernel period seal on (PC-01)
+	kernel *stubKernel
 }
 
 func newMirrorEnv(t *testing.T, o mirrorOpts) *mirrorEnv {
@@ -251,6 +253,8 @@ func newMirrorEnv(t *testing.T, o mirrorOpts) *mirrorEnv {
 		o.window = 24 * time.Hour
 	}
 	store := &mirrorStore{stubStore: newStubStore()}
+	// The legacy replay reads "no recorded transition" as "unknown principal": answer as the real store does.
+	store.strictTransitions = true
 	clients, authz := &stubClients{}, &stubAuthZ{}
 	reg := prometheus.NewRegistry()
 
@@ -261,6 +265,9 @@ func newMirrorEnv(t *testing.T, o mirrorOpts) *mirrorEnv {
 	r.Use(middleware.TenantContext())
 	h := handler.New(store, authz, clients, testSigningKey, zap.NewNop()).
 		SetWorkflowRefs(store, []string{"accounting-period-svc"})
+	if o.kernel != nil {
+		h.SetKernelClose(o.kernel, false, true, nil)
+	}
 	handler.RegisterRoutes(r, h)
 	fcs := httptest.NewServer(r)
 	t.Cleanup(fcs.Close)
@@ -505,7 +512,8 @@ func TestLock_NoMirrorWired_Works(t *testing.T) {
 	s := newStubStore()
 	s.periods["fp"] = &domain.FiscalPeriod{FiscalPeriodID: "fp", TenantID: testTenantID, LegalEntityID: "le-1",
 		PeriodName: "2026-10", PeriodStart: octStart, PeriodEnd: octEnd, CloseStatus: domain.PeriodCloseReview}
-	s.transitions = append(s.transitions, domain.PeriodTransition{FiscalPeriodID: "fp", ToState: domain.PeriodSoftClose, PrincipalID: "preparer-1"})
+	s.transitions = append(s.transitions, domain.PeriodTransition{FiscalPeriodID: "fp", ToState: domain.PeriodSoftClose, PrincipalID: "preparer-1"},
+		domain.PeriodTransition{FiscalPeriodID: "fp", ToState: domain.PeriodCloseReview, PrincipalID: "preparer-1"})
 	bothMatched(s)
 	r := newRouter(s, &stubAuthZ{}, closeClients())
 	if rr := doReq(r, http.MethodPost, "/v1/close/periods/fp/lock", nil, "p1"); rr.Code != http.StatusOK {

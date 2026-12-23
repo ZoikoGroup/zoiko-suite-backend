@@ -65,21 +65,28 @@ func TestPgStore_ModifyPrepayment_RetryUnderSameKeyReplays_RealDB(t *testing.T) 
 		t.Fatalf("approve: %v", err)
 	}
 
+	// Since tracker PC-06 a modify records a request, and its approval applies it; each retried under its key replays.
 	key := uuid.NewString()
-	if replay, err := s.ModifyFuturePrepaymentSchedule(domain.WithExpectedVersion(ctx, sch.Version), sch, 2400, 24, key, testRequestHash); err != nil || replay {
+	first := pc06NewAmendment(domain.ScheduleKindPrepayment, sch.ScheduleID, 2400, 24, "modifier-1")
+	if replay, err := s.RequestScheduleAmendment(domain.WithExpectedVersion(ctx, sch.Version), first, key, testRequestHash); err != nil || replay {
 		t.Fatalf("first modify: replay=%v err=%v", replay, err)
 	}
-	if sch.TotalAmount != 2400 || sch.PeriodCount != 24 {
-		t.Fatalf("modify did not land: %+v", sch)
-	}
-
-	retrySch := &domain.PrepaymentSchedule{ScheduleID: sch.ScheduleID}
-	replay, err := s.ModifyFuturePrepaymentSchedule(domain.WithExpectedVersion(ctx, retrySch.Version), retrySch, 2400, 24, key, testRequestHash)
-	if err != nil || !replay {
+	retry := pc06NewAmendment(domain.ScheduleKindPrepayment, sch.ScheduleID, 2400, 24, "modifier-1")
+	if replay, err := s.RequestScheduleAmendment(domain.WithExpectedVersion(ctx, sch.Version), retry, key, testRequestHash); err != nil || !replay || retry.AmendmentID != first.AmendmentID {
 		t.Fatalf("retried modify: want replay, got replay=%v err=%v", replay, err)
 	}
-	if retrySch.TotalAmount != 2400 || retrySch.PeriodCount != 24 {
-		t.Fatalf("replay did not return the modified shape: %+v", retrySch)
+	approveKey := uuid.NewString()
+	var a domain.ScheduleAmendment
+	if replay, err := s.ApproveScheduleAmendment(ctx, domain.ScheduleKindPrepayment, sch.ScheduleID, first.AmendmentID, "approver-2", "", now, &a, approveKey, testRequestHash); err != nil || replay {
+		t.Fatalf("approve: replay=%v err=%v", replay, err)
+	}
+	var again domain.ScheduleAmendment
+	if replay, err := s.ApproveScheduleAmendment(ctx, domain.ScheduleKindPrepayment, sch.ScheduleID, first.AmendmentID, "approver-2", "", now, &again, approveKey, testRequestHash); err != nil || !replay || again.Status != domain.AmendmentStatusApproved {
+		t.Fatalf("approve retry: replay=%v err=%v %+v", replay, err, again)
+	}
+	got, err := s.GetPrepaymentSchedule(ctx, sch.ScheduleID)
+	if err != nil || got.TotalAmount != 2400 || got.PeriodCount != 24 || got.ScheduleVersion != 2 {
+		t.Fatalf("approved modify did not land: %+v %v", got, err)
 	}
 }
 

@@ -3611,6 +3611,7 @@ services:
       AP_SERVICE_URL: "http://accounts-payable-svc:8099"
       AR_SERVICE_URL: "http://accounts-receivable-svc:8101"
       OBLIGATIONS_SERVICE_URL: "http://obligations-svc:8088"
+      ACCOUNTING_PERIOD_URL: "http://accounting-period-svc:8174"
     volumes:
       - type: volume
         source: mtls_bootstrap_token
@@ -6162,6 +6163,9 @@ services:
     environment:
       PORT: "8162"
       DATABASE_URL: "postgres://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/payment_initiation_adapter?sslmode=disable"
+      # Local development only: lets the stub adapter (which calls no bank) send. Never set in a real deployment;
+      # without it a payment with no certified provider is refused (ZS-FIN-CTO-003 P0 containment).
+      PAYMENT_STUB_PROVIDER_ALLOWED: "true"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.payment-initiation.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"

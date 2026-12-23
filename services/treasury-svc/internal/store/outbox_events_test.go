@@ -81,8 +81,9 @@ func TestPgStore_Outbox_CreateBankAccount_EnqueuesCreatedEvent(t *testing.T) {
 	tenantID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
+	acct.AccountStatus = domain.BankAccountPendingVerification // TR-11: as RegisterBankAccount creates it
 
-	if _, err := testStore.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, testStore, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 
@@ -109,7 +110,7 @@ func TestPgStore_Outbox_VerifyBankAccountOwnership_EnqueuesVerifiedEvent(t *test
 	tenantID := uuid.New().String()
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	acct := newTestAccount(tenantID, uuid.New().String())
-	if _, err := testStore.CreateBankAccount(ctx, acct); err != nil {
+	if _, err := createBankAccount(t, testStore, ctx, acct); err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 
@@ -142,7 +143,8 @@ func TestPgStore_Outbox_CreateTreasuryTransfer_EnqueuesCreatedEvent(t *testing.T
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	src, tgt := seedTransferPair(t, ctx, tenantID)
 
-	transfer, created, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{
+	transfer, created, err := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: typeFor(false),
+		ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt,
 		Amount: "100", CurrencyCode: "USD", IsCrossEntity: false, CorrelationID: "corr-outbox-transfer-1", MakerPrincipalID: "maker-1",
 	})
@@ -171,7 +173,7 @@ func TestPgStore_Outbox_CashPositionSnapshot_EnqueuesCalculatedAndStaleEvents(t 
 
 	snap, err := testStore.CreateCashPositionSnapshot(ctx, domain.CalculateCashPositionParams{
 		TenantID: tenantID, LegalEntityID: legalEntityID, ReportingCurrency: "USD",
-		RestrictedAmount: "0", ActorPrincipalID: "analyst-1", CorrelationID: "corr-outbox-cash-1",
+		ActorPrincipalID: "analyst-1", CorrelationID: "corr-outbox-cash-1",
 	}, domain.CashPositionCalculation{
 		BankBalance: "5000", AvailableCash: "5000", AsOfTimestamp: time.Now().UTC(),
 		AccountBreakdown: []domain.CashPositionAccountLine{{BankAccountID: "acct-outbox-1", AccountName: "Main", Balance: "5000", AsOfTimestamp: time.Now().UTC()}},

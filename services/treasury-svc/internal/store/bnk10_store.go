@@ -63,17 +63,24 @@ const fxExposureColumns = `
 	rate_used::text, rate_as_of, rate_version, netting_scope,
 	buckets, gross_exposure_amount::text, net_exposure_amount::text,
 	status, has_stale_component, published_by_principal_id, published_at, superseded_by,
-	calculated_by_principal_id, correlation_id, created_at`
+	calculated_by_principal_id, correlation_id, created_at,
+	source_population_hash, source_population_count, bank_balances`
 
 func scanFXExposureSnapshot(row pgx.Row, s *domain.FXExposureSnapshot) error {
-	var buckets []byte
+	var buckets, balances []byte
 	if err := row.Scan(&s.SnapshotID, &s.TenantID, &s.LegalEntityID, &s.ExposureCurrency, &s.FunctionalCurrency, &s.AsOfTimestamp,
 		&s.RateUsed, &s.RateAsOf, &s.RateVersion, &s.NettingScope,
 		&buckets, &s.GrossExposureAmount, &s.NetExposureAmount,
 		&s.Status, &s.HasStaleComponent, &s.PublishedByPrincipalID, &s.PublishedAt, &s.SupersededBy,
 		&s.CalculatedByPrincipalID, &s.CorrelationID, &s.CreatedAt,
+		&s.SourcePopulationHash, &s.SourcePopulationCount, &balances,
 	); err != nil {
 		return err
+	}
+	if len(balances) > 0 {
+		if err := json.Unmarshal(balances, &s.BankBalances); err != nil {
+			return err
+		}
 	}
 	if len(buckets) > 0 {
 		if err := json.Unmarshal(buckets, &s.Buckets); err != nil {
@@ -136,18 +143,28 @@ func fxExposureStoreErr(err error) error {
 // insertFXExposureSnapshot inserts one CALCULATED snapshot and enqueues its
 // events inside tx.
 func (s *PgStore) insertFXExposureSnapshot(ctx context.Context, tx pgx.Tx, p domain.CalculateFXExposureParams, calc domain.FXExposureCalculation, buckets []byte, snap *domain.FXExposureSnapshot) error {
+	refs := calc.BankBalances
+	if refs == nil {
+		refs = []domain.FXBankBalanceRef{}
+	}
+	bankBalances, err := json.Marshal(refs)
+	if err != nil {
+		return err
+	}
 	row := tx.QueryRow(ctx, `
 		INSERT INTO fx_exposure_snapshots (
 			snapshot_id, tenant_id, legal_entity_id, exposure_currency, functional_currency, as_of_timestamp,
 			rate_used, rate_as_of, rate_version, netting_scope,
 			buckets, gross_exposure_amount, net_exposure_amount,
-			status, has_stale_component, calculated_by_principal_id, correlation_id
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'CALCULATED',$14,$15,$16)
+			status, has_stale_component, calculated_by_principal_id, correlation_id,
+			source_population_hash, source_population_count, bank_balances
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'CALCULATED',$14,$15,$16,$17,$18,$19)
 		RETURNING `+fxExposureColumns,
 		uuid.New().String(), p.TenantID, p.LegalEntityID, p.ExposureCurrency, p.FunctionalCurrency, calc.AsOfTimestamp,
 		calc.RateUsed.OrZero(), calc.RateAsOf, calc.RateVersion, p.NettingScope,
 		buckets, calc.GrossExposureAmount.OrZero(), calc.NetExposureAmount.OrZero(),
 		calc.HasStaleComponent, p.ActorPrincipalID, p.CorrelationID,
+		calc.SourcePopulationHash, calc.SourcePopulationCount, bankBalances,
 	)
 	if err := scanFXExposureSnapshot(row, snap); err != nil {
 		return err
@@ -161,6 +178,9 @@ func (s *PgStore) insertFXExposureSnapshot(ctx context.Context, tx pgx.Tx, p dom
 		"functional_currency": snap.FunctionalCurrency,
 		"status":              snap.Status,
 		"has_stale_component": snap.HasStaleComponent,
+		// TR-17
+		"source_population_hash":  snap.SourcePopulationHash,
+		"source_population_count": snap.SourcePopulationCount,
 	}); err != nil {
 		return err
 	}
@@ -194,14 +214,15 @@ func (s *PgStore) GetFXExposureSnapshot(ctx context.Context, tenantID, snapshotI
 
 // GetLatestFXExposure is GetFXExposureSnapshot's list-style counterpart —
 // the most recently calculated snapshot for a legal entity + currency
-// pair, regardless of status.
+// pair, regardless of status. TR-19: a snapshot not yet superseded comes
+// before any superseded one, as GetLatestCashPosition.
 func (s *PgStore) GetLatestFXExposure(ctx context.Context, tenantID, legalEntityID, exposureCurrency, functionalCurrency string) (*domain.FXExposureSnapshot, error) {
 	var snap domain.FXExposureSnapshot
 	err := s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `
 			SELECT `+fxExposureColumns+` FROM fx_exposure_snapshots
 			WHERE tenant_id=$1 AND legal_entity_id=$2 AND exposure_currency=$3 AND functional_currency=$4
-			ORDER BY created_at DESC LIMIT 1`,
+			ORDER BY (status = 'SUPERSEDED'), created_at DESC, snapshot_id DESC LIMIT 1`,
 			tenantID, legalEntityID, exposureCurrency, functionalCurrency)
 		return scanFXExposureSnapshot(row, &snap)
 	})

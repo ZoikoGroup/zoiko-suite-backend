@@ -22,7 +22,6 @@ type Store interface {
 	CreateBankAccount(ctx context.Context, acct *domain.BankAccount) (created bool, err error)
 	GetBankAccount(ctx context.Context, bankAccountID string) (*domain.BankAccount, error)
 	ListBankAccounts(ctx context.Context, legalEntityID string) ([]domain.BankAccount, error)
-	UpdateBankAccountStatus(ctx context.Context, bankAccountID, status string) error
 	CreateCashBalance(ctx context.Context, bal *domain.CashBalance) error
 	GetLatestCashBalance(ctx context.Context, bankAccountID string) (*domain.CashBalance, error)
 	GetLatestCashBalances(ctx context.Context, bankAccountIDs []string) (map[string]*domain.CashBalance, error)
@@ -39,15 +38,38 @@ type Store interface {
 	ApproveTreasuryTransfer(ctx context.Context, p domain.ApproveTreasuryTransferParams) (*domain.TreasuryTransfer, error)
 	AuthorizeTreasuryTransfer(ctx context.Context, p domain.AuthorizeTreasuryTransferParams) (*domain.TreasuryTransfer, error)
 	RejectTreasuryTransfer(ctx context.Context, p domain.RejectTreasuryTransferParams) (*domain.TreasuryTransfer, error)
-	MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID string) (*domain.TreasuryTransfer, error)
-	MarkTransferLedgerPosted(ctx context.Context, tenantID, transferID, sourceJournalID string) (*domain.TreasuryTransfer, error)
-	MarkTransferIntercompanyPaired(ctx context.Context, tenantID, transferID, intercompanyEntryID string) (*domain.TreasuryTransfer, error)
-	MarkTransferCompleted(ctx context.Context, tenantID, transferID string) (*domain.TreasuryTransfer, error)
+	MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string) (*domain.TreasuryTransfer, error)
+	MarkTransferLedgerPosted(ctx context.Context, tenantID, transferID, sourceJournalID, actorPrincipalID string) (*domain.TreasuryTransfer, error)
+	MarkTransferIntercompanyPaired(ctx context.Context, tenantID, transferID, intercompanyEntryID, actorPrincipalID string) (*domain.TreasuryTransfer, error)
+	CompleteSettledTransfer(ctx context.Context, tenantID, transferID string) (*domain.TreasuryTransfer, error)
 	AmendTreasuryTransfer(ctx context.Context, p domain.AmendTreasuryTransferParams) (*domain.TreasuryTransfer, error)
 	SubmitTransferForApproval(ctx context.Context, p domain.SubmitTransferForApprovalParams) (*domain.TreasuryTransfer, error)
 	CancelBeforeSubmission(ctx context.Context, p domain.CancelBeforeSubmissionParams) (*domain.TreasuryTransfer, error)
 	MarkTransferReturned(ctx context.Context, p domain.MarkTransferReturnedParams) (*domain.TreasuryTransfer, error)
+	// ZS-FIN-CTO-003 Q1: the transfer type register.
+	ProposeTypeEnablement(ctx context.Context, p domain.ProposeTypeEnablementParams) (*domain.TransferTypeEnablement, bool, error)
+	DecideTypeEnablement(ctx context.Context, p domain.DecideTypeEnablementParams) (*domain.TransferTypeEnablement, error)
+	RevokeTypeEnablement(ctx context.Context, p domain.RevokeTypeEnablementParams) (*domain.TransferTypeEnablement, error)
+	GetTypeEnablement(ctx context.Context, tenantID, id string) (*domain.TransferTypeEnablement, error)
+	ListTypeEnablements(ctx context.Context, tenantID, legalEntityID string) ([]domain.TransferTypeEnablement, error)
+	TransferTypeEnablementsActive(ctx context.Context, tenantID string, ids ...string) (bool, error)
+	// ZS-FIN-CTO-003 Q5-Q7: the fee policy register.
+	ProposeFeePolicy(ctx context.Context, p domain.ProposeFeePolicyParams) (*domain.FeePolicy, bool, error)
+	DecideFeePolicy(ctx context.Context, p domain.DecideFeePolicyParams) (*domain.FeePolicy, error)
+	RevokeFeePolicy(ctx context.Context, p domain.RevokeFeePolicyParams) (*domain.FeePolicy, error)
+	GetFeePolicy(ctx context.Context, tenantID, id string) (*domain.FeePolicy, error)
+	ListFeePolicies(ctx context.Context, tenantID, legalEntityID string) ([]domain.FeePolicy, error)
+	TransferFeePolicyValid(ctx context.Context, tenantID, policyID string, now time.Time) (bool, error)
+	// TR-05e (T10): a COMPLETED transfer's linked returns.
+	ListTransferReturns(ctx context.Context, tenantID, transferID string) (*domain.TransferReturns, error)
+	RecordReturnEvidence(ctx context.Context, p domain.RecordReturnEvidenceParams) (*domain.TransferReturn, error)
+	VerifyTransferReturn(ctx context.Context, p domain.VerifyReturnParams) (*domain.TransferReturn, error)
+	DisputeTransferReturn(ctx context.Context, p domain.DisputeReturnParams) (*domain.TransferReturn, error)
 	ResolveTreasuryTransfer(ctx context.Context, p domain.ResolveTreasuryTransferParams) (*domain.TreasuryTransfer, error)
+	CheckTransferLiquidity(ctx context.Context, tenantID, transferID string) error
+	// VerifyTransferSubject (TR-15) reports domain.ErrTransferHashMismatch
+	// when a transfer's protected fields no longer hash to what was stored.
+	VerifyTransferSubject(t *domain.TreasuryTransfer) error
 
 	// BNK-10 — see internal/store/bnk10_store.go's own doc comments.
 	RecordFXRate(ctx context.Context, p domain.RecordFXRateParams) (*domain.FXRate, error)
@@ -64,6 +86,7 @@ type Store interface {
 	// BNK-08 — see internal/store/bnk08_store.go's own doc comments.
 	CreateCashPositionSnapshot(ctx context.Context, p domain.CalculateCashPositionParams, calc domain.CashPositionCalculation) (*domain.CashPositionSnapshot, error)
 	RefreshCashPositionSnapshot(ctx context.Context, p domain.RefreshCashPositionParams, calc domain.CashPositionCalculation) (*domain.CashPositionSnapshot, error)
+	RecalculateCashPosition(ctx context.Context, p domain.CalculateCashPositionParams, calc domain.CashPositionCalculation) (*domain.CashPositionSnapshot, error) // TR-19
 	GetCashPositionSnapshot(ctx context.Context, tenantID, snapshotID string) (*domain.CashPositionSnapshot, error)
 	GetLatestCashPosition(ctx context.Context, tenantID, legalEntityID, reportingCurrency string) (*domain.CashPositionSnapshot, error)
 	GetCashPositionAsOf(ctx context.Context, tenantID, legalEntityID, reportingCurrency string, asOf time.Time) (*domain.CashPositionSnapshot, error)
@@ -81,7 +104,15 @@ type Store interface {
 	ReactivateBankAccount(ctx context.Context, p domain.ReactivateAccountParams) (*domain.BankAccount, error)
 	CloseBankAccount(ctx context.Context, p domain.CloseAccountParams) (*domain.BankAccount, error)
 	RotateAccountIdentifierToken(ctx context.Context, p domain.RotateAccountTokenParams) (*domain.BankAccount, error)
+	// RecordBankAccountSensitiveRead records one real account number revealed (TR-14).
+	RecordBankAccountSensitiveRead(ctx context.Context, e domain.SensitiveReadEvidence) error
 	GetBankAccountAsOf(ctx context.Context, tenantID, bankAccountID string, asOf time.Time) (*domain.AccountHistoryEntry, error)
+
+	// TR-09 restricted cash — see internal/store/restriction_store.go.
+	ProposeRestriction(ctx context.Context, p domain.ProposeRestrictionParams) (*domain.RestrictionRequest, bool, error)
+	DecideRestriction(ctx context.Context, p domain.DecideRestrictionParams) (*domain.RestrictionRequest, error)
+	GetAccountRestrictions(ctx context.Context, tenantID, bankAccountID string, at time.Time) (*domain.AccountRestrictions, error)
+	GetEntityRestrictions(ctx context.Context, tenantID, legalEntityID, currencyCode string, at time.Time) (domain.EntityRestrictions, error)
 
 	// ZS-CONTROL-001 control populations — see internal/store/control_population.go.
 	QueryFXRateObservations(ctx context.Context, tenantID string, q domain.FXRateObservationsQuery) (*domain.ControlPopulationPage, error)
@@ -105,8 +136,12 @@ type Clients interface {
 // payment-initiation-adapter-svc, general-ledger-svc and
 // intercompany-accounting-svc — see internal/clients/bnk09_clients.go.
 type TransferClients interface {
-	SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, transferID, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string) (string, error)
-	PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, fiscalPeriod, transferID string, amount domain.Decimal) (string, error)
+	SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, paymentKey, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string, executionDate time.Time) (string, error)
+	PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string) (string, error)
+	// TR-16b: the journal's accounting period from accounting-period-svc (REF-05), and the journal
+	// general-ledger-svc already committed for a transfer, if any.
+	ResolvePostingPeriod(ctx context.Context, tenantID, legalEntityID string, date time.Time) (domain.PostingPeriod, error)
+	FindTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, transferID string) (string, bool, error)
 	PairTreasuryTransferIntercompany(ctx context.Context, tenantID, principalID, correlationID, sourceLegalEntityID, targetLegalEntityID, sourceJournalID string, amount domain.Decimal, currencyCode string) (string, error)
 }
 
@@ -179,6 +214,13 @@ type Handler struct {
 	// fxRates (FX_RATE_SOURCE_MODE=registry) is REF-03: exposure is translated at its approved SPOT rate and
 	// treasury's own fx_rates take no new rates. nil reads treasury's own table, as before.
 	fxRates FXRates
+	// cashRates (TR-08) is REF-03's direct SPOT rate cash positions
+	// translate other currencies at; nil excludes them (partial position).
+	cashRates CashTranslationRates
+	// dispatch and bankValueDates (ZS-FIN-CTO-003 containment, r3_containment.go): nil refuses dispatch and holds
+	// cross-entity journals.
+	dispatch       DispatchPolicy
+	bankValueDates BankValueDates
 }
 
 func New(store Store, authz AuthZClient, clients Clients, transferClients TransferClients, banking BankingConnector, log *zap.Logger, currency CurrencyClient) *Handler {
@@ -237,6 +279,23 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/transfers/{transferID}/cancel", h.CancelBeforeSubmission)
 		r.Post("/transfers/{transferID}/mark-returned", h.MarkTransferReturned)
 		r.Post("/transfers/{transferID}/resolve", h.ResolveTreasuryTransfer)
+		// ZS-FIN-CTO-003 Q1: the transfer type register.
+		r.Get("/transfer-types/enablements", h.ListTypeEnablements)
+		r.Post("/transfer-types/enablements", h.ProposeTypeEnablement)
+		r.Post("/transfer-types/enablements/{enablementID}/approve", h.ApproveTypeEnablement)
+		r.Post("/transfer-types/enablements/{enablementID}/reject", h.RejectTypeEnablement)
+		r.Post("/transfer-types/enablements/{enablementID}/revoke", h.RevokeTypeEnablement)
+		// ZS-FIN-CTO-003 Q5-Q7: the fee policy register.
+		r.Get("/fee-policies", h.ListFeePolicies)
+		r.Post("/fee-policies", h.ProposeFeePolicy)
+		r.Post("/fee-policies/{policyID}/approve", h.ApproveFeePolicy)
+		r.Post("/fee-policies/{policyID}/reject", h.RejectFeePolicy)
+		r.Post("/fee-policies/{policyID}/revoke", h.RevokeFeePolicy)
+		// TR-05e (T10): a COMPLETED transfer's linked returns.
+		r.Get("/transfers/{transferID}/returns", h.ListTransferReturns)
+		r.Post("/transfers/{transferID}/returns/{returnID}/evidence", h.RecordTransferReturnEvidence)
+		r.Post("/transfers/{transferID}/returns/{returnID}/verify", h.VerifyTransferReturn)
+		r.Post("/transfers/{transferID}/returns/{returnID}/dispute", h.DisputeTransferReturn)
 		// Wave 11b — the live fingerprint payment-initiation-adapter-svc
 		// re-fetches to verify a BNK-09-originated PrepareAttempt, same
 		// idiom as payment-authorization-svc's own GET /authorizations/{id}.
@@ -283,6 +342,12 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		// TOKEN_DETOKENIZE grant rather than any broader permission.
 		r.Get("/accounts/{accountID}/account-number", h.GetBankAccountNumber)
 
+		// TR-09 restricted cash — see internal/handler/tr09_restrictions_handler.go.
+		r.Post("/accounts/{accountID}/restriction-requests", h.ProposeRestriction)
+		r.Post("/accounts/{accountID}/restriction-requests/{requestID}/approve", h.ApproveRestriction)
+		r.Post("/accounts/{accountID}/restriction-requests/{requestID}/reject", h.RejectRestriction)
+		r.Get("/accounts/{accountID}/restrictions", h.GetAccountRestrictions)
+
 		// BNK-08 — see internal/handler/bnk08_handler.go.
 		r.Post("/cash-position/calculate", h.CalculateCashPosition)
 		r.Post("/cash-position/refresh", h.RefreshCashPosition)
@@ -323,13 +388,18 @@ func (h *Handler) RegisterBankAccount(w http.ResponseWriter, r *http.Request) {
 
 	// BNK-01's real masking/tokenization of the account identifier
 	// (Security/KMS/Tokenization dependency). While TOKENIZATION_ENFORCED is
-	// false (the default), this is a no-op: maskedAccountNumber is exactly
-	// req.MaskedAccountNumber, accountNumberToken stays empty, and nothing
-	// below this block changes from before. Only when enforced does this
-	// service require the REAL value (req.AccountNumber), tokenize it via
-	// key-management-svc, and derive the stored masked form server-side —
+	// false (the default), accountNumberToken stays empty and the masked
+	// value is maskedWithoutTokenization's: derived from a real number if
+	// one is sent (which is then dropped), otherwise the caller's value,
+	// accepted only in the masked form (TR-13). When enforced, this service
+	// requires the REAL value (req.AccountNumber), tokenizes it via
+	// key-management-svc, and derives the stored masked form server-side —
 	// never from caller input.
-	maskedAccountNumber := req.MaskedAccountNumber
+	maskedAccountNumber, masked := maskedWithoutTokenization(req.AccountNumber, req.MaskedAccountNumber)
+	if !masked && !h.tokenizationEnforced {
+		writeNotMasked(w, "masked_account_number")
+		return
+	}
 	var accountNumberToken string
 	if h.tokenizationEnforced {
 		if req.AccountNumber == "" {
@@ -365,7 +435,7 @@ func (h *Handler) RegisterBankAccount(w http.ResponseWriter, r *http.Request) {
 		AccountNumberToken:      accountNumberToken,
 		BankIdentifier:          req.BankIdentifier,
 		CurrencyCode:            req.CurrencyCode,
-		AccountStatus:           "ACTIVE",
+		AccountStatus:           domain.BankAccountPendingVerification, // TR-11: ACTIVE once another principal verifies ownership
 		BranchRef:               req.BranchRef,
 		Country:                 req.Country,
 		AccountType:             req.AccountType,
@@ -468,18 +538,37 @@ func (h *Handler) GetCashPositions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var out []domain.CashPositionResponse
+	// Each row carries its freshness verdict (TR-19c). An ACTIVE account
+	// with no balance is listed as MISSING, with null amounts, instead of
+	// being left out; a balance past BankBalanceStalenessThreshold is
+	// STALE. Before, a missing account was simply absent and an old
+	// balance looked current. An entity with no rows gets [], not null.
+	now := time.Now()
+	out := make([]domain.CashPositionResponse, 0, len(accts))
 	for _, acct := range accts {
-		if bal := balances[acct.BankAccountID]; bal != nil {
-			out = append(out, domain.CashPositionResponse{
-				BankAccountID:    acct.BankAccountID,
-				AccountName:      acct.AccountName,
-				CurrencyCode:     acct.CurrencyCode,
-				LedgerBalance:    bal.LedgerBalance,
-				AvailableBalance: bal.AvailableBalance,
-				AsOfTimestamp:    bal.AsOfTimestamp,
-			})
+		bal := balances[acct.BankAccountID]
+		status, listed := domain.PositionBalanceStatus(acct.AccountStatus, bal, now)
+		if !listed {
+			continue
 		}
+		row := domain.CashPositionResponse{
+			BankAccountID:             acct.BankAccountID,
+			AccountName:               acct.AccountName,
+			CurrencyCode:              acct.CurrencyCode,
+			BalanceStatus:             status,
+			IsStale:                   status != domain.PositionBalanceCurrent,
+			StalenessThresholdSeconds: int(domain.BankBalanceStalenessThreshold.Seconds()),
+		}
+		if bal != nil {
+			asOf := bal.AsOfTimestamp
+			row.LedgerBalance = bal.LedgerBalance
+			row.AvailableBalance = bal.AvailableBalance
+			row.AsOfTimestamp = &asOf
+		} else {
+			h.log.Warn("positions: active account has no bank balance — listed as missing",
+				zap.String("legal_entity_id", legalEntityID), zap.String("bank_account_id", acct.BankAccountID))
+		}
+		out = append(out, row)
 	}
 
 	writeJSON(w, http.StatusOK, out)
@@ -588,7 +677,18 @@ func (h *Handler) GetEffectiveCash(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	effectiveCash, err := domain.NetDecimals(bankSum, apSum, payrollSum, taxSum)
+	// 3b. Restricted cash (TR-09, directive T12): the governed restrictions
+	// in force today on the same accounts. Fail closed: without them the
+	// figure would count restricted cash as available. Accounts with no
+	// approved attestation are listed and the figure is labelled partial.
+	restrictions, err := h.store.GetEntityRestrictions(r.Context(), tenantID, legalEntityID, currencyCode, time.Now())
+	if err != nil {
+		h.log.Error("effective cash: restricted cash unavailable", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "store_error", "restricted cash could not be read; effective cash cannot be computed reliably")
+		return
+	}
+
+	effectiveCash, err := domain.NetDecimals(bankSum, restrictions.RestrictedAmount, apSum, payrollSum, taxSum)
 	if err != nil {
 		h.log.Error("effective cash: exact decimal arithmetic failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "invalid_amount", err.Error())
@@ -627,6 +727,7 @@ func (h *Handler) GetEffectiveCash(w http.ResponseWriter, r *http.Request) {
 		LegalEntityID:            legalEntityID,
 		CurrencyCode:             currencyCode,
 		CurrentBankBalance:       bankSum,
+		RestrictedAmount:         restrictions.RestrictedAmount,
 		PendingAPCommitments:     apSum,
 		PayrollObligations:       payrollSum,
 		TaxLiabilities:           taxSum,
@@ -636,6 +737,9 @@ func (h *Handler) GetEffectiveCash(w http.ResponseWriter, r *http.Request) {
 		ThresholdDetails:         details,
 		Components:               components,
 		HasStaleComponent:        bankBalanceStale,
+
+		RestrictionsUnknown:        len(restrictions.UnknownAccounts) > 0,
+		UnknownRestrictionAccounts: restrictions.UnknownAccounts,
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -670,37 +774,23 @@ func (h *Handler) GetForecasts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 1. Get current aggregate cash balance
-	accts, err := h.store.ListBankAccounts(r.Context(), legalEntityID)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "store_error", err.Error())
+	// 1. Starting cash — the same bank-balance composition as the cash
+	// position and effective cash (TR-19b): one batched read that fails
+	// closed on a store error, an ACTIVE account with no balance marks the
+	// figure partial, and a balance past BankBalanceStalenessThreshold
+	// marks it stale. Before, a missing balance was left out silently and
+	// a balance of any age was used as current.
+	breakdown, currentCash, bankBalanceStale, ok := h.composeBankBalances(w, r, legalEntityID, currencyCode)
+	if !ok {
 		return
 	}
-
-	var ids []string
-	for _, acct := range accts {
-		if acct.CurrencyCode == currencyCode && acct.AccountStatus == "ACTIVE" {
-			ids = append(ids, acct.BankAccountID)
-		}
-	}
-	// One batched read; a store failure fails closed instead of silently
-	// leaving accounts out of the starting balance.
-	balances, err := h.store.GetLatestCashBalances(r.Context(), ids)
+	oldestBankBalanceAsOf, _ := domain.OldestBankBalanceAsOf(breakdown)
+	currentCashRat, err := currentCash.Rat()
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "store_error", err.Error())
+		h.log.Error("forecast: invalid composed balance", zap.Error(err))
+		writeError(w, http.StatusInternalServerError, "invalid_amount", err.Error())
 		return
 	}
-	currentCashRat := new(big.Rat)
-	for _, bal := range balances {
-		r, rerr := bal.AvailableBalance.Rat()
-		if rerr != nil {
-			h.log.Error("forecast: invalid stored balance", zap.Error(rerr))
-			writeError(w, http.StatusInternalServerError, "invalid_amount", rerr.Error())
-			return
-		}
-		currentCashRat.Add(currentCashRat, r)
-	}
-	currentCash := domain.Decimal(domain.CanonicalAmount(currentCashRat))
 
 	// 2. Fetch forecast data from clients
 	inflows, outflows, err := h.clients.GetLiquidityForecastData(r.Context(), tenantID, legalEntityID, currencyCode)
@@ -780,6 +870,13 @@ func (h *Handler) GetForecasts(w http.ResponseWriter, r *http.Request) {
 			ExpectedOutflows:  decimalOf(out90),
 			ForecastedBalance: forecastOf(in90, out90),
 		},
+		Components: []domain.ComponentFreshness{
+			{Component: "current_bank_balance", AsOfTimestamp: oldestBankBalanceAsOf, StalenessThresholdSeconds: int(domain.BankBalanceStalenessThreshold.Seconds()), IsStale: bankBalanceStale},
+			// The expected inflows/outflows are a synchronous live read
+			// (GetLiquidityForecastData): as of now, never stale.
+			{Component: "expected_cash_flows", AsOfTimestamp: now, StalenessThresholdSeconds: 0, IsStale: false},
+		},
+		HasStaleComponent: bankBalanceStale,
 	}
 
 	writeJSON(w, http.StatusOK, resp)

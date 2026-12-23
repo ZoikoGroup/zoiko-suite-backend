@@ -122,7 +122,8 @@ func TestPgStore_CreateCloseEvidence_EnqueuesClosedEvent(t *testing.T) {
 // run, with the legacy "subledger.control.exception" name (NOT
 // "period.subledger_control_exception" — this fact never carried the
 // "period." prefix under the old Publisher), and enqueues nothing at all
-// for a MATCHED run.
+// for a MATCHED run. Since tracker PC-04 every run also enqueues
+// control-run.started (ACC-06 AccountingControlRunStarted).
 func TestPgStore_CreateControlRun_EnqueuesExceptionOnlyWhenExceptional(t *testing.T) {
 	tenantID := uuid.New().String()
 	legalEntityID := uuid.New().String()
@@ -135,8 +136,9 @@ func TestPgStore_CreateControlRun_EnqueuesExceptionOnlyWhenExceptional(t *testin
 		Status: "MATCHED", RunAt: time.Now().UTC(), RunByPrincipalID: "runner-1",
 	}
 	require.NoError(t, testStore.CreateControlRun(ctx, matched, "corr-matched", "runner-1"))
-	assert.Empty(t, outboxEventsFor(t, ctx, tenantID, matched.ControlRunID),
-		"a MATCHED run must not enqueue any outbox event")
+	matchedEvents := outboxEventsFor(t, ctx, tenantID, matched.ControlRunID)
+	require.Len(t, matchedEvents, 1, "a MATCHED run enqueues only its started event")
+	assert.Equal(t, "com.zoikosuite.accounting.control-run.started", matchedEvents[0].eventType)
 
 	exception := &domain.SubledgerControlRun{
 		ControlRunID: uuid.New().String(), TenantID: tenantID, LegalEntityID: legalEntityID,
@@ -145,8 +147,10 @@ func TestPgStore_CreateControlRun_EnqueuesExceptionOnlyWhenExceptional(t *testin
 		Status: "EXCEPTION", RunAt: time.Now().UTC(), RunByPrincipalID: "runner-1",
 	}
 	require.NoError(t, testStore.CreateControlRun(ctx, exception, "corr-exception", "runner-1"))
-	events := outboxEventsFor(t, ctx, tenantID, exception.ControlRunID)
-	require.Len(t, events, 1, "expected exactly 1 outbox row for the EXCEPTION run")
+	all := outboxEventsFor(t, ctx, tenantID, exception.ControlRunID)
+	require.Len(t, all, 2, "an EXCEPTION run enqueues its started event and its exception")
+	assert.Equal(t, "com.zoikosuite.accounting.control-run.started", all[0].eventType)
+	events := all[1:]
 	assert.Contains(t, events[0].eventType, "subledger-control-exception")
 
 	payload := legacyEventTypeOf(t, ctx, tenantID, exception.ControlRunID, events[0].eventType)

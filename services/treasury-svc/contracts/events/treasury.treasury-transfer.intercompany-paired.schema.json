@@ -1,0 +1,29 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.treasury-transfer.intercompany-paired (treasury-svc, schema 1.0.0). TR-16: a cross-entity transfer was paired in intercompany-accounting-svc. Envelope legalentityid is the paying (source) entity.",
+  "properties": {
+    "intercompany_entry_id": {
+      "description": "intercompany-accounting-svc entry id.",
+      "type": "string"
+    },
+    "source_journal_id": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "transfer_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "intercompany_entry_id",
+    "source_journal_id",
+    "status",
+    "tenant_id",
+    "transfer_id"
+  ],
+  "type": "object"
+}

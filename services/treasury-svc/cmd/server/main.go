@@ -35,6 +35,7 @@ import (
 	svcmiddleware "zoiko.io/treasury-svc/internal/middleware"
 	"zoiko.io/treasury-svc/internal/mtls"
 	"zoiko.io/treasury-svc/internal/ref03"
+	"zoiko.io/treasury-svc/internal/stalewatch"
 	"zoiko.io/treasury-svc/internal/store"
 	"zoiko.io/treasury-svc/internal/telemetry"
 	"zoiko.io/treasury-svc/internal/tokenization"
@@ -154,6 +155,25 @@ func main() {
 	}()
 	registerOutboxMetrics(relay, log)
 
+	// ── 4c. Cash position stale timers (tracker TR-04) ─────────────────────────
+	// A published position is told it went stale when its oldest balance ages (migration 000029). The sweep only
+	// notifies; every command still judges age itself. It stops with the relay: an unfired timer stays SCHEDULED in
+	// the database and fires on the next process.
+	go stalewatch.New(pgStore, stalewatch.NewMetrics(prometheus.DefaultRegisterer), log).Run(relayCtx)
+	prometheus.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "cash_position_stale_timers_oldest_overdue_seconds", ConstLabels: prometheus.Labels{"service": "treasury-svc"},
+		Help: "How long the most overdue scheduled cash position stale timer has been due; grows when the sweep has stopped.",
+	}, func() float64 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		d, err := pgStore.OldestOverdueStaleTimer(ctx)
+		if err != nil {
+			log.Warn("stale timer stats unavailable", zap.Error(err))
+			return math.NaN()
+		}
+		return d.Seconds()
+	}))
+
 	var authzClient authz.Client
 	var mtlsHTTPClient *http.Client // treasury's mTLS identity, when provisioned; reused for REF-03
 	// treasury's mTLS identity is provisioned when any peer is reached over mTLS: authorization-svc
@@ -174,7 +194,7 @@ func main() {
 		authzClient = authz.NewHTTPClient(cfg.AuthZServiceURL, log)
 	}
 	clientsWrapper := clients.New(cfg.APServiceURL, cfg.ARServiceURL, cfg.ObligationsServiceURL, log)
-	transferClients := clients.NewTransferClients(cfg.PaymentAdapterServiceURL, cfg.LedgerServiceURL, cfg.IntercompanyServiceURL, log)
+	transferClients := clients.NewTransferClients(cfg.PaymentAdapterServiceURL, cfg.LedgerServiceURL, cfg.IntercompanyServiceURL, cfg.AccountingPeriodURL, log)
 	bankingConnectorClient := clients.NewBankingConnectorHTTPClient(cfg.BankingConnectorServiceURL)
 	var currencyClient handler.CurrencyClient
 	if cfg.CurrencyRegistryURL != "" {
@@ -217,7 +237,11 @@ func main() {
 	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
 
 	h := handler.New(pgStore, authzClient, clientsWrapper, transferClients, bankingConnectorClient, log, currencyClient).
-		WithTokenization(tokenizer, cfg.TokenizationEnforced)
+		WithTokenization(tokenizer, cfg.TokenizationEnforced).
+		// ZS-FIN-CTO-003 Q1/Q4: release checks the transfer type register; with no certified calendar yet, a transfer
+		// whose type is in order is still refused (cutoff_unverified). No bank value dates yet: cross-entity journals
+		// are held (Q18).
+		WithDispatchPolicy(handler.NewTypeRegisterDispatchPolicy(pgStore))
 	// BNK-10 exchange rates: REF-03 (FX_RATE_SOURCE_MODE=registry) or treasury's own fx_rates (off).
 	if cfg.FXRateSourceMode == "registry" {
 		registryURL, hc := cfg.TenantRegistryURL, &http.Client{Timeout: cfg.FXRateRegistryTimeout}
@@ -228,9 +252,14 @@ func main() {
 		} else {
 			log.Warn("exchange rates are read from tenant-entity-registry-svc without an mTLS identity; where its identity gate requires one every read is refused (set TENANT_REGISTRY_MTLS_URL and MTLS_BOOTSTRAP_TOKEN_PATH)")
 		}
-		h.WithFXRates(ref03.New(registryURL, hc, cfg.FXRateMaxAgeDays))
-		log.Warn("FX_RATE_SOURCE_MODE=registry: FX exposure is translated at REF-03's approved SPOT rate; treasury's own fx_rates take no new rates",
+		rates := ref03.New(registryURL, hc, cfg.FXRateMaxAgeDays)
+		h.WithFXRates(rates)
+		// TR-08: cash positions translate other currencies at the same source (direct pair only).
+		h.WithCashTranslationRates(rates)
+		log.Warn("FX_RATE_SOURCE_MODE=registry: FX exposure and cash positions are translated at REF-03's approved SPOT rate; treasury's own fx_rates take no new rates",
 			zap.Int("max_age_days", cfg.FXRateMaxAgeDays))
+	} else {
+		log.Warn("FX_RATE_SOURCE_MODE is not registry: a cash position excludes every balance not in its reporting currency and cannot be published while it holds one (TR-08)")
 	}
 	handler.RegisterRoutes(r, h)
 
@@ -256,6 +285,24 @@ func main() {
 	bankStatementInbox.SetRegion(cfg.EventResidencyRegion)
 	bankStatementConsumer := events.NewBankStatementConsumer(log, pgStore, h, bankStatementInbox)
 	go bankStatementConsumer.Run(bankStatementConsumerCtx, bankStatementReader)
+
+	// ── 4d. Payment execution state consumer (BNK-09 ← BNK-07, TR-05) ──────
+	// A treasury transfer completes only when payment-status-svc reports
+	// its payment SETTLED, and is RETURNED when BNK-07 reports it rejected,
+	// returned or cancelled. Same non-fatal-broker posture as above.
+	paymentStatusConsumerCtx, stopPaymentStatusConsumer := context.WithCancel(context.Background())
+	defer stopPaymentStatusConsumer()
+	paymentStatusReader := kafka.NewReader(kafka.ReaderConfig{
+		Brokers: cfg.Kafka.Brokers,
+		Topic:   cfg.Kafka.PaymentStatusEventsTopic,
+		GroupID: cfg.Kafka.PaymentStatusConsumerGroupID,
+	})
+	paymentStatusInbox, err := inbox.New(pgStore, events.PaymentStatusConsumerName, inbox.DefaultConfig())
+	if err != nil {
+		log.Fatal("payment-status consumer: inbox", zap.Error(err))
+	}
+	paymentStatusInbox.SetRegion(cfg.EventResidencyRegion)
+	go events.NewPaymentStatusConsumer(log, pgStore, paymentStatusInbox).Run(paymentStatusConsumerCtx, paymentStatusReader)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────
 	healthH := health.New(pool, log)

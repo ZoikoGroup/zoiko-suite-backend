@@ -70,7 +70,8 @@ const journalHeaderColumns = `
 	close_journal_designation,
 	journal_number, accounting_book_id, source_accounting_event_id, posting_execution_id, journal_hash,
 	journal_purpose, correction_kind, reversal_reason, copy_of_journal_id, recurring_template_id,
-	withdrawn_at, withdrawn_by_principal_id, withdrawn_reason, reconciliation_case_id, evidence_bundle_id`
+	withdrawn_at, withdrawn_by_principal_id, withdrawn_reason, reconciliation_case_id, evidence_bundle_id,
+	request_hash`
 
 // scanHeaderTargets returns scan destinations matching journalHeaderColumns,
 // column for column. status and approvalStatus are scanned into plain
@@ -99,6 +100,7 @@ func scanHeaderTargets(h *domain.JournalHeader, status, approvalStatus *string) 
 		&h.JournalNumber, &h.AccountingBookID, &h.SourceAccountingEventID, &h.PostingExecutionID, &h.JournalHash,
 		&h.JournalPurpose, &h.CorrectionKind, &h.ReversalReason, &h.CopyOfJournalID, &h.RecurringTemplateID,
 		&h.WithdrawnAt, &h.WithdrawnByPrincipalID, &h.WithdrawnReason, &h.ReconciliationCaseID, &h.EvidenceBundleID,
+		&h.RequestHash,
 	}
 }
 
@@ -343,10 +345,11 @@ func insertJournal(ctx context.Context, tx pgx.Tx, tenantID string, h *domain.Jo
 			soft_close_override_reason, close_journal_designation,
 			journal_number, accounting_book_id, source_accounting_event_id, posting_execution_id, journal_hash,
 			journal_purpose, correction_kind, reversal_reason, copy_of_journal_id, recurring_template_id,
-			withdrawn_at, withdrawn_by_principal_id, withdrawn_reason, reconciliation_case_id, evidence_bundle_id
+			withdrawn_at, withdrawn_by_principal_id, withdrawn_reason, reconciliation_case_id, evidence_bundle_id,
+			request_hash
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
 		          $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
-		          $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43)
+		          $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44)
 		ON CONFLICT (tenant_id, correlation_id) WHERE correlation_id != '' DO NOTHING
 	`, h.JournalID, tenantID, h.LegalEntityID, h.FiscalPeriod, string(h.Status),
 		h.ReversalOfJournalID, h.Description, h.CreatedByPrincipalID,
@@ -358,7 +361,8 @@ func insertJournal(ctx context.Context, tx pgx.Tx, tenantID string, h *domain.Jo
 		h.SoftCloseOverrideReason, h.CloseJournalDesignation,
 		h.JournalNumber, h.AccountingBookID, h.SourceAccountingEventID, h.PostingExecutionID, h.JournalHash,
 		h.JournalPurpose, h.CorrectionKind, h.ReversalReason, h.CopyOfJournalID, h.RecurringTemplateID,
-		h.WithdrawnAt, h.WithdrawnByPrincipalID, h.WithdrawnReason, h.ReconciliationCaseID, h.EvidenceBundleID)
+		h.WithdrawnAt, h.WithdrawnByPrincipalID, h.WithdrawnReason, h.ReconciliationCaseID, h.EvidenceBundleID,
+		h.RequestHash)
 	if err != nil {
 		return nil, false, mapPgError(err)
 	}
@@ -367,6 +371,13 @@ func insertJournal(ctx context.Context, tx pgx.Tx, tenantID string, h *domain.Jo
 		// Conflict: an earlier call with this correlation_id already created a
 		// journal. Resolve h to that journal in full rather than inserting a
 		// duplicate.
+		//
+		// A create request (one that carries its hash) is answered with that
+		// journal only if it is this request's own (tracker ID-15): the same
+		// correlation_id with a different request is refused, not replayed.
+		// The handler's look-up catches the usual retry first; this is the
+		// concurrent one, which waited on the unique index.
+		requestHash := h.RequestHash
 		var status, approvalStatus string
 		row := tx.QueryRow(ctx, `
 			SELECT `+journalHeaderColumns+`
@@ -377,6 +388,9 @@ func insertJournal(ctx context.Context, tx pgx.Tx, tenantID string, h *domain.Jo
 		}
 		h.Status = domain.JournalStatus(status)
 		h.ApprovalStatus = domain.ApprovalStatus(approvalStatus)
+		if requestHash != nil && !h.AnswersCreate(*requestHash) {
+			return nil, false, domain.ErrIdempotencyKeyConflict
+		}
 
 		existing, err := queryLines(ctx, tx, tenantID, h.JournalID)
 		if err != nil {
@@ -3089,12 +3103,18 @@ func (s *PgStore) MarkPostingExecutionCommitted(ctx context.Context, tenantID, e
 // MarkPostingExecutionFailed records a failed or quarantined outcome —
 // never left silently in an intermediate status, per the spec's own
 // state model ("no partial committed state").
+//
+// COMMITTED is terminal and is never overwritten (ID-12): a reprocess that
+// lost a race to another one, or a stale replay claim that wakes after a
+// takeover committed, would otherwise record FAILED against a posted journal.
+// Such a write is a no-op, not an error: the caller's failure is real, but it
+// is not this execution's outcome any more.
 func (s *PgStore) MarkPostingExecutionFailed(ctx context.Context, tenantID, executionID, status, reason string) error {
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
 			UPDATE posting_executions SET status = $1, failure_reason = $2
-			WHERE tenant_id = $3 AND execution_id = $4
-		`, status, reason, tenantID, executionID)
+			WHERE tenant_id = $3 AND execution_id = $4 AND status <> $5
+		`, status, reason, tenantID, executionID, domain.PostingExecutionStatusCommitted)
 		return mapPgError(err)
 	})
 }

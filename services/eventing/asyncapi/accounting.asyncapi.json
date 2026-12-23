@@ -29,6 +29,26 @@
         }
       }
     },
+    "accrual-schedule": {
+      "address": "zoikosuite.accounting.accrual-schedule.v1",
+      "messages": {
+        "approved": {
+          "$ref": "#/components/messages/accrual-schedule.approved"
+        },
+        "created": {
+          "$ref": "#/components/messages/accrual-schedule.created"
+        },
+        "future-periods-amended": {
+          "$ref": "#/components/messages/accrual-schedule.future-periods-amended"
+        },
+        "recognized": {
+          "$ref": "#/components/messages/accrual-schedule.recognized"
+        },
+        "reversed": {
+          "$ref": "#/components/messages/accrual-schedule.reversed"
+        }
+      }
+    },
     "allocation": {
       "address": "zoikosuite.accounting.allocation.v1",
       "messages": {
@@ -37,9 +57,23 @@
         }
       }
     },
+    "allocation-rule": {
+      "address": "zoikosuite.accounting.allocation-rule.v1",
+      "messages": {
+        "activated": {
+          "$ref": "#/components/messages/allocation-rule.activated"
+        }
+      }
+    },
     "allocation-run": {
       "address": "zoikosuite.accounting.allocation-run.v1",
       "messages": {
+        "calculated": {
+          "$ref": "#/components/messages/allocation-run.calculated"
+        },
+        "failed": {
+          "$ref": "#/components/messages/allocation-run.failed"
+        },
         "posted": {
           "$ref": "#/components/messages/allocation-run.posted"
         }
@@ -84,11 +118,34 @@
         }
       }
     },
+    "control-run": {
+      "address": "zoikosuite.accounting.control-run.v1",
+      "messages": {
+        "reperformed": {
+          "$ref": "#/components/messages/control-run.reperformed"
+        },
+        "started": {
+          "$ref": "#/components/messages/control-run.started"
+        }
+      }
+    },
     "financial-snapshot": {
       "address": "zoikosuite.accounting.financial-snapshot.v1",
       "messages": {
+        "certified": {
+          "$ref": "#/components/messages/financial-snapshot.certified"
+        },
+        "created": {
+          "$ref": "#/components/messages/financial-snapshot.created"
+        },
         "integrity-failed": {
           "$ref": "#/components/messages/financial-snapshot.integrity-failed"
+        },
+        "sealed": {
+          "$ref": "#/components/messages/financial-snapshot.sealed"
+        },
+        "superseded": {
+          "$ref": "#/components/messages/financial-snapshot.superseded"
         }
       }
     },
@@ -103,8 +160,17 @@
     "fx-revaluation-run": {
       "address": "zoikosuite.accounting.fx-revaluation-run.v1",
       "messages": {
+        "approved": {
+          "$ref": "#/components/messages/fx-revaluation-run.approved"
+        },
+        "calculated": {
+          "$ref": "#/components/messages/fx-revaluation-run.calculated"
+        },
         "posted": {
           "$ref": "#/components/messages/fx-revaluation-run.posted"
+        },
+        "reversed": {
+          "$ref": "#/components/messages/fx-revaluation-run.reversed"
         }
       }
     },
@@ -249,6 +315,9 @@
         "migration-batch.approved": {
           "$ref": "#/components/messages/kernel.migration-batch.approved"
         },
+        "migration-batch.break-raised": {
+          "$ref": "#/components/messages/kernel.migration-batch.break-raised"
+        },
         "migration-batch.cancelled": {
           "$ref": "#/components/messages/kernel.migration-batch.cancelled"
         },
@@ -317,6 +386,25 @@
         }
       }
     },
+    "lineage-projection": {
+      "address": "zoikosuite.accounting.lineage-projection.v1",
+      "messages": {
+        "gap-detected": {
+          "$ref": "#/components/messages/lineage-projection.gap-detected"
+        },
+        "rebuilt": {
+          "$ref": "#/components/messages/lineage-projection.rebuilt"
+        }
+      }
+    },
+    "lineage-verification": {
+      "address": "zoikosuite.accounting.lineage-verification.v1",
+      "messages": {
+        "failed": {
+          "$ref": "#/components/messages/lineage-verification.failed"
+        }
+      }
+    },
     "period": {
       "address": "zoikosuite.accounting.period.v1",
       "messages": {
@@ -344,6 +432,9 @@
         "reclosed": {
           "$ref": "#/components/messages/period.reclosed"
         },
+        "reopen-rejected": {
+          "$ref": "#/components/messages/period.reopen-rejected"
+        },
         "reopen-requested": {
           "$ref": "#/components/messages/period.reopen-requested"
         },
@@ -364,6 +455,26 @@
         },
         "subledger-control-exception": {
           "$ref": "#/components/messages/period.subledger-control-exception"
+        }
+      }
+    },
+    "prepayment-schedule": {
+      "address": "zoikosuite.accounting.prepayment-schedule.v1",
+      "messages": {
+        "completed": {
+          "$ref": "#/components/messages/prepayment-schedule.completed"
+        },
+        "created": {
+          "$ref": "#/components/messages/prepayment-schedule.created"
+        },
+        "future-periods-amended": {
+          "$ref": "#/components/messages/prepayment-schedule.future-periods-amended"
+        },
+        "period-posted": {
+          "$ref": "#/components/messages/prepayment-schedule.period-posted"
+        },
+        "terminated": {
+          "$ref": "#/components/messages/prepayment-schedule.terminated"
         }
       }
     },
@@ -510,6 +621,102 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.accounting-event.rejected",
         "x-zoiko-origin": "spec"
       },
+      "accrual-schedule.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.accrual-schedule.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Accrual Schedule: approved.",
+        "title": "accrual-schedule approved",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.accrual-schedule.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "accrual-schedule.created": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.accrual-schedule.created",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Accrual Schedule: created.",
+        "title": "accrual-schedule created",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.accrual-schedule.created",
+        "x-zoiko-origin": "extension"
+      },
+      "accrual-schedule.future-periods-amended": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.accrual-schedule.future-periods-amended",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Accrual Schedule: future-periods-amended.",
+        "title": "accrual-schedule future-periods-amended",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.accrual-schedule.future-periods-amended",
+        "x-zoiko-origin": "extension"
+      },
+      "accrual-schedule.recognized": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.accrual-schedule.recognized",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Accrual Schedule: recognized.",
+        "title": "accrual-schedule recognized",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.accrual-schedule.recognized",
+        "x-zoiko-origin": "extension"
+      },
+      "accrual-schedule.reversed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.accrual-schedule.reversed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Accrual Schedule: reversed.",
+        "title": "accrual-schedule reversed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.accrual-schedule.reversed",
+        "x-zoiko-origin": "extension"
+      },
+      "allocation-rule.activated": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.allocation-rule.activated",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Allocation Rule: activated.",
+        "title": "allocation-rule activated",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.allocation-rule.activated",
+        "x-zoiko-origin": "extension"
+      },
+      "allocation-run.calculated": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.allocation-run.calculated",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Allocation Run: calculated.",
+        "title": "allocation-run calculated",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.allocation-run.calculated",
+        "x-zoiko-origin": "extension"
+      },
+      "allocation-run.failed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.allocation-run.failed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Allocation Run: failed.",
+        "title": "allocation-run failed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.allocation-run.failed",
+        "x-zoiko-origin": "extension"
+      },
       "allocation-run.posted": {
         "contentType": "application/json",
         "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -630,6 +837,54 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.consolidation-run.started",
         "x-zoiko-origin": "extension"
       },
+      "control-run.reperformed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (ACC-06 ControlReperformed; section 23 names consumers only for ControlExceptionRaised and ControlCertified). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.control-run.reperformed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Control Run: reperformed.",
+        "title": "control-run reperformed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.control-run.reperformed",
+        "x-zoiko-origin": "extension"
+      },
+      "control-run.started": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (ACC-06 AccountingControlRunStarted; section 23 names consumers only for ControlExceptionRaised and ControlCertified). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.control-run.started",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Control Run: started.",
+        "title": "control-run started",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.control-run.started",
+        "x-zoiko-origin": "extension"
+      },
+      "financial-snapshot.certified": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Reporting, audit, tax, evidence. Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.financial-snapshot.certified",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Financial Snapshot: certified.",
+        "title": "financial-snapshot certified",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.financial-snapshot.certified",
+        "x-zoiko-origin": "extension"
+      },
+      "financial-snapshot.created": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.financial-snapshot.created",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Financial Snapshot: created.",
+        "title": "financial-snapshot created",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.financial-snapshot.created",
+        "x-zoiko-origin": "extension"
+      },
       "financial-snapshot.integrity-failed": {
         "contentType": "application/json",
         "description": "Producer: Financial Close Service. Primary consumers / intent: Accounting close workflow. Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -642,6 +897,54 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.financial-snapshot.integrity-failed",
         "x-zoiko-origin": "extension"
       },
+      "financial-snapshot.sealed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.financial-snapshot.sealed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Financial Snapshot: sealed.",
+        "title": "financial-snapshot sealed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.financial-snapshot.sealed",
+        "x-zoiko-origin": "extension"
+      },
+      "financial-snapshot.superseded": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.financial-snapshot.superseded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Financial Snapshot: superseded.",
+        "title": "financial-snapshot superseded",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.financial-snapshot.superseded",
+        "x-zoiko-origin": "extension"
+      },
+      "fx-revaluation-run.approved": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.fx-revaluation-run.approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Fx Revaluation Run: approved.",
+        "title": "fx-revaluation-run approved",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.fx-revaluation-run.approved",
+        "x-zoiko-origin": "extension"
+      },
+      "fx-revaluation-run.calculated": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.fx-revaluation-run.calculated",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Fx Revaluation Run: calculated.",
+        "title": "fx-revaluation-run calculated",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.fx-revaluation-run.calculated",
+        "x-zoiko-origin": "extension"
+      },
       "fx-revaluation-run.posted": {
         "contentType": "application/json",
         "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -652,6 +955,18 @@
         "summary": "Fx Revaluation Run: posted.",
         "title": "fx-revaluation-run posted",
         "x-zoiko-event-type": "com.zoikosuite.accounting.fx-revaluation-run.posted",
+        "x-zoiko-origin": "extension"
+      },
+      "fx-revaluation-run.reversed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.fx-revaluation-run.reversed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Fx Revaluation Run: reversed.",
+        "title": "fx-revaluation-run reversed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.fx-revaluation-run.reversed",
         "x-zoiko-origin": "extension"
       },
       "fx-revaluation.completed": {
@@ -1158,6 +1473,18 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.kernel.migration-batch.approved",
         "x-zoiko-origin": "extension"
       },
+      "kernel.migration-batch.break-raised": {
+        "contentType": "application/json",
+        "description": "Producer: Accounting Kernel. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.kernel.migration-batch.break-raised",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Migration Batch: break-raised.",
+        "title": "kernel migration-batch break-raised",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.kernel.migration-batch.break-raised",
+        "x-zoiko-origin": "extension"
+      },
       "kernel.migration-batch.cancelled": {
         "contentType": "application/json",
         "description": "Producer: Accounting Kernel. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -1422,6 +1749,42 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.kernel.trial-balance.validated",
         "x-zoiko-origin": "extension"
       },
+      "lineage-projection.gap-detected": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Audit, data governance, reporting. Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.lineage-projection.gap-detected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Lineage Projection: gap-detected.",
+        "title": "lineage-projection gap-detected",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.lineage-projection.gap-detected",
+        "x-zoiko-origin": "extension"
+      },
+      "lineage-projection.rebuilt": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.lineage-projection.rebuilt",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Lineage Projection: rebuilt.",
+        "title": "lineage-projection rebuilt",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.lineage-projection.rebuilt",
+        "x-zoiko-origin": "extension"
+      },
+      "lineage-verification.failed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Audit, data governance, reporting. Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.lineage-verification.failed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Lineage Verification: failed.",
+        "title": "lineage-verification failed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.lineage-verification.failed",
+        "x-zoiko-origin": "extension"
+      },
       "period.close-review-started": {
         "contentType": "application/json",
         "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -1518,6 +1881,18 @@
         "x-zoiko-event-type": "com.zoikosuite.accounting.period.reclosed",
         "x-zoiko-origin": "extension"
       },
+      "period.reopen-rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.period.reopen-rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Period: reopen-rejected.",
+        "title": "period reopen-rejected",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.period.reopen-rejected",
+        "x-zoiko-origin": "extension"
+      },
       "period.reopen-requested": {
         "contentType": "application/json",
         "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -1600,6 +1975,66 @@
         "summary": "Period: subledger-control-exception.",
         "title": "period subledger-control-exception",
         "x-zoiko-event-type": "com.zoikosuite.accounting.period.subledger-control-exception",
+        "x-zoiko-origin": "extension"
+      },
+      "prepayment-schedule.completed": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.prepayment-schedule.completed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Prepayment Schedule: completed.",
+        "title": "prepayment-schedule completed",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.prepayment-schedule.completed",
+        "x-zoiko-origin": "extension"
+      },
+      "prepayment-schedule.created": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.prepayment-schedule.created",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Prepayment Schedule: created.",
+        "title": "prepayment-schedule created",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.prepayment-schedule.created",
+        "x-zoiko-origin": "extension"
+      },
+      "prepayment-schedule.future-periods-amended": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.prepayment-schedule.future-periods-amended",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Prepayment Schedule: future-periods-amended.",
+        "title": "prepayment-schedule future-periods-amended",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.prepayment-schedule.future-periods-amended",
+        "x-zoiko-origin": "extension"
+      },
+      "prepayment-schedule.period-posted": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.prepayment-schedule.period-posted",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Prepayment Schedule: period-posted.",
+        "title": "prepayment-schedule period-posted",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.prepayment-schedule.period-posted",
+        "x-zoiko-origin": "extension"
+      },
+      "prepayment-schedule.terminated": {
+        "contentType": "application/json",
+        "description": "Producer: Financial Close Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Accounting Kernel (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.accounting.prepayment-schedule.terminated",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Prepayment Schedule: terminated.",
+        "title": "prepayment-schedule terminated",
+        "x-zoiko-event-type": "com.zoikosuite.accounting.prepayment-schedule.terminated",
         "x-zoiko-origin": "extension"
       },
       "reconciliation-break.assigned": {
@@ -1953,6 +2388,31 @@
       ],
       "summary": "Publish accounting-event facts after the authoritative commit (transactional outbox)."
     },
+    "publish.accrual-schedule": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/accrual-schedule"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/accrual-schedule/messages/approved"
+        },
+        {
+          "$ref": "#/channels/accrual-schedule/messages/created"
+        },
+        {
+          "$ref": "#/channels/accrual-schedule/messages/future-periods-amended"
+        },
+        {
+          "$ref": "#/channels/accrual-schedule/messages/recognized"
+        },
+        {
+          "$ref": "#/channels/accrual-schedule/messages/reversed"
+        }
+      ],
+      "summary": "Publish accrual-schedule facts after the authoritative commit (transactional outbox)."
+    },
     "publish.allocation": {
       "action": "send",
       "channel": {
@@ -1966,6 +2426,19 @@
       ],
       "summary": "Publish allocation facts after the authoritative commit (transactional outbox)."
     },
+    "publish.allocation-rule": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/allocation-rule"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/allocation-rule/messages/activated"
+        }
+      ],
+      "summary": "Publish allocation-rule facts after the authoritative commit (transactional outbox)."
+    },
     "publish.allocation-run": {
       "action": "send",
       "channel": {
@@ -1973,6 +2446,12 @@
       },
       "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
       "messages": [
+        {
+          "$ref": "#/channels/allocation-run/messages/calculated"
+        },
+        {
+          "$ref": "#/channels/allocation-run/messages/failed"
+        },
         {
           "$ref": "#/channels/allocation-run/messages/posted"
         }
@@ -2033,6 +2512,22 @@
       ],
       "summary": "Publish consolidation-run facts after the authoritative commit (transactional outbox)."
     },
+    "publish.control-run": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/control-run"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/control-run/messages/reperformed"
+        },
+        {
+          "$ref": "#/channels/control-run/messages/started"
+        }
+      ],
+      "summary": "Publish control-run facts after the authoritative commit (transactional outbox)."
+    },
     "publish.financial-snapshot": {
       "action": "send",
       "channel": {
@@ -2041,7 +2536,19 @@
       "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
       "messages": [
         {
+          "$ref": "#/channels/financial-snapshot/messages/certified"
+        },
+        {
+          "$ref": "#/channels/financial-snapshot/messages/created"
+        },
+        {
           "$ref": "#/channels/financial-snapshot/messages/integrity-failed"
+        },
+        {
+          "$ref": "#/channels/financial-snapshot/messages/sealed"
+        },
+        {
+          "$ref": "#/channels/financial-snapshot/messages/superseded"
         }
       ],
       "summary": "Publish financial-snapshot facts after the authoritative commit (transactional outbox)."
@@ -2067,7 +2574,16 @@
       "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
       "messages": [
         {
+          "$ref": "#/channels/fx-revaluation-run/messages/approved"
+        },
+        {
+          "$ref": "#/channels/fx-revaluation-run/messages/calculated"
+        },
+        {
           "$ref": "#/channels/fx-revaluation-run/messages/posted"
+        },
+        {
+          "$ref": "#/channels/fx-revaluation-run/messages/reversed"
         }
       ],
       "summary": "Publish fx-revaluation-run facts after the authoritative commit (transactional outbox)."
@@ -2233,6 +2749,9 @@
           "$ref": "#/channels/kernel/messages/migration-batch.approved"
         },
         {
+          "$ref": "#/channels/kernel/messages/migration-batch.break-raised"
+        },
+        {
           "$ref": "#/channels/kernel/messages/migration-batch.cancelled"
         },
         {
@@ -2301,6 +2820,35 @@
       ],
       "summary": "Publish kernel facts after the authoritative commit (transactional outbox)."
     },
+    "publish.lineage-projection": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/lineage-projection"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/lineage-projection/messages/gap-detected"
+        },
+        {
+          "$ref": "#/channels/lineage-projection/messages/rebuilt"
+        }
+      ],
+      "summary": "Publish lineage-projection facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.lineage-verification": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/lineage-verification"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/lineage-verification/messages/failed"
+        }
+      ],
+      "summary": "Publish lineage-verification facts after the authoritative commit (transactional outbox)."
+    },
     "publish.period": {
       "action": "send",
       "channel": {
@@ -2333,6 +2881,9 @@
           "$ref": "#/channels/period/messages/reclosed"
         },
         {
+          "$ref": "#/channels/period/messages/reopen-rejected"
+        },
+        {
           "$ref": "#/channels/period/messages/reopen-requested"
         },
         {
@@ -2355,6 +2906,31 @@
         }
       ],
       "summary": "Publish period facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.prepayment-schedule": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/prepayment-schedule"
+      },
+      "description": "Producer(s): Financial Close Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/prepayment-schedule/messages/completed"
+        },
+        {
+          "$ref": "#/channels/prepayment-schedule/messages/created"
+        },
+        {
+          "$ref": "#/channels/prepayment-schedule/messages/future-periods-amended"
+        },
+        {
+          "$ref": "#/channels/prepayment-schedule/messages/period-posted"
+        },
+        {
+          "$ref": "#/channels/prepayment-schedule/messages/terminated"
+        }
+      ],
+      "summary": "Publish prepayment-schedule facts after the authoritative commit (transactional outbox)."
     },
     "publish.reconciliation-break": {
       "action": "send",

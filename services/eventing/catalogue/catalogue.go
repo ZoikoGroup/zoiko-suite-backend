@@ -137,6 +137,7 @@ var nonPastTense = map[string]string{
 	"com.zoikosuite.banking.payment-execution-state.pending":         "extension: provider state fact, the payment is pending",
 	"com.zoikosuite.banking.payment-execution-state.pending-unknown": "extension: provider result cannot be proven yet (section 15 status.unknown)",
 	"com.zoikosuite.banking.payment-initiation-attempt.ambiguous":    "extension: provider outcome is ambiguous (section 15 status.unknown)",
+	"com.zoikosuite.treasury.bank-account.sensitive-read":            "extension: \"read\" is the irregular past participle; a sensitive account detail was read (treasury TR-14 access record)",
 }
 
 var typeShape = regexp.MustCompile(`^com\.zoikosuite\.[a-z0-9-]+\.[a-z0-9-]+(\.[a-z0-9-]+)+$`)

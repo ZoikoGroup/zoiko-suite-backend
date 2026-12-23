@@ -47,6 +47,17 @@ func stubControlRun(t *testing.T, s *stubStore, entity, subledger, book, status,
 	return run
 }
 
+// assertStubPopulation marks a stub run as one on an asserted population, as a run projected from the ZS-CONTROL engine
+// would be (tracker PC-05 D1/D2). A run this service records itself compares live totals and stays POPULATION_NOT_ASSERTED.
+func assertStubPopulation(t *testing.T, s *stubStore, runID string) {
+	t.Helper()
+	run := s.findControlRun(runID)
+	if run == nil {
+		t.Fatalf("no stub run %s", runID)
+	}
+	run.PopulationAssertion = domain.PopulationAsserted
+}
+
 func stubExceptionFor(t *testing.T, s *stubStore, run domain.SubledgerControlRun) domain.ControlException {
 	t.Helper()
 	exc, err := s.GetControlExceptionByRun(context.Background(), run.ControlRunID)
@@ -142,6 +153,14 @@ func TestSubledgerControlGovernance_HappyPath(t *testing.T) {
 		t.Fatalf("variance exception trail: %+v", explanation.ControlException)
 	}
 
+	// A totals-only run is a diagnostic and cannot be certified (tracker PC-05 D3) ...
+	refused := doReq(r, http.MethodPost, "/v1/subledger-control/runs/"+run.ControlRunID+"/certify",
+		map[string]string{"note": "reviewed"}, "certifier")
+	if refused.Code != http.StatusConflict || governanceErrorCode(t, refused.Body.Bytes()) != "population_not_asserted" {
+		t.Fatalf("certify a totals-only run: %d %s, want 409 population_not_asserted", refused.Code, refused.Body.String())
+	}
+	// ... a run on an asserted population can.
+	assertStubPopulation(t, s, run.ControlRunID)
 	certify := doReq(r, http.MethodPost, "/v1/subledger-control/runs/"+run.ControlRunID+"/certify",
 		map[string]string{"note": "reviewed"}, "certifier")
 	if certify.Code != http.StatusOK {
@@ -282,6 +301,7 @@ func TestCertifyControl_RefusesSecondCertification(t *testing.T) {
 	if _, err := s.RecordResolution(context.Background(), exc.ControlExceptionID, "fixed", "resolver", ""); err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
+	assertStubPopulation(t, s, run.ControlRunID)
 
 	first := doReq(r, http.MethodPost, "/v1/subledger-control/runs/"+run.ControlRunID+"/certify", map[string]string{}, "certifier")
 	if first.Code != http.StatusOK {

@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"zoiko.io/financial-close-svc/internal/domain"
@@ -30,7 +32,7 @@ type stubKernel struct {
 	askedWith [][]string
 }
 
-type sealCall struct{ Action, Authority, Reason, Period string }
+type sealCall struct{ Action, Authority, Reason, Period, Key string }
 
 func (k *stubKernel) GetKernelCloseEvidence(_ context.Context, _, _, entity, period string, require []string) (*domain.KernelCloseEvidence, error) {
 	k.asked = append(k.asked, entity+"/"+period)
@@ -41,8 +43,8 @@ func (k *stubKernel) GetKernelCloseEvidence(_ context.Context, _, _, entity, per
 	return k.evidence, nil
 }
 
-func (k *stubKernel) ApplyKernelPeriodSeal(_ context.Context, _, _, _, period, action, authority, reason string) (bool, error) {
-	k.calls = append(k.calls, sealCall{action, authority, reason, period})
+func (k *stubKernel) ApplyKernelPeriodSeal(_ context.Context, _, _, _, period, action, authority, reason, key string) (bool, error) {
+	k.calls = append(k.calls, sealCall{action, authority, reason, period, key})
 	if k.sealErr != nil && action != "REOPEN" {
 		return false, k.sealErr
 	}
@@ -161,6 +163,9 @@ func TestTheCloseSealsThePeriodAndAReopenLiftsTheSeal(t *testing.T) {
 	if last.Action != "REOPEN" || last.Authority != "reopen-request:"+req.RequestID || last.Reason != "misposting found" && last.Reason != "" {
 		t.Fatalf("the reopen lifts the seal under the request's own authority: %+v", last)
 	}
+	if last.Key != "reopen-request:"+req.RequestID {
+		t.Fatalf("the reopen is keyed by the request, so a retried approval cannot reopen twice (tracker ID-14): %q", last.Key)
+	}
 
 	at := s.periods["fp-1"].ReopenedAt.Add(time.Hour)
 	bothMatchedAt(s, at)
@@ -170,6 +175,10 @@ func TestTheCloseSealsThePeriodAndAReopenLiftsTheSeal(t *testing.T) {
 	}
 	if k.actions() != "SEAL,REOPEN,RESEAL" {
 		t.Fatalf("seal, reopen, re-seal: %s", k.actions())
+	}
+	if seal, reseal := k.calls[0].Key, k.calls[2].Key; !strings.HasPrefix(seal, "period-close:") || !strings.HasSuffix(seal, ":SEAL") ||
+		!strings.HasPrefix(reseal, "period-close:") || !strings.HasSuffix(reseal, ":RESEAL") || seal == reseal {
+		t.Fatalf("each seal is keyed by its own close attempt and action: %q %q", seal, reseal)
 	}
 }
 
@@ -195,5 +204,41 @@ func TestASealTakenByAFailedCloseIsLiftedAgain(t *testing.T) {
 	}
 	if k.actions() != "SEAL,REOPEN" || !strings.HasPrefix(k.calls[1].Authority, "close-aborted:") {
 		t.Fatalf("the seal of a close that did not complete is lifted, and says why: %v", k.calls)
+	}
+	attempt := strings.TrimSuffix(strings.TrimPrefix(k.calls[0].Key, "period-close:"), ":SEAL")
+	if attempt == "" || attempt == k.calls[0].Key || k.calls[1].Key != "close-aborted:"+attempt {
+		t.Fatalf("the lifting is keyed by the attempt whose seal it lifts: %q %q", k.calls[0].Key, k.calls[1].Key)
+	}
+}
+
+// A caller that retries a failed close under the same correlation ID seals again under a new key. A key bound to the correlation
+// would replay the first attempt's seal, which that attempt itself lifted, and the retry could never close (tracker ID-14).
+func TestARetriedCloseSealsUnderANewKey(t *testing.T) {
+	s := newStubStore()
+	reviewPeriod(s, "fp-1")
+	cl := closeClients()
+	cl.uploadErr = errors.New("vault down")
+	k := &stubKernel{}
+	r := kernelRouter(s, cl, k, false, true, nil)
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/close/periods/fp-1/hard-close", nil)
+		req.Header.Set("X-Tenant-Id", testTenantID)
+		req.Header.Set("X-Principal-Id", "controller-1")
+		req.Header.Set("X-Correlation-ID", "corr-retried")
+		req.Header.Set("Idempotency-Key", uuid.NewString())
+		req.Header.Set("If-Match", `"1"`)
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		return rr
+	}
+	if rr := send(); rr.Code == http.StatusOK {
+		t.Fatalf("the first attempt fails: %d", rr.Code)
+	}
+	cl.uploadErr = nil
+	if rr := send(); rr.Code != http.StatusOK {
+		t.Fatalf("the retry closes: %d %s", rr.Code, rr.Body.String())
+	}
+	if k.actions() != "SEAL,REOPEN,SEAL" || k.calls[0].Key == k.calls[2].Key {
+		t.Fatalf("the retry seals under its own key: %v", k.calls)
 	}
 }

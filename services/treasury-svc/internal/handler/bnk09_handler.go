@@ -6,6 +6,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"strconv"
@@ -29,6 +30,34 @@ import (
 // currency-registry-svc unreachable/erroring both refuse the transfer rather
 // than silently skip the check — an amount whose real precision could not be
 // confirmed must not be accepted as correct.
+// currencyPrecisionHolds is validateCurrencyPrecision for a transfer that
+// already exists (TR-07): its amount is not a request field, so an excess is
+// a precondition failure (412), not a bad request.
+func (h *Handler) currencyPrecisionHolds(w http.ResponseWriter, r *http.Request, t *domain.TreasuryTransfer) bool {
+	amount, err := t.Amount.Rat()
+	if err != nil {
+		writeError(w, http.StatusPreconditionFailed, "amount_exceeds_currency_precision", "the transfer amount is not a valid decimal")
+		return false
+	}
+	if h.currency == nil {
+		h.log.Error("currencyPrecisionHolds: no currency client configured (CURRENCY_REGISTRY_URL) — failing closed")
+		writeError(w, http.StatusServiceUnavailable, "currency_registry_unavailable", "cannot verify currency decimal precision")
+		return false
+	}
+	minorUnit, err := h.currency.MinorUnits(r.Context(), t.CurrencyCode, time.Now())
+	if err != nil {
+		h.log.Error("currencyPrecisionHolds: currency-registry-svc unavailable — failing closed", zap.String("currency_code", t.CurrencyCode), zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "currency_registry_unavailable", "cannot verify currency decimal precision")
+		return false
+	}
+	if err := domain.ValidateCurrencyPrecision(amount, minorUnit); err != nil {
+		writeError(w, http.StatusPreconditionFailed, "amount_exceeds_currency_precision",
+			fmt.Sprintf("%s has %d decimal places; the transfer amount %s has more: cancel it and create a new one", t.CurrencyCode, minorUnit, t.Amount.MoneyText()))
+		return false
+	}
+	return true
+}
+
 func (h *Handler) validateCurrencyPrecision(w http.ResponseWriter, r *http.Request, amount *big.Rat, currencyCode string) bool {
 	if h.currency == nil {
 		h.log.Error("validateCurrencyPrecision: no currency client configured (CURRENCY_REGISTRY_URL) — failing closed")
@@ -58,22 +87,117 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, "self_approval_forbidden", err.Error())
 	case errors.Is(err, domain.ErrTransferSelfAuthorization):
 		writeError(w, http.StatusForbidden, "self_authorization_forbidden", err.Error())
+	case errors.Is(err, domain.ErrTransferAuthorizerIsApprover):
+		writeError(w, http.StatusForbidden, "authorizer_is_approver", err.Error())
+	case errors.Is(err, domain.ErrTransferAuthorizationNotIndependent):
+		writeError(w, http.StatusConflict, "authorization_not_independent", err.Error())
 	case errors.Is(err, domain.ErrCrossEntityTransferRequiresAuthorization):
 		writeError(w, http.StatusConflict, "authorization_required", err.Error())
 	case errors.Is(err, domain.ErrTransferHashMismatch):
 		writeError(w, http.StatusConflict, "protected_fields_changed", err.Error())
+	case errors.Is(err, domain.ErrAccountingPeriodNotOpen):
+		writeError(w, http.StatusConflict, "accounting_period_not_open", err.Error())
+	case errors.Is(err, domain.ErrAccountingPeriodUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "accounting_period_unavailable", err.Error())
 	case errors.Is(err, domain.ErrPaymentAdapterUnavailable), errors.Is(err, domain.ErrGLServiceUnavailable), errors.Is(err, domain.ErrIntercompanyServiceUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "dependency_unavailable", err.Error())
 	case errors.Is(err, domain.ErrPaymentRejected):
 		writeError(w, http.StatusUnprocessableEntity, "payment_rejected", err.Error())
+	case errors.Is(err, domain.ErrPaymentRefused):
+		writeError(w, http.StatusUnprocessableEntity, "payment_refused", err.Error())
 	case errors.Is(err, domain.ErrOnlyMakerMayModifyTransfer):
 		writeError(w, http.StatusForbidden, "only_maker_may_modify", err.Error())
 	case errors.Is(err, domain.ErrInvalidResolution):
 		writeError(w, http.StatusBadRequest, "invalid_resolution", err.Error())
+	case errors.Is(err, domain.ErrLiquidityUncertain):
+		writeError(w, http.StatusPreconditionFailed, "liquidity_uncertain", err.Error())
+	case errors.Is(err, domain.ErrCashSourceStale):
+		writeError(w, http.StatusPreconditionFailed, "cash_source_stale", err.Error())
+	case errors.Is(err, domain.ErrRestrictionsUnknown):
+		writeError(w, http.StatusPreconditionFailed, "restrictions_unknown", err.Error())
+	case errors.Is(err, domain.ErrTransferAwaitingSettlement):
+		writeError(w, http.StatusConflict, "transfer_awaiting_settlement", err.Error())
+	case errors.Is(err, domain.ErrPriorPaymentUnresolved):
+		writeError(w, http.StatusConflict, "prior_payment_unresolved", err.Error())
+	case errors.Is(err, domain.ErrPaymentGenerationSuperseded):
+		writeError(w, http.StatusConflict, "payment_generation_superseded", err.Error())
+	case errors.Is(err, domain.ErrInsufficientLiquidity):
+		writeError(w, http.StatusPreconditionFailed, "insufficient_liquidity", err.Error())
+	case errors.Is(err, domain.ErrMinimumBalanceBreach):
+		writeError(w, http.StatusPreconditionFailed, "minimum_balance_breach", err.Error())
+	case errors.Is(err, domain.ErrValueDatePassed):
+		writeError(w, http.StatusConflict, "value_date_passed", err.Error())
+	case errors.Is(err, domain.ErrChargeBearerRequired):
+		writeError(w, http.StatusConflict, "charge_bearer_required", err.Error())
+	case errors.Is(err, domain.ErrFeePolicyMissing):
+		writeError(w, http.StatusConflict, "fee_policy_missing", err.Error())
+	case errors.Is(err, domain.ErrFeePolicyAmbiguous):
+		writeError(w, http.StatusConflict, "fee_policy_ambiguous", err.Error())
+	case errors.Is(err, domain.ErrFeePolicyNotActive):
+		writeError(w, http.StatusConflict, "fee_policy_not_active", err.Error())
+	case errors.Is(err, domain.ErrFeeBeneficiaryCredit):
+		writeError(w, http.StatusUnprocessableEntity, "fee_exceeds_principal", err.Error())
+	case errors.Is(err, domain.ErrExecutorNotIndependent):
+		writeError(w, http.StatusForbidden, "executor_not_independent", err.Error())
+	case errors.Is(err, domain.ErrTransferTypeNotEnabled):
+		writeError(w, http.StatusConflict, "transfer_type_not_enabled", err.Error())
+	case errors.Is(err, domain.ErrTypeEnablementNotActive):
+		writeError(w, http.StatusConflict, "transfer_type_revoked", err.Error())
+	case errors.Is(err, domain.ErrTransferTypeAccountMismatch):
+		writeError(w, http.StatusUnprocessableEntity, "transfer_type_account_mismatch", err.Error())
+	case errors.Is(err, domain.ErrTransferTypeDisabled):
+		writeError(w, http.StatusUnprocessableEntity, "transfer_type_disabled", err.Error())
+	case errors.Is(err, domain.ErrTransferTypeInvalid):
+		writeError(w, http.StatusBadRequest, "invalid_transfer_type", err.Error())
+	case errors.Is(err, domain.ErrValueDateNotReached):
+		writeError(w, http.StatusConflict, "value_date_not_reached", err.Error())
+	case errors.Is(err, domain.ErrTransferTypeRequired):
+		writeError(w, http.StatusConflict, "transfer_type_required", err.Error())
+	case errors.Is(err, domain.ErrDispatchCutoffUnverified):
+		writeError(w, http.StatusConflict, "cutoff_unverified", err.Error())
+	case errors.Is(err, domain.ErrBankValueDateRequired):
+		writeError(w, http.StatusConflict, "bank_value_date_required", err.Error())
+	case errors.Is(err, domain.ErrCrossCurrencyTransfer):
+		writeError(w, http.StatusUnprocessableEntity, "cross_currency_not_supported", err.Error())
 	default:
 		h.log.Error("treasury transfer operation failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "transfer_operation_failed", err.Error())
 	}
+}
+
+// validTransferSubject (TR-15, A26) checks a create or amend request's
+// value date and purpose and returns them normalized. A malformed or past
+// value date and a missing or over-long purpose are the request's fault:
+// 400, never a transfer without them.
+func validTransferSubject(w http.ResponseWriter, req domain.InitiateTransferRequest) (valueDate, purpose string, ok bool) {
+	valueDate, purpose, err := domain.ValidateTransferSubject(req.ValueDate, req.Purpose, time.Now())
+	switch {
+	case err == nil:
+		return valueDate, purpose, true
+	case errors.Is(err, domain.ErrValueDatePassed):
+		writeError(w, http.StatusBadRequest, "value_date_passed", err.Error())
+	case errors.Is(err, domain.ErrPurposeRequired):
+		writeError(w, http.StatusBadRequest, "purpose_required", err.Error())
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_value_date", err.Error())
+	}
+	return "", "", false
+}
+
+// transferCurrencyMatchesAccounts (TR-15, A26) refuses a transfer whose
+// currency is not the currency of both its accounts. BNK-09 lists a
+// "requested FX/rate basis" among a transfer's inputs; this service has no
+// FX quote or conversion step for a transfer, so a cross-currency movement
+// would otherwise reach BNK-06 as a same-currency payment from an account
+// that does not hold that currency. Exact comparison: the account's code is
+// the one the bank holds it in.
+func (h *Handler) transferCurrencyMatchesAccounts(w http.ResponseWriter, currencyCode string, src, tgt *domain.BankAccount) bool {
+	if currencyCode != src.CurrencyCode || currencyCode != tgt.CurrencyCode {
+		h.writeTransferErr(w, fmt.Errorf("%w (transfer %q, source account %q, target account %q)",
+			domain.ErrCrossCurrencyTransfer, currencyCode, src.CurrencyCode, tgt.CurrencyCode))
+		return false
+	}
+	return true
 }
 
 // transferAccounts loads a transfer's source and target bank accounts.
@@ -202,6 +326,10 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "missing_field", "correlation_id")
 		return
 	}
+	valueDate, purpose, ok := validTransferSubject(w, req)
+	if !ok {
+		return
+	}
 
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
@@ -216,6 +344,14 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	isCrossEntity := tgtAcct.LegalEntityID != srcAcct.LegalEntityID
+	transferType, ok := requestedTransferType(w, req.TransferType, isCrossEntity)
+	if !ok {
+		return
+	}
+	chargeBearer, ok := requestedChargeBearer(w, req.ChargeBearer)
+	if !ok {
+		return
+	}
 
 	// BNK-01's own negative path ("unverified account used for payment")
 	// — a treasury transfer is exactly the protected outbound use
@@ -223,48 +359,20 @@ func (h *Handler) CreateTreasuryTransfer(w http.ResponseWriter, r *http.Request)
 	if !h.accountUsableForTransfer(w, r, srcAcct, "source") || !h.accountUsableForTransfer(w, r, tgtAcct, "target") {
 		return
 	}
-
-	// Fail CLOSED on liquidity threshold errors, same as the old
-	// InitiateTransfer — every other cross-service check in this
-	// codebase fails closed on store error.
-	bal, balErr := h.store.GetLatestCashBalance(r.Context(), req.SourceBankAccountID)
-	if balErr != nil {
-		h.log.Error("failed to read cash balance for threshold check — failing closed", zap.Error(balErr))
-		writeError(w, http.StatusServiceUnavailable, "balance_check_failed", "cannot verify balance before transfer")
+	if !h.transferCurrencyMatchesAccounts(w, req.CurrencyCode, srcAcct, tgtAcct) {
 		return
 	}
-	if bal != nil {
-		threshold, threshErr := h.store.GetLiquidityThreshold(r.Context(), srcAcct.LegalEntityID, req.CurrencyCode)
-		if threshErr != nil {
-			h.log.Error("failed to read liquidity threshold — failing closed", zap.Error(threshErr))
-			writeError(w, http.StatusServiceUnavailable, "threshold_check_failed", "cannot verify liquidity threshold before transfer")
-			return
-		}
-		if threshold != nil {
-			remaining, calcErr := domain.NetDecimals(bal.AvailableBalance, req.Amount)
-			if calcErr != nil {
-				h.log.Error("threshold check: exact decimal arithmetic failed", zap.Error(calcErr))
-				writeError(w, http.StatusInternalServerError, "invalid_amount", calcErr.Error())
-				return
-			}
-			cmp, cmpErr := remaining.Cmp(threshold.MinimumRequiredBalance)
-			if cmpErr != nil {
-				h.log.Error("threshold check: exact decimal comparison failed", zap.Error(cmpErr))
-				writeError(w, http.StatusInternalServerError, "invalid_amount", cmpErr.Error())
-				return
-			}
-			if cmp < 0 {
-				h.log.Warn("transfer blocked: threshold breach on source account", zap.String("account_id", req.SourceBankAccountID))
-				writeError(w, http.StatusPreconditionFailed, "minimum_balance_breach", string(domain.ErrMinimumBalanceBreach))
-				return
-			}
-		}
-	}
 
+	// TR-02: liquidity — the latest balance on file against this transfer,
+	// the account's other transfers in flight and the entity's minimum — is
+	// decided by the store, in the transaction that creates the transfer
+	// (see store.checkTransferLiquidity). A draft is not checked until it
+	// is submitted.
 	transfer, created, err := h.store.CreateTreasuryTransfer(r.Context(), domain.CreateTreasuryTransferParams{
 		TenantID: srcAcct.TenantID, SourceBankAccountID: req.SourceBankAccountID, TargetBankAccountID: req.TargetBankAccountID,
 		Amount: req.Amount, CurrencyCode: req.CurrencyCode, IsCrossEntity: isCrossEntity,
 		CorrelationID: correlationID, MakerPrincipalID: principalID, SaveAsDraft: req.SaveAsDraft,
+		ValueDate: valueDate, Purpose: purpose, TransferType: transferType, ChargeBearer: chargeBearer,
 	})
 	if err != nil {
 		h.writeTransferErr(w, err)
@@ -304,10 +412,22 @@ func (h *Handler) GetTreasuryTransfer(w http.ResponseWriter, r *http.Request) {
 // status of a transfer whose ID the caller already holds.
 func (h *Handler) GetTreasuryTransferFingerprint(w http.ResponseWriter, r *http.Request) {
 	tenantID := svcmiddleware.TenantFromContext(r.Context())
-	transferID := chi.URLParam(r, "transferID")
+	// TR-06: payment-initiation-adapter-svc asks by the attempt's
+	// authorization id, the payment key ("<transfer_id>" or
+	// "<transfer_id>:<generation>"). A generation the transfer has moved
+	// past is refused: its approval no longer stands.
+	transferID, generation, ok := domain.ParseTransferPaymentKey(chi.URLParam(r, "transferID"))
+	if !ok {
+		h.writeTransferErr(w, domain.ErrTransferNotFound)
+		return
+	}
 	transfer, err := h.store.GetTreasuryTransfer(r.Context(), tenantID, transferID)
 	if err != nil {
 		h.writeTransferErr(w, err)
+		return
+	}
+	if generation != max(1, transfer.PaymentGeneration) {
+		h.writeTransferErr(w, domain.ErrPaymentGenerationSuperseded)
 		return
 	}
 	// The protected subject goes with the fingerprint (tracker PY-01): payment-initiation-adapter-svc
@@ -321,6 +441,15 @@ func (h *Handler) GetTreasuryTransferFingerprint(w http.ResponseWriter, r *http.
 		"target_bank_account_id": transfer.TargetBankAccountID,
 		"amount":                 transfer.Amount.MoneyText(),
 		"currency_code":          transfer.CurrencyCode,
+		// TR-15: the value date (YYYY-MM-DD; empty for a transfer created
+		// before TR-15) is the date BNK-06 must execute on, and the purpose
+		// is part of what was approved.
+		"value_date": transfer.ValueDate,
+		"purpose":    transfer.Purpose,
+		// XC-16: BNK-06 accepts a payment only from the status this
+		// transfer is sent from: AUTHORIZED when cross-entity (its second
+		// control), APPROVED otherwise. Always present, never omitted.
+		"is_cross_entity": transfer.IsCrossEntity,
 	})
 }
 
@@ -490,6 +619,9 @@ func (h *Handler) GetTransferExecution(w http.ResponseWriter, r *http.Request) {
 		"intercompany_entry_id": transfer.IntercompanyEntryID,
 		"return_reason":         transfer.ReturnReason,
 		"resolution_note":       transfer.ResolutionNote,
+		"settled_at":            transfer.SettledAt,
+		"accounting_basis":      transfer.AccountingBasis,
+		"awaiting_settlement":   domain.AwaitingSettlement(transfer),
 	})
 }
 
@@ -513,10 +645,13 @@ func (h *Handler) GetTransferAvailableActions(w http.ResponseWriter, r *http.Req
 		"can_approve":             domain.CanApproveTransfer(transfer.Status),
 		"can_authorize":           domain.CanAuthorizeTransfer(transfer.Status, transfer.IsCrossEntity),
 		"can_reject":              domain.CanRejectTransfer(transfer.Status),
-		"can_execute":             domain.CanExecuteTransfer(transfer.Status),
+		"can_execute":             domain.CanExecuteTransfer(transfer.Status) && !domain.AuthorizationNotIndependent(transfer),
 		"can_cancel":              domain.CanCancelBeforeSubmission(transfer.Status),
 		"can_mark_returned":       domain.CanMarkTransferReturned(transfer.Status),
 		"can_resolve":             domain.CanResolveTransfer(transfer.Status),
+		// T8: sent to the bank, not yet settled. Execute changes nothing
+		// until BNK-07 reports the settlement.
+		"awaiting_settlement": domain.AwaitingSettlement(transfer),
 	})
 }
 
@@ -573,12 +708,54 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		h.writeTransferErr(w, domain.ErrCrossEntityTransferRequiresAuthorization)
 		return
 	}
+	// T14: an authorization by the transfer's own approver (possible before
+	// migration 000028) is not independent, so the payment does not leave.
+	if domain.AuthorizationNotIndependent(transfer) {
+		h.writeTransferErr(w, domain.ErrTransferAuthorizationNotIndependent)
+		return
+	}
 
 	if transfer.Status == domain.TransferApproved || transfer.Status == domain.TransferAuthorized {
+		// TR-15 (A26): the subject approval bound must still be the one
+		// being sent (§2 invariant 21). Amend is DRAFT-only, so a change
+		// after approval can only be a write that bypassed the service.
+		if err := h.store.VerifyTransferSubject(transfer); err != nil {
+			h.writeTransferErr(w, err)
+			return
+		}
+		// A value date that has passed is not moved forward silently: the
+		// approval was for that date. The maker cancels the transfer and
+		// raises a new one.
+		if domain.ValueDatePassed(transfer.ValueDate, time.Now()) {
+			h.writeTransferErr(w, domain.ErrValueDatePassed)
+			return
+		}
+		// ZS-FIN-CTO-003 P0 containment: not before the value date, not untyped, not without a certified calendar.
+		// Checked before anything else is asked, so a refused transfer makes no outbound call.
+		// ZS-FIN-CTO-003 Q3: released by someone other than its maker, approver and authorizer.
+		if !domain.ExecutorIndependent(transfer, principalID) {
+			h.writeTransferErr(w, domain.ErrExecutorNotIndependent)
+			return
+		}
+		if err := h.checkDispatch(r.Context(), transfer, time.Now()); err != nil {
+			h.writeTransferErr(w, err)
+			return
+		}
+		if !h.transferCurrencyMatchesAccounts(w, transfer.CurrencyCode, srcAcct, tgtAcct) {
+			return
+		}
 		// An account suspended, closed or left unverified after approval
 		// blocks the payment from leaving. After submission it does not:
 		// the money has moved, and the ledger steps must still record it.
 		if !h.accountUsableForTransfer(w, r, srcAcct, "source") || !h.accountUsableForTransfer(w, r, tgtAcct, "target") {
+			return
+		}
+		// TR-02: liquidity is decided again before the payment leaves. The
+		// balance on file and the account's other transfers may have
+		// changed since this one was approved; after submission they no
+		// longer matter, the money has moved.
+		if err := h.store.CheckTransferLiquidity(r.Context(), tenantID, transfer.TransferID); err != nil {
+			h.writeTransferErr(w, err)
 			return
 		}
 		// Wave 11b: computed from the transfer's live APPROVED/AUTHORIZED
@@ -587,13 +764,29 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		// will independently re-derive when payment-initiation-adapter-svc
 		// verifies it.
 		fingerprint := domain.TransferFingerprint(transfer)
+		// TR-07: the amount must still fit its currency's minor units when
+		// the payment leaves. Create and amend check it, but a transfer
+		// created before that check (318e8f6e), or a currency whose minor
+		// units changed since, would otherwise reach BNK-06, which refuses
+		// it. Fails closed like create.
+		if !h.currencyPrecisionHolds(w, r, transfer) {
+			return
+		}
+		// TR-06: a resubmission's payment is not sent while BNK-07 has
+		// not resolved the previous one (ZS-SVC-E-001 §2 invariant 16).
+		// Only BNK-07's report clears it, so reading it here is enough.
+		if transfer.PriorPaymentOpen {
+			h.writeTransferErr(w, domain.ErrPriorPaymentUnresolved)
+			return
+		}
 		attemptID, err := h.transferClients.SubmitTreasuryPayment(r.Context(), tenantID, principalID, correlationID,
-			srcAcct.LegalEntityID, transfer.TransferID, transfer.SourceBankAccountID, transfer.TargetBankAccountID, fingerprint, transfer.Amount, transfer.CurrencyCode)
+			srcAcct.LegalEntityID, domain.TransferPaymentKey(transfer.TransferID, transfer.PaymentGeneration), transfer.SourceBankAccountID, transfer.TargetBankAccountID, fingerprint, transfer.Amount, transfer.CurrencyCode,
+			transferExecutionDate(transfer, time.Now()))
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
 		}
-		transfer, err = h.store.MarkTransferSubmitted(r.Context(), tenantID, transferID, attemptID)
+		transfer, err = h.store.MarkTransferSubmitted(r.Context(), tenantID, transferID, attemptID, principalID)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
@@ -602,7 +795,12 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 
 	if transfer.Status == domain.TransferSubmitted {
 		if !transfer.IsCrossEntity {
-			transfer, err = h.store.MarkTransferCompleted(r.Context(), tenantID, transferID)
+			// TR-05: submitted is not settled. The transfer completes only
+			// once payment-status-svc (BNK-07) reports the payment settled
+			// (events.PaymentStatusConsumer); until then it stays
+			// SUBMITTED. If the settlement was already reported, it
+			// completes here.
+			transfer, err = h.store.CompleteSettledTransfer(r.Context(), tenantID, transferID)
 			if err != nil {
 				h.writeTransferErr(w, err)
 				return
@@ -610,19 +808,22 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			writeJSON(w, http.StatusOK, transfer)
 			return
 		}
+		// T8 containment (ZS-FIN-CTO-002): BNK-06's SUBMITTED is instruction
+		// evidence, not execution. No journal and no intercompany pairing is
+		// recorded until BNK-07 reports the payment settled; until then the
+		// transfer is returned as it is, like a same-entity transfer awaiting
+		// settlement. A later Execute posts it.
+		if domain.AwaitingSettlement(transfer) {
+			writeJSON(w, http.StatusOK, transfer)
+			return
+		}
 		// Cross-entity: post the journal before pairing intercompany.
-		// fiscal_period is the calendar month — treasury-svc has no
-		// fiscal-calendar dependency of its own to resolve a real
-		// accounting period, an honest simplification documented here
-		// rather than fabricating a fiscal-calendar integration.
-		fiscalPeriod := time.Now().UTC().Format("2006-01")
-		journalID, err := h.transferClients.PostTreasuryTransferJournal(r.Context(), tenantID, principalID, correlationID,
-			srcAcct.LegalEntityID, fiscalPeriod, transfer.TransferID, transfer.Amount)
+		journalID, err := h.postTransferJournal(r, tenantID, principalID, correlationID, srcAcct.LegalEntityID, transfer)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
 		}
-		transfer, err = h.store.MarkTransferLedgerPosted(r.Context(), tenantID, transferID, journalID)
+		transfer, err = h.store.MarkTransferLedgerPosted(r.Context(), tenantID, transferID, journalID, principalID)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
@@ -630,13 +831,19 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 	}
 
 	if transfer.Status == domain.TransferLedgerPosted {
+		// A journal posted at submission, before T8 containment, is not
+		// paired until the payment settles either.
+		if domain.AwaitingSettlement(transfer) {
+			writeJSON(w, http.StatusOK, transfer)
+			return
+		}
 		entryID, err := h.transferClients.PairTreasuryTransferIntercompany(r.Context(), tenantID, principalID, correlationID,
 			srcAcct.LegalEntityID, tgtAcct.LegalEntityID, transfer.SourceJournalID, transfer.Amount, transfer.CurrencyCode)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
 		}
-		transfer, err = h.store.MarkTransferIntercompanyPaired(r.Context(), tenantID, transferID, entryID)
+		transfer, err = h.store.MarkTransferIntercompanyPaired(r.Context(), tenantID, transferID, entryID, principalID)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
@@ -644,7 +851,8 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 	}
 
 	if transfer.Status == domain.TransferIntercompanyPaired {
-		transfer, err = h.store.MarkTransferCompleted(r.Context(), tenantID, transferID)
+		// TR-05: as above — COMPLETED only with BNK-07's settlement.
+		transfer, err = h.store.CompleteSettledTransfer(r.Context(), tenantID, transferID)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return
@@ -680,6 +888,10 @@ func (h *Handler) AmendTreasuryTransfer(w http.ResponseWriter, r *http.Request) 
 	if !h.validateCurrencyPrecision(w, r, amendAmountRat, req.CurrencyCode) {
 		return
 	}
+	valueDate, purpose, ok := validTransferSubject(w, req)
+	if !ok {
+		return
+	}
 	principalID, ok := h.requirePrincipal(w, r)
 	if !ok {
 		return
@@ -697,11 +909,23 @@ func (h *Handler) AmendTreasuryTransfer(w http.ResponseWriter, r *http.Request) 
 	if !h.accountUsableForTransfer(w, r, srcAcct, "source") || !h.accountUsableForTransfer(w, r, tgtAcct, "target") {
 		return
 	}
+	if !h.transferCurrencyMatchesAccounts(w, req.CurrencyCode, srcAcct, tgtAcct) {
+		return
+	}
+	amendType, ok := requestedTransferType(w, req.TransferType, srcAcct.LegalEntityID != tgtAcct.LegalEntityID)
+	if !ok {
+		return
+	}
+	amendBearer, ok := requestedChargeBearer(w, req.ChargeBearer)
+	if !ok {
+		return
+	}
 	updated, err := h.store.AmendTreasuryTransfer(r.Context(), domain.AmendTreasuryTransferParams{
 		TenantID: tenantID, TransferID: transferID, SourceBankAccountID: req.SourceBankAccountID,
 		TargetBankAccountID: req.TargetBankAccountID, Amount: req.Amount, CurrencyCode: req.CurrencyCode,
 		IsCrossEntity:    srcAcct.LegalEntityID != tgtAcct.LegalEntityID,
 		ActorPrincipalID: principalID,
+		ValueDate:        valueDate, Purpose: purpose, TransferType: amendType, ChargeBearer: amendBearer,
 	})
 	if err != nil {
 		h.writeTransferErr(w, err)
@@ -828,4 +1052,15 @@ func (h *Handler) ResolveTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// transferExecutionDate (TR-15, A26) is the date BNK-06 is asked to
+// execute the payment on: the approved value date, or today (UTC) for a
+// transfer created before TR-15, which never had one and executed on
+// submission. ExecuteTreasuryTransfer has already refused a passed date.
+func transferExecutionDate(t *domain.TreasuryTransfer, now time.Time) time.Time {
+	if d, err := time.Parse(time.DateOnly, t.ValueDate); err == nil {
+		return d
+	}
+	return now.UTC()
 }

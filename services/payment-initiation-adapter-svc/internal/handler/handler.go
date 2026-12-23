@@ -66,6 +66,9 @@ type Handler struct {
 	// PrepareAttempt's decimal-places check — see CurrencyClient. Nil means
 	// that check fails closed rather than silently skips.
 	currency CurrencyClient
+	// stubAllowed (ZS-FIN-CTO-003 P0 containment) lets the legacy stub adapter send, for development and tests only
+	// (PAYMENT_STUB_PROVIDER_ALLOWED). Off, an attempt with no live provider is refused before anything changes.
+	stubAllowed bool
 }
 
 // WithPayroll enables the PAYROLL_RUN_SVC authorization source.
@@ -106,7 +109,10 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/{attemptID}/submit", h.SubmitAttempt)
 		r.Post("/{attemptID}/retry", h.RetrySameAttempt)
 		r.Post("/{attemptID}/cancel", h.CancelBeforeSubmission)
-		r.Post("/{attemptID}/resolve-ambiguous", h.ResolveAmbiguousSubmission)
+		r.Post("/{attemptID}/resolve-ambiguous", h.ProposeResolution)
+		r.Get("/{attemptID}/resolution-proposals", h.ListResolutionProposals)
+		r.Post("/{attemptID}/resolution-proposals/{proposalID}/confirm", h.ConfirmResolution)
+		r.Post("/{attemptID}/resolution-proposals/{proposalID}/decline", h.DeclineResolution)
 		r.Post("/{attemptID}/quarantine", h.QuarantineAttempt)
 	})
 }
@@ -434,6 +440,13 @@ func (h *Handler) SubmitAttempt(w http.ResponseWriter, r *http.Request) {
 	if h.sendViaEngine(w, r, a, principalID) {
 		return
 	}
+	// ZS-FIN-CTO-003 P0 containment: without a live provider the stub would record a payment as SUBMITTED that no bank
+	// ever received. Refused unless the stub is allowed (development and tests only); nothing changes.
+	if !h.stubAllowed {
+		writeErrorCode(w, http.StatusServiceUnavailable, "no_payment_provider",
+			"no certified payment provider is configured for this attempt; nothing was sent")
+		return
+	}
 
 	updated, err := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
 	if errors.Is(err, domain.ErrInvalidTransition) {
@@ -513,18 +526,10 @@ func (h *Handler) RetrySameAttempt(w http.ResponseWriter, r *http.Request) {
 	if h.sendViaEngine(w, r, a, principalID) {
 		return
 	}
-
-	updated, err := h.submitToProvider(r.Context(), a, principalID, r.Header.Get("X-Correlation-ID"))
-	if errors.Is(err, domain.ErrInvalidTransition) {
-		// Tracker PY-02: another caller put this attempt in flight (or finished it) between our read and our claim. Nothing was sent.
-		writeError(w, http.StatusConflict, "a submission of this attempt is already in flight or has finished")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "the attempt could not be put in flight; nothing was sent")
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
+	// ZS-FIN-CTO-003 P0 containment: the legacy path cannot ask the provider what it already has, so an unknown outcome
+	// is never resent from it; it is resolved by two people from provider evidence (resolve-ambiguous, PY-03).
+	writeErrorCode(w, http.StatusConflict, "unknown_outcome_requires_resolution",
+		"no live provider can be asked about this attempt; resolve it with provider evidence (resolve-ambiguous), never by resending")
 }
 
 func (h *Handler) CancelBeforeSubmission(w http.ResponseWriter, r *http.Request) {
@@ -552,47 +557,6 @@ func (h *Handler) CancelBeforeSubmission(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		h.log.Error("CancelBeforeSubmission: store unavailable", zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "store unavailable")
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
-}
-
-func (h *Handler) ResolveAmbiguousSubmission(w http.ResponseWriter, r *http.Request) {
-	attemptID := chi.URLParam(r, "attemptID")
-	var req domain.ResolveAmbiguousRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if req.ResolvedStatus != domain.StatusSubmitted && req.ResolvedStatus != domain.StatusRejectedBeforeSubmission {
-		writeError(w, http.StatusBadRequest, domain.ErrInvalidResolution.Error())
-		return
-	}
-
-	principalID, ok := h.requirePrincipal(w, r)
-	if !ok {
-		return
-	}
-	a, ok := h.fetchAttemptForAuth(w, r, attemptID)
-	if !ok {
-		return
-	}
-	if !domain.CanResolveAmbiguous(a.Status) {
-		writeError(w, http.StatusConflict, "attempt is not PENDING_UNKNOWN")
-		return
-	}
-	if !h.authorize(w, r, principalID, a.LegalEntityID, PaymentAttemptResolve) {
-		return
-	}
-
-	updated, err := h.store.ResolveAmbiguous(r.Context(), attemptID, req, principalID)
-	if err != nil {
-		if errors.Is(err, domain.ErrInvalidTransition) {
-			writeError(w, http.StatusConflict, "attempt is not PENDING_UNKNOWN")
-			return
-		}
-		h.log.Error("ResolveAmbiguousSubmission: store unavailable", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store unavailable")
 		return
 	}

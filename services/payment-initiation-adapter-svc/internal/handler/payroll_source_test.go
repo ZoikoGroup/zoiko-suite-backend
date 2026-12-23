@@ -33,7 +33,7 @@ func (p *stubPayroll) AuthorizedInstructionSubject(_ context.Context, _, _, _ st
 }
 
 func newPayrollRouter(payroll clients.PayrollClient) chi.Router {
-	h := handler.New(newStubStore(), &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, &stubAuthorization{}, zap.NewNop()).WithCurrency(&stubCurrency{})
+	h := handler.New(newStubStore(), &stubAuthz{}, provideradapter.NewStubProviderAdapter(), &stubTreasury{}, &stubAuthorization{}, zap.NewNop()).WithStubProviderAllowed(true).WithCurrency(&stubCurrency{})
 	if payroll != nil {
 		h.WithPayroll(payroll)
 	}

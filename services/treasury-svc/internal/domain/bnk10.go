@@ -66,6 +66,13 @@ type FXExposureResponse struct {
 	TotalExposureAmount   Decimal            `json:"total_exposure_currency_amount"`
 	TotalFunctionalAmount Decimal            `json:"total_functional_currency_amount"`
 	AsOfTimestamp         time.Time          `json:"as_of_timestamp"`
+
+	// TR-17: the bank balances counted, whether a balance is missing or
+	// stale, and the source population's hash and item count.
+	BankBalances          []FXBankBalanceRef `json:"bank_balances"`
+	SourceIsStale         bool               `json:"source_is_stale"`
+	SourcePopulationHash  string             `json:"source_population_hash"`
+	SourcePopulationCount int                `json:"source_population_count"`
 }
 
 // FXRateStalenessThreshold: a rate not refreshed within this window is
@@ -163,6 +170,12 @@ type FXExposureSnapshot struct {
 	CalculatedByPrincipalID string    `json:"calculated_by_principal_id"`
 	CorrelationID           string    `json:"correlation_id,omitempty"`
 	CreatedAt               time.Time `json:"created_at"`
+
+	// TR-17: the source population this snapshot was calculated from.
+	// Empty on a snapshot calculated before TR-17.
+	SourcePopulationHash  string             `json:"source_population_hash,omitempty"`
+	SourcePopulationCount int                `json:"source_population_count"`
+	BankBalances          []FXBankBalanceRef `json:"bank_balances,omitempty"`
 }
 
 // FXExposureCalculation is buildExposure's result, handed to the store to
@@ -176,6 +189,10 @@ type FXExposureCalculation struct {
 	GrossExposureAmount Decimal
 	NetExposureAmount   Decimal
 	AsOfTimestamp       time.Time
+
+	SourcePopulationHash  string // TR-17
+	SourcePopulationCount int
+	BankBalances          []FXBankBalanceRef
 }
 
 type CalculateFXExposureParams struct {

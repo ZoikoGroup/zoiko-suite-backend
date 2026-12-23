@@ -1,6 +1,19 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.treasury-transfer.settled (treasury-svc, schema 1.0.0). OBSERVED contract inferred from 3 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it.",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.treasury-transfer.settled (treasury-svc, schema 1.0.0). OBSERVED contract inferred from 3 emitted payload(s): a field is required only if present in every sample (and only when there were at least 2 samples), and a type is stated only where all samples agreed. Review before relying on it. TR-05: emitted only on BNK-07 settlement, with its evidence.",
   "properties": {
+    "settled_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "TR-05: when payment-status-svc (BNK-07) reported the payment settled"
+    },
+    "settlement_finality_source": {
+      "type": "string",
+      "description": "TR-05: BNK-07 finality source (PROVIDER_CALLBACK, STATEMENT, MANUAL_CONFIRMATION, ...)"
+    },
+    "settlement_payment_id": {
+      "type": "string",
+      "description": "TR-05: the BNK-07 payment id"
+    },
     "status": {
       "type": "string"
     },
@@ -12,6 +25,9 @@
     }
   },
   "required": [
+    "settled_at",
+    "settlement_finality_source",
+    "settlement_payment_id",
     "status",
     "tenant_id",
     "transfer_id"
