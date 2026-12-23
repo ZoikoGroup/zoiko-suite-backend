@@ -72,11 +72,23 @@
     "transfer-return": {
       "address": "zoikosuite.treasury.transfer-return.v1",
       "messages": {
+        "breakdown-recorded": {
+          "$ref": "#/components/messages/transfer-return.breakdown-recorded"
+        },
+        "breakdown-verified": {
+          "$ref": "#/components/messages/transfer-return.breakdown-verified"
+        },
+        "correction-blocked": {
+          "$ref": "#/components/messages/transfer-return.correction-blocked"
+        },
         "disputed": {
           "$ref": "#/components/messages/transfer-return.disputed"
         },
         "evidence-recorded": {
           "$ref": "#/components/messages/transfer-return.evidence-recorded"
+        },
+        "reconciled": {
+          "$ref": "#/components/messages/transfer-return.reconciled"
         },
         "reported": {
           "$ref": "#/components/messages/transfer-return.reported"
@@ -316,6 +328,42 @@
         "x-zoiko-event-type": "com.zoikosuite.treasury.fx-exposure.published",
         "x-zoiko-origin": "extension"
       },
+      "transfer-return.breakdown-recorded": {
+        "contentType": "application/json",
+        "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.treasury.transfer-return.breakdown-recorded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Transfer Return: breakdown-recorded.",
+        "title": "transfer-return breakdown-recorded",
+        "x-zoiko-event-type": "com.zoikosuite.treasury.transfer-return.breakdown-recorded",
+        "x-zoiko-origin": "extension"
+      },
+      "transfer-return.breakdown-verified": {
+        "contentType": "application/json",
+        "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.treasury.transfer-return.breakdown-verified",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Transfer Return: breakdown-verified.",
+        "title": "transfer-return breakdown-verified",
+        "x-zoiko-event-type": "com.zoikosuite.treasury.transfer-return.breakdown-verified",
+        "x-zoiko-origin": "extension"
+      },
+      "transfer-return.correction-blocked": {
+        "contentType": "application/json",
+        "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.treasury.transfer-return.correction-blocked",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Transfer Return: correction-blocked.",
+        "title": "transfer-return correction-blocked",
+        "x-zoiko-event-type": "com.zoikosuite.treasury.transfer-return.correction-blocked",
+        "x-zoiko-origin": "extension"
+      },
       "transfer-return.disputed": {
         "contentType": "application/json",
         "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -338,6 +386,18 @@
         "summary": "Transfer Return: evidence-recorded.",
         "title": "transfer-return evidence-recorded",
         "x-zoiko-event-type": "com.zoikosuite.treasury.transfer-return.evidence-recorded",
+        "x-zoiko-origin": "extension"
+      },
+      "transfer-return.reconciled": {
+        "contentType": "application/json",
+        "description": "Producer: Treasury Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Treasury (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.treasury.transfer-return.reconciled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Transfer Return: reconciled.",
+        "title": "transfer-return reconciled",
+        "x-zoiko-event-type": "com.zoikosuite.treasury.transfer-return.reconciled",
         "x-zoiko-origin": "extension"
       },
       "transfer-return.reported": {
@@ -701,10 +761,22 @@
       "description": "Producer(s): Treasury Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
       "messages": [
         {
+          "$ref": "#/channels/transfer-return/messages/breakdown-recorded"
+        },
+        {
+          "$ref": "#/channels/transfer-return/messages/breakdown-verified"
+        },
+        {
+          "$ref": "#/channels/transfer-return/messages/correction-blocked"
+        },
+        {
           "$ref": "#/channels/transfer-return/messages/disputed"
         },
         {
           "$ref": "#/channels/transfer-return/messages/evidence-recorded"
+        },
+        {
+          "$ref": "#/channels/transfer-return/messages/reconciled"
         },
         {
           "$ref": "#/channels/transfer-return/messages/reported"

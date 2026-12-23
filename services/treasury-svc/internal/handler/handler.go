@@ -221,6 +221,10 @@ type Handler struct {
 	// cross-entity journals.
 	dispatch       DispatchPolicy
 	bankValueDates BankValueDates
+
+	// returnCorrections and returnCorrectionClients (TR-05d3, tr05d3_return_correction.go): nil answers 503.
+	returnCorrections       ReturnCorrectionStore
+	returnCorrectionClients ReturnCorrectionClients
 }
 
 func New(store Store, authz AuthZClient, clients Clients, transferClients TransferClients, banking BankingConnector, log *zap.Logger, currency CurrencyClient) *Handler {
@@ -296,6 +300,11 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/transfers/{transferID}/returns/{returnID}/evidence", h.RecordTransferReturnEvidence)
 		r.Post("/transfers/{transferID}/returns/{returnID}/verify", h.VerifyTransferReturn)
 		r.Post("/transfers/{transferID}/returns/{returnID}/dispute", h.DisputeTransferReturn)
+		// TR-05d3: a return's fee breakdown, its accounting correction, and the recovery queue.
+		r.Post("/transfers/{transferID}/returns/{returnID}/breakdown", h.RecordTransferReturnBreakdown)
+		r.Post("/transfers/{transferID}/returns/{returnID}/breakdown/verify", h.VerifyTransferReturnBreakdown)
+		r.Post("/transfers/{transferID}/returns/{returnID}/correct", h.CorrectTransferReturn)
+		r.Get("/return-corrections", h.ListReturnCorrections)
 		// Wave 11b — the live fingerprint payment-initiation-adapter-svc
 		// re-fetches to verify a BNK-09-originated PrepareAttempt, same
 		// idiom as payment-authorization-svc's own GET /authorizations/{id}.

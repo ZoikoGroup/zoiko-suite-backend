@@ -81,6 +81,26 @@ type TransferReturn struct {
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+
+	// The fee breakdown and the accounting correction (TR-05d3, migration 000035). ReturnedAmount is the gross amount.
+	NetCreditedAmount        Decimal    `json:"net_credited_amount,omitempty"`
+	FeeWithheldAmount        Decimal    `json:"fee_withheld_amount,omitempty"`
+	FeeBearer                string     `json:"fee_bearer,omitempty"`
+	BreakdownEvidenceRef     string     `json:"breakdown_evidence_ref,omitempty"`
+	BreakdownVersion         int        `json:"breakdown_version"`
+	BreakdownRecordedBy      string     `json:"breakdown_recorded_by,omitempty"`
+	BreakdownRecordedAt      *time.Time `json:"breakdown_recorded_at,omitempty"`
+	BreakdownVerifiedBy      *string    `json:"breakdown_verified_by,omitempty"`
+	BreakdownVerifiedAt      *time.Time `json:"breakdown_verified_at,omitempty"`
+	CorrectionJournalID      string     `json:"correction_journal_id,omitempty"`
+	IntercompanyCorrectionID string     `json:"intercompany_correction_id,omitempty"`
+	CorrectionPendingReason  string     `json:"correction_pending_reason,omitempty"`
+	CorrectionPendingDetail  string     `json:"correction_pending_detail,omitempty"`
+	CorrectionAttempts       int        `json:"correction_attempts"`
+	CorrectionAttemptedBy    string     `json:"correction_attempted_by,omitempty"`
+	CorrectionAttemptedAt    *time.Time `json:"correction_attempted_at,omitempty"`
+	ReconciledBy             *string    `json:"reconciled_by,omitempty"`
+	ReconciledAt             *time.Time `json:"reconciled_at,omitempty"`
 }
 
 // TransferReturns is a transfer's original completion kept apart from its net economic position (T10).
@@ -134,6 +154,9 @@ type RecordReturnEvidenceParams struct {
 	EvidenceRef      string // the bank statement line, advice or message the amount comes from
 	Reason           string
 	ActorPrincipalID string
+
+	// Breakdown (TR-05d3), optional: when given, recorded with the evidence and verified with it. Unknown is not 0.
+	Breakdown *ReturnBreakdown
 }
 
 // VerifyReturnParams verifies one recording of the evidence (EvidenceVersion), by someone other than who recorded it.

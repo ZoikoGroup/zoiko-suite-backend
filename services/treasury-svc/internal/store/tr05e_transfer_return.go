@@ -22,21 +22,37 @@ const transferReturnColumns = `
 	returned_amount::text, COALESCE(currency_code, ''), COALESCE(to_char(value_date, 'YYYY-MM-DD'), ''),
 	COALESCE(evidence_ref, ''), COALESCE(reason, ''), evidence_version, COALESCE(evidence_recorded_by, ''), evidence_recorded_at,
 	verified_by, verified_at, residual::text, COALESCE(dispute_reason, ''), disputed_by, disputed_at,
-	created_at, updated_at`
+	created_at, updated_at,
+	net_credited_amount::text, fee_withheld_amount::text, COALESCE(fee_bearer, ''), COALESCE(breakdown_evidence_ref, ''),
+	breakdown_version, COALESCE(breakdown_recorded_by, ''), breakdown_recorded_at, breakdown_verified_by, breakdown_verified_at,
+	COALESCE(correction_journal_id, ''), COALESCE(intercompany_correction_id, ''), COALESCE(correction_pending_reason, ''),
+	COALESCE(correction_pending_detail, ''), correction_attempts, COALESCE(correction_attempted_by, ''), correction_attempted_at,
+	reconciled_by, reconciled_at`
 
 func scanTransferReturn(row pgx.Row, r *domain.TransferReturn) error {
 	// The amount and residual are NULL until evidence is recorded and verified; Decimal refuses an empty value.
-	var amount, residual *string
+	var amount, residual, net, fee *string
 	if err := row.Scan(&r.ReturnID, &r.TenantID, &r.LegalEntityID, &r.TransferID, &r.PaymentID, &r.PaymentGeneration, &r.Status,
 		&r.ReportedPaymentStatus, &r.FinalitySource, &r.SourceEventID, &r.SourcePayloadHash, &r.ReportedAt,
 		&amount, &r.CurrencyCode, &r.ValueDate,
 		&r.EvidenceRef, &r.Reason, &r.EvidenceVersion, &r.EvidenceRecordedBy, &r.EvidenceRecordedAt,
 		&r.VerifiedBy, &r.VerifiedAt, &residual, &r.DisputeReason, &r.DisputedBy, &r.DisputedAt,
-		&r.CreatedAt, &r.UpdatedAt); err != nil {
+		&r.CreatedAt, &r.UpdatedAt,
+		&net, &fee, &r.FeeBearer, &r.BreakdownEvidenceRef,
+		&r.BreakdownVersion, &r.BreakdownRecordedBy, &r.BreakdownRecordedAt, &r.BreakdownVerifiedBy, &r.BreakdownVerifiedAt,
+		&r.CorrectionJournalID, &r.IntercompanyCorrectionID, &r.CorrectionPendingReason,
+		&r.CorrectionPendingDetail, &r.CorrectionAttempts, &r.CorrectionAttemptedBy, &r.CorrectionAttemptedAt,
+		&r.ReconciledBy, &r.ReconciledAt); err != nil {
 		return err
 	}
 	var err error
 	if r.ReturnedAmount, err = nullableDecimal(amount); err != nil {
+		return err
+	}
+	if r.NetCreditedAmount, err = nullableDecimal(net); err != nil {
+		return err
+	}
+	if r.FeeWithheldAmount, err = nullableDecimal(fee); err != nil {
 		return err
 	}
 	r.Residual, err = nullableDecimal(residual)
@@ -136,22 +152,41 @@ func (s *PgStore) RecordReturnEvidence(ctx context.Context, p domain.RecordRetur
 		if p, err = domain.ValidateReturnEvidence(p, t, time.Now()); err != nil {
 			return err
 		}
+		// TR-05d3: a breakdown given with the evidence is recorded (and later verified) with it; none clears any earlier
+		// one, since it described evidence now replaced. Its version rises whenever it is recorded or cleared.
+		var net, fee any
+		bearer := ""
+		if p.Breakdown != nil {
+			b := *p.Breakdown
+			b.EvidenceRef = p.EvidenceRef
+			if b, err = domain.ValidateReturnBreakdown(b, p.ReturnedAmount); err != nil {
+				return err
+			}
+			net, fee, bearer = string(b.NetCreditedAmount), string(b.FeeWithheldAmount), b.FeeBearer
+		}
 		if err := scanTransferReturn(tx.QueryRow(ctx, `
 			UPDATE treasury_transfer_returns
-			   SET returned_amount = $4::numeric, currency_code = $5, value_date = $6::date, evidence_ref = $7, reason = $8,
-			       evidence_version = evidence_version + 1, evidence_recorded_by = $9, evidence_recorded_at = now()
+			   SET returned_amount = $4::numeric, currency_code = $5, value_date = $6::date, evidence_ref = $7::text, reason = $8,
+			       evidence_version = evidence_version + 1, evidence_recorded_by = $9::text, evidence_recorded_at = now(),
+			       net_credited_amount = $10::numeric, fee_withheld_amount = $11::numeric, fee_bearer = NULLIF($12::text, ''),
+			       breakdown_evidence_ref = CASE WHEN $10::numeric IS NULL THEN NULL ELSE $7::text END,
+			       breakdown_recorded_by = CASE WHEN $10::numeric IS NULL THEN NULL ELSE $9::text END,
+			       breakdown_recorded_at = CASE WHEN $10::numeric IS NULL THEN NULL ELSE now() END,
+			       breakdown_version = breakdown_version + CASE WHEN $10::numeric IS NULL AND net_credited_amount IS NULL THEN 0 ELSE 1 END
 			 WHERE return_id::text = $1 AND tenant_id = $2 AND status = 'REPORTED' AND evidence_version = $3
 			RETURNING `+transferReturnColumns,
 			r.ReturnID, p.TenantID, r.EvidenceVersion, string(p.ReturnedAmount), p.CurrencyCode, p.ValueDate, p.EvidenceRef, p.Reason,
-			p.ActorPrincipalID), &out); err != nil {
+			p.ActorPrincipalID, net, fee, bearer), &out); err != nil {
 			return err
 		}
-		return s.enqueueTransferReturnEvent(ctx, tx, "evidence-recorded", t, &out, p.ActorPrincipalID, map[string]any{
+		data := map[string]any{
 			"return_id": out.ReturnID, "transfer_id": out.TransferID, "tenant_id": out.TenantID, "status": out.Status,
 			"returned_amount": string(out.ReturnedAmount), "currency_code": out.CurrencyCode, "value_date": out.ValueDate,
 			"evidence_ref": out.EvidenceRef, "reason": out.Reason, "evidence_version": out.EvidenceVersion,
 			"evidence_recorded_by": out.EvidenceRecordedBy,
-		})
+		}
+		addBreakdown(data, &out)
+		return s.enqueueTransferReturnEvent(ctx, tx, "evidence-recorded", t, &out, p.ActorPrincipalID, data)
 	})
 	if err != nil {
 		return nil, transferReturnStoreErr(err)
@@ -194,19 +229,24 @@ func (s *PgStore) VerifyTransferReturn(ctx context.Context, p domain.VerifyRetur
 			return fmt.Errorf("%w: transfer %s of %s, already returned %s, this return %s", domain.ErrReturnExceedsTransfer,
 				t.TransferID, t.Amount.MoneyText(), counted.MoneyText(), r.ReturnedAmount.MoneyText())
 		}
+		// TR-05d3: a breakdown recorded with the evidence is verified with it.
 		if err := scanTransferReturn(tx.QueryRow(ctx, `
-			UPDATE treasury_transfer_returns SET status = 'VERIFIED', verified_by = $4, verified_at = now(), residual = $5::numeric
+			UPDATE treasury_transfer_returns SET status = 'VERIFIED', verified_by = $4::text, verified_at = now(), residual = $5::numeric,
+			       breakdown_verified_by = CASE WHEN net_credited_amount IS NULL THEN NULL ELSE $4::text END,
+			       breakdown_verified_at = CASE WHEN net_credited_amount IS NULL THEN NULL ELSE now() END
 			 WHERE return_id::text = $1 AND tenant_id = $2 AND status = 'REPORTED' AND evidence_version = $3
 			RETURNING `+transferReturnColumns,
 			r.ReturnID, p.TenantID, p.EvidenceVersion, p.ActorPrincipalID, string(residual)), &out); err != nil {
 			return err
 		}
-		return s.enqueueTransferReturnEvent(ctx, tx, "verified", t, &out, p.ActorPrincipalID, map[string]any{
+		data := map[string]any{
 			"return_id": out.ReturnID, "transfer_id": out.TransferID, "tenant_id": out.TenantID, "status": out.Status,
 			"returned_amount": string(out.ReturnedAmount), "currency_code": out.CurrencyCode, "value_date": out.ValueDate,
 			"evidence_ref": out.EvidenceRef, "evidence_version": out.EvidenceVersion, "evidence_recorded_by": out.EvidenceRecordedBy,
 			"verified_by": *out.VerifiedBy, "residual": string(out.Residual), "transfer_amount": string(t.Amount),
-		})
+		}
+		addBreakdown(data, &out)
+		return s.enqueueTransferReturnEvent(ctx, tx, "verified", t, &out, p.ActorPrincipalID, data)
 	})
 	if err != nil {
 		return nil, transferReturnStoreErr(err)
@@ -286,7 +326,9 @@ func (s *PgStore) ListTransferReturns(ctx context.Context, tenantID, transferID 
 func transferReturnStoreErr(err error) error {
 	for _, sentinel := range []error{domain.ErrTransferNotFound, domain.ErrTransferReturnNotFound, domain.ErrInvalidReturnTransition,
 		domain.ErrReturnSelfVerification, domain.ErrReturnEvidenceChanged, domain.ErrReturnExceedsTransfer,
-		domain.ErrReturnCurrencyMismatch, domain.ErrInvalidReturnEvidence} {
+		domain.ErrReturnCurrencyMismatch, domain.ErrInvalidReturnEvidence,
+		domain.ErrInvalidReturnBreakdown, domain.ErrReturnBreakdownMismatch, domain.ErrReturnBreakdownChanged,
+		domain.ErrReturnCorrectionConflict} {
 		if errors.Is(err, sentinel) {
 			return err
 		}

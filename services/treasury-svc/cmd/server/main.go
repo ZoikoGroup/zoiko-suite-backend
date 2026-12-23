@@ -241,7 +241,10 @@ func main() {
 		// ZS-FIN-CTO-003 Q1/Q4: release checks the transfer type register; with no certified calendar yet, a transfer
 		// whose type is in order is still refused (cutoff_unverified). No bank value dates yet: cross-entity journals
 		// are held (Q18).
-		WithDispatchPolicy(handler.NewTypeRegisterDispatchPolicy(pgStore))
+		WithDispatchPolicy(handler.NewTypeRegisterDispatchPolicy(pgStore)).
+		// TR-05d3: a verified return's general-ledger and intercompany correction (interim: the caller's principal is
+		// forwarded until treasury's workload identity, TR-05d4).
+		WithReturnCorrections(pgStore, transferClients)
 	// BNK-10 exchange rates: REF-03 (FX_RATE_SOURCE_MODE=registry) or treasury's own fx_rates (off).
 	if cfg.FXRateSourceMode == "registry" {
 		registryURL, hc := cfg.TenantRegistryURL, &http.Client{Timeout: cfg.FXRateRegistryTimeout}

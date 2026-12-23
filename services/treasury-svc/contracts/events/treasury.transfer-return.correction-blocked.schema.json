@@ -1,0 +1,149 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.transfer-return.correction-blocked (treasury-svc, schema 1.0.0). Declared contract (TR-05d3, ZS-FIN-CTO-003 Q8-Q11): An attempt to correct a verified return stopped; the return is CORRECTION_PENDING with the reason. Nothing is moved into another period and nothing is compensated; running the correction again resumes it.",
+  "properties": {
+    "breakdown_evidence_ref": {
+      "type": "string",
+      "description": "The document the breakdown comes from. Present when breakdown_recorded."
+    },
+    "breakdown_recorded": {
+      "type": "boolean",
+      "description": "Whether the gross/net/fee breakdown is recorded (TR-05d3). Without it the return cannot be corrected."
+    },
+    "breakdown_version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Which recording of the breakdown this is; a verifier verifies one recording. Present when breakdown_recorded."
+    },
+    "correction_attempted_by": {
+      "type": "string",
+      "description": "Who ran this attempt (interim: the human principal forwarded to general-ledger-svc and intercompany-accounting-svc until TR-05d4)."
+    },
+    "correction_attempts": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "How many correction attempts are recorded, this one included."
+    },
+    "correction_journal_id": {
+      "type": "string",
+      "description": "The general-ledger-svc correction journal (source_event_id treasury-return:<return_id>), once posted."
+    },
+    "correction_pending_detail": {
+      "type": "string",
+      "description": "What the failing step answered (at most 1000 characters)."
+    },
+    "correction_pending_reason": {
+      "type": "string",
+      "description": "Why the return is not corrected yet. The alert: the return is queued (GET /v1/treasury/return-corrections) and blocks its close until corrected.",
+      "enum": [
+        "BREAKDOWN_MISSING",
+        "FEE_BEARER_NOT_SUPPORTED",
+        "FEE_WITHOUT_JOURNAL",
+        "NO_ORIGINAL_JOURNAL",
+        "ORIGINAL_UNRECOGNISED",
+        "PERIOD_CLOSED",
+        "PERIOD_UNAVAILABLE",
+        "MAPPING_MISSING",
+        "GL_REFUSED",
+        "GL_UNAVAILABLE",
+        "IC_REFUSED",
+        "IC_UNAVAILABLE"
+      ]
+    },
+    "currency_code": {
+      "type": "string",
+      "description": "The transfer's currency (ISO 4217)."
+    },
+    "fee_bearer": {
+      "type": "string",
+      "description": "Who bears the withheld fee: the entity that paid the transfer or the one that received it. Present only when the fee is above 0.",
+      "enum": [
+        "PAYER",
+        "RECEIVER"
+      ]
+    },
+    "fee_withheld_amount": {
+      "type": "string",
+      "description": "The fee the bank withheld, stated (0 when none, never assumed). An exact decimal string. Present when breakdown_recorded."
+    },
+    "intercompany_correction_id": {
+      "type": "string",
+      "description": "The intercompany-accounting-svc correction (correction_ref treasury-return:<return_id>), once opened."
+    },
+    "intercompany_entry_id": {
+      "type": "string",
+      "description": "The transfer's intercompany pair. Present with intercompany_correction_id."
+    },
+    "is_cross_entity": {
+      "type": "boolean",
+      "description": "Whether the transfer was cross-entity (a same-entity transfer posted no journal)."
+    },
+    "legal_entity_id": {
+      "type": "string",
+      "description": "The paying entity, whose books the correction posts to."
+    },
+    "net_credited_amount": {
+      "type": "string",
+      "description": "The amount the bank credited, in the transfer's currency; with fee_withheld_amount it equals returned_amount (the gross). An exact decimal string. Present when breakdown_recorded."
+    },
+    "original_journal_id": {
+      "type": "string",
+      "description": "The transfer's journal it corrects. Present with correction_journal_id."
+    },
+    "previous_status": {
+      "type": "string",
+      "description": "The return's state before this attempt.",
+      "enum": [
+        "VERIFIED",
+        "CORRECTION_PENDING"
+      ]
+    },
+    "return_id": {
+      "type": "string",
+      "description": "The return aggregate's id."
+    },
+    "returned_amount": {
+      "type": "string",
+      "description": "The gross amount returned, in the transfer's currency. An exact decimal string."
+    },
+    "status": {
+      "type": "string",
+      "description": "The return's state.",
+      "enum": [
+        "REPORTED",
+        "VERIFIED",
+        "CORRECTION_PENDING",
+        "RECONCILED",
+        "DISPUTED"
+      ]
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "transfer_id": {
+      "type": "string",
+      "description": "The COMPLETED transfer it returns."
+    },
+    "value_date": {
+      "type": "string",
+      "description": "YYYY-MM-DD: the bank's value date of the returned funds; the correction's posting date."
+    }
+  },
+  "required": [
+    "breakdown_recorded",
+    "correction_attempted_by",
+    "correction_attempts",
+    "correction_pending_detail",
+    "correction_pending_reason",
+    "currency_code",
+    "is_cross_entity",
+    "legal_entity_id",
+    "previous_status",
+    "return_id",
+    "returned_amount",
+    "status",
+    "tenant_id",
+    "transfer_id",
+    "value_date"
+  ],
+  "type": "object"
+}

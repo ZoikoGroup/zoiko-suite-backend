@@ -1,6 +1,19 @@
 {
-  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.transfer-return.verified (treasury-svc, schema 1.0.0). Declared contract (TR-05e, ZS-FIN-CTO-002 T10): A person other than its recorder verified a transfer return's evidence. The transfer's net economic position is now its amount less its verified returns; residual is what remains, never negative. The accounting correction is a separate step (TR-05d).",
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.transfer-return.verified (treasury-svc, schema 1.0.0). Declared contract (TR-05e, ZS-FIN-CTO-002 T10): A person other than its recorder verified a transfer return's evidence. The transfer's net economic position is now its amount less its verified returns; residual is what remains, never negative. The accounting correction is a separate step (TR-05d). TR-05d3: carries the fee breakdown when it was recorded with the evidence (verified with it).",
   "properties": {
+    "breakdown_evidence_ref": {
+      "type": "string",
+      "description": "The document the breakdown comes from. Present when breakdown_recorded."
+    },
+    "breakdown_recorded": {
+      "type": "boolean",
+      "description": "Whether the gross/net/fee breakdown is recorded (TR-05d3). Without it the return cannot be corrected."
+    },
+    "breakdown_version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Which recording of the breakdown this is; a verifier verifies one recording. Present when breakdown_recorded."
+    },
     "currency_code": {
       "type": "string",
       "description": "The transfer's currency (ISO 4217)."
@@ -17,6 +30,22 @@
       "type": "integer",
       "minimum": 1,
       "description": "Which recording of the evidence this is; a verifier verifies one recording."
+    },
+    "fee_bearer": {
+      "type": "string",
+      "description": "Who bears the withheld fee: the entity that paid the transfer or the one that received it. Present only when the fee is above 0.",
+      "enum": [
+        "PAYER",
+        "RECEIVER"
+      ]
+    },
+    "fee_withheld_amount": {
+      "type": "string",
+      "description": "The fee the bank withheld, stated (0 when none, never assumed). An exact decimal string. Present when breakdown_recorded."
+    },
+    "net_credited_amount": {
+      "type": "string",
+      "description": "The amount the bank credited, in the transfer's currency; with fee_withheld_amount it equals returned_amount (the gross). An exact decimal string. Present when breakdown_recorded."
     },
     "residual": {
       "type": "string",
@@ -62,6 +91,7 @@
     }
   },
   "required": [
+    "breakdown_recorded",
     "currency_code",
     "evidence_recorded_by",
     "evidence_ref",

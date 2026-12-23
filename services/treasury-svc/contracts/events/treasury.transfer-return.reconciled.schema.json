@@ -1,0 +1,130 @@
+{
+  "description": "ZS-EVENT-001 payload of com.zoikosuite.treasury.transfer-return.reconciled (treasury-svc, schema 1.0.0). Declared contract (TR-05d3, ZS-FIN-CTO-003 Q8-Q11): A verified return is corrected: for a cross-entity transfer, the linked general-ledger correction is posted in the paying entity (cash by the net, the withheld fee to TREASURY_TRANSFER_RETURN_FEE, the intercompany receivable by the gross) and recorded as the source leg of the paired intercompany correction; the receiving entity's leg is its own. A same-entity transfer with no fee had nothing to post.",
+  "properties": {
+    "breakdown_evidence_ref": {
+      "type": "string",
+      "description": "The document the breakdown comes from. Present when breakdown_recorded."
+    },
+    "breakdown_recorded": {
+      "type": "boolean",
+      "description": "Whether the gross/net/fee breakdown is recorded (TR-05d3). Without it the return cannot be corrected."
+    },
+    "breakdown_version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Which recording of the breakdown this is; a verifier verifies one recording. Present when breakdown_recorded."
+    },
+    "correction_attempted_by": {
+      "type": "string",
+      "description": "Who ran this attempt (interim: the human principal forwarded to general-ledger-svc and intercompany-accounting-svc until TR-05d4)."
+    },
+    "correction_attempts": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "How many correction attempts are recorded, this one included."
+    },
+    "correction_journal_id": {
+      "type": "string",
+      "description": "The general-ledger-svc correction journal (source_event_id treasury-return:<return_id>), once posted."
+    },
+    "currency_code": {
+      "type": "string",
+      "description": "The transfer's currency (ISO 4217)."
+    },
+    "fee_bearer": {
+      "type": "string",
+      "description": "Who bears the withheld fee: the entity that paid the transfer or the one that received it. Present only when the fee is above 0.",
+      "enum": [
+        "PAYER",
+        "RECEIVER"
+      ]
+    },
+    "fee_withheld_amount": {
+      "type": "string",
+      "description": "The fee the bank withheld, stated (0 when none, never assumed). An exact decimal string. Present when breakdown_recorded."
+    },
+    "intercompany_correction_id": {
+      "type": "string",
+      "description": "The intercompany-accounting-svc correction (correction_ref treasury-return:<return_id>), once opened."
+    },
+    "intercompany_entry_id": {
+      "type": "string",
+      "description": "The transfer's intercompany pair. Present with intercompany_correction_id."
+    },
+    "is_cross_entity": {
+      "type": "boolean",
+      "description": "Whether the transfer was cross-entity (a same-entity transfer posted no journal)."
+    },
+    "legal_entity_id": {
+      "type": "string",
+      "description": "The paying entity, whose books the correction posts to."
+    },
+    "net_credited_amount": {
+      "type": "string",
+      "description": "The amount the bank credited, in the transfer's currency; with fee_withheld_amount it equals returned_amount (the gross). An exact decimal string. Present when breakdown_recorded."
+    },
+    "original_journal_id": {
+      "type": "string",
+      "description": "The transfer's journal it corrects. Present with correction_journal_id."
+    },
+    "previous_status": {
+      "type": "string",
+      "description": "The return's state before this attempt.",
+      "enum": [
+        "VERIFIED",
+        "CORRECTION_PENDING"
+      ]
+    },
+    "reconciled_by": {
+      "type": "string",
+      "description": "Who ran the attempt that reconciled it."
+    },
+    "return_id": {
+      "type": "string",
+      "description": "The return aggregate's id."
+    },
+    "returned_amount": {
+      "type": "string",
+      "description": "The gross amount returned, in the transfer's currency. An exact decimal string."
+    },
+    "status": {
+      "type": "string",
+      "description": "The return's state.",
+      "enum": [
+        "REPORTED",
+        "VERIFIED",
+        "CORRECTION_PENDING",
+        "RECONCILED",
+        "DISPUTED"
+      ]
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "transfer_id": {
+      "type": "string",
+      "description": "The COMPLETED transfer it returns."
+    },
+    "value_date": {
+      "type": "string",
+      "description": "YYYY-MM-DD: the bank's value date of the returned funds; the correction's posting date."
+    }
+  },
+  "required": [
+    "breakdown_recorded",
+    "correction_attempted_by",
+    "correction_attempts",
+    "currency_code",
+    "is_cross_entity",
+    "legal_entity_id",
+    "previous_status",
+    "reconciled_by",
+    "return_id",
+    "returned_amount",
+    "status",
+    "tenant_id",
+    "transfer_id",
+    "value_date"
+  ],
+  "type": "object"
+}

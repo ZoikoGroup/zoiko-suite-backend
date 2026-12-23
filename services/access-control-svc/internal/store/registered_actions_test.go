@@ -268,6 +268,9 @@ var registeredActionMigrations = []struct {
 	{"000079_register_intercompany_entry_correct", "intercompany-accounting-svc", map[string]string{
 		"INTERCOMPANY_ENTRY_CORRECT": "HIGH",
 	}},
+	{"000080_register_treasury_return_correct", "treasury-svc", map[string]string{
+		"TREASURY_RETURN_CORRECT": "HIGH",
+	}},
 	{"000076_register_treasury_transfer_types", "treasury-svc", map[string]string{
 		"TREASURY_TRANSFER_TYPE_MANAGE":  "STANDARD",
 		"TREASURY_TRANSFER_TYPE_APPROVE": "HIGH",

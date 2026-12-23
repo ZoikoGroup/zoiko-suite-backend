@@ -35,6 +35,14 @@ func (h *Handler) writeTransferReturnErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "return_currency_mismatch", err.Error())
 	case errors.Is(err, domain.ErrInvalidReturnEvidence):
 		writeError(w, http.StatusBadRequest, "invalid_return_evidence", err.Error())
+	case errors.Is(err, domain.ErrInvalidReturnBreakdown):
+		writeError(w, http.StatusBadRequest, "invalid_return_breakdown", err.Error())
+	case errors.Is(err, domain.ErrReturnBreakdownMismatch):
+		writeError(w, http.StatusUnprocessableEntity, "breakdown_mismatch", err.Error())
+	case errors.Is(err, domain.ErrReturnBreakdownChanged):
+		writeError(w, http.StatusConflict, "breakdown_changed", err.Error())
+	case errors.Is(err, domain.ErrReturnCorrectionConflict):
+		writeError(w, http.StatusConflict, "correction_conflict", err.Error())
 	default:
 		h.log.Error("transfer return operation failed", zap.Error(err))
 		writeError(w, http.StatusServiceUnavailable, "store_error", err.Error())
@@ -68,6 +76,11 @@ func (h *Handler) RecordTransferReturnEvidence(w http.ResponseWriter, r *http.Re
 		ValueDate      string         `json:"value_date"`
 		EvidenceRef    string         `json:"evidence_ref"`
 		Reason         string         `json:"reason"`
+
+		// TR-05d3, optional together: the net amount credited and the fee withheld (0 stated, never assumed).
+		NetCreditedAmount domain.Decimal `json:"net_credited_amount"`
+		FeeWithheldAmount domain.Decimal `json:"fee_withheld_amount"`
+		FeeBearer         string         `json:"fee_bearer"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -90,10 +103,19 @@ func (h *Handler) RecordTransferReturnEvidence(w http.ResponseWriter, r *http.Re
 	if strings.EqualFold(strings.TrimSpace(req.CurrencyCode), transfer.CurrencyCode) && !h.validateCurrencyPrecision(w, r, amount, transfer.CurrencyCode) {
 		return
 	}
+	// TR-05d3: the breakdown is given whole or not at all; without it the return is corrected only after one is
+	// recorded and verified (POST .../breakdown).
+	var breakdown *domain.ReturnBreakdown
+	if req.NetCreditedAmount != "" || req.FeeWithheldAmount != "" || strings.TrimSpace(req.FeeBearer) != "" {
+		if !h.validBreakdownAmounts(w, r, req.NetCreditedAmount, req.FeeWithheldAmount, transfer.CurrencyCode) {
+			return
+		}
+		breakdown = &domain.ReturnBreakdown{NetCreditedAmount: req.NetCreditedAmount, FeeWithheldAmount: req.FeeWithheldAmount, FeeBearer: req.FeeBearer}
+	}
 	out, err := h.store.RecordReturnEvidence(r.Context(), domain.RecordReturnEvidenceParams{
 		TenantID: svcmiddleware.TenantFromContext(r.Context()), TransferID: transfer.TransferID, ReturnID: chi.URLParam(r, "returnID"),
 		ReturnedAmount: req.ReturnedAmount, CurrencyCode: req.CurrencyCode, ValueDate: req.ValueDate, EvidenceRef: req.EvidenceRef,
-		Reason: req.Reason, ActorPrincipalID: principalID,
+		Reason: req.Reason, ActorPrincipalID: principalID, Breakdown: breakdown,
 	})
 	if err != nil {
 		h.writeTransferReturnErr(w, err)

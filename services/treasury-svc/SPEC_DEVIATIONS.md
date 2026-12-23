@@ -2403,6 +2403,75 @@ These BNK-10 rules are met and verified in the code:
   directly); the third (the release check's empty-policy guard) is equivalent, since the policy lookup refuses an empty
   id anyway, and a fourth that blanks the expiry check is refused by the window check that follows.
 
+- **B47. A verified return is turned into its general-ledger and intercompany correction (tracker TR-05d3; CTO
+  directive ZS-FIN-CTO-003 Q8-Q11).** Q9: "Use original journal lines for reversal ... separate fee mapping
+  TREASURY_TRANSFER_RETURN_FEE per entity/book and actual fee bearer ... no assumption that credited net amount is gross
+  return. If a mapping is missing, retain evidence and CORRECTION_PENDING; alert and block affected close." Example: a
+  verified gross return of 400 with 10 withheld and borne by the payer posts Dr cash 390, Dr fee 10, Cr intercompany
+  receivable 400. Until now a VERIFIED return (B42) stopped there.
+  1. **Fee breakdown as evidence.** `returned_amount` is the gross. The evidence now also records the net amount
+     credited, the fee withheld (0 stated explicitly; unknown is not 0) and, for a fee, its bearer (`PAYER`, the paying
+     entity, or `RECEIVER`). The database holds net + fee = gross, net > 0, a bearer exactly when there is a fee.
+     Given with the evidence (`POST .../evidence` gains `net_credited_amount`, `fee_withheld_amount`, `fee_bearer`,
+     all or none), it is verified with it by the evidence's verifier. A return verified without one (before this, or
+     recorded without it) is supplemented: `POST .../returns/{id}/breakdown` (net, fee, bearer, evidence_ref) by one
+     person, `.../breakdown/verify` naming the `breakdown_version` read, by another (`TREASURY_TRANSFER_RESOLVE`). A
+     verified breakdown never changes. The gross is never re-derived: if the verified gross was wrong, the return is
+     disputed (B42), not edited.
+  2. **The correction.** `POST /v1/treasury/transfers/{id}/returns/{returnId}/correct` (new action
+     `TREASURY_RETURN_CORRECT`, HIGH, on the paying entity; access-control `000080`) on a VERIFIED or
+     CORRECTION_PENDING return: reads the transfer's journal from general-ledger-svc and recognises it only as the
+     transfer's own pair (FINALIZED, paying entity, transfer currency, exactly one cash credit and one receivable debit
+     of the transfer amount); resolves the period of the bank's value date for the paying entity (REF-05); posts one
+     linked correction (TR-05d1, `source_event_id` and body `correlation_id` `treasury-return:<return_id>`): the cash
+     line reversed by the net, the cash line by the fee to `TREASURY_TRANSFER_RETURN_FEE`, the receivable by the gross,
+     EXACT_REVERSAL only for the whole amount with no fee, otherwise ADJUSTMENT; opens the paired intercompany
+     correction of the gross (TR-05d2, `correction_ref` `treasury-return:<return_id>`) and records the journal as its
+     source leg; then RECONCILED. Historical accounts are never re-resolved from mappings: the cash and receivable
+     lines are corrected on their own accounts. A same-entity transfer posted no journal: with no fee it reconciles
+     with nothing posted. The receiving entity's leg is its own (Q10: no recipient-bank entry from payer evidence).
+  3. **Refuse and queue.** Whatever stops it leaves the return CORRECTION_PENDING with a reason (`BREAKDOWN_MISSING`,
+     `FEE_BEARER_NOT_SUPPORTED`, `FEE_WITHOUT_JOURNAL`, `NO_ORIGINAL_JOURNAL`, `ORIGINAL_UNRECOGNISED`,
+     `PERIOD_CLOSED`, `PERIOD_UNAVAILABLE`, `MAPPING_MISSING`, `GL_REFUSED`, `GL_UNAVAILABLE`, `IC_REFUSED`,
+     `IC_UNAVAILABLE`) and the downstream answer, and emits `transfer-return.correction-blocked` (the alert). Running
+     it again resumes: a journal or intercompany correction already recorded is not requested again, and every
+     downstream call is idempotent under the return's identity. A closed period is never swapped for another (Q11):
+     only a correction general-ledger-svc already posted under the identity is taken. Nothing is compensated.
+     `GET /v1/treasury/return-corrections?legal_entity_id=` (positions view) is the recovery queue: verified returns not
+     yet corrected and pending ones with why, oldest attempt first, at most 1000 (`truncated`).
+  4. **Database rules** (migration `000035`): breakdown whole and consistent; recorded with the evidence (both
+     versions raised) or, once verified, until the breakdown is verified (version raised); verified once, by someone
+     else, as recorded; a breakdown recorded with the evidence is verified with it. Every attempt raises a count and
+     names who and when; the correction journal and intercompany correction are recorded once; a same-entity return has
+     no journal; CORRECTION_PENDING has a known reason; RECONCILED needs a verified breakdown, an attempt by the person
+     recorded as reconciling, a fee only if the payer bears it, and for a cross-entity transfer both ids; RECONCILED is
+     final; RLS forced. A row RECONCILED by hand before this refuses the migration; one CORRECTION_PENDING by hand is
+     given `BREAKDOWN_MISSING`. Down is refused once a breakdown or attempt is recorded, and restores the 000031 guard.
+  **Interim, reversible:** the person running the correction is the principal general-ledger-svc and
+  intercompany-accounting-svc authorize (forwarded, as transfer execution does; they need `POSTING_EXECUTE` and
+  `INTERCOMPANY_ENTRY_CORRECT` there) until treasury's workload identity (Q12, TR-05d4); nothing runs it in the
+  background. Only a fee of 0 or one the payer bears is posted; a receiver-borne fee stays pending for Accounting
+  (its treatment is not defined). The posting date is the bank's value date (Q11's recognition-date policy is
+  Accounting's; a closed period waits for the Controller's decision, a separate row).
+  **Close:** a pending return is blocked from the close by what it leaves unreconciled: the bank credit has no GL cash
+  entry (FIN-CTRL-003, bank statement to cash GL) and, once the intercompany correction is open, its missing leg
+  (FIN-CTRL-014). A dedicated close control over the return queue is a Finance Controls decision (owner follow-up).
+  **Not built:** FX differences (T9: a return is in the transfer's currency); the receiver's own correction; automatic
+  retry; partial returns of one transfer beyond one (one return per payment, B42).
+  **Frontend:** the return panel shows gross/net/fee/bearer, the breakdown form and its verify (refused for its
+  recorder), a Correct button (shows RECONCILED or the pending reason and detail, with the journal and intercompany
+  correction ids), and an entity's recovery queue. New errors `invalid_return_breakdown`, `breakdown_mismatch`,
+  `breakdown_changed`, `correction_conflict`, `return_corrections_unavailable`.
+  Tests: `internal/domain/tr05d3_return_correction_test.go` (breakdown rules, blockers, the directive example and
+  every unrecognised original, reason mapping), `internal/clients/tr05d3_return_correction_test.go` (request shapes,
+  each refusal told from an outage), `internal/handler/tr05d3_return_correction_test.go` (the full flow, every
+  pending reason, resume, same entity, permissions on the paying entity only, body checks, queue),
+  `internal/store/tr05d3_return_correction_test.go` (breakdown with evidence and as a supplement, two people and
+  versions, attempts, ids kept and conflicts, reconciled final, concurrency, queue, tenant isolation as the
+  application role, every database rule by raw SQL with valid controls, forced RLS, down refused then down/up and the
+  legacy rows). Mutation checks: 90 of 91 caught; the one left (an empty fee) is equivalent, because the money check
+  already refuses it with the same error.
+
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
 REF-03 rate reads can go to the registry's mTLS listener with this service's own
