@@ -114,14 +114,6 @@ func (h *GovernanceHandler) authorize(w http.ResponseWriter, r *http.Request, ac
 	return env, principalID, true
 }
 
-func (h *GovernanceHandler) publish(r *http.Request, eventType string, env *domain.SignatureEnvelope, actor string, payload interface{}) {
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: eventType, AggregateID: env.EnvelopeID, TenantID: middleware.GetTenantID(r.Context()),
-		LegalEntityID: env.LegalEntityID, ActorID: actor,
-		CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: payload,
-	})
-}
-
 func (h *GovernanceHandler) writeErr(w http.ResponseWriter, err error) {
 	if writeVersionConflict(w, err) {
 		return
@@ -163,7 +155,7 @@ type sendOutcome struct {
 // runSend binds the signer set and records the attempt, calls the provider, then
 // records exactly what came back. A timeout or unknown-outcome error leaves the
 // envelope PENDING_UNKNOWN on the original; nothing is retried or replaced.
-func runSend(ctx context.Context, gov store.GovernanceStore, adapter provider.Adapter, envelopeID, principalID, tenantID string, ap *domain.ApprovalCheck) (*sendOutcome, error) {
+func runSend(ctx context.Context, gov store.GovernanceStore, pub events.Publisher, adapter provider.Adapter, envelopeID, principalID, tenantID, correlationID string, ap *domain.ApprovalCheck) (*sendOutcome, error) {
 	plan, err := gov.BeginAttempt(ctx, envelopeID, domain.AttemptActionSend, principalID, ap)
 	if err != nil {
 		return nil, err
@@ -182,11 +174,25 @@ func runSend(ctx context.Context, gov store.GovernanceStore, adapter provider.Ad
 	case res.ExternalRef == "":
 		ar = domain.AttemptResult{Outcome: domain.AttemptFailed, ErrorDetail: "provider returned no reference"}
 	}
-	// The provider call may have outlived the request context.
-	out, err := gov.FinishAttempt(context.WithoutCancel(ctx), plan, ar, principalID)
+	// The provider call may have outlived the request context. The sent / outcome-unknown event is written with the
+	// attempt result, in the same transaction.
+	fctx := context.WithoutCancel(ctx)
+	fctx, in := events.WithIntent(fctx, func(res any) []events.PublishParams {
+		e := res.(*domain.SignatureEnvelope)
+		switch ar.Outcome {
+		case domain.AttemptSucceeded:
+			return []events.PublishParams{envEvent("esignature.envelope.sent", e, tenantID, principalID, correlationID, e)}
+		case domain.AttemptUnknown:
+			return []events.PublishParams{envEvent(eventOutcomeUnknown, e, tenantID, principalID, correlationID,
+				map[string]interface{}{"envelope_id": e.EnvelopeID, "attempt_id": plan.AttemptID, "action": "SEND"})}
+		}
+		return nil
+	})
+	out, err := gov.FinishAttempt(fctx, plan, ar, principalID)
 	if err != nil {
 		return nil, err
 	}
+	settle(fctx, pub, in, out)
 	return &sendOutcome{Envelope: out, Plan: plan, Result: ar.Outcome, Detail: ar.ErrorDetail}, nil
 }
 
@@ -218,7 +224,7 @@ func (h *GovernanceHandler) Send(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "contract_not_approved", "message": ap.Detail})
 		return
 	}
-	out, err := runSend(r.Context(), h.gov, adapter, env.EnvelopeID, principalID, middleware.GetTenantID(r.Context()), &ap)
+	out, err := runSend(r.Context(), h.gov, h.publisher, adapter, env.EnvelopeID, principalID, middleware.GetTenantID(r.Context()), r.Header.Get("X-Correlation-ID"), &ap)
 	if err != nil {
 		h.writeErr(w, err)
 		return
@@ -229,15 +235,12 @@ func (h *GovernanceHandler) Send(w http.ResponseWriter, r *http.Request) {
 func (h *GovernanceHandler) respondSend(w http.ResponseWriter, r *http.Request, out *sendOutcome, principalID string, ap domain.ApprovalCheck) {
 	switch out.Result {
 	case domain.AttemptSucceeded:
-		h.publish(r, "esignature.envelope.sent", out.Envelope, principalID, out.Envelope)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"envelope": out.Envelope, "signer_set_digest": out.Plan.SignerSetDigest,
 			"approval_check": ap.Status, "approval_detail": ap.Detail,
 			"signer_authority_unchecked": out.Plan.AuthorityUnchecked,
 		})
 	case domain.AttemptUnknown:
-		h.publish(r, eventOutcomeUnknown, out.Envelope, principalID,
-			map[string]interface{}{"envelope_id": out.Envelope.EnvelopeID, "attempt_id": out.Plan.AttemptID, "action": "SEND"})
 		writeJSON(w, http.StatusBadGateway, map[string]interface{}{
 			"error": "provider_outcome_unknown", "envelope_id": out.Envelope.EnvelopeID, "status": out.Envelope.Status,
 			"message": "the provider did not answer in time; the envelope is PENDING_UNKNOWN and must be resolved before anything is re-sent or replaced",
@@ -292,18 +295,28 @@ func (h *GovernanceHandler) Void(w http.ResponseWriter, r *http.Request) {
 			ar = domain.AttemptResult{Outcome: domain.AttemptFailed, ErrorDetail: verr.Error(), Reason: req.Reason}
 		}
 	}
-	out, err := h.gov.FinishAttempt(context.WithoutCancel(r.Context()), plan, ar, principalID)
+	tenantID, corr := middleware.GetTenantID(r.Context()), r.Header.Get("X-Correlation-ID")
+	fctx, in := events.WithIntent(context.WithoutCancel(r.Context()), func(res any) []events.PublishParams {
+		e := res.(*domain.SignatureEnvelope)
+		switch ar.Outcome {
+		case domain.AttemptSucceeded:
+			return []events.PublishParams{envEvent("esignature.envelope."+domain.EnvelopeVoided, e, tenantID, principalID, corr, e)}
+		case domain.AttemptUnknown:
+			return []events.PublishParams{envEvent(eventOutcomeUnknown, e, tenantID, principalID, corr,
+				map[string]interface{}{"envelope_id": e.EnvelopeID, "attempt_id": plan.AttemptID, "action": "VOID"})}
+		}
+		return nil
+	})
+	out, err := h.gov.FinishAttempt(fctx, plan, ar, principalID)
 	if err != nil {
 		h.writeErr(w, err)
 		return
 	}
+	settle(fctx, h.publisher, in, out)
 	switch ar.Outcome {
 	case domain.AttemptSucceeded:
-		h.publish(r, "esignature.envelope."+domain.EnvelopeVoided, out, principalID, out)
 		writeJSON(w, http.StatusOK, out)
 	case domain.AttemptUnknown:
-		h.publish(r, eventOutcomeUnknown, out, principalID,
-			map[string]interface{}{"envelope_id": out.EnvelopeID, "attempt_id": plan.AttemptID, "action": "VOID"})
 		writeJSON(w, http.StatusBadGateway, map[string]interface{}{"error": "provider_outcome_unknown", "envelope_id": out.EnvelopeID, "status": out.Status})
 	default:
 		writeJSON(w, http.StatusBadGateway, map[string]interface{}{"error": "provider_void_failed", "envelope_id": out.EnvelopeID, "status": out.Status})
@@ -353,30 +366,24 @@ func (h *GovernanceHandler) RefreshStatus(w http.ResponseWriter, r *http.Request
 			ar.Signers = append(ar.Signers, domain.SignerObservation{Email: s.Email, State: s.State})
 		}
 	}
-	out, err := h.gov.FinishAttempt(context.WithoutCancel(r.Context()), plan, ar, principalID)
+	tenantID, corr := middleware.GetTenantID(r.Context()), r.Header.Get("X-Correlation-ID")
+	fctx, in := events.WithIntent(context.WithoutCancel(r.Context()), func(res any) []events.PublishParams {
+		if ar.Outcome != domain.AttemptSucceeded {
+			return nil
+		}
+		return statusChangeEvents(env.Status, res.(*domain.SignatureEnvelope), tenantID, principalID, corr)
+	})
+	out, err := h.gov.FinishAttempt(fctx, plan, ar, principalID)
 	if err != nil {
 		h.writeErr(w, err)
 		return
 	}
+	settle(fctx, h.publisher, in, out)
 	if ar.Outcome != domain.AttemptSucceeded {
 		writeJSON(w, http.StatusBadGateway, map[string]interface{}{"error": "provider_status_unavailable", "envelope_id": out.EnvelopeID, "status": out.Status})
 		return
 	}
-	h.publishStatusChange(r, env.Status, out, principalID)
 	writeJSON(w, http.StatusOK, out)
-}
-
-func (h *GovernanceHandler) publishStatusChange(r *http.Request, before string, out *domain.SignatureEnvelope, principalID string) {
-	if before == out.Status {
-		return
-	}
-	h.publish(r, "esignature.envelope."+out.Status, out, principalID, out)
-	switch out.Status {
-	case domain.EnvelopeSigned:
-		h.publish(r, eventSignatureDone, out, principalID, out)
-	case domain.EnvelopeDeclined:
-		h.publish(r, eventSignatureDeclined, out, principalID, out)
-	}
 }
 
 // ResolveUnknown is ResolveUnknownOutcome: closes an UNKNOWN attempt on the original
@@ -391,13 +398,19 @@ func (h *GovernanceHandler) ResolveUnknown(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	out, att, err := h.gov.ResolveUnknown(r.Context(), env.EnvelopeID, &req, principalID)
+	tenantID, corr := middleware.GetTenantID(r.Context()), r.Header.Get("X-Correlation-ID")
+	rctx, in := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		rr := res.(*store.ResolveUnknownResult)
+		evs := []events.PublishParams{envEvent(eventUnknownResolved, rr.Envelope, tenantID, principalID, corr,
+			map[string]interface{}{"envelope": rr.Envelope, "attempt": rr.Attempt})}
+		return append(evs, statusChangeEvents(env.Status, rr.Envelope, tenantID, principalID, corr)...)
+	})
+	out, att, err := h.gov.ResolveUnknown(rctx, env.EnvelopeID, &req, principalID)
 	if err != nil {
 		h.writeErr(w, err)
 		return
 	}
-	h.publish(r, eventUnknownResolved, out, principalID, map[string]interface{}{"envelope": out, "attempt": att})
-	h.publishStatusChange(r, env.Status, out, principalID)
+	settle(r.Context(), h.publisher, in, &store.ResolveUnknownResult{Envelope: out, Attempt: att})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"envelope": out, "attempt": att})
 }
 
@@ -419,16 +432,20 @@ func (h *GovernanceHandler) VerifyArtifact(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "artifact_hash must be a sha256 digest as 64 hex characters")
 		return
 	}
-	v, err := h.gov.VerifySignedArtifact(r.Context(), env.EnvelopeID, hash, principalID)
+	tenantID, corr := middleware.GetTenantID(r.Context()), r.Header.Get("X-Correlation-ID")
+	vctx, in := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		v := res.(*domain.ArtifactVerification)
+		if v.Outcome == domain.VerifyVerified {
+			return []events.PublishParams{envEvent(eventArtifactVerified, env, tenantID, principalID, corr, v)}
+		}
+		return []events.PublishParams{envEvent(eventArtifactRejected, env, tenantID, principalID, corr, v)}
+	})
+	v, err := h.gov.VerifySignedArtifact(vctx, env.EnvelopeID, hash, principalID)
 	if err != nil {
 		h.writeErr(w, err)
 		return
 	}
-	if v.Outcome == domain.VerifyVerified {
-		h.publish(r, eventArtifactVerified, env, principalID, v)
-	} else {
-		h.publish(r, eventArtifactRejected, env, principalID, v)
-	}
+	settle(r.Context(), h.publisher, in, v)
 	writeJSON(w, http.StatusOK, v)
 }
 
@@ -446,14 +463,20 @@ func (h *GovernanceHandler) IntegrityCheck(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	res, err := h.gov.CheckIntegrity(r.Context(), env.EnvelopeID, hash, principalID)
+	tenantID, corr := middleware.GetTenantID(r.Context()), r.Header.Get("X-Correlation-ID")
+	ictx, in := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		ir := res.(*domain.IntegrityResult)
+		if ir.Result != "INVALIDATED" {
+			return nil
+		}
+		return []events.PublishParams{envEvent(eventEnvelopeInvalid, env, tenantID, principalID, corr, ir)}
+	})
+	res, err := h.gov.CheckIntegrity(ictx, env.EnvelopeID, hash, principalID)
 	if err != nil {
 		h.writeErr(w, err)
 		return
 	}
-	if res.Result == "INVALIDATED" {
-		h.publish(r, eventEnvelopeInvalid, env, principalID, res)
-	}
+	settle(r.Context(), h.publisher, in, res)
 	writeJSON(w, http.StatusOK, res)
 }
 

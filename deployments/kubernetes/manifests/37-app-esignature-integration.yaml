@@ -32,6 +32,12 @@ spec:
           env:
             - name: PORT
               value: "8148"
+            # The kind of environment must be named explicitly (ENVIRONMENT; allowed: local, dev, development, test, staging,
+            # stage, production, prod). The service refuses to start when it is missing or unrecognised, and treats
+            # staging / production as protected (https-only internal links). "dev" matches the compose stack and claims
+            # nothing about production: DevOps sets the real tier per cluster (CTO directive P8, ZS-LEG-DEC-055).
+            - name: ENVIRONMENT
+              value: "dev"
             # Required at startup (the service refuses to start without it).
             - name: EVENT_RESIDENCY_REGION
               value: "local"

@@ -68,8 +68,11 @@ func (p *PgStore) CreateEnvelope(ctx context.Context, env *domain.SignatureEnvel
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULLIF($12,''), NULLIF($13,''), NULLIF($14,''))
 	`
 	return p.withTenant(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, query, env.EnvelopeID, env.TenantID, env.LegalEntityID, env.Provider, env.DocumentTitle, env.SignerEmail, env.SignerName, env.Status, env.ExternalRef, env.CreatedAt, env.UpdatedAt, env.ContractID, env.DocumentVaultID, env.DocumentHash)
-		return err
+		if _, err := tx.Exec(ctx, query, env.EnvelopeID, env.TenantID, env.LegalEntityID, env.Provider, env.DocumentTitle, env.SignerEmail, env.SignerName, env.Status, env.ExternalRef, env.CreatedAt, env.UpdatedAt, env.ContractID, env.DocumentVaultID, env.DocumentHash); err != nil {
+			return err
+		}
+		// The event commits with the envelope or not at all.
+		return emitIntent(ctx, tx, env)
 	})
 }
 
@@ -201,8 +204,11 @@ func (p *PgStore) UpdateEnvelopeStatus(ctx context.Context, id string, req *doma
 				return err
 			}
 		}
-		return tx.QueryRow(ctx, query, req.Status, req.ExternalRef, time.Now().UTC(), id, middleware.GetTenantID(ctx)).Scan(
-			&env.EnvelopeID, &env.TenantID, &env.LegalEntityID, &env.Provider, &env.DocumentTitle, &env.SignerEmail, &env.SignerName, &env.Status, &env.ExternalRef, &env.CreatedAt, &env.UpdatedAt, &env.ContractID, &env.DocumentVaultID, &env.DocumentHash, &env.RowVersion)
+		if err := tx.QueryRow(ctx, query, req.Status, req.ExternalRef, time.Now().UTC(), id, middleware.GetTenantID(ctx)).Scan(
+			&env.EnvelopeID, &env.TenantID, &env.LegalEntityID, &env.Provider, &env.DocumentTitle, &env.SignerEmail, &env.SignerName, &env.Status, &env.ExternalRef, &env.CreatedAt, &env.UpdatedAt, &env.ContractID, &env.DocumentVaultID, &env.DocumentHash, &env.RowVersion); err != nil {
+			return err
+		}
+		return emitIntent(ctx, tx, &env)
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

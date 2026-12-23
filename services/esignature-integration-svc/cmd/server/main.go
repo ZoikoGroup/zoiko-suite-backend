@@ -19,6 +19,7 @@ import (
 	"zoiko.io/esignature-integration-svc/internal/handler"
 	"zoiko.io/esignature-integration-svc/internal/idempotency"
 	"zoiko.io/esignature-integration-svc/internal/mtls"
+	"zoiko.io/esignature-integration-svc/internal/outbox"
 	"zoiko.io/esignature-integration-svc/internal/provider"
 	"zoiko.io/esignature-integration-svc/internal/router"
 	"zoiko.io/esignature-integration-svc/internal/store"
@@ -112,6 +113,13 @@ func main() {
 		Governance:    gh,
 		Logger:        logger,
 	})
+
+	// Transactional outbox relay: delivers the events each store write committed into outbox_events, retrying until
+	// Kafka accepts them (at-least-once; consumers de-duplicate on event_id / X-Event-ID).
+	relayCtx, stopRelay := context.WithCancel(context.Background())
+	defer stopRelay()
+	go outbox.NewRelay(dbpool, publisher, cfg.OutboxPollInterval, cfg.OutboxBatchSize, logger).
+		WithBackoff(cfg.OutboxBaseBackoff, cfg.OutboxMaxBackoff).Start(relayCtx)
 
 	srv := &http.Server{
 		Addr: ":" + cfg.Port, Handler: r,

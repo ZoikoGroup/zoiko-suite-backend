@@ -299,7 +299,10 @@ func (p *PgOrchestrationStore) AmendEnvelope(ctx context.Context, oldEnvelopeID 
 			firstNonEmpty(req.ContractID, oldContract), firstNonEmpty(req.DocumentVaultID, oldVault), firstNonEmpty(req.DocumentHash, oldHash),
 		)
 		var pID, supersedes *string
-		return scanEnvelopeFull(row, &out, &pID, &supersedes)
+		if err := scanEnvelopeFull(row, &out, &pID, &supersedes); err != nil {
+			return err
+		}
+		return emitIntent(ctx, tx, &out)
 	})
 	if err != nil {
 		return nil, err

@@ -68,30 +68,35 @@ func (h *OrchestrationHandler) afterParticipantChange(r *http.Request, pt *domai
 	if h.gov == nil {
 		return
 	}
-	changed, err := h.gov.ApplyParticipantOutcome(r.Context(), pt.EnvelopeID, principalID)
+	tenantID, corr := middleware.GetTenantID(r.Context()), r.Header.Get("X-Correlation-ID")
+	octx, in := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		o := res.(*store.ParticipantOutcomeResult)
+		event := eventSignatureDone
+		if o.Status == domain.EnvelopeDeclined {
+			event = eventSignatureDeclined
+		}
+		return []events.PublishParams{{
+			EventType: event, AggregateID: o.EnvelopeID, TenantID: tenantID, LegalEntityID: o.LegalEntityID, ActorID: principalID,
+			CorrelationID: corr,
+			Payload:       map[string]interface{}{"envelope_id": o.EnvelopeID, "participant_id": pt.ParticipantID, "status": o.Status},
+		}}
+	})
+	changed, err := h.gov.ApplyParticipantOutcome(octx, pt.EnvelopeID, principalID)
 	if err != nil {
 		h.logger.Error("applying participant outcome to envelope failed", zap.String("envelope_id", pt.EnvelopeID), zap.Error(err))
 		return
 	}
-	event := ""
-	switch changed {
-	case domain.EnvelopeSigned:
-		event = eventSignatureDone
-	case domain.EnvelopeDeclined:
-		event = eventSignatureDeclined
-	default:
+	if changed != domain.EnvelopeSigned && changed != domain.EnvelopeDeclined {
 		return
+	}
+	if in.Taken() {
+		return // written to the outbox with the envelope change
 	}
 	legalEntityID := ""
 	if env, err := h.envelopeStore.GetEnvelopeByID(r.Context(), pt.EnvelopeID); err == nil {
 		legalEntityID = env.LegalEntityID
 	}
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: event, AggregateID: pt.EnvelopeID, TenantID: middleware.GetTenantID(r.Context()),
-		LegalEntityID: legalEntityID, ActorID: principalID,
-		CorrelationID: r.Header.Get("X-Correlation-ID"),
-		Payload:       map[string]interface{}{"envelope_id": pt.EnvelopeID, "participant_id": pt.ParticipantID, "status": changed},
-	})
+	settle(r.Context(), h.publisher, in, &store.ParticipantOutcomeResult{EnvelopeID: pt.EnvelopeID, LegalEntityID: legalEntityID, Status: changed})
 }
 
 // requireProvider refuses a provider-asserted participant transition when no
@@ -340,16 +345,17 @@ func (h *OrchestrationHandler) AmendEnvelope(w http.ResponseWriter, r *http.Requ
 		h.writeAuthzErr(w, err)
 		return
 	}
-	newEnv, err := h.store.AmendEnvelope(r.Context(), oldEnvelopeID, &req.NewEnvelope, principalID)
+	actx, in := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		ne := res.(*domain.SignatureEnvelope)
+		return []events.PublishParams{envEvent("esignature.envelope.amended", ne, middleware.GetTenantID(r.Context()), principalID,
+			r.Header.Get("X-Correlation-ID"), map[string]string{"supersedes_envelope_id": oldEnvelopeID})}
+	})
+	newEnv, err := h.store.AmendEnvelope(actx, oldEnvelopeID, &req.NewEnvelope, principalID)
 	if err != nil {
 		h.handleOrchestrationError(w, err)
 		return
 	}
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: "esignature.envelope.amended", AggregateID: newEnv.EnvelopeID, TenantID: middleware.GetTenantID(r.Context()),
-		LegalEntityID: newEnv.LegalEntityID, ActorID: principalID,
-		CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: map[string]string{"supersedes_envelope_id": oldEnvelopeID},
-	})
+	settle(r.Context(), h.publisher, in, newEnv)
 	writeJSON(w, http.StatusCreated, newEnv)
 }
 

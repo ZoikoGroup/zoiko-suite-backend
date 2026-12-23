@@ -3,10 +3,12 @@ package events
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
 	kafka "github.com/segmentio/kafka-go"
+	eventingenvelope "zoiko.io/eventing/envelope"
 	"go.uber.org/zap"
 )
 
@@ -132,5 +134,44 @@ func NewMockPublisher() *MockPublisher {
 
 func (m *MockPublisher) Publish(ctx context.Context, params PublishParams) error {
 	m.Events = append(m.Events, params)
+	return nil
+}
+
+// NewOutboxEvent builds the envelope for one event that is written to the transactional outbox. outboxEventID is the
+// outbox row id: event_id is "evt-"+outboxEventID, so it is stable across every delivery retry and a consumer can
+// de-duplicate on it (delivery is at-least-once, never exactly-once).
+func NewOutboxEvent(outboxEventID string, params PublishParams) Event {
+	return Event{
+		EventID:       "evt-" + outboxEventID,
+		EventType:     params.EventType,
+		EventVersion:  "1.0",
+		SchemaVersion: "1.0",
+		SourceService: "esignature-integration-svc",
+		AggregateID:   params.AggregateID,
+		TenantID:      params.TenantID,
+		LegalEntityID: params.LegalEntityID,
+		ActorID:       params.ActorID,
+		CorrelationID: params.CorrelationID,
+		OccurredAt:    time.Now().UTC(),
+		Payload:       params.Payload,
+	}
+}
+
+// PublishOutbox publishes one already-built envelope. The stable outbox event id travels as the X-Event-ID header
+// across every retry. A failure is RETURNED so the relay keeps the row and retries it.
+func (p *KafkaPublisher) PublishOutbox(ctx context.Context, outboxEventID, aggregateID string, payload []byte) error {
+	// The outbox holds JSONB, which re-orders keys: re-hash what is delivered.
+	payload = eventingenvelope.Reseal(payload)
+	err := p.writer.WriteMessages(ctx, kafka.Message{
+		Key:     []byte(aggregateID),
+		Value:   payload,
+		Headers: []kafka.Header{{Key: "X-Event-ID", Value: []byte(outboxEventID)}},
+	})
+	if err != nil {
+		if p.logger != nil {
+			p.logger.Warn("outbox kafka write failed", zap.String("outbox_event_id", outboxEventID), zap.String("topic", p.topic), zap.Error(err))
+		}
+		return fmt.Errorf("kafka write: %w", err)
+	}
 	return nil
 }

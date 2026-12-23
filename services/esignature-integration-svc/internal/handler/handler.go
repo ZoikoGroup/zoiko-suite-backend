@@ -150,13 +150,12 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 			SignerEmail: req.SignerEmail, SignerName: req.SignerName, Status: domain.EnvelopePending,
 			ContractID: req.ContractID, DocumentVaultID: req.DocumentVaultID, DocumentHash: req.DocumentHash,
 		}
-		if err := h.store.CreateEnvelope(r.Context(), draft); err != nil {
+		if err := h.createEnvelope(r, draft, principalID); err != nil {
 			h.logger.Error("failed to create envelope", zap.Error(err))
 			writeError(w, http.StatusInternalServerError, "failed to create envelope")
 			return
 		}
 		_ = h.gov.Audit(r.Context(), draft.EnvelopeID, "ENVELOPE_CREATED", principalID, map[string]interface{}{"draft": true})
-		h.publishCreated(r, draft, principalID)
 		writeJSON(w, http.StatusCreated, draft)
 		return
 	}
@@ -197,7 +196,12 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 		ap = &chk
 	}
 
-	if err := h.store.CreateEnvelope(r.Context(), env); err != nil {
+	if h.gov != nil {
+		err = h.createEnvelope(r, env, principalID)
+	} else {
+		err = h.store.CreateEnvelope(r.Context(), env)
+	}
+	if err != nil {
 		h.logger.Error("failed to create envelope", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "failed to create envelope")
 		return
@@ -205,8 +209,7 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 
 	if h.gov != nil {
 		_ = h.gov.Audit(r.Context(), env.EnvelopeID, "ENVELOPE_CREATED", principalID, map[string]interface{}{"draft": false})
-		h.publishCreated(r, env, principalID)
-		out, err := runSend(r.Context(), h.gov, adapter, env.EnvelopeID, principalID, tenantID, ap)
+		out, err := runSend(r.Context(), h.gov, h.publisher, adapter, env.EnvelopeID, principalID, tenantID, r.Header.Get("X-Correlation-ID"), ap)
 		if err != nil {
 			h.logger.Error("governed send failed", zap.String("envelope_id", env.EnvelopeID), zap.Error(err))
 			writeError(w, http.StatusInternalServerError, "envelope created but the send could not be recorded")
@@ -214,19 +217,9 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 		}
 		switch out.Result {
 		case domain.AttemptSucceeded:
-			_ = h.publisher.Publish(r.Context(), events.PublishParams{
-				EventType: "esignature.envelope.sent", AggregateID: out.Envelope.EnvelopeID, TenantID: tenantID,
-				LegalEntityID: out.Envelope.LegalEntityID, ActorID: principalID,
-				CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: out.Envelope,
-			})
+			// runSend wrote the sent event with the attempt result.
 			writeJSON(w, http.StatusCreated, out.Envelope)
 		case domain.AttemptUnknown:
-			_ = h.publisher.Publish(r.Context(), events.PublishParams{
-				EventType: eventOutcomeUnknown, AggregateID: out.Envelope.EnvelopeID, TenantID: tenantID,
-				LegalEntityID: out.Envelope.LegalEntityID, ActorID: principalID,
-				CorrelationID: r.Header.Get("X-Correlation-ID"),
-				Payload:       map[string]interface{}{"envelope_id": out.Envelope.EnvelopeID, "attempt_id": out.Plan.AttemptID, "action": "SEND"},
-			})
 			writeJSON(w, http.StatusBadGateway, map[string]interface{}{
 				"error": "provider_outcome_unknown", "envelope_id": out.Envelope.EnvelopeID, "status": out.Envelope.Status,
 			})
@@ -251,7 +244,11 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	sent, err := h.store.UpdateEnvelopeStatus(r.Context(), env.EnvelopeID, &domain.UpdateStatusRequest{
+	sentCtx, sentIntent := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		e := res.(*domain.SignatureEnvelope)
+		return []events.PublishParams{envEvent("esignature.envelope.sent", e, tenantID, principalID, r.Header.Get("X-Correlation-ID"), e)}
+	})
+	sent, err := h.store.UpdateEnvelopeStatus(sentCtx, env.EnvelopeID, &domain.UpdateStatusRequest{
 		Status: domain.EnvelopeSent, ExternalRef: res.ExternalRef,
 	})
 	if err != nil {
@@ -260,12 +257,7 @@ func (h *Handler) CreateEnvelope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	env = sent
-
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: "esignature.envelope.sent", AggregateID: env.EnvelopeID, TenantID: tenantID,
-		LegalEntityID: env.LegalEntityID, ActorID: principalID,
-		CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: env,
-	})
+	settle(r.Context(), h.publisher, sentIntent, env)
 	writeJSON(w, http.StatusCreated, env)
 }
 
@@ -366,7 +358,11 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	env, err := h.store.UpdateEnvelopeStatus(r.Context(), id, &req)
+	updCtx, updIntent := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		e := res.(*domain.SignatureEnvelope)
+		return []events.PublishParams{envEvent("esignature.envelope."+req.Status, e, tenantID, principalID, r.Header.Get("X-Correlation-ID"), e)}
+	})
+	env, err := h.store.UpdateEnvelopeStatus(updCtx, id, &req)
 	if err != nil {
 		if errors.Is(err, domain.ErrEnvelopeNotFound) {
 			writeError(w, http.StatusNotFound, "envelope not found")
@@ -383,11 +379,7 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: "esignature.envelope." + req.Status, AggregateID: id, TenantID: tenantID,
-		LegalEntityID: env.LegalEntityID, ActorID: principalID,
-		CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: env,
-	})
+	settle(r.Context(), h.publisher, updIntent, env)
 	writeJSON(w, http.StatusOK, env)
 }
 
@@ -425,10 +417,16 @@ func (h *Handler) writeAuthzErr(w http.ResponseWriter, err error) {
 	writeError(w, http.StatusServiceUnavailable, "authorization service unavailable")
 }
 
-func (h *Handler) publishCreated(r *http.Request, env *domain.SignatureEnvelope, principalID string) {
-	_ = h.publisher.Publish(r.Context(), events.PublishParams{
-		EventType: eventEnvelopeCreated, AggregateID: env.EnvelopeID, TenantID: env.TenantID,
-		LegalEntityID: env.LegalEntityID, ActorID: principalID,
-		CorrelationID: r.Header.Get("X-Correlation-ID"), Payload: env,
+// createEnvelope stores env and announces it (esignature.envelope.created); a Postgres store writes the event to the
+// outbox in the same transaction as the insert.
+func (h *Handler) createEnvelope(r *http.Request, env *domain.SignatureEnvelope, principalID string) error {
+	ctx, in := events.WithIntent(r.Context(), func(res any) []events.PublishParams {
+		e := res.(*domain.SignatureEnvelope)
+		return []events.PublishParams{envEvent(eventEnvelopeCreated, e, e.TenantID, principalID, r.Header.Get("X-Correlation-ID"), e)}
 	})
+	if err := h.store.CreateEnvelope(ctx, env); err != nil {
+		return err
+	}
+	settle(r.Context(), h.publisher, in, env)
+	return nil
 }

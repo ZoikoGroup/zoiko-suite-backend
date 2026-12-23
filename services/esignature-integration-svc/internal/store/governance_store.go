@@ -346,7 +346,10 @@ func (p *PgGovernanceStore) FinishAttempt(ctx context.Context, plan *domain.Send
 				return err
 			}
 			out, err = loadEnvelope(ctx, tx, tenantID, envelopeID, false)
-			return err
+			if err != nil {
+				return err
+			}
+			return emitIntent(ctx, tx, out)
 		}
 		if res.Outcome == domain.AttemptPending || !res.Outcome.Valid() {
 			return domain.ErrInvalidAttemptOutcome
@@ -402,7 +405,10 @@ func (p *PgGovernanceStore) FinishAttempt(ctx context.Context, plan *domain.Send
 			return err
 		}
 		out, err = loadEnvelope(ctx, tx, tenantID, envelopeID, false)
-		return err
+		if err != nil {
+			return err
+		}
+		return emitIntent(ctx, tx, out)
 	})
 	if err != nil {
 		return nil, err
@@ -594,7 +600,10 @@ func (p *PgGovernanceStore) ResolveUnknown(ctx context.Context, envelopeID strin
 			return err
 		}
 		envOut, err = loadEnvelope(ctx, tx, tenantID, envelopeID, false)
-		return err
+		if err != nil {
+			return err
+		}
+		return emitIntent(ctx, tx, &ResolveUnknownResult{Envelope: envOut, Attempt: &attOut})
 	})
 	if err != nil {
 		return nil, nil, err
@@ -650,8 +659,11 @@ func (p *PgGovernanceStore) CheckIntegrity(ctx context.Context, envelopeID, curr
 			return err
 		}
 		out.Status = domain.EnvelopeVoided
-		return auditTx(ctx, tx, tenantID, envelopeID, "ENVELOPE_INVALIDATED", principalID,
-			map[string]interface{}{"reason": reason, "provider_void_required": out.ProviderVoidRequired})
+		if err := auditTx(ctx, tx, tenantID, envelopeID, "ENVELOPE_INVALIDATED", principalID,
+			map[string]interface{}{"reason": reason, "provider_void_required": out.ProviderVoidRequired}); err != nil {
+			return err
+		}
+		return emitIntent(ctx, tx, out)
 	})
 	if err != nil {
 		return nil, err
@@ -750,7 +762,10 @@ func (p *PgGovernanceStore) ApplyParticipantOutcome(ctx context.Context, envelop
 		if err := setEnvelopeStatus(ctx, tx, envelopeID, changed); err != nil {
 			return err
 		}
-		return auditTx(ctx, tx, tenantID, envelopeID, "ENVELOPE_"+changed, principalID, map[string]interface{}{"cause": "participant_progress"})
+		if err := auditTx(ctx, tx, tenantID, envelopeID, "ENVELOPE_"+changed, principalID, map[string]interface{}{"cause": "participant_progress"}); err != nil {
+			return err
+		}
+		return emitIntent(ctx, tx, &ParticipantOutcomeResult{EnvelopeID: envelopeID, LegalEntityID: env.LegalEntityID, Status: changed})
 	})
 	return changed, err
 }
@@ -884,8 +899,11 @@ func (p *PgGovernanceStore) VerifySignedArtifact(ctx context.Context, envelopeID
 		if err != nil {
 			return err
 		}
-		return auditTx(ctx, tx, tenantID, envelopeID, "ARTIFACT_VERIFICATION_"+outcome, principalID,
-			map[string]interface{}{"verification_id": out.VerificationID, "hash_result": hashResult})
+		if err := auditTx(ctx, tx, tenantID, envelopeID, "ARTIFACT_VERIFICATION_"+outcome, principalID,
+			map[string]interface{}{"verification_id": out.VerificationID, "hash_result": hashResult}); err != nil {
+			return err
+		}
+		return emitIntent(ctx, tx, &out)
 	})
 	if err != nil {
 		return nil, err
