@@ -59,7 +59,7 @@ func containedRouter(fa *fakeAttest, g containment.Guard, secret string) http.Ha
 	shareH := NewShareRegister(base, &fakeShares{})
 	RegisterShareRegisterRoutes(r, shareH)
 	verified := &fakeDocChecker{res: recordchecks.Result{Result: domain.CheckVerified}}
-	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, fa).WithChecks(verified).WithCallbackSecret(secret).WithCallbackWorkloads([]string{"wl-registry"}))
+	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, fa).WithChecks(verified).WithCallbackAuth(testVerifier(secret), newFakeNonces()).WithCallbackWorkloads([]string{"wl-registry"}))
 	return r
 }
 
@@ -105,7 +105,7 @@ func TestContainment_ConfigurationError_DeniesRatherThanAllows(t *testing.T) {
 	}
 }
 
-// There is no release flag on share filing certification in this service: REGISTRY_CALLBACK_SECRET only governs the
+// There is no release flag on share filing certification in this service: the callback keyring (REGISTRY_CALLBACK_KEYS) only governs the
 // callback transport. Whatever it holds (unset, set), it neither opens nor closes the certification gate.
 func TestContainment_CallbackSecretUnsetOrSet_NeverBypassesTheGate(t *testing.T) {
 	for _, secret := range []string{"", callbackSecret} {

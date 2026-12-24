@@ -1,14 +1,9 @@
 package handler
 
 import (
-	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -123,14 +118,12 @@ func (f *fakeAttest) ListEvidence(_ context.Context, _ domain.EvidenceSubject, _
 	return f.evidence, nil
 }
 
-const callbackSecret = "test-callback-secret"
-
 func attestRouter(fa *fakeAttest, az *recordingAuthz, dc DocumentChecker, secret string) http.Handler {
 	base := New(newStubStore(), az, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop()).WithContainmentGuard(allowGuard{}) // Q13: production wires the PostgreSQL store; a nil guard refuses (default deny)
 	r := chi.NewRouter()
 	shareH := NewShareRegister(base, &fakeShares{})
 	RegisterShareRegisterRoutes(r, shareH)
-	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, fa).WithChecks(dc).WithCallbackSecret(secret).WithCallbackWorkloads([]string{"wl-registry"}))
+	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, fa).WithChecks(dc).WithCallbackAuth(testVerifier(secret), newFakeNonces()).WithCallbackWorkloads([]string{"wl-registry"}))
 	return r
 }
 
@@ -261,27 +254,6 @@ func TestAcknowledge_WrongCorrelationAndMissingReviewAreDenied(t *testing.T) {
 	}
 }
 
-func signed(body []byte) string {
-	m := hmac.New(sha256.New, []byte(callbackSecret))
-	m.Write(body)
-	return hex.EncodeToString(m.Sum(nil))
-}
-
-func callbackRequest(t *testing.T, h http.Handler, body map[string]interface{}, mutate func(*http.Request, []byte)) *httptest.ResponseRecorder {
-	t.Helper()
-	raw, _ := json.Marshal(body)
-	req := httptest.NewRequest("POST", "/v1/registry-callbacks/share-filings", bytes.NewReader(raw))
-	req.Header.Set("X-Tenant-Id", "tenant-test-01")
-	req.Header.Set("X-Workload-Id", "wl-registry")
-	req.Header.Set("X-Registry-Signature", signed(raw))
-	if mutate != nil {
-		mutate(req, raw)
-	}
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	return rr
-}
-
 func cbBody() map[string]interface{} {
 	return map[string]interface{}{"callback_id": "cb-1", "filing_id": "sfl-1", "subject_id": "t1", "registry_ref": "REG-1",
 		"transport_status": "STATUS_REPORTED", "reported_outcome": "ACCEPTED", "occurred_at": "2026-02-02T10:00:00Z"}
@@ -319,7 +291,7 @@ func TestRegistryCallback_RecordsTransportEvidenceOnly(t *testing.T) {
 		"unsigned":      func(r *http.Request, _ []byte) { r.Header.Del("X-Registry-Signature") },
 		"bad signature": func(r *http.Request, _ []byte) { r.Header.Set("X-Registry-Signature", strings.Repeat("0", 64)) },
 		"not hex":       func(r *http.Request, _ []byte) { r.Header.Set("X-Registry-Signature", "zzzz") },
-		"other body":    func(r *http.Request, _ []byte) { r.Header.Set("X-Registry-Signature", signed([]byte(`{}`))) },
+		"other body":    func(r *http.Request, _ []byte) { r.Header.Set("X-Registry-Signature", signatureFor(cbSign{}, r, []byte(`{}`))) },
 	} {
 		if rr := callbackRequest(t, h, cbBody(), mut); rr.Code != http.StatusUnauthorized {
 			t.Errorf("%s: %d", name, rr.Code)

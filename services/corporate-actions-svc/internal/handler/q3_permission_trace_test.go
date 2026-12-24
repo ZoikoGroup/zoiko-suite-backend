@@ -47,7 +47,7 @@ func q3Router(fa *fakeAttest, az *q3Authz) http.Handler {
 	shareH := NewShareRegister(base, &fakeShares{})
 	RegisterShareRegisterRoutes(r, shareH)
 	verified := &fakeDocChecker{res: recordchecks.Result{Result: domain.CheckVerified}}
-	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, fa).WithChecks(verified).WithCallbackSecret(callbackSecret).WithCallbackWorkloads([]string{"wl-registry"}))
+	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, fa).WithChecks(verified).WithCallbackAuth(testVerifier(callbackSecret), newFakeNonces()).WithCallbackWorkloads([]string{"wl-registry"}))
 	return r
 }
 

@@ -2060,20 +2060,41 @@ paths:
       operationId: receiveShareFilingRegistryCallback
       summary: Record transport evidence from an authenticated registry callback
       description: |
-        CTO directive Q5. Transport evidence only. The body must be signed (X-Registry-Signature: hex HMAC-SHA256 of the
-        raw body under REGISTRY_CALLBACK_SECRET; unsigned or wrongly signed is 401, and with no secret configured every
-        callback is 503) and must come from a workload identity (X-Workload-Id): a request carrying a human principal is
-        refused (403). The workload id must also be on the REGISTRY_CALLBACK_WORKLOADS allow-list (comma-separated ids,
-        trimmed and de-duplicated; an empty token fails startup): an unlisted workload is 403 with code
-        CALLBACK_WORKLOAD_NOT_ALLOWED, and with the secret set but the allow-list empty or unset every callback is 503
-        with code CALLBACK_WORKLOADS_NOT_CONFIGURED (secret unset: 503 CALLBACK_NOT_CONFIGURED). These refusals are
+        CTO directive Q5 and directive ZS-LEG-DEC-055 S2. Transport evidence only. Every callback must be signed (headers
+        below). Signature: hex HMAC-SHA256, under the keyring key named by X-Registry-Key-Id (REGISTRY_CALLBACK_KEYS,
+        "id=secret,id2=secret2", at least two active keys allowed for rotation; ids in REGISTRY_CALLBACK_RETIRED_KEYS are
+        refused), over this canonical string, fields joined by a single LF:
+        "zoiko-registry-callback-v1", upper-case HTTP method, request path, tenant id, audience, timestamp, nonce, key id,
+        hex SHA-256 of the raw body. The tenant id is the tenant the callback acts on and must equal the X-Tenant-Id the
+        request arrives with; the audience must equal REGISTRY_CALLBACK_AUDIENCE; the timestamp (unix seconds) must be
+        within REGISTRY_CALLBACK_MAX_SKEW of now (default 5m, max 1h) either side; the nonce (16-128 chars of A-Z a-z 0-9
+        . _ ~ -) is single use per tenant and key for REGISTRY_CALLBACK_NONCE_TTL (default 15m, at least twice the skew),
+        so a retry must be signed again with a fresh nonce (the same callback_id still records nothing and is 200
+        duplicate). With no keyring, no audience, no active key or no nonce store every callback is 503
+        CALLBACK_NOT_CONFIGURED. The caller must also be a workload identity (X-Workload-Id): a request carrying a human
+        principal is refused (403). The workload id must be on the REGISTRY_CALLBACK_WORKLOADS allow-list (comma-separated
+        ids, trimmed and de-duplicated; an empty token fails startup): an unlisted workload is 403 with code
+        CALLBACK_WORKLOAD_NOT_ALLOWED, and with the allow-list empty or unset every callback is 503 with code
+        CALLBACK_WORKLOADS_NOT_CONFIGURED. Refusal codes, checked in this order after configuration: 401
+        CALLBACK_SIGNATURE_MISSING (a required header absent), 401 CALLBACK_KEY_RETIRED, 401 CALLBACK_KEY_UNKNOWN, 401
+        CALLBACK_SIGNATURE_INVALID (does not verify, malformed nonce or timestamp), 401 CALLBACK_AUDIENCE_MISMATCH, 401
+        CALLBACK_TIMESTAMP_STALE, 401 CALLBACK_TIMESTAMP_FUTURE, 403 CALLBACK_TENANT_MISMATCH, then the workload checks,
+        then 409 CALLBACK_NONCE_REPLAYED (the nonce is consumed only when everything else has passed). These refusals are
         authentication, not containment: an allow-listed workload's in-flight callback is still recorded while the
         share-filing certification switch is engaged. Refused bodies are {"error", "code"}. A callback never creates an acknowledgement, acceptance or rejection and never satisfies the
         second-person review: reported_outcome is kept as the registry's unverified claim. It must name a submission of
         this tenant, for the same register change and, when both have one, the same registry reference (409 otherwise).
-        The same callback_id again records nothing and returns 200 with duplicate true. Not an access-controlled human
-        action: no authorization action is checked; the signature and the workload identity are the control.
-      x-required-action: NONE (signature and allow-listed workload identity)
+        Not an access-controlled human action: no authorization action is checked; the signature and the workload
+        identity are the control.
+      x-required-action: NONE (signed callback and allow-listed workload identity)
+      parameters:
+        - {name: X-Registry-Key-Id, in: header, required: true, description: "Id of the keyring key that signed the callback.", schema: {type: string}}
+        - {name: X-Registry-Timestamp, in: header, required: true, description: "Unix seconds at signing.", schema: {type: string}}
+        - {name: X-Registry-Nonce, in: header, required: true, description: "Single-use nonce, 16-128 characters.", schema: {type: string}}
+        - {name: X-Registry-Audience, in: header, required: true, description: "Audience the callback is signed for; must equal REGISTRY_CALLBACK_AUDIENCE.", schema: {type: string}}
+        - {name: X-Registry-Tenant, in: header, required: true, description: "Tenant the callback acts on, as signed; must equal X-Tenant-Id.", schema: {type: string}}
+        - {name: X-Registry-Signature, in: header, required: true, description: "Hex HMAC-SHA256 of the canonical string (an optional sha256= prefix is accepted).", schema: {type: string}}
+        - {name: X-Workload-Id, in: header, required: true, description: "Registry workload identity, exact match against REGISTRY_CALLBACK_WORKLOADS.", schema: {type: string}}
       requestBody:
         required: true
         content:
@@ -2093,7 +2114,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
-        '409': {$ref: '#/components/responses/Conflict'}
+        '409': {description: "Wrongly correlated callback, or CALLBACK_NONCE_REPLAYED (the nonce was already used)", content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '413': {description: Body too large, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/Unavailable'}

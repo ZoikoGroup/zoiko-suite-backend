@@ -5,9 +5,11 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
+	"zoiko.io/corporate-actions-svc/internal/callbackauth"
 	"zoiko.io/corporate-actions-svc/internal/containment"
 	"zoiko.io/corporate-actions-svc/internal/domain"
 	"zoiko.io/corporate-actions-svc/internal/middleware"
@@ -40,9 +42,10 @@ type RegisterEvidenceHandler struct {
 	*ShareRegisterHandler
 	reg    store.RegisterEvidenceStore
 	checks DocumentChecker
-	// callbackSecret signs registry callbacks (HMAC-SHA256 over the body). Empty means callbacks are not configured
-	// and the callback endpoint refuses everything: it fails closed.
-	callbackSecret []byte
+	// callbackAuth verifies signed registry callbacks and callbackNonces makes each nonce single-use. Either one missing
+	// or unconfigured means callbacks are not configured and the endpoint refuses everything (503): it fails closed.
+	callbackAuth   *callbackauth.Verifier
+	callbackNonces CallbackNonceStore
 	// callbackWorkloads is the allow-list of workload ids that may make a callback. Empty means none is authorised
 	// and the callback endpoint refuses everything (503), even with a secret configured.
 	callbackWorkloads map[string]bool
@@ -60,9 +63,16 @@ func (h *RegisterEvidenceHandler) WithChecks(c DocumentChecker) *RegisterEvidenc
 	return h
 }
 
-// WithCallbackSecret configures the shared secret that authenticates registry callbacks.
-func (h *RegisterEvidenceHandler) WithCallbackSecret(secret string) *RegisterEvidenceHandler {
-	h.callbackSecret = []byte(secret)
+// CallbackNonceStore records a callback nonce as used. fresh is false when (tenant, key id, nonce) was already
+// consumed and has not expired. store.PgStore implements it.
+type CallbackNonceStore interface {
+	ConsumeCallbackNonce(ctx context.Context, keyID, nonce string, now, expiresAt time.Time) (fresh bool, err error)
+}
+
+// WithCallbackAuth configures how registry callbacks are authenticated: the keyring/audience/window policy and the
+// store that remembers nonces. A nil verifier, an unconfigured one or a nil store leaves callbacks refused (503).
+func (h *RegisterEvidenceHandler) WithCallbackAuth(v *callbackauth.Verifier, nonces CallbackNonceStore) *RegisterEvidenceHandler {
+	h.callbackAuth, h.callbackNonces = v, nonces
 	return h
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -386,4 +387,36 @@ func (s *PgStore) ListShareFilingReviews(ctx context.Context, subject domain.Sha
 		out = append(out, *v)
 	}
 	return out, rows.Err()
+}
+
+// ConsumeCallbackNonce records that a signed registry callback used (tenant, keyID, nonce) at now, remembered until
+// expiresAt, and reports whether it was fresh. A nonce already recorded and not yet expired is a replay (false).
+// An expired row of the same triple is re-claimed in place. Expired rows of this tenant are pruned, at most 100 per call.
+func (s *PgStore) ConsumeCallbackNonce(ctx context.Context, keyID, nonce string, now, expiresAt time.Time) (bool, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tenant := middleware.GetTenantID(ctx)
+	if _, err := tx.Exec(ctx, `DELETE FROM registry_callback_nonces WHERE ctid IN
+		(SELECT ctid FROM registry_callback_nonces WHERE tenant_id = $1 AND expires_at <= $2 LIMIT 100)`, tenant, now); err != nil {
+		return false, fmt.Errorf("prune callback nonces: %w", err)
+	}
+	var one int
+	err = tx.QueryRow(ctx, `INSERT INTO registry_callback_nonces (tenant_id, key_id, nonce, first_seen_at, expires_at)
+		VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT (tenant_id, key_id, nonce) DO UPDATE SET first_seen_at = EXCLUDED.first_seen_at, expires_at = EXCLUDED.expires_at
+		WHERE registry_callback_nonces.expires_at <= EXCLUDED.first_seen_at
+		RETURNING 1`, tenant, keyID, nonce, now, expiresAt).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("record callback nonce: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }

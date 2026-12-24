@@ -17,6 +17,7 @@ import (
 
 	"zoiko.io/corporate-actions-svc/internal/authz"
 	"zoiko.io/corporate-actions-svc/internal/boardresolutions"
+	"zoiko.io/corporate-actions-svc/internal/callbackauth"
 	"zoiko.io/corporate-actions-svc/internal/config"
 	"zoiko.io/corporate-actions-svc/internal/containment"
 	svcenvelope "zoiko.io/corporate-actions-svc/internal/envelope"
@@ -134,7 +135,11 @@ func main() {
 	handler.RegisterCorporateRecordRoutes(r, recordH)
 	// Evidence attached to register records, share register filings, officer filings list and share class capital detail.
 	// Registered after the register routers it extends. The document check asks document-vault-svc; unset reads NOT_CONFIGURED.
-	handler.RegisterRegisterEvidenceRoutes(r, handler.NewRegisterEvidenceHandler(shareH, pgStore).WithChecks(recordchecks.New(vault.NewClient(cfg.DocumentVaultURL), retention.NewClient(cfg.RetentionRegistryURL))).WithCallbackSecret(cfg.RegistryCallbackSecret).WithCallbackWorkloads(cfg.RegistryCallbackWorkloads))
+	callbackVerifier, err := callbackauth.New(cfg.RegistryCallbackKeys, cfg.RegistryCallbackRetiredKeys, cfg.RegistryCallbackAudience, cfg.RegistryCallbackMaxSkew, cfg.RegistryCallbackNonceTTL)
+	if err != nil {
+		logger.Fatal("registry callback configuration", zap.Error(err))
+	}
+	handler.RegisterRegisterEvidenceRoutes(r, handler.NewRegisterEvidenceHandler(shareH, pgStore).WithChecks(recordchecks.New(vault.NewClient(cfg.DocumentVaultURL), retention.NewClient(cfg.RetentionRegistryURL))).WithCallbackAuth(callbackVerifier, pgStore).WithCallbackWorkloads(cfg.RegistryCallbackWorkloads))
 	handler.RegisterContainmentRoutes(r, h)
 	// Governed redrive of quarantined outbox events (Q16): list, single requeue, scoped redrive, maker-checker for bulk.
 	redriveCfg, err := handler.RedriveConfigFromEnv()
@@ -152,7 +157,7 @@ func main() {
 	}
 
 	go func() {
-		logger.Info("registry callback configuration", zap.Bool("secret_configured", cfg.RegistryCallbackSecret != ""), zap.Int("allowed_workloads", len(cfg.RegistryCallbackWorkloads)))
+		logger.Info("registry callback configuration", zap.Bool("callback_auth_configured", callbackVerifier.Configured()), zap.Int("callback_keys", len(cfg.RegistryCallbackKeys)), zap.Int("allowed_workloads", len(cfg.RegistryCallbackWorkloads)))
 		logger.Info("starting corporate-actions-svc", zap.String("port", cfg.Port))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Fatal("server ListenAndServe error", zap.Error(err))

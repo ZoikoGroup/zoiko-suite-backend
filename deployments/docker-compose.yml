@@ -4756,7 +4756,8 @@ services:
       DOCUMENT_VAULT_URL: "http://document-vault-svc:8094"
       RETENTION_REGISTRY_URL: "http://retention-registry-svc:8148"
       # Registry callbacks (POST /v1/registry-callbacks/share-filings) are refused (503) until BOTH are set:
-      #   REGISTRY_CALLBACK_SECRET:    HMAC-SHA256 shared secret (supply from the secret store; not set here)
+      #   REGISTRY_CALLBACK_KEYS:      id=secret keyring for HMAC-SHA256 request signing (>=32 byte secrets; supply from the secret store; not set here)
+      #   REGISTRY_CALLBACK_AUDIENCE:  audience the registry must sign
       #   REGISTRY_CALLBACK_WORKLOADS: comma-separated allow-list of registry workload ids (no empty tokens)
     depends_on:
       postgres:

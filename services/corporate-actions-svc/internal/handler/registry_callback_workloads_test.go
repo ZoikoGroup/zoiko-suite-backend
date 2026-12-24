@@ -14,7 +14,7 @@ import (
 func cbRouter(fa *fakeAttest, secret string, workloads []string) http.Handler {
 	base := New(newStubStore(), &recordingAuthz{}, &stubEvidenceReq{}, &stubResolutions{}, zap.NewNop()).WithContainmentGuard(allowGuard{})
 	r := chi.NewRouter()
-	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(NewShareRegister(base, &fakeShares{}), fa).WithCallbackSecret(secret).WithCallbackWorkloads(workloads))
+	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(NewShareRegister(base, &fakeShares{}), fa).WithCallbackAuth(testVerifier(secret), newFakeNonces()).WithCallbackWorkloads(workloads))
 	return r
 }
 

@@ -44,3 +44,37 @@ func TestLoad_RegistryCallbackWorkloads(t *testing.T) {
 		t.Fatalf("unset must load as empty: %v %v", c, err)
 	}
 }
+
+func TestLoad_RegistryCallbackAuth(t *testing.T) {
+	t.Setenv("EVENT_RESIDENCY_REGION", "local")
+	t.Setenv("DATABASE_URL", "postgres://x")
+	// unset: loads, with nothing configured (the handler then answers 503)
+	c, err := Load()
+	if err != nil || len(c.RegistryCallbackKeys) != 0 || c.RegistryCallbackAudience != "" {
+		t.Fatalf("unset: %+v %v", c, err)
+	}
+	k1, k2 := "test-only-key-one-0123456789abcdefghij", "test-only-key-two-0123456789abcdefghij"
+	t.Setenv("REGISTRY_CALLBACK_KEYS", "a="+k1+", b="+k2)
+	t.Setenv("REGISTRY_CALLBACK_RETIRED_KEYS", "old")
+	t.Setenv("REGISTRY_CALLBACK_AUDIENCE", " aud-x ")
+	t.Setenv("REGISTRY_CALLBACK_MAX_SKEW", "2m")
+	t.Setenv("REGISTRY_CALLBACK_NONCE_TTL", "10m")
+	c, err = Load()
+	if err != nil || len(c.RegistryCallbackKeys) != 2 || c.RegistryCallbackAudience != "aud-x" || c.RegistryCallbackMaxSkew.Minutes() != 2 ||
+		c.RegistryCallbackNonceTTL.Minutes() != 10 || !reflect.DeepEqual(c.RegistryCallbackRetiredKeys, []string{"old"}) {
+		t.Fatalf("set: %+v %v", c, err)
+	}
+	bad := map[string]string{
+		"REGISTRY_CALLBACK_KEYS":      "a=short",
+		"REGISTRY_CALLBACK_MAX_SKEW":  "soon",
+		"REGISTRY_CALLBACK_NONCE_TTL": "1m", // below twice the 2m skew
+	}
+	for k, v := range bad {
+		t.Run(k, func(t *testing.T) {
+			t.Setenv(k, v)
+			if _, err := Load(); err == nil {
+				t.Fatalf("%s=%q must fail startup", k, v)
+			}
+		})
+	}
+}

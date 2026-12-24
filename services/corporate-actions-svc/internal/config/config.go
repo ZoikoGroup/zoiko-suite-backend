@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
+
+	"zoiko.io/corporate-actions-svc/internal/callbackauth"
 )
 
 type Config struct {
@@ -24,9 +27,18 @@ type Config struct {
 	// legal-hold checks on corporate records. They have NO default: unset, the checks read NOT_CHECKED (NOT_CONFIGURED).
 	DocumentVaultURL     string
 	RetentionRegistryURL string
-	// RegistryCallbackSecret (REGISTRY_CALLBACK_SECRET) authenticates registry callbacks (HMAC-SHA256 over the body).
-	// It has NO default: unset, the callback endpoint refuses every callback (503).
-	RegistryCallbackSecret string
+	// RegistryCallbackKeys (REGISTRY_CALLBACK_KEYS, "id=secret,id2=secret2") is the keyring that authenticates registry
+	// callbacks (HMAC-SHA256 over a canonical string, see internal/callbackauth). Two or more active keys allow rotation.
+	// RegistryCallbackRetiredKeys (REGISTRY_CALLBACK_RETIRED_KEYS, ids) are refused even if still present above.
+	// RegistryCallbackAudience (REGISTRY_CALLBACK_AUDIENCE) is the audience every callback must be signed for.
+	// None has a default: unset, the callback endpoint refuses every callback (503 CALLBACK_NOT_CONFIGURED).
+	// RegistryCallbackMaxSkew (REGISTRY_CALLBACK_MAX_SKEW, Go duration, default 5m, max 1h) is the timestamp window either
+	// side of now; RegistryCallbackNonceTTL (REGISTRY_CALLBACK_NONCE_TTL, default 15m) must be at least twice the skew.
+	RegistryCallbackKeys        []callbackauth.Key
+	RegistryCallbackRetiredKeys []string
+	RegistryCallbackAudience    string
+	RegistryCallbackMaxSkew     time.Duration
+	RegistryCallbackNonceTTL    time.Duration
 	// RegistryCallbackWorkloads (REGISTRY_CALLBACK_WORKLOADS) is the allow-list of workload ids that may make a registry
 	// callback (comma-separated; trimmed, de-duplicated). No default: empty or unset, every callback is refused (503)
 	// even when the secret is set.
@@ -58,6 +70,26 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("REGISTRY_CALLBACK_WORKLOADS: %w", err)
 	}
+	keys, err := callbackauth.ParseKeyring(os.Getenv("REGISTRY_CALLBACK_KEYS"))
+	if err != nil {
+		return nil, fmt.Errorf("REGISTRY_CALLBACK_KEYS: %w", err)
+	}
+	retired, err := ParseWorkloadAllowList(os.Getenv("REGISTRY_CALLBACK_RETIRED_KEYS"))
+	if err != nil {
+		return nil, fmt.Errorf("REGISTRY_CALLBACK_RETIRED_KEYS: %w", err)
+	}
+	skew, err := parseDuration("REGISTRY_CALLBACK_MAX_SKEW")
+	if err != nil {
+		return nil, err
+	}
+	nonceTTL, err := parseDuration("REGISTRY_CALLBACK_NONCE_TTL")
+	if err != nil {
+		return nil, err
+	}
+	// Validate the policy now so a bad combination fails startup rather than a callback.
+	if _, err := callbackauth.New(keys, retired, os.Getenv("REGISTRY_CALLBACK_AUDIENCE"), skew, nonceTTL); err != nil {
+		return nil, fmt.Errorf("registry callback configuration: %w", err)
+	}
 	return &Config{
 		EventResidencyRegion:   region,
 		Port:                   port,
@@ -70,7 +102,11 @@ func Load() (*Config, error) {
 		BoardResolutionsURL:    getEnvOrDefault("BOARD_RESOLUTIONS_URL", "http://board-resolutions-svc:8122"),
 		DocumentVaultURL:       os.Getenv("DOCUMENT_VAULT_URL"),
 		RetentionRegistryURL:   os.Getenv("RETENTION_REGISTRY_URL"),
-		RegistryCallbackSecret: os.Getenv("REGISTRY_CALLBACK_SECRET"),
+		RegistryCallbackKeys:        keys,
+		RegistryCallbackRetiredKeys: retired,
+		RegistryCallbackAudience:    strings.TrimSpace(os.Getenv("REGISTRY_CALLBACK_AUDIENCE")),
+		RegistryCallbackMaxSkew:     skew,
+		RegistryCallbackNonceTTL:    nonceTTL,
 
 		RegistryCallbackWorkloads: workloads,
 
@@ -111,4 +147,17 @@ func ParseWorkloadAllowList(raw string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// parseDuration reads a Go duration from the environment; unset is zero (the callbackauth default applies).
+func parseDuration(key string) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%s: must be a positive duration such as 5m", key)
+	}
+	return d, nil
 }

@@ -34,6 +34,7 @@ import (
 var rlsnsuTables = []rlsnsuTable{
 	{name: "legal_containment_switches", noDelete: true},
 	{name: "legal_containment_audit", appendOnly: true},
+	{name: "registry_callback_nonces"},
 }
 
 // rlsnsuExtra are policy-less assertions on pre-existing tables touched by the same migrations (FORCE only).
