@@ -15,6 +15,20 @@
         }
       }
     },
+    "board-outbox-redrive": {
+      "address": "zoikosuite.legal.board-outbox-redrive.v1",
+      "messages": {
+        "executed": {
+          "$ref": "#/components/messages/board-outbox-redrive.executed"
+        },
+        "rejected": {
+          "$ref": "#/components/messages/board-outbox-redrive.rejected"
+        },
+        "requested": {
+          "$ref": "#/components/messages/board-outbox-redrive.requested"
+        }
+      }
+    },
     "calendar-obligation": {
       "address": "zoikosuite.legal.calendar-obligation.v1",
       "messages": {
@@ -465,6 +479,20 @@
         },
         "reviewed": {
           "$ref": "#/components/messages/dispute-containment-switch.reviewed"
+        }
+      }
+    },
+    "esignature-outbox-redrive": {
+      "address": "zoikosuite.legal.esignature-outbox-redrive.v1",
+      "messages": {
+        "executed": {
+          "$ref": "#/components/messages/esignature-outbox-redrive.executed"
+        },
+        "rejected": {
+          "$ref": "#/components/messages/esignature-outbox-redrive.rejected"
+        },
+        "requested": {
+          "$ref": "#/components/messages/esignature-outbox-redrive.requested"
         }
       }
     },
@@ -1337,6 +1365,42 @@
         "summary": "Beneficial Owner: declared.",
         "title": "beneficial-owner declared",
         "x-zoiko-event-type": "com.zoikosuite.legal.beneficial-owner.declared",
+        "x-zoiko-origin": "extension"
+      },
+      "board-outbox-redrive.executed": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.board-outbox-redrive.executed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Board Outbox Redrive: executed.",
+        "title": "board-outbox-redrive executed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.board-outbox-redrive.executed",
+        "x-zoiko-origin": "extension"
+      },
+      "board-outbox-redrive.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.board-outbox-redrive.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Board Outbox Redrive: rejected.",
+        "title": "board-outbox-redrive rejected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.board-outbox-redrive.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "board-outbox-redrive.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.board-outbox-redrive.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Board Outbox Redrive: requested.",
+        "title": "board-outbox-redrive requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.board-outbox-redrive.requested",
         "x-zoiko-origin": "extension"
       },
       "calendar-obligation.breached": {
@@ -2789,6 +2853,42 @@
         "summary": "Dispute Containment Switch: reviewed.",
         "title": "dispute-containment-switch reviewed",
         "x-zoiko-event-type": "com.zoikosuite.legal.dispute-containment-switch.reviewed",
+        "x-zoiko-origin": "extension"
+      },
+      "esignature-outbox-redrive.executed": {
+        "contentType": "application/json",
+        "description": "Producer: Esignature Integration Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.esignature-outbox-redrive.executed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Esignature Outbox Redrive: executed.",
+        "title": "esignature-outbox-redrive executed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.esignature-outbox-redrive.executed",
+        "x-zoiko-origin": "extension"
+      },
+      "esignature-outbox-redrive.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Esignature Integration Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.esignature-outbox-redrive.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Esignature Outbox Redrive: rejected.",
+        "title": "esignature-outbox-redrive rejected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.esignature-outbox-redrive.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "esignature-outbox-redrive.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Esignature Integration Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.esignature-outbox-redrive.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Esignature Outbox Redrive: requested.",
+        "title": "esignature-outbox-redrive requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.esignature-outbox-redrive.requested",
         "x-zoiko-origin": "extension"
       },
       "filing-outbox-redrive.executed": {
@@ -5559,6 +5659,25 @@
       ],
       "summary": "Publish beneficial-owner facts after the authoritative commit (transactional outbox)."
     },
+    "publish.board-outbox-redrive": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/board-outbox-redrive"
+      },
+      "description": "Producer(s): Board Resolutions Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/board-outbox-redrive/messages/executed"
+        },
+        {
+          "$ref": "#/channels/board-outbox-redrive/messages/rejected"
+        },
+        {
+          "$ref": "#/channels/board-outbox-redrive/messages/requested"
+        }
+      ],
+      "summary": "Publish board-outbox-redrive facts after the authoritative commit (transactional outbox)."
+    },
     "publish.calendar-obligation": {
       "action": "send",
       "channel": {
@@ -6101,6 +6220,25 @@
         }
       ],
       "summary": "Publish dispute-containment-switch facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.esignature-outbox-redrive": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/esignature-outbox-redrive"
+      },
+      "description": "Producer(s): Esignature Integration Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/esignature-outbox-redrive/messages/executed"
+        },
+        {
+          "$ref": "#/channels/esignature-outbox-redrive/messages/rejected"
+        },
+        {
+          "$ref": "#/channels/esignature-outbox-redrive/messages/requested"
+        }
+      ],
+      "summary": "Publish esignature-outbox-redrive facts after the authoritative commit (transactional outbox)."
     },
     "publish.filing": {
       "action": "send",
