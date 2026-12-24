@@ -368,3 +368,78 @@ func TestApprovedS1ActionsAreRegisteredAndNotConferredByBroadActions(t *testing.
 		}
 	}
 }
+
+// The eight PROPOSED actions of migrations 000096 (tenant-wide containment) and 000097 (cap-table certification) are registered with the
+// suggested tiers (suggestions only, not IAM-reviewed), each is granted only by its own templates, no template holds two privileged duties,
+// and the per-entity CONTAINMENT_SWITCH_* and OWNERSHIP_SNAPSHOT_CERTIFY actions are not conferred together with them.
+func TestProposedTenantWideContainmentAndCapTableCertificationActions(t *testing.T) {
+	ms := upMigrations(t)
+	reg := registered(ms)
+	gr := grants(ms)
+	proposed := map[string]string{
+		"CONTAINMENT_TENANT_WIDE_REQUEST": "CRITICAL", "CONTAINMENT_TENANT_WIDE_APPROVE": "CRITICAL", "CONTAINMENT_TENANT_WIDE_REVIEW": "CRITICAL",
+		"CONTAINMENT_TENANT_WIDE_RESTORE_APPROVE": "CRITICAL", "CONTAINMENT_TENANT_WIDE_RESTORE": "CRITICAL", "CONTAINMENT_TENANT_WIDE_READ": "STANDARD",
+		"CAP_TABLE_CERTIFICATION_APPROVE": "CRITICAL", "CAP_TABLE_CERTIFICATION_REVOKE": "HIGH",
+	}
+	for n, tier := range proposed {
+		mig, ok := reg[n]
+		if !ok {
+			t.Errorf("%s is not registered", n)
+			continue
+		}
+		if !strings.HasPrefix(mig, "000096_") && !strings.HasPrefix(mig, "000097_") {
+			t.Errorf("%s registered by %s, want 000096 or 000097", n, mig)
+		}
+		for _, m := range ms {
+			for _, r := range rowRe.FindAllStringSubmatch(m.text, -1) {
+				if r[1] == n && r[2] != "LEGACY" {
+					t.Errorf("%s: unexpected naming %s", n, r[2])
+				}
+			}
+		}
+		if len(gr[n]) == 0 {
+			t.Errorf("%s has no template of its own", n)
+		}
+		for _, g := range gr[n] {
+			if !strings.HasPrefix(g.migration, "000096_") && !strings.HasPrefix(g.migration, "000097_") {
+				t.Errorf("%s granted by template %s from migration %s", n, g.template, g.migration)
+			}
+		}
+		// the tier is the suggested one, written beside the action row
+		for _, m := range ms {
+			if strings.HasPrefix(m.name, "000096_") || strings.HasPrefix(m.name, "000097_") {
+				if strings.Contains(m.text, "('"+n+"',") && !strings.Contains(m.text, "'"+tier+"', 'PROPOSED") && !strings.Contains(m.text, "'LEGACY', '"+tier+"'") {
+					t.Errorf("%s: tier %s not found in %s", n, tier, m.name)
+				}
+			}
+		}
+	}
+	privileged := map[string]bool{}
+	for n := range proposed {
+		if n != "CONTAINMENT_TENANT_WIDE_READ" {
+			privileged[n] = true
+		}
+	}
+	other := []string{"CONTAINMENT_SWITCH_REQUEST", "CONTAINMENT_SWITCH_APPROVE", "CONTAINMENT_SWITCH_REVIEW", "CONTAINMENT_SWITCH_RESTORE", "CONTAINMENT_SWITCH_READ", "OWNERSHIP_SNAPSHOT_CERTIFY"}
+	for _, m := range ms {
+		for _, tpl := range tplRe.FindAllStringSubmatch(m.text, -1) {
+			count, hasOther := 0, false
+			for _, a := range quotedRe.FindAllStringSubmatch(tpl[3], -1) {
+				if privileged[a[1]] {
+					count++
+				}
+				for _, o := range other {
+					if a[1] == o && (strings.HasPrefix(m.name, "000096_") || strings.HasPrefix(m.name, "000097_")) {
+						hasOther = true
+					}
+				}
+			}
+			if count > 1 {
+				t.Errorf("template %s (migration %s) holds %d privileged proposed duties", tpl[1], m.name, count)
+			}
+			if hasOther {
+				t.Errorf("template %s (migration %s) mixes a proposed action with a per-entity or maker action", tpl[1], m.name)
+			}
+		}
+	}
+}

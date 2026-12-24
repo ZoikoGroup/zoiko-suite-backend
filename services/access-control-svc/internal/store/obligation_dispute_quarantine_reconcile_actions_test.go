@@ -51,10 +51,18 @@ func TestMigration000093_DownRemovesOnlyItsOwn(t *testing.T) {
 	require.NoError(t, err)
 	down95, err := os.ReadFile("../../deployments/migrations/000095_register_contract_historical_evidence_read_action.down.sql")
 	require.NoError(t, err)
+	down96, err := os.ReadFile("../../deployments/migrations/000096_register_tenant_wide_containment_actions.down.sql")
+	require.NoError(t, err)
+	down97, err := os.ReadFile("../../deployments/migrations/000097_register_cap_table_certification_actions.down.sql")
+	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback(ctx) }()
-	_, err = tx.Exec(ctx, string(down95)) // newest first: 000095, then 000094, then 000093
+	_, err = tx.Exec(ctx, string(down97)) // newest first: 000097, 000096, 000095, 000094, then 000093
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, string(down96))
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, string(down95))
 	require.NoError(t, err)
 	_, err = tx.Exec(ctx, string(down94)) // migrations are reverted newest first; 000094 adds version 2 of these templates
 	require.NoError(t, err)
