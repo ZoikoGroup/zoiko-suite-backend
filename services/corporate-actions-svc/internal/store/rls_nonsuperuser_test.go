@@ -35,6 +35,9 @@ var rlsnsuTables = []rlsnsuTable{
 	{name: "legal_containment_switches", noDelete: true},
 	{name: "legal_containment_audit", appendOnly: true},
 	{name: "registry_callback_nonces"},
+	{name: "cap_table_certifications", noDelete: true},
+	{name: "cap_table_certification_history", appendOnly: true},
+	{name: "cap_table_certification_evidence", appendOnly: true},
 }
 
 // rlsnsuExtra are policy-less assertions on pre-existing tables touched by the same migrations (FORCE only).

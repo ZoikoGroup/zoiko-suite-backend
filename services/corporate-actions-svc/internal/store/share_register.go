@@ -420,6 +420,11 @@ func (s *PgStore) EffectShareTransaction(ctx context.Context, id, principalID st
 	if err := s.flushEvents(ctx, tx, StaleSnapshots{Txn: out, Snapshots: staleSince(snaps, out)}); err != nil {
 		return nil, err
 	}
+	// L20: every CERTIFIED cap-table certification this transaction made untrue is invalidated in the same transaction
+	// (history row and event included). The registry callback (S2) does not come through here.
+	if err := invalidateOnEffect(ctx, tx, out); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}

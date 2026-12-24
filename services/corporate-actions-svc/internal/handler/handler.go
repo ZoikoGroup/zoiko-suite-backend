@@ -48,6 +48,9 @@ type Handler struct {
 	// contain and guard are Round 2 Q13 emergency containment; a nil guard refuses contained commands (default deny).
 	contain *containment.API
 	guard   containment.Guard
+
+	// capGate is the L20 cap-table certification gate (G1); nil means ungated.
+	capGate *capGate
 }
 
 // ResolutionVerifier checks a resolution_id against board-resolutions-svc.
@@ -388,8 +391,12 @@ func (h *Handler) ExecuteAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := announceCorr(r.Context(), correlationID, principalID, "corporate_action.executed", pickAction)
+	ctx, gateReq := h.withCapTableGate(ctx)
 	a, err := h.store.ExecuteAction(ctx, id, &req)
 	if err != nil {
+		if h.writeGateErr(w, err) {
+			return
+		}
 		switch {
 		case errors.Is(err, domain.ErrVersionConflict):
 			writeVersionConflict(w, err)
@@ -402,6 +409,7 @@ func (h *Handler) ExecuteAction(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	h.logShadowGate(gateReq, a)
 
 	writeJSON(w, http.StatusOK, a)
 }

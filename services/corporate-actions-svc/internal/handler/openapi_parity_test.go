@@ -55,6 +55,7 @@ func TestOpenAPIMatchesTheRouter(t *testing.T) {
 	RegisterOutboxRedriveRoutes(r, NewOutboxRedriveHandler(&recordingAuthz{}, nil, nil, DefaultRedriveConfig()))
 	RegisterRegisterEvidenceRoutes(r, NewRegisterEvidenceHandler(shareH, nil))
 	RegisterContainmentRoutes(r, base)
+	RegisterCapTableCertificationRoutes(r, NewCapTableCertification(shareH, nil))
 
 	routed := map[string]bool{}
 	_ = chi.Walk(r, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {

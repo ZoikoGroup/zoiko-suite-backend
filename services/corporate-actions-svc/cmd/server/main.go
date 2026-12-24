@@ -88,7 +88,9 @@ func main() {
 
 	resolutionClient := boardresolutions.NewClient(cfg.BoardResolutionsURL)
 	h := handler.New(pgStore, authzClient, evidenceReqClient, resolutionClient, logger).
-		WithContainment(containment.NewStore(pool))
+		WithContainment(containment.NewStore(pool)).
+		WithCapTableGate(handler.CapTableGateConfig{Enforce: cfg.CapTableGate.Require, ActionTypes: cfg.CapTableGate.ActionTypes, MaxAge: cfg.CapTableGate.MaxAge})
+	logger.Info("cap table certification gate", zap.Bool("enforcing", cfg.CapTableGate.Require), zap.Strings("action_types", cfg.CapTableGate.ActionTypes), zap.Duration("max_age", cfg.CapTableGate.MaxAge), zap.Bool("max_age_decided", cfg.CapTableGate.MaxAgeDecided))
 
 	r := chi.NewRouter()
 	r.Use(chimiddleware.RequestID)
@@ -141,6 +143,8 @@ func main() {
 	}
 	handler.RegisterRegisterEvidenceRoutes(r, handler.NewRegisterEvidenceHandler(shareH, pgStore).WithChecks(recordchecks.New(vault.NewClient(cfg.DocumentVaultURL), retention.NewClient(cfg.RetentionRegistryURL))).WithCallbackAuth(callbackVerifier, pgStore).WithCallbackWorkloads(cfg.RegistryCallbackWorkloads))
 	handler.RegisterContainmentRoutes(r, h)
+	// L20 cap-table certification (maker-checker over an ownership snapshot).
+	handler.RegisterCapTableCertificationRoutes(r, handler.NewCapTableCertification(shareH, pgStore).WithMaxAge(cfg.CapTableGate.MaxAge))
 	// Governed redrive of quarantined outbox events (Q16): list, single requeue, scoped redrive, maker-checker for bulk.
 	redriveCfg, err := handler.RedriveConfigFromEnv()
 	if err != nil {

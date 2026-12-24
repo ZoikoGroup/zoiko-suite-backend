@@ -315,6 +315,7 @@ func (h *ShareRegisterHandler) EffectShareTransaction(w http.ResponseWriter, r *
 		}
 		return drafts
 	})
+	ctx = store.WithCorrelationID(ctx, corr)
 	t, err := h.shares.EffectShareTransaction(ctx, id, principalID)
 	if err != nil {
 		h.shareErr(w, err, "failed to take share transaction into effect")

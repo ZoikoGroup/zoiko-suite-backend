@@ -44,6 +44,9 @@ type Config struct {
 	// even when the secret is set.
 	RegistryCallbackWorkloads []string
 
+	// CapTableGate is the L20 cap-table certification gate (see cap_table_gate.go). Default: shadow mode.
+	CapTableGate CapTableGate
+
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
 	// Disabled by default — AuthzServiceURL (plain HTTP) keeps being used
@@ -90,6 +93,10 @@ func Load() (*Config, error) {
 	if _, err := callbackauth.New(keys, retired, os.Getenv("REGISTRY_CALLBACK_AUDIENCE"), skew, nonceTTL); err != nil {
 		return nil, fmt.Errorf("registry callback configuration: %w", err)
 	}
+	capGate, err := loadCapTableGate()
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
 		EventResidencyRegion:   region,
 		Port:                   port,
@@ -109,6 +116,7 @@ func Load() (*Config, error) {
 		RegistryCallbackNonceTTL:    nonceTTL,
 
 		RegistryCallbackWorkloads: workloads,
+		CapTableGate:              capGate,
 
 		AuthzMTLSEnabled:         getEnvOrDefault("AUTHZ_MTLS_ENABLED", "false") == "true",
 		AuthzMTLSURL:             getEnvOrDefault("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),

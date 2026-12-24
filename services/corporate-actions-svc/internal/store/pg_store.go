@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -286,6 +287,19 @@ func (s *PgStore) ExecuteAction(ctx context.Context, id string, req *domain.Exec
 
 	if a.Status == domain.ActionStatusExecuted {
 		return nil, domain.ErrActionAlreadyExecuted
+	}
+
+	// L20 cap-table certification gate (design G1), inside this transaction and under the action row lock so the check and the
+	// act cannot be separated by a register change. Not requested (nil) means ungated; shadow mode never refuses.
+	if gr := capTableGateFrom(ctx); gr != nil && gr.ActionTypes[atype] {
+		if gerr := applyCapTableGate(ctx, tx, gr, a.LegalEntityID, a.EffectiveDate); gerr != nil {
+			var ref *CapTableGateRefusal
+			if errors.As(gerr, &ref) && ref.Usable.Healed {
+				// the stale certification was found out and invalidated: keep that record although the action is refused
+				_ = tx.Commit(ctx)
+			}
+			return nil, gerr
+		}
 	}
 
 	now := time.Now().UTC()

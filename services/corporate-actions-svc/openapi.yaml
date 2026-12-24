@@ -47,7 +47,8 @@ info:
     office_appointment.proposed, .approved, .recorded; officer.resigned, .removed;
     office_filing.recorded; share_transaction.proposed, .approved, .registered,
     .reversal_proposed, .reversed; shares.issued, .transferred, .cancelled;
-    ownership_snapshot.certified, .invalidated; beneficial_owner.declared, .confirmed,
+    ownership_snapshot.certified, .invalidated; cap_table_certification.submitted, .certified, .rejected, .invalidated,
+    .revoked; beneficial_owner.declared, .confirmed,
     .ceased. Aggregate payloads carry `row_version`.
 servers:
   - url: http://localhost:8123
@@ -64,6 +65,8 @@ tags:
     description: Share classes, the share transaction ledger, cap table and ownership snapshots
   - name: LEG-03 beneficial-owners
     description: Beneficial-owner declarations and their review against the cap table
+  - name: LEG-03 cap-table-certification
+    description: L20 maker-checker certification of an ownership snapshot, its status machine, history, and the gate that corporate actions consult
   - name: outbox-admin
     description: Q16 quarantined outbox events and their governed, audited redrive (maker-checker for bulk)
   - name: containment
@@ -200,6 +203,11 @@ paths:
         The executor may not be the creator (403). Required evidence must be sufficient
         (evidence-requirements-svc: 422 when missing, 503 when it cannot be asked). An action
         that is already EXECUTED is refused with 409.
+        For SHARE_ISSUANCE, SHARE_BUYBACK and DIVIDEND_DECLARATION (CAP_TABLE_GATED_ACTION_TYPES) the cap-table certification
+        gate applies: with REQUIRE_CERTIFIED_CAP_TABLE=true a missing, stale, expired or not-CERTIFIED certification for the
+        action effective date is refused with 409 (code cap_table_certification_required | _stale | _expired | _<status>) and an
+        unavailable check with 503 cap_table_gate_unavailable (fail closed). With the flag unset (default) the gate runs in shadow
+        mode: it logs and counts a would-block and never refuses.
       x-required-action: CORPORATE_ACTION_EXECUTE
       parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody:
@@ -1226,6 +1234,217 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/Unavailable'}
+
+
+  # ---------------------------------------------------------------- L20 cap-table certification
+  /v1/cap-table-certifications:
+    post:
+      tags: [LEG-03 cap-table-certification]
+      operationId: proposeCapTableCertification
+      summary: Propose a certification of an ownership snapshot (the maker step)
+      description: |
+        The maker step. Needs OWNERSHIP_SNAPSHOT_CERTIFY. The snapshot must still be current (409 cap_table_certification_stale
+        otherwise) and at least one evidence reference of this legal entity is required; evidence stays UNVERIFIED unless the vault
+        verified it when it was attached. A PROPOSED certification for the same entity and date is superseded; a CERTIFIED one that
+        is still true must be revoked first (409 cap_table_certification_open). Refused 423 while an
+        OWNERSHIP_SNAPSHOT_CERTIFICATION containment switch is engaged. A certification covers ledger consistency only: holder
+        identity is UNVERIFIED and registry acceptance is NOT_CONNECTED.
+      x-required-action: OWNERSHIP_SNAPSHOT_CERTIFY
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SubmitCapTableCertification'}
+      responses:
+        '201':
+          description: Proposed, status PROPOSED, row_version 1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CapTableCertification'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '423': {$ref: '#/components/responses/Contained'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      tags: [LEG-03 cap-table-certification]
+      operationId: listCapTableCertifications
+      summary: List the certifications of an entity
+      description: Read-only; never contained. Evidence whose link has been restricted is not disclosed.
+      x-required-action: SHARE_REGISTER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: Certifications
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  certifications: {type: array, items: {$ref: '#/components/schemas/CapTableCertification'}}
+                  total: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/cap-table-certifications/current:
+    get:
+      tags: [LEG-03 cap-table-certification]
+      operationId: getCurrentCapTableCertification
+      summary: Is there a usable certification for this entity and date
+      description: |
+        What other services call. Recomputes the ledger fingerprint and the snapshot drift now rather than trusting the stored
+        status, and writes nothing. `usable` is true only for a CERTIFIED, non-stale certification within the configured maximum age.
+      x-required-action: SHARE_REGISTER_READ
+      parameters:
+        - {name: legal_entity_id, in: query, required: true, schema: {type: string}}
+        - {name: as_of, in: query, required: true, schema: {type: string, format: date}}
+      responses:
+        '200':
+          description: The verdict with reason codes
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CapTableCertificationUsable'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/cap-table-certifications/{id}:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-03 cap-table-certification]
+      operationId: getCapTableCertification
+      summary: Get a certification
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: The certification, with its scope statement and what it does not certify
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CapTableCertification'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/cap-table-certifications/{id}/history:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      tags: [LEG-03 cap-table-certification]
+      operationId: getCapTableCertificationHistory
+      summary: The append-only history of a certification
+      x-required-action: SHARE_REGISTER_READ
+      responses:
+        '200':
+          description: One entry per transition, oldest first. System-driven invalidation records actor system:register-change
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  history: {type: array, items: {$ref: '#/components/schemas/CapTableCertificationHistoryEntry'}}
+                  total: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/cap-table-certifications/{id}/approve:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 cap-table-certification]
+      operationId: approveCapTableCertification
+      summary: Approve a proposed certification (the checker step)
+      description: |
+        The checker must differ from the maker and from the person who certified the snapshot (403). expected_version is
+        required (400 when absent). The ledger is re-verified under the class locks: a changed register is 409
+        cap_table_certification_stale. Refused 423 while the OWNERSHIP_SNAPSHOT_CERTIFICATION switch is engaged.
+      x-required-action: CAP_TABLE_CERTIFICATION_APPROVE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DecideCapTableCertification'}
+      responses:
+        '200':
+          description: CERTIFIED
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CapTableCertification'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '423': {$ref: '#/components/responses/Contained'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/cap-table-certifications/{id}/reject:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 cap-table-certification]
+      operationId: rejectCapTableCertification
+      summary: Reject a proposed certification
+      description: Same checker rules and containment as approve; a reason is required (400).
+      x-required-action: CAP_TABLE_CERTIFICATION_APPROVE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DecideCapTableCertification'}
+      responses:
+        '200':
+          description: REJECTED
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CapTableCertification'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '423': {$ref: '#/components/responses/Contained'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/cap-table-certifications/{id}/revoke:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 cap-table-certification]
+      operationId: revokeCapTableCertification
+      summary: Revoke a certified certification
+      description: |
+        Withdraws reliance. A reason is mandatory and expected_version is required (400). Needs a different action from approve but
+        no second person, and is NOT blocked by containment: it only reduces reliance, which is lawful mitigation.
+      x-required-action: CAP_TABLE_CERTIFICATION_REVOKE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RevokeCapTableCertification'}
+      responses:
+        '200':
+          description: REVOKED
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CapTableCertification'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
 
   # ---------------------------------------------------------------- LEG-03 beneficial owners
   /v1/beneficial-owners:
@@ -3212,6 +3431,88 @@ components:
         current: {type: boolean, description: Derived on read; false when the register has since changed for this date}
         drift: {type: array, items: {type: string}}
 
+
+    SubmitCapTableCertification:
+      type: object
+      required: [snapshot_id, evidence_ids]
+      properties:
+        snapshot_id: {type: string}
+        evidence_ids: {type: array, minItems: 1, items: {type: string}, description: Register evidence ids of this legal entity; their document_check is copied as it stands}
+    DecideCapTableCertification:
+      type: object
+      properties:
+        reason: {type: string, description: Required to reject}
+        expected_version: {type: integer, minimum: 1}
+    RevokeCapTableCertification:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string}
+        expected_version: {type: integer, minimum: 1}
+    CapTableCertification:
+      type: object
+      properties:
+        certification_id: {type: string}
+        tenant_id: {type: string}
+        legal_entity_id: {type: string}
+        as_of: {type: string, format: date}
+        snapshot_id: {type: string}
+        snapshot_content_hash: {type: string}
+        snapshot_certified_by: {type: string}
+        ledger_fingerprint: {type: string}
+        status: {type: string, enum: [PROPOSED, CERTIFIED, REJECTED, INVALIDATED, REVOKED, SUPERSEDED]}
+        scope_statement: {type: string}
+        not_certified: {type: array, items: {type: string}}
+        submitted_by: {type: string}
+        submitted_at: {type: string, format: date-time}
+        decided_by: {type: string}
+        decided_at: {type: string, format: date-time}
+        decision_reason: {type: string}
+        invalidated_at: {type: string, format: date-time}
+        invalidated_by_txn_id: {type: string}
+        invalidation_reason: {type: string}
+        revoked_by: {type: string}
+        revoked_at: {type: string, format: date-time}
+        revoke_reason: {type: string}
+        row_version: {type: integer}
+        evidence:
+          type: array
+          items:
+            type: object
+            properties:
+              evidence_id: {type: string}
+              document_check: {type: string, enum: [VERIFIED, NOT_CHECKED]}
+              standing: {type: string, enum: [VERIFIED, UNVERIFIED]}
+        holder_identity: {type: string, enum: [UNVERIFIED]}
+        registry_acceptance: {type: string, enum: [NOT_CONNECTED]}
+    CapTableCertificationHistoryEntry:
+      type: object
+      properties:
+        audit_id: {type: integer}
+        certification_id: {type: string}
+        action: {type: string, enum: [SUBMIT, APPROVE, REJECT, INVALIDATE, REVOKE, SUPERSEDE]}
+        actor_id: {type: string}
+        from_status: {type: string}
+        to_status: {type: string}
+        row_version: {type: integer}
+        correlation_id: {type: string}
+        detail: {type: object}
+        at: {type: string, format: date-time}
+    CapTableCertificationUsable:
+      type: object
+      properties:
+        usable: {type: boolean}
+        reason_codes:
+          type: array
+          items: {type: string}
+          description: cap_table_certification_required, cap_table_certification_stale (with ledger_fingerprint_changed and/or snapshot_drift), cap_table_certification_expired, or cap_table_certification_<status>
+        certification_id: {type: string}
+        status: {type: string}
+        legal_entity_id: {type: string}
+        as_of: {type: string, format: date}
+        holder_identity: {type: string, enum: [UNVERIFIED]}
+        registry_acceptance: {type: string, enum: [NOT_CONNECTED]}
+
     BeneficialOwnerStatus:
       type: string
       enum: [DECLARED, CONFIRMED, CEASED]
@@ -3629,7 +3930,7 @@ components:
       required: [legal_entity_id, command_class, purpose, expires_at]
       properties:
         legal_entity_id: {type: string}
-        command_class: {type: string, enum: [SHARE_FILING_CERTIFICATION]}
+        command_class: {type: string, enum: [SHARE_FILING_CERTIFICATION, OWNERSHIP_SNAPSHOT_CERTIFICATION]}
         purpose: {type: string, minLength: 10}
         expires_at: {type: string, format: date-time, description: 'Review deadline: at most 30 days ahead. An engaged switch keeps blocking past it until restored'}
     ContainmentVersionRequest:

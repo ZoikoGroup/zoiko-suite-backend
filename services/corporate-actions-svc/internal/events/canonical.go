@@ -65,6 +65,12 @@ var canonicalType = map[string]string{
 	"register_evidence.supersession_proposed": "com.zoikosuite.legal.register-evidence.supersession-proposed",
 	"register_evidence.superseded":            "com.zoikosuite.legal.register-evidence.superseded",
 	"register_evidence.restricted":            "com.zoikosuite.legal.register-evidence.restricted",
+	// L20 cap-table certification.
+	"cap_table_certification.submitted":   "com.zoikosuite.legal.cap-table-certification.submitted",
+	"cap_table_certification.certified":   "com.zoikosuite.legal.cap-table-certification.certified",
+	"cap_table_certification.rejected":    "com.zoikosuite.legal.cap-table-certification.rejected",
+	"cap_table_certification.invalidated": "com.zoikosuite.legal.cap-table-certification.invalidated",
+	"cap_table_certification.revoked":     "com.zoikosuite.legal.cap-table-certification.revoked",
 	// Round 2 Q16 governed redrive of quarantined outbox events.
 	"outbox.redrive_requested": "com.zoikosuite.legal.corporate-outbox-redrive.requested",
 	"outbox.redrive_executed": "com.zoikosuite.legal.corporate-outbox-redrive.executed",
