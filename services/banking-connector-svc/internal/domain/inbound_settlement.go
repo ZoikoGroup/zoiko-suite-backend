@@ -118,6 +118,11 @@ type InboundSettlement struct {
 	ConfirmedBy        string                     `json:"confirmed_by"`
 	ConfirmedAt        time.Time                  `json:"confirmed_at"`
 	Reversal           *InboundSettlementReversal `json:"reversal,omitempty"`
+
+	// BankValueDate is the bank's value date of the credit, from its statement line (TR-05c1); absent when the bank
+	// gave none. ValueDate above is, despite its name, the transaction's booking date: it is part of the settlement
+	// key and of AR-08's receipt, so it keeps its meaning (banking B17).
+	BankValueDate *string `json:"bank_value_date,omitempty"`
 }
 
 // InboundSettlementReversal is the linked compensating record.
@@ -150,6 +155,10 @@ type InboundSettlementConfirmedEvent struct {
 	Classification     string        `json:"classification"`
 	Identified         bool          `json:"identified"`
 	CustomerReference  string        `json:"customer_reference"`
+
+	// BankValueDate is the bank's value date of the credit (TR-05c1); absent when the bank gave none. value_date is
+	// the booking date (banking B17).
+	BankValueDate *string `json:"bank_value_date,omitempty"`
 }
 
 // InboundSettlementReversedEvent announces the compensating record; it names the settlement it reverses.

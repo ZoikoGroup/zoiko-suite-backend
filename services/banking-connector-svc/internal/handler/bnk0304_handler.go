@@ -152,6 +152,12 @@ func (h *BNK0304Handler) IngestStatement(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "connection_id, content_hash and at least one line are required")
 		return
 	}
+	// A value date is optional per line, but one given must be a calendar date (TR-05c1). Checked before
+	// authorization and before any raw file is stored, so a malformed statement leaves nothing behind.
+	if err := domain.ValidateLineValueDates(req.Lines); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	principalID, ok := h.requireLegalEntityAuthz(w, r, req.ConnectionID, BANKING_STATEMENT_INGEST)
 	if !ok {
 		return
@@ -200,6 +206,10 @@ func (h *BNK0304Handler) IngestStatement(w http.ResponseWriter, r *http.Request)
 	}
 
 	result, err := h.bnk0304Store.IngestStatement(r.Context(), tenantID, req, principalID, correlationID)
+	if errors.Is(err, domain.ErrInvalidValueDate) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err != nil {
 		h.logger.Error("IngestStatement failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "failed to ingest bank statement")

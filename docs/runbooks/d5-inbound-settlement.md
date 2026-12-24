@@ -28,6 +28,9 @@ record is idempotent on the canonical transaction). Body: `transaction_id`, `cla
 - The same bank event arriving as a second canonical transaction (a re-ingested statement) is recorded as a `DUPLICATE` row
   pointing at the first, emits no event, and counts no cash twice. The business key is tenant, account, currency, exact amount,
   value date and the bank's own reference; without a bank reference there is no business key beyond the transaction.
+  "Value date" here is D5's field `value_date`, which is the transaction's booking date (TR-05c1, banking B17).
+- Since migration `015` the record and the event also carry `bank_value_date`: the bank's value date from the statement line,
+  absent when the bank gave none (never filled from the booking date). Treasury reads it as the credit leg's date (TR-05c3).
 - A `CUSTOMER_RECEIPT` with no `customer_reference` is recorded `UNIDENTIFIED`.
 - The event `com.zoikosuite.banking.inbound-settlement.confirmed` (legacy `banking.inbound-settlement.confirmed`) is queued in the
   same transaction (outbox). Schema: `contracts/events/banking.inbound-settlement.confirmed.schema.json`.

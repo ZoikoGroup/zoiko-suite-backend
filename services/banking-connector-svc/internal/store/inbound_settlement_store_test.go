@@ -43,12 +43,18 @@ func newSettleFx(t *testing.T, tenant string) *settleFx {
 // credit ingests one line (amount, raw reference), validates and accepts its statement when accept is true, and normalizes it.
 func (f *settleFx) credit(amount, rawRef string, accept bool) string {
 	f.t.Helper()
+	return f.creditDated(amount, rawRef, accept, nil)
+}
+
+// creditDated is credit with the bank's value date on the line (nil: the bank gave none; TR-05c1).
+func (f *settleFx) creditDated(amount, rawRef string, accept bool, valueDate *string) string {
+	f.t.Helper()
 	f.n++
 	when := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	res, err := f.s.IngestStatement(f.ctx, f.tenant, domain.IngestStatementLinesRequest{
 		ConnectionID: f.conn, StatementFormat: domain.FormatBAI2, StatementDate: when, ContentHash: "h-" + f.tenant + "-" + string(rune('a'+f.n)),
 		OpeningBalance: exact.Must("0"), ClosingBalance: exact.Must(amount),
-		Lines: []domain.StatementLineIn{{PostedDate: when, Amount: exact.Must(amount), Currency: "USD", RawReference: rawRef, BankCode: "CR"}},
+		Lines: []domain.StatementLineIn{{PostedDate: when, Amount: exact.Must(amount), Currency: "USD", RawReference: rawRef, BankCode: "CR", ValueDate: valueDate}},
 	}, "auditor-1", "")
 	if err != nil {
 		f.t.Fatal(err)
