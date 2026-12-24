@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"zoiko.io/treasury-svc/internal/domain"
 )
@@ -23,9 +24,23 @@ func (h *Handler) postTransferJournal(r *http.Request, tenantID, principalID, co
 	if _, ok := domain.TransferPostingDate(transfer); !ok {
 		return "", fmt.Errorf("%w: the transfer has no settlement date", domain.ErrTransferAwaitingSettlement)
 	}
-	// ZS-FIN-CTO-003 Q18: BNK-07's status date is not a posting date. Until the bank's value date is evidenced (TR-05c)
-	// the journal is held; one general-ledger-svc already committed for the transfer is still recorded.
-	if h.bankValueDates == nil {
+	// ZS-FIN-CTO-003 Q18: BNK-07's status date is not a posting date. Until both legs carry the same bank value date
+	// (TR-05c3) the journal is held; legs on different dates hold it as an accounting exception. Either way, one
+	// general-ledger-svc already committed for the transfer is still recorded.
+	var held error = domain.ErrBankValueDateRequired
+	var valueDate time.Time
+	ok := false
+	if h.bankValueDates != nil {
+		var err error
+		valueDate, ok, err = h.bankValueDates.BankValueDate(r.Context(), transfer)
+		switch {
+		case errors.Is(err, domain.ErrLegValueDatesDiffer):
+			held = err
+		case err != nil:
+			return "", err
+		}
+	}
+	if !ok {
 		journalID, found, err := h.transferClients.FindTreasuryTransferJournal(r.Context(), tenantID, principalID, correlationID, transfer.TransferID)
 		if err != nil {
 			return "", err
@@ -33,14 +48,7 @@ func (h *Handler) postTransferJournal(r *http.Request, tenantID, principalID, co
 		if found {
 			return journalID, nil
 		}
-		return "", domain.ErrBankValueDateRequired
-	}
-	valueDate, ok, err := h.bankValueDates.BankValueDate(r.Context(), transfer)
-	if err != nil {
-		return "", err
-	}
-	if !ok {
-		return "", domain.ErrBankValueDateRequired
+		return "", held
 	}
 	postingDate := domain.UTCDate(valueDate)
 	period, err := h.transferClients.ResolvePostingPeriod(r.Context(), tenantID, legalEntityID, postingDate)

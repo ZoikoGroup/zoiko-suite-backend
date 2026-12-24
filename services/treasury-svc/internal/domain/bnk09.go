@@ -225,6 +225,12 @@ type PaymentFinality struct {
 	// linked to the event that reported it).
 	SourceEventID     string
 	SourcePayloadHash string
+
+	// TR-05c3: the statement line's settlement evidence payment-status-svc carries (TR-05c2), when a statement line
+	// settled or confirmed the payment. The value date is the bank's; nil when the bank gave none.
+	SettlementBookingDate       *string
+	SettlementValueDate         *string
+	SettlementEvidenceReference *string
 }
 
 // Who recorded a transfer's return (TR-06).

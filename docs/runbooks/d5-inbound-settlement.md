@@ -68,6 +68,25 @@ it is left uncommitted and re-read.
 - **Roll back:** migrations `014` (Banking) and `001300` (AR) have down scripts; both refuse nothing, so first set
   `AR_INBOUND_SETTLEMENT_ENABLED=false` and drain. Receipts already created stay (they are AR-08 receipts).
 
+## Treasury: a TRANSFER credit as a transfer's credit leg (2026-12-24, TR-05c3, treasury B49, migration `000037`)
+
+Topic `BANK_STATEMENT_EVENTS_TOPIC` (default `zoiko.banking.connector.events`), group `INBOUND_TRANSFER_CREDIT_CONSUMER_GROUP_ID`
+(default `treasury-svc-transfer-credits`), inbox consumer `treasury-svc.inbound-transfer-credit`.
+
+| Event | Result |
+|---|---|
+| confirmed, `TRANSFER`, into a treasury bank account | kept in `treasury_inbound_transfer_credits` exactly as delivered (amount, `booking_date`, `bank_value_date`); nothing is linked |
+| confirmed, `TRANSFER`, account treasury does not hold | `not-a-treasury-account`: nothing kept |
+| confirmed or reversed, any other classification | ignored before the inbox |
+| reversed, `TRANSFER` | kept in `treasury_inbound_transfer_credit_reversals`, also when it arrives first; the credit then evidences nothing |
+| same settlement again | duplicate (no-op); with other facts, quarantined |
+
+A malformed message (tenant mismatch, not CREDIT, non-positive or inexact amount, currency, dates) or an entity that is not the
+account's is **quarantined** in the inbox (never dropped). A person links a kept credit to a sent transfer:
+`POST /v1/treasury/transfers/{id}/legs/credit {settlement_id}` (not the transfer's maker). The transfer's journal posts only when
+both legs carry the same bank value date; see `GET /v1/treasury/transfers/{id}/legs` and
+`GET /v1/treasury/close-blockers?legal_entity_id=&through=`. Roll back: `000037` down refuses once anything is kept.
+
 ## Not built (needs an owner decision)
 
 - GL posting and the accounting treatment of unapplied / unidentified cash.

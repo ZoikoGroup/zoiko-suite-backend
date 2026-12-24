@@ -136,6 +136,7 @@ func TestMain(m *testing.M) {
 		"000034_transfer_fees.up.sql",
 		"000035_transfer_return_corrections.up.sql",
 		"000036_return_correction_workload_reasons.up.sql",
+		"000037_transfer_leg_evidence.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
@@ -192,6 +193,16 @@ func cleanTables(t *testing.T) {
 		"ALTER TABLE treasury_transfer_returns DISABLE TRIGGER trg_guard_treasury_transfer_return",
 		"DELETE FROM treasury_transfer_returns",
 		"ALTER TABLE treasury_transfer_returns ENABLE TRIGGER trg_guard_treasury_transfer_return",
+		// TR-05c3: leg evidence and inbound credits are append-only and reference transfers and accounts.
+		"ALTER TABLE treasury_transfer_leg_evidence DISABLE TRIGGER trg_transfer_leg_evidence_immutable",
+		"DELETE FROM treasury_transfer_leg_evidence",
+		"ALTER TABLE treasury_transfer_leg_evidence ENABLE TRIGGER trg_transfer_leg_evidence_immutable",
+		"ALTER TABLE treasury_inbound_transfer_credits DISABLE TRIGGER trg_inbound_transfer_credits_immutable",
+		"DELETE FROM treasury_inbound_transfer_credits",
+		"ALTER TABLE treasury_inbound_transfer_credits ENABLE TRIGGER trg_inbound_transfer_credits_immutable",
+		"ALTER TABLE treasury_inbound_transfer_credit_reversals DISABLE TRIGGER trg_inbound_transfer_credit_reversals_immutable",
+		"DELETE FROM treasury_inbound_transfer_credit_reversals",
+		"ALTER TABLE treasury_inbound_transfer_credit_reversals ENABLE TRIGGER trg_inbound_transfer_credit_reversals_immutable",
 		"ALTER TABLE cash_position_stale_timers ENABLE TRIGGER trg_guard_cash_position_stale_timer",
 		"ALTER TABLE bank_account_restriction_requests ENABLE TRIGGER trg_guard_bank_account_restriction_request",
 		"DELETE FROM treasury_transfers; DELETE FROM cash_balances; DELETE FROM bank_account_identifier_tokens; DELETE FROM bank_account_ownership_evidence; DELETE FROM bank_account_history; DELETE FROM cash_position_snapshots; DELETE FROM fx_exposure_snapshots; DELETE FROM bank_accounts; DELETE FROM liquidity_thresholds;",

@@ -38,8 +38,9 @@ func (h *Handler) checkDispatch(ctx context.Context, transfer *domain.TreasuryTr
 	return h.dispatch.CheckDispatch(ctx, transfer, now)
 }
 
-// BankValueDates is the evidenced bank value date of a transfer's settlement (TR-05c). None exists yet: BNK-07 reports
-// only when it recorded the status, which ZS-FIN-CTO-003 Q18 rejects as a posting date.
+// BankValueDates is the evidenced bank value date of a transfer's settlement: since TR-05c3 the store's leg evidence,
+// both legs on the same bank value date (BNK-07's status date is never one: ZS-FIN-CTO-003 Q18). ok=false holds the
+// journal; domain.ErrLegValueDatesDiffer holds it as an accounting exception.
 type BankValueDates interface {
 	BankValueDate(ctx context.Context, transfer *domain.TreasuryTransfer) (time.Time, bool, error)
 }

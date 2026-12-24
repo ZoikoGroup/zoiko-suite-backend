@@ -182,6 +182,10 @@ type KafkaConfig struct {
 	// a transfer completes on settlement, not submission.
 	PaymentStatusEventsTopic     string
 	PaymentStatusConsumerGroupID string
+
+	// InboundTransferCreditConsumerGroupID: TR-05c3's consumer of banking-connector-svc's confirmed (and reversed)
+	// inbound settlements classified TRANSFER, on BankStatementEventsTopic (Banking's own events topic).
+	InboundTransferCreditConsumerGroupID string
 }
 
 // Load reads configuration from environment variables.
@@ -239,6 +243,9 @@ func Load() (*Config, error) {
 			BankStatementConsumerGroupID: env("BANK_STATEMENT_CONSUMER_GROUP_ID", "treasury-svc-cash-position"),
 			PaymentStatusEventsTopic:     env("PAYMENT_STATUS_EVENTS_TOPIC", "zoiko.payment-status.events"),
 			PaymentStatusConsumerGroupID: env("PAYMENT_STATUS_CONSUMER_GROUP_ID", "treasury-svc-transfer-settlement"),
+
+			// TR-05c3: Banking's TRANSFER credits, on BankStatementEventsTopic.
+			InboundTransferCreditConsumerGroupID: env("INBOUND_TRANSFER_CREDIT_CONSUMER_GROUP_ID", "treasury-svc-transfer-credits"),
 		},
 		AuthZServiceURL:            env("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
 		AuthzMTLSEnabled:           env("AUTHZ_MTLS_ENABLED", "false") == "true",

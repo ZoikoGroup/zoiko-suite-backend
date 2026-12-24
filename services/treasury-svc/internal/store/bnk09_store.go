@@ -998,44 +998,16 @@ func (s *PgStore) ApplyPaymentFinalityInTx(ctx context.Context, tx pgx.Tx, tenan
 	}
 	switch f.Status {
 	case domain.PaymentSettled:
-		switch t.Status {
-		case domain.TransferRejected, domain.TransferCancelled, domain.TransferReturned:
-			if t.ReturnSource == domain.ReturnSourceBank {
-				// BNK-07 reaches RETURNED/CANCELLED only after SETTLED,
-				// never the reverse: this is the earlier report arriving
-				// late.
-				return "settlement-after-return-ignored", nil
-			}
-			// TR-06: an operator's return, a rejection or a cancellation
-			// is not the bank's word that no money moved.
-			return "", fmt.Errorf("%w: transfer %s is %s, BNK-07 payment %s is SETTLED", domain.ErrReturnedPaymentSettled, t.TransferID, t.Status, f.PaymentID)
-		case domain.TransferCompleted:
-			return "already-completed", nil
-		case domain.TransferDraft, domain.TransferPendingApproval:
-			// Never submitted to BNK-06, or resubmitted after a return
-			// (whose old settlement report this is): not this transfer's
-			// payment as it stands.
-			return "", fmt.Errorf("%w: BNK-07 reports payment %s SETTLED, but the transfer is %s", domain.ErrInvalidTransferTransition, f.PaymentID, t.Status)
-		}
-		if t.SettledAt == nil {
-			row := tx.QueryRow(ctx, `
-				UPDATE treasury_transfers
-				SET settled_at=$3, settlement_payment_id=$4, settlement_finality_source=$5, updated_at=now()
-				WHERE transfer_id=$1 AND tenant_id=$2 AND settled_at IS NULL
-				RETURNING `+treasuryTransferColumns,
-				t.TransferID, tenantID, f.ObservedAt, f.PaymentID, f.FinalitySource)
-			if err := scanTreasuryTransfer(row, &t); err != nil {
-				return "", err
-			}
-		}
-		completed, err := completeIfSettledInTx(ctx, s, tx, &t)
+		ref, err := s.applyPaymentSettledInTx(ctx, tx, tenantID, &t, f)
 		if err != nil {
 			return "", err
 		}
-		if completed {
-			return "completed", nil
+		// TR-05c3: the payment that settled the transfer, settled or confirmed by a statement line (TR-05c2), evidences
+		// the transfer's debit leg with the bank's dates; whatever else the report did.
+		if err := recordDebitLegInTx(ctx, tx, &t, f); err != nil {
+			return "", err
 		}
-		return "settlement-recorded", nil
+		return ref, nil
 
 	case domain.PaymentRejected, domain.PaymentReturned, domain.PaymentCancelled:
 		switch {
@@ -1067,6 +1039,48 @@ func (s *PgStore) ApplyPaymentFinalityInTx(ctx context.Context, tx pgx.Tx, tenan
 		}
 	}
 	return "no-finality", nil
+}
+
+// applyPaymentSettledInTx applies BNK-07's SETTLED report to the transfer (locked by the caller) and says what it did.
+func (s *PgStore) applyPaymentSettledInTx(ctx context.Context, tx pgx.Tx, tenantID string, t *domain.TreasuryTransfer, f domain.PaymentFinality) (string, error) {
+	switch t.Status {
+	case domain.TransferRejected, domain.TransferCancelled, domain.TransferReturned:
+		if t.ReturnSource == domain.ReturnSourceBank {
+			// BNK-07 reaches RETURNED/CANCELLED only after SETTLED,
+			// never the reverse: this is the earlier report arriving
+			// late.
+			return "settlement-after-return-ignored", nil
+		}
+		// TR-06: an operator's return, a rejection or a cancellation
+		// is not the bank's word that no money moved.
+		return "", fmt.Errorf("%w: transfer %s is %s, BNK-07 payment %s is SETTLED", domain.ErrReturnedPaymentSettled, t.TransferID, t.Status, f.PaymentID)
+	case domain.TransferCompleted:
+		return "already-completed", nil
+	case domain.TransferDraft, domain.TransferPendingApproval:
+		// Never submitted to BNK-06, or resubmitted after a return
+		// (whose old settlement report this is): not this transfer's
+		// payment as it stands.
+		return "", fmt.Errorf("%w: BNK-07 reports payment %s SETTLED, but the transfer is %s", domain.ErrInvalidTransferTransition, f.PaymentID, t.Status)
+	}
+	if t.SettledAt == nil {
+		row := tx.QueryRow(ctx, `
+			UPDATE treasury_transfers
+			SET settled_at=$3, settlement_payment_id=$4, settlement_finality_source=$5, updated_at=now()
+			WHERE transfer_id=$1 AND tenant_id=$2 AND settled_at IS NULL
+			RETURNING `+treasuryTransferColumns,
+			t.TransferID, tenantID, f.ObservedAt, f.PaymentID, f.FinalitySource)
+		if err := scanTreasuryTransfer(row, t); err != nil {
+			return "", err
+		}
+	}
+	completed, err := completeIfSettledInTx(ctx, s, tx, t)
+	if err != nil {
+		return "", err
+	}
+	if completed {
+		return "completed", nil
+	}
+	return "settlement-recorded", nil
 }
 
 // applySupersededPaymentInTx handles BNK-07's report about a payment a

@@ -240,9 +240,12 @@ func main() {
 	h := handler.New(pgStore, authzClient, clientsWrapper, transferClients, bankingConnectorClient, log, currencyClient).
 		WithTokenization(tokenizer, cfg.TokenizationEnforced).
 		// ZS-FIN-CTO-003 Q1/Q4: release checks the transfer type register; with no certified calendar yet, a transfer
-		// whose type is in order is still refused (cutoff_unverified). No bank value dates yet: cross-entity journals
-		// are held (Q18).
+		// whose type is in order is still refused (cutoff_unverified).
 		WithDispatchPolicy(handler.NewTypeRegisterDispatchPolicy(pgStore)).
+		// TR-05c3 (Q18, T8): a cross-entity journal is posted on the bank value date both legs' evidence carries; until
+		// then it is held, and legs on different dates hold it as an accounting exception.
+		WithBankValueDates(pgStore).
+		WithTransferLegs(pgStore).
 		// TR-05d3: a verified return's general-ledger and intercompany correction, sent as treasury's own workload
 		// (TR-05d4c, TREASURY_WORKLOAD_IDENTITY) or, for a tenant still on the interim, with the caller's principal.
 		WithReturnCorrections(pgStore, transferClients)
@@ -307,6 +310,23 @@ func main() {
 	}
 	paymentStatusInbox.SetRegion(cfg.EventResidencyRegion)
 	go events.NewPaymentStatusConsumer(log, pgStore, paymentStatusInbox).Run(paymentStatusConsumerCtx, paymentStatusReader)
+
+	// ── 4e. Inbound transfer credit consumer (TR-05c3 ← banking-connector D5) ─
+	// Banking's confirmed inbound settlements classified TRANSFER (and their reversals), kept so a person can link one
+	// as a transfer's credit leg. Same non-fatal-broker posture as above.
+	inboundCreditConsumerCtx, stopInboundCreditConsumer := context.WithCancel(context.Background())
+	defer stopInboundCreditConsumer()
+	inboundCreditReader := kafka.NewReader(kafka.ReaderConfig{
+		Brokers: cfg.Kafka.Brokers,
+		Topic:   cfg.Kafka.BankStatementEventsTopic,
+		GroupID: cfg.Kafka.InboundTransferCreditConsumerGroupID,
+	})
+	inboundCreditInbox, err := inbox.New(pgStore, events.InboundTransferCreditConsumerName, inbox.DefaultConfig())
+	if err != nil {
+		log.Fatal("inbound-transfer-credit consumer: inbox", zap.Error(err))
+	}
+	inboundCreditInbox.SetRegion(cfg.EventResidencyRegion)
+	go events.NewInboundTransferCreditConsumer(log, pgStore, inboundCreditInbox).Run(inboundCreditConsumerCtx, inboundCreditReader)
 
 	// ── 6. Health probes + metrics ────────────────────────────────────────────
 	healthH := health.New(pool, log)

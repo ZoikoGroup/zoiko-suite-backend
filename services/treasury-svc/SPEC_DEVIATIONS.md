@@ -2270,9 +2270,10 @@ These BNK-10 rules are met and verified in the code:
      (Q4); production wires none, so **no treasury payment is dispatched until both exist and their owners enable them**.
      A policy may refuse with 409 `cutoff_unverified`. A transfer with no value date (before TR-15) is not future-dated.
   2. **Journal hold (TR-16b).** A settled cross-entity transfer's journal is posted only on an evidenced bank value date
-     (the seam for TR-05c). Without one, Execute answers 409 `bank_value_date_required`, posts nothing, resolves no
-     period, pairs nothing, and the transfer stays SUBMITTED (the PENDING_ACCOUNTING hold); a journal general-ledger-svc
-     had already committed for it is still found and recorded. B40's period logic is unchanged, applied to the value date.
+     (the seam for TR-05c; since B49 both legs' evidence, on the same date). Without one, Execute answers 409
+     `bank_value_date_required`, posts nothing, resolves no period, pairs nothing, and the transfer stays SUBMITTED
+     (the PENDING_ACCOUNTING hold); a journal general-ledger-svc had already committed for it is still found and
+     recorded. B40's period logic is unchanged, applied to the value date.
   **Deploy:** nothing to configure; dispatch and cross-entity posting stop on release. In-flight transfers already
   SUBMITTED keep receiving BNK-07 settlement and returns. **Frontend:** Execute can answer `value_date_not_reached`
   (show the date), `transfer_type_required` / `cutoff_unverified` (not executable: no governed type or certified
@@ -2542,6 +2543,82 @@ These BNK-10 rules are met and verified in the code:
   Mutation checks: 62 mutants over the token source, the client routing, the handler, the store event, the config and the wiring; 62 caught, 0 survived.
   Also: the handler package's integration harness (`bnk01_tokenization_e2e_test.go`) now removes its embedded
   Postgres runtime (~145 MB per run was left in the temp directory).
+
+- **B49. Each leg of a transfer carries its own bank evidence; the journal is posted on the bank value date both legs
+  share (tracker TR-05c3; CTO directives ZS-FIN-CTO-002 T8, ZS-FIN-CTO-003 Q18; migration 000037).** T8: "For each
+  transfer leg authenticate actual debit/credit settlement evidence and value/effective dates ... no assumption both
+  legs settle together ... Without approved in-transit policy, hold accounting exception and block affected close";
+  Q18: "do not fabricate date". Until now the journal was held for want of any bank value date (B43, item 2).
+  1. **Debit leg.** payment-status-svc's statement-proven settlement (its B15, TR-05c2): a SETTLED state (`settled`,
+     `conflict-resolved` or `settlement-evidenced`) carrying `SettlementBookingDate`, `SettlementEvidenceReference`
+     and, when the bank gave one, `SettlementValueDate`. It is recorded, in the payment-status consumer's inbox
+     transaction, only for the payment that settled the transfer (`settlement_payment_id`), on the paying account and
+     its entity. The same evidence again is a no-op; other evidence for the leg, or a malformed date, quarantines the
+     delivery (`ErrLegEvidenceConflict`), never overwrites. A provider's or a person's settlement with no statement line
+     records no leg: the journal stays held until a line confirms it (`settlement-evidenced`).
+  2. **Credit leg.** banking-connector-svc's confirmed inbound settlement (D5, `inbound-settlement.confirmed`, its B17
+     `bank_value_date`) classified `TRANSFER`, into an account treasury holds, is kept as delivered by a new consumer
+     (`treasury-svc.inbound-transfer-credit`, on Banking's events topic; other classifications and accounts are not
+     treasury's). The amount is kept exactly (no float, never rounded); a tenant, direction, amount, currency or date
+     that breaks Banking's contract, an entity that is not the account's, or the same settlement id with other facts is
+     quarantined. Nothing matches a credit to a transfer automatically (D5): a person links it,
+     `POST /v1/treasury/transfers/{id}/legs/credit {settlement_id}` (`TREASURY_TRANSFER_RESOLVE` on the transfer's entities;
+     201, 200 when that credit is already the leg's). Refused: the transfer not yet sent (409 `transfer_not_sent`); the
+     linker is the transfer's maker (403 `linker_not_independent`); no such credit (404 `inbound_credit_not_found`); not
+     exactly the transfer's amount and currency into its receiving account (422 `inbound_credit_mismatch`); reversed
+     (409 `inbound_credit_reversed`); evidence of another transfer (409 `inbound_credit_linked`); another live credit
+     already the leg's (409 `leg_evidence_conflict`).
+  3. **Reversals.** Banking's `inbound-settlement.reversed` (TRANSFER) is kept even when it arrives before the credit.
+     A reversed credit evidences nothing: it stays on the transfer as history (`reversed_credits`), and a new credit may
+     then be linked. The reversal locks the credit first, so a link deciding on it waits and then sees it.
+  4. **The journal** (`BankValueDates`, now wired in production): posted on the bank value date only when both legs
+     carry the same one. A missing leg or an unknown value date holds it, as before (409 `bank_value_date_required`);
+     legs on different dates hold it as the accounting exception (409 `leg_value_dates_differ`). A value date the bank
+     did not give is unknown, never the booking date. On every held path a journal general-ledger-svc had already
+     committed for the transfer is still found and recorded (B43).
+  5. **Derived, not stored.** `GET /v1/treasury/transfers/{id}/legs` shows the legs, `value_date` (only when both
+     agree) and `accounting_exception` (`LEG_VALUE_DATES_DIFFER`, with both dates). Neither is stored: a reversal or a
+     later link is reflected at once, nothing can go stale.
+  6. **Close blockers.** `GET /v1/treasury/close-blockers?legal_entity_id=&through=YYYY-MM-DD`
+     (`TREASURY_POSITIONS_VIEW` on that entity) lists the settled cross-entity transfers of either of whose entities it
+     is one that keep its books from closing through that day: `JOURNAL_HELD` (still SUBMITTED, with why),
+     `LEG_VALUE_DATES_DIFFER`, and `CREDIT_EVIDENCE_REVERSED` (the journal was posted on a credit Banking has since
+     reversed, nothing in its place). Each names the first day it affects (the earlier leg value date when they
+     differ; else the debit's value date, its booking date, or BNK-07's settlement day). An empty list is the only
+     "nothing blocks". Making financial-close-svc refuse a close on it is TR-05c4.
+  7. **Database rules** (any writer): a leg is the transfer's tenant's; a debit is the paying account's, from the
+     payment that settled it, one per transfer; a credit is a kept credit of exactly the transfer's amount and currency
+     into its receiving account, with that credit's dates and entity, not reversed, and at most one live per transfer;
+     each statement line or credit evidences one transfer; every row (legs, credits, reversals) is written once
+     (ZK002); row security forced on all three tables.
+  **Interim, reversible:** both legs are required before posting (no approved in-transit policy exists, so the
+  exception has no resolution path yet: Accounting's policy, or a supersede of the evidence by Banking); the linker
+  must not be the maker (SoD as for resolving a transfer); the journal stays the paying entity's only (the receiving
+  entity's journal waits for Accounting's per entity/book mapping).
+  **Legacy:** transfers settled before this carry no leg evidence (payment-status does not backfill, its B15): their
+  journals stay held (JOURNAL_HELD) until a statement line confirms the payment and a credit is linked.
+  **Rollback:** `000037` down is refused once any credit, reversal or leg is recorded.
+  **Deploy:** migration 000037 before the code; payment-status-svc with B15 and banking-connector-svc with B17 first
+  (done); new `INBOUND_TRANSFER_CREDIT_CONSUMER_GROUP_ID` (default `treasury-svc-transfer-credits`) on
+  `BANK_STATEMENT_EVENTS_TOPIC`. From release, held journals of transfers whose legs agree are posted on the next
+  Execute (automatic resume is TR-05b).
+  **Frontend:** the transfer shows its legs and the exception; a "link the receipt" action listing Banking's
+  confirmed TRANSFER credits for the receiving account; Execute can answer `leg_value_dates_differ`; the close
+  screens can show treasury's blockers.
+  Tests: `internal/domain/tr05c3_leg_evidence_test.go` (value date per leg, every blocker kind and its first day,
+  dates, evidence presence), `internal/events/inbound_transfer_credit_consumer_test.go` (exact amount kept, other
+  classifications and events ignored, reversals, every malformed field quarantined, store refusals quarantined and
+  outages retried), `internal/handler/tr05c3_leg_evidence_test.go` (no store 503, permissions, every refusal mapped,
+  replay 200, close-blocker query checks, the exception holds Execute with a committed journal still recorded),
+  `internal/store/tr05c3_leg_evidence_test.go` (debit from the settling payment only, a later confirmation, linking
+  and SoD, exact match, different dates, reversal before and after the credit and relinking, a reversal in flight
+  stopping a link, the consumer's contract refusals, tenant isolation as the application role and forced for the
+  owner, every database rule by raw SQL with valid controls, down refused also as the tables' owner without an RLS
+  bypass, then down/up). Mutation checks: 69 mutants over the domain rules, the inbound credit consumer, the payment-status
+  consumer, the handlers, the store, the migration's guards and its down; 69 caught. The first pass left 20 survivors
+  (a legacy reversal type, a contradiction retried instead of quarantined, another payment's report, redelivered
+  evidence, each contradicting fact alone, a foreign account's outcome, the reversal lock, a posted transfer whose
+  legs later disagree, five raw-SQL guards, forced row security, both down checks), each closed by the tests above.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

@@ -225,6 +225,9 @@ type Handler struct {
 	// returnCorrections and returnCorrectionClients (TR-05d3, tr05d3_return_correction.go): nil answers 503.
 	returnCorrections       ReturnCorrectionStore
 	returnCorrectionClients ReturnCorrectionClients
+
+	// transferLegs (TR-05c3, tr05c3_leg_evidence.go): nil answers 503.
+	transferLegs TransferLegStore
 }
 
 func New(store Store, authz AuthZClient, clients Clients, transferClients TransferClients, banking BankingConnector, log *zap.Logger, currency CurrencyClient) *Handler {
@@ -283,6 +286,9 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 		r.Post("/transfers/{transferID}/cancel", h.CancelBeforeSubmission)
 		r.Post("/transfers/{transferID}/mark-returned", h.MarkTransferReturned)
 		r.Post("/transfers/{transferID}/resolve", h.ResolveTreasuryTransfer)
+		r.Get("/transfers/{transferID}/legs", h.GetTransferLegs)
+		r.Post("/transfers/{transferID}/legs/credit", h.LinkTransferCreditEvidence)
+		r.Get("/close-blockers", h.ListTreasuryCloseBlockers)
 		// ZS-FIN-CTO-003 Q1: the transfer type register.
 		r.Get("/transfer-types/enablements", h.ListTypeEnablements)
 		r.Post("/transfer-types/enablements", h.ProposeTypeEnablement)

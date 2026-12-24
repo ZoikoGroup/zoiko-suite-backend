@@ -157,6 +157,8 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "cutoff_unverified", err.Error())
 	case errors.Is(err, domain.ErrBankValueDateRequired):
 		writeError(w, http.StatusConflict, "bank_value_date_required", err.Error())
+	case errors.Is(err, domain.ErrLegValueDatesDiffer):
+		writeError(w, http.StatusConflict, "leg_value_dates_differ", err.Error())
 	case errors.Is(err, domain.ErrCrossCurrencyTransfer):
 		writeError(w, http.StatusUnprocessableEntity, "cross_currency_not_supported", err.Error())
 	default:
