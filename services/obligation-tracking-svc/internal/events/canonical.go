@@ -51,6 +51,14 @@ var canonicalType = map[string]string{
 	"containment.switch.reviewed":  "com.zoikosuite.legal.dispute-containment-switch.reviewed",
 	"containment.switch.restored":  "com.zoikosuite.legal.dispute-containment-switch.restored",
 
+	// L21 tenant-wide emergency containment (separately governed from the per-entity switches above).
+	"tenant_containment.requested":        "com.zoikosuite.legal.obligation-tenant-containment.requested",
+	"tenant_containment.engaged":          "com.zoikosuite.legal.obligation-tenant-containment.engaged",
+	"tenant_containment.cancelled":        "com.zoikosuite.legal.obligation-tenant-containment.cancelled",
+	"tenant_containment.reviewed":         "com.zoikosuite.legal.obligation-tenant-containment.reviewed",
+	"tenant_containment.restore_approved": "com.zoikosuite.legal.obligation-tenant-containment.restore-approved",
+	"tenant_containment.restored":         "com.zoikosuite.legal.obligation-tenant-containment.restored",
+
 	// Round 2 Q16 governed redrive of quarantined outbox events.
 	"outbox.redrive_requested": "com.zoikosuite.legal.obligation-outbox-redrive.requested",
 	"outbox.redrive_executed":  "com.zoikosuite.legal.obligation-outbox-redrive.executed",
@@ -70,6 +78,7 @@ const SchemaVersion = "1.0.0"
 // not obligation_id.
 var aggregateIDPaths = map[string][]string{
 	"dispute-containment-switch": {"payload.switch_id"},
+	"obligation-tenant-containment": {"payload.tenant_switch_id"},
 	"obligation-outbox-redrive": {"redrive_id"},
 }
 

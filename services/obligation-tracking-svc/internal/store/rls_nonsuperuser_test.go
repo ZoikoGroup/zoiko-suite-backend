@@ -37,6 +37,9 @@ var rlsnsuTables = []rlsnsuTable{
 	{name: "obligation_dispute_quarantine_reconciliations", noDelete: true},
 	{name: "legal_containment_switches", noDelete: true},
 	{name: "legal_containment_audit", appendOnly: true},
+	// L21 tenant-wide emergency containment (migration 000015).
+	{name: "legal_tenant_containment", noDelete: true},
+	{name: "legal_tenant_containment_audit", appendOnly: true},
 	{name: "outbox_redrive_requests", appendOnly: true},
 	{name: "outbox_redrive_decisions", appendOnly: true},
 }
@@ -274,6 +277,13 @@ func TestRLS_NonSuperuser_NewLegalTables(t *testing.T) {
 					EXECUTE format('ALTER TABLE `+tbl.name+` DROP CONSTRAINT %I', r.conname);
 				END LOOP; END $$`); err != nil {
 				t.Fatal(err)
+			}
+			// The seed rows take column defaults (status PROPOSED), so the one-open-switch-per-tenant index would refuse the
+			// probe's second own-tenant row. It is a domain rule with its own test, not part of what this proves.
+			if tbl.name == "legal_tenant_containment" {
+				if _, err := env.admin.Exec(ctx, `DROP INDEX IF EXISTS uq_tenant_containment_open`); err != nil {
+					t.Fatal(err)
+				}
 			}
 			n := 1
 			for _, ten := range []string{tenantA, tenantB} {

@@ -114,7 +114,7 @@ func main() {
 	// handler so no request reaches business logic without a resolved tenant,
 	// actor, correlation and — on material writes — an idempotency key.
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
-	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
+	r.Use(envelopeMiddleware(svcenvelope.DefaultReporter()))
 
 	// Replay protection for material writes: a retried POST/PUT with the same
 	// Idempotency-Key gets the first answer instead of running twice. Placed after

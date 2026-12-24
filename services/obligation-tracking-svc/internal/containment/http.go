@@ -83,6 +83,12 @@ func Refuse(w http.ResponseWriter, ctx context.Context, g Guard, legalEntityID s
 	}
 	var ce *ContainedError
 	if errors.As(err, &ce) {
+		if ce.Scope == ScopeTenantWide {
+			writeJSON(w, http.StatusLocked, map[string]string{
+				"error": "this tenant is contained by a tenant-wide emergency switch; every command class is refused until it is restored",
+				"code":  "containment_active", "scope": ScopeTenantWide, "tenant_switch_id": ce.SwitchID, "command_class": string(ce.Class)})
+			return true
+		}
 		writeJSON(w, http.StatusLocked, map[string]string{
 			"error": "this command class is contained by an emergency switch; it is refused until the switch is restored",
 			"code":  "containment_active", "switch_id": ce.SwitchID, "command_class": string(ce.Class)})
