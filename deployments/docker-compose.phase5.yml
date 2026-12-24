@@ -177,7 +177,7 @@ services:
       AUTHZ_SERVICE_URL: "http://authorization-svc:80"
       JURISDICTION_RULES_URL: "http://authorization-svc:80"
       CONTRACT_LIFECYCLE_URL: "http://contract-lifecycle-svc:8119"
-      OBLIGATION_REQUIRE_EVIDENCE: "${OBLIGATION_REQUIRE_EVIDENCE:-false}"
+      OBLIGATION_REQUIRE_EVIDENCE: "true"
       OBLIGATION_DUE_SWEEP_INTERVAL: "${OBLIGATION_DUE_SWEEP_INTERVAL:-1h}"
     depends_on:
       postgres:
