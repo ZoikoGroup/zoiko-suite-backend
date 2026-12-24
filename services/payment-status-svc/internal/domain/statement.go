@@ -41,6 +41,10 @@ type StatementTransaction struct {
 	Amount          string
 	Currency        string
 	RawReference    string
+
+	// ValueDate is the bank's value date of the line, YYYY-MM-DD (banking-connector B17); nil when the bank gave none.
+	// TransactionDate is the booking date.
+	ValueDate *string
 }
 
 // What a matched statement line did. The first four name a payment; AMBIGUOUS and UNLINKED cannot.

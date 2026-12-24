@@ -84,6 +84,8 @@ type confirmed struct {
 	Amount          json.RawMessage `json:"amount"`
 	Currency        string          `json:"currency"`
 	RawReference    string          `json:"raw_reference"`
+	// ValueDate is the bank's value date (schema 1.1.0, TR-05c1); absent when the bank gave none.
+	ValueDate *string `json:"value_date"`
 }
 
 // Handle processes one message. A non-nil error is transient and the message should be retried;
@@ -109,10 +111,17 @@ func (h *Handler) Handle(ctx context.Context, value []byte) (string, error) {
 		TenantID: tenant, LegalEntityID: c.LegalEntityID, TransactionID: c.TransactionID, StatementID: c.StatementID,
 		StatementLineID: c.StatementLineID, BankAccountID: c.BankAccountID, TransactionDate: c.TransactionDate,
 		Amount: amount, Currency: strings.TrimSpace(c.Currency), RawReference: strings.TrimSpace(c.RawReference),
+		ValueDate: c.ValueDate,
+	}
+	// A value date that is not a calendar date breaks Banking's contract: refused, never guessed at (TR-05c2).
+	validValueDate := true
+	if c.ValueDate != nil {
+		_, err := domain.ParseBankDate(*c.ValueDate)
+		validValueDate = err == nil
 	}
 	// The envelope's tenant is the authority; a payload naming another is refused, not followed.
 	if !ok || t.TenantID == "" || (c.TenantID != "" && c.TenantID != t.TenantID) || !isUUID(t.TenantID) || !isUUID(t.LegalEntityID) ||
-		t.StatementLineID == "" || t.Currency == "" || t.TransactionDate.IsZero() {
+		t.StatementLineID == "" || t.Currency == "" || t.TransactionDate.IsZero() || !validValueDate {
 		h.log.Warn("bank transaction event refused as malformed", zap.String("event_id", id))
 		return OutcomeMalformed, nil
 	}

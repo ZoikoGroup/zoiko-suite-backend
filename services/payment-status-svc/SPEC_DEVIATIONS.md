@@ -600,3 +600,68 @@ closed in this pass. Roughly 70% of BNK-07.
   payment arrives later; an operator works them from the table. (d) A11's
   remaining half: a terminal payment's statement conflict can only be closed
   keeping its status.
+- **B15. A statement-proven settlement keeps the line's booking date, the
+  bank's value date and the line (tracker TR-05c2; CTO directives
+  ZS-FIN-CTO-002 T8, ZS-FIN-CTO-003 Q18; migration `000011`).** T8:
+  "authenticate actual debit/credit settlement evidence and value/effective
+  dates" per leg; Q18: the BNK-07 status receipt date "is not the accounting
+  or bank value date ... do not fabricate date". `UpdatedAt` is when this
+  service learned of the status, so a consumer posting on a settlement had no
+  bank date at all. Banking's `canonical-transaction.confirmed` now carries
+  the bank's value date (banking-connector B17, schema 1.1.0) when the bank
+  gave one.
+  1. *Stored once.* `payment_execution_states` gains
+     `settlement_booking_date` (the line's posted date, as a UTC calendar
+     date), `settlement_value_date` (the bank's, NULL when the bank gave
+     none; never filled from the booking date) and
+     `settlement_evidence_reference` (`bank-statement-line:<id>`, the same
+     text as the finality evidence). They are set by the line that SETTLES a
+     payment (B14) or CONFIRMS one already settled by a provider or by hand,
+     and never change: a trigger refuses any rewrite (`ZK002`) and a CHECK
+     keeps them together (the value date may stay unknown), non-blank, and
+     only on a SETTLED or RETURNED payment. A later return keeps them. The
+     finality source is not rewritten by a confirmation (B14).
+     `statement_payment_matches.value_date` keeps every decided line's value
+     date beside its `transaction_date`.
+  2. *Events.* The payment state JSON carries `SettlementBookingDate`,
+     `SettlementValueDate` and `SettlementEvidenceReference` (each **absent**,
+     never null, when unknown), so `settled`, `returned` and
+     `conflict-resolved` carry them (schemas 1.1.0, additive). A settlement a
+     line merely confirms was announced before it had dates, so the
+     confirmation emits a new event,
+     `com.zoikosuite.banking.payment-execution-state.settlement-evidenced`
+     (legacy `PAYMENT_SETTLEMENT_EVIDENCED`), once per payment, with the whole
+     state (status SETTLED). A statement settlement says it once, on
+     `settled`. Treasury's payment-status consumer reads every
+     `payment-execution-state.*` event by its state: until TR-05c3 it treats
+     this one as a repeated SETTLED (`already-completed` on a completed
+     transfer), so it is safe to deploy first.
+  3. *Malformed input.* A `value_date` that is not a calendar date written
+     `YYYY-MM-DD` breaks Banking's contract: the line is logged and skipped as
+     malformed (never guessed at, never stored), like any other invalid line.
+  4. *Evidence hash.* A dated line's facts include `value_date=<date>`; an
+     undated line hashes exactly as before, so every earlier finality-evidence
+     hash still verifies.
+  *Not here, recorded:* a provider-reported settlement has no bank dates
+  until a statement line confirms it (an authenticated provider value date is
+  PY-05's); a payment settled before `000011` has none and is not backfilled
+  (one settled by a provider or by hand gets them if a confirming line arrives
+  later). **Rollback:**
+  `000011` down is refused while any payment carries settlement evidence or
+  any match a value date (bank evidence treasury posts on); with none it drops
+  the trigger, CHECK and columns. **Deploy:** run `000011`; no configuration.
+  **Frontend:** show the settlement's booking and value dates and the
+  statement line on the payment, "not given by the bank" for an absent value
+  date. Tests: `internal/store/tr05c2_settlement_dates_test.go` (dated and
+  undated settlement: state, `settled` payload, match value date, evidence
+  hash, redelivery; manual settlement then a confirming line: dates once, the
+  new event once, a second line a conflict with nothing changed; return keeps
+  them; the trigger and CHECK with a control; `000011` down refused twice,
+  then down/up/up inside a rolled-back transaction), the consumer and domain
+  tests; every emitted event validated against its schema (contract test).
+  The store suite now also removes its embedded-Postgres runtime directory.
+  Mutation checks: 27 mutants over the date parser, the consumer, the
+  state read, the settle and confirm writes, the match row, the evidence hash,
+  the CHECK, the trigger and `000011` down; all caught (the last, dropping
+  `row_security = off` from the down, only after a test ran it as a migrator
+  that cannot bypass row security).

@@ -44,6 +44,7 @@ func TestMain(m *testing.M) {
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
 		dbPort := uint32(15961 + uint32(os.Getpid()%499))
+		runtimePath := filepath.Join(os.TempDir(), fmt.Sprintf("epg-payment-status-%d", dbPort))
 		pg := embeddedpostgres.NewDatabase(
 			embeddedpostgres.DefaultConfig().
 				Version(embeddedpostgres.V16).
@@ -51,13 +52,18 @@ func TestMain(m *testing.M) {
 				Database("payment_status_test").
 				Username("postgres").
 				Password("postgres").
-				RuntimePath(filepath.Join(os.TempDir(), fmt.Sprintf("epg-payment-status-%d", dbPort))),
+				RuntimePath(runtimePath),
 		)
 		if err := pg.Start(); err != nil {
 			fmt.Printf("failed to start embedded postgres: %v\n", err)
 			os.Exit(1)
 		}
-		stop = func() { _ = pg.Stop() }
+		// The runtime directory (binaries and data, ~145 MB) is this run's alone: removed once the server stops, or
+		// every run leaves one behind in the temp directory.
+		stop = func() {
+			_ = pg.Stop()
+			_ = os.RemoveAll(runtimePath)
+		}
 		dsn = fmt.Sprintf("host=localhost port=%d dbname=payment_status_test user=postgres password=postgres sslmode=disable", dbPort)
 	}
 	testDSN = dsn
