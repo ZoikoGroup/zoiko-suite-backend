@@ -5,6 +5,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"zoiko.io/filing-tracker-svc/internal/containment"
 	"zoiko.io/filing-tracker-svc/internal/domain"
 )
 
@@ -230,6 +231,10 @@ func (p *PermitHandler) ResolveConflict(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	// Certification-type command: stopped by a PERMIT_CONFLICT_RESOLUTION containment switch. Runs after authorization, before the store call.
+	if p.contained(w, r, pm.LegalEntityID, containment.ClassPermitConflictResolution) {
+		return
+	}
 	got, err := p.lifecycle.ResolvePermitConflict(r.Context(), pm.PermitID, chi.URLParam(r, "conflict_id"), req, p.todayStr(), eventMeta(r, who))
 	if err != nil {
 		p.writePermitErr(w, "failed to resolve the conflict", err)
@@ -253,6 +258,10 @@ func (p *PermitHandler) VerifyEvidence(w http.ResponseWriter, r *http.Request) {
 	}
 	pm, who, ok := p.guard(w, r, ActionPermitEvidenceVerify)
 	if !ok {
+		return
+	}
+	// Certification-type command: stopped by a PERMIT_EVIDENCE_VERIFICATION containment switch. Runs after authorization, before the store call.
+	if p.contained(w, r, pm.LegalEntityID, containment.ClassPermitEvidenceVerification) {
 		return
 	}
 	got, err := p.lifecycle.VerifyPermitEvidence(r.Context(), pm.PermitID, chi.URLParam(r, "evidence_id"), req, eventMeta(r, who))

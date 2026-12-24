@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/filing-tracker-svc/internal/authz"
+	"zoiko.io/filing-tracker-svc/internal/containment"
 	"zoiko.io/filing-tracker-svc/internal/domain"
 	"zoiko.io/filing-tracker-svc/internal/jurisdictions"
 	"zoiko.io/filing-tracker-svc/internal/middleware"
@@ -62,6 +63,9 @@ type Handler struct {
 	// is country configuration, never decided here; empty accepts any type.
 	filingTypes map[string]bool
 	today       func() string
+	// contain and containGuard are Round 2 Q13 emergency containment; a nil guard refuses contained commands (default deny).
+	contain      *containment.API
+	containGuard containment.Guard
 	// jurisdictions answers jurisdiction code checks; nil leaves codes NOT_CHECKED.
 	jurisdictions jurisdictions.Checker
 }
@@ -146,6 +150,7 @@ func (h *Handler) checkAllowed(w http.ResponseWriter, r *http.Request, principal
 }
 
 func RegisterRoutes(r chi.Router, h *Handler) {
+	containment.Routes(r, h.contain)
 	r.Route("/v1/filing-tracker/requirements", func(r chi.Router) {
 		r.Post("/", h.Create)
 		r.Get("/", h.List)

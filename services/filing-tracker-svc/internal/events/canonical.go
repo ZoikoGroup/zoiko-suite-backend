@@ -52,6 +52,13 @@ var canonicalType = map[string]string{
 	"permit.rejected":                    "com.zoikosuite.legal.license.rejected",
 	"permit.varied":                      "com.zoikosuite.legal.license.varied",
 
+	// Round 2 Q13 per-entity emergency containment switches.
+	"containment.switch.requested": "com.zoikosuite.legal.filing-containment.requested",
+	"containment.switch.engaged":   "com.zoikosuite.legal.filing-containment.engaged",
+	"containment.switch.cancelled": "com.zoikosuite.legal.filing-containment.cancelled",
+	"containment.switch.reviewed":  "com.zoikosuite.legal.filing-containment.reviewed",
+	"containment.switch.restored":  "com.zoikosuite.legal.filing-containment.restored",
+
 	// Round 2 Q16 governed redrive of quarantined outbox events.
 	"outbox.redrive_requested": "com.zoikosuite.legal.filing-outbox-redrive.requested",
 	"outbox.redrive_executed":  "com.zoikosuite.legal.filing-outbox-redrive.executed",
@@ -73,6 +80,7 @@ var aggregateIDPaths = map[string][]string{
 	"filing":  {"filing_id"},
 	"license": {"permit_id"},
 	"filing-outbox-redrive": {"redrive_id"},
+	"filing-containment":    {"switch_id"},
 }
 
 var residencyRegion string

@@ -17,6 +17,7 @@ import (
 
 	"zoiko.io/filing-tracker-svc/internal/authz"
 	"zoiko.io/filing-tracker-svc/internal/config"
+	"zoiko.io/filing-tracker-svc/internal/containment"
 	svcenvelope "zoiko.io/filing-tracker-svc/internal/envelope"
 	"zoiko.io/filing-tracker-svc/internal/events"
 	"zoiko.io/filing-tracker-svc/internal/handler"
@@ -86,6 +87,7 @@ func main() {
 	}
 
 	h := handler.New(pgStore, authzClient, logger).WithFilingTypes(cfg.FilingTypes).
+		WithContainment(containment.NewStore(pool)).
 		WithJurisdictions(jurisdictions.NewClient(cfg.JurisdictionRulesURL))
 	if len(cfg.FilingTypes) > 0 {
 		logger.Info("filing types restricted by configuration", zap.Strings("filing_types", cfg.FilingTypes))

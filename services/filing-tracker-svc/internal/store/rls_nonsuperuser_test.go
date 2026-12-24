@@ -40,6 +40,8 @@ var rlsnsuTables = []rlsnsuTable{
 	{name: "permit_filing_links", appendOnly: true},
 	{name: "outbox_redrive_requests", appendOnly: true},
 	{name: "outbox_redrive_decisions", appendOnly: true},
+	{name: "legal_containment_switches", noDelete: true},
+	{name: "legal_containment_audit", appendOnly: true},
 }
 
 // rlsnsuExtra are policy-less assertions on pre-existing tables touched by the same migrations (FORCE only).

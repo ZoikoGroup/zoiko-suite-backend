@@ -94,7 +94,7 @@ func TestPermit_RenewalScheduleRoute(t *testing.T) {
 func permitRigWith(f store.PermitStore, az AuthzClient) http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContextMiddleware)
-	p := NewPermitHandler(New(newMockStore(), az, zap.NewNop()), f)
+	p := NewPermitHandler(New(newMockStore(), az, zap.NewNop()).WithContainmentGuard(allowGuard{}), f)
 	p.now = func() time.Time { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) }
 	RegisterPermitRoutes(r, p)
 	return r

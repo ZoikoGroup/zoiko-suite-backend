@@ -1,0 +1,42 @@
+package handler
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"zoiko.io/filing-tracker-svc/internal/authz"
+	"zoiko.io/filing-tracker-svc/internal/containment"
+)
+
+// WithContainment wires Round 2 Q13 emergency containment. The store is both the guard the contained commands
+// (permit evidence verification, authority-conflict resolution) consult and the backend of /v1/containment-switches. Without it every contained
+// command is refused 503 containment_unavailable: a missing configuration is never read as "not contained".
+func (h *Handler) WithContainment(s *containment.Store) *Handler {
+	h.contain = &containment.API{
+		Backend: s,
+		Authorize: func(ctx context.Context, principalID, legalEntityID, action string) error {
+			err := h.authz.CheckAllowed(ctx, principalID, legalEntityID, action)
+			if errors.Is(err, authz.ErrAuthorizationDenied) {
+				return containment.ErrDenied
+			}
+			return err
+		},
+		// No Publish: the containment store writes each switch event to the transactional outbox in the transaction of
+		// the change itself (containment/emit.go), so it is not published a second time here.
+	}
+	h.containGuard = s
+	return h
+}
+
+// WithContainmentGuard replaces the guard only (tests).
+func (h *Handler) WithContainmentGuard(g containment.Guard) *Handler {
+	h.containGuard = g
+	return h
+}
+
+// contained refuses the command (423 containment_active, or 503 containment_unavailable when the switch table cannot be
+// read) and reports whether it did. Called after authorization and before any of the command's own checks.
+func (h *Handler) contained(w http.ResponseWriter, r *http.Request, legalEntityID string, class containment.CommandClass) bool {
+	return containment.Refuse(w, r.Context(), h.containGuard, legalEntityID, class)
+}

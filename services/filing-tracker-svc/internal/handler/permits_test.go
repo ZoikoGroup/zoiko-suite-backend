@@ -63,7 +63,7 @@ func (f *fakePermitStore) RenewPermit(_ context.Context, _ string, _ domain.Rene
 func permitRig(f *fakePermitStore, az AuthzClient) http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.TenantContextMiddleware)
-	p := NewPermitHandler(New(newMockStore(), az, zap.NewNop()), f)
+	p := NewPermitHandler(New(newMockStore(), az, zap.NewNop()).WithContainmentGuard(allowGuard{}), f)
 	p.now = func() time.Time { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) }
 	RegisterPermitRoutes(r, p)
 	return r
