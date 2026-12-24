@@ -25,6 +25,17 @@ func (h *Handler) WithContainment(s *containment.Store) *Handler {
 		// No Publish: the containment store writes each switch event to the transactional outbox in the transaction of
 		// the change itself (containment/emit.go), so it is not published a second time here.
 	}
+	// L21 tenant-wide containment: same store, own routes and actions. The scope passed to authorization is the tenant id.
+	h.tenantContain = &containment.TenantAPI{
+		Backend: s,
+		Authorize: func(ctx context.Context, principalID, tenantID, action string) error {
+			err := h.authz.CheckAllowed(ctx, principalID, tenantID, action)
+			if errors.Is(err, authz.ErrAuthorizationDenied) {
+				return containment.ErrDenied
+			}
+			return err
+		},
+	}
 	h.guard = s
 	return h
 }

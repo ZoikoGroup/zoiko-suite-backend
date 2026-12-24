@@ -61,6 +61,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 		"000012_outbox_and_certification_containment.up.sql",
 		"000013_opened_entitlement_snapshot_immutable.up.sql",
 		"000014_outbox_governed_redrive.up.sql",
+		"000015_tenant_wide_containment.up.sql",
 	} {
 		sql, err := os.ReadFile(filepath.Join(base, "../../deployments/migrations", name))
 		if err != nil {

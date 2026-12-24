@@ -52,6 +52,7 @@ type Handler struct {
 	logger   *zap.Logger
 	// contain and guard are Round 2 Q13 emergency containment; nil guard refuses contained commands (default deny).
 	contain *containment.API
+	tenantContain *containment.TenantAPI
 	guard   containment.Guard
 }
 
@@ -256,6 +257,7 @@ func withEventUnit(next http.Handler) http.Handler {
 func registerRoutes(r chi.Router, h *Handler) {
 	registerVotingPolicyRoutes(r, h)
 	containment.Routes(r, h.contain)
+	containment.TenantRoutes(r, h.tenantContain)
 	r.Route("/v1/meetings", func(r chi.Router) {
 		r.Post("/", h.CreateMeeting)
 		r.Get("/", h.ListMeetings)

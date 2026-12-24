@@ -24,7 +24,7 @@ func containmentStore(t *testing.T) (*containment.Store, *pgxpool.Pool) {
 	t.Helper()
 	pool := openTestPool(t)
 	ctx := context.Background()
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS legal_containment_audit, legal_containment_switches CASCADE`)
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS legal_containment_audit, legal_containment_switches, legal_tenant_containment_audit, legal_tenant_containment CASCADE`)
 	_, file, _, _ := runtime.Caller(0)
 	sql, err := os.ReadFile(filepath.Join(filepath.Dir(file), "../../deployments/migrations/000011_containment_switches.up.sql"))
 	if err != nil {
@@ -41,6 +41,14 @@ func containmentStore(t *testing.T) (*containment.Store, *pgxpool.Pool) {
 	}
 	if _, err := pool.Exec(ctx, string(sql12)); err != nil {
 		t.Fatalf("apply 000012: %v", err)
+	}
+	// 000015: tenant-wide containment. Check reads it in the same transaction as the per-entity switches.
+	sql15, err := os.ReadFile(filepath.Join(filepath.Dir(file), "../../deployments/migrations/000015_tenant_wide_containment.up.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, string(sql15)); err != nil {
+		t.Fatalf("apply 000015: %v", err)
 	}
 	return containment.NewStore(pool), pool
 }
