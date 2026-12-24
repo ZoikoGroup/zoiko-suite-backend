@@ -41,6 +41,11 @@ func openAdminPool(t *testing.T) *pgxpool.Pool {
 	t.Cleanup(pool.Close)
 
 	_, _ = pool.Exec(ctx, `
+		DROP TABLE IF EXISTS outbox_requeues CASCADE;
+		DROP TABLE IF EXISTS outbox_redrive_decisions CASCADE;
+		DROP TABLE IF EXISTS outbox_redrive_requests CASCADE;
+		DROP FUNCTION IF EXISTS outbox_redrive_decision_guard() CASCADE;
+		DROP FUNCTION IF EXISTS outbox_redrive_immutable() CASCADE;
 		DROP TABLE IF EXISTS outbox_events CASCADE;
 		DROP TABLE IF EXISTS envelope_audit_events CASCADE;
 		DROP TABLE IF EXISTS artifact_verifications CASCADE;

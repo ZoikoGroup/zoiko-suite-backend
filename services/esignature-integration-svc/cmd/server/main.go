@@ -105,7 +105,13 @@ func main() {
 	oh := handler.NewOrchestrationHandler(orchestrationStore, st, publisher, authzClient, logger).WithProviders(providers).WithGovernance(governanceStore)
 	gh := handler.NewGovernanceHandler(governanceStore, st, publisher, authzClient, logger).WithProviders(providers).WithApproval(approvalClient)
 
+	redriveCfg, err := handler.RedriveConfigFromEnv()
+	if err != nil {
+		logger.Fatal("invalid outbox redrive configuration", zap.Error(err))
+	}
+
 	r := router.New(router.Deps{
+		Redrive:       handler.NewOutboxRedriveHandler(authzClient, st, logger, redriveCfg),
 		DB:            dbpool,
 		Idem:          idempotency.NewPgStore(dbpool),
 		Handler:       h,

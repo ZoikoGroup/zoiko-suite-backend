@@ -34,6 +34,11 @@ var canonicalType = map[string]string{
 	"esignature.envelope.EXPIRED":             "com.zoikosuite.legal.signature-envelope.expired",
 	"esignature.envelope.PENDING_UNKNOWN":     "com.zoikosuite.legal.signature-envelope.outcome-unknown",
 	"esignature.envelope.PENDING":             "com.zoikosuite.legal.signature-envelope.reverted-to-pending",
+
+	// Round 2 S7 governed redrive of quarantined outbox events.
+	"outbox.redrive_requested": "com.zoikosuite.legal.esignature-outbox-redrive.requested",
+	"outbox.redrive_executed":  "com.zoikosuite.legal.esignature-outbox-redrive.executed",
+	"outbox.redrive_rejected":  "com.zoikosuite.legal.esignature-outbox-redrive.rejected",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.
@@ -51,6 +56,7 @@ var aggregateIDPaths = map[string][]string{
 	"signature-envelope": {"aggregate_id"},
 	"signature":          {"payload.participant_id", "aggregate_id"},
 	"signed-artifact":    {"payload.artifact_id", "aggregate_id"},
+	"esignature-outbox-redrive": {"redrive_id"},
 }
 
 var residencyRegion string

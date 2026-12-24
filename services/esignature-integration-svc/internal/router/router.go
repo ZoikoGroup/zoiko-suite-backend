@@ -24,6 +24,8 @@ type Deps struct {
 	Orchestration *handler.OrchestrationHandler
 	// Governance is the LEG-08 spec-closure surface; nil leaves its routes unregistered.
 	Governance *handler.GovernanceHandler
+	// Redrive is the governed outbox redrive surface (S7); nil leaves its routes unregistered.
+	Redrive *handler.OutboxRedriveHandler
 	Logger     *zap.Logger
 }
 
@@ -48,6 +50,9 @@ func New(d Deps) http.Handler {
 	handler.RegisterOrchestrationRoutes(r, d.Orchestration)
 	if d.Governance != nil {
 		handler.RegisterGovernanceRoutes(r, d.Governance)
+	}
+	if d.Redrive != nil {
+		handler.RegisterOutboxRedriveRoutes(r, d.Redrive)
 	}
 	return r
 }
