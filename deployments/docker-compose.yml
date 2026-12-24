@@ -4703,6 +4703,7 @@ services:
     environment:
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8122"
+      ENVIRONMENT: "dev"
       DATABASE_URL: "postgres://${DB_USER_BOARD_RESOLUTIONS:-app_board_resolutions}:${DB_PASSWORD:-postgres}@postgres:5432/board_resolutions?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.board-resolutions.events"
@@ -6852,6 +6853,7 @@ services:
     environment:
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8131"
+      ENVIRONMENT: "dev"
       DATABASE_URL: "postgres://${DB_USER_FILING_TRACKER:-app_filing_tracker}:${APP_DB_PASSWORD:-postgres}@postgres:5432/filing_tracker?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.filing-tracker.events"
