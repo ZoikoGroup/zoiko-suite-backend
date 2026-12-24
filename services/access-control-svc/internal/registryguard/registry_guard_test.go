@@ -30,18 +30,19 @@ var legalServices = []string{
 }
 
 // candidateNames are the strings from the notes that are STILL not established code identifiers. The other five of the 11
-// (the S1/L17 approved set below) were approved by directive ZS-LEG-DEC-055 and registered by migration 000094.
+// (the S1/L17 approved set below) were approved by directive ZS-LEG-DEC-055 and registered by migration 000094 (and 000095).
 var candidateNames = []string{
 	"OBLIGATION_DISPUTE_DEADLINE_OVERRIDE", "OBLIGATION_DISPUTE_RECONCILE", "REGISTER_EVIDENCE_SUPERSEDE_APPROVE",
 	"SHARE_FILING_REVIEW", "SHARE_FILING_RESOLVE", "SHARE_FILING_CALLBACK_RECORD",
 	"LICENCE_DEADLINE_EVALUATE", "LICENCE_DEADLINE_PREVIEW",
 }
 
-// approvedS1Names are the five candidates approved by directive S1/L17 (split material privileges) plus the approved quarantine list read; migration 000094. Six in all.
+// approvedS1Names are the five candidates approved by directive S1/L17 (split material privileges) plus the approved quarantine list read (migration 000094), plus the historical evidence list read (migration 000095). Seven in all.
 var approvedS1Names = []string{
 	"REGISTER_EVIDENCE_RESTRICT", "CONTRACT_JURISDICTION_CERTIFY", "CONTRACT_IMPORT",
 	"CONTRACT_HISTORICAL_EVIDENCE_INTAKE", "CONTRACT_HISTORICAL_EVIDENCE_REVIEW",
 	"OBLIGATION_DISPUTE_QUARANTINE_READ", // user-approved addition to migration 000094 (not one of the 11 candidates)
+	"CONTRACT_HISTORICAL_EVIDENCE_READ", // migration 000095
 }
 
 // notAuthorizationActions are uppercase tokens the scanner matches that are not authorization checks.
@@ -332,7 +333,7 @@ func TestQ4AuditPermissionsRemainDenyByDefault(t *testing.T) {
 	}
 }
 
-// The five S1/L17 actions are registered, and no template grants them together with a broad action: the broad actions
+// The seven S1/L17 actions (000094 + 000095) are registered, and no template grants them together with a broad action: the broad actions
 // REGISTER_EVIDENCE_RECORD, CONTRACT_CREATE and CONTRACT_REVIEW_DECIDE must not implicitly confer them.
 func TestApprovedS1ActionsAreRegisteredAndNotConferredByBroadActions(t *testing.T) {
 	ms := upMigrations(t)

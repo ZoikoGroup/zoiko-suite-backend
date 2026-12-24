@@ -63,9 +63,13 @@ func TestMigration000094_DownRemovesOnlyItsOwn(t *testing.T) {
 	ctx := context.Background()
 	down, err := os.ReadFile("../../deployments/migrations/000094_register_material_legal_privilege_actions.down.sql")
 	require.NoError(t, err)
+	down95, err := os.ReadFile("../../deployments/migrations/000095_register_contract_historical_evidence_read_action.down.sql")
+	require.NoError(t, err)
 	tx, err := ownerPool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, string(down95)) // newest first: 000095 before 000094
+	require.NoError(t, err)
 	_, err = tx.Exec(ctx, string(down))
 	require.NoError(t, err)
 	var n int
