@@ -34,6 +34,12 @@ import (
 var rlsnsuTables = []rlsnsuTable{
 	{name: "legal_containment_switches", noDelete: true},
 	{name: "legal_containment_audit", appendOnly: true},
+	// S7 durable outbox and its governed redrive (migrations 000012 and 000014). outbox_events has a relay disjunct in its
+	// policy; it is inert here because the probe role never sets app.outbox_relay.
+	{name: "outbox_events"},
+	{name: "outbox_redrive_requests", appendOnly: true},
+	{name: "outbox_redrive_decisions", appendOnly: true},
+	{name: "outbox_requeues", appendOnly: true},
 }
 
 // rlsnsuExtra are policy-less assertions on pre-existing tables touched by the same migrations (FORCE only).

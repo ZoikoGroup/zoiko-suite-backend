@@ -45,7 +45,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	_, filename, _, _ := runtime.Caller(0)
 	base := filepath.Dir(filename)
 
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS outbox_events, board_resolution_proxy_revocations, board_resolution_external_adoptions, board_resolution_certifications, board_resolution_voting_restarts, board_resolution_ballot_rejections, board_resolution_ballots, board_resolution_entitlement_conflicts, board_resolution_proxy_delegations, board_resolution_entitlements, board_resolution_entitlement_snapshots, board_identity_bindings, board_voting_policies, board_resolution_roster_snapshots, board_resolution_conflicts, board_resolution_vote_invalidations, board_resolution_text_versions, board_meeting_transitions, board_resolution_votes, board_resolution_voter_roster, board_resolutions, board_meetings CASCADE;`)
+	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS outbox_requeues, outbox_redrive_decisions, outbox_redrive_requests, outbox_events, board_resolution_proxy_revocations, board_resolution_external_adoptions, board_resolution_certifications, board_resolution_voting_restarts, board_resolution_ballot_rejections, board_resolution_ballots, board_resolution_entitlement_conflicts, board_resolution_proxy_delegations, board_resolution_entitlements, board_resolution_entitlement_snapshots, board_identity_bindings, board_voting_policies, board_resolution_roster_snapshots, board_resolution_conflicts, board_resolution_vote_invalidations, board_resolution_text_versions, board_meeting_transitions, board_resolution_votes, board_resolution_voter_roster, board_resolutions, board_meetings CASCADE;`)
 
 	for _, name := range []string{
 		"000001_initial_schema.up.sql",
@@ -60,6 +60,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 		"000011_containment_switches.up.sql",
 		"000012_outbox_and_certification_containment.up.sql",
 		"000013_opened_entitlement_snapshot_immutable.up.sql",
+		"000014_outbox_governed_redrive.up.sql",
 	} {
 		sql, err := os.ReadFile(filepath.Join(base, "../../deployments/migrations", name))
 		if err != nil {

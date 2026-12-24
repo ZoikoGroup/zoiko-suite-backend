@@ -143,6 +143,13 @@ func main() {
 
 	handler.RegisterRoutes(r, h)
 
+	// Governed redrive of quarantined outbox events (S7): list, single requeue, scoped redrive, maker-checker for bulk.
+	redriveCfg, err := handler.RedriveConfigFromEnv()
+	if err != nil {
+		logger.Fatal("invalid outbox redrive configuration", zap.Error(err))
+	}
+	handler.RegisterOutboxRedriveRoutes(r, handler.NewOutboxRedriveHandler(authzClient, pgStore, logger, redriveCfg))
+
 	// ReadHeaderTimeout is the one that is easy to miss, and the reason all four
 	// are stated together. ReadTimeout bounds a whole request, so a client that
 	// dribbles a BODY is already cut off -- but a connection that sends a partial

@@ -58,6 +58,11 @@ var canonicalType = map[string]string{
 	"containment.switch.cancelled":             "com.zoikosuite.legal.resolution-containment-switch.cancelled",
 	"containment.switch.reviewed":              "com.zoikosuite.legal.resolution-containment-switch.reviewed",
 	"containment.switch.restored":              "com.zoikosuite.legal.resolution-containment-switch.restored",
+
+	// Round 2 S7 governed redrive of quarantined outbox events.
+	"outbox.redrive_requested": "com.zoikosuite.legal.board-outbox-redrive.requested",
+	"outbox.redrive_executed":  "com.zoikosuite.legal.board-outbox-redrive.executed",
+	"outbox.redrive_rejected":  "com.zoikosuite.legal.board-outbox-redrive.rejected",
 }
 
 // CanonicalType returns the ZS-EVENT-001 type for one of this service's event names.
