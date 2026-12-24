@@ -6,6 +6,8 @@ RUN apk add --no-cache git ca-certificates
 WORKDIR /build/treasury-svc
 
 COPY eventing /build/eventing
+# TR-05d4c: treasury's workload identity (mtlsclient) comes from the shared identity-envelope module.
+COPY identity-envelope /build/identity-envelope
 COPY treasury-svc/go.mod treasury-svc/go.sum ./
 RUN go mod download
 

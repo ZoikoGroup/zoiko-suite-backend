@@ -2449,8 +2449,8 @@ These BNK-10 rules are met and verified in the code:
      given `BREAKDOWN_MISSING`. Down is refused once a breakdown or attempt is recorded, and restores the 000031 guard.
   **Interim, reversible:** the person running the correction is the principal general-ledger-svc and
   intercompany-accounting-svc authorize (forwarded, as transfer execution does; they need `POSTING_EXECUTE` and
-  `INTERCOMPANY_ENTRY_CORRECT` there) until treasury's workload identity (Q12, TR-05d4); nothing runs it in the
-  background. Only a fee of 0 or one the payer bears is posted; a receiver-borne fee stays pending for Accounting
+  `INTERCOMPANY_ENTRY_CORRECT` there) until treasury's workload identity (Q12, TR-05d4; replaced by B48 for every
+  tenant not still listed to forward); nothing runs it in the background. Only a fee of 0 or one the payer bears is posted; a receiver-borne fee stays pending for Accounting
   (its treatment is not defined). The posting date is the bank's value date (Q11's recognition-date policy is
   Accounting's; a closed period waits for the Controller's decision, a separate row).
   **Close:** a pending return is blocked from the close by what it leaves unreconciled: the bank credit has no GL cash
@@ -2471,6 +2471,77 @@ These BNK-10 rules are met and verified in the code:
   application role, every database rule by raw SQL with valid controls, forced RLS, down refused then down/up and the
   legacy rows). Mutation checks: 90 of 91 caught; the one left (an empty fee) is equivalent, because the money check
   already refuses it with the same error.
+- **B48. A return's correction reaches general-ledger-svc and intercompany-accounting-svc as treasury's own workload
+  (tracker TR-05d4c; CTO directive ZS-FIN-CTO-003 Q12; migration 000036).** Q12: "Use dedicated treasury-svc
+  short-lived workload credentials, audience and scope restricted to treasury-specific posting and intercompany
+  commands; no human token forwarding ... Persist verifier/accountable actor separately from service principal."
+  identity-context issues the envelope (TR-05d4a) and general-ledger-svc / intercompany-accounting-svc admit it on
+  their workload ports (TR-05d4b, GL B35, IC B18); until now treasury still forwarded the person's principal (B47).
+  1. **How a call goes.** With `TREASURY_WORKLOAD_IDENTITY=on`, the five calls of a correction (read the original
+     journal, find the correction by its source event, post it, open the intercompany correction, record its leg) go
+     over mutual TLS with treasury's certificate (mtls-management-svc, renewed in place: `identity-envelope/mtlsclient`)
+     to `LEDGER_WORKLOAD_URL` / `INTERCOMPANY_WORKLOAD_URL` (default the services' port 8449), with
+     `Authorization: Bearer` an envelope identity-context issued to `WORKLOAD_CLIENT_ID` (treasury-svc) for that tenant
+     and that service's audience (`client_credentials` with `tenant_id`, at `IDENTITY_TOKEN_URL`, over the same mTLS
+     identity, so the envelope is bound to the certificate). `X-Principal-Id` is not sent; the person who ran the
+     correction is named as `accountable_actor_id` (GL: `correction.accountable_actor_id`; IC: on the open and the leg).
+     The person is still authorized here first (`TREASURY_RETURN_CORRECT` on the paying entity, B47).
+  2. **Envelopes** (`internal/workloadid`): one per tenant and audience, reused until a fifth of its lifetime is left
+     (identity-context issues 300 s: renewed after 240 s); one request per tenant and audience in flight, a waiting
+     call gives up with its own context; bounded cache. A tenant's envelope is never presented for another.
+     A 401 from a workload port (the envelope expired early, or the certificate was renewed since it was issued, so the
+     binding no longer matches) drops that envelope and the pooled connections and is tried once more; a second 401 is
+     the service's refusal (`GL_REFUSED` / `IC_REFUSED`). Every call is idempotent under `treasury-return:<return_id>`,
+     so sending it again is safe.
+  3. **No fallback** (Security Standard §1.2, "fail-open behavior is prohibited for material financial ... actions";
+     Authorization Standard: an unavailable identity source is DENY). When the envelope cannot be had the correction is
+     not forwarded instead: the return stays CORRECTION_PENDING with `WORKLOAD_IDENTITY_REFUSED` (identity-context
+     refused: the tenant has not enrolled the workload, the enrolment is disabled, the client or audience is not
+     registered; an operator fixes it, identity-context RUNBOOK §13, then runs it again) or
+     `WORKLOAD_IDENTITY_UNAVAILABLE` (identity-context did not answer, or the certificate is not issued yet; run it
+     again). Revoking the workload in a tenant therefore stops treasury there, as identity-context's revocation intends.
+     Migration `000036` adds the two reasons to the pending-reason rule; its down is refused while a return waits on
+     either (row security lifted around the check, as in 000035, so the table owner sees every row).
+  4. **Switch-over, per tenant** (`internal/config/workload.go`): `TREASURY_WORKLOAD_IDENTITY` `off` (default: every
+     tenant forwards, as B47) or `on`, parsed strictly (a typo refuses startup). While on,
+     `TREASURY_WORKLOAD_FORWARD_TENANTS` lists the tenants still forwarding until they are enrolled: transitional, the
+     startup log names them and every forwarded call is logged with its tenant; `*` is refused (that is `off`). A
+     tenant not listed is reached as the workload only. A forwarded request is byte-for-byte the B47 request (no
+     accountable actor named). On: the three URLs must be https, and outside local `MTLS_BOOTSTRAP_TOKEN_PATH` is
+     required. **Exit:** once the list is empty in every environment, the forwarding path is removed (follow-up).
+  5. **Audit.** Each attempt's event (`transfer-return.correction-blocked`, `transfer-return.reconciled`) carries
+     `correction_identity` (`WORKLOAD` or `FORWARDED`; absent when the attempt reached neither service), with
+     `correction_attempted_by` the person. general-ledger-svc and intercompany-accounting-svc record the workload and
+     the accountable person on the correction itself (B35 / B18).
+  6. **A correction already held.** A request now names its accountable actor, and general-ledger-svc compares a
+     repeated correction in full, so a retry by another person, or a retry after the switch from forwarding, differs
+     from a posting that landed while its answer was lost: general-ledger-svc answers 409 `source_event_conflict`.
+     Treasury then looks the correction up under `treasury-return:<return_id>` and takes it when COMMITTED (it is this
+     return's own; never posted twice); otherwise the refusal stands (`GL_REFUSED`). intercompany-accounting-svc does
+     not compare the actor, so its replays are unchanged.
+  **Interim, reversible:** the forwarding list (above). **Not here:** a transfer's own posting and intercompany pair
+  (`PostTreasuryTransferJournal`, `PairTreasuryTransferIntercompany`) and the payment adapter still forward the
+  person's principal: general-ledger-svc's workload port admits only treasury's return corrections, so moving those
+  is a separate change with its owners; automatic retry (TR-05b).
+  **Operator steps** (per tenant, before removing it from the list): identity-context RUNBOOK §13 (enrol
+  `workload:treasury-svc`; treasury-svc in its `MTLS_ALLOWED_CLIENTS`); the authorization-svc workload binding with
+  audience `*` and the actions `GL_TREASURY_RETURN_CORRECT` and `INTERCOMPANY_TREASURY_RETURN_CORRECT` granted on the
+  paying entities (GL B35); `WORKLOAD_MTLS_ENABLED=true` on general-ledger-svc and intercompany-accounting-svc.
+  **Deploy:** migration 000036 before the code; general-ledger-svc and intercompany-accounting-svc with B35/B18 before
+  treasury is switched on; the identity-envelope module is a build dependency (Dockerfile copies it; pgx 5.10.0, as
+  it requires).
+  **Frontend:** the recovery queue shows the two new reasons (enrolment / retry) and an attempt's identity.
+  Tests: `internal/workloadid/workloadid_test.go` (what is asked, reuse and renewal, one request at a time, a waiting
+  caller's context, invalidation, every answer classified, bounded cache), `internal/clients/tr05d4c_workload_test.go`
+  (real mutual TLS against stand-ins that check the certificate binding: the whole correction as the workload, a
+  listed tenant forwarding unchanged, no envelope means nothing sent and nothing forwarded, certificate renewal with
+  and without a pooled connection, a second 401, the source-event conflict, the lookup),
+  `internal/handler/tr05d4c_workload_test.go` (identity recorded per attempt, the two reasons, the conflict taken or
+  standing), `internal/store/tr05d4c_workload_test.go` (events against their schemas, the database's reasons, 000036
+  down refused also as the table owner, down/up), `internal/config/workload_test.go`, `cmd/server/workload_test.go`.
+  Mutation checks: 62 mutants over the token source, the client routing, the handler, the store event, the config and the wiring; 62 caught, 0 survived.
+  Also: the handler package's integration harness (`bnk01_tokenization_e2e_test.go`) now removes its embedded
+  Postgres runtime (~145 MB per run was left in the temp directory).
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

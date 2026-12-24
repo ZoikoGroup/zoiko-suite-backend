@@ -114,6 +114,10 @@ type Config struct {
 	TokenizationServiceURL string
 
 	tokenizationEnforcedRaw string
+
+	// Workload is how a return's correction reaches general-ledger-svc and intercompany-accounting-svc (TR-05d4c):
+	// see WorkloadConfig.
+	Workload WorkloadConfig
 }
 
 // Validate reports configuration the service must not start with.
@@ -210,7 +214,7 @@ func Load() (*Config, error) {
 		}
 		fxTimeout = d
 	}
-	return &Config{
+	cfg := &Config{
 		FXRateSourceMode:      fxMode,
 		TenantRegistryURL:     env("TENANT_REGISTRY_URL", "http://tenant-entity-registry-svc:8081"),
 		TenantRegistryMTLSURL: os.Getenv("TENANT_REGISTRY_MTLS_URL"),
@@ -254,7 +258,11 @@ func Load() (*Config, error) {
 		TokenizationEnforced:       os.Getenv("TOKENIZATION_ENFORCED") == "true",
 		TokenizationServiceURL:     env("TOKENIZATION_SERVICE_URL", "http://key-management-svc:8143"),
 		tokenizationEnforcedRaw:    os.Getenv("TOKENIZATION_ENFORCED"),
-	}, nil
+	}
+	if err := loadWorkload(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 func env(key, def string) string {

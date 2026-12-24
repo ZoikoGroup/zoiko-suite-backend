@@ -188,6 +188,10 @@ func (s *PgStore) RecordReturnCorrectionOutcome(ctx context.Context, o domain.Re
 			data["reconciled_by"] = *out.ReconciledBy
 		}
 		addBreakdown(data, &out)
+		if o.CorrectionIdentity != "" {
+			// TR-05d4c: how this attempt reached general-ledger-svc and intercompany-accounting-svc.
+			data["correction_identity"] = o.CorrectionIdentity
+		}
 		return s.enqueueTransferReturnEvent(ctx, tx, fact, t, &out, o.ActorPrincipalID, data)
 	})
 	if err != nil {

@@ -195,6 +195,7 @@ func main() {
 	}
 	clientsWrapper := clients.New(cfg.APServiceURL, cfg.ARServiceURL, cfg.ObligationsServiceURL, log)
 	transferClients := clients.NewTransferClients(cfg.PaymentAdapterServiceURL, cfg.LedgerServiceURL, cfg.IntercompanyServiceURL, cfg.AccountingPeriodURL, log)
+	stopWorkloadIdentity := startWorkloadIdentity(cfg, transferClients, log)
 	bankingConnectorClient := clients.NewBankingConnectorHTTPClient(cfg.BankingConnectorServiceURL)
 	var currencyClient handler.CurrencyClient
 	if cfg.CurrencyRegistryURL != "" {
@@ -242,8 +243,8 @@ func main() {
 		// whose type is in order is still refused (cutoff_unverified). No bank value dates yet: cross-entity journals
 		// are held (Q18).
 		WithDispatchPolicy(handler.NewTypeRegisterDispatchPolicy(pgStore)).
-		// TR-05d3: a verified return's general-ledger and intercompany correction (interim: the caller's principal is
-		// forwarded until treasury's workload identity, TR-05d4).
+		// TR-05d3: a verified return's general-ledger and intercompany correction, sent as treasury's own workload
+		// (TR-05d4c, TREASURY_WORKLOAD_IDENTITY) or, for a tenant still on the interim, with the caller's principal.
 		WithReturnCorrections(pgStore, transferClients)
 	// BNK-10 exchange rates: REF-03 (FX_RATE_SOURCE_MODE=registry) or treasury's own fx_rates (off).
 	if cfg.FXRateSourceMode == "registry" {
@@ -349,6 +350,7 @@ func main() {
 	// may still commit events. Anything not delivered stays in the outbox
 	// for the next process — stopping loses nothing.
 	cancelRelay()
+	stopWorkloadIdentity()
 	select {
 	case <-relayDone:
 	case <-shutdownCtx.Done():

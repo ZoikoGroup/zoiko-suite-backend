@@ -305,12 +305,20 @@ type ReturnCorrectionOutcome struct {
 	IntercompanyCorrectionID string
 	PendingReason            string
 	PendingDetail            string
+
+	// CorrectionIdentity is how this attempt reached general-ledger-svc and intercompany-accounting-svc
+	// (CorrectionIdentityWorkload or CorrectionIdentityForwarded, TR-05d4c); empty when it reached neither.
+	CorrectionIdentity string
 }
 
 // PendingReasonFor classifies a failed step: what general-ledger-svc, intercompany-accounting-svc or
 // accounting-period-svc answered.
 func PendingReasonFor(err error) string {
 	switch {
+	case errors.Is(err, ErrWorkloadIdentityRefused):
+		return PendingWorkloadIdentityRefused
+	case errors.Is(err, ErrWorkloadIdentityUnavailable):
+		return PendingWorkloadIdentityUnavailable
 	case errors.Is(err, ErrAccountingPeriodNotOpen):
 		return PendingPeriodClosed
 	case errors.Is(err, ErrAccountingPeriodUnavailable):

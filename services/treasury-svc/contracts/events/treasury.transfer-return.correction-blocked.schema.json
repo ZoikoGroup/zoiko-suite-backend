@@ -16,12 +16,20 @@
     },
     "correction_attempted_by": {
       "type": "string",
-      "description": "Who ran this attempt (interim: the human principal forwarded to general-ledger-svc and intercompany-accounting-svc until TR-05d4)."
+      "description": "Who ran this attempt: the person, authorized here; general-ledger-svc and intercompany-accounting-svc record them as the correction's accountable actor (TR-05d4c)."
     },
     "correction_attempts": {
       "type": "integer",
       "minimum": 1,
       "description": "How many correction attempts are recorded, this one included."
+    },
+    "correction_identity": {
+      "type": "string",
+      "description": "How this attempt reached general-ledger-svc and intercompany-accounting-svc (TR-05d4c, ZS-FIN-CTO-003 Q12): WORKLOAD, as treasury's own workload identity naming correction_attempted_by as the accountable actor; FORWARDED, the interim, with correction_attempted_by's principal forwarded (TREASURY_WORKLOAD_FORWARD_TENANTS or TREASURY_WORKLOAD_IDENTITY=off). Absent when the attempt reached neither service.",
+      "enum": [
+        "WORKLOAD",
+        "FORWARDED"
+      ]
     },
     "correction_journal_id": {
       "type": "string",
@@ -46,7 +54,9 @@
         "GL_REFUSED",
         "GL_UNAVAILABLE",
         "IC_REFUSED",
-        "IC_UNAVAILABLE"
+        "IC_UNAVAILABLE",
+        "WORKLOAD_IDENTITY_REFUSED",
+        "WORKLOAD_IDENTITY_UNAVAILABLE"
       ]
     },
     "currency_code": {

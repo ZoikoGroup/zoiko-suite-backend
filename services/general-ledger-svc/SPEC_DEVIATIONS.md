@@ -1694,7 +1694,7 @@ decisions a reviewer may want to reverse are B1–B19.
   RUNBOOK §13): enrol `workload:treasury-svc` in the tenant; create the tenant's authorization-svc workload binding for
   that principal with audience `*` (the binding holds one audience and treasury calls two services, each of which pins
   its own) and actions `GL_TREASURY_RETURN_CORRECT` and `INTERCOMPANY_TREASURY_RETURN_CORRECT`; grant the action on the
-  paying entities. **Not here:** treasury using the port (TR-05d4c); `GET /v1/journals/{id}` still has no authorization
+  paying entities. **Treasury's side:** TR-05d4c (treasury B48: it calls this port per tenant, with no fallback to forwarding). **Not here:** `GET /v1/journals/{id}` still has no authorization
   check for a person (unchanged, noted for the owner).
   **Deploy:** migration 000045 (before the code, which writes the new columns; the old code keeps working on it);
   access-control 000081; the

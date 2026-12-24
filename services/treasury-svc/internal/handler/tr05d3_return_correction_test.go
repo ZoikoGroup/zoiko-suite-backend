@@ -110,6 +110,12 @@ type correctionClients struct {
 	legs         []string
 	principals   map[string]bool
 	periodEntity string
+
+	// TR-05d4c: identity is ReturnCorrectionIdentity's answer ("" answers FORWARDED); postErrOnce fails only the
+	// first posting; bySourceAfterPost is the journal general-ledger-svc holds once a post was tried.
+	identity          string
+	postErrOnce       bool
+	bySourceAfterPost string
 }
 
 func (c *correctionClients) note(call, principal string) {
@@ -126,9 +132,19 @@ func (c *correctionClients) ResolvePostingPeriod(_ context.Context, _, legalEnti
 	return c.period, c.periodErr
 }
 
-func (c *correctionClients) FindTreasuryTransferJournal(_ context.Context, _, principalID, _, sourceEventID string) (string, bool, error) {
+func (c *correctionClients) FindReturnCorrectionJournal(_ context.Context, _, principalID, _, sourceEventID string) (string, bool, error) {
 	c.note("by-source:"+sourceEventID, principalID)
+	if c.bySourceAfterPost != "" && c.posted != nil {
+		return c.bySourceAfterPost, true, c.bySourceErr
+	}
 	return c.bySource, c.bySource != "", c.bySourceErr
+}
+
+func (c *correctionClients) ReturnCorrectionIdentity(string) string {
+	if c.identity == "" {
+		return domain.CorrectionIdentityForwarded
+	}
+	return c.identity
 }
 
 func (c *correctionClients) GetLedgerJournal(_ context.Context, _, principalID, _, journalID string) (*domain.LedgerJournal, error) {
@@ -140,7 +156,11 @@ func (c *correctionClients) PostReturnCorrection(_ context.Context, _, principal
 	c.note("post", principalID)
 	c.posted = p
 	if c.postErr != nil {
-		return "", c.postErr
+		err := c.postErr
+		if c.postErrOnce {
+			c.postErr = nil
+		}
+		return "", err
 	}
 	return "j-corr", nil
 }

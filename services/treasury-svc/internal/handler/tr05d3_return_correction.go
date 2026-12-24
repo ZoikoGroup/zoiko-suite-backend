@@ -11,8 +11,10 @@ package handler
 //     running it again resumes (every downstream call is idempotent under treasury-return:<return_id>).
 //   - GET /v1/treasury/return-corrections?legal_entity_id=: the recovery queue.
 //
-// Interim: the person running the correction is the principal general-ledger-svc and intercompany-accounting-svc
-// authorize (forwarded, as transfer execution does) until treasury's workload identity (Q12, TR-05d4) replaces it.
+// TR-05d4c (Q12, SPEC_DEVIATIONS B48): the downstream calls go as treasury's own workload, naming the person running
+// the correction as its accountable actor; a tenant still on the interim (TREASURY_WORKLOAD_FORWARD_TENANTS, or
+// TREASURY_WORKLOAD_IDENTITY=off) forwards that person's principal. Each attempt's event says which
+// (correction_identity). The person is authorized here first (TREASURY_RETURN_CORRECT on the paying entity).
 
 import (
 	"context"
@@ -45,11 +47,13 @@ type ReturnCorrectionStore interface {
 // ReturnCorrectionClients are the downstream calls of a correction — see internal/clients/tr05d3_return_correction.go.
 type ReturnCorrectionClients interface {
 	ResolvePostingPeriod(ctx context.Context, tenantID, legalEntityID string, date time.Time) (domain.PostingPeriod, error)
-	FindTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, sourceEventID string) (string, bool, error)
+	FindReturnCorrectionJournal(ctx context.Context, tenantID, principalID, correlationID, ref string) (string, bool, error)
 	GetLedgerJournal(ctx context.Context, tenantID, principalID, correlationID, journalID string) (*domain.LedgerJournal, error)
 	PostReturnCorrection(ctx context.Context, tenantID, principalID, correlationID string, p *domain.ReturnCorrectionPosting) (string, error)
 	OpenIntercompanyCorrection(ctx context.Context, tenantID, principalID, correlationID, entryID, ref string, principal domain.Decimal, reason, evidenceRef string) (string, error)
 	RecordIntercompanySourceLeg(ctx context.Context, tenantID, principalID, correlationID, correctionID, journalID, evidenceRef string) error
+	// ReturnCorrectionIdentity is how the tenant's corrections reach those services (TR-05d4c).
+	ReturnCorrectionIdentity(tenantID string) string
 }
 
 // WithReturnCorrections wires TR-05d3. Without it the breakdown, correction and queue routes answer 503.
@@ -226,6 +230,7 @@ func (h *Handler) attemptReturnCorrection(ctx context.Context, tenantID, princip
 		return o
 	}
 	c := h.returnCorrectionClients
+	o.CorrectionIdentity = c.ReturnCorrectionIdentity(tenantID)
 	if o.CorrectionJournalID == "" {
 		journalID, err := h.postReturnCorrection(ctx, tenantID, principalID, correlationID, t, ret)
 		if err != nil {
@@ -267,7 +272,7 @@ func (h *Handler) postReturnCorrection(ctx context.Context, tenantID, principalI
 		err = fmt.Errorf("%w: period %s is %s (%s)", domain.ErrAccountingPeriodNotOpen, period.Key, period.State, period.Reason)
 	}
 	if errors.Is(err, domain.ErrAccountingPeriodNotOpen) {
-		journalID, found, ferr := c.FindTreasuryTransferJournal(ctx, tenantID, principalID, correlationID, ref)
+		journalID, found, ferr := c.FindReturnCorrectionJournal(ctx, tenantID, principalID, correlationID, ref)
 		if ferr != nil {
 			return "", ferr
 		}
@@ -283,7 +288,20 @@ func (h *Handler) postReturnCorrection(ctx context.Context, tenantID, principalI
 	if err != nil {
 		return "", err
 	}
-	return c.PostReturnCorrection(ctx, tenantID, principalID, correlationID, plan)
+	journalID, err := c.PostReturnCorrection(ctx, tenantID, principalID, correlationID, plan)
+	if errors.Is(err, domain.ErrLedgerSourceEventConflict) {
+		// general-ledger-svc already holds this return's correction from an earlier attempt whose answer never got
+		// here, sent by another person or the other way (TR-05d4c: the request names its accountable actor, so it
+		// differs). It is this return's correction (its source event is the return's own): taken, never posted twice.
+		existing, found, ferr := c.FindReturnCorrectionJournal(ctx, tenantID, principalID, correlationID, ref)
+		if ferr != nil {
+			return "", ferr
+		}
+		if found {
+			return existing, nil
+		}
+	}
+	return journalID, err
 }
 
 // ListReturnCorrections handles GET /v1/treasury/return-corrections?legal_entity_id=&limit=: the paying entity's

@@ -55,8 +55,20 @@ func e2eDatabase(t *testing.T) (*pgxpool.Pool, func()) {
 	ctx := context.Background()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	var pg *embeddedpostgres.EmbeddedPostgres
+	// The embedded runtime (~145 MB) is removed with the server: it was left in the temp directory after every run.
+	runtimePath := ""
+	stop := func() {
+		if pg != nil {
+			_ = pg.Stop()
+		}
+		if runtimePath != "" {
+			_ = os.RemoveAll(runtimePath)
+		}
+	}
 	if dsn == "" {
 		dbPort := uint32(15901 + uint32(os.Getpid()%399))
+		runtimePath = filepath.Join(os.TempDir(), fmt.Sprintf("epg-treasury-handler-%d", dbPort))
+		_ = os.RemoveAll(runtimePath)
 		pg = embeddedpostgres.NewDatabase(
 			embeddedpostgres.DefaultConfig().
 				Version(embeddedpostgres.PostgresVersion("16.15.0")).
@@ -64,18 +76,17 @@ func e2eDatabase(t *testing.T) (*pgxpool.Pool, func()) {
 				Database("treasury_handler_e2e").
 				Username("postgres").
 				Password("postgres").
-				RuntimePath(filepath.Join(os.TempDir(), fmt.Sprintf("epg-treasury-handler-%d", dbPort))),
+				RuntimePath(runtimePath),
 		)
 		if err := pg.Start(); err != nil {
+			_ = os.RemoveAll(runtimePath)
 			t.Fatalf("failed to start embedded postgres: %v", err)
 		}
 		dsn = fmt.Sprintf("host=localhost port=%d dbname=treasury_handler_e2e user=postgres password=postgres sslmode=disable", dbPort)
 	}
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
-		if pg != nil {
-			_ = pg.Stop()
-		}
+		stop()
 		t.Fatalf("connect: %v", err)
 	}
 	for i := 0; i < 75; i++ {
@@ -86,9 +97,7 @@ func e2eDatabase(t *testing.T) (*pgxpool.Pool, func()) {
 	}
 	if err != nil {
 		pool.Close()
-		if pg != nil {
-			_ = pg.Stop()
-		}
+		stop()
 		t.Fatalf("postgres did not become ready: %v", err)
 	}
 	_, here, _, _ := runtime.Caller(0)
@@ -121,17 +130,19 @@ func e2eDatabase(t *testing.T) (*pgxpool.Pool, func()) {
 	} {
 		sqlBytes, err := os.ReadFile(filepath.Join(filepath.Dir(here), "../../deployments/migrations", migration))
 		if err != nil {
+			pool.Close()
+			stop()
 			t.Fatalf("read migration %s: %v", migration, err)
 		}
 		if _, err := pool.Exec(ctx, string(sqlBytes)); err != nil {
+			pool.Close()
+			stop()
 			t.Fatalf("apply migration %s: %v", migration, err)
 		}
 	}
 	cleanup := func() {
 		pool.Close()
-		if pg != nil {
-			_ = pg.Stop()
-		}
+		stop()
 	}
 	return pool, cleanup
 }

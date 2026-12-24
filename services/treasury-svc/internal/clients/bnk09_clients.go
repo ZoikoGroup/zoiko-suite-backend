@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
@@ -28,6 +27,10 @@ type TransferClients struct {
 	accountingPeriodURL string
 	http                *http.Client
 	log                 *zap.Logger
+
+	// workload is how a return's correction reaches general-ledger-svc and intercompany-accounting-svc as treasury's
+	// own workload (TR-05d4c, WithWorkloadIdentity); nil forwards the person's principal (the interim).
+	workload *workloadRoute
 }
 
 // NewTransferClients: accountingPeriodURL is accounting-period-svc (REF-05, TR-16b); empty refuses every
@@ -271,22 +274,7 @@ func (c *TransferClients) doJSON(ctx context.Context, method, url, tenantID, pri
 	req.Header.Set("X-Tenant-Id", tenantID)
 	req.Header.Set("X-Principal-Id", principalID)
 	req.Header.Set("X-Correlation-ID", correlationID)
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var e struct {
-			Error   string `json:"error"`
-			Message string `json:"message"`
-		}
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&e)
-		return &statusError{status: resp.StatusCode, code: e.Error, message: e.Message}
-	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return readAnswer(c.http, req, out)
 }
 
 // statusError is a non-2xx answer from a downstream service.
