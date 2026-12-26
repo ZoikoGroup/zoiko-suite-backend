@@ -88,11 +88,17 @@
         "rejected": {
           "$ref": "#/components/messages/cap-table-certification.rejected"
         },
+        "revocation-requested": {
+          "$ref": "#/components/messages/cap-table-certification.revocation-requested"
+        },
         "revoked": {
           "$ref": "#/components/messages/cap-table-certification.revoked"
         },
         "submitted": {
           "$ref": "#/components/messages/cap-table-certification.submitted"
+        },
+        "suspended": {
+          "$ref": "#/components/messages/cap-table-certification.suspended"
         }
       }
     },
@@ -542,6 +548,9 @@
         },
         "restored": {
           "$ref": "#/components/messages/dispute-containment-switch.restored"
+        },
+        "review-overdue": {
+          "$ref": "#/components/messages/dispute-containment-switch.review-overdue"
         },
         "reviewed": {
           "$ref": "#/components/messages/dispute-containment-switch.reviewed"
@@ -1103,6 +1112,9 @@
         "escalated": {
           "$ref": "#/components/messages/obligation-dispute.escalated"
         },
+        "escalated-urgent": {
+          "$ref": "#/components/messages/obligation-dispute.escalated-urgent"
+        },
         "quarantine-reconciliation-approved": {
           "$ref": "#/components/messages/obligation-dispute.quarantine-reconciliation-approved"
         },
@@ -1118,6 +1130,9 @@
         "reconciled": {
           "$ref": "#/components/messages/obligation-dispute.reconciled"
         },
+        "remedy-fulfilment-recorded": {
+          "$ref": "#/components/messages/obligation-dispute.remedy-fulfilment-recorded"
+        },
         "resolved": {
           "$ref": "#/components/messages/obligation-dispute.resolved"
         },
@@ -1126,6 +1141,15 @@
         },
         "successor-recorded": {
           "$ref": "#/components/messages/obligation-dispute.successor-recorded"
+        },
+        "withdrawal-review-approved": {
+          "$ref": "#/components/messages/obligation-dispute.withdrawal-review-approved"
+        },
+        "withdrawal-review-declined": {
+          "$ref": "#/components/messages/obligation-dispute.withdrawal-review-declined"
+        },
+        "withdrawal-review-requested": {
+          "$ref": "#/components/messages/obligation-dispute.withdrawal-review-requested"
         },
         "withdrawn": {
           "$ref": "#/components/messages/obligation-dispute.withdrawn"
@@ -1171,6 +1195,9 @@
         },
         "restored": {
           "$ref": "#/components/messages/obligation-tenant-containment.restored"
+        },
+        "review-overdue": {
+          "$ref": "#/components/messages/obligation-tenant-containment.review-overdue"
         },
         "reviewed": {
           "$ref": "#/components/messages/obligation-tenant-containment.reviewed"
@@ -1762,6 +1789,18 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.cap-table-certification.rejected",
         "x-zoiko-origin": "extension"
       },
+      "cap-table-certification.revocation-requested": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.cap-table-certification.revocation-requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Cap Table Certification: revocation-requested.",
+        "title": "cap-table-certification revocation-requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.cap-table-certification.revocation-requested",
+        "x-zoiko-origin": "extension"
+      },
       "cap-table-certification.revoked": {
         "contentType": "application/json",
         "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -1784,6 +1823,18 @@
         "summary": "Cap Table Certification: submitted.",
         "title": "cap-table-certification submitted",
         "x-zoiko-event-type": "com.zoikosuite.legal.cap-table-certification.submitted",
+        "x-zoiko-origin": "extension"
+      },
+      "cap-table-certification.suspended": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.cap-table-certification.suspended",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Cap Table Certification: suspended.",
+        "title": "cap-table-certification suspended",
+        "x-zoiko-event-type": "com.zoikosuite.legal.cap-table-certification.suspended",
         "x-zoiko-origin": "extension"
       },
       "clause-outbox-redrive.executed": {
@@ -3200,6 +3251,18 @@
         "summary": "Dispute Containment Switch: restored.",
         "title": "dispute-containment-switch restored",
         "x-zoiko-event-type": "com.zoikosuite.legal.dispute-containment-switch.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "dispute-containment-switch.review-overdue": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.dispute-containment-switch.review-overdue",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Dispute Containment Switch: review-overdue.",
+        "title": "dispute-containment-switch review-overdue",
+        "x-zoiko-event-type": "com.zoikosuite.legal.dispute-containment-switch.review-overdue",
         "x-zoiko-origin": "extension"
       },
       "dispute-containment-switch.reviewed": {
@@ -4918,6 +4981,18 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.escalated",
         "x-zoiko-origin": "extension"
       },
+      "obligation-dispute.escalated-urgent": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-dispute.escalated-urgent",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Dispute: escalated-urgent.",
+        "title": "obligation-dispute escalated-urgent",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.escalated-urgent",
+        "x-zoiko-origin": "extension"
+      },
       "obligation-dispute.quarantine-reconciliation-approved": {
         "contentType": "application/json",
         "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -4978,6 +5053,18 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.reconciled",
         "x-zoiko-origin": "extension"
       },
+      "obligation-dispute.remedy-fulfilment-recorded": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-dispute.remedy-fulfilment-recorded",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Dispute: remedy-fulfilment-recorded.",
+        "title": "obligation-dispute remedy-fulfilment-recorded",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.remedy-fulfilment-recorded",
+        "x-zoiko-origin": "extension"
+      },
       "obligation-dispute.resolved": {
         "contentType": "application/json",
         "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -5012,6 +5099,42 @@
         "summary": "Obligation Dispute: successor-recorded.",
         "title": "obligation-dispute successor-recorded",
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.successor-recorded",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-dispute.withdrawal-review-approved": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-dispute.withdrawal-review-approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Dispute: withdrawal-review-approved.",
+        "title": "obligation-dispute withdrawal-review-approved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.withdrawal-review-approved",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-dispute.withdrawal-review-declined": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-dispute.withdrawal-review-declined",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Dispute: withdrawal-review-declined.",
+        "title": "obligation-dispute withdrawal-review-declined",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.withdrawal-review-declined",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-dispute.withdrawal-review-requested": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-dispute.withdrawal-review-requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Dispute: withdrawal-review-requested.",
+        "title": "obligation-dispute withdrawal-review-requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.withdrawal-review-requested",
         "x-zoiko-origin": "extension"
       },
       "obligation-dispute.withdrawn": {
@@ -5132,6 +5255,18 @@
         "summary": "Obligation Tenant Containment: restored.",
         "title": "obligation-tenant-containment restored",
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation-tenant-containment.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-tenant-containment.review-overdue": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-tenant-containment.review-overdue",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Tenant Containment: review-overdue.",
+        "title": "obligation-tenant-containment review-overdue",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-tenant-containment.review-overdue",
         "x-zoiko-origin": "extension"
       },
       "obligation-tenant-containment.reviewed": {
@@ -6382,10 +6517,16 @@
           "$ref": "#/channels/cap-table-certification/messages/rejected"
         },
         {
+          "$ref": "#/channels/cap-table-certification/messages/revocation-requested"
+        },
+        {
           "$ref": "#/channels/cap-table-certification/messages/revoked"
         },
         {
           "$ref": "#/channels/cap-table-certification/messages/submitted"
+        },
+        {
+          "$ref": "#/channels/cap-table-certification/messages/suspended"
         }
       ],
       "summary": "Publish cap-table-certification facts after the authoritative commit (transactional outbox)."
@@ -6930,6 +7071,9 @@
         },
         {
           "$ref": "#/channels/dispute-containment-switch/messages/restored"
+        },
+        {
+          "$ref": "#/channels/dispute-containment-switch/messages/review-overdue"
         },
         {
           "$ref": "#/channels/dispute-containment-switch/messages/reviewed"
@@ -7587,6 +7731,9 @@
           "$ref": "#/channels/obligation-dispute/messages/escalated"
         },
         {
+          "$ref": "#/channels/obligation-dispute/messages/escalated-urgent"
+        },
+        {
           "$ref": "#/channels/obligation-dispute/messages/quarantine-reconciliation-approved"
         },
         {
@@ -7602,6 +7749,9 @@
           "$ref": "#/channels/obligation-dispute/messages/reconciled"
         },
         {
+          "$ref": "#/channels/obligation-dispute/messages/remedy-fulfilment-recorded"
+        },
+        {
           "$ref": "#/channels/obligation-dispute/messages/resolved"
         },
         {
@@ -7609,6 +7759,15 @@
         },
         {
           "$ref": "#/channels/obligation-dispute/messages/successor-recorded"
+        },
+        {
+          "$ref": "#/channels/obligation-dispute/messages/withdrawal-review-approved"
+        },
+        {
+          "$ref": "#/channels/obligation-dispute/messages/withdrawal-review-declined"
+        },
+        {
+          "$ref": "#/channels/obligation-dispute/messages/withdrawal-review-requested"
         },
         {
           "$ref": "#/channels/obligation-dispute/messages/withdrawn"
@@ -7669,6 +7828,9 @@
         },
         {
           "$ref": "#/channels/obligation-tenant-containment/messages/restored"
+        },
+        {
+          "$ref": "#/channels/obligation-tenant-containment/messages/review-overdue"
         },
         {
           "$ref": "#/channels/obligation-tenant-containment/messages/reviewed"
