@@ -137,7 +137,7 @@ func TestTenantContainment_EveryCertificationCommandRefused_CallbackAndRevokeAre
 		t.Fatalf("cap-table commands asked the guard %v", g.asked)
 	}
 	g.asked = nil
-	if w := certServe(ch, versioned("POST", "/v1/cap-table-certifications/ctc-1/revoke", map[string]string{"reason": "reliance withdrawn"}, "1")); w.Code != 200 || len(g.asked) != 0 {
+	if w := certServe(ch, versioned("POST", "/v1/cap-table-certifications/ctc-1/revoke", map[string]string{"reason": "reliance withdrawn"}, "1")); w.Code != 202 || len(g.asked) != 0 {
 		t.Errorf("revoke must stay available and ungated: %d %s asked=%v", w.Code, w.Body.String(), g.asked)
 	}
 }

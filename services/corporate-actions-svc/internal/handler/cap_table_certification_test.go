@@ -28,6 +28,8 @@ type fakeCerts struct {
 	currentE error
 	calls    []string
 	approve  *bool
+	lastDecide domain.DecideCertificationRequest
+
 	maxAge   time.Duration
 }
 
@@ -35,13 +37,22 @@ func (f *fakeCerts) SubmitCertification(_ context.Context, _ string, _ []string,
 	f.calls = append(f.calls, "submit:"+p)
 	return f.cert, f.submitE
 }
-func (f *fakeCerts) DecideCertification(_ context.Context, _, p string, approve bool, _ string) (*domain.CapTableCertification, error) {
+func (f *fakeCerts) DecideCertification(_ context.Context, _, p string, approve bool, req domain.DecideCertificationRequest) (*domain.CapTableCertification, error) {
 	f.calls = append(f.calls, "decide:"+p)
 	f.approve = &approve
+	f.lastDecide = req
 	return f.cert, f.decideE
 }
-func (f *fakeCerts) RevokeCertification(_ context.Context, _, p, _ string) (*domain.CapTableCertification, error) {
+func (f *fakeCerts) RequestRevocation(_ context.Context, _, p, _ string) (*domain.CapTableCertification, error) {
 	f.calls = append(f.calls, "revoke:"+p)
+	return f.cert, f.revokeE
+}
+func (f *fakeCerts) ApproveRevocation(_ context.Context, _, p, _ string) (*domain.CapTableCertification, error) {
+	f.calls = append(f.calls, "revoke-approve:"+p)
+	return f.cert, f.revokeE
+}
+func (f *fakeCerts) SuspendCertification(_ context.Context, _, p string, _ domain.SuspendCertificationRequest) (*domain.CapTableCertification, error) {
+	f.calls = append(f.calls, "suspend:"+p)
 	return f.cert, f.revokeE
 }
 func (f *fakeCerts) GetCertification(context.Context, string) (*domain.CapTableCertification, error) {
@@ -147,7 +158,7 @@ func TestContainment_BlocksNewCertificationsOnly(t *testing.T) {
 		}
 	}
 	// Not blocked: revoke (mitigation), every read, and the "current" check.
-	if w := certServe(h, versioned("POST", "/v1/cap-table-certifications/ctc-1/revoke", map[string]string{"reason": "reliance withdrawn"}, "1")); w.Code != 200 {
+	if w := certServe(h, versioned("POST", "/v1/cap-table-certifications/ctc-1/revoke", map[string]string{"reason": "reliance withdrawn"}, "1")); w.Code != 202 {
 		t.Errorf("revoke must stay available under containment: %d %s", w.Code, w.Body.String())
 	}
 	for _, p := range []string{"/v1/cap-table-certifications?legal_entity_id=le-1", "/v1/cap-table-certifications/ctc-1", "/v1/cap-table-certifications/ctc-1/history",
@@ -161,7 +172,7 @@ func TestContainment_BlocksNewCertificationsOnly(t *testing.T) {
 	if w := certServe(nilGuard, versioned("POST", "/v1/cap-table-certifications/ctc-1/approve", nil, "1")); w.Code != 503 || codeOf(t, w) != "containment_unavailable" {
 		t.Errorf("nil guard: %d %s", w.Code, w.Body.String())
 	}
-	if w := certServe(nilGuard, versioned("POST", "/v1/cap-table-certifications/ctc-1/revoke", map[string]string{"reason": "r"}, "1")); w.Code != 200 {
+	if w := certServe(nilGuard, versioned("POST", "/v1/cap-table-certifications/ctc-1/revoke", map[string]string{"reason": "r"}, "1")); w.Code != 202 {
 		t.Errorf("revoke does not consult containment: %d", w.Code)
 	}
 }
@@ -176,7 +187,7 @@ func TestRevoke_ActionReasonAndVersion(t *testing.T) {
 	if w := certServe(h, versioned("POST", "/v1/cap-table-certifications/ctc-1/revoke", map[string]string{"reason": "r"}, "")); w.Code != 400 {
 		t.Fatalf("no expected version: %d", w.Code)
 	}
-	if w := certServe(h, versioned("POST", "/v1/cap-table-certifications/ctc-1/revoke", map[string]string{"reason": "r"}, "1")); w.Code != 200 || az.asked[len(az.asked)-1] != "CAP_TABLE_CERTIFICATION_REVOKE" {
+	if w := certServe(h, versioned("POST", "/v1/cap-table-certifications/ctc-1/revoke", map[string]string{"reason": "r"}, "1")); w.Code != 202 || az.asked[len(az.asked)-1] != "CAP_TABLE_CERTIFICATION_REVOKE" {
 		t.Fatalf("revoke: %d asked=%v", w.Code, az.asked)
 	}
 	deny := certRouter(fc, &recordingAuthz{deny: map[string]bool{"CAP_TABLE_CERTIFICATION_REVOKE": true}}, allowGuard{})

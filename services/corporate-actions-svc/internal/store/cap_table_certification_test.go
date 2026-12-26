@@ -29,7 +29,26 @@ func newCertFx(t *testing.T) *certFx {
 	return &certFx{shareFixture: f, pool: rawPool(t)}
 }
 
+func noContainment(context.Context, string) error { return nil }
+
+func approveReq(reason string) domain.DecideCertificationRequest {
+	return domain.DecideCertificationRequest{Reason: reason, PopulationManifestRef: "manifest-ref-1", AttestationStatement: "I attest independently"}
+}
+
+// evidence attaches VERIFIED evidence (the vault verified the digest when it was attached).
 func (c *certFx) evidence(t *testing.T) string {
+	t.Helper()
+	c.seq++
+	e := evidence(domain.EvidenceSubjectShareClass, c.class.ShareClassID, "doc-"+strings.Repeat("x", c.seq))
+	e.DocumentCheck, e.DocumentCheckReason = domain.CheckVerified, ""
+	if err := c.s.AttachEvidence(c.ctx, e); err != nil {
+		t.Fatalf("attach evidence: %v", err)
+	}
+	return e.EvidenceID
+}
+
+// evidenceUnchecked attaches NOT_CHECKED evidence (vault not configured).
+func (c *certFx) evidenceUnchecked(t *testing.T) string {
 	t.Helper()
 	c.seq++
 	e := evidence(domain.EvidenceSubjectShareClass, c.class.ShareClassID, "doc-"+strings.Repeat("x", c.seq))
@@ -61,7 +80,7 @@ func (c *certFx) propose(t *testing.T, asOf, snapBy, maker string) *domain.CapTa
 func (c *certFx) certify(t *testing.T, asOf string) *domain.CapTableCertification {
 	t.Helper()
 	p := c.propose(t, asOf, "snapper", "maker")
-	out, err := c.s.DecideCertification(c.ctx, p.CertificationID, "checker", true, "")
+	out, err := c.s.DecideCertification(c.ctx, p.CertificationID, "checker", true, approveReq(""))
 	if err != nil {
 		t.Fatalf("approve: %v", err)
 	}
@@ -98,64 +117,82 @@ func TestCertification_MakerCheckerLifecycleHistoryAndEvents(t *testing.T) {
 	if err != nil || cert.Status != domain.CertProposed || cert.RowVersion != 1 {
 		t.Fatalf("submit: %+v %v", cert, err)
 	}
-	// Evidence is shown as it stands: NOT_CHECKED, so UNVERIFIED. The certification never upgrades it.
-	if len(cert.Evidence) != 1 || cert.Evidence[0].DocumentCheck != "NOT_CHECKED" || cert.Evidence[0].Standing != "UNVERIFIED" {
-		t.Fatalf("evidence must stay UNVERIFIED: %+v", cert.Evidence)
+	// Evidence is shown as it stands (copied from the evidence row, never upgraded here).
+	if len(cert.Evidence) != 1 || cert.Evidence[0].DocumentCheck != "VERIFIED" || cert.Evidence[0].Standing != "VERIFIED" {
+		t.Fatalf("evidence must be shown as recorded: %+v", cert.Evidence)
 	}
 	if cert.HolderIdentity != "UNVERIFIED" || cert.RegistryAcceptance != "NOT_CONNECTED" || cert.ScopeStatement == "" || len(cert.NotCertified) == 0 {
 		t.Fatalf("scope statements missing: %+v", cert)
 	}
 	// The checker is not the maker, nor the person who certified the snapshot, however the id is cased.
 	for _, who := range []string{"maker", "MAKER", " maker ", "snapper", "Snapper"} {
-		if _, err := c.s.DecideCertification(c.ctx, cert.CertificationID, who, true, ""); !errors.Is(err, domain.ErrCertificationChecker) {
+		if _, err := c.s.DecideCertification(c.ctx, cert.CertificationID, who, true, approveReq("")); !errors.Is(err, domain.ErrCertificationChecker) {
 			t.Errorf("checker %q: %v", who, err)
 		}
 	}
 	// expected_version is compared under the row lock.
-	if _, err := c.s.DecideCertification(store.WithExpectedVersion(c.ctx, 9), cert.CertificationID, "checker", true, ""); err == nil {
+	if _, err := c.s.DecideCertification(store.WithExpectedVersion(c.ctx, 9), cert.CertificationID, "checker", true, approveReq("")); err == nil {
 		t.Fatal("a stale expected_version must be refused")
 	}
-	if _, err := c.s.DecideCertification(c.ctx, cert.CertificationID, "checker", false, "  "); !errors.Is(err, domain.ErrCertificationReason) {
+	if _, err := c.s.DecideCertification(c.ctx, cert.CertificationID, "checker", false, domain.DecideCertificationRequest{Reason: "  "}); !errors.Is(err, domain.ErrCertificationReason) {
 		t.Fatalf("a rejection needs a reason: %v", err)
 	}
-	ok, err := c.s.DecideCertification(store.WithExpectedVersion(c.ctx, 1), cert.CertificationID, "checker", true, "reviewed")
+	ok, err := c.s.DecideCertification(store.WithExpectedVersion(c.ctx, 1), cert.CertificationID, "checker", true, approveReq("reviewed"))
 	if err != nil || ok.Status != domain.CertCertified || ok.DecidedBy != "checker" || ok.RowVersion != 2 {
 		t.Fatalf("approve: %+v %v", ok, err)
 	}
-	if _, err := c.s.DecideCertification(c.ctx, cert.CertificationID, "checker2", true, ""); !errors.Is(err, domain.ErrCertificationStatus) {
+	if _, err := c.s.DecideCertification(c.ctx, cert.CertificationID, "checker2", true, approveReq("")); !errors.Is(err, domain.ErrCertificationStatus) {
 		t.Fatalf("deciding twice: %v", err)
 	}
-	// Revoke: reason mandatory, only CERTIFIED, version checked.
-	if _, err := c.s.RevokeCertification(c.ctx, cert.CertificationID, "revoker", " "); !errors.Is(err, domain.ErrCertificationReason) {
+	// Revoke is maker-checker (directive 083 E4): reason mandatory, only CERTIFIED or SUSPENDED, version checked.
+	if _, err := c.s.RequestRevocation(c.ctx, cert.CertificationID, "revoker", " "); !errors.Is(err, domain.ErrCertificationReason) {
 		t.Fatalf("revoke without a reason: %v", err)
 	}
-	if _, err := c.s.RevokeCertification(store.WithExpectedVersion(c.ctx, 1), cert.CertificationID, "revoker", "wrong"); err == nil {
+	if _, err := c.s.RequestRevocation(store.WithExpectedVersion(c.ctx, 1), cert.CertificationID, "revoker", "wrong"); err == nil {
 		t.Fatal("revoke with a stale version must be refused")
 	}
-	rev, err := c.s.RevokeCertification(c.ctx, cert.CertificationID, "revoker", "counsel withdrew reliance")
-	if err != nil || rev.Status != domain.CertRevoked || rev.RevokedBy != "revoker" {
+	if _, err := c.s.ApproveRevocation(c.ctx, cert.CertificationID, "approver", ""); !errors.Is(err, domain.ErrRevocationNotRequested) {
+		t.Fatalf("approving without a request: %v", err)
+	}
+	req, err := c.s.RequestRevocation(c.ctx, cert.CertificationID, "revoker", "counsel withdrew reliance")
+	if err != nil || req.Status != domain.CertCertified || req.RevokeRequestedBy != "revoker" || req.RowVersion != 3 {
+		t.Fatalf("request: %+v %v", req, err)
+	}
+	if _, err := c.s.RequestRevocation(c.ctx, cert.CertificationID, "other", "again"); !errors.Is(err, domain.ErrRevocationAlreadyRequested) {
+		t.Fatalf("request twice: %v", err)
+	}
+	for _, who := range []string{"revoker", "REVOKER "} {
+		if _, err := c.s.ApproveRevocation(c.ctx, cert.CertificationID, who, ""); !errors.Is(err, domain.ErrRevocationChecker) {
+			t.Fatalf("self approval %q: %v", who, err)
+		}
+	}
+	if _, err := c.s.ApproveRevocation(store.WithExpectedVersion(c.ctx, 1), cert.CertificationID, "approver", ""); err == nil {
+		t.Fatal("approve with a stale version must be refused")
+	}
+	rev, err := c.s.ApproveRevocation(c.ctx, cert.CertificationID, "approver", "")
+	if err != nil || rev.Status != domain.CertRevoked || rev.RevokedBy != "approver" || rev.RevokeReason != "counsel withdrew reliance" {
 		t.Fatalf("revoke: %+v %v", rev, err)
 	}
-	if _, err := c.s.RevokeCertification(c.ctx, cert.CertificationID, "revoker", "again"); !errors.Is(err, domain.ErrCertificationStatus) {
+	if _, err := c.s.ApproveRevocation(c.ctx, cert.CertificationID, "approver2", ""); !errors.Is(err, domain.ErrCertificationStatus) {
 		t.Fatalf("revoke twice: %v", err)
 	}
 	hist, err := c.s.CertificationHistory(c.ctx, cert.CertificationID)
-	if err != nil || len(hist) != 3 || hist[0].Action != "SUBMIT" || hist[1].Action != "APPROVE" || hist[2].Action != "REVOKE" || hist[2].ToStatus != "REVOKED" {
+	if err != nil || len(hist) != 4 || hist[0].Action != "SUBMIT" || hist[1].Action != "APPROVE" || hist[2].Action != "REVOKE_REQUEST" || hist[3].Action != "REVOKE" || hist[3].ToStatus != "REVOKED" {
 		t.Fatalf("history: %+v %v", hist, err)
 	}
 	for ev, want := range map[string]int{"cap_table_certification.submitted": 1, "cap_table_certification.certified": 1,
-		"cap_table_certification.revoked": 1, "cap_table_certification.rejected": 0, "cap_table_certification.invalidated": 0} {
+		"cap_table_certification.revoked": 1, "cap_table_certification.revocation_requested": 1, "cap_table_certification.rejected": 0, "cap_table_certification.invalidated": 0} {
 		if got := c.eventCount(t, ev); got != want {
 			t.Errorf("%s events = %d, want %d", ev, got, want)
 		}
 	}
 	// A rejection is terminal.
 	p := c.propose(t, "2026-03-01", "snapper", "maker")
-	rj, err := c.s.DecideCertification(c.ctx, p.CertificationID, "checker", false, "numbers do not tie to the minute book")
+	rj, err := c.s.DecideCertification(c.ctx, p.CertificationID, "checker", false, domain.DecideCertificationRequest{Reason: "numbers do not tie to the minute book"})
 	if err != nil || rj.Status != domain.CertRejected {
 		t.Fatalf("reject: %+v %v", rj, err)
 	}
-	if _, err := c.s.RevokeCertification(c.ctx, p.CertificationID, "revoker", "x"); !errors.Is(err, domain.ErrCertificationStatus) {
+	if _, err := c.s.RequestRevocation(c.ctx, p.CertificationID, "revoker", "x"); !errors.Is(err, domain.ErrCertificationStatus) {
 		t.Fatalf("a rejected certification cannot be revoked: %v", err)
 	}
 	if _, err := c.s.GetCertification(c.ctx, "ctc-missing"); !errors.Is(err, domain.ErrCertificationNotFound) {
@@ -216,7 +253,7 @@ func TestCertification_SubmitRules(t *testing.T) {
 		t.Fatalf("open certifications = %d, want 1", n)
 	}
 	// A still-true CERTIFIED certification is never quietly replaced: it must be revoked first.
-	if _, err := c.s.DecideCertification(c.ctx, second.CertificationID, "checker", true, ""); err != nil {
+	if _, err := c.s.DecideCertification(c.ctx, second.CertificationID, "checker", true, approveReq("")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.s.SubmitCertification(c.ctx, sn.SnapshotID, []string{c.evidence(t)}, "maker"); !errors.Is(err, domain.ErrCertificationOpen) {
@@ -315,7 +352,7 @@ func TestCertification_GateShadowEnforcingAndFailClosed(t *testing.T) {
 		return err
 	}
 	enforce := func() *store.CapTableGateRequest {
-		return &store.CapTableGateRequest{Enforce: true, ActionTypes: gated}
+		return &store.CapTableGateRequest{Enforce: true, ActionTypes: gated, Contain: noContainment}
 	}
 
 	// Enforcing, no certification: refused, nothing executed.
@@ -329,7 +366,7 @@ func TestCertification_GateShadowEnforcingAndFailClosed(t *testing.T) {
 	}
 	// Shadow: the same action goes ahead, the would-block is recorded.
 	before := store.ShadowWouldBlockCount()
-	sh := &store.CapTableGateRequest{Enforce: false, ActionTypes: gated}
+	sh := &store.CapTableGateRequest{Enforce: false, ActionTypes: gated, Contain: noContainment}
 	if err := exec(id, sh); err != nil {
 		t.Fatalf("shadow must never refuse: %v", err)
 	}
@@ -350,7 +387,7 @@ func TestCertification_GateShadowEnforcingAndFailClosed(t *testing.T) {
 	if err := exec(mk(domain.ActionTypeShareBuyback), enforce()); !errors.As(err, &ref) || ref.Code() != "cap_table_certification_proposed" {
 		t.Fatalf("proposed: %v", err)
 	}
-	if _, err := c.s.DecideCertification(c.ctx, prop.CertificationID, "checker", true, ""); err != nil {
+	if _, err := c.s.DecideCertification(c.ctx, prop.CertificationID, "checker", true, approveReq("")); err != nil {
 		t.Fatal(err)
 	}
 	// Certified and current: allowed, in both modes.
@@ -361,11 +398,11 @@ func TestCertification_GateShadowEnforcingAndFailClosed(t *testing.T) {
 	// Max age: exactly the configured decision, no default invented.
 	var decided time.Time
 	_ = c.pool.QueryRow(context.Background(), `SELECT decided_at FROM cap_table_certifications WHERE certification_id = $1`, prop.CertificationID).Scan(&decided)
-	aged := &store.CapTableGateRequest{Enforce: true, ActionTypes: gated, MaxAge: 24 * time.Hour, Now: func() time.Time { return decided.Add(48 * time.Hour) }}
+	aged := &store.CapTableGateRequest{Enforce: true, ActionTypes: gated, MaxAge: 24 * time.Hour, Contain: noContainment, Now: func() time.Time { return decided.Add(48 * time.Hour) }}
 	if err := exec(mk(domain.ActionTypeShareIssuance), aged); !errors.As(err, &ref) || ref.Code() != domain.GateCodeExpired {
 		t.Fatalf("expired: %v", err)
 	}
-	young := &store.CapTableGateRequest{Enforce: true, ActionTypes: gated, MaxAge: 24 * time.Hour, Now: func() time.Time { return decided.Add(time.Hour) }}
+	young := &store.CapTableGateRequest{Enforce: true, ActionTypes: gated, MaxAge: 24 * time.Hour, Contain: noContainment, Now: func() time.Time { return decided.Add(time.Hour) }}
 	if err := exec(mk(domain.ActionTypeShareIssuance), young); err != nil {
 		t.Fatalf("within max age: %v", err)
 	}
@@ -400,7 +437,7 @@ func TestCertification_GateShadowEnforcingAndFailClosed(t *testing.T) {
 	if err := exec(mk(domain.ActionTypeShareIssuance), enforce()); !errors.As(err, &un) {
 		t.Fatalf("enforcing must fail closed: %v", err)
 	}
-	shadowFail := &store.CapTableGateRequest{Enforce: false, ActionTypes: gated}
+	shadowFail := &store.CapTableGateRequest{Enforce: false, ActionTypes: gated, Contain: noContainment}
 	if err := exec(mk(domain.ActionTypeShareIssuance), shadowFail); err != nil || shadowFail.Err == nil {
 		t.Fatalf("shadow must not block on an unavailable check: %v err=%v", err, shadowFail.Err)
 	}
@@ -429,7 +466,7 @@ func TestCertification_ApproveVersusEffectRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, approveErr = c.s.DecideCertification(c.ctx, cert.CertificationID, "checker", true, "")
+			_, approveErr = c.s.DecideCertification(c.ctx, cert.CertificationID, "checker", true, approveReq(""))
 		}()
 		go func() {
 			defer wg.Done()
@@ -510,9 +547,13 @@ func TestCertification_DatabaseGuardsHoldWithoutTheStore(t *testing.T) {
 		t.Error("a row cannot be born CERTIFIED")
 	}
 	// The terminal state never moves.
-	if _, err := c.s.RevokeCertification(c.ctx, cert.CertificationID, "revoker", "done"); err != nil {
+	if _, err := c.s.RequestRevocation(c.ctx, cert.CertificationID, "revoker", "done"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := c.s.ApproveRevocation(c.ctx, cert.CertificationID, "approver", ""); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := exec(`UPDATE cap_table_certifications SET status='CERTIFIED' WHERE certification_id=$1`, cert.CertificationID); err == nil {
 		t.Error("REVOKED must be terminal")
 	}

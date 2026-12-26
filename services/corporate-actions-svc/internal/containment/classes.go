@@ -16,7 +16,7 @@ const (
 	// ClassOwnershipSnapshotCertification is a human certifying a cap table (L20): submitting a cap-table certification and
 	// approving or rejecting one. It blocks NEW certifications only. Reads, ownership snapshots, revoking a certification
 	// (it only reduces reliance), the registry callback, evidence capture and the share-transaction lifecycle stay open, and
-	// an existing certification keeps satisfying gates (it is not retracted by a switch).
+	// an existing certification is NOT retracted by a switch but, while containment applies, it cannot satisfy a gate (directive 083 C7: the cap-table gate and the current read refuse it, re-evaluated live on restore).
 	ClassOwnershipSnapshotCertification CommandClass = "OWNERSHIP_SNAPSHOT_CERTIFICATION"
 )
 

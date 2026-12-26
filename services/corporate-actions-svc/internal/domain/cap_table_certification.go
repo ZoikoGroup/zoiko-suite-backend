@@ -17,8 +17,11 @@ import (
 type CertificationStatus string
 
 const (
-	CertProposed    CertificationStatus = "PROPOSED"
-	CertCertified   CertificationStatus = "CERTIFIED"
+	CertProposed  CertificationStatus = "PROPOSED"
+	CertCertified CertificationStatus = "CERTIFIED"
+	// CertSuspended is a protective suspension of reliance (directive 083 E4). It is never reinstated: only a new,
+	// independent certification restores reliance, or a second person approves the revocation.
+	CertSuspended   CertificationStatus = "SUSPENDED"
 	CertRejected    CertificationStatus = "REJECTED"
 	CertInvalidated CertificationStatus = "INVALIDATED"
 	CertRevoked     CertificationStatus = "REVOKED"
@@ -31,6 +34,8 @@ func (s CertificationStatus) CanMoveTo(to CertificationStatus) bool {
 	case CertProposed:
 		return to == CertCertified || to == CertRejected || to == CertSuperseded
 	case CertCertified:
+		return to == CertInvalidated || to == CertRevoked || to == CertSuperseded || to == CertSuspended
+	case CertSuspended:
 		return to == CertInvalidated || to == CertRevoked || to == CertSuperseded
 	}
 	return false
@@ -61,6 +66,16 @@ var (
 	ErrCertificationNoEvidence = errors.New("at least one evidence reference is required")
 	ErrCertificationEvidence   = errors.New("an evidence reference is unknown, belongs to another legal entity, or is restricted or superseded")
 	ErrCertificationReason     = errors.New("a reason is required")
+
+	// Directive 083 C10: approval rests on verified evidence, a population manifest and an independent attestation.
+	ErrCertificationEvidenceUnverified = errors.New("no cited evidence reference is VERIFIED against the document vault (NOT_CHECKED or UNVERIFIED evidence cannot support a CERTIFIED state)")
+	ErrCertificationManifestRequired   = errors.New("a population manifest reference is required to approve a certification")
+	ErrCertificationAttestation        = errors.New("an independent attestation statement is required to approve a certification")
+	// Directive 083 E4: suspension and maker-checker revocation.
+	ErrSuspendEvidenceRequired    = errors.New("a protective suspension needs a reason and an evidence reference")
+	ErrRevocationAlreadyRequested = errors.New("a revocation has already been requested for this certification and awaits a second person")
+	ErrRevocationNotRequested     = errors.New("no revocation has been requested for this certification; the maker proposes it first")
+	ErrRevocationChecker          = errors.New("the revocation approver must be a different person from the requester and from the person who suspended the certification")
 )
 
 // Gate refusal codes. The code is what a client keys on; the HTTP status is chosen by the handler.
@@ -69,6 +84,8 @@ const (
 	GateCodeStale       = "cap_table_certification_stale"
 	GateCodeExpired     = "cap_table_certification_expired"
 	GateCodeUnavailable = "cap_table_gate_unavailable"
+	// GateCodeContained: directive 083 C7. While containment applies an existing certification cannot satisfy the gate.
+	GateCodeContained = "cap_table_containment_active"
 	// A certification that exists but is not CERTIFIED is refused with its status in lower case, prefixed.
 	GateCodeStatusPrefix = "cap_table_certification_"
 )
@@ -97,7 +114,20 @@ type CapTableCertification struct {
 	RevokedBy           string              `json:"revoked_by,omitempty"`
 	RevokedAt           *time.Time          `json:"revoked_at,omitempty"`
 	RevokeReason        string              `json:"revoke_reason,omitempty"`
-	RowVersion          int64               `json:"row_version"`
+	// Directive 083 C10: recorded once at approval. The manifest reference is caller-supplied and not resolved by this
+	// service (ManifestCheck says so); the attestation is the checker's own statement.
+	PopulationManifestRef string `json:"population_manifest_ref,omitempty"`
+	AttestationStatement  string `json:"attestation_statement,omitempty"`
+	ManifestCheck         string `json:"manifest_check,omitempty"`
+	// Directive 083 E4.
+	SuspendedBy         string                  `json:"suspended_by,omitempty"`
+	SuspendedAt         *time.Time              `json:"suspended_at,omitempty"`
+	SuspendReason       string                  `json:"suspend_reason,omitempty"`
+	SuspendEvidenceRef  string                  `json:"suspend_evidence_ref,omitempty"`
+	RevokeRequestedBy   string                  `json:"revoke_requested_by,omitempty"`
+	RevokeRequestedAt   *time.Time              `json:"revoke_requested_at,omitempty"`
+	RevokeRequestReason string                  `json:"revoke_request_reason,omitempty"`
+	RowVersion          int64                   `json:"row_version"`
 	Evidence            []CertificationEvidence `json:"evidence"`
 	// HolderIdentity and RegistryAcceptance state what this certification does not establish.
 	HolderIdentity     string `json:"holder_identity"`
@@ -133,6 +163,20 @@ type SubmitCertificationRequest struct {
 
 type DecideCertificationRequest struct {
 	Reason string `json:"reason,omitempty"`
+	// Required to approve (directive 083 C10); ignored on reject.
+	PopulationManifestRef string `json:"population_manifest_ref,omitempty"`
+	AttestationStatement  string `json:"attestation_statement,omitempty"`
+}
+
+// SuspendCertificationRequest is a protective suspension of reliance (directive 083 E4): reason and evidence mandatory.
+type SuspendCertificationRequest struct {
+	Reason      string `json:"reason"`
+	EvidenceRef string `json:"evidence_ref"`
+}
+
+// ApproveRevocationRequest is the second person's approval of a requested revocation.
+type ApproveRevocationRequest struct {
+	Reason string `json:"reason,omitempty"`
 }
 
 type RevokeCertificationRequest struct {
@@ -145,6 +189,10 @@ func (c *CapTableCertification) Decorate() {
 	c.NotCertified = CertificationNotCertified
 	c.HolderIdentity = "UNVERIFIED"
 	c.RegistryAcceptance = "NOT_CONNECTED"
+	c.ManifestCheck = ""
+	if c.PopulationManifestRef != "" {
+		c.ManifestCheck = "UNVERIFIED"
+	}
 	for i := range c.Evidence {
 		c.Evidence[i].Standing = "UNVERIFIED"
 		if c.Evidence[i].DocumentCheck == "VERIFIED" {
@@ -214,4 +262,6 @@ type GateUsable struct {
 	Healed         bool   `json:"healed,omitempty"`
 	HolderIdentity string `json:"holder_identity"`
 	RegistryAccept string `json:"registry_acceptance"`
+	// ContainmentScope is ENTITY or TENANT_WIDE when containment made the certification unusable (directive 083 C7).
+	ContainmentScope string `json:"containment_scope,omitempty"`
 }

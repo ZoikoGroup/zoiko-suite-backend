@@ -213,6 +213,11 @@ func (s *PgStore) AcknowledgeShareFiling(ctx context.Context, subject domain.Sha
 	if err != nil {
 		return nil, mapAttestationInsertErr(err, "insert share filing acknowledgement")
 	}
+	if f.Outcome == domain.FilingRejected {
+		if err := invalidateOnRegistryRejection(ctx, tx, subject, id, ref.LegalEntityID, f.FilingID, principalID); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.flushEvents(ctx, tx, f); err != nil {
 		return nil, err
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"time"
+	"zoiko.io/corporate-actions-svc/internal/containment"
 
 	"go.uber.org/zap"
 
@@ -46,6 +47,12 @@ func (h *Handler) withCapTableGate(ctx context.Context) (context.Context, *store
 		return ctx, nil
 	}
 	gr := &store.CapTableGateRequest{Enforce: h.capGate.enforce, ActionTypes: h.capGate.types, MaxAge: h.capGate.maxAge}
+	// Directive 083 C7: the gate consults containment first (entity-level switch of the OWNERSHIP_SNAPSHOT_CERTIFICATION class,
+	// or a tenant-wide switch); an existing certification cannot satisfy a gate while it applies, and an unknown state fails closed.
+	guard := h.guard
+	gr.Contain = func(ctx context.Context, legalEntityID string) error {
+		return containmentUnusable(ctx, guard, legalEntityID)
+	}
 	return store.WithCapTableGate(ctx, gr), gr
 }
 
@@ -58,6 +65,24 @@ func (h *Handler) writeGateErr(w http.ResponseWriter, err error) bool {
 			"reason_codes": ref.Usable.ReasonCodes, "certification_id": ref.Usable.CertificationID,
 			"as_of": ref.Usable.AsOf, "holder_identity": "UNVERIFIED", "registry_acceptance": "NOT_CONNECTED",
 		})
+		return true
+	}
+	var cont *store.CapTableGateContained
+	if errors.As(err, &cont) {
+		var ce *containment.ContainedError
+		if errors.As(cont.Err, &ce) {
+			body := map[string]string{"error": "cap table certification cannot satisfy this gate while containment applies; it is refused until the switch is restored",
+				"code": "containment_active", "reason_code": domain.GateCodeContained, "command_class": string(ce.Class)}
+			if ce.Scope == containment.ScopeTenantWide {
+				body["scope"], body["tenant_switch_id"] = containment.ScopeTenantWide, ce.SwitchID
+			} else {
+				body["scope"], body["switch_id"] = containment.ScopeEntity, ce.SwitchID
+			}
+			writeJSON(w, http.StatusLocked, body)
+			return true
+		}
+		h.logger.Error("cap table gate could not read containment: failing closed", zap.Error(cont.Err))
+		writeCoded(w, http.StatusServiceUnavailable, containment.ErrUnavailable.Code, containment.ErrUnavailable.Msg)
 		return true
 	}
 	var un *store.CapTableGateUnavailable
@@ -75,7 +100,11 @@ func (h *Handler) logShadowGate(gr *store.CapTableGateRequest, a *domain.Corpora
 		return
 	}
 	switch {
+	case gr.Result != nil && !gr.Result.Usable && len(gr.Result.ReasonCodes) > 0 && gr.Result.ReasonCodes[0] == domain.GateCodeContained:
+		h.logger.Warn("cap_table_gate_shadow: would block under containment (shadow mode, action not blocked)",
+			zap.String("action_id", a.ActionID), zap.String("action_type", string(a.ActionType)), zap.String("legal_entity_id", a.LegalEntityID))
 	case gr.Err != nil:
+
 		h.logger.Warn("cap_table_gate_shadow: could not be evaluated (shadow mode, action not blocked)",
 			zap.String("action_id", a.ActionID), zap.String("action_type", string(a.ActionType)), zap.Error(gr.Err))
 	case gr.Result != nil && !gr.Result.Usable:

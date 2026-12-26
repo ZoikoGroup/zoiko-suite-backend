@@ -210,6 +210,10 @@ paths:
         action effective date is refused with 409 (code cap_table_certification_required | _stale | _expired | _<status>) and an
         unavailable check with 503 cap_table_gate_unavailable (fail closed). With the flag unset (default) the gate runs in shadow
         mode: it logs and counts a would-block and never refuses.
+        Directive 083 C7: while containment applies to the entity (an engaged OWNERSHIP_SNAPSHOT_CERTIFICATION switch or a
+        tenant-wide switch) an existing CERTIFIED certification cannot satisfy the enforcing gate: 423 containment_active
+        (reason_code cap_table_containment_active), and 503 containment_unavailable when the switch state cannot be read. The
+        check is live on every call, so a restore re-evaluates freshness, revocation and quarantine normally.
       x-required-action: CORPORATE_ACTION_EXECUTE
       parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody:
@@ -1371,6 +1375,11 @@ paths:
       x-required-action: CAP_TABLE_CERTIFICATION_APPROVE
       parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody:
+        description: |
+          Directive 083 C10: approval needs population_manifest_ref and attestation_statement (422 population_manifest_required,
+          422 independent_attestation_required) and at least one cited evidence reference VERIFIED against the document vault
+          (422 evidence_unverified; NOT_CHECKED or UNVERIFIED evidence cannot support CERTIFIED, and without a configured vault
+          the approve path refuses). The manifest reference is recorded as given and labelled UNVERIFIED (manifest_check).
         required: false
         content:
           application/json:
@@ -1422,10 +1431,13 @@ paths:
     post:
       tags: [LEG-03 cap-table-certification]
       operationId: revokeCapTableCertification
-      summary: Revoke a certified certification
+      summary: Request the permanent revocation of a certification (maker step)
       description: |
-        Withdraws reliance. A reason is mandatory and expected_version is required (400). Needs a different action from approve but
-        no second person, and is NOT blocked by containment: it only reduces reliance, which is lawful mitigation.
+        Directive 083 E4: permanent revocation is maker-checker. This records the request (202; the status is unchanged, use
+        suspend for an immediate protective step) and a different person approves it at /revoke-approve. A reason is mandatory and
+        expected_version is required (400). Allowed on a CERTIFIED or SUSPENDED certification; a second request is 409
+        cap_table_certification_revocation_already_requested. BREAKING: this used to revoke immediately and answer 200.
+        NOT blocked by containment: it only reduces reliance, which is lawful mitigation.
       x-required-action: CAP_TABLE_CERTIFICATION_REVOKE
       parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody:
@@ -1434,8 +1446,70 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/RevokeCapTableCertification'}
       responses:
+        '202':
+          description: Revocation requested; awaiting a second person
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CapTableCertification'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/cap-table-certifications/{id}/revoke-approve:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 cap-table-certification]
+      operationId: approveCapTableCertificationRevocation
+      summary: Approve a requested revocation (checker step)
+      description: |
+        Directive 083 E4. The approver must differ from the requester and from whoever suspended the certification (403
+        cap_table_revocation_checker_not_independent); no request is 409 cap_table_certification_revocation_not_requested.
+        expected_version is required (400). Moves CERTIFIED or SUSPENDED to REVOKED; the certification, evidence and history
+        are never erased. NOT blocked by containment.
+      x-required-action: CAP_TABLE_CERTIFICATION_REVOKE_APPROVE
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DecideCapTableCertification'}
+      responses:
         '200':
           description: REVOKED
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CapTableCertification'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/cap-table-certifications/{id}/suspend:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      tags: [LEG-03 cap-table-certification]
+      operationId: suspendCapTableCertification
+      summary: Protectively suspend reliance on a certified certification
+      description: |
+        Directive 083 E4. Immediate, by an authorised officer; reason and evidence_ref are mandatory (400) and expected_version is
+        required. CERTIFIED becomes SUSPENDED: the gate refuses it (cap_table_certification_suspended). There is no
+        reinstatement: an independent review is the revoke-approve step (by someone other than the suspender), or a new
+        independent certification replaces it. NOT blocked by containment.
+      x-required-action: CAP_TABLE_CERTIFICATION_SUSPEND
+      parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SuspendCapTableCertification'}
+      responses:
+        '200':
+          description: SUSPENDED
           content:
             application/json:
               schema: {$ref: '#/components/schemas/CapTableCertification'}
@@ -3592,6 +3666,15 @@ components:
       type: object
       properties:
         reason: {type: string, description: Required to reject}
+        population_manifest_ref: {type: string, description: Required to approve (directive 083 C10)}
+        attestation_statement: {type: string, description: Required to approve (directive 083 C10)}
+        expected_version: {type: integer, minimum: 1}
+    SuspendCapTableCertification:
+      type: object
+      required: [reason, evidence_ref]
+      properties:
+        reason: {type: string}
+        evidence_ref: {type: string}
         expected_version: {type: integer, minimum: 1}
     RevokeCapTableCertification:
       type: object
@@ -3610,7 +3693,18 @@ components:
         snapshot_content_hash: {type: string}
         snapshot_certified_by: {type: string}
         ledger_fingerprint: {type: string}
-        status: {type: string, enum: [PROPOSED, CERTIFIED, REJECTED, INVALIDATED, REVOKED, SUPERSEDED]}
+        status: {type: string, enum: [PROPOSED, CERTIFIED, SUSPENDED, REJECTED, INVALIDATED, REVOKED, SUPERSEDED]}
+        population_manifest_ref: {type: string}
+        attestation_statement: {type: string}
+        manifest_check: {type: string, description: UNVERIFIED when a manifest reference is held}
+        suspended_by: {type: string}
+        suspended_at: {type: string, format: date-time}
+        suspend_reason: {type: string}
+        suspend_evidence_ref: {type: string}
+        revoke_requested_by: {type: string}
+        revoke_requested_at: {type: string, format: date-time}
+        revoke_request_reason: {type: string}
+
         scope_statement: {type: string}
         not_certified: {type: array, items: {type: string}}
         submitted_by: {type: string}

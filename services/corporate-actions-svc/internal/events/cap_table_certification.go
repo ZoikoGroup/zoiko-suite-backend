@@ -16,18 +16,27 @@ const (
 	CapTableCertificationRejected    = "cap_table_certification.rejected"
 	CapTableCertificationInvalidated = "cap_table_certification.invalidated"
 	CapTableCertificationRevoked     = "cap_table_certification.revoked"
+	// Directive 083 E4.
+	CapTableCertificationSuspended           = "cap_table_certification.suspended"
+	CapTableCertificationRevocationRequested = "cap_table_certification.revocation_requested"
 )
 
 // CapTableCertificationEventTypes lists every event type above, for tests and for the catalogue step.
 var CapTableCertificationEventTypes = []string{
 	CapTableCertificationSubmitted, CapTableCertificationCertified, CapTableCertificationRejected,
 	CapTableCertificationInvalidated, CapTableCertificationRevoked,
+	CapTableCertificationSuspended, CapTableCertificationRevocationRequested,
 }
 
 // Reason codes carried by cap_table_certification.invalidated.
 const (
 	ReasonRegisterChange       = "REGISTER_CHANGE"
 	ReasonLedgerFingerprintOff = "LEDGER_FINGERPRINT_MISMATCH"
+	// ReasonRegistryRejectionConflict (directive 083 C5): a human-recorded REJECTED registry acknowledgement against holdings
+	// the certification relies on. A new independent certification is required after reconciliation.
+	ReasonRegistryRejectionConflict = "REGISTRY_REJECTION_CONFLICT"
+	// ReasonProtectiveSuspension is carried by cap_table_certification.suspended.
+	ReasonProtectiveSuspension = "PROTECTIVE_SUSPENSION"
 )
 
 // CapTableCertificationPayload is the whole payload. There is no free-form member.

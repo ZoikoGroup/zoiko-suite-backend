@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -20,6 +21,11 @@ import (
 const (
 	actionCapTableCertApprove = "CAP_TABLE_CERTIFICATION_APPROVE"
 	actionCapTableCertRevoke  = "CAP_TABLE_CERTIFICATION_REVOKE"
+	// PROPOSED by directive 083 E4 (registered by access-control-svc, not here): revoking is maker-checker, so
+	// CAP_TABLE_CERTIFICATION_REVOKE proposes, CAP_TABLE_CERTIFICATION_REVOKE_APPROVE approves, and a protective suspension of
+	// reliance is its own action.
+	actionCapTableCertRevokeApprove = "CAP_TABLE_CERTIFICATION_REVOKE_APPROVE"
+	actionCapTableCertSuspend       = "CAP_TABLE_CERTIFICATION_SUSPEND"
 )
 
 type CapTableCertificationHandler struct {
@@ -48,6 +54,8 @@ func RegisterCapTableCertificationRoutes(r chi.Router, h *CapTableCertificationH
 		r.With(expectVersion).Post("/{id}/approve", h.Approve)
 		r.With(expectVersion).Post("/{id}/reject", h.Reject)
 		r.With(expectVersion).Post("/{id}/revoke", h.Revoke)
+		r.With(expectVersion).Post("/{id}/revoke-approve", h.RevokeApprove)
+		r.With(expectVersion).Post("/{id}/suspend", h.Suspend)
 	})
 }
 
@@ -67,8 +75,21 @@ func (h *CapTableCertificationHandler) certErr(w http.ResponseWriter, err error,
 		writeCoded(w, http.StatusConflict, domain.GateCodeStale, err.Error())
 	case errors.Is(err, domain.ErrCertificationChecker):
 		writeCoded(w, http.StatusForbidden, "cap_table_certification_checker_not_independent", err.Error())
-	case errors.Is(err, domain.ErrCertificationNoEvidence), errors.Is(err, domain.ErrCertificationReason):
+	case errors.Is(err, domain.ErrCertificationNoEvidence), errors.Is(err, domain.ErrCertificationReason),
+		errors.Is(err, domain.ErrSuspendEvidenceRequired):
 		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, domain.ErrCertificationEvidenceUnverified):
+		writeCoded(w, http.StatusUnprocessableEntity, "evidence_unverified", err.Error())
+	case errors.Is(err, domain.ErrCertificationManifestRequired):
+		writeCoded(w, http.StatusUnprocessableEntity, "population_manifest_required", err.Error())
+	case errors.Is(err, domain.ErrCertificationAttestation):
+		writeCoded(w, http.StatusUnprocessableEntity, "independent_attestation_required", err.Error())
+	case errors.Is(err, domain.ErrRevocationAlreadyRequested):
+		writeCoded(w, http.StatusConflict, "cap_table_certification_revocation_already_requested", err.Error())
+	case errors.Is(err, domain.ErrRevocationNotRequested):
+		writeCoded(w, http.StatusConflict, "cap_table_certification_revocation_not_requested", err.Error())
+	case errors.Is(err, domain.ErrRevocationChecker):
+		writeCoded(w, http.StatusForbidden, "cap_table_revocation_checker_not_independent", err.Error())
 	case errors.Is(err, domain.ErrCertificationEvidence):
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	default:
@@ -146,7 +167,7 @@ func (h *CapTableCertificationHandler) decide(w http.ResponseWriter, r *http.Req
 		return
 	}
 	ctx := store.WithCorrelationID(r.Context(), r.Header.Get("X-Correlation-ID"))
-	c, err := h.certs.DecideCertification(ctx, id, principalID, approve, req.Reason)
+	c, err := h.certs.DecideCertification(ctx, id, principalID, approve, req)
 	if err != nil {
 		h.certErr(w, err, "failed to decide the cap table certification")
 		return
@@ -154,10 +175,16 @@ func (h *CapTableCertificationHandler) decide(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, c)
 }
 
-func (h *CapTableCertificationHandler) Approve(w http.ResponseWriter, r *http.Request) { h.decide(w, r, true) }
-func (h *CapTableCertificationHandler) Reject(w http.ResponseWriter, r *http.Request)  { h.decide(w, r, false) }
+func (h *CapTableCertificationHandler) Approve(w http.ResponseWriter, r *http.Request) {
+	h.decide(w, r, true)
+}
+func (h *CapTableCertificationHandler) Reject(w http.ResponseWriter, r *http.Request) {
+	h.decide(w, r, false)
+}
 
-// Revoke is deliberately NOT behind containment: it only reduces reliance, which is lawful mitigation.
+// Revoke is the MAKER step of a permanent revocation (directive 083 E4): it records the request and answers 202; the
+// certification keeps its status until a second person approves (RevokeApprove). Deliberately NOT behind containment: it only
+// reduces reliance, which is lawful mitigation.
 func (h *CapTableCertificationHandler) Revoke(w http.ResponseWriter, r *http.Request) {
 	var req domain.RevokeCertificationRequest
 	if !decodeBody(w, r, &req) {
@@ -185,9 +212,79 @@ func (h *CapTableCertificationHandler) Revoke(w http.ResponseWriter, r *http.Req
 		return
 	}
 	ctx := store.WithCorrelationID(r.Context(), r.Header.Get("X-Correlation-ID"))
-	c, err := h.certs.RevokeCertification(ctx, id, principalID, req.Reason)
+	c, err := h.certs.RequestRevocation(ctx, id, principalID, req.Reason)
 	if err != nil {
-		h.certErr(w, err, "failed to revoke the cap table certification")
+		h.certErr(w, err, "failed to request the revocation of the cap table certification")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, c)
+}
+
+// RevokeApprove is the CHECKER step of a permanent revocation. Not behind containment (it only reduces reliance).
+func (h *CapTableCertificationHandler) RevokeApprove(w http.ResponseWriter, r *http.Request) {
+	var req domain.ApproveRevocationRequest
+	if r.ContentLength != 0 && !decodeBody(w, r, &req) {
+		return
+	}
+	id := chi.URLParam(r, "id")
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	existing, err := h.certs.GetCertification(r.Context(), id)
+	if err != nil {
+		h.certErr(w, err, "failed to read the cap table certification")
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionCapTableCertRevokeApprove); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	if !requireExpectedVersion(w, r) {
+		return
+	}
+	ctx := store.WithCorrelationID(r.Context(), r.Header.Get("X-Correlation-ID"))
+	c, err := h.certs.ApproveRevocation(ctx, id, principalID, req.Reason)
+	if err != nil {
+		h.certErr(w, err, "failed to approve the revocation of the cap table certification")
+		return
+	}
+	writeJSON(w, http.StatusOK, c)
+}
+
+// Suspend is the immediate protective suspension of reliance (directive 083 E4): an authorised officer, reason and evidence
+// reference mandatory, no second person up front but an independent review is required afterwards (the revocation approval,
+// by someone other than the suspender). Not behind containment: it only reduces reliance.
+func (h *CapTableCertificationHandler) Suspend(w http.ResponseWriter, r *http.Request) {
+	var req domain.SuspendCertificationRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.Reason) == "" || strings.TrimSpace(req.EvidenceRef) == "" {
+		writeError(w, http.StatusBadRequest, domain.ErrSuspendEvidenceRequired.Error())
+		return
+	}
+	id := chi.URLParam(r, "id")
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	existing, err := h.certs.GetCertification(r.Context(), id)
+	if err != nil {
+		h.certErr(w, err, "failed to read the cap table certification")
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionCapTableCertSuspend); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	if !requireExpectedVersion(w, r) {
+		return
+	}
+	ctx := store.WithCorrelationID(r.Context(), r.Header.Get("X-Correlation-ID"))
+	c, err := h.certs.SuspendCertification(ctx, id, principalID, req)
+	if err != nil {
+		h.certErr(w, err, "failed to suspend the cap table certification")
 		return
 	}
 	writeJSON(w, http.StatusOK, c)
@@ -266,11 +363,44 @@ func (h *CapTableCertificationHandler) Current(w http.ResponseWriter, r *http.Re
 	if _, ok := h.authorize(w, r, entityID, actionShareRegisterRead); !ok {
 		return
 	}
+	// Directive 083 C7: while containment applies the certification may be inspected (this read answers 200) but is reported
+	// unusable: it cannot satisfy a gate. An undeterminable switch state fails closed (503).
+	if cerr := containmentUnusable(r.Context(), h.guard, entityID); cerr != nil {
+		var ce *containment.ContainedError
+		if !errors.As(cerr, &ce) {
+			writeCoded(w, http.StatusServiceUnavailable, containment.ErrUnavailable.Code, containment.ErrUnavailable.Msg)
+			return
+		}
+		res, err := h.certs.CurrentCertification(r.Context(), entityID, asOf, h.maxAge)
+		if err != nil {
+			h.logger.Error("cap table certification current check failed", zap.Error(err))
+			writeCoded(w, http.StatusServiceUnavailable, domain.GateCodeUnavailable, "the certification state could not be determined")
+			return
+		}
+		res.Usable = false
+		res.ReasonCodes = append([]string{domain.GateCodeContained}, res.ReasonCodes...)
+		res.ContainmentScope = ce.Scope
+		if res.ContainmentScope == "" {
+			res.ContainmentScope = containment.ScopeEntity
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
 	res, err := h.certs.CurrentCertification(r.Context(), entityID, asOf, h.maxAge)
 	if err != nil {
 		h.logger.Error("cap table certification current check failed", zap.Error(err))
 		writeCoded(w, http.StatusServiceUnavailable, domain.GateCodeUnavailable, "the certification state could not be determined")
 		return
 	}
+
 	writeJSON(w, http.StatusOK, res)
+}
+
+// containmentUnusable answers nil when no switch applies to the entity, a *containment.ContainedError when one does, and any
+// other error when the state cannot be determined (nil guard included): default deny.
+func containmentUnusable(ctx context.Context, g containment.Guard, legalEntityID string) error {
+	if g == nil {
+		return containment.ErrUnavailable
+	}
+	return g.Check(ctx, legalEntityID, containment.ClassOwnershipSnapshotCertification)
 }

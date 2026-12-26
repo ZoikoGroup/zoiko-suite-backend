@@ -28,8 +28,13 @@ import (
 
 type CapTableCertificationStore interface {
 	SubmitCertification(ctx context.Context, snapshotID string, evidenceIDs []string, principalID string) (*domain.CapTableCertification, error)
-	DecideCertification(ctx context.Context, id, principalID string, approve bool, reason string) (*domain.CapTableCertification, error)
-	RevokeCertification(ctx context.Context, id, principalID, reason string) (*domain.CapTableCertification, error)
+	// DecideCertification approves (needs VERIFIED evidence, a manifest reference and an attestation: directive 083 C10) or rejects.
+	DecideCertification(ctx context.Context, id, principalID string, approve bool, req domain.DecideCertificationRequest) (*domain.CapTableCertification, error)
+	// SuspendCertification is the immediate protective suspension of reliance (directive 083 E4).
+	SuspendCertification(ctx context.Context, id, principalID string, req domain.SuspendCertificationRequest) (*domain.CapTableCertification, error)
+	// RequestRevocation is the maker step of a permanent revocation; ApproveRevocation is the checker step (directive 083 E4).
+	RequestRevocation(ctx context.Context, id, principalID, reason string) (*domain.CapTableCertification, error)
+	ApproveRevocation(ctx context.Context, id, principalID, reason string) (*domain.CapTableCertification, error)
 	GetCertification(ctx context.Context, id string) (*domain.CapTableCertification, error)
 	ListCertifications(ctx context.Context, legalEntityID string) ([]domain.CapTableCertification, error)
 	CertificationHistory(ctx context.Context, id string) ([]domain.CertificationHistoryEntry, error)
@@ -54,7 +59,10 @@ func correlationFrom(ctx context.Context) string {
 const certColumns = `certification_id, tenant_id, legal_entity_id, TO_CHAR(as_of,'YYYY-MM-DD'), snapshot_id, snapshot_content_hash,
 	snapshot_certified_by, ledger_fingerprint, status, submitted_by, submitted_at, COALESCE(decided_by,''), decided_at,
 	COALESCE(decision_reason,''), invalidated_at, COALESCE(invalidated_by_txn_id,''), COALESCE(invalidation_reason,''),
-	COALESCE(revoked_by,''), revoked_at, COALESCE(revoke_reason,''), row_version`
+	COALESCE(revoked_by,''), revoked_at, COALESCE(revoke_reason,''), row_version,
+	COALESCE(population_manifest_ref,''), COALESCE(attestation_statement,''), COALESCE(suspended_by,''), suspended_at,
+	COALESCE(suspend_reason,''), COALESCE(suspend_evidence_ref,''), COALESCE(revoke_requested_by,''), revoke_requested_at,
+	COALESCE(revoke_request_reason,'')`
 
 func scanCert(r rowScanner) (*domain.CapTableCertification, error) {
 	var c domain.CapTableCertification
@@ -62,7 +70,9 @@ func scanCert(r rowScanner) (*domain.CapTableCertification, error) {
 	if err := r.Scan(&c.CertificationID, &c.TenantID, &c.LegalEntityID, &c.AsOf, &c.SnapshotID, &c.SnapshotContentHash,
 		&c.SnapshotCertifiedBy, &c.LedgerFingerprint, &status, &c.SubmittedBy, &c.SubmittedAt, &c.DecidedBy, &c.DecidedAt,
 		&c.DecisionReason, &c.InvalidatedAt, &c.InvalidatedByTxnID, &c.InvalidationReason,
-		&c.RevokedBy, &c.RevokedAt, &c.RevokeReason, &c.RowVersion); err != nil {
+		&c.RevokedBy, &c.RevokedAt, &c.RevokeReason, &c.RowVersion,
+		&c.PopulationManifestRef, &c.AttestationStatement, &c.SuspendedBy, &c.SuspendedAt,
+		&c.SuspendReason, &c.SuspendEvidenceRef, &c.RevokeRequestedBy, &c.RevokeRequestedAt, &c.RevokeRequestReason); err != nil {
 		return nil, err
 	}
 	c.Status = domain.CertificationStatus(status)
@@ -201,6 +211,12 @@ func emitCert(ctx context.Context, tx pgx.Tx, eventType string, c *domain.CapTab
 // invalidateCert moves a CERTIFIED certification to INVALIDATED (history and event in the caller's transaction). The row
 // must already be locked by the caller. actor is a person only for a gate self-heal never; it is the system label.
 func invalidateCert(ctx context.Context, tx pgx.Tx, c *domain.CapTableCertification, causedByTxn, reasonCode, reasonText string) error {
+	return invalidateCertDetail(ctx, tx, c, causedByTxn, reasonCode, reasonText, nil)
+}
+
+// invalidateCertDetail is invalidateCert with extra provenance in the history row (directive 083 C5 labels the human-recorded
+// registry acknowledgement that caused it). The event payload still carries only ids, hashes and the reason code.
+func invalidateCertDetail(ctx context.Context, tx pgx.Tx, c *domain.CapTableCertification, causedByTxn, reasonCode, reasonText string, extra map[string]interface{}) error {
 	if err := tx.QueryRow(ctx, `UPDATE cap_table_certifications SET status = 'INVALIDATED', invalidated_at = clock_timestamp(),
 		invalidated_by_txn_id = NULLIF($3,''), invalidation_reason = $4
 		WHERE certification_id = $1 AND tenant_id = $2 AND status = 'CERTIFIED' RETURNING row_version, invalidated_at`,
@@ -210,6 +226,10 @@ func invalidateCert(ctx context.Context, tx pgx.Tx, c *domain.CapTableCertificat
 	c.Status = domain.CertInvalidated
 	c.InvalidatedByTxnID, c.InvalidationReason = causedByTxn, reasonText
 	detail := map[string]interface{}{"reason_code": reasonCode, "reason": reasonText}
+	for k, v := range extra {
+		detail[k] = v
+	}
+
 	if causedByTxn != "" {
 		detail["caused_by_txn_id"] = causedByTxn
 	}
@@ -382,9 +402,19 @@ func (s *PgStore) SubmitCertification(ctx context.Context, snapshotID string, ev
 // DecideCertification approves or rejects a PROPOSED certification. The checker must differ from the maker and from the
 // snapshot's certifier. Approval re-verifies the ledger under the class locks: a certification is never approved on a
 // ledger that has moved since it was proposed.
-func (s *PgStore) DecideCertification(ctx context.Context, id, principalID string, approve bool, reason string) (*domain.CapTableCertification, error) {
+func (s *PgStore) DecideCertification(ctx context.Context, id, principalID string, approve bool, req domain.DecideCertificationRequest) (*domain.CapTableCertification, error) {
+	reason := req.Reason
 	if !approve && strings.TrimSpace(reason) == "" {
 		return nil, domain.ErrCertificationReason
+	}
+	manifest, attestation := strings.TrimSpace(req.PopulationManifestRef), strings.TrimSpace(req.AttestationStatement)
+	if approve {
+		if manifest == "" {
+			return nil, domain.ErrCertificationManifestRequired
+		}
+		if attestation == "" {
+			return nil, domain.ErrCertificationAttestation
+		}
 	}
 	tx, err := s.beginTenant(ctx)
 	if err != nil {
@@ -413,6 +443,19 @@ func (s *PgStore) DecideCertification(ctx context.Context, id, principalID strin
 	}
 	to, action, eventType := domain.CertRejected, "REJECT", events.CapTableCertificationRejected
 	if approve {
+		// Directive 083 C10: at least one cited evidence reference must be VERIFIED against the document vault now (the link
+		// must still be ACTIVE and its recorded check VERIFIED). NOT_CHECKED evidence, including everything attached while the
+		// vault is not configured, cannot support a CERTIFIED state: the approve path refuses rather than passes.
+		var verified int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM cap_table_certification_evidence ce
+			JOIN register_evidence_links l ON l.evidence_id = ce.evidence_id AND l.tenant_id = ce.tenant_id
+			WHERE ce.certification_id = $1 AND ce.tenant_id = $2 AND ce.document_check = 'VERIFIED'
+			  AND l.link_status = 'ACTIVE' AND l.document_check = 'VERIFIED'`, c.CertificationID, c.TenantID).Scan(&verified); err != nil {
+			return nil, err
+		}
+		if verified == 0 {
+			return nil, domain.ErrCertificationEvidenceUnverified
+		}
 		fp, err := ledgerFingerprintTx(ctx, tx, c.LegalEntityID, c.AsOf)
 		if err != nil {
 			return nil, err
@@ -429,17 +472,28 @@ func (s *PgStore) DecideCertification(ctx context.Context, id, principalID strin
 		}
 		to, action, eventType = domain.CertCertified, "APPROVE", events.CapTableCertificationCertified
 	}
+	if !approve {
+		manifest, attestation = "", ""
+	}
 	if err := tx.QueryRow(ctx, `UPDATE cap_table_certifications SET status = $3, decided_by = $4, decided_at = clock_timestamp(),
-		decision_reason = NULLIF($5,'') WHERE certification_id = $1 AND tenant_id = $2 AND status = 'PROPOSED'
-		RETURNING decided_at, row_version`, c.CertificationID, c.TenantID, string(to), principalID, strings.TrimSpace(reason)).
+		decision_reason = NULLIF($5,''), population_manifest_ref = NULLIF($6,''), attestation_statement = NULLIF($7,'')
+		WHERE certification_id = $1 AND tenant_id = $2 AND status = 'PROPOSED'
+		RETURNING decided_at, row_version`, c.CertificationID, c.TenantID, string(to), principalID, strings.TrimSpace(reason), manifest, attestation).
 		Scan(&c.DecidedAt, &c.RowVersion); err != nil {
 		return nil, fmt.Errorf("decide cap table certification: %w", err)
 	}
 	c.Status, c.DecidedBy, c.DecisionReason = to, principalID, strings.TrimSpace(reason)
+	c.PopulationManifestRef, c.AttestationStatement = manifest, attestation
 	if err := loadCertEvidence(ctx, tx, c); err != nil {
 		return nil, err
 	}
-	if err := insertCertHistory(ctx, tx, c, action, principalID, string(domain.CertProposed), map[string]interface{}{"reason": c.DecisionReason}); err != nil {
+	detail := map[string]interface{}{"reason": c.DecisionReason}
+	if approve {
+		detail["population_manifest_ref"], detail["attestation_statement"] = manifest, attestation
+		detail["manifest_check"] = "UNVERIFIED"
+	}
+	if err := insertCertHistory(ctx, tx, c, action, principalID, string(domain.CertProposed), detail); err != nil {
+
 		return nil, err
 	}
 	if err := emitCert(ctx, tx, eventType, c, string(domain.CertProposed), principalID,
@@ -452,9 +506,65 @@ func (s *PgStore) DecideCertification(ctx context.Context, id, principalID strin
 	return c, nil
 }
 
-// RevokeCertification withdraws reliance on a CERTIFIED certification. It needs a reason and a different action
-// (CAP_TABLE_CERTIFICATION_REVOKE) but no second person: it only reduces reliance.
-func (s *PgStore) RevokeCertification(ctx context.Context, id, principalID, reason string) (*domain.CapTableCertification, error) {
+// lockCertForChange loads a certification FOR UPDATE and checks expected_version.
+func lockCertForChange(ctx context.Context, tx pgx.Tx, id string) (*domain.CapTableCertification, error) {
+	c, err := loadCert(ctx, tx, id, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckExpectedVersion(ctx, c.RowVersion); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// SuspendCertification is the protective suspension of reliance (directive 083 E4): immediate, by an authorised officer, a reason
+// and an evidence reference are mandatory, and it is never undone in place (no reinstatement: a second person approves the
+// revocation, or a new independent certification replaces it). The certification row and its history are kept.
+func (s *PgStore) SuspendCertification(ctx context.Context, id, principalID string, req domain.SuspendCertificationRequest) (*domain.CapTableCertification, error) {
+	reason, evRef := strings.TrimSpace(req.Reason), strings.TrimSpace(req.EvidenceRef)
+	if reason == "" || evRef == "" {
+		return nil, domain.ErrSuspendEvidenceRequired
+	}
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	c, err := lockCertForChange(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if c.Status != domain.CertCertified {
+		return nil, domain.ErrCertificationStatus
+	}
+	if err := tx.QueryRow(ctx, `UPDATE cap_table_certifications SET status = 'SUSPENDED', suspended_by = $3, suspended_at = clock_timestamp(),
+		suspend_reason = $4, suspend_evidence_ref = $5 WHERE certification_id = $1 AND tenant_id = $2 AND status = 'CERTIFIED'
+		RETURNING suspended_at, row_version`, c.CertificationID, c.TenantID, principalID, reason, evRef).Scan(&c.SuspendedAt, &c.RowVersion); err != nil {
+		return nil, fmt.Errorf("suspend cap table certification: %w", err)
+	}
+	c.Status, c.SuspendedBy, c.SuspendReason, c.SuspendEvidenceRef = domain.CertSuspended, principalID, reason, evRef
+	if err := loadCertEvidence(ctx, tx, c); err != nil {
+		return nil, err
+	}
+	if err := insertCertHistory(ctx, tx, c, "SUSPEND", principalID, string(domain.CertCertified),
+		map[string]interface{}{"reason": reason, "evidence_ref": evRef, "reason_code": events.ReasonProtectiveSuspension, "independent_review": "REQUIRED"}); err != nil {
+		return nil, err
+	}
+	if err := emitCert(ctx, tx, events.CapTableCertificationSuspended, c, string(domain.CertCertified), principalID,
+		func(p *events.CapTableCertificationPayload) { p.ReasonCode = events.ReasonProtectiveSuspension; p.ReasonRecorded = true }); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// RequestRevocation is the MAKER step of a permanent revocation (CAP_TABLE_CERTIFICATION_REVOKE). The status does not change
+// and reliance is unchanged by it (suspension is the immediate protective step); a second person approves with
+// ApproveRevocation (CAP_TABLE_CERTIFICATION_REVOKE_APPROVE).
+func (s *PgStore) RequestRevocation(ctx context.Context, id, principalID, reason string) (*domain.CapTableCertification, error) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return nil, domain.ErrCertificationReason
@@ -464,18 +574,67 @@ func (s *PgStore) RevokeCertification(ctx context.Context, id, principalID, reas
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	c, err := loadCert(ctx, tx, id, true)
+	c, err := lockCertForChange(ctx, tx, id)
 	if err != nil {
 		return nil, err
 	}
-	if err := CheckExpectedVersion(ctx, c.RowVersion); err != nil {
-		return nil, err
-	}
-	if c.Status != domain.CertCertified {
+	if c.Status != domain.CertCertified && c.Status != domain.CertSuspended {
 		return nil, domain.ErrCertificationStatus
 	}
+	if c.RevokeRequestedBy != "" {
+		return nil, domain.ErrRevocationAlreadyRequested
+	}
+	if err := tx.QueryRow(ctx, `UPDATE cap_table_certifications SET revoke_requested_by = $3, revoke_requested_at = clock_timestamp(),
+		revoke_request_reason = $4 WHERE certification_id = $1 AND tenant_id = $2 AND status IN ('CERTIFIED','SUSPENDED')
+		AND revoke_requested_at IS NULL RETURNING revoke_requested_at, row_version`,
+		c.CertificationID, c.TenantID, principalID, reason).Scan(&c.RevokeRequestedAt, &c.RowVersion); err != nil {
+		return nil, fmt.Errorf("request cap table certification revocation: %w", err)
+	}
+	c.RevokeRequestedBy, c.RevokeRequestReason = principalID, reason
+	if err := loadCertEvidence(ctx, tx, c); err != nil {
+		return nil, err
+	}
+	if err := insertCertHistory(ctx, tx, c, "REVOKE_REQUEST", principalID, string(c.Status), map[string]interface{}{"reason": reason}); err != nil {
+		return nil, err
+	}
+	if err := emitCert(ctx, tx, events.CapTableCertificationRevocationRequested, c, string(c.Status), principalID,
+		func(p *events.CapTableCertificationPayload) { p.ReasonRecorded = true }); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// ApproveRevocation is the CHECKER step: it needs a prior request, a different person from the requester and from whoever
+// suspended the certification, and moves it to REVOKED. The certification, its evidence and its history are never erased.
+func (s *PgStore) ApproveRevocation(ctx context.Context, id, principalID, reason string) (*domain.CapTableCertification, error) {
+	tx, err := s.beginTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	c, err := lockCertForChange(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if c.Status != domain.CertCertified && c.Status != domain.CertSuspended {
+		return nil, domain.ErrCertificationStatus
+	}
+	if c.RevokeRequestedBy == "" {
+		return nil, domain.ErrRevocationNotRequested
+	}
+	if !domain.DistinctPrincipals(principalID, c.RevokeRequestedBy, c.SuspendedBy) {
+		return nil, domain.ErrRevocationChecker
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = c.RevokeRequestReason
+	}
+	from := string(c.Status)
 	if err := tx.QueryRow(ctx, `UPDATE cap_table_certifications SET status = 'REVOKED', revoked_by = $3, revoked_at = clock_timestamp(), revoke_reason = $4
-		WHERE certification_id = $1 AND tenant_id = $2 AND status = 'CERTIFIED' RETURNING revoked_at, row_version`,
+		WHERE certification_id = $1 AND tenant_id = $2 AND status IN ('CERTIFIED','SUSPENDED') RETURNING revoked_at, row_version`,
 		c.CertificationID, c.TenantID, principalID, reason).Scan(&c.RevokedAt, &c.RowVersion); err != nil {
 		return nil, fmt.Errorf("revoke cap table certification: %w", err)
 	}
@@ -483,10 +642,11 @@ func (s *PgStore) RevokeCertification(ctx context.Context, id, principalID, reas
 	if err := loadCertEvidence(ctx, tx, c); err != nil {
 		return nil, err
 	}
-	if err := insertCertHistory(ctx, tx, c, "REVOKE", principalID, string(domain.CertCertified), map[string]interface{}{"reason": reason}); err != nil {
+	if err := insertCertHistory(ctx, tx, c, "REVOKE", principalID, from,
+		map[string]interface{}{"reason": reason, "requested_by": c.RevokeRequestedBy, "suspended_by": c.SuspendedBy}); err != nil {
 		return nil, err
 	}
-	if err := emitCert(ctx, tx, events.CapTableCertificationRevoked, c, string(domain.CertCertified), principalID,
+	if err := emitCert(ctx, tx, events.CapTableCertificationRevoked, c, from, principalID,
 		func(p *events.CapTableCertificationPayload) { p.ReasonRecorded = true }); err != nil {
 		return nil, err
 	}
@@ -659,6 +819,11 @@ type CapTableGateRequest struct {
 	ActionTypes map[string]bool
 	MaxAge      time.Duration
 	Now         func() time.Time
+	// Contain is consulted before the certification is read (directive 083 C7): while containment applies to the entity (a
+	// per-entity switch of the OWNERSHIP_SNAPSHOT_CERTIFICATION class, or a tenant-wide switch) an existing CERTIFIED
+	// certification cannot satisfy the gate. A nil error lets the check proceed. nil Contain is treated as "containment cannot
+	// be determined": the enforcing gate fails closed.
+	Contain func(ctx context.Context, legalEntityID string) error
 
 	Result *domain.GateUsable
 	Err    error
@@ -690,6 +855,13 @@ func (e *CapTableGateRefusal) Code() string {
 	return e.Usable.ReasonCodes[0]
 }
 
+// CapTableGateContained is returned by the enforcing gate while containment applies (directive 083 C7). Err is the guard's
+// answer: a *containment.ContainedError (423 containment_active) or any other error (the switch state is unknown: 503).
+type CapTableGateContained struct{ Err error }
+
+func (e *CapTableGateContained) Error() string { return "cap table gate refused under containment: " + e.Err.Error() }
+func (e *CapTableGateContained) Unwrap() error { return e.Err }
+
 // CapTableGateUnavailable means the check could not be made; the enforcing gate fails closed.
 type CapTableGateUnavailable struct{ Err error }
 
@@ -709,7 +881,24 @@ func applyCapTableGate(ctx context.Context, tx pgx.Tx, gr *CapTableGateRequest, 
 	if gr.Now != nil {
 		now = gr.Now()
 	}
+	// C7: containment first. It is evaluated live on every call, so restoring the switch makes the certification usable again
+	// subject to the normal freshness, revocation and quarantine checks below (re-evaluation on restore).
+	var cerr error = errors.New("containment state not wired")
+	if gr.Contain != nil {
+		cerr = gr.Contain(ctx, entityID)
+	}
+	if cerr != nil {
+		gr.Result = &domain.GateUsable{LegalEntityID: entityID, AsOf: asOf, ReasonCodes: []string{domain.GateCodeContained},
+			HolderIdentity: "UNVERIFIED", RegistryAccept: "NOT_CONNECTED"}
+		gr.Err = cerr
+		if gr.Enforce {
+			return &CapTableGateContained{Err: cerr}
+		}
+		shadowWouldBlock.Add(1)
+		return nil
+	}
 	sub, err := tx.Begin(ctx)
+
 	if err != nil {
 		gr.Err = err
 		if gr.Enforce {
@@ -747,3 +936,57 @@ func applyCapTableGate(ctx context.Context, tx pgx.Tx, gr *CapTableGateRequest, 
 // CapTableGateRequestFrom exposes the gate request attached to ctx, so a test double standing in for the store can assert
 // what the handler asked the store to enforce.
 func CapTableGateRequestFrom(ctx context.Context) *CapTableGateRequest { return capTableGateFrom(ctx) }
+
+// invalidateOnRegistryRejection (directive 083 C5) runs in the transaction that records a human-attested REJECTED registry
+// acknowledgement. Every CERTIFIED certification of the entity that relies on the rejected holdings is moved to INVALIDATED
+// with reason code REGISTRY_REJECTION_CONFLICT (history kept, event emitted), so reliance stops pending independent
+// reconciliation and a NEW independent certification is required. Reliance means: for a rejected share transaction (always a
+// counted EFFECTIVE or REGISTERED one, lockFilingSubject refuses anything else) the certifications dated on or after its
+// effective date; for a rejected share class every certification of the entity. Certifications that cannot rely on the
+// rejected change, and every other state (PROPOSED, REJECTED, REVOKED, ...), are untouched. The provenance is labelled in the
+// history row: a human-recorded acknowledgement, not a registry callback, and not verified against the registry.
+func invalidateOnRegistryRejection(ctx context.Context, tx pgx.Tx, subject domain.ShareFilingSubject, subjectID, legalEntityID, filingID, recordedBy string) error {
+	tenant := middleware.GetTenantID(ctx)
+	q := `SELECT ` + certColumns + ` FROM cap_table_certifications WHERE tenant_id = $1 AND legal_entity_id = $2 AND status = 'CERTIFIED'`
+	args := []interface{}{tenant, legalEntityID}
+	causedBy := ""
+	if subject == domain.ShareFilingSubjectTxn {
+		var eff string
+		if err := tx.QueryRow(ctx, `SELECT TO_CHAR(effective_date,'YYYY-MM-DD') FROM share_transactions WHERE tenant_id = $1 AND txn_id = $2`,
+			tenant, subjectID).Scan(&eff); err != nil {
+			return err
+		}
+		q += ` AND as_of >= $3::date`
+		args = append(args, eff)
+		causedBy = subjectID
+	}
+	rows, err := tx.Query(ctx, q+` ORDER BY certification_id FOR UPDATE`, args...)
+	if err != nil {
+		return err
+	}
+	var certs []*domain.CapTableCertification
+	for rows.Next() {
+		c, err := scanCert(rows)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		certs = append(certs, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, c := range certs {
+		if err := invalidateCertDetail(ctx, tx, c, causedBy, events.ReasonRegistryRejectionConflict,
+			"a registry rejection was recorded against holdings this certification relies on; independent reconciliation and a new certification are required",
+			map[string]interface{}{
+				"provenance": "HUMAN_RECORDED_REGISTRY_ACKNOWLEDGEMENT", "registry_verification": "NOT_CONNECTED",
+				"rejected_filing_id": filingID, "rejected_subject_type": string(subject), "rejected_subject_id": subjectID,
+				"acknowledgement_recorded_by": recordedBy,
+			}); err != nil {
+			return err
+		}
+	}
+	return nil
+}

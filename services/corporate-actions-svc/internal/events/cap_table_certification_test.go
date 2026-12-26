@@ -11,11 +11,13 @@ import (
 
 func TestCapTableCertificationEventsHaveCanonicalTypes(t *testing.T) {
 	want := map[string]string{
-		"cap_table_certification.submitted":   "com.zoikosuite.legal.cap-table-certification.submitted",
-		"cap_table_certification.certified":   "com.zoikosuite.legal.cap-table-certification.certified",
-		"cap_table_certification.rejected":    "com.zoikosuite.legal.cap-table-certification.rejected",
-		"cap_table_certification.invalidated": "com.zoikosuite.legal.cap-table-certification.invalidated",
-		"cap_table_certification.revoked":     "com.zoikosuite.legal.cap-table-certification.revoked",
+		"cap_table_certification.submitted":            "com.zoikosuite.legal.cap-table-certification.submitted",
+		"cap_table_certification.certified":            "com.zoikosuite.legal.cap-table-certification.certified",
+		"cap_table_certification.rejected":             "com.zoikosuite.legal.cap-table-certification.rejected",
+		"cap_table_certification.invalidated":          "com.zoikosuite.legal.cap-table-certification.invalidated",
+		"cap_table_certification.revoked":              "com.zoikosuite.legal.cap-table-certification.revoked",
+		"cap_table_certification.suspended":            "com.zoikosuite.legal.cap-table-certification.suspended",
+		"cap_table_certification.revocation_requested": "com.zoikosuite.legal.cap-table-certification.revocation-requested",
 	}
 	if len(events.CapTableCertificationEventTypes) != len(want) {
 		t.Fatalf("event list: %v", events.CapTableCertificationEventTypes)

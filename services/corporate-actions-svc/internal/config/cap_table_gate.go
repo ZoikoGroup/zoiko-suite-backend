@@ -16,6 +16,12 @@ import (
 //	CAP_TABLE_CERTIFICATION_MAX_AGE     a positive Go duration, or the word NONE for an explicit decision that there is no age
 //	                                    limit (staleness by ledger fingerprint only). No default: with the flag true it must be set
 //	                                    (design OQ-8: the flag must not start without an explicit answer).
+//	                                    Directive ZS-LEG-DEC-083 C8 (PROPOSED, unsigned): 24h between certification and reliance is
+//	                                    the directive's CONSERVATIVE TARGET for high-risk actions, configurable shorter by approved
+//	                                    policy. It is documentation only: there is deliberately NO code default and no legal
+//	                                    freshness rule is asserted; the flag stays OFF until a signed policy and a tested
+//	                                    configuration exist. As-of date stays separate from age.
+
 
 // DefaultCapTableGatedActionTypes is the OQ-3 recommended set.
 var DefaultCapTableGatedActionTypes = []string{"SHARE_ISSUANCE", "SHARE_BUYBACK", "DIVIDEND_DECLARATION"}
