@@ -20,7 +20,7 @@ func (h *Handler) WithExt(ext store.ExtStore) *Handler { h.ext = ext; return h }
 func (h *Handler) WithContracts(c contracts.Checker) *Handler { h.contracts = c; return h }
 
 // WithRequireEvidence makes Complete refuse until COMPLETION evidence is recorded. Off by default.
-// WithHoldChecker sets the legal-hold source consulted (record-only) when a dispute is withdrawn. nil means NOT_CONNECTED.
+// WithHoldChecker sets the legal-hold source consulted when a dispute is withdrawn. nil means NOT_CONFIGURED.
 func (h *Handler) WithHoldChecker(c retention.Checker) *Handler { h.holds = c; return h }
 
 func (h *Handler) WithRequireEvidence(on bool) *Handler { h.requireEvidence = on; return h }

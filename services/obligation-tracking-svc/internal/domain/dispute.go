@@ -235,13 +235,16 @@ type Dispute struct {
 	EscalatedBy          *string       `json:"escalated_by,omitempty"`
 	EscalatedAt          *time.Time    `json:"escalated_at,omitempty"`
 	EscalationReason     *string       `json:"escalation_reason,omitempty"`
-	ResolvedBy           *string       `json:"resolved_by,omitempty"`
-	ResolvedAt           *time.Time    `json:"resolved_at,omitempty"`
-	Resolution           *string       `json:"resolution,omitempty"`
-	WithdrawnBy          *string       `json:"withdrawn_by,omitempty"`
-	WithdrawnAt          *time.Time    `json:"withdrawn_at,omitempty"`
-	WithdrawalReason     *string       `json:"withdrawal_reason,omitempty"`
-	UpdatedAt            time.Time     `json:"updated_at"`
+	// EscalationUrgent is true when the case reached ESCALATED through the controlled expedited route (D4) and not through
+	// review. It is set once and never changes.
+	EscalationUrgent bool       `json:"escalation_urgent"`
+	ResolvedBy       *string    `json:"resolved_by,omitempty"`
+	ResolvedAt       *time.Time `json:"resolved_at,omitempty"`
+	Resolution       *string    `json:"resolution,omitempty"`
+	WithdrawnBy      *string    `json:"withdrawn_by,omitempty"`
+	WithdrawnAt      *time.Time `json:"withdrawn_at,omitempty"`
+	WithdrawalReason *string    `json:"withdrawal_reason,omitempty"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 	// RowVersion is the dispute's optimistic-concurrency token (1 on creation, +1 per change).
 	RowVersion int64 `json:"row_version"`
 
@@ -277,14 +280,18 @@ type Dispute struct {
 	DecisionModel int `json:"decision_model"`
 
 	// RemedyState is derived: NONE (undecided), NOT_REQUIRED (REJECTED, WITHDRAWN) or ORDERED (the decision references a
-	// remedy). Ordered is not fulfilled: RemedyFulfilment is NOT_RECORDED until a fulfilment command exists.
+	// remedy). Ordered is not fulfilled: RemedyFulfilment is NOT_RECORDED until a fulfilment is recorded (PARTIALLY_RECORDED or RECORDED).
 	RemedyState      string `json:"remedy_state"`
 	RemedyFulfilment string `json:"remedy_fulfilment"`
 	// WithdrawalLegalHoldCheck is what retention-registry-svc (the hold authority) answered when the case was withdrawn:
-	// HELD, NOT_HELD or UNAVAILABLE. NOT_CONNECTED means no hold source was configured (or the withdrawal predates the
-	// check), so no hold was consulted. It is RECORD-ONLY: no value blocks or delays a withdrawal (whether a hold should
-	// block is an open question for Legal). It never reads CLEAR and a failed lookup is never NOT_HELD.
+	// HELD or NOT_HELD (the withdrawal proceeded: a hold preserves evidence and is not a bar), or UNAVAILABLE / NOT_CONFIGURED
+	// (the withdrawal completed only through an approved withdrawal review by a different authorised person). NOT_CONNECTED is
+	// the legacy value of a withdrawal recorded before migration 000017 (or before 000016): no hold was consulted. It never
+	// reads CLEAR and a failed lookup is never NOT_HELD.
 	WithdrawalLegalHoldCheck string `json:"withdrawal_legal_hold_check,omitempty"`
+	// RemedyFulfilments are the recorded fulfilments of the ordered remedy (D5), oldest first; RemedyFulfilment summarises them.
+	// They are claims with UNVERIFIED evidence; the remedy ordered on the decision is never rewritten by them.
+	RemedyFulfilments []RemedyFulfilment `json:"remedy_fulfilments"`
 
 	LegacyOrigin         bool       `json:"legacy_origin"`
 	ReconciliationStatus string     `json:"reconciliation_status"`
@@ -362,6 +369,8 @@ type DisputeDetail struct {
 	Dispute
 	History    []DisputeEvent      `json:"history"`
 	Successors []SuccessorDecision `json:"successor_decisions"`
+	// WithdrawalReviews are the queued or decided withdrawal reviews (B9), oldest first.
+	WithdrawalReviews []WithdrawalReview `json:"withdrawal_reviews"`
 	// QuarantineReconciliations are the supervised reconciliation proposals of a quarantined case, oldest first (migration
 	// 000012). Absent for a case that was never quarantined.
 	QuarantineReconciliations []QuarantineReconciliation `json:"quarantine_reconciliations,omitempty"`
@@ -446,22 +455,24 @@ type EscalateDisputeRequest struct {
 type WithdrawDisputeRequest struct {
 	WithdrawnBy      string `json:"withdrawn_by,omitempty"`
 	WithdrawalReason string `json:"withdrawal_reason"`
-	// LegalHoldCheck is set by the handler from the hold authority, never read from the body. Empty means NOT_CONNECTED.
+	// LegalHoldCheck is set by the handler from the hold authority, never read from the body. Empty means NOT_CONFIGURED.
 	LegalHoldCheck string `json:"-"`
 }
 
 // Legal-hold check results recorded on a withdrawal.
 const (
-	HoldCheckHeld         = "HELD"
-	HoldCheckNotHeld      = "NOT_HELD"
-	HoldCheckUnavailable  = "UNAVAILABLE"
+	HoldCheckHeld          = "HELD"
+	HoldCheckNotHeld       = "NOT_HELD"
+	HoldCheckUnavailable   = "UNAVAILABLE"
+	HoldCheckNotConfigured = "NOT_CONFIGURED"
+	// HoldCheckNotConnected is the legacy value recorded before migration 000017; it is still readable but never written anew.
 	HoldCheckNotConnected = "NOT_CONNECTED"
 )
 
 // ValidHoldCheck reports whether v is a value that may be stored.
 func ValidHoldCheck(v string) bool {
 	switch v {
-	case HoldCheckHeld, HoldCheckNotHeld, HoldCheckUnavailable, HoldCheckNotConnected:
+	case HoldCheckHeld, HoldCheckNotHeld, HoldCheckUnavailable, HoldCheckNotConfigured, HoldCheckNotConnected:
 		return true
 	}
 	return false
@@ -495,7 +506,10 @@ func (r *RaiseDisputeRequest) Validate() error {
 
 // DeriveRemedyState sets RemedyState and RemedyFulfilment from the recorded decision.
 func (d *Dispute) DeriveRemedyState() {
-	d.RemedyFulfilment = "NOT_RECORDED"
+	d.RemedyFulfilment = FulfilmentNotRecorded
+	if d.RemedyFulfilments == nil {
+		d.RemedyFulfilments = []RemedyFulfilment{}
+	}
 	if d.Status == DisputeWithdrawn && d.WithdrawalLegalHoldCheck == "" {
 		d.WithdrawalLegalHoldCheck = HoldCheckNotConnected
 	}

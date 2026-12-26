@@ -39,6 +39,13 @@ var canonicalType = map[string]string{
 	"obligation.dispute_reconciled":          "com.zoikosuite.legal.obligation-dispute.reconciled",
 	"obligation.dispute_successor_recorded":  "com.zoikosuite.legal.obligation-dispute.successor-recorded",
 
+	// Directive ZS-LEG-DEC-083 (migration 000017): controlled expedited escalation (D4), withdrawal review (B9), remedy fulfilment (D5).
+	"obligation.dispute_escalated_urgent":            "com.zoikosuite.legal.obligation-dispute.escalated-urgent",
+	"obligation.dispute_withdrawal_review_requested": "com.zoikosuite.legal.obligation-dispute.withdrawal-review-requested",
+	"obligation.dispute_withdrawal_review_approved":  "com.zoikosuite.legal.obligation-dispute.withdrawal-review-approved",
+	"obligation.dispute_withdrawal_review_declined":  "com.zoikosuite.legal.obligation-dispute.withdrawal-review-declined",
+	"obligation.dispute_remedy_fulfilment_recorded":  "com.zoikosuite.legal.obligation-dispute.remedy-fulfilment-recorded",
+
 	// Supervised reconciliation of quarantined cases (migration 000012).
 	"obligation.dispute_quarantine_reconciliation_proposed": "com.zoikosuite.legal.obligation-dispute.quarantine-reconciliation-proposed",
 	"obligation.dispute_quarantine_reconciliation_approved": "com.zoikosuite.legal.obligation-dispute.quarantine-reconciliation-approved",
@@ -50,6 +57,7 @@ var canonicalType = map[string]string{
 	"containment.switch.cancelled": "com.zoikosuite.legal.dispute-containment-switch.cancelled",
 	"containment.switch.reviewed":  "com.zoikosuite.legal.dispute-containment-switch.reviewed",
 	"containment.switch.restored":  "com.zoikosuite.legal.dispute-containment-switch.restored",
+	"containment.switch.review_overdue": "com.zoikosuite.legal.dispute-containment-switch.review-overdue",
 
 	// L21 tenant-wide emergency containment (separately governed from the per-entity switches above).
 	"tenant_containment.requested":        "com.zoikosuite.legal.obligation-tenant-containment.requested",
@@ -58,6 +66,7 @@ var canonicalType = map[string]string{
 	"tenant_containment.reviewed":         "com.zoikosuite.legal.obligation-tenant-containment.reviewed",
 	"tenant_containment.restore_approved": "com.zoikosuite.legal.obligation-tenant-containment.restore-approved",
 	"tenant_containment.restored":         "com.zoikosuite.legal.obligation-tenant-containment.restored",
+	"tenant_containment.review_overdue":   "com.zoikosuite.legal.obligation-tenant-containment.review-overdue",
 
 	// Round 2 Q16 governed redrive of quarantined outbox events.
 	"outbox.redrive_requested": "com.zoikosuite.legal.obligation-outbox-redrive.requested",

@@ -180,7 +180,7 @@ func TestDispute_OpenCaseDoesNotHideOverdueOrStopTheSweep_ButDeniesBreachUntilCl
 	if _, err := s.WithdrawDispute(bob, d.DisputeID, domain.WithdrawDisputeRequest{WithdrawalReason: "x"}); !errors.Is(err, domain.ErrDisputeWithdrawOnlyRaiser) {
 		t.Fatalf("withdraw by other = %v, want raiser only", err)
 	}
-	if d, err = s.WithdrawDispute(alice, d.DisputeID, domain.WithdrawDisputeRequest{WithdrawalReason: "settled out of band"}); err != nil || d.Status != domain.DisputeWithdrawn {
+	if d, err = s.WithdrawDispute(alice, d.DisputeID, domain.WithdrawDisputeRequest{WithdrawalReason: "settled out of band", LegalHoldCheck: domain.HoldCheckNotHeld}); err != nil || d.Status != domain.DisputeWithdrawn {
 		t.Fatalf("withdraw = %+v, %v", d, err)
 	}
 	// closed: a breach may now be recorded; withdrawal never erased or cancelled anything
@@ -209,7 +209,7 @@ func TestDispute_ExpectedVersion(t *testing.T) {
 		t.Fatalf("matching version = %+v, %v", d, err)
 	}
 	// the obligation's own expected version still guards raising (withdrawing moved it, so read it after)
-	if _, err := s.WithdrawDispute(alice, d.DisputeID, domain.WithdrawDisputeRequest{WithdrawalReason: "r"}); err != nil {
+	if _, err := s.WithdrawDispute(alice, d.DisputeID, domain.WithdrawDisputeRequest{WithdrawalReason: "r", LegalHoldCheck: domain.HoldCheckNotHeld}); err != nil {
 		t.Fatalf("withdraw: %v", err)
 	}
 	cur, _ := s.GetObligation(bob, o.ObligationID)

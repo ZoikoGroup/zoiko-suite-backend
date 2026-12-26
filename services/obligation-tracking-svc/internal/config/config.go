@@ -17,8 +17,8 @@ type Config struct {
 	AuthzServiceURL      string
 	JurisdictionRulesURL string
 	// RetentionRegistryURL and RetentionDisputeRecordClass (RETENTION_REGISTRY_URL, RETENTION_DISPUTE_RECORD_CLASS) wire the
-	// RECORD-ONLY legal-hold check on dispute withdrawal. Neither has a default; if either is unset the check reads
-	// NOT_CONNECTED. The record class of a dispute is not defined by the specification.
+	// legal-hold check on dispute withdrawal (B9). Neither has a default; if either is unset the check reads
+	// NOT_CONFIGURED. The record class of a dispute is not defined by the specification.
 	RetentionRegistryURL        string
 	RetentionDisputeRecordClass string
 	// ContractLifecycleURL has no default: unset means the source contract is NOT_CHECKED when an obligation is activated.

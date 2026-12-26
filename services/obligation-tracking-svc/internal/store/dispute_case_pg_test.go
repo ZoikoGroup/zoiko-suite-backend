@@ -354,7 +354,7 @@ func TestCase_SameAndDelegatedPersonCannotReviewOrResolve(t *testing.T) {
 		t.Fatal("database accepted the originator's subject as reviewer")
 	}
 	// the delegate of the originator may still withdraw: they are the same party
-	if _, err := s.WithdrawDispute(asSubject("tenant-a", "assistant-9", "person-7"), d.DisputeID, domain.WithdrawDisputeRequest{WithdrawalReason: "r"}); err != nil {
+	if _, err := s.WithdrawDispute(asSubject("tenant-a", "assistant-9", "person-7"), d.DisputeID, domain.WithdrawDisputeRequest{WithdrawalReason: "r", LegalHoldCheck: domain.HoldCheckNotHeld}); err != nil {
 		t.Fatalf("withdraw by the originator's delegate: %v", err)
 	}
 }
@@ -516,7 +516,7 @@ func TestCase_LegacyDataMigration_KeepsHistory_FlagsAmbiguousCasesForReconciliat
 		t.Fatalf("connect: %v", err)
 	}
 	t.Cleanup(pool.Close)
-	_, _ = pool.Exec(bg, `DROP TABLE IF EXISTS obligation_dispute_successors, obligation_dispute_quarantine_reconciliations, obligation_dispute_quarantine, obligation_dispute_events, obligation_disputes, obligation_evidence, obligations, outbox_events, idempotency_keys CASCADE;`)
+	_, _ = pool.Exec(bg, `DROP TABLE IF EXISTS obligation_dispute_withdrawal_reviews, obligation_dispute_remedy_fulfilments, obligation_dispute_successors, obligation_dispute_quarantine_reconciliations, obligation_dispute_quarantine, obligation_dispute_events, obligation_disputes, obligation_evidence, obligations, outbox_events, idempotency_keys CASCADE;`)
 	_, filename, _, _ := runtime.Caller(0)
 	ups, _ := filepath.Glob(filepath.Join(filepath.Dir(filename), "../../deployments/migrations", "*.up.sql"))
 	sort.Strings(ups)
@@ -623,6 +623,9 @@ func TestCase_LegacyDataMigration_KeepsHistory_FlagsAmbiguousCasesForReconciliat
 	// the service reads the withdrawal hold-check column added by 000016
 	apply("000012", false)
 	apply("000016", false)
+	apply("000011", false)
+	apply("000015", false)
+	apply("000017", false)
 	var casesAfter10 int
 	_ = pool.QueryRow(bg, `SELECT count(*) FROM obligation_disputes`).Scan(&casesAfter10)
 	if casesAfter10 != casesBefore+1 {

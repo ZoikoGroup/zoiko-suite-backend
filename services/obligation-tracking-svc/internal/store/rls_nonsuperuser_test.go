@@ -42,6 +42,9 @@ var rlsnsuTables = []rlsnsuTable{
 	{name: "legal_tenant_containment_audit", appendOnly: true},
 	{name: "outbox_redrive_requests", appendOnly: true},
 	{name: "outbox_redrive_decisions", appendOnly: true},
+	// Directive 083 (migration 000017): withdrawal reviews (guarded decision, never deleted) and remedy fulfilments (append-only).
+	{name: "obligation_dispute_withdrawal_reviews", noDelete: true},
+	{name: "obligation_dispute_remedy_fulfilments", appendOnly: true},
 }
 
 // rlsnsuExtra are policy-less assertions on pre-existing tables touched by the same migrations (FORCE only).
@@ -403,5 +406,69 @@ func TestRLS_NonSuperuser_NewLegalTables(t *testing.T) {
 		if !enabled || !forced {
 			t.Errorf("%s: relrowsecurity=%v relforcerowsecurity=%v, want both true", name, enabled, forced)
 		}
+	}
+}
+
+// F6: the review-overdue sweep scans engaged switches of every tenant through SELECT-only policies that name themselves with
+// app.containment_overdue_scan. Without the setting nothing leaks; with it rows can be read but never written.
+func TestRLS_NonSuperuser_ContainmentOverdueScanIsGatedAndSelectOnly(t *testing.T) {
+	env := rlsnsuSetup(t)
+	ctx := context.Background()
+	app := env.appConn(t)
+	for _, tbl := range []string{"legal_containment_switches", "legal_tenant_containment"} {
+		if _, err := env.admin.Exec(ctx, `ALTER TABLE `+tbl+` DISABLE TRIGGER USER`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.admin.Exec(ctx, `DO $$ DECLARE r RECORD; BEGIN
+			FOR r IN SELECT conname FROM pg_constraint WHERE conrelid = '`+tbl+`'::regclass AND contype IN ('c','f') LOOP
+				EXECUTE format('ALTER TABLE `+tbl+` DROP CONSTRAINT %I', r.conname);
+			END LOOP; END $$`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.admin.Exec(ctx, `DROP INDEX IF EXISTS uq_tenant_containment_open, uq_containment_open`); err != nil {
+			t.Fatal(err)
+		}
+		for i, ten := range []string{"tenant-scan-a", "tenant-scan-b"} {
+			q, args := env.insertSQL(t, tbl, ten, i+1)
+			if _, err := env.admin.Exec(ctx, q, args...); err != nil {
+				t.Fatalf("seed %s: %v", tbl, err)
+			}
+		}
+		count := func(tx pgx.Tx) int {
+			var c int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+tbl).Scan(&c); err != nil {
+				t.Fatal(err)
+			}
+			return c
+		}
+		rlsnsuScoped(t, app, nil, func(tx pgx.Tx) {
+			if n := count(tx); n != 0 {
+				t.Fatalf("%s: no setting and no tenant sees %d rows", tbl, n)
+			}
+			if _, err := tx.Exec(ctx, "SELECT set_config('app.containment_overdue_scan', 'false', true)"); err != nil {
+				t.Fatal(err)
+			}
+			if n := count(tx); n != 0 {
+				t.Fatalf("%s: scan=false sees %d rows", tbl, n)
+			}
+		})
+		rlsnsuScoped(t, app, nil, func(tx pgx.Tx) {
+			if _, err := tx.Exec(ctx, "SELECT set_config('app.containment_overdue_scan', 'true', true)"); err != nil {
+				t.Fatal(err)
+			}
+			if n := count(tx); n != 2 {
+				t.Fatalf("%s: the scan sees %d rows, want both tenants' 2", tbl, n)
+			}
+			if tag, err := tx.Exec(ctx, `UPDATE `+tbl+` SET tenant_id = tenant_id`); err != nil || tag.RowsAffected() != 0 {
+				t.Fatalf("%s: the scan setting allowed an update of %d rows (err %v)", tbl, tag.RowsAffected(), err)
+			}
+			if tag, err := tx.Exec(ctx, `DELETE FROM `+tbl); err != nil || tag.RowsAffected() != 0 {
+				t.Fatalf("%s: the scan setting allowed a delete of %d rows (err %v)", tbl, tag.RowsAffected(), err)
+			}
+			q, args := env.insertSQL(t, tbl, "tenant-scan-a", 50)
+			if _, err := tx.Exec(ctx, q, args...); rlsnsuSQLState(err) != "42501" {
+				t.Fatalf("%s: the scan setting allowed an insert: %v", tbl, err)
+			}
+		})
 	}
 }

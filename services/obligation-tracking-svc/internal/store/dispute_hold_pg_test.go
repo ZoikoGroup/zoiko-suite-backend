@@ -25,14 +25,11 @@ func withdrawWith(t *testing.T, s *store.PgStore, tenant, actor, le, check strin
 	return w
 }
 
-// Whatever the hold authority said, the withdrawal succeeds and the answer is stored and read back.
-func TestWithdraw_RecordsHoldCheck_NeverBlocks(t *testing.T) {
+// HELD is NOT a bar (directive 083 B9): the withdrawal proceeds, the answer is stored and read back. NOT_HELD likewise.
+func TestWithdraw_HeldAndNotHeldProceed(t *testing.T) {
 	pool := openTestPool(t)
 	s := store.NewPgStore(pool)
-	for i, c := range []struct{ in, want string }{
-		{domain.HoldCheckHeld, "HELD"}, {domain.HoldCheckNotHeld, "NOT_HELD"}, {domain.HoldCheckUnavailable, "UNAVAILABLE"},
-		{"", "NOT_CONNECTED"}, {domain.HoldCheckNotConnected, "NOT_CONNECTED"},
-	} {
+	for i, c := range []struct{ in, want string }{{domain.HoldCheckHeld, "HELD"}, {domain.HoldCheckNotHeld, "NOT_HELD"}} {
 		w := withdrawWith(t, s, "tenant-hold", "alice", "le-"+string(rune('a'+i)), c.in)
 		if w.Status != domain.DisputeWithdrawn || w.WithdrawalLegalHoldCheck != c.want {
 			t.Fatalf("%q: status %s check %q, want WITHDRAWN %s", c.in, w.Status, w.WithdrawalLegalHoldCheck, c.want)
@@ -133,6 +130,8 @@ func TestMigration000016_UpDownUp(t *testing.T) {
 		t.Fatal("000016 up left no column or guard clause")
 	}
 	w := withdrawWith(t, store.NewPgStore(pool), "tenant-mig", "alice", "le-us", domain.HoldCheckHeld)
+	// 000017 sits on top of 000016: step it down first (nothing 000017 owns is in use), and back up before the service is used again
+	exec(readMigration(t, "000017_withdrawal_review_urgent_escalation_remedy_fulfilment.down.sql"))
 	exec(readMigration(t, "000016_withdrawal_legal_hold_check.down.sql"))
 	if hasColumn() || guardKnowsColumn() {
 		t.Fatal("down left the column or the guard clause behind")
@@ -147,12 +146,13 @@ func TestMigration000016_UpDownUp(t *testing.T) {
 	}
 	exec(readMigration(t, "000016_withdrawal_legal_hold_check.down.sql")) // idempotent
 	exec(readMigration(t, "000016_withdrawal_legal_hold_check.up.sql"))
-	exec(readMigration(t, "000016_withdrawal_legal_hold_check.up.sql")) // idempotent
+	exec(readMigration(t, "000016_withdrawal_legal_hold_check.up.sql"))                           // idempotent
+	exec(readMigration(t, "000017_withdrawal_review_urgent_escalation_remedy_fulfilment.up.sql")) // restore the 000017 shape the service reads
 	if !hasColumn() || !guardKnowsColumn() {
 		t.Fatal("up after down did not restore the column and guard clause")
 	}
-	w2 := withdrawWith(t, store.NewPgStore(pool), "tenant-mig", "alice", "le-eu", domain.HoldCheckUnavailable)
-	if w2.WithdrawalLegalHoldCheck != "UNAVAILABLE" {
+	w2 := withdrawWith(t, store.NewPgStore(pool), "tenant-mig", "alice", "le-eu", domain.HoldCheckNotHeld)
+	if w2.WithdrawalLegalHoldCheck != "NOT_HELD" {
 		t.Fatalf("after round trip: %q", w2.WithdrawalLegalHoldCheck)
 	}
 }

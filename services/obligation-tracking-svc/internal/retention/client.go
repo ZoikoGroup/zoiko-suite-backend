@@ -1,8 +1,8 @@
 // Package retention asks retention-registry-svc, the legal-hold authority (DRC-03), whether an active hold covers a
-// class of record for a legal entity. The answer is RECORDED on a dispute withdrawal and never blocks it: whether a hold
-// should block a withdrawal is an open question for Legal. This service never stores or interprets hold state itself.
-//
-// A lookup that cannot be answered is UNAVAILABLE, never NOT_HELD. Unset configuration is NOT_CONNECTED.
+// class of record for a legal entity. HELD and NOT_HELD let a dispute withdrawal proceed (a hold preserves evidence; it is
+// not a bar, directive ZS-LEG-DEC-083 B9). A lookup that cannot be answered (UNAVAILABLE) or unset configuration
+// (NOT_CONFIGURED) means the withdrawal is queued for review by a different authorised person instead of completing.
+// This service never stores or interprets hold state itself; an unanswered lookup is never NOT_HELD.
 package retention
 
 import (
@@ -16,10 +16,10 @@ import (
 
 // Results of a hold check.
 const (
-	Held         = "HELD"
-	NotHeld      = "NOT_HELD"
-	Unavailable  = "UNAVAILABLE"
-	NotConnected = "NOT_CONNECTED"
+	Held          = "HELD"
+	NotHeld       = "NOT_HELD"
+	Unavailable   = "UNAVAILABLE"
+	NotConfigured = "NOT_CONFIGURED"
 )
 
 // Checker answers a hold check. It never fails: every error is UNAVAILABLE.
@@ -27,10 +27,10 @@ type Checker interface {
 	Check(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string) string
 }
 
-// Check treats a nil checker as NOT_CONNECTED.
+// Check treats a nil checker as NOT_CONFIGURED.
 func Check(ctx context.Context, c Checker, tenantID, principalID, correlationID, legalEntityID string) string {
 	if c == nil {
-		return NotConnected
+		return NotConfigured
 	}
 	return c.Check(ctx, tenantID, principalID, correlationID, legalEntityID)
 }
@@ -42,7 +42,7 @@ type Client struct {
 	http        *http.Client
 }
 
-// NewClient returns nil (NOT_CONNECTED) unless both the registry URL and the record class to ask about are set. The
+// NewClient returns nil (NOT_CONFIGURED) unless both the registry URL and the record class to ask about are set. The
 // record class of a dispute is not defined by the specification, so it is configuration and has no default.
 func NewClient(baseURL, recordClass string) *Client {
 	baseURL, recordClass = strings.TrimRight(strings.TrimSpace(baseURL), "/"), strings.TrimSpace(recordClass)
@@ -57,7 +57,7 @@ func NewClient(baseURL, recordClass string) *Client {
 // UNAVAILABLE.
 func (c *Client) Check(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string) string {
 	if c == nil {
-		return NotConnected
+		return NotConfigured
 	}
 	q := url.Values{"record_class": {c.recordClass}}
 	if legalEntityID != "" {

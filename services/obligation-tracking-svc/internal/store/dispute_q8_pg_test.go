@@ -40,7 +40,7 @@ func caseInState(t *testing.T, s *store.PgStore, tenant string, status domain.Di
 		case domain.DisputeResolved:
 			d, err = s.ResolveDispute(bob, d.DisputeID, resolveWith(domain.OutcomeRejected))
 		case domain.DisputeWithdrawn:
-			d, err = s.WithdrawDispute(alice, d.DisputeID, domain.WithdrawDisputeRequest{WithdrawalReason: "settled elsewhere"})
+			d, err = s.WithdrawDispute(alice, d.DisputeID, domain.WithdrawDisputeRequest{WithdrawalReason: "settled elsewhere", LegalHoldCheck: domain.HoldCheckNotHeld})
 		}
 		if err != nil {
 			t.Fatalf("drive to %s: %v", to, err)
@@ -91,7 +91,7 @@ func TestQ8_EveryPermittedAndDeniedTransitionThroughTheService(t *testing.T) {
 			return err
 		}},
 		{"withdraw", domain.DisputeWithdrawn, []domain.DisputeStatus{domain.DisputeOpen, domain.DisputeInReview, domain.DisputeEscalated}, func(id string) error {
-			_, err := s.WithdrawDispute(alice, id, domain.WithdrawDisputeRequest{WithdrawalReason: "no longer pursued"})
+			_, err := s.WithdrawDispute(alice, id, domain.WithdrawDisputeRequest{WithdrawalReason: "no longer pursued", LegalHoldCheck: domain.HoldCheckNotHeld})
 			return err
 		}},
 	}
@@ -630,7 +630,7 @@ func newMigrationHarness(t *testing.T) *migrationHarness {
 		t.Fatalf("connect: %v", err)
 	}
 	t.Cleanup(pool.Close)
-	_, _ = pool.Exec(context.Background(), `DROP TABLE IF EXISTS obligation_dispute_successors, obligation_dispute_quarantine_reconciliations, obligation_dispute_quarantine, obligation_dispute_events, obligation_disputes, obligation_evidence, obligations, outbox_events, idempotency_keys CASCADE;`)
+	_, _ = pool.Exec(context.Background(), `DROP TABLE IF EXISTS obligation_dispute_withdrawal_reviews, obligation_dispute_remedy_fulfilments, obligation_dispute_successors, obligation_dispute_quarantine_reconciliations, obligation_dispute_quarantine, obligation_dispute_events, obligation_disputes, obligation_evidence, obligations, outbox_events, idempotency_keys CASCADE;`)
 	_, filename, _, _ := runtime.Caller(0)
 	dir := filepath.Join(filepath.Dir(filename), "../../deployments/migrations")
 	ups, _ := filepath.Glob(filepath.Join(dir, "*.up.sql"))
@@ -788,6 +788,12 @@ func TestQ8_HistoricalRowsMigrate_MappedQuarantinedAndNeverLost(t *testing.T) {
 	if err := m.up("000016"); err != nil {
 		t.Fatalf("000016 up: %v", err)
 	}
+	// and 000011 + 000015 (containment tables) and 000017 (withdrawal reviews, urgent flag, remedy fulfilments)
+	for _, p := range []string{"000011", "000015", "000017"} {
+		if err := m.up(p); err != nil {
+			t.Fatalf("%s up: %v", p, err)
+		}
+	}
 	s := store.NewPgStore(m.pool)
 	detail, err := s.GetDispute(tenantCtx("tenant-a"), "d-review")
 	if err != nil || detail.Status != domain.DisputeInReview || len(detail.History) != 2 || detail.History[0].ToStatus != "OPEN" || detail.History[1].ToStatus != "IN_REVIEW" || detail.History[1].FromStatus != "OPEN" {
@@ -850,7 +856,7 @@ func TestQ8_DownMigrationMapsBackLosslesslyWhenNothingWouldBeLost(t *testing.T) 
 		t.Fatalf("forward again after down: %v", err)
 	}
 	// the service reads the quarantine and withdrawal hold-check columns added by 000012 and 000016
-	for _, p := range []string{"000012", "000016"} {
+	for _, p := range []string{"000012", "000016", "000011", "000015", "000017"} {
 		if err := m.up(p); err != nil {
 			t.Fatalf("%s up: %v", p, err)
 		}

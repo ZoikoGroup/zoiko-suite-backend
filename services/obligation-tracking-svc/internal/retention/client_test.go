@@ -20,11 +20,11 @@ func serve(t *testing.T, status int, body string, seen *http.Request) *Client {
 	return NewClient(srv.URL, "OBLIGATION_DISPUTE")
 }
 
-func TestNotConfiguredIsNotConnected(t *testing.T) {
+func TestNotConfiguredIsNotConfigured(t *testing.T) {
 	if NewClient("", "X") != nil || NewClient("http://x", "") != nil {
-		t.Fatal("unset URL or record class must yield a nil (NOT_CONNECTED) client")
+		t.Fatal("unset URL or record class must yield a nil (NOT_CONFIGURED) client")
 	}
-	if got := Check(context.Background(), NewClient("", ""), "t", "p", "", "le"); got != NotConnected {
+	if got := Check(context.Background(), NewClient("", ""), "t", "p", "", "le"); got != NotConfigured {
 		t.Fatalf("got %s", got)
 	}
 }

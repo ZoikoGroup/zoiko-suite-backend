@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,6 +24,10 @@ const (
 	// A correction of a finalised decision is its own protected command: a successor decision. It is deliberately not
 	// the resolve action, so the right to decide a case is not the right to rewrite a decision (migration 000090).
 	actionDisputeSuccessor = "OBLIGATION_DISPUTE_SUCCESSOR_RECORD"
+	// PROPOSED (directive 083, registered by access-control-svc): the controlled expedited escalation of an urgent lawful case (D4)
+	// and the recording of a remedy fulfilment (D5). Neither reuses an existing action: they are not the right to review or resolve.
+	actionDisputeEscalateUrgent = "OBLIGATION_DISPUTE_ESCALATE_URGENT"
+	actionDisputeRemedyFulfil   = "OBLIGATION_DISPUTE_REMEDY_FULFIL"
 	// The deadline override is a resolution-level decision and the reconciliation a review-level one; both reuse the
 	// existing actions rather than adding new ones.
 	actionDisputeDeadlineOverride = actionDisputeResolve
@@ -38,8 +43,12 @@ func registerDisputes(r chi.Router, h *Handler) {
 	r.Get("/v1/obligation-disputes/{dispute_id}", h.GetDispute)
 	r.Post("/v1/obligation-disputes/{dispute_id}/start-review", h.StartDisputeReview)
 	r.Post("/v1/obligation-disputes/{dispute_id}/escalate", h.EscalateDispute)
+	r.Post("/v1/obligation-disputes/{dispute_id}/escalate-urgent", h.EscalateDisputeUrgent)
 	r.Post("/v1/obligation-disputes/{dispute_id}/resolve", h.ResolveDispute)
 	r.Post("/v1/obligation-disputes/{dispute_id}/withdraw", h.WithdrawDispute)
+	r.Post("/v1/obligation-disputes/{dispute_id}/withdrawal-reviews/{review_id}/approve", h.ApproveWithdrawalReview)
+	r.Post("/v1/obligation-disputes/{dispute_id}/withdrawal-reviews/{review_id}/decline", h.DeclineWithdrawalReview)
+	r.Post("/v1/obligation-disputes/{dispute_id}/remedy-fulfilments", h.RecordRemedyFulfilment)
 	r.Post("/v1/obligation-disputes/{dispute_id}/deadline-override", h.RecordDeadlineOverride)
 	r.Post("/v1/obligation-disputes/{dispute_id}/reconcile", h.ReconcileDispute)
 	r.Post("/v1/obligation-disputes/{dispute_id}/successor-decisions", h.RecordSuccessorDecision)
@@ -132,6 +141,17 @@ func (h *Handler) GetDispute(w http.ResponseWriter, r *http.Request) {
 // legal entity, authorize, (when class is set) consult the Q13 containment switch, then run the store command.
 func (h *Handler) disputeCommand(w http.ResponseWriter, r *http.Request, req any, bodyActor func() string, validate func() error, action string, class containment.CommandClass,
 	run func(ctx *http.Request, principalID, id string) (*domain.Dispute, error)) {
+	h.disputeCommandResp(w, r, req, bodyActor, validate, action, class,
+		func(r *http.Request, p, id string) (any, int, error) {
+			d, err := run(r, p, id)
+			return d, http.StatusOK, err
+		})
+}
+
+// disputeCommandResp is disputeCommand where the command chooses the response body and status (for example 202 when a
+// withdrawal is queued for review).
+func (h *Handler) disputeCommandResp(w http.ResponseWriter, r *http.Request, req any, bodyActor func() string, validate func() error, action string, class containment.CommandClass,
+	run func(ctx *http.Request, principalID, id string) (any, int, error)) {
 	id := chi.URLParam(r, "dispute_id")
 	var ok bool
 	if r, ok = bindDisputeWrite(w, r, req); !ok {
@@ -159,12 +179,12 @@ func (h *Handler) disputeCommand(w http.ResponseWriter, r *http.Request, req any
 	if class != "" && h.contained(w, r, existing.LegalEntityID, class) {
 		return
 	}
-	d, err := run(r, principalID, id)
+	out, status, err := run(r, principalID, id)
 	if err != nil {
 		h.writeLifecycleErr(w, "failed to update dispute", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, d)
+	writeJSON(w, status, out)
 }
 
 func (h *Handler) StartDisputeReview(w http.ResponseWriter, r *http.Request) {
@@ -191,17 +211,119 @@ func (h *Handler) ResolveDispute(w http.ResponseWriter, r *http.Request) {
 		})
 }
 
+// holdCheck asks the hold authority about the dispute's legal entity. A case that cannot be read is UNAVAILABLE.
+func (h *Handler) holdCheck(r *http.Request, principalID, disputeID string) string {
+	cur, err := h.disputes.GetDispute(r.Context(), disputeID)
+	if err != nil {
+		return domain.HoldCheckUnavailable
+	}
+	return retention.Check(r.Context(), h.holds, r.Header.Get("X-Tenant-Id"), principalID, r.Header.Get("X-Correlation-ID"), cur.LegalEntityID)
+}
+
+// WithdrawDispute serves POST .../withdraw (directive 083 B9). A hold (HELD) is recorded and does not bar the withdrawal.
+// When the hold source is UNAVAILABLE or NOT_CONFIGURED the withdrawal does not complete: it is queued as a withdrawal
+// review (202 withdrawal_review_pending) that a different authorised person approves or declines; the dispute stays open.
+// Withdrawal remains ungated by containment (D12: lawful mitigation).
 func (h *Handler) WithdrawDispute(w http.ResponseWriter, r *http.Request) {
 	var req domain.WithdrawDisputeRequest
-	h.disputeCommand(w, r, &req, func() string { return req.WithdrawnBy }, func() error { return req.Validate() }, actionDisputeWithdraw, "",
-		func(r *http.Request, p, id string) (*domain.Dispute, error) {
-			// Record-only: the answer is stored on the withdrawal and never decides whether it proceeds.
-			req.LegalHoldCheck = domain.HoldCheckUnavailable
-			if cur, err := h.disputes.GetDispute(r.Context(), id); err == nil {
-				req.LegalHoldCheck = retention.Check(r.Context(), h.holds, r.Header.Get("X-Tenant-Id"), p, r.Header.Get("X-Correlation-ID"), cur.LegalEntityID)
+	h.disputeCommandResp(w, r, &req, func() string { return req.WithdrawnBy }, func() error { return req.Validate() }, actionDisputeWithdraw, "",
+		func(r *http.Request, p, id string) (any, int, error) {
+			req.LegalHoldCheck = h.holdCheck(r, p, id)
+			d, err := h.disputes.WithdrawDispute(auditCtx(r, p), id, req)
+			if errors.Is(err, domain.ErrWithdrawalNeedsReview) {
+				rv, cur, err := h.disputes.RequestWithdrawalReview(auditCtx(r, p), id, req)
+				if err != nil {
+					return nil, 0, err
+				}
+				return map[string]any{"code": "withdrawal_review_pending", "withdrawal_review": rv, "dispute": cur,
+					"message": "the legal hold source did not answer (" + rv.HoldCheckAtRequest + "): the withdrawal is queued for review by a different authorised person; the dispute stays open"}, http.StatusAccepted, nil
 			}
-			return h.disputes.WithdrawDispute(auditCtx(r, p), id, req)
+			return d, http.StatusOK, err
 		})
+}
+
+func (h *Handler) decideWithdrawalReview(w http.ResponseWriter, r *http.Request, approve bool) {
+	reviewID := chi.URLParam(r, "review_id")
+	var req domain.DecideWithdrawalReviewRequest
+	h.disputeCommandResp(w, r, &req, func() string { return req.DecidedBy }, func() error { return req.Validate() }, actionDisputeWithdraw, "",
+		func(r *http.Request, p, id string) (any, int, error) {
+			req.HoldCheck = h.holdCheck(r, p, id)
+			decide := h.disputes.DeclineWithdrawalReview
+			if approve {
+				decide = h.disputes.ApproveWithdrawalReview
+			}
+			rv, d, err := decide(auditCtx(r, p), id, reviewID, req)
+			if err != nil {
+				return nil, 0, err
+			}
+			return map[string]any{"withdrawal_review": rv, "dispute": d}, http.StatusOK, nil
+		})
+}
+
+// ApproveWithdrawalReview serves POST .../withdrawal-reviews/{review_id}/approve: a different authorised person completes
+// the queued withdrawal. It needs the same action as a withdrawal and is refused for the person who raised the case.
+func (h *Handler) ApproveWithdrawalReview(w http.ResponseWriter, r *http.Request) {
+	h.decideWithdrawalReview(w, r, true)
+}
+
+// DeclineWithdrawalReview serves POST .../withdrawal-reviews/{review_id}/decline: the dispute stays open and unchanged.
+func (h *Handler) DeclineWithdrawalReview(w http.ResponseWriter, r *http.Request) {
+	h.decideWithdrawalReview(w, r, false)
+}
+
+// EscalateDisputeUrgent serves POST .../escalate-urgent (D4): the controlled expedited route OPEN -> ESCALATED for an urgent
+// lawful case. It needs its own action, a mandatory reason and an actor independent of the case's raiser, and never changes
+// the obligation or its due date. The ordinary OPEN -> IN_REVIEW -> ESCALATED flow (POST .../escalate) is unchanged.
+func (h *Handler) EscalateDisputeUrgent(w http.ResponseWriter, r *http.Request) {
+	var req domain.UrgentEscalateDisputeRequest
+	h.disputeCommand(w, r, &req, func() string { return req.EscalatedBy }, func() error { return req.Validate() }, actionDisputeEscalateUrgent, "",
+		func(r *http.Request, p, id string) (*domain.Dispute, error) {
+			return h.disputes.EscalateDisputeUrgent(auditCtx(r, p), id, req)
+		})
+}
+
+// RecordRemedyFulfilment serves POST .../remedy-fulfilments (D5): it records that a remedy the decision ordered was carried
+// out. It needs an Idempotency-Key, expected_version (the case row_version) and an evidence reference; the evidence is
+// UNVERIFIED. It returns 201 (200 on an idempotent replay) and changes nothing on the case, the obligation or any clock.
+func (h *Handler) RecordRemedyFulfilment(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "dispute_id")
+	var req domain.RecordRemedyFulfilmentRequest
+	var ok bool
+	if r, ok = bindDisputeWrite(w, r, &req); !ok {
+		return
+	}
+	req.IdempotencyKey = r.Header.Get("Idempotency-Key")
+	if err := req.Validate(); err != nil {
+		if errors.Is(err, domain.ErrIdempotencyKeyRequired) {
+			writeCoded(w, http.StatusBadRequest, "idempotency_key_required", err.Error())
+			return
+		}
+		h.writeLifecycleErr(w, "invalid remedy fulfilment", err)
+		return
+	}
+	existing, err := h.disputes.GetDispute(r.Context(), id)
+	if err != nil {
+		h.writeLifecycleErr(w, "failed to fetch dispute", err)
+		return
+	}
+	principalID, ok := h.requirePrincipal(w, r)
+	if !ok || !requireActor(w, principalID, req.RecordedBy) {
+		return
+	}
+	if err := h.authz.CheckAllowed(r.Context(), principalID, existing.LegalEntityID, actionDisputeRemedyFulfil); err != nil {
+		h.writeAuthzErr(w, err)
+		return
+	}
+	f, replay, err := h.disputes.RecordRemedyFulfilment(auditCtx(r, principalID), id, req)
+	if err != nil {
+		h.writeLifecycleErr(w, "failed to record remedy fulfilment", err)
+		return
+	}
+	status := http.StatusCreated
+	if replay {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, f)
 }
 
 // RecordDeadlineOverride serves POST /v1/obligation-disputes/{dispute_id}/deadline-override.

@@ -49,7 +49,7 @@ type Handler struct {
 
 	ext       store.ExtStore
 	contracts contracts.Checker
-	// holds is the legal-hold check recorded on a dispute withdrawal; nil is NOT_CONNECTED. Record-only, never blocks.
+	// holds is the legal-hold check consulted on a dispute withdrawal; nil is NOT_CONFIGURED (a withdrawal then needs review, B9).
 	holds           retention.Checker
 	requireEvidence bool
 	disputes        store.DisputeStore
@@ -130,6 +130,20 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 		writeCoded(w, http.StatusConflict, "quarantine_reconciliation_decided", err.Error())
 	case errors.Is(err, domain.ErrQuarantineReconciliationNotFound):
 		writeCoded(w, http.StatusNotFound, "quarantine_reconciliation_not_found", err.Error())
+	case errors.Is(err, domain.ErrWithdrawalNeedsReview):
+		writeCoded(w, http.StatusConflict, "withdrawal_needs_review", err.Error())
+	case errors.Is(err, domain.ErrWithdrawalReviewPending):
+		writeCoded(w, http.StatusConflict, "withdrawal_review_already_pending", err.Error())
+	case errors.Is(err, domain.ErrWithdrawalReviewNotFound):
+		writeCoded(w, http.StatusNotFound, "withdrawal_review_not_found", err.Error())
+	case errors.Is(err, domain.ErrWithdrawalReviewNotPending):
+		writeCoded(w, http.StatusConflict, "withdrawal_review_decided", err.Error())
+	case errors.Is(err, domain.ErrRemedyNotOrdered):
+		writeCoded(w, http.StatusUnprocessableEntity, "remedy_not_ordered", err.Error())
+	case errors.Is(err, domain.ErrIdempotencyKeyReused):
+		writeCoded(w, http.StatusConflict, "idempotency_key_reuse", err.Error())
+	case errors.Is(err, domain.ErrIdempotencyKeyRequired):
+		writeCoded(w, http.StatusBadRequest, "idempotency_key_required", err.Error())
 	case errors.Is(err, domain.ErrDisputeNotDecided):
 		writeCoded(w, http.StatusConflict, "dispute_not_decided", err.Error())
 	case errors.Is(err, domain.ErrDisputeWrongStatus):

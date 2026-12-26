@@ -16,6 +16,13 @@ type fakeDisputes struct {
 	resolveErr   error
 	lastVersion  int64
 	lastWithdraw domain.WithdrawDisputeRequest
+
+	// directive 083
+	urgent, reviewsRequested, approved, declined int
+	lastDecide                                   domain.DecideWithdrawalReviewRequest
+	lastFulfilment                               domain.RecordRemedyFulfilmentRequest
+	fulfilReplay                                 bool
+	fulfilErr                                    error
 }
 
 func (f *fakeDisputes) RaiseDispute(_ context.Context, id string, r domain.RaiseDisputeRequest) (*domain.Dispute, error) {
@@ -37,6 +44,9 @@ func (f *fakeDisputes) ResolveDispute(context.Context, string, domain.ResolveDis
 }
 func (f *fakeDisputes) WithdrawDispute(_ context.Context, _ string, r domain.WithdrawDisputeRequest) (*domain.Dispute, error) {
 	f.lastWithdraw = r
+	if domain.HoldCheckNeedsReview(r.LegalHoldCheck) {
+		return nil, domain.ErrWithdrawalNeedsReview
+	}
 	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeWithdrawn}, nil
 }
 func (f *fakeDisputes) RecordDeadlineOverride(context.Context, string, domain.DeadlineOverrideRequest) (*domain.Dispute, error) {
@@ -101,7 +111,8 @@ func TestRaiseDispute_RequiresReasonAndEvidence_AndAuthorizes(t *testing.T) {
 
 func TestDisputeCommands_MapErrorsAndRoutes(t *testing.T) {
 	f := &fakeDisputes{}
-	h := newTestHandler().WithDisputes(f)
+	// a hold source that answers NOT_HELD, so the withdrawal completes (an unanswered source queues a review instead: B9)
+	h := newTestHandler().WithDisputes(f).WithHoldChecker(&fakeHolds{answer: domain.HoldCheckNotHeld})
 	base := "/v1/obligation-disputes/dsp-1"
 	for _, c := range []struct {
 		path string
@@ -181,4 +192,32 @@ func TestDisputeCommands_NewErrorsAndRoutes(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("bad X-Expected-Obligation-Version: %d, want 400", w.Code)
 	}
+}
+
+func (f *fakeDisputes) EscalateDisputeUrgent(context.Context, string, domain.UrgentEscalateDisputeRequest) (*domain.Dispute, error) {
+	f.urgent++
+	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeEscalated, EscalationUrgent: true}, nil
+}
+func (f *fakeDisputes) RequestWithdrawalReview(_ context.Context, _ string, r domain.WithdrawDisputeRequest) (*domain.WithdrawalReview, *domain.Dispute, error) {
+	f.reviewsRequested++
+	f.lastWithdraw = r
+	return &domain.WithdrawalReview{ReviewID: "wrv-1", DisputeID: "dsp-1", Status: domain.WithdrawalReviewPending, HoldCheckAtRequest: r.LegalHoldCheck},
+		&domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeOpen}, nil
+}
+func (f *fakeDisputes) ApproveWithdrawalReview(_ context.Context, _, _ string, r domain.DecideWithdrawalReviewRequest) (*domain.WithdrawalReview, *domain.Dispute, error) {
+	f.approved++
+	f.lastDecide = r
+	return &domain.WithdrawalReview{ReviewID: "wrv-1", Status: domain.WithdrawalReviewApproved}, &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeWithdrawn}, nil
+}
+func (f *fakeDisputes) DeclineWithdrawalReview(_ context.Context, _, _ string, r domain.DecideWithdrawalReviewRequest) (*domain.WithdrawalReview, *domain.Dispute, error) {
+	f.declined++
+	f.lastDecide = r
+	return &domain.WithdrawalReview{ReviewID: "wrv-1", Status: domain.WithdrawalReviewDeclined}, &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeOpen}, nil
+}
+func (f *fakeDisputes) RecordRemedyFulfilment(_ context.Context, _ string, r domain.RecordRemedyFulfilmentRequest) (*domain.RemedyFulfilment, bool, error) {
+	f.lastFulfilment = r
+	if f.fulfilErr != nil {
+		return nil, false, f.fulfilErr
+	}
+	return &domain.RemedyFulfilment{FulfilmentID: "rfl-1", RemedyRef: r.RemedyRef, EvidenceRef: r.EvidenceRef, EvidenceVerification: domain.EvidenceUnverified}, f.fulfilReplay, nil
 }

@@ -657,7 +657,7 @@ paths:
       tags: [disputes]
       operationId: escalateDispute
       summary: IN_REVIEW to ESCALATED (optional step)
-      description: The escalation reason is required. OPEN cannot be escalated directly, no state is skipped (409 `dispute_wrong_status`). The dispute stays open and keeps holding the obligation. expected_version is the dispute's row_version.
+      description: The escalation reason is required. OPEN cannot be escalated directly through this ordinary route (409 `dispute_wrong_status`); an urgent lawful case uses the controlled expedited route `POST .../escalate-urgent` (own action, directive 083 D4). The dispute stays open and keeps holding the obligation. expected_version is the dispute's row_version.
       x-required-action: OBLIGATION_DISPUTE_ESCALATE
       x-supports-expected-version: true
       parameters:
@@ -710,7 +710,12 @@ paths:
       tags: [disputes]
       operationId: withdrawDispute
       summary: OPEN, IN_REVIEW or ESCALATED to WITHDRAWN (outcome WITHDRAWN, no merits decision)
-      description: Only the principal who raised the dispute may withdraw it (403 `withdraw_requires_raiser`). Releases the hold. expected_version is the dispute's row_version.
+      description: |
+        Only the principal who raised the dispute may withdraw it (403 `withdraw_requires_raiser`). Releases the hold. expected_version is the dispute's row_version.
+        Directive 083 B9: a legal hold (HELD) is NOT a bar, the withdrawal completes with the hold recorded and every record preserved (evidence is never deleted,
+        the obligation and its due date are untouched). If the hold source is UNAVAILABLE or NOT_CONFIGURED the withdrawal does NOT complete: it is queued as a
+        withdrawal review (202 `withdrawal_review_pending`) that a DIFFERENT authorised person approves or declines (`.../withdrawal-reviews/{review_id}/approve` or
+        `/decline`); the dispute stays OPEN with its clock, and mitigation and notice routes are unaffected. Withdrawal stays ungated by containment (D12).
       x-required-action: OBLIGATION_DISPUTE_WITHDRAW
       x-supports-expected-version: true
       parameters:
@@ -723,7 +728,108 @@ paths:
         content:
           application/json:
             schema: {$ref: '#/components/schemas/WithdrawDisputeRequest'}
+      responses:
+        <<: *disputeResponses
+        '202': {description: "Hold source UNAVAILABLE or NOT_CONFIGURED: the withdrawal is queued as a withdrawal review (code withdrawal_review_pending) and the dispute stays open"}
+  /v1/obligation-disputes/{dispute_id}/withdrawal-reviews/{review_id}/approve:
+    post:
+      tags: [disputes]
+      operationId: approveWithdrawalReview
+      summary: "Approve a queued withdrawal review (the withdrawal completes)"
+      description: |
+        Directive 083 B9. The decider must be a different person than the principal who raised the dispute (403 `segregation_of_duties`), a note is required (400
+        `withdrawal_review_note_required`), and the hold authority is asked again at decision time (the answer is recorded, never taken from the body). The case is
+        withdrawn as of the requester's reason; evidence and the obligation are preserved. A decided review is 409 `withdrawal_review_decided`. expected_version is the
+        dispute's row_version.
+      x-required-action: OBLIGATION_DISPUTE_WITHDRAW
+      x-supports-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/DisputeID'}
+        - {name: review_id, in: path, required: true, schema: {type: string, example: wrv-0b1c6a52-3f6e-4c0e-9d3a-6f2a5f0a1c11}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DecideWithdrawalReviewRequest'}
       responses: *disputeResponses
+  /v1/obligation-disputes/{dispute_id}/withdrawal-reviews/{review_id}/decline:
+    post:
+      tags: [disputes]
+      operationId: declineWithdrawalReview
+      summary: "Decline a queued withdrawal review (the dispute stays open and unchanged)"
+      description: Directive 083 B9. Same rules as approve; the requester may ask again afterwards.
+      x-required-action: OBLIGATION_DISPUTE_WITHDRAW
+      x-supports-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/DisputeID'}
+        - {name: review_id, in: path, required: true, schema: {type: string, example: wrv-0b1c6a52-3f6e-4c0e-9d3a-6f2a5f0a1c11}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DecideWithdrawalReviewRequest'}
+      responses: *disputeResponses
+  /v1/obligation-disputes/{dispute_id}/escalate-urgent:
+    post:
+      tags: [disputes]
+      operationId: escalateDisputeUrgent
+      summary: Controlled expedited escalation of an urgent lawful case, OPEN to ESCALATED
+      description: |
+        Directive 083 D4. A distinct command with its own action, not a bypass of authorisation: the reason is mandatory (400 `urgent_escalation_reason_required`) and
+        the actor must be independent of the principal who raised the case (403 `segregation_of_duties`). Only from OPEN (409 `dispute_wrong_status`). The case is
+        marked escalation_urgent; the obligation, its due date and its clock are never changed and escalation never counts as fulfilment. An audited
+        `obligation.dispute_escalated_urgent` event is emitted. The ordinary OPEN to IN_REVIEW to ESCALATED flow is unchanged. expected_version is the dispute's row_version.
+      x-required-action: OBLIGATION_DISPUTE_ESCALATE_URGENT
+      x-supports-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/DisputeID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UrgentEscalateDisputeRequest'}
+      responses: *disputeResponses
+  /v1/obligation-disputes/{dispute_id}/remedy-fulfilments:
+    post:
+      tags: [disputes]
+      operationId: recordRemedyFulfilment
+      summary: Record that a remedy the decision ordered was carried out
+      description: |
+        Directive 083 D5. Remedy ordered is separate from remedy fulfilled. Needs the Idempotency-Key (the same key and record replays with 200; the same key with a different
+        record is 409 `idempotency_key_reuse`), expected_version (the dispute's row_version, 428 `expected_version_required` without it), an evidence_ref (400
+        `fulfilment_evidence_required`), and a remedy_ref the decision in force ordered (422 `remedy_not_ordered`) on a RESOLVED case (409 `dispute_not_decided`).
+        One append-only record is written. The remedy ordered, the case, the obligation and every clock are untouched: nothing is completed automatically, no deadline
+        is tolled and nothing is reversed. The evidence enters as UNVERIFIED (this service has no evidence verifier).
+      x-required-action: OBLIGATION_DISPUTE_REMEDY_FULFIL
+      x-supports-expected-version: true
+      parameters:
+        - {$ref: '#/components/parameters/DisputeID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/LegalEntityHeader'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordRemedyFulfilmentRequest'}
+      responses:
+        '201': {description: Fulfilment recorded, content: {application/json: {schema: {$ref: '#/components/schemas/RemedyFulfilment'}}}}
+        '200': {description: Idempotent replay of an earlier record, content: {application/json: {schema: {$ref: '#/components/schemas/RemedyFulfilment'}}}}
+        '400': {description: Invalid request}
+        '403': {description: Not authorised}
+        '404': {description: Dispute not found}
+        '409': {description: version_conflict, dispute_not_decided or idempotency_key_reuse}
+        '422': {description: remedy_not_ordered}
+        '428': {description: expected_version_required}
   /v1/obligation-disputes/{dispute_id}/deadline-override:
     post:
       tags: [disputes]
@@ -1948,9 +2054,11 @@ components:
         withdrawn_by: {type: string}
         withdrawn_at: {type: string, format: date-time}
         withdrawal_reason: {type: string}
-        withdrawal_legal_hold_check: {type: string, enum: [HELD, NOT_HELD, UNAVAILABLE, NOT_CONNECTED], description: "Present on a withdrawn case. RECORD-ONLY answer of retention-registry-svc (the hold authority) at withdrawal: HELD, NOT_HELD, or UNAVAILABLE (lookup failed, never read as NOT_HELD). NOT_CONNECTED: no hold source configured (RETENTION_REGISTRY_URL and RETENTION_DISPUTE_RECORD_CLASS) or the withdrawal predates migration 000016. It never blocks a withdrawal and never reports CLEAR."}
+        withdrawal_legal_hold_check: {type: string, enum: [HELD, NOT_HELD, UNAVAILABLE, NOT_CONFIGURED, NOT_CONNECTED], description: "Present on a withdrawn case: the answer of retention-registry-svc (the hold authority). HELD and NOT_HELD let the withdrawal proceed (a hold is not a bar). UNAVAILABLE (lookup failed, never read as NOT_HELD) and NOT_CONFIGURED (no RETENTION_REGISTRY_URL / RETENTION_DISPUTE_RECORD_CLASS) mean the withdrawal completed only through an approved withdrawal review. NOT_CONNECTED is the legacy value of a withdrawal recorded before migration 000017. Never CLEAR."}
         remedy_state: {type: string, enum: [NONE, NOT_REQUIRED, ORDERED], description: "Derived. NONE = undecided; NOT_REQUIRED = REJECTED or WITHDRAWN; ORDERED = the decision references a remedy command or settlement instrument. ORDERED is not FULFILLED."}
-        remedy_fulfilment: {type: string, enum: [NOT_RECORDED], description: "This service has no command that records remedy fulfilment yet, so fulfilment is never reported as done."}
+        remedy_fulfilment: {type: string, enum: [NOT_RECORDED, PARTIALLY_RECORDED, RECORDED], description: "Derived from remedy_fulfilments and the remedy references the decision in force ordered. RECORDED means every ordered reference has a recorded fulfilment (a claim with UNVERIFIED evidence); it never completes the obligation."}
+        remedy_fulfilments: {type: array, items: {$ref: '#/components/schemas/RemedyFulfilment'}}
+        escalation_urgent: {type: boolean, description: "True when the case reached ESCALATED through the controlled expedited route (D4)."}
         updated_at: {type: string, format: date-time}
         row_version: {type: integer, description: The dispute's optimistic-concurrency token}
         case_state: {type: string, enum: [OPEN, IN_REVIEW, ESCALATED, RESOLVED, WITHDRAWN], description: status under the directive's names}
@@ -2041,6 +2149,42 @@ components:
         withdrawn_by: {type: string}
         withdrawal_reason: {type: string}
         expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
+    DecideWithdrawalReviewRequest:
+      type: object
+      required: [note]
+      properties:
+        decided_by: {type: string}
+        note: {type: string, description: The reason for the decision}
+        expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
+    UrgentEscalateDisputeRequest:
+      type: object
+      required: [escalation_reason]
+      properties:
+        escalated_by: {type: string}
+        escalation_reason: {type: string, description: Why this lawful case is urgent (mandatory)}
+        evidence_refs: {type: array, items: {type: string}}
+        expected_version: {type: integer, minimum: 1, description: The dispute's row_version}
+    RecordRemedyFulfilmentRequest:
+      type: object
+      required: [remedy_ref, evidence_ref]
+      properties:
+        recorded_by: {type: string}
+        remedy_ref: {type: string, description: One of the remedy references the decision in force ordered}
+        evidence_ref: {type: string}
+        note: {type: string}
+        expected_version: {type: integer, minimum: 1, description: The dispute's row_version (required)}
+    RemedyFulfilment:
+      type: object
+      properties:
+        fulfilment_id: {type: string}
+        dispute_id: {type: string}
+        remedy_ref: {type: string}
+        evidence_ref: {type: string}
+        evidence_verification: {type: string, enum: [UNVERIFIED], description: No verifier exists in this service, so evidence is never marked verified here}
+        note: {type: string}
+        recorded_by: {type: string}
+        recorded_at: {type: string, format: date-time}
+        idempotency_key: {type: string}
     DeadlineOverrideRequest:
       type: object
       required: [revised_due_date, authority_reference, evidence_refs]

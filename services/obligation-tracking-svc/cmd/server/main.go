@@ -92,7 +92,7 @@ func main() {
 	if cc := contracts.NewClient(cfg.ContractLifecycleURL); cc != nil {
 		h.WithContracts(cc)
 	}
-	// Legal-hold check on dispute withdrawal: record-only; a nil client reads NOT_CONNECTED.
+	// Legal-hold check on dispute withdrawal (B9): a nil client reads NOT_CONFIGURED, which queues a withdrawal review.
 	if rc := retention.NewClient(cfg.RetentionRegistryURL, cfg.RetentionDisputeRecordClass); rc != nil {
 		h.WithHoldChecker(rc)
 	}
@@ -105,6 +105,8 @@ func main() {
 		go outbox.NewRelay(pool, publisher, 1500*time.Millisecond, 50, logger).Start(relayCtx)
 		if cfg.DueSweepInterval > 0 {
 			go runDueSweep(relayCtx, pgStore, cfg.DueSweepInterval, logger)
+			// F6: alert (never release) when an ENGAGED containment switch passes its review deadline.
+			go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool), cfg.DueSweepInterval, logger)
 		}
 	}
 
@@ -182,6 +184,33 @@ func runDueSweep(ctx context.Context, st store.ExtStore, every time.Duration, lo
 		}
 		if n > 0 {
 			logger.Info("obligations announced as due", zap.Int("count", n))
+		}
+	}
+	pass()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pass()
+		}
+	}
+}
+
+// runContainmentOverdueSweep emits a review-overdue event for every ENGAGED containment switch (per-entity and tenant-wide)
+// past its review deadline, once at start and then every interval. It only alerts: an overdue switch keeps blocking until an
+// evidenced restore (D13). A failed pass is logged and retried on the next tick. It shares OBLIGATION_DUE_SWEEP_INTERVAL.
+func runContainmentOverdueSweep(ctx context.Context, st *containment.Store, every time.Duration, logger *zap.Logger) {
+	pass := func() {
+		n, err := st.SweepOverdueReviews(ctx, time.Now(), 500)
+		if err != nil {
+			logger.Error("containment review-overdue sweep failed", zap.Error(err))
+			return
+		}
+		if n > 0 {
+			logger.Warn("containment switches past their review deadline (still blocking)", zap.Int("count", n))
 		}
 	}
 	pass()
