@@ -51,6 +51,8 @@ func main() {
 	events.SetResidencyRegion(cfg.EventResidencyRegion)
 	domain.SetRequireExpectedVersion(cfg.RequireExpectedVersion)
 	domain.SetRequireRegisterReferencedEntitlement(cfg.RequireRegisterReferencedEntitlement)
+	events.SetStrictPayload(cfg.EventStrictPayload)
+	logger.Info("legal event payload validation", zap.Bool("event_strict_payload", cfg.EventStrictPayload))
 	logger.Info("optimistic concurrency", zap.Bool("require_expected_version", cfg.RequireExpectedVersion))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

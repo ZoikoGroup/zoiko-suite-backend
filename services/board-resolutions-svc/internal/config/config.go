@@ -22,6 +22,9 @@ type Config struct {
 	// "false" refuses startup. Set it where the entities that vote have a register; the weights and voting rules
 	// themselves are only ever the Company Secretary's approved policy, never defaults of this service.
 	RequireRegisterReferencedEntitlement bool
+	// EventStrictPayload (EVENT_STRICT_PAYLOAD, directive A10): false (default) only reports a malformed legal event in the
+	// log; true refuses to deliver it and quarantines its outbox row.
+	EventStrictPayload bool
 	Port                 string
 	DatabaseURL          string
 	KafkaBrokers         []string
@@ -66,6 +69,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	strict, err := parseBoolFlag("EVENT_STRICT_PAYLOAD", os.Getenv("EVENT_STRICT_PAYLOAD"))
+	if err != nil {
+		return nil, err
+	}
 	// S6: the environment is explicit and allow-listed. Unset or unknown refuses startup; it is never read as local.
 	tier, err := ResolveTier(os.Getenv)
 	if err != nil {
@@ -77,6 +84,7 @@ func Load() (*Config, error) {
 		EventResidencyRegion: region,
 		Tier:                 tier,
 		RequireRegisterReferencedEntitlement: reqReg,
+		EventStrictPayload:                   strict,
 		Port:                 port,
 		DatabaseURL:          dbURL,
 		KafkaBrokers:         brokers(),

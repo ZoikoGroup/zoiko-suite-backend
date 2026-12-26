@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	kafka "github.com/segmentio/kafka-go"
 
 	"zoiko.io/board-resolutions-svc/internal/containment"
 	"zoiko.io/board-resolutions-svc/internal/domain"
@@ -75,7 +76,9 @@ func TestOutbox_EventCommitsWithTheStateChange_AndKeepsAStableEventId(t *testing
 	ctx := stagedCtx("tenant-a",
 		spec("resolution.created", "tenant-a", "le-out", nil),
 		// declined: a draft is not proposed, so only the created event exists
-		spec("resolution.proposed", "tenant-a", "le-out", func(v any) (any, bool) { return v, v.(*domain.BoardResolution).Status == domain.ResolutionStatusProposed }))
+		spec("resolution.proposed", "tenant-a", "le-out", func(v any) (any, bool) {
+			return v, v.(*domain.BoardResolution).Status == domain.ResolutionStatusProposed
+		}))
 	r.Status = domain.ResolutionStatusDraft
 	if err := s.CreateResolution(ctx, r); err != nil {
 		t.Fatal(err)
@@ -341,4 +344,71 @@ func TestL19_FrozenPopulationIsImmutableInTheDatabase_UntilARestart(t *testing.T
 	if _, _, err := s.RestartVoting(ctx, r.ResolutionID, "restarter-1", domain.RestartVotingRequest{Reason: "population changed"}); err != nil {
 		t.Fatalf("restart: %v", err)
 	}
+}
+
+// A10: a staged event carries the aggregate row version the write produced, the command's correlation as its cause,
+// and explicit typed values where the service has no source; and in enforce mode a malformed row is quarantined by the
+// relay (kept in the outbox, with a reason) instead of being delivered.
+func TestA10_StagedEventCarriesLegalContext_AndEnforceModeQuarantinesAMalformedRow(t *testing.T) {
+	events.SetResidencyRegion("test-region")
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+
+	ctx := stagedCtx("tenant-a", spec("resolution.created", "tenant-a", "le-out", nil))
+	r := newResolution("le-out", "drafter-1")
+	if err := s.CreateResolution(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	// and one staged without a correlation id: malformed under A10
+	bare := &events.Staged{Params: events.PublishParams{EventType: "resolution.proposed", TenantID: "tenant-a", LegalEntityID: "le-out", ActorID: "actor-1"}}
+	if err := s.CreateResolution(stagedCtx("tenant-a", bare), newResolution("le-out", "drafter-1")); err != nil {
+		t.Fatal(err)
+	}
+	rows := outboxRows(t, pool, "tenant-a")
+	if len(rows) != 2 {
+		t.Fatalf("rows: %+v", rows)
+	}
+	p := rows[0].Payload
+	if p["aggregaterowversion"] != float64(1) || p["effectiveatstate"] != "UNKNOWN" || p["jurisdictionstate"] != "NOT_CONFIGURED" ||
+		p["profilestate"] != "NOT_CONFIGURED" || p["evidencestate"] != "NOT_CHECKED" || p["causationid"] != "corr-1" {
+		t.Fatalf("legal context: %+v", p)
+	}
+	for _, k := range []string{"aggregateid", "aggregateversion", "effectiveat", "jurisdiction"} {
+		if _, ok := p[k]; ok {
+			t.Errorf("%s must not be on the wire", k)
+		}
+	}
+
+	events.SetStrictPayload(true)
+	t.Cleanup(func() { events.SetStrictPayload(false) })
+	w := &recWriter{}
+	pub := events.NewKafkaPublisherWithWriter(w, "topic", nil)
+	relay := outbox.NewRelay(pool, pub, time.Second, 10, nil)
+	if n := relay.RelayOnce(context.Background()); n != 1 {
+		t.Fatalf("delivered %d, want only the well-formed event", n)
+	}
+	if len(w.n) != 1 {
+		t.Fatalf("broker saw %d messages", len(w.n))
+	}
+	var reason string
+	var quarantined bool
+	var published bool
+	scoped(t, pool, "tenant-a", func(tx pgx.Tx) {
+		if err := tx.QueryRow(context.Background(), `SELECT quarantined_at IS NOT NULL, coalesce(quarantine_reason,''), published_at IS NOT NULL
+			FROM outbox_events WHERE event_type='resolution.proposed'`).Scan(&quarantined, &reason, &published); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !quarantined || reason != events.QuarantineMalformedEvent || published {
+		t.Fatalf("malformed row must be quarantined and kept for replay: quarantined=%v reason=%q published=%v", quarantined, reason, published)
+	}
+}
+
+type recWriter struct{ n []string }
+
+func (r *recWriter) WriteMessages(_ context.Context, m ...kafka.Message) error {
+	for _, x := range m {
+		r.n = append(r.n, string(x.Value))
+	}
+	return nil
 }

@@ -31,8 +31,13 @@ type Event struct {
 	LegalEntityID string      `json:"legal_entity_id,omitempty"`
 	ActorID       string      `json:"actor_id,omitempty"`
 	CorrelationID string      `json:"correlation_id,omitempty"`
+	// CausationID: additive member, absent when neither a cause nor a command correlation is known.
+	CausationID string `json:"causation_id,omitempty"`
 	OccurredAt    time.Time   `json:"occurred_at"`
 	Payload       interface{} `json:"payload"`
+
+	// legal is the A10 context for the canonical envelope; it is not part of the legacy wire shape.
+	legal legalFacts
 }
 
 // PublishParams carries the envelope-level fields a call site supplies,
@@ -44,6 +49,12 @@ type PublishParams struct {
 	LegalEntityID string
 	ActorID       string
 	CorrelationID string
+	// CausationID is the id of what caused the event: an inbound event id, or (when empty) the correlation id of the
+	// command that triggered it.
+	CausationID string
+	// AggregateRowVersion, EffectiveAt: see domain.AggregateRowVersion / AggregateEffectiveAt; nil when unknown.
+	AggregateRowVersion *int64
+	EffectiveAt         *time.Time
 	Payload       interface{}
 }
 
@@ -144,8 +155,10 @@ func NewEvent(eventID string, params PublishParams) Event {
 		LegalEntityID: params.LegalEntityID,
 		ActorID:       params.ActorID,
 		CorrelationID: params.CorrelationID,
+		CausationID:   firstNonEmpty(params.CausationID, params.CorrelationID),
 		OccurredAt:    time.Now().UTC(),
 		Payload:       params.Payload,
+		legal:         legalFacts{rowVersion: params.AggregateRowVersion, effectiveAt: params.EffectiveAt},
 	}
 }
 
@@ -159,6 +172,9 @@ func (p *KafkaPublisher) PublishOutbox(ctx context.Context, outboxEventID, aggre
 	}
 	// The outbox holds JSONB, which re-orders keys: re-hash what is delivered.
 	payload = eventingenvelope.Reseal(payload)
+	if err := checkPublication(p.logger, outboxEventID, payload); err != nil {
+		return err
+	}
 	if err := p.writer.WriteMessages(ctx, kafka.Message{
 		Key:     []byte(aggregateID),
 		Value:   payload,

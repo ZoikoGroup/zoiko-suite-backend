@@ -48,6 +48,15 @@ func writeStaged(ctx context.Context, tx pgx.Tx, result any) error {
 		if p.EntityID == "" {
 			return fmt.Errorf("outbox event %s has no aggregate id", p.EventType)
 		}
+		// A10: the version and effective date come from the aggregate this event is about, never from a different one.
+		if domain.AggregateID(result) == p.EntityID {
+			if p.AggregateRowVersion == nil {
+				p.AggregateRowVersion = domain.AggregateRowVersion(result)
+			}
+			if p.EffectiveAt == nil && events.IsCertifying(p.EventType) {
+				p.EffectiveAt = domain.AggregateEffectiveAt(result)
+			}
+		}
 		body, err := json.Marshal(events.Canonical(events.NewEvent("evt-"+id, p)))
 		if err != nil {
 			return fmt.Errorf("build outbox event %s: %w", p.EventType, err)

@@ -104,6 +104,14 @@ func BuildEnvelope(legacy any) (json.RawMessage, error) {
 	// com.zoikosuite.<domain>.<aggregate>.<fact>
 	aggregate := strings.Split(canonical, ".")[3]
 	paths := []string{"entity_id"}
+	var facts legalFacts
+	switch ev := legacy.(type) {
+	case Event:
+		facts = ev.legal
+	case *Event:
+		facts = ev.legal
+	}
+	legal, effectiveAt := legalContext(raw, name, facts)
 
 	out, err := eventingenvelope.Beside(raw, eventingenvelope.Spec{
 		Type:            canonical,
@@ -113,6 +121,8 @@ func BuildEnvelope(legacy any) (json.RawMessage, error) {
 		Classification:  eventingenvelope.Confidential,
 		AggregateType:   aggregate,
 		AggregateID:     eventingenvelope.LookupString(raw, paths...),
+		EffectiveAt:     effectiveAt,
+		Legal:           legal,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("events: build envelope for %s: %w", name, err)
