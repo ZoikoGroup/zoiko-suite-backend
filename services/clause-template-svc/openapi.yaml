@@ -734,6 +734,7 @@ paths:
         '403': {description: Not authorized for the legal entity}
         '409': {description: Nothing in the scope is quarantined and unpublished}
         '422': {description: The scope names more events than one redrive may hold}
+        '429': {description: The actor reached the redrive request rate limit (default 10 per hour)}
         '503': {description: authorization-svc unavailable (fails closed)}
     get:
       tags: [outbox-redrive]
@@ -1212,6 +1213,7 @@ components:
         older_than_seconds: {type: integer, format: int64, minimum: 0}
         reason: {type: string}
         evidence_ref: {type: string}
+        dry_run: {type: boolean, description: "Read-only preview of the rows a real request would freeze and the mode that would apply; nothing is recorded and reason is not required. Response is the same 200 with dry_run true, mode, would_requeue_count, event_ids."}
     OutboxRedriveDecision:
       type: object
       properties:
