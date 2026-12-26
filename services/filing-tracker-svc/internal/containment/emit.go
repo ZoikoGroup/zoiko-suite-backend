@@ -14,7 +14,8 @@ import (
 
 // Outbox aggregate types of the containment events.
 const (
-	aggregateSwitch = "filing_containment_switch"
+	aggregateSwitch       = "filing_containment_switch"
+	aggregateTenantSwitch = "filing_tenant_containment"
 )
 
 // emit writes the monitoring event into the transactional outbox, in the transaction of the change itself, so a switch
@@ -30,6 +31,25 @@ func emit(ctx context.Context, tx pgx.Tx, eventType string, sw *Switch, a Audit)
 	if err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: aggregateSwitch, AggregateID: sw.SwitchID, EventType: eventType,
 		TenantID: sw.TenantID, LegalEntityID: sw.LegalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
+		Payload: json.RawMessage(body),
+	}); err != nil {
+		return fmt.Errorf("emit %s: %w", eventType, err)
+	}
+	return nil
+}
+
+// emitTenant is emit for a tenant-wide switch (L21): same outbox, same transaction. A tenant-wide switch has no legal
+// entity, so the event and the outbox row carry none.
+func emitTenant(ctx context.Context, tx pgx.Tx, eventType string, sw *TenantSwitch, a Audit) error {
+	id := uuid.NewString()
+	body, err := json.Marshal(events.Canonical(events.NewContainmentEvent("evt-"+id, eventType, "", sw.TenantSwitchID, sw.TenantID, "",
+		a.ActorID, a.CorrelationID, sw)))
+	if err != nil {
+		return fmt.Errorf("build %s event: %w", eventType, err)
+	}
+	if err := outbox.Insert(ctx, tx, outbox.Event{
+		OutboxEventID: id, AggregateType: aggregateTenantSwitch, AggregateID: sw.TenantSwitchID, EventType: eventType,
+		TenantID: sw.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
 		Payload: json.RawMessage(body),
 	}); err != nil {
 		return fmt.Errorf("emit %s: %w", eventType, err)

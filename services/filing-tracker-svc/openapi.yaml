@@ -58,6 +58,8 @@ tags:
     description: LEG-10 renewal lead-time policy per legal entity
   - name: containment
     description: Q13 scoped emergency containment switches (block a certification-type command class; never bypass a gate)
+  - name: tenant-containment
+    description: L21 tenant-wide emergency containment (blocks every command class for the tenant; separately governed; never bypasses a gate)
   - name: probes
 paths:
   /v1/filing-tracker/requirements:
@@ -877,7 +879,7 @@ paths:
         '401': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
-        '423': {description: 'Contained by an emergency switch (code containment_active; 503 containment_unavailable when the switch configuration cannot be read)', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '423': {description: 'Contained by an emergency switch (code containment_active; scope TENANT_WIDE when a tenant-wide switch refused it); 503 containment_unavailable when the switch configuration cannot be read', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '409': {description: 'Already resolved or version_conflict', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '422': {description: 'accepted_fact_id is not one of the two facts', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '501': {$ref: '#/components/responses/Error'}
@@ -903,7 +905,7 @@ paths:
         '401': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
-        '423': {description: 'Contained by an emergency switch (code containment_active; 503 containment_unavailable when the switch configuration cannot be read)', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '423': {description: 'Contained by an emergency switch (code containment_active; scope TENANT_WIDE when a tenant-wide switch refused it); 503 containment_unavailable when the switch configuration cannot be read', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '422': {description: 'Evidence has no digest, or the vault check failed (codes object_missing, digest_mismatch, object_version_missing, recomputed_digest_invalid)', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '501': {$ref: '#/components/responses/Error'}
         '503': {description: 'Vault verification not connected or failing (codes vault_not_connected, vault_error)', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
@@ -1496,6 +1498,168 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/RestoreContainmentSwitchRequest'}
       responses: *containmentResponses
+  # ---------------------------------------------------------------- tenant-wide emergency containment (L21)
+  /v1/tenant-containment:
+    post:
+      tags: [tenant-containment]
+      operationId: proposeTenantContainment
+      summary: Propose tenant-wide emergency containment (blocks every contained command class of this service, i.e. the certification-type commands, for every legal entity of the tenant)
+      description: >-
+        Directive ZS-LEG-DEC-055 L21. Block-only and separately governed from per-entity switches. It never stops an ENTITY_INITIATED
+        suspension or the recording of an AUTHORITY_ORDERED act (L13): only PERMIT_EVIDENCE_VERIFICATION and PERMIT_CONFLICT_RESOLUTION are
+        refused. Records the request and
+        blocks nothing until a different person approves it. incident_ref and confirm_tenant_id (must equal the request's
+        tenant) are mandatory; expires_at is a review deadline (default 72 hours, at most 30 days) and never a release.
+        One open (proposed or engaged) tenant-wide switch per tenant (409 containment_already_open). Needs no X-Legal-Entity-Id.
+        These routes are never gated by containment, so a contained tenant can still restore; they answer 503 when
+        authorization is unavailable. The action CONTAINMENT_TENANT_WIDE_REQUEST is a PROPOSED permission, registered
+        separately by access-control-svc.
+      x-required-action: CONTAINMENT_TENANT_WIDE_REQUEST
+      parameters:
+        - {$ref: '#/components/parameters/TenantID'}
+        - {$ref: '#/components/parameters/PrincipalID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProposeTenantContainmentRequest'}
+      responses:
+        '201': {description: The proposed switch, content: {application/json: {schema: {$ref: '#/components/schemas/TenantContainment'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+    get:
+      tags: [tenant-containment]
+      operationId: listTenantContainment
+      summary: List the tenant-wide containment switches of the tenant
+      x-required-action: CONTAINMENT_TENANT_WIDE_READ
+      parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}]
+      responses:
+        '200': {description: Switches, newest first, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/TenantContainment'}}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/tenant-containment/{id}:
+    get:
+      tags: [tenant-containment]
+      operationId: getTenantContainment
+      summary: Read one tenant-wide containment switch
+      x-required-action: CONTAINMENT_TENANT_WIDE_READ
+      parameters:
+        - {$ref: '#/components/parameters/TenantID'}
+        - {$ref: '#/components/parameters/PrincipalID'}
+        - {$ref: '#/components/parameters/SwitchID'}
+      responses:
+        '200': {description: The switch, content: {application/json: {schema: {$ref: '#/components/schemas/TenantContainment'}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/tenant-containment/{id}/history:
+    get:
+      tags: [tenant-containment]
+      operationId: getTenantContainmentHistory
+      summary: The append-only audit trail of one tenant-wide containment switch
+      x-required-action: CONTAINMENT_TENANT_WIDE_READ
+      parameters:
+        - {$ref: '#/components/parameters/TenantID'}
+        - {$ref: '#/components/parameters/PrincipalID'}
+        - {$ref: '#/components/parameters/SwitchID'}
+      responses:
+        '200': {description: Audit entries, oldest first, content: {application/json: {schema: {type: array, items: {type: object, additionalProperties: true}}}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/tenant-containment/{id}/approve:
+    post:
+      tags: [tenant-containment]
+      operationId: approveTenantContainment
+      summary: Approve and engage a proposed tenant-wide switch (the approver must differ from the requester)
+      description: expected_version and confirm_tenant_id are mandatory (428 expected_version_required; stale is 409 version_conflict; wrong tenant 422 tenant_confirmation_mismatch). A proposal past its expiry cannot be approved.
+      x-required-action: CONTAINMENT_TENANT_WIDE_APPROVE
+      parameters: &tenantContainmentWrite
+        - {$ref: '#/components/parameters/TenantID'}
+        - {$ref: '#/components/parameters/PrincipalID'}
+        - {$ref: '#/components/parameters/SwitchID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TenantContainmentConfirmRequest'}
+      responses: &tenantContainmentResponses
+        '200': {description: The switch, content: {application/json: {schema: {$ref: '#/components/schemas/TenantContainment'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        '428': {description: expected_version_required, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/tenant-containment/{id}/cancel:
+    post:
+      tags: [tenant-containment]
+      operationId: cancelTenantContainment
+      summary: Withdraw a proposed tenant-wide switch. An engaged switch is lifted only by restore
+      x-required-action: CONTAINMENT_TENANT_WIDE_REQUEST
+      parameters: *tenantContainmentWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ContainmentVersionRequest'}
+      responses: *tenantContainmentResponses
+  /v1/tenant-containment/{id}/review:
+    post:
+      tags: [tenant-containment]
+      operationId: reviewTenantContainment
+      summary: Record the evidence and the independent review that precede the restore approval
+      description: The reviewer must differ from the requester and approver. A later review replaces an earlier one until the restore is approved; both stay in the history.
+      x-required-action: CONTAINMENT_TENANT_WIDE_REVIEW
+      parameters: *tenantContainmentWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReviewContainmentSwitchRequest'}
+      responses: *tenantContainmentResponses
+  /v1/tenant-containment/{id}/restore-approve:
+    post:
+      tags: [tenant-containment]
+      operationId: approveTenantContainmentRestore
+      summary: Independently approve the restore of an engaged tenant-wide switch
+      description: Needs the evidence and review on record, and an approver who is none of the requester, approver and reviewer (403 containment_actor_not_independent; 422 containment_restore_requirements_unmet).
+      x-required-action: CONTAINMENT_TENANT_WIDE_RESTORE_APPROVE
+      parameters: *tenantContainmentWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TenantContainmentConfirmRequest'}
+      responses: *tenantContainmentResponses
+  /v1/tenant-containment/{id}/restore:
+    post:
+      tags: [tenant-containment]
+      operationId: restoreTenantContainment
+      summary: Lift an engaged tenant-wide switch after evidence, independent review, independent restore approval and backlog reconciliation
+      description: >-
+        Needs everything above on record and a reconciliation reference, and a restorer who is none of the four earlier
+        people. Prospective only: nothing refused while engaged is replayed and every command meets its normal gates.
+        Per-entity switches that are engaged keep blocking.
+      x-required-action: CONTAINMENT_TENANT_WIDE_RESTORE
+      parameters: *tenantContainmentWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RestoreTenantContainmentRequest'}
+      responses: *tenantContainmentResponses
 components:
   securitySchemes:
     gatewayIdentity:
@@ -2199,6 +2363,47 @@ components:
         purpose: {type: string}
         requested_by: {type: string}
         approved_by: {type: [string, 'null']}
+        expires_at: {type: string, format: date-time}
+        overdue_review: {type: boolean}
+        row_version: {type: integer}
+    ProposeTenantContainmentRequest:
+      type: object
+      additionalProperties: false
+      required: [incident_ref, purpose, confirm_tenant_id]
+      properties:
+        incident_ref: {type: string, description: The incident this containment answers; the same reference is used in every service}
+        purpose: {type: string, minLength: 10}
+        confirm_tenant_id: {type: string, description: Must equal the tenant of the request (typed confirmation against accidental activation)}
+        expires_at: {type: string, format: date-time, description: Review deadline, default 72 hours, at most 30 days ahead. An engaged switch keeps blocking past it until restored}
+    TenantContainmentConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version, confirm_tenant_id]
+      properties:
+        expected_version: {type: integer, minimum: 1}
+        confirm_tenant_id: {type: string}
+    RestoreTenantContainmentRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version, confirm_tenant_id, reconciliation_ref]
+      properties:
+        expected_version: {type: integer, minimum: 1}
+        confirm_tenant_id: {type: string}
+        reconciliation_ref: {type: string}
+    TenantContainment:
+      type: object
+      additionalProperties: true
+      properties:
+        tenant_switch_id: {type: string}
+        tenant_id: {type: string}
+        status: {type: string, enum: [PROPOSED, ENGAGED, RESTORED, CANCELLED]}
+        incident_ref: {type: string}
+        purpose: {type: string}
+        requested_by: {type: string}
+        approved_by: {type: [string, 'null']}
+        reviewed_by: {type: [string, 'null']}
+        restore_approved_by: {type: [string, 'null']}
+        restored_by: {type: [string, 'null']}
         expires_at: {type: string, format: date-time}
         overdue_review: {type: boolean}
         row_version: {type: integer}

@@ -231,7 +231,7 @@ func (p *PermitHandler) ResolveConflict(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	// Certification-type command: stopped by a PERMIT_CONFLICT_RESOLUTION containment switch. Runs after authorization, before the store call.
+	// Certification-type command: stopped by a PERMIT_CONFLICT_RESOLUTION containment switch or a tenant-wide switch. Runs after authorization, before the store call.
 	if p.contained(w, r, pm.LegalEntityID, containment.ClassPermitConflictResolution) {
 		return
 	}
@@ -260,7 +260,7 @@ func (p *PermitHandler) VerifyEvidence(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Certification-type command: stopped by a PERMIT_EVIDENCE_VERIFICATION containment switch. Runs after authorization, before the store call.
+	// Certification-type command: stopped by a PERMIT_EVIDENCE_VERIFICATION containment switch or a tenant-wide switch. Runs after authorization, before the store call.
 	if p.contained(w, r, pm.LegalEntityID, containment.ClassPermitEvidenceVerification) {
 		return
 	}

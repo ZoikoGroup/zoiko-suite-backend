@@ -59,6 +59,14 @@ var canonicalType = map[string]string{
 	"containment.switch.reviewed":  "com.zoikosuite.legal.filing-containment.reviewed",
 	"containment.switch.restored":  "com.zoikosuite.legal.filing-containment.restored",
 
+	// L21 tenant-wide emergency containment (separately governed from the per-entity switches above).
+	"tenant_containment.requested":        "com.zoikosuite.legal.filing-tenant-containment.requested",
+	"tenant_containment.engaged":          "com.zoikosuite.legal.filing-tenant-containment.engaged",
+	"tenant_containment.cancelled":        "com.zoikosuite.legal.filing-tenant-containment.cancelled",
+	"tenant_containment.reviewed":         "com.zoikosuite.legal.filing-tenant-containment.reviewed",
+	"tenant_containment.restore_approved": "com.zoikosuite.legal.filing-tenant-containment.restore-approved",
+	"tenant_containment.restored":         "com.zoikosuite.legal.filing-tenant-containment.restored",
+
 	// Round 2 Q16 governed redrive of quarantined outbox events.
 	"outbox.redrive_requested": "com.zoikosuite.legal.filing-outbox-redrive.requested",
 	"outbox.redrive_executed":  "com.zoikosuite.legal.filing-outbox-redrive.executed",
@@ -81,6 +89,7 @@ var aggregateIDPaths = map[string][]string{
 	"license": {"permit_id"},
 	"filing-outbox-redrive": {"redrive_id"},
 	"filing-containment":    {"switch_id"},
+	"filing-tenant-containment": {"tenant_switch_id"},
 }
 
 var residencyRegion string

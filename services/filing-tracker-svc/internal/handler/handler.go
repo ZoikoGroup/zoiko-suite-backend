@@ -65,6 +65,7 @@ type Handler struct {
 	today       func() string
 	// contain and containGuard are Round 2 Q13 emergency containment; a nil guard refuses contained commands (default deny).
 	contain      *containment.API
+	tenantContain *containment.TenantAPI
 	containGuard containment.Guard
 	// jurisdictions answers jurisdiction code checks; nil leaves codes NOT_CHECKED.
 	jurisdictions jurisdictions.Checker
@@ -151,6 +152,7 @@ func (h *Handler) checkAllowed(w http.ResponseWriter, r *http.Request, principal
 
 func RegisterRoutes(r chi.Router, h *Handler) {
 	containment.Routes(r, h.contain)
+	containment.TenantRoutes(r, h.tenantContain)
 	r.Route("/v1/filing-tracker/requirements", func(r chi.Router) {
 		r.Post("/", h.Create)
 		r.Get("/", h.List)
