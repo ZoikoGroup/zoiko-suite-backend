@@ -39,42 +39,60 @@ const (
 	actionOutboxRedriveRead    = "OUTBOX_REDRIVE_READ"
 )
 
-// RedriveConfig is the redrive policy. Defaults: direct limit 25, approval window 24h, at most 500 rows per redrive.
+// RedriveConfig is the redrive policy. Defaults and ceilings (ZS-LEG-DEC-083 G4): direct limit 25, approval window 24h,
+// at most 500 rows per redrive; configuration may only tighten them. RateLimit requests per actor per RateWindow.
 type RedriveConfig struct {
 	DirectLimit int
 	ApprovalTTL time.Duration
 	MaxRows     int
+	RateLimit   int
+	RateWindow  time.Duration
 }
 
 // DefaultRedriveConfig is the policy used when nothing is configured.
 func DefaultRedriveConfig() RedriveConfig {
-	return RedriveConfig{DirectLimit: 25, ApprovalTTL: 24 * time.Hour, MaxRows: 500}
+	return RedriveConfig{DirectLimit: 25, ApprovalTTL: 24 * time.Hour, MaxRows: 500, RateLimit: 10, RateWindow: time.Hour}
 }
 
-// RedriveConfigFromEnv reads OUTBOX_REDRIVE_DIRECT_LIMIT (1..100), OUTBOX_REDRIVE_APPROVAL_TTL (a Go duration, 5m..168h)
-// and OUTBOX_REDRIVE_MAX_ROWS (direct limit..5000). A value that is set but invalid is an error, never a fallback.
+// RedriveConfigFromEnv reads OUTBOX_REDRIVE_DIRECT_LIMIT (1..25), OUTBOX_REDRIVE_APPROVAL_TTL (a Go duration, 5m..24h),
+// OUTBOX_REDRIVE_MAX_ROWS (direct limit..500), OUTBOX_REDRIVE_RATE_LIMIT (1..1000 requests per actor) and
+// OUTBOX_REDRIVE_RATE_WINDOW (1m..24h). A value that is set but invalid is an error, never a fallback.
 func RedriveConfigFromEnv() (RedriveConfig, error) {
 	c := DefaultRedriveConfig()
 	if v := strings.TrimSpace(os.Getenv("OUTBOX_REDRIVE_DIRECT_LIMIT")); v != "" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 100 {
-			return c, fmt.Errorf("OUTBOX_REDRIVE_DIRECT_LIMIT must be an integer from 1 to 100, got %q", v)
+		if err != nil || n < 1 || n > store.MaxDirectLimit {
+			return c, fmt.Errorf("OUTBOX_REDRIVE_DIRECT_LIMIT must be an integer from 1 to 25, got %q", v)
 		}
 		c.DirectLimit = n
 	}
 	if v := strings.TrimSpace(os.Getenv("OUTBOX_REDRIVE_APPROVAL_TTL")); v != "" {
 		d, err := time.ParseDuration(v)
-		if err != nil || d < 5*time.Minute || d > 168*time.Hour {
-			return c, fmt.Errorf("OUTBOX_REDRIVE_APPROVAL_TTL must be a duration from 5m to 168h, got %q", v)
+		if err != nil || d < 5*time.Minute || d > store.MaxApprovalTTL {
+			return c, fmt.Errorf("OUTBOX_REDRIVE_APPROVAL_TTL must be a duration from 5m to 24h, got %q", v)
 		}
 		c.ApprovalTTL = d
 	}
 	if v := strings.TrimSpace(os.Getenv("OUTBOX_REDRIVE_MAX_ROWS")); v != "" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 5000 {
-			return c, fmt.Errorf("OUTBOX_REDRIVE_MAX_ROWS must be an integer from 1 to 5000, got %q", v)
+		if err != nil || n < 1 || n > store.MaxBulkRows {
+			return c, fmt.Errorf("OUTBOX_REDRIVE_MAX_ROWS must be an integer from 1 to 500, got %q", v)
 		}
 		c.MaxRows = n
+	}
+	if v := strings.TrimSpace(os.Getenv("OUTBOX_REDRIVE_RATE_LIMIT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 1000 {
+			return c, fmt.Errorf("OUTBOX_REDRIVE_RATE_LIMIT must be an integer from 1 to 1000, got %q", v)
+		}
+		c.RateLimit = n
+	}
+	if v := strings.TrimSpace(os.Getenv("OUTBOX_REDRIVE_RATE_WINDOW")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < time.Minute || d > 24*time.Hour {
+			return c, fmt.Errorf("OUTBOX_REDRIVE_RATE_WINDOW must be a duration from 1m to 24h, got %q", v)
+		}
+		c.RateWindow = d
 	}
 	if c.MaxRows < c.DirectLimit {
 		return c, fmt.Errorf("OUTBOX_REDRIVE_MAX_ROWS (%d) cannot be below OUTBOX_REDRIVE_DIRECT_LIMIT (%d)", c.MaxRows, c.DirectLimit)
@@ -112,7 +130,8 @@ func RegisterOutboxRedriveRoutes(r chi.Router, h *OutboxRedriveHandler) {
 }
 
 func (h *OutboxRedriveHandler) policy() store.RedrivePolicy {
-	return store.RedrivePolicy{DirectLimit: h.cfg.DirectLimit, ApprovalTTL: h.cfg.ApprovalTTL, MaxRows: h.cfg.MaxRows}
+	return store.RedrivePolicy{DirectLimit: h.cfg.DirectLimit, ApprovalTTL: h.cfg.ApprovalTTL, MaxRows: h.cfg.MaxRows,
+		RateLimit: h.cfg.RateLimit, RateWindow: h.cfg.RateWindow}
 }
 
 func redrivePrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -211,10 +230,14 @@ type redriveRequestBody struct {
 	OlderThanSeconds int64    `json:"older_than_seconds"`
 	Reason           string   `json:"reason"`
 	EvidenceRef      string   `json:"evidence_ref"`
+	// DryRun previews the selection (read only, nothing recorded, reason not required).
+	DryRun bool `json:"dry_run"`
 }
 
-// RequestRedrive requests a scoped redrive: OUTBOX_REDRIVE_REQUEST on the named legal entity.
+// RequestRedrive requests a scoped redrive: OUTBOX_REDRIVE_REQUEST on the named legal entity. With "dry_run": true it
+// is a read-only preview of the rows that would be frozen and the mode that would apply (200, a RedrivePreview).
 //
+//	429 -> this actor has reached the redrive request rate limit
 //	200 -> at most the direct limit: executed now by this one actor
 //	202 -> more than the direct limit: recorded, waiting (until expires_at) for a different actor's approval
 //	400 -> legal_entity_id or reason missing, or a malformed scope
@@ -227,12 +250,24 @@ func (h *OutboxRedriveHandler) RequestRedrive(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if strings.TrimSpace(b.LegalEntityID) == "" || strings.TrimSpace(b.Reason) == "" {
+	if strings.TrimSpace(b.LegalEntityID) == "" || (!b.DryRun && strings.TrimSpace(b.Reason) == "") {
 		writeError(w, http.StatusBadRequest, "legal_entity_id and reason are required")
 		return
 	}
 	principal, ok := redrivePrincipal(w, r)
 	if !ok || !h.allowed(w, r, principal, b.LegalEntityID, actionOutboxRedriveRequest) {
+		return
+	}
+	if b.DryRun {
+		pv, err := h.store.PreviewRedrive(r.Context(), store.RedriveRequest{
+			Scope:  store.RedriveScope{LegalEntityID: b.LegalEntityID, EventType: b.EventType, EventIDs: b.EventIDs, OlderThanSeconds: b.OlderThanSeconds},
+			Reason: b.Reason, EvidenceRef: b.EvidenceRef, Actor: principal, CorrelationID: r.Header.Get("X-Correlation-ID"),
+		}, h.policy())
+		if err != nil {
+			h.fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, pv)
 		return
 	}
 	rd, err := h.store.RequestRedrive(r.Context(), store.RedriveRequest{
@@ -342,6 +377,8 @@ func (h *OutboxRedriveHandler) fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrRedriveSameActor):
 		writeError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, store.ErrRedriveRateLimited):
+		writeError(w, http.StatusTooManyRequests, err.Error())
 	case errors.Is(err, store.ErrRedriveExpired):
 		writeError(w, http.StatusGone, err.Error())
 	case errors.Is(err, store.ErrOutboxEventNoEntity), errors.Is(err, store.ErrRedriveTooLarge):
