@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 
+	"zoiko.io/filing-tracker-svc/internal/containment"
 	"zoiko.io/filing-tracker-svc/internal/domain"
 	"zoiko.io/filing-tracker-svc/internal/store"
 )
@@ -302,6 +303,10 @@ func (p *PermitHandler) Renew(w http.ResponseWriter, r *http.Request) {
 	}
 	pm, who, ok := p.guard(w, r, ActionPermitUpdate)
 	if !ok {
+		return
+	}
+	// Renewal authorization (H6): stopped by a PERMIT_RENEWAL_AUTHORIZATION switch or a tenant-wide switch. After authorization, before the store call.
+	if p.contained(w, r, pm.LegalEntityID, containment.ClassPermitRenewalAuthorization) {
 		return
 	}
 	got, err := p.permits.RenewPermit(r.Context(), pm.PermitID, req, p.todayStr(), eventMeta(r, who))

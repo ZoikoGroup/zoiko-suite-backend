@@ -129,6 +129,22 @@ func (p *PermitHandler) ApproveChange(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// H6: approval that certifies a recorded authority act or changes legally relied-on state is stopped by containment; the
+	// entity's own protective (ENTITY_INITIATED) suspension is never stopped. The request's kind is read from the register,
+	// after authorization and before the approval, so a contained approval changes nothing.
+	pending, err := p.lifecycle.ListPermitChangeRequests(r.Context(), pm.PermitID)
+	if err != nil {
+		p.writePermitErr(w, "failed to approve the change request", err)
+		return
+	}
+	for _, c := range pending {
+		if c.RequestID == chi.URLParam(r, "request_id") && domain.ChangeApprovalGated(c.Kind, c.AuthorityAction) {
+			if p.contained(w, r, pm.LegalEntityID, containment.ClassPermitChangeApproval) {
+				return
+			}
+			break
+		}
+	}
 	cr, got, err := p.lifecycle.ApprovePermitChange(r.Context(), pm.PermitID, chi.URLParam(r, "request_id"), req, p.todayStr(), eventMeta(r, who))
 	if err != nil {
 		p.writePermitErr(w, "failed to approve the change request", err)

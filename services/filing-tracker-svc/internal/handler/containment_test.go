@@ -177,7 +177,6 @@ func TestContainment_AuthorityActsAndEntitySuspensionAreNeverGated(t *testing.T)
 			{"record authority fact", "/v1/permits/prm-1/authority-facts", `{"field":"PERMIT_NO","value":"X1","source":"register","evidence_ref":"e"}`},
 			{"ENTITY_INITIATED suspension", "/v1/permits/prm-1/change-requests", `{"kind":"SUSPEND","reason":"r","authority_action":"ENTITY_INITIATED"}`},
 			{"AUTHORITY_ORDERED suspension", "/v1/permits/prm-1/change-requests", `{"kind":"SUSPEND","reason":"r","authority_action":"AUTHORITY_ORDERED","evidence_ref":"e"}`},
-			{"approve a change request", "/v1/permits/prm-1/change-requests/pcr-1/approve", `{}`},
 			{"surrender", "/v1/permits/prm-1/surrender", `{"reason":"r"}`},
 			{"record expiry", "/v1/permits/prm-1/expiry", `{}`},
 		}
@@ -224,7 +223,7 @@ func TestContainment_FilingRequirementCommandsAndReadsAreNeverGated(t *testing.T
 
 // containedCalls lists, per source file, the containment classes each non-test file of this package gates on. If someone
 // gates another command the list changes and this test fails: widening the gate set is a scope decision (Q6), not a refactor.
-func TestContainment_OnlyTheTwoCertificationCommandsConsultTheGuard(t *testing.T) {
+func TestContainment_OnlyTheMatrixCommandsConsultTheGuard(t *testing.T) {
 	files, _ := filepath.Glob("*.go")
 	re := regexp.MustCompile(`\.contained\([^)]*containment\.(Class\w+)\)`)
 	var found []string
@@ -238,7 +237,7 @@ func TestContainment_OnlyTheTwoCertificationCommandsConsultTheGuard(t *testing.T
 		}
 	}
 	sort.Strings(found)
-	want := []string{"permit_lifecycle.go:ClassPermitConflictResolution", "permit_lifecycle.go:ClassPermitEvidenceVerification"}
+	want := []string{"permit_lifecycle.go:ClassPermitChangeApproval", "permit_lifecycle.go:ClassPermitConflictResolution", "permit_lifecycle.go:ClassPermitEvidenceVerification", "permits.go:ClassPermitRenewalAuthorization"}
 	if strings.Join(found, ",") != strings.Join(want, ",") {
 		t.Fatalf("gated call sites %v, want %v", found, want)
 	}

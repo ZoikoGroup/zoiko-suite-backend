@@ -391,7 +391,7 @@ paths:
       tags: [permit-lifecycle]
       operationId: renewPermit
       summary: Record that the authority renewed the permit (the expiry moves later)
-      description: Needs a granted permit with an expiry date; the new expiry must be later. The replaced date is kept in the history. Accepts expected_version / X-Expected-Version.
+      description: Needs a granted permit with an expiry date; the new expiry must be later. The replaced date is kept in the history. Renewal authorization is the containment class PERMIT_RENEWAL_AUTHORIZATION, refused 423 containment_active under an engaged per-entity or tenant-wide switch, 503 containment_unavailable when the switch table cannot be read (recording the renewal application is never gated). Accepts expected_version / X-Expected-Version.
       x-required-action: PERMIT_UPDATE
       parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody:
@@ -405,6 +405,7 @@ paths:
         '401': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
+        '423': {description: 'Contained by an emergency switch (code containment_active; scope TENANT_WIDE when a tenant-wide switch refused it); 503 containment_unavailable when the switch configuration cannot be read', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '409': {$ref: '#/components/responses/PermitConflict'}
         '422': {description: 'The renewal does not move the expiry later, or the permit is not granted with an expiry date (code invalid_renewal)', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '503': {$ref: '#/components/responses/Error'}
@@ -761,7 +762,7 @@ paths:
       tags: [permits]
       operationId: approvePermitChange
       summary: 'Approve a change request (maker-checker): the approver must differ from the requester'
-      description: Applies the change in the same transaction. 403 independent_actor_required if the approver is the requester; 409 version_conflict if the permit moved since the request; 409 authority_conflict for reinstatement or variation while an AUTHORITY_CONFLICT is open. Approval records the change against the request evidence; it never stands in for an authority act. Emits the transition event (permit.suspended, permit.revoked, permit.reinstated, permit.varied or permit.corrected).
+      description: Applies the change in the same transaction. 403 independent_actor_required if the approver is the requester; 409 version_conflict if the permit moved since the request; 409 authority_conflict for reinstatement or variation while an AUTHORITY_CONFLICT is open. Approval records the change against the request evidence; it never stands in for an authority act. Containment (ZS-LEG-DEC-083 H6) - approving a REVOKE, REINSTATE, VARIATION or CORRECTION, or any AUTHORITY_ORDERED suspension, is the command class PERMIT_CHANGE_APPROVAL and is refused 423 containment_active under an engaged per-entity or tenant-wide switch (503 containment_unavailable when the switch table cannot be read); approving an ENTITY_INITIATED suspension (the entity's own protective suspension) is never refused. Emits the transition event (permit.suspended, permit.revoked, permit.reinstated, permit.varied or permit.corrected).
       x-required-action: PERMIT_CHANGE_APPROVE
       parameters: [{$ref: '#/components/parameters/TenantID'}, {$ref: '#/components/parameters/PrincipalID'}, {$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -778,6 +779,7 @@ paths:
         '409': {description: 'Not pending, wrong status, authority_conflict or version_conflict', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '501': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
+        '423': {description: 'Contained by an emergency switch (code containment_active; scope TENANT_WIDE when a tenant-wide switch refused it); 503 containment_unavailable when the switch configuration cannot be read', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
 
   /v1/permits/{id}/change-requests/{request_id}/decline:
     parameters: [{$ref: '#/components/parameters/PermitID'}, {name: request_id, in: path, required: true, schema: {type: string}}]
@@ -1365,7 +1367,7 @@ paths:
       operationId: proposeContainmentSwitch
       summary: Propose an emergency containment switch for one legal entity and command class
       description: >-
-        Round 2 Q13. A switch only blocks the command class (PERMIT_EVIDENCE_VERIFICATION, PERMIT_CONFLICT_RESOLUTION) while
+        Round 2 Q13. A switch only blocks the command class (PERMIT_EVIDENCE_VERIFICATION, PERMIT_CONFLICT_RESOLUTION, PERMIT_CHANGE_APPROVAL, PERMIT_RENEWAL_AUTHORIZATION) while
         ENGAGED; it never relaxes a gate. Only certification-type commands are classes: an ENTITY_INITIATED suspension and the
         recording of an AUTHORITY_ORDERED act are never gated (L13). This records the request and blocks nothing until a
         different actor approves it. expires_at is a review deadline at most 30 days ahead. One open (proposed or engaged)
@@ -1506,7 +1508,7 @@ paths:
       summary: Propose tenant-wide emergency containment (blocks every contained command class of this service, i.e. the certification-type commands, for every legal entity of the tenant)
       description: >-
         Directive ZS-LEG-DEC-055 L21. Block-only and separately governed from per-entity switches. It never stops an ENTITY_INITIATED
-        suspension or the recording of an AUTHORITY_ORDERED act (L13): only PERMIT_EVIDENCE_VERIFICATION and PERMIT_CONFLICT_RESOLUTION are
+        suspension or the recording of an AUTHORITY_ORDERED act (L13): only PERMIT_EVIDENCE_VERIFICATION, PERMIT_CONFLICT_RESOLUTION, PERMIT_CHANGE_APPROVAL and PERMIT_RENEWAL_AUTHORIZATION are
         refused. Records the request and
         blocks nothing until a different person approves it. incident_ref and confirm_tenant_id (must equal the request's
         tenant) are mandatory; expires_at is a review deadline (default 72 hours, at most 30 days) and never a release.
@@ -2328,7 +2330,7 @@ components:
       required: [legal_entity_id, command_class, purpose, expires_at]
       properties:
         legal_entity_id: {type: string}
-        command_class: {type: string, enum: [PERMIT_EVIDENCE_VERIFICATION, PERMIT_CONFLICT_RESOLUTION]}
+        command_class: {type: string, enum: [PERMIT_EVIDENCE_VERIFICATION, PERMIT_CONFLICT_RESOLUTION, PERMIT_CHANGE_APPROVAL, PERMIT_RENEWAL_AUTHORIZATION]}
         purpose: {type: string, minLength: 10}
         expires_at: {type: string, format: date-time, description: Review deadline, at most 30 days ahead. An engaged switch keeps blocking past it until restored}
     ContainmentVersionRequest:

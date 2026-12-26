@@ -17,9 +17,18 @@ const (
 	// (POST /v1/permits/{id}/conflicts/{conflict_id}/resolve): it lifts the certification block on the permit. Recording
 	// the authority facts that raise the conflict (authority-facts) is not gated.
 	ClassPermitConflictResolution CommandClass = "PERMIT_CONFLICT_RESOLUTION"
+	// ClassPermitChangeApproval is the checker's approval that executes a permit change request
+	// (POST /v1/permits/{id}/change-requests/{request_id}/approve) when the approval certifies a recorded authority act or
+	// creates or changes legally relied-on permit state: every REVOKE, REINSTATE, VARIATION and CORRECTION, and any
+	// AUTHORITY_ORDERED suspension. NOT gated: raising a request, declining one, and approving an ENTITY_INITIATED SUSPEND
+	// (the entity's own protective suspension). Directive ZS-LEG-DEC-083 H6.
+	ClassPermitChangeApproval CommandClass = "PERMIT_CHANGE_APPROVAL"
+	// ClassPermitRenewalAuthorization is the renewal of a permit (POST /v1/permits/{id}/renew), which extends the legally
+	// relied-on validity. Recording the renewal application (renewal-application) is not gated.
+	ClassPermitRenewalAuthorization CommandClass = "PERMIT_RENEWAL_AUTHORIZATION"
 )
 
-var classes = []CommandClass{ClassPermitEvidenceVerification, ClassPermitConflictResolution}
+var classes = []CommandClass{ClassPermitEvidenceVerification, ClassPermitConflictResolution, ClassPermitChangeApproval, ClassPermitRenewalAuthorization}
 
 func ValidClass(c CommandClass) bool {
 	for _, k := range classes {

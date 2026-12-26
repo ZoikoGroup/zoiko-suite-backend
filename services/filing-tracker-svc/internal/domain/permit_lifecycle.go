@@ -107,6 +107,16 @@ var ChangeKindStatuses = map[string][]PermitStatus{
 	ChangeCorrection: {PermitActive, PermitSuspended},
 }
 
+// ChangeApprovalGated reports whether approving a change request of this kind is a containment-gated command (H6): every
+// approval except an ENTITY_INITIATED suspension (the entity's own protective suspension) and an ENTITY_INITIATED revocation,
+// which the directive leaves undefined and which therefore stays ungated until it is decided.
+func ChangeApprovalGated(kind, authorityAction string) bool {
+	if authorityAction == "ENTITY_INITIATED" && (kind == ChangeSuspend || kind == ChangeRevoke) {
+		return false
+	}
+	return true
+}
+
 // ChangePayload carries the content of a variation or a correction.
 type ChangePayload struct {
 	// Variation

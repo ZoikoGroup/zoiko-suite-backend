@@ -18,6 +18,7 @@ type fakeLifecycleStore struct {
 	verified    string
 	linkErr     error
 	seenVersion int64
+	pending     []domain.PermitChangeRequest
 }
 
 func (f *fakeLifecycleStore) RequestPermitChange(ctx context.Context, _ string, r domain.ChangeRequestInput, _ string, _ store.EventMeta) (*domain.PermitChangeRequest, error) {
@@ -183,4 +184,8 @@ func TestPermitLifecycle_NotAvailableWithoutTheStore(t *testing.T) {
 func (f *fakeLifecycleStore) SurrenderPermit(_ context.Context, _ string, _ domain.StatusChangeRequest, _ string, _ store.EventMeta) (*domain.Permit, error) {
 	f.called = append(f.called, "surrender")
 	return f.permit, nil
+}
+
+func (f *fakeLifecycleStore) ListPermitChangeRequests(context.Context, string) ([]domain.PermitChangeRequest, error) {
+	return f.pending, nil
 }
