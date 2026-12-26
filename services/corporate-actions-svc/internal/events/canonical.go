@@ -62,6 +62,7 @@ var canonicalType = map[string]string{
 	"containment.switch.cancelled":        "com.zoikosuite.legal.share-filing-containment-switch.cancelled",
 	"containment.switch.reviewed":         "com.zoikosuite.legal.share-filing-containment-switch.reviewed",
 	"containment.switch.restored":         "com.zoikosuite.legal.share-filing-containment-switch.restored",
+	"containment.switch.review_overdue":   "com.zoikosuite.legal.share-filing-containment-switch.review-overdue",
 	// L21 tenant-wide emergency containment (separately governed from the per-entity switches above).
 	"tenant_containment.requested":            "com.zoikosuite.legal.corporate-tenant-containment.requested",
 	"tenant_containment.engaged":              "com.zoikosuite.legal.corporate-tenant-containment.engaged",
@@ -69,6 +70,7 @@ var canonicalType = map[string]string{
 	"tenant_containment.reviewed":             "com.zoikosuite.legal.corporate-tenant-containment.reviewed",
 	"tenant_containment.restore_approved":     "com.zoikosuite.legal.corporate-tenant-containment.restore-approved",
 	"tenant_containment.restored":             "com.zoikosuite.legal.corporate-tenant-containment.restored",
+	"tenant_containment.review_overdue":       "com.zoikosuite.legal.corporate-tenant-containment.review-overdue",
 	"register_evidence.supersession_proposed": "com.zoikosuite.legal.register-evidence.supersession-proposed",
 	"register_evidence.superseded":            "com.zoikosuite.legal.register-evidence.superseded",
 	"register_evidence.restricted":            "com.zoikosuite.legal.register-evidence.restricted",
