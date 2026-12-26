@@ -110,6 +110,9 @@ func rlsPool(t *testing.T, super *pgxpool.Pool, dsn string) *pgxpool.Pool {
 	t.Helper()
 	ctx := context.Background()
 	for _, q := range []string{
+		// A reused database keeps the previous run's grants to this role; DROP ROLE refuses while they exist,
+		// which silently skipped the RLS tests.
+		`DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='cl_app_test') THEN DROP OWNED BY cl_app_test; END IF; END $$`,
 		`DROP ROLE IF EXISTS cl_app_test`,
 		`CREATE ROLE cl_app_test LOGIN PASSWORD 'pw' NOSUPERUSER NOBYPASSRLS`,
 		`GRANT ALL ON ALL TABLES IN SCHEMA public TO cl_app_test`,
