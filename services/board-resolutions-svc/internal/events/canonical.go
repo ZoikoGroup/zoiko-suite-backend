@@ -58,6 +58,7 @@ var canonicalType = map[string]string{
 	"containment.switch.cancelled":             "com.zoikosuite.legal.resolution-containment-switch.cancelled",
 	"containment.switch.reviewed":              "com.zoikosuite.legal.resolution-containment-switch.reviewed",
 	"containment.switch.restored":              "com.zoikosuite.legal.resolution-containment-switch.restored",
+	"containment.switch.review_overdue":        "com.zoikosuite.legal.resolution-containment-switch.review-overdue",
 
 	// L21 tenant-wide emergency containment (separately governed from the per-entity switches above).
 	"tenant_containment.requested":        "com.zoikosuite.legal.resolution-tenant-containment.requested",
@@ -66,6 +67,7 @@ var canonicalType = map[string]string{
 	"tenant_containment.reviewed":         "com.zoikosuite.legal.resolution-tenant-containment.reviewed",
 	"tenant_containment.restore_approved": "com.zoikosuite.legal.resolution-tenant-containment.restore-approved",
 	"tenant_containment.restored":         "com.zoikosuite.legal.resolution-tenant-containment.restored",
+	"tenant_containment.review_overdue":   "com.zoikosuite.legal.resolution-tenant-containment.review-overdue",
 
 	// Round 2 S7 governed redrive of quarantined outbox events.
 	"outbox.redrive_requested": "com.zoikosuite.legal.board-outbox-redrive.requested",

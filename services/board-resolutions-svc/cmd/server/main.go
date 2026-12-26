@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -95,6 +96,17 @@ func main() {
 		go outbox.NewRelay(pool, publisher, 1500*time.Millisecond, 50, logger).Start(relayCtx)
 	} else {
 		logger.Warn("KAFKA_BROKERS is empty: the outbox relay is NOT running; events accumulate in outbox_events until a broker is configured")
+	}
+
+	// F6 (directive 083): alert, never release, when an ENGAGED containment switch passes its review deadline. Events go to
+	// the outbox, so the sweep runs even with no broker (they wait in the table). CONTAINMENT_OVERDUE_SWEEP_INTERVAL: Go
+	// duration, default 5m, "0" disables.
+	sweepEvery, err := overdueSweepInterval(os.Getenv("CONTAINMENT_OVERDUE_SWEEP_INTERVAL"))
+	if err != nil {
+		logger.Fatal("invalid CONTAINMENT_OVERDUE_SWEEP_INTERVAL", zap.Error(err))
+	}
+	if sweepEvery > 0 {
+		go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool), sweepEvery, logger)
 	}
 
 	var authzClient *authz.Client
@@ -206,4 +218,48 @@ func correlationIDMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Correlation-ID", r.Header.Get("X-Correlation-ID"))
 		next.ServeHTTP(w, r)
 	})
+}
+
+// overdueSweepInterval parses CONTAINMENT_OVERDUE_SWEEP_INTERVAL: empty is the 5 minute default, "0" disables the sweep,
+// anything else must be a positive Go duration.
+func overdueSweepInterval(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 5 * time.Minute, nil
+	}
+	if raw == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("want a positive duration such as 5m, or 0 to disable; got %q", raw)
+	}
+	return d, nil
+}
+
+// runContainmentOverdueSweep emits a review-overdue event for every ENGAGED containment switch (per-entity and tenant-wide)
+// past its review deadline, once at start and then every interval. It only alerts: an overdue switch keeps blocking until an
+// evidenced restore (D13). A failed pass is logged and retried on the next tick.
+func runContainmentOverdueSweep(ctx context.Context, st *containment.Store, every time.Duration, logger *zap.Logger) {
+	pass := func() {
+		n, err := st.SweepOverdueReviews(ctx, time.Now(), 500)
+		if err != nil {
+			logger.Error("containment review-overdue sweep failed", zap.Error(err))
+			return
+		}
+		if n > 0 {
+			logger.Warn("containment switches past their review deadline (still blocking)", zap.Int("count", n))
+		}
+	}
+	pass()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pass()
+		}
+	}
 }
