@@ -161,6 +161,18 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "leg_value_dates_differ", err.Error())
 	case errors.Is(err, domain.ErrCrossCurrencyTransfer):
 		writeError(w, http.StatusUnprocessableEntity, "cross_currency_not_supported", err.Error())
+	// TR-05b2 (B50): a transfer's journal or pair sent as treasury's workload. Nothing is forwarded instead; the
+	// transfer stays where it is (its journal held, a close blocker) until someone acts and Execute runs again.
+	case errors.Is(err, domain.ErrWorkloadIdentityRefused):
+		writeError(w, http.StatusConflict, "workload_identity_refused", err.Error())
+	case errors.Is(err, domain.ErrWorkloadIdentityUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "workload_identity_unavailable", err.Error())
+	case errors.Is(err, domain.ErrTransferLedgerRefused):
+		writeError(w, http.StatusUnprocessableEntity, "ledger_refused", err.Error())
+	case errors.Is(err, domain.ErrTransferIntercompanyRefused):
+		writeError(w, http.StatusUnprocessableEntity, "intercompany_refused", err.Error())
+	case errors.Is(err, domain.ErrTransferLineageInvalid):
+		writeError(w, http.StatusUnprocessableEntity, "transfer_lineage_invalid", err.Error())
 	default:
 		h.log.Error("treasury transfer operation failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "transfer_operation_failed", err.Error())

@@ -178,6 +178,9 @@ type postAccountingEventRequest struct {
 	TransactionCurrency string             `json:"transaction_currency"`
 	DocumentDate        string             `json:"document_date"`
 	PostingDate         string             `json:"posting_date"`
+
+	// Lineage is sent only by treasury's workload (TR-05b2): general-ledger-svc refuses it from a person.
+	Lineage *domain.PostingLineage `json:"lineage,omitempty"`
 }
 
 type postingExecutionResponse struct {
@@ -192,7 +195,19 @@ type postingExecutionResponse struct {
 // rather than posting twice. period is REF-05's (TR-16b); the document and
 // posting date are its date. general-ledger-svc's refusal of that period is
 // ErrAccountingPeriodNotOpen, not "unavailable": retrying will not help.
-func (c *TransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string) (string, error) {
+//
+// TR-05b2 (B50): for a tenant on treasury's workload it goes to general-ledger-svc's workload port with lineage (which
+// is then required) and no person's principal; a refusal there is ErrTransferLedgerRefused, and an envelope that
+// cannot be had is the workload identity's error, never a forwarded request. A forwarded request is unchanged (no
+// lineage).
+func (c *TransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string, lineage *domain.PostingLineage) (string, error) {
+	workload := c.TransferPostingIdentity(tenantID) == domain.CorrectionIdentityWorkload
+	switch {
+	case !workload:
+		lineage = nil
+	case lineage == nil:
+		return "", fmt.Errorf("%w: treasury's workload posts a transfer's journal only with its lineage", domain.ErrTransferLineageInvalid)
+	}
 	body, err := json.Marshal(postAccountingEventRequest{
 		LegalEntityID: legalEntityID, FiscalPeriod: period.Key,
 		Description:   "Treasury transfer " + transferID,
@@ -201,15 +216,18 @@ func (c *TransferClients) PostTreasuryTransferJournal(ctx context.Context, tenan
 			{MappingKey: "TREASURY_TRANSFER_SOURCE", CreditAmount: amount},
 			{MappingKey: "TREASURY_TRANSFER_TARGET", DebitAmount: amount},
 		},
-		TransactionCurrency: currency, DocumentDate: period.Date, PostingDate: period.Date,
+		TransactionCurrency: currency, DocumentDate: period.Date, PostingDate: period.Date, Lineage: lineage,
 	})
 	if err != nil {
 		return "", err
 	}
 	var resp postingExecutionResponse
-	if err := c.doJSON(ctx, http.MethodPost, c.ledgerURL+"/v1/postings/events", tenantID, principalID, correlationID, body, &resp); err != nil {
+	if err := c.serviceCall(ctx, "transfer journal", AudienceLedger, http.MethodPost, "/v1/postings/events", tenantID, principalID, correlationID, body, &resp); err != nil {
 		if refused := glPeriodRefusal(err); refused != nil {
 			return "", refused
+		}
+		if err := c.transferRefusal(workload, domain.ErrTransferLedgerRefused, "posting the transfer's journal", err); err != nil {
+			return "", err
 		}
 		c.log.Error("general-ledger-svc PostAccountingEvent failed", zap.Error(err))
 		return "", domain.ErrGLServiceUnavailable
@@ -236,7 +254,8 @@ type intercompanyEntry struct {
 // PairTreasuryTransferIntercompany calls intercompany-accounting-svc with
 // the journal_id PostTreasuryTransferJournal just produced —
 // intercompany-accounting-svc dedupes on source_journal_id, so a resumed
-// call is safe to repeat.
+// call is safe to repeat. TR-05b2 (B50): for a tenant on treasury's workload it goes to intercompany-accounting-svc's
+// workload port (which checks the journal and both entities itself); a refusal there is ErrTransferIntercompanyRefused.
 func (c *TransferClients) PairTreasuryTransferIntercompany(ctx context.Context, tenantID, principalID, correlationID, sourceLegalEntityID, targetLegalEntityID, sourceJournalID string, amount domain.Decimal, currencyCode string) (string, error) {
 	body, err := json.Marshal(createIntercompanyEntryRequest{
 		SourceLegalEntityID: sourceLegalEntityID, TargetLegalEntityID: targetLegalEntityID,
@@ -246,7 +265,11 @@ func (c *TransferClients) PairTreasuryTransferIntercompany(ctx context.Context, 
 		return "", err
 	}
 	var entry intercompanyEntry
-	if err := c.doJSON(ctx, http.MethodPost, c.intercompanyURL+"/v1/intercompany/entries", tenantID, principalID, correlationID, body, &entry); err != nil {
+	if err := c.serviceCall(ctx, "transfer intercompany pair", AudienceIntercompany, http.MethodPost, "/v1/intercompany/entries", tenantID, principalID, correlationID, body, &entry); err != nil {
+		workload := c.TransferPostingIdentity(tenantID) == domain.CorrectionIdentityWorkload
+		if err := c.transferRefusal(workload, domain.ErrTransferIntercompanyRefused, "pairing the transfer's journal", err); err != nil {
+			return "", err
+		}
 		c.log.Error("intercompany-accounting-svc CreateEntry failed", zap.Error(err))
 		return "", domain.ErrIntercompanyServiceUnavailable
 	}
@@ -254,6 +277,22 @@ func (c *TransferClients) PairTreasuryTransferIntercompany(ctx context.Context, 
 		return "", domain.ErrIntercompanyServiceUnavailable
 	}
 	return entry.IntercompanyEntryID, nil
+}
+
+// transferRefusal is err as a transfer call's definitive answer, nil when it is an outage: the workload identity's own
+// error as it is, and for the workload a receiving service's refusal (a 4xx other than a timeout or rate limit) as
+// refused, naming its status and code. A forwarded call keeps its interim reading (TR-16b): only a period refusal is
+// told apart.
+func (c *TransferClients) transferRefusal(workload bool, refused error, step string, err error) error {
+	if identityErr(err) {
+		return err
+	}
+	if se, ok := refusedByAdapter(err); ok && workload {
+		c.log.Error("a transfer call sent as treasury's workload was refused", zap.String("step", step),
+			zap.Int("status", se.status), zap.String("code", se.code))
+		return fmt.Errorf("%w: %s: %d %s %s", refused, step, se.status, se.code, se.message)
+	}
+	return nil
 }
 
 // doJSON is the shared request/response plumbing for all three BNK-09

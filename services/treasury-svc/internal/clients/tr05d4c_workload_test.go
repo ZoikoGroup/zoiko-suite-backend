@@ -115,6 +115,7 @@ type wlRig struct {
 	plainIC  []wlRequest // forwarded to intercompany-accounting-svc's
 	glCloses bool        // general-ledger-svc's port closes every connection after answering
 	glAnswer func(r wlRequest) (int, string)
+	icAnswer func(r wlRequest) (int, string) // intercompany-accounting-svc's workload port (TR-05b2)
 	idSrv    *httptest.Server
 }
 
@@ -195,7 +196,15 @@ func newWLRig(t *testing.T, forward ...string) *wlRig {
 			return 200, `{"journal_id":"j-corr","status":"COMMITTED"}`
 		}
 	})
-	ic := port(clients.AudienceIntercompany, &rg.ic, func(wlRequest) (int, string) { return 201, `{"correction_id":"ic-corr"}` })
+	ic := port(clients.AudienceIntercompany, &rg.ic, func(q wlRequest) (int, string) {
+		switch {
+		case rg.icAnswer != nil:
+			return rg.icAnswer(q)
+		case q.path == "/v1/intercompany/entries":
+			return 201, `{"intercompany_entry_id":"ic-pair"}`
+		}
+		return 201, `{"correction_id":"ic-corr"}`
+	})
 	plainServer := func(seen *[]wlRequest) *httptest.Server {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			q := record(r)
@@ -206,6 +215,8 @@ func newWLRig(t *testing.T, forward ...string) *wlRig {
 			switch {
 			case strings.HasPrefix(q.path, "/v1/journals/"):
 				_, _ = w.Write([]byte(`{"journal_id":"j-orig","lines":[]}`))
+			case q.path == "/v1/intercompany/entries":
+				_, _ = w.Write([]byte(`{"intercompany_entry_id":"ic-pair"}`))
 			case strings.HasPrefix(q.path, "/v1/intercompany/"):
 				_, _ = w.Write([]byte(`{"correction_id":"ic-corr"}`))
 			default:

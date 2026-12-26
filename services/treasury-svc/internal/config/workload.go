@@ -7,8 +7,9 @@ import (
 	"strings"
 )
 
-// WorkloadConfig is how a return's correction reaches general-ledger-svc and intercompany-accounting-svc (tracker
-// TR-05d4c; CTO directive ZS-FIN-CTO-003 Q12; SPEC_DEVIATIONS B48).
+// WorkloadConfig is how a return's correction (tracker TR-05d4c; SPEC_DEVIATIONS B48) and a settled transfer's journal
+// and intercompany pair (TR-05b2; B50) reach general-ledger-svc and intercompany-accounting-svc (CTO directive
+// ZS-FIN-CTO-003 Q12). One switch per tenant covers both.
 //
 //   - TREASURY_WORKLOAD_IDENTITY: "off" (default: the interim, the person's principal forwarded) or "on" (treasury's
 //     own workload identity). Parsed strictly: a typo of a protection switch must not read as off.

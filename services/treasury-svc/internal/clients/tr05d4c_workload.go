@@ -80,6 +80,13 @@ func (c *TransferClients) ReturnCorrectionIdentity(tenantID string) string {
 	return domain.CorrectionIdentityWorkload
 }
 
+// TransferPostingIdentity is how a settled transfer's journal and intercompany pair in tenantID reach
+// general-ledger-svc and intercompany-accounting-svc (tracker TR-05b2, B50): the same per-tenant switch as a return's
+// correction, so a tenant moves to the workload once, for both.
+func (c *TransferClients) TransferPostingIdentity(tenantID string) string {
+	return c.ReturnCorrectionIdentity(tenantID)
+}
+
 // accountableActor is the accountable_actor_id a correction request names: the person who ran it, when the workload
 // sends it. A forwarded request names nobody, so it is the same request it was before TR-05d4c.
 func (c *TransferClients) accountableActor(tenantID, principalID string) string {
@@ -95,9 +102,15 @@ func (c *TransferClients) accountableActor(tenantID, principalID string) string 
 // issued) drops that envelope and the pooled connections and is tried once more with a new one. Every call of a
 // correction is idempotent downstream, so sending it again is safe.
 func (c *TransferClients) returnCall(ctx context.Context, audience, method, path, tenantID, principalID, correlationID string, body []byte, out interface{}) error {
+	return c.serviceCall(ctx, "return correction", audience, method, path, tenantID, principalID, correlationID, body, out)
+}
+
+// serviceCall is returnCall for any of treasury's calls under the per-tenant switch (a return's correction, and since
+// TR-05b2 a settled transfer's journal and pair); what names it in the forwarding log.
+func (c *TransferClients) serviceCall(ctx context.Context, what, audience, method, path, tenantID, principalID, correlationID string, body []byte, out interface{}) error {
 	if c.ReturnCorrectionIdentity(tenantID) == domain.CorrectionIdentityForwarded {
 		if c.workload != nil {
-			c.log.Warn("return correction forwards the person's principal (TREASURY_WORKLOAD_FORWARD_TENANTS)",
+			c.log.Warn(what+" forwards the person's principal (TREASURY_WORKLOAD_FORWARD_TENANTS)",
 				zap.String("tenant_id", tenantID), zap.String("audience", audience), zap.String("correlation_id", correlationID))
 		}
 		base := c.ledgerURL

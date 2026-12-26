@@ -35,7 +35,7 @@ func (c *periodRecorder) ResolvePostingPeriod(ctx context.Context, tenantID, leg
 	return c.period, c.periodErr
 }
 
-func (c *periodRecorder) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string) (string, error) {
+func (c *periodRecorder) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string, _ *domain.PostingLineage) (string, error) {
 	if c.postErr != nil {
 		return "", c.postErr
 	}

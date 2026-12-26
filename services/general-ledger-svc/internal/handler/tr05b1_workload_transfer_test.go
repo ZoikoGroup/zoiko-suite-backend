@@ -430,3 +430,22 @@ func TestTR05b1_AnotherWorkloadPostsNoTransfer(t *testing.T) {
 		t.Fatalf("another workload: %d %s", res.Code, res.Body.String())
 	}
 }
+
+// Tracker TR-05b2: the exact request treasury-svc's workload sends (pinned in treasury-svc's
+// internal/clients/tr05b2_workload_transfer_test.go) is accepted as the transfer's journal.
+const treasurysTransferRequest = `{"correlation_id":"corr-t","description":"Treasury transfer 6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f","document_date":"2026-12-18","fiscal_period":"FY27-P09","legal_entity_id":"ent-a","lineage":{"authorizations":[{"principal_id":"maker-1","role":"MAKER"},{"principal_id":"executor-1","role":"EXECUTOR"}],"evidence":[{"kind":"PAYMENT_ATTEMPT","ref":"att-1"},{"kind":"DEBIT_LEG","ref":"stmt-line-9"}]},"lines":[{"credit_amount":250.5,"mapping_key":"TREASURY_TRANSFER_SOURCE"},{"debit_amount":250.5,"mapping_key":"TREASURY_TRANSFER_TARGET"}],"posting_date":"2026-12-18","source_event_id":"6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f","transaction_currency":"USD"}`
+
+func TestTR05b2_TreasurysOwnRequestIsAccepted(t *testing.T) {
+	s := newStubStore()
+	transferMappings(s)
+	r := newRouter(s, &stubPublisher{}, &stubAuthZ{})
+	res := asTreasury(r, http.MethodPost, "/v1/postings/events", json.RawMessage(treasurysTransferRequest))
+	if res.Code != http.StatusCreated {
+		t.Fatalf("treasury's request: %d %s", res.Code, res.Body.String())
+	}
+	var exec domain.PostingExecution
+	if err := json.Unmarshal(res.Body.Bytes(), &exec); err != nil || exec.Lineage == nil || len(exec.Lineage.Authorizations) != 2 ||
+		exec.CreatedByWorkload == nil || *exec.CreatedByWorkload != "treasury-svc" {
+		t.Fatalf("execution: %v %s", err, res.Body.String())
+	}
+}

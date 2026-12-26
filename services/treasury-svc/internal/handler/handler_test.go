@@ -1239,8 +1239,13 @@ func (m *mockTransferClients) SubmitTreasuryPayment(ctx context.Context, tenantI
 	return "attempt-stub", nil
 }
 
-func (m *mockTransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string) (string, error) {
+func (m *mockTransferClients) PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string, lineage *domain.PostingLineage) (string, error) {
 	return "journal-stub", nil
+}
+
+// TransferPostingIdentity: the stub forwards, as before TR-05b2 (its own tests vary it).
+func (m *mockTransferClients) TransferPostingIdentity(string) string {
+	return domain.CorrectionIdentityForwarded
 }
 
 // ResolvePostingPeriod stubs accounting-period-svc with a calendar-month

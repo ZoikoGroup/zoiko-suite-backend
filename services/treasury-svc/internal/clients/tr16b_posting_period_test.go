@@ -127,7 +127,7 @@ func TestTR16b_TheJournalCarriesThePeriodDateAndCurrency(t *testing.T) {
 	}))
 	defer srv.Close()
 	period := domain.PostingPeriod{Key: "FY27-P12", Date: "2027-03-31", State: "OPEN", PostingAllowed: true}
-	j, err := tr16bClient(srv.URL).PostTreasuryTransferJournal(context.Background(), "tenant-a", "p-1", "c-1", "ent-1", period, "t-1", "100.00", "JPY")
+	j, err := tr16bClient(srv.URL).PostTreasuryTransferJournal(context.Background(), "tenant-a", "p-1", "c-1", "ent-1", period, "t-1", "100.00", "JPY", nil)
 	if err != nil || j != "j-1" {
 		t.Fatalf("journal %q err %v", j, err)
 	}
@@ -164,7 +164,7 @@ func TestTR16b_LedgerPeriodRefusalsAreNotOutages(t *testing.T) {
 			}))
 			defer srv.Close()
 			_, err := tr16bClient(srv.URL).PostTreasuryTransferJournal(context.Background(), "t", "p", "c", "e",
-				domain.PostingPeriod{Key: "FY27-P12", Date: "2027-03-31", PostingAllowed: true}, "t-1", "1", "USD")
+				domain.PostingPeriod{Key: "FY27-P12", Date: "2027-03-31", PostingAllowed: true}, "t-1", "1", "USD", nil)
 			if !errors.Is(err, c.want) {
 				t.Fatalf("err %v, want %v", err, c.want)
 			}

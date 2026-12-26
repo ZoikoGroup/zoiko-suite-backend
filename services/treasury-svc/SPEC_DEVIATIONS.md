@@ -2521,9 +2521,8 @@ These BNK-10 rules are met and verified in the code:
      return's own; never posted twice); otherwise the refusal stands (`GL_REFUSED`). intercompany-accounting-svc does
      not compare the actor, so its replays are unchanged.
   **Interim, reversible:** the forwarding list (above). **Not here:** a transfer's own posting and intercompany pair
-  (`PostTreasuryTransferJournal`, `PairTreasuryTransferIntercompany`) and the payment adapter still forward the
-  person's principal: general-ledger-svc's workload port admits only treasury's return corrections, so moving those
-  is a separate change with its owners; automatic retry (TR-05b).
+  (`PostTreasuryTransferJournal`, `PairTreasuryTransferIntercompany`; moved to the workload by B50, TR-05b2, under the
+  same switch) and the payment adapter still forward the person's principal; automatic retry (TR-05b).
   **Operator steps** (per tenant, before removing it from the list): identity-context RUNBOOK §13 (enrol
   `workload:treasury-svc`; treasury-svc in its `MTLS_ALLOWED_CLIENTS`); the authorization-svc workload binding with
   audience `*` and the actions `GL_TREASURY_RETURN_CORRECT` and `INTERCOMPANY_TREASURY_RETURN_CORRECT` granted on the
@@ -2619,6 +2618,62 @@ These BNK-10 rules are met and verified in the code:
   (a legacy reversal type, a contradiction retried instead of quarantined, another payment's report, redelivered
   evidence, each contradicting fact alone, a foreign account's outcome, the reversal lock, a posted transfer whose
   legs later disagree, five raw-SQL guards, forced row security, both down checks), each closed by the tests above.
+
+- **B50. A settled transfer's journal and intercompany pair reach general-ledger-svc and intercompany-accounting-svc as
+  treasury's own workload, with the transfer's lineage (tracker TR-05b2; CTO directive ZS-FIN-CTO-003 Q12).** Q12:
+  "no human token forwarding ... system-generated settlement records provider evidence and authorization lineage."
+  general-ledger-svc admits exactly this journal on its workload port since its B36 (migration 000046), and
+  intercompany-accounting-svc this pair since its B19 (000014), under `GL_TREASURY_TRANSFER_POST` and
+  `INTERCOMPANY_TREASURY_TRANSFER_PAIR` (access-control 000083, 000084).
+  1. **Which calls.** For a tenant on treasury's workload, the three accounting calls of a settled cross-entity
+     transfer go as B48 sends a return's correction (mutual TLS, an envelope for the tenant and the receiving service's
+     audience, no `X-Principal-Id`, a refused envelope dropped and tried once more): looking up a journal already
+     committed under the transfer's id (`GET /v1/postings/by-source`), posting it (`POST /v1/postings/events`), and
+     pairing it (`POST /v1/intercompany/entries`). The request is the one TR-16b sends (the transfer's id as the source
+     event, the two mapping keys, the period REF-05 names on the legs' bank value date), plus the lineage. The payment
+     to payment-initiation-adapter-svc still forwards (not a general-ledger or intercompany call; separate change).
+  2. **One switch.** The same per-tenant switch as B48 (`TREASURY_WORKLOAD_IDENTITY`, `TREASURY_WORKLOAD_FORWARD_TENANTS`):
+     a tenant moves to the workload once, for its return corrections and its transfers together (decision, user,
+     2026-12-26). A tenant still listed, or every tenant while the switch is off, sends the B47 / TR-16b request
+     unchanged: the person's principal, no lineage (general-ledger-svc refuses lineage from a person).
+  3. **Lineage, no accountable person** (decision, user, 2026-12-26). The posting carries out what the transfer's
+     people already authorized; it names them and the evidence it rests on instead of naming whoever pressed Execute
+     (the resumer, TR-05b3, will press nothing). Authorizations: `MAKER`, `CHECKER`, `AUTHORIZER`, `EXECUTOR` (who
+     released the payment, B45), each only when the transfer has it. Evidence: `PAYMENT_ATTEMPT` (BNK-06's attempt),
+     `SETTLED_PAYMENT` (the payment BNK-07 reported settled), `DEBIT_LEG` and `CREDIT_LEG` (each leg's live bank
+     evidence, B49), read when the journal is posted. general-ledger-svc records it with the posting execution, written
+     once (its B36). A value general-ledger-svc would refuse (blank-padded, over 255 characters) is never shortened:
+     nothing is posted and Execute answers 422 `transfer_lineage_invalid`; leg evidence that cannot be read answers 500
+     and nothing is posted. The lineage does not take part in a replay: general-ledger-svc returns an earlier posting
+     of the same transfer journal whoever sent it (B36), so a retry by another person, after the switch, or by the
+     resumer is the same journal, never a second one.
+  4. **No fallback** (as B48 3). An envelope that cannot be had answers 409 `workload_identity_refused` (enrolment or
+     registration; identity-context RUNBOOK §13) or 503 `workload_identity_unavailable`; a definitive refusal by the
+     receiving service on its workload port (a 4xx other than a timeout or rate limit, for example 403 `workload_scope`
+     or `forbidden` when the grant is missing, 400 `invalid_lineage`, 409 `source_event_conflict` /
+     `source_journal_conflict`) answers 422 `ledger_refused` / `intercompany_refused` naming the receiving service's
+     status and code; a period refusal is still 409 `accounting_period_not_open` (TR-16b). In each case nothing is
+     forwarded, the transfer stays where it was (SUBMITTED with its journal held, or LEDGER_POSTED not yet paired), its
+     close blocker stays (B49, financial-close TR-05c4), and Execute run again after the cause is fixed resumes it. A
+     forwarded call keeps TR-16b's reading (a refusal other than the period's is reported as the service unavailable;
+     transitional, removed with the forwarding path).
+  5. **Contract.** treasury's exact requests are pinned in `internal/clients/tr05b2_workload_transfer_test.go`, and
+     general-ledger-svc and intercompany-accounting-svc replay the same bytes in their handler tests
+     (`TestTR05b2_TreasurysOwnRequestIsAccepted`), so the two sides cannot drift apart unnoticed.
+  **Operator steps** (per tenant, before it leaves `TREASURY_WORKLOAD_FORWARD_TENANTS`, in addition to B48's): grant
+  the workload binding `GL_TREASURY_TRANSFER_POST` on the paying entities and `INTERCOMPANY_TREASURY_TRANSFER_PAIR` on
+  both entities of each cross-entity pair (identity-context RUNBOOK §13.2); without them that tenant's transfers are
+  held with `ledger_refused` / `intercompany_refused` (403). **Deploy order:** general-ledger-svc (000046),
+  intercompany-accounting-svc (000014) and access-control-svc (000083, 000084) before this treasury-svc; a treasury-svc
+  with the switch on against an older general-ledger-svc has its transfer journals refused (403 `workload_scope`) and
+  held, never forwarded. **Not here:** treasury's own events do not say which identity posted the journal
+  (general-ledger-svc and intercompany-accounting-svc record the workload on the execution and the pair); the resumer,
+  the overdue alert and automatic retry (TR-05b3).
+  Tests: the lineage rules (`internal/domain/tr05b2_transfer_lineage_test.go`); the three calls over real mutual TLS to
+  stand-ins of the workload ports (the B48 rig): the requests, a listed tenant's unchanged request, no envelope (nothing
+  sent, nothing forwarded), no lineage, every answer of each service (`internal/clients/tr05b2_workload_transfer_test.go`);
+  Execute's lineage, a forwarding tenant, missing leg evidence, a lineage that cannot be had, and each failure holding
+  the transfer (`internal/handler/tr05b2_workload_transfer_test.go`). Mutation checks: 41 mutants over the lineage rules, the three calls (identity, audience, lineage, each refusal reading), Execute's lineage and the answers; 41 caught on the first run.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

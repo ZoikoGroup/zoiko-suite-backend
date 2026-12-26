@@ -610,7 +610,10 @@ receiving services' authorization sees: bind and grant it there (authorization-s
 plus the actions the receiving service names). For treasury-svc the binding names `GL_TREASURY_RETURN_CORRECT` and
 `INTERCOMPANY_TREASURY_RETURN_CORRECT` (return corrections, general-ledger-svc B35) and `GL_TREASURY_TRANSFER_POST` and
 `INTERCOMPANY_TREASURY_TRANSFER_PAIR` (a settled transfer's own journal and pair, general-ledger-svc B36,
-intercompany-accounting-svc B19), each granted on the entities concerned.
+intercompany-accounting-svc B19), each granted on the entities concerned (the pair action on both entities of a
+cross-entity pair). treasury-svc uses all four for a tenant it no longer forwards for (`TREASURY_WORKLOAD_FORWARD_TENANTS`,
+treasury B48, B50): grant them before removing the tenant from that list, or its returns stay CORRECTION_PENDING and
+its transfers' journals stay held (`ledger_refused` / `intercompany_refused`).
 
 ### 13.3 Revoking
 

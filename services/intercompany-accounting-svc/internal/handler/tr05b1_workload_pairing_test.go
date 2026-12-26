@@ -180,3 +180,17 @@ func TestTR05b1_AnotherPairForTheJournalIsAConflict(t *testing.T) {
 		t.Fatalf("the person's pair for the workload: %d %s", res.Code, res.Body)
 	}
 }
+
+// Tracker TR-05b2: the exact request treasury-svc's workload sends (pinned in treasury-svc's
+// internal/clients/tr05b2_workload_transfer_test.go) pairs the transfer's journal.
+const treasurysPairRequest = `{"amount":250.5,"currency_code":"USD","source_journal_id":"j-corr","source_legal_entity_id":"ent-a","target_legal_entity_id":"ent-b"}`
+
+func TestTR05b2_TreasurysOwnRequestIsAccepted(t *testing.T) {
+	s := newStubStoreReal()
+	l := transferJournalLedger()
+	l.journal.JournalID, l.journal.LegalEntityID, l.journal.CurrencyCode = "j-corr", "ent-a", "USD"
+	res := asTreasuryIC(newRouter(s, &recordingAuthZ{}, l), http.MethodPost, "/v1/intercompany/entries", json.RawMessage(treasurysPairRequest))
+	if res.Code != http.StatusCreated {
+		t.Fatalf("treasury's request: %d %s", res.Code, res.Body)
+	}
+}

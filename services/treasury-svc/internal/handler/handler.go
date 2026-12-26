@@ -137,7 +137,11 @@ type Clients interface {
 // intercompany-accounting-svc — see internal/clients/bnk09_clients.go.
 type TransferClients interface {
 	SubmitTreasuryPayment(ctx context.Context, tenantID, principalID, correlationID, legalEntityID, paymentKey, payerAccountRef, payeeRef, fingerprint string, amount domain.Decimal, currency string, executionDate time.Time) (string, error)
-	PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string) (string, error)
+	// lineage is the transfer's (TR-05b2): required when TransferPostingIdentity is WORKLOAD, not sent otherwise.
+	PostTreasuryTransferJournal(ctx context.Context, tenantID, principalID, correlationID, legalEntityID string, period domain.PostingPeriod, transferID string, amount domain.Decimal, currency string, lineage *domain.PostingLineage) (string, error)
+	// TransferPostingIdentity is how the tenant's transfer journals and pairs reach those services (TR-05b2):
+	// domain.CorrectionIdentityWorkload or domain.CorrectionIdentityForwarded.
+	TransferPostingIdentity(tenantID string) string
 	// TR-16b: the journal's accounting period from accounting-period-svc (REF-05), and the journal
 	// general-ledger-svc already committed for a transfer, if any.
 	ResolvePostingPeriod(ctx context.Context, tenantID, legalEntityID string, date time.Time) (domain.PostingPeriod, error)

@@ -68,6 +68,27 @@ func (h *Handler) postTransferJournal(r *http.Request, tenantID, principalID, co
 	if err != nil {
 		return "", err
 	}
+	lineage, err := h.transferPostingLineage(r, tenantID, transfer)
+	if err != nil {
+		return "", err
+	}
 	return h.transferClients.PostTreasuryTransferJournal(r.Context(), tenantID, principalID, correlationID,
-		legalEntityID, period, transfer.TransferID, transfer.Amount, transfer.CurrencyCode)
+		legalEntityID, period, transfer.TransferID, transfer.Amount, transfer.CurrencyCode, lineage)
+}
+
+// transferPostingLineage is the lineage a transfer's journal carries when treasury's workload posts it (tracker
+// TR-05b2, B50): its people and its payment and leg evidence, read now. nil when the tenant still forwards the person's
+// principal (general-ledger-svc refuses lineage from a person).
+func (h *Handler) transferPostingLineage(r *http.Request, tenantID string, transfer *domain.TreasuryTransfer) (*domain.PostingLineage, error) {
+	if h.transferClients.TransferPostingIdentity(tenantID) != domain.CorrectionIdentityWorkload {
+		return nil, nil
+	}
+	var legs *domain.TransferLegs
+	if h.transferLegs != nil {
+		var err error
+		if legs, err = h.transferLegs.TransferLegs(r.Context(), tenantID, transfer.TransferID); err != nil {
+			return nil, err
+		}
+	}
+	return domain.TransferPostingLineage(transfer, legs)
 }
