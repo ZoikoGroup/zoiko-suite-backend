@@ -76,6 +76,26 @@
         }
       }
     },
+    "cap-table-certification": {
+      "address": "zoikosuite.legal.cap-table-certification.v1",
+      "messages": {
+        "certified": {
+          "$ref": "#/components/messages/cap-table-certification.certified"
+        },
+        "invalidated": {
+          "$ref": "#/components/messages/cap-table-certification.invalidated"
+        },
+        "rejected": {
+          "$ref": "#/components/messages/cap-table-certification.rejected"
+        },
+        "revoked": {
+          "$ref": "#/components/messages/cap-table-certification.revoked"
+        },
+        "submitted": {
+          "$ref": "#/components/messages/cap-table-certification.submitted"
+        }
+      }
+    },
     "clause": {
       "address": "zoikosuite.legal.clause.v1",
       "messages": {
@@ -291,6 +311,29 @@
         }
       }
     },
+    "contract-tenant-containment": {
+      "address": "zoikosuite.legal.contract-tenant-containment.v1",
+      "messages": {
+        "cancelled": {
+          "$ref": "#/components/messages/contract-tenant-containment.cancelled"
+        },
+        "engaged": {
+          "$ref": "#/components/messages/contract-tenant-containment.engaged"
+        },
+        "requested": {
+          "$ref": "#/components/messages/contract-tenant-containment.requested"
+        },
+        "restore-approved": {
+          "$ref": "#/components/messages/contract-tenant-containment.restore-approved"
+        },
+        "restored": {
+          "$ref": "#/components/messages/contract-tenant-containment.restored"
+        },
+        "reviewed": {
+          "$ref": "#/components/messages/contract-tenant-containment.reviewed"
+        }
+      }
+    },
     "contract-variation": {
       "address": "zoikosuite.legal.contract-variation.v1",
       "messages": {
@@ -451,6 +494,29 @@
         }
       }
     },
+    "corporate-tenant-containment": {
+      "address": "zoikosuite.legal.corporate-tenant-containment.v1",
+      "messages": {
+        "cancelled": {
+          "$ref": "#/components/messages/corporate-tenant-containment.cancelled"
+        },
+        "engaged": {
+          "$ref": "#/components/messages/corporate-tenant-containment.engaged"
+        },
+        "requested": {
+          "$ref": "#/components/messages/corporate-tenant-containment.requested"
+        },
+        "restore-approved": {
+          "$ref": "#/components/messages/corporate-tenant-containment.restore-approved"
+        },
+        "restored": {
+          "$ref": "#/components/messages/corporate-tenant-containment.restored"
+        },
+        "reviewed": {
+          "$ref": "#/components/messages/corporate-tenant-containment.reviewed"
+        }
+      }
+    },
     "deviation-rule": {
       "address": "zoikosuite.legal.deviation-rule.v1",
       "messages": {
@@ -519,6 +585,26 @@
         }
       }
     },
+    "filing-containment": {
+      "address": "zoikosuite.legal.filing-containment.v1",
+      "messages": {
+        "cancelled": {
+          "$ref": "#/components/messages/filing-containment.cancelled"
+        },
+        "engaged": {
+          "$ref": "#/components/messages/filing-containment.engaged"
+        },
+        "requested": {
+          "$ref": "#/components/messages/filing-containment.requested"
+        },
+        "restored": {
+          "$ref": "#/components/messages/filing-containment.restored"
+        },
+        "reviewed": {
+          "$ref": "#/components/messages/filing-containment.reviewed"
+        }
+      }
+    },
     "filing-outbox-redrive": {
       "address": "zoikosuite.legal.filing-outbox-redrive.v1",
       "messages": {
@@ -530,6 +616,29 @@
         },
         "requested": {
           "$ref": "#/components/messages/filing-outbox-redrive.requested"
+        }
+      }
+    },
+    "filing-tenant-containment": {
+      "address": "zoikosuite.legal.filing-tenant-containment.v1",
+      "messages": {
+        "cancelled": {
+          "$ref": "#/components/messages/filing-tenant-containment.cancelled"
+        },
+        "engaged": {
+          "$ref": "#/components/messages/filing-tenant-containment.engaged"
+        },
+        "requested": {
+          "$ref": "#/components/messages/filing-tenant-containment.requested"
+        },
+        "restore-approved": {
+          "$ref": "#/components/messages/filing-tenant-containment.restore-approved"
+        },
+        "restored": {
+          "$ref": "#/components/messages/filing-tenant-containment.restored"
+        },
+        "reviewed": {
+          "$ref": "#/components/messages/filing-tenant-containment.reviewed"
         }
       }
     },
@@ -1045,6 +1154,29 @@
         }
       }
     },
+    "obligation-tenant-containment": {
+      "address": "zoikosuite.legal.obligation-tenant-containment.v1",
+      "messages": {
+        "cancelled": {
+          "$ref": "#/components/messages/obligation-tenant-containment.cancelled"
+        },
+        "engaged": {
+          "$ref": "#/components/messages/obligation-tenant-containment.engaged"
+        },
+        "requested": {
+          "$ref": "#/components/messages/obligation-tenant-containment.requested"
+        },
+        "restore-approved": {
+          "$ref": "#/components/messages/obligation-tenant-containment.restore-approved"
+        },
+        "restored": {
+          "$ref": "#/components/messages/obligation-tenant-containment.restored"
+        },
+        "reviewed": {
+          "$ref": "#/components/messages/obligation-tenant-containment.reviewed"
+        }
+      }
+    },
     "obligations-outbox-redrive": {
       "address": "zoikosuite.legal.obligations-outbox-redrive.v1",
       "messages": {
@@ -1143,6 +1275,29 @@
         },
         "reviewed": {
           "$ref": "#/components/messages/resolution-containment-switch.reviewed"
+        }
+      }
+    },
+    "resolution-tenant-containment": {
+      "address": "zoikosuite.legal.resolution-tenant-containment.v1",
+      "messages": {
+        "cancelled": {
+          "$ref": "#/components/messages/resolution-tenant-containment.cancelled"
+        },
+        "engaged": {
+          "$ref": "#/components/messages/resolution-tenant-containment.engaged"
+        },
+        "requested": {
+          "$ref": "#/components/messages/resolution-tenant-containment.requested"
+        },
+        "restore-approved": {
+          "$ref": "#/components/messages/resolution-tenant-containment.restore-approved"
+        },
+        "restored": {
+          "$ref": "#/components/messages/resolution-tenant-containment.restored"
+        },
+        "reviewed": {
+          "$ref": "#/components/messages/resolution-tenant-containment.reviewed"
         }
       }
     },
@@ -1571,6 +1726,66 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.calendar-obligation.waived",
         "x-zoiko-origin": "extension"
       },
+      "cap-table-certification.certified": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.cap-table-certification.certified",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Cap Table Certification: certified.",
+        "title": "cap-table-certification certified",
+        "x-zoiko-event-type": "com.zoikosuite.legal.cap-table-certification.certified",
+        "x-zoiko-origin": "extension"
+      },
+      "cap-table-certification.invalidated": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.cap-table-certification.invalidated",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Cap Table Certification: invalidated.",
+        "title": "cap-table-certification invalidated",
+        "x-zoiko-event-type": "com.zoikosuite.legal.cap-table-certification.invalidated",
+        "x-zoiko-origin": "extension"
+      },
+      "cap-table-certification.rejected": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.cap-table-certification.rejected",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Cap Table Certification: rejected.",
+        "title": "cap-table-certification rejected",
+        "x-zoiko-event-type": "com.zoikosuite.legal.cap-table-certification.rejected",
+        "x-zoiko-origin": "extension"
+      },
+      "cap-table-certification.revoked": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.cap-table-certification.revoked",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Cap Table Certification: revoked.",
+        "title": "cap-table-certification revoked",
+        "x-zoiko-event-type": "com.zoikosuite.legal.cap-table-certification.revoked",
+        "x-zoiko-origin": "extension"
+      },
+      "cap-table-certification.submitted": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.cap-table-certification.submitted",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Cap Table Certification: submitted.",
+        "title": "cap-table-certification submitted",
+        "x-zoiko-event-type": "com.zoikosuite.legal.cap-table-certification.submitted",
+        "x-zoiko-origin": "extension"
+      },
       "clause-outbox-redrive.executed": {
         "contentType": "application/json",
         "description": "Producer: Clause Template Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -1989,6 +2204,78 @@
         "summary": "Contract Signing Authority Profile: retired.",
         "title": "contract-signing-authority-profile retired",
         "x-zoiko-event-type": "com.zoikosuite.legal.contract-signing-authority-profile.retired",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-tenant-containment.cancelled": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-tenant-containment.cancelled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Tenant Containment: cancelled.",
+        "title": "contract-tenant-containment cancelled",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-tenant-containment.cancelled",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-tenant-containment.engaged": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-tenant-containment.engaged",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Tenant Containment: engaged.",
+        "title": "contract-tenant-containment engaged",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-tenant-containment.engaged",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-tenant-containment.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-tenant-containment.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Tenant Containment: requested.",
+        "title": "contract-tenant-containment requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-tenant-containment.requested",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-tenant-containment.restore-approved": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-tenant-containment.restore-approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Tenant Containment: restore-approved.",
+        "title": "contract-tenant-containment restore-approved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-tenant-containment.restore-approved",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-tenant-containment.restored": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-tenant-containment.restored",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Tenant Containment: restored.",
+        "title": "contract-tenant-containment restored",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-tenant-containment.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-tenant-containment.reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-tenant-containment.reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Tenant Containment: reviewed.",
+        "title": "contract-tenant-containment reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-tenant-containment.reviewed",
         "x-zoiko-origin": "extension"
       },
       "contract-variation.applied": {
@@ -2771,6 +3058,78 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.corporate-resolution.voting-restarted",
         "x-zoiko-origin": "extension"
       },
+      "corporate-tenant-containment.cancelled": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-tenant-containment.cancelled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Tenant Containment: cancelled.",
+        "title": "corporate-tenant-containment cancelled",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-tenant-containment.cancelled",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-tenant-containment.engaged": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-tenant-containment.engaged",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Tenant Containment: engaged.",
+        "title": "corporate-tenant-containment engaged",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-tenant-containment.engaged",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-tenant-containment.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-tenant-containment.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Tenant Containment: requested.",
+        "title": "corporate-tenant-containment requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-tenant-containment.requested",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-tenant-containment.restore-approved": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-tenant-containment.restore-approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Tenant Containment: restore-approved.",
+        "title": "corporate-tenant-containment restore-approved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-tenant-containment.restore-approved",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-tenant-containment.restored": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-tenant-containment.restored",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Tenant Containment: restored.",
+        "title": "corporate-tenant-containment restored",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-tenant-containment.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "corporate-tenant-containment.reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-tenant-containment.reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Tenant Containment: reviewed.",
+        "title": "corporate-tenant-containment reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-tenant-containment.reviewed",
+        "x-zoiko-origin": "extension"
+      },
       "deviation-rule.created": {
         "contentType": "application/json",
         "description": "Producer: Clause Template Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2891,6 +3250,66 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.esignature-outbox-redrive.requested",
         "x-zoiko-origin": "extension"
       },
+      "filing-containment.cancelled": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-containment.cancelled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Containment: cancelled.",
+        "title": "filing-containment cancelled",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-containment.cancelled",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-containment.engaged": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-containment.engaged",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Containment: engaged.",
+        "title": "filing-containment engaged",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-containment.engaged",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-containment.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-containment.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Containment: requested.",
+        "title": "filing-containment requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-containment.requested",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-containment.restored": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-containment.restored",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Containment: restored.",
+        "title": "filing-containment restored",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-containment.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-containment.reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-containment.reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Containment: reviewed.",
+        "title": "filing-containment reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-containment.reviewed",
+        "x-zoiko-origin": "extension"
+      },
       "filing-outbox-redrive.executed": {
         "contentType": "application/json",
         "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2925,6 +3344,78 @@
         "summary": "Filing Outbox Redrive: requested.",
         "title": "filing-outbox-redrive requested",
         "x-zoiko-event-type": "com.zoikosuite.legal.filing-outbox-redrive.requested",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-tenant-containment.cancelled": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-tenant-containment.cancelled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Tenant Containment: cancelled.",
+        "title": "filing-tenant-containment cancelled",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-tenant-containment.cancelled",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-tenant-containment.engaged": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-tenant-containment.engaged",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Tenant Containment: engaged.",
+        "title": "filing-tenant-containment engaged",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-tenant-containment.engaged",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-tenant-containment.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-tenant-containment.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Tenant Containment: requested.",
+        "title": "filing-tenant-containment requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-tenant-containment.requested",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-tenant-containment.restore-approved": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-tenant-containment.restore-approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Tenant Containment: restore-approved.",
+        "title": "filing-tenant-containment restore-approved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-tenant-containment.restore-approved",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-tenant-containment.restored": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-tenant-containment.restored",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Tenant Containment: restored.",
+        "title": "filing-tenant-containment restored",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-tenant-containment.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-tenant-containment.reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-tenant-containment.reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Tenant Containment: reviewed.",
+        "title": "filing-tenant-containment reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-tenant-containment.reviewed",
         "x-zoiko-origin": "extension"
       },
       "filing.confirmed": {
@@ -4583,6 +5074,78 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation-outbox-redrive.requested",
         "x-zoiko-origin": "extension"
       },
+      "obligation-tenant-containment.cancelled": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-tenant-containment.cancelled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Tenant Containment: cancelled.",
+        "title": "obligation-tenant-containment cancelled",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-tenant-containment.cancelled",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-tenant-containment.engaged": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-tenant-containment.engaged",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Tenant Containment: engaged.",
+        "title": "obligation-tenant-containment engaged",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-tenant-containment.engaged",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-tenant-containment.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-tenant-containment.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Tenant Containment: requested.",
+        "title": "obligation-tenant-containment requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-tenant-containment.requested",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-tenant-containment.restore-approved": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-tenant-containment.restore-approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Tenant Containment: restore-approved.",
+        "title": "obligation-tenant-containment restore-approved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-tenant-containment.restore-approved",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-tenant-containment.restored": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-tenant-containment.restored",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Tenant Containment: restored.",
+        "title": "obligation-tenant-containment restored",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-tenant-containment.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "obligation-tenant-containment.reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-tenant-containment.reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Tenant Containment: reviewed.",
+        "title": "obligation-tenant-containment reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-tenant-containment.reviewed",
+        "x-zoiko-origin": "extension"
+      },
       "obligation.activated": {
         "contentType": "application/json",
         "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -4989,6 +5552,78 @@
         "summary": "Resolution Containment Switch: reviewed.",
         "title": "resolution-containment-switch reviewed",
         "x-zoiko-event-type": "com.zoikosuite.legal.resolution-containment-switch.reviewed",
+        "x-zoiko-origin": "extension"
+      },
+      "resolution-tenant-containment.cancelled": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.resolution-tenant-containment.cancelled",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Resolution Tenant Containment: cancelled.",
+        "title": "resolution-tenant-containment cancelled",
+        "x-zoiko-event-type": "com.zoikosuite.legal.resolution-tenant-containment.cancelled",
+        "x-zoiko-origin": "extension"
+      },
+      "resolution-tenant-containment.engaged": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.resolution-tenant-containment.engaged",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Resolution Tenant Containment: engaged.",
+        "title": "resolution-tenant-containment engaged",
+        "x-zoiko-event-type": "com.zoikosuite.legal.resolution-tenant-containment.engaged",
+        "x-zoiko-origin": "extension"
+      },
+      "resolution-tenant-containment.requested": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.resolution-tenant-containment.requested",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Resolution Tenant Containment: requested.",
+        "title": "resolution-tenant-containment requested",
+        "x-zoiko-event-type": "com.zoikosuite.legal.resolution-tenant-containment.requested",
+        "x-zoiko-origin": "extension"
+      },
+      "resolution-tenant-containment.restore-approved": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.resolution-tenant-containment.restore-approved",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Resolution Tenant Containment: restore-approved.",
+        "title": "resolution-tenant-containment restore-approved",
+        "x-zoiko-event-type": "com.zoikosuite.legal.resolution-tenant-containment.restore-approved",
+        "x-zoiko-origin": "extension"
+      },
+      "resolution-tenant-containment.restored": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.resolution-tenant-containment.restored",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Resolution Tenant Containment: restored.",
+        "title": "resolution-tenant-containment restored",
+        "x-zoiko-event-type": "com.zoikosuite.legal.resolution-tenant-containment.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "resolution-tenant-containment.reviewed": {
+        "contentType": "application/json",
+        "description": "Producer: Board Resolutions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.resolution-tenant-containment.reviewed",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Resolution Tenant Containment: reviewed.",
+        "title": "resolution-tenant-containment reviewed",
+        "x-zoiko-event-type": "com.zoikosuite.legal.resolution-tenant-containment.reviewed",
         "x-zoiko-origin": "extension"
       },
       "share-class.created": {
@@ -5730,6 +6365,31 @@
       ],
       "summary": "Publish calendar-obligation facts after the authoritative commit (transactional outbox)."
     },
+    "publish.cap-table-certification": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/cap-table-certification"
+      },
+      "description": "Producer(s): Corporate Actions Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/cap-table-certification/messages/certified"
+        },
+        {
+          "$ref": "#/channels/cap-table-certification/messages/invalidated"
+        },
+        {
+          "$ref": "#/channels/cap-table-certification/messages/rejected"
+        },
+        {
+          "$ref": "#/channels/cap-table-certification/messages/revoked"
+        },
+        {
+          "$ref": "#/channels/cap-table-certification/messages/submitted"
+        }
+      ],
+      "summary": "Publish cap-table-certification facts after the authoritative commit (transactional outbox)."
+    },
     "publish.clause": {
       "action": "send",
       "channel": {
@@ -5995,6 +6655,34 @@
       ],
       "summary": "Publish contract-signing-authority-profile facts after the authoritative commit (transactional outbox)."
     },
+    "publish.contract-tenant-containment": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/contract-tenant-containment"
+      },
+      "description": "Producer(s): Contract Lifecycle Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/contract-tenant-containment/messages/cancelled"
+        },
+        {
+          "$ref": "#/channels/contract-tenant-containment/messages/engaged"
+        },
+        {
+          "$ref": "#/channels/contract-tenant-containment/messages/requested"
+        },
+        {
+          "$ref": "#/channels/contract-tenant-containment/messages/restore-approved"
+        },
+        {
+          "$ref": "#/channels/contract-tenant-containment/messages/restored"
+        },
+        {
+          "$ref": "#/channels/contract-tenant-containment/messages/reviewed"
+        }
+      ],
+      "summary": "Publish contract-tenant-containment facts after the authoritative commit (transactional outbox)."
+    },
     "publish.contract-variation": {
       "action": "send",
       "channel": {
@@ -6180,6 +6868,34 @@
       ],
       "summary": "Publish corporate-resolution facts after the authoritative commit (transactional outbox)."
     },
+    "publish.corporate-tenant-containment": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/corporate-tenant-containment"
+      },
+      "description": "Producer(s): Corporate Actions Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/corporate-tenant-containment/messages/cancelled"
+        },
+        {
+          "$ref": "#/channels/corporate-tenant-containment/messages/engaged"
+        },
+        {
+          "$ref": "#/channels/corporate-tenant-containment/messages/requested"
+        },
+        {
+          "$ref": "#/channels/corporate-tenant-containment/messages/restore-approved"
+        },
+        {
+          "$ref": "#/channels/corporate-tenant-containment/messages/restored"
+        },
+        {
+          "$ref": "#/channels/corporate-tenant-containment/messages/reviewed"
+        }
+      ],
+      "summary": "Publish corporate-tenant-containment facts after the authoritative commit (transactional outbox)."
+    },
     "publish.deviation-rule": {
       "action": "send",
       "channel": {
@@ -6268,6 +6984,31 @@
       ],
       "summary": "Publish filing facts after the authoritative commit (transactional outbox)."
     },
+    "publish.filing-containment": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/filing-containment"
+      },
+      "description": "Producer(s): Filing Tracker Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/filing-containment/messages/cancelled"
+        },
+        {
+          "$ref": "#/channels/filing-containment/messages/engaged"
+        },
+        {
+          "$ref": "#/channels/filing-containment/messages/requested"
+        },
+        {
+          "$ref": "#/channels/filing-containment/messages/restored"
+        },
+        {
+          "$ref": "#/channels/filing-containment/messages/reviewed"
+        }
+      ],
+      "summary": "Publish filing-containment facts after the authoritative commit (transactional outbox)."
+    },
     "publish.filing-outbox-redrive": {
       "action": "send",
       "channel": {
@@ -6286,6 +7027,34 @@
         }
       ],
       "summary": "Publish filing-outbox-redrive facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.filing-tenant-containment": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/filing-tenant-containment"
+      },
+      "description": "Producer(s): Filing Tracker Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/filing-tenant-containment/messages/cancelled"
+        },
+        {
+          "$ref": "#/channels/filing-tenant-containment/messages/engaged"
+        },
+        {
+          "$ref": "#/channels/filing-tenant-containment/messages/requested"
+        },
+        {
+          "$ref": "#/channels/filing-tenant-containment/messages/restore-approved"
+        },
+        {
+          "$ref": "#/channels/filing-tenant-containment/messages/restored"
+        },
+        {
+          "$ref": "#/channels/filing-tenant-containment/messages/reviewed"
+        }
+      ],
+      "summary": "Publish filing-tenant-containment facts after the authoritative commit (transactional outbox)."
     },
     "publish.identity-binding": {
       "action": "send",
@@ -6879,6 +7648,34 @@
       ],
       "summary": "Publish obligation-outbox-redrive facts after the authoritative commit (transactional outbox)."
     },
+    "publish.obligation-tenant-containment": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/obligation-tenant-containment"
+      },
+      "description": "Producer(s): Obligation Tracking Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/obligation-tenant-containment/messages/cancelled"
+        },
+        {
+          "$ref": "#/channels/obligation-tenant-containment/messages/engaged"
+        },
+        {
+          "$ref": "#/channels/obligation-tenant-containment/messages/requested"
+        },
+        {
+          "$ref": "#/channels/obligation-tenant-containment/messages/restore-approved"
+        },
+        {
+          "$ref": "#/channels/obligation-tenant-containment/messages/restored"
+        },
+        {
+          "$ref": "#/channels/obligation-tenant-containment/messages/reviewed"
+        }
+      ],
+      "summary": "Publish obligation-tenant-containment facts after the authoritative commit (transactional outbox)."
+    },
     "publish.obligations-outbox-redrive": {
       "action": "send",
       "channel": {
@@ -7014,6 +7811,34 @@
         }
       ],
       "summary": "Publish resolution-containment-switch facts after the authoritative commit (transactional outbox)."
+    },
+    "publish.resolution-tenant-containment": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/resolution-tenant-containment"
+      },
+      "description": "Producer(s): Board Resolutions Service. Only the owning domain may publish (ZS-EVENT-001 E-02).",
+      "messages": [
+        {
+          "$ref": "#/channels/resolution-tenant-containment/messages/cancelled"
+        },
+        {
+          "$ref": "#/channels/resolution-tenant-containment/messages/engaged"
+        },
+        {
+          "$ref": "#/channels/resolution-tenant-containment/messages/requested"
+        },
+        {
+          "$ref": "#/channels/resolution-tenant-containment/messages/restore-approved"
+        },
+        {
+          "$ref": "#/channels/resolution-tenant-containment/messages/restored"
+        },
+        {
+          "$ref": "#/channels/resolution-tenant-containment/messages/reviewed"
+        }
+      ],
+      "summary": "Publish resolution-tenant-containment facts after the authoritative commit (transactional outbox)."
     },
     "publish.share-class": {
       "action": "send",
