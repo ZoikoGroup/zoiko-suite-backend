@@ -68,3 +68,40 @@ func (s *Sweeper) SweepOnce(ctx context.Context) int {
 		}
 	}
 }
+
+// ReviewOverdueStore is what the containment review-overdue sweep needs (F6).
+type ReviewOverdueStore interface {
+	SweepOverdueReviews(ctx context.Context, now time.Time, limit int) (int, error)
+}
+
+// RunContainmentOverdue announces every ENGAGED containment switch (per-entity and tenant-wide) past its review deadline,
+// once at start and then every interval, until ctx is cancelled. It only alerts: an overdue switch keeps blocking until an
+// evidenced restore (D13). A failed pass is logged and retried on the next tick.
+func RunContainmentOverdue(ctx context.Context, st ReviewOverdueStore, every time.Duration, log *zap.Logger) {
+	if log == nil {
+		log = zap.NewNop()
+	}
+	pass := func() {
+		n, err := st.SweepOverdueReviews(ctx, time.Now(), batch)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Error("containment review-overdue sweep failed", zap.Error(err))
+			}
+			return
+		}
+		if n > 0 {
+			log.Warn("containment switches past their review deadline (still blocking)", zap.Int("count", n))
+		}
+	}
+	pass()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pass()
+		}
+	}
+}

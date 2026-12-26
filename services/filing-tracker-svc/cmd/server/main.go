@@ -104,6 +104,8 @@ func main() {
 			WithPublishTimeout(rs.PublishTimeout).WithTripAfter(rs.TripAfter).Start(relayCtx)
 		// Announces permit renewal-due and date-expired notices. Events only: it never changes a status.
 		go sweep.New(pgStore, logger).Run(relayCtx)
+		// F6: alert (never release) when an ENGAGED containment switch passes its review deadline.
+		go sweep.RunContainmentOverdue(relayCtx, containment.NewStore(pool), sweep.Interval, logger)
 	}
 
 	r := chi.NewRouter()
