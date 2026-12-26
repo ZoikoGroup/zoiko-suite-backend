@@ -2,7 +2,11 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +19,7 @@ import (
 
 	"zoiko.io/esignature-integration-svc/internal/middleware"
 	"zoiko.io/esignature-integration-svc/internal/outbox"
+	"zoiko.io/esignature-integration-svc/internal/provider"
 	"zoiko.io/esignature-integration-svc/internal/store"
 )
 
@@ -734,5 +739,248 @@ func TestRedrive_RLS_AsAppRole_TablesAreTenantIsolated(t *testing.T) {
 	}
 	if _, err := tx.Exec(context.Background(), `DELETE FROM outbox_requeues`); err == nil {
 		t.Fatal("outbox_requeues accepted a DELETE from the app role")
+	}
+}
+
+// ZS-LEG-DEC-083 G4: dry run, rate limit, ceilings, frozen scope, idempotent requeue.
+
+func TestRedrive_DryRunIsReadOnly(t *testing.T) {
+	e := newRDEnv(t)
+	ids := e.seedMany(t, 5) // direct limit is 3: a real request would be BULK
+	pub := e.seed(t, e.tenant, e.entity, "thing.created", "published")
+	eventsBefore := e.count(t, `SELECT count(*) FROM outbox_events WHERE tenant_id = $1`, e.tenant)
+	pv, err := e.st.PreviewRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity, EventIDs: append(append([]string{}, ids...), pub)}, Actor: "maker"}, rdPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pv.DryRun || pv.Mode != "BULK" || !pv.RequiresApproval || pv.WouldRequeueCount != 5 || len(pv.EventIDs) != 5 ||
+		len(pv.IneligibleEventIDs) != 1 || pv.IneligibleEventIDs[0] != pub || pv.DirectLimit != 3 || pv.ApprovalTTLSeconds != 3600 {
+		t.Fatalf("preview: %+v", pv)
+	}
+	if e.count(t, `SELECT count(*) FROM outbox_redrive_requests WHERE tenant_id = $1`, e.tenant) != 0 ||
+		e.count(t, `SELECT count(*) FROM outbox_requeues WHERE tenant_id = $1`, e.tenant) != 0 ||
+		e.count(t, `SELECT count(*) FROM outbox_events WHERE tenant_id = $1`, e.tenant) != eventsBefore {
+		t.Fatal("a dry run recorded something")
+	}
+	for _, id := range ids {
+		if s := e.state(t, id); !s.Quarantined || s.Attempts == 0 {
+			t.Fatalf("a dry run changed a row: %+v", s)
+		}
+	}
+	// a preview of a direct-sized scope says so, and nothing eligible is the same refusal as a real request
+	if pv, err = e.st.PreviewRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity, EventIDs: ids[:2]}}, rdPolicy); err != nil || pv.Mode != "DIRECT" || pv.RequiresApproval {
+		t.Fatalf("direct preview: %+v %v", pv, err)
+	}
+	if _, err := e.st.PreviewRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity, EventIDs: []string{pub}}}, rdPolicy); !errors.Is(err, store.ErrRedriveNothingEligible) {
+		t.Fatalf("nothing eligible: %v", err)
+	}
+}
+
+func TestRedrive_RateLimitPerActor(t *testing.T) {
+	e := newRDEnv(t)
+	p := rdPolicy
+	p.RateLimit, p.RateWindow = 2, time.Hour
+	req := func(actor string) error {
+		e.seed(t, e.tenant, e.entity, "thing.created", "stranded")
+		_, err := e.st.RequestRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "fix", Actor: actor}, p)
+		return err
+	}
+	for i := 0; i < 2; i++ {
+		if err := req("op"); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	if err := req("op"); !errors.Is(err, store.ErrRedriveRateLimited) {
+		t.Fatalf("third request: %v", err)
+	}
+	// a dry run takes no slot and is not limited; another actor has its own allowance
+	if _, err := e.st.PreviewRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Actor: "op"}, p); err != nil {
+		t.Fatalf("preview while limited: %v", err)
+	}
+	if _, err := e.st.RequestRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "fix", Actor: "other"}, p); err != nil {
+		t.Fatalf("other actor: %v", err)
+	}
+	// the single-event requeue shares the limit
+	id := e.seed(t, e.tenant, e.entity, "thing.created", "stranded")
+	if _, err := e.st.RequeueOutboxEvent(e.ctx(), id, "fix", "", "op", "", p); !errors.Is(err, store.ErrRedriveRateLimited) {
+		t.Fatalf("requeue while limited: %v", err)
+	}
+	if !e.state(t, id).Quarantined {
+		t.Fatal("a rate-limited requeue moved the row")
+	}
+}
+
+func TestRedrive_PolicyCeilings(t *testing.T) {
+	e := newRDEnv(t)
+	e.seedMany(t, 1)
+	for name, mut := range map[string]func(*store.RedrivePolicy){
+		"direct limit above 25": func(p *store.RedrivePolicy) { p.DirectLimit = 26 },
+		"bulk above 500":        func(p *store.RedrivePolicy) { p.DirectLimit, p.MaxRows = 25, 501 },
+		"approval above 24h":    func(p *store.RedrivePolicy) { p.ApprovalTTL = 24*time.Hour + time.Second },
+	} {
+		p := rdPolicy
+		mut(&p)
+		if _, err := e.st.RequestRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "x", Actor: "op"}, p); !errors.Is(err, store.ErrRedriveInvalid) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	ok := store.RedrivePolicy{DirectLimit: 25, ApprovalTTL: 24 * time.Hour, MaxRows: 500}
+	if _, err := e.st.RequestRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "x", Actor: "op"}, ok); err != nil {
+		t.Fatalf("the directive's own limits were refused: %v", err)
+	}
+}
+
+func TestRedrive_ApprovalIsFrozenToTheRequestedRows(t *testing.T) {
+	e := newRDEnv(t)
+	frozen := e.seedMany(t, 5)
+	rd, err := e.st.RequestRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "bulk", Actor: "maker"}, rdPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := e.seedMany(t, 2) // quarantined after the request: not part of what the checker is asked to approve
+	got, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "ok", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *got.RequeuedCount != 5 || len(got.EventIDs) != 5 {
+		t.Fatalf("approval: %+v", got)
+	}
+	for _, id := range frozen {
+		if e.state(t, id).Quarantined {
+			t.Fatal("a frozen row was not requeued")
+		}
+	}
+	for _, id := range late {
+		if !e.state(t, id).Quarantined {
+			t.Fatal("approval reached a row outside the frozen scope")
+		}
+	}
+}
+
+func TestRedrive_SameRequestTwiceRequeuesOnce(t *testing.T) {
+	e := newRDEnv(t)
+	ids := e.seedMany(t, 2)
+	req := store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity, EventIDs: ids}, Reason: "fix", Actor: "op"}
+	if _, err := e.st.RequestRedrive(e.ctx(), req, rdPolicy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.RequestRedrive(e.ctx(), req, rdPolicy); !errors.Is(err, store.ErrRedriveNothingEligible) {
+		t.Fatalf("repeat: %v", err)
+	}
+	if _, err := e.st.RequeueOutboxEvent(e.ctx(), ids[0], "again", "", "op", "", rdPolicy); !errors.Is(err, store.ErrOutboxEventNotParked) {
+		t.Fatalf("repeat single requeue: %v", err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM outbox_requeues WHERE tenant_id = $1`, e.tenant); n != 2 {
+		t.Fatalf("requeue audit rows: %d", n)
+	}
+	if n := e.count(t, `SELECT count(*) FROM outbox_events WHERE tenant_id = $1 AND event_type = 'outbox.redrive_executed'`, e.tenant); n != 1 {
+		t.Fatalf("executed events: %d", n)
+	}
+}
+
+// ZS-LEG-DEC-083 G4: a redrive never re-performs an external legal act. It republishes the stored event row, byte for
+// byte, under its original id; it never calls a provider adapter (no new envelope send), never builds a new event
+// and never re-runs a business command.
+
+type rdSendCounter struct{ sends atomic.Int32 }
+
+func (c *rdSendCounter) Name() string { return "DOCUSIGN" }
+func (c *rdSendCounter) Send(context.Context, provider.SendRequest) (provider.SendResult, error) {
+	c.sends.Add(1)
+	return provider.SendResult{ExternalRef: "must-not-happen"}, nil
+}
+
+type rdCapture struct {
+	mu       sync.Mutex
+	ids      []string
+	payloads map[string]string
+}
+
+func (p *rdCapture) PublishOutbox(_ context.Context, id, _ string, payload []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.payloads == nil {
+		p.payloads = map[string]string{}
+	}
+	p.ids = append(p.ids, id)
+	p.payloads[id] = string(payload)
+	return nil
+}
+
+func TestRedrive_RepublishesStoredEventOnly_NeverSendsToProvider(t *testing.T) {
+	e := newRDEnv(t)
+	adapter := &rdSendCounter{}
+	_ = provider.NewRegistry(adapter) // a configured provider exists; nothing in a redrive may reach it
+
+	// a quarantined envelope.sent event, the kind whose redrive must not cause a second send
+	id := e.seed(t, e.tenant, e.entity, "esignature.envelope.sent", "quarantined")
+	var storedPayload, storedType, storedAgg string
+	var storedCreated time.Time
+	if err := e.pool.QueryRow(context.Background(), `SELECT payload::text, event_type, aggregate_id, created_at FROM outbox_events WHERE outbox_event_id = $1::uuid`, id).
+		Scan(&storedPayload, &storedType, &storedAgg, &storedCreated); err != nil {
+		t.Fatal(err)
+	}
+	eventsBefore := e.count(t, `SELECT count(*) FROM outbox_events WHERE tenant_id = $1 AND event_type NOT LIKE 'outbox.redrive_%'`, e.tenant)
+
+	if _, err := e.st.RequeueOutboxEvent(e.ctx(), id, "broker schema fixed", "INC-1", "op", "", rdPolicy); err != nil {
+		t.Fatal(err)
+	}
+	pub := &rdCapture{}
+	outbox.NewRelay(e.pool, pub, time.Second, 50, zap.NewNop()).RelayOnce(context.Background())
+
+	pub.mu.Lock()
+	defer pub.mu.Unlock()
+	if adapter.sends.Load() != 0 {
+		t.Fatalf("a redrive called the provider adapter %d time(s)", adapter.sends.Load())
+	}
+	if got, ok := pub.payloads[id]; !ok || len(pub.ids) < 1 {
+		t.Fatalf("the stored event was not republished: %v", pub.ids)
+	} else {
+		var a, b any
+		if json.Unmarshal([]byte(got), &a) != nil || json.Unmarshal([]byte(storedPayload), &b) != nil || !reflect.DeepEqual(a, b) {
+			t.Fatalf("republished payload differs from the stored payload:\n got  %s\n want %s", got, storedPayload)
+		}
+	}
+	for _, other := range pub.ids {
+		if other != id && e.count(t, `SELECT count(*) FROM outbox_events WHERE outbox_event_id = $1::uuid AND event_type LIKE 'outbox.redrive_%'`, other) == 0 {
+			t.Fatalf("the relay published an event that is neither the redriven row nor a redrive audit event: %s", other)
+		}
+	}
+	// no new business event was created, and the row is the same row
+	if n := e.count(t, `SELECT count(*) FROM outbox_events WHERE tenant_id = $1 AND event_type NOT LIKE 'outbox.redrive_%'`, e.tenant); n != eventsBefore {
+		t.Fatalf("a redrive created business events: %d -> %d", eventsBefore, n)
+	}
+	var typ, agg string
+	var created time.Time
+	var published bool
+	if err := e.pool.QueryRow(context.Background(), `SELECT event_type, aggregate_id, created_at, published_at IS NOT NULL FROM outbox_events WHERE outbox_event_id = $1::uuid`, id).
+		Scan(&typ, &agg, &created, &published); err != nil {
+		t.Fatal(err)
+	}
+	if typ != storedType || agg != storedAgg || !created.Equal(storedCreated) || !published {
+		t.Fatalf("row changed beyond its delivery state: %s %s %v published=%v", typ, agg, created, published)
+	}
+}
+
+// Structural half of the same guarantee: the packages that carry out a redrive and the relay do not import the
+// provider package, so no code path from a redrive can reach an adapter.
+func TestRedrivePath_DoesNotImportProvider(t *testing.T) {
+	for _, dir := range []string{".", "../outbox"} {
+		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("no sources in %s: %v", dir, err)
+		}
+		for _, f := range files {
+			if strings.HasSuffix(f, "_test.go") {
+				continue
+			}
+			src, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(src), "esignature-integration-svc/internal/provider") {
+				t.Errorf("%s imports the provider package", f)
+			}
+		}
 	}
 }
