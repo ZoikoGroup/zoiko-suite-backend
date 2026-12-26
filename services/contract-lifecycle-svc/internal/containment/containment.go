@@ -12,7 +12,8 @@
 //   - Expiry is a review deadline, not a release. An ENGAGED switch that has passed expires_at keeps blocking and is
 //     reported overdue; it is lifted only by Restore, which needs evidence, an independent review and a backlog
 //     reconciliation reference from actors independent of the engagers. Silent lapse would be a restore without evidence.
-//   - Scope is tenant + legal entity (the unit authorization-svc can authorize); there is no tenant-wide wildcard.
+//   - A per-entity switch is scoped to tenant + legal entity + command class. Tenant-wide emergency containment (L21) is a
+//     separate, separately governed switch (tenantwide.go); Check consults both in one transaction.
 //
 // This file is deliberately free of command-specific logic so the same package can be copied into sibling services; only
 // classes.go and emit.go differ between copies (board-resolutions-svc is the other copy).
@@ -118,11 +119,19 @@ var (
 	ErrExpectedVersionRequired = coded(428, "expected_version_required", "expected_version is required")
 )
 
-// ContainedError is the refusal a contained command answers with.
+// Scope names what a switch that refused a command covers.
+const (
+	ScopeEntity     = "ENTITY"
+	ScopeTenantWide = "TENANT_WIDE"
+)
+
+// ContainedError is the refusal a contained command answers with. Scope is ScopeEntity (the zero value is treated the
+// same) or ScopeTenantWide; for a tenant-wide refusal SwitchID is the tenant switch id.
 type ContainedError struct {
 	SwitchID string
 	Class    CommandClass
 	Purpose  string
+	Scope    string
 }
 
 func (e *ContainedError) Error() string {
@@ -167,8 +176,10 @@ func (s *Store) begin(ctx context.Context) (pgx.Tx, string, error) {
 	return tx, tenant, nil
 }
 
-// Check refuses with *ContainedError while an ENGAGED switch covers (tenant, legalEntityID, class) and with
-// ErrUnavailable when that cannot be determined: a missing scope, a missing store, or any database error.
+// Check refuses with *ContainedError while an ENGAGED tenant-wide switch covers the tenant (every class, every entity) or
+// an ENGAGED switch covers (tenant, legalEntityID, class), and with ErrUnavailable when that cannot be determined: a
+// missing scope, a missing store, or any database error (including either table being unreadable). Both tables are read
+// in one statement of one transaction; a tenant-wide switch is reported first.
 func (s *Store) Check(ctx context.Context, legalEntityID string, class CommandClass) error {
 	if legalEntityID == "" || !ValidClass(class) {
 		return ErrUnavailable
@@ -180,17 +191,22 @@ func (s *Store) Check(ctx context.Context, legalEntityID string, class CommandCl
 		return ErrUnavailable
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var id, purpose string
-	err = tx.QueryRow(ctx, `SELECT switch_id, purpose FROM legal_containment_switches
-		WHERE tenant_id=$1 AND legal_entity_id=$2 AND command_class=$3 AND status='ENGAGED' LIMIT 1`,
-		tenant, legalEntityID, string(class)).Scan(&id, &purpose)
+	var scope, id, purpose string
+	err = tx.QueryRow(ctx, `SELECT scope, id, purpose FROM (
+			SELECT 1 AS rank, 'TENANT_WIDE' AS scope, tenant_switch_id AS id, purpose FROM legal_tenant_containment
+				WHERE tenant_id=$1 AND status='ENGAGED'
+			UNION ALL
+			SELECT 2 AS rank, 'ENTITY' AS scope, switch_id AS id, purpose FROM legal_containment_switches
+				WHERE tenant_id=$1 AND legal_entity_id=$2 AND command_class=$3 AND status='ENGAGED'
+		) c ORDER BY rank LIMIT 1`,
+		tenant, legalEntityID, string(class)).Scan(&scope, &id, &purpose)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return nil
 	case err != nil:
 		return ErrUnavailable
 	}
-	return &ContainedError{SwitchID: id, Class: class, Purpose: purpose}
+	return &ContainedError{SwitchID: id, Class: class, Purpose: purpose, Scope: scope}
 }
 
 const switchColumns = `switch_id, tenant_id, legal_entity_id, command_class, status, purpose, requested_by, requested_at,

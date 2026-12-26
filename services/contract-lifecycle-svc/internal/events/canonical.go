@@ -59,6 +59,14 @@ var canonicalType = map[string]string{
 	"containment.switch.cancelled":          "com.zoikosuite.legal.contract-containment-switch.cancelled",
 	"containment.switch.reviewed":           "com.zoikosuite.legal.contract-containment-switch.reviewed",
 	"containment.switch.restored":           "com.zoikosuite.legal.contract-containment-switch.restored",
+
+	// L21 tenant-wide emergency containment (separately governed from the per-entity switches above).
+	"tenant_containment.requested":        "com.zoikosuite.legal.contract-tenant-containment.requested",
+	"tenant_containment.engaged":          "com.zoikosuite.legal.contract-tenant-containment.engaged",
+	"tenant_containment.cancelled":        "com.zoikosuite.legal.contract-tenant-containment.cancelled",
+	"tenant_containment.reviewed":         "com.zoikosuite.legal.contract-tenant-containment.reviewed",
+	"tenant_containment.restore_approved": "com.zoikosuite.legal.contract-tenant-containment.restore-approved",
+	"tenant_containment.restored":         "com.zoikosuite.legal.contract-tenant-containment.restored",
 	"ip.abandoned":                     "com.zoikosuite.legal.ip-registration.abandoned",
 	"ip.asset_added":                   "com.zoikosuite.legal.ip-registration.asset-added",
 	"ip.assigned_out":                  "com.zoikosuite.legal.ip-registration.assigned-out",
@@ -157,6 +165,7 @@ var aggregateIDPaths = map[string][]string{
 	"matter":             {"matter_id"},
 	"ip-registration":    {"asset_id"},
 	"contract-outbox-redrive": {"redrive_id"},
+	"contract-tenant-containment": {"payload.tenant_switch_id"},
 }
 
 var residencyRegion string

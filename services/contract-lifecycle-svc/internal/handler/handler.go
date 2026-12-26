@@ -57,6 +57,7 @@ type Handler struct {
 
 	// contain and guard are Round 2 Q13 emergency containment; a nil guard refuses contained commands (default deny).
 	contain *containment.API
+	tenantContain *containment.TenantAPI
 	guard   containment.Guard
 
 	// signer is the execution gate's signatory-authority check; see
