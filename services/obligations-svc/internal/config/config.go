@@ -24,8 +24,9 @@ type Config struct {
 	// EventResidencyRegion (EVENT_RESIDENCY_REGION) is the authoritative regional data-bearing context stamped on
 	// every event (ZS-EVENT-001 section 4). Required.
 	EventResidencyRegion string
-	Env                  string
-	Port                 int
+	// Tier is the kind of environment the allow-listed ENVIRONMENT (or ENV) names (see tier.go).
+	Tier Tier
+	Port int
 
 	DB DBConfig
 
@@ -139,9 +140,14 @@ func Load() (*Config, error) {
 	if region == "" {
 		return nil, fmt.Errorf("EVENT_RESIDENCY_REGION is required")
 	}
+	// The environment is explicit and allow-listed. Unset or unknown refuses startup; it is never read as local.
+	tier, err := ResolveTier(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
 		EventResidencyRegion: region,
-		Env:                  env("ENV", "local"),
+		Tier:                 tier,
 		// 8088: 8080-8087 are already taken by every other Phase 1 service
 		// built so far — secret-vault-integration-svc claimed 8087 while this
 		// service was in flight on a separate branch — see services/README.md.
@@ -181,15 +187,9 @@ func Load() (*Config, error) {
 	}, nil
 }
 
-// LocalEnv reports whether Env names a developer tier, where a dependency
+// LocalEnv reports whether the environment is a developer tier (local, dev, development, test), where a dependency
 // may be left unconfigured.
-func (c *Config) LocalEnv() bool {
-	switch strings.ToLower(c.Env) {
-	case "local", "dev", "development", "test":
-		return true
-	}
-	return false
-}
+func (c *Config) LocalEnv() bool { return c.Tier == TierDeveloper }
 
 func env(key, def string) string {
 	if v := os.Getenv(key); v != "" {
