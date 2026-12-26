@@ -35,6 +35,7 @@ func TestVerifyPassedResolution_Outcomes(t *testing.T) {
 	records := map[string]resolution{
 		"res-passed":   {ResolutionID: "res-passed", TenantID: "tenant-a", LegalEntityID: "le-1", Status: "PASSED"},
 		"res-open":     {ResolutionID: "res-open", TenantID: "tenant-a", LegalEntityID: "le-1", Status: "OPEN"},
+		"res-super":    {ResolutionID: "res-super", TenantID: "tenant-a", LegalEntityID: "le-1", Status: "SUPERSEDED"},
 		"res-other-le": {ResolutionID: "res-other-le", TenantID: "tenant-a", LegalEntityID: "le-2", Status: "PASSED"},
 		"res-other-t":  {ResolutionID: "res-other-t", TenantID: "tenant-b", LegalEntityID: "le-1", Status: "PASSED"},
 	}
@@ -52,6 +53,7 @@ func TestVerifyPassedResolution_Outcomes(t *testing.T) {
 		{"res-other-t", ErrResolutionNotFound}, // another tenant's resolution is invisible
 		{"res-other-le", ErrResolutionEntityMismatch},
 		{"res-open", ErrResolutionNotPassed},
+		{"res-super", ErrResolutionNotPassed}, // T46: a superseded resolution is no longer authority
 	}
 	for _, tc := range cases {
 		err := client.VerifyPassedResolution(context.Background(), caller, tc.id, "le-1")
