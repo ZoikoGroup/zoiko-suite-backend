@@ -17,8 +17,8 @@ func TestMigration000096And97_ProposedActionsDenyByDefault(t *testing.T) {
 	ctx := context.Background()
 	want := map[string]string{
 		"CONTAINMENT_TENANT_WIDE_REQUEST": "CRITICAL", "CONTAINMENT_TENANT_WIDE_APPROVE": "CRITICAL", "CONTAINMENT_TENANT_WIDE_REVIEW": "CRITICAL",
-		"CONTAINMENT_TENANT_WIDE_RESTORE_APPROVE": "CRITICAL", "CONTAINMENT_TENANT_WIDE_RESTORE": "CRITICAL", "CONTAINMENT_TENANT_WIDE_READ": "STANDARD",
-		"CAP_TABLE_CERTIFICATION_APPROVE": "CRITICAL", "CAP_TABLE_CERTIFICATION_REVOKE": "HIGH",
+		"CONTAINMENT_TENANT_WIDE_RESTORE_APPROVE": "CRITICAL", "CONTAINMENT_TENANT_WIDE_RESTORE": "CRITICAL", "CONTAINMENT_TENANT_WIDE_READ": "HIGH",
+		"CAP_TABLE_CERTIFICATION_APPROVE": "CRITICAL", "CAP_TABLE_CERTIFICATION_REVOKE": "CRITICAL", // final tiers after 000098 (directive E3)
 	}
 	for action, tier := range want {
 		var risk string
@@ -70,7 +70,7 @@ func TestMigration000097Then96_DownsRemoveOnlyTheirOwnNewestFirst(t *testing.T) 
 	var n int
 	_, err = tx.Exec(ctx, string(down97)) // newest first: 000097, then 000096
 	require.NoError(t, err)
-	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name LIKE 'CAP_TABLE_CERTIFICATION_%'`).Scan(&n))
+	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name IN ('CAP_TABLE_CERTIFICATION_APPROVE','CAP_TABLE_CERTIFICATION_REVOKE')`).Scan(&n))
 	require.Equal(t, 0, n)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name LIKE 'CONTAINMENT\_TENANT\_WIDE\_%'`).Scan(&n))
 	require.Equal(t, 6, n, "000096's actions are untouched by the 000097 down")
@@ -120,7 +120,7 @@ func TestMigration000096And97_UpDownUp(t *testing.T) {
 		require.NoError(t, err, f)
 	}
 	var n int
-	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name LIKE 'CONTAINMENT\_TENANT\_WIDE\_%' OR action_name LIKE 'CAP\_TABLE\_CERTIFICATION\_%'`).Scan(&n))
+	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name LIKE 'CONTAINMENT\_TENANT\_WIDE\_%' OR action_name IN ('CAP_TABLE_CERTIFICATION_APPROVE','CAP_TABLE_CERTIFICATION_REVOKE')`).Scan(&n))
 	require.Equal(t, 8, n)
 	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE published_by IN ('migration:000096','migration:000097')`).Scan(&n))
 	require.Equal(t, 7, n)

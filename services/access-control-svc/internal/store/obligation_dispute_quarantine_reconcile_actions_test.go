@@ -38,8 +38,10 @@ func TestMigration000093_QuarantineReconcileActionsDenyByDefaultAndSeparated(t *
 	require.Equal(t, 0, n, "no template holds a reconcile action together with another dispute action")
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM role_definitions WHERE template_code LIKE 'OBLIGATION_DISPUTE_QUARANTINE_RECONCILE_%'`).Scan(&n))
 	require.Equal(t, 0, n, "the templates are not instantiated for anyone")
-	// no unregistered Q3 candidate alias was registered alongside
+	// migration 000093 itself registered no Q3 candidate alias; 000098 (directive E5) registers them later, granted to nothing
 	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM permission_definitions WHERE action_name IN ('OBLIGATION_DISPUTE_RECONCILE','OBLIGATION_DISPUTE_DEADLINE_OVERRIDE')`).Scan(&n))
+	require.Equal(t, 2, n)
+	require.NoError(t, ownerPool.QueryRow(ctx, `SELECT count(*) FROM role_template_versions WHERE permitted_actions && ARRAY['OBLIGATION_DISPUTE_RECONCILE','OBLIGATION_DISPUTE_DEADLINE_OVERRIDE']::text[]`).Scan(&n))
 	require.Equal(t, 0, n)
 }
 

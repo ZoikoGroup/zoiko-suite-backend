@@ -32,9 +32,17 @@ var legalServices = []string{
 // candidateNames are the strings from the notes that are STILL not established code identifiers. The other five of the 11
 // (the S1/L17 approved set below) were approved by directive ZS-LEG-DEC-055 and registered by migration 000094 (and 000095).
 var candidateNames = []string{
-	"OBLIGATION_DISPUTE_DEADLINE_OVERRIDE", "OBLIGATION_DISPUTE_RECONCILE", "REGISTER_EVIDENCE_SUPERSEDE_APPROVE",
-	"SHARE_FILING_REVIEW", "SHARE_FILING_RESOLVE", "SHARE_FILING_CALLBACK_RECORD",
-	"LICENCE_DEADLINE_EVALUATE", "LICENCE_DEADLINE_PREVIEW",
+	"SHARE_FILING_CALLBACK_RECORD", // the callback route enforces no ACL action (signature plus workload identity); nothing to split
+	"LICENCE_DEADLINE_PREVIEW",     // read-only; already OBLIGATION_READ, which is separate from evaluate; nothing to split
+}
+
+// splitAliases098 are the six candidates verified as materially distinct from the broad action their route enforces today, and the four new
+// proposed actions of directive ZS-LEG-DEC-083 (E3/E4/D4/D5). Migration 000098 registers them, tier is a suggestion, granted to nothing.
+var splitAliases098 = map[string]string{
+	"OBLIGATION_DISPUTE_DEADLINE_OVERRIDE": "CRITICAL", "OBLIGATION_DISPUTE_RECONCILE": "HIGH", "REGISTER_EVIDENCE_SUPERSEDE_APPROVE": "HIGH",
+	"SHARE_FILING_REVIEW": "HIGH", "SHARE_FILING_RESOLVE": "HIGH", "LICENCE_DEADLINE_EVALUATE": "HIGH",
+	"CAP_TABLE_CERTIFICATION_SUSPEND": "CRITICAL", "CAP_TABLE_CERTIFICATION_REVOKE_APPROVE": "CRITICAL",
+	"OBLIGATION_DISPUTE_ESCALATE_URGENT": "CRITICAL", "OBLIGATION_DISPUTE_REMEDY_FULFIL": "CRITICAL",
 }
 
 // approvedS1Names are the five candidates approved by directive S1/L17 (split material privileges) plus the approved quarantine list read (migration 000094), plus the historical evidence list read (migration 000095). Seven in all.
@@ -439,6 +447,43 @@ func TestProposedTenantWideContainmentAndCapTableCertificationActions(t *testing
 			}
 			if hasOther {
 				t.Errorf("template %s (migration %s) mixes a proposed action with a per-entity or maker action", tpl[1], m.name)
+			}
+		}
+	}
+}
+
+// Migration 000098 registers ten proposed actions deny-by-default: registered only there, with the suggested tier, in no role template version
+// or bundle (so there is no OR fallback and no grant). Enforcement by a service is allowed (the enforced-is-registered test covers it) but grants are not.
+func TestMigration000098ProposedActionsAreDenyByDefault(t *testing.T) {
+	ms := upMigrations(t)
+	reg := registered(ms)
+	gr := grants(ms)
+	var mig98 string
+	for _, m := range ms {
+		if strings.HasPrefix(m.name, "000098_") {
+			mig98 = m.text
+		}
+	}
+	if mig98 == "" {
+		t.Fatal("migration 000098 not found")
+	}
+	for n, tier := range splitAliases098 {
+		if m, ok := reg[n]; !ok || !strings.HasPrefix(m, "000098_") {
+			t.Errorf("%s registered by %q, want 000098", n, m)
+		}
+		if !strings.Contains(mig98, "('"+n+"',") || !strings.Contains(mig98, "'LEGACY', '"+tier+"'") {
+			t.Errorf("%s: row or tier %s not found in 000098", n, tier)
+		}
+		if g := gr[n]; len(g) > 0 {
+			t.Errorf("%s is granted by template %v; it must be granted to nothing", n, g)
+		}
+	}
+	for _, m := range ms {
+		for _, tpl := range tplRe.FindAllStringSubmatch(m.text, -1) {
+			for _, a := range quotedRe.FindAllStringSubmatch(tpl[3], -1) {
+				if _, ok := splitAliases098[a[1]]; ok {
+					t.Errorf("template %s (migration %s) lists proposed action %s", tpl[1], m.name, a[1])
+				}
 			}
 		}
 	}
