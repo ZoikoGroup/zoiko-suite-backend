@@ -13,6 +13,8 @@ type Config struct {
 	// EventResidencyRegion (EVENT_RESIDENCY_REGION) is the authoritative regional data-bearing context stamped on
 	// every event (ZS-EVENT-001 section 4). Required.
 	EventResidencyRegion string
+	// Tier is the kind of environment the allow-listed ENVIRONMENT names (see tier.go).
+	Tier                 Tier
 	Port                 string
 	DatabaseURL          string
 	KafkaBrokers         string
@@ -97,18 +99,24 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The environment is explicit and allow-listed. Unset or unknown refuses startup; it is never read as local.
+	tier, err := ResolveTier(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
-		EventResidencyRegion:   region,
-		Port:                   port,
-		DatabaseURL:            dbURL,
-		KafkaBrokers:           getEnvOrDefault("KAFKA_BROKERS", "kafka:9092"),
-		KafkaEventsTopic:       getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.corporate-actions.events"),
-		AuthzServiceURL:        getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
-		JurisdictionRulesURL:   getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
-		EvidenceReqURL:         getEnvOrDefault("EVIDENCE_REQ_URL", "http://evidence-requirements-svc:8130"),
-		BoardResolutionsURL:    getEnvOrDefault("BOARD_RESOLUTIONS_URL", "http://board-resolutions-svc:8122"),
-		DocumentVaultURL:       os.Getenv("DOCUMENT_VAULT_URL"),
-		RetentionRegistryURL:   os.Getenv("RETENTION_REGISTRY_URL"),
+		EventResidencyRegion:        region,
+		Tier:                        tier,
+		Port:                        port,
+		DatabaseURL:                 dbURL,
+		KafkaBrokers:                getEnvOrDefault("KAFKA_BROKERS", "kafka:9092"),
+		KafkaEventsTopic:            getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.corporate-actions.events"),
+		AuthzServiceURL:             getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
+		JurisdictionRulesURL:        getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
+		EvidenceReqURL:              getEnvOrDefault("EVIDENCE_REQ_URL", "http://evidence-requirements-svc:8130"),
+		BoardResolutionsURL:         getEnvOrDefault("BOARD_RESOLUTIONS_URL", "http://board-resolutions-svc:8122"),
+		DocumentVaultURL:            os.Getenv("DOCUMENT_VAULT_URL"),
+		RetentionRegistryURL:        os.Getenv("RETENTION_REGISTRY_URL"),
 		RegistryCallbackKeys:        keys,
 		RegistryCallbackRetiredKeys: retired,
 		RegistryCallbackAudience:    strings.TrimSpace(os.Getenv("REGISTRY_CALLBACK_AUDIENCE")),

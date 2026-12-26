@@ -29,6 +29,7 @@ func TestParseWorkloadAllowList(t *testing.T) {
 func TestLoad_RegistryCallbackWorkloads(t *testing.T) {
 	t.Setenv("EVENT_RESIDENCY_REGION", "local")
 	t.Setenv("DATABASE_URL", "postgres://x")
+	t.Setenv("ENVIRONMENT", "dev")
 	t.Setenv("REGISTRY_CALLBACK_WORKLOADS", "wl-a, wl-b,wl-a")
 	c, err := Load()
 	if err != nil || !reflect.DeepEqual(c.RegistryCallbackWorkloads, []string{"wl-a", "wl-b"}) {
@@ -48,6 +49,7 @@ func TestLoad_RegistryCallbackWorkloads(t *testing.T) {
 func TestLoad_RegistryCallbackAuth(t *testing.T) {
 	t.Setenv("EVENT_RESIDENCY_REGION", "local")
 	t.Setenv("DATABASE_URL", "postgres://x")
+	t.Setenv("ENVIRONMENT", "dev")
 	// unset: loads, with nothing configured (the handler then answers 503)
 	c, err := Load()
 	if err != nil || len(c.RegistryCallbackKeys) != 0 || c.RegistryCallbackAudience != "" {
