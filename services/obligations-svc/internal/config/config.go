@@ -28,6 +28,11 @@ type Config struct {
 	Tier Tier
 	Port int
 
+	// SplitActionsEnforced is LEGAL_SPLIT_ACTIONS_ENFORCED (ZS-LEG-DEC-083 E5). Unset or false: each split route enforces its
+	// legacy action as before. true: it enforces the distinct action instead (never both, never either). Any other value
+	// refuses startup.
+	SplitActionsEnforced bool
+
 	DB DBConfig
 
 	Kafka KafkaConfig
@@ -145,7 +150,12 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	split, err := parseStrictBool("LEGAL_SPLIT_ACTIONS_ENFORCED", os.Getenv("LEGAL_SPLIT_ACTIONS_ENFORCED"))
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
+		SplitActionsEnforced: split,
 		EventResidencyRegion: region,
 		Tier:                 tier,
 		// 8088: 8080-8087 are already taken by every other Phase 1 service
@@ -219,4 +229,15 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+// parseStrictBool accepts only "", "true" or "false" ("" is false); anything else refuses startup.
+func parseStrictBool(name, v string) (bool, error) {
+	switch v {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s must be exactly true or false (or unset), got %q", name, v)
 }

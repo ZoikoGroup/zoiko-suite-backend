@@ -1161,6 +1161,8 @@ paths:
     post:
       tags: [licences]
       operationId: createLicenceDeadlineEvaluation
+      x-required-action: OBLIGATION_CLOCK_CREATE
+      x-split-required-action: LICENCE_DEADLINE_EVALUATE
       summary: Evaluate a permit's renewal deadline from certified inputs and record it, as the first evaluation or a successor (OBLIGATION_CLOCK_CREATE on the entity)
       description: |
         CTO directive Q8/Q9. A CERTIFIED deadline is derived only from the LEG-10 permit facts (filing-tracker-svc), the applicability
@@ -1216,6 +1218,7 @@ paths:
     get:
       tags: [licences]
       operationId: listLicenceDeadlineEvaluations
+      x-required-action: OBLIGATION_READ
       summary: A legal entity's deadline evaluations, newest first per permit (OBLIGATION_READ)
       parameters:
         - {name: legal_entity_id, in: query, required: true, schema: {type: string, format: uuid}}
@@ -1236,6 +1239,7 @@ paths:
     post:
       tags: [licences]
       operationId: previewLicenceDeadlineEvaluation
+      x-required-action: OBLIGATION_READ
       summary: Draft a deadline evaluation without recording or announcing it (OBLIGATION_READ). Never certified.
       description: |
         Same body and validation as the protected evaluation (identifiers only; 422 for clock inputs and malformed jurisdictions) but nothing is
@@ -1258,6 +1262,7 @@ paths:
     get:
       tags: [licences]
       operationId: getLicenceDeadlineEvaluation
+      x-required-action: OBLIGATION_READ
       summary: One deadline evaluation (OBLIGATION_READ on its entity)
       parameters: [{name: evaluation_id, in: path, required: true, schema: {type: string, format: uuid}}]
       responses:

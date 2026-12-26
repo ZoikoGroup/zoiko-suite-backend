@@ -294,6 +294,7 @@ func main() {
 
 	h := handler.New(pgStore, jurisdictionValidator, authzClient, log).
 		WithRegistry(entityChecker).
+		WithSplitActions(cfg.SplitActionsEnforced).
 		WithEvidenceRequirementsClient(evidenceReqClient).
 		WithClocks(pgStore, calculator, workflow).
 		WithControlLinks(pgStore).

@@ -337,7 +337,7 @@ func (h *Handler) CreateDeadlineEvaluation(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	if !h.authorize(w, r, principal, req.LegalEntityID, authz.ActionClockCreate) {
+	if !h.authorize(w, r, principal, req.LegalEntityID, authz.MustActionFor(http.MethodPost, "/v1/licence-deadline-evaluations", h.splitActions)) {
 		return
 	}
 	hash := store.DeadlineRequestHash(raw)
