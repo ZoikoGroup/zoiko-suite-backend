@@ -101,6 +101,10 @@ type TransferReturn struct {
 	CorrectionAttemptedAt    *time.Time `json:"correction_attempted_at,omitempty"`
 	ReconciledBy             *string    `json:"reconciled_by,omitempty"`
 	ReconciledAt             *time.Time `json:"reconciled_at,omitempty"`
+
+	// CorrectionAccountableBy is the person accountable for the latest attempt (TR-05b3): who made it, or, when the
+	// posting resumer retried it, the person whose correction it repeated.
+	CorrectionAccountableBy string `json:"correction_accountable_by,omitempty"`
 }
 
 // TransferReturns is a transfer's original completion kept apart from its net economic position (T10).

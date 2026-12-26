@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -822,25 +823,40 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			writeJSON(w, http.StatusOK, transfer)
 			return
 		}
+	}
+
+	transfer, err = h.advanceCrossEntity(r.Context(), tenantID, principalID, correlationID, transfer, srcAcct, tgtAcct)
+	if err != nil {
+		h.writeTransferErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, transfer)
+}
+
+// advanceCrossEntity runs what is left of a submitted cross-entity transfer's accounting: the journal, then the
+// intercompany pair, then COMPLETED. Execute and the posting resumer (TR-05b3) share it, so both take exactly the same
+// steps; each step it repeats is idempotent downstream (general-ledger-svc on the transfer id, intercompany-accounting-svc
+// on the journal) and fenced here by the transfer's status. A transfer in any other status is returned as it is.
+func (h *Handler) advanceCrossEntity(ctx context.Context, tenantID, principalID, correlationID string, transfer *domain.TreasuryTransfer, srcAcct, tgtAcct *domain.BankAccount) (*domain.TreasuryTransfer, error) {
+	var err error
+	transferID := transfer.TransferID
+	if transfer.Status == domain.TransferSubmitted && transfer.IsCrossEntity {
 		// T8 containment (ZS-FIN-CTO-002): BNK-06's SUBMITTED is instruction
 		// evidence, not execution. No journal and no intercompany pairing is
 		// recorded until BNK-07 reports the payment settled; until then the
 		// transfer is returned as it is, like a same-entity transfer awaiting
-		// settlement. A later Execute posts it.
+		// settlement. A later Execute (or the resumer, once it settles) posts it.
 		if domain.AwaitingSettlement(transfer) {
-			writeJSON(w, http.StatusOK, transfer)
-			return
+			return transfer, nil
 		}
 		// Cross-entity: post the journal before pairing intercompany.
-		journalID, err := h.postTransferJournal(r, tenantID, principalID, correlationID, srcAcct.LegalEntityID, transfer)
+		journalID, err := h.postTransferJournal(ctx, tenantID, principalID, correlationID, srcAcct.LegalEntityID, transfer)
 		if err != nil {
-			h.writeTransferErr(w, err)
-			return
+			return nil, err
 		}
-		transfer, err = h.store.MarkTransferLedgerPosted(r.Context(), tenantID, transferID, journalID, principalID)
+		transfer, err = h.store.MarkTransferLedgerPosted(ctx, tenantID, transferID, journalID, principalID)
 		if err != nil {
-			h.writeTransferErr(w, err)
-			return
+			return nil, err
 		}
 	}
 
@@ -848,32 +864,27 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 		// A journal posted at submission, before T8 containment, is not
 		// paired until the payment settles either.
 		if domain.AwaitingSettlement(transfer) {
-			writeJSON(w, http.StatusOK, transfer)
-			return
+			return transfer, nil
 		}
-		entryID, err := h.transferClients.PairTreasuryTransferIntercompany(r.Context(), tenantID, principalID, correlationID,
+		entryID, err := h.transferClients.PairTreasuryTransferIntercompany(ctx, tenantID, principalID, correlationID,
 			srcAcct.LegalEntityID, tgtAcct.LegalEntityID, transfer.SourceJournalID, transfer.Amount, transfer.CurrencyCode)
 		if err != nil {
-			h.writeTransferErr(w, err)
-			return
+			return nil, err
 		}
-		transfer, err = h.store.MarkTransferIntercompanyPaired(r.Context(), tenantID, transferID, entryID, principalID)
+		transfer, err = h.store.MarkTransferIntercompanyPaired(ctx, tenantID, transferID, entryID, principalID)
 		if err != nil {
-			h.writeTransferErr(w, err)
-			return
+			return nil, err
 		}
 	}
 
 	if transfer.Status == domain.TransferIntercompanyPaired {
 		// TR-05: as above — COMPLETED only with BNK-07's settlement.
-		transfer, err = h.store.CompleteSettledTransfer(r.Context(), tenantID, transferID)
+		transfer, err = h.store.CompleteSettledTransfer(ctx, tenantID, transferID)
 		if err != nil {
-			h.writeTransferErr(w, err)
-			return
+			return nil, err
 		}
 	}
-
-	writeJSON(w, http.StatusOK, transfer)
+	return transfer, nil
 }
 
 // AmendTreasuryTransfer handles POST /v1/treasury/transfers/{id}/amend —

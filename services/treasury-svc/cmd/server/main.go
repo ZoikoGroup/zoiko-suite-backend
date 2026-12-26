@@ -34,6 +34,7 @@ import (
 	"zoiko.io/treasury-svc/internal/health"
 	svcmiddleware "zoiko.io/treasury-svc/internal/middleware"
 	"zoiko.io/treasury-svc/internal/mtls"
+	"zoiko.io/treasury-svc/internal/postingresumer"
 	"zoiko.io/treasury-svc/internal/ref03"
 	"zoiko.io/treasury-svc/internal/stalewatch"
 	"zoiko.io/treasury-svc/internal/store"
@@ -269,6 +270,29 @@ func main() {
 		log.Warn("FX_RATE_SOURCE_MODE is not registry: a cash position excludes every balance not in its reporting currency and cannot be published while it holds one (TR-08)")
 	}
 	handler.RegisterRoutes(r, h)
+
+	// ── 5b. Posting resumer (tracker TR-05b3) ─────────────────────────────────
+	// Posts a settled cross-entity transfer's journal and pair, and retries a return correction pending on an outage,
+	// as treasury's workload (tenants still forwarding a person's principal are left to Execute / correct); alerts a
+	// transfer not posted within TREASURY_POSTING_OVERDUE_AFTER of settling. It stops with the relay: claimed work
+	// keeps its lease until it lapses, then the next process takes it.
+	pr := cfg.PostingResumer
+	go postingresumer.New(pgStore, h, postingresumer.Config{Enabled: pr.Enabled, Interval: pr.Interval,
+		OverdueAfter: pr.OverdueAfter, RetryBase: pr.RetryBase, RetryMax: pr.RetryMax},
+		postingresumer.NewMetrics(prometheus.DefaultRegisterer), log).Run(relayCtx)
+	prometheus.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "treasury_posting_overdue_transfers", ConstLabels: prometheus.Labels{"service": "treasury-svc"},
+		Help: "Settled cross-entity transfers not yet completed longer than TREASURY_POSTING_OVERDUE_AFTER after settlement.",
+	}, func() float64 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		n, err := pgStore.CountOverduePostings(ctx, pr.OverdueAfter)
+		if err != nil {
+			log.Warn("posting overdue stats unavailable", zap.Error(err))
+			return math.NaN()
+		}
+		return float64(n)
+	}))
 
 	// ── 4c. BankStatementAccepted consumer (BNK-08) ─────────────────────────
 	// Subscribes to banking-connector-svc's own events topic (not ours) for

@@ -2522,7 +2522,7 @@ These BNK-10 rules are met and verified in the code:
      not compare the actor, so its replays are unchanged.
   **Interim, reversible:** the forwarding list (above). **Not here:** a transfer's own posting and intercompany pair
   (`PostTreasuryTransferJournal`, `PairTreasuryTransferIntercompany`; moved to the workload by B50, TR-05b2, under the
-  same switch) and the payment adapter still forward the person's principal; automatic retry (TR-05b).
+  same switch) and the payment adapter still forward the person's principal; automatic retry (TR-05b; done, B51).
   **Operator steps** (per tenant, before removing it from the list): identity-context RUNBOOK §13 (enrol
   `workload:treasury-svc`; treasury-svc in its `MTLS_ALLOWED_CLIENTS`); the authorization-svc workload binding with
   audience `*` and the actions `GL_TREASURY_RETURN_CORRECT` and `INTERCOMPANY_TREASURY_RETURN_CORRECT` granted on the
@@ -2600,7 +2600,7 @@ These BNK-10 rules are met and verified in the code:
   **Deploy:** migration 000037 before the code; payment-status-svc with B15 and banking-connector-svc with B17 first
   (done); new `INBOUND_TRANSFER_CREDIT_CONSUMER_GROUP_ID` (default `treasury-svc-transfer-credits`) on
   `BANK_STATEMENT_EVENTS_TOPIC`. From release, held journals of transfers whose legs agree are posted on the next
-  Execute (automatic resume is TR-05b).
+  Execute (automatic resume is TR-05b; done, B51).
   **Frontend:** the transfer shows its legs and the exception; a "link the receipt" action listing Banking's
   confirmed TRANSFER credits for the receiving account; Execute can answer `leg_value_dates_differ`; the close
   screens can show treasury's blockers.
@@ -2668,12 +2668,85 @@ These BNK-10 rules are met and verified in the code:
   with the switch on against an older general-ledger-svc has its transfer journals refused (403 `workload_scope`) and
   held, never forwarded. **Not here:** treasury's own events do not say which identity posted the journal
   (general-ledger-svc and intercompany-accounting-svc record the workload on the execution and the pair); the resumer,
-  the overdue alert and automatic retry (TR-05b3).
+  the overdue alert and automatic retry (TR-05b3, now B51).
   Tests: the lineage rules (`internal/domain/tr05b2_transfer_lineage_test.go`); the three calls over real mutual TLS to
   stand-ins of the workload ports (the B48 rig): the requests, a listed tenant's unchanged request, no envelope (nothing
   sent, nothing forwarded), no lineage, every answer of each service (`internal/clients/tr05b2_workload_transfer_test.go`);
   Execute's lineage, a forwarding tenant, missing leg evidence, a lineage that cannot be had, and each failure holding
   the transfer (`internal/handler/tr05b2_workload_transfer_test.go`). Mutation checks: 41 mutants over the lineage rules, the three calls (identity, audience, lineage, each refusal reading), Execute's lineage and the answers; 41 caught on the first run.
+
+- **B51. treasury posts a settled cross-entity transfer and retries a return correction pending on an outage by itself,
+  and alerts a transfer left unposted (tracker TR-05b3; CTO directives ZS-FIN-CTO-003 Q12, ZS-FIN-CTO-002 T8 "alert
+  overdue correction and block close"; migration 000038).** Before, a settled transfer's journal and pair (B43, B49, B50)
+  and a return correction stopped by an outage (B47, B48) waited for a person to press Execute or correct again; nothing
+  said when one stayed undone.
+  1. **The queue** (`treasury_posting_work`, migration 000038), kept by database triggers so every writer (a request, the
+     payment-status and credit consumers, the resumer) keeps it right: a transfer is queued while it is settled,
+     cross-entity and not COMPLETED (`TRANSFER_POSTING`, `treasury_transfer_posting_outstanding`); a return while it is
+     CORRECTION_PENDING (`RETURN_CORRECTION`), PENDING on a retryable reason (`GL_UNAVAILABLE`, `IC_UNAVAILABLE`,
+     `PERIOD_UNAVAILABLE`, `WORKLOAD_IDENTITY_UNAVAILABLE`; `treasury_return_reason_retryable`) and WAITING for a person on
+     any other (a closed period, a missing mapping, a refusal: the resumer never retries those). Completion, a return to
+     the payer or reconciliation marks the row DONE; it is never deleted. Go and SQL keep one rule each, compared by a test
+     (`domain.PostingOutstanding`, `domain.ReturnPendingRetryable`). The row is operational, not material: nothing reads it
+     to authorize, and the facts stay on the transfer and the return and in their events.
+  2. **Triggers.** Recording a settlement, a leg's bank evidence (B49) or a person's correction attempt makes the work
+     due at once; the resumer's pass (every `TREASURY_POSTING_RESUMER_INTERVAL`, default 30 s) takes it. A periodic pass
+     also takes everything due by its backoff.
+  3. **One instance per item.** Due work is found across tenants through a SELECT-only scan policy
+     (`app.treasury_posting_scan`) and claimed in its tenant's transaction under a 2-minute lease (`lease_owner`: host,
+     process and a random part per claim); an attempt is cut off at 90 s, inside the lease; the finish is fenced on the
+     claim, so an instance whose lease lapsed records nothing. A nudge that arrives during an attempt is kept (the work is
+     due again at once instead of after its delay). The downstream steps are idempotent anyway (general-ledger-svc on the
+     transfer id, intercompany-accounting-svc on the journal, the return's `treasury-return:<id>`), and a person's Execute
+     running at the same moment is fenced by the transfer's status.
+  4. **What it runs.** A transfer: exactly Execute's steps after settlement (now one function both call), journal, pair,
+     COMPLETED, as treasury's workload with the transfer's lineage and no accountable person (B50 3); the
+     `ledger-posted` / `intercompany-paired` events name `system:treasury-svc:posting-resumer`. It never submits a
+     payment. A return: the correction its last person ran (`correction_accountable_by`), repeated in their name once
+     authorization-svc confirms they still hold `TREASURY_RETURN_CORRECT` on the paying entity; general-ledger-svc and
+     intercompany-accounting-svc are told that person as the accountable actor (B48); the attempt is recorded as made by
+     the resumer (`correction_attempted_by`) and accountable to the person (new `correction_accountable_by`, also on every
+     person's attempt and in the `correction-blocked` / `reconciled` events). Q12: "persist verifier/accountable actor
+     separately from service principal". A person whose grant was withdrawn, or a return with no person, waits.
+  5. **Only as the workload.** For a tenant still forwarding a person's principal (`TREASURY_WORKLOAD_FORWARD_TENANTS`, or
+     `TREASURY_WORKLOAD_IDENTITY=off`) the resumer does nothing (`forwarding_tenant`): there is no person to forward. Those
+     transfers still wait for Execute, and are still alerted.
+  6. **Backoff.** An outage (no envelope, a service or the period service not answering, authorization-svc down, a store
+     error, a timeout, anything unknown) is retried after `TREASURY_POSTING_RETRY_BASE` (1 min) doubling to
+     `TREASURY_POSTING_RETRY_MAX` (1 h), spread over the upper half of each delay; work held on something a person or
+     another service must fix (`bank_value_date_required`, `leg_value_dates_differ`, `accounting_period_not_open`,
+     `ledger_refused`, `intercompany_refused`, `workload_identity_refused`, `transfer_lineage_invalid`,
+     `cross_entity_classification_mismatch`, `forwarding_tenant`) is looked at again every hour, so a fix is picked up
+     without anyone pressing anything. A person's attempt starts a return's retries afresh. Each attempt's outcome, detail
+     and time are on the row (`last_outcome`, `last_detail`, `last_attempt_at`, `attempts`).
+  7. **Overdue alert.** A transfer still outstanding `TREASURY_POSTING_OVERDUE_AFTER` (default 24 h; interim, decision
+     user 2026-12-26) after treasury recorded its settlement is alerted once (per settlement): a Warn log, the counter
+     `treasury_posting_overdue_alerts_total`, and `treasury-transfer.posting-overdue` (schema 1.0.0; status, last outcome,
+     attempts) from the outbox in the same transaction as the row's `overdue_alerted_at`, written once. The gauge
+     `treasury_posting_overdue_transfers` counts them, alerted or not, until they complete. The clock starts when treasury
+     recorded the settlement, not at the bank's settlement time: a settlement reported days late is not overdue before
+     treasury could act; transfers already outstanding at migration count from their settlement. The alert notifies; the
+     close is held by the transfer's close blocker (B49, financial-close TR-05c4). It runs even with the resumer off.
+  8. **Switch.** `TREASURY_POSTING_RESUMER` `on` (default) or `off`, parsed strictly; off stops the attempts only. Every
+     duration setting is at least 1 s and the retry maximum not below its base, or the service does not start.
+  **Interim, reversible:** the 24-hour threshold; the retryable reasons; the backoff; the resumer on by default (it acts
+  only for tenants on treasury's workload, which is off by default). **Not here:** an overdue alert for return
+  corrections (they are listed in the recovery queue, `GET /v1/treasury/return-corrections`, with why); an operator
+  endpoint to list the queue (read `treasury_posting_work`); LISTEN/NOTIFY for sub-interval latency.
+  **Deploy:** migration 000038 backfills outstanding transfers and pending returns (a pending return's last person is its
+  accountable person); its down is refused once the resumer has made a return correction attempt
+  (`correction_accountable_by` is then the only record of the person it acted for). **Metrics:**
+  `treasury_posting_resumer_attempts_total{kind,outcome}`, `treasury_posting_resumer_failures_total` (store errors and
+  lost leases), plus the two above.
+  Tests: the rules (`internal/domain/tr05b3_posting_resumer_test.go`); settings (`internal/config/tr05b3_posting_resumer_test.go`);
+  the resumer's decisions, scheduling, waiting, failures, shutdown (`internal/postingresumer/resumer_test.go`); the steps
+  it runs, a forwarding tenant, nothing left, each thing that stops it, a return retried in its person's name and every
+  refusal before an attempt (`internal/handler/tr05b3_posting_resumer_test.go`); real Postgres: settlement and completion,
+  leg evidence and a nudge during an attempt, the lease and fenced finish, overdue once with its event, return queueing
+  and accountability, Go/SQL parity, every database guard, the application role under FORCE RLS, the backfill and the
+  down (also as the owner) (`internal/store/tr05b3_posting_work_test.go`). Mutation checks: 98 mutants, 95 caught,
+  3 equivalent (the return's status check, duplicated by the reason invariant; each overdue time filter alone, killed
+  together); 6 first-run survivors closed.
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

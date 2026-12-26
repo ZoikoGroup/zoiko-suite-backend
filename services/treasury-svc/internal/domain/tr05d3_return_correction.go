@@ -309,6 +309,23 @@ type ReturnCorrectionOutcome struct {
 	// CorrectionIdentity is how this attempt reached general-ledger-svc and intercompany-accounting-svc
 	// (CorrectionIdentityWorkload or CorrectionIdentityForwarded, TR-05d4c); empty when it reached neither.
 	CorrectionIdentity string
+
+	// AccountableActorID is the person accountable for the attempt when ActorPrincipalID is treasury itself (the
+	// posting resumer's retry, TR-05b3): the person whose correction it repeats. Empty for a person's own attempt,
+	// who is then accountable.
+	AccountableActorID string
+}
+
+// Accountable is the person accountable for the attempt: AccountableActorID, or the person who made it; empty when
+// neither is a person.
+func (o ReturnCorrectionOutcome) Accountable() string {
+	if o.AccountableActorID != "" {
+		return o.AccountableActorID
+	}
+	if IsSystemActor(o.ActorPrincipalID) {
+		return ""
+	}
+	return o.ActorPrincipalID
 }
 
 // PendingReasonFor classifies a failed step: what general-ledger-svc, intercompany-accounting-svc or

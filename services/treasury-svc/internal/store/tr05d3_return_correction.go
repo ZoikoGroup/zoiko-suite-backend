@@ -161,11 +161,12 @@ func (s *PgStore) RecordReturnCorrectionOutcome(ctx context.Context, o domain.Re
 			   SET status = $5::text, correction_pending_reason = NULLIF($6::text, ''), correction_pending_detail = NULLIF($7::text, ''),
 			       correction_journal_id = NULLIF($8::text, ''), intercompany_correction_id = NULLIF($9::text, ''),
 			       correction_attempts = correction_attempts + 1, correction_attempted_by = $10::text, correction_attempted_at = now(),
+			       correction_accountable_by = NULLIF($11::text, ''),
 			       reconciled_by = CASE WHEN $5::text = 'RECONCILED' THEN $10::text END,
 			       reconciled_at = CASE WHEN $5::text = 'RECONCILED' THEN now() END
 			 WHERE return_id::text = $1 AND tenant_id = $2 AND status = $3 AND correction_attempts = $4
 			RETURNING `+transferReturnColumns,
-			r.ReturnID, o.TenantID, r.Status, r.CorrectionAttempts, status, reason, detail, journalID, icID, o.ActorPrincipalID), &out); err != nil {
+			r.ReturnID, o.TenantID, r.Status, r.CorrectionAttempts, status, reason, detail, journalID, icID, o.ActorPrincipalID, o.Accountable()), &out); err != nil {
 			return err
 		}
 		data := map[string]any{
@@ -191,6 +192,10 @@ func (s *PgStore) RecordReturnCorrectionOutcome(ctx context.Context, o domain.Re
 		if o.CorrectionIdentity != "" {
 			// TR-05d4c: how this attempt reached general-ledger-svc and intercompany-accounting-svc.
 			data["correction_identity"] = o.CorrectionIdentity
+		}
+		if out.CorrectionAccountableBy != "" {
+			// TR-05b3: the person accountable for the attempt, apart from who made it (the resumer, when it retried).
+			data["correction_accountable_by"] = out.CorrectionAccountableBy
 		}
 		return s.enqueueTransferReturnEvent(ctx, tx, fact, t, &out, o.ActorPrincipalID, data)
 	})

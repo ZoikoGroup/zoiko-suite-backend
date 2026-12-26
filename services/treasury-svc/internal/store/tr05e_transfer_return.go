@@ -27,7 +27,7 @@ const transferReturnColumns = `
 	breakdown_version, COALESCE(breakdown_recorded_by, ''), breakdown_recorded_at, breakdown_verified_by, breakdown_verified_at,
 	COALESCE(correction_journal_id, ''), COALESCE(intercompany_correction_id, ''), COALESCE(correction_pending_reason, ''),
 	COALESCE(correction_pending_detail, ''), correction_attempts, COALESCE(correction_attempted_by, ''), correction_attempted_at,
-	reconciled_by, reconciled_at`
+	reconciled_by, reconciled_at, COALESCE(correction_accountable_by, '')`
 
 func scanTransferReturn(row pgx.Row, r *domain.TransferReturn) error {
 	// The amount and residual are NULL until evidence is recorded and verified; Decimal refuses an empty value.
@@ -42,7 +42,7 @@ func scanTransferReturn(row pgx.Row, r *domain.TransferReturn) error {
 		&r.BreakdownVersion, &r.BreakdownRecordedBy, &r.BreakdownRecordedAt, &r.BreakdownVerifiedBy, &r.BreakdownVerifiedAt,
 		&r.CorrectionJournalID, &r.IntercompanyCorrectionID, &r.CorrectionPendingReason,
 		&r.CorrectionPendingDetail, &r.CorrectionAttempts, &r.CorrectionAttemptedBy, &r.CorrectionAttemptedAt,
-		&r.ReconciledBy, &r.ReconciledAt); err != nil {
+		&r.ReconciledBy, &r.ReconciledAt, &r.CorrectionAccountableBy); err != nil {
 		return err
 	}
 	var err error

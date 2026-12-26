@@ -14,9 +14,13 @@
       "minimum": 1,
       "description": "Which recording of the breakdown this is; a verifier verifies one recording. Present when breakdown_recorded."
     },
+    "correction_accountable_by": {
+      "type": "string",
+      "description": "The person accountable for this attempt (TR-05b3, ZS-FIN-CTO-003 Q12): correction_attempted_by when a person ran it; when the posting resumer retried it (correction_attempted_by system:treasury-svc:posting-resumer), the person whose correction it repeated, authorized again before the retry and named to general-ledger-svc and intercompany-accounting-svc as the accountable actor. Absent for an attempt made before treasury-svc migration 000038."
+    },
     "correction_attempted_by": {
       "type": "string",
-      "description": "Who ran this attempt: the person, authorized here; general-ledger-svc and intercompany-accounting-svc record them as the correction's accountable actor (TR-05d4c)."
+      "description": "Who ran this attempt: the person, authorized here, or system:treasury-svc:posting-resumer when the posting resumer retried it (TR-05b3; the person is then correction_accountable_by). general-ledger-svc and intercompany-accounting-svc record the accountable person as the correction's accountable actor (TR-05d4c)."
     },
     "correction_attempts": {
       "type": "integer",

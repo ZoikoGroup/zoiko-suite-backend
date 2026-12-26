@@ -597,7 +597,8 @@ func TestTR05d3_MigrationDownAndUp(t *testing.T) {
 		}
 		return string(b)
 	}
-	down, up := read("000035_transfer_return_corrections.down.sql"), read("000035_transfer_return_corrections.up.sql")
+	// 000038 (TR-05b3) builds on these columns and goes down first, as golang-migrate runs them.
+	down, up := read("000038_posting_resumer.down.sql")+"\n"+read("000035_transfer_return_corrections.down.sql"), read("000035_transfer_return_corrections.up.sql")
 	bg := context.Background()
 	run := func(stmts ...string) error {
 		tx, err := testPool.Begin(bg)

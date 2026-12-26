@@ -137,6 +137,7 @@ func TestMain(m *testing.M) {
 		"000035_transfer_return_corrections.up.sql",
 		"000036_return_correction_workload_reasons.up.sql",
 		"000037_transfer_leg_evidence.up.sql",
+		"000038_posting_resumer.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {
@@ -190,6 +191,10 @@ func cleanTables(t *testing.T) {
 		"ALTER TABLE cash_position_stale_timers DISABLE TRIGGER trg_guard_cash_position_stale_timer",
 		"DELETE FROM cash_position_stale_timers",
 		"ALTER TABLE transfer_type_enablements DISABLE TRIGGER trg_guard_transfer_type_enablement",
+		// TR-05b3: the posting resumer's queue references transfers and is never deleted.
+		"ALTER TABLE treasury_posting_work DISABLE TRIGGER trg_guard_treasury_posting_work",
+		"DELETE FROM treasury_posting_work",
+		"ALTER TABLE treasury_posting_work ENABLE TRIGGER trg_guard_treasury_posting_work",
 		"ALTER TABLE treasury_transfer_returns DISABLE TRIGGER trg_guard_treasury_transfer_return",
 		"DELETE FROM treasury_transfer_returns",
 		"ALTER TABLE treasury_transfer_returns ENABLE TRIGGER trg_guard_treasury_transfer_return",

@@ -118,6 +118,10 @@ type Config struct {
 	// Workload is how a return's correction reaches general-ledger-svc and intercompany-accounting-svc (TR-05d4c):
 	// see WorkloadConfig.
 	Workload WorkloadConfig
+
+	// PostingResumer posts settled cross-entity transfers and retries return corrections pending on an outage, as
+	// treasury's workload, and alerts overdue transfers (TR-05b3): see tr05b3_posting_resumer.go.
+	PostingResumer PostingResumerConfig
 }
 
 // Validate reports configuration the service must not start with.
@@ -267,6 +271,9 @@ func Load() (*Config, error) {
 		tokenizationEnforcedRaw:    os.Getenv("TOKENIZATION_ENFORCED"),
 	}
 	if err := loadWorkload(cfg); err != nil {
+		return nil, err
+	}
+	if err := loadPostingResumer(cfg); err != nil {
 		return nil, err
 	}
 	return cfg, nil

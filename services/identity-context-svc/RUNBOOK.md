@@ -613,7 +613,12 @@ plus the actions the receiving service names). For treasury-svc the binding name
 intercompany-accounting-svc B19), each granted on the entities concerned (the pair action on both entities of a
 cross-entity pair). treasury-svc uses all four for a tenant it no longer forwards for (`TREASURY_WORKLOAD_FORWARD_TENANTS`,
 treasury B48, B50): grant them before removing the tenant from that list, or its returns stay CORRECTION_PENDING and
-its transfers' journals stay held (`ledger_refused` / `intercompany_refused`).
+its transfers' journals stay held (`ledger_refused` / `intercompany_refused`). From the moment a tenant leaves the list,
+treasury's posting resumer (treasury B51, `TREASURY_POSTING_RESUMER`, on by default) posts that tenant's settled
+cross-entity transfers and retries its return corrections pending on an outage within a minute or so, without anyone
+pressing Execute: a missing grant shows as `last_outcome` `ledger_refused` / `intercompany_refused` on the transfer's
+queue row (`treasury_posting_work`) and, after `TREASURY_POSTING_OVERDUE_AFTER` (24 h), as
+`treasury-transfer.posting-overdue`.
 
 ### 13.3 Revoking
 
