@@ -135,7 +135,7 @@ func TestPgStore_RenewalNotices_ReannouncedForANewEndDate(t *testing.T) {
 	if n, err := s.SweepRenewalNotices(context.Background(), d1, 10); err != nil || n != 1 {
 		t.Fatalf("first: %d %v", n, err)
 	}
-	if _, err := super.Exec(context.Background(), `UPDATE contracts SET effective_to='2027-03-01' WHERE contract_id=$1`, c.ContractID); err != nil {
+	if _, err := super.Exec(context.Background(), `UPDATE contracts SET effective_to='2027-03-01', renewed_at=now() WHERE contract_id=$1`, c.ContractID); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := s.SweepRenewalNotices(context.Background(), d1, 10); n != 0 {

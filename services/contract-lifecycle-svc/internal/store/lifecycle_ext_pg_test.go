@@ -182,8 +182,13 @@ func TestLifecycleExt_CompareVersions(t *testing.T) {
 	}
 
 	// A version written before terms were captured cannot be compared on them, and says so.
-	if _, err := pool.Exec(ctx, `UPDATE contract_versions SET content_captured=false WHERE contract_id=$1 AND version_number=1`, c.ContractID); err != nil {
-		t.Fatal(err)
+	// (A stored version is immutable; the fixture steps round the guard as the table owner to fake a legacy row.)
+	for _, q := range []string{`ALTER TABLE contract_versions DISABLE TRIGGER trg_contract_versions_immutability`,
+		`UPDATE contract_versions SET content_captured=false WHERE contract_id='` + c.ContractID + `' AND version_number=1`,
+		`ALTER TABLE contract_versions ENABLE TRIGGER trg_contract_versions_immutability`} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cmp, _ = s.CompareVersions(ctx, c.ContractID, 1, 2)
 	var notCaptured int
