@@ -62,6 +62,13 @@ var canonicalType = map[string]string{
 	"containment.switch.cancelled":            "com.zoikosuite.legal.share-filing-containment-switch.cancelled",
 	"containment.switch.reviewed":             "com.zoikosuite.legal.share-filing-containment-switch.reviewed",
 	"containment.switch.restored":             "com.zoikosuite.legal.share-filing-containment-switch.restored",
+	// L21 tenant-wide emergency containment (separately governed from the per-entity switches above).
+	"tenant_containment.requested":        "com.zoikosuite.legal.corporate-tenant-containment.requested",
+	"tenant_containment.engaged":          "com.zoikosuite.legal.corporate-tenant-containment.engaged",
+	"tenant_containment.cancelled":        "com.zoikosuite.legal.corporate-tenant-containment.cancelled",
+	"tenant_containment.reviewed":         "com.zoikosuite.legal.corporate-tenant-containment.reviewed",
+	"tenant_containment.restore_approved": "com.zoikosuite.legal.corporate-tenant-containment.restore-approved",
+	"tenant_containment.restored":         "com.zoikosuite.legal.corporate-tenant-containment.restored",
 	"register_evidence.supersession_proposed": "com.zoikosuite.legal.register-evidence.supersession-proposed",
 	"register_evidence.superseded":            "com.zoikosuite.legal.register-evidence.superseded",
 	"register_evidence.restricted":            "com.zoikosuite.legal.register-evidence.restricted",
@@ -91,6 +98,7 @@ const SchemaVersion = "1.0.0"
 var aggregateIDPaths = map[string][]string{
 	"corporate-record": {"payload.record_id", "action_id"},
 	"share-filing-containment-switch": {"payload.switch_id"},
+	"corporate-tenant-containment": {"payload.tenant_switch_id"},
 	"corporate-outbox-redrive": {"redrive_id"},
 }
 
