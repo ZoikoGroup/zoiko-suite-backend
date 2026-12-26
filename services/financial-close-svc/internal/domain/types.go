@@ -1134,6 +1134,11 @@ type CloseReliance struct {
 	// blocking. Absent from manifests signed before PC-05b.
 	GateModes      []RelianceGateMode `json:"gate_modes,omitempty"`
 	ObservedIssues []string           `json:"observed_issues,omitempty"`
+
+	// TreasuryCloseBlockersThrough (tracker TR-05c4) is the day through which treasury-svc was asked for the transfers
+	// that block the close (TREASURY_TRANSFER gate not OFF); its answer is in the issues or observed_issues. Absent from
+	// manifests signed before TR-05c4 and when the gate is OFF.
+	TreasuryCloseBlockersThrough *string `json:"treasury_close_blockers_through,omitempty"`
 }
 
 // RelianceGateMode is one gate's mode in a close's reliance (tracker PC-05b).

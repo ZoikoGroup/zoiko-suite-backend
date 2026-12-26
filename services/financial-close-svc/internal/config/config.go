@@ -174,6 +174,14 @@ type Config struct {
 	// entity with no recorded mode is ENFORCE. In ENV=local they remain the default of an entity with no recorded mode.
 	CloseGateModeCeiling     bool
 	SubledgerGateModeCeiling bool
+
+	// Tracker TR-05c4 (ZS-FIN-CTO-002 T8): TREASURY_TRANSFER_GATE_MODE for the TREASURY_TRANSFER gate (treasury's close
+	// blockers), read like SUBLEDGER_CONTROL_GATE_MODE: "enforce" (the default) or "off", which only ENV=local accepts. It
+	// is the mode of an entity with no recorded mode in ENV=local; set to "enforce" by name (or an unreadable value) it
+	// raises every entity to ENFORCE (TreasuryTransferGateModeCeiling).
+	TreasuryTransferGateMode        string
+	TreasuryTransferGateModeInvalid bool
+	TreasuryTransferGateModeCeiling bool
 }
 
 // MaxPeriodMirrorReopenWindow is accounting-period-svc's REOPEN_MAX_WINDOW default.
@@ -264,6 +272,12 @@ func Load() (*Config, error) {
 		cutoffDays = n
 	}
 
+	treasuryMode, treasuryModeInvalid := normalizeSubledgerControlGateMode(os.Getenv("TREASURY_TRANSFER_GATE_MODE"))
+	if treasuryMode == "off" && env("ENV", "local") != "local" {
+		return nil, fmt.Errorf("TREASURY_TRANSFER_GATE_MODE=off is accepted only with ENV=local: outside it the gate is set per legal " +
+			"entity (close_gate_modes, gate TREASURY_TRANSFER), and a deployment-wide setting never weakens it")
+	}
+
 	var reperformFrom time.Time
 	if raw := strings.TrimSpace(os.Getenv("FINCLOSE_EXCEPTION_REPERFORM_FROM")); raw != "" {
 		d, err := time.Parse(time.DateOnly, raw)
@@ -345,6 +359,10 @@ func Load() (*Config, error) {
 
 		CloseGateModeCeiling:     raisesToEnforce(os.Getenv("FINCTRL_CLOSE_GATE_MODE")),
 		SubledgerGateModeCeiling: raisesToEnforce(os.Getenv("SUBLEDGER_CONTROL_GATE_MODE")),
+
+		TreasuryTransferGateMode:        treasuryMode,
+		TreasuryTransferGateModeInvalid: treasuryModeInvalid,
+		TreasuryTransferGateModeCeiling: raisesToEnforce(os.Getenv("TREASURY_TRANSFER_GATE_MODE")),
 	}, nil
 }
 

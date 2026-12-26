@@ -3721,6 +3721,10 @@ services:
       BANK_RECONCILIATION_SERVICE_URL: "http://bank-reconciliation-svc:8102"
       BANK_RECON_GATE_MODE: "enforce"
       BANK_RECON_CUTOFF_DAYS: "4"
+      # TR-05c4 (financial-close B48): treasury's close blockers (held cross-entity journals,
+      # legs on different bank value dates, reversed credits) are the TREASURY_TRANSFER gate,
+      # set per entity like the others. TREASURY_TRANSFER_GATE_MODE unset = "enforce" for an
+      # entity with no mode in ENV=local; "enforce" by name raises every entity; "off" local only.
       # The three topics this service's own ACC-18 lineage Kafka consumer
       # subscribes to (asset-management-svc's, inventory-management-svc's
       # and project-accounting-svc's own events topics) — satisfies the

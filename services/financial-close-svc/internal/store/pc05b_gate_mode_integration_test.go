@@ -130,7 +130,7 @@ func TestPC05b_RequestApproveVersionsAndPublishes(t *testing.T) {
 	data := evs[0]["data"].(map[string]any)
 	if data["mode"] != domain.GateModeObserve || data["previous_mode"] != "ENFORCE (no mode recorded)" || data["version"] != float64(1) ||
 		data["change_control_ref"] != "CHG-1" || data["approved_by_principal_id"] != "finance-controls-1" || data["book_id"] != "" ||
-		data["provisional_until"] == nil || evs[0]["legal_entity_id"] != entity || evs[0]["schema_version"] != "1.0.0" {
+		data["provisional_until"] == nil || evs[0]["legal_entity_id"] != entity || evs[0]["schema_version"] != "1.1.0" {
 		t.Fatalf("approved event: %v", evs[0])
 	}
 

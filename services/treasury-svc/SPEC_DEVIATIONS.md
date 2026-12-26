@@ -2585,7 +2585,7 @@ These BNK-10 rules are met and verified in the code:
      `LEG_VALUE_DATES_DIFFER`, and `CREDIT_EVIDENCE_REVERSED` (the journal was posted on a credit Banking has since
      reversed, nothing in its place). Each names the first day it affects (the earlier leg value date when they
      differ; else the debit's value date, its booking date, or BNK-07's settlement day). An empty list is the only
-     "nothing blocks". Making financial-close-svc refuse a close on it is TR-05c4.
+     "nothing blocks". financial-close-svc reads it as its TREASURY_TRANSFER close gate (its B48, TR-05c4).
   7. **Database rules** (any writer): a leg is the transfer's tenant's; a debit is the paying account's, from the
      payment that settled it, one per transfer; a credit is a kept credit of exactly the transfer's amount and currency
      into its receiving account, with that credit's dates and entity, not reversed, and at most one live per transfer;

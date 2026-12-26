@@ -2258,3 +2258,59 @@ currency, and the platform has nothing to backfill it from.
   rows and clean without), access-control `registered_actions_test.go`. Mutation checks: 48 of 51 caught. The 3 survivors are equivalent: the
   store's pending check, self-approval check and scope lock each have a database guard that gives the same answer (the
   one-pending unique index, the `sod_` CHECK, and the unique index plus `FOR UPDATE` plus the approval trigger).
+
+- **B48. Treasury's close blockers are a close gate, TREASURY_TRANSFER, set per legal entity and book like the others
+  (tracker TR-05c4; CTO directive ZS-FIN-CTO-002 T8 and D4 option B; migration `000040`).** T8: "If debit precedes
+  credit, approved in-transit accounting is necessary for accurate cutoffs; otherwise hold accounting exception and block
+  affected close." treasury-svc lists, per legal entity and day, the settled cross-entity transfers that keep the
+  entity's books from closing (treasury B49, `GET /v1/treasury/close-blockers`): `JOURNAL_HELD` (the journal is not
+  posted: a leg's evidence or bank value date is missing, or it waits to be posted), `LEG_VALUE_DATES_DIFFER` (the
+  accounting exception) and `CREDIT_EVIDENCE_REVERSED` (posted on a credit Banking has since reversed). Until now nothing
+  read them, so a close could pass over them.
+  1. **The check.** The readiness check (hard close, reclose, the readiness view and the period mirror's check) asks
+     treasury for the entity's blockers through the period's last day (UTC), as the person closing (`X-Principal-Id`;
+     treasury requires `TREASURY_POSITIONS_VIEW` on the entity). Any blocker is one issue
+     `treasury_transfer_blocked: <n> cross-entity treasury transfer(s) blocking the close: transfer <id> <kind> from
+     <day>, <amount> <currency>: <treasury's reason>; ...` naming up to ten (then `and <n> more`). The issue is the
+     blocker; resolving it is treasury's (link the credit, post the journal) or, for different dates, Accounting's
+     in-transit policy, which does not exist yet.
+  2. **Fail closed.** treasury unreachable, not deployed, answering anything but 200, or answering about another entity
+     or day, without a blocker list, or with a blocker naming neither leg's entity as this one: the close is refused
+     (503 `readiness_check_failed`). treasury's 403 is reported as a permission (403
+     `treasury_close_blockers_not_permitted`), as GL's posting backlog is. "Nothing blocks" is only an empty list.
+  3. **The mode** (D4). The gate is in B47's register: `TREASURY_TRANSFER` modes are requested, approved, versioned and
+     published (`accounting.close-gate-mode.approved` 1.1.0 adds the gate) exactly as the other two; the strictest book
+     applies; OBSERVE asks treasury and records the findings (or `treasury_transfers: not checked: ...`) in
+     `observed_issues` without blocking; OFF does not ask. Default deny: outside ENV=local an entity with no mode is
+     ENFORCE; wired without the register (no ENV=local marker) it is ENFORCE too, never silently skipped. The close
+     evidence names the gate in `gate_modes` and, when treasury was asked,
+     `treasury_close_blockers_through` (the day); both are absent from evidence signed before TR-05c4.
+  4. **`TREASURY_TRANSFER_GATE_MODE`** (B47's rule for deployment settings): `enforce` (default) or `off`, which only
+     ENV=local accepts (startup refuses it elsewhere). In ENV=local it is the mode of an entity with no recorded mode;
+     set to `enforce` by name, or an unreadable value (logged), it raises every entity to ENFORCE and never lowers one.
+     The Kubernetes manifest leaves it unset so the Controller can approve a provisional per-entity OBSERVE.
+  **Interim, reversible:** the gate's day is the period's last calendar day in UTC, the same day treasury's blockers are
+  dated by (bank value dates and booking dates are calendar dates); the issue is one line per close, not one per
+  transfer (the evidence names the transfers); a blocker whose transfer is already resolved in treasury disappears on
+  the next check (nothing is stored here).
+  **Deploy:** migration `000040` (the gate CHECK; down refused once a TREASURY_TRANSFER mode is recorded, also as the
+  table's owner); treasury-svc with B49 first (before it, its `close-blockers` route answers 404, which refuses the
+  close). **Outside ENV=local, from release every entity's treasury gate is ENFORCE**: the people who close need
+  `TREASURY_POSITIONS_VIEW` on their entities, and any cross-entity transfer settled but not yet posted blocks the
+  close until treasury resolves it or the Controller approves a provisional OBSERVE with change control.
+  **Frontend:** the close and readiness screens show the new issue and the 403 code; the gate-mode screens offer
+  `TREASURY_TRANSFER`; the close evidence can carry `treasury_close_blockers_through`.
+  Tests: `internal/domain/tr05c4_treasury_blockers_test.go` (the issue text, ten named then the rest counted, the gate
+  name), `internal/clients/tr05c4_treasury_blockers_test.go` (request, headers, the UTC day, every malformed or refused
+  answer an error, the receiving entity's blocker counted), `internal/handler/tr05c4_treasury_gate_test.go` (default deny
+  blocks and names the transfer, the readiness view, nothing blocking recorded with the day, outage 503, permission 403,
+  no source, OBSERVE with a blocker and with no answer, OFF not asking, an expired OFF enforcing, the local default both
+  ways, the deployment raise, the strictest book, unreadable modes, the effective view and the request endpoint),
+  `internal/config/config_tr05c4_test.go`, `internal/store/tr05c4_treasury_gate_integration_test.go` (a treasury mode
+  approved and published against the 1.1.0 contract, an unknown gate refused by the database, 000040 down refused also
+  as the table's owner, then down/up; the contract's gate enum equals the domain's gates, because the shared contract
+  check `eventing/integration.ValidatePayload` does not read enums), `internal/handler/tr05c4_treasury_gate_modes_test.go`
+  (an unreadable treasury mode refuses the close and the effective view without asking treasury; the gate wired
+  without the register still blocks). Mutation checks: 38 mutants, all caught; the first run left 4 alive (the
+  unwired-register path, which was fail-open and now fails closed; the two unreadable-treasury-mode paths; the
+  contract enum) and 3 that did not compile, all fixed with the tests above.

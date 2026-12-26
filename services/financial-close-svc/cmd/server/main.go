@@ -276,7 +276,12 @@ func main() {
 		SetKernelClose(clientsWrapper, cfg.KernelCloseGateMode == "enforce", cfg.KernelPeriodSealMode == "enforce", cfg.KernelRequiredReconciliations).
 		SetPeriodMirror(periodMirror).
 		// Tracker PC-05b (ZS-FIN-CTO-002 D4): gate modes per legal entity and book; the settings above only raise them.
-		SetCloseGateModes(cfg.Env == "local", cfg.CloseGateModeCeiling, cfg.SubledgerGateModeCeiling)
+		SetCloseGateModes(cfg.Env == "local", cfg.CloseGateModeCeiling, cfg.SubledgerGateModeCeiling).
+		// Tracker TR-05c4 (ZS-FIN-CTO-002 T8): treasury's close blockers are the TREASURY_TRANSFER gate.
+		SetTreasuryTransferGate(clientsWrapper, cfg.TreasuryTransferGateMode == "enforce", cfg.TreasuryTransferGateModeCeiling)
+	if cfg.TreasuryTransferGateModeInvalid {
+		log.Warn("unrecognised TREASURY_TRANSFER_GATE_MODE; treating as enforce (fail closed)")
+	}
 	if cfg.Env != "local" {
 		log.Info("close gates are set per legal entity (close_gate_modes): an entity with no approved mode is ENFORCE",
 			zap.Bool("financial_control_raised_to_enforce", cfg.CloseGateModeCeiling),

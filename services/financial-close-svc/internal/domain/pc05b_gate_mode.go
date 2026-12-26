@@ -21,6 +21,11 @@ const (
 	GateSubledgerControl = "SUBLEDGER_CONTROL"
 )
 
+// GateTreasuryTransfer is treasury-svc's close blockers: settled cross-entity transfers whose journal is held, whose legs
+// settled on different bank value dates, or whose credit Banking reversed (tracker TR-05c4; ZS-FIN-CTO-002 T8 "block
+// affected close"; SPEC_DEVIATIONS B48).
+const GateTreasuryTransfer = "TREASURY_TRANSFER"
+
 // Modes, weakest first.
 const (
 	GateModeOff     = "OFF"
@@ -60,7 +65,9 @@ type RequestGateModeRequest struct {
 }
 
 // ValidGate and ValidGateMode check caller input.
-func ValidGate(g string) bool { return g == GateFinancialControl || g == GateSubledgerControl }
+func ValidGate(g string) bool {
+	return g == GateFinancialControl || g == GateSubledgerControl || g == GateTreasuryTransfer
+}
 
 func ValidGateMode(m string) bool {
 	return m == GateModeOff || m == GateModeObserve || m == GateModeEnforce
@@ -78,7 +85,7 @@ func GateModeStrength(m string) int {
 }
 
 const (
-	ErrGateModeInvalid              = errorString("gate must be FINANCIAL_CONTROL or SUBLEDGER_CONTROL and mode OFF, OBSERVE or ENFORCE")
+	ErrGateModeInvalid              = errorString("gate must be FINANCIAL_CONTROL, SUBLEDGER_CONTROL or TREASURY_TRANSFER and mode OFF, OBSERVE or ENFORCE")
 	ErrGateModeNotFound             = errorString("close gate mode not found")
 	ErrGateModeNotPending           = errorString("the close gate mode request is already decided")
 	ErrGateModePending              = errorString("another close gate mode request for this scope awaits a decision")

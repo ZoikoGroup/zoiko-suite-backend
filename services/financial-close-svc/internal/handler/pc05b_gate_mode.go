@@ -226,9 +226,19 @@ func (h *Handler) GetEffectiveCloseGateModes(w http.ResponseWriter, r *http.Requ
 		h.writeGateModeErr(w, err)
 		return
 	}
+	gates := relianceGateModes(fin, sub)
+	// Tracker TR-05c4: the treasury transfer gate, when it exists.
+	trs, wired, err := h.treasuryGateModeFor(r.Context(), legalEntityID)
+	if err != nil {
+		h.writeGateModeErr(w, err)
+		return
+	}
+	if wired {
+		gates = append(gates, domain.RelianceGateMode{Gate: domain.GateTreasuryTransfer, Mode: trs.mode, Source: trs.source})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"legal_entity_id": legalEntityID,
-		"gates":           relianceGateModes(fin, sub),
+		"gates":           gates,
 	})
 }
 

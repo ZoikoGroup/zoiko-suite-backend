@@ -479,6 +479,10 @@ type Handler struct {
 	// gateModes (tracker PC-05b, SetCloseGateModes): the close reads each gate's mode per legal entity from
 	// close_gate_modes. nil keeps the deployment-wide settings alone (behaviour before PC-05b).
 	gateModes *gateModeSettings
+
+	// treasuryGate (tracker TR-05c4, SetTreasuryTransferGate): treasury's close blockers as the TREASURY_TRANSFER gate.
+	// nil: the gate does not exist (behaviour before TR-05c4).
+	treasuryGate *treasuryGateSettings
 }
 
 // KernelClose is what the period close asks of the accounting kernel.
@@ -5640,6 +5644,17 @@ func (h *Handler) checkReadiness(ctx context.Context, tenantID, principalID stri
 	if h.gateModes != nil {
 		reliance.GateModes = relianceGateModes(fin, sub)
 	}
+	// Tracker TR-05c4: the treasury transfer gate's mode, when the gate exists. Unreadable refuses the close.
+	trs, trsWired, err := h.treasuryGateModeFor(ctx, fp.LegalEntityID)
+	if err != nil {
+		h.log.Error("failed to read the treasury transfer gate mode", zap.Error(err))
+		return nil, nil, fmt.Errorf("close gate modes: %w", err)
+	}
+	if !trsWired {
+		trs = gateDecision{domain.GateModeOff, ""}
+	} else {
+		reliance.GateModes = append(reliance.GateModes, domain.RelianceGateMode{Gate: domain.GateTreasuryTransfer, Mode: trs.mode, Source: trs.source})
+	}
 
 	unposted, err := h.clients.GetUnpostedJournalsCount(ctx, tenantID, fp.LegalEntityID, fp.PeriodName)
 	if err != nil {
@@ -5715,6 +5730,16 @@ func (h *Handler) checkReadiness(ctx context.Context, tenantID, principalID stri
 		if issues, err = applyGateMode(fin.mode, "financial_controls", issues, found, err, reliance); err != nil {
 			return nil, nil, err
 		}
+	}
+
+	// Tracker TR-05c4: treasury's cross-entity transfers that block the close (ZS-FIN-CTO-002 T8).
+	if trs.mode != domain.GateModeOff {
+		found, err := h.treasuryTransferIssues(ctx, tenantID, principalID, fp)
+		if issues, err = applyGateMode(trs.mode, "treasury_transfers", issues, found, err, reliance); err != nil {
+			return nil, nil, err
+		}
+		through := periodLastDay(fp).Format("2006-01-02")
+		reliance.TreasuryCloseBlockersThrough = &through
 	}
 
 	return issues, reliance, nil
@@ -6234,6 +6259,10 @@ func (s hmacSigner) Verify(hash []byte, signature, keyID string) (bool, bool) {
 func (h *Handler) writeReadinessErr(w http.ResponseWriter, err error) {
 	if errors.Is(err, domain.ErrPostingBacklogForbidden) {
 		writeError(w, http.StatusForbidden, "posting_backlog_not_permitted", string(domain.ErrPostingBacklogForbidden)+"; close blocked")
+		return
+	}
+	if errors.Is(err, domain.ErrTreasuryCloseBlockersForbidden) {
+		writeError(w, http.StatusForbidden, "treasury_close_blockers_not_permitted", string(domain.ErrTreasuryCloseBlockersForbidden)+"; close blocked")
 		return
 	}
 	if errors.Is(err, domain.ErrLedgerPageTruncated) {

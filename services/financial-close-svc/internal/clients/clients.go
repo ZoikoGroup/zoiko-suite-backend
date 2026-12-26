@@ -1746,6 +1746,64 @@ func (c *Clients) ListBankAccounts(ctx context.Context, tenantID, principalID, l
 	return out, nil
 }
 
+// GetTreasuryCloseBlockers asks treasury-svc which settled cross-entity transfers keep the legal entity's books from
+// closing through the given day (tracker TR-05c4; treasury B49, GET /v1/treasury/close-blockers). Any failure is an
+// error, never an empty list: "nothing blocks" is the only answer that lets a close through. treasury's 403 is a
+// permission (ErrTreasuryCloseBlockersForbidden), not an outage. An answer about another entity or day, or a blocker
+// that names neither leg's entity as this one, is refused as malformed.
+func (c *Clients) GetTreasuryCloseBlockers(ctx context.Context, tenantID, principalID, legalEntityID string, through time.Time) ([]domain.TreasuryCloseBlocker, error) {
+	if c.treasuryURL == "" || strings.TrimSpace(legalEntityID) == "" {
+		return nil, domain.ErrTreasuryUnavailable
+	}
+	u, err := url.Parse(c.treasuryURL + "/v1/treasury/close-blockers")
+	if err != nil {
+		return nil, domain.ErrTreasuryUnavailable
+	}
+	day := through.UTC().Format("2006-01-02")
+	q := u.Query()
+	q.Set("legal_entity_id", legalEntityID)
+	q.Set("through", day)
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, domain.ErrTreasuryUnavailable
+	}
+	req.Header.Set("X-Tenant-Id", tenantID)
+	req.Header.Set("X-Principal-Id", principalID)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		c.log.Error("treasury-svc unreachable", zap.Error(err))
+		return nil, domain.ErrTreasuryUnavailable
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusForbidden:
+		return nil, domain.ErrTreasuryCloseBlockersForbidden
+	default:
+		c.log.Error("treasury-svc close blockers returned non-200", zap.Int("status", resp.StatusCode))
+		return nil, fmt.Errorf("%w: close blockers answered %d", domain.ErrTreasuryUnavailable, resp.StatusCode)
+	}
+	var out struct {
+		LegalEntityID string                         `json:"legal_entity_id"`
+		Through       string                         `json:"through"`
+		Blockers      *[]domain.TreasuryCloseBlocker `json:"blockers"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("%w: decode close blockers: %v", domain.ErrTreasuryUnavailable, err)
+	}
+	if out.Blockers == nil || out.LegalEntityID != legalEntityID || out.Through != day {
+		return nil, fmt.Errorf("%w: close blockers answered for %q through %q (asked %q through %s), or without a blocker list",
+			domain.ErrTreasuryUnavailable, out.LegalEntityID, out.Through, legalEntityID, day)
+	}
+	for _, b := range *out.Blockers {
+		if b.TransferID == "" || (b.SourceLegalEntityID != legalEntityID && b.TargetLegalEntityID != legalEntityID) {
+			return nil, fmt.Errorf("%w: close blocker %q is not this entity's", domain.ErrTreasuryUnavailable, b.TransferID)
+		}
+	}
+	return *out.Blockers, nil
+}
+
 // GetBankReconciliationStatus asks bank-reconciliation-svc for each account's
 // latest certified and latest run with a statement date in [start, end].
 func (c *Clients) GetBankReconciliationStatus(ctx context.Context, tenantID, principalID, legalEntityID string, start, end time.Time) ([]domain.BankAccountReconStatus, error) {
