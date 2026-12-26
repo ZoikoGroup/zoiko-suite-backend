@@ -735,3 +735,139 @@ func TestRedrive_ListsAreTenantAndEntityScoped(t *testing.T) {
 		t.Fatalf("another tenant sees redrives: %+v", rds)
 	}
 }
+
+// ZS-LEG-DEC-083 G4: dry run, rate limit, ceilings, frozen scope, idempotent requeue.
+
+func TestRedrive_DryRunIsReadOnly(t *testing.T) {
+	e := newRDEnv(t)
+	ids := e.seedMany(t, 5) // direct limit is 3: a real request would be BULK
+	pub := e.seed(t, e.tenant, e.entity, "thing.created", "published")
+	eventsBefore := e.count(t, `SELECT count(*) FROM event_outbox WHERE tenant_id = $1`, e.tenant)
+	pv, err := e.st.PreviewRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity, EventIDs: append(append([]string{}, ids...), pub)}, Actor: "maker"}, rdPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pv.DryRun || pv.Mode != "BULK" || !pv.RequiresApproval || pv.WouldRequeueCount != 5 || len(pv.EventIDs) != 5 ||
+		len(pv.IneligibleEventIDs) != 1 || pv.IneligibleEventIDs[0] != pub || pv.DirectLimit != 3 || pv.ApprovalTTLSeconds != 3600 {
+		t.Fatalf("preview: %+v", pv)
+	}
+	if e.count(t, `SELECT count(*) FROM outbox_redrive_requests WHERE tenant_id = $1`, e.tenant) != 0 ||
+		e.count(t, `SELECT count(*) FROM outbox_requeues WHERE tenant_id = $1`, e.tenant) != 0 ||
+		e.count(t, `SELECT count(*) FROM event_outbox WHERE tenant_id = $1`, e.tenant) != eventsBefore {
+		t.Fatal("a dry run recorded something")
+	}
+	for _, id := range ids {
+		if s := e.state(t, id); !s.Quarantined || s.Attempts == 0 {
+			t.Fatalf("a dry run changed a row: %+v", s)
+		}
+	}
+	// a preview of a direct-sized scope says so, and nothing eligible is the same refusal as a real request
+	if pv, err = e.st.PreviewRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity, EventIDs: ids[:2]}}, rdPolicy); err != nil || pv.Mode != "DIRECT" || pv.RequiresApproval {
+		t.Fatalf("direct preview: %+v %v", pv, err)
+	}
+	if _, err := e.st.PreviewRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity, EventIDs: []string{pub}}}, rdPolicy); !errors.Is(err, store.ErrRedriveNothingEligible) {
+		t.Fatalf("nothing eligible: %v", err)
+	}
+}
+
+func TestRedrive_RateLimitPerActor(t *testing.T) {
+	e := newRDEnv(t)
+	p := rdPolicy
+	p.RateLimit, p.RateWindow = 2, time.Hour
+	req := func(actor string) error {
+		e.seed(t, e.tenant, e.entity, "thing.created", "stranded")
+		_, err := e.st.RequestRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "fix", Actor: actor}, p)
+		return err
+	}
+	for i := 0; i < 2; i++ {
+		if err := req("op"); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	if err := req("op"); !errors.Is(err, store.ErrRedriveRateLimited) {
+		t.Fatalf("third request: %v", err)
+	}
+	// a dry run takes no slot and is not limited; another actor has its own allowance
+	if _, err := e.st.PreviewRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Actor: "op"}, p); err != nil {
+		t.Fatalf("preview while limited: %v", err)
+	}
+	if _, err := e.st.RequestRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "fix", Actor: "other"}, p); err != nil {
+		t.Fatalf("other actor: %v", err)
+	}
+	// the single-event requeue shares the limit
+	id := e.seed(t, e.tenant, e.entity, "thing.created", "stranded")
+	if _, err := e.st.RequeueOutboxEvent(e.ctx(), id, "fix", "", "op", "", p); !errors.Is(err, store.ErrRedriveRateLimited) {
+		t.Fatalf("requeue while limited: %v", err)
+	}
+	if !e.state(t, id).Quarantined {
+		t.Fatal("a rate-limited requeue moved the row")
+	}
+}
+
+func TestRedrive_PolicyCeilings(t *testing.T) {
+	e := newRDEnv(t)
+	e.seedMany(t, 1)
+	for name, mut := range map[string]func(*store.RedrivePolicy){
+		"direct limit above 25": func(p *store.RedrivePolicy) { p.DirectLimit = 26 },
+		"bulk above 500":        func(p *store.RedrivePolicy) { p.DirectLimit, p.MaxRows = 25, 501 },
+		"approval above 24h":    func(p *store.RedrivePolicy) { p.ApprovalTTL = 24*time.Hour + time.Second },
+	} {
+		p := rdPolicy
+		mut(&p)
+		if _, err := e.st.RequestRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "x", Actor: "op"}, p); !errors.Is(err, store.ErrRedriveInvalid) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	ok := store.RedrivePolicy{DirectLimit: 25, ApprovalTTL: 24 * time.Hour, MaxRows: 500}
+	if _, err := e.st.RequestRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "x", Actor: "op"}, ok); err != nil {
+		t.Fatalf("the directive's own limits were refused: %v", err)
+	}
+}
+
+func TestRedrive_ApprovalIsFrozenToTheRequestedRows(t *testing.T) {
+	e := newRDEnv(t)
+	frozen := e.seedMany(t, 5)
+	rd, err := e.st.RequestRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "bulk", Actor: "maker"}, rdPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := e.seedMany(t, 2) // quarantined after the request: not part of what the checker is asked to approve
+	got, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "ok", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *got.RequeuedCount != 5 || len(got.EventIDs) != 5 {
+		t.Fatalf("approval: %+v", got)
+	}
+	for _, id := range frozen {
+		if e.state(t, id).Quarantined {
+			t.Fatal("a frozen row was not requeued")
+		}
+	}
+	for _, id := range late {
+		if !e.state(t, id).Quarantined {
+			t.Fatal("approval reached a row outside the frozen scope")
+		}
+	}
+}
+
+func TestRedrive_SameRequestTwiceRequeuesOnce(t *testing.T) {
+	e := newRDEnv(t)
+	ids := e.seedMany(t, 2)
+	req := store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity, EventIDs: ids}, Reason: "fix", Actor: "op"}
+	if _, err := e.st.RequestRedrive(e.ctx(), req, rdPolicy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.RequestRedrive(e.ctx(), req, rdPolicy); !errors.Is(err, store.ErrRedriveNothingEligible) {
+		t.Fatalf("repeat: %v", err)
+	}
+	if _, err := e.st.RequeueOutboxEvent(e.ctx(), ids[0], "again", "", "op", "", rdPolicy); !errors.Is(err, store.ErrOutboxEventNotParked) {
+		t.Fatalf("repeat single requeue: %v", err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM outbox_requeues WHERE tenant_id = $1`, e.tenant); n != 2 {
+		t.Fatalf("requeue audit rows: %d", n)
+	}
+	if n := e.count(t, `SELECT count(*) FROM event_outbox WHERE tenant_id = $1 AND event_type = 'outbox.redrive_executed'`, e.tenant); n != 1 {
+		t.Fatalf("executed events: %d", n)
+	}
+}

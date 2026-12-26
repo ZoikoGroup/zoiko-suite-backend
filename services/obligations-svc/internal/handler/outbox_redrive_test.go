@@ -73,6 +73,14 @@ func (f *rdFakeStore) RequestRedrive(_ context.Context, r store.RedriveRequest, 
 	}
 	return f.redrive, nil
 }
+func (f *rdFakeStore) PreviewRedrive(_ context.Context, r store.RedriveRequest, _ store.RedrivePolicy) (*store.RedrivePreview, error) {
+	f.calls = append(f.calls, "preview")
+	f.lastReq = r
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &store.RedrivePreview{DryRun: true, LegalEntityID: r.Scope.LegalEntityID, Mode: "BULK", WouldRequeueCount: 30}, nil
+}
 func (f *rdFakeStore) GetRedrive(_ context.Context, id string) (*store.Redrive, error) {
 	if f.err != nil && f.redrive == nil {
 		return nil, f.err
@@ -315,5 +323,58 @@ func TestRedriveConfigFromEnv(t *testing.T) {
 	t.Setenv("OUTBOX_REDRIVE_DIRECT_LIMIT", "abc")
 	if _, err := handler.RedriveConfigFromEnv(); err == nil {
 		t.Fatal("a non-numeric limit was accepted")
+	}
+}
+
+func TestRedriveRoutes_DryRunAndRateLimit(t *testing.T) {
+	g := &rdGrants{grants: rdGrant("op", "le-1", "OUTBOX_REDRIVE_REQUEST")}
+	// a dry run needs no reason, calls only the preview, and is authorized as a redrive request
+	f := &rdFakeStore{}
+	w := rdDo(t, g, f, "POST", "/v1/admin/outbox/redrives", "op", `{"legal_entity_id":"le-1","dry_run":true}`)
+	rdCode(t, w, http.StatusOK)
+	if len(f.calls) != 1 || f.calls[0] != "preview" || f.lastReq.Actor != "op" {
+		t.Fatalf("calls %v", f.calls)
+	}
+	var pv store.RedrivePreview
+	if err := json.Unmarshal(w.Body.Bytes(), &pv); err != nil || !pv.DryRun || pv.WouldRequeueCount != 30 {
+		t.Fatalf("body %s (%v)", w.Body.String(), err)
+	}
+	// without the grant a dry run is refused like the real request
+	f = &rdFakeStore{}
+	rdCode(t, rdDo(t, &rdGrants{grants: map[string]bool{}}, f, "POST", "/v1/admin/outbox/redrives", "op", `{"legal_entity_id":"le-1","dry_run":true}`), http.StatusForbidden)
+	if len(f.calls) != 0 {
+		t.Fatal("an unauthorized dry run reached the store")
+	}
+	// a real request still needs a reason
+	rdCode(t, rdDo(t, g, &rdFakeStore{}, "POST", "/v1/admin/outbox/redrives", "op", `{"legal_entity_id":"le-1"}`), http.StatusBadRequest)
+	// rate limit maps to 429, for both the request and the single requeue
+	rdCode(t, rdDo(t, g, &rdFakeStore{err: store.ErrRedriveRateLimited}, "POST", "/v1/admin/outbox/redrives", "op", `{"legal_entity_id":"le-1","reason":"r"}`), http.StatusTooManyRequests)
+	g2 := &rdGrants{grants: rdGrant("op", "le-1", "OUTBOX_EVENT_REQUEUE")}
+	rdCode(t, rdDo(t, g2, &rdFakeStore{entity: "le-1", err: store.ErrRedriveRateLimited}, "POST", "/v1/admin/outbox/"+rdEvent+"/requeue", "op", `{"reason":"r"}`), http.StatusTooManyRequests)
+}
+
+func TestRedriveConfigFromEnv_CeilingsAndRateLimit(t *testing.T) {
+	for _, k := range []string{"OUTBOX_REDRIVE_DIRECT_LIMIT", "OUTBOX_REDRIVE_APPROVAL_TTL", "OUTBOX_REDRIVE_MAX_ROWS", "OUTBOX_REDRIVE_RATE_LIMIT", "OUTBOX_REDRIVE_RATE_WINDOW"} {
+		t.Setenv(k, "")
+	}
+	c, err := handler.RedriveConfigFromEnv()
+	if err != nil || c.RateLimit != 10 || c.RateWindow != time.Hour {
+		t.Fatalf("defaults: %+v %v", c, err)
+	}
+	for k, v := range map[string]string{
+		"OUTBOX_REDRIVE_DIRECT_LIMIT": "26", "OUTBOX_REDRIVE_APPROVAL_TTL": "25h", "OUTBOX_REDRIVE_MAX_ROWS": "501",
+		"OUTBOX_REDRIVE_RATE_LIMIT": "0", "OUTBOX_REDRIVE_RATE_WINDOW": "10s",
+	} {
+		t.Run(k, func(t *testing.T) {
+			t.Setenv(k, v)
+			if _, err := handler.RedriveConfigFromEnv(); err == nil {
+				t.Fatalf("%s=%s was accepted", k, v)
+			}
+		})
+	}
+	t.Setenv("OUTBOX_REDRIVE_RATE_LIMIT", "3")
+	t.Setenv("OUTBOX_REDRIVE_RATE_WINDOW", "30m")
+	if c, err = handler.RedriveConfigFromEnv(); err != nil || c.RateLimit != 3 || c.RateWindow != 30*time.Minute {
+		t.Fatalf("configured: %+v %v", c, err)
 	}
 }
