@@ -44,3 +44,21 @@ func TestLoadForcesEvidenceOn(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadSplitActionsFlagStrict(t *testing.T) {
+	cfg, err := load(t, map[string]string{"ENVIRONMENT": "dev"})
+	if err != nil || cfg.SplitActionsEnforced {
+		t.Fatalf("default must be legacy: %+v %v", cfg, err)
+	}
+	if cfg, err = load(t, map[string]string{"ENVIRONMENT": "dev", "LEGAL_SPLIT_ACTIONS_ENFORCED": "true"}); err != nil || !cfg.SplitActionsEnforced {
+		t.Fatalf("%+v %v", cfg, err)
+	}
+	if cfg, err = load(t, map[string]string{"ENVIRONMENT": "dev", "LEGAL_SPLIT_ACTIONS_ENFORCED": "false"}); err != nil || cfg.SplitActionsEnforced {
+		t.Fatalf("%+v %v", cfg, err)
+	}
+	for _, v := range []string{"1", "TRUE", "yes", " true", "on"} {
+		if _, err := load(t, map[string]string{"ENVIRONMENT": "dev", "LEGAL_SPLIT_ACTIONS_ENFORCED": v}); err == nil {
+			t.Fatalf("%q must refuse startup", v)
+		}
+	}
+}

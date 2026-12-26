@@ -53,6 +53,8 @@ type Handler struct {
 	holds           retention.Checker
 	requireEvidence bool
 	disputes        store.DisputeStore
+	// splitActions is LEGAL_SPLIT_ACTIONS_ENFORCED (E5); false enforces the legacy actions exactly as before.
+	splitActions bool
 
 	// contain and guard are Round 2 Q13 emergency containment; a nil guard refuses contained commands (default deny).
 	contain       *containment.API

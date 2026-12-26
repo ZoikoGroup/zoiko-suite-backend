@@ -26,6 +26,9 @@ type Config struct {
 	// RequireEvidence is always true (directive S7): completing an obligation requires COMPLETION evidence.
 	// OBLIGATION_REQUIRE_EVIDENCE=false refuses startup.
 	RequireEvidence bool
+	// SplitActionsEnforced (LEGAL_SPLIT_ACTIONS_ENFORCED, E5): false/unset enforces the legacy broad actions; true enforces the
+	// distinct split actions INSTEAD (never both, never either). Any other value refuses startup.
+	SplitActionsEnforced bool
 	// Tier is the explicit, allow-listed kind of environment (see ResolveTier).
 	Tier Tier
 	// DueSweepInterval is how often ACTIVE obligations that reached their due date are announced as DUE (0 disables).
@@ -60,7 +63,12 @@ func Load() (*Config, error) {
 	if err := checkEnforcedGates(os.Getenv); err != nil {
 		return nil, err
 	}
+	split, err := ParseSplitActions(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
+		SplitActionsEnforced: split,
 		Tier:                 tier,
 		EventResidencyRegion: region,
 		Port:                 port,
@@ -104,4 +112,16 @@ func sweepInterval() time.Duration {
 		return time.Hour
 	}
 	return d
+}
+
+// ParseSplitActions reads LEGAL_SPLIT_ACTIONS_ENFORCED strictly: "", "false" or "true" only (case and spaces are not forgiven).
+func ParseSplitActions(getenv func(string) string) (bool, error) {
+	switch v := getenv("LEGAL_SPLIT_ACTIONS_ENFORCED"); v {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("LEGAL_SPLIT_ACTIONS_ENFORCED=%q: must be unset, \"false\" or \"true\"", v)
+	}
 }

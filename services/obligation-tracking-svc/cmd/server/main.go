@@ -88,6 +88,7 @@ func main() {
 		WithExt(pgStore).
 		WithDisputes(pgStore).
 		WithRequireEvidence(cfg.RequireEvidence).
+		WithSplitActions(cfg.SplitActionsEnforced).
 		WithContainment(containment.NewStore(pool))
 	if cc := contracts.NewClient(cfg.ContractLifecycleURL); cc != nil {
 		h.WithContracts(cc)

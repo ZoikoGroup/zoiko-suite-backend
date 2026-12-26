@@ -28,10 +28,6 @@ const (
 	// and the recording of a remedy fulfilment (D5). Neither reuses an existing action: they are not the right to review or resolve.
 	actionDisputeEscalateUrgent = "OBLIGATION_DISPUTE_ESCALATE_URGENT"
 	actionDisputeRemedyFulfil   = "OBLIGATION_DISPUTE_REMEDY_FULFIL"
-	// The deadline override is a resolution-level decision and the reconciliation a review-level one; both reuse the
-	// existing actions rather than adding new ones.
-	actionDisputeDeadlineOverride = actionDisputeResolve
-	actionDisputeReconcile        = actionDisputeReview
 )
 
 // WithDisputes enables the dispute resolution routes.
@@ -329,7 +325,7 @@ func (h *Handler) RecordRemedyFulfilment(w http.ResponseWriter, r *http.Request)
 // RecordDeadlineOverride serves POST /v1/obligation-disputes/{dispute_id}/deadline-override.
 func (h *Handler) RecordDeadlineOverride(w http.ResponseWriter, r *http.Request) {
 	var req domain.DeadlineOverrideRequest
-	h.disputeCommand(w, r, &req, func() string { return req.OverriddenBy }, func() error { return req.Validate() }, actionDisputeDeadlineOverride, "",
+	h.disputeCommand(w, r, &req, func() string { return req.OverriddenBy }, func() error { return req.Validate() }, h.splitAction(routeDeadlineOverride), "",
 		func(r *http.Request, p, id string) (*domain.Dispute, error) {
 			return h.disputes.RecordDeadlineOverride(auditCtx(r, p), id, req)
 		})
@@ -375,7 +371,7 @@ func (h *Handler) RecordSuccessorDecision(w http.ResponseWriter, r *http.Request
 // ReconcileDispute serves POST /v1/obligation-disputes/{dispute_id}/reconcile.
 func (h *Handler) ReconcileDispute(w http.ResponseWriter, r *http.Request) {
 	var req domain.ReconcileDisputeRequest
-	h.disputeCommand(w, r, &req, func() string { return req.ReconciledBy }, func() error { return req.Validate() }, actionDisputeReconcile, "",
+	h.disputeCommand(w, r, &req, func() string { return req.ReconciledBy }, func() error { return req.Validate() }, h.splitAction(routeReconcile), "",
 		func(r *http.Request, p, id string) (*domain.Dispute, error) {
 			return h.disputes.ReconcileDispute(auditCtx(r, p), id, req)
 		})

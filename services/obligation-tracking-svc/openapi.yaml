@@ -842,6 +842,8 @@ paths:
         the originator. Nothing is tolled or paused automatically and the obligation's due_date is not rewritten:
         automatic due and overdue handling continues from the original date; the override is exposed in dispute_overlay.
       x-required-action: OBLIGATION_DISPUTE_RESOLVE
+      # E5: enforced INSTEAD of the line above when LEGAL_SPLIT_ACTIONS_ENFORCED=true (deny-by-default; IAM maps roles)
+      x-required-action-split: OBLIGATION_DISPUTE_DEADLINE_OVERRIDE
       x-supports-expected-version: true
       parameters:
         - {$ref: '#/components/parameters/DisputeID'}
@@ -865,6 +867,8 @@ paths:
         restored; the note and evidence are recorded. The case stays open and is then decided normally. Independent of the
         originator; 409 `dispute_not_reconcilable` when the case is not flagged.
       x-required-action: OBLIGATION_DISPUTE_REVIEW
+      # E5: enforced INSTEAD of the line above when LEGAL_SPLIT_ACTIONS_ENFORCED=true (deny-by-default; IAM maps roles)
+      x-required-action-split: OBLIGATION_DISPUTE_RECONCILE
       x-supports-expected-version: true
       parameters:
         - {$ref: '#/components/parameters/DisputeID'}
