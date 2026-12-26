@@ -217,6 +217,11 @@ type AuthorityEvaluation struct {
 	AggregateExposure   string    `json:"aggregate_exposure"`
 	FX                  string    `json:"fx"`
 	EvaluatedAt         time.Time `json:"evaluated_at"`
+	// BoardResolutionCheck (D11) is set only when the profile required a board resolution and one was stated: the
+	// result of resolving it through board-resolutions-svc. In shadow mode (REQUIRE_VERIFIED_BOARD_RESOLUTION=false)
+	// it is recorded and the stated reference is still accepted; BoardResolutionEnforced says which mode applied.
+	BoardResolutionCheck    *BoardResolutionVerification `json:"board_resolution_check,omitempty"`
+	BoardResolutionEnforced bool                         `json:"board_resolution_enforced"`
 }
 
 // SelectAuthorityProfile picks the APPROVED profile of the contract's type, entity and currency that covers the date.

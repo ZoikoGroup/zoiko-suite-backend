@@ -15,3 +15,15 @@ func TestParseRequireAuthorityProfile(t *testing.T) {
 		}
 	}
 }
+
+func TestParseBoolFlag_BoardResolutionDefaultsToShadowMode(t *testing.T) {
+	for raw, want := range map[string]bool{"": false, " ": false, "false": false, "true": true} {
+		got, err := parseBoolFlag("REQUIRE_VERIFIED_BOARD_RESOLUTION", raw)
+		if err != nil || got != want {
+			t.Fatalf("%q: %v %v", raw, got, err)
+		}
+	}
+	if _, err := parseBoolFlag("REQUIRE_VERIFIED_BOARD_RESOLUTION", "yes"); err == nil {
+		t.Fatal("an unrecognised value must refuse startup")
+	}
+}

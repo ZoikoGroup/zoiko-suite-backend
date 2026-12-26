@@ -13,6 +13,7 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/authz"
 	"zoiko.io/contract-lifecycle-svc/internal/clauses"
 	"zoiko.io/contract-lifecycle-svc/internal/containment"
+	"zoiko.io/contract-lifecycle-svc/internal/boardresolutions"
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
 	"zoiko.io/contract-lifecycle-svc/internal/evidencemanifest"
 	"zoiko.io/contract-lifecycle-svc/internal/governancelog"
@@ -100,6 +101,10 @@ type Handler struct {
 	authority               store.AuthorityStore
 	requireAuthorityProfile bool
 	hist                    store.HistoricalEvidenceStore
+	// D11: board resolutions are verified through board-resolutions-svc; nil = NOT_CONFIGURED. requireVerifiedBoardRes
+	// false is shadow mode (recorded, stated reference still accepted).
+	boardRes                boardresolutions.Checker
+	requireVerifiedBoardRes bool
 }
 
 // New creates a new Handler. Events are not published from here: each store

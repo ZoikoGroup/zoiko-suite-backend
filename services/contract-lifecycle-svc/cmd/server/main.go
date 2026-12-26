@@ -22,6 +22,7 @@ import (
 	"zoiko.io/contract-lifecycle-svc/internal/containment"
 	svcenvelope "zoiko.io/contract-lifecycle-svc/internal/envelope"
 	"zoiko.io/contract-lifecycle-svc/internal/events"
+	"zoiko.io/contract-lifecycle-svc/internal/boardresolutions"
 	"zoiko.io/contract-lifecycle-svc/internal/evidencemanifest"
 	"zoiko.io/contract-lifecycle-svc/internal/expiry"
 	"zoiko.io/contract-lifecycle-svc/internal/esign"
@@ -125,6 +126,7 @@ func main() {
 		WithReferenceChecks(clauses.NewClient(cfg.ClauseTemplateURL), vault.NewClient(cfg.DocumentVaultURL)).
 		WithEvidenceManifest(evidencemanifest.NewClient(cfg.EvidenceManifestURL), cfg.RequireContractEvidenceManifest, cfg.RequireMatterEvidenceManifest).
 		WithPurchaseOrders(purchaseorders.NewClient(cfg.PurchaseOrderServiceURL)).
+		WithBoardResolutions(boardresolutions.NewClient(cfg.BoardResolutionsURL), cfg.RequireVerifiedBoardResolution).
 		WithRequireApprovedVariation(cfg.RequireApprovedVariation).
 		WithContainment(containment.NewStore(pool))
 

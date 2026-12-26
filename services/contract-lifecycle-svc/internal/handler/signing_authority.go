@@ -8,7 +8,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"zoiko.io/contract-lifecycle-svc/internal/boardresolutions"
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/middleware"
 	"zoiko.io/contract-lifecycle-svc/internal/store"
 )
 
@@ -202,7 +204,31 @@ func (h *Handler) evaluateExecutionAuthority(ctx context.Context, c *domain.Cont
 		return authorityOutcome{Eval: &ev, Status: http.StatusUnprocessableEntity, Code: domain.CodeAuthorityInputMissing,
 			Message: "an input the signing authority profile needs is missing or ambiguous, so authority cannot be shown sufficient"}
 	}
+	// D11: where the profile needed a board resolution and one is stated, resolve it through its owning service.
+	if ev.BoardResolution == "STATED_NOT_VERIFIED" {
+		tenant := c.TenantID
+		if tenant == "" {
+			tenant = middleware.GetTenantID(ctx)
+		}
+		ev.BoardResolutionEnforced = h.requireVerifiedBoardRes
+		ev.BoardResolutionCheck = boardresolutions.Verify(ctx, h.boardRes, tenant, c.LegalEntityID, strings.TrimSpace(boardRef), time.Now())
+		if h.requireVerifiedBoardRes && ev.BoardResolutionCheck.Result != domain.BoardResolutionVerified {
+			ev.Reasons = append(ev.Reasons, domain.CodeBoardResolutionUnverified)
+			return authorityOutcome{Eval: &ev, Status: http.StatusUnprocessableEntity, Code: domain.CodeBoardResolutionUnverified,
+				Message: "the board resolution the signing authority depends on is not verified against board-resolutions-svc (" + ev.BoardResolutionCheck.Result + ")"}
+		}
+	}
 	return authorityOutcome{Eval: &ev}
+}
+
+// WithBoardResolutions wires the board resolution check (D11). A nil checker reads NOT_CONFIGURED. requireVerified
+// (REQUIRE_VERIFIED_BOARD_RESOLUTION, default false = shadow mode) refuses execution unless the stated resolution is VERIFIED.
+func (h *Handler) WithBoardResolutions(c boardresolutions.Checker, requireVerified bool) *Handler {
+	if cl, ok := c.(*boardresolutions.Client); ok && cl == nil {
+		c = nil
+	}
+	h.boardRes, h.requireVerifiedBoardRes = c, requireVerified
+	return h
 }
 
 func writeAuthorityRefusal(w http.ResponseWriter, o authorityOutcome) {

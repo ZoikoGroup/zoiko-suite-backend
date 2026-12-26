@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"zoiko.io/contract-lifecycle-svc/internal/boardresolutions"
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
 	"zoiko.io/contract-lifecycle-svc/internal/store"
 )
@@ -364,7 +365,7 @@ func (h *Handler) SubmitExecutionEvidence(w http.ResponseWriter, r *http.Request
 	}
 	// Q7: authority sufficiency against the signing authority profile (amount, currency, capacity, joint signatures,
 	// authority expiry, board resolution). Stored with the submission and re-evaluated at review.
-	ao := h.evaluateExecutionAuthority(r.Context(), c, v.Signatories, v.BoardResolutionRef, v.ExecutedOn)
+	ao := h.evaluateExecutionAuthority(boardresolutions.WithPrincipal(r.Context(), principalID), c, v.Signatories, v.BoardResolutionRef, v.ExecutedOn)
 	if ao.refused() {
 		writeAuthorityRefusal(w, ao)
 		return
@@ -463,7 +464,7 @@ func (h *Handler) ReviewExecutionEvidence(w http.ResponseWriter, r *http.Request
 		}
 		// Q7: authority is re-evaluated at acceptance (profile, expiry and value as they stand now). A profile that
 		// applied at submission and no longer does is not silently skipped.
-		ao := h.evaluateExecutionAuthority(r.Context(), c, sub.Signatories, sub.BoardResolutionRef, sub.ExecutionDateStated)
+		ao := h.evaluateExecutionAuthority(boardresolutions.WithPrincipal(r.Context(), principalID), c, sub.Signatories, sub.BoardResolutionRef, sub.ExecutionDateStated)
 		if !ao.refused() && sub.AuthorityEvaluation != nil && sub.AuthorityEvaluation.ProfileID != "" && ao.Eval != nil && ao.Eval.Status == domain.AuthorityNoProfile {
 			ao = authorityOutcome{Eval: ao.Eval, Status: http.StatusConflict, Code: codeAuthorityChanged,
 				Message: "the signing authority profile this evidence was evaluated under no longer applies; resubmit the evidence"}

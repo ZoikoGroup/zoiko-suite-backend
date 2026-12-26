@@ -91,6 +91,14 @@ type Config struct {
 	// constraint cites (S10). Unset means NOT_CONFIGURED, which REFUSES certification; there is deliberately no default.
 	PackLookupURL string
 
+	// BoardResolutionsURL (BOARD_RESOLUTIONS_URL) is board-resolutions-svc, the owner of board resolutions, read to
+	// verify a board resolution a signing authority profile depends on (D11). Unset means NOT_CONFIGURED; no default.
+	BoardResolutionsURL string
+	// RequireVerifiedBoardResolution (REQUIRE_VERIFIED_BOARD_RESOLUTION, default false = shadow mode): false records the
+	// verification result and still accepts the stated reference; true refuses execution with 422
+	// board_resolution_unverified unless the resolution is VERIFIED. Live reliance needs true.
+	RequireVerifiedBoardResolution bool
+
 	// MatterCloseBlockers is what refuses closing a legal matter: LEGAL_MATTER_CLOSE_BLOCKERS, a list of
 	// deadlines, holds, workstreams, or none. Unset keeps deadlines; holds always block.
 	MatterCloseBlockers domain.CloseBlockers
@@ -132,6 +140,10 @@ func Load() (*Config, error) {
 	if _, err := parseRequireAuthorityProfile(os.Getenv("REQUIRE_AUTHORITY_PROFILE")); err != nil {
 		return nil, err
 	}
+	requireBoardRes, err := parseBoolFlag("REQUIRE_VERIFIED_BOARD_RESOLUTION", os.Getenv("REQUIRE_VERIFIED_BOARD_RESOLUTION"))
+	if err != nil {
+		return nil, err
+	}
 	relay, err := RelaySettingsFromEnv(os.Getenv)
 	if err != nil {
 		return nil, err
@@ -144,6 +156,9 @@ func Load() (*Config, error) {
 		Tier:                 tier,
 		Relay:                relay,
 		PackLookupURL:        strings.TrimSpace(os.Getenv("PACK_LOOKUP_URL")),
+		BoardResolutionsURL:  strings.TrimSpace(os.Getenv("BOARD_RESOLUTIONS_URL")),
+
+		RequireVerifiedBoardResolution: requireBoardRes,
 		EventResidencyRegion: region,
 		MatterCloseBlockers: closeBlockers,
 		Port:                 port,
@@ -190,6 +205,17 @@ func parseRequireAuthorityProfile(raw string) (bool, error) {
 		return true, nil
 	}
 	return false, fmt.Errorf("REQUIRE_AUTHORITY_PROFILE must be \"true\" or \"false\", got %q", raw)
+}
+
+// parseBoolFlag reads a release flag: unset or blank is false; only "true" or "false" are accepted.
+func parseBoolFlag(name, raw string) (bool, error) {
+	switch strings.TrimSpace(raw) {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s must be \"true\" or \"false\", got %q", name, raw)
 }
 
 func (c *Config) DSN() string {
