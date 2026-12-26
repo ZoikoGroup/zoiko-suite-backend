@@ -38,6 +38,7 @@ func WorkloadRoutes() map[string][]workload.Route {
 	return map[string][]workload.Route{"treasury-svc": {
 		workload.R(http.MethodPost, `/v1/intercompany/entries/[^/]+/corrections`),
 		workload.R(http.MethodPost, `/v1/intercompany/corrections/[^/]+/legs`),
+		workload.R(http.MethodPost, `/v1/intercompany/entries`), // tracker TR-05b1: the transfer's own pair
 	}}
 }
 

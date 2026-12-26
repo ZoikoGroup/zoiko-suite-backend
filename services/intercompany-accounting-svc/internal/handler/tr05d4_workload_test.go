@@ -169,10 +169,10 @@ func TestTR05d4b_APersonIsTheirOwnAccountableActor(t *testing.T) {
 	}
 }
 
-// The workload port admits treasury-svc to the two commands it calls and nothing else.
+// The workload port admits treasury-svc to the commands it calls and nothing else (TR-05b1 adds creating a pair).
 func TestTR05d4b_TreasuryRoutes(t *testing.T) {
 	routes := handler.WorkloadRoutes()
-	if len(routes) != 1 || len(routes["treasury-svc"]) != 2 {
+	if len(routes) != 1 || len(routes["treasury-svc"]) != 3 {
 		t.Fatalf("routes: %v", routes)
 	}
 	admits := func(method, path string) bool {
@@ -183,12 +183,14 @@ func TestTR05d4b_TreasuryRoutes(t *testing.T) {
 		}
 		return false
 	}
-	for _, ok := range [][2]string{{"POST", "/v1/intercompany/entries/e-1/corrections"}, {"POST", "/v1/intercompany/corrections/c-1/legs"}} {
+	for _, ok := range [][2]string{{"POST", "/v1/intercompany/entries/e-1/corrections"}, {"POST", "/v1/intercompany/corrections/c-1/legs"},
+		{"POST", "/v1/intercompany/entries"}} {
 		if !admits(ok[0], ok[1]) {
 			t.Fatalf("%s %s is treasury's", ok[0], ok[1])
 		}
 	}
-	for _, no := range [][2]string{{"GET", "/v1/intercompany/entries/e-1/corrections"}, {"POST", "/v1/intercompany/entries"},
+	for _, no := range [][2]string{{"GET", "/v1/intercompany/entries/e-1/corrections"}, {"GET", "/v1/intercompany/entries"},
+		{"POST", "/v1/intercompany/entries/"}, {"POST", "/v1/intercompany/entriesx"},
 		{"POST", "/v1/intercompany/entries/e-1/match"}, {"GET", "/v1/intercompany/corrections"}, {"GET", "/v1/intercompany/corrections/c-1"},
 		{"POST", "/v1/intercompany/corrections/c-1/legs/x"}, {"POST", "/v1/intercompany/entries/e-1/x/corrections"}} {
 		if admits(no[0], no[1]) {

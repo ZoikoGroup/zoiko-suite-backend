@@ -252,8 +252,7 @@ func (h *Handler) CreateEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.authz.CheckAllowed(r.Context(), principalID, req.SourceLegalEntityID, actionCreateEntry); err != nil {
-		h.writeAuthzErr(w, err)
+	if !h.authorizeEntryCreate(w, r, principalID, req) { // a workload: tracker TR-05b1
 		return
 	}
 
@@ -267,6 +266,11 @@ func (h *Handler) CreateEntry(w http.ResponseWriter, r *http.Request) {
 	// attempt against a pair that was already created.
 	existing, err := h.store.GetEntryBySourceJournal(r.Context(), req.SourceJournalID)
 	if err == nil {
+		if workloadEntryReplayRefused(r.Context(), existing, req, pair.amount) {
+			writeError(w, http.StatusConflict, "source_journal_conflict",
+				"another pair is recorded for this journal; a workload gets back only its transfer's own pair")
+			return
+		}
 		writeJSON(w, http.StatusOK, existing)
 		return
 	}
@@ -292,6 +296,10 @@ func (h *Handler) CreateEntry(w http.ResponseWriter, r *http.Request) {
 		MatchStatus:              domain.MatchStatusUnmatched,
 		CreatedAt:                now,
 		UpdatedAt:                now,
+		CreatedByWorkload:        workloadOf(r.Context()),
+	}
+	if !h.workloadJournalPairable(w, r, tenantID, req) {
+		return
 	}
 
 	// A5/B15: resolve the governed tolerance version effective for this

@@ -217,13 +217,17 @@ func TestTR05d4b_TreasuryReadsOnlyWhatAnEventPosted(t *testing.T) {
 		})
 	}
 
-	// Each read is authorized under the workload's action on the entity.
+	// Each read is authorized under the workload's action on the entity. The transfer's execution is also read under
+	// TR-05b1's GL_TREASURY_TRANSFER_POST, so it is refused only without either (TestTR05b1_ReadingTheTransfersExecution).
 	a.err, a.denyAction = domain.ErrAuthorizationDenied, "GL_TREASURY_RETURN_CORRECT"
-	for _, path := range []string{"/v1/journals/" + j, "/v1/postings/by-source?source_event_id=" + transferSource} {
-		if res := asTreasury(r, http.MethodGet, path, nil); res.Code != http.StatusForbidden {
-			t.Fatalf("%s without the grant: %d %s", path, res.Code, res.Body.String())
-		}
+	if res := asTreasury(r, http.MethodGet, "/v1/journals/"+j, nil); res.Code != http.StatusForbidden {
+		t.Fatalf("journal without the grant: %d %s", res.Code, res.Body.String())
 	}
+	a.denyAction = ""
+	if res := asTreasury(r, http.MethodGet, "/v1/postings/by-source?source_event_id="+transferSource, nil); res.Code != http.StatusForbidden {
+		t.Fatalf("execution without either grant: %d %s", res.Code, res.Body.String())
+	}
+	a.denyAction = "GL_TREASURY_RETURN_CORRECT"
 	// A person's reads are unchanged.
 	if res := doRequest(r, http.MethodGet, "/v1/journals/"+manual, nil, "auditor"); res.Code != http.StatusOK {
 		t.Fatalf("a person reads a manual journal: %d", res.Code)

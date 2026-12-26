@@ -83,6 +83,10 @@ type IntercompanyEntry struct {
 	MatchStatus    string  `json:"match_status"`
 	MismatchReason *string `json:"mismatch_reason,omitempty"`
 
+	// CreatedByWorkload is the workload that created the pair, nil when a person did (tracker TR-05b1, migration
+	// 000014).
+	CreatedByWorkload *string `json:"created_by_workload,omitempty"`
+
 	// AcknowledgedAt/AcknowledgedByPrincipalID record ACC-11's own
 	// "AwaitingCounterparty" milestone — the counterparty side confirming
 	// it has seen the pair. Nil until AcknowledgeCounterparty is called.

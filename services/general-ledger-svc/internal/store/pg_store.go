@@ -2934,20 +2934,28 @@ func (s *PgStore) DeactivateAccount(ctx context.Context, tenantID, accountCode s
 const postingExecutionColumns = `
 	execution_id, tenant_id, legal_entity_id, kind, source_event_id, idempotency_key,
 	status, journal_id, calculation_trace::text, failure_reason, correlation_id,
-	created_at, created_by_principal_id, committed_at, request_payload::text`
+	created_at, created_by_principal_id, committed_at, request_payload::text,
+	created_by_workload, lineage::text`
 
 func scanPostingExecution(row pgx.Row) (*domain.PostingExecution, error) {
 	var e domain.PostingExecution
-	var payload *string
+	var payload, lineage *string
 	if err := row.Scan(
 		&e.ExecutionID, &e.TenantID, &e.LegalEntityID, &e.Kind, &e.SourceEventID, &e.IdempotencyKey,
 		&e.Status, &e.JournalID, &e.CalculationTrace, &e.FailureReason, &e.CorrelationID,
 		&e.CreatedAt, &e.CreatedByPrincipalID, &e.CommittedAt, &payload,
+		&e.CreatedByWorkload, &lineage,
 	); err != nil {
 		return nil, err
 	}
 	if payload != nil {
 		e.RequestPayload = []byte(*payload)
+	}
+	if lineage != nil {
+		e.Lineage = &domain.PostingLineage{}
+		if err := json.Unmarshal([]byte(*lineage), e.Lineage); err != nil {
+			return nil, fmt.Errorf("posting execution %s: lineage: %w", e.ExecutionID, err)
+		}
 	}
 	return &e, nil
 }
@@ -2966,19 +2974,26 @@ func (s *PgStore) CreatePostingExecution(ctx context.Context, e *domain.PostingE
 	return s.withRLS(ctx, tenantID, func(tx pgx.Tx) error {
 		// NULL rather than an empty document when nothing was captured, so
 		// "no request to replay" is unambiguous.
-		var payload any
+		var payload, lineage any
 		if len(e.RequestPayload) > 0 {
 			payload = string(e.RequestPayload)
+		}
+		if e.Lineage != nil {
+			b, err := json.Marshal(e.Lineage)
+			if err != nil {
+				return err
+			}
+			lineage = string(b)
 		}
 		_, err := tx.Exec(ctx, `
 			INSERT INTO posting_executions (
 				execution_id, tenant_id, legal_entity_id, kind, source_event_id, idempotency_key,
 				status, calculation_trace, correlation_id, created_at, created_by_principal_id,
-				request_payload
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12::jsonb)
+				request_payload, created_by_workload, lineage
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12::jsonb, $13, $14::jsonb)
 		`, e.ExecutionID, tenantID, e.LegalEntityID, e.Kind, e.SourceEventID, e.IdempotencyKey,
 			e.Status, e.CalculationTrace, e.CorrelationID, e.CreatedAt, e.CreatedByPrincipalID,
-			payload)
+			payload, e.CreatedByWorkload, lineage)
 		return mapPgError(err)
 	})
 }

@@ -63,14 +63,6 @@ func accountableActor(principalID string, c *domain.PostingCorrection) string {
 	return principalID
 }
 
-// postingViewAction is the action a posting execution is read under.
-func postingViewAction(ctx context.Context) string {
-	if _, ok := workload.FromContext(ctx); ok {
-		return actionTreasuryReturnCorrect
-	}
-	return actionPostingView
-}
-
 func validAccountableActor(s string) bool {
 	return s != "" && s == strings.TrimSpace(s) && len(s) <= maxAccountableActorLength
 }
@@ -80,6 +72,11 @@ func validAccountableActor(s string) bool {
 func (h *Handler) authorizeEventPosting(w http.ResponseWriter, r *http.Request, tenantID, principalID string, req domain.PostAccountingEventRequest) bool {
 	ctx := r.Context()
 	caller, isWorkload := workload.FromContext(ctx)
+	if req.Lineage != nil && (!isWorkload || req.Correction != nil) {
+		writeError(w, http.StatusBadRequest, "invalid_lineage",
+			"lineage is recorded only for a workload's system-generated posting; a correction names its accountable person")
+		return false
+	}
 	if !isWorkload {
 		if c := req.Correction; c != nil && c.AccountableActorID != "" && c.AccountableActorID != principalID {
 			writeError(w, http.StatusBadRequest, "invalid_accountable_actor",
@@ -92,11 +89,11 @@ func (h *Handler) authorizeEventPosting(w http.ResponseWriter, r *http.Request, 
 		}
 		return true
 	}
+	if req.Correction == nil {
+		return h.authorizeWorkloadEvent(w, r, caller, principalID, req) // tracker TR-05b1
+	}
 	prefix := workloadSourcePrefixes[caller.Workload]
 	switch {
-	case req.Correction == nil:
-		writeError(w, http.StatusForbidden, "workload_scope", "this workload posts linked corrections only")
-		return false
 	case prefix == "" || !strings.HasPrefix(req.SourceEventID, prefix) || len(req.SourceEventID) == len(prefix):
 		writeError(w, http.StatusForbidden, "workload_source", "this workload posts only under its own source events ("+prefix+"...)")
 		return false

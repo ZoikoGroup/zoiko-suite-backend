@@ -607,7 +607,10 @@ A tenant administrator creates the workload's subject in that tenant:
 `POST /v1/principals` with `{"principal_type": "SERVICE_ACCOUNT", "display_name": "treasury-svc", "external_id":
 "workload:treasury-svc"}`. It is ACTIVE at once (a workload never activates by email). Its principal id is what the
 receiving services' authorization sees: bind and grant it there (authorization-svc workload binding for the tenant,
-plus the actions the receiving service names).
+plus the actions the receiving service names). For treasury-svc the binding names `GL_TREASURY_RETURN_CORRECT` and
+`INTERCOMPANY_TREASURY_RETURN_CORRECT` (return corrections, general-ledger-svc B35) and `GL_TREASURY_TRANSFER_POST` and
+`INTERCOMPANY_TREASURY_TRANSFER_PAIR` (a settled transfer's own journal and pair, general-ledger-svc B36,
+intercompany-accounting-svc B19), each granted on the entities concerned.
 
 ### 13.3 Revoking
 

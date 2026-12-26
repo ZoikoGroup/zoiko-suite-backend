@@ -206,6 +206,7 @@ func (h *Handler) postCorrection(w http.ResponseWriter, r *http.Request, tenantI
 		ExecutionID: uuid.NewString(), TenantID: tenantID, LegalEntityID: req.LegalEntityID, Kind: domain.PostingExecutionKindEvent,
 		SourceEventID: &sourceEventID, Status: domain.PostingExecutionStatusSubmitted, CalculationTrace: string(traceJSON),
 		CorrelationID: req.CorrelationID, CreatedAt: time.Now().UTC(), CreatedByPrincipalID: principalID, RequestPayload: requestPayload,
+		CreatedByWorkload: workloadOf(ctx), // tracker TR-05b1
 	}
 	if err := h.store.CreatePostingExecution(ctx, exec); err != nil {
 		h.log.Error("correction: failed to record posting execution", zap.Error(err))

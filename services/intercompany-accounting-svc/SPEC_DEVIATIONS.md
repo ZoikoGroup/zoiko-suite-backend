@@ -826,3 +826,43 @@ reconciliation-engine-svc holds for DATA-07.
     migration's refusal as owner and a down/up over a row recorded in
     between). Mutation checks with general-ledger-svc B35: 57 of 58 caught
     (the one equivalent is GL's).
+- **B19. treasury-svc pairs a settled cross-entity transfer's journal under
+  its own identity (TR-05b1, CTO directive ZS-FIN-CTO-003 Q12; migration
+  000014; access-control 000084).** Until now the workload port (B18)
+  admitted treasury only for return corrections, so a settled transfer's
+  pair still needed a person (treasury forwarding their principal).
+  - *Route.* The workload port also admits `POST /v1/intercompany/entries`
+    for treasury-svc (exactly that path).
+  - *Entities.* The workload needs `INTERCOMPANY_TREASURY_TRANSFER_PAIR` on
+    both the source and the target entity (a person keeps
+    `INTERCOMPANY_ENTRY_CREATE` on the source entity).
+  - *Journal.* Before a new pair, general-ledger-svc is asked for the source
+    journal: it must say an accounting event posted it
+    (`source_execution_kind` EVENT, GL B36) under a transfer's id (a
+    canonical lower-case UUID), not be a correction, and be the source
+    entity's. Otherwise 403 `workload_scope` and nothing is created; a
+    missing journal is 403, general-ledger-svc down is 503
+    `gl_query_failed`. A person may still pair a manual journal (A6's checks
+    apply as before).
+  - *Replay.* A pair already recorded for the journal is the workload's
+    answer only when it pairs the same entities, amount (5000 = 5000.00) and
+    currency; otherwise 409 `source_journal_conflict`, so the workload
+    cannot read another pair by naming its journal. A person's replay is
+    unchanged.
+  - *Writer.* The pair records `created_by_workload` (trimmed, non-blank,
+    written once: a trigger refuses any change while the status still
+    moves); its first transition and `intercompany.entry.created` name the
+    workload's principal as actor, as before. The read carries it. The
+    down migration refuses once a workload created a pair (also as the
+    table's owner under FORCE row security).
+  - *Interim and reversible.* The route and the journal rule are code (one
+    workload). Operator steps are general-ledger-svc B36's (add the action
+    to the tenant's workload binding; grant it on both entities).
+  - *Tests.* `internal/handler/tr05b1_workload_pairing_test.go` (the pair as
+    itself and its replay, a person unchanged, 7 journals that are not a
+    transfer's plus a missing journal and GL down, each entity's grant and
+    an outage, 4 conflicting pairs and the same pair returned),
+    `internal/store/tr05b1_workload_pairing_pg_test.go` (real Postgres: the
+    column, replay, written once, blank or padded refused, the down
+    migration's refusal as owner and a down/up over a pair created in
+    between). Mutation checks: with general-ledger-svc B36.

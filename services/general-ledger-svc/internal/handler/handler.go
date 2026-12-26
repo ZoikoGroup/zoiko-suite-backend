@@ -948,7 +948,13 @@ func (h *Handler) GetJournal(w http.ResponseWriter, r *http.Request) {
 	if !h.resolveIntercompanyLines(w, r, header.TenantID, lines) {
 		return
 	}
-	writeJSON(w, http.StatusOK, domain.JournalWithLines{JournalHeader: *header, Lines: lines})
+	kind, err := h.sourceExecutionKind(r.Context(), header) // tracker TR-05b1
+	if err != nil {
+		h.log.Error("GetJournal: the journal's posting execution could not be read", zap.Error(err))
+		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "")
+		return
+	}
+	writeJSON(w, http.StatusOK, domain.JournalWithLines{JournalHeader: *header, Lines: lines, SourceExecutionKind: kind})
 }
 
 // resolveIntercompanyLines sets IsIntercompanyAccount on each line from the
@@ -3456,6 +3462,11 @@ func (h *Handler) PostAccountingEvent(w http.ResponseWriter, r *http.Request) {
 	// posting consequence for the same source fact. A correction (TR-05d1)
 	// is replayed only for the same request; a different one is a conflict.
 	if existing, err := h.store.GetPostingExecutionBySource(r.Context(), tenantID, req.SourceEventID); err == nil {
+		if workloadReplayRefused(r.Context(), existing, req) {
+			writeError(w, http.StatusConflict, "source_event_conflict",
+				"another posting is recorded under this source event; a workload gets back only its transfer's own journal")
+			return
+		}
 		if sourceEventConflict(existing, req) {
 			writeError(w, http.StatusConflict, "source_event_conflict", domain.ErrSourceEventConflict.Error())
 			return
@@ -3529,6 +3540,8 @@ func (h *Handler) PostAccountingEvent(w http.ResponseWriter, r *http.Request) {
 		CalculationTrace: string(traceJSON), CorrelationID: req.CorrelationID,
 		CreatedAt: time.Now().UTC(), CreatedByPrincipalID: principalID,
 		RequestPayload: requestPayload,
+		// Tracker TR-05b1: the workload that recorded it and, for its ordinary event, the lineage (B36).
+		CreatedByWorkload: workloadOf(r.Context()), Lineage: req.Lineage,
 	}
 	if err := h.store.CreatePostingExecution(r.Context(), exec); err != nil {
 		h.log.Error("PostAccountingEvent: failed to record posting execution", zap.Error(err))
@@ -4319,7 +4332,7 @@ func (h *Handler) GetPostingBySource(w http.ResponseWriter, r *http.Request) {
 		h.writePostingExecutionErr(w, err)
 		return
 	}
-	if err := h.authz.CheckAllowed(r.Context(), principalID, exec.LegalEntityID, postingViewAction(r.Context())); err != nil {
+	if err := h.executionReadAllowed(r.Context(), principalID, sourceEventID, exec.LegalEntityID); err != nil {
 		h.writeAuthzErr(w, err)
 		return
 	}

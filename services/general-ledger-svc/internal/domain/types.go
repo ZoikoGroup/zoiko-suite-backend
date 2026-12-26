@@ -356,6 +356,11 @@ type JournalLine struct {
 type JournalWithLines struct {
 	JournalHeader
 	Lines []JournalLine `json:"lines"`
+
+	// SourceExecutionKind is the kind of the posting execution that wrote this journal under its source event (EVENT
+	// for an accounting event), empty when none did, such as a manual journal carrying a source id (tracker TR-05b1:
+	// intercompany-accounting-svc lets a workload pair only a journal an accounting event posted).
+	SourceExecutionKind string `json:"source_execution_kind,omitempty"`
 }
 
 // TrialBalanceSnapshot is ACC-15's real, durable trial-balance dataset —
@@ -956,6 +961,11 @@ type PostingExecution struct {
 	// journal was written (migration 000014). Nil for executions recorded
 	// before then. Not part of the API response.
 	RequestPayload []byte `json:"-"`
+
+	// CreatedByWorkload is the workload that recorded the execution as CreatedByPrincipalID, nil when a person did;
+	// Lineage is its ordinary event's authorization lineage and evidence (tracker TR-05b1, migration 000046).
+	CreatedByWorkload *string         `json:"created_by_workload,omitempty"`
+	Lineage           *PostingLineage `json:"lineage,omitempty"`
 }
 
 // PostingEventLineInput is one line of a caller-declared accounting event.
@@ -1004,6 +1014,10 @@ type PostAccountingEventRequest struct {
 
 	// Correction makes the event a linked correction of a posted journal (tracker TR-05d1, ZS-FIN-CTO-003 Q8).
 	Correction *PostingCorrection `json:"correction,omitempty"`
+
+	// Lineage is a workload's ordinary event's authorization lineage and evidence (tracker TR-05b1, Q12); required
+	// then, refused from a person and on a correction (which names its accountable person instead).
+	Lineage *PostingLineage `json:"lineage,omitempty"`
 }
 
 type PostApprovedJournalRequest struct {

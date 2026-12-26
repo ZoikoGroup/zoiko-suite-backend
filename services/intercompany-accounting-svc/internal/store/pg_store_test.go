@@ -34,6 +34,7 @@ var migrations = []string{
 	"000011_tolerance_policy_versions.up.sql",
 	"000012_intercompany_corrections.up.sql",
 	"000013_correction_accountable_actor.up.sql",
+	"000014_entry_created_by_workload.up.sql",
 }
 
 // resetTables is every table the migrations create, children first.

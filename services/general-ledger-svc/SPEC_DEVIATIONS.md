@@ -1707,3 +1707,58 @@ decisions a reviewer may want to reverse are B1–B19.
   its schema, every guard, the down migration's refusal and a down/up over a correction recorded in between).
   Mutation checks (with intercompany B18): 57 of 58 caught; equivalent: removing the original journal's tenant check
   in `authorizeEventPosting`, which the correction's own check (`precheckCorrection`) repeats.
+- **B36. treasury-svc posts a settled cross-entity transfer's own journal under its own identity (tracker TR-05b1; CTO
+  directive ZS-FIN-CTO-003 Q12; migration 000046; access-control 000083).** Q12: "short-lived treasury workload
+  credentials, audience/scope limited to treasury posting commands ... GL/IC must verify independently ... system-
+  generated settlement records provider evidence and authorization lineage; reject arbitrary event or manual journal
+  access". Until now the workload port (B35) admitted treasury only for return corrections, so a settled transfer's
+  journal still needed a person (treasury forwarding their principal) and nothing could post it automatically (TR-05b).
+  1. **What the workload may post**, checked in the handler whatever the route allows: an ordinary event only when it
+     is exactly the transfer's two lines, a credit to `TREASURY_TRANSFER_SOURCE` and a debit to
+     `TREASURY_TRANSFER_TARGET` of the same positive amount (any other key, a third line, a line with both sides, a
+     zero amount, unequal amounts: 403 `workload_scope`); never a soft-close override (`workload_scope`; a closed period
+     is the Controller's, Q11); under the transfer's id, a canonical lower-case UUID (`workload_source`), the same
+     source a person's posting of the transfer uses; with its lineage (below; 400 `invalid_lineage`); authorized as
+     `GL_TREASURY_TRANSFER_POST` on the entity. Another workload has no ordinary event (`workload_scope`). Corrections
+     keep B35's rules.
+  2. **No second journal, no borrowed answer.** An execution already recorded under the transfer's id (a person posted
+     it before the switch, or an earlier attempt's answer was lost) is the workload's answer only when it posted the
+     same transfer journal: an EVENT execution whose recorded request (000014) is the same entity, currency, keys and
+     amount and not a correction. Anything else, including an execution with no recorded request, is 409
+     `source_event_conflict` without the other journal's id, so the workload cannot read another source's posting by
+     naming its id. A person's replay is unchanged.
+  3. **Lineage, no person** (Q12; decision of 2026-12-26: "lineage, no person"). Nobody presses a button for an
+     automatic posting, so nobody is named accountable. The request carries `lineage`: `authorizations` (role,
+     principal_id; the transfer's maker, approver, authorizer, executor) and `evidence` (kind, ref; the payment attempt,
+     each leg's bank evidence), 1 to 16 of each, roles and kinds `^[A-Z][A-Z0-9_]{0,63}$`, values trimmed and at most
+     255, none twice. A person's request, or a correction, carrying lineage: 400 `invalid_lineage`. The execution
+     records `created_by_workload` (also on a workload's correction's execution) and `lineage`; both are in
+     `GET /v1/postings/by-source` and the posting answer. `journal.posted` is unchanged (the lifecycle path's payload
+     names the journal only).
+  4. **Reads.** A transfer's execution (any source outside `treasury-return:`) is read by the workload under either
+     `GL_TREASURY_TRANSFER_POST` or `GL_TREASURY_RETURN_CORRECT` (the return correction reads the journal it corrects;
+     an authorization outage on the first is an outage, not a fall-through); a return's own execution only under
+     `GL_TREASURY_RETURN_CORRECT`. `GET /v1/journals/{id}` now answers `source_execution_kind` (EVENT when an accounting
+     event's execution wrote the journal under its source event; absent for a manual journal, even one carrying a
+     source id), which intercompany-accounting-svc reads before letting the workload pair the journal (its B19); an
+     execution that cannot be read is 503, as the intercompany-account lookup already is.
+  5. **Database.** `posting_executions.created_by_workload` (trimmed, non-blank) and `lineage` (an object with non-empty
+     `authorizations` and `evidence` arrays, only with a workload; a missing key is refused, not read as NULL), both
+     written once (a trigger refuses any change; the status still moves). The down migration refuses once a workload
+     has recorded an execution (row security lifted around the check, as in 000045).
+  **Interim and reversible:** the one allowed event shape and the source rule are code (one workload); "same transfer
+  journal" compares entity, currency, keys and amount, not the period (a person's earlier posting in another period is
+  still that transfer's journal). **Operator steps:** add `GL_TREASURY_TRANSFER_POST` to the tenant's authorization-svc
+  workload binding for `workload:treasury-svc` (with B35's actions and intercompany B19's
+  `INTERCOMPANY_TREASURY_TRANSFER_PAIR`) and grant it on the paying entities. **Treasury's side:** TR-05b2 (posts and
+  pairs a settled transfer as the workload), TR-05b3 (the resumer). **Deploy:** migration 000046 before the code (which
+  writes the columns); access-control 000083. **Frontend:** a posting execution shows its workload and lineage; a
+  journal can show whether an accounting event posted it.
+  Tests: `internal/domain/tr05b1_system_posting_test.go` (the lineage's bounds), `internal/handler/
+  tr05b1_workload_transfer_test.go` (the transfer journal as itself with its lineage and replay, a person's earlier
+  posting returned, 20 refusals each recording nothing, the grant and outage, another workload, lineage from a person
+  or on a correction, 9 conflicting earlier executions, reads under either action, the journal's source execution),
+  `internal/store/tr05b1_workload_transfer_integration_test.go` (real Postgres as the application role: the posting,
+  replay, a person's posting returned, another tenant, every guard, written once, row security, the down migration's
+  refusal also as the table's owner and a down/up over an execution recorded in between). Mutation checks (with
+  intercompany B19 and access-control 000083/000084): 100 mutants, 98 caught; the two left are equivalent (a third line, and a zero credit: each is refused by another check in the same loop). The first run left 12: the entity the grant is checked on, a wrong credit key, a duplicate piece of evidence, an empty evidence list, an empty workload name, renaming the workload, FORCE row security after a successful down, and four rules an earlier check in the request path hid (corrects_line_id, a prior correction, a workload with no correction namespace, a workload with no transfer); each now has a test, three of them direct (`internal/handler/tr05b1_workload_internal_test.go`).
