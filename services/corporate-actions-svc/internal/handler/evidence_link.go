@@ -108,7 +108,7 @@ func (h *RegisterEvidenceHandler) proposeSupersession(w http.ResponseWriter, r *
 // approveSupersession is the second person's approval: it marks the prior link SUPERSEDED or DISPUTED, attaches the
 // successor, and announces that readiness manifests citing the link must be rebuilt as new versions.
 func (h *RegisterEvidenceHandler) approveSupersession(w http.ResponseWriter, r *http.Request) {
-	l, principalID, ok := h.link(w, r, actionRegisterEvidenceRecord)
+	l, principalID, ok := h.link(w, r, h.splitAction(routeSupersessionApprove))
 	if !ok {
 		return
 	}

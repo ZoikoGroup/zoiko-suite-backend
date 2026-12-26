@@ -80,3 +80,25 @@ func TestLoad_RegistryCallbackAuth(t *testing.T) {
 		})
 	}
 }
+
+func TestLoad_SplitActionsEnforced_StrictBool(t *testing.T) {
+	t.Setenv("EVENT_RESIDENCY_REGION", "local")
+	t.Setenv("DATABASE_URL", "postgres://x")
+	t.Setenv("ENVIRONMENT", "dev")
+	c, err := Load()
+	if err != nil || c.SplitActionsEnforced {
+		t.Fatalf("unset must be false: %v %v", c, err)
+	}
+	for raw, want := range map[string]bool{"true": true, "FALSE": false, " True ": true} {
+		t.Setenv("LEGAL_SPLIT_ACTIONS_ENFORCED", raw)
+		if c, err = Load(); err != nil || c.SplitActionsEnforced != want {
+			t.Fatalf("%q: %v %v", raw, c, err)
+		}
+	}
+	for _, raw := range []string{"1", "yes", "on", "enforced"} {
+		t.Setenv("LEGAL_SPLIT_ACTIONS_ENFORCED", raw)
+		if _, err = Load(); err == nil {
+			t.Fatalf("%q must refuse startup", raw)
+		}
+	}
+}

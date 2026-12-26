@@ -2156,8 +2156,9 @@ paths:
         unverified artifact is refused with 422). Independence is decided on subject ids (X-Principal-Id and the optional
         X-Acting-For-Subject-Id), never on roles: the same human is refused (403) whatever roles they hold, and a workload
         identity is refused (403). submission_id must be this submission and scope its filing type (409 otherwise).
-        Reuses SHARE_FILING_ACKNOWLEDGE.
+        Enforces SHARE_FILING_ACKNOWLEDGE, or SHARE_FILING_REVIEW instead (never both) when LEGAL_SPLIT_ACTIONS_ENFORCED=true.
       x-required-action: SHARE_FILING_ACKNOWLEDGE
+      x-required-action-when-split: SHARE_FILING_REVIEW
       requestBody:
         required: true
         content:
@@ -2205,6 +2206,7 @@ paths:
       summary: Second-person review of the source artifact an acknowledgement will rest on
       description: *reviewDescription
       x-required-action: SHARE_FILING_ACKNOWLEDGE
+      x-required-action-when-split: SHARE_FILING_REVIEW
       parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody:
         required: true
@@ -2276,8 +2278,9 @@ paths:
         has to be resolved before another submission is allowed (409 on retry): either the registry's answer is
         acknowledged, or it is established that the registry never received it and this command records that. It is not
         an acceptance. The same independence rule as an acknowledgement applies: the person who recorded the timeout
-        cannot resolve it. Only a PENDING submission can be resolved (409). Reuses SHARE_FILING_ACKNOWLEDGE.
+        cannot resolve it. Only a PENDING submission can be resolved (409). Enforces SHARE_FILING_ACKNOWLEDGE, or SHARE_FILING_RESOLVE instead (never both) when LEGAL_SPLIT_ACTIONS_ENFORCED=true.
       x-required-action: SHARE_FILING_ACKNOWLEDGE
+      x-required-action-when-split: SHARE_FILING_RESOLVE
       requestBody:
         required: true
         content:
@@ -2328,6 +2331,7 @@ paths:
       summary: Resolve a submission whose outcome is unknown as not received, so it can be filed again
       description: *resolveDescription
       x-required-action: SHARE_FILING_ACKNOWLEDGE
+      x-required-action-when-split: SHARE_FILING_RESOLVE
       parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
       requestBody:
         required: true
@@ -2555,8 +2559,9 @@ paths:
         link as NEW versions; manifests already certified, and ownership snapshots, are not touched, and the replacement does
         not revalidate past decisions or cure incomplete evidence. A link that changed since the proposal is a 409
         version_conflict (propose again); a stale expected_version is too. A proposal is decided once (409).
-        Reuses REGISTER_EVIDENCE_RECORD.
+        Enforces REGISTER_EVIDENCE_RECORD, or REGISTER_EVIDENCE_SUPERSEDE_APPROVE instead (never both) when LEGAL_SPLIT_ACTIONS_ENFORCED=true.
       x-required-action: REGISTER_EVIDENCE_RECORD
+      x-required-action-when-split: REGISTER_EVIDENCE_SUPERSEDE_APPROVE
       parameters: [{$ref: '#/components/parameters/ExpectedVersionHeader'}]
       responses:
         '201':

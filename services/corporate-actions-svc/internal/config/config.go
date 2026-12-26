@@ -49,6 +49,10 @@ type Config struct {
 	// CapTableGate is the L20 cap-table certification gate (see cap_table_gate.go). Default: shadow mode.
 	CapTableGate CapTableGate
 
+	// SplitActionsEnforced is LEGAL_SPLIT_ACTIONS_ENFORCED (directive E5): false/unset = legacy actions; true = the distinct
+	// actions instead (never both). Any other value refuses startup.
+	SplitActionsEnforced bool
+
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
 	// Disabled by default — AuthzServiceURL (plain HTTP) keeps being used
@@ -104,7 +108,12 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	splitActions, err := ParseStrictBool("LEGAL_SPLIT_ACTIONS_ENFORCED", os.Getenv("LEGAL_SPLIT_ACTIONS_ENFORCED"))
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
+		SplitActionsEnforced:        splitActions,
 		EventResidencyRegion:        region,
 		Tier:                        tier,
 		Port:                        port,

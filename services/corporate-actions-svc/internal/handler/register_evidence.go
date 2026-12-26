@@ -49,6 +49,8 @@ type RegisterEvidenceHandler struct {
 	// callbackWorkloads is the allow-list of workload ids that may make a callback. Empty means none is authorised
 	// and the callback endpoint refuses everything (503), even with a secret configured.
 	callbackWorkloads map[string]bool
+	// splitActions is LEGAL_SPLIT_ACTIONS_ENFORCED (split_actions.go). False: legacy actions, as before.
+	splitActions bool
 }
 
 // NewRegisterEvidenceHandler starts with no vault connected, so every attachment reads NOT_CHECKED (NOT_CONFIGURED)
@@ -370,7 +372,7 @@ func (h *RegisterEvidenceHandler) reviewShareFiling(subject domain.ShareFilingSu
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		ref, principalID, ok := h.humanAttestor(w, r, subject, actionShareFilingAcknowledge)
+		ref, principalID, ok := h.humanAttestor(w, r, subject, h.splitAction(routeShareFilingReview))
 		if !ok {
 			return
 		}
@@ -418,7 +420,7 @@ func (h *RegisterEvidenceHandler) resolveShareFiling(subject domain.ShareFilingS
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		ref, principalID, ok := h.humanAttestor(w, r, subject, actionShareFilingAcknowledge)
+		ref, principalID, ok := h.humanAttestor(w, r, subject, h.splitAction(routeShareFilingResolve))
 		if !ok {
 			return
 		}
