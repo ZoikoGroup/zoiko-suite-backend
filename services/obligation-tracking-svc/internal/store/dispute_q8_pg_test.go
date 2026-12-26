@@ -784,6 +784,10 @@ func TestQ8_HistoricalRowsMigrate_MappedQuarantinedAndNeverLost(t *testing.T) {
 	if err := m.up("000012"); err != nil {
 		t.Fatalf("000012 up: %v", err)
 	}
+	// and 000016, the withdrawal hold-check column the service now reads
+	if err := m.up("000016"); err != nil {
+		t.Fatalf("000016 up: %v", err)
+	}
 	s := store.NewPgStore(m.pool)
 	detail, err := s.GetDispute(tenantCtx("tenant-a"), "d-review")
 	if err != nil || detail.Status != domain.DisputeInReview || len(detail.History) != 2 || detail.History[0].ToStatus != "OPEN" || detail.History[1].ToStatus != "IN_REVIEW" || detail.History[1].FromStatus != "OPEN" {
@@ -844,6 +848,12 @@ func TestQ8_DownMigrationMapsBackLosslesslyWhenNothingWouldBeLost(t *testing.T) 
 	}
 	if err := m.up("000010"); err != nil {
 		t.Fatalf("forward again after down: %v", err)
+	}
+	// the service reads the quarantine and withdrawal hold-check columns added by 000012 and 000016
+	for _, p := range []string{"000012", "000016"} {
+		if err := m.up(p); err != nil {
+			t.Fatalf("%s up: %v", p, err)
+		}
 	}
 	// a decision recorded under the Q8 rules (dates, itemised scope, successors) blocks the down migration
 	s := store.NewPgStore(m.pool)

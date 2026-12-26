@@ -9,6 +9,7 @@ import (
 
 	"zoiko.io/obligation-tracking-svc/internal/containment"
 	"zoiko.io/obligation-tracking-svc/internal/domain"
+	"zoiko.io/obligation-tracking-svc/internal/retention"
 	"zoiko.io/obligation-tracking-svc/internal/store"
 )
 
@@ -194,6 +195,11 @@ func (h *Handler) WithdrawDispute(w http.ResponseWriter, r *http.Request) {
 	var req domain.WithdrawDisputeRequest
 	h.disputeCommand(w, r, &req, func() string { return req.WithdrawnBy }, func() error { return req.Validate() }, actionDisputeWithdraw, "",
 		func(r *http.Request, p, id string) (*domain.Dispute, error) {
+			// Record-only: the answer is stored on the withdrawal and never decides whether it proceeds.
+			req.LegalHoldCheck = domain.HoldCheckUnavailable
+			if cur, err := h.disputes.GetDispute(r.Context(), id); err == nil {
+				req.LegalHoldCheck = retention.Check(r.Context(), h.holds, r.Header.Get("X-Tenant-Id"), p, r.Header.Get("X-Correlation-ID"), cur.LegalEntityID)
+			}
 			return h.disputes.WithdrawDispute(auditCtx(r, p), id, req)
 		})
 }

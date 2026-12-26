@@ -16,6 +16,11 @@ type Config struct {
 	KafkaEventsTopic     string
 	AuthzServiceURL      string
 	JurisdictionRulesURL string
+	// RetentionRegistryURL and RetentionDisputeRecordClass (RETENTION_REGISTRY_URL, RETENTION_DISPUTE_RECORD_CLASS) wire the
+	// RECORD-ONLY legal-hold check on dispute withdrawal. Neither has a default; if either is unset the check reads
+	// NOT_CONNECTED. The record class of a dispute is not defined by the specification.
+	RetentionRegistryURL        string
+	RetentionDisputeRecordClass string
 	// ContractLifecycleURL has no default: unset means the source contract is NOT_CHECKED when an obligation is activated.
 	ContractLifecycleURL string
 	// RequireEvidence is always true (directive S7): completing an obligation requires COMPLETION evidence.
@@ -56,7 +61,7 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	return &Config{
-		Tier: tier,
+		Tier:                 tier,
 		EventResidencyRegion: region,
 		Port:                 port,
 		DatabaseURL:          dbURL,
@@ -66,6 +71,8 @@ func Load() (*Config, error) {
 		JurisdictionRulesURL: getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
 
 		ContractLifecycleURL: os.Getenv("CONTRACT_LIFECYCLE_URL"),
+		RetentionRegistryURL:        os.Getenv("RETENTION_REGISTRY_URL"),
+		RetentionDisputeRecordClass: os.Getenv("RETENTION_DISPUTE_RECORD_CLASS"),
 		RequireEvidence:      true,
 		DueSweepInterval:     sweepInterval(),
 

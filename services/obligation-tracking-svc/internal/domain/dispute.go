@@ -280,8 +280,10 @@ type Dispute struct {
 	// remedy). Ordered is not fulfilled: RemedyFulfilment is NOT_RECORDED until a fulfilment command exists.
 	RemedyState      string `json:"remedy_state"`
 	RemedyFulfilment string `json:"remedy_fulfilment"`
-	// WithdrawalLegalHoldCheck is NOT_CONNECTED on a withdrawn case: this service is not wired to any legal-hold source, so
-	// no hold was consulted when the case was withdrawn. It never reads CLEAR.
+	// WithdrawalLegalHoldCheck is what retention-registry-svc (the hold authority) answered when the case was withdrawn:
+	// HELD, NOT_HELD or UNAVAILABLE. NOT_CONNECTED means no hold source was configured (or the withdrawal predates the
+	// check), so no hold was consulted. It is RECORD-ONLY: no value blocks or delays a withdrawal (whether a hold should
+	// block is an open question for Legal). It never reads CLEAR and a failed lookup is never NOT_HELD.
 	WithdrawalLegalHoldCheck string `json:"withdrawal_legal_hold_check,omitempty"`
 
 	LegacyOrigin         bool       `json:"legacy_origin"`
@@ -444,6 +446,25 @@ type EscalateDisputeRequest struct {
 type WithdrawDisputeRequest struct {
 	WithdrawnBy      string `json:"withdrawn_by,omitempty"`
 	WithdrawalReason string `json:"withdrawal_reason"`
+	// LegalHoldCheck is set by the handler from the hold authority, never read from the body. Empty means NOT_CONNECTED.
+	LegalHoldCheck string `json:"-"`
+}
+
+// Legal-hold check results recorded on a withdrawal.
+const (
+	HoldCheckHeld         = "HELD"
+	HoldCheckNotHeld      = "NOT_HELD"
+	HoldCheckUnavailable  = "UNAVAILABLE"
+	HoldCheckNotConnected = "NOT_CONNECTED"
+)
+
+// ValidHoldCheck reports whether v is a value that may be stored.
+func ValidHoldCheck(v string) bool {
+	switch v {
+	case HoldCheckHeld, HoldCheckNotHeld, HoldCheckUnavailable, HoldCheckNotConnected:
+		return true
+	}
+	return false
 }
 
 func cleanRefs(refs []string) []string {
@@ -475,8 +496,8 @@ func (r *RaiseDisputeRequest) Validate() error {
 // DeriveRemedyState sets RemedyState and RemedyFulfilment from the recorded decision.
 func (d *Dispute) DeriveRemedyState() {
 	d.RemedyFulfilment = "NOT_RECORDED"
-	if d.Status == DisputeWithdrawn {
-		d.WithdrawalLegalHoldCheck = "NOT_CONNECTED"
+	if d.Status == DisputeWithdrawn && d.WithdrawalLegalHoldCheck == "" {
+		d.WithdrawalLegalHoldCheck = HoldCheckNotConnected
 	}
 	switch {
 	case d.OutcomeCode == nil:

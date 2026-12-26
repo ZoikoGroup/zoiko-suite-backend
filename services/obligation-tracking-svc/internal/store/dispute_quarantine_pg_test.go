@@ -25,7 +25,7 @@ func qenv(t *testing.T) (*migrationHarness, *store.PgStore) {
 	m := newMigrationHarness(t)
 	m.applyThrough("000009")
 	historicalDisputeData(m)
-	for _, p := range []string{"000010", "000011", "000012", "000014"} {
+	for _, p := range []string{"000010", "000011", "000012", "000014", "000016"} {
 		if err := m.up(p); err != nil {
 			t.Fatalf("%s up: %v", p, err)
 		}

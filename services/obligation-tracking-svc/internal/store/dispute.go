@@ -56,7 +56,8 @@ const disputeColumns = `dispute_id, tenant_id, obligation_id, legal_entity_id, s
 	TO_CHAR(override_original_due_date,'YYYY-MM-DD'), TO_CHAR(override_revised_due_date,'YYYY-MM-DD'), override_authority,
 	override_evidence_refs, override_by, override_at,
 	legacy_origin, reconciliation_status, reconciliation_note, reconciled_by, reconciled_at,
-	scope_items, resolution_evidence_refs, TO_CHAR(decision_date,'YYYY-MM-DD'), TO_CHAR(effective_date,'YYYY-MM-DD'), decision_model`
+	scope_items, resolution_evidence_refs, TO_CHAR(decision_date,'YYYY-MM-DD'), TO_CHAR(effective_date,'YYYY-MM-DD'), decision_model,
+	withdrawal_legal_hold_check`
 
 func overrideFrom(orig, revised, authority *string, evidence []byte, by *string, at *time.Time) *domain.DeadlineOverride {
 	if at == nil || orig == nil || revised == nil || authority == nil || by == nil {
@@ -76,6 +77,7 @@ func scanDispute(row pgx.Row) (*domain.Dispute, error) {
 	var refs, remedy, ovEvidence, items, resEvidence []byte
 	var ovOrig, ovRevised, ovAuthority, ovBy *string
 	var ovAt *time.Time
+	var holdCheck *string
 	err := row.Scan(&d.DisputeID, &d.TenantID, &d.ObligationID, &d.LegalEntityID, &status, &d.Reason, &d.CounterpartyPosition, &refs,
 		&d.RaisedBy, &d.RaisedAt, &d.ReviewStartedBy, &d.ReviewStartedAt, &d.EscalatedBy, &d.EscalatedAt, &d.EscalationReason,
 		&d.ResolvedBy, &d.ResolvedAt, &d.Resolution, &d.WithdrawnBy, &d.WithdrawnAt, &d.WithdrawalReason, &d.UpdatedAt, &d.RowVersion,
@@ -83,7 +85,7 @@ func scanDispute(row pgx.Row) (*domain.Dispute, error) {
 		&d.ResolvedSubject, &outcome, &resScope, &d.PolicyVersion, &remedy,
 		&ovOrig, &ovRevised, &ovAuthority, &ovEvidence, &ovBy, &ovAt,
 		&d.LegacyOrigin, &d.ReconciliationStatus, &d.ReconciliationNote, &d.ReconciledBy, &d.ReconciledAt,
-		&items, &resEvidence, &d.DecisionDate, &d.EffectiveDate, &d.DecisionModel)
+		&items, &resEvidence, &d.DecisionDate, &d.EffectiveDate, &d.DecisionModel, &holdCheck)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrDisputeNotFound
@@ -113,6 +115,9 @@ func scanDispute(row pgx.Row) (*domain.Dispute, error) {
 	}
 	if len(remedy) > 0 {
 		_ = json.Unmarshal(remedy, &d.RemedyCommandRefs)
+	}
+	if holdCheck != nil {
+		d.WithdrawalLegalHoldCheck = *holdCheck
 	}
 	d.DeadlineOverride = overrideFrom(ovOrig, ovRevised, ovAuthority, ovEvidence, ovBy, ovAt)
 	d.DeriveRemedyState()
@@ -447,6 +452,11 @@ func (s *PgStore) transition(ctx context.Context, disputeID string, c disputeCmd
 		ovOrig, ovRevised, ovAuthority, ovBy, ovAt = d.DeadlineOverride.OriginalDueDate, d.DeadlineOverride.RevisedDueDate, d.DeadlineOverride.Authority, d.DeadlineOverride.By, d.DeadlineOverride.At
 		ovEvidence = refsJSON(d.DeadlineOverride.EvidenceRefs)
 	}
+	// The hold check is written once, by the withdrawal itself; every other write leaves the column untouched (NULL).
+	var holdCheck any
+	if c.to == domain.DisputeWithdrawn {
+		holdCheck = d.WithdrawalLegalHoldCheck
+	}
 	var outcome, resScope any
 	if d.OutcomeCode != nil {
 		outcome = string(*d.OutcomeCode)
@@ -459,14 +469,14 @@ func (s *PgStore) transition(ctx context.Context, disputeID string, c disputeCmd
 		reviewer_id=$14, reviewer_subject=$15, resolved_subject=$16, outcome_code=$17, resolution_scope=$18, policy_version=$19, remedy_command_refs=$20,
 		override_original_due_date=$21::date, override_revised_due_date=$22::date, override_authority=$23, override_evidence_refs=$24, override_by=$25, override_at=$26,
 		reconciliation_status=$27, reconciliation_note=$28, reconciled_by=$29, reconciled_at=$30,
-		scope_items=$33, resolution_evidence_refs=$34, decision_date=$35::date, effective_date=$36::date
+		scope_items=$33, resolution_evidence_refs=$34, decision_date=$35::date, effective_date=$36::date, withdrawal_legal_hold_check=$37
 		WHERE dispute_id=$31 AND tenant_id=$32 RETURNING row_version`,
 		string(d.Status), d.ReviewStartedBy, d.ReviewStartedAt, d.EscalatedBy, d.EscalatedAt, d.EscalationReason,
 		d.ResolvedBy, d.ResolvedAt, d.Resolution, d.WithdrawnBy, d.WithdrawnAt, d.WithdrawalReason, d.UpdatedAt,
 		d.ReviewerID, d.ReviewerSubject, d.ResolvedSubject, outcome, resScope, d.PolicyVersion, refsJSON(d.RemedyCommandRefs),
 		ovOrig, ovRevised, ovAuthority, ovEvidence, ovBy, ovAt,
 		d.ReconciliationStatus, d.ReconciliationNote, d.ReconciledBy, d.ReconciledAt, disputeID, tenantID,
-		itemsJSON(d.ScopeItems), refsJSON(d.ResolutionEvidenceRefs), d.DecisionDate, d.EffectiveDate).Scan(&d.RowVersion); err != nil {
+		itemsJSON(d.ScopeItems), refsJSON(d.ResolutionEvidenceRefs), d.DecisionDate, d.EffectiveDate, holdCheck).Scan(&d.RowVersion); err != nil {
 		return nil, fmt.Errorf("update dispute: %w", err)
 	}
 	if c.touch {
@@ -580,7 +590,14 @@ func (s *PgStore) WithdrawDispute(ctx context.Context, id string, req domain.Wit
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
-	// Withdrawal closes the case only; the obligation, its facts and its due date are untouched.
+	// Withdrawal closes the case only; the obligation, its facts and its due date are untouched. The legal-hold check is
+	// recorded, never enforced: whatever it says, the withdrawal proceeds.
+	if req.LegalHoldCheck == "" {
+		req.LegalHoldCheck = domain.HoldCheckNotConnected
+	}
+	if !domain.ValidHoldCheck(req.LegalHoldCheck) {
+		return nil, domain.InvalidFact("legal hold check must be HELD, NOT_HELD, UNAVAILABLE or NOT_CONNECTED")
+	}
 	return s.transition(ctx, id, disputeCmd{from: openCaseStatuses, to: domain.DisputeWithdrawn,
 		eventType: "obligation.dispute_withdrawn", note: req.WithdrawalReason, touch: true,
 		check: func(d *domain.Dispute, _ *domain.Obligation, a Audit) error {
@@ -591,6 +608,7 @@ func (s *PgStore) WithdrawDispute(ctx context.Context, id string, req domain.Wit
 		},
 		apply: func(_ pgx.Tx, d *domain.Dispute, _ *domain.Obligation, a Audit, now time.Time) error {
 			wo := domain.OutcomeWithdrawn
+			d.WithdrawalLegalHoldCheck = req.LegalHoldCheck
 			d.WithdrawnBy, d.WithdrawnAt, d.WithdrawalReason, d.OutcomeCode = &a.ActorID, &now, &req.WithdrawalReason, &wo
 			return nil
 		}})

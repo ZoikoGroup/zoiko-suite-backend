@@ -620,6 +620,9 @@ func TestCase_LegacyDataMigration_KeepsHistory_FlagsAmbiguousCasesForReconciliat
 
 	// Migration 000010 (Q8) maps the stored names on top of that data; nothing is lost and the flags survive.
 	apply("000010", false)
+	// the service reads the withdrawal hold-check column added by 000016
+	apply("000012", false)
+	apply("000016", false)
 	var casesAfter10 int
 	_ = pool.QueryRow(bg, `SELECT count(*) FROM obligation_disputes`).Scan(&casesAfter10)
 	if casesAfter10 != casesBefore+1 {

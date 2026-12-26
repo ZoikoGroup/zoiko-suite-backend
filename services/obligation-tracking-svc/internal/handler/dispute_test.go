@@ -11,10 +11,11 @@ import (
 )
 
 type fakeDisputes struct {
-	raised      int
-	lastRefs    []string
-	resolveErr  error
-	lastVersion int64
+	raised       int
+	lastRefs     []string
+	resolveErr   error
+	lastVersion  int64
+	lastWithdraw domain.WithdrawDisputeRequest
 }
 
 func (f *fakeDisputes) RaiseDispute(_ context.Context, id string, r domain.RaiseDisputeRequest) (*domain.Dispute, error) {
@@ -34,7 +35,8 @@ func (f *fakeDisputes) ResolveDispute(context.Context, string, domain.ResolveDis
 	}
 	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeResolved}, nil
 }
-func (f *fakeDisputes) WithdrawDispute(context.Context, string, domain.WithdrawDisputeRequest) (*domain.Dispute, error) {
+func (f *fakeDisputes) WithdrawDispute(_ context.Context, _ string, r domain.WithdrawDisputeRequest) (*domain.Dispute, error) {
+	f.lastWithdraw = r
 	return &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeWithdrawn}, nil
 }
 func (f *fakeDisputes) RecordDeadlineOverride(context.Context, string, domain.DeadlineOverrideRequest) (*domain.Dispute, error) {

@@ -11,10 +11,11 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/obligation-tracking-svc/internal/authz"
-	"zoiko.io/obligation-tracking-svc/internal/contracts"
 	"zoiko.io/obligation-tracking-svc/internal/containment"
+	"zoiko.io/obligation-tracking-svc/internal/contracts"
 	"zoiko.io/obligation-tracking-svc/internal/domain"
 	"zoiko.io/obligation-tracking-svc/internal/middleware"
+	"zoiko.io/obligation-tracking-svc/internal/retention"
 	"zoiko.io/obligation-tracking-svc/internal/store"
 )
 
@@ -46,15 +47,17 @@ type Handler struct {
 	authz  AuthZClient
 	logger *zap.Logger
 
-	ext             store.ExtStore
-	contracts       contracts.Checker
+	ext       store.ExtStore
+	contracts contracts.Checker
+	// holds is the legal-hold check recorded on a dispute withdrawal; nil is NOT_CONNECTED. Record-only, never blocks.
+	holds           retention.Checker
 	requireEvidence bool
 	disputes        store.DisputeStore
 
 	// contain and guard are Round 2 Q13 emergency containment; a nil guard refuses contained commands (default deny).
 	contain       *containment.API
 	tenantContain *containment.TenantAPI
-	guard   containment.Guard
+	guard         containment.Guard
 }
 
 // Events are not published from here: every store write emits its event into

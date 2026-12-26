@@ -27,6 +27,7 @@ import (
 	"zoiko.io/obligation-tracking-svc/internal/middleware"
 	"zoiko.io/obligation-tracking-svc/internal/mtls"
 	"zoiko.io/obligation-tracking-svc/internal/outbox"
+	"zoiko.io/obligation-tracking-svc/internal/retention"
 	"zoiko.io/obligation-tracking-svc/internal/store"
 	"zoiko.io/obligation-tracking-svc/internal/telemetry"
 )
@@ -90,6 +91,10 @@ func main() {
 		WithContainment(containment.NewStore(pool))
 	if cc := contracts.NewClient(cfg.ContractLifecycleURL); cc != nil {
 		h.WithContracts(cc)
+	}
+	// Legal-hold check on dispute withdrawal: record-only; a nil client reads NOT_CONNECTED.
+	if rc := retention.NewClient(cfg.RetentionRegistryURL, cfg.RetentionDisputeRecordClass); rc != nil {
+		h.WithHoldChecker(rc)
 	}
 
 	// Transactional outbox relay: delivers the events each store write

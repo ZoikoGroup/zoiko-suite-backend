@@ -9,6 +9,7 @@ import (
 
 	"zoiko.io/obligation-tracking-svc/internal/contracts"
 	"zoiko.io/obligation-tracking-svc/internal/domain"
+	"zoiko.io/obligation-tracking-svc/internal/retention"
 	"zoiko.io/obligation-tracking-svc/internal/store"
 )
 
@@ -19,6 +20,9 @@ func (h *Handler) WithExt(ext store.ExtStore) *Handler { h.ext = ext; return h }
 func (h *Handler) WithContracts(c contracts.Checker) *Handler { h.contracts = c; return h }
 
 // WithRequireEvidence makes Complete refuse until COMPLETION evidence is recorded. Off by default.
+// WithHoldChecker sets the legal-hold source consulted (record-only) when a dispute is withdrawn. nil means NOT_CONNECTED.
+func (h *Handler) WithHoldChecker(c retention.Checker) *Handler { h.holds = c; return h }
+
 func (h *Handler) WithRequireEvidence(on bool) *Handler { h.requireEvidence = on; return h }
 
 func registerExt(r chi.Router, h *Handler) {

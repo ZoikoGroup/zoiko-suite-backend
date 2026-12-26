@@ -1948,7 +1948,7 @@ components:
         withdrawn_by: {type: string}
         withdrawn_at: {type: string, format: date-time}
         withdrawal_reason: {type: string}
-        withdrawal_legal_hold_check: {type: string, enum: [NOT_CONNECTED], description: "Present on a withdrawn case. NOT_CONNECTED: this service is not wired to a legal-hold source, so no hold was consulted at withdrawal. Never reports CLEAR."}
+        withdrawal_legal_hold_check: {type: string, enum: [HELD, NOT_HELD, UNAVAILABLE, NOT_CONNECTED], description: "Present on a withdrawn case. RECORD-ONLY answer of retention-registry-svc (the hold authority) at withdrawal: HELD, NOT_HELD, or UNAVAILABLE (lookup failed, never read as NOT_HELD). NOT_CONNECTED: no hold source configured (RETENTION_REGISTRY_URL and RETENTION_DISPUTE_RECORD_CLASS) or the withdrawal predates migration 000016. It never blocks a withdrawal and never reports CLEAR."}
         remedy_state: {type: string, enum: [NONE, NOT_REQUIRED, ORDERED], description: "Derived. NONE = undecided; NOT_REQUIRED = REJECTED or WITHDRAWN; ORDERED = the decision references a remedy command or settlement instrument. ORDERED is not FULFILLED."}
         remedy_fulfilment: {type: string, enum: [NOT_RECORDED], description: "This service has no command that records remedy fulfilment yet, so fulfilment is never reported as done."}
         updated_at: {type: string, format: date-time}
