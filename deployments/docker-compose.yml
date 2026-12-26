@@ -1567,6 +1567,7 @@ services:
     environment:
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8088"
+      ENVIRONMENT: "dev"
       DB_HOST: postgres
       DB_PORT: "5432"
       DB_NAME: obligations
@@ -4744,6 +4745,7 @@ services:
     environment:
       EVENT_RESIDENCY_REGION: "${EVENT_RESIDENCY_REGION:-local}"
       PORT: "8123"
+      ENVIRONMENT: "dev"
       DATABASE_URL: "postgres://${DB_USER_CORPORATE_ACTIONS:-app_corporate_actions}:${DB_PASSWORD:-postgres}@postgres:5432/corporate_actions?sslmode=disable"
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.corporate-actions.events"

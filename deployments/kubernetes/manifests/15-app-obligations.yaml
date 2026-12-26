@@ -51,6 +51,8 @@ spec:
           seccompProfile:
             type: RuntimeDefault
         env:
+        - name: ENVIRONMENT
+          value: "dev"
         - name: PORT
           value: "8088"
         - name: EVENT_RESIDENCY_REGION
