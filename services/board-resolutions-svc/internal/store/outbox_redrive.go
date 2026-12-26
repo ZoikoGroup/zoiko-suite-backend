@@ -46,6 +46,15 @@ var (
 	ErrRedriveExpired         = errors.New("the redrive request has expired: request it again")
 	ErrRedriveSameActor       = errors.New("maker-checker: the requester of a bulk redrive cannot approve or reject it")
 	ErrRedriveNotBulk         = errors.New("only a bulk redrive waits for a second actor")
+	ErrRedriveRateLimited     = errors.New("redrive rate limit reached for this actor: try again later")
+)
+
+// Hard ceilings (directive ZS-LEG-DEC-083 G4): one direct redrive is at most 25 rows, one bulk redrive at most 500, and
+// a bulk approval window is at most 24 hours. Configuration may tighten these, never loosen them.
+const (
+	MaxDirectLimit = 25
+	MaxBulkRows    = 500
+	MaxApprovalTTL = 24 * time.Hour
 )
 
 const (
@@ -70,6 +79,26 @@ type RedrivePolicy struct {
 	ApprovalTTL time.Duration
 	// MaxRows bounds one redrive (and so its transaction).
 	MaxRows int
+	// RateLimit: at most this many redrive requests per actor and tenant in any RateWindow (a refused request is
+	// ErrRedriveRateLimited). Zero disables the limit; the HTTP handler always configures one.
+	RateLimit  int
+	RateWindow time.Duration
+}
+
+// RedrivePreview is the read-only result of a dry run: what a real request with the same scope would freeze and how it
+// would be governed. Nothing is recorded, locked or changed.
+type RedrivePreview struct {
+	DryRun             bool         `json:"dry_run"`
+	LegalEntityID      string       `json:"legal_entity_id"`
+	Scope              RedriveScope `json:"scope"`
+	Mode               string       `json:"mode"`
+	RequiresApproval   bool         `json:"requires_approval"`
+	WouldRequeueCount  int          `json:"would_requeue_count"`
+	EventIDs           []string     `json:"event_ids"`
+	IneligibleEventIDs []string     `json:"ineligible_event_ids,omitempty"`
+	DirectLimit        int          `json:"direct_limit"`
+	MaxRows            int          `json:"max_rows"`
+	ApprovalTTLSeconds int64        `json:"approval_ttl_seconds"`
 }
 
 // RedriveScope names what a redrive covers. LegalEntityID is required: authorization is per legal entity.
@@ -154,6 +183,7 @@ type OutboxRedriveStore interface {
 	OutboxEventEntity(ctx context.Context, outboxEventID string) (string, error)
 	RequeueOutboxEvent(ctx context.Context, outboxEventID, reason, evidenceRef, actor, correlationID string, p RedrivePolicy) (*OutboxRequeue, error)
 	RequestRedrive(ctx context.Context, req RedriveRequest, p RedrivePolicy) (*Redrive, error)
+	PreviewRedrive(ctx context.Context, req RedriveRequest, p RedrivePolicy) (*RedrivePreview, error)
 	GetRedrive(ctx context.Context, redriveID string) (*Redrive, error)
 	ListRedrives(ctx context.Context, legalEntityID, status string, limit, offset int) ([]Redrive, error)
 	DecideRedrive(ctx context.Context, redriveID string, approve bool, decider, note, correlationID string) (*Redrive, error)
@@ -327,9 +357,86 @@ func (s *PgStore) RequestRedrive(ctx context.Context, req RedriveRequest, p Redr
 	return rd, nil
 }
 
+// PreviewRedrive is the DRY RUN of RequestRedrive: it selects exactly the rows a real request would freeze and reports
+// them with the mode that would apply, in a transaction that is always rolled back. It records nothing, locks nothing
+// and takes no rate-limit slot.
+func (s *PgStore) PreviewRedrive(ctx context.Context, req RedriveRequest, p RedrivePolicy) (*RedrivePreview, error) {
+	tx, tenant, err := s.redriveTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if strings.TrimSpace(req.Reason) == "" {
+		req.Reason = "dry run"
+	}
+	if req.Actor == "" {
+		req.Actor = "dry-run"
+	}
+	sel, err := selectRedriveScope(ctx, tx, tenant, req, p)
+	if err != nil {
+		return nil, err
+	}
+	mode := RedriveModeDirect
+	if len(sel.ids) > p.DirectLimit {
+		mode = RedriveModeBulk
+	}
+	return &RedrivePreview{
+		DryRun: true, LegalEntityID: sel.scope.LegalEntityID, Scope: sel.scope, Mode: mode, RequiresApproval: mode == RedriveModeBulk,
+		WouldRequeueCount: len(sel.ids), EventIDs: sel.ids, IneligibleEventIDs: sel.ineligible,
+		DirectLimit: p.DirectLimit, MaxRows: p.MaxRows, ApprovalTTLSeconds: int64(p.ApprovalTTL.Seconds()),
+	}, nil
+}
+
+type redriveSelection struct {
+	scope      RedriveScope
+	ids        []string
+	ineligible []string
+}
+
+// checkRedrivePolicy refuses a policy that is unset or looser than the directive's ceilings.
+func checkRedrivePolicy(p RedrivePolicy) error {
+	if p.DirectLimit < 1 || p.DirectLimit > MaxDirectLimit || p.ApprovalTTL <= 0 || p.ApprovalTTL > MaxApprovalTTL ||
+		p.MaxRows < p.DirectLimit || p.MaxRows > MaxBulkRows || p.RateLimit < 0 || (p.RateLimit > 0 && p.RateWindow <= 0) {
+		return fmt.Errorf("%w: redrive policy is not configured", ErrRedriveInvalid)
+	}
+	return nil
+}
+
 func (s *PgStore) requestRedriveTx(ctx context.Context, tx pgx.Tx, tenant string, req RedriveRequest, p RedrivePolicy) (*Redrive, error) {
-	if p.DirectLimit < 1 || p.DirectLimit > 100 || p.ApprovalTTL <= 0 || p.MaxRows < p.DirectLimit {
-		return nil, fmt.Errorf("%w: redrive policy is not configured", ErrRedriveInvalid)
+	sel, err := selectRedriveScope(ctx, tx, tenant, req, p)
+	if err != nil {
+		return nil, err
+	}
+	req.Reason, req.Scope = strings.TrimSpace(req.Reason), sel.scope
+	ids, ineligible := sel.ids, sel.ineligible
+	if p.RateLimit > 0 {
+		// Serialise one actor's requests so two concurrent ones cannot both slip under the limit.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "redrive-rate|"+tenant+"|"+req.Actor); err != nil {
+			return nil, err
+		}
+		var recent int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM outbox_redrive_requests
+			WHERE tenant_id = $1 AND requested_by = $2 AND requested_at > clock_timestamp() - make_interval(secs => $3)`,
+			tenant, req.Actor, p.RateWindow.Seconds()).Scan(&recent); err != nil {
+			return nil, err
+		}
+		if recent >= p.RateLimit {
+			return nil, ErrRedriveRateLimited
+		}
+	}
+
+	mode := RedriveModeDirect
+	if len(ids) > p.DirectLimit {
+		mode = RedriveModeBulk
+	}
+	return s.insertRedrive(ctx, tx, tenant, req, p, mode, ids, ineligible)
+}
+
+// selectRedriveScope validates a request and freezes the rows it names (read only): eligible now, in the order the
+// relay would have sent them.
+func selectRedriveScope(ctx context.Context, tx pgx.Tx, tenant string, req RedriveRequest, p RedrivePolicy) (*redriveSelection, error) {
+	if err := checkRedrivePolicy(p); err != nil {
+		return nil, err
 	}
 	req.Reason = strings.TrimSpace(req.Reason)
 	req.Scope.LegalEntityID = strings.TrimSpace(req.Scope.LegalEntityID)
@@ -405,10 +512,11 @@ func (s *PgStore) requestRedriveTx(ctx context.Context, tx pgx.Tx, tenant string
 		}
 	}
 
-	mode := RedriveModeDirect
-	if len(ids) > p.DirectLimit {
-		mode = RedriveModeBulk
-	}
+	return &redriveSelection{scope: req.Scope, ids: ids, ineligible: ineligible}, nil
+}
+
+// insertRedrive records the request with the rows frozen by selectRedriveScope and, for a DIRECT redrive, executes it.
+func (s *PgStore) insertRedrive(ctx context.Context, tx pgx.Tx, tenant string, req RedriveRequest, p RedrivePolicy, mode string, ids, ineligible []string) (*Redrive, error) {
 	scopeJSON, err := json.Marshal(req.Scope)
 	if err != nil {
 		return nil, err
