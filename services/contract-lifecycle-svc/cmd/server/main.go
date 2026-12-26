@@ -147,6 +147,8 @@ func main() {
 		go expiry.NewIPDates(pgStore, logger).Run(relayCtx)
 		// Flags IP territory gaps, encumbrances and licences that need a reviewer. Events only.
 		go expiry.NewIPReviews(pgStore, logger).Run(relayCtx)
+		// F6: alerts (never releases) when an ENGAGED containment switch passes its review deadline. Events and audit only.
+		go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool), expiry.Interval, logger)
 	}
 
 	r := chi.NewRouter()
@@ -225,4 +227,33 @@ func main() {
 		pool.Close()
 	}
 	logger.Info("server stopped cleanly")
+}
+
+// runContainmentOverdueSweep emits one review-overdue event for every ENGAGED containment switch (per-entity and tenant-wide)
+// past its review deadline, once at start and then every interval. It only alerts: an overdue switch keeps blocking until an
+// evidenced restore. A failed pass is logged and retried on the next tick.
+func runContainmentOverdueSweep(ctx context.Context, st *containment.Store, every time.Duration, logger *zap.Logger) {
+	pass := func() {
+		n, err := st.SweepOverdueReviews(ctx, time.Now(), 500)
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Error("containment review-overdue sweep failed", zap.Error(err))
+			}
+			return
+		}
+		if n > 0 {
+			logger.Warn("containment switches past their review deadline (still blocking)", zap.Int("count", n))
+		}
+	}
+	pass()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pass()
+		}
+	}
 }

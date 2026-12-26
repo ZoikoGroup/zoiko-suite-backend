@@ -59,6 +59,8 @@ var canonicalType = map[string]string{
 	"containment.switch.cancelled":          "com.zoikosuite.legal.contract-containment-switch.cancelled",
 	"containment.switch.reviewed":           "com.zoikosuite.legal.contract-containment-switch.reviewed",
 	"containment.switch.restored":           "com.zoikosuite.legal.contract-containment-switch.restored",
+	// ZS-LEG-DEC-083 F6: an ENGAGED switch past its review deadline is announced once; it is never released.
+	"containment.switch.review_overdue":     "com.zoikosuite.legal.contract-containment-switch.review-overdue",
 
 	// L21 tenant-wide emergency containment (separately governed from the per-entity switches above).
 	"tenant_containment.requested":        "com.zoikosuite.legal.contract-tenant-containment.requested",
@@ -67,6 +69,7 @@ var canonicalType = map[string]string{
 	"tenant_containment.reviewed":         "com.zoikosuite.legal.contract-tenant-containment.reviewed",
 	"tenant_containment.restore_approved": "com.zoikosuite.legal.contract-tenant-containment.restore-approved",
 	"tenant_containment.restored":         "com.zoikosuite.legal.contract-tenant-containment.restored",
+	"tenant_containment.review_overdue":   "com.zoikosuite.legal.contract-tenant-containment.review-overdue",
 	"ip.abandoned":                     "com.zoikosuite.legal.ip-registration.abandoned",
 	"ip.asset_added":                   "com.zoikosuite.legal.ip-registration.asset-added",
 	"ip.assigned_out":                  "com.zoikosuite.legal.ip-registration.assigned-out",

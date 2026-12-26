@@ -41,6 +41,14 @@ func containmentStore(t *testing.T) (*containment.Store, *pgxpool.Pool) {
 	if _, err := pool.Exec(ctx, string(sql38)); err != nil {
 		t.Fatalf("apply 000038: %v", err)
 	}
+	// 000040: the SELECT-only cross-tenant scan policies of the review-overdue sweep (F6).
+	sql40, err := os.ReadFile(filepath.Join(filepath.Dir(file), "../../deployments/migrations/000040_containment_review_overdue_scan.up.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, string(sql40)); err != nil {
+		t.Fatalf("apply 000040: %v", err)
+	}
 	return containment.NewStore(pool), pool
 }
 
