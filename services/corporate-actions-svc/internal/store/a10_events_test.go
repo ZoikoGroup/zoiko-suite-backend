@@ -23,8 +23,8 @@ func (r *a10Rec) WriteMessages(_ context.Context, m ...kafka.Message) error {
 }
 
 // A10: a containment event carries the switch's row version and typed states; a tenant-wide event carries none of the A10
-// attributes and no legal entity (none is invented); in enforce mode a malformed row (the review-overdue sweep has no
-// command correlation to name as its cause) is quarantined by the relay as MALFORMED_EVENT and kept for replay.
+// attributes and no legal entity (none is invented); in enforce mode a malformed row (a sweep event used to be
+// quarantined here; since the per-run system correlation id it is delivered).
 func TestA10_ContainmentEventsCarryLegalContext_TenantWideUnchanged_EnforceQuarantinesMalformed(t *testing.T) {
 	events.SetResidencyRegion("test-region")
 	s, pool := containmentStore(t)
@@ -56,7 +56,7 @@ func TestA10_ContainmentEventsCarryLegalContext_TenantWideUnchanged_EnforceQuara
 		}
 	}
 
-	// A review-overdue alert exists with no correlation: malformed under A10.
+	// A review-overdue alert is system-run: it carries its run id as correlation, so strict mode delivers it.
 	if n, err := s.SweepOverdueReviews(bg, time.Now().Add(48*time.Hour), 100); err != nil || n != 2 {
 		t.Fatalf("sweep = %d %v", n, err)
 	}
@@ -89,10 +89,10 @@ func TestA10_ContainmentEventsCarryLegalContext_TenantWideUnchanged_EnforceQuara
 			got[et] = "pending"
 		}
 	}
-	// per-entity requested/engaged (correlated) and tenant-wide (no A10 attributes) deliver; the per-entity overdue alert is parked.
+	// per-entity requested/engaged (correlated) and tenant-wide (no A10 attributes) deliver; the per-entity overdue alert carries its sweep run id and is delivered too.
 	want := map[string]string{
 		"containment.switch.requested": "published", "containment.switch.engaged": "published",
-		"containment.switch.review_overdue": events.QuarantineMalformedEvent,
+		"containment.switch.review_overdue": "published",
 		"tenant_containment.requested":      "published", "tenant_containment.engaged": "published", "tenant_containment.review_overdue": "published",
 	}
 	for k, v := range want {

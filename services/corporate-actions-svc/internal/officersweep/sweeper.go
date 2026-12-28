@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/corporate-actions-svc/internal/domain"
+	"zoiko.io/corporate-actions-svc/internal/events"
 	"zoiko.io/corporate-actions-svc/internal/store"
 )
 
@@ -64,6 +65,7 @@ func (s *Sweeper) Run(ctx context.Context) {
 
 // SweepOnce announces every appointment whose term has ended or is about to end, and returns how many it announced.
 func (s *Sweeper) SweepOnce(ctx context.Context) int {
+	ctx = withRunID(ctx)
 	return s.sweepEnded(ctx) + s.sweepEnding(ctx)
 }
 
@@ -91,7 +93,7 @@ func (s *Sweeper) sweepEnding(ctx context.Context) int {
 			}
 			evCtx := store.WithDrafts(ctx, store.EventDraft{
 				EventType: EndingEventType, AggregateType: "office_appointment", AggregateID: a.AppointmentID, LegalEntityID: a.LegalEntityID,
-				ActorID: store.OfficerSweepActor, Payload: map[string]interface{}{"appointment": a, "term_end": a.TermEnd,
+				ActorID: store.OfficerSweepActor, CorrelationID: runID(ctx), Payload: map[string]interface{}{"appointment": a, "term_end": a.TermEnd,
 					"basis": "SCHEDULED_TERM_END", "lead_days": lead, "lead_source": "PROFILE"},
 			})
 			ok, err := s.store.RecordTermEndingNotice(evCtx, d, s.now())
@@ -135,7 +137,7 @@ func (s *Sweeper) sweepEnded(ctx context.Context) int {
 			}
 			evCtx := store.WithDrafts(ctx, store.EventDraft{
 				EventType: EventType, AggregateType: "office_appointment", AggregateID: a.AppointmentID, LegalEntityID: a.LegalEntityID,
-				ActorID: store.OfficerSweepActor, Payload: map[string]interface{}{"appointment": a, "term_end": a.TermEnd, "basis": "SCHEDULED_TERM_END"},
+				ActorID: store.OfficerSweepActor, CorrelationID: runID(ctx), Payload: map[string]interface{}{"appointment": a, "term_end": a.TermEnd, "basis": "SCHEDULED_TERM_END"},
 			})
 			ok, err := s.store.RecordTermNotice(evCtx, d, s.now())
 			if err != nil {
@@ -154,4 +156,16 @@ func (s *Sweeper) sweepEnded(ctx context.Context) int {
 			return total
 		}
 	}
+}
+
+type runKey struct{}
+
+// withRunID gives one SweepOnce run its own system correlation id; every event of the run carries it.
+func withRunID(ctx context.Context) context.Context {
+	return context.WithValue(ctx, runKey{}, events.NewSystemRunID())
+}
+
+func runID(ctx context.Context) string {
+	v, _ := ctx.Value(runKey{}).(string)
+	return v
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 	eventingenvelope "zoiko.io/eventing/envelope"
 
@@ -115,3 +116,8 @@ func checkPublication(log *zap.Logger, outboxEventID string, payload []byte) err
 	}
 	return nil
 }
+
+// NewSystemRunID returns a fresh correlation id for ONE run of a system sweep (no human command, no inbound request). Every
+// event the run emits carries it as correlation and causation id; a new run gets a new one. The id names the run only: it is
+// never an actor identity, and the sweep's own "system:..." actor id remains the marker that the event is system-originated.
+func NewSystemRunID() string { return uuid.NewString() }

@@ -76,3 +76,37 @@ func TestSweep_AFailedRecordIsNotAnnounced(t *testing.T) {
 		t.Fatalf("a failed record was counted as announced: n=%d log=%v", n, log)
 	}
 }
+
+// Every event of one run carries that run's own system correlation id; the next run gets a different one.
+func TestSweep_EventsOfOneRunShareASystemCorrelationID_RunsDiffer(t *testing.T) {
+	var log []string
+	st := &fakeStore{due: []store.TermDue{{TenantID: "t", AppointmentID: "o1"}, {TenantID: "t", AppointmentID: "o2"}}, log: &log, noted: map[string]bool{}}
+	ctxs := &corrStore{fakeStore: st}
+	s := New(ctxs, nil)
+	s.SweepOnce(context.Background())
+	if len(ctxs.ids) != 2 || ctxs.ids[0] == "" || ctxs.ids[0] != ctxs.ids[1] {
+		t.Fatalf("one run must share one non-empty id: %v", ctxs.ids)
+	}
+	first := ctxs.ids[0]
+	st.noted = map[string]bool{}
+	ctxs.ids = nil
+	s.SweepOnce(context.Background())
+	if len(ctxs.ids) != 2 || ctxs.ids[0] == first {
+		t.Fatalf("a new run must have a new id: %v (first %s)", ctxs.ids, first)
+	}
+}
+
+type corrStore struct {
+	*fakeStore
+	ids []string
+}
+
+func (c *corrStore) RecordTermNotice(ctx context.Context, d store.TermDue, now time.Time) (bool, error) {
+	for _, e := range store.Drafts(ctx, nil) {
+		if e.ActorID != store.OfficerSweepActor {
+			continue
+		}
+		c.ids = append(c.ids, e.CorrelationID)
+	}
+	return c.fakeStore.RecordTermNotice(ctx, d, now)
+}

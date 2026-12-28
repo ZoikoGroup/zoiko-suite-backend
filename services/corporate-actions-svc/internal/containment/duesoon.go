@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"zoiko.io/corporate-actions-svc/internal/events"
 )
 
 // Review-due-soon event types (legacy names; mapped to canonical types in internal/events).
@@ -40,8 +42,9 @@ func (s *Store) SweepDueSoonReviews(ctx context.Context, now time.Time, window t
 		return 0, fmt.Errorf("scan due-soon containment switches: %w", err)
 	}
 	announced := 0
+	runID := events.NewSystemRunID() // one id for every event of this run
 	for _, r := range refs {
-		ok, err := s.announceDueSoon(ctx, r, now, window)
+		ok, err := s.announceDueSoon(ctx, r, now, window, runID)
 		if err != nil {
 			return announced, fmt.Errorf("announce due-soon switch %s: %w", r.id, err)
 		}
@@ -92,7 +95,7 @@ func (s *Store) scanDueSoon(ctx context.Context, now, horizon time.Time, limit i
 
 // announceDueSoon re-reads the switch in its own tenant under a share lock (a concurrent restore wins) and, if it is still
 // ENGAGED and inside the window, writes the deduplicated event and the audit row. It issues no UPDATE.
-func (s *Store) announceDueSoon(ctx context.Context, r overdueRef, now time.Time, window time.Duration) (bool, error) {
+func (s *Store) announceDueSoon(ctx context.Context, r overdueRef, now time.Time, window time.Duration, runID string) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -101,7 +104,7 @@ func (s *Store) announceDueSoon(ctx context.Context, r overdueRef, now time.Time
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", r.tenantID); err != nil {
 		return false, err
 	}
-	a := Audit{ActorID: ReviewSweepActor}
+	a := Audit{ActorID: ReviewSweepActor, CorrelationID: runID}
 	detail := func(expires time.Time) map[string]string {
 		return map[string]string{"expires_at": expires.UTC().Format(time.RFC3339), "window": window.String(), "blocking": "true"}
 	}
