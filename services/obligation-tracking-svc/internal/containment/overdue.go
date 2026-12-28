@@ -46,9 +46,11 @@ func (s *Store) SweepOverdueReviews(ctx context.Context, now time.Time, limit in
 	if err != nil {
 		return 0, fmt.Errorf("scan overdue containment switches: %w", err)
 	}
+	// one system-originated correlation id per run, shared by every event the run emits; never part of a dedupe key
+	runID := uuid.NewString()
 	announced := 0
 	for _, r := range refs {
-		ok, err := s.announceOverdue(ctx, r, now)
+		ok, err := s.announceOverdue(ctx, r, now, runID)
 		if err != nil {
 			return announced, fmt.Errorf("announce overdue switch %s: %w", r.id, err)
 		}
@@ -98,7 +100,7 @@ func (s *Store) scanOverdue(ctx context.Context, now time.Time, limit int) ([]ov
 
 // announceOverdue re-reads the switch in its own tenant under a share lock (a concurrent restore wins) and, if it is still
 // ENGAGED and past its deadline, writes the deduplicated event and the audit row. It issues no UPDATE.
-func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time) (bool, error) {
+func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time, runID string) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -107,7 +109,7 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", r.tenantID); err != nil {
 		return false, err
 	}
-	a := Audit{ActorID: ReviewSweepActor, CorrelationID: uuid.NewString()}
+	a := Audit{ActorID: ReviewSweepActor, CorrelationID: runID}
 	var inserted bool
 	if r.tenantWide {
 		sw, err := scanTenantSwitch(tx.QueryRow(ctx, `SELECT `+tenantColumns+` FROM legal_tenant_containment WHERE tenant_switch_id=$1 AND tenant_id=$2 FOR SHARE`, r.id, r.tenantID))

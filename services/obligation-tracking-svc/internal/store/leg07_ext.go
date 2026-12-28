@@ -300,9 +300,11 @@ func (s *PgStore) MarkDueSweep(ctx context.Context, now time.Time, limit int) (i
 	}(); err != nil {
 		return 0, fmt.Errorf("scan due obligations: %w", err)
 	}
+	// one system-originated correlation id per run, shared by every event the run emits
+	runID := uuid.NewString()
 	closed := 0
 	for _, d := range due {
-		ok, err := s.markDueOne(d, today)
+		ok, err := s.markDueOne(d, today, runID)
 		if err != nil {
 			return closed, fmt.Errorf("mark obligation %s due: %w", d.obligationID, err)
 		}
@@ -313,8 +315,8 @@ func (s *PgStore) MarkDueSweep(ctx context.Context, now time.Time, limit int) (i
 	return closed, nil
 }
 
-func (s *PgStore) markDueOne(d dueRow, today string) (bool, error) {
-	ctx := WithAudit(middleware.WithTenant(context.Background(), d.tenantID), Audit{ActorID: DueSweepActor})
+func (s *PgStore) markDueOne(d dueRow, today, runID string) (bool, error) {
+	ctx := WithAudit(middleware.WithTenant(context.Background(), d.tenantID), Audit{ActorID: DueSweepActor, CorrelationID: runID})
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err

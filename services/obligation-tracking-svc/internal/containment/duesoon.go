@@ -48,9 +48,11 @@ func (s *Store) SweepDueSoonReviews(ctx context.Context, now time.Time, window t
 	if err != nil {
 		return 0, fmt.Errorf("scan containment switches due for review: %w", err)
 	}
+	// one system-originated correlation id per run, shared by every event the run emits; never part of a dedupe key
+	runID := uuid.NewString()
 	announced := 0
 	for _, r := range refs {
-		ok, err := s.announceDueSoon(ctx, r, now, window)
+		ok, err := s.announceDueSoon(ctx, r, now, window, runID)
 		if err != nil {
 			return announced, fmt.Errorf("announce due-soon switch %s: %w", r.id, err)
 		}
@@ -101,7 +103,7 @@ func (s *Store) scanDueSoon(ctx context.Context, now, until time.Time, limit int
 
 // announceDueSoon re-reads the switch in its own tenant under a share lock (a concurrent restore wins) and, if it is still
 // ENGAGED and inside the window, writes the deduplicated event and the audit row. It issues no UPDATE.
-func (s *Store) announceDueSoon(ctx context.Context, r overdueRef, now time.Time, window time.Duration) (bool, error) {
+func (s *Store) announceDueSoon(ctx context.Context, r overdueRef, now time.Time, window time.Duration, runID string) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -110,8 +112,7 @@ func (s *Store) announceDueSoon(ctx context.Context, r overdueRef, now time.Time
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", r.tenantID); err != nil {
 		return false, err
 	}
-	// a system-originated alert: its correlation id is generated here, never borrowed from a request
-	a := Audit{ActorID: ReviewSweepActor, CorrelationID: uuid.NewString()}
+	a := Audit{ActorID: ReviewSweepActor, CorrelationID: runID}
 	inWindow := func(st Status, exp time.Time) bool {
 		return st == StatusEngaged && !exp.Before(now) && exp.Before(now.Add(window))
 	}
