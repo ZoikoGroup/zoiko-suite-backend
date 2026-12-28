@@ -241,7 +241,7 @@ func main() {
 // evidenced restore. A failed pass is logged and retried on the next tick.
 func runContainmentOverdueSweep(ctx context.Context, st *containment.Store, every time.Duration, logger *zap.Logger) {
 	pass := func() {
-		n, err := st.SweepOverdueReviews(ctx, time.Now(), 500)
+		n, err := st.SweepOverdueReviews(ctx, time.Now(), containment.DefaultScanPageSize)
 		if err != nil {
 			if ctx.Err() == nil {
 				logger.Error("containment review-overdue sweep failed", zap.Error(err))
@@ -270,7 +270,7 @@ func runContainmentOverdueSweep(ctx context.Context, st *containment.Store, ever
 // restores or changes a switch, and a switch is announced once however many ticks it stays inside the window.
 func runContainmentDueSoonSweep(ctx context.Context, st *containment.Store, window, every time.Duration, logger *zap.Logger) {
 	pass := func() {
-		n, err := st.SweepReviewDueSoon(ctx, time.Now(), window, 500)
+		n, err := st.SweepReviewDueSoon(ctx, time.Now(), window, containment.DefaultScanPageSize)
 		if err != nil {
 			if ctx.Err() == nil {
 				logger.Error("containment review-due-soon sweep failed", zap.Error(err))

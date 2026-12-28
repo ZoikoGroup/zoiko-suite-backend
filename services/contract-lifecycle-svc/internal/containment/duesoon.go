@@ -34,68 +34,24 @@ const (
 )
 
 // SweepReviewDueSoon announces ENGAGED switches (per-entity and tenant-wide) whose review deadline is not yet past at now but
-// falls before now+window, at most limit per kind, and returns how many were newly announced. It never changes a switch.
-func (s *Store) SweepReviewDueSoon(ctx context.Context, now time.Time, window time.Duration, limit int) (int, error) {
-	ctx = events.WithSweepRun(ctx) // one system-originated correlation id for every event of this run
+// falls before now+window, paging through all of them pageSize at a time (<= 0 means DefaultScanPageSize), and returns how many
+// were newly announced. It never changes a switch.
+func (s *Store) SweepReviewDueSoon(ctx context.Context, now time.Time, window time.Duration, pageSize int) (int, error) {
+	ctx = events.WithSweepRun(ctx) // one system-originated correlation id for every event of this run (not per page)
 	if s == nil || s.pool == nil {
 		return 0, fmt.Errorf("containment store has no database")
 	}
 	if window <= 0 {
 		return 0, fmt.Errorf("review-due-soon window must be positive")
 	}
-	refs, err := s.scanDueSoon(ctx, now, now.Add(window), limit)
+	// The scan is the same SELECT-only cross-tenant read as the overdue sweep (migration 000040); it grants no write.
+	n, err := s.scanPages(ctx, pageSize, "expires_at >= $1 AND expires_at < $2", []any{now, now.Add(window)}, func(r overdueRef) (bool, error) {
+		return s.announceDueSoon(ctx, r, now, window)
+	})
 	if err != nil {
-		return 0, fmt.Errorf("scan containment switches due for review: %w", err)
+		return n, fmt.Errorf("containment switches due for review: %w", err)
 	}
-	announced := 0
-	for _, r := range refs {
-		ok, err := s.announceDueSoon(ctx, r, now, window)
-		if err != nil {
-			return announced, fmt.Errorf("announce due-soon switch %s: %w", r.id, err)
-		}
-		if ok {
-			announced++
-		}
-	}
-	return announced, nil
-}
-
-func (s *Store) scanDueSoon(ctx context.Context, now, horizon time.Time, limit int) ([]overdueRef, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	// The same SELECT-only cross-tenant scan policy as the overdue sweep (migration 000040); it grants no write.
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.containment_overdue_scan', 'true', true)"); err != nil {
-		return nil, err
-	}
-	var out []overdueRef
-	for _, q := range []struct {
-		sql  string
-		wide bool
-	}{
-		{`SELECT tenant_id, switch_id FROM legal_containment_switches WHERE status='ENGAGED' AND expires_at >= $1 AND expires_at < $2 ORDER BY expires_at LIMIT $3`, false},
-		{`SELECT tenant_id, tenant_switch_id FROM legal_tenant_containment WHERE status='ENGAGED' AND expires_at >= $1 AND expires_at < $2 ORDER BY expires_at LIMIT $3`, true},
-	} {
-		rows, err := tx.Query(ctx, q.sql, now, horizon, limit)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			r := overdueRef{tenantWide: q.wide}
-			if err := rows.Scan(&r.tenantID, &r.id); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out = append(out, r)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
+	return n, nil
 }
 
 // announceDueSoon re-reads the switch in its own tenant under a share lock (a concurrent restore wins) and, if it is still
