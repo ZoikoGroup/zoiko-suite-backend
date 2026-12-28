@@ -116,6 +116,14 @@ func BuildEnvelope(legacy any) (json.RawMessage, error) {
 	if p, ok := aggregateIDPaths[aggregate]; ok {
 		paths = p
 	}
+	var facts legalFacts
+	switch ev := legacy.(type) {
+	case Event:
+		facts = ev.legal
+	case *Event:
+		facts = ev.legal
+	}
+	legal, effectiveAt := legalContext(raw, name, facts)
 
 	out, err := eventingenvelope.Beside(raw, eventingenvelope.Spec{
 		Type:            canonical,
@@ -125,6 +133,8 @@ func BuildEnvelope(legacy any) (json.RawMessage, error) {
 		Classification:  eventingenvelope.Confidential,
 		AggregateType:   aggregate,
 		AggregateID:     eventingenvelope.LookupString(raw, paths...),
+		EffectiveAt:     effectiveAt,
+		Legal:           legal,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("events: build envelope for %s: %w", name, err)

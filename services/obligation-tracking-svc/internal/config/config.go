@@ -29,6 +29,9 @@ type Config struct {
 	// SplitActionsEnforced (LEGAL_SPLIT_ACTIONS_ENFORCED, E5): false/unset enforces the legacy broad actions; true enforces the
 	// distinct split actions INSTEAD (never both, never either). Any other value refuses startup.
 	SplitActionsEnforced bool
+	// EventStrictPayload (EVENT_STRICT_PAYLOAD, directive A10): false (default) only reports a malformed legal event in the log;
+	// true refuses to deliver it and quarantines its outbox row (reason MALFORMED_EVENT, replayable through the governed redrive).
+	EventStrictPayload bool
 	// Tier is the explicit, allow-listed kind of environment (see ResolveTier).
 	Tier Tier
 	// DueSweepInterval is how often ACTIVE obligations that reached their due date are announced as DUE (0 disables).
@@ -67,7 +70,12 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	strict, err := ParseStrictPayload(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
+		EventStrictPayload:   strict,
 		SplitActionsEnforced: split,
 		Tier:                 tier,
 		EventResidencyRegion: region,
@@ -123,5 +131,17 @@ func ParseSplitActions(getenv func(string) string) (bool, error) {
 		return true, nil
 	default:
 		return false, fmt.Errorf("LEGAL_SPLIT_ACTIONS_ENFORCED=%q: must be unset, \"false\" or \"true\"", v)
+	}
+}
+
+// ParseStrictPayload reads EVENT_STRICT_PAYLOAD strictly: "", "false" or "true" only (case and spaces are not forgiven).
+func ParseStrictPayload(getenv func(string) string) (bool, error) {
+	switch v := getenv("EVENT_STRICT_PAYLOAD"); v {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("EVENT_STRICT_PAYLOAD=%q: must be unset, \"false\" or \"true\"", v)
 	}
 }

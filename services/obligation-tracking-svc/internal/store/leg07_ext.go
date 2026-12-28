@@ -84,7 +84,7 @@ func (s *PgStore) RecordEvidence(ctx context.Context, obligationID string, r dom
 		e.EvidenceID, tenantID, obligationID, o.LegalEntityID, e.Kind, e.Reference, e.Description, actor).Scan(&e.RecordedAt); err != nil {
 		return nil, err
 	}
-	if err := s.emit(ctx, tx, tenantID, "obligation.evidence_recorded", obligationID, o.LegalEntityID, e); err != nil {
+	if err := s.emitAt(ctx, tx, tenantID, "obligation.evidence_recorded", obligationID, o.LegalEntityID, e, domain.AggregateRowVersion(o, obligationID)); err != nil {
 		return nil, err
 	}
 	return e, tx.Commit(ctx)

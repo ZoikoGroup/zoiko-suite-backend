@@ -62,3 +62,17 @@ func TestLoadSplitActionsFlagStrict(t *testing.T) {
 		}
 	}
 }
+
+func TestParseStrictPayloadIsStrict(t *testing.T) {
+	get := func(v string) func(string) string { return func(string) string { return v } }
+	for v, want := range map[string]bool{"": false, "false": false, "true": true} {
+		if got, err := ParseStrictPayload(get(v)); err != nil || got != want {
+			t.Errorf("%q: %v %v", v, got, err)
+		}
+	}
+	for _, v := range []string{"TRUE", "1", " true", "yes"} {
+		if _, err := ParseStrictPayload(get(v)); err == nil {
+			t.Errorf("%q must refuse startup", v)
+		}
+	}
+}

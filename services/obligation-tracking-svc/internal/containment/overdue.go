@@ -107,7 +107,7 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", r.tenantID); err != nil {
 		return false, err
 	}
-	a := Audit{ActorID: ReviewSweepActor}
+	a := Audit{ActorID: ReviewSweepActor, CorrelationID: uuid.NewString()}
 	var inserted bool
 	if r.tenantWide {
 		sw, err := scanTenantSwitch(tx.QueryRow(ctx, `SELECT `+tenantColumns+` FROM legal_tenant_containment WHERE tenant_switch_id=$1 AND tenant_id=$2 FOR SHARE`, r.id, r.tenantID))
@@ -121,7 +121,7 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 			return false, nil
 		}
 		sw.OverdueReview = true
-		if inserted, err = emitOverdue(ctx, tx, EventTenantReviewOverdue, "obligation_tenant_containment", sw.TenantSwitchID, sw.TenantID, "", sw, a); err != nil {
+		if inserted, err = emitOverdue(ctx, tx, EventTenantReviewOverdue, "obligation_tenant_containment", sw.TenantSwitchID, sw.TenantID, "", sw.RowVersion, sw, a); err != nil {
 			return false, err
 		}
 		if inserted {
@@ -141,7 +141,7 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 			return false, nil
 		}
 		sw.OverdueReview = true
-		if inserted, err = emitOverdue(ctx, tx, EventReviewOverdue, "dispute_containment_switch", sw.SwitchID, sw.TenantID, sw.LegalEntityID, sw, a); err != nil {
+		if inserted, err = emitOverdue(ctx, tx, EventReviewOverdue, "dispute_containment_switch", sw.SwitchID, sw.TenantID, sw.LegalEntityID, sw.RowVersion, sw, a); err != nil {
 			return false, err
 		}
 		if inserted {
@@ -157,13 +157,13 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 }
 
 // emitOverdue writes the review-overdue event with a dedupe key so it is announced once per switch.
-func emitOverdue(ctx context.Context, tx pgx.Tx, eventType, aggregateType, switchID, tenantID, legalEntityID string, payload any, a Audit) (bool, error) {
+func emitOverdue(ctx context.Context, tx pgx.Tx, eventType, aggregateType, switchID, tenantID, legalEntityID string, rowVersion int64, payload any, a Audit) (bool, error) {
 	id := uuid.NewString()
 	return outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: aggregateType, AggregateID: switchID, EventType: eventType,
-		TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, DedupeKey: "review-overdue:" + switchID,
+		TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, DedupeKey: "review-overdue:" + switchID,
 		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
-			EventType: eventType, TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, Payload: payload,
+			EventType: eventType, TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, AggregateRowVersion: rowVersionPtr(rowVersion), Payload: payload,
 		})),
 	})
 }

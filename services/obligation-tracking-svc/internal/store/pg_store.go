@@ -73,6 +73,12 @@ var ErrAuditMissing = errors.New("write attribution (actor) missing from context
 // caller's transaction, so the change and its event commit or roll back
 // together. The payload is the full envelope the direct publish used to send.
 func (s *PgStore) emit(ctx context.Context, tx pgx.Tx, tenantID, eventType, entityID, legalEntityID string, payload any) error {
+	return s.emitAt(ctx, tx, tenantID, eventType, entityID, legalEntityID, payload, domain.AggregateRowVersion(payload, entityID))
+}
+
+// emitAt is emit with the aggregate row version stated by the caller (nil when unknown), for a payload that is not itself
+// the versioned aggregate.
+func (s *PgStore) emitAt(ctx context.Context, tx pgx.Tx, tenantID, eventType, entityID, legalEntityID string, payload any, rowVersion *int64) error {
 	a, ok := AuditFrom(ctx)
 	if !ok {
 		return fmt.Errorf("emit %s: %w", eventType, ErrAuditMissing)
@@ -90,6 +96,7 @@ func (s *PgStore) emit(ctx context.Context, tx pgx.Tx, tenantID, eventType, enti
 		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
 			EventType: eventType, ObligationID: entityID, TenantID: tenantID,
 			LegalEntityID: legalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
+			AggregateRowVersion: rowVersion,
 			Payload: payload,
 		})),
 	})

@@ -804,6 +804,9 @@ func emitRedrive(ctx context.Context, tx pgx.Tx, tenant, eventType string, rd *R
 		"redrive_id": rd.RedriveID, "entity_id": rd.RedriveID,
 		"payload": rd,
 	}
+	if correlationID != "" {
+		legacy["causation_id"] = correlationID
+	}
 	payload, err := events.BuildEnvelope(legacy)
 	if err != nil {
 		return fmt.Errorf("emit %s: %w", eventType, err)
