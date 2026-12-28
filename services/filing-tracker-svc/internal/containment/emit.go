@@ -22,9 +22,14 @@ const (
 // that engaged always has its event and a rolled-back change has none. The outbox id is the event id ("evt-"+id), so
 // every redelivery of the row carries the same event_id.
 func emit(ctx context.Context, tx pgx.Tx, eventType string, sw *Switch, a Audit) error {
+	return emitPayload(ctx, tx, eventType, sw, a, sw)
+}
+
+// emitPayload is emit with an explicit event payload (the switch, optionally wrapped with extra fields).
+func emitPayload(ctx context.Context, tx pgx.Tx, eventType string, sw *Switch, a Audit, payload interface{}) error {
 	id := uuid.NewString()
 	body, err := json.Marshal(events.Canonical(events.NewContainmentEvent("evt-"+id, eventType, sw.SwitchID, "", sw.TenantID, sw.LegalEntityID,
-		a.ActorID, a.CorrelationID, sw).WithLegal(events.NewLegalFacts(&sw.RowVersion, sw.evidence()))))
+		a.ActorID, a.CorrelationID, payload).WithLegal(events.NewLegalFacts(&sw.RowVersion, sw.evidence()))))
 	if err != nil {
 		return fmt.Errorf("build %s event: %w", eventType, err)
 	}
@@ -41,9 +46,14 @@ func emit(ctx context.Context, tx pgx.Tx, eventType string, sw *Switch, a Audit)
 // emitTenant is emit for a tenant-wide switch (L21): same outbox, same transaction. A tenant-wide switch has no legal
 // entity, so the event and the outbox row carry none.
 func emitTenant(ctx context.Context, tx pgx.Tx, eventType string, sw *TenantSwitch, a Audit) error {
+	return emitTenantPayload(ctx, tx, eventType, sw, a, sw)
+}
+
+// emitTenantPayload is emitTenant with an explicit event payload.
+func emitTenantPayload(ctx context.Context, tx pgx.Tx, eventType string, sw *TenantSwitch, a Audit, payload interface{}) error {
 	id := uuid.NewString()
 	body, err := json.Marshal(events.Canonical(events.NewContainmentEvent("evt-"+id, eventType, "", sw.TenantSwitchID, sw.TenantID, "",
-		a.ActorID, a.CorrelationID, sw)))
+		a.ActorID, a.CorrelationID, payload)))
 	if err != nil {
 		return fmt.Errorf("build %s event: %w", eventType, err)
 	}

@@ -175,6 +175,11 @@ func TestF6_Migration000021_UpDownUp(t *testing.T) {
 		t.Fatalf("after up: %d policies, %d indexes", p, i)
 	}
 	ctEngage(t, s, ctxTenant("tenant-a"), "le-1", containment.ClassPermitEvidenceVerification)
+	// migrations roll back in reverse order: 000023 (which widens these indexes) goes first and comes back last
+	up23, down23 := read("000023_containment_review_overdue_repeat.up.sql"), read("000023_containment_review_overdue_repeat.down.sql")
+	if _, err := pool.Exec(bg, down23); err != nil {
+		t.Fatalf("000023 down: %v", err)
+	}
 	if _, err := pool.Exec(bg, down); err != nil {
 		t.Fatalf("down: %v", err)
 	}
@@ -193,6 +198,9 @@ func TestF6_Migration000021_UpDownUp(t *testing.T) {
 	}
 	if p, i := exists(); p != 4 || i != 2 {
 		t.Fatalf("after re-up: %d policies, %d indexes", p, i)
+	}
+	if _, err := pool.Exec(bg, up23); err != nil {
+		t.Fatalf("000023 up again: %v", err)
 	}
 	if n, err := s.SweepOverdueReviews(bg, time.Now().Add(48*time.Hour), 10); err != nil || n != 1 {
 		t.Fatalf("sweep after re-up = %d, %v", n, err)

@@ -7,8 +7,15 @@ package containment
 // changes its status or row_version, never restores or extends it. The switch keeps blocking until an evidenced restore.
 //
 // A switch is announced once: the audit row REVIEW_OVERDUE is inserted first, guarded by a partial unique index (migration
-// 000021), and the event is written to the outbox only when that insert was new, in the same transaction. Every pass is
-// therefore idempotent. The cross-tenant scan is SELECT-only and names itself with app.containment_overdue_scan (000021);
+// 000021, widened by 000023), and the event is written to the outbox only when that insert was new, in the same transaction.
+// Every pass is therefore idempotent.
+//
+// Repeat (Q7). By default the announcement is made once per switch, exactly as above. When a repeat interval is configured
+// (CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL) a switch that is still ENGAGED and past its deadline is announced again once
+// per elapsed bucket, bucket = floor((now - expires_at) / interval). The dedupe key is (switch, bucket): bucket 0 is the
+// legacy key (a REVIEW_OVERDUE audit row that carries no bucket), so a switch announced before the upgrade is not announced
+// again while it is still in bucket 0; bucket n >= 1 is a row whose detail carries "bucket": n. Only the CURRENT bucket is
+// announced (a pause of the sweep never causes a burst of catch-up alerts). A repeat never writes to a switch either. The cross-tenant scan is SELECT-only and names itself with app.containment_overdue_scan (000021);
 // each switch is then announced in a transaction scoped to its own tenant.
 
 import (
@@ -31,6 +38,31 @@ const (
 // ReviewSweepActor is the actor recorded on the audit row and the event of an overdue announcement.
 const ReviewSweepActor = "system:containment-review-sweep"
 
+// overdueSwitch / overdueTenantSwitch wrap the switch with the repeat count (the bucket) for the event payload. The count
+// is only present when a repeat interval is configured, so the default payload is unchanged.
+type overdueSwitch struct {
+	*Switch
+	OverdueRepeat *int `json:"overdue_repeat,omitempty"`
+}
+
+type overdueTenantSwitch struct {
+	*TenantSwitch
+	OverdueRepeat *int `json:"overdue_repeat,omitempty"`
+}
+
+// OverdueBucket is the repeat bucket of a switch: floor((now - expiresAt) / every). Zero when every <= 0 (no repeat) or the
+// switch is not past its deadline.
+func OverdueBucket(now, expiresAt time.Time, every time.Duration) int {
+	if every <= 0 {
+		return 0
+	}
+	d := now.Sub(expiresAt)
+	if d < 0 {
+		return 0
+	}
+	return int(d / every)
+}
+
 type overdueRef struct {
 	tenantID, id string
 	tenantWide   bool
@@ -43,6 +75,7 @@ func (s *Store) SweepOverdueReviews(ctx context.Context, now time.Time, limit in
 		return 0, errors.New("containment store has no database")
 	}
 	ctx, _ = events.EnsureRunCorrelation(ctx) // one system-originated correlation id per run, shared by every event
+	now = now.Truncate(time.Microsecond)      // the database's precision, so the scan and the announcement agree on a bucket
 	refs, err := s.scanOverdue(ctx, now, limit)
 	if err != nil {
 		return 0, fmt.Errorf("scan overdue containment switches: %w", err)
@@ -77,10 +110,22 @@ func (s *Store) scanOverdue(ctx context.Context, now time.Time, limit int) ([]ov
 		sql  string
 		wide bool
 	}{
-		{`SELECT tenant_id, switch_id FROM legal_containment_switches WHERE status='ENGAGED' AND expires_at < $1 AND NOT EXISTS (SELECT 1 FROM legal_containment_audit a WHERE a.tenant_id = legal_containment_switches.tenant_id AND a.switch_id = legal_containment_switches.switch_id AND a.action = 'REVIEW_OVERDUE') ORDER BY expires_at, switch_id LIMIT $2`, false},
-		{`SELECT tenant_id, tenant_switch_id FROM legal_tenant_containment WHERE status='ENGAGED' AND expires_at < $1 AND NOT EXISTS (SELECT 1 FROM legal_tenant_containment_audit a WHERE a.tenant_id = legal_tenant_containment.tenant_id AND a.tenant_switch_id = legal_tenant_containment.tenant_switch_id AND a.action = 'REVIEW_OVERDUE') ORDER BY expires_at, tenant_switch_id LIMIT $2`, true},
+		{`SELECT tenant_id, switch_id FROM legal_containment_switches WHERE status='ENGAGED' AND expires_at < $1 AND NOT EXISTS (SELECT 1 FROM legal_containment_audit a WHERE a.tenant_id = legal_containment_switches.tenant_id AND a.switch_id = legal_containment_switches.switch_id AND a.action = 'REVIEW_OVERDUE'` + `%s` + `) ORDER BY expires_at, switch_id LIMIT $2`, false},
+		{`SELECT tenant_id, tenant_switch_id FROM legal_tenant_containment WHERE status='ENGAGED' AND expires_at < $1 AND NOT EXISTS (SELECT 1 FROM legal_tenant_containment_audit a WHERE a.tenant_id = legal_tenant_containment.tenant_id AND a.tenant_switch_id = legal_tenant_containment.tenant_switch_id AND a.action = 'REVIEW_OVERDUE'` + `%s` + `) ORDER BY expires_at, tenant_switch_id LIMIT $2`, true},
 	} {
-		rows, err := tx.Query(ctx, q.sql, now, limit)
+		sqlText, args := q.sql, []any{now, limit}
+		if s.overdueRepeat > 0 {
+			// Only a row of the CURRENT bucket counts as already announced (a legacy row has no bucket: bucket 0).
+			table := "legal_containment_switches"
+			if q.wide {
+				table = "legal_tenant_containment"
+			}
+			sqlText = fmt.Sprintf(q.sql, ` AND COALESCE((a.detail->>'bucket')::int, 0) = floor(extract(epoch FROM ($1::timestamptz - `+table+`.expires_at)) / $3::numeric)::int`)
+			args = append(args, s.overdueRepeat.Seconds())
+		} else {
+			sqlText = fmt.Sprintf(q.sql, "")
+		}
+		rows, err := tx.Query(ctx, sqlText, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -126,15 +171,20 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 			return false, nil
 		}
 		sw.OverdueReview = true
+		bucket := OverdueBucket(now, sw.ExpiresAt, s.overdueRepeat)
 		tag, err := tx.Exec(ctx, `INSERT INTO legal_tenant_containment_audit (tenant_switch_id, tenant_id, incident_ref, action, actor_id, correlation_id, from_status, to_status, row_version, detail)
-			VALUES ($1,$2,$3,'REVIEW_OVERDUE',$4,$8,$5,$5,$6,$7) ON CONFLICT (tenant_id, tenant_switch_id) WHERE action = 'REVIEW_OVERDUE' DO NOTHING`,
+			VALUES ($1,$2,$3,'REVIEW_OVERDUE',$4,$8,$5,$5,$6,$7) ON CONFLICT (tenant_id, tenant_switch_id, (COALESCE((detail->>'bucket')::int, 0))) WHERE action = 'REVIEW_OVERDUE' DO NOTHING`,
 			sw.TenantSwitchID, sw.TenantID, sw.IncidentRef, a.ActorID, string(sw.Status), sw.RowVersion,
-			map[string]string{"expires_at": sw.ExpiresAt.UTC().Format(time.RFC3339), "blocking": "true"}, a.CorrelationID)
+			overdueDetail(sw.ExpiresAt, bucket), a.CorrelationID)
 		if err != nil {
 			return false, err
 		}
 		if inserted = tag.RowsAffected() == 1; inserted {
-			if err := emitTenant(ctx, tx, EventTenantReviewOverdue, sw, a); err != nil {
+			var payload interface{} = sw
+			if s.overdueRepeat > 0 {
+				payload = overdueTenantSwitch{TenantSwitch: sw, OverdueRepeat: &bucket}
+			}
+			if err := emitTenantPayload(ctx, tx, EventTenantReviewOverdue, sw, a, payload); err != nil {
 				return false, err
 			}
 		}
@@ -150,15 +200,20 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 			return false, nil
 		}
 		sw.OverdueReview = true
+		bucket := OverdueBucket(now, sw.ExpiresAt, s.overdueRepeat)
 		tag, err := tx.Exec(ctx, `INSERT INTO legal_containment_audit (switch_id, tenant_id, action, actor_id, correlation_id, from_status, to_status, row_version, detail)
-			VALUES ($1,$2,'REVIEW_OVERDUE',$3,$7,$4,$4,$5,$6) ON CONFLICT (tenant_id, switch_id) WHERE action = 'REVIEW_OVERDUE' DO NOTHING`,
+			VALUES ($1,$2,'REVIEW_OVERDUE',$3,$7,$4,$4,$5,$6) ON CONFLICT (tenant_id, switch_id, (COALESCE((detail->>'bucket')::int, 0))) WHERE action = 'REVIEW_OVERDUE' DO NOTHING`,
 			sw.SwitchID, sw.TenantID, a.ActorID, string(sw.Status), sw.RowVersion,
-			map[string]string{"expires_at": sw.ExpiresAt.UTC().Format(time.RFC3339), "blocking": "true"}, a.CorrelationID)
+			overdueDetail(sw.ExpiresAt, bucket), a.CorrelationID)
 		if err != nil {
 			return false, err
 		}
 		if inserted = tag.RowsAffected() == 1; inserted {
-			if err := emit(ctx, tx, EventReviewOverdue, sw, a); err != nil {
+			var payload interface{} = sw
+			if s.overdueRepeat > 0 {
+				payload = overdueSwitch{Switch: sw, OverdueRepeat: &bucket}
+			}
+			if err := emitPayload(ctx, tx, EventReviewOverdue, sw, a, payload); err != nil {
 				return false, err
 			}
 		}
@@ -167,4 +222,21 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 		return false, err
 	}
 	return inserted, nil
+}
+
+// overdueDetail is the audit detail of an announcement. Bucket 0 is exactly the legacy detail (no bucket key), which is what
+// keeps a switch announced before the upgrade from being announced again in bucket 0.
+func overdueDetail(expiresAt time.Time, bucket int) map[string]any {
+	d := map[string]any{"expires_at": expiresAt.UTC().Format(time.RFC3339), "blocking": "true"}
+	if bucket >= 1 {
+		d["bucket"] = bucket
+	}
+	return d
+}
+
+// WithOverdueRepeatInterval enables the repeat of the review-overdue alert (Q7) at the given interval; zero (the default)
+// announces each switch once. It returns the store for chaining.
+func (s *Store) WithOverdueRepeatInterval(every time.Duration) *Store {
+	s.overdueRepeat = every
+	return s
 }

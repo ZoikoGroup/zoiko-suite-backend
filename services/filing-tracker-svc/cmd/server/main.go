@@ -107,7 +107,8 @@ func main() {
 		// Announces permit renewal-due and date-expired notices. Events only: it never changes a status.
 		go sweep.New(pgStore, logger).Run(relayCtx)
 		// F6: alert (never release) when an ENGAGED containment switch passes its review deadline.
-		go sweep.RunContainmentOverdue(relayCtx, containment.NewStore(pool), sweep.Interval, logger)
+		// Q7: with CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL set it repeats once per elapsed interval; unset it announces once.
+		go sweep.RunContainmentOverdue(relayCtx, containment.NewStore(pool).WithOverdueRepeatInterval(cfg.ContainmentReviewOverdueRepeatInterval), sweep.Interval, logger)
 		// F6: alert (never release) when an ENGAGED switch is within the window of its review deadline. Off unless enabled.
 		if cfg.ContainmentReviewDueSoonEnabled {
 			logger.Info("containment review-due-soon alert enabled", zap.Duration("window", cfg.ContainmentReviewDueSoonWindow))

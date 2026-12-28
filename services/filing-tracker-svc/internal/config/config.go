@@ -36,6 +36,10 @@ type Config struct {
 	// ContainmentReviewDueSoonWindow (CONTAINMENT_REVIEW_DUE_SOON_WINDOW, a Go duration): how far ahead of its review deadline an
 	// ENGAGED switch is announced. The default (24h) is a PROPOSAL of this service, not a value approved by the legal owners.
 	ContainmentReviewDueSoonWindow time.Duration
+	// ContainmentReviewOverdueRepeatInterval (CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL, a Go duration, 1h to 30 days, Q7): how often
+	// the review-overdue alert repeats while an ENGAGED switch stays past its deadline. Zero (unset, the default) announces each
+	// switch once. There is no default value. A repeat never releases, restores or changes a switch.
+	ContainmentReviewOverdueRepeatInterval time.Duration
 }
 
 func Load() (*Config, error) {
@@ -59,6 +63,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	overdueRepeat, err := ParseOverdueRepeatInterval(os.Getenv("CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL"))
+	if err != nil {
+		return nil, err
+	}
 	region := os.Getenv("EVENT_RESIDENCY_REGION")
 	if region == "" {
 		return nil, fmt.Errorf("EVENT_RESIDENCY_REGION is required")
@@ -72,22 +80,23 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
 	return &Config{
-		EventResidencyRegion:            region,
-		Port:                            port,
-		DatabaseURL:                     dbURL,
-		KafkaBrokers:                    getEnvOrDefault("KAFKA_BROKERS", "kafka:9092"),
-		KafkaEventsTopic:                getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.filing-tracker.events"),
-		AuthzServiceURL:                 getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
-		AuthzMTLSEnabled:                getEnvOrDefault("AUTHZ_MTLS_ENABLED", "false") == "true",
-		AuthzMTLSURL:                    getEnvOrDefault("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
-		MTLSManagementServiceURL:        getEnvOrDefault("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
-		JurisdictionRulesURL:            getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
-		FilingTypes:                     splitList(os.Getenv("FILING_TYPES")),
-		Tier:                            tier,
-		Relay:                           relay,
-		EventStrictPayload:              strict,
-		ContainmentReviewDueSoonEnabled: dueSoon,
-		ContainmentReviewDueSoonWindow:  dueSoonWindow,
+		EventResidencyRegion:                   region,
+		Port:                                   port,
+		DatabaseURL:                            dbURL,
+		KafkaBrokers:                           getEnvOrDefault("KAFKA_BROKERS", "kafka:9092"),
+		KafkaEventsTopic:                       getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.filing-tracker.events"),
+		AuthzServiceURL:                        getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
+		AuthzMTLSEnabled:                       getEnvOrDefault("AUTHZ_MTLS_ENABLED", "false") == "true",
+		AuthzMTLSURL:                           getEnvOrDefault("AUTHZ_MTLS_URL", "https://authorization-svc:8449"),
+		MTLSManagementServiceURL:               getEnvOrDefault("MTLS_MANAGEMENT_SERVICE_URL", "http://mtls-management-svc:8140"),
+		JurisdictionRulesURL:                   getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
+		FilingTypes:                            splitList(os.Getenv("FILING_TYPES")),
+		Tier:                                   tier,
+		Relay:                                  relay,
+		EventStrictPayload:                     strict,
+		ContainmentReviewDueSoonEnabled:        dueSoon,
+		ContainmentReviewDueSoonWindow:         dueSoonWindow,
+		ContainmentReviewOverdueRepeatInterval: overdueRepeat,
 	}, nil
 }
 
@@ -149,6 +158,29 @@ func ParseDueSoonWindow(v string) (time.Duration, error) {
 	}
 	if d < minDueSoonWindow || d > maxDueSoonWindow {
 		return 0, fmt.Errorf("CONTAINMENT_REVIEW_DUE_SOON_WINDOW must be between %s and %s, got %s", minDueSoonWindow, maxDueSoonWindow, d)
+	}
+	return d, nil
+}
+
+// Bounds of CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL: at least the sweep interval, at most the longest switch lifetime.
+const (
+	minOverdueRepeat = time.Hour
+	maxOverdueRepeat = 30 * 24 * time.Hour
+)
+
+// ParseOverdueRepeatInterval reads CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL (Q7). Empty means no repeat (zero): there is no
+// default interval. Otherwise a Go duration from 1h to 30 days; anything else refuses startup.
+func ParseOverdueRepeatInterval(v string) (time.Duration, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL must be a duration such as 24h: %w", err)
+	}
+	if d < minOverdueRepeat || d > maxOverdueRepeat {
+		return 0, fmt.Errorf("CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL must be between %s and %s, got %s", minOverdueRepeat, maxOverdueRepeat, d)
 	}
 	return d, nil
 }
