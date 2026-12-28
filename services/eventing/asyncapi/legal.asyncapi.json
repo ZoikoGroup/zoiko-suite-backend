@@ -228,6 +228,9 @@
         "restored": {
           "$ref": "#/components/messages/contract-containment-switch.restored"
         },
+        "review-due-soon": {
+          "$ref": "#/components/messages/contract-containment-switch.review-due-soon"
+        },
         "review-overdue": {
           "$ref": "#/components/messages/contract-containment-switch.review-overdue"
         },
@@ -337,6 +340,9 @@
         },
         "restored": {
           "$ref": "#/components/messages/contract-tenant-containment.restored"
+        },
+        "review-due-soon": {
+          "$ref": "#/components/messages/contract-tenant-containment.review-due-soon"
         },
         "review-overdue": {
           "$ref": "#/components/messages/contract-tenant-containment.review-overdue"
@@ -524,6 +530,9 @@
         "restored": {
           "$ref": "#/components/messages/corporate-tenant-containment.restored"
         },
+        "review-due-soon": {
+          "$ref": "#/components/messages/corporate-tenant-containment.review-due-soon"
+        },
         "review-overdue": {
           "$ref": "#/components/messages/corporate-tenant-containment.review-overdue"
         },
@@ -557,6 +566,9 @@
         },
         "restored": {
           "$ref": "#/components/messages/dispute-containment-switch.restored"
+        },
+        "review-due-soon": {
+          "$ref": "#/components/messages/dispute-containment-switch.review-due-soon"
         },
         "review-overdue": {
           "$ref": "#/components/messages/dispute-containment-switch.review-overdue"
@@ -618,6 +630,9 @@
         "restored": {
           "$ref": "#/components/messages/filing-containment.restored"
         },
+        "review-due-soon": {
+          "$ref": "#/components/messages/filing-containment.review-due-soon"
+        },
         "review-overdue": {
           "$ref": "#/components/messages/filing-containment.review-overdue"
         },
@@ -657,6 +672,9 @@
         },
         "restored": {
           "$ref": "#/components/messages/filing-tenant-containment.restored"
+        },
+        "review-due-soon": {
+          "$ref": "#/components/messages/filing-tenant-containment.review-due-soon"
         },
         "review-overdue": {
           "$ref": "#/components/messages/filing-tenant-containment.review-overdue"
@@ -1211,6 +1229,9 @@
         "restored": {
           "$ref": "#/components/messages/obligation-tenant-containment.restored"
         },
+        "review-due-soon": {
+          "$ref": "#/components/messages/obligation-tenant-containment.review-due-soon"
+        },
         "review-overdue": {
           "$ref": "#/components/messages/obligation-tenant-containment.review-overdue"
         },
@@ -1394,6 +1415,9 @@
         },
         "restored": {
           "$ref": "#/components/messages/share-filing-containment-switch.restored"
+        },
+        "review-due-soon": {
+          "$ref": "#/components/messages/share-filing-containment-switch.review-due-soon"
         },
         "review-overdue": {
           "$ref": "#/components/messages/share-filing-containment-switch.review-overdue"
@@ -2053,6 +2077,18 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.contract-containment-switch.restored",
         "x-zoiko-origin": "extension"
       },
+      "contract-containment-switch.review-due-soon": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-containment-switch.review-due-soon",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Containment Switch: review-due-soon.",
+        "title": "contract-containment-switch review-due-soon",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-containment-switch.review-due-soon",
+        "x-zoiko-origin": "extension"
+      },
       "contract-containment-switch.review-overdue": {
         "contentType": "application/json",
         "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -2351,6 +2387,18 @@
         "summary": "Contract Tenant Containment: restored.",
         "title": "contract-tenant-containment restored",
         "x-zoiko-event-type": "com.zoikosuite.legal.contract-tenant-containment.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "contract-tenant-containment.review-due-soon": {
+        "contentType": "application/json",
+        "description": "Producer: Contract Lifecycle Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.contract-tenant-containment.review-due-soon",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Contract Tenant Containment: review-due-soon.",
+        "title": "contract-tenant-containment review-due-soon",
+        "x-zoiko-event-type": "com.zoikosuite.legal.contract-tenant-containment.review-due-soon",
         "x-zoiko-origin": "extension"
       },
       "contract-tenant-containment.review-overdue": {
@@ -3217,6 +3265,18 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.corporate-tenant-containment.restored",
         "x-zoiko-origin": "extension"
       },
+      "corporate-tenant-containment.review-due-soon": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.corporate-tenant-containment.review-due-soon",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Corporate Tenant Containment: review-due-soon.",
+        "title": "corporate-tenant-containment review-due-soon",
+        "x-zoiko-event-type": "com.zoikosuite.legal.corporate-tenant-containment.review-due-soon",
+        "x-zoiko-origin": "extension"
+      },
       "corporate-tenant-containment.review-overdue": {
         "contentType": "application/json",
         "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -3311,6 +3371,18 @@
         "summary": "Dispute Containment Switch: restored.",
         "title": "dispute-containment-switch restored",
         "x-zoiko-event-type": "com.zoikosuite.legal.dispute-containment-switch.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "dispute-containment-switch.review-due-soon": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.dispute-containment-switch.review-due-soon",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Dispute Containment Switch: review-due-soon.",
+        "title": "dispute-containment-switch review-due-soon",
+        "x-zoiko-event-type": "com.zoikosuite.legal.dispute-containment-switch.review-due-soon",
         "x-zoiko-origin": "extension"
       },
       "dispute-containment-switch.review-overdue": {
@@ -3419,6 +3491,18 @@
         "summary": "Filing Containment: restored.",
         "title": "filing-containment restored",
         "x-zoiko-event-type": "com.zoikosuite.legal.filing-containment.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-containment.review-due-soon": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-containment.review-due-soon",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Containment: review-due-soon.",
+        "title": "filing-containment review-due-soon",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-containment.review-due-soon",
         "x-zoiko-origin": "extension"
       },
       "filing-containment.review-overdue": {
@@ -3539,6 +3623,18 @@
         "summary": "Filing Tenant Containment: restored.",
         "title": "filing-tenant-containment restored",
         "x-zoiko-event-type": "com.zoikosuite.legal.filing-tenant-containment.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "filing-tenant-containment.review-due-soon": {
+        "contentType": "application/json",
+        "description": "Producer: Filing Tracker Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.filing-tenant-containment.review-due-soon",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Filing Tenant Containment: review-due-soon.",
+        "title": "filing-tenant-containment review-due-soon",
+        "x-zoiko-event-type": "com.zoikosuite.legal.filing-tenant-containment.review-due-soon",
         "x-zoiko-origin": "extension"
       },
       "filing-tenant-containment.review-overdue": {
@@ -5341,6 +5437,18 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation-tenant-containment.restored",
         "x-zoiko-origin": "extension"
       },
+      "obligation-tenant-containment.review-due-soon": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-tenant-containment.review-due-soon",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Tenant Containment: review-due-soon.",
+        "title": "obligation-tenant-containment review-due-soon",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-tenant-containment.review-due-soon",
+        "x-zoiko-origin": "extension"
+      },
       "obligation-tenant-containment.review-overdue": {
         "contentType": "application/json",
         "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -5927,6 +6035,18 @@
         "summary": "Share Filing Containment Switch: restored.",
         "title": "share-filing-containment-switch restored",
         "x-zoiko-event-type": "com.zoikosuite.legal.share-filing-containment-switch.restored",
+        "x-zoiko-origin": "extension"
+      },
+      "share-filing-containment-switch.review-due-soon": {
+        "contentType": "application/json",
+        "description": "Producer: Corporate Actions Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.share-filing-containment-switch.review-due-soon",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Share Filing Containment Switch: review-due-soon.",
+        "title": "share-filing-containment-switch review-due-soon",
+        "x-zoiko-event-type": "com.zoikosuite.legal.share-filing-containment-switch.review-due-soon",
         "x-zoiko-origin": "extension"
       },
       "share-filing-containment-switch.review-overdue": {
@@ -6797,6 +6917,9 @@
           "$ref": "#/channels/contract-containment-switch/messages/restored"
         },
         {
+          "$ref": "#/channels/contract-containment-switch/messages/review-due-soon"
+        },
+        {
           "$ref": "#/channels/contract-containment-switch/messages/review-overdue"
         },
         {
@@ -6940,6 +7063,9 @@
         },
         {
           "$ref": "#/channels/contract-tenant-containment/messages/restored"
+        },
+        {
+          "$ref": "#/channels/contract-tenant-containment/messages/review-due-soon"
         },
         {
           "$ref": "#/channels/contract-tenant-containment/messages/review-overdue"
@@ -7158,6 +7284,9 @@
           "$ref": "#/channels/corporate-tenant-containment/messages/restored"
         },
         {
+          "$ref": "#/channels/corporate-tenant-containment/messages/review-due-soon"
+        },
+        {
           "$ref": "#/channels/corporate-tenant-containment/messages/review-overdue"
         },
         {
@@ -7200,6 +7329,9 @@
         },
         {
           "$ref": "#/channels/dispute-containment-switch/messages/restored"
+        },
+        {
+          "$ref": "#/channels/dispute-containment-switch/messages/review-due-soon"
         },
         {
           "$ref": "#/channels/dispute-containment-switch/messages/review-overdue"
@@ -7277,6 +7409,9 @@
           "$ref": "#/channels/filing-containment/messages/restored"
         },
         {
+          "$ref": "#/channels/filing-containment/messages/review-due-soon"
+        },
+        {
           "$ref": "#/channels/filing-containment/messages/review-overdue"
         },
         {
@@ -7325,6 +7460,9 @@
         },
         {
           "$ref": "#/channels/filing-tenant-containment/messages/restored"
+        },
+        {
+          "$ref": "#/channels/filing-tenant-containment/messages/review-due-soon"
         },
         {
           "$ref": "#/channels/filing-tenant-containment/messages/review-overdue"
@@ -7965,6 +8103,9 @@
           "$ref": "#/channels/obligation-tenant-containment/messages/restored"
         },
         {
+          "$ref": "#/channels/obligation-tenant-containment/messages/review-due-soon"
+        },
+        {
           "$ref": "#/channels/obligation-tenant-containment/messages/review-overdue"
         },
         {
@@ -8202,6 +8343,9 @@
         },
         {
           "$ref": "#/channels/share-filing-containment-switch/messages/restored"
+        },
+        {
+          "$ref": "#/channels/share-filing-containment-switch/messages/review-due-soon"
         },
         {
           "$ref": "#/channels/share-filing-containment-switch/messages/review-overdue"
