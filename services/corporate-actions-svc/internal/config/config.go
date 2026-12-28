@@ -55,6 +55,9 @@ type Config struct {
 	// EventStrictPayload (EVENT_STRICT_PAYLOAD, directive A10): false (default) only reports a malformed legal event in the
 	// log; true refuses to deliver it and quarantines its outbox row as MALFORMED_EVENT.
 	EventStrictPayload bool
+	// ContainmentReviewDueSoonWindow (CONTAINMENT_REVIEW_DUE_SOON_WINDOW, directive F6): how long before its review deadline an
+	// ENGAGED containment switch raises a review-due-soon alert. 0 = alert disabled. The default is a PROPOSAL, not an approved value.
+	ContainmentReviewDueSoonWindow time.Duration
 
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
@@ -119,7 +122,12 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	dueSoon, err := ParseReviewDueSoonWindow(os.Getenv("CONTAINMENT_REVIEW_DUE_SOON_WINDOW"))
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
+		ContainmentReviewDueSoonWindow: dueSoon,
 		EventStrictPayload:          strict,
 		SplitActionsEnforced:        splitActions,
 		EventResidencyRegion:        region,
@@ -191,6 +199,30 @@ func parseDuration(key string) (time.Duration, error) {
 	d, err := time.ParseDuration(raw)
 	if err != nil || d <= 0 {
 		return 0, fmt.Errorf("%s: must be a positive duration such as 5m", key)
+	}
+	return d, nil
+}
+
+// DefaultReviewDueSoonWindow is the PROPOSED default lead time of the containment review-due-soon alert. It is a proposal by
+// the implementer, not a value approved by the legal owners; set CONTAINMENT_REVIEW_DUE_SOON_WINDOW to override it.
+const DefaultReviewDueSoonWindow = 24 * time.Hour
+
+// maxReviewDueSoonWindow is the longest a containment switch can live (30 days): a longer window would alert at engagement.
+const maxReviewDueSoonWindow = 30 * 24 * time.Hour
+
+// ParseReviewDueSoonWindow reads CONTAINMENT_REVIEW_DUE_SOON_WINDOW: unset = DefaultReviewDueSoonWindow; "0" or "off" =
+// disabled; otherwise a positive Go duration (for example "12h") of at most 30 days. Anything else refuses startup.
+func ParseReviewDueSoonWindow(raw string) (time.Duration, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "":
+		return DefaultReviewDueSoonWindow, nil
+	case "0", "off":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 || d > maxReviewDueSoonWindow {
+		return 0, fmt.Errorf("CONTAINMENT_REVIEW_DUE_SOON_WINDOW: must be \"off\", \"0\" or a duration between 1ns and 720h (for example 24h), got %q", raw)
 	}
 	return d, nil
 }

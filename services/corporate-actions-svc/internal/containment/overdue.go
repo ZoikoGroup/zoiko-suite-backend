@@ -159,10 +159,15 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 
 // emitOverdue writes the review-overdue event with a dedupe key so it is announced once per switch.
 func emitOverdue(ctx context.Context, tx pgx.Tx, eventType, aggregateType, switchID, tenantID, legalEntityID string, rowVersion *int64, payload any, a Audit) (bool, error) {
+	return emitAlert(ctx, tx, eventType, aggregateType, switchID, tenantID, legalEntityID, "review-overdue:"+switchID, rowVersion, payload, a)
+}
+
+// emitAlert writes a deduplicated monitoring event (never a state change) for a switch.
+func emitAlert(ctx context.Context, tx pgx.Tx, eventType, aggregateType, switchID, tenantID, legalEntityID, dedupeKey string, rowVersion *int64, payload any, a Audit) (bool, error) {
 	id := uuid.NewString()
 	return outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: aggregateType, AggregateID: switchID, EventType: eventType,
-		TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, DedupeKey: "review-overdue:" + switchID,
+		TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, DedupeKey: dedupeKey,
 		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
 			EventType: eventType, TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, Payload: payload,
 			LegalContext: legalEntityID != "", AggregateRowVersion: rowVersion,

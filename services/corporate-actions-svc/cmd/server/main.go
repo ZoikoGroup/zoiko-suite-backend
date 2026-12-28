@@ -129,7 +129,7 @@ func main() {
 		// Announces officer terms that have ended or are about to. Events only: it never changes an appointment's status.
 		go officersweep.New(pgStore, logger).Run(relayCtx)
 		// F6: alert (never release) when an ENGAGED containment switch passes its review deadline.
-		go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool), containmentOverdueInterval, logger)
+		go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool), containmentOverdueInterval, cfg.ContainmentReviewDueSoonWindow, logger)
 	}
 	// LEG-02 director / officer register.
 	officerH := handler.NewOfficerRegister(h, pgStore)
@@ -193,11 +193,17 @@ func main() {
 // containmentOverdueInterval is how often engaged containment switches are checked against their review deadline.
 const containmentOverdueInterval = 5 * time.Minute
 
-// runContainmentOverdueSweep emits a review-overdue event for every ENGAGED containment switch (per-entity and tenant-wide)
+// runContainmentOverdueSweep (also the due-soon alert) emits a review-overdue event for every ENGAGED containment switch (per-entity and tenant-wide)
 // past its review deadline, once at start and then every interval (ZS-LEG-DEC-083 F6). It only alerts: an overdue switch keeps
 // blocking until an evidenced restore (D13). A failed pass is logged and retried on the next tick.
-func runContainmentOverdueSweep(ctx context.Context, st *containment.Store, every time.Duration, logger *zap.Logger) {
+func runContainmentOverdueSweep(ctx context.Context, st *containment.Store, every, dueSoonWindow time.Duration, logger *zap.Logger) {
 	pass := func() {
+		// Review-due-soon alert (F6): events only, once per switch per deadline; a window of 0 disables it.
+		if n, err := st.SweepDueSoonReviews(ctx, time.Now(), dueSoonWindow, 500); err != nil {
+			logger.Error("containment review-due-soon sweep failed", zap.Error(err))
+		} else if n > 0 {
+			logger.Warn("containment switches due for review soon (still blocking)", zap.Int("count", n))
+		}
 		n, err := st.SweepOverdueReviews(ctx, time.Now(), 500)
 		if err != nil {
 			logger.Error("containment review-overdue sweep failed", zap.Error(err))

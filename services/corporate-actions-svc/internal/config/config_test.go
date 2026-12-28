@@ -3,6 +3,7 @@ package config
 import (
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestParseWorkloadAllowList(t *testing.T) {
@@ -99,6 +100,20 @@ func TestLoad_SplitActionsEnforced_StrictBool(t *testing.T) {
 		t.Setenv("LEGAL_SPLIT_ACTIONS_ENFORCED", raw)
 		if _, err = Load(); err == nil {
 			t.Fatalf("%q must refuse startup", raw)
+		}
+	}
+}
+
+func TestParseReviewDueSoonWindow(t *testing.T) {
+	for raw, want := range map[string]time.Duration{"": DefaultReviewDueSoonWindow, " 12h ": 12 * time.Hour, "off": 0, "0": 0, "720h": 720 * time.Hour} {
+		got, err := ParseReviewDueSoonWindow(raw)
+		if err != nil || got != want {
+			t.Errorf("%q = %v, %v, want %v", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{"soon", "-1h", "721h", "24"} {
+		if _, err := ParseReviewDueSoonWindow(raw); err == nil {
+			t.Errorf("%q must be refused", raw)
 		}
 	}
 }
