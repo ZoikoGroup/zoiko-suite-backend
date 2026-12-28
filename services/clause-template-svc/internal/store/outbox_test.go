@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	kafka "github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
 	"zoiko.io/clause-template-svc/internal/domain"
+	"zoiko.io/clause-template-svc/internal/events"
 	"zoiko.io/clause-template-svc/internal/middleware"
 	"zoiko.io/clause-template-svc/internal/outbox"
 	"zoiko.io/clause-template-svc/internal/store"
@@ -265,5 +267,88 @@ func TestOutboxRLS_AsAppRole(t *testing.T) {
 		AggregateType: "clause", AggregateID: "x", EventType: "Forged", TenantID: "tenant-b", Payload: map[string]string{},
 	}); err == nil {
 		t.Fatal("cross-tenant outbox insert was accepted")
+	}
+}
+
+type a10Writer struct{ n []string }
+
+func (w *a10Writer) WriteMessages(_ context.Context, m ...kafka.Message) error {
+	for _, x := range m {
+		w.n = append(w.n, string(x.Value))
+	}
+	return nil
+}
+
+// A10: a stored event carries the aggregate's row_version after the write, the command correlation as its cause, the
+// entity's own jurisdiction, and explicit typed values where the service has no source; and in enforce mode a malformed
+// row is quarantined by the relay (kept in the outbox with a reason) instead of being delivered.
+func TestA10_StoredEventCarriesLegalContext_AndEnforceModeQuarantinesAMalformedRow(t *testing.T) {
+	events.SetResidencyRegion("local")
+	pool := openTestPool(t)
+	s := store.NewPgStore(pool)
+	ctx := tenantCtx("tenant-a")
+
+	c := newClause("le-us", "drafter-1")
+	if err := s.CreateClause(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	c.Title = "edited"
+	if err := s.UpdateClause(ctx, c, "edit"); err != nil {
+		t.Fatal(err)
+	}
+	read := func(eventType string) map[string]any {
+		var raw []byte
+		if err := pool.QueryRow(context.Background(), `SELECT payload FROM outbox_events WHERE aggregate_id = $1 AND event_type = $2`, c.ClauseID, eventType).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var p map[string]any
+		if err := json.Unmarshal(raw, &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := read("clause.created")
+	want := map[string]any{"aggregaterowversion": float64(1), "effectiveatstate": "UNKNOWN", "jurisdiction": "us-delaware", "jurisdictionstate": "KNOWN",
+		"profilestate": "NOT_CONFIGURED", "evidencestate": "NOT_CHECKED", "causationid": "corr-test"}
+	for k, v := range want {
+		if p[k] != v {
+			t.Errorf("%s = %v, want %v", k, p[k], v)
+		}
+	}
+	for _, k := range []string{"aggregateid", "aggregateversion", "effectiveat"} {
+		if _, ok := p[k]; ok {
+			t.Errorf("%s must not be on the wire", k)
+		}
+	}
+	if v := read("clause.updated")["aggregaterowversion"]; v != float64(c.RowVersion) || c.RowVersion < 2 {
+		t.Errorf("updated event version = %v, clause row_version = %d", v, c.RowVersion)
+	}
+
+	// a clause written with no correlation id has no cause: malformed under A10
+	bare := store.WithAudit(middleware.WithTenant(context.Background(), "tenant-a"), store.Audit{ActorID: "test-actor"})
+	c2 := newClause("le-us", "drafter-1")
+	if err := s.CreateClause(bare, c2); err != nil {
+		t.Fatal(err)
+	}
+
+	events.SetStrictPayload(true)
+	t.Cleanup(func() { events.SetStrictPayload(false) })
+	w := &a10Writer{}
+	relay := outbox.NewRelay(pool, events.NewKafkaPublisherWithWriter(w, "topic", zap.NewNop()), time.Second, 50, zap.NewNop())
+	// one pass takes one row per aggregate: the first clause's first event is delivered, the malformed row quarantined
+	if n := relay.RelayOnce(context.Background()); n != 1 {
+		t.Fatalf("delivered %d, want 1", n)
+	}
+	if n := relay.RelayOnce(context.Background()); n != 1 {
+		t.Fatalf("delivered %d, want the first clause's second event", n)
+	}
+	var reason string
+	var quarantined, published bool
+	if err := pool.QueryRow(context.Background(), `SELECT quarantined_at IS NOT NULL, coalesce(quarantine_reason,''), published_at IS NOT NULL
+		FROM outbox_events WHERE aggregate_id = $1`, c2.ClauseID).Scan(&quarantined, &reason, &published); err != nil {
+		t.Fatal(err)
+	}
+	if !quarantined || reason != events.QuarantineMalformedEvent || published {
+		t.Fatalf("malformed row must be quarantined and kept for replay: quarantined=%v reason=%q published=%v", quarantined, reason, published)
 	}
 }

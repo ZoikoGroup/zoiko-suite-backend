@@ -82,6 +82,7 @@ func (s *PgStore) emit(ctx context.Context, tx pgx.Tx, tenantID, eventType, enti
 			EventType: eventType, EntityID: entityID, TenantID: tenantID,
 			LegalEntityID: legalEntityID, Jurisdiction: jurisdiction,
 			ActorID: a.ActorID, CorrelationID: a.CorrelationID, Payload: payload,
+			AggregateRowVersion: aggregateRowVersion(entityID, payload),
 		})),
 	})
 	if err != nil {
@@ -1054,4 +1055,27 @@ func (s *PgStore) ApproveDeviationRule(ctx context.Context, id, approvedBy strin
 		return nil, err
 	}
 	return d, nil
+}
+
+// aggregateRowVersion is the row_version, after the write, of the aggregate an event is about: the clause, template or
+// deviation rule the payload is, only when it is the entity the event names and its version was read after the write.
+// nil for any other payload (a clause-metadata summary, a version record) or an unread version: it is never guessed
+// (directive A10).
+func aggregateRowVersion(entityID string, payload any) *int64 {
+	var id string
+	var v int64
+	switch p := payload.(type) {
+	case *domain.Clause:
+		id, v = p.ClauseID, p.RowVersion
+	case *domain.ContractTemplate:
+		id, v = p.TemplateID, p.RowVersion
+	case *domain.DeviationRule:
+		id, v = p.DeviationID, p.RowVersion
+	default:
+		return nil
+	}
+	if id == "" || id != entityID || v < 1 {
+		return nil
+	}
+	return &v
 }
