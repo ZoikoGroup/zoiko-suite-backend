@@ -26,10 +26,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/google/uuid"
 
 	"zoiko.io/corporate-actions-svc/internal/middleware"
 )
@@ -108,14 +108,14 @@ func coded(status int, code, msg string) *Coded { return &Coded{Status: status, 
 
 // Stable codes. ErrContained and ErrUnavailable are what a gated command answers.
 var (
-	ErrUnavailable = coded(503, "containment_unavailable", "containment configuration could not be read, so the command was refused (default deny)")
-	ErrNotFound    = coded(404, "containment_switch_not_found", "containment switch not found")
-	ErrAlreadyOpen = coded(409, "containment_already_open", "a containment switch for this legal entity and command class is already proposed or engaged")
-	ErrInvalidState = coded(409, "containment_invalid_state", "the switch is not in a state that allows this change")
-	ErrExpired     = coded(409, "containment_proposal_expired", "the proposal passed its expiry before it was approved; propose it again")
-	ErrSelfApproval = coded(403, "self_approval_not_allowed", "the approver must differ from the requester")
-	ErrNotIndependent = coded(403, "containment_actor_not_independent", "the reviewer and the restorer must each differ from the requester and approver, and from each other")
-	ErrRestoreRequirements = coded(422, "containment_restore_requirements_unmet", "restore needs recorded evidence, an independent review and a backlog reconciliation reference")
+	ErrUnavailable             = coded(503, "containment_unavailable", "containment configuration could not be read, so the command was refused (default deny)")
+	ErrNotFound                = coded(404, "containment_switch_not_found", "containment switch not found")
+	ErrAlreadyOpen             = coded(409, "containment_already_open", "a containment switch for this legal entity and command class is already proposed or engaged")
+	ErrInvalidState            = coded(409, "containment_invalid_state", "the switch is not in a state that allows this change")
+	ErrExpired                 = coded(409, "containment_proposal_expired", "the proposal passed its expiry before it was approved; propose it again")
+	ErrSelfApproval            = coded(403, "self_approval_not_allowed", "the approver must differ from the requester")
+	ErrNotIndependent          = coded(403, "containment_actor_not_independent", "the reviewer and the restorer must each differ from the requester and approver, and from each other")
+	ErrRestoreRequirements     = coded(422, "containment_restore_requirements_unmet", "restore needs recorded evidence, an independent review and a backlog reconciliation reference")
 	ErrExpectedVersionRequired = coded(428, "expected_version_required", "expected_version is required")
 )
 
@@ -151,7 +151,12 @@ type Guard interface {
 }
 
 // Store is the PostgreSQL store of switches. It is also the Guard.
-type Store struct{ pool *pgxpool.Pool }
+type Store struct {
+	pool *pgxpool.Pool
+	// overdueRepeat: zero (the default) announces a review-overdue switch once; positive re-announces it once per elapsed interval
+	// (WithOverdueRepeatInterval). It only ever changes how often the ALERT is raised, never a switch.
+	overdueRepeat time.Duration
+}
 
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 

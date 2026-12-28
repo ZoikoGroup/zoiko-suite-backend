@@ -132,7 +132,7 @@ func main() {
 		// Announces officer terms that have ended or are about to. Events only: it never changes an appointment's status.
 		go officersweep.New(pgStore, logger).Run(relayCtx)
 		// F6: alert (never release) when an ENGAGED containment switch passes its review deadline.
-		go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool), containmentOverdueInterval, cfg.ContainmentReviewDueSoonWindow, logger)
+		go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool).WithOverdueRepeatInterval(cfg.ContainmentReviewOverdueRepeatInterval), containmentOverdueInterval, cfg.ContainmentReviewDueSoonWindow, logger)
 	}
 	// LEG-02 director / officer register.
 	officerH := handler.NewOfficerRegister(h, pgStore)

@@ -117,3 +117,17 @@ func TestParseReviewDueSoonWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestParseReviewOverdueRepeatInterval(t *testing.T) {
+	for raw, want := range map[string]time.Duration{"": 0, "  ": 0, "1h": time.Hour, " 24h ": 24 * time.Hour, "720h": 720 * time.Hour, "90m": 90 * time.Minute} {
+		got, err := ParseReviewOverdueRepeatInterval(raw)
+		if err != nil || got != want {
+			t.Errorf("%q = %v, %v, want %v", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{"0", "off", "59m", "-1h", "721h", "24", "soon", "0s"} {
+		if _, err := ParseReviewOverdueRepeatInterval(raw); err == nil {
+			t.Errorf("%q must refuse startup", raw)
+		}
+	}
+}

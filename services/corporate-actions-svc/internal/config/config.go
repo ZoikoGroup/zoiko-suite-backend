@@ -58,6 +58,9 @@ type Config struct {
 	// ContainmentReviewDueSoonWindow (CONTAINMENT_REVIEW_DUE_SOON_WINDOW, directive F6): how long before its review deadline an
 	// ENGAGED containment switch raises a review-due-soon alert. 0 = alert disabled. The default is a PROPOSAL, not an approved value.
 	ContainmentReviewDueSoonWindow time.Duration
+	// ContainmentReviewOverdueRepeatInterval (CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL, Q7): re-announce a switch that stays past its
+	// review deadline once per elapsed interval (1h..30d). 0 (unset, no default) = announce once. Alerts only; never changes a switch.
+	ContainmentReviewOverdueRepeatInterval time.Duration
 
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
@@ -129,27 +132,32 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	overdueRepeat, err := ParseReviewOverdueRepeatInterval(os.Getenv("CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL"))
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
-		ContainmentReviewDueSoonWindow: dueSoon,
-		EventStrictPayload:          strict,
-		SplitActionsEnforced:        splitActions,
-		EventResidencyRegion:        region,
-		Tier:                        tier,
-		Port:                        port,
-		DatabaseURL:                 dbURL,
-		KafkaBrokers:                getEnvOrDefault("KAFKA_BROKERS", "kafka:9092"),
-		KafkaEventsTopic:            getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.corporate-actions.events"),
-		AuthzServiceURL:             getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
-		JurisdictionRulesURL:        getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
-		EvidenceReqURL:              getEnvOrDefault("EVIDENCE_REQ_URL", "http://evidence-requirements-svc:8130"),
-		BoardResolutionsURL:         getEnvOrDefault("BOARD_RESOLUTIONS_URL", "http://board-resolutions-svc:8122"),
-		DocumentVaultURL:            os.Getenv("DOCUMENT_VAULT_URL"),
-		RetentionRegistryURL:        os.Getenv("RETENTION_REGISTRY_URL"),
-		RegistryCallbackKeys:        keys,
-		RegistryCallbackRetiredKeys: retired,
-		RegistryCallbackAudience:    strings.TrimSpace(os.Getenv("REGISTRY_CALLBACK_AUDIENCE")),
-		RegistryCallbackMaxSkew:     skew,
-		RegistryCallbackNonceTTL:    nonceTTL,
+		ContainmentReviewDueSoonWindow:         dueSoon,
+		ContainmentReviewOverdueRepeatInterval: overdueRepeat,
+		EventStrictPayload:                     strict,
+		SplitActionsEnforced:                   splitActions,
+		EventResidencyRegion:                   region,
+		Tier:                                   tier,
+		Port:                                   port,
+		DatabaseURL:                            dbURL,
+		KafkaBrokers:                           getEnvOrDefault("KAFKA_BROKERS", "kafka:9092"),
+		KafkaEventsTopic:                       getEnvOrDefault("KAFKA_EVENTS_TOPIC", "zoiko.corporate-actions.events"),
+		AuthzServiceURL:                        getEnvOrDefault("AUTHZ_SERVICE_URL", "http://authorization-svc:8089"),
+		JurisdictionRulesURL:                   getEnvOrDefault("JURISDICTION_RULES_URL", "http://jurisdiction-rules-svc:8081"),
+		EvidenceReqURL:                         getEnvOrDefault("EVIDENCE_REQ_URL", "http://evidence-requirements-svc:8130"),
+		BoardResolutionsURL:                    getEnvOrDefault("BOARD_RESOLUTIONS_URL", "http://board-resolutions-svc:8122"),
+		DocumentVaultURL:                       os.Getenv("DOCUMENT_VAULT_URL"),
+		RetentionRegistryURL:                   os.Getenv("RETENTION_REGISTRY_URL"),
+		RegistryCallbackKeys:                   keys,
+		RegistryCallbackRetiredKeys:            retired,
+		RegistryCallbackAudience:               strings.TrimSpace(os.Getenv("REGISTRY_CALLBACK_AUDIENCE")),
+		RegistryCallbackMaxSkew:                skew,
+		RegistryCallbackNonceTTL:               nonceTTL,
 
 		RegistryCallbackWorkloads: workloads,
 		CapTableGate:              capGate,
@@ -226,6 +234,27 @@ func ParseReviewDueSoonWindow(raw string) (time.Duration, error) {
 	d, err := time.ParseDuration(v)
 	if err != nil || d <= 0 || d > maxReviewDueSoonWindow {
 		return 0, fmt.Errorf("CONTAINMENT_REVIEW_DUE_SOON_WINDOW: must be \"off\", \"0\" or a duration between 1ns and 720h (for example 24h), got %q", raw)
+	}
+	return d, nil
+}
+
+// Bounds of CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL.
+const (
+	MinReviewOverdueRepeatInterval = time.Hour
+	MaxReviewOverdueRepeatInterval = 30 * 24 * time.Hour
+)
+
+// ParseReviewOverdueRepeatInterval reads CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL (Q7): unset = 0 (a switch is announced once,
+// the behaviour before Q7; there is no default interval); otherwise a Go duration of 1h to 720h. Anything else, including a
+// zero, negative or out-of-range value, refuses startup.
+func ParseReviewOverdueRepeatInterval(raw string) (time.Duration, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < MinReviewOverdueRepeatInterval || d > MaxReviewOverdueRepeatInterval {
+		return 0, fmt.Errorf("CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL: must be unset or a duration between 1h and 720h (for example 24h), got %q", raw)
 	}
 	return d, nil
 }
