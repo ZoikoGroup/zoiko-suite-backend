@@ -8,6 +8,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	// Rail calendar profiles name IANA time zones (TR-15b4a, B19); the alpine
+	// image has no zoneinfo, so the database is compiled in.
+	_ "time/tzdata"
 
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
@@ -142,7 +145,10 @@ func main() {
 	h := handler.New(st, authzClient, logger).WithTokenizer(tokenizer).
 		// BR-01b: statement amounts must fit the account currency's ISO 4217
 		// minor units on the statement date (currency-registry-svc, REF-02).
-		WithCurrencyRegistry(currency.New(cfg.CurrencyRegistryURL))
+		WithCurrencyRegistry(currency.New(cfg.CurrencyRegistryURL)).
+		// TR-15b4a (B19): a rail calendar profile pins a published REF-10
+		// holiday calendar version, read from jurisdiction-rules-svc.
+		WithHolidayCalendars(clients.NewHolidayCalendarHTTPClient(cfg.JurisdictionRulesURL))
 
 	// BNK-02 dependencies — real HTTP clients to secret-vault-integration-svc
 	// (revoke only — see internal/clients/vault.go's own doc comment on why

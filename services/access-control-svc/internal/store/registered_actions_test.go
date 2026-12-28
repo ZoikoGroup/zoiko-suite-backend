@@ -283,6 +283,11 @@ var registeredActionMigrations = []struct {
 	{"000084_register_intercompany_treasury_transfer_pair", "intercompany-accounting-svc", map[string]string{
 		"INTERCOMPANY_TREASURY_TRANSFER_PAIR": "HIGH",
 	}},
+	{"000085_register_banking_rail_calendar_actions", "banking-connector-svc", map[string]string{
+		"BANKING_RAIL_CALENDAR_MANAGE":  "STANDARD",
+		"BANKING_RAIL_CALENDAR_APPROVE": "HIGH",
+		"BANKING_RAIL_CALENDAR_READ":    "STANDARD",
+	}},
 	{"000076_register_treasury_transfer_types", "treasury-svc", map[string]string{
 		"TREASURY_TRANSFER_TYPE_MANAGE":  "STANDARD",
 		"TREASURY_TRANSFER_TYPE_APPROVE": "HIGH",

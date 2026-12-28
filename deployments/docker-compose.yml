@@ -6677,6 +6677,8 @@ services:
       KAFKA_BROKERS: "kafka:9094"
       KAFKA_EVENTS_TOPIC: "zoiko.banking.connector.events"
       AUTHZ_SERVICE_URL: "http://authorization-svc:8089"
+      # REF-10 holiday calendars, read only when a rail calendar profile is proposed (TR-15b4a); unreachable = 503, fail closed
+      JURISDICTION_RULES_URL: "http://jurisdiction-rules-svc:8082"
     depends_on:
       postgres:
         condition: service_healthy

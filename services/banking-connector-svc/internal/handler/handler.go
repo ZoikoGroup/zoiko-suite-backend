@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"zoiko.io/banking-connector-svc/internal/authz"
+	"zoiko.io/banking-connector-svc/internal/clients"
 	"zoiko.io/banking-connector-svc/internal/currency"
 	"zoiko.io/banking-connector-svc/internal/domain"
 	"zoiko.io/banking-connector-svc/internal/middleware"
@@ -49,6 +50,11 @@ type Handler struct {
 	// set whenever a tokenization service is configured, not only when
 	// enforcement is on.
 	tokenizer tokenization.Tokenizer
+
+	// holidays reads the REF-10 holiday calendar version a rail calendar
+	// profile pins (TR-15b4a, B19). Unset, a business-day profile cannot be
+	// proposed (503); everything else works.
+	holidays clients.HolidayCalendarClient
 }
 
 func New(st store.Store, az *authz.Client, logger *zap.Logger) *Handler {
@@ -66,6 +72,13 @@ func (h *Handler) WithCurrencyRegistry(c currency.Resolver) *Handler {
 
 func (h *Handler) WithTokenizer(t tokenization.Tokenizer) *Handler {
 	h.tokenizer = t
+	return h
+}
+
+// WithHolidayCalendars sets the REF-10 client rail calendar proposals read
+// their pinned holiday calendar through (TR-15b4a, B19).
+func (h *Handler) WithHolidayCalendars(c clients.HolidayCalendarClient) *Handler {
+	h.holidays = c
 	return h
 }
 
