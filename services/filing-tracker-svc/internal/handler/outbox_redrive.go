@@ -47,6 +47,9 @@ type RedriveConfig struct {
 	MaxRows     int
 	RateLimit   int
 	RateWindow  time.Duration
+	// ConsumerInboxAttested (Q25): REDRIVE_CONSUMER_INBOX_CONFIRMED=true. An UNVERIFIED operator attestation that every
+	// consumer de-duplicates by event id; it is not a check. Default false: bulk redrive is refused (single-row and dry run unaffected).
+	ConsumerInboxAttested bool
 }
 
 // DefaultRedriveConfig is the policy used when nothing is configured.
@@ -56,7 +59,9 @@ func DefaultRedriveConfig() RedriveConfig {
 
 // RedriveConfigFromEnv reads OUTBOX_REDRIVE_DIRECT_LIMIT (1..25), OUTBOX_REDRIVE_APPROVAL_TTL (a Go duration, 5m..24h),
 // OUTBOX_REDRIVE_MAX_ROWS (direct limit..500), OUTBOX_REDRIVE_RATE_LIMIT (1..1000 requests per actor) and
-// OUTBOX_REDRIVE_RATE_WINDOW (1m..24h). A value that is set but invalid is an error, never a fallback.
+// OUTBOX_REDRIVE_RATE_WINDOW (1m..24h). REDRIVE_CONSUMER_INBOX_CONFIRMED (exactly true or false, default false) is the
+// operator's UNVERIFIED attestation (not a check) that a consumer-side idempotency inbox exists; without it a bulk
+// redrive is refused with 409 consumer_inbox_not_confirmed. A value that is set but invalid is an error, never a fallback.
 func RedriveConfigFromEnv() (RedriveConfig, error) {
 	c := DefaultRedriveConfig()
 	if v := strings.TrimSpace(os.Getenv("OUTBOX_REDRIVE_DIRECT_LIMIT")); v != "" {
@@ -93,6 +98,16 @@ func RedriveConfigFromEnv() (RedriveConfig, error) {
 			return c, fmt.Errorf("OUTBOX_REDRIVE_RATE_WINDOW must be a duration from 1m to 24h, got %q", v)
 		}
 		c.RateWindow = d
+	}
+	if v := strings.TrimSpace(os.Getenv("REDRIVE_CONSUMER_INBOX_CONFIRMED")); v != "" {
+		switch v {
+		case "true":
+			c.ConsumerInboxAttested = true
+		case "false":
+			c.ConsumerInboxAttested = false
+		default:
+			return c, fmt.Errorf("REDRIVE_CONSUMER_INBOX_CONFIRMED must be exactly true or false (an unverified operator attestation, default false), got %q", v)
+		}
 	}
 	if c.MaxRows < c.DirectLimit {
 		return c, fmt.Errorf("OUTBOX_REDRIVE_MAX_ROWS (%d) cannot be below OUTBOX_REDRIVE_DIRECT_LIMIT (%d)", c.MaxRows, c.DirectLimit)
@@ -131,7 +146,7 @@ func RegisterOutboxRedriveRoutes(r chi.Router, h *OutboxRedriveHandler) {
 
 func (h *OutboxRedriveHandler) policy() store.RedrivePolicy {
 	return store.RedrivePolicy{DirectLimit: h.cfg.DirectLimit, ApprovalTTL: h.cfg.ApprovalTTL, MaxRows: h.cfg.MaxRows,
-		RateLimit: h.cfg.RateLimit, RateWindow: h.cfg.RateWindow}
+		RateLimit: h.cfg.RateLimit, RateWindow: h.cfg.RateWindow, ConsumerInboxAttested: h.cfg.ConsumerInboxAttested}
 }
 
 func redrivePrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -360,7 +375,8 @@ func (h *OutboxRedriveHandler) decide(w http.ResponseWriter, r *http.Request, ap
 	if !h.allowed(w, r, principal, rd.LegalEntityID, actionOutboxRedriveApprove) {
 		return
 	}
-	out, err := h.store.DecideRedrive(r.Context(), id, approve, principal, b.Note, r.Header.Get("X-Correlation-ID"))
+	out, err := h.store.DecideRedrive(r.Context(), id, approve, principal, b.Note, r.Header.Get("X-Correlation-ID"),
+		store.WithConsumerInboxAttested(h.cfg.ConsumerInboxAttested))
 	if err != nil {
 		h.fail(w, err)
 		return
@@ -375,6 +391,8 @@ func (h *OutboxRedriveHandler) fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrOutboxEventNotParked), errors.Is(err, store.ErrRedriveNothingEligible),
 		errors.Is(err, store.ErrRedriveAlreadyDecided), errors.Is(err, store.ErrRedriveNotBulk):
 		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, store.ErrRedriveConsumerInboxNotConfirmed):
+		writeCoded(w, http.StatusConflict, "consumer_inbox_not_confirmed", err.Error())
 	case errors.Is(err, store.ErrRedriveSameActor):
 		writeError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, store.ErrRedriveRateLimited):

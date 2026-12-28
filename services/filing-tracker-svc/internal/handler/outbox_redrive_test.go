@@ -89,7 +89,7 @@ func (f *rdFakeStore) ListRedrives(_ context.Context, e, _ string, _, _ int) ([]
 	f.calls = append(f.calls, "listredrives:"+e)
 	return []store.Redrive{}, f.err
 }
-func (f *rdFakeStore) DecideRedrive(_ context.Context, id string, approve bool, decider, _, _ string) (*store.Redrive, error) {
+func (f *rdFakeStore) DecideRedrive(_ context.Context, id string, approve bool, decider, _, _ string, _ ...store.DecideOption) (*store.Redrive, error) {
 	if approve {
 		f.calls = append(f.calls, "approve:"+id)
 	} else {
@@ -355,5 +355,36 @@ func TestRedriveConfigFromEnv_CeilingsAndRateLimit(t *testing.T) {
 	t.Setenv("OUTBOX_REDRIVE_RATE_WINDOW", "30m")
 	if c, err = RedriveConfigFromEnv(); err != nil || c.RateLimit != 3 || c.RateWindow != 30*time.Minute {
 		t.Fatalf("configured: %+v %v", c, err)
+	}
+}
+
+func TestRedriveConfigFromEnv_ConsumerInboxAttestation(t *testing.T) {
+	t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", "")
+	if c, err := RedriveConfigFromEnv(); err != nil || c.ConsumerInboxAttested {
+		t.Fatalf("default must be false: %+v %v", c, err)
+	}
+	t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", "true")
+	if c, err := RedriveConfigFromEnv(); err != nil || !c.ConsumerInboxAttested {
+		t.Fatalf("true: %+v %v", c, err)
+	}
+	t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", "false")
+	if c, err := RedriveConfigFromEnv(); err != nil || c.ConsumerInboxAttested {
+		t.Fatalf("false: %+v %v", c, err)
+	}
+	for _, v := range []string{"TRUE", "1", "yes", "on", "True", "enabled"} {
+		t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", v)
+		if _, err := RedriveConfigFromEnv(); err == nil {
+			t.Fatalf("REDRIVE_CONSUMER_INBOX_CONFIRMED=%q was accepted", v)
+		}
+	}
+}
+
+func TestRedriveRoutes_ConsumerInboxNotConfirmedIs409WithCode(t *testing.T) {
+	g := &rdGrants{grants: rdGrant("op", "le-1", "OUTBOX_REDRIVE_REQUEST", "OUTBOX_REDRIVE_APPROVE")}
+	w := rdDo(t, g, &rdFakeStore{err: store.ErrRedriveConsumerInboxNotConfirmed}, "POST", "/v1/admin/outbox/redrives", "op", `{"legal_entity_id":"le-1","reason":"r"}`)
+	rdCode(t, w, http.StatusConflict)
+	var b map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &b); err != nil || b["code"] != "consumer_inbox_not_confirmed" || !strings.Contains(b["error"], "unverified") {
+		t.Fatalf("body: %s", w.Body.String())
 	}
 }

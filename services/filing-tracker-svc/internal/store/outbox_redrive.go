@@ -47,6 +47,12 @@ var (
 	ErrRedriveSameActor       = errors.New("maker-checker: the requester of a bulk redrive cannot approve or reject it")
 	ErrRedriveNotBulk         = errors.New("only a bulk redrive waits for a second actor")
 	ErrRedriveRateLimited     = errors.New("redrive rate limit reached for this actor: try again later")
+	// ErrRedriveConsumerInboxNotConfirmed (Q25): a bulk redrive replays many events at once and so can double-deliver
+	// to consumers that are not idempotent. It is refused unless the operator has attested a consumer-side idempotency
+	// inbox exists. The attestation is NOT verified by this service.
+	ErrRedriveConsumerInboxNotConfirmed = errors.New("bulk redrive refused: a consumer-side idempotency inbox is not confirmed. " +
+		"Set REDRIVE_CONSUMER_INBOX_CONFIRMED=true only once every consumer de-duplicates by event id; this flag is an unverified " +
+		"operator attestation, not a check made by this service. A single-event redrive and a dry run are not affected")
 )
 
 // Hard ceilings (directive ZS-LEG-DEC-083 G4): one direct redrive is at most 25 rows, one bulk redrive at most 500, and
@@ -83,6 +89,20 @@ type RedrivePolicy struct {
 	// ErrRedriveRateLimited). Zero disables the limit; the HTTP handler always configures one.
 	RateLimit  int
 	RateWindow time.Duration
+	// ConsumerInboxAttested (Q25): the operator's UNVERIFIED attestation that a consumer-side idempotency inbox exists
+	// (REDRIVE_CONSUMER_INBOX_CONFIRMED). False (the default) refuses every BULK redrive; DIRECT redrives and dry runs
+	// are unaffected. It is recorded in the audit events of a bulk redrive and is never checked against anything.
+	ConsumerInboxAttested bool
+}
+
+// DecideOption adjusts DecideRedrive (which has no RedrivePolicy).
+type DecideOption func(*decideOptions)
+
+type decideOptions struct{ consumerInboxAttested bool }
+
+// WithConsumerInboxAttested passes the operator's unverified consumer-inbox attestation (Q25) to an approval.
+func WithConsumerInboxAttested(v bool) DecideOption {
+	return func(o *decideOptions) { o.consumerInboxAttested = v }
 }
 
 // RedrivePreview is the read-only result of a dry run: what a real request with the same scope would freeze and how it
@@ -99,6 +119,8 @@ type RedrivePreview struct {
 	DirectLimit        int          `json:"direct_limit"`
 	MaxRows            int          `json:"max_rows"`
 	ApprovalTTLSeconds int64        `json:"approval_ttl_seconds"`
+	// ConsumerInboxAttested (Q25): whether a BULK redrive is currently allowed (an unverified attestation).
+	ConsumerInboxAttested bool `json:"consumer_inbox_attested"`
 }
 
 // RedriveScope names what a redrive covers. LegalEntityID is required: authorization is per legal entity.
@@ -116,6 +138,8 @@ type RedriveRequest struct {
 	EvidenceRef   string
 	Actor         string
 	CorrelationID string
+	// attested is set by the store for a BULK request (Q25); a caller cannot set it.
+	attested *bool
 }
 
 // Redrive is a redrive as the caller sees it.
@@ -141,6 +165,9 @@ type Redrive struct {
 	// IneligibleEventIDs lists the ids of an explicit id list that were not eligible when the request was made
 	// (unknown, another entity's or tenant's, published, or not quarantined). Only set on the response to a request.
 	IneligibleEventIDs []string `json:"ineligible_event_ids,omitempty"`
+	// ConsumerInboxAttested (Q25): set on the audit events of a BULK redrive: the operator attested (unverified) that a
+	// consumer-side idempotency inbox exists. Not a column; it travels in the audit event payload.
+	ConsumerInboxAttested *bool `json:"consumer_inbox_attested,omitempty"`
 }
 
 // ParkedOutboxEvent is one quarantined event as an operator sees it. The payload is not included.
@@ -186,7 +213,7 @@ type OutboxRedriveStore interface {
 	PreviewRedrive(ctx context.Context, req RedriveRequest, p RedrivePolicy) (*RedrivePreview, error)
 	GetRedrive(ctx context.Context, redriveID string) (*Redrive, error)
 	ListRedrives(ctx context.Context, legalEntityID, status string, limit, offset int) ([]Redrive, error)
-	DecideRedrive(ctx context.Context, redriveID string, approve bool, decider, note, correlationID string) (*Redrive, error)
+	DecideRedrive(ctx context.Context, redriveID string, approve bool, decider, note, correlationID string, opts ...DecideOption) (*Redrive, error)
 }
 
 var _ OutboxRedriveStore = (*PgStore)(nil)
@@ -383,6 +410,11 @@ func (s *PgStore) requestRedriveTx(ctx context.Context, tx pgx.Tx, tenant string
 	mode := RedriveModeDirect
 	if len(ids) > p.DirectLimit {
 		mode = RedriveModeBulk
+		if !p.ConsumerInboxAttested {
+			return nil, ErrRedriveConsumerInboxNotConfirmed
+		}
+		attested := true
+		req.attested = &attested
 	}
 	return s.insertRedrive(ctx, tx, tenant, req, p, mode, ids, ineligible)
 }
@@ -414,6 +446,7 @@ func (s *PgStore) PreviewRedrive(ctx context.Context, req RedriveRequest, p Redr
 		DryRun: true, LegalEntityID: sel.scope.LegalEntityID, Scope: sel.scope, Mode: mode, RequiresApproval: mode == RedriveModeBulk,
 		WouldRequeueCount: len(sel.ids), EventIDs: sel.ids, IneligibleEventIDs: sel.ineligible,
 		DirectLimit: p.DirectLimit, MaxRows: p.MaxRows, ApprovalTTLSeconds: int64(p.ApprovalTTL.Seconds()),
+		ConsumerInboxAttested: p.ConsumerInboxAttested,
 	}, nil
 }
 
@@ -543,8 +576,11 @@ func (s *PgStore) insertRedrive(ctx context.Context, tx pgx.Tx, tenant string, r
 		if err := s.executeRedrive(ctx, tx, tenant, rd, req.Actor, "", req.CorrelationID); err != nil {
 			return nil, err
 		}
-	} else if err := emitRedrive(ctx, tx, tenant, eventRedriveRequested, rd, req.Actor, req.CorrelationID); err != nil {
-		return nil, err
+	} else {
+		rd.ConsumerInboxAttested = req.attested
+		if err := emitRedrive(ctx, tx, tenant, eventRedriveRequested, rd, req.Actor, req.CorrelationID); err != nil {
+			return nil, err
+		}
 	}
 	if rd, err = getRedriveTx(ctx, tx, tenant, redriveID, false); err != nil {
 		return nil, err
@@ -652,7 +688,11 @@ func (s *PgStore) ListRedrives(ctx context.Context, legalEntityID, status string
 
 // DecideRedrive approves (and executes) or rejects a BULK redrive request. The decider must differ from the
 // requester and the request must not have expired; a request is decided once.
-func (s *PgStore) DecideRedrive(ctx context.Context, redriveID string, approve bool, decider, note, correlationID string) (*Redrive, error) {
+func (s *PgStore) DecideRedrive(ctx context.Context, redriveID string, approve bool, decider, note, correlationID string, opts ...DecideOption) (*Redrive, error) {
+	var o decideOptions
+	for _, f := range opts {
+		f(&o)
+	}
 	note = strings.TrimSpace(note)
 	if decider == "" || (!approve && note == "") {
 		return nil, fmt.Errorf("%w: a decider is required, and a rejection needs a note", ErrRedriveInvalid)
@@ -677,6 +717,12 @@ func (s *PgStore) DecideRedrive(ctx context.Context, redriveID string, approve b
 		return nil, ErrRedriveExpired
 	}
 	if approve {
+		// Q25: a request recorded before the attestation was withdrawn is refused here too (rejecting stays possible).
+		if !o.consumerInboxAttested {
+			return nil, ErrRedriveConsumerInboxNotConfirmed
+		}
+		attested := true
+		rd.ConsumerInboxAttested = &attested
 		if err := s.executeRedrive(ctx, tx, tenant, rd, decider, note, correlationID); err != nil {
 			return nil, err
 		}
