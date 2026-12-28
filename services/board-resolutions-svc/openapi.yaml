@@ -1718,7 +1718,7 @@ paths:
         '400': {description: legal_entity_id or reason missing, or a malformed scope}
         '401': {description: No X-Principal-Id}
         '403': {description: Not authorized for the legal entity}
-        '409': {description: Nothing in the scope is quarantined and unpublished}
+        '409': {description: 'Nothing in the scope is quarantined and unpublished; or code consumer_inbox_not_confirmed: a BULK redrive is refused unless REDRIVE_CONSUMER_INBOX_CONFIRMED=true (an unverified operator attestation, default off). Dry runs and single-event redrive are unaffected'}
         '422': {description: The scope names more events than one redrive may hold}
         '429': {description: The actor reached the redrive request rate limit (default 10 per hour)}
         '503': {description: authorization-svc unavailable (fails closed)}

@@ -38,7 +38,7 @@ func (e *rdEnv) ctxOf(tenant string) context.Context {
 	return middleware.WithTenant(context.Background(), tenant)
 }
 
-var rdPolicy = store.RedrivePolicy{DirectLimit: 3, ApprovalTTL: time.Hour, MaxRows: 50}
+var rdPolicy = store.RedrivePolicy{DirectLimit: 3, ApprovalTTL: time.Hour, MaxRows: 50, ConsumerInboxAttested: true}
 
 // seed inserts one outbox row; state is "quarantined", "stranded" (the old cap's rows), "retrying" or "published".
 func (e *rdEnv) seed(t *testing.T, tenant, entity, eventType, state string) string {
@@ -299,10 +299,10 @@ func TestRedrive_BulkNeedsASecondActor(t *testing.T) {
 		}
 	}
 	// the requester cannot approve or reject
-	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "maker", "", ""); !errors.Is(err, store.ErrRedriveSameActor) {
+	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "maker", "", "", rdPolicy); !errors.Is(err, store.ErrRedriveSameActor) {
 		t.Fatalf("same-actor approval: %v", err)
 	}
-	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, false, "maker", "no", ""); !errors.Is(err, store.ErrRedriveSameActor) {
+	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, false, "maker", "no", "", rdPolicy); !errors.Is(err, store.ErrRedriveSameActor) {
 		t.Fatalf("same-actor rejection: %v", err)
 	}
 	if !e.state(t, ids[0]).Quarantined || e.count(t, `SELECT count(*) FROM outbox_redrive_decisions WHERE tenant_id = $1`, e.tenant) != 0 {
@@ -315,7 +315,7 @@ func TestRedrive_BulkNeedsASecondActor(t *testing.T) {
 		t.Fatal("the trigger let the requester decide a bulk redrive")
 	}
 
-	got, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "approved", "corr-9")
+	got, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "approved", "corr-9", rdPolicy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,10 +331,10 @@ func TestRedrive_BulkNeedsASecondActor(t *testing.T) {
 		t.Fatalf("per-event audit rows name maker and checker: %d", n)
 	}
 	// once decided, never again
-	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker2", "", ""); !errors.Is(err, store.ErrRedriveAlreadyDecided) {
+	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker2", "", "", rdPolicy); !errors.Is(err, store.ErrRedriveAlreadyDecided) {
 		t.Fatalf("second approval: %v", err)
 	}
-	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, false, "checker2", "late", ""); !errors.Is(err, store.ErrRedriveAlreadyDecided) {
+	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, false, "checker2", "late", "", rdPolicy); !errors.Is(err, store.ErrRedriveAlreadyDecided) {
 		t.Fatalf("rejection after approval: %v", err)
 	}
 	if n := e.count(t, `SELECT count(*) FROM outbox_requeues WHERE redrive_id = $1::uuid`, rd.RedriveID); n != 5 {
@@ -354,10 +354,10 @@ func TestRedrive_BulkRejectKeepsRowsQuarantined(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, false, "checker", "", ""); !errors.Is(err, store.ErrRedriveInvalid) {
+	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, false, "checker", "", "", rdPolicy); !errors.Is(err, store.ErrRedriveInvalid) {
 		t.Fatalf("a rejection needs a note: %v", err)
 	}
-	got, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, false, "checker", "evidence is thin", "")
+	got, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, false, "checker", "evidence is thin", "", rdPolicy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,12 +369,12 @@ func TestRedrive_BulkRejectKeepsRowsQuarantined(t *testing.T) {
 			t.Fatal("a rejected redrive moved a row")
 		}
 	}
-	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker2", "", ""); !errors.Is(err, store.ErrRedriveAlreadyDecided) {
+	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker2", "", "", rdPolicy); !errors.Is(err, store.ErrRedriveAlreadyDecided) {
 		t.Fatalf("approval after rejection: %v", err)
 	}
 	// another tenant cannot see or decide it
 	other := "t-" + uuid.NewString()[:8]
-	if _, err := e.st.DecideRedrive(e.ctxOf(other), rd.RedriveID, true, "checker", "", ""); !errors.Is(err, store.ErrRedriveNotFound) {
+	if _, err := e.st.DecideRedrive(e.ctxOf(other), rd.RedriveID, true, "checker", "", "", rdPolicy); !errors.Is(err, store.ErrRedriveNotFound) {
 		t.Fatalf("decide across tenants: %v", err)
 	}
 }
@@ -393,7 +393,7 @@ func TestRedrive_BulkExpiryIsEnforcedByStoreAndDatabase(t *testing.T) {
 	if err != nil || got.Status != "EXPIRED" {
 		t.Fatalf("status after the window: %+v %v", got, err)
 	}
-	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "", ""); !errors.Is(err, store.ErrRedriveExpired) {
+	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "", "", rdPolicy); !errors.Is(err, store.ErrRedriveExpired) {
 		t.Fatalf("approval after expiry: %v", err)
 	}
 	if _, err := e.pool.Exec(context.Background(), `INSERT INTO outbox_redrive_decisions (redrive_id, tenant_id, outcome, decided_by, requeued_count, skipped_count)
@@ -421,7 +421,7 @@ func TestRedrive_ApprovalSkipsRowsPublishedOrRequeuedMeanwhile(t *testing.T) {
 	if _, err := e.st.RequeueOutboxEvent(e.ctx(), ids[1], "single", "", "op-3", "", rdPolicy); err != nil {
 		t.Fatal(err)
 	}
-	got, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "", "")
+	got, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "", "", rdPolicy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +521,7 @@ func TestRedrive_ConcurrentApprovalsExecuteOnce(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker-"+uuid.NewString()[:4], "", "")
+			_, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker-"+uuid.NewString()[:4], "", "", rdPolicy)
 			switch {
 			case err == nil:
 				atomic.AddInt32(&ok, 1)
@@ -583,7 +583,7 @@ func TestRedrive_ConcurrentWithRelay_PublishesOriginalIDsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "", ""); err != nil {
+	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "", "", rdPolicy); err != nil {
 		t.Fatal(err)
 	}
 	// wait until the relay has delivered every requeued row
@@ -734,7 +734,7 @@ func TestRedrive_PolicyCeilings(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
-	ok := store.RedrivePolicy{DirectLimit: 25, ApprovalTTL: 24 * time.Hour, MaxRows: 500}
+	ok := store.RedrivePolicy{DirectLimit: 25, ApprovalTTL: 24 * time.Hour, MaxRows: 500, ConsumerInboxAttested: true}
 	if _, err := e.st.RequestRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "x", Actor: "op"}, ok); err != nil {
 		t.Fatalf("the directive's own limits were refused: %v", err)
 	}
@@ -748,7 +748,7 @@ func TestRedrive_ApprovalIsFrozenToTheRequestedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	late := e.seedMany(t, 2) // quarantined after the request: not part of what the checker is asked to approve
-	got, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "ok", "")
+	got, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "ok", "", rdPolicy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -785,5 +785,66 @@ func TestRedrive_SameRequestTwiceRequeuesOnce(t *testing.T) {
 	}
 	if n := e.count(t, `SELECT count(*) FROM outbox_events WHERE tenant_id = $1 AND event_type = 'outbox.redrive_executed'`, e.tenant); n != 1 {
 		t.Fatalf("executed events: %d", n)
+	}
+}
+
+// Q25: bulk redrive needs the operator's (unverified) consumer inbox attestation; direct and dry run do not.
+func TestRedrive_BulkRefusedWithoutConsumerInboxAttestation(t *testing.T) {
+	e := newRDEnv(t)
+	ids := e.seedMany(t, 5) // direct limit is 3
+	none := rdPolicy
+	none.ConsumerInboxAttested = false
+	req := store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "bulk fix", Actor: "maker"}
+
+	if _, err := e.st.RequestRedrive(e.ctx(), req, none); !errors.Is(err, store.ErrRedriveConsumerInboxNotConfirmed) {
+		t.Fatalf("bulk without attestation: %v", err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM outbox_redrive_requests WHERE tenant_id = $1`, e.tenant); n != 0 {
+		t.Fatalf("a refused bulk request was recorded: %d", n)
+	}
+	for _, id := range ids {
+		if !e.state(t, id).Quarantined {
+			t.Fatal("a refused bulk request moved a row")
+		}
+	}
+	// a dry run is allowed regardless and still reports BULK
+	pv, err := e.st.PreviewRedrive(e.ctx(), req, none)
+	if err != nil || pv.Mode != "BULK" || pv.WouldRequeueCount != 5 {
+		t.Fatalf("dry run: %+v %v", pv, err)
+	}
+	// single-row redrive is unaffected
+	if _, err := e.st.RequeueOutboxEvent(e.ctx(), ids[0], "fixed", "", "op-1", "", none); err != nil {
+		t.Fatalf("single requeue without attestation: %v", err)
+	}
+	// a direct scoped redrive (within the limit) is unaffected too
+	if rd, err := e.st.RequestRedrive(e.ctx(), store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity, EventIDs: ids[1:3]}, Reason: "direct", Actor: "op-2"}, none); err != nil || rd.Mode != "DIRECT" {
+		t.Fatalf("direct without attestation: %+v %v", rd, err)
+	}
+}
+
+func TestRedrive_BulkAllowedWithAttestationAndItIsAudited(t *testing.T) {
+	e := newRDEnv(t)
+	e.seedMany(t, 5)
+	req := store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "bulk fix", Actor: "maker"}
+	rd, err := e.st.RequestRedrive(e.ctx(), req, rdPolicy)
+	if err != nil || rd.Mode != "BULK" || rd.ConsumerInboxAttested == nil || !*rd.ConsumerInboxAttested {
+		t.Fatalf("bulk with attestation: %+v %v", rd, err)
+	}
+	// approval after the attestation was withdrawn is refused and executes nothing
+	none := rdPolicy
+	none.ConsumerInboxAttested = false
+	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "", "", none); !errors.Is(err, store.ErrRedriveConsumerInboxNotConfirmed) {
+		t.Fatalf("approval without attestation: %v", err)
+	}
+	if e.count(t, `SELECT count(*) FROM outbox_requeues WHERE redrive_id = $1::uuid`, rd.RedriveID) != 0 {
+		t.Fatal("a refused approval requeued rows")
+	}
+	if _, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "ok", "", rdPolicy); err != nil {
+		t.Fatal(err)
+	}
+	for _, typ := range []string{"outbox.redrive_requested", "outbox.redrive_executed"} {
+		if n := e.count(t, `SELECT count(*) FROM outbox_events WHERE tenant_id = $1 AND event_type = $2 AND payload::text ~ '"consumer_inbox_attested": ?true'`, e.tenant, typ); n != 1 {
+			t.Fatalf("%s must carry consumer_inbox_attested=true, found %d", typ, n)
+		}
 	}
 }
