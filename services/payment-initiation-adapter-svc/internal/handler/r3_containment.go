@@ -4,7 +4,11 @@ package handler
 // The legacy stub adapter reports SUBMITTED without any bank; it may send only where explicitly allowed for development
 // and tests. The legacy path cannot ask a provider what it has, so it never resends an unknown outcome.
 
-import "net/http"
+import (
+	"net/http"
+
+	"zoiko.io/payment-initiation-adapter-svc/internal/problem"
+)
 
 // WithStubProviderAllowed lets the legacy stub adapter send (PAYMENT_STUB_PROVIDER_ALLOWED=true, development and tests
 // only). Off by default: an attempt with no live provider is refused.
@@ -13,7 +17,10 @@ func (h *Handler) WithStubProviderAllowed(allowed bool) *Handler {
 	return h
 }
 
-// writeErrorCode is writeError with a stable machine code beside the message.
-func writeErrorCode(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg, "code": code})
+// writeErrorCode writes a refusal with its own stable code as an RFC 9457
+// problem document (B19); a code that is a Banking §4 condition carries that
+// problem type (internal/problem). Before B19 the sentence was in "error" and
+// the code beside it; now "error" equals "code" and the sentence is "detail".
+func writeErrorCode(w http.ResponseWriter, status int, code, detail string) {
+	problem.WriteFor(w, status, code, detail)
 }

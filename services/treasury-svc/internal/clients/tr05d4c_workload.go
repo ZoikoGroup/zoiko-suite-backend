@@ -158,7 +158,8 @@ func (c *TransferClients) doAsWorkload(ctx context.Context, client *http.Client,
 }
 
 // readAnswer sends req and decodes a 2xx answer into out; any other status is a *statusError with the service's error
-// code and message.
+// code and message. An RFC 9457 problem document (TR-18b) carries them as "code" and "detail"; older bodies as "error"
+// and "message" (or "detail"). The stable code wins over the legacy "error", which some services used for the sentence.
 func readAnswer(client *http.Client, req *http.Request, out interface{}) error {
 	resp, err := client.Do(req)
 	if err != nil {
@@ -167,14 +168,22 @@ func readAnswer(client *http.Client, req *http.Request, out interface{}) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var e struct {
-			Error   string `json:"error"`
-			Message string `json:"message"`
-		}
+		// Members are read one by one, so a member of another type (a numeric "code") loses only itself.
+		var e map[string]any
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&e)
-		return &statusError{status: resp.StatusCode, code: e.Error, message: e.Message}
+		return &statusError{status: resp.StatusCode, code: firstOf(e, "code", "error"), message: firstOf(e, "detail", "message")}
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// firstOf returns the first of the named members that is a non-empty string.
+func firstOf(body map[string]any, names ...string) string {
+	for _, n := range names {
+		if v, ok := body[n].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // identityErr reports whether err is the workload identity's own failure, which is passed on as it is (it is neither

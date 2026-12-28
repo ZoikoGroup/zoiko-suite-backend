@@ -575,3 +575,58 @@ A later pass closed A6.
   Errors carry `code` beside `error`. **Deploy:** never set `PAYMENT_STUB_PROVIDER_ALLOWED` in a real environment.
   Tests: `internal/handler/r3_containment_test.go`; existing handler tests run as development (stub allowed); the retry
   test now expects the refusal and an unchanged attempt.
+- **B19. Every refusal is an RFC 9457 problem document; a changed payment subject, an unknown outcome and an unverified
+  payer account carry their Banking §4 types (tracker TR-18b2c; ZS-API-001 §12, §33; ZS-SVC-E-001 §4).** Before: handlers
+  answered `{"error": <sentence>}` as `application/json`, and the two B18 refusals `{"error": <sentence>, "code": <code>}`;
+  unknown routes were chi's plain text. Now every refusal is `application/problem+json` with §12's members (`type`,
+  `title`, `status`, `detail`, `instance`, `code`, `request_id`, `correlation_id`, `retryable`) through the shared
+  `identity-envelope/apicontract`, in `internal/problem` (as treasury B52, bank-reconciliation B68, banking-connector B18).
+  (1) **Codes.** About 95 call sites name a stable code (`writeErrorCode`), among them `attempt_not_found`,
+  `invalid_transition`, `attempt_in_flight`, `submission_conflict`, `store_unavailable`, `invalid_amount`,
+  `idempotency_key_required`/`idempotency_key_conflict`, the authorization-source codes (`authorization_source_required`,
+  `authorization_source_unrecognized`, `authorization_fingerprint_required`, `authorization_source_unavailable`),
+  `segregation_of_duties` (creator, proposer or author acting on their own payment, resolution or profile), the resolution
+  review codes (`resolution_pending_review`, `resolution_proposal_decided`, `resolution_proposal_stale`,
+  `resolution_proposal_not_found`, `invalid_resolution`, `decline_reason_required`) and the provider-engine codes
+  (`provider_not_before`, `provider_circuit_open`, `connector_refused`, `provider_profile_unusable`, `credential_refused`,
+  `dependency_unavailable`, `profile_conflict`, `invalid_profile`, ...). The rest (field validation) keep `writeError`: a
+  lower_snake msg stays the code and a sentence becomes `detail` under the status's own code (`invalid_request`, ...).
+  `error` is kept and equals `code` (B18's two refusals had the sentence there; their codes `no_payment_provider` and
+  `unknown_outcome_requires_resolution` are unchanged).
+  (2) **§4 types (interim, reversible: a later mapping changes only `type`).** PAYMENT_SUBJECT_CHANGED:
+  `authorization_fingerprint_mismatch` (the fingerprint is not the live authorization record's, any source),
+  `authorized_subject_mismatch` (payer, payee, amount, currency or approved date differ; the differences stay in `detail`)
+  and `payload_changed` (the provider engine found the payload differs from the one first sent; it was one refusal with
+  "in flight" before and is now its own). PAYMENT_OUTCOME_UNKNOWN: `payment_outcome_unknown` when submit, cancel or
+  quarantine-precheck meets a PENDING_UNKNOWN attempt, and the legacy retry's `unknown_outcome_requires_resolution`. An
+  attempt still SUBMITTING is `attempt_in_flight`; any other refused step is `invalid_transition`. BANK_ACCOUNT_UNVERIFIED:
+  `payer_account_unverified` when treasury-svc says the payer account is not ACTIVE, ownership-verified and owned by the
+  legal entity (the caller's own `payer_account_verified=false` flag is `payer_account_unattested`, no type: it is not
+  treasury's verdict). `authorized_payment_in_flight` (another live attempt pays the same authorization) has no type: the
+  other attempt may be merely prepared, not of unknown outcome.
+  (3) **Plumbing.** `apicontract.RequestID` before chi's RequestID (one request id in the problem and the
+  `X-Request-Id`/`Zoiko-Request-Id` headers); `apicontract.CaptureRequest` inside the tenant group; unknown routes and wrong
+  methods answer `route_not_found`/`method_not_allowed`. The 202 "unresolved" answer of a provider send is not a refusal
+  and is unchanged.
+  (4) **Callers.** treasury-svc's `readAnswer` (tracker TR-18b2c, same change) now takes the code from `code`, then `error`,
+  and the sentence from `detail`, then `message`, reading members one by one; general-ledger-svc's `{"error","detail"}`
+  now also yields its detail. payment-run-svc and accounts-receivable-svc read only the status. No frontend caller.
+  **Found, not fixed (needs the service owner):** `middleware.TenantContext` does not refuse a request without
+  `X-Tenant-Id`, so a prepare without it stores an attempt with a NULL tenant, which the NULL-tenant legacy carve-out (A11,
+  migration 000003) then shows to every tenant. Behind the gateway the header is always set; a direct call is not.
+  Refusing it (401 `missing_tenant_scope`, as banking-connector does) needs the callers checked first.
+  **Deploy:** nothing to migrate. **Rollback:** revert. **Docker:** the Dockerfile copies `identity-envelope/` and
+  `_contract/` and the dockerignore admits them; pgx 5.9.2 to 5.10.0 through identity-envelope.
+  Tests: `internal/problem/problem_test.go` (every member, §4 type and title, retryable outages, no request, unknown routes
+  and methods, `CodeAndDetail` edge cases, the exact mapping, every coded call site lower_snake),
+  `internal/handler/tr18b2c_problem_test.go` (fingerprint and subject mismatches with nothing stored, the payer-account
+  refusal, submit/cancel/retry on PENDING_UNKNOWN leaving it unchanged, nine SUBMITTING/SUBMITTED/PREPARED conflicts, two
+  lost races (cancel, quarantine) as invalid_transition, a sentence as detail, missing principal and tenant, request and
+  correlation ids end to end),
+  `internal/handler/tr18b2c_engine_internal_test.go` (eleven engine errors, retryable on 429/503, the 202 left alone, writeError's
+  code-versus-sentence split);
+  treasury `internal/clients/tr18b2c_problem_answer_test.go` (eight body shapes). Mutation checks: 29 mutants over the §4 mapping, the problem writer, the
+  code split, the outcome-unknown / in-flight / invalid-transition choice and each call site using it, the engine's payload
+  split, the subject and payer-account sites and treasury's reader; 29 caught (four first-run survivors closed: a code
+  repeated as detail, a lost race answered on a generic code, and two orderings in treasury's reader; one anchor rewritten
+  after a build failure).

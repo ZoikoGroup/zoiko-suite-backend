@@ -2797,6 +2797,15 @@ These BNK-10 rules are met and verified in the code:
   refusals through the real routes, a §4 type replacing the code's own, an outage retryable, the step-up members
   (`internal/handler/tr18b_problem_test.go`). Mutation checks: 28 mutants, 28 caught (2 first-run survivors closed: a
   §4 type equal to the code's own URI, the step-up members).
+- **B53. Treasury reads a downstream refusal's code and sentence from a problem document too (tracker TR-18b2c,
+  payment-initiation-adapter B19).** `readAnswer` (the BNK-06, ledger, intercompany and return-correction calls) decoded
+  only `error` and `message`. BNK-06 now refuses with an RFC 9457 document (`code`, `detail`, with `error` equal to `code`),
+  and before that put the sentence in `error` with the code beside it. The code is now `code`, then `error`; the sentence
+  `detail`, then `message`; members are read one by one, so one of another type (a numeric `code`) loses only itself.
+  general-ledger-svc's `{"error","detail"}` now also yields its detail in the logged and wrapped refusal; the codes it
+  matches on (`posting_rule_ambiguous`, `source_event_conflict`) are read as before. Behaviour still depends on the status
+  only. Tests: `internal/clients/tr18b2c_problem_answer_test.go` (problem document, the pre-B19 adapter body,
+  error/message, error/detail, a numeric code, detail over message, an empty code, not JSON).
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
