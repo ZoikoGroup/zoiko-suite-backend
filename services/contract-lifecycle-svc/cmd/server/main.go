@@ -151,6 +151,11 @@ func main() {
 		go expiry.NewIPReviews(pgStore, logger).Run(relayCtx)
 		// F6: alerts (never releases) when an ENGAGED containment switch passes its review deadline. Events and audit only.
 		go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool), expiry.Interval, logger)
+		// F6: early warning before the review deadline. Default off (CONTAINMENT_REVIEW_DUE_SOON_ENABLED). Events and audit only.
+		if cfg.ReviewDueSoon.Enabled {
+			logger.Info("containment review-due-soon alert enabled", zap.Duration("window", cfg.ReviewDueSoon.Window), zap.Bool("window_is_unapproved_proposal", cfg.ReviewDueSoon.WindowIsProposal))
+			go runContainmentDueSoonSweep(relayCtx, containment.NewStore(pool), cfg.ReviewDueSoon.Window, expiry.Interval, logger)
+		}
 	}
 
 	r := chi.NewRouter()
@@ -245,6 +250,35 @@ func runContainmentOverdueSweep(ctx context.Context, st *containment.Store, ever
 		}
 		if n > 0 {
 			logger.Warn("containment switches past their review deadline (still blocking)", zap.Int("count", n))
+		}
+	}
+	pass()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pass()
+		}
+	}
+}
+
+// runContainmentDueSoonSweep emits one review-due-soon event for every ENGAGED containment switch (per-entity and tenant-wide)
+// whose review deadline falls inside window, once at start and then every interval. It only alerts: it never releases,
+// restores or changes a switch, and a switch is announced once however many ticks it stays inside the window.
+func runContainmentDueSoonSweep(ctx context.Context, st *containment.Store, window, every time.Duration, logger *zap.Logger) {
+	pass := func() {
+		n, err := st.SweepReviewDueSoon(ctx, time.Now(), window, 500)
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Error("containment review-due-soon sweep failed", zap.Error(err))
+			}
+			return
+		}
+		if n > 0 {
+			logger.Warn("containment switches due for review soon (still blocking)", zap.Int("count", n))
 		}
 	}
 	pass()

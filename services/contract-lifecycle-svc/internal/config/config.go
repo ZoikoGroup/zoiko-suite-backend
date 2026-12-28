@@ -24,6 +24,8 @@ type Config struct {
 	// EventStrictPayload (EVENT_STRICT_PAYLOAD, directive A10): false (default) only reports a malformed legal event in the
 	// log; true refuses to deliver it and quarantines its outbox row (MALFORMED_EVENT).
 	EventStrictPayload bool
+	// ReviewDueSoon configures the F6 containment review-due-soon alert (default off; see review_due_soon.go).
+	ReviewDueSoon ReviewDueSoon
 
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
@@ -147,6 +149,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	dueSoon, err := loadReviewDueSoon()
+	if err != nil {
+		return nil, err
+	}
 	strictPayload, err := parseBoolFlag("EVENT_STRICT_PAYLOAD", os.Getenv("EVENT_STRICT_PAYLOAD"))
 	if err != nil {
 		return nil, err
@@ -162,6 +168,7 @@ func Load() (*Config, error) {
 	return &Config{
 		Tier:                 tier,
 		EventStrictPayload:   strictPayload,
+		ReviewDueSoon:        dueSoon,
 		Relay:                relay,
 		PackLookupURL:        strings.TrimSpace(os.Getenv("PACK_LOOKUP_URL")),
 		BoardResolutionsURL:  strings.TrimSpace(os.Getenv("BOARD_RESOLUTIONS_URL")),
