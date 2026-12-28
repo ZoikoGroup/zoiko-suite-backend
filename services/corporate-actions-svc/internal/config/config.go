@@ -114,6 +114,9 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := capGate.CheckTier(tier); err != nil {
+		return nil, err
+	}
 	splitActions, err := ParseStrictBool("LEGAL_SPLIT_ACTIONS_ENFORCED", os.Getenv("LEGAL_SPLIT_ACTIONS_ENFORCED"))
 	if err != nil {
 		return nil, err

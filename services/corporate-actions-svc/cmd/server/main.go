@@ -92,6 +92,9 @@ func main() {
 	h := handler.New(pgStore, authzClient, evidenceReqClient, resolutionClient, logger).
 		WithContainment(containment.NewStore(pool)).
 		WithCapTableGate(handler.CapTableGateConfig{Enforce: cfg.CapTableGate.Require, ActionTypes: cfg.CapTableGate.ActionTypes, MaxAge: cfg.CapTableGate.MaxAge})
+	if cfg.CapTableGate.MaxAgeUnlimited() {
+		logger.Warn("CAP_TABLE_CERTIFICATION_MAX_AGE=NONE: no maximum certification age is applied (accepted only in the developer tier)", zap.String("tier", string(cfg.Tier)))
+	}
 	logger.Info("cap table certification gate", zap.Bool("enforcing", cfg.CapTableGate.Require), zap.Strings("action_types", cfg.CapTableGate.ActionTypes), zap.Duration("max_age", cfg.CapTableGate.MaxAge), zap.Bool("max_age_decided", cfg.CapTableGate.MaxAgeDecided))
 
 	r := chi.NewRouter()

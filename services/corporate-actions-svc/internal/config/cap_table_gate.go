@@ -14,7 +14,7 @@ import (
 //	CAP_TABLE_GATED_ACTION_TYPES        comma list of action types the gate applies to. Default is the OQ-3 recommendation:
 //	                                    SHARE_ISSUANCE, SHARE_BUYBACK, DIVIDEND_DECLARATION. Unknown types fail startup.
 //	CAP_TABLE_CERTIFICATION_MAX_AGE     a positive Go duration, or the word NONE for an explicit decision that there is no age
-//	                                    limit (staleness by ledger fingerprint only). No default: with the flag true it must be set
+//	                                    limit (staleness by ledger fingerprint only); NONE is refused in the protected tier (Q14). No default: with the flag true it must be set
 //	                                    (design OQ-8: the flag must not start without an explicit answer).
 //	                                    Directive ZS-LEG-DEC-083 C8 (PROPOSED, unsigned): 24h between certification and reliance is
 //	                                    the directive's CONSERVATIVE TARGET for high-risk actions, configurable shorter by approved
@@ -89,6 +89,19 @@ func ParseCapTableGate(lookup func(string) string) (CapTableGate, error) {
 		return g, fmt.Errorf("REQUIRE_CERTIFIED_CAP_TABLE=true needs an explicit CAP_TABLE_CERTIFICATION_MAX_AGE decision (a duration, or NONE for no age limit): the gate does not start on an unanswered question (design OQ-8)")
 	}
 	return g, nil
+}
+
+// MaxAgeUnlimited reports whether the gate was explicitly told there is no maximum certification age (NONE). A blank
+// variable is not this: it is an unanswered question, and a zero or negative duration is already refused by the parser.
+func (g CapTableGate) MaxAgeUnlimited() bool { return g.MaxAgeDecided && g.MaxAge == 0 }
+
+// CheckTier refuses an unlimited certification age in a protected (staging or production) tier, naming the variable and the
+// tier. Q14 (28 Dec 2026): NONE is accepted only in the developer tier; the parser stays tier-blind so it can be tested alone.
+func (g CapTableGate) CheckTier(tier Tier) error {
+	if g.MaxAgeUnlimited() && tier != TierDeveloper {
+		return fmt.Errorf("CAP_TABLE_CERTIFICATION_MAX_AGE=NONE is refused in the %s tier: set a positive duration such as 24h; NONE (no maximum certification age) is accepted only in the %s tier", tier, TierDeveloper)
+	}
+	return nil
 }
 
 func loadCapTableGate() (CapTableGate, error) { return ParseCapTableGate(os.Getenv) }
