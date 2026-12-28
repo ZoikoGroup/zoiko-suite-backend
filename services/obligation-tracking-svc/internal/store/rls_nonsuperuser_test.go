@@ -472,3 +472,110 @@ func TestRLS_NonSuperuser_ContainmentOverdueScanIsGatedAndSelectOnly(t *testing.
 		})
 	}
 }
+
+// Q6 (migration 000018): the six void_* / voided_* columns added to obligation_dispute_withdrawal_reviews are covered by the
+// table's tenant policy like every other column. As the NOBYPASSRLS role, tenant B can neither read tenant A's voided review
+// nor void a pending one of tenant A's nor edit the void columns of a voided one; tenant A (control) can do each on its own.
+// Triggers and CHECK/FK constraints are lifted only for seeding and the probes, as in the test above: this proves RLS, and the
+// domain rules for voiding have their own tests (dispute_q6_pg_test.go).
+func TestRLS_NonSuperuser_VoidedWithdrawalReviewColumns(t *testing.T) {
+	env := rlsnsuSetup(t)
+	ctx := context.Background()
+	app := env.appConn(t)
+	const tbl = "obligation_dispute_withdrawal_reviews"
+	tenantA, tenantB := "tenant-rls-q6-a", "tenant-rls-q6-b"
+
+	if _, err := env.admin.Exec(ctx, `ALTER TABLE `+tbl+` DISABLE TRIGGER USER`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.admin.Exec(ctx, `DO $$ DECLARE r RECORD; BEGIN
+		FOR r IN SELECT conname FROM pg_constraint WHERE conrelid = '`+tbl+`'::regclass AND contype IN ('c','f') LOOP
+			EXECUTE format('ALTER TABLE `+tbl+` DROP CONSTRAINT %I', r.conname);
+		END LOOP; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	// The six columns exist (migration 000018 was applied by setup).
+	var cols int
+	if err := env.admin.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_name = $1
+		AND column_name IN ('voided_at','void_reason_code','void_outcome_code','voided_by','voided_subject','void_correlation_id')`, tbl).Scan(&cols); err != nil || cols != 6 {
+		t.Fatalf("void columns present = %d (err %v), want 6", cols, err)
+	}
+	// Per tenant: one VOIDED review (v) and one PENDING review (p).
+	ids := map[string][2]string{}
+	n := 1
+	for _, ten := range []string{tenantA, tenantB} {
+		var id [2]string
+		for i, status := range []string{"VOIDED", "PENDING"} {
+			q, args := env.insertSQL(t, tbl, ten, n)
+			n++
+			if _, err := env.admin.Exec(ctx, q, args...); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			if err := env.admin.QueryRow(ctx, `UPDATE `+tbl+` SET status = $2 WHERE tenant_id = $1 AND withdrawal_reason = $3 RETURNING review_id::text`, ten, status, fmt.Sprintf("v%d", n-1)).Scan(&id[i]); err != nil {
+				t.Fatalf("set status %s: %v", status, err)
+			}
+		}
+		ids[ten] = id
+	}
+	// stamp the void columns on each tenant's VOIDED row
+	if _, err := env.admin.Exec(ctx, `UPDATE `+tbl+` SET voided_at = now(), void_reason_code = 'DISPUTE_RESOLVED_BEFORE_REVIEW', void_outcome_code = 'REJECTED',
+		voided_by = 'resolver', voided_subject = 'subject-resolver', void_correlation_id = 'corr-void' WHERE status = 'VOIDED'`); err != nil {
+		t.Fatal(err)
+	}
+	voidedA, pendingA := ids[tenantA][0], ids[tenantA][1]
+	voidedB := ids[tenantB][0]
+
+	// read: B cannot see A's voided review or any of its void columns; B sees its own.
+	rlsnsuScoped(t, app, &tenantB, func(tx pgx.Tx) {
+		var c int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+tbl+` WHERE review_id::text = $1 OR review_id::text = $2`, voidedA, pendingA).Scan(&c); err != nil || c != 0 {
+			t.Fatalf("tenant B reads %d of tenant A's reviews (err %v)", c, err)
+		}
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+tbl+` WHERE void_reason_code IS NOT NULL OR voided_at IS NOT NULL OR voided_by IS NOT NULL OR void_correlation_id IS NOT NULL`).Scan(&c); err != nil || c != 1 {
+			t.Fatalf("tenant B sees %d voided rows, want only its own 1 (err %v)", c, err)
+		}
+		var reason string
+		if err := tx.QueryRow(ctx, `SELECT void_reason_code FROM `+tbl+` WHERE review_id::text = $1`, voidedB).Scan(&reason); err != nil || reason != "DISPUTE_RESOLVED_BEFORE_REVIEW" {
+			t.Fatalf("tenant B cannot read its own void reason: %q %v", reason, err)
+		}
+	})
+	// no context: no void column is readable.
+	rlsnsuScoped(t, app, nil, func(tx pgx.Tx) {
+		var c int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+tbl+` WHERE void_reason_code IS NOT NULL`).Scan(&c); err != nil || c != 0 {
+			t.Fatalf("no tenant context reads %d voided rows (err %v)", c, err)
+		}
+	})
+	// write: B cannot void A's pending review, nor edit or clear A's void columns, nor stamp them.
+	rlsnsuScoped(t, app, &tenantB, func(tx pgx.Tx) {
+		for name, q := range map[string]string{
+			"void A's pending review": `UPDATE ` + tbl + ` SET status='VOIDED', voided_at=now(), void_reason_code='DISPUTE_RESOLVED_BEFORE_REVIEW', void_outcome_code='REJECTED', voided_by='x', voided_subject='x', void_correlation_id='x' WHERE review_id::text = '` + pendingA + `'`,
+			"edit A's void columns":   `UPDATE ` + tbl + ` SET void_reason_code='TAMPERED', voided_by='x', void_outcome_code='x', void_correlation_id='x' WHERE review_id::text = '` + voidedA + `'`,
+			"clear A's void columns":  `UPDATE ` + tbl + ` SET voided_at=NULL, void_reason_code=NULL, voided_subject=NULL WHERE tenant_id = '` + tenantA + `'`,
+			"unvoid A's review":       `UPDATE ` + tbl + ` SET status='PENDING' WHERE review_id::text = '` + voidedA + `'`,
+		} {
+			tag, err := tx.Exec(ctx, q)
+			if err != nil || tag.RowsAffected() != 0 {
+				t.Fatalf("tenant B %s: %d rows affected (err %v), want 0", name, tag.RowsAffected(), err)
+			}
+		}
+		// re-tenanting its own voided row into A is refused by WITH CHECK
+		if _, err := tx.Exec(ctx, `UPDATE `+tbl+` SET tenant_id = $1 WHERE review_id::text = $2`, tenantA, voidedB); rlsnsuSQLState(err) != "42501" {
+			t.Fatalf("moving B's voided review to tenant A: want 42501, got %v", err)
+		}
+	})
+	// control: A can void its own pending review and edit its own void columns, so the probes above were meaningful.
+	rlsnsuScoped(t, app, &tenantA, func(tx pgx.Tx) {
+		if tag, err := tx.Exec(ctx, `UPDATE `+tbl+` SET status='VOIDED', voided_at=now(), void_reason_code='DISPUTE_RESOLVED_BEFORE_REVIEW', void_outcome_code='REJECTED', voided_by='a', voided_subject='a', void_correlation_id='a' WHERE review_id::text = $1`, pendingA); err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("control: A voids its own pending review: %d rows (err %v)", tag.RowsAffected(), err)
+		}
+		if tag, err := tx.Exec(ctx, `UPDATE `+tbl+` SET voided_by='a2' WHERE review_id::text = $1`, voidedA); err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("control: A edits its own void columns: %d rows (err %v)", tag.RowsAffected(), err)
+		}
+	})
+	// and the superuser still sees B's void columns untouched (every probe runs in a rolled-back transaction).
+	var by, reason string
+	if err := env.admin.QueryRow(ctx, `SELECT voided_by, void_reason_code FROM `+tbl+` WHERE review_id::text = $1`, voidedB).Scan(&by, &reason); err != nil || by != "resolver" || reason != "DISPUTE_RESOLVED_BEFORE_REVIEW" {
+		t.Fatalf("tenant B's void columns changed: %q %q (err %v)", by, reason, err)
+	}
+}
