@@ -139,3 +139,14 @@ func TestA10_PublicationValidation_ReportOnlyByDefault_EnforcedByFlag(t *testing
 		t.Fatalf("tenant-wide event missing correlation must be refused without blaming legalentityid: %v", err)
 	}
 }
+
+func TestF6_ReviewDueSoonEventTypesAreMapped(t *testing.T) {
+	for legacy, want := range map[string]string{
+		"containment.switch.review_due_soon": "com.zoikosuite.legal.dispute-containment-switch.review-due-soon",
+		"tenant_containment.review_due_soon": "com.zoikosuite.legal.obligation-tenant-containment.review-due-soon",
+	} {
+		if got, ok := events.CanonicalType(legacy); !ok || got != want {
+			t.Errorf("%s = %q %v, want %q", legacy, got, ok, want)
+		}
+	}
+}

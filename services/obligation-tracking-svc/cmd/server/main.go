@@ -110,6 +110,9 @@ func main() {
 			go runDueSweep(relayCtx, pgStore, cfg.DueSweepInterval, logger)
 			// F6: alert (never release) when an ENGAGED containment switch passes its review deadline.
 			go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool), cfg.DueSweepInterval, logger)
+			if cfg.ReviewDueSoonEnabled {
+				go runContainmentDueSoonSweep(relayCtx, containment.NewStore(pool), cfg.DueSweepInterval, cfg.ReviewDueSoonWindow, logger)
+			}
 		}
 	}
 
@@ -214,6 +217,33 @@ func runContainmentOverdueSweep(ctx context.Context, st *containment.Store, ever
 		}
 		if n > 0 {
 			logger.Warn("containment switches past their review deadline (still blocking)", zap.Int("count", n))
+		}
+	}
+	pass()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pass()
+		}
+	}
+}
+
+// runContainmentDueSoonSweep emits a review-due-soon event for every ENGAGED containment switch (per-entity and tenant-wide)
+// whose review deadline falls within window, once at start and then every interval. It only alerts: it never releases,
+// restores, extends or changes a switch. A failed pass is logged and retried on the next tick.
+func runContainmentDueSoonSweep(ctx context.Context, st *containment.Store, every, window time.Duration, logger *zap.Logger) {
+	pass := func() {
+		n, err := st.SweepDueSoonReviews(ctx, time.Now(), window, 500)
+		if err != nil {
+			logger.Error("containment review-due-soon sweep failed", zap.Error(err))
+			return
+		}
+		if n > 0 {
+			logger.Warn("containment switches due for review soon (still blocking)", zap.Int("count", n), zap.Duration("window", window))
 		}
 	}
 	pass()

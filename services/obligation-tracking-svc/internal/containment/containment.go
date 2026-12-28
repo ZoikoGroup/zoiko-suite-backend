@@ -69,6 +69,9 @@ type Switch struct {
 	ExpiresAt     time.Time    `json:"expires_at"`
 	// OverdueReview is true once an ENGAGED switch is past expires_at. It keeps blocking.
 	OverdueReview     bool       `json:"overdue_review"`
+	// ReviewDueSoon is set only on the review-due-soon alert event (F6): the review deadline is inside the alert window. It is
+	// never stored and never read back; the switch is unchanged by the alert.
+	ReviewDueSoon bool `json:"review_due_soon,omitempty"`
 	EvidenceRef       *string    `json:"evidence_ref,omitempty"`
 	ReviewRef         *string    `json:"review_ref,omitempty"`
 	ReviewedBy        *string    `json:"reviewed_by,omitempty"`

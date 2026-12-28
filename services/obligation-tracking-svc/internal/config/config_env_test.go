@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func load(t *testing.T, extra map[string]string) (*Config, error) {
@@ -73,6 +74,27 @@ func TestParseStrictPayloadIsStrict(t *testing.T) {
 	for _, v := range []string{"TRUE", "1", " true", "yes"} {
 		if _, err := ParseStrictPayload(get(v)); err == nil {
 			t.Errorf("%q must refuse startup", v)
+		}
+	}
+}
+
+func TestParseReviewDueSoon(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	on, w, err := ParseReviewDueSoon(env(nil))
+	if err != nil || on || w != DefaultReviewDueSoonWindow {
+		t.Fatalf("defaults: %v %v %v", on, w, err)
+	}
+	on, w, err = ParseReviewDueSoon(env(map[string]string{"CONTAINMENT_REVIEW_DUE_SOON_ENABLED": "true", "CONTAINMENT_REVIEW_DUE_SOON_WINDOW": "36h"}))
+	if err != nil || !on || w != 36*time.Hour {
+		t.Fatalf("configured: %v %v %v", on, w, err)
+	}
+	for _, m := range []map[string]string{
+		{"CONTAINMENT_REVIEW_DUE_SOON_ENABLED": "TRUE"}, {"CONTAINMENT_REVIEW_DUE_SOON_ENABLED": "1"},
+		{"CONTAINMENT_REVIEW_DUE_SOON_WINDOW": "soon"}, {"CONTAINMENT_REVIEW_DUE_SOON_WINDOW": "0"},
+		{"CONTAINMENT_REVIEW_DUE_SOON_WINDOW": "-1h"}, {"CONTAINMENT_REVIEW_DUE_SOON_WINDOW": "721h"},
+	} {
+		if _, _, err := ParseReviewDueSoon(env(m)); err == nil {
+			t.Errorf("%v must refuse startup", m)
 		}
 	}
 }

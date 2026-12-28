@@ -32,6 +32,11 @@ type Config struct {
 	// EventStrictPayload (EVENT_STRICT_PAYLOAD, directive A10): false (default) only reports a malformed legal event in the log;
 	// true refuses to deliver it and quarantines its outbox row (reason MALFORMED_EVENT, replayable through the governed redrive).
 	EventStrictPayload bool
+	// ReviewDueSoonEnabled (CONTAINMENT_REVIEW_DUE_SOON_ENABLED, F6): false (default) emits no review-due-soon alerts. ReviewDueSoonWindow
+	// (CONTAINMENT_REVIEW_DUE_SOON_WINDOW, a Go duration) is how long before the review deadline the alert is raised; its default,
+	// DefaultReviewDueSoonWindow, is a PROPOSAL, not an approved value.
+	ReviewDueSoonEnabled bool
+	ReviewDueSoonWindow  time.Duration
 	// Tier is the explicit, allow-listed kind of environment (see ResolveTier).
 	Tier Tier
 	// DueSweepInterval is how often ACTIVE obligations that reached their due date are announced as DUE (0 disables).
@@ -74,8 +79,14 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	dueSoon, dueSoonWindow, err := ParseReviewDueSoon(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
 		EventStrictPayload:   strict,
+		ReviewDueSoonEnabled: dueSoon,
+		ReviewDueSoonWindow:  dueSoonWindow,
 		SplitActionsEnforced: split,
 		Tier:                 tier,
 		EventResidencyRegion: region,
@@ -144,4 +155,34 @@ func ParseStrictPayload(getenv func(string) string) (bool, error) {
 	default:
 		return false, fmt.Errorf("EVENT_STRICT_PAYLOAD=%q: must be unset, \"false\" or \"true\"", v)
 	}
+}
+
+// DefaultReviewDueSoonWindow is the PROPOSED lead time of the review-due-soon alert (F6). It is not an approved value: the
+// legal owners have not set one. It only applies when the alert is enabled and no window is configured.
+const DefaultReviewDueSoonWindow = 72 * time.Hour
+
+// maxReviewDueSoonWindow is the longest containment expiry the service accepts (30 days); a longer window would alert
+// every switch from the moment it is engaged.
+const maxReviewDueSoonWindow = 30 * 24 * time.Hour
+
+// ParseReviewDueSoon reads CONTAINMENT_REVIEW_DUE_SOON_ENABLED ("", "false" or "true" only) and
+// CONTAINMENT_REVIEW_DUE_SOON_WINDOW (a positive Go duration up to 720h; unset means DefaultReviewDueSoonWindow). A bad value
+// refuses startup; it is never read as the default.
+func ParseReviewDueSoon(getenv func(string) string) (enabled bool, window time.Duration, err error) {
+	switch v := getenv("CONTAINMENT_REVIEW_DUE_SOON_ENABLED"); v {
+	case "", "false":
+	case "true":
+		enabled = true
+	default:
+		return false, 0, fmt.Errorf("CONTAINMENT_REVIEW_DUE_SOON_ENABLED=%q: must be unset, \"false\" or \"true\"", v)
+	}
+	window = DefaultReviewDueSoonWindow
+	if v := getenv("CONTAINMENT_REVIEW_DUE_SOON_WINDOW"); v != "" {
+		d, perr := time.ParseDuration(v)
+		if perr != nil || d <= 0 || d > maxReviewDueSoonWindow {
+			return false, 0, fmt.Errorf("CONTAINMENT_REVIEW_DUE_SOON_WINDOW=%q: must be a positive duration of at most 720h", v)
+		}
+		window = d
+	}
+	return enabled, window, nil
 }
