@@ -47,7 +47,15 @@ var (
 	ErrRedriveSameActor       = errors.New("maker-checker: the requester of a bulk redrive cannot approve or reject it")
 	ErrRedriveNotBulk         = errors.New("only a bulk redrive waits for a second actor")
 	ErrRedriveRateLimited     = errors.New("redrive rate limit reached for this actor: try again later")
+
+	// ErrRedriveConsumerInboxNotConfirmed (Q25): a bulk redrive re-publishes many original events, so every consumer must
+	// be idempotent on event id. No consumer-side inbox exists to inspect, so this is gated on an operator attestation.
+	ErrRedriveConsumerInboxNotConfirmed = errors.New("bulk redrive requires consumer inbox attestation (Q25): the service cannot verify that consumers deduplicate by event id, " +
+		"so an operator must attest it by setting REDRIVE_CONSUMER_INBOX_CONFIRMED=true; this is an unverified attestation, not a check")
 )
+
+// RedriveCodeConsumerInboxNotConfirmed is the machine-readable error code of ErrRedriveConsumerInboxNotConfirmed.
+const RedriveCodeConsumerInboxNotConfirmed = "consumer_inbox_not_confirmed"
 
 // Hard ceilings (directive ZS-LEG-DEC-083 G4): one direct redrive is at most 25 rows, one bulk redrive at most 500, and
 // a bulk approval window is at most 24 hours. Configuration may tighten these, never loosen them.
@@ -83,6 +91,11 @@ type RedrivePolicy struct {
 	// ErrRedriveRateLimited). Zero disables the limit; the HTTP handler always configures one.
 	RateLimit  int
 	RateWindow time.Duration
+	// ConsumerInboxAttested (Q25, REDRIVE_CONSUMER_INBOX_CONFIRMED): an UNVERIFIED operator attestation that consumers
+	// deduplicate by event id. Without it a bulk redrive is refused; a direct redrive (up to DirectLimit rows) and a dry
+	// run are unaffected. When set, a bulk request records consumer_inbox_attested=true in its scope (and so in the audit
+	// events); no schema change.
+	ConsumerInboxAttested bool
 }
 
 // RedrivePreview is the read-only result of a dry run: what a real request with the same scope would freeze and how it
@@ -107,6 +120,9 @@ type RedriveScope struct {
 	EventType        string   `json:"event_type,omitempty"`
 	EventIDs         []string `json:"event_ids,omitempty"`
 	OlderThanSeconds int64    `json:"older_than_seconds,omitempty"`
+	// ConsumerInboxAttested is set by the service (never read from a request) on a BULK redrive recorded while the
+	// operator attestation (Q25) was in force. It records an unverified attestation, not a verified inbox.
+	ConsumerInboxAttested bool `json:"consumer_inbox_attested,omitempty"`
 }
 
 // RedriveRequest is one request for a redrive.
@@ -428,6 +444,10 @@ func (s *PgStore) requestRedriveTx(ctx context.Context, tx pgx.Tx, tenant string
 	mode := RedriveModeDirect
 	if len(ids) > p.DirectLimit {
 		mode = RedriveModeBulk
+		if !p.ConsumerInboxAttested {
+			return nil, ErrRedriveConsumerInboxNotConfirmed
+		}
+		req.Scope.ConsumerInboxAttested = true
 	}
 	return s.insertRedrive(ctx, tx, tenant, req, p, mode, ids, ineligible)
 }

@@ -106,8 +106,15 @@ const rdEvent = "11111111-1111-1111-1111-111111111111"
 
 func rdDo(t *testing.T, g *rdGrants, f *rdFakeStore, method, path, principal, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	cfg := DefaultRedriveConfig()
+	cfg.ConsumerInboxConfirmed = true
+	return rdDoCfg(t, cfg, g, f, method, path, principal, body)
+}
+
+func rdDoCfg(t *testing.T, cfg RedriveConfig, g *rdGrants, f *rdFakeStore, method, path, principal, body string) *httptest.ResponseRecorder {
+	t.Helper()
 	r := chi.NewRouter()
-	RegisterOutboxRedriveRoutes(r, NewOutboxRedriveHandler(g, f, nil, DefaultRedriveConfig()))
+	RegisterOutboxRedriveRoutes(r, NewOutboxRedriveHandler(g, f, nil, cfg))
 	req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
 	if principal != "" {
 		req.Header.Set("X-Principal-Id", principal)
@@ -356,4 +363,64 @@ func TestRedriveConfigFromEnv_CeilingsAndRateLimit(t *testing.T) {
 	if c, err = RedriveConfigFromEnv(); err != nil || c.RateLimit != 3 || c.RateWindow != 30*time.Minute {
 		t.Fatalf("configured: %+v %v", c, err)
 	}
+}
+
+// Q25: bulk redrive is refused until the operator attests a consumer-side idempotency inbox.
+func TestRedriveConfigFromEnv_ConsumerInboxAttestation(t *testing.T) {
+	for _, k := range []string{"OUTBOX_REDRIVE_DIRECT_LIMIT", "OUTBOX_REDRIVE_APPROVAL_TTL", "OUTBOX_REDRIVE_MAX_ROWS", "OUTBOX_REDRIVE_RATE_LIMIT", "OUTBOX_REDRIVE_RATE_WINDOW"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", "")
+	if c, err := RedriveConfigFromEnv(); err != nil || c.ConsumerInboxConfirmed {
+		t.Fatalf("default must be false: %+v %v", c, err)
+	}
+	t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", "true")
+	if c, err := RedriveConfigFromEnv(); err != nil || !c.ConsumerInboxConfirmed {
+		t.Fatalf("true: %+v %v", c, err)
+	}
+	t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", "false")
+	if c, err := RedriveConfigFromEnv(); err != nil || c.ConsumerInboxConfirmed {
+		t.Fatalf("false: %+v %v", c, err)
+	}
+	for _, bad := range []string{"1", "yes", "TRUE", "True", "on", "maybe"} {
+		t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", bad)
+		if _, err := RedriveConfigFromEnv(); err == nil {
+			t.Fatalf("REDRIVE_CONSUMER_INBOX_CONFIRMED=%q was accepted", bad)
+		}
+	}
+}
+
+func TestRedriveRoutes_BulkApproveRefusedWithoutAttestation(t *testing.T) {
+	g := &rdGrants{grants: rdGrant("checker", "le-1", "OUTBOX_REDRIVE_APPROVE")}
+	f := &rdFakeStore{entity: "le-1", redrive: &store.Redrive{RedriveID: rdEvent, LegalEntityID: "le-1", Status: "PENDING_APPROVAL", Mode: "BULK"}}
+	w := rdDoCfg(t, DefaultRedriveConfig(), g, f, "POST", "/v1/admin/outbox/redrives/"+rdEvent+"/approve", "checker", `{}`)
+	rdCode(t, w, http.StatusConflict)
+	var body map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body["code"] != "consumer_inbox_not_confirmed" ||
+		!strings.Contains(body["error"], "unverified attestation") || !strings.Contains(body["error"], "(Q25)") {
+		t.Fatalf("body %s (%v)", w.Body.String(), err)
+	}
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "approve:") {
+			t.Fatal("the redrive was approved without the attestation")
+		}
+	}
+	// rejecting stays possible, and with the attestation the approval goes through
+	rdCode(t, rdDoCfg(t, DefaultRedriveConfig(), g, f, "POST", "/v1/admin/outbox/redrives/"+rdEvent+"/reject", "checker", `{"note":"no"}`), http.StatusOK)
+	cfg := DefaultRedriveConfig()
+	cfg.ConsumerInboxConfirmed = true
+	rdCode(t, rdDoCfg(t, cfg, g, f, "POST", "/v1/admin/outbox/redrives/"+rdEvent+"/approve", "checker", `{}`), http.StatusOK)
+}
+
+func TestRedriveRoutes_RequestRefusalMapsToCode(t *testing.T) {
+	g := &rdGrants{grants: rdGrant("op", "le-1", "OUTBOX_REDRIVE_REQUEST")}
+	f := &rdFakeStore{entity: "le-1", err: store.ErrRedriveConsumerInboxNotConfirmed}
+	w := rdDo(t, g, f, "POST", "/v1/admin/outbox/redrives", "op", `{"legal_entity_id":"le-1","reason":"r"}`)
+	rdCode(t, w, http.StatusConflict)
+	if !strings.Contains(w.Body.String(), `"code":"consumer_inbox_not_confirmed"`) {
+		t.Fatalf("body %s", w.Body.String())
+	}
+	// the dry run reaches the store regardless of the attestation (the fake store is not gated)
+	f.err = nil
+	rdCode(t, rdDoCfg(t, DefaultRedriveConfig(), g, f, "POST", "/v1/admin/outbox/redrives", "op", `{"legal_entity_id":"le-1","dry_run":true}`), http.StatusOK)
 }

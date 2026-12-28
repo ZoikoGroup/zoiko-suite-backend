@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -38,7 +39,7 @@ func (e *rdEnv) ctxOf(tenant string) context.Context {
 	return middleware.WithTenant(context.Background(), tenant)
 }
 
-var rdPolicy = store.RedrivePolicy{DirectLimit: 3, ApprovalTTL: time.Hour, MaxRows: 50}
+var rdPolicy = store.RedrivePolicy{DirectLimit: 3, ApprovalTTL: time.Hour, MaxRows: 50, ConsumerInboxAttested: true}
 
 // seed inserts one outbox row; state is "quarantined", "stranded" (the old cap's rows), "retrying" or "published".
 func (e *rdEnv) seed(t *testing.T, tenant, entity, eventType, state string) string {
@@ -785,5 +786,62 @@ func TestRedrive_SameRequestTwiceRequeuesOnce(t *testing.T) {
 	}
 	if n := e.count(t, `SELECT count(*) FROM outbox_events WHERE tenant_id = $1 AND event_type = 'outbox.redrive_executed'`, e.tenant); n != 1 {
 		t.Fatalf("executed events: %d", n)
+	}
+}
+
+// Q25: a bulk redrive needs the operator attestation; direct redrives and dry runs do not.
+func TestRedrive_BulkRefusedWithoutConsumerInboxAttestation(t *testing.T) {
+	e := newRDEnv(t)
+	ids := e.seedMany(t, 5) // direct limit is 3
+	noAttest := rdPolicy
+	noAttest.ConsumerInboxAttested = false
+	req := store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity}, Reason: "bulk", Actor: "maker"}
+
+	if _, err := e.st.RequestRedrive(e.ctx(), req, noAttest); !errors.Is(err, store.ErrRedriveConsumerInboxNotConfirmed) {
+		t.Fatalf("bulk without attestation: %v", err)
+	}
+	if !strings.Contains(store.ErrRedriveConsumerInboxNotConfirmed.Error(), "(Q25)") || !strings.Contains(store.ErrRedriveConsumerInboxNotConfirmed.Error(), "unverified attestation") {
+		t.Fatalf("error text: %v", store.ErrRedriveConsumerInboxNotConfirmed)
+	}
+	for _, id := range ids {
+		if !e.state(t, id).Quarantined {
+			t.Fatal("a refused bulk request moved a row")
+		}
+	}
+	var n int
+	if err := e.pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox_redrive_requests WHERE tenant_id = $1`, e.tenant).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("a refused bulk request was recorded: %d %v", n, err)
+	}
+
+	// dry run is allowed regardless, and reports BULK
+	pv, err := e.st.PreviewRedrive(e.ctx(), req, noAttest)
+	if err != nil || pv.Mode != "BULK" || pv.WouldRequeueCount != 5 {
+		t.Fatalf("dry run: %+v %v", pv, err)
+	}
+
+	// single-row direct redrive is unaffected
+	if _, err := e.st.RequeueOutboxEvent(e.ctx(), ids[0], "fixed", "", "op", "", noAttest); err != nil {
+		t.Fatalf("single-row redrive was affected: %v", err)
+	}
+	// a direct-sized scoped redrive is unaffected too
+	small := store.RedriveRequest{Scope: store.RedriveScope{LegalEntityID: e.entity, EventIDs: ids[1:3]}, Reason: "small", Actor: "op"}
+	if rd, err := e.st.RequestRedrive(e.ctx(), small, noAttest); err != nil || rd.Mode != "DIRECT" || rd.Scope.ConsumerInboxAttested {
+		t.Fatalf("direct scoped: %+v %v", rd, err)
+	}
+
+	// with the attestation the bulk request is recorded, the attestation travels in the scope and the audit events
+	e.seedMany(t, 3) // the direct redrives above consumed three of the five
+	rd, err := e.st.RequestRedrive(e.ctx(), req, rdPolicy)
+	if err != nil || rd.Mode != "BULK" || !rd.Scope.ConsumerInboxAttested {
+		t.Fatalf("bulk with attestation: %+v %v", rd, err)
+	}
+	var payload string
+	if err := e.pool.QueryRow(context.Background(), `SELECT payload::text FROM outbox_events WHERE tenant_id = $1 AND event_type = 'outbox.redrive_requested' AND aggregate_id = $2`,
+		e.tenant, rd.RedriveID).Scan(&payload); err != nil || !strings.Contains(payload, "consumer_inbox_attested") {
+		t.Fatalf("audit event lacks the attestation: %v %s", err, payload)
+	}
+	got, err := e.st.DecideRedrive(e.ctx(), rd.RedriveID, true, "checker", "ok", "")
+	if err != nil || got.Status != "EXECUTED" || !got.Scope.ConsumerInboxAttested {
+		t.Fatalf("approval: %+v %v", got, err)
 	}
 }
