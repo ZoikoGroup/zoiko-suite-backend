@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/events"
 	"zoiko.io/contract-lifecycle-svc/internal/middleware"
 )
 
@@ -30,6 +31,7 @@ type ipDueNotice struct{ tenantID, assetID, kind string }
 //
 // An asset renewed to a later date is announced again for the new date.
 func (s *PgStore) SweepIPDates(ctx context.Context, now time.Time, limit int) (int, error) {
+	ctx = events.WithSweepRun(ctx) // one system-originated correlation id for every event of this run
 	today := now.UTC().Format("2006-01-02")
 	var due []ipDueNotice
 	if err := func() error {
@@ -136,7 +138,7 @@ func (s *PgStore) ipNoticeOne(ctx context.Context, d ipDueNotice, today string) 
 	} else {
 		detail["basis"] = "DATE_ONLY"
 	}
-	if err := ipEmit(ctx, tx, a, event, Audit{ActorID: IPSweepActor}, detail); err != nil {
+	if err := ipEmit(ctx, tx, a, event, Audit{ActorID: IPSweepActor, CorrelationID: events.SweepCorrelationFrom(ctx)}, detail); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {

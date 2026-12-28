@@ -39,6 +39,7 @@ type overdueRef struct {
 // SweepOverdueReviews announces ENGAGED switches (per-entity and tenant-wide) whose review deadline is before now, at most
 // limit per kind, and returns how many were newly announced. It never changes a switch.
 func (s *Store) SweepOverdueReviews(ctx context.Context, now time.Time, limit int) (int, error) {
+	ctx = events.WithSweepRun(ctx) // one system-originated correlation id for every event of this run
 	if s == nil || s.pool == nil {
 		return 0, fmt.Errorf("containment store has no database")
 	}
@@ -107,7 +108,7 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", r.tenantID); err != nil {
 		return false, err
 	}
-	a := Audit{ActorID: ReviewSweepActor}
+	a := Audit{ActorID: ReviewSweepActor, CorrelationID: events.SweepCorrelationFrom(ctx)}
 	var inserted bool
 	if r.tenantWide {
 		sw, err := scanTenantSwitch(tx.QueryRow(ctx, `SELECT `+tenantColumns+` FROM legal_tenant_containment WHERE tenant_switch_id=$1 AND tenant_id=$2 FOR SHARE`, r.id, r.tenantID))
@@ -161,9 +162,9 @@ func emitOverdue(ctx context.Context, tx pgx.Tx, eventType, aggregateType, switc
 	id := uuid.NewString()
 	return outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: aggregateType, AggregateID: switchID, EventType: eventType,
-		TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, DedupeKey: "review-overdue:" + switchID,
+		TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, DedupeKey: "review-overdue:" + switchID,
 		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
-			EventType: eventType, TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, Payload: payload,
+			EventType: eventType, TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, Payload: payload,
 		})),
 	})
 }

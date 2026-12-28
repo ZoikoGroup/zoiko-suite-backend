@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/events"
 	"zoiko.io/contract-lifecycle-svc/internal/middleware"
 )
 
@@ -25,6 +26,7 @@ type dueContract struct{ tenantID, contractID string }
 // contract's tenant, re-checks the row under FOR UPDATE (so a renewal or
 // termination that landed in between wins), and enqueues contract.expired there.
 func (s *PgStore) ExpireDueContracts(ctx context.Context, now time.Time, limit int) (int, error) {
+	ctx = events.WithSweepRun(ctx) // one system-originated correlation id for every event of this run
 	today := now.UTC().Format("2006-01-02")
 	var due []dueContract
 	if err := func() error {
@@ -111,7 +113,7 @@ func (s *PgStore) expireOne(ctx context.Context, contractID, today string) (bool
 	); err != nil {
 		return false, err
 	}
-	a := Audit{ActorID: ExpirySystemActor}
+	a := Audit{ActorID: ExpirySystemActor, CorrelationID: events.SweepCorrelationFrom(ctx)}
 	if err := s.snapshotVersion(ctx, tx, c, "Contract expired: end date "+*c.EffectiveTo+" passed"); err != nil {
 		return false, err
 	}

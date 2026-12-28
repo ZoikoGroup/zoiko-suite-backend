@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/events"
 	"zoiko.io/contract-lifecycle-svc/internal/middleware"
 )
 
@@ -119,6 +120,7 @@ type dueNotice struct{ tenantID, contractID string }
 // transaction scoped to the contract's own tenant, which re-checks the row under FOR UPDATE so a renewal or
 // termination that landed after the scan wins.
 func (s *PgStore) SweepRenewalNotices(ctx context.Context, now time.Time, limit int) (int, error) {
+	ctx = events.WithSweepRun(ctx) // one system-originated correlation id for every event of this run
 	today := now.UTC().Format("2006-01-02")
 	var due []dueNotice
 	if err := func() error {
@@ -209,7 +211,7 @@ func (s *PgStore) renewalNoticeOne(ctx context.Context, contractID, today string
 		"auto_renew":          c.AutoRenew,
 		"notice_date":         today,
 	}
-	if err := s.emitFact(ctx, tx, eventRenewalNoticeDue, c, Audit{ActorID: RenewalNoticeActor}, payload); err != nil {
+	if err := s.emitFact(ctx, tx, eventRenewalNoticeDue, c, Audit{ActorID: RenewalNoticeActor, CorrelationID: events.SweepCorrelationFrom(ctx)}, payload); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {

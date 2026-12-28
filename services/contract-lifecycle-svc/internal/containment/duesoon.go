@@ -36,6 +36,7 @@ const (
 // SweepReviewDueSoon announces ENGAGED switches (per-entity and tenant-wide) whose review deadline is not yet past at now but
 // falls before now+window, at most limit per kind, and returns how many were newly announced. It never changes a switch.
 func (s *Store) SweepReviewDueSoon(ctx context.Context, now time.Time, window time.Duration, limit int) (int, error) {
+	ctx = events.WithSweepRun(ctx) // one system-originated correlation id for every event of this run
 	if s == nil || s.pool == nil {
 		return 0, fmt.Errorf("containment store has no database")
 	}
@@ -108,7 +109,7 @@ func (s *Store) announceDueSoon(ctx context.Context, r overdueRef, now time.Time
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", r.tenantID); err != nil {
 		return false, err
 	}
-	a := Audit{ActorID: ReviewSweepActor}
+	a := Audit{ActorID: ReviewSweepActor, CorrelationID: events.SweepCorrelationFrom(ctx)}
 	detail := func(expires time.Time) map[string]string {
 		return map[string]string{"expires_at": expires.UTC().Format(time.RFC3339), "window": window.String(), "blocking": "true"}
 	}
@@ -166,9 +167,9 @@ func emitDueSoon(ctx context.Context, tx pgx.Tx, eventType, aggregateType, switc
 	id := uuid.NewString()
 	return outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: aggregateType, AggregateID: switchID, EventType: eventType,
-		TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, DedupeKey: "review-due-soon:" + switchID,
+		TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, DedupeKey: "review-due-soon:" + switchID,
 		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
-			EventType: eventType, TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID,
+			EventType: eventType, TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
 			Payload: map[string]any{"switch": sw, "review_due_within": window.String(), "blocking": true},
 		})),
 	})

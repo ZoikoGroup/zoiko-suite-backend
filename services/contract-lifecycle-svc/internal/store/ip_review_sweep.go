@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
+	"zoiko.io/contract-lifecycle-svc/internal/events"
 	"zoiko.io/contract-lifecycle-svc/internal/middleware"
 )
 
@@ -144,6 +145,7 @@ ORDER BY ord, asset_id, review_key LIMIT $4`
 // Each flag is written once per review_key (the reason plus the thing it is about), so a second pass repeats nothing.
 // It reads register data only: it asks no office or register, decides nothing and changes no status.
 func (s *PgStore) SweepIPReviews(ctx context.Context, now time.Time, limit int) (int, error) {
+	ctx = events.WithSweepRun(ctx) // one system-originated correlation id for every event of this run
 	today := now.UTC().Format("2006-01-02")
 	var due []ipReviewFlag
 	if err := func() error {
@@ -211,7 +213,7 @@ func (s *PgStore) ipReviewOne(ctx context.Context, d ipReviewFlag, today string)
 	detail["subject_kind"], detail["subject_id"] = cur.subjectKind, cur.subjectID
 	detail["review_required"], detail["basis"] = true, domain.IPReviewBasis
 	detail["office_status_checked"] = false
-	if err := ipEmit(ctx, tx, a, cur.eventType, Audit{ActorID: IPReviewSweepActor}, detail); err != nil {
+	if err := ipEmit(ctx, tx, a, cur.eventType, Audit{ActorID: IPReviewSweepActor, CorrelationID: events.SweepCorrelationFrom(ctx)}, detail); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -268,6 +270,7 @@ func (s *PgStore) SweepIPReviewSchedules(ctx context.Context, now time.Time, lim
 
 // SweepIPReviewSchedulesFor is SweepIPReviewSchedules limited to one tenant ("" = every tenant, as the sweeper runs it).
 func (s *PgStore) SweepIPReviewSchedulesFor(ctx context.Context, now time.Time, limit int, tenantID string) (int, error) {
+	ctx = events.WithSweepRun(ctx) // one system-originated correlation id for every event of this run
 	today := now.UTC().Format("2006-01-02")
 	type target struct{ tenant, asset string }
 	var work []target
@@ -299,7 +302,7 @@ func (s *PgStore) SweepIPReviewSchedulesFor(ctx context.Context, now time.Time, 
 	done := 0
 	var firstErr error
 	for _, w := range work {
-		err := s.recomputeOneAsset(middleware.WithTenant(ctx, w.tenant), w.asset, today, Audit{ActorID: IPReviewSweepActor},
+		err := s.recomputeOneAsset(middleware.WithTenant(ctx, w.tenant), w.asset, today, Audit{ActorID: IPReviewSweepActor, CorrelationID: events.SweepCorrelationFrom(ctx)},
 			recomputeOpts{kind: domain.ChangeAutoRecompute, reason: "automatic review schedule maintenance"})
 		if err != nil {
 			if firstErr == nil {
