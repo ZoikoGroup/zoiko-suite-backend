@@ -47,6 +47,10 @@ type RedriveConfig struct {
 	MaxRows     int
 	RateLimit   int
 	RateWindow  time.Duration
+	// ConsumerInboxConfirmed (Q25): REDRIVE_CONSUMER_INBOX_CONFIRMED. An UNVERIFIED operator attestation that every
+	// consumer deduplicates redriven events by event id. This service has no way to check it. Default false: a BULK
+	// redrive is refused (409 consumer_inbox_not_confirmed). Dry run and single-event requeue are unaffected.
+	ConsumerInboxConfirmed bool
 }
 
 // DefaultRedriveConfig is the policy used when nothing is configured.
@@ -94,6 +98,16 @@ func RedriveConfigFromEnv() (RedriveConfig, error) {
 		}
 		c.RateWindow = d
 	}
+	if v := strings.TrimSpace(os.Getenv("REDRIVE_CONSUMER_INBOX_CONFIRMED")); v != "" {
+		switch v {
+		case "true":
+			c.ConsumerInboxConfirmed = true
+		case "false":
+			c.ConsumerInboxConfirmed = false
+		default:
+			return c, fmt.Errorf("REDRIVE_CONSUMER_INBOX_CONFIRMED must be exactly true or false, got %q", v)
+		}
+	}
 	if c.MaxRows < c.DirectLimit {
 		return c, fmt.Errorf("OUTBOX_REDRIVE_MAX_ROWS (%d) cannot be below OUTBOX_REDRIVE_DIRECT_LIMIT (%d)", c.MaxRows, c.DirectLimit)
 	}
@@ -131,7 +145,7 @@ func RegisterOutboxRedriveRoutes(r chi.Router, h *OutboxRedriveHandler) {
 
 func (h *OutboxRedriveHandler) policy() store.RedrivePolicy {
 	return store.RedrivePolicy{DirectLimit: h.cfg.DirectLimit, ApprovalTTL: h.cfg.ApprovalTTL, MaxRows: h.cfg.MaxRows,
-		RateLimit: h.cfg.RateLimit, RateWindow: h.cfg.RateWindow}
+		RateLimit: h.cfg.RateLimit, RateWindow: h.cfg.RateWindow, ConsumerInboxConfirmed: h.cfg.ConsumerInboxConfirmed}
 }
 
 func redrivePrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -360,7 +374,7 @@ func (h *OutboxRedriveHandler) decide(w http.ResponseWriter, r *http.Request, ap
 	if !h.allowed(w, r, principal, rd.LegalEntityID, actionOutboxRedriveApprove) {
 		return
 	}
-	out, err := h.store.DecideRedrive(r.Context(), id, approve, principal, b.Note, r.Header.Get("X-Correlation-ID"))
+	out, err := h.store.DecideRedrive(r.Context(), id, approve, principal, b.Note, r.Header.Get("X-Correlation-ID"), h.policy())
 	if err != nil {
 		h.fail(w, err)
 		return
@@ -370,6 +384,8 @@ func (h *OutboxRedriveHandler) decide(w http.ResponseWriter, r *http.Request, ap
 
 func (h *OutboxRedriveHandler) fail(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, store.ErrRedriveConsumerInboxNotConfirmed):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "consumer_inbox_not_confirmed"})
 	case errors.Is(err, store.ErrOutboxEventNotFound), errors.Is(err, store.ErrRedriveNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, store.ErrOutboxEventNotParked), errors.Is(err, store.ErrRedriveNothingEligible),
