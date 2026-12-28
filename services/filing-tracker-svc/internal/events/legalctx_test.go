@@ -108,3 +108,15 @@ func TestA10_StrictModeQuarantinesMalformedAndReportModeDelivers(t *testing.T) {
 		t.Fatal("test event was supposed to be malformed")
 	}
 }
+
+// F6: the review-due-soon event types map to canonical types of this service.
+func TestF6_DueSoonEventTypesAreMapped(t *testing.T) {
+	for legacy, want := range map[string]string{
+		"containment.switch.review_due_soon": "com.zoikosuite.legal.filing-containment.review-due-soon",
+		"tenant_containment.review_due_soon": "com.zoikosuite.legal.filing-tenant-containment.review-due-soon",
+	} {
+		if got, ok := CanonicalType(legacy); !ok || got != want {
+			t.Errorf("%s -> %q %v", legacy, got, ok)
+		}
+	}
+}

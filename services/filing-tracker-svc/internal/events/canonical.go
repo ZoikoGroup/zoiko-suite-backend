@@ -60,6 +60,8 @@ var canonicalType = map[string]string{
 	"containment.switch.restored":  "com.zoikosuite.legal.filing-containment.restored",
 	// ZS-LEG-DEC-083 F6: an ENGAGED switch past its review deadline (alert only; the switch keeps blocking).
 	"containment.switch.review_overdue": "com.zoikosuite.legal.filing-containment.review-overdue",
+	// ZS-LEG-DEC-083 F6: an ENGAGED switch whose review deadline falls inside the configured window (alert only).
+	"containment.switch.review_due_soon": "com.zoikosuite.legal.filing-containment.review-due-soon",
 
 	// L21 tenant-wide emergency containment (separately governed from the per-entity switches above).
 	"tenant_containment.requested":        "com.zoikosuite.legal.filing-tenant-containment.requested",
@@ -69,6 +71,7 @@ var canonicalType = map[string]string{
 	"tenant_containment.restore_approved": "com.zoikosuite.legal.filing-tenant-containment.restore-approved",
 	"tenant_containment.restored":         "com.zoikosuite.legal.filing-tenant-containment.restored",
 	"tenant_containment.review_overdue":   "com.zoikosuite.legal.filing-tenant-containment.review-overdue",
+	"tenant_containment.review_due_soon":  "com.zoikosuite.legal.filing-tenant-containment.review-due-soon",
 
 	// Round 2 Q16 governed redrive of quarantined outbox events.
 	"outbox.redrive_requested": "com.zoikosuite.legal.filing-outbox-redrive.requested",

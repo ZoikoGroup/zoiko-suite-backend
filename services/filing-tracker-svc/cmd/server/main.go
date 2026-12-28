@@ -108,6 +108,11 @@ func main() {
 		go sweep.New(pgStore, logger).Run(relayCtx)
 		// F6: alert (never release) when an ENGAGED containment switch passes its review deadline.
 		go sweep.RunContainmentOverdue(relayCtx, containment.NewStore(pool), sweep.Interval, logger)
+		// F6: alert (never release) when an ENGAGED switch is within the window of its review deadline. Off unless enabled.
+		if cfg.ContainmentReviewDueSoonEnabled {
+			logger.Info("containment review-due-soon alert enabled", zap.Duration("window", cfg.ContainmentReviewDueSoonWindow))
+			go sweep.RunContainmentDueSoon(relayCtx, containment.NewStore(pool), cfg.ContainmentReviewDueSoonWindow, sweep.Interval, logger)
+		}
 	}
 
 	r := chi.NewRouter()

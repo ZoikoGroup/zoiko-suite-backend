@@ -105,3 +105,40 @@ func RunContainmentOverdue(ctx context.Context, st ReviewOverdueStore, every tim
 		}
 	}
 }
+
+// ReviewDueSoonStore is what the containment review-due-soon sweep needs (F6).
+type ReviewDueSoonStore interface {
+	SweepDueSoonReviews(ctx context.Context, now time.Time, window time.Duration, limit int) (int, error)
+}
+
+// RunContainmentDueSoon announces every ENGAGED containment switch (per-entity and tenant-wide) whose review deadline falls
+// within window, once at start and then every interval, until ctx is cancelled. It only alerts: it never releases, restores or
+// changes a switch. A failed pass is logged and retried on the next tick.
+func RunContainmentDueSoon(ctx context.Context, st ReviewDueSoonStore, window, every time.Duration, log *zap.Logger) {
+	if log == nil {
+		log = zap.NewNop()
+	}
+	pass := func() {
+		n, err := st.SweepDueSoonReviews(ctx, time.Now(), window, batch)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Error("containment review-due-soon sweep failed", zap.Error(err))
+			}
+			return
+		}
+		if n > 0 {
+			log.Warn("containment switches approaching their review deadline (still blocking)", zap.Int("count", n), zap.Duration("window", window))
+		}
+	}
+	pass()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pass()
+		}
+	}
+}

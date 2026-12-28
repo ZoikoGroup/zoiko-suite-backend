@@ -14,3 +14,17 @@ func TestParseStrictFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestParseDueSoonWindow(t *testing.T) {
+	if d, err := ParseDueSoonWindow(""); err != nil || d != DefaultDueSoonWindow {
+		t.Fatalf("default: %v %v", d, err)
+	}
+	if d, err := ParseDueSoonWindow("48h"); err != nil || d.Hours() != 48 {
+		t.Fatalf("48h: %v %v", d, err)
+	}
+	for _, in := range []string{"soon", "30m", "0", "-1h", "721h"} {
+		if _, err := ParseDueSoonWindow(in); err == nil {
+			t.Errorf("%q must refuse startup", in)
+		}
+	}
+}
