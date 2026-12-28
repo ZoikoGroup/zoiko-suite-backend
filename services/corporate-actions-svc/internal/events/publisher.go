@@ -40,8 +40,13 @@ type Event struct {
 	LegalEntityID string      `json:"legal_entity_id,omitempty"`
 	ActorID       string      `json:"actor_id,omitempty"`
 	CorrelationID string      `json:"correlation_id,omitempty"`
+	// CausationID: additive member, written only for an event that takes part in A10 (see PublishParams.LegalContext).
+	CausationID string `json:"causation_id,omitempty"`
 	OccurredAt    time.Time   `json:"occurred_at"`
 	Payload       interface{} `json:"payload"`
+
+	// legal is the A10 context for the canonical envelope; nil = the event does not take part. Not part of the legacy wire shape.
+	legal *legalFacts
 }
 
 // PublishParams carries the envelope-level fields a call site supplies,
@@ -53,6 +58,13 @@ type PublishParams struct {
 	LegalEntityID string
 	ActorID       string
 	CorrelationID string
+	// LegalContext opts the event into the A10 attributes (aggregaterowversion, causation, typed states). False renders the
+	// envelope exactly as before.
+	LegalContext bool
+	// CausationID is what caused the event; empty means the correlation id of the triggering command. Used only with LegalContext.
+	CausationID string
+	// AggregateRowVersion is the row_version of the aggregate the event describes, after the write; nil when unknown.
+	AggregateRowVersion *int64
 	Payload       interface{}
 }
 
@@ -60,7 +72,7 @@ type PublishParams struct {
 // event; the outbox row id is used, so the id is stable across delivery
 // retries (a fresh id per attempt would defeat consumer de-duplication).
 func NewEvent(eventID string, p PublishParams) Event {
-	return Event{
+	ev := Event{
 		EventID:       eventID,
 		EventType:     p.EventType,
 		EventVersion:  "1.0",
@@ -74,6 +86,11 @@ func NewEvent(eventID string, p PublishParams) Event {
 		OccurredAt:    time.Now().UTC(),
 		Payload:       p.Payload,
 	}
+	if p.LegalContext {
+		ev.CausationID = firstNonEmpty(p.CausationID, p.CorrelationID)
+		ev.legal = &legalFacts{rowVersion: p.AggregateRowVersion}
+	}
+	return ev
 }
 
 // MessageWriter is the one method KafkaPublisher needs from *kafka.Writer.
@@ -114,6 +131,9 @@ func NewKafkaPublisherWithWriter(writer MessageWriter, topic string, logger *zap
 func (p *KafkaPublisher) PublishOutbox(ctx context.Context, outboxEventID, aggregateID string, payload []byte) error {
 	// The outbox holds JSONB, which re-orders keys: re-hash what is delivered.
 	payload = eventingenvelope.Reseal(payload)
+	if err := checkPublication(p.logger, outboxEventID, payload); err != nil {
+		return err
+	}
 	err := p.writer.WriteMessages(ctx, kafka.Message{
 		Key:     []byte(aggregateID),
 		Value:   payload,

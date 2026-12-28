@@ -52,6 +52,9 @@ type Config struct {
 	// SplitActionsEnforced is LEGAL_SPLIT_ACTIONS_ENFORCED (directive E5): false/unset = legacy actions; true = the distinct
 	// actions instead (never both). Any other value refuses startup.
 	SplitActionsEnforced bool
+	// EventStrictPayload (EVENT_STRICT_PAYLOAD, directive A10): false (default) only reports a malformed legal event in the
+	// log; true refuses to deliver it and quarantines its outbox row as MALFORMED_EVENT.
+	EventStrictPayload bool
 
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
@@ -112,7 +115,12 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	strict, err := ParseStrictBool("EVENT_STRICT_PAYLOAD", os.Getenv("EVENT_STRICT_PAYLOAD"))
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
+		EventStrictPayload:          strict,
 		SplitActionsEnforced:        splitActions,
 		EventResidencyRegion:        region,
 		Tier:                        tier,

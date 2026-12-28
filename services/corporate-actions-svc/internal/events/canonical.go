@@ -133,6 +133,18 @@ func BuildEnvelope(legacy any) (json.RawMessage, error) {
 		paths = []string{"action_id"}
 	}
 
+	var legal *eventingenvelope.LegalContext
+	var facts *legalFacts
+	switch ev := legacy.(type) {
+	case Event:
+		facts = ev.legal
+	case *Event:
+		facts = ev.legal
+	}
+	if facts != nil {
+		legal = legalContext(raw, name, *facts)
+	}
+
 	out, err := eventingenvelope.Beside(raw, eventingenvelope.Spec{
 		Type:            canonical,
 		Service:         "corporate-actions-svc",
@@ -141,6 +153,7 @@ func BuildEnvelope(legacy any) (json.RawMessage, error) {
 		Classification:  eventingenvelope.Confidential,
 		AggregateType:   aggregate,
 		AggregateID:     eventingenvelope.LookupString(raw, paths...),
+		Legal:           legal,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("events: build envelope for %s: %w", name, err)

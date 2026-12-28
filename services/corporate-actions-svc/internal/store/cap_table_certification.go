@@ -205,6 +205,7 @@ func emitCert(ctx context.Context, tx pgx.Tx, eventType string, c *domain.CapTab
 	return insertDraft(ctx, tx, EventDraft{
 		EventType: eventType, AggregateType: "cap_table_certification", AggregateID: c.CertificationID, LegalEntityID: c.LegalEntityID,
 		ActorID: actor, CorrelationID: correlationFrom(ctx), Payload: CertificationEventPayload(c, from, mod),
+		AggregateRowVersion: rowVersionOf(c, c.CertificationID),
 	})
 }
 

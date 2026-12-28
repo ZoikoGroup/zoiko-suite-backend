@@ -6,6 +6,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"zoiko.io/corporate-actions-svc/internal/domain"
 	"zoiko.io/corporate-actions-svc/internal/events"
 	"zoiko.io/corporate-actions-svc/internal/middleware"
 	"zoiko.io/corporate-actions-svc/internal/outbox"
@@ -26,6 +27,11 @@ type EventDraft struct {
 	Payload       interface{}
 	// DedupeKey, when set, makes the write idempotent per (tenant, event type, key).
 	DedupeKey string
+	// AggregateRowVersion is the aggregate's row_version after the write (A10). flushEvents fills it from the store result when
+	// the result is the aggregate this event is about; nil when unknown.
+	AggregateRowVersion *int64
+	// CausationID is what caused the event; empty means the command correlation id.
+	CausationID string
 }
 
 type eventKey struct{}
@@ -68,6 +74,9 @@ func addSource(ctx context.Context, src eventSource) context.Context {
 // store method calls it immediately before tx.Commit, with the object it returns.
 func (s *PgStore) flushEvents(ctx context.Context, tx pgx.Tx, result interface{}) error {
 	for _, d := range Drafts(ctx, result) {
+		if d.AggregateRowVersion == nil {
+			d.AggregateRowVersion = rowVersionOf(result, d.AggregateID)
+		}
 		if err := insertDraft(ctx, tx, d); err != nil {
 			return err
 		}
@@ -96,6 +105,8 @@ func insertDraft(ctx context.Context, tx pgx.Tx, d EventDraft) error {
 	ev := events.NewEvent("evt-"+id, events.PublishParams{
 		EventType: d.EventType, ActionID: d.AggregateID, TenantID: tenantID,
 		LegalEntityID: d.LegalEntityID, ActorID: d.ActorID, CorrelationID: d.CorrelationID, Payload: d.Payload,
+		// A10: only an event of a legal entity takes part; none is invented for one that has no entity.
+		LegalContext: d.LegalEntityID != "", CausationID: d.CausationID, AggregateRowVersion: d.AggregateRowVersion,
 	})
 	_, err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: aggType, AggregateID: d.AggregateID, EventType: d.EventType,
@@ -103,4 +114,31 @@ func insertDraft(ctx context.Context, tx pgx.Tx, d EventDraft) error {
 		DedupeKey: d.DedupeKey, Payload: events.Canonical(ev),
 	})
 	return err
+}
+
+// rowVersionOf is the row_version of the aggregate a store call returned, only when that aggregate is the one the event
+// is about (same id) and the version is a real one (>= 1). It is never guessed: nil for any other result.
+func rowVersionOf(result interface{}, aggregateID string) *int64 {
+	var id string
+	var v int64
+	switch x := result.(type) {
+	case *domain.CorporateAction:
+		id, v = x.ActionID, x.RowVersion
+	case *domain.ShareTransaction:
+		id, v = x.TxnID, x.RowVersion
+	case *domain.CorporateRecord:
+		id, v = x.RecordID, x.RowVersion
+	case *domain.OfficerAppointment:
+		id, v = x.AppointmentID, x.RowVersion
+	case *domain.BeneficialOwner:
+		id, v = x.UboID, x.RowVersion
+	case *domain.CapTableCertification:
+		id, v = x.CertificationID, x.RowVersion
+	default:
+		return nil
+	}
+	if id == "" || id != aggregateID || v < 1 {
+		return nil
+	}
+	return &v
 }
