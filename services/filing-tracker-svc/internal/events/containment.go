@@ -16,8 +16,18 @@ type ContainmentEvent struct {
 	LegalEntityID  string      `json:"legal_entity_id,omitempty"`
 	ActorID        string      `json:"actor_id,omitempty"`
 	CorrelationID  string      `json:"correlation_id,omitempty"`
+	CausationID    string      `json:"causation_id,omitempty"`
 	OccurredAt     time.Time   `json:"occurred_at"`
 	Payload        interface{} `json:"payload"`
+
+	legal LegalFacts
+}
+
+// WithLegal returns the event carrying the A10 legal context (see Event.WithLegal). Only per-entity switch events are given
+// one: a tenant-wide switch has no legal entity, which is never invented, so its events are left as they are.
+func (e ContainmentEvent) WithLegal(f LegalFacts) ContainmentEvent {
+	e.legal, e.CausationID = f, e.CorrelationID
+	return e
 }
 
 // NewContainmentEvent builds the envelope for one containment event; eventID is "evt-"+the outbox row id, so it is stable

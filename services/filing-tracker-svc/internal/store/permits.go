@@ -130,11 +130,18 @@ func permitEmit(ctx context.Context, tx pgx.Tx, p *domain.Permit, eventType stri
 		return err
 	}
 	id := uuid.NewString()
+	// A10: the version is read back inside the transaction, after the write, so it is the one this event describes.
+	var rv *int64
+	var v int64
+	if err := tx.QueryRow(ctx, `SELECT row_version FROM permits WHERE permit_id = $1 AND tenant_id = $2`, p.PermitID, p.TenantID).Scan(&v); err == nil {
+		rv = &v
+	}
+	evidence, _ := detail["evidence_ref"].(string)
 	if err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: "permit", AggregateID: p.PermitID, EventType: eventType,
 		TenantID: p.TenantID, LegalEntityID: p.LegalEntityID, ActorID: meta.ActorID, CorrelationID: meta.CorrelationID,
 		Payload: events.Canonical(events.NewPermitEvent(id, eventType, p.PermitID, p.TenantID, p.LegalEntityID, p.JurisdictionID, meta.ActorID, meta.CorrelationID,
-			map[string]interface{}{"permit": p, "detail": detail})),
+			map[string]interface{}{"permit": p, "detail": detail}).WithLegal(events.NewLegalFacts(rv, evidence))),
 	}); err != nil {
 		return fmt.Errorf("emit %s: %w", eventType, err)
 	}

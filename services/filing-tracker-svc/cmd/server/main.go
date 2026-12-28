@@ -45,6 +45,8 @@ func main() {
 		logger.Fatal("failed to load config", zap.Error(err))
 	}
 	events.SetResidencyRegion(cfg.EventResidencyRegion)
+	events.SetStrictPayload(cfg.EventStrictPayload)
+	logger.Info("legal event payload validation", zap.Bool("event_strict_payload", cfg.EventStrictPayload))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

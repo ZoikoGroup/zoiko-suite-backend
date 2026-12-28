@@ -27,6 +27,9 @@ type Config struct {
 	Tier Tier
 	// Relay tunes the outbox relay (OUTBOX_RELAY_*).
 	Relay RelaySettings
+	// EventStrictPayload (EVENT_STRICT_PAYLOAD, directive A10): false (default) only reports a malformed legal event in the
+	// log; true refuses to deliver it and quarantines its outbox row (reason MALFORMED_EVENT).
+	EventStrictPayload bool
 }
 
 func Load() (*Config, error) {
@@ -35,6 +38,10 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	relay, err := RelaySettingsFromEnv(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	strict, err := parseStrictFlag("EVENT_STRICT_PAYLOAD", os.Getenv("EVENT_STRICT_PAYLOAD"))
 	if err != nil {
 		return nil, err
 	}
@@ -64,6 +71,7 @@ func Load() (*Config, error) {
 		FilingTypes:              splitList(os.Getenv("FILING_TYPES")),
 		Tier:                     tier,
 		Relay:                    relay,
+		EventStrictPayload:       strict,
 	}, nil
 }
 
@@ -86,4 +94,17 @@ func getEnvOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// parseStrictFlag reads a strict true/false flag: empty is false; anything but true or false refuses startup.
+func parseStrictFlag(name, v string) (bool, error) {
+	switch strings.TrimSpace(v) {
+	case "":
+		return false, nil
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return false, fmt.Errorf("%s must be true or false, got %q", name, v)
 }

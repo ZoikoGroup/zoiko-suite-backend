@@ -32,8 +32,19 @@ type Event struct {
 	Jurisdiction  string      `json:"jurisdiction,omitempty"`
 	ActorID       string      `json:"actor_id,omitempty"`
 	CorrelationID string      `json:"correlation_id,omitempty"`
+	CausationID   string      `json:"causation_id,omitempty"`
 	OccurredAt    time.Time   `json:"occurred_at"`
 	Payload       interface{} `json:"payload"`
+
+	legal LegalFacts // A10 context for the canonical envelope; not part of the legacy wire shape
+}
+
+// WithLegal returns the event carrying the A10 legal context. The cause is the command correlation (every event of this
+// service that gets a context is command- or sweep-triggered), so causation_id is set only here and an event built without
+// this call renders exactly as before.
+func (e Event) WithLegal(f LegalFacts) Event {
+	e.legal, e.CausationID = f, e.CorrelationID
+	return e
 }
 
 // PublishParams carries the envelope-level fields a call site supplies,
@@ -137,8 +148,11 @@ func (p *KafkaPublisher) Publish(ctx context.Context, params PublishParams) erro
 // PublishOutbox writes one already-serialised envelope from the outbox,
 // keyed by filing ID as before, and returns the real delivery error so the
 // relay retries instead of marking the row published.
-func (p *KafkaPublisher) PublishOutbox(ctx context.Context, _ string, aggregateID string, payload []byte) error {
+func (p *KafkaPublisher) PublishOutbox(ctx context.Context, outboxEventID string, aggregateID string, payload []byte) error {
 	// The outbox holds JSONB, which re-orders keys: re-hash what is delivered.
 	payload = eventingenvelope.Reseal(payload)
+	if err := checkPublication(p.logger, outboxEventID, payload); err != nil {
+		return err
+	}
 	return p.writer.WriteMessages(ctx, kafka.Message{Key: []byte(aggregateID), Value: payload})
 }

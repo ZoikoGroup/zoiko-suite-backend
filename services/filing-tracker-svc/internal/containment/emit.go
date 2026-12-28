@@ -24,7 +24,7 @@ const (
 func emit(ctx context.Context, tx pgx.Tx, eventType string, sw *Switch, a Audit) error {
 	id := uuid.NewString()
 	body, err := json.Marshal(events.Canonical(events.NewContainmentEvent("evt-"+id, eventType, sw.SwitchID, "", sw.TenantID, sw.LegalEntityID,
-		a.ActorID, a.CorrelationID, sw)))
+		a.ActorID, a.CorrelationID, sw).WithLegal(events.NewLegalFacts(&sw.RowVersion, sw.evidence()))))
 	if err != nil {
 		return fmt.Errorf("build %s event: %w", eventType, err)
 	}
@@ -55,4 +55,12 @@ func emitTenant(ctx context.Context, tx pgx.Tx, eventType string, sw *TenantSwit
 		return fmt.Errorf("emit %s: %w", eventType, err)
 	}
 	return nil
+}
+
+// evidence is the evidence reference the switch itself carries ("" when it has none); it is never derived.
+func (sw *Switch) evidence() string {
+	if sw.EvidenceRef == nil {
+		return ""
+	}
+	return *sw.EvidenceRef
 }

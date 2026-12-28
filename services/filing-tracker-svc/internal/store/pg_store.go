@@ -115,11 +115,26 @@ func (s *PgStore) setRLS(ctx context.Context, tx pgx.Tx) error {
 // caller's transaction.
 func enqueue(ctx context.Context, tx pgx.Tx, eventType string, f *domain.FilingRequirement, meta EventMeta) error {
 	id := uuid.NewString()
+	// A10: the version is read back inside the transaction, after the write, so it is the one this event describes.
+	var rv *int64
+	var v int64
+	if err := tx.QueryRow(ctx, `SELECT row_version FROM filing_requirements WHERE filing_id=$1`, f.FilingID).Scan(&v); err == nil {
+		rv = &v
+	}
+	var evidence string
+	switch {
+	case f.RejectionEvidenceRef != nil && *f.RejectionEvidenceRef != "" && eventType == "filing.rejected":
+		evidence = *f.RejectionEvidenceRef
+	case f.ConfirmationEvidenceRef != nil && *f.ConfirmationEvidenceRef != "" && eventType == "filing.confirmed":
+		evidence = *f.ConfirmationEvidenceRef
+	case f.SubmissionEvidenceRef != nil && *f.SubmissionEvidenceRef != "" && eventType == "filing.submitted":
+		evidence = *f.SubmissionEvidenceRef
+	}
 	envelope := events.BuildEvent(events.PublishParams{
 		EventType: eventType, FilingID: f.FilingID, TenantID: f.TenantID,
 		LegalEntityID: f.LegalEntityID, Jurisdiction: f.JurisdictionID, ActorID: meta.ActorID,
 		CorrelationID: meta.CorrelationID, Payload: f,
-	}, id, time.Now())
+	}, id, time.Now()).WithLegal(events.NewLegalFacts(rv, evidence))
 	return outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: "filing_requirement", AggregateID: f.FilingID,
 		EventType: eventType, TenantID: f.TenantID, LegalEntityID: f.LegalEntityID,
