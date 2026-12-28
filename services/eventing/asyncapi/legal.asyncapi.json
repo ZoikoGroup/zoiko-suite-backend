@@ -1184,6 +1184,9 @@
         "withdrawal-review-requested": {
           "$ref": "#/components/messages/obligation-dispute.withdrawal-review-requested"
         },
+        "withdrawal-review-voided": {
+          "$ref": "#/components/messages/obligation-dispute.withdrawal-review-voided"
+        },
         "withdrawn": {
           "$ref": "#/components/messages/obligation-dispute.withdrawn"
         }
@@ -5317,6 +5320,18 @@
         "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.withdrawal-review-requested",
         "x-zoiko-origin": "extension"
       },
+      "obligation-dispute.withdrawal-review-voided": {
+        "contentType": "application/json",
+        "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal (extension). Origin: extension (emitted by a service, not listed in section 19).",
+        "name": "com.zoikosuite.legal.obligation-dispute.withdrawal-review-voided",
+        "payload": {
+          "$ref": "#/components/schemas/CloudEventEnvelope"
+        },
+        "summary": "Obligation Dispute: withdrawal-review-voided.",
+        "title": "obligation-dispute withdrawal-review-voided",
+        "x-zoiko-event-type": "com.zoikosuite.legal.obligation-dispute.withdrawal-review-voided",
+        "x-zoiko-origin": "extension"
+      },
       "obligation-dispute.withdrawn": {
         "contentType": "application/json",
         "description": "Producer: Obligation Tracking Service. Primary consumers / intent: Not yet declared (extension observed in the producer; register consumers per section 23). Family: Legal & Corporate Governance (extension). Origin: extension (emitted by a service, not listed in section 19).",
@@ -8041,6 +8056,9 @@
         },
         {
           "$ref": "#/channels/obligation-dispute/messages/withdrawal-review-requested"
+        },
+        {
+          "$ref": "#/channels/obligation-dispute/messages/withdrawal-review-voided"
         },
         {
           "$ref": "#/channels/obligation-dispute/messages/withdrawn"
