@@ -665,3 +665,81 @@ closed in this pass. Roughly 70% of BNK-07.
   the CHECK, the trigger and `000011` down; all caught (the last, dropping
   `row_security = off` from the down, only after a test ran it as a migrator
   that cannot bypass row security).
+
+- **B16. Every refusal is an RFC 9457 problem document; CALLBACK_REPLAYED and
+  FINAL_STATE_CONFLICT are returned (tracker TR-18b2d; Banking spec
+  ZS-SVC-E-001 §4; ZS-API-001 §12).** §4: "Stable problem types include ...
+  CALLBACK_REPLAYED, FINAL_STATE_CONFLICT ..."; BNK-07: "Authenticate,
+  replay-protect, deduplicate and correlate", "duplicate callback is
+  idempotent; conflicting provider/statement evidence raises exception rather
+  than silent overwrite". Every refusal was `{"error": <message>}` as
+  `application/json`, with no machine code.
+  1. *The document.* Every refusal (the handlers, the provider-callback
+     endpoints, unknown routes and wrong methods) is
+     `application/problem+json` with §12's members (`type`, `title`,
+     `status`, `detail`, `instance`, `code`, `request_id`, `correlation_id`,
+     `retryable`), written by `internal/problem` on the shared
+     `identity-envelope/apicontract`, as treasury (B52), bank-reconciliation
+     (B68), banking-connector (B18) and the payment adapter (B19) do.
+     `apicontract.RequestID` runs before chi's, so the response's
+     `X-Request-Id` and `request_id` are one id; `CaptureRequest` is at the
+     top of the router (not inside the tenant group), because the provider
+     webhooks sit outside it. `code` is a stable lower_snake code and the
+     legacy `error` member carries it; the sentence is `detail`. About 60
+     call sites name their code (`payment_not_found`, `store_unavailable`,
+     `segregation_of_duties`, `idempotency_key_required`/`_conflict`,
+     `invalid_finality_request`, `signature_invalid`, `invalid_resolution`,
+     `no_open_conflict`, ...); the rest are validation sentences under
+     `invalid_request`. 503s are `retryable: true`.
+  2. *The §4 types (interim, reversible: a later mapping changes only
+     `type`).* CALLBACK_REPLAYED: `outside_replay_window`, a provider callback
+     correctly signed but outside its replay window (401, never applied). A
+     duplicate inside the window is not a refusal: it stays 200
+     `"outcome":"duplicate"`, because BNK-07 makes a duplicate idempotent.
+     FINAL_STATE_CONFLICT: `final_state_conflict`, a command that contradicts
+     a governed final state (return or cancel of a SETTLED / REJECTED /
+     CANCELLED / RETURNED payment, the detail naming the state; a finality
+     decision on a final payment), and `open_status_conflict`, any command
+     refused while a provider/statement conflict is open (the "raises
+     exception rather than silent overwrite" case). A step the lifecycle does
+     not allow from a status that is not final (return of an ACCEPTED
+     payment, cancel of a PENDING one), and a write the store's
+     compare-and-set refuses after the handler's check passed (a lost race),
+     are `invalid_transition`, with no §4 type.
+  3. *Provider callbacks (INT-07).* The profile-driven endpoint's refusals
+     keep the processor's reason as the code (`signature_invalid`,
+     `outside_replay_window`, `unknown_provider`, `malformed_callback`,
+     `status_not_mapped`, `body_too_large`, `secret_unavailable` and
+     `store_unavailable` with `Retry-After: 30`); its decided and
+     not-decided outcomes (200 / 202) are unchanged JSON. The processor's own
+     result is unchanged.
+  4. *Callers.* No caller parses these bodies: accounts-receivable,
+     payment-run, payroll, payable-open-item and bank-reconciliation read the
+     status code only, and the console only reads. Nothing changes for them.
+  **Found, not fixed (needs the service owner):** `middleware.TenantContext`
+  does not refuse a request without `X-Tenant-Id`, so `RecordPaymentStatus`
+  stores a payment with a NULL tenant (`nullableTenant`) and the
+  transaction's `app.tenant_id` is empty, as in the payment adapter (B19).
+  Behind the gateway the header is always set; a direct call is not.
+  Refusing it (401 `missing_tenant_scope`) needs the callers checked first.
+  **Deploy:** nothing to migrate. **Rollback:** revert. **Docker:** the
+  Dockerfile copies `identity-envelope/` and `_contract/` and the
+  dockerignore admits them; pgx 5.9.2 to 5.10.0 through identity-envelope.
+  Tests: `internal/problem/problem_test.go` (every member, §4 type and title,
+  retryable outages, no request, unknown routes and methods, `CodeAndDetail`
+  edge cases, the exact mapping, every coded call site lower_snake, the
+  callback processor's reasons included),
+  `internal/handler/tr18b2d_problem_test.go` (return/cancel on a final state
+  with nothing changed, four non-final refusals, two lost races, finality on
+  a final payment, an open conflict on confirm / reject / poll / the legacy
+  webhook, `no_open_conflict`, the other codes, a sentence as detail, a
+  replayed callback (stale and future) never reaching the store, a duplicate
+  answered 200, the other callback refusals, a retryable secret outage with
+  `Retry-After`, request and correlation ids end to end),
+  `internal/handler/tr18b2d_internal_test.go` (writeError's code-versus-
+  sentence split; every status through the final-state choice). Mutation
+  checks: 29 mutants over the §4 mapping, the problem writer, the code
+  split, the final-state choice and each call site using it, the finality
+  and open-conflict sites, the legacy webhook and the callback endpoint; 29
+  caught (one first-run survivor closed: a 400 callback refusal untested;
+  one anchor rewritten).
