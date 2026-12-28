@@ -167,18 +167,18 @@ type WorkflowStore interface {
 	ReassignWorkItem(ctx context.Context, workItemID string, expectedVersion int, newAssigneePrincipalID string, actorPrincipalID string, correlationID string) (*domain.WorkItem, bool, error)
 	BulkCompleteWorkItems(ctx context.Context, params domain.BulkCompleteWorkItemsParams) ([]*domain.WorkItem, []*domain.WorkItemResult, error)
 
-	// WF-S24: Operator Repair (F30)
-	CreateOperatorAction(ctx context.Context, params domain.CreateOperatorActionParams) (*domain.OperatorAction, error)
+	// WF-S24: Operator repair (F30) — internal/store/operator_store.go
+	CreateOperatorAction(ctx context.Context, params domain.CreateOperatorActionParams) (*domain.OperatorAction, bool, error)
 	GetOperatorAction(ctx context.Context, operatorActionID string) (*domain.OperatorAction, error)
 	ListOperatorActions(ctx context.Context, tenantID string, filter domain.ListOperatorActionsFilter) ([]*domain.OperatorAction, *domain.PaginationCursor, error)
-	ApproveOperatorAction(ctx context.Context, params domain.ApproveOperatorActionParams) (*domain.OperatorAction, error)
-	ExecuteOperatorAction(ctx context.Context, params domain.ExecuteOperatorActionParams) (*domain.OperatorAction, error)
+	ApproveOperatorAction(ctx context.Context, params domain.ApproveOperatorActionParams) (*domain.OperatorAction, bool, error)
+	RejectOperatorAction(ctx context.Context, params domain.RejectOperatorActionParams) (*domain.OperatorAction, bool, error)
+	ListParkedOutboxEvents(ctx context.Context, limit int) ([]*domain.ParkedOutboxEvent, error)
 
-	// WF-S25: Emergency Approval (F31)
-	CreateEmergencyApproval(ctx context.Context, params domain.CreateEmergencyApprovalParams) (*domain.EmergencyApproval, error)
+	// WF-S25: Emergency approval (F31)
+	CreateEmergencyApproval(ctx context.Context, params domain.CreateEmergencyApprovalParams) (*domain.EmergencyApproval, *domain.WorkflowInstance, bool, error)
 	GetEmergencyApproval(ctx context.Context, emergencyApprovalID string) (*domain.EmergencyApproval, error)
 	ListEmergencyApprovals(ctx context.Context, tenantID string, filter domain.ListEmergencyApprovalsFilter) ([]*domain.EmergencyApproval, *domain.PaginationCursor, error)
-	CheckBreakGlassSession(ctx context.Context, sessionID string) (bool, error)
 }
 
 // EventPublisher is the narrow interface the handler depends on. actorID on
@@ -404,6 +404,20 @@ func RegisterRoutes(r chi.Router, h *Handler) {
 	})
 	r.Get("/v1/workflows/{workflow_instance_id}/available-actions", h.GetAvailableActions)
 	r.Get("/v1/workflows/{workflow_instance_id}/transition-history", h.GetTransitionHistory)
+
+	// WF-S24 operator repair and WF-S25 emergency approval (28 Dec 2026):
+	// the store had both since 000026, with no route (internal/handler/operator.go).
+	r.Route("/v1/operator-actions", func(r chi.Router) {
+		r.Post("/", h.CreateOperatorAction)
+		r.Get("/", h.ListOperatorActions)
+		r.Get("/{operator_action_id}", h.GetOperatorAction)
+		r.Post("/{operator_action_id}/approve", h.ApproveOperatorAction)
+		r.Post("/{operator_action_id}/reject", h.RejectOperatorAction)
+	})
+	r.Get("/v1/outbox/parked", h.ListParkedOutboxEvents)
+	r.Post("/v1/workflows/{workflow_instance_id}/emergency-approve", h.EmergencyApprove)
+	r.Get("/v1/emergency-approvals", h.ListEmergencyApprovals)
+	r.Get("/v1/emergency-approvals/{emergency_approval_id}", h.GetEmergencyApproval)
 }
 
 // requireTenant reads the caller's verified tenant scope, set into
@@ -2100,6 +2114,10 @@ type createWorkflowDefinitionRequest struct {
 	StagesJSON   []byte  `json:"stages_json"`
 	Name         *string `json:"name,omitempty"`
 	Description  *string `json:"description,omitempty"`
+	// Emergency approval (WF-S25): off unless the author turns it on and names
+	// what it may bypass; the route's maker-checker approval covers it.
+	EmergencyAllowed    bool     `json:"emergency_allowed,omitempty"`
+	EmergencyConditions []string `json:"emergency_conditions,omitempty"`
 }
 
 func (req createWorkflowDefinitionRequest) missingField() string {
@@ -2147,14 +2165,32 @@ func (h *Handler) CreateWorkflowDefinition(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	var conditions []string
+	for _, c := range req.EmergencyConditions {
+		c = strings.ToUpper(strings.TrimSpace(c))
+		if c != string(domain.EmergencyConditionQuorum) && c != string(domain.EmergencyConditionTiming) {
+			writeError(w, r, http.StatusBadRequest, "invalid_emergency_condition", "emergency_conditions may only name QUORUM and TIMING", correlationID, map[string]any{"field": "emergency_conditions"})
+			return
+		}
+		conditions = append(conditions, c)
+	}
+	if req.EmergencyAllowed && len(conditions) == 0 {
+		writeError(w, r, http.StatusBadRequest, "emergency_conditions_required", "a route that allows emergency approval names what it may bypass (QUORUM, TIMING)", correlationID, map[string]any{"field": "emergency_conditions"})
+		return
+	}
+	if !req.EmergencyAllowed {
+		conditions = nil
+	}
 	definition, err := h.store.CreateWorkflowDefinition(r.Context(), domain.CreateWorkflowDefinitionParams{
-		TenantID:     req.TenantID,
-		WorkflowType: req.WorkflowType,
-		Version:      req.Version,
-		StagesJSON:   req.StagesJSON,
-		Name:         req.Name,
-		Description:  req.Description,
-		CreatedBy:    principalID,
+		TenantID:            req.TenantID,
+		WorkflowType:        req.WorkflowType,
+		Version:             req.Version,
+		StagesJSON:          req.StagesJSON,
+		Name:                req.Name,
+		Description:         req.Description,
+		CreatedBy:           principalID,
+		EmergencyAllowed:    req.EmergencyAllowed,
+		EmergencyConditions: conditions,
 	})
 	if err != nil {
 		h.log.Error("CreateWorkflowDefinition: store unavailable", zap.String("correlation_id", correlationID), zap.Error(err))
@@ -3318,6 +3354,22 @@ func writeStoreErr(w http.ResponseWriter, r *http.Request, log *zap.Logger, err 
 		writeError(w, r, http.StatusBadRequest, "invalid_identifier", "an identifier in the request is not a valid UUID", correlationID, nil)
 	case errors.Is(err, domain.ErrTenantMissing):
 		writeError(w, r, http.StatusForbidden, "tenant_scope_mismatch", "the request names another tenant than the caller's", correlationID, nil)
+	case errors.Is(err, domain.ErrOperatorActionNotFound):
+		writeError(w, r, http.StatusNotFound, "operator_action_not_found", "operator action not found", correlationID, nil)
+	case errors.Is(err, domain.ErrOperatorActionRequesterCannotApprove):
+		writeError(w, r, http.StatusForbidden, "requester_cannot_approve", "the person who asked for an operator action cannot approve it", correlationID, nil)
+	case errors.Is(err, domain.ErrOperatorActionNotPending):
+		writeError(w, r, http.StatusConflict, "operator_action_not_pending", "the operator action is not waiting for a decision", correlationID, nil)
+	case errors.Is(err, domain.ErrOutboxEventNotParked):
+		writeError(w, r, http.StatusConflict, "outbox_event_not_parked", "the outbox event does not exist in this tenant or is not parked", correlationID, nil)
+	case errors.Is(err, domain.ErrEmergencyApprovalNotFound):
+		writeError(w, r, http.StatusNotFound, "emergency_approval_not_found", "emergency approval not found", correlationID, nil)
+	case errors.Is(err, domain.ErrEmergencyNotAllowed):
+		writeError(w, r, http.StatusConflict, "emergency_not_allowed", err.Error(), correlationID, nil)
+	case errors.Is(err, domain.ErrActorCannotCompleteReview):
+		writeError(w, r, http.StatusForbidden, "actor_cannot_complete_review", err.Error(), correlationID, nil)
+	case errors.Is(err, domain.ErrInvalidField):
+		writeError(w, r, http.StatusBadRequest, "invalid_field", "a field in the request is missing or invalid", correlationID, nil)
 	default:
 		log.Error(op+": store unavailable", zap.String("correlation_id", correlationID), zap.Error(err))
 		writeError(w, r, http.StatusServiceUnavailable, "store_unavailable", "workflow store temporarily unavailable", correlationID, map[string]any{

@@ -300,3 +300,44 @@ Until now an approver without platform-scope `WORKFLOW_READ` could not list the 
   400/403/403/200). Console: `tests/e2e/console/tasks-approvals.spec.ts` 5/5 against `next dev` :3000.
 - **Open** (tracker): ROLE-stage and delegate-only items are not listed in decide; due-soon skips weekends only (no
   holiday calendar).
+
+## Operator repair and emergency approval routed (28 Dec 2026, tracker D2-6.F30 / F31)
+
+000026 had added the tables and store code for WF-S24 / WF-S25, but no route reached them and the code could
+not have run: the emergency approval dereferenced a nil pointer before its insert and wrote `legal_entity_id`,
+a column `emergency_approvals` did not have; the operator list put its cursor after `ORDER BY`; an approval
+accepted any state (twice, or after a rejection); FORCE_ESCALATE / FORCE_EXPIRE were bare UPDATEs with no
+transition, event, notice or ledger record; a definition could not be given `emergency_allowed` through any API.
+
+- **Migration 000034** `operator_emergency_repair`: `emergency_approvals.legal_entity_id` (NOT NULL),
+  `stage_order`, `review_cycle` and one emergency decision per stage and cycle; `operator_actions` may target an
+  outbox event (`outbox_event_id`, workflow optional, CHECK one of the two), Idempotency-Key storage, rejection
+  columns, and a DB CHECK that the approver is never the requester; index for parked outbox rows.
+- **Routes** (`internal/handler/operator.go`, store `internal/store/operator_store.go`):
+  `POST/GET /v1/operator-actions`, `GET …/{id}`, `POST …/{id}/approve`, `POST …/{id}/reject`,
+  `GET /v1/outbox/parked`, `POST /v1/workflows/{id}/emergency-approve`, `GET /v1/emergency-approvals[/{id}]`.
+  Operator commands need WORKFLOW_ADMINISTER at the instance's legal entity (platform scope for an outbox
+  event); lists are tenant-wide reads. RETRY_TIMER, RECOMPUTE_NEXT_ACTION and REQUEUE_PARKED_EVENT run when
+  asked; FORCE_ESCALATE, FORCE_EXPIRE and RELEASE_CLAIM wait for a second person. Execution runs in the same
+  transaction through `transitionInstanceStatusTx` (split out of `transitionInstanceStatus`), so a forced
+  escalation or expiry has its transition, `workflow.*` events, notices and ledger record.
+- **Emergency approval**: authorization-svc must grant WORKFLOW_APPROVE *through* the named break-glass session
+  (`authz.CheckEmergency`, basis `break_glass:session=<id>:…`, the policy-svc rule); a standing grant is 403
+  `break_glass_session_required`. Only a definition with `emergency_allowed` may be decided this way, and only for
+  a condition it names and that holds now (QUORUM: the stage is a quorum; TIMING: overdue or escalated). It
+  decides the current stage through `advanceTx`; later stages still run; the initiator and a person who decided
+  another stage are refused. A mandatory `EMERGENCY_REVIEW` work item is filed in the same transaction, and
+  `SatisfyWorkItem` refuses its completion by the emergency approver (also through bulk completion).
+- **Definitions** take `emergency_allowed` + `emergency_conditions` at creation (400 when allowed with none).
+- **Evidence.** `go build`, `go vet` clean; `go test ./...` 20 packages ok (handler: 18 new tests in
+  `operator_test.go`); store suite on a scratch DB as the NOBYPASSRLS role 95 pass / 0 fail, new
+  `TestPgStore_OperatorAction_*` (3), `TestPgStore_EmergencyApproval_*` (2), `TestPgStore_DefinitionCarriesItsEmergencySettings`;
+  mutant "skip the review self-completion guard" killed; 000034 down/up/down/up clean. Live (image from host
+  binaries, old kept as `deployments-workflow-svc:pre-28dec`; `workflow` DB 33/33): scratchpad probe 24/24
+  (cfo@ requester, admin@ operator, legal.counsel@ second person: low-risk executes, no reason 400, no grant 403,
+  high-risk pending, replay 200, requester approve 403, second person executes and the trail shows it, reject,
+  cursor page 2, parked list, emergency definition 201/400, initiator 403, standing grant 403, list 200).
+- **Open.** The emergency happy path was not driven live: it needs a break-glass session, which needs a TOTP
+  step-up (store tests cover it). The stuck-instance reconciler of F30 (flag, `workflow.stuck_detected`, open an
+  OPERATIONAL case) is not built. Demo requesters hold no WORKFLOW_CANCEL, so the console's Withdraw is refused
+  for them (grant decision).

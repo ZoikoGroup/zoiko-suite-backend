@@ -904,6 +904,239 @@ paths:
         '404': {$ref: '#/components/responses/Problem'}
         '409': {$ref: '#/components/responses/Problem'}
         '503': {$ref: '#/components/responses/Problem'}
+  /v1/workflows/{workflow_instance_id}/emergency-approve:
+    post:
+      tags: [emergency]
+      operationId: emergencyApproveWorkflow
+      description: |
+        Decides the current stage under a live break-glass session (R-001 §5.4, WF-S25). authorization-svc must grant
+        WORKFLOW_APPROVE through the named session (basis break_glass:session=<id>); a standing grant alone is refused.
+        Only the conditions the workflow's definition allows may be bypassed: QUORUM (one decision stands for the pool)
+        or TIMING (the stage is overdue or escalated). Later stages still run. A mandatory EMERGENCY_REVIEW work item is
+        opened that the approver cannot complete.
+      parameters:
+        - {$ref: '#/components/parameters/WorkflowInstanceID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+        - {name: X-Break-Glass-Session-Id, in: header, required: false, description: 'The session when it is not in the body', schema: {type: string, format: uuid}}
+        - {name: If-Match, in: header, required: false, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason_code, rationale, conditions]
+              properties:
+                break_glass_session_id: {type: string, format: uuid}
+                reason_code: {type: string}
+                rationale: {type: string}
+                conditions: {type: array, items: {type: string, enum: [QUORUM, TIMING]}, minItems: 1}
+                incident_ref: {type: string}
+                scope: {type: string}
+                max_impact: {type: string}
+      responses:
+        '200':
+          description: The emergency approval, the workflow after the decision, and the ledger decision id (empty on a replay)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  emergency_approval: {$ref: '#/components/schemas/EmergencyApproval'}
+                  workflow_instance: {$ref: '#/components/schemas/WorkflowInstance'}
+                  decision_id: {type: string}
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '412': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/emergency-approvals:
+    get:
+      tags: [emergency]
+      operationId: listEmergencyApprovals
+      description: The tenant's emergency approvals, newest first. WORKFLOW_READ.
+      parameters:
+        - {$ref: '#/components/parameters/CorrelationID'}
+        - {name: workflow_instance_id, in: query, schema: {type: string, format: uuid}}
+        - {name: break_glass_session_id, in: query, schema: {type: string, format: uuid}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  records: {type: array, items: {$ref: '#/components/schemas/EmergencyApproval'}}
+                  next_cursor: {type: string}
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/emergency-approvals/{emergency_approval_id}:
+    get:
+      tags: [emergency]
+      operationId: getEmergencyApproval
+      parameters:
+        - {$ref: '#/components/parameters/CorrelationID'}
+        - {name: emergency_approval_id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: The emergency approval
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EmergencyApproval'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/operator-actions:
+    post:
+      tags: [operator]
+      operationId: createOperatorAction
+      description: |
+        Asks for a repair from a fixed catalogue (R-001 §4.4, WF-S24). WORKFLOW_ADMINISTER. RETRY_TIMER,
+        RECOMPUTE_NEXT_ACTION and REQUEUE_PARKED_EVENT run at once (EXECUTED); FORCE_ESCALATE, FORCE_EXPIRE and
+        RELEASE_CLAIM stay PENDING until a second person approves. A forced escalation or expiry goes through the
+        workflow's own transition (transition, event, notices, ledger record).
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, reason]
+              properties:
+                kind: {type: string, enum: [RETRY_TIMER, RECOMPUTE_NEXT_ACTION, FORCE_ESCALATE, FORCE_EXPIRE, REQUEUE_PARKED_EVENT, RELEASE_CLAIM]}
+                workflow_instance_id: {type: string, format: uuid}
+                outbox_event_id: {type: string, format: uuid, description: REQUEUE_PARKED_EVENT only}
+                reason: {type: string, maxLength: 2000}
+                scope: {type: string}
+                evidence_refs: {type: array, items: {type: string}}
+      responses:
+        '201': {$ref: '#/components/responses/OperatorAction'}
+        '200': {$ref: '#/components/responses/OperatorAction'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+    get:
+      tags: [operator]
+      operationId: listOperatorActions
+      description: The tenant's operator actions, newest first. WORKFLOW_READ.
+      parameters:
+        - {$ref: '#/components/parameters/CorrelationID'}
+        - {name: status, in: query, schema: {type: string, enum: [PENDING, APPROVED, REJECTED, EXECUTED, EXPIRED]}}
+        - {name: kind, in: query, schema: {type: string}}
+        - {name: workflow_instance_id, in: query, schema: {type: string, format: uuid}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  records: {type: array, items: {$ref: '#/components/schemas/OperatorAction'}}
+                  next_cursor: {type: string}
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/operator-actions/{operator_action_id}:
+    get:
+      tags: [operator]
+      operationId: getOperatorAction
+      parameters:
+        - {$ref: '#/components/parameters/CorrelationID'}
+        - {$ref: '#/components/parameters/OperatorActionID'}
+      responses:
+        '200': {$ref: '#/components/responses/OperatorAction'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/operator-actions/{operator_action_id}/approve:
+    post:
+      tags: [operator]
+      operationId: approveOperatorAction
+      description: A second person approves a PENDING high-risk action, which then runs. The requester gets 403. WORKFLOW_ADMINISTER.
+      parameters:
+        - {$ref: '#/components/parameters/CorrelationID'}
+        - {$ref: '#/components/parameters/OperatorActionID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: If-Match, in: header, required: false, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/components/responses/OperatorAction'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '412': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/operator-actions/{operator_action_id}/reject:
+    post:
+      tags: [operator]
+      operationId: rejectOperatorAction
+      description: Turns a PENDING action down (its requester withdraws it). Nothing runs. WORKFLOW_ADMINISTER.
+      parameters:
+        - {$ref: '#/components/parameters/CorrelationID'}
+        - {$ref: '#/components/parameters/OperatorActionID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: If-Match, in: header, required: false, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: {type: string, maxLength: 2000}
+      responses:
+        '200': {$ref: '#/components/responses/OperatorAction'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '412': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /v1/outbox/parked:
+    get:
+      tags: [operator]
+      operationId: listParkedOutboxEvents
+      description: The tenant's outbox rows whose delivery gave up (200 failed attempts). WORKFLOW_ADMINISTER.
+      parameters:
+        - {$ref: '#/components/parameters/CorrelationID'}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200}}
+      responses:
+        '200':
+          description: Parked events, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  records: {type: array, items: {$ref: '#/components/schemas/ParkedOutboxEvent'}}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
 components:
   securitySchemes:
     identityEnvelope: {type: http, scheme: bearer, bearerFormat: JWT}
@@ -913,6 +1146,7 @@ components:
     WorkflowInstanceID: {name: workflow_instance_id, in: path, required: true, schema: {type: string, format: uuid}}
     WorkflowDefinitionID: {name: workflow_definition_id, in: path, required: true, schema: {type: string, format: uuid}}
     WorkItemID: {name: work_item_id, in: path, required: true, schema: {type: string, format: uuid}}
+    OperatorActionID: {name: operator_action_id, in: path, required: true, schema: {type: string, format: uuid}}
   requestBodies:
     Decision:
       required: true
@@ -927,6 +1161,11 @@ components:
               causation_id: {type: string}
               document_hash: {type: string, pattern: '^sha256:[0-9a-f]{64}$', description: Signature workflows only. Must equal the bound document hash}
   responses:
+    OperatorAction:
+      description: The operator action
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/OperatorAction'}
     Problem:
       description: RFC 9457 problem document
       content:
@@ -976,6 +1215,65 @@ components:
         application/json:
           schema: {type: object, properties: {status: {type: string}}}
   schemas:
+    OperatorAction:
+      type: object
+      required: [operator_action_id, tenant_id, kind, status, reason, requested_by, requested_at, requires_approval, row_version]
+      properties:
+        operator_action_id: {type: string, format: uuid}
+        tenant_id: {type: string, format: uuid}
+        workflow_instance_id: {type: string, format: uuid}
+        outbox_event_id: {type: string, format: uuid}
+        kind: {type: string, enum: [RETRY_TIMER, RECOMPUTE_NEXT_ACTION, FORCE_ESCALATE, FORCE_EXPIRE, REQUEUE_PARKED_EVENT, RELEASE_CLAIM]}
+        status: {type: string, enum: [PENDING, APPROVED, REJECTED, EXECUTED, EXPIRED]}
+        reason: {type: string}
+        scope: {type: string}
+        evidence_refs: {type: array, items: {type: string}}
+        requested_by: {type: string}
+        requested_at: {type: string, format: date-time}
+        approved_by: {type: string}
+        approved_at: {type: string, format: date-time}
+        rejected_by: {type: string}
+        rejected_at: {type: string, format: date-time}
+        rejection_reason: {type: string}
+        executed_at: {type: string, format: date-time}
+        execution_result: {type: string}
+        requires_approval: {type: boolean, description: true for the high-risk kinds that wait for a second person}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        row_version: {type: integer}
+    ParkedOutboxEvent:
+      type: object
+      properties:
+        outbox_event_id: {type: string, format: uuid}
+        destination: {type: string}
+        aggregate_type: {type: string}
+        aggregate_id: {type: string}
+        event_type: {type: string}
+        legal_entity_id: {type: string, format: uuid}
+        publish_attempts: {type: integer}
+        last_error: {type: string}
+        created_at: {type: string, format: date-time}
+    EmergencyApproval:
+      type: object
+      properties:
+        emergency_approval_id: {type: string, format: uuid}
+        tenant_id: {type: string, format: uuid}
+        legal_entity_id: {type: string, format: uuid}
+        workflow_instance_id: {type: string, format: uuid}
+        stage_order: {type: integer}
+        review_cycle: {type: integer}
+        break_glass_session_id: {type: string, format: uuid}
+        window_start: {type: string, format: date-time}
+        window_end: {type: string, format: date-time}
+        reason_code: {type: string}
+        incident_ref: {type: string}
+        scope: {type: string}
+        max_impact: {type: string}
+        conditions: {type: array, items: {type: string, enum: [QUORUM, TIMING]}}
+        approved_by: {type: string}
+        approved_at: {type: string, format: date-time}
+        review_work_item_id: {type: string, format: uuid}
+        row_version: {type: integer}
     Problem:
       type: object
       required: [type, title, status, code]
@@ -1081,6 +1379,8 @@ components:
     WorkflowDefinition:
       type: object
       properties:
+        emergency_allowed: {type: boolean}
+        emergency_conditions: {type: array, items: {type: string}}
         workflow_definition_id: {type: string}
         tenant_id: {type: string}
         workflow_type: {type: string}
@@ -1203,6 +1503,8 @@ components:
       type: object
       required: [tenant_id, legal_entity_id, workflow_type]
       properties:
+        emergency_allowed: {type: boolean, description: 'WF-S25: instances may be decided under break-glass'}
+        emergency_conditions: {type: array, items: {type: string, enum: [QUORUM, TIMING]}, description: 'What an emergency may bypass, required when emergency_allowed'}
         tenant_id: {type: string, format: uuid}
         legal_entity_id: {type: string, format: uuid}
         workflow_type: {type: string}

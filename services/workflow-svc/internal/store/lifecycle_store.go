@@ -96,6 +96,26 @@ func (s *PgStore) transitionInstanceStatus(ctx context.Context, current *domain.
 		return current, false, nil
 	}
 
+	updated, err := s.transitionInstanceStatusTx(ctx, tx, current, toState, actorPrincipalID, newCurrentStage, cmd)
+	if err != nil {
+		if errors.Is(err, errIdempotentRetry) {
+			return current, false, nil
+		}
+		return nil, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		s.log.Error("pg transitionInstanceStatus: commit failed", zap.Error(err))
+		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+	}
+	return updated, true, nil
+}
+
+// transitionInstanceStatusTx is transitionInstanceStatus inside the caller's
+// transaction (an operator action executes it together with its own row, so
+// the repair and its evidence commit as one). current must be the row as read
+// in tx; a stale row_version is ErrConcurrencyConflict. errIdempotentRetry
+// means the same command was already recorded.
+func (s *PgStore) transitionInstanceStatusTx(ctx context.Context, tx pgx.Tx, current *domain.WorkflowInstance, toState, actorPrincipalID string, newCurrentStage int, cmd domain.LifecycleCommand) (*domain.WorkflowInstance, error) {
 	updated, err := scanInstance(tx.QueryRow(ctx, `
 		UPDATE workflow_instances
 		SET workflow_status = $1, current_stage = $2,
@@ -107,10 +127,10 @@ func (s *PgStore) transitionInstanceStatus(ctx context.Context, current *domain.
 		RETURNING `+instanceColumns, toState, newCurrentStage, current.WorkflowInstanceID, current.RowVersion))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, false, domain.ErrConcurrencyConflict
+			return nil, domain.ErrConcurrencyConflict
 		}
 		s.log.Error("pg transitionInstanceStatus: update failed", zap.Error(err))
-		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
 
 	rationale := fmt.Sprintf("%s -> %s by %s", current.WorkflowStatus, toState, actorPrincipalID)
@@ -133,10 +153,7 @@ func (s *PgStore) transitionInstanceStatus(ctx context.Context, current *domain.
 		IdempotencyKey: cmd.Meta.IdempotencyKey, RequestHash: cmd.Meta.RequestHash,
 		Authority: cmd.Authority, DecisionID: cmd.Meta.DecisionID,
 	}); err != nil {
-		if errors.Is(err, errIdempotentRetry) {
-			return current, false, nil
-		}
-		return nil, false, err
+		return nil, err
 	}
 
 	headers := eventHeaders(updated, nil, cmd.Authority, cmd.Meta)
@@ -164,7 +181,7 @@ func (s *PgStore) transitionInstanceStatus(ctx context.Context, current *domain.
 			"workflow_status": updated.WorkflowStatus, "completed_at": updated.CompletedAt})
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 	}
 
 	// Notices. Only a reason a person typed is quoted; the default rationale
@@ -185,7 +202,7 @@ func (s *PgStore) transitionInstanceStatus(ctx context.Context, current *domain.
 	}
 	if notice.Moment != "" {
 		if err := s.enqueueNoticesTx(ctx, tx, updated, notice, approverStage, corr); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
 
@@ -201,17 +218,9 @@ func (s *PgStore) transitionInstanceStatus(ctx context.Context, current *domain.
 	if err := writeLedgerTx(ctx, tx, updated, actorPrincipalID, actionType, toState, nil, cmd.Authority, cmd.Meta,
 		map[string]any{"from_status": current.WorkflowStatus, "reason_code": cmd.ReasonCode, "rationale": rationale,
 			"review_cycle": cycle}); err != nil {
-		if errors.Is(err, errIdempotentRetry) {
-			return current, false, nil
-		}
-		return nil, false, err
+		return nil, err
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		s.log.Error("pg transitionInstanceStatus: commit failed", zap.Error(err))
-		return nil, false, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
-	}
-	return updated, true, nil
+	return updated, nil
 }
 
 // EscalateToWorkflow routes a PENDING or ESCALATED instance to an escalation
