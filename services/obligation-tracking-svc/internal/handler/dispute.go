@@ -240,8 +240,12 @@ func (h *Handler) WithdrawDispute(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) decideWithdrawalReview(w http.ResponseWriter, r *http.Request, approve bool) {
 	reviewID := chi.URLParam(r, "review_id")
+	route := routeWithdrawalReviewDecline
+	if approve {
+		route = routeWithdrawalReviewApprove
+	}
 	var req domain.DecideWithdrawalReviewRequest
-	h.disputeCommandResp(w, r, &req, func() string { return req.DecidedBy }, func() error { return req.Validate() }, actionDisputeWithdraw, "",
+	h.disputeCommandResp(w, r, &req, func() string { return req.DecidedBy }, func() error { return req.Validate() }, h.splitAction(route), "",
 		func(r *http.Request, p, id string) (any, int, error) {
 			req.HoldCheck = h.holdCheck(r, p, id)
 			decide := h.disputes.DeclineWithdrawalReview
@@ -257,7 +261,8 @@ func (h *Handler) decideWithdrawalReview(w http.ResponseWriter, r *http.Request,
 }
 
 // ApproveWithdrawalReview serves POST .../withdrawal-reviews/{review_id}/approve: a different authorised person completes
-// the queued withdrawal. It needs the same action as a withdrawal and is refused for the person who raised the case.
+// the queued withdrawal. It needs OBLIGATION_DISPUTE_WITHDRAW, or with LEGAL_SPLIT_ACTIONS_ENFORCED=true (Q8, PROPOSED) the
+// distinct OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE instead, and the decider must differ from the requester.
 func (h *Handler) ApproveWithdrawalReview(w http.ResponseWriter, r *http.Request) {
 	h.decideWithdrawalReview(w, r, true)
 }

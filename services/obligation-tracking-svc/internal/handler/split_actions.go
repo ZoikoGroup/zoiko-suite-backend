@@ -8,9 +8,14 @@ package handler
 const (
 	routeDeadlineOverride = "POST /v1/obligation-disputes/{dispute_id}/deadline-override"
 	routeReconcile        = "POST /v1/obligation-disputes/{dispute_id}/reconcile"
+	// Q8: the decision on a queued withdrawal review uses an action distinct from the request to withdraw (maker-checker stays).
+	routeWithdrawalReviewApprove = "POST /v1/obligation-disputes/{dispute_id}/withdrawal-reviews/{review_id}/approve"
+	routeWithdrawalReviewDecline = "POST /v1/obligation-disputes/{dispute_id}/withdrawal-reviews/{review_id}/decline"
 
 	actionDisputeDeadlineOverrideSplit = "OBLIGATION_DISPUTE_DEADLINE_OVERRIDE"
 	actionDisputeReconcileSplit        = "OBLIGATION_DISPUTE_RECONCILE"
+	// PROPOSED, not IAM-reviewed: registered deny-by-default by access-control-svc migration 000099, granted to nothing.
+	actionDisputeWithdrawalReviewDecideSplit = "OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE"
 )
 
 type splitAction struct{ Legacy, Split string }
@@ -19,6 +24,8 @@ type splitAction struct{ Legacy, Split string }
 var splitActionTable = map[string]splitAction{
 	routeDeadlineOverride: {Legacy: actionDisputeResolve, Split: actionDisputeDeadlineOverrideSplit},
 	routeReconcile:        {Legacy: actionDisputeReview, Split: actionDisputeReconcileSplit},
+	routeWithdrawalReviewApprove: {Legacy: actionDisputeWithdraw, Split: actionDisputeWithdrawalReviewDecideSplit},
+	routeWithdrawalReviewDecline: {Legacy: actionDisputeWithdraw, Split: actionDisputeWithdrawalReviewDecideSplit},
 }
 
 // WithSplitActions sets LEGAL_SPLIT_ACTIONS_ENFORCED.

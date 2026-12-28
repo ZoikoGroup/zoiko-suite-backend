@@ -742,6 +742,8 @@ paths:
         withdrawn as of the requester's reason; evidence and the obligation are preserved. A decided review is 409 `withdrawal_review_decided`; a review voided because its case was resolved first (status VOIDED, reason DISPUTE_RESOLVED_BEFORE_REVIEW) is 409 `withdrawal_review_voided`. expected_version is the
         dispute's row_version.
       x-required-action: OBLIGATION_DISPUTE_WITHDRAW
+      # Q8 (PROPOSED): enforced INSTEAD of the line above when LEGAL_SPLIT_ACTIONS_ENFORCED=true (deny-by-default; IAM maps roles)
+      x-required-action-split: OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE
       x-supports-expected-version: true
       parameters:
         - {$ref: '#/components/parameters/DisputeID'}
@@ -762,6 +764,8 @@ paths:
       summary: "Decline a queued withdrawal review (the dispute stays open and unchanged)"
       description: Directive 083 B9. Same rules as approve; the requester may ask again afterwards.
       x-required-action: OBLIGATION_DISPUTE_WITHDRAW
+      # Q8 (PROPOSED): enforced INSTEAD of the line above when LEGAL_SPLIT_ACTIONS_ENFORCED=true (deny-by-default; IAM maps roles)
+      x-required-action-split: OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE
       x-supports-expected-version: true
       parameters:
         - {$ref: '#/components/parameters/DisputeID'}
