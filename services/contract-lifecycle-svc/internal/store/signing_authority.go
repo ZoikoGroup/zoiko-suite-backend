@@ -56,11 +56,15 @@ func (s *PgStore) emitAuthProfile(ctx context.Context, tx pgx.Tx, eventType stri
 		return fmt.Errorf("emit %s: actor is required", eventType)
 	}
 	id := uuid.NewString()
+	rv, rvErr := eventRowVersion(ctx, tx, "signing_authority_profiles", "profile_id", p.ProfileID, p.TenantID)
+	if rvErr != nil {
+		return fmt.Errorf("emit event row version: %w", rvErr)
+	}
 	_, err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: "contract_signing_authority_profile", AggregateID: p.ProfileID, EventType: eventType,
 		TenantID: p.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
 		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
-			EventType: eventType, TenantID: p.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, Payload: p,
+			AggregateRowVersion: rv, EventType: eventType, TenantID: p.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, Payload: p,
 		})),
 	})
 	if err != nil {

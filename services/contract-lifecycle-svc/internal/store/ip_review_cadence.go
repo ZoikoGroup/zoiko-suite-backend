@@ -86,11 +86,15 @@ func irpHistoryTx(ctx context.Context, tx pgx.Tx, p *domain.IPReviewPolicy, acti
 	}
 	eventType := map[string]string{"DRAFTED": "ip.review_policy.drafted", "APPROVED": "ip.review_policy.approved", "RETIRED": "ip.review_policy.retired"}[action]
 	id := uuid.NewString()
+	rv, rvErr := eventRowVersion(ctx, tx, "ip_review_policies", "policy_id", p.PolicyID, p.TenantID)
+	if rvErr != nil {
+		return fmt.Errorf("emit event row version: %w", rvErr)
+	}
 	if _, err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: "ip_review_policy", AggregateID: p.PolicyID, EventType: eventType,
 		TenantID: p.TenantID, LegalEntityID: p.LegalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
 		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
-			EventType: eventType, TenantID: p.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, Payload: p,
+			AggregateRowVersion: rv, EventType: eventType, TenantID: p.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, Payload: p,
 		})),
 	}); err != nil {
 		return fmt.Errorf("emit %s: %w", eventType, err)

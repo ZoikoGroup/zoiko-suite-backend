@@ -55,7 +55,10 @@ const (
 // QuarantineLegacyStranded is the reason the migration gives to rows the old ten-attempt cap had already stranded.
 const QuarantineLegacyStranded = "LEGACY_ATTEMPT_CAP_STRANDED"
 
-type permanentError struct{ err error }
+type permanentError struct {
+	err    error
+	reason string
+}
 
 func (e *permanentError) Error() string { return e.err.Error() }
 func (e *permanentError) Unwrap() error { return e.err }
@@ -70,6 +73,23 @@ func Permanent(err error) error {
 }
 
 // IsPermanent reports whether err was marked with Permanent.
+// PermanentWithReason is Permanent with the quarantine_reason to record instead of the generic one.
+func PermanentWithReason(err error, reason string) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentError{err: err, reason: reason}
+}
+
+// quarantineReason is the reason recorded for a permanent error.
+func quarantineReason(err error) string {
+	var p *permanentError
+	if errors.As(err, &p) && p.reason != "" {
+		return p.reason
+	}
+	return "PERMANENT_DELIVERY_ERROR"
+}
+
 func IsPermanent(err error) bool {
 	var p *permanentError
 	return errors.As(err, &p)
@@ -418,7 +438,7 @@ func (r *Relay) markFailed(ctx context.Context, p claimed, pubErr error) {
 				   SET publish_attempts = publish_attempts + 1, last_error = $3, last_error_class = $4,
 				       quarantined_at = clock_timestamp(), quarantine_reason = $5, lease_owner = NULL, lease_until = NULL
 				 WHERE outbox_event_id = $1::uuid AND lease_owner = $2 AND published_at IS NULL`,
-				p.id, r.owner, msg, ClassPermanent, "PERMANENT_DELIVERY_ERROR")
+				p.id, r.owner, msg, ClassPermanent, quarantineReason(pubErr))
 			return err
 		})
 		r.log.Error("outbox relay: event quarantined (permanent delivery error); it needs an operator redrive",

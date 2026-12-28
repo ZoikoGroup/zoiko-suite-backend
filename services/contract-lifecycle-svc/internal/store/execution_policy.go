@@ -94,11 +94,15 @@ func (s *PgStore) emitPolicy(ctx context.Context, tx pgx.Tx, eventType string, p
 		return fmt.Errorf("emit %s: actor is required", eventType)
 	}
 	id := uuid.NewString()
+	rv, rvErr := eventRowVersion(ctx, tx, "execution_policies", "policy_id", p.PolicyID, p.TenantID)
+	if rvErr != nil {
+		return fmt.Errorf("emit event row version: %w", rvErr)
+	}
 	_, err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: "contract_execution_policy", AggregateID: p.PolicyID, EventType: eventType,
 		TenantID: p.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
 		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
-			EventType: eventType, TenantID: p.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, Payload: p,
+			AggregateRowVersion: rv, EventType: eventType, TenantID: p.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, Payload: p,
 		})),
 	})
 	if err != nil {

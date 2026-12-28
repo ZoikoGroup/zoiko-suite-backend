@@ -88,6 +88,10 @@ func pcEmit(ctx context.Context, tx pgx.Tx, c *domain.IPReviewPackConstraint, ev
 		return errors.New("ip review pack constraint: actor is required")
 	}
 	id := uuid.NewString()
+	rv, rvErr := eventRowVersion(ctx, tx, "ip_review_pack_constraints", "constraint_id", c.ConstraintID, c.TenantID)
+	if rvErr != nil {
+		return fmt.Errorf("emit event row version: %w", rvErr)
+	}
 	payload := map[string]interface{}{"constraint": c}
 	for k, v := range extra {
 		payload[k] = v
@@ -96,7 +100,7 @@ func pcEmit(ctx context.Context, tx pgx.Tx, c *domain.IPReviewPackConstraint, ev
 		OutboxEventID: id, AggregateType: "ip_review_pack_constraint", AggregateID: c.ConstraintID, EventType: eventType,
 		TenantID: c.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
 		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
-			EventType: eventType, TenantID: c.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
+			AggregateRowVersion: rv, EventType: eventType, TenantID: c.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
 			Payload: map[string]interface{}{"constraint_id": c.ConstraintID, "constraint_key": c.ConstraintKey, "constraint_version": c.ConstraintVersion,
 				"jurisdiction": c.Jurisdiction, "pack_id": c.PackID, "pack_version": c.PackVersion, "status": c.Status, "detail": payload},
 		})),
@@ -377,11 +381,15 @@ func (s *PgStore) RecordIPReviewRetirementBlocked(ctx context.Context, id, reaso
 		return err
 	}
 	evID := uuid.NewString()
+	rv, rvErr := eventRowVersion(ctx, tx, "ip_review_policies", "policy_id", p.PolicyID, p.TenantID)
+	if rvErr != nil {
+		return fmt.Errorf("emit event row version: %w", rvErr)
+	}
 	if _, err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: evID, AggregateType: "ip_review_policy", AggregateID: p.PolicyID, EventType: "ip.review_policy.retirement_blocked",
 		TenantID: p.TenantID, LegalEntityID: p.LegalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
 		Payload: events.Canonical(events.NewEvent(evID, events.PublishParams{
-			EventType: "ip.review_policy.retirement_blocked", TenantID: p.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
+			AggregateRowVersion: rv, EventType: "ip.review_policy.retirement_blocked", TenantID: p.TenantID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
 			Payload: map[string]interface{}{"policy_id": p.PolicyID, "policy_key": p.PolicyKey, "policy_version": p.PolicyVersion, "blocked_reason": reason,
 				"action_required": "name a successor policy in force or record a governed exception, then retire again"},
 		})),

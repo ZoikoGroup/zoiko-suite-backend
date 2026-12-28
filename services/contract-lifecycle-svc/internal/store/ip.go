@@ -113,11 +113,15 @@ func ipEmit(ctx context.Context, tx pgx.Tx, a *domain.IPAsset, eventType string,
 		return err
 	}
 	id := uuid.NewString()
+	rv, rvErr := eventRowVersion(ctx, tx, "ip_assets", "asset_id", a.AssetID, a.TenantID)
+	if rvErr != nil {
+		return fmt.Errorf("emit event row version: %w", rvErr)
+	}
 	if _, err := outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: "ip_asset", AggregateID: a.AssetID, EventType: eventType,
 		TenantID: a.TenantID, LegalEntityID: a.LegalEntityID, ActorID: au.ActorID, CorrelationID: au.CorrelationID,
 		Payload: events.Canonical(events.NewIPEvent(id, eventType, a.AssetID, a.TenantID, a.LegalEntityID, au.ActorID, au.CorrelationID,
-			map[string]interface{}{"asset": a, "detail": detail})),
+			map[string]interface{}{"asset": a, "detail": detail}).WithRowVersion(rv)),
 	}); err != nil {
 		return fmt.Errorf("emit %s: %w", eventType, err)
 	}

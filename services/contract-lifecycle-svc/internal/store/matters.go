@@ -106,11 +106,15 @@ func matterEmit(ctx context.Context, tx pgx.Tx, m *domain.Matter, eventType stri
 		return err
 	}
 	id := uuid.NewString()
+	rv, rvErr := eventRowVersion(ctx, tx, "legal_matters", "matter_id", m.MatterID, m.TenantID)
+	if rvErr != nil {
+		return fmt.Errorf("emit event row version: %w", rvErr)
+	}
 	_, err = outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: "matter", AggregateID: m.MatterID, EventType: eventType,
 		TenantID: m.TenantID, LegalEntityID: m.LegalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID,
 		Payload: events.Canonical(events.NewMatterEvent(id, eventType, m.MatterID, m.TenantID, m.LegalEntityID, a.ActorID, a.CorrelationID,
-			map[string]interface{}{"matter": m, "detail": detail})),
+			map[string]interface{}{"matter": m, "detail": detail}).WithRowVersion(rv)),
 	})
 	if err != nil {
 		return fmt.Errorf("emit %s: %w", eventType, err)

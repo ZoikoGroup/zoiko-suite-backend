@@ -21,6 +21,9 @@ type Config struct {
 	GovernanceLogURL     string
 	// Tier is the explicit, allow-listed kind of environment the service runs in (see ResolveTier).
 	Tier Tier
+	// EventStrictPayload (EVENT_STRICT_PAYLOAD, directive A10): false (default) only reports a malformed legal event in the
+	// log; true refuses to deliver it and quarantines its outbox row (MALFORMED_EVENT).
+	EventStrictPayload bool
 
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
@@ -144,6 +147,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	strictPayload, err := parseBoolFlag("EVENT_STRICT_PAYLOAD", os.Getenv("EVENT_STRICT_PAYLOAD"))
+	if err != nil {
+		return nil, err
+	}
 	relay, err := RelaySettingsFromEnv(os.Getenv)
 	if err != nil {
 		return nil, err
@@ -154,6 +161,7 @@ func Load() (*Config, error) {
 	}
 	return &Config{
 		Tier:                 tier,
+		EventStrictPayload:   strictPayload,
 		Relay:                relay,
 		PackLookupURL:        strings.TrimSpace(os.Getenv("PACK_LOOKUP_URL")),
 		BoardResolutionsURL:  strings.TrimSpace(os.Getenv("BOARD_RESOLUTIONS_URL")),
