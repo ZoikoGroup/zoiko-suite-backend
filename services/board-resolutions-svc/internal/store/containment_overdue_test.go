@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	eventingenvelope "zoiko.io/eventing/envelope"
 
@@ -186,4 +187,76 @@ func readMigration(t *testing.T, name string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// A sweep run is not a request: each RUN names one fresh correlation id (also the causation id) shared by every event it emits,
+// the system actor marks the origin, strict A10 validation does not park the events for a missing correlation/causation, and the
+// dedupe key never depends on the run id.
+func TestF6_OverdueSweep_PerRunSystemCorrelation(t *testing.T) {
+	s, pool := containmentStore(t)
+	bg := context.Background()
+	engage(t, s, tctx("tenant-a"), "le-1", containment.ClassVoteCast)
+	engage(t, s, tctx("tenant-b"), "le-9", containment.ClassVoteCast)
+	tengage(t, s, "tenant-a")
+	late := time.Now().Add(48 * time.Hour)
+	if n, err := s.SweepOverdueReviews(bg, late, 100); err != nil || n != 3 {
+		t.Fatalf("run 1 = %d, %v", n, err)
+	}
+	type ev struct{ corr, actor, dedupe string }
+	read := func(exclude string) []ev {
+		rows, err := pool.Query(bg, `SELECT payload, correlation_id, actor_id, dedupe_key FROM outbox_events WHERE event_type IN ($1,$2) AND correlation_id <> $3`, containment.EventReviewOverdue, containment.EventTenantReviewOverdue, exclude)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []ev
+		for rows.Next() {
+			var raw []byte
+			var e ev
+			if err := rows.Scan(&raw, &e.corr, &e.actor, &e.dedupe); err != nil {
+				t.Fatal(err)
+			}
+			if got := eventingenvelope.LookupString(raw, "correlation_id"); got != e.corr {
+				t.Fatalf("payload correlation %q != row %q", got, e.corr)
+			}
+			if got := eventingenvelope.LookupString(raw, "causation_id"); got != e.corr {
+				t.Fatalf("payload causation %q != correlation %q", got, e.corr)
+			}
+			v := eventingenvelope.ValidateLegal(raw, eventingenvelope.LegalOptions{})
+			for _, m := range v.Missing {
+				if strings.Contains(m, "correlation") || strings.Contains(m, "causation") {
+					t.Fatalf("sweep event missing %s: %s", m, raw)
+				}
+			}
+			out = append(out, e)
+		}
+		return out
+	}
+	run1 := read("")
+	if len(run1) != 3 {
+		t.Fatalf("run 1 events = %d", len(run1))
+	}
+	id1 := run1[0].corr
+	if _, err := uuid.Parse(id1); err != nil {
+		t.Fatalf("run id is not a UUID: %q", id1)
+	}
+	for _, e := range run1 {
+		if e.corr != id1 || e.actor != containment.ReviewSweepActor || !strings.HasPrefix(e.actor, "system:") || !strings.HasPrefix(e.dedupe, "review-overdue:") || strings.Contains(e.dedupe, id1) {
+			t.Fatalf("run 1 event: %+v (run id %s)", e, id1)
+		}
+	}
+	// a repeat run announces nothing (dedupe holds across runs; the run id is not part of the key)
+	if n, err := s.SweepOverdueReviews(bg, late, 100); err != nil || n != 0 {
+		t.Fatalf("repeat run = %d, %v", n, err)
+	}
+	// a second run with a new overdue switch carries a different id
+	engage(t, s, tctx("tenant-c"), "le-5", containment.ClassVoteCast)
+	engage(t, s, tctx("tenant-d"), "le-6", containment.ClassVoteCast)
+	if n, err := s.SweepOverdueReviews(bg, late.Add(72*time.Hour), 100); err != nil || n != 2 {
+		t.Fatalf("run 2 = %d, %v", n, err)
+	}
+	run2 := read(id1)
+	if len(run2) != 2 || run2[0].corr == id1 || run2[0].corr != run2[1].corr {
+		t.Fatalf("run 2 events: %+v (run 1 id %s)", run2, id1)
+	}
 }

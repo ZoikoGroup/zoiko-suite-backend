@@ -48,9 +48,12 @@ func (s *Store) SweepOverdueReviews(ctx context.Context, now time.Time, limit in
 	if err != nil {
 		return 0, fmt.Errorf("scan overdue containment switches: %w", err)
 	}
+	// One id per RUN: every event this run emits shares it as correlation and causation id. The sweep is not a request and
+	// has no actor, so the id is a fresh UUID and the system actor (ReviewSweepActor, "system:" prefix) marks the origin.
+	runID := uuid.NewString()
 	announced := 0
 	for _, r := range refs {
-		ok, err := s.announceOverdue(ctx, r, now)
+		ok, err := s.announceOverdue(ctx, r, now, runID)
 		if err != nil {
 			return announced, fmt.Errorf("announce overdue switch %s: %w", r.id, err)
 		}
@@ -100,7 +103,7 @@ func (s *Store) scanOverdue(ctx context.Context, now time.Time, limit int) ([]ov
 
 // announceOverdue re-reads the switch in its own tenant under a share lock (a concurrent restore wins) and, if it is still
 // ENGAGED and past its deadline, writes the deduplicated event and the audit row. It issues no UPDATE.
-func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time) (bool, error) {
+func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time, runID string) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -109,8 +112,8 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", r.tenantID); err != nil {
 		return false, err
 	}
-	// The sweep is not a request, so it names its own correlation id: the A10 event context requires one (and a causation id).
-	a := Audit{ActorID: ReviewSweepActor, CorrelationID: "containment-review-sweep-" + uuid.NewString()}
+	// The sweep is not a request, so the run names the correlation id: the A10 event context requires one (and a causation id).
+	a := Audit{ActorID: ReviewSweepActor, CorrelationID: runID}
 	var inserted bool
 	if r.tenantWide {
 		sw, err := scanTenantSwitch(tx.QueryRow(ctx, `SELECT `+tenantColumns+` FROM legal_tenant_containment WHERE tenant_switch_id=$1 AND tenant_id=$2 FOR SHARE`, r.id, r.tenantID))
@@ -165,7 +168,7 @@ func emitOverdue(ctx context.Context, tx pgx.Tx, eventType, switchID, tenantID, 
 	id := uuid.NewString()
 	body, err := json.Marshal(events.Canonical(events.NewEvent("evt-"+id, events.PublishParams{
 		EventType: eventType, EntityID: switchID, TenantID: tenantID, LegalEntityID: legalEntityID,
-		ActorID: a.ActorID, CorrelationID: a.CorrelationID, AggregateRowVersion: &rowVersion, Payload: payload,
+		ActorID: a.ActorID, CorrelationID: a.CorrelationID, CausationID: a.CorrelationID, AggregateRowVersion: &rowVersion, Payload: payload,
 	})))
 	if err != nil {
 		return false, fmt.Errorf("build %s event: %w", eventType, err)
