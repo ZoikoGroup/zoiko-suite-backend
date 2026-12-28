@@ -63,6 +63,7 @@ func main() {
 		os.Exit(1)
 	}
 	events.SetResidencyRegion(cfg.EventResidencyRegion)
+	events.SetStrictPayload(cfg.EventStrictPayload)
 
 	// ── 2. Logger ─────────────────────────────────────────────────────────────
 	log, err := zap.NewProduction()
@@ -71,6 +72,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer func() { _ = log.Sync() }()
+	log.Info("legal event payload validation", zap.Bool("event_strict_payload", cfg.EventStrictPayload))
 
 	log.Info("obligations-svc starting",
 		zap.Int("port", cfg.Port),

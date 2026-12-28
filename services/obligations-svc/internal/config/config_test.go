@@ -49,3 +49,18 @@ func TestSplitActionsFlagIsStrict(t *testing.T) {
 		}
 	}
 }
+
+func TestEventStrictPayloadDefaultsOffAndIsParsedStrictly(t *testing.T) {
+	if _, err := parseStrictBool("EVENT_STRICT_PAYLOAD", ""); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := parseStrictBool("EVENT_STRICT_PAYLOAD", ""); v {
+		t.Fatal("must default to false")
+	}
+	if v, err := parseStrictBool("EVENT_STRICT_PAYLOAD", "true"); err != nil || !v {
+		t.Fatal("true not read")
+	}
+	if _, err := parseStrictBool("EVENT_STRICT_PAYLOAD", "yes"); err == nil {
+		t.Fatal("a value other than true/false must be refused")
+	}
+}

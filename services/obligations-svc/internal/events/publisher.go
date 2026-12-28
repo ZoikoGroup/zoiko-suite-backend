@@ -133,8 +133,11 @@ func (p *Publisher) PublishObligationClosed(ctx context.Context, o domain.Obliga
 // transactional outbox. The bytes are not re-serialised, so the event_id and
 // emitted_at recorded with the business transaction are the ones delivered.
 func (p *Publisher) PublishEnvelope(ctx context.Context, key string, envelope []byte) error {
-	// The outbox holds JSONB, which re-orders keys: re-hash what is delivered.
-	msg := kafka.Message{Key: []byte(key), Value: eventingenvelope.Reseal(envelope)}
+	sealed := eventingenvelope.Reseal(envelope)
+	if err := checkPublication(p.log, key, sealed); err != nil {
+		return err
+	}
+	msg := kafka.Message{Key: []byte(key), Value: sealed}
 	if err := p.producer.WriteMessages(ctx, msg); err != nil {
 		if p.metrics != nil {
 			p.metrics.EventPublishFailures.WithLabelValues("outbox").Inc()

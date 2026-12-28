@@ -33,6 +33,11 @@ type Config struct {
 	// refuses startup.
 	SplitActionsEnforced bool
 
+	// EventStrictPayload is EVENT_STRICT_PAYLOAD (directive A10). Unset or false: a malformed legal event is only reported in the
+	// log and still delivered. true: it is not delivered and its outbox row is parked (status FAILED, MALFORMED_EVENT) for the
+	// governed redrive. Any other value refuses startup.
+	EventStrictPayload bool
+
 	DB DBConfig
 
 	Kafka KafkaConfig
@@ -154,8 +159,13 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	strict, err := parseStrictBool("EVENT_STRICT_PAYLOAD", os.Getenv("EVENT_STRICT_PAYLOAD"))
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
 		SplitActionsEnforced: split,
+		EventStrictPayload:   strict,
 		EventResidencyRegion: region,
 		Tier:                 tier,
 		// 8088: 8080-8087 are already taken by every other Phase 1 service

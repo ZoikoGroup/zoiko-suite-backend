@@ -93,6 +93,13 @@ func BuildEnvelope(legacy any) (json.RawMessage, error) {
 	// com.zoikosuite.<domain>.<aggregate>.<fact>
 	aggregate := strings.Split(canonical, ".")[3]
 	paths := aggregateIDPaths[aggregate]
+	var facts LegalFacts
+	if l, ok := legacy.(legalLegacy); ok {
+		facts = l.facts
+	}
+	raw = withCausation(raw)
+	subjectID := eventingenvelope.LookupString(raw, paths...)
+	legal, effectiveAt := legalContext(raw, name, subjectID, facts)
 
 	region := residencyRegion
 	// A clock event already names the authoritative region of its data.
@@ -106,7 +113,9 @@ func BuildEnvelope(legacy any) (json.RawMessage, error) {
 		ResidencyRegion: region,
 		Classification:  eventingenvelope.Confidential,
 		AggregateType:   aggregate,
-		AggregateID:     eventingenvelope.LookupString(raw, paths...),
+		AggregateID:     subjectID,
+		EffectiveAt:     effectiveAt,
+		Legal:           legal,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("events: build envelope for %s: %w", name, err)
