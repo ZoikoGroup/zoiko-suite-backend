@@ -108,8 +108,15 @@ var ChangeKindStatuses = map[string][]PermitStatus{
 }
 
 // ChangeApprovalGated reports whether approving a change request of this kind is a containment-gated command (H6): every
-// approval except an ENTITY_INITIATED suspension (the entity's own protective suspension) and an ENTITY_INITIATED revocation,
-// which the directive leaves undefined and which therefore stays ungated until it is decided.
+// approval except an ENTITY_INITIATED suspension and an ENTITY_INITIATED revocation, both the entity's own protective acts.
+//
+// Yash decision Q1, 28 Dec 2026 (not yet ratified by seniors): this LOOSENS a control. Approving (the checker step of) an
+// ENTITY_INITIATED REVOKE is ungated by containment, exactly like an ENTITY_INITIATED SUSPEND approval, because it is the
+// entity withdrawing its own reliance on a permit, a protective act a switch should not stop. Only the approval is ungated:
+// raising the request is unchanged, and an AUTHORITY_ORDERED revoke approval, every REINSTATE approval, VARIATION and
+// CORRECTION approvals and permit renewal stay gated. Ungated means the containment guard is never consulted, so a
+// switch-store outage (503 containment_unavailable) cannot block it either; authentication, authorization
+// (PERMIT_CHANGE_APPROVE), maker-checker (approver differs from requester) and audit all still apply.
 func ChangeApprovalGated(kind, authorityAction string) bool {
 	if authorityAction == "ENTITY_INITIATED" && (kind == ChangeSuspend || kind == ChangeRevoke) {
 		return false

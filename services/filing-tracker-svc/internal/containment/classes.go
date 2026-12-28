@@ -21,7 +21,8 @@ const (
 	// (POST /v1/permits/{id}/change-requests/{request_id}/approve) when the approval certifies a recorded authority act or
 	// creates or changes legally relied-on permit state: every REVOKE, REINSTATE, VARIATION and CORRECTION, and any
 	// AUTHORITY_ORDERED suspension. NOT gated: raising a request, declining one, and approving an ENTITY_INITIATED SUSPEND
-	// (the entity's own protective suspension). Directive ZS-LEG-DEC-083 H6.
+	// (the entity's own protective suspension) or an ENTITY_INITIATED REVOKE (Yash decision Q1, 28 Dec 2026, not yet ratified
+	// by seniors: a loosening; see domain.ChangeApprovalGated). Directive ZS-LEG-DEC-083 H6.
 	ClassPermitChangeApproval CommandClass = "PERMIT_CHANGE_APPROVAL"
 	// ClassPermitRenewalAuthorization is the renewal of a permit (POST /v1/permits/{id}/renew), which extends the legally
 	// relied-on validity. Recording the renewal application (renewal-application) is not gated.

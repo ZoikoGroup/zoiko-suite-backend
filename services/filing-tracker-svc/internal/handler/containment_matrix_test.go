@@ -47,7 +47,11 @@ func matrixCommands() []matrixCmd {
 		{"approve CORRECTION", "POST", approvePath, `{}`, ca, pcr("CORRECTION", "AUTHORITY_ORDERED")},
 		// OPEN: factual authority-ordered recording, evidence preservation, notices, protective suspension, mitigation
 		{"approve ENTITY_INITIATED SUSPEND (protective suspension)", "POST", approvePath, `{}`, "", pcr("SUSPEND", "ENTITY_INITIATED")},
-		{"approve ENTITY_INITIATED REVOKE (undecided, left open)", "POST", approvePath, `{}`, "", pcr("REVOKE", "ENTITY_INITIATED")},
+		// Yash decision Q1, 28 Dec 2026 (not yet ratified by seniors): this loosens a control. Approving an ENTITY_INITIATED REVOKE
+		// is ungated like an ENTITY_INITIATED SUSPEND approval (a protective act); the request, an AUTHORITY_ORDERED revoke
+		// approval (gated above) and every REINSTATE approval are unchanged. Authentication, authorization, maker-checker and
+		// audit still apply, and the containment guard is never consulted, so a switch-store outage cannot block it.
+		{"approve ENTITY_INITIATED REVOKE (protective, ungated: Yash decision Q1, 28 Dec 2026, not yet ratified)", "POST", approvePath, `{}`, "", pcr("REVOKE", "ENTITY_INITIATED")},
 		{"decline a change request", "POST", "/v1/permits/prm-1/change-requests/pcr-1/decline", `{}`, "", pcr("REVOKE", "AUTHORITY_ORDERED")},
 		{"request ENTITY_INITIATED suspension", "POST", "/v1/permits/prm-1/change-requests", `{"kind":"SUSPEND","reason":"r","authority_action":"ENTITY_INITIATED"}`, "", nil},
 		{"request AUTHORITY_ORDERED revoke", "POST", "/v1/permits/prm-1/change-requests", `{"kind":"REVOKE","reason":"r","authority_action":"AUTHORITY_ORDERED","evidence_ref":"e"}`, "", nil},

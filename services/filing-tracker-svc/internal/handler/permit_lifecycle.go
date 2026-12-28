@@ -130,7 +130,8 @@ func (p *PermitHandler) ApproveChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// H6: approval that certifies a recorded authority act or changes legally relied-on state is stopped by containment; the
-	// entity's own protective (ENTITY_INITIATED) suspension is never stopped. The request's kind is read from the register,
+	// entity's own protective (ENTITY_INITIATED) suspension and revocation approvals are never stopped (Yash decision Q1,
+	// 28 Dec 2026, not yet ratified by seniors). The request's kind is read from the register,
 	// after authorization and before the approval, so a contained approval changes nothing.
 	pending, err := p.lifecycle.ListPermitChangeRequests(r.Context(), pm.PermitID)
 	if err != nil {
