@@ -488,3 +488,39 @@ func TestMigration000098ProposedActionsAreDenyByDefault(t *testing.T) {
 		}
 	}
 }
+
+// Migration 000099 (Q8) registers one PROPOSED action, OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE: registered only there, with the suggested
+// tier, in no role template version or bundle (deny-by-default, no OR fallback), and distinct from the withdrawal request action.
+func TestMigration000099WithdrawalReviewDecideIsDenyByDefault(t *testing.T) {
+	const action = "OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE"
+	ms := upMigrations(t)
+	reg := registered(ms)
+	if m, ok := reg[action]; !ok || !strings.HasPrefix(m, "000099_") {
+		t.Fatalf("%s registered by %q, want 000099", action, m)
+	}
+	var mig99 string
+	for _, m := range ms {
+		if strings.HasPrefix(m.name, "000099_") {
+			mig99 = m.text
+		}
+	}
+	if !strings.Contains(mig99, "('"+action+"', 'LEGACY', 'HIGH',") || !strings.Contains(mig99, "PROPOSED") {
+		t.Errorf("%s: row, tier HIGH or PROPOSED marker not found in 000099", action)
+	}
+	if g := grants(ms)[action]; len(g) > 0 {
+		t.Errorf("%s is granted by template %v; it must be granted to nothing", action, g)
+	}
+	for _, m := range ms {
+		for _, tpl := range tplRe.FindAllStringSubmatch(m.text, -1) {
+			for _, a := range quotedRe.FindAllStringSubmatch(tpl[3], -1) {
+				if a[1] == action {
+					t.Errorf("template %s (migration %s) lists proposed action %s", tpl[1], m.name, action)
+				}
+			}
+		}
+	}
+	// the legacy action is still registered and is a different name
+	if _, ok := reg["OBLIGATION_DISPUTE_WITHDRAW"]; !ok {
+		t.Error("legacy OBLIGATION_DISPUTE_WITHDRAW is no longer registered")
+	}
+}
