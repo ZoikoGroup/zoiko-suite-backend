@@ -45,6 +45,8 @@ var canonicalType = map[string]string{
 	"obligation.dispute_withdrawal_review_approved":  "com.zoikosuite.legal.obligation-dispute.withdrawal-review-approved",
 	"obligation.dispute_withdrawal_review_declined":  "com.zoikosuite.legal.obligation-dispute.withdrawal-review-declined",
 	"obligation.dispute_remedy_fulfilment_recorded":  "com.zoikosuite.legal.obligation-dispute.remedy-fulfilment-recorded",
+	// Q6 (migration 000018): a pending withdrawal review is voided when its dispute case is resolved.
+	"obligation.dispute_withdrawal_review_voided": "com.zoikosuite.legal.obligation-dispute.withdrawal-review-voided",
 
 	// Supervised reconciliation of quarantined cases (migration 000012).
 	"obligation.dispute_quarantine_reconciliation_proposed": "com.zoikosuite.legal.obligation-dispute.quarantine-reconciliation-proposed",

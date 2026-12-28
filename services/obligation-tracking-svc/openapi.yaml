@@ -739,7 +739,7 @@ paths:
       description: |
         Directive 083 B9. The decider must be a different person than the principal who raised the dispute (403 `segregation_of_duties`), a note is required (400
         `withdrawal_review_note_required`), and the hold authority is asked again at decision time (the answer is recorded, never taken from the body). The case is
-        withdrawn as of the requester's reason; evidence and the obligation are preserved. A decided review is 409 `withdrawal_review_decided`. expected_version is the
+        withdrawn as of the requester's reason; evidence and the obligation are preserved. A decided review is 409 `withdrawal_review_decided`; a review voided because its case was resolved first (status VOIDED, reason DISPUTE_RESOLVED_BEFORE_REVIEW) is 409 `withdrawal_review_voided`. expected_version is the
         dispute's row_version.
       x-required-action: OBLIGATION_DISPUTE_WITHDRAW
       x-supports-expected-version: true

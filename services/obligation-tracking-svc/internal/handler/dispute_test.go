@@ -14,6 +14,7 @@ type fakeDisputes struct {
 	raised       int
 	lastRefs     []string
 	resolveErr   error
+	decideErr    error // returned by approve and decline of a withdrawal review when set
 	lastVersion  int64
 	lastWithdraw domain.WithdrawDisputeRequest
 
@@ -207,11 +208,17 @@ func (f *fakeDisputes) RequestWithdrawalReview(_ context.Context, _ string, r do
 func (f *fakeDisputes) ApproveWithdrawalReview(_ context.Context, _, _ string, r domain.DecideWithdrawalReviewRequest) (*domain.WithdrawalReview, *domain.Dispute, error) {
 	f.approved++
 	f.lastDecide = r
+	if f.decideErr != nil {
+		return nil, nil, f.decideErr
+	}
 	return &domain.WithdrawalReview{ReviewID: "wrv-1", Status: domain.WithdrawalReviewApproved}, &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeWithdrawn}, nil
 }
 func (f *fakeDisputes) DeclineWithdrawalReview(_ context.Context, _, _ string, r domain.DecideWithdrawalReviewRequest) (*domain.WithdrawalReview, *domain.Dispute, error) {
 	f.declined++
 	f.lastDecide = r
+	if f.decideErr != nil {
+		return nil, nil, f.decideErr
+	}
 	return &domain.WithdrawalReview{ReviewID: "wrv-1", Status: domain.WithdrawalReviewDeclined}, &domain.Dispute{DisputeID: "dsp-1", Status: domain.DisputeOpen}, nil
 }
 func (f *fakeDisputes) RecordRemedyFulfilment(_ context.Context, _ string, r domain.RecordRemedyFulfilmentRequest) (*domain.RemedyFulfilment, bool, error) {

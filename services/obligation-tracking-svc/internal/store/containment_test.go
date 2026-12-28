@@ -49,6 +49,14 @@ func containmentStore(t *testing.T) (*containment.Store, *pgxpool.Pool) {
 	if _, err := pool.Exec(ctx, string(sql17)); err != nil {
 		t.Fatalf("apply 000017: %v", err)
 	}
+	// 000018 replaces the review guard that 000017 just wrote back (idempotent as well).
+	sql18, err := os.ReadFile(filepath.Join(filepath.Dir(file), "../../deployments/migrations/000018_withdrawal_review_voided_on_resolve.up.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, string(sql18)); err != nil {
+		t.Fatalf("apply 000018: %v", err)
+	}
 	return containment.NewStore(pool), pool
 }
 

@@ -577,6 +577,10 @@ func TestMigration000017_UpDownUp_AndDownRefusesWhileLegalRecordsExist(t *testin
 	if !has("obligation_dispute_withdrawal_reviews") || !has("obligation_dispute_remedy_fulfilments") || !hasCol() || !guardKnowsUrgent() {
 		t.Fatal("up after down did not restore everything")
 	}
+	// 000018 sits on top of 000017: restore the shape the service reads
+	if err := exec(readMigration(t, "000018_withdrawal_review_voided_on_resolve.up.sql")); err != nil {
+		t.Fatalf("000018 up: %v", err)
+	}
 	s := store.NewPgStore(pool)
 	// each kind of legal record blocks the down migration
 	d, _ := openFor(t, s, "tenant-mig17")

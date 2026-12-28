@@ -148,6 +148,7 @@ func TestMigration000016_UpDownUp(t *testing.T) {
 	exec(readMigration(t, "000016_withdrawal_legal_hold_check.up.sql"))
 	exec(readMigration(t, "000016_withdrawal_legal_hold_check.up.sql"))                           // idempotent
 	exec(readMigration(t, "000017_withdrawal_review_urgent_escalation_remedy_fulfilment.up.sql")) // restore the 000017 shape the service reads
+	exec(readMigration(t, "000018_withdrawal_review_voided_on_resolve.up.sql"))                   // and the 000018 shape on top of it
 	if !hasColumn() || !guardKnowsColumn() {
 		t.Fatal("up after down did not restore the column and guard clause")
 	}

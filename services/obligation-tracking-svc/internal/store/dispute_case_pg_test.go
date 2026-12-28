@@ -626,6 +626,7 @@ func TestCase_LegacyDataMigration_KeepsHistory_FlagsAmbiguousCasesForReconciliat
 	apply("000011", false)
 	apply("000015", false)
 	apply("000017", false)
+	apply("000018", false)
 	var casesAfter10 int
 	_ = pool.QueryRow(bg, `SELECT count(*) FROM obligation_disputes`).Scan(&casesAfter10)
 	if casesAfter10 != casesBefore+1 {

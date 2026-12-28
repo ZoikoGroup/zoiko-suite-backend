@@ -140,6 +140,8 @@ func (h *Handler) writeLifecycleErr(w http.ResponseWriter, what string, err erro
 		writeCoded(w, http.StatusNotFound, "withdrawal_review_not_found", err.Error())
 	case errors.Is(err, domain.ErrWithdrawalReviewNotPending):
 		writeCoded(w, http.StatusConflict, "withdrawal_review_decided", err.Error())
+	case errors.Is(err, domain.ErrWithdrawalReviewVoided):
+		writeCoded(w, http.StatusConflict, "withdrawal_review_voided", err.Error())
 	case errors.Is(err, domain.ErrRemedyNotOrdered):
 		writeCoded(w, http.StatusUnprocessableEntity, "remedy_not_ordered", err.Error())
 	case errors.Is(err, domain.ErrIdempotencyKeyReused):

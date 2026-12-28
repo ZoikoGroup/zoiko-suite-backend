@@ -20,6 +20,10 @@ var (
 	ErrWithdrawalReviewNotFound   = errors.New("withdrawal review not found")
 	ErrWithdrawalReviewNotPending = errors.New("the withdrawal review is already decided")
 
+	// ErrWithdrawalReviewVoided means the review was voided because its dispute case was resolved first (Q6): it is moot and
+	// can no longer be decided.
+	ErrWithdrawalReviewVoided = errors.New("the withdrawal review was voided because the dispute case was resolved before it was decided")
+
 	// ErrRemedyNotOrdered means the case is not RESOLVED with an ordered remedy, or the remedy reference is not one the
 	// decision ordered.
 	ErrRemedyNotOrdered = errors.New("the case has no ordered remedy with that remedy_ref")
@@ -44,7 +48,12 @@ const (
 	WithdrawalReviewPending  = "PENDING"
 	WithdrawalReviewApproved = "APPROVED"
 	WithdrawalReviewDeclined = "DECLINED"
+	// WithdrawalReviewVoided is terminal: the dispute was resolved while the review was pending (Q6).
+	WithdrawalReviewVoided = "VOIDED"
 )
+
+// VoidReasonDisputeResolvedBeforeReview is the fixed machine reason recorded on a voided withdrawal review.
+const VoidReasonDisputeResolvedBeforeReview = "DISPUTE_RESOLVED_BEFORE_REVIEW"
 
 // HoldCheckNeedsReview reports whether a hold-check answer means the withdrawal must be reviewed instead of completing:
 // UNAVAILABLE, NOT_CONFIGURED, and the legacy NOT_CONNECTED or an empty answer (all read as "no answer from a hold source").
@@ -75,6 +84,9 @@ type WithdrawalReview struct {
 	DecidedAt             *time.Time `json:"decided_at,omitempty"`
 	DecisionNote          *string    `json:"decision_note,omitempty"`
 	HoldCheckAtDecision   *string    `json:"hold_check_at_decision,omitempty"`
+	VoidedAt              *time.Time `json:"voided_at,omitempty"`
+	VoidReasonCode        *string    `json:"void_reason_code,omitempty"`
+	VoidOutcomeCode       *string    `json:"void_outcome_code,omitempty"`
 	RowVersion            int64      `json:"row_version"`
 	DisputeRowVersion     int64      `json:"dispute_row_version,omitempty"`
 	WithdrawalCompleted   bool       `json:"withdrawal_completed"`

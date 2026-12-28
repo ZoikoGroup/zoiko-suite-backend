@@ -789,7 +789,7 @@ func TestQ8_HistoricalRowsMigrate_MappedQuarantinedAndNeverLost(t *testing.T) {
 		t.Fatalf("000016 up: %v", err)
 	}
 	// and 000011 + 000015 (containment tables) and 000017 (withdrawal reviews, urgent flag, remedy fulfilments)
-	for _, p := range []string{"000011", "000015", "000017"} {
+	for _, p := range []string{"000011", "000015", "000017", "000018"} {
 		if err := m.up(p); err != nil {
 			t.Fatalf("%s up: %v", p, err)
 		}
@@ -856,7 +856,7 @@ func TestQ8_DownMigrationMapsBackLosslesslyWhenNothingWouldBeLost(t *testing.T) 
 		t.Fatalf("forward again after down: %v", err)
 	}
 	// the service reads the quarantine and withdrawal hold-check columns added by 000012 and 000016
-	for _, p := range []string{"000012", "000016", "000011", "000015", "000017"} {
+	for _, p := range []string{"000012", "000016", "000011", "000015", "000017", "000018"} {
 		if err := m.up(p); err != nil {
 			t.Fatalf("%s up: %v", p, err)
 		}

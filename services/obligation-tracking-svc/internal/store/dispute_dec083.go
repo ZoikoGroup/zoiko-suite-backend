@@ -23,6 +23,8 @@ const (
 	EventDisputeWithdrawalReviewRequest = "obligation.dispute_withdrawal_review_requested"
 	EventDisputeWithdrawalReviewApprove = "obligation.dispute_withdrawal_review_approved"
 	EventDisputeWithdrawalReviewDecline = "obligation.dispute_withdrawal_review_declined"
+	// EventDisputeWithdrawalReviewVoided is emitted when resolving the case voids its pending withdrawal review (Q6, migration 000018).
+	EventDisputeWithdrawalReviewVoided  = "obligation.dispute_withdrawal_review_voided"
 	EventDisputeRemedyFulfilmentRecord  = "obligation.dispute_remedy_fulfilment_recorded"
 )
 
@@ -51,12 +53,12 @@ func (s *PgStore) EscalateDisputeUrgent(ctx context.Context, id string, req doma
 // ---------------------------------------------------------------------------------------------------------------------
 
 const reviewColumns = `review_id, tenant_id, dispute_id, obligation_id, legal_entity_id, status, withdrawal_reason, hold_check_at_request,
-	requested_by, requested_at, decided_by, decided_at, decision_note, hold_check_at_decision, row_version`
+	requested_by, requested_at, decided_by, decided_at, decision_note, hold_check_at_decision, voided_at, void_reason_code, void_outcome_code, row_version`
 
 func scanReview(row pgx.Row) (*domain.WithdrawalReview, error) {
 	var r domain.WithdrawalReview
 	if err := row.Scan(&r.ReviewID, &r.TenantID, &r.DisputeID, &r.ObligationID, &r.LegalEntityID, &r.Status, &r.WithdrawalReason,
-		&r.HoldCheckAtRequest, &r.RequestedBy, &r.RequestedAt, &r.DecidedBy, &r.DecidedAt, &r.DecisionNote, &r.HoldCheckAtDecision, &r.RowVersion); err != nil {
+		&r.HoldCheckAtRequest, &r.RequestedBy, &r.RequestedAt, &r.DecidedBy, &r.DecidedAt, &r.DecisionNote, &r.HoldCheckAtDecision, &r.VoidedAt, &r.VoidReasonCode, &r.VoidOutcomeCode, &r.RowVersion); err != nil {
 		return nil, err
 	}
 	r.WithdrawalCompleted = r.Status == domain.WithdrawalReviewApproved
@@ -157,6 +159,9 @@ func decideReview(ctx context.Context, tx pgx.Tx, d *domain.Dispute, reviewID, s
 			reviewID, d.TenantID, d.DisputeID).Scan(&st); e != nil {
 			return nil, domain.ErrWithdrawalReviewNotFound
 		}
+		if st == domain.WithdrawalReviewVoided {
+			return nil, domain.ErrWithdrawalReviewVoided
+		}
 		return nil, domain.ErrWithdrawalReviewNotPending
 	}
 	if err != nil {
@@ -216,10 +221,62 @@ func (s *PgStore) decideWithdrawalReview(ctx context.Context, disputeID, reviewI
 		}
 	}
 	d, err := s.transition(ctx, disputeID, cmd)
+	if errors.Is(err, domain.ErrDisputeWrongStatus) {
+		// A resolved case is not open, so the status check fires first; a review voided by that resolution gets its own answer.
+		if voided, e := s.reviewIsVoided(ctx, disputeID, reviewID); e == nil && voided {
+			return nil, nil, domain.ErrWithdrawalReviewVoided
+		}
+	}
 	if err != nil {
 		return nil, nil, err
 	}
 	return rv, d, nil
+}
+
+func (s *PgStore) reviewIsVoided(ctx context.Context, disputeID, reviewID string) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tenantID, err := s.setRLS(ctx, tx)
+	if err != nil {
+		return false, err
+	}
+	var st string
+	if err := tx.QueryRow(ctx, `SELECT status FROM obligation_dispute_withdrawal_reviews WHERE review_id=$1 AND tenant_id=$2 AND dispute_id=$3`,
+		reviewID, tenantID, disputeID).Scan(&st); err != nil {
+		return false, err
+	}
+	return st == domain.WithdrawalReviewVoided, nil
+}
+
+// voidPendingWithdrawalReview runs inside the transaction that resolves a case (Q6): a withdrawal review still PENDING for the
+// case is moot, so it becomes VOIDED with the fixed reason code, the outcome of the resolving decision, the time and the
+// actor. It writes a history entry and an outbox event, and inherits the resolve command's correlation id. A review already
+// decided is not matched (only PENDING rows are), and with no pending review nothing is written.
+func (s *PgStore) voidPendingWithdrawalReview(ctx context.Context, tx pgx.Tx, d *domain.Dispute, a Audit, now time.Time) error {
+	outcome := ""
+	if d.OutcomeCode != nil {
+		outcome = string(*d.OutcomeCode)
+	}
+	rv, err := scanReview(tx.QueryRow(ctx, `UPDATE obligation_dispute_withdrawal_reviews
+		SET status='VOIDED', voided_at=$1, void_reason_code=$2, void_outcome_code=$3, voided_by=$4, voided_subject=$5, void_correlation_id=$6
+		WHERE tenant_id=$7 AND dispute_id=$8 AND status='PENDING' RETURNING `+reviewColumns,
+		now, domain.VoidReasonDisputeResolvedBeforeReview, outcome, a.ActorID, a.Subject(), a.CorrelationID, d.TenantID, d.DisputeID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("void withdrawal review: %w", err)
+	}
+	rv.DisputeRowVersion = d.RowVersion
+	rv.PreservationStatement = domain.PreservationStatement
+	if err := appendDisputeEvent(ctx, tx, d, domain.DisputeResolved, domain.DisputeResolved, a.ActorID,
+		"withdrawal review "+rv.ReviewID+" voided ("+domain.VoidReasonDisputeResolvedBeforeReview+"): case resolved with outcome "+outcome, nil); err != nil {
+		return err
+	}
+	return s.emit(ctx, tx, d.TenantID, EventDisputeWithdrawalReviewVoided, d.ObligationID, d.LegalEntityID, withdrawalReviewPayload{d, rv})
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

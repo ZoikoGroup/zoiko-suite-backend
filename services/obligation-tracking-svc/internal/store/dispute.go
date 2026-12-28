@@ -400,6 +400,8 @@ type disputeCmd struct {
 	payload func(d *domain.Dispute) any
 	check   func(d *domain.Dispute, o *domain.Obligation, a Audit) error
 	apply   func(tx pgx.Tx, d *domain.Dispute, o *domain.Obligation, a Audit, now time.Time) error
+	// after, when set, runs in the same transaction once the case row is written (so row guards see the new status).
+	after func(tx pgx.Tx, d *domain.Dispute, a Audit, now time.Time) error
 }
 
 func (s *PgStore) transition(ctx context.Context, disputeID string, c disputeCmd) (*domain.Dispute, error) {
@@ -499,6 +501,11 @@ func (s *PgStore) transition(ctx context.Context, disputeID string, c disputeCmd
 			return nil, err
 		}
 	}
+	if c.after != nil {
+		if err := c.after(tx, d, a, now); err != nil {
+			return nil, err
+		}
+	}
 	if err := appendDisputeEvent(ctx, tx, d, prev, d.Status, a.ActorID, c.note, c.refs); err != nil {
 		return nil, err
 	}
@@ -566,6 +573,10 @@ func (s *PgStore) ResolveDispute(ctx context.Context, id string, req domain.Reso
 	}
 	return s.transition(ctx, id, disputeCmd{from: []domain.DisputeStatus{domain.DisputeInReview, domain.DisputeEscalated}, to: domain.DisputeResolved,
 		eventType: "obligation.dispute_resolved", note: req.Resolution, refs: req.EvidenceRefs, touch: true,
+		// Q6: a withdrawal review still pending for this case is moot once the case is resolved.
+		after: func(tx pgx.Tx, d *domain.Dispute, a Audit, now time.Time) error {
+			return s.voidPendingWithdrawalReview(ctx, tx, d, a, now)
+		},
 		check: func(d *domain.Dispute, o *domain.Obligation, a Audit) error {
 			if err := independent(d, o, a); err != nil {
 				return err
