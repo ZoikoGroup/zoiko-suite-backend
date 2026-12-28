@@ -17,6 +17,7 @@ import (
 
 	"zoiko.io/treasury-svc/internal/domain"
 	svcmiddleware "zoiko.io/treasury-svc/internal/middleware"
+	"zoiko.io/treasury-svc/internal/problem"
 	"zoiko.io/treasury-svc/internal/tokenization"
 )
 
@@ -353,9 +354,9 @@ func (h *Handler) GetBankAccountNumber(w http.ResponseWriter, r *http.Request) {
 	switch decision.Outcome {
 	case domain.SensitiveReadGranted:
 	case domain.SensitiveReadStepUp:
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "step_up_required",
-			"message":      "reading an account number needs a recent step-up authentication",
-			"reason_codes": decision.ReasonCodes, "access_decision_id": decision.AccessDecisionID})
+		problem.Write(w, r, http.StatusForbidden, "step_up_required",
+			"reading an account number needs a recent step-up authentication",
+			map[string]any{"reason_codes": decision.ReasonCodes, "access_decision_id": decision.AccessDecisionID})
 		return
 	default:
 		h.writeAuthzErr(w, domain.ErrAuthorizationDenied)

@@ -31,11 +31,11 @@ func r3Execute(t *testing.T, r chi.Router) (int, string, string) {
 	t.Helper()
 	rr := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/execute", nil, "executor-1")
 	var body struct {
-		Error   string `json:"error"`
-		Message string `json:"message"`
+		Error  string `json:"error"`
+		Detail string `json:"detail"`
 	}
 	_ = json.Unmarshal(rr.Body.Bytes(), &body)
-	return rr.Code, body.Error, body.Message
+	return rr.Code, body.Error, body.Detail
 }
 
 // Q1/Q4: with no type register and no certified calendar, an approved transfer due today is not sent, and nothing

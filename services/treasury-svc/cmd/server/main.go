@@ -35,6 +35,7 @@ import (
 	svcmiddleware "zoiko.io/treasury-svc/internal/middleware"
 	"zoiko.io/treasury-svc/internal/mtls"
 	"zoiko.io/treasury-svc/internal/postingresumer"
+	"zoiko.io/treasury-svc/internal/problem"
 	"zoiko.io/treasury-svc/internal/ref03"
 	"zoiko.io/treasury-svc/internal/stalewatch"
 	"zoiko.io/treasury-svc/internal/store"
@@ -237,6 +238,11 @@ func main() {
 	// actor, correlation and — on material writes — an idempotency key.
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
 	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
+	// TR-18b (B52): every refusal is an RFC 9457 problem document. Innermost, so each handler's writer carries its
+	// request (request_id, correlation_id, instance); unknown routes and wrong methods answer the same way.
+	r.Use(problem.Capture)
+	r.NotFound(problem.NotFound)
+	r.MethodNotAllowed(problem.MethodNotAllowed)
 
 	h := handler.New(pgStore, authzClient, clientsWrapper, transferClients, bankingConnectorClient, log, currencyClient).
 		WithTokenization(tokenizer, cfg.TokenizationEnforced).

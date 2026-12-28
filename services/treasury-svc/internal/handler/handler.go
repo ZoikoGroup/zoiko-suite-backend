@@ -14,6 +14,7 @@ import (
 
 	"zoiko.io/treasury-svc/internal/domain"
 	svcmiddleware "zoiko.io/treasury-svc/internal/middleware"
+	"zoiko.io/treasury-svc/internal/problem"
 	"zoiko.io/treasury-svc/internal/tokenization"
 )
 
@@ -926,9 +927,9 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	_ = json.NewEncoder(w).Encode(data)
 }
 
+// writeError answers a refusal as an RFC 9457 problem document (TR-18b, B52):
+// code is the stable code, msg the detail, and the request ids come from the
+// request problem.Capture stored on w. See internal/problem.
 func writeError(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, map[string]string{
-		"error":   code,
-		"message": msg,
-	})
+	problem.WriteFor(w, status, code, msg)
 }

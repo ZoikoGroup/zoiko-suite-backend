@@ -282,7 +282,7 @@ listed below; **Missing** = no route.
   atomically in the store; the unversioned `UpdateBankAccountStatus` bypass
   is removed. The 0.00 balance trace was already removed by TR-01 (A9, B15).
   Entity ownership stays met by immutability. Still open (TR-18b): the §4
-  stable problem types.
+  stable problem types; done for treasury in B52 (TR-18b1).
 
 ### BNK-08 — Cash Position
 
@@ -1653,7 +1653,7 @@ These BNK-10 rules are met and verified in the code:
   - **Not done (TR-18b).** The §4 stable problem types
     (`BANK_ACCOUNT_UNVERIFIED`, `CASH_SOURCE_STALE`,
     `TREASURY_AUTH_INVALIDATED`, ...): the service still returns its own
-    snake_case `error` codes in `{"error","message"}`.
+    snake_case `error` codes in `{"error","message"}`. Done in B52 (TR-18b1).
 
   Tests: `internal/store/tr18_account_version_test.go` (integration: every
   command bumps the version; a stale version changes nothing; stale before
@@ -2747,6 +2747,56 @@ These BNK-10 rules are met and verified in the code:
   down (also as the owner) (`internal/store/tr05b3_posting_work_test.go`). Mutation checks: 98 mutants, 95 caught,
   3 equivalent (the return's status check, duplicated by the reason invariant; each overdue time filter alone, killed
   together); 6 first-run survivors closed.
+
+- **B52. Every treasury refusal is an RFC 9457 problem document, and a Banking §4 condition carries its stable problem
+  type (tracker TR-18b1; ZS-SVC-E-001 §4 "Errors", ZS-API-001 §12 and §33).** Before, errors were
+  `{"error","message"}` with treasury's own codes as `application/json`, and none of §4's stable problem types appeared.
+  1. **The document.** `application/problem+json` (`internal/problem`, written through the shared
+     `identity-envelope/apicontract`) with §12's members: `type`, `title`, `status`, `detail` (the old `message`),
+     `instance` (`urn:zoikosuite:problem:<request id>`), `code`, `request_id`, `correlation_id`, `retryable` (true for
+     503, 429 and 504 only), plus `Cache-Control: no-store` and the `Zoiko-Request-Id`/`X-Request-Id` headers.
+     `request_id` is the id treasury's own logs carry (chi's, which honours an incoming `X-Request-Id`). Every one of the
+     300-odd refusals goes through it (`writeError` finds the request on the writer: `problem.Capture` is the innermost
+     router middleware), and so do the envelope refusal (`envelope_incomplete`, its `violations` and `service` kept), the
+     step-up refusal (`reason_codes`, `access_decision_id` kept), unknown routes (`route_not_found`) and wrong methods
+     (`method_not_allowed`).
+  2. **The codes are unchanged.** `code` is the same lower_snake_case code as before (§12: clients branch on it), and the
+     pre-9457 `error` member still carries it, for the console's `readErrorDetail` and any caller not yet reading `code`.
+     `message` is gone: its text is `detail`, which `readErrorDetail` already reads, and keeping both would print it twice.
+     No service parses treasury's error bodies (financial-close-svc, banking-connector-svc and the payment adapter branch
+     on the status only), so none changes.
+  3. **§4 types.** The eleven types are one shared list for the Banking domain (`zoiko.io/contract/banking`,
+     `ProblemType`: URI and fixed title per type), so every Banking service will publish the same type for the same
+     condition. Following §12's own example (type `domain-validation`, code `invoice_tax_point_invalid`), the §4 type is
+     the problem's `type` URI (`https://api.zoikosuite.com/problems/cash-source-stale`) and `code` stays the finer code.
+     A refusal that is no §4 condition keeps its code's own type URI. Treasury's mapping, listed only where the code is
+     that condition and nothing broader (interim, reversible: a later mapping changes only `type`):
+
+     | `code` | §4 type |
+     |---|---|
+     | `source_account_unverified`, `target_account_unverified` | `BANK_ACCOUNT_UNVERIFIED` |
+     | `cash_source_stale` | `CASH_SOURCE_STALE` |
+     | `protected_fields_changed`, `transfer_type_revoked`, `fee_policy_not_active` | `TREASURY_AUTH_INVALIDATED` |
+     | `prior_payment_unresolved` | `PAYMENT_OUTCOME_UNKNOWN` |
+     | `leg_evidence_conflict` | `FINAL_STATE_CONFLICT` |
+
+     Not mapped on purpose: `*_account_not_active` (a SUSPENDED or CLOSED account is not "unverified"),
+     `inbound_credit_reversed` (a reversed credit evidences nothing; it is no conflicting final state),
+     `payment_generation_superseded` (a resubmission, not a changed subject). The other six types are conditions of other
+     Banking services (connections, statements, normalization, reconciliation, payment subject and callbacks).
+  - **Not here (TR-18b2).** banking-connector-svc, bank-reconciliation-svc and the payment services still answer their
+    own bodies; each moves onto the same document and the shared list, with its own mapping.
+  - **Found and fixed.** `Dockerfile.dockerignore` left out `identity-envelope`, which the Dockerfile copies since
+    TR-05d4c, so the image could not build; it now keeps `identity-envelope` and `_contract`.
+  - **Not changed.** A few 503 refusals still put a store error's text in `detail` (`store_error`, as before in
+    `message`); a separate change, since the text is also what operators read today.
+  Tests: the shared list against §4's own list and order, URIs and titles (`_contract/banking/problems_test.go`); every
+  §12 member, the request ids through wrapping writers, retryable, extra members never replacing the contract, unknown
+  routes and methods, the mapping exactly as above, every mapped code written by a handler and every written code
+  lower_snake_case (`internal/problem/problem_test.go`); the envelope refusal (`internal/envelope/tr18b_problem_test.go`);
+  refusals through the real routes, a §4 type replacing the code's own, an outage retryable, the step-up members
+  (`internal/handler/tr18b_problem_test.go`). Mutation checks: 28 mutants, 28 caught (2 first-run survivors closed: a
+  §4 type equal to the code's own URI, the step-up members).
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 
