@@ -105,8 +105,14 @@ func main() {
 	if err != nil {
 		logger.Fatal("invalid CONTAINMENT_OVERDUE_SWEEP_INTERVAL", zap.Error(err))
 	}
+	// Q7: CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL (Go duration, 1h to 30d) repeats the overdue alert once per elapsed interval while
+	// a switch stays overdue. Unset (no default) announces once. It never releases or changes a switch.
+	repeatEvery, err := containment.ParseOverdueRepeatInterval(os.Getenv("CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL"))
+	if err != nil {
+		logger.Fatal("invalid CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL", zap.Error(err))
+	}
 	if sweepEvery > 0 {
-		go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool), sweepEvery, logger)
+		go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool).WithOverdueRepeatInterval(repeatEvery), sweepEvery, logger)
 	}
 
 	var authzClient *authz.Client

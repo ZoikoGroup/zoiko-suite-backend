@@ -261,3 +261,176 @@ func TestF6_OverdueSweep_PerRunSystemCorrelation(t *testing.T) {
 		t.Fatalf("run 2 events: %+v (run 1 id %s)", run2, id1)
 	}
 }
+
+// ---- Q7: optional repeat of the review-overdue alert -------------------------------------------------------------------------
+// bucket = floor((now - expires_at) / interval); bucket 0 keeps the legacy dedupe key, bucket >= 1 is "<legacy>:<bucket>".
+
+func overdueKeys(t *testing.T, pool *pgxpool.Pool, aggregateID string) []string {
+	t.Helper()
+	rows, err := pool.Query(context.Background(), `SELECT dedupe_key FROM outbox_events WHERE aggregate_id=$1 AND dedupe_key LIKE 'review-overdue:%' ORDER BY dedupe_key`, aggregateID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, k)
+	}
+	return out
+}
+
+func sweepN(t *testing.T, s *containment.Store, now time.Time, want int, msg string) {
+	t.Helper()
+	if n, err := s.SweepOverdueReviews(context.Background(), now, 100); err != nil || n != want {
+		t.Fatalf("%s: sweep announced %d (%v), want %d", msg, n, err, want)
+	}
+}
+
+func TestQ7_RepeatIntervalUnset_AnnouncesOnce_PayloadUnchanged(t *testing.T) {
+	s, pool := containmentStore(t)
+	sw := engage(t, s, tctx("tenant-a"), "le-1", containment.ClassVoteCast)
+	for _, d := range []time.Duration{time.Minute, 30 * time.Hour, 90 * 24 * time.Hour} {
+		n := 0
+		if d == time.Minute {
+			n = 1
+		}
+		sweepN(t, s, sw.ExpiresAt.Add(d), n, "interval unset")
+	}
+	if k := overdueKeys(t, pool, sw.SwitchID); len(k) != 1 || k[0] != "review-overdue:"+sw.SwitchID {
+		t.Fatalf("keys %v", k)
+	}
+	var payload string
+	if err := pool.QueryRow(context.Background(), `SELECT payload::text FROM outbox_events WHERE aggregate_id=$1 AND dedupe_key LIKE 'review-overdue:%'`, sw.SwitchID).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(payload, "review_overdue_repeat") {
+		t.Fatalf("payload changed with repeat off: %s", payload)
+	}
+}
+
+func TestQ7_RepeatsOncePerBucket_EntityAndTenantWide_NeverChangesSwitch(t *testing.T) {
+	s, pool := containmentStore(t)
+	bg := context.Background()
+	s.WithOverdueRepeatInterval(2 * time.Hour)
+	sw := engage(t, s, tctx("tenant-a"), "le-1", containment.ClassVoteCast)
+	tw := tengage(t, s, "tenant-b")
+	rowOf := func() string {
+		var a, b string
+		if err := pool.QueryRow(bg, `SELECT (row_version, status, expires_at)::text FROM legal_containment_switches WHERE switch_id=$1`, sw.SwitchID).Scan(&a); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(bg, `SELECT (row_version, status, expires_at)::text FROM legal_tenant_containment WHERE tenant_switch_id=$1`, tw.TenantSwitchID).Scan(&b); err != nil {
+			t.Fatal(err)
+		}
+		return a + "|" + b
+	}
+	before := rowOf()
+	e, te := sw.ExpiresAt, tw.ExpiresAt
+	// not yet overdue
+	sweepN(t, s, e.Add(-time.Minute), 0, "before the deadline")
+	// bucket 0 (legacy key), then many ticks in the same bucket announce nothing
+	sweepN(t, s, e.Add(time.Minute), 1+boolInt(te.Before(e.Add(time.Minute))), "bucket 0")
+	_ = te
+	sweepN(t, s, e.Add(5*time.Minute), 0, "bucket 0, next tick")
+	sweepN(t, s, e.Add(100*time.Minute), 0, "bucket 0, late in the bucket")
+	first := overdueCount(t, pool)
+	// bucket 1 and 2: once each
+	sweepN(t, s, maxT(e, te).Add(2*time.Hour+time.Minute), 2, "bucket 1")
+	sweepN(t, s, maxT(e, te).Add(3*time.Hour), 0, "bucket 1, next tick")
+	sweepN(t, s, maxT(e, te).Add(4*time.Hour+time.Minute), 2, "bucket 2")
+	sweepN(t, s, maxT(e, te).Add(4*time.Hour+30*time.Minute), 0, "bucket 2, next tick")
+	if got := overdueCount(t, pool); got != first+4 {
+		t.Fatalf("overdue events %d, want %d", got, first+4)
+	}
+	if k := overdueKeys(t, pool, sw.SwitchID); len(k) != 3 || k[0] != "review-overdue:"+sw.SwitchID ||
+		k[1] != "review-overdue:"+sw.SwitchID+":1" || k[2] != "review-overdue:"+sw.SwitchID+":2" {
+		t.Fatalf("entity keys %v", k)
+	}
+	if k := overdueKeys(t, pool, tw.TenantSwitchID); len(k) != 3 {
+		t.Fatalf("tenant-wide keys %v", k)
+	}
+	// the payload carries the repeat count
+	for _, want := range []string{`"review_overdue_repeat":0`, `"review_overdue_repeat":1`, `"review_overdue_repeat":2`} {
+		if n := scalarInt(t, pool, `SELECT count(*) FROM outbox_events WHERE aggregate_id=$1 AND replace(payload::text,' ','') LIKE '%'||$2||'%'`, sw.SwitchID, want); n != 1 {
+			t.Fatalf("%s found %d times in the entity events", want, n)
+		}
+	}
+	// one audit row per announcement, and no unique index on audit rows blocks a repeat
+	hist, _ := s.History(tctx("tenant-a"), sw.SwitchID)
+	rows := 0
+	for _, h := range hist {
+		if h.Action == "REVIEW_OVERDUE" {
+			rows++
+		}
+	}
+	if rows != 3 {
+		t.Fatalf("audit REVIEW_OVERDUE rows %d, want 3", rows)
+	}
+	if after := rowOf(); after != before {
+		t.Fatalf("the repeat changed a switch:\n before %s\n after  %s", before, after)
+	}
+	if err := s.Check(tctx("tenant-a"), "le-1", containment.ClassVoteCast); !isContained(err) {
+		t.Fatalf("repeating released the switch: %v", err)
+	}
+}
+
+func TestQ7_UpgradeDoesNotReannounceBucketZero_RestoredAndProposalsStop(t *testing.T) {
+	s, pool := containmentStore(t)
+	sw := engage(t, s, tctx("tenant-a"), "le-1", containment.ClassVoteCast)
+	rest := engage(t, s, tctx("tenant-b"), "le-9", containment.ClassVoteCast)
+	prop := propose(t, s, tctx("tenant-c"), "le-1", containment.ClassVoteCast)
+	e := sw.ExpiresAt
+	// announced before the repeat existed (legacy key)
+	sweepN(t, s, e.Add(time.Minute), 2, "repeat off")
+	// the repeat is switched on: still in bucket 0 -> not announced again
+	s.WithOverdueRepeatInterval(time.Hour)
+	sweepN(t, s, e.Add(10*time.Minute), 0, "upgrade, bucket 0")
+	// a later bucket is announced once (only the current bucket, earlier ones are not back-filled)
+	sweepN(t, s, e.Add(3*time.Hour+time.Minute), 2, "bucket 3")
+	if k := overdueKeys(t, pool, sw.SwitchID); len(k) != 2 || k[1] != "review-overdue:"+sw.SwitchID+":3" {
+		t.Fatalf("keys after upgrade %v", k)
+	}
+	// a restored switch stops being announced
+	rv, err := s.Review(tctx("tenant-b"), rest.SwitchID, rest.RowVersion, "ev-1", "rev-1", as("reviewer-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Restore(tctx("tenant-b"), rest.SwitchID, rv.RowVersion, "recon-1", as("restorer-1")); err != nil {
+		t.Fatal(err)
+	}
+	sweepN(t, s, e.Add(4*time.Hour+time.Minute), 1, "bucket 4: only the still-engaged switch")
+	if k := overdueKeys(t, pool, rest.SwitchID); len(k) != 2 {
+		t.Fatalf("restored switch keys %v (bucket 0 and 3 only)", k)
+	}
+	// a cancelled proposal is never announced
+	if _, err := s.Cancel(tctx("tenant-c"), prop.SwitchID, prop.RowVersion, as("canceller-1")); err != nil {
+		t.Fatal(err)
+	}
+	sweepN(t, s, e.Add(9*time.Hour), 1, "bucket 9: only the engaged switch")
+	if k := overdueKeys(t, pool, prop.SwitchID); len(k) != 0 {
+		t.Fatalf("cancelled proposal announced: %v", k)
+	}
+}
+
+func overdueCount(t *testing.T, pool *pgxpool.Pool) int {
+	t.Helper()
+	return scalarInt(t, pool, `SELECT count(*) FROM outbox_events WHERE dedupe_key LIKE 'review-overdue:%'`)
+}
+
+func maxT(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
