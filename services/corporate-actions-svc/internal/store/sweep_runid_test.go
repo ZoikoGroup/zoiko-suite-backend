@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,6 +56,9 @@ func TestSweepRunID_SharedPerRun_DistinctAcrossRuns_StrictDelivers(t *testing.T)
 		for i := range corr {
 			if corr[i] == "" || actor[i] != containment.ReviewSweepActor {
 				t.Fatalf("%s: correlation %q actor %q", et, corr[i], actor[i])
+			}
+			if !strings.HasPrefix(corr[i], events.SystemRunPrefix) || len(corr[i]) <= len(events.SystemRunPrefix) {
+				t.Fatalf("run id %q must be %s<uuid>", corr[i], events.SystemRunPrefix)
 			}
 			if run1 == "" {
 				run1 = corr[i]
