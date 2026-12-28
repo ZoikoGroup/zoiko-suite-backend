@@ -14,6 +14,7 @@ import (
 	eventingenvelope "zoiko.io/eventing/envelope"
 
 	"zoiko.io/board-resolutions-svc/internal/containment"
+	"zoiko.io/board-resolutions-svc/internal/events"
 )
 
 // Directive ZS-LEG-DEC-083 F6: an ENGAGED switch (per-entity or tenant-wide) past its review deadline raises ONE overdue-review
@@ -237,8 +238,8 @@ func TestF6_OverdueSweep_PerRunSystemCorrelation(t *testing.T) {
 		t.Fatalf("run 1 events = %d", len(run1))
 	}
 	id1 := run1[0].corr
-	if _, err := uuid.Parse(id1); err != nil {
-		t.Fatalf("run id is not a UUID: %q", id1)
+	if _, err := uuid.Parse(strings.TrimPrefix(id1, events.SystemRunPrefix)); err != nil || !strings.HasPrefix(id1, events.SystemRunPrefix) {
+		t.Fatalf("run id is not system:run:<uuid>: %q", id1)
 	}
 	for _, e := range run1 {
 		if e.corr != id1 || e.actor != containment.ReviewSweepActor || !strings.HasPrefix(e.actor, "system:") || !strings.HasPrefix(e.dedupe, "review-overdue:") || strings.Contains(e.dedupe, id1) {

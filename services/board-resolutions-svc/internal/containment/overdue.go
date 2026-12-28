@@ -50,7 +50,7 @@ func (s *Store) SweepOverdueReviews(ctx context.Context, now time.Time, limit in
 	}
 	// One id per RUN: every event this run emits shares it as correlation and causation id. The sweep is not a request and
 	// has no actor, so the id is a fresh UUID and the system actor (ReviewSweepActor, "system:" prefix) marks the origin.
-	runID := uuid.NewString()
+	runID := events.NewRunCorrelationID()
 	announced := 0
 	for _, r := range refs {
 		ok, err := s.announceOverdue(ctx, r, now, runID)
