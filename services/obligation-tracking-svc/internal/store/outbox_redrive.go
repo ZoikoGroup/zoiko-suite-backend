@@ -47,6 +47,11 @@ var (
 	ErrRedriveSameActor       = errors.New("maker-checker: the requester of a bulk redrive cannot approve or reject it")
 	ErrRedriveNotBulk         = errors.New("only a bulk redrive waits for a second actor")
 	ErrRedriveRateLimited     = errors.New("redrive rate limit reached for this actor: try again later")
+	// ErrRedriveConsumerInboxNotConfirmed (Q25): a bulk redrive re-publishes many original events, so every consumer must
+	// tolerate a duplicate. No consumer-side idempotency inbox can be inspected from here, so the gate is an operator
+	// ATTESTATION (REDRIVE_CONSUMER_INBOX_CONFIRMED=true), not a verification.
+	ErrRedriveConsumerInboxNotConfirmed = errors.New("bulk redrive is refused: it is not confirmed that consumers have an idempotency inbox. " +
+		"Set REDRIVE_CONSUMER_INBOX_CONFIRMED=true only if the operators attest it; that flag is an unverified operator attestation, not a check")
 )
 
 // Hard ceilings (directive ZS-LEG-DEC-083 G4): one direct redrive is at most 25 rows, one bulk redrive at most 500, and
@@ -83,6 +88,9 @@ type RedrivePolicy struct {
 	// ErrRedriveRateLimited). Zero disables the limit; the HTTP handler always configures one.
 	RateLimit  int
 	RateWindow time.Duration
+	// ConsumerInboxAttested (Q25) is the value of REDRIVE_CONSUMER_INBOX_CONFIRMED: an UNVERIFIED operator attestation that
+	// every consumer has an idempotency inbox. Without it a BULK redrive is refused; a DIRECT one and a dry run are not.
+	ConsumerInboxAttested bool
 }
 
 // RedrivePreview is the read-only result of a dry run: what a real request with the same scope would freeze and how it
@@ -99,6 +107,8 @@ type RedrivePreview struct {
 	DirectLimit        int          `json:"direct_limit"`
 	MaxRows            int          `json:"max_rows"`
 	ApprovalTTLSeconds int64        `json:"approval_ttl_seconds"`
+	// ConsumerInboxAttested: whether the (unverified) operator attestation that allows a BULK redrive is set (Q25).
+	ConsumerInboxAttested bool `json:"consumer_inbox_attested"`
 }
 
 // RedriveScope names what a redrive covers. LegalEntityID is required: authorization is per legal entity.
@@ -107,6 +117,9 @@ type RedriveScope struct {
 	EventType        string   `json:"event_type,omitempty"`
 	EventIDs         []string `json:"event_ids,omitempty"`
 	OlderThanSeconds int64    `json:"older_than_seconds,omitempty"`
+	// ConsumerInboxAttested is set by the service, never by the caller, on a BULK redrive allowed by the operator's
+	// UNVERIFIED attestation REDRIVE_CONSUMER_INBOX_CONFIRMED=true (Q25). It is recorded in the frozen scope of the request.
+	ConsumerInboxAttested bool `json:"consumer_inbox_attested,omitempty"`
 }
 
 // RedriveRequest is one request for a redrive.
@@ -384,6 +397,7 @@ func (s *PgStore) PreviewRedrive(ctx context.Context, req RedriveRequest, p Redr
 		DryRun: true, LegalEntityID: sel.scope.LegalEntityID, Scope: sel.scope, Mode: mode, RequiresApproval: mode == RedriveModeBulk,
 		WouldRequeueCount: len(sel.ids), EventIDs: sel.ids, IneligibleEventIDs: sel.ineligible,
 		DirectLimit: p.DirectLimit, MaxRows: p.MaxRows, ApprovalTTLSeconds: int64(p.ApprovalTTL.Seconds()),
+		ConsumerInboxAttested: p.ConsumerInboxAttested,
 	}, nil
 }
 
@@ -409,6 +423,18 @@ func (s *PgStore) requestRedriveTx(ctx context.Context, tx pgx.Tx, tenant string
 	}
 	req.Reason, req.Scope = strings.TrimSpace(req.Reason), sel.scope
 	ids, ineligible := sel.ids, sel.ineligible
+	mode := RedriveModeDirect
+	if len(ids) > p.DirectLimit {
+		mode = RedriveModeBulk
+	}
+	// Q25: the caller can never set the attestation; the service records it only on an allowed BULK redrive.
+	req.Scope.ConsumerInboxAttested = false
+	if mode == RedriveModeBulk {
+		if !p.ConsumerInboxAttested {
+			return nil, ErrRedriveConsumerInboxNotConfirmed
+		}
+		req.Scope.ConsumerInboxAttested = true
+	}
 	if p.RateLimit > 0 {
 		// Serialise one actor's requests so two concurrent ones cannot both slip under the limit.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "redrive-rate|"+tenant+"|"+req.Actor); err != nil {
@@ -425,10 +451,6 @@ func (s *PgStore) requestRedriveTx(ctx context.Context, tx pgx.Tx, tenant string
 		}
 	}
 
-	mode := RedriveModeDirect
-	if len(ids) > p.DirectLimit {
-		mode = RedriveModeBulk
-	}
 	return s.insertRedrive(ctx, tx, tenant, req, p, mode, ids, ineligible)
 }
 

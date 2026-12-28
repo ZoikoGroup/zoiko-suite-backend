@@ -106,8 +106,15 @@ const rdEvent = "11111111-1111-1111-1111-111111111111"
 
 func rdDo(t *testing.T, g *rdGrants, f *rdFakeStore, method, path, principal, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	cfg := DefaultRedriveConfig()
+	cfg.ConsumerInboxConfirmed = true // the Q25 gate is exercised explicitly by rdDoCfg tests
+	return rdDoCfg(t, cfg, g, f, method, path, principal, body)
+}
+
+func rdDoCfg(t *testing.T, cfg RedriveConfig, g *rdGrants, f *rdFakeStore, method, path, principal, body string) *httptest.ResponseRecorder {
+	t.Helper()
 	r := chi.NewRouter()
-	RegisterOutboxRedriveRoutes(r, NewOutboxRedriveHandler(g, f, nil, DefaultRedriveConfig()))
+	RegisterOutboxRedriveRoutes(r, NewOutboxRedriveHandler(g, f, nil, cfg))
 	req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
 	if principal != "" {
 		req.Header.Set("X-Principal-Id", principal)
@@ -355,5 +362,71 @@ func TestRedriveConfigFromEnv_CeilingsAndRateLimit(t *testing.T) {
 	t.Setenv("OUTBOX_REDRIVE_RATE_WINDOW", "30m")
 	if c, err = RedriveConfigFromEnv(); err != nil || c.RateLimit != 3 || c.RateWindow != 30*time.Minute {
 		t.Fatalf("configured: %+v %v", c, err)
+	}
+}
+
+// Q25: a bulk redrive is refused (409 consumer_inbox_not_confirmed) unless REDRIVE_CONSUMER_INBOX_CONFIRMED=true.
+func TestRedriveRoutes_Q25_BulkGate(t *testing.T) {
+	grants := func() *rdGrants {
+		return &rdGrants{grants: rdGrant("op", "le-1", "OUTBOX_REDRIVE_REQUEST", "OUTBOX_REDRIVE_APPROVE")}
+	}
+	pending := &store.Redrive{RedriveID: rdEvent, LegalEntityID: "le-1", Status: "PENDING_APPROVAL", Mode: "BULK"}
+	direct := &store.Redrive{RedriveID: rdEvent, LegalEntityID: "le-1", Status: "EXECUTED", Mode: "DIRECT"}
+	off := DefaultRedriveConfig()
+	on := off
+	on.ConsumerInboxConfirmed = true
+	if off.ConsumerInboxConfirmed {
+		t.Fatal("the attestation must default to false")
+	}
+	body := `{"legal_entity_id":"le-1","reason":"fixed"}`
+
+	// request: the store refuses a bulk redrive when the policy carries no attestation; the handler passes the config through
+	f := &rdFakeStore{err: store.ErrRedriveConsumerInboxNotConfirmed}
+	w := rdDoCfg(t, off, grants(), f, "POST", "/v1/admin/outbox/redrives", "op", body)
+	rdCode(t, w, http.StatusConflict)
+	if !strings.Contains(w.Body.String(), `"code":"consumer_inbox_not_confirmed"`) || !strings.Contains(w.Body.String(), "unverified operator attestation") {
+		t.Fatalf("body %s", w.Body.String())
+	}
+	f = &rdFakeStore{redrive: pending}
+	rdCode(t, rdDoCfg(t, on, grants(), f, "POST", "/v1/admin/outbox/redrives", "op", body), http.StatusAccepted)
+	// direct and dry run are served with the flag off
+	rdCode(t, rdDoCfg(t, off, grants(), &rdFakeStore{redrive: direct}, "POST", "/v1/admin/outbox/redrives", "op", body), http.StatusOK)
+	rdCode(t, rdDoCfg(t, off, grants(), &rdFakeStore{}, "POST", "/v1/admin/outbox/redrives", "op", `{"legal_entity_id":"le-1","dry_run":true}`), http.StatusOK)
+
+	// approval of a bulk redrive is refused with the flag off (never reaches the store); reject is not
+	f = &rdFakeStore{redrive: pending}
+	w = rdDoCfg(t, off, grants(), f, "POST", "/v1/admin/outbox/redrives/"+rdEvent+"/approve", "op", `{}`)
+	rdCode(t, w, http.StatusConflict)
+	if !strings.Contains(w.Body.String(), "consumer_inbox_not_confirmed") {
+		t.Fatalf("body %s", w.Body.String())
+	}
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "approve:") {
+			t.Fatal("a refused approval reached the store")
+		}
+	}
+	rdCode(t, rdDoCfg(t, off, grants(), &rdFakeStore{redrive: pending}, "POST", "/v1/admin/outbox/redrives/"+rdEvent+"/reject", "op", `{"note":"no"}`), http.StatusOK)
+	rdCode(t, rdDoCfg(t, on, grants(), &rdFakeStore{redrive: pending}, "POST", "/v1/admin/outbox/redrives/"+rdEvent+"/approve", "op", `{}`), http.StatusOK)
+
+	// single-row requeue is unaffected
+	rdCode(t, rdDoCfg(t, off, &rdGrants{grants: rdGrant("op", "le-1", "OUTBOX_EVENT_REQUEUE")}, &rdFakeStore{entity: "le-1"}, "POST", "/v1/admin/outbox/"+rdEvent+"/requeue", "op", `{"reason":"fixed"}`), http.StatusOK)
+}
+
+func TestRedriveConfigFromEnv_Q25_ConsumerInboxConfirmed(t *testing.T) {
+	t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", "")
+	if c, err := RedriveConfigFromEnv(); err != nil || c.ConsumerInboxConfirmed {
+		t.Fatalf("default: %+v %v", c, err)
+	}
+	for v, want := range map[string]bool{"true": true, "false": false} {
+		t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", v)
+		if c, err := RedriveConfigFromEnv(); err != nil || c.ConsumerInboxConfirmed != want {
+			t.Fatalf("%s: %+v %v", v, c, err)
+		}
+	}
+	for _, v := range []string{"TRUE", "1", "yes", "True", "on"} {
+		t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", v)
+		if _, err := RedriveConfigFromEnv(); err == nil {
+			t.Fatalf("REDRIVE_CONSUMER_INBOX_CONFIRMED=%q was accepted", v)
+		}
 	}
 }
