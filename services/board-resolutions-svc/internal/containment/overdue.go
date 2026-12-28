@@ -87,67 +87,100 @@ type overdueRef struct {
 	tenantWide   bool
 }
 
-// SweepOverdueReviews announces ENGAGED switches (per-entity and tenant-wide) whose review deadline is before now, at most
-// limit per kind, and returns how many were newly announced. It never changes a switch.
+// defaultOverdueScanPage is the page size used when the caller passes a non-positive limit.
+const defaultOverdueScanPage = 500
+
+// SweepOverdueReviews announces ENGAGED switches (per-entity and tenant-wide) whose review deadline is before now and returns
+// how many were newly announced. It never changes a switch.
+//
+// limit is the PAGE size, not a cap: each kind is read in keyset pages of at most limit rows ordered by (expires_at, tenant, id),
+// and the sweep keeps paging until a page comes back short, so every overdue switch is visited in one run however many there
+// are. Each page is its own short read-only transaction and each switch is still announced in its own transaction. Announcing
+// never modifies a switch, so the pages are stable; a switch restored meanwhile simply drops out (announceOverdue re-checks).
 func (s *Store) SweepOverdueReviews(ctx context.Context, now time.Time, limit int) (int, error) {
 	if s == nil || s.pool == nil {
 		return 0, fmt.Errorf("containment store has no database")
 	}
-	refs, err := s.scanOverdue(ctx, now, limit)
-	if err != nil {
-		return 0, fmt.Errorf("scan overdue containment switches: %w", err)
+	if limit <= 0 {
+		limit = defaultOverdueScanPage
 	}
-	// One id per RUN: every event this run emits shares it as correlation and causation id. The sweep is not a request and
-	// has no actor, so the id is a fresh UUID and the system actor (ReviewSweepActor, "system:" prefix) marks the origin.
+	// One id per RUN (not per page): every event this run emits shares it as correlation and causation id. The sweep is not a
+	// request and has no actor, so the id is a fresh UUID and the system actor (ReviewSweepActor, "system:" prefix) marks the origin.
 	runID := events.NewRunCorrelationID()
 	announced := 0
-	for _, r := range refs {
-		ok, err := s.announceOverdue(ctx, r, now, runID)
-		if err != nil {
-			return announced, fmt.Errorf("announce overdue switch %s: %w", r.id, err)
-		}
-		if ok {
-			announced++
+	for _, wide := range []bool{false, true} {
+		var cur *overdueCursor
+		for {
+			refs, next, err := s.scanOverduePage(ctx, now, limit, wide, cur)
+			if err != nil {
+				return announced, fmt.Errorf("scan overdue containment switches: %w", err)
+			}
+			for _, r := range refs {
+				ok, err := s.announceOverdue(ctx, r, now, runID)
+				if err != nil {
+					return announced, fmt.Errorf("announce overdue switch %s: %w", r.id, err)
+				}
+				if ok {
+					announced++
+				}
+			}
+			// A short page is the last one. Otherwise next is the last row of a full page, strictly after cur in the unique
+			// (expires_at, tenant_id, id) order, so the loop advances every page and ends once the rows run out.
+			if len(refs) < limit {
+				break
+			}
+			cur = next
 		}
 	}
 	return announced, nil
 }
 
-func (s *Store) scanOverdue(ctx context.Context, now time.Time, limit int) ([]overdueRef, error) {
+// overdueCursor is the keyset position: the last row of the previous page.
+type overdueCursor struct {
+	expiresAt    time.Time
+	tenantID, id string
+}
+
+func (s *Store) scanOverduePage(ctx context.Context, now time.Time, limit int, wide bool, cur *overdueCursor) ([]overdueRef, *overdueCursor, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.containment_overdue_scan', 'true', true)"); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	table, idCol := "legal_containment_switches", "switch_id"
+	if wide {
+		table, idCol = "legal_tenant_containment", "tenant_switch_id"
+	}
+	sql := `SELECT tenant_id, ` + idCol + `, expires_at FROM ` + table + ` WHERE status='ENGAGED' AND expires_at < $1`
+	args := []any{now}
+	if cur != nil {
+		sql += ` AND (expires_at, tenant_id, ` + idCol + `) > ($2, $3, $4)`
+		args = append(args, cur.expiresAt, cur.tenantID, cur.id)
+	}
+	sql += ` ORDER BY expires_at, tenant_id, ` + idCol + fmt.Sprintf(` LIMIT %d`, limit)
+	rows, err := tx.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
 	var out []overdueRef
-	for _, q := range []struct {
-		sql  string
-		wide bool
-	}{
-		{`SELECT tenant_id, switch_id FROM legal_containment_switches WHERE status='ENGAGED' AND expires_at < $1 ORDER BY expires_at LIMIT $2`, false},
-		{`SELECT tenant_id, tenant_switch_id FROM legal_tenant_containment WHERE status='ENGAGED' AND expires_at < $1 ORDER BY expires_at LIMIT $2`, true},
-	} {
-		rows, err := tx.Query(ctx, q.sql, now, limit)
-		if err != nil {
-			return nil, err
+	var last *overdueCursor
+	for rows.Next() {
+		r := overdueRef{tenantWide: wide}
+		var exp time.Time
+		if err := rows.Scan(&r.tenantID, &r.id, &exp); err != nil {
+			return nil, nil, err
 		}
-		for rows.Next() {
-			r := overdueRef{tenantWide: q.wide}
-			if err := rows.Scan(&r.tenantID, &r.id); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out = append(out, r)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
+		out = append(out, r)
+		last = &overdueCursor{expiresAt: exp, tenantID: r.tenantID, id: r.id}
 	}
-	return out, nil
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return out, last, nil
 }
 
 // announceOverdue re-reads the switch in its own tenant under a share lock (a concurrent restore wins) and, if it is still
