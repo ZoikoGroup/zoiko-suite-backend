@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -95,5 +96,20 @@ func TestOutboxSettingsDefaultSafelyAndRejectBadValues(t *testing.T) {
 	}
 	if c.OutboxBaseBackoff != 2*time.Second || c.OutboxMaxBackoff != 5*time.Minute {
 		t.Fatalf("invalid values must fall back to the defaults: %+v", c)
+	}
+}
+
+func TestEventStrictPayloadDefaultsOffAndIsParsedStrictly(t *testing.T) {
+	t.Setenv("EVENT_STRICT_PAYLOAD", "")
+	if Load().EventStrictPayload {
+		t.Fatal("must default to false")
+	}
+	t.Setenv("EVENT_STRICT_PAYLOAD", "true")
+	if !Load().EventStrictPayload {
+		t.Fatal("true not read")
+	}
+	t.Setenv("EVENT_STRICT_PAYLOAD", "yes")
+	if err := Load().Validate(); err == nil || !strings.Contains(err.Error(), "EVENT_STRICT_PAYLOAD") {
+		t.Fatal("a value other than true/false must be refused")
 	}
 }

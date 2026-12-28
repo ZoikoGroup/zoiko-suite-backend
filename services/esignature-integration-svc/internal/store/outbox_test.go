@@ -2,11 +2,13 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
 	"time"
 
+	kafka "github.com/segmentio/kafka-go"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -191,3 +193,71 @@ func TestOutboxRLS_AsAppRole(t *testing.T) {
 	require.Error(t, err, "a cross-tenant outbox insert was accepted")
 }
 
+
+type a10Writer struct{ n []string }
+
+func (w *a10Writer) WriteMessages(_ context.Context, m ...kafka.Message) error {
+	for _, x := range m {
+		w.n = append(w.n, string(x.Value))
+	}
+	return nil
+}
+
+// A10: a stored event carries the envelope's row_version after the write, the command correlation as its cause and
+// explicit typed values where the service has no source; and in enforce mode a malformed row is quarantined by the relay
+// (kept in the outbox with a reason) instead of being delivered.
+func TestA10_StoredEventCarriesLegalContext_AndEnforceModeQuarantinesAMalformedRow(t *testing.T) {
+	g := newGov(t)
+	ctx := tctx("tenant-a")
+	env := &domain.SignatureEnvelope{LegalEntityID: "le-a", Provider: "DOCUSIGN", DocumentTitle: "a10", SignerEmail: "primary@example.com",
+		SignerName: "P", Status: domain.EnvelopePending, DocumentHash: sha256Hex("doc-a10")}
+	require.NoError(t, g.es.CreateEnvelope(declare(ctx, "esignature.envelope.created", "tenant-a"), env))
+
+	var p map[string]any
+	var raw []byte
+	require.NoError(t, g.admin.QueryRow(context.Background(), `SELECT payload FROM outbox_events WHERE aggregate_id = $1`, env.EnvelopeID).Scan(&raw))
+	require.NoError(t, json.Unmarshal(raw, &p))
+	require.Equal(t, float64(1), p["aggregaterowversion"])
+	require.Equal(t, "UNKNOWN", p["effectiveatstate"])
+	require.Equal(t, "NOT_CONFIGURED", p["jurisdictionstate"])
+	require.Equal(t, "NOT_CONFIGURED", p["profilestate"])
+	require.Equal(t, "NOT_CHECKED", p["evidencestate"])
+	require.Equal(t, "corr-1", p["causationid"])
+	for _, k := range []string{"aggregateid", "aggregateversion", "effectiveat", "jurisdiction"} {
+		require.NotContains(t, p, k)
+	}
+
+	// an update bumps the row version, and the next event says so
+	upd, err := g.es.UpdateEnvelopeStatus(declare(ctx, "esignature.envelope.SENT", "tenant-a"), env.EnvelopeID, &domain.UpdateStatusRequest{Status: domain.EnvelopeSent, ExternalRef: "x"})
+	require.NoError(t, err)
+	var v2 float64
+	require.NoError(t, g.admin.QueryRow(context.Background(), `SELECT (payload->>'aggregaterowversion')::float FROM outbox_events WHERE aggregate_id = $1 AND event_type = 'esignature.envelope.SENT'`, env.EnvelopeID).Scan(&v2))
+	require.Equal(t, float64(upd.RowVersion), v2)
+	require.Greater(t, v2, float64(1))
+
+	// one event with no correlation (so no cause): malformed
+	bare, _ := events.WithIntent(ctx, func(res any) []events.PublishParams {
+		e := res.(*domain.SignatureEnvelope)
+		return []events.PublishParams{{EventType: "esignature.envelope.amended", AggregateID: e.EnvelopeID, TenantID: "tenant-a", LegalEntityID: e.LegalEntityID, ActorID: "actor-1", Payload: e}}
+	})
+	env2 := &domain.SignatureEnvelope{LegalEntityID: "le-a", Provider: "DOCUSIGN", DocumentTitle: "a10b", SignerEmail: "primary@example.com",
+		SignerName: "P", Status: domain.EnvelopePending, DocumentHash: sha256Hex("doc-a10b")}
+	require.NoError(t, g.es.CreateEnvelope(bare, env2))
+
+	events.SetStrictPayload(true)
+	t.Cleanup(func() { events.SetStrictPayload(false) })
+	w := &a10Writer{}
+	relay := outbox.NewRelay(g.admin, events.NewKafkaPublisherWithWriter(w, "topic", nil), time.Second, 50, zap.NewNop())
+	// one pass takes one row per aggregate: the first envelope event is delivered and the malformed row is quarantined
+	require.Equal(t, 1, relay.RelayOnce(context.Background()))
+	require.Equal(t, 1, relay.RelayOnce(context.Background()), "the next well-formed event of the first envelope is delivered")
+	require.Len(t, w.n, 2)
+
+	var reason string
+	var quarantined, published bool
+	require.NoError(t, g.admin.QueryRow(context.Background(), `SELECT quarantined_at IS NOT NULL, coalesce(quarantine_reason,''), published_at IS NOT NULL
+		FROM outbox_events WHERE aggregate_id = $1`, env2.EnvelopeID).Scan(&quarantined, &reason, &published))
+	require.True(t, quarantined)
+	require.Equal(t, events.QuarantineMalformedEvent, reason)
+	require.False(t, published, "a malformed row must be kept for replay")
+}

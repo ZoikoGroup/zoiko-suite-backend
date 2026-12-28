@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -39,6 +41,9 @@ type Config struct {
 	OutboxBatchSize    int
 	OutboxBaseBackoff  time.Duration
 	OutboxMaxBackoff   time.Duration
+	// EventStrictPayload (EVENT_STRICT_PAYLOAD, directive A10): false (default) only reports a malformed legal event in the
+	// log; true refuses to deliver it and quarantines its outbox row. Anything other than "true" or "false" is refused.
+	EventStrictPayload bool
 }
 
 func Load() *Config {
@@ -58,12 +63,16 @@ func Load() *Config {
 		OutboxBatchSize:          getPositiveInt("OUTBOX_BATCH_SIZE", 50),
 		OutboxBaseBackoff:        getDuration("OUTBOX_BASE_BACKOFF", 2*time.Second),
 		OutboxMaxBackoff:         getDuration("OUTBOX_MAX_BACKOFF", 5*time.Minute),
+		EventStrictPayload:       strings.TrimSpace(os.Getenv("EVENT_STRICT_PAYLOAD")) == "true",
 	}
 }
 
 // Validate refuses a configuration that sends the caller's identity over plain HTTP outside a developer environment
 // (see CheckInternalLinks).
 func (c *Config) Validate() error {
+	if v := strings.TrimSpace(os.Getenv("EVENT_STRICT_PAYLOAD")); v != "" && v != "true" && v != "false" {
+		return fmt.Errorf("EVENT_STRICT_PAYLOAD must be \"true\" or \"false\", got %q", v)
+	}
 	tier, err := ResolveTier(os.Getenv)
 	if err != nil {
 		return err

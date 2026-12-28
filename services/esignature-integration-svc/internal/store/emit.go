@@ -28,6 +28,12 @@ func emitIntent(ctx context.Context, tx pgx.Tx, result any) error {
 		if p.TenantID == "" {
 			return fmt.Errorf("emit %s: tenant is required", p.EventType)
 		}
+		// A10: the version comes from the aggregate this event is about, never from a different one.
+		if p.AggregateRowVersion == nil {
+			if aid, v := aggregateVersion(ctx, tx, p.TenantID, result); aid != "" && aid == p.AggregateID {
+				p.AggregateRowVersion = v
+			}
+		}
 		id := uuid.NewString()
 		if _, err := outbox.Insert(ctx, tx, outbox.Event{
 			OutboxEventID: id,
@@ -59,4 +65,41 @@ type ParticipantOutcomeResult struct {
 	EnvelopeID    string
 	LegalEntityID string
 	Status        string
+}
+
+// aggregateVersion is the id and row_version, after the write, of the envelope aggregate a store result describes. It is
+// ("", nil) for any result that is not an envelope (an artifact verification has no row version) and for an envelope
+// whose version cannot be read: a version is never guessed (directive A10).
+func aggregateVersion(ctx context.Context, tx pgx.Tx, tenantID string, result any) (string, *int64) {
+	var id string
+	switch r := result.(type) {
+	case *domain.SignatureEnvelope:
+		if r != nil && r.RowVersion >= 1 {
+			return r.EnvelopeID, &r.RowVersion
+		}
+		return "", nil
+	case *ResolveUnknownResult:
+		if r != nil && r.Envelope != nil && r.Envelope.RowVersion >= 1 {
+			return r.Envelope.EnvelopeID, &r.Envelope.RowVersion
+		}
+		return "", nil
+	case *ParticipantOutcomeResult:
+		if r != nil {
+			id = r.EnvelopeID
+		}
+	case *domain.IntegrityResult:
+		if r != nil {
+			id = r.EnvelopeID
+		}
+	default:
+		return "", nil
+	}
+	if id == "" {
+		return "", nil
+	}
+	var v int64
+	if err := tx.QueryRow(ctx, `SELECT row_version FROM signature_envelopes WHERE envelope_id = $1 AND tenant_id = $2`, id, tenantID).Scan(&v); err != nil || v < 1 {
+		return "", nil
+	}
+	return id, &v
 }

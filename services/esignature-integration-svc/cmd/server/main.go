@@ -46,6 +46,8 @@ func main() {
 		logger.Fatal("configuration refused", zap.Error(err))
 	}
 	events.SetResidencyRegion(cfg.EventResidencyRegion)
+	events.SetStrictPayload(cfg.EventStrictPayload)
+	logger.Info("legal event payload validation", zap.Bool("event_strict_payload", cfg.EventStrictPayload))
 	logger.Info("starting esignature-integration-svc", zap.String("port", cfg.Port))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
