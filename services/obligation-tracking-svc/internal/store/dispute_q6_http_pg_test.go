@@ -96,7 +96,7 @@ func TestQ6_HTTP_DecideAfterDisputeResolved_Is409Voided_AndNothingChanges(t *tes
 		wantAction := "OBLIGATION_DISPUTE_WITHDRAW"
 		if split {
 			name = "split_actions"
-			wantAction = "" // read from the first decide call below
+			wantAction = "OBLIGATION_DISPUTE_WITHDRAWAL_REVIEW_DECIDE"
 		}
 		t.Run(name, func(t *testing.T) {
 			pool := openTestPool(t)
@@ -169,11 +169,20 @@ func TestQ6_HTTP_DecideAfterDisputeResolved_Is409Voided_AndNothingChanges(t *tes
 			if gate == "" {
 				t.Fatal("authorization was never consulted for the decide route")
 			}
-			if !split && gate != wantAction {
-				t.Fatalf("legacy decide gate = %q, want %q", gate, wantAction)
+			if gate != wantAction {
+				t.Fatalf("decide gate = %q, want exactly %q", gate, wantAction)
 			}
-			if split && gate == "OBLIGATION_DISPUTE_WITHDRAW" {
-				t.Fatalf("split decide gate is still the legacy action %q", gate)
+			// approve and decline were each gated by exactly that action.
+			az.mu.Lock()
+			var carolAsks []string
+			for _, a := range az.asked {
+				if strings.HasPrefix(a, "carol|") {
+					carolAsks = append(carolAsks, a)
+				}
+			}
+			az.mu.Unlock()
+			if len(carolAsks) != 2 || carolAsks[0] != "carol|"+wantAction || carolAsks[1] != "carol|"+wantAction {
+				t.Fatalf("approve/decline authorization asks = %v, want two of carol|%s", carolAsks, wantAction)
 			}
 
 			// 5. nothing changed on the voided review, the case, the audit trail or the outbox.
