@@ -94,39 +94,13 @@ func requestID(r *http.Request) string {
 	return apicontract.RequestIDFrom(r)
 }
 
-// requestWriter carries the request to error writers that only see the
-// ResponseWriter (treasury's 300-odd writeError calls).
-type requestWriter struct {
-	http.ResponseWriter
-	r *http.Request
-}
-
-// Unwrap lets http.ResponseController and wrappers reach the real writer.
-func (w *requestWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-// Capture stores each request on its ResponseWriter for WriteFor. Register it
-// as the innermost router middleware so handlers receive this writer.
-func Capture(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(&requestWriter{ResponseWriter: w, r: r}, r)
-	})
-}
+// Capture stores each request on its ResponseWriter for WriteFor (the shared
+// apicontract.CaptureRequest). Register it as the innermost router middleware.
+func Capture(next http.Handler) http.Handler { return apicontract.CaptureRequest(next) }
 
 // RequestOf returns the request Capture stored on w or on a writer it wraps,
 // nil when there is none.
-func RequestOf(w http.ResponseWriter) *http.Request {
-	for i := 0; w != nil && i < 16; i++ {
-		if rw, ok := w.(*requestWriter); ok {
-			return rw.r
-		}
-		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
-		if !ok {
-			return nil
-		}
-		w = u.Unwrap()
-	}
-	return nil
-}
+func RequestOf(w http.ResponseWriter) *http.Request { return apicontract.RequestOf(w) }
 
 // NotFound answers an unknown route in problem+json.
 func NotFound(w http.ResponseWriter, r *http.Request) {

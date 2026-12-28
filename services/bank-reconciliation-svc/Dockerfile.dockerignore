@@ -2,3 +2,5 @@
 *
 !eventing
 !bank-reconciliation-svc
+!identity-envelope
+!_contract

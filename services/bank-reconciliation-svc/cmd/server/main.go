@@ -49,12 +49,14 @@ import (
 	"zoiko.io/bank-reconciliation-svc/internal/ledger"
 	svcmiddleware "zoiko.io/bank-reconciliation-svc/internal/middleware"
 	"zoiko.io/bank-reconciliation-svc/internal/mtls"
+	"zoiko.io/bank-reconciliation-svc/internal/problem"
 	"zoiko.io/bank-reconciliation-svc/internal/store"
 	"zoiko.io/bank-reconciliation-svc/internal/telemetry"
 	"zoiko.io/bank-reconciliation-svc/internal/tolerance"
 	"zoiko.io/eventing/inbox"
 	"zoiko.io/eventing/kafkaout"
 	"zoiko.io/eventing/outbox"
+	"zoiko.io/identity-envelope/apicontract"
 )
 
 // platformScopeID mirrors authorization-svc's own constant of the same
@@ -225,6 +227,9 @@ func main() {
 
 	// ── 5. Router + handler ───────────────────────────────────────────────────
 	r := chi.NewRouter()
+	// TR-18b2a (B68): a well-formed caller Zoiko-Request-Id/X-Request-Id is kept, else one is minted, and chi's
+	// RequestID below takes the same id, so logs and problem documents name one request id.
+	r.Use(apicontract.RequestID)
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
@@ -243,7 +248,13 @@ func main() {
 	// handler so no request reaches business logic without a resolved tenant,
 	// actor, correlation and — on material writes — an idempotency key.
 	// Enforcement mode: ZS_ENVELOPE_ENFORCEMENT (default write-strict).
+	// TR-18b2a (B68): every refusal is an RFC 9457 problem document. EnvelopeRefusals rewrites the vendored envelope
+	// middleware's refusal; CaptureRequest is innermost, so each handler's writer carries its request.
+	r.Use(apicontract.EnvelopeRefusals)
 	r.Use(svcenvelope.Middleware(svcenvelope.ServicePolicy(), svcenvelope.DefaultReporter()))
+	r.Use(apicontract.CaptureRequest)
+	r.NotFound(problem.NotFound)
+	r.MethodNotAllowed(problem.MethodNotAllowed)
 
 	// BR-02a: the BOOK side of every reconciliation is read from the same
 	// general-ledger-svc the journal checks use, through its control
