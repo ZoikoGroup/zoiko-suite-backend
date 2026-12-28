@@ -91,7 +91,7 @@ func (f *rdFakeStore) ListRedrives(_ context.Context, e, _ string, _, _ int) ([]
 	f.calls = append(f.calls, "listredrives:"+e)
 	return []store.Redrive{}, f.err
 }
-func (f *rdFakeStore) DecideRedrive(_ context.Context, id string, approve bool, decider, _, _ string) (*store.Redrive, error) {
+func (f *rdFakeStore) DecideRedrive(_ context.Context, id string, approve bool, decider, _, _ string, _ store.RedrivePolicy) (*store.Redrive, error) {
 	if approve {
 		f.calls = append(f.calls, "approve:"+id)
 	} else {
