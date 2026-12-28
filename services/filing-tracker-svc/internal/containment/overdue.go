@@ -68,81 +68,58 @@ type overdueRef struct {
 	tenantWide   bool
 }
 
-// SweepOverdueReviews announces ENGAGED switches (per-entity and tenant-wide) whose review deadline is before now, at most
-// limit per kind, and returns how many were newly announced. It never changes a switch.
+// SweepOverdueReviews announces ENGAGED switches (per-entity and tenant-wide) whose review deadline is before now and returns
+// how many were newly announced. It pages through ALL matching switches with a keyset cursor (see scanpage.go), announcing
+// each page before reading the next. limit > 0 caps the switches read per kind in this run; limit <= 0 reads them all (what
+// the sweeper uses). It never changes a switch.
 func (s *Store) SweepOverdueReviews(ctx context.Context, now time.Time, limit int) (int, error) {
 	if s == nil || s.pool == nil {
 		return 0, errors.New("containment store has no database")
 	}
-	ctx, _ = events.EnsureRunCorrelation(ctx) // one system-originated correlation id per run, shared by every event
+	ctx, _ = events.EnsureRunCorrelation(ctx) // one system-originated correlation id per RUN, shared by every page and event
 	now = now.Truncate(time.Microsecond)      // the database's precision, so the scan and the announcement agree on a bucket
-	refs, err := s.scanOverdue(ctx, now, limit)
-	if err != nil {
-		return 0, fmt.Errorf("scan overdue containment switches: %w", err)
-	}
 	announced := 0
-	for _, r := range refs {
-		ok, err := s.announceOverdue(ctx, r, now)
+	for _, k := range reviewKinds {
+		k := k
+		err := pageThrough(limit,
+			func(cur scanCursor, size int) ([]scanRow, error) { return s.scanOverduePage(ctx, k, now, cur, size) },
+			func(refs []overdueRef) error {
+				for _, r := range refs {
+					ok, err := s.announceOverdue(ctx, r, now)
+					if err != nil {
+						return fmt.Errorf("announce overdue switch %s: %w", r.id, err)
+					}
+					if ok {
+						announced++
+					}
+				}
+				return nil
+			})
 		if err != nil {
-			return announced, fmt.Errorf("announce overdue switch %s: %w", r.id, err)
-		}
-		if ok {
-			announced++
+			return announced, fmt.Errorf("scan overdue containment switches: %w", err)
 		}
 	}
 	return announced, nil
 }
 
-// scanOverdue lists engaged switches past their deadline that have not been announced yet, across tenants (SELECT only).
-func (s *Store) scanOverdue(ctx context.Context, now time.Time, limit int) ([]overdueRef, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.containment_overdue_scan', 'true', true)"); err != nil {
-		return nil, err
-	}
-	var out []overdueRef
+// scanOverduePage lists one page of engaged switches past their deadline that have not been announced for the current bucket,
+// across tenants (SELECT only), in (expires_at, tenant_id, id) order after cur.
+func (s *Store) scanOverduePage(ctx context.Context, k reviewKind, now time.Time, cur scanCursor, size int) ([]scanRow, error) {
 	// Switches already announced are skipped here (their REVIEW_OVERDUE audit row exists), so a backlog of announced switches
-	// can never starve a new one out of the bounded scan. The announcement re-checks through the unique index.
-	for _, q := range []struct {
-		sql  string
-		wide bool
-	}{
-		{`SELECT tenant_id, switch_id FROM legal_containment_switches WHERE status='ENGAGED' AND expires_at < $1 AND NOT EXISTS (SELECT 1 FROM legal_containment_audit a WHERE a.tenant_id = legal_containment_switches.tenant_id AND a.switch_id = legal_containment_switches.switch_id AND a.action = 'REVIEW_OVERDUE'` + `%s` + `) ORDER BY expires_at, switch_id LIMIT $2`, false},
-		{`SELECT tenant_id, tenant_switch_id FROM legal_tenant_containment WHERE status='ENGAGED' AND expires_at < $1 AND NOT EXISTS (SELECT 1 FROM legal_tenant_containment_audit a WHERE a.tenant_id = legal_tenant_containment.tenant_id AND a.tenant_switch_id = legal_tenant_containment.tenant_switch_id AND a.action = 'REVIEW_OVERDUE'` + `%s` + `) ORDER BY expires_at, tenant_switch_id LIMIT $2`, true},
-	} {
-		sqlText, args := q.sql, []any{now, limit}
-		if s.overdueRepeat > 0 {
-			// Only a row of the CURRENT bucket counts as already announced (a legacy row has no bucket: bucket 0).
-			table := "legal_containment_switches"
-			if q.wide {
-				table = "legal_tenant_containment"
-			}
-			sqlText = fmt.Sprintf(q.sql, ` AND COALESCE((a.detail->>'bucket')::int, 0) = floor(extract(epoch FROM ($1::timestamptz - `+table+`.expires_at)) / $3::numeric)::int`)
-			args = append(args, s.overdueRepeat.Seconds())
-		} else {
-			sqlText = fmt.Sprintf(q.sql, "")
-		}
-		rows, err := tx.Query(ctx, sqlText, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			r := overdueRef{tenantWide: q.wide}
-			if err := rows.Scan(&r.tenantID, &r.id); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out = append(out, r)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
+	// is never re-read. The announcement re-checks through the unique index.
+	args := []any{now, size}
+	bucket := ""
+	next := 3
+	if s.overdueRepeat > 0 {
+		// Only a row of the CURRENT bucket counts as already announced (a legacy row has no bucket: bucket 0).
+		bucket = ` AND COALESCE((a.detail->>'bucket')::int, 0) = floor(extract(epoch FROM ($1::timestamptz - ` + k.table + `.expires_at)) / $3::numeric)::int`
+		args = append(args, s.overdueRepeat.Seconds())
+		next = 4
 	}
-	return out, nil
+	curSQL, curArgs := cursorClause(cur, k.idCol, next)
+	args = append(args, curArgs...)
+	q := `SELECT tenant_id, ` + k.idCol + `, expires_at FROM ` + k.table + ` WHERE status='ENGAGED' AND expires_at < $1 AND NOT EXISTS (SELECT 1 FROM ` + k.auditTable + ` a WHERE a.tenant_id = ` + k.table + `.tenant_id AND a.` + k.auditCol + ` = ` + k.table + `.` + k.idCol + ` AND a.action = 'REVIEW_OVERDUE'` + bucket + `)` + curSQL + ` ORDER BY expires_at, tenant_id, ` + k.idCol + ` LIMIT $2`
+	return s.scanPageRows(ctx, k.wide, q, args)
 }
 
 // announceOverdue re-reads the switch in its own tenant under a share lock (a concurrent restore wins) and, if it is still

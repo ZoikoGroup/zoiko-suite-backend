@@ -31,7 +31,8 @@ const (
 )
 
 // SweepDueSoonReviews announces ENGAGED switches (per-entity and tenant-wide) whose review deadline is within window of now
-// and not yet past, at most limit per kind, and returns how many were newly announced. It never changes a switch.
+// and not yet past, and returns how many were newly announced. It pages through ALL matching switches with a keyset cursor
+// (see scanpage.go). limit > 0 caps the switches read per kind in this run; limit <= 0 reads them all. It never changes a switch.
 func (s *Store) SweepDueSoonReviews(ctx context.Context, now time.Time, window time.Duration, limit int) (int, error) {
 	if s == nil || s.pool == nil {
 		return 0, errors.New("containment store has no database")
@@ -39,62 +40,40 @@ func (s *Store) SweepDueSoonReviews(ctx context.Context, now time.Time, window t
 	if window <= 0 {
 		return 0, errors.New("review-due-soon window must be positive")
 	}
-	ctx, _ = events.EnsureRunCorrelation(ctx) // one system-originated correlation id per run, shared by every event
-	refs, err := s.scanDueSoon(ctx, now, window, limit)
-	if err != nil {
-		return 0, fmt.Errorf("scan containment switches due for review: %w", err)
-	}
+	ctx, _ = events.EnsureRunCorrelation(ctx) // one system-originated correlation id per RUN, shared by every page and event
 	announced := 0
-	for _, r := range refs {
-		ok, err := s.announceDueSoon(ctx, r, now, window)
+	for _, k := range reviewKinds {
+		k := k
+		err := pageThrough(limit,
+			func(cur scanCursor, size int) ([]scanRow, error) {
+				return s.scanDueSoonPage(ctx, k, now, window, cur, size)
+			},
+			func(refs []overdueRef) error {
+				for _, r := range refs {
+					ok, err := s.announceDueSoon(ctx, r, now, window)
+					if err != nil {
+						return fmt.Errorf("announce due-soon switch %s: %w", r.id, err)
+					}
+					if ok {
+						announced++
+					}
+				}
+				return nil
+			})
 		if err != nil {
-			return announced, fmt.Errorf("announce due-soon switch %s: %w", r.id, err)
-		}
-		if ok {
-			announced++
+			return announced, fmt.Errorf("scan containment switches due for review: %w", err)
 		}
 	}
 	return announced, nil
 }
 
-// scanDueSoon lists engaged switches inside the window that have not been announced yet, across tenants (SELECT only, through
-// the scan policies of migration 000021).
-func (s *Store) scanDueSoon(ctx context.Context, now time.Time, window time.Duration, limit int) ([]overdueRef, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.containment_overdue_scan', 'true', true)"); err != nil {
-		return nil, err
-	}
-	until := now.Add(window)
-	var out []overdueRef
-	for _, q := range []struct {
-		sql  string
-		wide bool
-	}{
-		{`SELECT tenant_id, switch_id FROM legal_containment_switches WHERE status='ENGAGED' AND expires_at >= $1 AND expires_at < $2 AND NOT EXISTS (SELECT 1 FROM legal_containment_audit a WHERE a.tenant_id = legal_containment_switches.tenant_id AND a.switch_id = legal_containment_switches.switch_id AND a.action = 'REVIEW_DUE_SOON') ORDER BY expires_at, switch_id LIMIT $3`, false},
-		{`SELECT tenant_id, tenant_switch_id FROM legal_tenant_containment WHERE status='ENGAGED' AND expires_at >= $1 AND expires_at < $2 AND NOT EXISTS (SELECT 1 FROM legal_tenant_containment_audit a WHERE a.tenant_id = legal_tenant_containment.tenant_id AND a.tenant_switch_id = legal_tenant_containment.tenant_switch_id AND a.action = 'REVIEW_DUE_SOON') ORDER BY expires_at, tenant_switch_id LIMIT $3`, true},
-	} {
-		rows, err := tx.Query(ctx, q.sql, now, until, limit)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			r := overdueRef{tenantWide: q.wide}
-			if err := rows.Scan(&r.tenantID, &r.id); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out = append(out, r)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
+// scanDueSoonPage lists one page of engaged switches inside the window that have not been announced yet, across tenants
+// (SELECT only, through the scan policies of migration 000021), in (expires_at, tenant_id, id) order after cur.
+func (s *Store) scanDueSoonPage(ctx context.Context, k reviewKind, now time.Time, window time.Duration, cur scanCursor, size int) ([]scanRow, error) {
+	curSQL, curArgs := cursorClause(cur, k.idCol, 4)
+	args := append([]any{now, now.Add(window), size}, curArgs...)
+	q := `SELECT tenant_id, ` + k.idCol + `, expires_at FROM ` + k.table + ` WHERE status='ENGAGED' AND expires_at >= $1 AND expires_at < $2 AND NOT EXISTS (SELECT 1 FROM ` + k.auditTable + ` a WHERE a.tenant_id = ` + k.table + `.tenant_id AND a.` + k.auditCol + ` = ` + k.table + `.` + k.idCol + ` AND a.action = 'REVIEW_DUE_SOON')` + curSQL + ` ORDER BY expires_at, tenant_id, ` + k.idCol + ` LIMIT $3`
+	return s.scanPageRows(ctx, k.wide, q, args)
 }
 
 // announceDueSoon re-reads the switch in its own tenant under a share lock (a concurrent restore wins) and, if it is still

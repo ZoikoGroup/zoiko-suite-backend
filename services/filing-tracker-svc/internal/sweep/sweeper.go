@@ -86,7 +86,7 @@ func RunContainmentOverdue(ctx context.Context, st ReviewOverdueStore, every tim
 	}
 	pass := func() {
 		ctx := events.WithRunCorrelation(ctx, events.NewRunCorrelationID()) // one run, one system-originated id
-		n, err := st.SweepOverdueReviews(ctx, time.Now(), batch)
+		n, err := st.SweepOverdueReviews(ctx, time.Now(), 0)                // 0: page through every matching switch
 		if err != nil {
 			if ctx.Err() == nil {
 				log.Error("containment review-overdue sweep failed", zap.Error(err))
@@ -124,7 +124,7 @@ func RunContainmentDueSoon(ctx context.Context, st ReviewDueSoonStore, window, e
 	}
 	pass := func() {
 		ctx := events.WithRunCorrelation(ctx, events.NewRunCorrelationID()) // one run, one system-originated id
-		n, err := st.SweepDueSoonReviews(ctx, time.Now(), window, batch)
+		n, err := st.SweepDueSoonReviews(ctx, time.Now(), window, 0)        // 0: page through every matching switch
 		if err != nil {
 			if ctx.Err() == nil {
 				log.Error("containment review-due-soon sweep failed", zap.Error(err))
