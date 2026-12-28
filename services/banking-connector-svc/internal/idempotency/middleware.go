@@ -30,6 +30,8 @@ import (
 	"net/http"
 
 	"go.uber.org/zap"
+
+	"zoiko.io/banking-connector-svc/internal/problem"
 )
 
 // ErrFingerprintMismatch: the key was already used for a different request.
@@ -77,7 +79,7 @@ func Middleware(store Store, log *zap.Logger) func(http.Handler) http.Handler {
 			// handler an identical copy.
 			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 			if err != nil {
-				writeError(w, http.StatusBadRequest, "invalid_request", "could not read request body")
+				writeError(w, r, http.StatusBadRequest, "invalid_request", "could not read request body")
 				return
 			}
 			_ = r.Body.Close()
@@ -91,19 +93,19 @@ func Middleware(store Store, log *zap.Logger) func(http.Handler) http.Handler {
 			previous, err := store.Claim(r.Context(), tenantID, endpoint, key, fingerprint)
 			switch {
 			case errors.Is(err, ErrFingerprintMismatch):
-				writeError(w, http.StatusConflict, "idempotency_mismatch",
+				writeError(w, r, http.StatusConflict, "idempotency_mismatch",
 					"this Idempotency-Key was already used for a different request")
 				return
 			case err != nil:
 				log.Error("idempotency claim failed — refusing the write", zap.Error(err), zap.String("endpoint", endpoint))
-				writeError(w, http.StatusServiceUnavailable, "store_unavailable",
+				writeError(w, r, http.StatusServiceUnavailable, "store_unavailable",
 					"could not establish replay protection for this command")
 				return
 			}
 
 			if previous != nil {
 				if previous.ResponseStatus == 0 {
-					writeError(w, http.StatusConflict, "idempotency_in_flight",
+					writeError(w, r, http.StatusConflict, "idempotency_in_flight",
 						"an identical command is currently in flight")
 					return
 				}
@@ -137,11 +139,28 @@ func Middleware(store Store, log *zap.Logger) func(http.Handler) http.Handler {
 // replayStoredAnswer writes the first request's status and body again.
 func replayStoredAnswer(w http.ResponseWriter, previous *Record) {
 	w.Header().Set(headerReplayed, "true")
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", storedContentType(previous))
 	w.WriteHeader(previous.ResponseStatus)
 	if len(previous.ResponseBody) > 0 {
 		_, _ = w.Write(previous.ResponseBody)
 	}
+}
+
+// storedContentType labels a replayed answer as it was first sent. Only status
+// and body are stored, so a refusal is recognised by its body: since TR-18b2b
+// (B18) every refusal is an RFC 9457 problem document, while one stored before
+// that is the old {"error": ...} body and stays application/json.
+func storedContentType(previous *Record) string {
+	if previous.ResponseStatus >= 400 {
+		var body struct {
+			Type   string `json:"type"`
+			Status int    `json:"status"`
+		}
+		if json.Unmarshal(previous.ResponseBody, &body) == nil && body.Type != "" && body.Status == previous.ResponseStatus {
+			return "application/problem+json"
+		}
+	}
+	return "application/json"
 }
 
 // fingerprintOf binds the key to the acting principal and the exact body, so a
@@ -188,8 +207,8 @@ func (r *responseRecorder) Write(b []byte) (int, error) {
 	return r.ResponseWriter.Write(b)
 }
 
-func writeError(w http.ResponseWriter, status int, code, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": code, "message": message})
+// writeError refuses as an RFC 9457 problem document (TR-18b2b, B18): the code
+// in "code" and in the pre-9457 "error" member, the sentence in "detail".
+func writeError(w http.ResponseWriter, r *http.Request, status int, code, detail string) {
+	problem.Write(w, r, status, code, detail, nil)
 }

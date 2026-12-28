@@ -85,7 +85,7 @@ func (h *BNK0304Handler) requireLegalEntityAuthz(w http.ResponseWriter, r *http.
 	conn, err := h.store.GetConnectionByID(r.Context(), connectionID)
 	if err != nil {
 		if errors.Is(err, domain.ErrConnectionNotFound) {
-			writeError(w, http.StatusNotFound, "bank connection not found")
+			writeErrorCode(w, http.StatusNotFound, "connection_not_found", "bank connection not found")
 			return "", false
 		}
 		h.logger.Error("requireLegalEntityAuthz: store unavailable", zap.Error(err))
@@ -106,9 +106,9 @@ func (h *BNK0304Handler) requireLegalEntityAuthz(w http.ResponseWriter, r *http.
 func (h *BNK0304Handler) writeStatementErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, domain.ErrStatementNotFound):
-		writeError(w, http.StatusNotFound, "bank statement not found")
+		writeErrorCode(w, http.StatusNotFound, "statement_not_found", "bank statement not found")
 	case errors.Is(err, domain.ErrInvalidStatementTransition):
-		writeError(w, http.StatusConflict, "bank statement is not in a state that permits this action")
+		writeErrorCode(w, http.StatusConflict, "invalid_transition", "bank statement is not in a state that permits this action")
 	default:
 		h.logger.Error("bank statement operation failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "bank statement operation failed")
@@ -118,21 +118,21 @@ func (h *BNK0304Handler) writeStatementErr(w http.ResponseWriter, err error) {
 func (h *BNK0304Handler) writeTransactionErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, domain.ErrTransactionNotFound):
-		writeError(w, http.StatusNotFound, "canonical transaction not found")
+		writeErrorCode(w, http.StatusNotFound, "transaction_not_found", "canonical transaction not found")
 	case errors.Is(err, domain.ErrInvalidTransactionTransition):
-		writeError(w, http.StatusConflict, "canonical transaction is not in a state that permits this action")
+		writeErrorCode(w, http.StatusConflict, "invalid_transition", "canonical transaction is not in a state that permits this action")
 	case errors.Is(err, domain.ErrMappingExceptionNotFound):
-		writeError(w, http.StatusNotFound, "mapping exception not found")
+		writeErrorCode(w, http.StatusNotFound, "mapping_exception_not_found", "mapping exception not found")
 	case errors.Is(err, domain.ErrMappingExceptionNotOpen):
-		writeError(w, http.StatusConflict, "mapping exception is not OPEN")
+		writeErrorCode(w, http.StatusConflict, "mapping_exception_not_open", "mapping exception is not OPEN")
 	case errors.Is(err, domain.ErrMappingExceptionSelfApproval):
-		writeError(w, http.StatusForbidden, "the principal who raised this exception cannot approve it")
+		writeErrorCode(w, http.StatusForbidden, "self_approval_forbidden", "the principal who raised this exception cannot approve it")
 	case errors.Is(err, domain.ErrStatementLineNotFound):
-		writeError(w, http.StatusNotFound, "statement line not found")
+		writeErrorCode(w, http.StatusNotFound, "statement_line_not_found", "statement line not found")
 	case errors.Is(err, domain.ErrTransactionEvidenceMismatch):
-		writeError(w, http.StatusUnprocessableEntity, "transaction date, amount or currency does not match the statement line")
+		writeErrorCode(w, http.StatusUnprocessableEntity, "transaction_evidence_mismatch", "transaction date, amount or currency does not match the statement line")
 	case errors.Is(err, domain.ErrMappingAlreadyExists):
-		writeError(w, http.StatusConflict, "a mapping for this bank_code already exists for this tenant")
+		writeErrorCode(w, http.StatusConflict, "mapping_already_exists", "a mapping for this bank_code already exists for this tenant")
 	default:
 		h.logger.Error("bank transaction operation failed", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "bank transaction operation failed")
@@ -145,7 +145,7 @@ func (h *BNK0304Handler) writeTransactionErr(w http.ResponseWriter, err error) {
 func (h *BNK0304Handler) IngestStatement(w http.ResponseWriter, r *http.Request) {
 	var req domain.IngestStatementLinesRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.ConnectionID == "" || req.ContentHash == "" || len(req.Lines) == 0 {
@@ -155,7 +155,7 @@ func (h *BNK0304Handler) IngestStatement(w http.ResponseWriter, r *http.Request)
 	// A value date is optional per line, but one given must be a calendar date (TR-05c1). Checked before
 	// authorization and before any raw file is stored, so a malformed statement leaves nothing behind.
 	if err := domain.ValidateLineValueDates(req.Lines); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeErrorCode(w, http.StatusBadRequest, "invalid_value_date", err.Error())
 		return
 	}
 	principalID, ok := h.requireLegalEntityAuthz(w, r, req.ConnectionID, BANKING_STATEMENT_INGEST)
@@ -184,7 +184,7 @@ func (h *BNK0304Handler) IngestStatement(w http.ResponseWriter, r *http.Request)
 		}
 		content, err := base64.StdEncoding.DecodeString(req.RawFileContentBase64)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid raw_file_content_base64")
+			writeErrorCode(w, http.StatusBadRequest, "invalid_raw_file", "invalid raw_file_content_base64")
 			return
 		}
 		title := req.RawFileName
@@ -207,7 +207,7 @@ func (h *BNK0304Handler) IngestStatement(w http.ResponseWriter, r *http.Request)
 
 	result, err := h.bnk0304Store.IngestStatement(r.Context(), tenantID, req, principalID, correlationID)
 	if errors.Is(err, domain.ErrInvalidValueDate) {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeErrorCode(w, http.StatusBadRequest, "invalid_value_date", err.Error())
 		return
 	}
 	if err != nil {
@@ -247,7 +247,7 @@ func (h *BNK0304Handler) ValidateStatement(w http.ResponseWriter, r *http.Reques
 	}
 	if h.currency == nil {
 		h.logger.Error("ValidateStatement: currency registry not configured; failing closed")
-		writeError(w, http.StatusServiceUnavailable, "currency registry unavailable; the statement was not validated")
+		writeErrorCode(w, http.StatusServiceUnavailable, "currency_registry_unavailable", "currency registry unavailable; the statement was not validated")
 		return
 	}
 	rule, err := h.currency.Rule(r.Context(), sc.Currency, sc.StatementDate)
@@ -255,7 +255,7 @@ func (h *BNK0304Handler) ValidateStatement(w http.ResponseWriter, r *http.Reques
 		// Never quarantine a good statement because of an outage: it stays
 		// RECEIVED and validation is retried.
 		h.logger.Warn("ValidateStatement: currency registry unavailable", zap.String("currency", sc.Currency), zap.Error(err))
-		writeError(w, http.StatusServiceUnavailable, "currency registry unavailable; the statement was not validated")
+		writeErrorCode(w, http.StatusServiceUnavailable, "currency_registry_unavailable", "currency registry unavailable; the statement was not validated")
 		return
 	}
 	if err := h.bnk0304Store.ValidateStatement(r.Context(), tenantID, id, principalID, r.Header.Get("X-Correlation-ID"), rule); err != nil {
@@ -312,7 +312,7 @@ func (h *BNK0304Handler) ReprocessQuarantinedStatement(w http.ResponseWriter, r 
 func (h *BNK0304Handler) NormalizeTransaction(w http.ResponseWriter, r *http.Request) {
 	var req domain.NormalizeTransactionParams
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.StatementLineID == "" {
@@ -341,7 +341,7 @@ func (h *BNK0304Handler) NormalizeTransaction(w http.ResponseWriter, r *http.Req
 func (h *BNK0304Handler) ReNormalizeTransaction(w http.ResponseWriter, r *http.Request) {
 	var req domain.ReNormalizeTransactionParams
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -363,7 +363,7 @@ func (h *BNK0304Handler) ReNormalizeTransaction(w http.ResponseWriter, r *http.R
 func (h *BNK0304Handler) QuarantineTransaction(w http.ResponseWriter, r *http.Request) {
 	var req domain.QuarantineTransactionParams
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.StatementLineID == "" || req.Reason == "" {
@@ -396,7 +396,7 @@ func (h *BNK0304Handler) QuarantineTransaction(w http.ResponseWriter, r *http.Re
 func (h *BNK0304Handler) ApproveMappingException(w http.ResponseWriter, r *http.Request) {
 	var req domain.ApproveMappingExceptionParams
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	principalID, ok := h.requirePrincipal(w, r)
@@ -434,7 +434,7 @@ func (h *BNK0304Handler) ApproveMappingException(w http.ResponseWriter, r *http.
 func (h *BNK0304Handler) CreateTransactionMapping(w http.ResponseWriter, r *http.Request) {
 	var req domain.CreateTransactionMappingParams
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.BankCode == "" || req.Category == "" {
@@ -524,11 +524,11 @@ func (h *BNK0304Handler) ListCanonicalTransactions(w http.ResponseWriter, r *htt
 	query := r.URL.Query()
 	for k, v := range query {
 		if !listTransactionsParams[k] {
-			writeError(w, http.StatusBadRequest, "unknown query parameter: "+k)
+			writeErrorCode(w, http.StatusBadRequest, "unknown_query_parameter", "unknown query parameter: "+k)
 			return
 		}
 		if len(v) != 1 {
-			writeError(w, http.StatusBadRequest, "query parameter must appear once: "+k)
+			writeErrorCode(w, http.StatusBadRequest, "duplicate_query_parameter", "query parameter must appear once: "+k)
 			return
 		}
 	}
@@ -583,7 +583,7 @@ func (h *BNK0304Handler) ListCanonicalTransactions(w http.ResponseWriter, r *htt
 	if query.Has("limit") {
 		n, err := strconv.Atoi(query.Get("limit"))
 		if err != nil || n < 1 {
-			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			writeErrorCode(w, http.StatusBadRequest, "invalid_limit", "limit must be a positive integer")
 			return
 		}
 		q.Limit = n
@@ -594,7 +594,7 @@ func (h *BNK0304Handler) ListCanonicalTransactions(w http.ResponseWriter, r *htt
 	if query.Has("cursor") {
 		raw, err := base64.RawURLEncoding.DecodeString(query.Get("cursor"))
 		if err != nil || len(raw) == 0 || len(raw) > 128 || !utf8.Valid(raw) {
-			writeError(w, http.StatusBadRequest, "cursor is invalid")
+			writeErrorCode(w, http.StatusBadRequest, "invalid_cursor", "cursor is invalid")
 			return
 		}
 		q.AfterTransactionID = string(raw)
@@ -682,11 +682,11 @@ func (h *BNK0304Handler) ListMappingExceptions(w http.ResponseWriter, r *http.Re
 	query := r.URL.Query()
 	for k, v := range query {
 		if !listMappingExceptionsParams[k] {
-			writeError(w, http.StatusBadRequest, "unknown query parameter: "+k)
+			writeErrorCode(w, http.StatusBadRequest, "unknown_query_parameter", "unknown query parameter: "+k)
 			return
 		}
 		if len(v) != 1 {
-			writeError(w, http.StatusBadRequest, "query parameter must appear once: "+k)
+			writeErrorCode(w, http.StatusBadRequest, "duplicate_query_parameter", "query parameter must appear once: "+k)
 			return
 		}
 	}
@@ -701,7 +701,7 @@ func (h *BNK0304Handler) ListMappingExceptions(w http.ResponseWriter, r *http.Re
 	if query.Has("limit") {
 		n, err := strconv.Atoi(query.Get("limit"))
 		if err != nil || n < 1 {
-			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			writeErrorCode(w, http.StatusBadRequest, "invalid_limit", "limit must be a positive integer")
 			return
 		}
 		q.Limit = n
@@ -712,7 +712,7 @@ func (h *BNK0304Handler) ListMappingExceptions(w http.ResponseWriter, r *http.Re
 	if query.Has("cursor") {
 		raw, err := base64.RawURLEncoding.DecodeString(query.Get("cursor"))
 		if err != nil || len(raw) == 0 || len(raw) > 128 || !utf8.Valid(raw) {
-			writeError(w, http.StatusBadRequest, "cursor is invalid")
+			writeErrorCode(w, http.StatusBadRequest, "invalid_cursor", "cursor is invalid")
 			return
 		}
 		q.AfterExceptionID = string(raw)

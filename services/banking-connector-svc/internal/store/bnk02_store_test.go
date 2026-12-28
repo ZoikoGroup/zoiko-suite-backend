@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -175,11 +176,12 @@ func TestBNK02_RevokedConnection_IsTerminal(t *testing.T) {
 	}
 
 	// Application-layer: no command can move a REVOKED connection anywhere.
-	if _, err := s.ReconnectProvider(ctx, domain.ReconnectProviderParams{ConnectionID: conn.ConnectionID, TenantID: "tenant-bnk02-b", ActorPrincipalID: "ops-1"}); err != domain.ErrInvalidConnectionTransition {
-		t.Fatalf("expected ErrInvalidConnectionTransition reconnecting a REVOKED connection, got %v", err)
+	if _, err := s.ReconnectProvider(ctx, domain.ReconnectProviderParams{ConnectionID: conn.ConnectionID, TenantID: "tenant-bnk02-b", ActorPrincipalID: "ops-1"}); err != domain.ErrConnectionRevoked || !errors.Is(err, domain.ErrInvalidConnectionTransition) {
+		// TR-18b2b (B18): the store says why — the connection is REVOKED — and it is still an invalid transition.
+		t.Fatalf("expected ErrConnectionRevoked reconnecting a REVOKED connection, got %v", err)
 	}
-	if _, err := s.RevokeConnection(ctx, domain.RevokeConnectionParams{ConnectionID: conn.ConnectionID, TenantID: "tenant-bnk02-b", Reason: "again", ActorPrincipalID: "ops-1"}); err != domain.ErrInvalidConnectionTransition {
-		t.Fatalf("expected ErrInvalidConnectionTransition re-revoking, got %v", err)
+	if _, err := s.RevokeConnection(ctx, domain.RevokeConnectionParams{ConnectionID: conn.ConnectionID, TenantID: "tenant-bnk02-b", Reason: "again", ActorPrincipalID: "ops-1"}); err != domain.ErrConnectionRevoked || !errors.Is(err, domain.ErrInvalidConnectionTransition) {
+		t.Fatalf("expected ErrConnectionRevoked re-revoking, got %v", err)
 	}
 
 	// DB-layer negative control: a raw UPDATE attempting to reactivate a

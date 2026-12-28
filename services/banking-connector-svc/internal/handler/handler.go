@@ -13,6 +13,7 @@ import (
 	"zoiko.io/banking-connector-svc/internal/currency"
 	"zoiko.io/banking-connector-svc/internal/domain"
 	"zoiko.io/banking-connector-svc/internal/middleware"
+	"zoiko.io/banking-connector-svc/internal/problem"
 	"zoiko.io/banking-connector-svc/internal/store"
 	"zoiko.io/banking-connector-svc/internal/tokenization"
 )
@@ -146,7 +147,7 @@ func (h *Handler) CreateConnection(w http.ResponseWriter, r *http.Request) {
 
 	var req domain.CreateConnectionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 
@@ -238,7 +239,7 @@ func (h *Handler) GetConnectionAccountNumber(w http.ResponseWriter, r *http.Requ
 	conn, err := h.store.GetConnectionByID(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		if errors.Is(err, domain.ErrConnectionNotFound) {
-			writeError(w, http.StatusNotFound, "bank connection not found")
+			writeErrorCode(w, http.StatusNotFound, "connection_not_found", "bank connection not found")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to get bank connection")
@@ -254,7 +255,7 @@ func (h *Handler) GetConnectionAccountNumber(w http.ResponseWriter, r *http.Requ
 		if h.tokenizer == nil {
 			h.logger.Error("tokenized connection read with no tokenization service configured",
 				zap.String("connection_id", conn.ConnectionID))
-			writeError(w, http.StatusServiceUnavailable, "tokenization service not configured")
+			writeErrorCode(w, http.StatusServiceUnavailable, "tokenization_unavailable", "tokenization service not configured")
 			return
 		}
 		number, err = h.tokenizer.Detokenize(r.Context(), tokenization.Scope{
@@ -265,11 +266,11 @@ func (h *Handler) GetConnectionAccountNumber(w http.ResponseWriter, r *http.Requ
 		}, conn.AccountNumberToken)
 		if err != nil {
 			if errors.Is(err, tokenization.ErrDetokenizationDenied) {
-				writeError(w, http.StatusForbidden, "detokenization denied")
+				writeErrorCode(w, http.StatusForbidden, "detokenization_denied", "detokenization denied")
 				return
 			}
 			h.logger.Error("detokenize account number failed", zap.String("connection_id", conn.ConnectionID), zap.Error(err))
-			writeError(w, http.StatusServiceUnavailable, "tokenization service unavailable")
+			writeErrorCode(w, http.StatusServiceUnavailable, "tokenization_unavailable", "tokenization service unavailable")
 			return
 		}
 	}
@@ -291,7 +292,7 @@ func (h *Handler) loadConnectionForRead(w http.ResponseWriter, r *http.Request, 
 	conn, err := h.store.GetConnectionByID(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		if errors.Is(err, domain.ErrConnectionNotFound) {
-			writeError(w, http.StatusNotFound, "bank connection not found")
+			writeErrorCode(w, http.StatusNotFound, "connection_not_found", "bank connection not found")
 			return nil, false
 		}
 		h.logger.Error("failed to get bank connection", zap.Error(err))
@@ -345,7 +346,7 @@ func (h *Handler) IngestStatement(w http.ResponseWriter, r *http.Request) {
 
 	var req domain.IngestStatementRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeErrorCode(w, http.StatusBadRequest, "invalid_request_body", "invalid request body")
 		return
 	}
 	if req.ConnectionID == "" {
@@ -356,7 +357,7 @@ func (h *Handler) IngestStatement(w http.ResponseWriter, r *http.Request) {
 	conn, err := h.store.GetConnectionByID(r.Context(), req.ConnectionID)
 	if err != nil {
 		if errors.Is(err, domain.ErrConnectionNotFound) {
-			writeError(w, http.StatusNotFound, "bank connection not found")
+			writeErrorCode(w, http.StatusNotFound, "connection_not_found", "bank connection not found")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to verify bank connection")
@@ -409,8 +410,19 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeError writes a refusal as an RFC 9457 problem document (TR-18b2b,
+// B18). msg was the whole body once ({"error": msg}); a msg that is already a
+// lower_snake code stays the code, and a sentence becomes the detail under the
+// status's own code. A refusal callers need to tell apart uses writeErrorCode.
 func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
+	code, detail := problem.CodeAndDetail(status, msg)
+	problem.WriteFor(w, status, code, detail)
+}
+
+// writeErrorCode writes a refusal with its own stable code; a code that is a
+// Banking §4 condition carries that problem type (internal/problem).
+func writeErrorCode(w http.ResponseWriter, status int, code, detail string) {
+	problem.WriteFor(w, status, code, detail)
 }
 
 // requirePrincipal reads the caller's identity from X-Principal-Id, set by
@@ -419,7 +431,7 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 func (h *Handler) requirePrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
 	principalID := r.Header.Get("X-Principal-Id")
 	if principalID == "" {
-		writeError(w, http.StatusUnauthorized, "X-Principal-Id header is required")
+		writeErrorCode(w, http.StatusUnauthorized, "identity_missing", "X-Principal-Id header is required")
 		return "", false
 	}
 	return principalID, true
@@ -438,7 +450,7 @@ func (h *Handler) authorizeRead(w http.ResponseWriter, r *http.Request, legalEnt
 		if strings.EqualFold(r.Header.Get("X-Source-Channel"), "system") {
 			return true
 		}
-		writeError(w, http.StatusUnauthorized, "X-Principal-Id header is required")
+		writeErrorCode(w, http.StatusUnauthorized, "identity_missing", "X-Principal-Id header is required")
 		return false
 	}
 	if err := h.authz.CheckAllowed(r.Context(), principalID, legalEntityID, action); err != nil {
@@ -453,9 +465,9 @@ func (h *Handler) authorizeRead(w http.ResponseWriter, r *http.Request, legalEnt
 // being unreachable) is 503 — fail closed, never allow silently.
 func (h *Handler) writeAuthzErr(w http.ResponseWriter, err error) {
 	if errors.Is(err, authz.ErrAuthorizationDenied) {
-		writeError(w, http.StatusForbidden, "authorization denied")
+		writeErrorCode(w, http.StatusForbidden, "authorization_denied", "authorization denied")
 		return
 	}
 	h.logger.Error("authorization check failed", zap.Error(err))
-	writeError(w, http.StatusServiceUnavailable, "authorization service unavailable")
+	writeErrorCode(w, http.StatusServiceUnavailable, "authorization_unavailable", "authorization service unavailable")
 }

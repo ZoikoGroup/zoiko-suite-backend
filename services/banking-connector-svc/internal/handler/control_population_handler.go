@@ -65,18 +65,18 @@ func (h *ControlPopulationHandler) GetPopulation(w http.ResponseWriter, r *http.
 	population := chi.URLParam(r, "population")
 	if population != domain.PopulationBankTransactions && population != domain.PopulationBankStatements &&
 		population != domain.PopulationBankStatementLines {
-		writeError(w, http.StatusNotFound, "unknown control population")
+		writeErrorCode(w, http.StatusNotFound, "control_population_not_found", "unknown control population")
 		return
 	}
 
 	query := r.URL.Query()
 	for k, v := range query {
 		if !controlAllowedParams[k] {
-			writeError(w, http.StatusBadRequest, "unknown query parameter: "+k)
+			writeErrorCode(w, http.StatusBadRequest, "unknown_query_parameter", "unknown query parameter: "+k)
 			return
 		}
 		if len(v) != 1 {
-			writeError(w, http.StatusBadRequest, "query parameter must appear once: "+k)
+			writeErrorCode(w, http.StatusBadRequest, "duplicate_query_parameter", "query parameter must appear once: "+k)
 			return
 		}
 	}
@@ -143,7 +143,7 @@ func (h *ControlPopulationHandler) GetPopulation(w http.ResponseWriter, r *http.
 	if query.Has("limit") {
 		n, err := strconv.Atoi(query.Get("limit"))
 		if err != nil || n < 1 {
-			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			writeErrorCode(w, http.StatusBadRequest, "invalid_limit", "limit must be a positive integer")
 			return
 		}
 		limit = n
@@ -156,7 +156,7 @@ func (h *ControlPopulationHandler) GetPopulation(w http.ResponseWriter, r *http.
 	if query.Has("cursor") {
 		raw, err := base64.RawURLEncoding.DecodeString(query.Get("cursor"))
 		if err != nil || len(raw) == 0 || len(raw) > 128 || !utf8.Valid(raw) {
-			writeError(w, http.StatusBadRequest, "cursor is invalid")
+			writeErrorCode(w, http.StatusBadRequest, "invalid_cursor", "cursor is invalid")
 			return
 		}
 		after = string(raw)
@@ -173,7 +173,7 @@ func (h *ControlPopulationHandler) GetPopulation(w http.ResponseWriter, r *http.
 	})
 	if err != nil {
 		if errors.Is(err, domain.ErrPopulationTooLarge) {
-			writeError(w, http.StatusUnprocessableEntity, "control population exceeds the 200000 record cap")
+			writeErrorCode(w, http.StatusUnprocessableEntity, "population_too_large", "control population exceeds the 200000 record cap")
 			return
 		}
 		h.logger.Error("control population read failed", zap.String("population", population), zap.Error(err))

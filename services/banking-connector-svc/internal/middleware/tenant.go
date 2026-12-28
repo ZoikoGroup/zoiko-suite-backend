@@ -2,8 +2,9 @@ package middleware
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
+
+	"zoiko.io/banking-connector-svc/internal/problem"
 )
 
 type contextKey string
@@ -40,12 +41,9 @@ func TenantContext(next http.Handler) http.Handler {
 		}
 		tenantID := r.Header.Get("X-Tenant-Id")
 		if tenantID == "" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error":   "missing_tenant_scope",
-				"message": "X-Tenant-Id is required — the gateway sets it from a verified identity envelope",
-			})
+			// An RFC 9457 problem document, as every refusal (TR-18b2b, B18).
+			problem.Write(w, r, http.StatusUnauthorized, "missing_tenant_scope",
+				"X-Tenant-Id is required — the gateway sets it from a verified identity envelope", nil)
 			return
 		}
 		ctx := context.WithValue(r.Context(), TenantIDKey, tenantID)
