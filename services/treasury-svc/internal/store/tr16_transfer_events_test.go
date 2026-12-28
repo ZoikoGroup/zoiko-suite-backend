@@ -68,7 +68,7 @@ func TestTR16_CrossEntityLifecycleEventsAreComplete(t *testing.T) {
 	ctx := svcmiddleware.WithTenant(context.Background(), tenantID)
 	authorized := approvedAndAuthorizedCrossEntity(t, ctx, tenantID, "corr-tr16-cross")
 	id := authorized.TransferID
-	if _, err := testStore.MarkTransferSubmitted(ctx, tenantID, id, "attempt-77", "executor-9"); err != nil {
+	if _, err := testStore.MarkTransferSubmitted(ctx, tenantID, id, "attempt-77", "executor-9", storeTestRail); err != nil {
 		t.Fatal(err)
 	}
 	recordSettlement(t, tenantID, id) // T8: the ledger steps follow settlement
@@ -162,7 +162,7 @@ func TestTR16_RejectAndCancelNameTheirActor(t *testing.T) {
 	if _, err := approveTyped(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: returned.TransferID, CheckerPrincipalID: "checker-1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := testStore.MarkTransferSubmitted(ctx, tenantID, returned.TransferID, "attempt-r", "executor-1"); err != nil {
+	if _, err := testStore.MarkTransferSubmitted(ctx, tenantID, returned.TransferID, "attempt-r", "executor-1", storeTestRail); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := testStore.MarkTransferReturned(ctx, domain.MarkTransferReturnedParams{TenantID: tenantID, TransferID: returned.TransferID, Reason: "account closed", ActorPrincipalID: "ops-1"}); err != nil {

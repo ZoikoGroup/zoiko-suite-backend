@@ -199,6 +199,10 @@ func main() {
 	transferClients := clients.NewTransferClients(cfg.PaymentAdapterServiceURL, cfg.LedgerServiceURL, cfg.IntercompanyServiceURL, cfg.AccountingPeriodURL, log)
 	stopWorkloadIdentity := startWorkloadIdentity(cfg, transferClients, log)
 	bankingConnectorClient := clients.NewBankingConnectorHTTPClient(cfg.BankingConnectorServiceURL)
+	// TR-15b4b (ZS-FIN-CTO-003 Q4): banking-connector-svc's certified bank and rail calendar, asked at approval and at
+	// release. With no certified profile for a bank and currency it answers calendar_unknown, so nothing is approved or
+	// released for it (fail closed); an unreachable calendar is a 503, never an eligible date.
+	railCalendar := clients.NewRailCalendarHTTPClient(cfg.BankingConnectorServiceURL)
 	var currencyClient handler.CurrencyClient
 	if cfg.CurrencyRegistryURL != "" {
 		currencyClient = currency.New(cfg.CurrencyRegistryURL)
@@ -246,9 +250,10 @@ func main() {
 
 	h := handler.New(pgStore, authzClient, clientsWrapper, transferClients, bankingConnectorClient, log, currencyClient).
 		WithTokenization(tokenizer, cfg.TokenizationEnforced).
-		// ZS-FIN-CTO-003 Q1/Q4: release checks the transfer type register; with no certified calendar yet, a transfer
-		// whose type is in order is still refused (cutoff_unverified).
-		WithDispatchPolicy(handler.NewTypeRegisterDispatchPolicy(pgStore)).
+		// ZS-FIN-CTO-003 Q1/Q4: release checks the transfer type register, the fee policy and the certified rail calendar
+		// (due today, rail-local, before the cut-off); approval checks the calendar too (TR-15b4b).
+		WithDispatchPolicy(handler.NewTypeRegisterDispatchPolicy(pgStore, railCalendar)).
+		WithRailCalendar(railCalendar).
 		// TR-05c3 (Q18, T8): a cross-entity journal is posted on the bank value date both legs' evidence carries; until
 		// then it is held, and legs on different dates hold it as an accounting exception.
 		WithBankValueDates(pgStore).

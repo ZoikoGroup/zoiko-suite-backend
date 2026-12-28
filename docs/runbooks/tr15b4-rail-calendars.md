@@ -1,11 +1,13 @@
-# Runbook: rail calendar profiles and execution-date eligibility (TR-15b4a)
+# Runbook: rail calendar profiles and execution-date eligibility (TR-15b4a, TR-15b4b)
 
-**Service:** banking-connector-svc (migration `016`; access-control-svc `000085`). **Directives:** ZS-FIN-CTO-003 Q4,
-ZS-FIN-CTO-002 T3. **Record:** banking-connector `SPEC_DEVIATIONS.md` B19. **Changes data:** yes, banking-connector only.
+**Services:** banking-connector-svc (migration `016`; access-control-svc `000085`) owns the calendar; treasury-svc
+(migration `000039`) asks it at approval and release. **Directives:** ZS-FIN-CTO-003 Q4, ZS-FIN-CTO-002 T3. **Record:**
+banking-connector `SPEC_DEVIATIONS.md` B19, treasury `SPEC_DEVIATIONS.md` B54. **Changes data:** yes.
 
 Q4: "Before a certified versioned bank/rail calendar exists, allow drafts only, never real dispatch." Until a profile for a
-bank and currency is approved, every eligibility answer for it is `calendar_unknown`. treasury-svc starts asking at approval
-and dispatch in TR-15b4b. Until then treasury still refuses every dispatch with `cutoff_unverified`.
+bank and currency is approved, every eligibility answer for it is `calendar_unknown`, so treasury transfers paid from that
+bank in that currency can be drafted and submitted for approval but not approved or released (see
+[treasury-svc](#treasury-svc-approval-and-release) below).
 
 ## What a profile is
 
@@ -126,9 +128,50 @@ The clock is the service's own. A caller cannot ask "as of" another time.
 4. Time zones come from the binary (`time/tzdata` is embedded), so the container needs no zoneinfo package. A tz database
    change (a country changes its DST rule) ships with a Go release, so rebuild on Go patch releases.
 
+## treasury-svc: approval and release
+
+treasury asks the eligibility check as itself (`X-Source-Channel: system`, no principal) about the paying account's
+`bank_identifier`, the transfer's currency and its value date. Nobody needs a Banking grant to approve or release.
+
+| Step | Needs | Records |
+|---|---|---|
+| Approve (`POST /v1/treasury/transfers/{id}/approve`, PENDING_APPROVAL only) | eligible, `value_date_guaranteed` (a future date is fine) | `approval_rail_profile_id/_digest`, on `treasury-transfer.approved` |
+| Execute (`POST .../execute`, after the type register and the fee policy) | the approval bound a calendar; asked again: eligible, `due_today` (rail-local, before the cut-off), guaranteed | `dispatch_rail_profile_id/_digest`, on `treasury-transfer.submitted` |
+| Resubmit a returned transfer | nothing | both pairs cleared (the database requires it); the next approval and release ask again |
+
+`GET /v1/treasury/transfers/{id}/approval` and `.../execution` show `rail_calendar` (null when none). The release uses the
+profile in force at that moment, which may have superseded the approval's; both are recorded.
+
+| Treasury answer | Meaning | Action |
+|---|---|---|
+| `409 rail_calendar_unknown` | No ACTIVE profile for the paying bank and currency | Banking certifies one (above). The transfer waits; nothing to undo. |
+| `409 rail_date_not_covered` | Profiles exist but none covers the value date (stale, or next year's not approved) | Year rollover (above). |
+| `409 rail_non_business_day`, `rail_date_in_past` | The calendar refuses the date (weekend, closure, holiday named in the detail; or past rail-local) | The date is never moved: the maker cancels and raises the transfer with another date. |
+| `409 rail_cutoff_passed`, `rail_cutoff_unresolvable` | Too late today rail-local, or the cut-off does not exist that day | As above; a wrong cut-off is superseded in Banking. |
+| `409 rail_calendar_ambiguous` | Two ACTIVE profiles cover the date | Banking incident (approval prevents it). |
+| `409 value_date_not_guaranteed` | The profile says the rail cannot guarantee the value date | Refused until Treasury decides a rule (B54 (b)). |
+| `409 execution_date_not_today` | Approved and eligible, but the value date is not today in the rail's time zone | Execute on the value date. |
+| `409 rail_calendar_not_bound` | Approved before TR-15b4b (or written around the service) | Cancel and raise again; the new approval binds a calendar. |
+| `409 cutoff_unverified` | treasury has no calendar wired, or the transfer has no value date or its paying account no bank identifier | Fix the data (BNK-01 account `bank_identifier`), or raise the transfer with a value date. |
+| `503 rail_calendar_unavailable` | banking-connector-svc not answering (3 s, retried on 5xx), or an answer treasury cannot trust | Check `BANKING_CONNECTOR_SERVICE_URL` and banking-connector health; retry. Nothing was approved or released. |
+
+**UTC outer bound (known limitation, B54):** treasury still refuses a release before the value date's UTC day
+(`value_date_not_reached`) and an approval or release after it (`value_date_passed`). For a rail east of UTC the release
+window starts at UTC midnight (Asia/Tokyo: 09:00 local); for a rail west of UTC a same-day approval or release after UTC
+midnight is refused (America/New_York: from 19:00 local). Never early, only narrower.
+
+**Deploy:** run treasury migration `000039` with the release. Before then, have Banking certify the profiles for the banks
+and currencies treasury pays from, or approvals stop with `rail_calendar_unknown`. List the transfers that will need
+re-approval: `SELECT transfer_id FROM treasury_transfers WHERE status IN ('APPROVED','AUTHORIZED') AND approval_rail_profile_id IS NULL;`
+(as the table owner).
+
 ## Rollback
 
 `016` down is **refused** once any profile was ever approved (ACTIVE, REVOKED or SUPERSEDED), because those rows are the
 evidence payments were checked against. While only PENDING or REJECTED profiles exist, down drops the table and the guard
 function. `btree_gist` is left installed. Otherwise fix forward: revoke a wrong profile and propose a correct one.
 `000085` down is refused while a bundle or role template names one of the actions.
+
+treasury `000039` down is **refused** once any transfer records a calendar. Before that, roll back the application and the
+migration together: the older build approves without a calendar, which the 000039 trigger refuses. After evidence exists,
+fix forward.

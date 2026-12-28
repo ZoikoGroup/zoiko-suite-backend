@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
@@ -28,6 +29,7 @@ func TestHandler_TransferCommands_AuthorizeInAccountEntities(t *testing.T) {
 	s.transfers["t1"] = withAccounts(s, &domain.TreasuryTransfer{
 		TransferID: "t1", TenantID: "tenant-abc", Status: domain.TransferPendingApproval, IsCrossEntity: true,
 		Amount: "100", CurrencyCode: "USD", MakerPrincipalID: "maker-1",
+		ValueDate: time.Now().UTC().Format(time.DateOnly), // TR-15b4b: approval checks it against the rail calendar
 	})
 	authz := &mockAuthz{allowed: true}
 	r := newTransferRouter(s, authz, &mockTransferClients{})

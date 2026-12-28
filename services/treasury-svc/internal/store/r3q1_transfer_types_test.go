@@ -134,7 +134,7 @@ func TestR3Q1_ApprovalBindsTheEnabledType(t *testing.T) {
 		if err := seedFeePolicy(ctx, tenantID, src, "USD", domain.ChargeBearerOur); err != nil {
 			t.Fatal(err)
 		}
-		return testStore.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: id, CheckerPrincipalID: "checker-1"})
+		return testStore.ApproveTreasuryTransfer(ctx, domain.ApproveTreasuryTransferParams{TenantID: tenantID, TransferID: id, CheckerPrincipalID: "checker-1", Rail: storeTestRail})
 	}
 	untyped := create("c-untyped", "", false)
 	if _, err := approve(untyped.TransferID); !errors.Is(err, domain.ErrTransferTypeRequired) {
@@ -203,7 +203,8 @@ func TestR3Q1_TheDatabaseHoldsTheRules(t *testing.T) {
 	if err := testPool.QueryRow(context.Background(), `SELECT policy_id::text FROM transfer_fee_policies WHERE tenant_id = $1`, tenantID).Scan(&policyID); err != nil {
 		t.Fatal(err)
 	}
-	fee := ", fee_policy_id = '" + policyID + "', fee_method = 'CAPPED', max_fee = 1, additional_payer_debit = 1, max_payer_debit = 2"
+	fee := ", fee_policy_id = '" + policyID + "', fee_method = 'CAPPED', max_fee = 1, additional_payer_debit = 1, max_payer_debit = 2" +
+		", approval_rail_profile_id = 'rp', approval_rail_profile_digest = 'rd'" // TR-15b4b: so each statement reaches its own rule
 	untyped, _, _ := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, ValueDate: tr15ValueDate, Purpose: tr15Purpose,
 		TenantID: tenantID, SourceBankAccountID: src, TargetBankAccountID: tgt, Amount: "1", CurrencyCode: "USD", CorrelationID: "u", MakerPrincipalID: "maker-1"})
 	typed, _, _ := testStore.CreateTreasuryTransfer(ctx, domain.CreateTreasuryTransferParams{ChargeBearer: domain.ChargeBearerOur, TransferType: domain.TransferTypeSweep, ValueDate: tr15ValueDate, Purpose: tr15Purpose,
@@ -334,7 +335,7 @@ func TestR3Q3_TheExecutorIsIndependentAndRecorded(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, who := range []string{"maker-1", "checker-1"} {
-		if _, err := testStore.MarkTransferSubmitted(ctx, tenantID, tr.TransferID, "att", who); !errors.Is(err, domain.ErrExecutorNotIndependent) {
+		if _, err := testStore.MarkTransferSubmitted(ctx, tenantID, tr.TransferID, "att", who, storeTestRail); !errors.Is(err, domain.ErrExecutorNotIndependent) {
 			t.Fatalf("%s: %v", who, err)
 		}
 	}
@@ -344,7 +345,7 @@ func TestR3Q3_TheExecutorIsIndependentAndRecorded(t *testing.T) {
 	if _, err := testPool.Exec(context.Background(), `UPDATE treasury_transfers SET status = 'SUBMITTED', payment_attempt_id = 'a' WHERE transfer_id = $1`, tr.TransferID); err == nil || !strings.Contains(err.Error(), "named executor") {
 		t.Fatalf("raw release with no executor: %v", err)
 	}
-	got, err := testStore.MarkTransferSubmitted(ctx, tenantID, tr.TransferID, "att", "executor-1")
+	got, err := testStore.MarkTransferSubmitted(ctx, tenantID, tr.TransferID, "att", "executor-1", storeTestRail)
 	if err != nil || got.SubmittedByPrincipalID != "executor-1" {
 		t.Fatalf("release: %+v %v", got, err)
 	}

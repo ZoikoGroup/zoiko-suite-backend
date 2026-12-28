@@ -13,10 +13,10 @@ import (
 )
 
 // DispatchPolicy decides whether an approved transfer may be sent to BNK-06 now: its governed type is enabled for the
-// route and a certified calendar confirms the cut-off and value date (ZS-FIN-CTO-003 Q1, Q4). None exists yet (TR-15b,
-// banking-connector-svc's calendar); without one, nothing is dispatched.
+// route and the certified bank and rail calendar confirms the value date is due today and before the cut-off
+// (ZS-FIN-CTO-003 Q1, Q4). It returns the calendar profile that decided, which the release records (TR-15b4b).
 type DispatchPolicy interface {
-	CheckDispatch(ctx context.Context, transfer *domain.TreasuryTransfer, now time.Time) error
+	CheckDispatch(ctx context.Context, transfer *domain.TreasuryTransfer, source *domain.BankAccount, correlationID string, now time.Time) (domain.RailCalendarEvidence, error)
 }
 
 // WithDispatchPolicy sets the policy dispatch is checked against. Production sets none until the type register and the
@@ -28,14 +28,14 @@ func (h *Handler) WithDispatchPolicy(p DispatchPolicy) *Handler {
 
 // checkDispatch is the containment gate before a payment leaves: a future value date first (Q3), then the policy; with
 // no policy, the transfer is untyped and the calendar unverified.
-func (h *Handler) checkDispatch(ctx context.Context, transfer *domain.TreasuryTransfer, now time.Time) error {
+func (h *Handler) checkDispatch(ctx context.Context, transfer *domain.TreasuryTransfer, source *domain.BankAccount, correlationID string, now time.Time) (domain.RailCalendarEvidence, error) {
 	if domain.ValueDateNotReached(transfer.ValueDate, now) {
-		return fmt.Errorf("%w: value date %s", domain.ErrValueDateNotReached, transfer.ValueDate)
+		return domain.RailCalendarEvidence{}, fmt.Errorf("%w: value date %s", domain.ErrValueDateNotReached, transfer.ValueDate)
 	}
 	if h.dispatch == nil {
-		return fmt.Errorf("%w; %w", domain.ErrTransferTypeRequired, domain.ErrDispatchCutoffUnverified)
+		return domain.RailCalendarEvidence{}, fmt.Errorf("%w; %w", domain.ErrTransferTypeRequired, domain.ErrDispatchCutoffUnverified)
 	}
-	return h.dispatch.CheckDispatch(ctx, transfer, now)
+	return h.dispatch.CheckDispatch(ctx, transfer, source, correlationID, now)
 }
 
 // BankValueDates is the evidenced bank value date of a transfer's settlement: since TR-05c3 the store's leg evidence,

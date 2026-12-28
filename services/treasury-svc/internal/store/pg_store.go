@@ -107,7 +107,8 @@ func (s *PgStore) enqueueTreasuryTransferEvent(ctx context.Context, tx pgx.Tx, f
 // treasury-transfer.* event (contracts/events). ledger-posted is 1.1.0 since
 // T8 containment added its settlement and accounting basis (TR-05a).
 func treasuryTransferSchemaVersion(fact string) string {
-	if fact == "ledger-posted" {
+	switch fact {
+	case "ledger-posted", "approved", "submitted": // approved/submitted 1.1.0: TR-15b4b's rail_calendar and value_date
 		return "1.1.0"
 	}
 	return "1.0.0"

@@ -88,7 +88,7 @@ func (f *r5Fixture) create(t *testing.T, corr, bearer string, amount domain.Deci
 }
 
 func (f *r5Fixture) approve(id string) (*domain.TreasuryTransfer, error) {
-	return testStore.ApproveTreasuryTransfer(f.ctx, domain.ApproveTreasuryTransferParams{TenantID: f.tenantID, TransferID: id, CheckerPrincipalID: "checker-1"})
+	return testStore.ApproveTreasuryTransfer(f.ctx, domain.ApproveTreasuryTransferParams{TenantID: f.tenantID, TransferID: id, CheckerPrincipalID: "checker-1", Rail: storeTestRail})
 }
 
 func TestR5_TheRegisterIsMakerCheckedAndNonOverlapping(t *testing.T) {
@@ -320,7 +320,7 @@ func TestR5_TheDatabaseHoldsTheRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	approve := func(set string) string {
-		return `UPDATE treasury_transfers SET status = 'APPROVED', checker_principal_id = 'c', source_type_enablement_id = '` + enable + `', ` + set + ` WHERE transfer_id = '` + pending.TransferID + `'`
+		return `UPDATE treasury_transfers SET status = 'APPROVED', checker_principal_id = 'c', source_type_enablement_id = '` + enable + `', approval_rail_profile_id = 'rp', approval_rail_profile_digest = 'rd', ` + set + ` WHERE transfer_id = '` + pending.TransferID + `'`
 	}
 	good := `fee_policy_id = '` + pol.PolicyID + `', fee_method = 'CAPPED', max_fee = 2.5, additional_payer_debit = 2.5, max_payer_debit = 102.5`
 	bg := context.Background()

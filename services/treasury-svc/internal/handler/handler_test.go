@@ -423,8 +423,12 @@ func (m *mockStore) ApproveTreasuryTransfer(ctx context.Context, p domain.Approv
 	if domain.ValueDatePassed(t.ValueDate, time.Now()) { // as the store does (TR-15)
 		return nil, domain.ErrValueDatePassed
 	}
+	if !p.Rail.Bound() { // as the store does (TR-15b4b)
+		return nil, domain.ErrRailCalendarNotBound
+	}
 	t.Status = domain.TransferApproved
 	t.CheckerPrincipalID = p.CheckerPrincipalID
+	t.ApprovalRailProfileID, t.ApprovalRailProfileDigest = p.Rail.ProfileID, p.Rail.ProfileDigest
 	return t, nil
 }
 
@@ -482,14 +486,18 @@ func (m *mockStore) RejectTreasuryTransfer(ctx context.Context, p domain.RejectT
 	return t, nil
 }
 
-func (m *mockStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string) (*domain.TreasuryTransfer, error) {
+func (m *mockStore) MarkTransferSubmitted(ctx context.Context, tenantID, transferID, paymentAttemptID, actorPrincipalID string, rail domain.RailCalendarEvidence) (*domain.TreasuryTransfer, error) {
 	t, ok := m.transfers[transferID]
 	if !ok {
 		return nil, domain.ErrTransferNotFound
 	}
+	if !rail.Bound() { // as the store does (TR-15b4b)
+		return nil, domain.ErrRailCalendarNotBound
+	}
 	m.stepActors = append(m.stepActors, "submitted:"+actorPrincipalID)
 	t.Status = domain.TransferSubmitted
 	t.PaymentAttemptID = paymentAttemptID
+	t.DispatchRailProfileID, t.DispatchRailProfileDigest = rail.ProfileID, rail.ProfileDigest
 	return t, nil
 }
 
@@ -625,6 +633,8 @@ func (m *mockStore) ResolveTreasuryTransfer(ctx context.Context, p domain.Resolv
 		t.CheckerPrincipalID = ""
 		t.PaymentAttemptID = ""
 		t.SettledAt = nil // the journal and intercompany entry are kept (T8)
+		// a fresh cycle checks the rail calendar again (TR-15b4b), as the store
+		t.ApprovalRailProfileID, t.ApprovalRailProfileDigest, t.DispatchRailProfileID, t.DispatchRailProfileDigest = "", "", "", ""
 	case domain.ResolutionCancel:
 		t.Status = domain.TransferCancelled
 	default:
@@ -1983,7 +1993,7 @@ func withAccounts(s *mockStore, t *domain.TreasuryTransfer) *domain.TreasuryTran
 	}
 	for id, entity := range map[string]string{t.SourceBankAccountID: "ent-src", t.TargetBankAccountID: targetEntity} {
 		if _, ok := s.bankAccounts[id]; !ok {
-			s.bankAccounts[id] = &domain.BankAccount{BankAccountID: id, TenantID: "tenant-abc", LegalEntityID: entity, CurrencyCode: "USD", AccountStatus: domain.BankAccountActive}
+			s.bankAccounts[id] = &domain.BankAccount{BankAccountID: id, TenantID: "tenant-abc", LegalEntityID: entity, CurrencyCode: "USD", AccountStatus: domain.BankAccountActive, BankIdentifier: "BANKTEST01"}
 		}
 	}
 	return t
@@ -2366,8 +2376,9 @@ func TestHandler_CreateTreasuryTransfer_PublishesCreatedEvent(t *testing.T) {
 // TreasuryTransferApproved/Rejected both fire.
 func TestHandler_ApproveRejectTreasuryTransfer_PublishEvents(t *testing.T) {
 	s := newMockStore()
-	s.transfers["t1"] = withAccounts(s, &domain.TreasuryTransfer{TransferID: "t1", TenantID: "tenant-abc", Status: domain.TransferPendingApproval, MakerPrincipalID: "maker-1"})
-	s.transfers["t2"] = withAccounts(s, &domain.TreasuryTransfer{TransferID: "t2", TenantID: "tenant-abc", Status: domain.TransferPendingApproval, MakerPrincipalID: "maker-1"})
+	today := time.Now().UTC().Format(time.DateOnly) // TR-15b4b: approval checks the value date against the rail calendar
+	s.transfers["t1"] = withAccounts(s, &domain.TreasuryTransfer{TransferID: "t1", TenantID: "tenant-abc", Status: domain.TransferPendingApproval, MakerPrincipalID: "maker-1", ValueDate: today})
+	s.transfers["t2"] = withAccounts(s, &domain.TreasuryTransfer{TransferID: "t2", TenantID: "tenant-abc", Status: domain.TransferPendingApproval, MakerPrincipalID: "maker-1", ValueDate: today})
 	r := newWave12Router(s)
 
 	approveRR := doTransferJSONRequest(t, r, http.MethodPost, "/v1/treasury/transfers/t1/approve", nil, "checker-1")

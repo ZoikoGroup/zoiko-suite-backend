@@ -96,8 +96,8 @@ func TestValueDateNotReached(t *testing.T) {
 // A policy that has no certified calendar for the route says so.
 type refuseCalendar struct{}
 
-func (refuseCalendar) CheckDispatch(context.Context, *domain.TreasuryTransfer, time.Time) error {
-	return domain.ErrDispatchCutoffUnverified
+func (refuseCalendar) CheckDispatch(context.Context, *domain.TreasuryTransfer, *domain.BankAccount, string, time.Time) (domain.RailCalendarEvidence, error) {
+	return domain.RailCalendarEvidence{}, domain.ErrDispatchCutoffUnverified
 }
 
 func TestR3_APolicyRefusalIsItsOwnAnswer(t *testing.T) {

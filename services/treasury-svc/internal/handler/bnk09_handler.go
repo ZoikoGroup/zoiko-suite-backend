@@ -156,6 +156,17 @@ func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "transfer_type_required", err.Error())
 	case errors.Is(err, domain.ErrDispatchCutoffUnverified):
 		writeError(w, http.StatusConflict, "cutoff_unverified", err.Error())
+	// TR-15b4b (B54): the certified bank and rail calendar's answer. A refused date is never moved to another one.
+	case errors.Is(err, domain.ErrRailDateRefused):
+		writeError(w, http.StatusConflict, domain.RailRefusalCode(err), err.Error())
+	case errors.Is(err, domain.ErrRailNotDueToday):
+		writeError(w, http.StatusConflict, "execution_date_not_today", err.Error())
+	case errors.Is(err, domain.ErrValueDateNotGuaranteed):
+		writeError(w, http.StatusConflict, "value_date_not_guaranteed", err.Error())
+	case errors.Is(err, domain.ErrRailCalendarNotBound):
+		writeError(w, http.StatusConflict, "rail_calendar_not_bound", err.Error())
+	case errors.Is(err, domain.ErrRailCalendarUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "rail_calendar_unavailable", err.Error())
 	case errors.Is(err, domain.ErrBankValueDateRequired):
 		writeError(w, http.StatusConflict, "bank_value_date_required", err.Error())
 	case errors.Is(err, domain.ErrLegValueDatesDiffer):
@@ -479,11 +490,32 @@ func (h *Handler) ApproveTreasuryTransfer(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	if _, _, _, ok := h.loadAuthorizedTransfer(w, r, principalID, actionApproveTransfer); !ok {
+	transfer, src, _, ok := h.loadAuthorizedTransfer(w, r, principalID, actionApproveTransfer)
+	if !ok {
 		return
 	}
+	// ZS-FIN-CTO-003 Q4 (TR-15b4b): a pending transfer is approved only for a value date the paying bank's certified rail
+	// can execute on and guarantees; the profile that answered is bound into the approval. The store's own refusals that
+	// need no outbound call come first (any other status is refused there as an invalid transition).
+	var rail domain.RailCalendarEvidence
+	if transfer.Status == domain.TransferPendingApproval {
+		if transfer.MakerPrincipalID == principalID {
+			h.writeTransferErr(w, domain.ErrTransferSelfApproval)
+			return
+		}
+		if domain.ValueDatePassed(transfer.ValueDate, time.Now()) {
+			h.writeTransferErr(w, domain.ErrValueDatePassed)
+			return
+		}
+		ev, err := checkRailCalendar(r.Context(), h.rails, transfer, src, r.Header.Get("X-Correlation-ID"), false)
+		if err != nil {
+			h.writeTransferErr(w, err)
+			return
+		}
+		rail = ev
+	}
 	updated, err := h.store.ApproveTreasuryTransfer(r.Context(), domain.ApproveTreasuryTransferParams{
-		TenantID: tenantID, TransferID: transferID, CheckerPrincipalID: principalID,
+		TenantID: tenantID, TransferID: transferID, CheckerPrincipalID: principalID, Rail: rail,
 	})
 	if err != nil {
 		h.writeTransferErr(w, err)
@@ -611,6 +643,8 @@ func (h *Handler) GetTransferApproval(w http.ResponseWriter, r *http.Request) {
 		"authorized":              transfer.AuthorizerPrincipalID != "",
 		"is_cross_entity":         transfer.IsCrossEntity,
 		"reject_reason":           transfer.RejectReason,
+		// TR-15b4b: the certified rail calendar profile the approval relied on (absent before 000039).
+		"rail_calendar": railEvidenceOrNil(transfer.ApprovalRail()),
 	})
 }
 
@@ -637,6 +671,8 @@ func (h *Handler) GetTransferExecution(w http.ResponseWriter, r *http.Request) {
 		"settled_at":            transfer.SettledAt,
 		"accounting_basis":      transfer.AccountingBasis,
 		"awaiting_settlement":   domain.AwaitingSettlement(transfer),
+		// TR-15b4b: the certified rail calendar profile in force when the payment was released.
+		"rail_calendar": railEvidenceOrNil(transfer.DispatchRail()),
 	})
 }
 
@@ -752,7 +788,8 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			h.writeTransferErr(w, domain.ErrExecutorNotIndependent)
 			return
 		}
-		if err := h.checkDispatch(r.Context(), transfer, time.Now()); err != nil {
+		rail, err := h.checkDispatch(r.Context(), transfer, srcAcct, correlationID, time.Now())
+		if err != nil {
 			h.writeTransferErr(w, err)
 			return
 		}
@@ -801,7 +838,7 @@ func (h *Handler) ExecuteTreasuryTransfer(w http.ResponseWriter, r *http.Request
 			h.writeTransferErr(w, err)
 			return
 		}
-		transfer, err = h.store.MarkTransferSubmitted(r.Context(), tenantID, transferID, attemptID, principalID)
+		transfer, err = h.store.MarkTransferSubmitted(r.Context(), tenantID, transferID, attemptID, principalID, rail)
 		if err != nil {
 			h.writeTransferErr(w, err)
 			return

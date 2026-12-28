@@ -207,6 +207,23 @@ type TreasuryTransfer struct {
 	MaxFee               Decimal `json:"max_fee,omitempty"`
 	AdditionalPayerDebit Decimal `json:"additional_payer_debit,omitempty"`
 	MaxPayerDebit        Decimal `json:"max_payer_debit,omitempty"`
+
+	// TR-15b4b (ZS-FIN-CTO-003 Q4): the certified rail calendar profile (banking-connector-svc B19) the approval relied
+	// on, and the one in force when the payment was released. Empty before approval or release, and for transfers
+	// approved or released before 000039.
+	ApprovalRailProfileID     string `json:"approval_rail_profile_id,omitempty"`
+	ApprovalRailProfileDigest string `json:"approval_rail_profile_digest,omitempty"`
+	DispatchRailProfileID     string `json:"dispatch_rail_profile_id,omitempty"`
+	DispatchRailProfileDigest string `json:"dispatch_rail_profile_digest,omitempty"`
+}
+
+// ApprovalRail and DispatchRail are the rail calendar evidence the transfer's approval and release bound.
+func (t *TreasuryTransfer) ApprovalRail() RailCalendarEvidence {
+	return RailCalendarEvidence{ProfileID: t.ApprovalRailProfileID, ProfileDigest: t.ApprovalRailProfileDigest}
+}
+
+func (t *TreasuryTransfer) DispatchRail() RailCalendarEvidence {
+	return RailCalendarEvidence{ProfileID: t.DispatchRailProfileID, ProfileDigest: t.DispatchRailProfileDigest}
 }
 
 // PaymentFinality is what payment-status-svc (BNK-07) reports about the
@@ -314,6 +331,8 @@ type CreateTreasuryTransferParams struct {
 
 type ApproveTreasuryTransferParams struct {
 	TenantID, TransferID, CheckerPrincipalID string
+	// Rail (TR-15b4b) is the certified rail calendar profile the value date was checked against; required to approve.
+	Rail RailCalendarEvidence
 }
 
 type AuthorizeTreasuryTransferParams struct {

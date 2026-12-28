@@ -138,6 +138,7 @@ func TestMain(m *testing.M) {
 		"000036_return_correction_workload_reasons.up.sql",
 		"000037_transfer_leg_evidence.up.sql",
 		"000038_posting_resumer.up.sql",
+		"000039_transfer_rail_calendar_evidence.up.sql",
 	} {
 		sql, err := os.ReadFile("../../deployments/migrations/" + migration)
 		if err != nil {

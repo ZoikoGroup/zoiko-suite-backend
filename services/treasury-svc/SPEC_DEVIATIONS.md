@@ -2806,6 +2806,81 @@ These BNK-10 rules are met and verified in the code:
   matches on (`posting_rule_ambiguous`, `source_event_conflict`) are read as before. Behaviour still depends on the status
   only. Tests: `internal/clients/tr18b2c_problem_answer_test.go` (problem document, the pre-B19 adapter body,
   error/message, error/detail, a numeric code, detail over message, an empty code, not JSON).
+- **B54. A transfer is approved and released only against banking-connector-svc's certified bank and rail calendar, and
+  records the profile each relied on (tracker TR-15b4b; CTO directive ZS-FIN-CTO-003 Q4; banking-connector B19;
+  migration 000039).** Q4: "Before a certified versioned bank/rail calendar exists, allow drafts only, never real
+  dispatch. Banking-connector-svc owns timezone, holidays, cut-offs, value-date eligibility ... Check at approval and
+  dispatch. Distinguish requested value date from execution date; some rails cannot guarantee value date." Acceptance:
+  "Unknown calendar, stale profile, unsupported date, holiday or missed deadline refuses; no silent roll forward." Before,
+  B43/B44 refused every release with `cutoff_unverified` and approval checked no calendar.
+  1. **The question.** treasury asks `GET /v1/banking/rail-calendars/eligibility` (banking B19) about the paying bank
+     (the source account's `bank_identifier`, trimmed), the transfer's currency and its value date, as itself
+     (`X-Source-Channel: system`, no principal: the approver is not the reader of Banking's calendar), with the request's
+     correlation id; 3 s, retried on a network error or 5xx, circuit breaker (`clients.RailCalendarHTTPClient`,
+     `BANKING_CONNECTOR_SERVICE_URL`). treasury decides nothing about dates itself: the value date is the execution
+     date, and a refused date is never moved.
+  2. **Approval** of a PENDING_APPROVAL transfer: the store's own refusals that need no call come first
+     (`self_approval_forbidden`, `value_date_passed`); then the date must be eligible and its value date guaranteed (a
+     future date is fine). The profile id and content digest that answered are written with the approval
+     (`approval_rail_profile_id/_digest`) and are on `treasury-transfer.approved` (schema 1.1.0, with `value_date`).
+     Any other status asks nothing (the store refuses it as `invalid_transition`).
+  3. **Release** (Execute, after the type register and the fee policy, B44/B46): the approval must have bound a calendar
+     (else 409 `rail_calendar_not_bound`: approved before this row or around the service; cancel and raise it again);
+     then the calendar is asked again and the date must be eligible, **due today in the rail's time zone** (before its
+     cut-off; banking's clock) and guaranteed. The profile in force now is written with the submission
+     (`dispatch_rail_profile_id/_digest`, atomically with the status) and is on `treasury-transfer.submitted` (1.1.0).
+  4. **Answers** (RFC 9457, B52): a calendar refusal is 409 `rail_<reason>` (`rail_calendar_unknown`,
+     `rail_calendar_ambiguous`, `rail_date_not_covered` (the stale-profile case), `rail_date_in_past`,
+     `rail_non_business_day` (weekend, closure or holiday, named), `rail_cutoff_passed`, `rail_cutoff_unresolvable`);
+     409 `execution_date_not_today` (eligible, not today rail-local: released on that date); 409
+     `value_date_not_guaranteed`; 409 `rail_calendar_not_bound`; 503 `rail_calendar_unavailable` (no answer, a non-200, an
+     answer not about the question asked, an eligible answer naming no profile, or a reason treasury does not know:
+     nothing is approved or released). With no calendar wired, or no value date or bank identifier to ask about, 409
+     `cutoff_unverified` as before. Read models: `GET .../approval` and `.../execution` show `rail_calendar` (null when
+     none).
+  5. **Database** (migration 000039, trigger `trg_guard_treasury_transfer_rail`): the move into APPROVED needs a non-blank
+     approval pair (23514 `transfer_approved_rail_calendar`) and the move into SUBMITTED a non-blank release pair (23514
+     `transfer_submitted_rail_calendar`); otherwise neither pair changes, and an insert carries none. A resubmission
+     (RETURNED -> PENDING_APPROVAL) is a fresh maker-checker cycle: like the checker, authorizer and attempt id, both
+     pairs are cleared, and the database requires it (23514 `transfer_pending_rail_calendar_cleared`); each cycle's pairs
+     stay on its events. Rows approved or released before 000039 keep NULL; only the moves are checked. Down is refused
+     once a transfer records a calendar.
+  **Interpretations a reviewer may reverse (interim, not business policy):** (a) the release is decided by the profile
+  in force now, which may have superseded the approval's (a republished holiday list); both are recorded. Requiring the
+  same profile would block every release after any republication. (b) A rail that cannot guarantee the value date is
+  refused at approval and release (fail closed) until Treasury decides how such a payment may go (Q4 names the case and
+  gives no rule). (c) The calendar is keyed by the paying bank and the transfer currency; a route or rail choice per
+  transfer is not modelled.
+  **Known limitation:** treasury's own UTC bounds (B43: not before the value date's UTC day; `value_date_passed` after it)
+  stay an outer guard and are stricter than the rail's local day. A rail east of UTC is released only from UTC midnight
+  of the value date (Asia/Tokyo: not before 09:00 local); after UTC midnight a same-day value date counts as passed for a
+  rail west of UTC (America/New_York: from 19:00 local), which matters only for a cut-off later than that. Fail closed,
+  never early; replacing the UTC bounds with the rail-local day is tracker TR-15b4c.
+  **Not covered:** payments other services send through BNK-06 (payment-run-svc, payroll-run-svc,
+  accounts-receivable-svc) do not pass treasury's Execute and do not ask the calendar yet: tracker TR-15b4d, for their
+  owners.
+  **Deploy:** treasury needs `BANKING_CONNECTOR_SERVICE_URL` (default `http://banking-connector-svc:8145`, the compose
+  address) and banking-connector-svc with B19 and its certified profiles; until Banking certifies a profile for a bank
+  and currency, its transfers stay drafts or pending (`rail_calendar_unknown`: Q4 "allow drafts only"). Approved
+  transfers from before this release need cancelling and raising again (`rail_calendar_not_bound`). **Rollback:** the application and migration 000039 go back together (the
+  older build approves without a calendar, which the trigger refuses); down is refused once any transfer records a
+  calendar, after which fix forward. **Frontend:** approval
+  and Execute can answer the codes in 4 (show the calendar's reason and detail; `execution_date_not_today`: show when it
+  can go; `rail_calendar_unavailable`: retry later); the approval and execution views can show the calendar profile.
+  Runbook: `docs/runbooks/tr15b4-rail-calendars.md` (treasury section).
+  Tests: `internal/domain/tr15b4_rail_calendar_test.go` (every decision and its order, each refusal reason and code, a
+  blank profile, message composition), `internal/clients/rail_calendar_test.go` (path, query, system channel with no
+  principal, correlation id, decode, non-200 / not JSON / empty / oversized / unreachable / cancelled, 5xx retried),
+  `internal/handler/tr15b4_rail_calendar_test.go` (approval asks the trimmed bank and binds; each refusal and its code;
+  nothing to check asks nothing; self-approval, passed date and a non-pending transfer ask nothing; release asks again,
+  records the profile beside the approval's; not due, cut-off, holiday, stale, not guaranteed, unavailable, unbound or
+  half-bound approval, type checked first, no calendar; read models), `internal/store/tr15b4_rail_calendar_store_test.go`
+  (unbound or half-bound approval and release refused and nothing changes; both bind; events carry the calendar and
+  value date; a resubmission clears and rebinds, events keep both cycles; raw SQL: every trigger rule alone, with
+  controls; 000039 down refused, then down/up/up with FORCE RLS kept). Existing tests approve and release through stand-in
+  calendars (`storeTestRail`, `eligibleRail`, `allowDispatch`). Mutation checks: 63 mutants, 62 caught; the first pass
+  left a non-200 answer that decodes as a decision and a release with half a calendar untested (both added). The one
+  survivor is equivalent (checking the due date only for a guaranteed rail: a non-guaranteed one is already refused).
 
 ## mTLS to tenant-entity-registry-svc (2026-11-28)
 

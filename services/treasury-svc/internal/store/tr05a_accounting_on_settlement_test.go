@@ -195,7 +195,7 @@ func TestTR05a_AResubmissionKeepsTheEarlierJournal(t *testing.T) {
 		if _, err := testStore.AuthorizeTreasuryTransfer(x.ctx, domain.AuthorizeTreasuryTransferParams{TenantID: x.tenantID, TransferID: c.id, AuthorizerPrincipalID: "authorizer-2"}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := testStore.MarkTransferSubmitted(x.ctx, x.tenantID, c.id, "attempt-2-"+c.id, "executor-1"); err != nil {
+		if _, err := testStore.MarkTransferSubmitted(x.ctx, x.tenantID, c.id, "attempt-2-"+c.id, "executor-1", storeTestRail); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := testStore.MarkTransferLedgerPosted(x.ctx, x.tenantID, c.id, c.journal, "executor-1"); !errors.Is(err, domain.ErrTransferAwaitingSettlement) {
