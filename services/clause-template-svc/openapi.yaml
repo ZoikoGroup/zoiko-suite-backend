@@ -732,7 +732,7 @@ paths:
         '400': {description: legal_entity_id or reason missing, or a malformed scope}
         '401': {description: No X-Principal-Id}
         '403': {description: Not authorized for the legal entity}
-        '409': {description: Nothing in the scope is quarantined and unpublished}
+        '409': {description: 'Nothing in the scope is quarantined and unpublished; or, with the response body has code consumer_inbox_not_confirmed, the scope is BULK and REDRIVE_CONSUMER_INBOX_CONFIRMED is not true. That flag is an unverified operator attestation (no consumer inbox is inspected), not a check. A dry run is unaffected (Q25)'}
         '422': {description: The scope names more events than one redrive may hold}
         '429': {description: The actor reached the redrive request rate limit (default 10 per hour)}
         '503': {description: authorization-svc unavailable (fails closed)}
@@ -801,7 +801,7 @@ paths:
         '401': {description: No X-Principal-Id}
         '403': {description: Not authorized, or the approver is the requester}
         '404': {description: No such redrive (or another tenant's)}
-        '409': {description: Already decided, or not a bulk redrive}
+        '409': {description: 'Already decided, or not a bulk redrive; or, with the response body has code consumer_inbox_not_confirmed, REDRIVE_CONSUMER_INBOX_CONFIRMED is not true, so a pending bulk request cannot be approved while the flag is off. That flag is an unverified operator attestation, not a check. Reject still works (Q25)'}
         '410': {description: The request expired}
         '503': {description: authorization-svc unavailable (fails closed)}
   /v1/admin/outbox/redrives/{redrive_id}/reject:
