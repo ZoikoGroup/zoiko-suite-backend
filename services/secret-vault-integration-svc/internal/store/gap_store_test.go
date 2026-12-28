@@ -135,3 +135,64 @@ func TestPgStore_ListDueRotations_CarriesTheVersionsTenant(t *testing.T) {
 		t.Fatalf("expected both scheduled versions listed as due, saw %d", seen)
 	}
 }
+
+// The applicable list carries each version's rotation schedule (28 Dec 2026),
+// so the console shows the real next rotation instead of a guessed target; a
+// version without a schedule answers none, and the by-path lookup agrees.
+func TestPgStore_FindApplicableVersions_CarriesTheRotationSchedule(t *testing.T) {
+	ctx := context.Background()
+	s := store.New(openTestPool(t), zap.NewNop())
+	tenant := uuid.NewString()
+
+	newVersion := func(path string, interval int) string {
+		p := createTestPolicy(t, ctx, s, "WEBHOOK_SIGNING", path)
+		v, _, err := s.CreateSecretPolicyVersion(ctx, domain.CreateSecretPolicyVersionParams{
+			SecretPolicyID: p.SecretPolicyID, TenantID: &tenant, AllowedWorkloadIDs: []byte(`["svc-a"]`),
+			MaxLeaseDurationSeconds: 300, EffectiveFrom: time.Now().UTC(), CreatedByPrincipalID: "admin-1",
+			RotationIntervalSeconds: interval,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := s.ActivateVersion(ctx, v.SecretPolicyVersionID, "admin-2"); err != nil {
+			t.Fatal(err)
+		}
+		return v.SecretPolicyVersionID
+	}
+	scheduled := newVersion("kv/sched-yes", 7200)
+	unscheduled := newVersion("kv/sched-no", 0)
+
+	list, err := s.FindApplicableVersions(ctx, "WEBHOOK_SIGNING", &tenant, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, v := range list {
+		switch v.SecretPolicyVersionID {
+		case scheduled:
+			found++
+			if v.RotationIntervalSeconds == nil || *v.RotationIntervalSeconds != 7200 || v.NextRotationAt == nil {
+				t.Fatalf("scheduled version: interval %v next %v, want 7200 and a time", v.RotationIntervalSeconds, v.NextRotationAt)
+			}
+			if d := time.Until(*v.NextRotationAt); d < 115*time.Minute || d > 125*time.Minute {
+				t.Fatalf("next rotation %v from now, want about 2h", d)
+			}
+		case unscheduled:
+			found++
+			if v.RotationIntervalSeconds != nil || v.NextRotationAt != nil {
+				t.Fatalf("unscheduled version must carry no schedule, got %v %v", v.RotationIntervalSeconds, v.NextRotationAt)
+			}
+		}
+	}
+	if found != 2 {
+		t.Fatalf("expected both versions listed, found %d", found)
+	}
+
+	byPath, err := s.FindApplicableVersionByPath(ctx, "kv/sched-yes", &tenant, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byPath.RotationIntervalSeconds == nil || *byPath.RotationIntervalSeconds != 7200 {
+		t.Fatalf("by-path lookup lost the schedule: %v", byPath.RotationIntervalSeconds)
+	}
+}

@@ -520,3 +520,20 @@ Rule: an event carries the tenant of whoever caused it.
   secret has no tenant, and the field is then left out, never made up.
 - Additive: `tenant_id` was already an optional field of the envelope.
   Event version stays 1.0. The only consumer (audit-svc) reads it as-is.
+
+## 2026-12-28 - the rotation schedule is readable
+
+`GET /v1/secret-policies` (and the broker's by-path lookup) now answer each
+ACTIVE version's automated rotation schedule: `rotation_interval_seconds` and
+`next_rotation_at`, both absent when the version is not scheduled.
+
+- Why: the schedule lived only in `secret_rotation_schedules`, read by the
+  sweeper alone, so the console guessed each secret's next rotation from a
+  fixed target per class (90/180/365 days) instead of what the vault will do.
+- How: a LEFT JOIN onto the applicable-version query. The schedule table has no
+  tenant column, but it is reached only through a version the caller's RLS
+  scope already admits, so nothing new becomes visible. Read-only; no route
+  writes the schedule except version create and each rotation, as before.
+- Additive to the response; no migration. Store test
+  `TestPgStore_FindApplicableVersions_CarriesTheRotationSchedule` (scheduled
+  version carries both fields, unscheduled carries neither, by-path agrees).
