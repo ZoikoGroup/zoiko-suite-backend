@@ -104,7 +104,7 @@ func TestSweepCorrelation_ContainmentOneIDPerRun_DedupeUnchanged_StrictAccepts(t
 		t.Fatalf("overdue events = %d", len(ov))
 	}
 	run1 := ov[0].corr
-	if run1 == "" {
+	if !strings.HasPrefix(run1, events.SystemRunPrefix) || len(run1) <= len(events.SystemRunPrefix) {
 		t.Fatal("sweep event has no correlation id")
 	}
 	for _, r := range ov {
@@ -177,7 +177,7 @@ func TestSweepCorrelation_DueSweepOneIDPerRun_HumanEventsKeepTheirCorrelation(t 
 		t.Fatalf("run 1 = %d %v", n, err)
 	}
 	due := sweepEvents(t, pool, "obligation.due")
-	if len(due) != 2 || due[0].corr == "" || due[0].corr != due[1].corr || due[0].causation != due[0].corr || due[0].actor != store.DueSweepActor {
+	if len(due) != 2 || !strings.HasPrefix(due[0].corr, events.SystemRunPrefix) || due[0].corr != due[1].corr || due[0].causation != due[0].corr || due[0].actor != store.DueSweepActor {
 		t.Fatalf("one due-sweep run must share one id: %+v", due)
 	}
 	activeObligation(t, s, tenantCtx("tenant-a"), "tenant-a", "le-us", "2026-12-18", "LOW", domain.ScheduleBasis{})

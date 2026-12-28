@@ -49,7 +49,7 @@ func (s *Store) SweepDueSoonReviews(ctx context.Context, now time.Time, window t
 		return 0, fmt.Errorf("scan containment switches due for review: %w", err)
 	}
 	// one system-originated correlation id per run, shared by every event the run emits; never part of a dedupe key
-	runID := uuid.NewString()
+	runID := events.NewRunCorrelationID()
 	announced := 0
 	for _, r := range refs {
 		ok, err := s.announceDueSoon(ctx, r, now, window, runID)

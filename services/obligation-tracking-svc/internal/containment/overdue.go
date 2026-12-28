@@ -47,7 +47,7 @@ func (s *Store) SweepOverdueReviews(ctx context.Context, now time.Time, limit in
 		return 0, fmt.Errorf("scan overdue containment switches: %w", err)
 	}
 	// one system-originated correlation id per run, shared by every event the run emits; never part of a dedupe key
-	runID := uuid.NewString()
+	runID := events.NewRunCorrelationID()
 	announced := 0
 	for _, r := range refs {
 		ok, err := s.announceOverdue(ctx, r, now, runID)

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"zoiko.io/obligation-tracking-svc/internal/domain"
+	"zoiko.io/obligation-tracking-svc/internal/events"
 	"zoiko.io/obligation-tracking-svc/internal/middleware"
 )
 
@@ -301,7 +302,7 @@ func (s *PgStore) MarkDueSweep(ctx context.Context, now time.Time, limit int) (i
 		return 0, fmt.Errorf("scan due obligations: %w", err)
 	}
 	// one system-originated correlation id per run, shared by every event the run emits
-	runID := uuid.NewString()
+	runID := events.NewRunCorrelationID()
 	closed := 0
 	for _, d := range due {
 		ok, err := s.markDueOne(d, today, runID)
