@@ -6,8 +6,11 @@ package containment
 // review-overdue event (and one audit row) so operators are alerted, and nothing else: it never writes to a switch, never
 // changes its status or row_version, never restores or extends it. The switch keeps blocking until an evidenced restore.
 //
-// The event is deduplicated through the outbox (tenant, event type, dedupe key = the switch id), so every pass is idempotent
-// and a switch is announced once. The cross-tenant scan is SELECT-only and names itself with app.containment_overdue_scan
+// The event is deduplicated through the outbox (tenant, event type, dedupe key = "review-overdue:<switch id>"), so every pass is
+// idempotent and a switch is announced once. With CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL set (Q7) a switch that stays
+// overdue is announced again once per elapsed interval: bucket = floor((now - expires_at) / interval), dedupe key
+// "review-overdue:<switch id>:<bucket>" for bucket >= 1; bucket 0 keeps the key above. Repeats only alert: they never release,
+// restore or change a switch, and a restored or cancelled switch is no longer scanned. The cross-tenant scan is SELECT-only and names itself with app.containment_overdue_scan
 // (migration 000017); each switch is then announced in a transaction scoped to its own tenant.
 
 import (
@@ -123,7 +126,11 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 			return false, nil
 		}
 		sw.OverdueReview = true
-		if inserted, err = emitOverdue(ctx, tx, EventTenantReviewOverdue, "obligation_tenant_containment", sw.TenantSwitchID, sw.TenantID, "", sw.RowVersion, sw, a); err != nil {
+		bucket := s.overdueBucket(now, sw.ExpiresAt)
+		if s.overdueRepeat > 0 {
+			sw.OverdueRepeatCount = &bucket
+		}
+		if inserted, err = emitOverdue(ctx, tx, EventTenantReviewOverdue, "obligation_tenant_containment", sw.TenantSwitchID, sw.TenantID, "", sw.RowVersion, sw, a, overdueDedupeKey(sw.TenantSwitchID, bucket)); err != nil {
 			return false, err
 		}
 		if inserted {
@@ -143,7 +150,11 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 			return false, nil
 		}
 		sw.OverdueReview = true
-		if inserted, err = emitOverdue(ctx, tx, EventReviewOverdue, "dispute_containment_switch", sw.SwitchID, sw.TenantID, sw.LegalEntityID, sw.RowVersion, sw, a); err != nil {
+		bucket := s.overdueBucket(now, sw.ExpiresAt)
+		if s.overdueRepeat > 0 {
+			sw.OverdueRepeatCount = &bucket
+		}
+		if inserted, err = emitOverdue(ctx, tx, EventReviewOverdue, "dispute_containment_switch", sw.SwitchID, sw.TenantID, sw.LegalEntityID, sw.RowVersion, sw, a, overdueDedupeKey(sw.SwitchID, bucket)); err != nil {
 			return false, err
 		}
 		if inserted {
@@ -158,12 +169,31 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 	return inserted, nil
 }
 
-// emitOverdue writes the review-overdue event with a dedupe key so it is announced once per switch.
-func emitOverdue(ctx context.Context, tx pgx.Tx, eventType, aggregateType, switchID, tenantID, legalEntityID string, rowVersion int64, payload any, a Audit) (bool, error) {
+// overdueBucket is the number of whole repeat intervals elapsed since the review deadline (0 when repeats are off, or inside the
+// first interval).
+func (s *Store) overdueBucket(now, expiresAt time.Time) int64 {
+	if s.overdueRepeat <= 0 || !now.After(expiresAt) {
+		return 0
+	}
+	return int64(now.Sub(expiresAt) / s.overdueRepeat)
+}
+
+// overdueDedupeKey is the outbox dedupe key of one review-overdue announcement. Bucket 0 keeps the legacy key
+// "review-overdue:<switchId>" so a switch announced before repeats existed (or with them off) is not announced again for its
+// first window; later buckets append ":<bucket>".
+func overdueDedupeKey(switchID string, bucket int64) string {
+	if bucket <= 0 {
+		return "review-overdue:" + switchID
+	}
+	return fmt.Sprintf("review-overdue:%s:%d", switchID, bucket)
+}
+
+// emitOverdue writes the review-overdue event with the given dedupe key, so each (switch, bucket) is announced once.
+func emitOverdue(ctx context.Context, tx pgx.Tx, eventType, aggregateType, switchID, tenantID, legalEntityID string, rowVersion int64, payload any, a Audit, dedupeKey string) (bool, error) {
 	id := uuid.NewString()
 	return outbox.Insert(ctx, tx, outbox.Event{
 		OutboxEventID: id, AggregateType: aggregateType, AggregateID: switchID, EventType: eventType,
-		TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, DedupeKey: "review-overdue:" + switchID,
+		TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, DedupeKey: dedupeKey,
 		Payload: events.Canonical(events.NewEvent(id, events.PublishParams{
 			EventType: eventType, TenantID: tenantID, LegalEntityID: legalEntityID, ActorID: a.ActorID, CorrelationID: a.CorrelationID, AggregateRowVersion: rowVersionPtr(rowVersion), Payload: payload,
 		})),

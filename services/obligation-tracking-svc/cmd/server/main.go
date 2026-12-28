@@ -109,7 +109,7 @@ func main() {
 		if cfg.DueSweepInterval > 0 {
 			go runDueSweep(relayCtx, pgStore, cfg.DueSweepInterval, logger)
 			// F6: alert (never release) when an ENGAGED containment switch passes its review deadline.
-			go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool), cfg.DueSweepInterval, logger)
+			go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool).WithReviewOverdueRepeat(cfg.ReviewOverdueRepeatInterval), cfg.DueSweepInterval, logger)
 			if cfg.ReviewDueSoonEnabled {
 				go runContainmentDueSoonSweep(relayCtx, containment.NewStore(pool), cfg.DueSweepInterval, cfg.ReviewDueSoonWindow, logger)
 			}

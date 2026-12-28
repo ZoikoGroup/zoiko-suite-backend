@@ -98,3 +98,38 @@ func TestParseReviewDueSoon(t *testing.T) {
 		}
 	}
 }
+
+func TestParseReviewOverdueRepeat(t *testing.T) {
+	get := func(v string) func(string) string {
+		return func(k string) string {
+			if k == "CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL" {
+				return v
+			}
+			return ""
+		}
+	}
+	// unset: announce once, there is no default interval
+	if d, err := ParseReviewOverdueRepeat(get("")); err != nil || d != 0 {
+		t.Fatalf("unset: %v %v", d, err)
+	}
+	for v, want := range map[string]time.Duration{"1h": time.Hour, "6h": 6 * time.Hour, "24h": 24 * time.Hour, "720h": 720 * time.Hour} {
+		if d, err := ParseReviewOverdueRepeat(get(v)); err != nil || d != want {
+			t.Fatalf("%s: %v %v", v, d, err)
+		}
+	}
+	for _, v := range []string{"59m", "1m", "0", "0s", "-6h", "721h", "31d", "6", "abc", "6 hours"} {
+		if _, err := ParseReviewOverdueRepeat(get(v)); err == nil {
+			t.Fatalf("%q was accepted", v)
+		}
+	}
+	// startup refuses a bad value and carries a good one
+	if _, err := load(t, map[string]string{"ENVIRONMENT": "dev", "CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL": "30m"}); err == nil {
+		t.Fatal("Load accepted 30m")
+	}
+	if cfg, err := load(t, map[string]string{"ENVIRONMENT": "dev", "CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL": "12h"}); err != nil || cfg.ReviewOverdueRepeatInterval != 12*time.Hour {
+		t.Fatalf("%+v %v", cfg, err)
+	}
+	if cfg, err := load(t, map[string]string{"ENVIRONMENT": "dev", "CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL": ""}); err != nil || cfg.ReviewOverdueRepeatInterval != 0 {
+		t.Fatalf("%+v %v", cfg, err)
+	}
+}

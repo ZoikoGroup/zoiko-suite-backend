@@ -37,6 +37,10 @@ type Config struct {
 	// DefaultReviewDueSoonWindow, is a PROPOSAL, not an approved value.
 	ReviewDueSoonEnabled bool
 	ReviewDueSoonWindow  time.Duration
+	// ReviewOverdueRepeatInterval (CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL, Q7, a Go duration from 1h to 720h): how often the
+	// review-overdue alert of a switch that stays overdue is repeated. Zero (unset) is the default and the only default: announce once.
+	// Not applicable: there is no default interval. It never releases, restores or changes a switch.
+	ReviewOverdueRepeatInterval time.Duration
 	// Tier is the explicit, allow-listed kind of environment (see ResolveTier).
 	Tier Tier
 	// DueSweepInterval is how often ACTIVE obligations that reached their due date are announced as DUE (0 disables).
@@ -83,10 +87,15 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	overdueRepeat, err := ParseReviewOverdueRepeat(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
 		EventStrictPayload:   strict,
 		ReviewDueSoonEnabled: dueSoon,
 		ReviewDueSoonWindow:  dueSoonWindow,
+		ReviewOverdueRepeatInterval: overdueRepeat,
 		SplitActionsEnforced: split,
 		Tier:                 tier,
 		EventResidencyRegion: region,
@@ -185,4 +194,25 @@ func ParseReviewDueSoon(getenv func(string) string) (enabled bool, window time.D
 		window = d
 	}
 	return enabled, window, nil
+}
+
+// Bounds of CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL (Q7).
+const (
+	minReviewOverdueRepeat = time.Hour
+	maxReviewOverdueRepeat = 30 * 24 * time.Hour
+)
+
+// ParseReviewOverdueRepeat reads CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL: a Go duration from 1h to 720h. Unset (or empty)
+// returns 0, which keeps the current behaviour (a review-overdue alert is announced once per switch); there is no default
+// interval. A value that is set but invalid or out of bounds refuses startup; it is never read as unset.
+func ParseReviewOverdueRepeat(getenv func(string) string) (time.Duration, error) {
+	v := getenv("CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL")
+	if v == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < minReviewOverdueRepeat || d > maxReviewOverdueRepeat {
+		return 0, fmt.Errorf("CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL=%q: must be a duration from 1h to 720h, or unset to announce once", v)
+	}
+	return d, nil
 }

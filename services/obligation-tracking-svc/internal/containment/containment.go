@@ -72,6 +72,9 @@ type Switch struct {
 	// ReviewDueSoon is set only on the review-due-soon alert event (F6): the review deadline is inside the alert window. It is
 	// never stored and never read back; the switch is unchanged by the alert.
 	ReviewDueSoon bool `json:"review_due_soon,omitempty"`
+	// OverdueRepeatCount is set only on a review-overdue alert event, and only when CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL is
+	// configured (Q7): the number of whole intervals elapsed since the deadline (0 = the first announcement window). Never stored.
+	OverdueRepeatCount *int64 `json:"overdue_repeat_count,omitempty"`
 	EvidenceRef       *string    `json:"evidence_ref,omitempty"`
 	ReviewRef         *string    `json:"review_ref,omitempty"`
 	ReviewedBy        *string    `json:"reviewed_by,omitempty"`
@@ -154,9 +157,26 @@ type Guard interface {
 }
 
 // Store is the PostgreSQL store of switches. It is also the Guard.
-type Store struct{ pool *pgxpool.Pool }
+type Store struct {
+	pool *pgxpool.Pool
+	// overdueRepeat (CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL, Q7): zero (the default) announces a review-overdue switch once;
+	// a positive interval re-announces a still-overdue switch once per elapsed interval. It never changes a switch.
+	overdueRepeat time.Duration
+}
 
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+
+// WithReviewOverdueRepeat returns a copy of the store that repeats the review-overdue alert of a still-overdue switch once per
+// interval (Q7). A zero or negative interval is the default: announce once. It never releases, restores or changes a switch.
+func (s *Store) WithReviewOverdueRepeat(interval time.Duration) *Store {
+	c := *s
+	if interval > 0 {
+		c.overdueRepeat = interval
+	} else {
+		c.overdueRepeat = 0
+	}
+	return &c
+}
 
 var _ Guard = (*Store)(nil)
 

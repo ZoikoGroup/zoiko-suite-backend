@@ -67,6 +67,9 @@ type TenantSwitch struct {
 	// ReviewDueSoon is set only on the review-due-soon alert event (F6): the review deadline is inside the alert window. It is
 	// never stored and never read back; the switch is unchanged by the alert.
 	ReviewDueSoon bool `json:"review_due_soon,omitempty"`
+	// OverdueRepeatCount is set only on a review-overdue alert event, and only when CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL is
+	// configured (Q7): the number of whole intervals elapsed since the deadline (0 = the first announcement window). Never stored.
+	OverdueRepeatCount *int64 `json:"overdue_repeat_count,omitempty"`
 	EvidenceRef       *string    `json:"evidence_ref,omitempty"`
 	ReviewRef         *string    `json:"review_ref,omitempty"`
 	ReviewedBy        *string    `json:"reviewed_by,omitempty"`
