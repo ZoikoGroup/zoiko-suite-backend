@@ -150,7 +150,7 @@ func main() {
 		// Flags IP territory gaps, encumbrances and licences that need a reviewer. Events only.
 		go expiry.NewIPReviews(pgStore, logger).Run(relayCtx)
 		// F6: alerts (never releases) when an ENGAGED containment switch passes its review deadline. Events and audit only.
-		go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool), expiry.Interval, logger)
+		go runContainmentOverdueSweep(relayCtx, containment.NewStore(pool).WithOverdueRepeat(cfg.ReviewOverdueRepeat), expiry.Interval, logger)
 		// F6: early warning before the review deadline. Default off (CONTAINMENT_REVIEW_DUE_SOON_ENABLED). Events and audit only.
 		if cfg.ReviewDueSoon.Enabled {
 			logger.Info("containment review-due-soon alert enabled", zap.Duration("window", cfg.ReviewDueSoon.Window), zap.Bool("window_is_unapproved_proposal", cfg.ReviewDueSoon.WindowIsProposal))

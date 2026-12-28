@@ -151,7 +151,12 @@ type Guard interface {
 }
 
 // Store is the PostgreSQL store of switches. It is also the Guard.
-type Store struct{ pool *pgxpool.Pool }
+type Store struct {
+	pool *pgxpool.Pool
+	// overdueRepeat (Q7, CONTAINMENT_REVIEW_OVERDUE_REPEAT_INTERVAL): zero announces the review-overdue alert once per
+	// switch; positive repeats it once per elapsed interval while the switch stays ENGAGED and overdue.
+	overdueRepeat time.Duration
+}
 
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"zoiko.io/contract-lifecycle-svc/internal/domain"
 )
@@ -26,6 +27,8 @@ type Config struct {
 	EventStrictPayload bool
 	// ReviewDueSoon configures the F6 containment review-due-soon alert (default off; see review_due_soon.go).
 	ReviewDueSoon ReviewDueSoon
+	// ReviewOverdueRepeat (Q7) is the repeat interval of the containment review-overdue alert; zero announces once.
+	ReviewOverdueRepeat time.Duration
 
 	// AuthzMTLSEnabled/AuthzMTLSURL wire this service into the material-path
 	// mTLS pilot (see authorization-svc/internal/mtls's doc comment).
@@ -153,6 +156,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	overdueRepeat, err := loadReviewOverdueRepeat()
+	if err != nil {
+		return nil, err
+	}
 	strictPayload, err := parseBoolFlag("EVENT_STRICT_PAYLOAD", os.Getenv("EVENT_STRICT_PAYLOAD"))
 	if err != nil {
 		return nil, err
@@ -169,6 +176,7 @@ func Load() (*Config, error) {
 		Tier:                 tier,
 		EventStrictPayload:   strictPayload,
 		ReviewDueSoon:        dueSoon,
+		ReviewOverdueRepeat:  overdueRepeat,
 		Relay:                relay,
 		PackLookupURL:        strings.TrimSpace(os.Getenv("PACK_LOOKUP_URL")),
 		BoardResolutionsURL:  strings.TrimSpace(os.Getenv("BOARD_RESOLUTIONS_URL")),
