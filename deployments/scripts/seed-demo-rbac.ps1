@@ -578,10 +578,15 @@ $BUNDLES = @(
         # constants in workflow-svc/internal/handler; with no grant each of
         # those routes answered 403 to everyone. Sign-offs and plan approval
         # keep their own SoD in the service (preparer != reviewer).
+        # CASE_MANAGE (28 Dec 2026, access-control 000079) authorizes case
+        # status changes, which used to need only WORKFLOW_READ. It sits in
+        # this bundle beside CASE_OPEN, so exactly the people who can open a
+        # case can move it, and no new role assignment is needed (admin@'s
+        # session cookie is close to the browser's 4096-byte limit).
         Actions = @("WORKFLOW_APPROVE", "WORKFLOW_READ", "WORKFLOW_CANCEL", "WORKFLOW_ESCALATE",
                     "WORKFLOW_ESCALATE_TO", "WORKFLOW_INVALIDATE", "WORKFLOW_ADMINISTER", "WORKFLOW_DEFINE",
                     "WORKFLOW_REQUEST_CHANGES",
-                    "FORM_MANAGE", "FORM_APPROVE", "FORM_SUBMIT", "FORM_READ", "CASE_OPEN",
+                    "FORM_MANAGE", "FORM_APPROVE", "FORM_SUBMIT", "FORM_READ", "CASE_OPEN", "CASE_MANAGE",
                     "WORK_ITEM_MANAGE", "WORK_ITEM_COMPLETE", "WORK_ITEM_READ",
                     "AUDIT_ENGAGEMENT_CREATE", "AUDIT_ENGAGEMENT_ACCEPTANCE_SUBMIT", "AUDIT_ENGAGEMENT_ACCEPTANCE_DECIDE",
                     "AUDIT_ENGAGEMENT_MANAGE", "AUDIT_ENGAGEMENT_READ",

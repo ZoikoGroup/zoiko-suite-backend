@@ -46,8 +46,11 @@ paths:
       tags: [instances]
       operationId: createWorkflow
       description: |
-        Starts a workflow. With `workflow_definition_id` and no `stages`, the instance follows the
-        definition's route (including ROLE stages, stage deadlines, expiry and escalation target).
+        Starts a workflow. With `workflow_definition_id` the instance follows the definition's route
+        (including ROLE stages, stage deadlines, expiry and escalation target); sending `stages` as well
+        is 400 stages_with_definition. Only a PUBLISHED definition inside its effective window starts
+        work (409 workflow_definition_not_published / workflow_definition_not_effective, 28 Dec 2026).
+        An escalation_target must hold WORKFLOW_APPROVE and must not be the initiator.
         Every named approver is checked for WORKFLOW_APPROVE; the legal entity must exist in the
         caller's tenant (tenant-entity-registry-svc).
       parameters:
@@ -162,7 +165,7 @@ paths:
         - {$ref: '#/components/parameters/WorkflowInstanceID'}
         - {$ref: '#/components/parameters/IdempotencyKey'}
         - {$ref: '#/components/parameters/CorrelationID'}
-        - {name: X-Expected-Version, in: header, required: true, schema: {type: string}}
+        - {name: If-Match, in: header, required: true, description: 'The ETag read ("v<row_version>"): 428 without it, 412 when stale', schema: {type: string}}
       requestBody:
         required: true
         content:
@@ -193,7 +196,7 @@ paths:
         - {$ref: '#/components/parameters/WorkflowInstanceID'}
         - {$ref: '#/components/parameters/IdempotencyKey'}
         - {$ref: '#/components/parameters/CorrelationID'}
-        - {name: X-Expected-Version, in: header, required: true, schema: {type: string}}
+        - {name: If-Match, in: header, required: true, description: 'The ETag read ("v<row_version>"): 428 without it, 412 when stale', schema: {type: string}}
       requestBody:
         required: true
         content:
@@ -223,7 +226,7 @@ paths:
         - {$ref: '#/components/parameters/WorkflowInstanceID'}
         - {$ref: '#/components/parameters/IdempotencyKey'}
         - {$ref: '#/components/parameters/CorrelationID'}
-        - {name: X-Expected-Version, in: header, required: true, schema: {type: string}}
+        - {name: If-Match, in: header, required: true, description: 'The ETag read ("v<row_version>"): 428 without it, 412 when stale', schema: {type: string}}
       responses:
         '200': {$ref: '#/components/responses/Workflow'}
         '400': {$ref: '#/components/responses/Problem'}
@@ -242,7 +245,7 @@ paths:
         - {$ref: '#/components/parameters/WorkflowInstanceID'}
         - {$ref: '#/components/parameters/IdempotencyKey'}
         - {$ref: '#/components/parameters/CorrelationID'}
-        - {name: X-Expected-Version, in: header, required: true, schema: {type: string}}
+        - {name: If-Match, in: header, required: true, description: 'The ETag read ("v<row_version>"): 428 without it, 412 when stale', schema: {type: string}}
       responses:
         '200': {$ref: '#/components/responses/Workflow'}
         '400': {$ref: '#/components/responses/Problem'}
@@ -268,7 +271,7 @@ paths:
         - {$ref: '#/components/parameters/WorkflowInstanceID'}
         - {$ref: '#/components/parameters/IdempotencyKey'}
         - {$ref: '#/components/parameters/CorrelationID'}
-        - {name: X-Expected-Version, in: header, required: true, schema: {type: string}}
+        - {name: If-Match, in: header, required: false, description: 'The ETag read ("v<row_version>"); when sent, a stale one is 412', schema: {type: string}}
       requestBody:
         required: true
         content:
@@ -301,7 +304,8 @@ paths:
         Re-invalidating is an idempotent 200.
       parameters:
         - {$ref: '#/components/parameters/WorkflowInstanceID'}
-        - {name: X-Expected-Version, in: header, required: true, schema: {type: string}}
+        - {name: If-Match, in: header, required: true, description: 'The ETag read ("v<row_version>"): 428 without it, 412 when stale', schema: {type: string}}
+        - {name: X-Expected-Version, in: header, required: true, description: The same row_version as a bare integer (governed transition), schema: {type: string}}
         - {name: Idempotency-Key, in: header, required: false, schema: {type: string}}
       requestBody:
         required: true
@@ -413,17 +417,21 @@ paths:
           content:
             application/json:
               schema:
+                description: The current stage row; a QUORUM stage lists its pool in quorum_approvers (since 28 Dec 2026).
                 type: object
                 properties:
+                  workflow_stage_id: {type: string}
                   workflow_instance_id: {type: string}
-                  current_stage: {type: integer}
+                  stage_order: {type: integer}
                   stage_type: {type: string}
+                  stage_status: {type: string}
                   approver_principal_id: {type: string, nullable: true}
                   approver_role: {type: string, nullable: true}
                   required_approvals: {type: integer, nullable: true}
                   quorum_approvers:
                     type: array
                     items: {type: string}
+                  row_version: {type: integer}
         '400': {$ref: '#/components/responses/Problem'}
         '401': {$ref: '#/components/responses/Problem'}
         '403': {$ref: '#/components/responses/Problem'}
@@ -457,16 +465,17 @@ paths:
         - {$ref: '#/components/parameters/WorkflowInstanceID'}
         - {$ref: '#/components/parameters/IdempotencyKey'}
         - {$ref: '#/components/parameters/CorrelationID'}
-        - {name: X-Expected-Version, in: header, required: true, schema: {type: string}}
+        - {name: If-Match, in: header, required: true, description: 'The ETag read ("v<row_version>"): 428 without it, 412 when stale', schema: {type: string}}
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [escalation_target]
+              required: [escalation_target, reason_code]
               properties:
-                escalation_target: {type: string}
+                escalation_target: {type: string, description: 'Must hold WORKFLOW_APPROVE on the entity and must not be the initiator (403 approver_not_authorized / 400 initiator_cannot_be_approver, 28 Dec 2026)'}
+                reason_code: {type: string, description: 'Why, e.g. ESCALATE:APPROVER_UNAVAILABLE'}
                 narrative: {type: string}
       responses:
         '200': {$ref: '#/components/responses/Workflow'}
@@ -542,6 +551,7 @@ paths:
     post:
       tags: [definitions]
       operationId: supersedeWorkflowDefinition
+      description: PUBLISHED or SUSPENDED → SUPERSEDED, replaced by new_definition_id, which must already be PUBLISHED and of the same workflow type (409 otherwise). Running instances keep their version. Answers the definition.
       parameters:
         - {$ref: '#/components/parameters/WorkflowDefinitionID'}
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -567,6 +577,7 @@ paths:
     post:
       tags: [definitions]
       operationId: activateWorkflowDefinition
+      description: 'Resumes a suspension: SUSPENDED → PUBLISHED (409 from any other state). Answers the definition.'
       parameters: [{$ref: '#/components/parameters/WorkflowDefinitionID'}]
       responses:
         '200': {$ref: '#/components/responses/DefinitionStatus'}
@@ -579,6 +590,7 @@ paths:
     post:
       tags: [definitions]
       operationId: suspendWorkflowDefinition
+      description: 'PUBLISHED → SUSPENDED: nothing new starts from it. Answers the definition.'
       parameters: [{$ref: '#/components/parameters/WorkflowDefinitionID'}]
       responses:
         '200': {$ref: '#/components/responses/DefinitionStatus'}
@@ -591,6 +603,7 @@ paths:
     post:
       tags: [definitions]
       operationId: retireWorkflowDefinition
+      description: DRAFT, PUBLISHED, SUSPENDED or SUPERSEDED → RETIRED (final). Answers the definition.
       parameters: [{$ref: '#/components/parameters/WorkflowDefinitionID'}]
       responses:
         '200': {$ref: '#/components/responses/DefinitionStatus'}
@@ -603,7 +616,7 @@ paths:
     post:
       tags: [definitions]
       operationId: validateDefinition
-      description: Transitions DRAFT → VALIDATION_PENDING. Validates stage shapes, quorum pool, due hours, escalation target.
+      description: DRAFT → VALIDATED (validation is synchronous). Validates stage shapes, quorum pool, due hours, escalation target; 422 definition_invalid when it fails.
       parameters: [{$ref: '#/components/parameters/WorkflowDefinitionID'}]
       responses:
         '200': {$ref: '#/components/responses/DefinitionStatus'}
@@ -617,7 +630,7 @@ paths:
     post:
       tags: [definitions]
       operationId: submitDefinitionApproval
-      description: Transitions VALIDATION_PENDING → APPROVAL_PENDING. Submits the definition for approval.
+      description: VALIDATED → APPROVAL_PENDING. Submits the definition for a checker's approval.
       parameters: [{$ref: '#/components/parameters/WorkflowDefinitionID'}]
       responses:
         '200': {$ref: '#/components/responses/DefinitionStatus'}
@@ -631,7 +644,7 @@ paths:
     post:
       tags: [definitions]
       operationId: approveDefinition
-      description: Transitions VALIDATED → APPROVAL_PENDING (or APPROVAL_PENDING → PUBLISHED). Maker ≠ checker enforced.
+      description: Records the checker's approval of an APPROVAL_PENDING definition (it stays APPROVAL_PENDING with approved_by set; publish needs it). The author is refused (403 self_approval_not_allowed).
       parameters: [{$ref: '#/components/parameters/WorkflowDefinitionID'}]
       requestBody:
         required: true
@@ -655,7 +668,7 @@ paths:
     post:
       tags: [definitions]
       operationId: rejectDefinition
-      description: Transitions VALIDATION_PENDING/APPROVAL_PENDING → REJECTED.
+      description: APPROVAL_PENDING → REJECTED, by a checker other than the author.
       parameters: [{$ref: '#/components/parameters/WorkflowDefinitionID'}]
       requestBody:
         required: true
@@ -679,7 +692,7 @@ paths:
     post:
       tags: [definitions]
       operationId: publishDefinition
-      description: Transitions APPROVAL_PENDING → PUBLISHED. Computes checksum, sets effective window.
+      description: APPROVAL_PENDING (approved) → PUBLISHED. Computes checksum, sets effective window. A second definition of a version already PUBLISHED or SUSPENDED is 409. The body is optional.
       parameters: [{$ref: '#/components/parameters/WorkflowDefinitionID'}]
       requestBody:
         required: false
@@ -895,7 +908,29 @@ paths:
     post:
       tags: [work-items]
       operationId: escalateWorkItem
-      parameters: [{$ref: '#/components/parameters/WorkItemID'}, {$ref: '#/components/parameters/IdempotencyKey'}, {$ref: '#/components/parameters/CorrelationID'}]
+      description: |
+        Moves an open work item to another queue and/or another owner and records why (28 Dec 2026; it used to emit
+        an event and leave the item where it was). A new owner takes the item CLAIMED; a queue move alone returns it
+        UNASSIGNED to the new queue. The reassignment is recorded with its reason and work_item.escalated is emitted.
+        An escalation never completes or waives the item. 409 when the item is COMPLETED or CANCELLED, or when the
+        request names its current queue and owner. Needs WORK_ITEM_MANAGE.
+      parameters:
+        - {$ref: '#/components/parameters/WorkItemID'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/CorrelationID'}
+        - {name: If-Match, in: header, required: false, description: 'The work item ETag ("v<row_version>"); stale is 412', schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              description: At least one of queue and new_assignee_principal_id.
+              properties:
+                reason: {type: string, minLength: 1}
+                queue: {type: string, description: 'The queue to move the item to'}
+                new_assignee_principal_id: {type: string, description: 'The new owner; omitted leaves the item unassigned in its (new) queue'}
       responses:
         '200': {$ref: '#/components/responses/WorkItem'}
         '400': {$ref: '#/components/responses/Problem'}
@@ -903,6 +938,7 @@ paths:
         '403': {$ref: '#/components/responses/Problem'}
         '404': {$ref: '#/components/responses/Problem'}
         '409': {$ref: '#/components/responses/Problem'}
+        '412': {$ref: '#/components/responses/Problem'}
         '503': {$ref: '#/components/responses/Problem'}
   /v1/workflows/{workflow_instance_id}/emergency-approve:
     post:
@@ -1494,29 +1530,28 @@ components:
         assignee_principal_id: {type: string, nullable: true}
         state: {type: string, enum: [UNASSIGNED, CLAIMED, COMPLETED, CANCELLED]}
         mandatory: {type: boolean}
-        completion_schema: {type: object}
+        completion_schema: {type: object, description: 'What completion must carry, e.g. {"required": ["outcome"]}'}
+        completion_data: {type: object, nullable: true, description: What the completer recorded (000035; it used to overwrite completion_schema)}
+        completed_by: {type: string, nullable: true}
+        completed_at: {type: string, nullable: true, format: date-time}
+        bulk_safe: {type: boolean, description: Only a bulk-safe item may be closed by bulk-complete}
         due_at: {type: string, nullable: true, format: date-time}
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
         row_version: {type: integer}
     CreateWorkflowDefinition:
       type: object
-      required: [tenant_id, legal_entity_id, workflow_type]
+      required: [tenant_id, workflow_type, version, stages_json]
+      description: A new DRAFT route. It starts nothing until validated, approved by a checker other than the author, and published.
       properties:
+        tenant_id: {type: string, format: uuid}
+        workflow_type: {type: string}
+        version: {type: integer, minimum: 1}
+        stages_json: {type: string, format: byte, description: 'Base64 of the JSON stage list (StageInput array)'}
+        name: {type: string}
+        description: {type: string}
         emergency_allowed: {type: boolean, description: 'WF-S25: instances may be decided under break-glass'}
         emergency_conditions: {type: array, items: {type: string, enum: [QUORUM, TIMING]}, description: 'What an emergency may bypass, required when emergency_allowed'}
-        tenant_id: {type: string, format: uuid}
-        legal_entity_id: {type: string, format: uuid}
-        workflow_type: {type: string}
-        subject_type: {type: string}
-        subject_id: {type: string}
-        subject_version: {type: integer, minimum: 0}
-        subject_fingerprint: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
-        escalation_target: {type: string}
-        workflow_definition_id: {type: string, format: uuid}
-        workflow_definition_version: {type: integer}
-        stages: {type: array, items: {$ref: '#/components/schemas/StageInput'}, description: Required unless workflow_definition_id supplies the route}
-        signatory_decision_id: {type: string, format: uuid, description: A policy-svc SIGNATURE_REQUIRED decision; makes this a signature workflow}
     WorkItemResult:
       type: object
       properties:

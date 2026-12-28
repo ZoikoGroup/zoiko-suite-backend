@@ -48,7 +48,8 @@ type Store interface {
 	CreateWorkflowDefinition(ctx context.Context, params domain.CreateWorkflowDefinitionParams) (*domain.WorkflowDefinition, error)
 	GetWorkflowDefinition(ctx context.Context, params domain.GetWorkflowDefinitionParams) (*domain.WorkflowDefinition, error)
 	ListWorkflowDefinitions(ctx context.Context, params domain.ListWorkflowDefinitionsParams) ([]*domain.WorkflowDefinition, *domain.PaginationCursor, error)
-	SupersedeWorkflowDefinition(ctx context.Context, oldDefID, newDefID string) error
+	SupersedeDefinition(ctx context.Context, params domain.SupersedeDefinitionParams) (*domain.WorkflowDefinition, error)
+	ResumeDefinition(ctx context.Context, params domain.SuspendDefinitionParams) (*domain.WorkflowDefinition, error)
 
 	// WFC-01 definition publication lifecycle (WF-S22)
 	ValidateDefinition(ctx context.Context, params domain.ValidateDefinitionParams) (*domain.WorkflowDefinition, error)
@@ -60,9 +61,6 @@ type Store interface {
 	RetireDefinition(ctx context.Context, params domain.RetireDefinitionParams) (*domain.WorkflowDefinition, error)
 
 	// Additional workflow definition lifecycle methods (deprecated aliases)
-	ActivateWorkflowDefinition(ctx context.Context, workflowDefinitionID string) error
-	SuspendWorkflowDefinition(ctx context.Context, workflowDefinitionID string) error
-	RetireWorkflowDefinition(ctx context.Context, workflowDefinitionID string) error
 
 	// Additional workflow instance methods
 	ListPendingApprovals(ctx context.Context, tenantID string, params domain.ListPendingApprovalsParams) ([]*domain.WorkflowInstance, *domain.PaginationCursor, error)
@@ -115,8 +113,8 @@ type Store interface {
 	ClaimWorkItem(ctx context.Context, workItemID string, expectedVersion int, assigneePrincipalID string, actorPrincipalID string, correlationID string) (*domain.WorkItem, bool, error)
 	ReleaseWorkItem(ctx context.Context, workItemID string, expectedVersion int, actorPrincipalID string, correlationID string) (*domain.WorkItem, bool, error)
 	CancelWorkItem(ctx context.Context, workItemID string, expectedVersion int, actorPrincipalID string, correlationID string) (*domain.WorkItem, bool, error)
-	EscalateWorkItem(ctx context.Context, workItemID string, expectedVersion int, actorPrincipalID string, correlationID string) (*domain.WorkItem, bool, error)
-	ReassignWorkItem(ctx context.Context, workItemID string, expectedVersion int, newAssigneePrincipalID string, actorPrincipalID string, correlationID string) (*domain.WorkItem, bool, error)
+	EscalateWorkItem(ctx context.Context, p domain.EscalateWorkItemParams) (*domain.WorkItem, bool, error)
+	ReassignWorkItem(ctx context.Context, workItemID string, expectedVersion int, newAssigneePrincipalID string, actorPrincipalID string, reason string, correlationID string) (*domain.WorkItem, bool, error)
 	BulkCompleteWorkItems(ctx context.Context, params domain.BulkCompleteWorkItemsParams) ([]*domain.WorkItem, []*domain.WorkItemResult, error)
 
 	// Idempotent case open from obligation (WF-S7)
@@ -1143,7 +1141,18 @@ func (s *PgStore) FindCurrentStage(ctx context.Context, workflowInstanceID strin
 	if instance.CurrentStage == 0 {
 		return nil, domain.ErrNoCurrentStage
 	}
-	return s.findStageByOrder(ctx, workflowInstanceID, instance.CurrentStage)
+	st, err := s.findStageByOrder(ctx, workflowInstanceID, instance.CurrentStage)
+	if err != nil {
+		return nil, err
+	}
+	// A QUORUM stage's deciders are its pool: without it next-approver named
+	// nobody for a quorum stage (28 Dec 2026).
+	if st.StageType == domain.StageTypeQuorum {
+		if st.QuorumApprovers, err = s.fetchQuorumApprovers(ctx, st.WorkflowStageID); err != nil {
+			return nil, fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+		}
+	}
+	return st, nil
 }
 
 // IsCurrentStageApprover reports whether principalID is an approver on the
@@ -1805,6 +1814,15 @@ func (s *PgStore) PublishDefinition(ctx context.Context, params domain.PublishDe
 	})
 }
 
+// ResumeDefinition lifts a suspension: SUSPENDED → PUBLISHED (R-001 §3.2).
+// It is the /activate route; unlike publish it never touches an approval.
+func (s *PgStore) ResumeDefinition(ctx context.Context, params domain.SuspendDefinitionParams) (*domain.WorkflowDefinition, error) {
+	return s.changeDefinition(ctx, definitionCommand{
+		definitionID: params.WorkflowDefinitionID, actor: params.ActorPrincipalID, correlationID: params.CorrelationID,
+		from: []string{"SUSPENDED"}, to: "PUBLISHED", event: "workflow.definition.resumed",
+	})
+}
+
 func (s *PgStore) SuspendDefinition(ctx context.Context, params domain.SuspendDefinitionParams) (*domain.WorkflowDefinition, error) {
 	return s.changeDefinition(ctx, definitionCommand{
 		definitionID: params.WorkflowDefinitionID, actor: params.ActorPrincipalID, correlationID: params.CorrelationID,
@@ -1908,6 +1926,16 @@ func (s *PgStore) changeDefinition(ctx context.Context, cmd definitionCommand) (
 
 		now := time.Now().UTC()
 		setClauses := []string{"definition_status = $1", "updated_at = NOW()", "row_version = row_version + 1"}
+		// is_active mirrors the publication state, so the legacy is_active
+		// filter and every reader of it agree with definition_status (until
+		// 28 Dec 2026 suspend/retire flipped only is_active and a retired
+		// definition still read PUBLISHED).
+		switch cmd.to {
+		case "PUBLISHED":
+			setClauses = append(setClauses, "is_active = true")
+		case "SUSPENDED", "RETIRED", "SUPERSEDED", "REJECTED":
+			setClauses = append(setClauses, "is_active = false")
+		}
 		args := []any{cmd.to}
 		add := func(column string, value any) {
 			args = append(args, value)
@@ -1942,6 +1970,13 @@ func (s *PgStore) changeDefinition(ctx context.Context, cmd definitionCommand) (
 			RETURNING ` + definitionColumns + `;`
 		updated, err = scanDefinition(tx.QueryRow(ctx, updateQuery, args...))
 		if err != nil {
+			// idx_workflow_definitions_active_version: one PUBLISHED or
+			// SUSPENDED row per (tenant, type, version). Publishing a second
+			// draft of a version already live is a conflict, not an outage.
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return fmt.Errorf("%w: version %d of %s is already published", domain.ErrInvalidTransition, current.Version, current.WorkflowType)
+			}
 			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 		}
 
@@ -2174,6 +2209,14 @@ func (s *PgStore) ListCases(ctx context.Context, filter domain.ListCasesFilter) 
 		addFilter("assigned_to_principal_id =", *filter.AssignedToPrincipal)
 	}
 
+	// Keyset paging: the page after (AfterCreatedAt, AfterID) in the list's
+	// own order. A WHERE predicate, so it goes before ORDER BY.
+	if filter.AfterCreatedAt != nil && filter.AfterID != "" {
+		args = append(args, *filter.AfterCreatedAt)
+		query += fmt.Sprintf(" AND (created_at, case_id) < ($%d::timestamptz, $%d::uuid)", len(args), len(args)+1)
+		args = append(args, filter.AfterID)
+	}
+
 	query += " ORDER BY created_at DESC, case_id DESC"
 
 	limit := filter.Limit
@@ -2182,8 +2225,11 @@ func (s *PgStore) ListCases(ctx context.Context, filter domain.ListCasesFilter) 
 	}
 	args = append(args, limit)
 	query += fmt.Sprintf(" LIMIT $%d", len(args))
-	args = append(args, filter.Offset)
-	query += fmt.Sprintf(" OFFSET $%d;", len(args))
+	if filter.AfterCreatedAt == nil && filter.Offset > 0 {
+		args = append(args, filter.Offset)
+		query += fmt.Sprintf(" OFFSET $%d", len(args))
+	}
+	query += ";"
 
 	var results []*domain.Case
 	var err error
@@ -2832,7 +2878,8 @@ func (s *PgStore) scanCaseLink(row pgx.Row) (*domain.CaseLink, error) {
 const workItemColumns = `
 	work_item_id, tenant_id, legal_entity_id, case_id, workflow_instance_id,
 	item_type, queue, role, assignee_principal_id, state, mandatory,
-	completion_schema, due_at, created_at, updated_at, row_version`
+	completion_schema, due_at, created_at, updated_at, row_version,
+	bulk_safe, completion_data, completed_by, completed_at`
 
 func scanWorkItem(row pgx.Row) (*domain.WorkItem, error) {
 	w := &domain.WorkItem{}
@@ -2853,6 +2900,10 @@ func scanWorkItem(row pgx.Row) (*domain.WorkItem, error) {
 		&w.CreatedAt,
 		&w.UpdatedAt,
 		&w.RowVersion,
+		&w.BulkSafe,
+		&w.CompletionData,
+		&w.CompletedBy,
+		&w.CompletedAt,
 	)
 	return w, err
 }
@@ -2877,14 +2928,14 @@ func (s *PgStore) CreateWorkItem(ctx context.Context, params domain.CreateWorkIt
 			INSERT INTO work_items (
 				work_item_id, tenant_id, legal_entity_id, case_id, workflow_instance_id,
 				item_type, queue, role, assignee_principal_id, state, mandatory,
-				completion_schema, due_at, created_at, updated_at, row_version
-			) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, 'UNASSIGNED', $9, $10, $11, NOW(), NOW(), 1)
+				completion_schema, due_at, created_at, updated_at, row_version, bulk_safe
+			) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, 'UNASSIGNED', $9, $10, $11, NOW(), NOW(), 1, $12)
 			RETURNING ` + workItemColumns + `;`
 		var scanErr error
 		item, scanErr = scanWorkItem(tx.QueryRow(ctx, insert,
 			tenantID, params.LegalEntityID, params.CaseID, params.WorkflowInstanceID,
 			params.ItemType, params.Queue, params.Role, params.AssigneePrincipalID,
-			params.Mandatory, completionSchema, params.DueAt))
+			params.Mandatory, completionSchema, params.DueAt, params.BulkSafe))
 		if scanErr != nil {
 			if errors.Is(mapPgError(scanErr), domain.ErrInvalidIdentifier) {
 				return domain.ErrInvalidIdentifier
@@ -3047,6 +3098,17 @@ func (s *PgStore) SatisfyWorkItem(ctx context.Context, params domain.SatisfyWork
 		if current.State != "CLAIMED" && current.State != "UNASSIGNED" {
 			return fmt.Errorf("%w: work item not in claimable state", domain.ErrInvalidWorkItemTransition)
 		}
+		// One current assignee (R-001 4.2): a claimed item is completed by the
+		// person who claimed it.
+		if current.State == "CLAIMED" && current.AssigneePrincipalID != nil && *current.AssigneePrincipalID != params.ActorPrincipalID {
+			return domain.ErrNotWorkItemAssignee
+		}
+		if params.Bulk && !current.BulkSafe {
+			return domain.ErrWorkItemNotBulkSafe
+		}
+		if missing := missingCompletionFields(current.CompletionSchema, params.CompletionData); len(missing) > 0 {
+			return fmt.Errorf("%w: missing %s", domain.ErrWorkItemCompletionIncomplete, strings.Join(missing, ", "))
+		}
 
 		// R-INV-12: the review of an emergency approval is never completed by
 		// the person who made it (also through bulk completion, which calls this).
@@ -3069,12 +3131,15 @@ func (s *PgStore) SatisfyWorkItem(ctx context.Context, params domain.SatisfyWork
 			}
 		}
 
+		// completion_data, not completion_schema: the schema the data was
+		// checked against stays as it was (it was overwritten until 28 Dec 2026).
 		const update = `
 			UPDATE work_items
-			SET state = 'COMPLETED', completion_schema = $1, updated_at = NOW(), row_version = row_version + 1
+			SET state = 'COMPLETED', completion_data = $1, completed_by = $4, completed_at = NOW(),
+			    updated_at = NOW(), row_version = row_version + 1
 			WHERE work_item_id = $2 AND tenant_id = $3
 			RETURNING ` + workItemColumns + `;`
-		updated, err = scanWorkItem(tx.QueryRow(ctx, update, completionData, params.WorkItemID, tenantID))
+		updated, err = scanWorkItem(tx.QueryRow(ctx, update, completionData, params.WorkItemID, tenantID, params.ActorPrincipalID))
 		if err != nil {
 			if errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrInvalidIdentifier
@@ -3094,6 +3159,32 @@ func (s *PgStore) SatisfyWorkItem(ctx context.Context, params domain.SatisfyWork
 		return nil, false, err
 	}
 	return updated, updated != nil, nil
+}
+
+// missingCompletionFields lists the fields a completion schema requires that
+// the completion data leaves out or empty. A schema names them as
+// {"required": ["field", ...]}; a schema without that key requires nothing.
+func missingCompletionFields(schema, data map[string]any) []string {
+	raw, ok := schema["required"].([]any)
+	if !ok {
+		return nil
+	}
+	var missing []string
+	for _, f := range raw {
+		name, ok := f.(string)
+		if !ok || name == "" {
+			continue
+		}
+		v, present := data[name]
+		if !present || v == nil {
+			missing = append(missing, name)
+			continue
+		}
+		if str, isStr := v.(string); isStr && strings.TrimSpace(str) == "" {
+			missing = append(missing, name)
+		}
+	}
+	return missing
 }
 
 func (s *PgStore) WaiveWorkItem(ctx context.Context, params domain.WaiveWorkItemParams) (*domain.WorkItem, bool, error) {
@@ -3373,11 +3464,19 @@ func (s *PgStore) CancelWorkItem(ctx context.Context, workItemID string, expecte
 	return updated, updated != nil, nil
 }
 
-func (s *PgStore) EscalateWorkItem(ctx context.Context, workItemID string, expectedVersion int, actorPrincipalID string, correlationID string) (*domain.WorkItem, bool, error) {
+// EscalateWorkItem moves an open work item to another queue and/or owner and
+// records why. Until 28 Dec 2026 it only bumped row_version and emitted an
+// event: the item stayed exactly where it was. A new owner takes the item
+// CLAIMED; a queue move without an owner returns it UNASSIGNED to the new
+// queue's pool. It never completes or waives the item.
+func (s *PgStore) EscalateWorkItem(ctx context.Context, p domain.EscalateWorkItemParams) (*domain.WorkItem, bool, error) {
+	if strings.TrimSpace(p.Reason) == "" || (p.Queue == nil && p.NewAssignee == nil) {
+		return nil, false, domain.ErrInvalidField
+	}
 	var updated *domain.WorkItem
 	err := s.withTenantTx(ctx, func(tx pgx.Tx, tenantID string) error {
 		const lockQuery = `SELECT ` + workItemColumns + ` FROM work_items WHERE work_item_id = $1 AND tenant_id = $2 FOR UPDATE;`
-		current, err := scanWorkItem(tx.QueryRow(ctx, lockQuery, workItemID, tenantID))
+		current, err := scanWorkItem(tx.QueryRow(ctx, lockQuery, p.WorkItemID, tenantID))
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.ErrWorkItemNotFound
@@ -3388,16 +3487,34 @@ func (s *PgStore) EscalateWorkItem(ctx context.Context, workItemID string, expec
 			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 		}
 
-		if expectedVersion > 0 && current.RowVersion != expectedVersion {
+		if p.ExpectedVersion > 0 && current.RowVersion != p.ExpectedVersion {
 			return domain.ErrConcurrencyConflict
+		}
+		if current.State == "COMPLETED" || current.State == "CANCELLED" {
+			return fmt.Errorf("%w: a %s work item cannot be escalated", domain.ErrInvalidWorkItemTransition, current.State)
+		}
+
+		sameQueue := p.Queue == nil || (current.Queue != nil && *current.Queue == *p.Queue)
+		sameOwner := p.NewAssignee == nil || (current.AssigneePrincipalID != nil && *current.AssigneePrincipalID == *p.NewAssignee)
+		if sameQueue && sameOwner {
+			return fmt.Errorf("%w: the escalation names the work item's current queue and owner", domain.ErrInvalidWorkItemTransition)
+		}
+
+		newQueue := current.Queue
+		if p.Queue != nil {
+			newQueue = p.Queue
+		}
+		newState := "UNASSIGNED"
+		if p.NewAssignee != nil {
+			newState = "CLAIMED"
 		}
 
 		const update = `
 			UPDATE work_items
-			SET updated_at = NOW(), row_version = row_version + 1
-			WHERE work_item_id = $1 AND tenant_id = $2
+			SET queue = $1, assignee_principal_id = $2, state = $3, updated_at = NOW(), row_version = row_version + 1
+			WHERE work_item_id = $4 AND tenant_id = $5
 			RETURNING ` + workItemColumns + `;`
-		updated, err = scanWorkItem(tx.QueryRow(ctx, update, workItemID, tenantID))
+		updated, err = scanWorkItem(tx.QueryRow(ctx, update, newQueue, p.NewAssignee, newState, p.WorkItemID, tenantID))
 		if err != nil {
 			if errors.Is(mapPgError(err), domain.ErrInvalidIdentifier) {
 				return domain.ErrInvalidIdentifier
@@ -3405,12 +3522,26 @@ func (s *PgStore) EscalateWorkItem(ctx context.Context, workItemID string, expec
 			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 		}
 
-		payload := map[string]any{
-			"work_item_id": updated.WorkItemID,
-			"item_type":    updated.ItemType,
-			"escalated_by": actorPrincipalID,
+		const insertAssign = `
+			INSERT INTO work_item_assignments (work_item_assignment_id, tenant_id, work_item_id, previous_assignee_id, new_assignee_id, actor_principal_id, reason, assigned_at)
+			VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, NOW());`
+		if _, err = tx.Exec(ctx, insertAssign, tenantID, p.WorkItemID, current.AssigneePrincipalID, p.NewAssignee, p.ActorPrincipalID, p.Reason); err != nil {
+			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 		}
-		return s.outboxInsertTx(ctx, tx, "work_item.escalated", "work_item", updated.WorkItemID, correlationID, payload, tenantID, updated.LegalEntityID, actorPrincipalID)
+
+		payload := map[string]any{
+			"work_item_id":      updated.WorkItemID,
+			"item_type":         updated.ItemType,
+			"escalated_by":      p.ActorPrincipalID,
+			"reason":            p.Reason,
+			"previous_queue":    current.Queue,
+			"new_queue":         updated.Queue,
+			"previous_assignee": current.AssigneePrincipalID,
+			"new_assignee":      updated.AssigneePrincipalID,
+			"previous_state":    current.State,
+			"new_state":         updated.State,
+		}
+		return s.outboxInsertTx(ctx, tx, "work_item.escalated", "work_item", updated.WorkItemID, p.CorrelationID, payload, tenantID, updated.LegalEntityID, p.ActorPrincipalID)
 	})
 	if err != nil {
 		return nil, false, err
@@ -3418,7 +3549,7 @@ func (s *PgStore) EscalateWorkItem(ctx context.Context, workItemID string, expec
 	return updated, updated != nil, nil
 }
 
-func (s *PgStore) ReassignWorkItem(ctx context.Context, workItemID string, expectedVersion int, newAssigneePrincipalID string, actorPrincipalID string, correlationID string) (*domain.WorkItem, bool, error) {
+func (s *PgStore) ReassignWorkItem(ctx context.Context, workItemID string, expectedVersion int, newAssigneePrincipalID string, actorPrincipalID string, reason string, correlationID string) (*domain.WorkItem, bool, error) {
 	var updated *domain.WorkItem
 	err := s.withTenantTx(ctx, func(tx pgx.Tx, tenantID string) error {
 		const lockQuery = `SELECT ` + workItemColumns + ` FROM work_items WHERE work_item_id = $1 AND tenant_id = $2 FOR UPDATE;`
@@ -3455,9 +3586,10 @@ func (s *PgStore) ReassignWorkItem(ctx context.Context, workItemID string, expec
 		}
 
 		const insertAssign = `
-			INSERT INTO work_item_assignments (work_item_assignment_id, tenant_id, work_item_id, previous_assignee_id, new_assignee_id, actor_principal_id, assigned_at)
-			VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, NOW());`
-		_, err = tx.Exec(ctx, insertAssign, tenantID, workItemID, current.AssigneePrincipalID, newAssigneePrincipalID, actorPrincipalID)
+			INSERT INTO work_item_assignments (work_item_assignment_id, tenant_id, work_item_id, previous_assignee_id, new_assignee_id, actor_principal_id, reason, assigned_at)
+			VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, NOW());`
+		// The reason was required by the route but never stored until 28 Dec 2026.
+		_, err = tx.Exec(ctx, insertAssign, tenantID, workItemID, current.AssigneePrincipalID, newAssigneePrincipalID, actorPrincipalID, reason)
 		if err != nil {
 			return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
 		}
@@ -3466,6 +3598,7 @@ func (s *PgStore) ReassignWorkItem(ctx context.Context, workItemID string, expec
 			"work_item_id":      updated.WorkItemID,
 			"item_type":         updated.ItemType,
 			"reassigned_by":     actorPrincipalID,
+			"reason":            reason,
 			"new_assignee":      newAssigneePrincipalID,
 			"previous_assignee": current.AssigneePrincipalID,
 		}
@@ -3489,6 +3622,7 @@ func (s *PgStore) BulkCompleteWorkItems(ctx context.Context, params domain.BulkC
 			CompletionData:   map[string]any{"bulk": true},
 			CorrelationID:    params.CorrelationID,
 			Meta:             params.Meta,
+			Bulk:             true,
 		})
 		if err != nil {
 			itemResults = append(itemResults, &domain.WorkItemResult{
@@ -3606,6 +3740,18 @@ func (s *PgStore) transitionCaseInternal(ctx context.Context, params domain.Tran
 		if current.CaseState == params.NewState {
 			updated = current
 			return nil
+		}
+
+		// Closure gate (R-001 §6.4, NP-10): no open mandatory child work.
+		if params.NewState == domain.CaseStateClosed {
+			var open int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM work_items WHERE tenant_id = $1 AND case_id = $2 AND mandatory AND state IN ('UNASSIGNED', 'CLAIMED')`,
+				tenantID, params.CaseID).Scan(&open); err != nil {
+				return fmt.Errorf("%w: %v", domain.ErrStoreUnavailable, err)
+			}
+			if open > 0 {
+				return fmt.Errorf("%w: %d still open", domain.ErrCaseClosureBlocked, open)
+			}
 		}
 
 		setClauses := []string{"case_state = $1", "updated_at = NOW()", "row_version = row_version + 1"}

@@ -506,6 +506,15 @@ type SuspendDefinitionParams struct {
 }
 
 // RetireDefinitionParams holds input for retiring a definition.
+// SupersedeDefinitionParams replaces a live definition (PUBLISHED or
+// SUSPENDED) with a PUBLISHED one of the same workflow type (R-001 §3.2).
+type SupersedeDefinitionParams struct {
+	WorkflowDefinitionID string
+	NewDefinitionID      string
+	ActorPrincipalID     string
+	CorrelationID        string
+}
+
 type RetireDefinitionParams struct {
 	WorkflowDefinitionID string
 	ActorPrincipalID     string
@@ -786,7 +795,11 @@ type ListCasesFilter struct {
 var ErrCaseNotFound = errorString("case not found")
 var ErrWorkItemNotFound = errorString("work item not found")
 var ErrInvalidWorkItemTransition = errorString("invalid work item state transition")
+var ErrWorkItemNotBulkSafe = errorString("this work item is not bulk-safe: complete it on its own")
+var ErrWorkItemCompletionIncomplete = errorString("completion_data does not satisfy the work item's completion schema")
+var ErrNotWorkItemAssignee = errorString("the work item is claimed by someone else")
 var ErrInvalidCaseTransition = errorString("invalid case state transition")
+var ErrCaseClosureBlocked = errorString("the case still has open mandatory work items")
 
 // Case state transitions per R-001 §6.3
 var CaseStateTransitions = map[CaseState][]CaseState{
@@ -1020,6 +1033,7 @@ type CreateWorkItemParams struct {
 	Role                *string
 	AssigneePrincipalID *string
 	Mandatory           bool
+	BulkSafe            bool
 	CompletionSchema    map[string]any
 	DueAt               *time.Time
 	ActorPrincipalID    string
@@ -1035,6 +1049,22 @@ type SatisfyWorkItemParams struct {
 	CompletionData   map[string]any
 	CorrelationID    string
 	Meta             CommandMeta
+	// Bulk: the completion is one item of a bulk completion, which only a
+	// bulk-safe item accepts.
+	Bulk bool
+}
+
+// EscalateWorkItemParams moves an open work item to another queue and/or
+// another owner. Reason is required and at least one of Queue / NewAssignee
+// must be given. An escalation never completes or waives the item.
+type EscalateWorkItemParams struct {
+	WorkItemID       string
+	ExpectedVersion  int
+	Queue            *string // new queue; nil keeps the current one
+	NewAssignee      *string // new owner; nil leaves the item unassigned in its (new) queue
+	Reason           string
+	ActorPrincipalID string
+	CorrelationID    string
 }
 
 // WaiveWorkItemParams holds input for waiving a mandatory work item.
@@ -1092,6 +1122,13 @@ type WorkItem struct {
 	CreatedAt           time.Time      `json:"created_at"`
 	UpdatedAt           time.Time      `json:"updated_at"`
 	RowVersion          int            `json:"row_version"`
+	// BulkSafe: only a bulk-safe item may be closed by bulk completion
+	// (R-001 4.2). CompletionData is what the completer recorded, kept apart
+	// from the schema it was checked against (000035).
+	BulkSafe       bool           `json:"bulk_safe"`
+	CompletionData map[string]any `json:"completion_data,omitempty"`
+	CompletedBy    *string        `json:"completed_by,omitempty"`
+	CompletedAt    *time.Time     `json:"completed_at,omitempty"`
 }
 
 // WorkItemAssignment represents the assignment history of a work item.

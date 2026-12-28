@@ -22,7 +22,7 @@ func TestPgStore_Form_TenantIsolation(t *testing.T) {
 	const tenantB = "00000000-0000-0000-0000-000000000002"
 	ctxA, ctxB := tenantCtx(testTenantID), tenantCtx(tenantB)
 
-	form := newFormForTest(t, s, ctxA, "iso-form", []string{"amount"})
+	form := publishedFormForTest(t, s, ctxA, "iso-form", []string{"amount"})
 	accepted := acceptedSubmissionForTest(t, s, ctxA, form.FormID, "submitter-1", "iso-acc", map[string]string{"amount": "50"})
 	draft, err := s.SaveDraft(ctxA, domain.SaveDraftParams{
 		FormID: form.FormID, TenantID: testTenantID, SubmitterPrincipalID: "submitter-1", CorrelationID: "iso-draft",
@@ -74,8 +74,10 @@ func TestPgStore_Form_TenantIsolation(t *testing.T) {
 
 	// A's data is unchanged by everything B attempted.
 	gotForm, err := s.GetForm(ctxA, testTenantID, form.FormID)
-	if err != nil || gotForm.Status != "DRAFT" {
-		t.Fatalf("tenant A form should still be DRAFT, got %+v (err %v)", gotForm, err)
+	// (published by A's own checker before B's attempts: only a PUBLISHED
+	// form takes drafts since 28 Dec 2026)
+	if err != nil || gotForm.Status != "PUBLISHED" {
+		t.Fatalf("tenant A form should still be PUBLISHED, got %+v (err %v)", gotForm, err)
 	}
 	gotDraft, err := s.GetSubmission(ctxA, testTenantID, draft.SubmissionID)
 	if err != nil || gotDraft.Status != domain.FormSubmissionDraft || gotDraft.SubmittedValues["amount"] != "75" {

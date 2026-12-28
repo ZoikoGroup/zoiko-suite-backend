@@ -159,6 +159,11 @@ type ApprovePlanParams struct {
 var ErrAuditPlanNotFound = errorString("audit plan not found")
 var ErrAuditPlanInvalidState = errorString("audit plan is not in a state that permits this action")
 var ErrAuditPlanAlreadyExists = errorString("engagement already has a live audit plan")
+
+// ErrAuditPlanEngagementNotAccepted: a plan is opened only for an engagement
+// that has passed acceptance (ACCEPTED or ACTIVE). Until 28 Dec 2026 a plan
+// could be opened on a PROPOSED, in-review, closed or withdrawn engagement.
+var ErrAuditPlanEngagementNotAccepted = errorString("an audit plan can only be opened for an ACCEPTED or ACTIVE engagement")
 var ErrAuditRiskNotFound = errorString("risk assessment not found")
 var ErrAuditRiskInvalidState = errorString("risk assessment is not in a state that permits this action")
 

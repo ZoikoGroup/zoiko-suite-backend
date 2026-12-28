@@ -341,3 +341,91 @@ transition, event, notice or ledger record; a definition could not be given `eme
   step-up (store tests cover it). The stuck-instance reconciler of F30 (flag, `workflow.stuck_detected`, open an
   OPERATIONAL case) is not built. Demo requesters hold no WORKFLOW_CANCEL, so the console's Withdraw is refused
   for them (grant decision).
+
+## Full live test of every feature (28 Dec 2026, afternoon)
+
+Every route group was driven live on the 9-container stack (personas: cfo@ requester, legal.counsel@ and
+admin@ approvers/operators, hr.director@ outsider) with a scripted probe (215 checks), plus `e2e-my-work.py`
+(29) and the operator/emergency probe (24), and the console pages walked in a browser. Faults found and fixed:
+
+- **Definitions could start work before they were approved.** Create checked only `is_active`, which is true
+  from the moment a draft is saved, so DRAFT, VALIDATED, APPROVAL_PENDING and REJECTED routes started live
+  workflows. Now only a PUBLISHED definition inside its effective window starts work (409
+  `workflow_definition_not_published` / `workflow_definition_not_effective`), and `stages` sent with a
+  definition is 400 `stages_with_definition` (it replaced the governed route while the instance still claimed
+  the definition's version).
+- **suspend / retire / activate / supersede moved only `is_active`.** A retired or suspended route kept reading
+  PUBLISHED, and supersede by a DRAFT "activated" the draft. They now move `definition_status` with an event
+  (PUBLISHED→SUSPENDED, SUSPENDED→PUBLISHED as `activate`, →RETIRED, PUBLISHED/SUSPENDED→SUPERSEDED with a
+  PUBLISHED replacement of the same type) and answer the definition; `is_active` mirrors the status. Publishing
+  a second copy of a live version was 503 (unique index); now 409. `publish` with no body was 400 EOF; the body is
+  optional as documented.
+- **Escalation targets were not checked.** `escalation_target` on create and `escalate-to` accepted the
+  initiator or a person without WORKFLOW_APPROVE, stranding the workflow; both now 400
+  `initiator_cannot_be_approver` / 403 `approver_not_authorized` (authorization-svc down fails closed).
+- **next-approver** named nobody for a QUORUM stage; it now lists `quorum_approvers`.
+- **request-changes** ignored If-Match; a stale one is now 412 (still optional).
+- **Work items** (000035: `bulk_safe`, `completion_data`, `completed_by`, `completed_at`): completing an item
+  wrote its data over `completion_schema`; data was never checked against the schema's `required` fields;
+  `bulk_safe` was dropped so bulk-complete closed anything; a claimed item could be completed by anyone; every
+  command ignored If-Match. Now data is kept apart, missing required fields are 400 `completion_incomplete`,
+  bulk completion refuses non-bulk-safe items, a claimed item is completed by its assignee (403
+  `not_work_item_assignee`), and If-Match is honoured when sent (412 when stale). The migration copies the data
+  of items completed earlier into `completion_data`.
+- **Cases**: the status route refused the case's own ETag (`"v1"`, only a bare integer passed) and answered a
+  stale version 409; it now takes the ETag and answers 412. RESOLVED / CLOSED / REOPENED need a reason (400
+  `reason_required`, as the HR console already asked), and a case with an open mandatory work item cannot close
+  (409 `case_closure_blocked`, R-001 NP-10).
+- **Forms**: a DRAFT form (not yet published under maker-checker) took drafts, which could then be submitted,
+  validated and routed; the first draft now needs a PUBLISHED form (409 `form_not_published`).
+- openapi.yaml corrected: If-Match (not X-Expected-Version) on the decision/lifecycle commands, invalidate needs
+  both; `CreateWorkflowDefinition` described instance fields; escalate-to `reason_code`; next-approver shape;
+  definition state machine; work item fields.
+
+Evidence: `go vet` clean; `go test ./...` 20 packages ok (handler: `live_test_fixes_test.go`, 9 tests); store
+suite on a scratch DB 101 pass / 0 fail (new `TestPgStore_DefinitionLifecycleMovesTheStatus`,
+`..._WorkItemCompletionKeepsItsSchemaAndChecksIt`, `..._BulkCompletionOnlyClosesBulkSafeItems`,
+`..._CaseClosureWaitsForMandatoryWork`, `..._SaveDraft_RefusedOnUnpublishedForm`); 000035 down/up/up clean;
+live `workflow` DB 34/34; image from host binaries, rollback `deployments-workflow-svc:pre-28dec-lt`.
+
+Still open (decisions, not code faults): case status changes are authorized with WORKFLOW_READ (no CASE_*
+write action exists in the taxonomy; a CASE_MANAGE grant is a decision); a work item escalate records the event
+but changes nothing (R-001 §4.2 lets it change queue/priority/owner; no body is defined); an audit plan can be
+opened on an engagement not yet accepted; the local compose runs `IDENTITY_VERIFY=warn` (production must
+require); `GET /v1/cases` answers a bare array, not `{records, next_cursor}`;
+`deployments/scripts/e2e-workflow-deps.py` (made-up principals, no envelope) was deleted 28 Dec 2026; the live
+probe above replaces it until WF-S19 is rewritten.
+
+
+## Testing-phase decisions built (28 Dec 2026, evening)
+
+The user decided the five open items above; four are built, the fifth is a release blocker.
+
+- **Cases need CASE_MANAGE.** `POST /v1/cases/{id}/status` reads the case in the caller's tenant (unknown: 404
+  before any authorization question) and asks authorization-svc for `CASE_MANAGE` on the case's own legal entity
+  (resource owner = the case's opener), failing closed. Until now it asked `WORKFLOW_READ` at the platform scope,
+  so a read grant could close any case in the tenant. access-control 000079 registers `CASE_MANAGE` and the
+  enforced-but-unregistered `CASE_OPEN`; `seed-demo-rbac.ps1` adds `CASE_MANAGE` to the `WORKFLOW_FULL` bundle
+  beside `CASE_OPEN`, so exactly the people who can open cases can move them and no role assignment is added.
+- **Work item escalate moves the item.** Body: `reason` (required) plus `queue` and/or
+  `new_assignee_principal_id` (at least one). A new owner takes the item CLAIMED; a queue move alone returns it
+  UNASSIGNED to the new queue. The reassignment row records the reason, `work_item.escalated` carries reason,
+  both queues, both owners and both states. Refused: COMPLETED/CANCELLED items and a request naming the current
+  queue and owner (409), stale If-Match (412). It never completes or waives. Reassign now stores its reason too
+  (the route required one and dropped it).
+- **Audit plan only for an accepted engagement.** `POST /v1/audit/engagements/{id}/plan` needs the engagement
+  ACCEPTED or ACTIVE (422 `engagement_not_accepted`, the module's state-error shape); the status is held FOR SHARE
+  until the plan row is written; a retry of a create that already succeeded still answers the same plan.
+- **`GET /v1/cases` answers `{records, next_cursor}`** with keyset paging on `(created_at, case_id)`, like the
+  other lists; `?offset=` is still honoured without a cursor; a forged cursor is 400 `invalid_cursor`. The HR
+  console reads the new shape (bare array kept as a fallback) and follows the cursor up to 5 pages of 200.
+- **`IDENTITY_VERIFY=require` blocks production release, not testing.** Local stays `warn`: obligations-svc opens
+  cases from deadline escalations with no signed user identity, and workflow-svc has no listener yet that admits
+  a service certificate instead (WF-S16). Switching now breaks case opening.
+
+Evidence: `go vet` clean; `go test ./...` all packages ok (handler `testing_phase_fixes_test.go`: CASE_MANAGE
+check/403/503/404, escalate body rules, case list shape and cursor); store suite on scratch DB 102 pass / 0 fail
+(new `TestPgStore_AuditPlan_OnlyForAnAcceptedEngagement`; the plan test helper now accepts the engagement first);
+000079 up/down/up on `access_control`; image from host binaries (rollback `deployments-workflow-svc:pre-28dec-tp`);
+live probe 236 pass / 0 fail (21 new checks), `e2e-my-work.py` 29/0, operator probe 24/0; console: Workflows tabs
+clean, HR Cases tab lists the new shape and moves a case OPEN → Triaged.

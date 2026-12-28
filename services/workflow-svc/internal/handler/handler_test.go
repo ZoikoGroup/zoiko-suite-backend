@@ -213,6 +213,10 @@ type stubStore struct {
 	// WFC-02: Work Items (WF-S23)
 	workItem    *domain.WorkItem
 	workItemErr error
+	// claimExpected / caseTransition record what a command passed the store.
+	claimExpected  int
+	caseTransition domain.TransitionCaseParams
+	lastEscalate   domain.EscalateWorkItemParams
 
 	// WF-S24: Operator Repair
 	operatorAction       *domain.OperatorAction
@@ -414,17 +418,17 @@ func (s *stubStore) ListWorkflowDefinitions(_ context.Context, p domain.ListWork
 	}
 	return defs[start:end], nextCursor, s.definitionErr
 }
-func (s *stubStore) SupersedeWorkflowDefinition(_ context.Context, _, _ string) error {
-	return s.definitionErr
+func (s *stubStore) SupersedeDefinition(_ context.Context, _ domain.SupersedeDefinitionParams) (*domain.WorkflowDefinition, error) {
+	return s.workflowDefinition, s.definitionErr
 }
-func (s *stubStore) ActivateWorkflowDefinition(_ context.Context, _ string) error {
-	return s.definitionErr
+func (s *stubStore) ResumeDefinition(_ context.Context, _ domain.SuspendDefinitionParams) (*domain.WorkflowDefinition, error) {
+	return s.workflowDefinition, s.definitionErr
 }
-func (s *stubStore) SuspendWorkflowDefinition(_ context.Context, _ string) error {
-	return s.definitionErr
+func (s *stubStore) SuspendDefinition(_ context.Context, _ domain.SuspendDefinitionParams) (*domain.WorkflowDefinition, error) {
+	return s.workflowDefinition, s.definitionErr
 }
-func (s *stubStore) RetireWorkflowDefinition(_ context.Context, _ string) error {
-	return s.definitionErr
+func (s *stubStore) RetireDefinition(_ context.Context, _ domain.RetireDefinitionParams) (*domain.WorkflowDefinition, error) {
+	return s.workflowDefinition, s.definitionErr
 }
 func (s *stubStore) ValidateDefinition(_ context.Context, p domain.ValidateDefinitionParams) (*domain.WorkflowDefinition, error) {
 	return s.workflowDefinition, s.definitionErr
@@ -450,7 +454,8 @@ func (s *stubStore) GetWorkItem(_ context.Context, _ string) (*domain.WorkItem, 
 func (s *stubStore) ListWorkItems(_ context.Context, _ string, _ domain.ListWorkItemsFilter) ([]*domain.WorkItem, *domain.PaginationCursor, error) {
 	return []*domain.WorkItem{s.workItem}, nil, s.workItemErr
 }
-func (s *stubStore) ClaimWorkItem(_ context.Context, _ string, _ int, _ string, _ string, _ string) (*domain.WorkItem, bool, error) {
+func (s *stubStore) ClaimWorkItem(_ context.Context, _ string, expected int, _ string, _ string, _ string) (*domain.WorkItem, bool, error) {
+	s.claimExpected = expected
 	return s.workItem, true, s.workItemErr
 }
 func (s *stubStore) ReleaseWorkItem(_ context.Context, _ string, _ int, _ string, _ string) (*domain.WorkItem, bool, error) {
@@ -468,10 +473,11 @@ func (s *stubStore) TransferWorkItem(_ context.Context, _ domain.TransferWorkIte
 func (s *stubStore) CancelWorkItem(_ context.Context, _ string, _ int, _ string, _ string) (*domain.WorkItem, bool, error) {
 	return s.workItem, true, s.workItemErr
 }
-func (s *stubStore) EscalateWorkItem(_ context.Context, _ string, _ int, _ string, _ string) (*domain.WorkItem, bool, error) {
+func (s *stubStore) EscalateWorkItem(_ context.Context, p domain.EscalateWorkItemParams) (*domain.WorkItem, bool, error) {
+	s.lastEscalate = p
 	return s.workItem, true, s.workItemErr
 }
-func (s *stubStore) ReassignWorkItem(_ context.Context, _ string, _ int, _ string, _ string, _ string) (*domain.WorkItem, bool, error) {
+func (s *stubStore) ReassignWorkItem(_ context.Context, _ string, _ int, _ string, _ string, _ string, _ string) (*domain.WorkItem, bool, error) {
 	return s.workItem, true, s.workItemErr
 }
 func (s *stubStore) BulkCompleteWorkItems(_ context.Context, _ domain.BulkCompleteWorkItemsParams) ([]*domain.WorkItem, []*domain.WorkItemResult, error) {
@@ -495,7 +501,8 @@ func (s *stubStore) ListCases(_ context.Context, f domain.ListCasesFilter) ([]*d
 	s.listCasesCalls++
 	return s.caseList, s.caseFindErr
 }
-func (s *stubStore) TransitionCase(_ context.Context, _ domain.TransitionCaseParams) (*domain.Case, bool, error) {
+func (s *stubStore) TransitionCase(_ context.Context, p domain.TransitionCaseParams) (*domain.Case, bool, error) {
+	s.caseTransition = p
 	return s.caseTransitioned, true, s.caseTransitionErr
 }
 func (s *stubStore) FindCasesByWorkflowInstance(_ context.Context, _ string) ([]*domain.Case, error) {
@@ -777,11 +784,16 @@ type stubAuthz struct {
 	// CheckEmergency; emergencyBasis overrides the granted basis.
 	emergencySessions []string
 	emergencyBasis    string
+	// denyApprover: CheckApprovalAllowed refuses this one principal.
+	denyApprover string
 }
 
-func (a *stubAuthz) CheckApprovalAllowed(_ context.Context, _, legalEntityID, _ string, _ map[string]string) (domain.ActionAuthority, error) {
+func (a *stubAuthz) CheckApprovalAllowed(_ context.Context, approver, legalEntityID, _ string, _ map[string]string) (domain.ActionAuthority, error) {
 	a.entities = append(a.entities, legalEntityID)
 	a.approvals++
+	if a.denyApprover != "" && approver == a.denyApprover {
+		return domain.ActionAuthority{}, domain.ErrAuthorizationDenied
+	}
 	return domain.ActionAuthority{AccessDecisionID: "ad-1", Basis: "role"}, a.err
 }
 func (a *stubAuthz) CheckAllowed(_ context.Context, _, legalEntityID, action, owner string) error {
