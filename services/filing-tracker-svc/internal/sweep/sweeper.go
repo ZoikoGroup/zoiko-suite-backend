@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"zoiko.io/filing-tracker-svc/internal/events"
 )
 
 // Store is what the sweep needs.
@@ -50,6 +52,7 @@ func (s *Sweeper) Run(ctx context.Context) {
 // SweepOnce writes every due notice, a batch at a time, and returns how many it wrote. A failure stops this pass;
 // the next one retries.
 func (s *Sweeper) SweepOnce(ctx context.Context) int {
+	ctx = events.WithRunCorrelation(ctx, events.NewRunCorrelationID()) // one run, one system-originated id
 	total := 0
 	for {
 		n, err := s.store.SweepPermitDates(ctx, s.now(), batch)
@@ -82,6 +85,7 @@ func RunContainmentOverdue(ctx context.Context, st ReviewOverdueStore, every tim
 		log = zap.NewNop()
 	}
 	pass := func() {
+		ctx := events.WithRunCorrelation(ctx, events.NewRunCorrelationID()) // one run, one system-originated id
 		n, err := st.SweepOverdueReviews(ctx, time.Now(), batch)
 		if err != nil {
 			if ctx.Err() == nil {
@@ -119,6 +123,7 @@ func RunContainmentDueSoon(ctx context.Context, st ReviewDueSoonStore, window, e
 		log = zap.NewNop()
 	}
 	pass := func() {
+		ctx := events.WithRunCorrelation(ctx, events.NewRunCorrelationID()) // one run, one system-originated id
 		n, err := st.SweepDueSoonReviews(ctx, time.Now(), window, batch)
 		if err != nil {
 			if ctx.Err() == nil {

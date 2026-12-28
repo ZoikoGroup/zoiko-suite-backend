@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"zoiko.io/filing-tracker-svc/internal/events"
 )
 
 // Review-overdue event types (legacy names; mapped to canonical types in internal/events).
@@ -40,6 +42,7 @@ func (s *Store) SweepOverdueReviews(ctx context.Context, now time.Time, limit in
 	if s == nil || s.pool == nil {
 		return 0, errors.New("containment store has no database")
 	}
+	ctx, _ = events.EnsureRunCorrelation(ctx) // one system-originated correlation id per run, shared by every event
 	refs, err := s.scanOverdue(ctx, now, limit)
 	if err != nil {
 		return 0, fmt.Errorf("scan overdue containment switches: %w", err)
@@ -108,7 +111,8 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", r.tenantID); err != nil {
 		return false, err
 	}
-	a := Audit{ActorID: ReviewSweepActor}
+	_, runID := events.EnsureRunCorrelation(ctx)
+	a := Audit{ActorID: ReviewSweepActor, CorrelationID: runID}
 	var inserted bool
 	if r.tenantWide {
 		sw, err := scanTenantSwitch(tx.QueryRow(ctx, `SELECT `+tenantColumns+` FROM legal_tenant_containment WHERE tenant_switch_id=$1 AND tenant_id=$2 FOR SHARE`, r.id, r.tenantID))
@@ -123,9 +127,9 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 		}
 		sw.OverdueReview = true
 		tag, err := tx.Exec(ctx, `INSERT INTO legal_tenant_containment_audit (tenant_switch_id, tenant_id, incident_ref, action, actor_id, correlation_id, from_status, to_status, row_version, detail)
-			VALUES ($1,$2,$3,'REVIEW_OVERDUE',$4,'',$5,$5,$6,$7) ON CONFLICT (tenant_id, tenant_switch_id) WHERE action = 'REVIEW_OVERDUE' DO NOTHING`,
+			VALUES ($1,$2,$3,'REVIEW_OVERDUE',$4,$8,$5,$5,$6,$7) ON CONFLICT (tenant_id, tenant_switch_id) WHERE action = 'REVIEW_OVERDUE' DO NOTHING`,
 			sw.TenantSwitchID, sw.TenantID, sw.IncidentRef, a.ActorID, string(sw.Status), sw.RowVersion,
-			map[string]string{"expires_at": sw.ExpiresAt.UTC().Format(time.RFC3339), "blocking": "true"})
+			map[string]string{"expires_at": sw.ExpiresAt.UTC().Format(time.RFC3339), "blocking": "true"}, a.CorrelationID)
 		if err != nil {
 			return false, err
 		}
@@ -147,9 +151,9 @@ func (s *Store) announceOverdue(ctx context.Context, r overdueRef, now time.Time
 		}
 		sw.OverdueReview = true
 		tag, err := tx.Exec(ctx, `INSERT INTO legal_containment_audit (switch_id, tenant_id, action, actor_id, correlation_id, from_status, to_status, row_version, detail)
-			VALUES ($1,$2,'REVIEW_OVERDUE',$3,'',$4,$4,$5,$6) ON CONFLICT (tenant_id, switch_id) WHERE action = 'REVIEW_OVERDUE' DO NOTHING`,
+			VALUES ($1,$2,'REVIEW_OVERDUE',$3,$7,$4,$4,$5,$6) ON CONFLICT (tenant_id, switch_id) WHERE action = 'REVIEW_OVERDUE' DO NOTHING`,
 			sw.SwitchID, sw.TenantID, a.ActorID, string(sw.Status), sw.RowVersion,
-			map[string]string{"expires_at": sw.ExpiresAt.UTC().Format(time.RFC3339), "blocking": "true"})
+			map[string]string{"expires_at": sw.ExpiresAt.UTC().Format(time.RFC3339), "blocking": "true"}, a.CorrelationID)
 		if err != nil {
 			return false, err
 		}

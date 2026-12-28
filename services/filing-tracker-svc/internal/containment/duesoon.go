@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"zoiko.io/filing-tracker-svc/internal/events"
 )
 
 // Review-due-soon event types (legacy names; mapped to canonical types in internal/events).
@@ -37,6 +39,7 @@ func (s *Store) SweepDueSoonReviews(ctx context.Context, now time.Time, window t
 	if window <= 0 {
 		return 0, errors.New("review-due-soon window must be positive")
 	}
+	ctx, _ = events.EnsureRunCorrelation(ctx) // one system-originated correlation id per run, shared by every event
 	refs, err := s.scanDueSoon(ctx, now, window, limit)
 	if err != nil {
 		return 0, fmt.Errorf("scan containment switches due for review: %w", err)
@@ -105,7 +108,8 @@ func (s *Store) announceDueSoon(ctx context.Context, r overdueRef, now time.Time
 	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", r.tenantID); err != nil {
 		return false, err
 	}
-	a := Audit{ActorID: ReviewSweepActor}
+	_, runID := events.EnsureRunCorrelation(ctx)
+	a := Audit{ActorID: ReviewSweepActor, CorrelationID: runID}
 	inWindow := func(exp time.Time) bool { return !exp.Before(now) && exp.Before(now.Add(window)) }
 	var inserted bool
 	if r.tenantWide {
@@ -120,9 +124,9 @@ func (s *Store) announceDueSoon(ctx context.Context, r overdueRef, now time.Time
 			return false, nil
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO legal_tenant_containment_audit (tenant_switch_id, tenant_id, incident_ref, action, actor_id, correlation_id, from_status, to_status, row_version, detail)
-			VALUES ($1,$2,$3,'REVIEW_DUE_SOON',$4,'',$5,$5,$6,$7) ON CONFLICT (tenant_id, tenant_switch_id) WHERE action = 'REVIEW_DUE_SOON' DO NOTHING`,
+			VALUES ($1,$2,$3,'REVIEW_DUE_SOON',$4,$8,$5,$5,$6,$7) ON CONFLICT (tenant_id, tenant_switch_id) WHERE action = 'REVIEW_DUE_SOON' DO NOTHING`,
 			sw.TenantSwitchID, sw.TenantID, sw.IncidentRef, a.ActorID, string(sw.Status), sw.RowVersion,
-			map[string]string{"expires_at": sw.ExpiresAt.UTC().Format(time.RFC3339), "window": window.String(), "blocking": "true"})
+			map[string]string{"expires_at": sw.ExpiresAt.UTC().Format(time.RFC3339), "window": window.String(), "blocking": "true"}, a.CorrelationID)
 		if err != nil {
 			return false, err
 		}
@@ -143,9 +147,9 @@ func (s *Store) announceDueSoon(ctx context.Context, r overdueRef, now time.Time
 			return false, nil
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO legal_containment_audit (switch_id, tenant_id, action, actor_id, correlation_id, from_status, to_status, row_version, detail)
-			VALUES ($1,$2,'REVIEW_DUE_SOON',$3,'',$4,$4,$5,$6) ON CONFLICT (tenant_id, switch_id) WHERE action = 'REVIEW_DUE_SOON' DO NOTHING`,
+			VALUES ($1,$2,'REVIEW_DUE_SOON',$3,$7,$4,$4,$5,$6) ON CONFLICT (tenant_id, switch_id) WHERE action = 'REVIEW_DUE_SOON' DO NOTHING`,
 			sw.SwitchID, sw.TenantID, a.ActorID, string(sw.Status), sw.RowVersion,
-			map[string]string{"expires_at": sw.ExpiresAt.UTC().Format(time.RFC3339), "window": window.String(), "blocking": "true"})
+			map[string]string{"expires_at": sw.ExpiresAt.UTC().Format(time.RFC3339), "window": window.String(), "blocking": "true"}, a.CorrelationID)
 		if err != nil {
 			return false, err
 		}

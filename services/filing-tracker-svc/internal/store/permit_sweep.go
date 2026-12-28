@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"zoiko.io/filing-tracker-svc/internal/domain"
+	"zoiko.io/filing-tracker-svc/internal/events"
 	"zoiko.io/filing-tracker-svc/internal/middleware"
 )
 
@@ -31,6 +32,7 @@ type dueNotice struct{ tenantID, permitID, kind string }
 // A permit renewed to a later date is announced again for the new date.
 func (s *PgStore) SweepPermitDates(ctx context.Context, now time.Time, limit int) (int, error) {
 	today := now.UTC().Format("2006-01-02")
+	ctx, _ = events.EnsureRunCorrelation(ctx) // one system-originated correlation id per run, shared by every notice
 	var due []dueNotice
 	if err := func() error {
 		tx, err := s.pool.Begin(ctx)
@@ -136,7 +138,8 @@ func (s *PgStore) noticeOne(ctx context.Context, d dueNotice, today string) (boo
 	} else {
 		detail["basis"] = "DATE_ONLY"
 	}
-	if err := permitEmit(ctx, tx, p, event, EventMeta{ActorID: PermitSweepActor}, detail); err != nil {
+	_, runID := events.EnsureRunCorrelation(ctx)
+	if err := permitEmit(ctx, tx, p, event, EventMeta{ActorID: PermitSweepActor, CorrelationID: runID}, detail); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
