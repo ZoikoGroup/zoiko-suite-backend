@@ -89,7 +89,7 @@ func (f *rdFakeStore) ListRedrives(_ context.Context, e, _ string, _, _ int) ([]
 	f.calls = append(f.calls, "listredrives:"+e)
 	return []store.Redrive{}, f.err
 }
-func (f *rdFakeStore) DecideRedrive(_ context.Context, id string, approve bool, decider, _, _ string) (*store.Redrive, error) {
+func (f *rdFakeStore) DecideRedrive(_ context.Context, id string, approve bool, decider, _, _ string, _ store.RedrivePolicy) (*store.Redrive, error) {
 	if approve {
 		f.calls = append(f.calls, "approve:"+id)
 	} else {
@@ -355,5 +355,42 @@ func TestRedriveConfigFromEnv_CeilingsAndRateLimit(t *testing.T) {
 	t.Setenv("OUTBOX_REDRIVE_RATE_WINDOW", "30m")
 	if c, err = RedriveConfigFromEnv(); err != nil || c.RateLimit != 3 || c.RateWindow != 30*time.Minute {
 		t.Fatalf("configured: %+v %v", c, err)
+	}
+}
+
+// Q25: the consumer-inbox attestation. Design choice: an unverified operator flag, never a check.
+func TestRedriveConfigFromEnv_ConsumerInboxAttestation(t *testing.T) {
+	t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", "")
+	if c, err := RedriveConfigFromEnv(); err != nil || c.ConsumerInboxAttested {
+		t.Fatalf("default must be unattested: %+v %v", c, err)
+	}
+	t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", "true")
+	if c, err := RedriveConfigFromEnv(); err != nil || !c.ConsumerInboxAttested {
+		t.Fatalf("true: %+v %v", c, err)
+	}
+	t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", "false")
+	if c, err := RedriveConfigFromEnv(); err != nil || c.ConsumerInboxAttested {
+		t.Fatalf("false: %+v %v", c, err)
+	}
+	for _, bad := range []string{"1", "yes", "TRUE", "True", "on", "maybe"} {
+		t.Setenv("REDRIVE_CONSUMER_INBOX_CONFIRMED", bad)
+		if _, err := RedriveConfigFromEnv(); err == nil {
+			t.Fatalf("%q was accepted: startup must refuse", bad)
+		}
+	}
+}
+
+func TestRedriveRoutes_ConsumerInboxNotConfirmedIs409WithCode(t *testing.T) {
+	g := &rdGrants{grants: rdGrant("op", "le-1", "OUTBOX_REDRIVE_REQUEST", "OUTBOX_REDRIVE_APPROVE")}
+	for _, path := range []string{"/v1/admin/outbox/redrives", "/v1/admin/outbox/redrives/" + rdEvent + "/approve"} {
+		w := rdDo(t, g, &rdFakeStore{err: store.ErrRedriveConsumerInboxNotConfirmed}, "POST", path, "op", `{"legal_entity_id":"le-1","reason":"r"}`)
+		if w.Code == http.StatusForbidden || w.Code == http.StatusNotFound {
+			continue // approval authorizes against the stored entity; the mapping is covered by the request path
+		}
+		rdCode(t, w, http.StatusConflict)
+		var b map[string]string
+		if err := json.Unmarshal(w.Body.Bytes(), &b); err != nil || b["code"] != "consumer_inbox_not_confirmed" || !strings.Contains(b["error"], "attestation") {
+			t.Fatalf("body %s (%v)", w.Body.String(), err)
+		}
 	}
 }

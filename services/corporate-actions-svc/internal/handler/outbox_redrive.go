@@ -47,6 +47,9 @@ type RedriveConfig struct {
 	MaxRows     int
 	RateLimit   int
 	RateWindow  time.Duration
+	// ConsumerInboxAttested is the UNVERIFIED operator attestation REDRIVE_CONSUMER_INBOX_CONFIRMED=true (Q25).
+	// It is not a check: the service cannot inspect any consumer. Default false: a bulk redrive is refused.
+	ConsumerInboxAttested bool
 }
 
 // DefaultRedriveConfig is the policy used when nothing is configured.
@@ -94,6 +97,15 @@ func RedriveConfigFromEnv() (RedriveConfig, error) {
 		}
 		c.RateWindow = d
 	}
+	if v := strings.TrimSpace(os.Getenv("REDRIVE_CONSUMER_INBOX_CONFIRMED")); v != "" {
+		switch v {
+		case "true":
+			c.ConsumerInboxAttested = true
+		case "false":
+		default:
+			return c, fmt.Errorf("REDRIVE_CONSUMER_INBOX_CONFIRMED must be exactly true or false, got %q", v)
+		}
+	}
 	if c.MaxRows < c.DirectLimit {
 		return c, fmt.Errorf("OUTBOX_REDRIVE_MAX_ROWS (%d) cannot be below OUTBOX_REDRIVE_DIRECT_LIMIT (%d)", c.MaxRows, c.DirectLimit)
 	}
@@ -131,7 +143,7 @@ func RegisterOutboxRedriveRoutes(r chi.Router, h *OutboxRedriveHandler) {
 
 func (h *OutboxRedriveHandler) policy() store.RedrivePolicy {
 	return store.RedrivePolicy{DirectLimit: h.cfg.DirectLimit, ApprovalTTL: h.cfg.ApprovalTTL, MaxRows: h.cfg.MaxRows,
-		RateLimit: h.cfg.RateLimit, RateWindow: h.cfg.RateWindow}
+		RateLimit: h.cfg.RateLimit, RateWindow: h.cfg.RateWindow, ConsumerInboxAttested: h.cfg.ConsumerInboxAttested}
 }
 
 func redrivePrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -242,7 +254,8 @@ type redriveRequestBody struct {
 //	202 -> more than the direct limit: recorded, waiting (until expires_at) for a different actor's approval
 //	400 -> legal_entity_id or reason missing, or a malformed scope
 //	403 -> not authorized
-//	409 -> nothing in the scope is quarantined and unpublished
+//	409 -> nothing in the scope is quarantined and unpublished, or (code consumer_inbox_not_confirmed) a bulk redrive
+//	       while REDRIVE_CONSUMER_INBOX_CONFIRMED is not true (an unverified operator attestation, not a check)
 //	422 -> the scope names more events than one redrive may hold
 func (h *OutboxRedriveHandler) RequestRedrive(w http.ResponseWriter, r *http.Request) {
 	var b redriveRequestBody
@@ -360,7 +373,7 @@ func (h *OutboxRedriveHandler) decide(w http.ResponseWriter, r *http.Request, ap
 	if !h.allowed(w, r, principal, rd.LegalEntityID, actionOutboxRedriveApprove) {
 		return
 	}
-	out, err := h.store.DecideRedrive(r.Context(), id, approve, principal, b.Note, r.Header.Get("X-Correlation-ID"))
+	out, err := h.store.DecideRedrive(r.Context(), id, approve, principal, b.Note, r.Header.Get("X-Correlation-ID"), h.policy())
 	if err != nil {
 		h.fail(w, err)
 		return
@@ -375,6 +388,8 @@ func (h *OutboxRedriveHandler) fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrOutboxEventNotParked), errors.Is(err, store.ErrRedriveNothingEligible),
 		errors.Is(err, store.ErrRedriveAlreadyDecided), errors.Is(err, store.ErrRedriveNotBulk):
 		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, store.ErrRedriveConsumerInboxNotConfirmed):
+		writeErrorCode(w, http.StatusConflict, "consumer_inbox_not_confirmed", err.Error())
 	case errors.Is(err, store.ErrRedriveSameActor):
 		writeError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, store.ErrRedriveExpired):
