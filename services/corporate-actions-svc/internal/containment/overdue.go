@@ -42,65 +42,21 @@ type overdueRef struct {
 	tenantWide   bool
 }
 
-// SweepOverdueReviews announces ENGAGED switches (per-entity and tenant-wide) whose review deadline is before now, at most
-// limit per kind, and returns how many were newly announced. It never changes a switch.
-func (s *Store) SweepOverdueReviews(ctx context.Context, now time.Time, limit int) (int, error) {
+// SweepOverdueReviews announces ENGAGED switches (per-entity and tenant-wide) whose review deadline is before now and returns
+// how many were newly announced. pageSize (<= 0 means DefaultScanPageSize) is the keyset page size: the sweep reads page after
+// page until every matching switch has been visited, so there is no cap on how many are announced. It never changes a switch.
+func (s *Store) SweepOverdueReviews(ctx context.Context, now time.Time, pageSize int) (int, error) {
 	if s == nil || s.pool == nil {
 		return 0, fmt.Errorf("containment store has no database")
 	}
-	refs, err := s.scanOverdue(ctx, now, limit)
+	runID := events.NewSystemRunID() // one id for every event of this run (not per page)
+	n, err := s.sweepPaged(ctx, pageSize, "expires_at < $1", []any{now}, func(r overdueRef) (bool, error) {
+		return s.announceOverdue(ctx, r, now, runID)
+	})
 	if err != nil {
-		return 0, fmt.Errorf("scan overdue containment switches: %w", err)
+		return n, fmt.Errorf("sweep overdue containment switches: %w", err)
 	}
-	announced := 0
-	runID := events.NewSystemRunID() // one id for every event of this run
-	for _, r := range refs {
-		ok, err := s.announceOverdue(ctx, r, now, runID)
-		if err != nil {
-			return announced, fmt.Errorf("announce overdue switch %s: %w", r.id, err)
-		}
-		if ok {
-			announced++
-		}
-	}
-	return announced, nil
-}
-
-func (s *Store) scanOverdue(ctx context.Context, now time.Time, limit int) ([]overdueRef, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.containment_overdue_scan', 'true', true)"); err != nil {
-		return nil, err
-	}
-	var out []overdueRef
-	for _, q := range []struct {
-		sql  string
-		wide bool
-	}{
-		{`SELECT tenant_id, switch_id FROM legal_containment_switches WHERE status='ENGAGED' AND expires_at < $1 ORDER BY expires_at LIMIT $2`, false},
-		{`SELECT tenant_id, tenant_switch_id FROM legal_tenant_containment WHERE status='ENGAGED' AND expires_at < $1 ORDER BY expires_at LIMIT $2`, true},
-	} {
-		rows, err := tx.Query(ctx, q.sql, now, limit)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			r := overdueRef{tenantWide: q.wide}
-			if err := rows.Scan(&r.tenantID, &r.id); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out = append(out, r)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
+	return n, nil
 }
 
 // announceOverdue re-reads the switch in its own tenant under a share lock (a concurrent restore wins) and, if it is still
