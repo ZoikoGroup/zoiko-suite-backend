@@ -645,6 +645,9 @@ trigger.
   fixed order. Still open (TR-17b): intercompany and loan positions, FIN
   forecasts, server-resolved functional currency, monetary/non-monetary
   classification, forward rates and configurable buckets.
+  *Decisions requested (2026-12-29):* `docs/architecture/treasury-open-decisions.md`
+  T15a–h. Also found then: an overdue item lands in the 0-30D bucket, and
+  obligations are counted at 0 because obligations-svc has no amount field.
 - **A37. Exchange rates from REF-03 (`FX_RATE_SOURCE_MODE=registry`).**
   BNK-10 resolves "approved spot/forward/reference rates" as server-resolved
   context and depends on "REF FX"; REF-03 (tenant-entity-registry-svc) owns
